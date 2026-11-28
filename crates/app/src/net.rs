@@ -9243,7 +9243,10 @@ fn join_session(
                                     denied = true;
                                     break;
                                 }
-                                if !overlay.wire_valid() {break;}
+                                if !overlay.wire_valid() {
+                                    eprintln!("[net] rejected invalid CellShiftOverlay from host (seq={seq})");
+                                    break;
+                                }
                                 shift_overlay=Vec::new();
                                 overlay_complete = true;
                                 let _ = evt_tx.send(NetEvent::CellShiftOverlay {overlay:Arc::new(overlay),seq});

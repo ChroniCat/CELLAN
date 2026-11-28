@@ -2609,3 +2609,132 @@ fn home_page_collab_join_does_not_create_blank_workbook_until_joining() {
     guest.leave_session();
     host.leave_session();
 }
+
+#[test]
+fn local_single_file_share_preserves_non_default_sheets_merges_layout_and_stays_connected() {
+    let env = crate::test_env::TestEnv::new("single-file-share-complex-layout");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    // 构造贴近真实企业表单的复杂工作簿：
+    // - 非默认中文工作表名（"差旅报销单"、"填表说明"），共 2 个工作表
+    // - 自定义行高、列宽、合并单元格、冻结窗格、隐藏行/列、标签色、关闭网格线、自定义缩放
+    // - 同时注入真实导入 Excel 中常见的脏元数据（失效名称作用域 + 倒置图片矩形），验证不会导致 wire_valid 断开
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].name = "差旅报销单".into();
+    wb.sheets[0].set(0, 0, Cell { value: Value::Text("Travel Claim Form".into()), formula: None });
+    wb.sheets[0].set(2, 4, Cell { value: Value::Text("姓名".into()), formula: None });
+    wb.sheets[0].set(2, 6, Cell { value: Value::Text("张三".into()), formula: None });
+    wb.sheets[0].set(7, 0, Cell { value: Value::Text("项目".into()), formula: None });
+    wb.sheets[0].set(8, 2, Cell { value: Value::Number(1200.0), formula: None });
+    wb.sheets[0].set(9, 2, Cell { value: Value::Number(1200.0), formula: Some("=C9".into()) });
+    wb.sheets[0].rows.set(0, 48.0);
+    wb.sheets[0].rows.set(7, 36.0);
+    wb.sheets[0].cols.set(0, 140.0);
+    wb.sheets[0].cols.set(2, 220.0);
+    wb.sheets[0].merges = vec![(0, 0, 1, 3), (2, 4, 2, 5)].into();
+    wb.sheets[0].freeze = Some((2, 1));
+    wb.sheets[0].hidden_rows_user.insert(15);
+    wb.sheets[0].hidden_cols.insert(12);
+    wb.sheets[0].show_gridlines = false;
+    wb.sheets[0].tab_color = Some([0x1F, 0x6F, 0x50]);
+    wb.sheets[0].zoom_scale = 90;
+    wb.sheets[0].pictures.push(sheetcore::pic::Picture {
+        rect: (5, 2, 1, 0), // 故意倒置的锚点矩形
+        part: "xl/media/logo.png".into(),
+        ..Default::default()
+    });
+    let mut sheet2 = sheetcore::Sheet::new("填表说明");
+    sheet2.set(0, 0, Cell { value: Value::Text("请在 5 个工作日内提交".into()), formula: None });
+    sheet2.cols.set(0, 260.0);
+    wb.sheets.push(sheet2);
+    wb.names.push(("StaleRef".into(), Some(99), "Sheet1!$A$1".into()));
+
+    let local_dir = env.path("host_private");
+    std::fs::create_dir_all(&local_dir).unwrap();
+    let form_path = local_dir.join("差旅报销单.xlsx");
+    sheetcore::xlsx::save_atomic(&form_path, &wb).unwrap();
+
+    let mut host = app();
+    host.has_open_workbook = true;
+    host.wb = wb;
+    host.wb.path = Some(form_path);
+    host.wb.dirty = false;
+    host.start_host();
+    // 模拟真实 UI 宿主：首帧 poll_net 启用 CellShift 权威（CaptureCellShiftOverlay 路径）
+    host.poll_net();
+
+    let (host_addr, share_secret) = host.active_share_addr_and_secret();
+    let host_addr = host_addr.expect("host should have active share address");
+    let invite_msg =
+        session_lock::format_share_invite_message("差旅报销单.xlsx", &host_addr, &share_secret);
+
+    // 访客从首页直接粘贴加入（无本地 .xlsx 文件，起点是空白 Sheet1）
+    let mut guest = app();
+    guest.show_start = true;
+    guest.has_open_workbook = false;
+    guest.members_open = true;
+    guest.join_addr = invite_msg;
+    guest.join_shared();
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while (!guest.joined_doc || host.peers_list.len() < 2) && Instant::now() < deadline {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(guest.joined_doc, "guest must complete initial snapshot join");
+    assert!(!guest.room_lost, "guest must NOT disconnect after receiving non-Sheet1 overlay");
+    assert!(
+        guest.net.as_ref().is_some_and(|n| n.is_live()),
+        "guest connection must stay live"
+    );
+    assert_eq!(host.peers_list.len(), 2, "host must see guest online in peers_list");
+
+    // 持续轮询一小段时间确认不会出现延迟闪断/重连死循环
+    let hold_until = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < hold_until {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!guest.room_lost, "guest must remain connected without disconnect loop");
+    assert_eq!(host.peers_list.len(), 2, "host must continue seeing guest online");
+
+    // 核对所有工作表名、合并格、行高列宽、冻结、隐藏、视图属性完整还原
+    assert_eq!(guest.wb.sheets.len(), 2);
+    assert_eq!(guest.wb.sheets[0].name, "差旅报销单");
+    assert_eq!(guest.wb.sheets[1].name, "填表说明");
+    assert_eq!(guest.wb.sheets[0].rows.size(0), 48.0);
+    assert_eq!(guest.wb.sheets[0].rows.size(7), 36.0);
+    assert_eq!(guest.wb.sheets[0].cols.size(0), 140.0);
+    assert_eq!(guest.wb.sheets[0].cols.size(2), 220.0);
+    assert_eq!(guest.wb.sheets[1].cols.size(0), 260.0);
+    assert!(guest.wb.sheets[0].merges.iter().any(|&m| m == (0, 0, 1, 3)));
+    assert!(guest.wb.sheets[0].merges.iter().any(|&m| m == (2, 4, 2, 5)));
+    assert_eq!(guest.wb.sheets[0].freeze, Some((2, 1)));
+    assert!(guest.wb.sheets[0].hidden_rows_user.contains(&15));
+    assert!(guest.wb.sheets[0].hidden_cols.contains(&12));
+    assert!(!guest.wb.sheets[0].show_gridlines);
+    assert!(!guest.show_gridlines);
+    assert_eq!(guest.wb.sheets[0].tab_color, Some([0x1F, 0x6F, 0x50]));
+    assert_eq!(guest.wb.sheets[0].zoom_scale, 90);
+    assert!(!guest.wb.dirty, "untouched freshly-joined single-file share should not be marked dirty");
+
+    // 双向实时编辑仍正常同步
+    guest.sel = (2, 6);
+    guest.sel_end = (2, 6);
+    guest.begin_edit(Some("李四".into()));
+    assert!(guest.commit_edit(None));
+    let sync_deadline = Instant::now() + Duration::from_secs(5);
+    while host.wb.sheet(0).value(2, 6) != Value::Text("李四".into())
+        && Instant::now() < sync_deadline
+    {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(host.wb.sheet(0).value(2, 6), Value::Text("李四".into()));
+
+    guest.leave_session();
+    host.leave_session();
+}

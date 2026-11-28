@@ -83,6 +83,60 @@ fn valid_page_setup(p: &PageSetup) -> bool {
         && p.col_breaks.iter().all(|&c| c < crate::sync::MAX_COLS)
 }
 
+fn truncate_utf8_bytes(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+}
+
+fn sanitize_page_setup(src: &PageSetup) -> PageSetup {
+    let mut p = src.clone();
+    let max_text = crate::sync::MAX_THREAD_ENTRY_TEXT_BYTES;
+    for m in &mut p.margins {
+        if !m.is_finite() {
+            *m = 0.75;
+        } else {
+            *m = m.clamp(0.0, 100.0);
+        }
+    }
+    if !p.watermark.font_size.is_finite() {
+        p.watermark.font_size = 48.0;
+    }
+    if !p.watermark.angle_deg.is_finite() {
+        p.watermark.angle_deg = -35.0;
+    }
+    if !p.watermark.opacity.is_finite() {
+        p.watermark.opacity = 0.15;
+    }
+    truncate_utf8_bytes(&mut p.header, max_text);
+    truncate_utf8_bytes(&mut p.footer, max_text);
+    truncate_utf8_bytes(&mut p.first_header, max_text);
+    truncate_utf8_bytes(&mut p.first_footer, max_text);
+    truncate_utf8_bytes(&mut p.even_header, max_text);
+    truncate_utf8_bytes(&mut p.even_footer, max_text);
+    truncate_utf8_bytes(&mut p.watermark.text, max_text);
+    p.print_area = p.print_area.and_then(|(r1, c1, r2, c2)| {
+        let norm = (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
+        valid_rect(&norm).then_some(norm)
+    });
+    p.title_rows = p
+        .title_rows
+        .map(|(a, b)| (a.min(b), a.max(b)))
+        .filter(|&(_, b)| b < crate::sync::MAX_ROWS);
+    p.title_cols = p
+        .title_cols
+        .map(|(a, b)| (a.min(b), a.max(b)))
+        .filter(|&(_, b)| b < crate::sync::MAX_COLS);
+    p.row_breaks.retain(|&r| r < crate::sync::MAX_ROWS);
+    p.col_breaks.retain(|&c| c < crate::sync::MAX_COLS);
+    p
+}
+
 fn valid_table(t: &Table) -> bool {
     let max_short = crate::sync::MAX_SHORT_TEXT;
     let max_cols = crate::sync::MAX_COLS as usize;
@@ -284,22 +338,68 @@ impl OverlayLayout {
     }
 
     fn capture(sh: &Sheet) -> Self {
-        let mut row_levels: Vec<(u32, u8)> = sh.row_levels.iter().map(|(&k, &v)| (k, v)).collect();
+        let mut row_levels: Vec<(u32, u8)> = sh
+            .row_levels
+            .iter()
+            .filter(|&(&k, _)| k < crate::sync::MAX_ROWS)
+            .map(|(&k, &v)| (k, v))
+            .collect();
         row_levels.sort_unstable_by_key(|&(k, _)| k);
-        let mut col_levels: Vec<(u32, u8)> = sh.col_levels.iter().map(|(&k, &v)| (k, v)).collect();
+        let mut col_levels: Vec<(u32, u8)> = sh
+            .col_levels
+            .iter()
+            .filter(|&(&k, _)| k < crate::sync::MAX_COLS)
+            .map(|(&k, &v)| (k, v))
+            .collect();
         col_levels.sort_unstable_by_key(|&(k, _)| k);
+        let pictures = sh
+            .pictures
+            .iter()
+            .filter_map(|pic| {
+                let mut g = PictureGeometry::read(pic);
+                let (r1, c1, r2, c2) = g.rect;
+                g.rect = (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
+                g.valid().then_some(g)
+            })
+            .collect();
+        let textboxes = sh
+            .textboxes
+            .iter()
+            .map(TextBoxGeometry::read)
+            .filter(TextBoxGeometry::valid)
+            .collect();
         Self {
             rows: OverlayAxis::capture(&sh.rows),
             cols: OverlayAxis::capture(&sh.cols),
-            hidden_rows: sh.hidden_rows.intervals().to_vec(),
-            hidden_rows_user: sh.hidden_rows_user.intervals().to_vec(),
-            hidden_cols: sh.hidden_cols.intervals().to_vec(),
+            hidden_rows: sh
+                .hidden_rows
+                .intervals()
+                .iter()
+                .copied()
+                .filter(|&(lo, hi)| lo <= hi && hi < crate::sync::MAX_ROWS)
+                .collect(),
+            hidden_rows_user: sh
+                .hidden_rows_user
+                .intervals()
+                .iter()
+                .copied()
+                .filter(|&(lo, hi)| lo <= hi && hi < crate::sync::MAX_ROWS)
+                .collect(),
+            hidden_cols: sh
+                .hidden_cols
+                .intervals()
+                .iter()
+                .copied()
+                .filter(|&(lo, hi)| lo <= hi && hi < crate::sync::MAX_COLS)
+                .collect(),
             row_levels,
             col_levels,
-            freeze: sh.freeze,
-            page: sh.page.clone(),
-            pictures: sh.pictures.iter().map(PictureGeometry::read).collect(),
-            textboxes: sh.textboxes.iter().map(TextBoxGeometry::read).collect(),
+            freeze: sh
+                .freeze
+                .filter(|&(r, c)| r < crate::sync::MAX_ROWS && c < crate::sync::MAX_COLS),
+            page: sanitize_page_setup(&sh.page),
+            pictures,
+            textboxes,
         }
     }
 
@@ -885,6 +985,16 @@ struct SheetOverlay {
     protected_ranges: Vec<ProtectedRange>,
     #[serde(default, skip_serializing_if = "OverlayLayout::is_default")]
     layout: OverlayLayout,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tab_color: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    show_gridlines: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    show_headings: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zoom_scale: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sheet_visibility: Option<u8>,
 }
 
 /// Current metadata of the authoritative workbook. Captured at join time, so
@@ -905,6 +1015,8 @@ pub struct CellShiftOverlay {
     pivots_pending2: Vec<PendingPivot2Geometry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pivot_shifts: Vec<(String, u8, u32, u32, bool)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    date_system_1904: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1158,6 +1270,8 @@ impl CellShiftOverlay {
                     && s.scenario_settings.valid()
                     && s.protected_ranges.iter().all(valid_protected_range)
                     && s.layout.valid()
+                    && s.zoom_scale.is_none_or(|z| (10..=400).contains(&z))
+                    && s.sheet_visibility.is_none_or(|v| v <= 2)
             })
             && self
                 .sources
@@ -1188,29 +1302,46 @@ impl CellShiftOverlay {
             sheets: wb
                 .sheets
                 .iter()
-                .map(|s| SheetOverlay {
-                    name: s.name.clone(),
-                    styles: OverlayStyles::default(),
-                    notes: Vec::new(),
-                    threads: Vec::new(),
-                    rich: Vec::new(),
-                    links: Vec::new(),
-                    ignored_errors: Vec::new(),
-                    merges: Vec::new(),
-                    cf: CfSheet::default(),
-                    dv: Vec::new(),
-                    chart_refs: Vec::new(),
-                    chart_anchors: Vec::new(),
-                    sparklines: Vec::new(),
-                    tables: Vec::new(),
-                    filter: None,
-                    arrays: Vec::new(),
-                    spilled: Vec::new(),
-                    spill_shapes: Vec::new(),
-                    scenarios: Vec::new(),
-                    scenario_settings: OverlayScenarioSettings::default(),
-                    protected_ranges: Vec::new(),
-                    layout: OverlayLayout::default(),
+                .map(|s| {
+                    let mut name = s.name.clone();
+                    truncate_utf8_bytes(&mut name, crate::sync::MAX_SHORT_TEXT);
+                    let sheet_visibility = if s.very_hidden {
+                        Some(2)
+                    } else if s.hidden {
+                        Some(1)
+                    } else {
+                        None
+                    };
+                    SheetOverlay {
+                        name,
+                        styles: OverlayStyles::default(),
+                        notes: Vec::new(),
+                        threads: Vec::new(),
+                        rich: Vec::new(),
+                        links: Vec::new(),
+                        ignored_errors: Vec::new(),
+                        merges: Vec::new(),
+                        cf: CfSheet::default(),
+                        dv: Vec::new(),
+                        chart_refs: Vec::new(),
+                        chart_anchors: Vec::new(),
+                        sparklines: Vec::new(),
+                        tables: Vec::new(),
+                        filter: None,
+                        arrays: Vec::new(),
+                        spilled: Vec::new(),
+                        spill_shapes: Vec::new(),
+                        scenarios: Vec::new(),
+                        scenario_settings: OverlayScenarioSettings::default(),
+                        protected_ranges: Vec::new(),
+                        layout: OverlayLayout::default(),
+                        tab_color: s.tab_color,
+                        show_gridlines: (!s.show_gridlines).then_some(false),
+                        show_headings: (!s.show_headings).then_some(false),
+                        zoom_scale: (s.zoom_scale != 100 && (10..=400).contains(&s.zoom_scale))
+                            .then_some(s.zoom_scale),
+                        sheet_visibility,
+                    }
                 })
                 .collect(),
             palette: Vec::new(),
@@ -1220,6 +1351,7 @@ impl CellShiftOverlay {
             pivots_pending: Vec::new(),
             pivots_pending2: Vec::new(),
             pivot_shifts: Vec::new(),
+            date_system_1904: (wb.date_system == crate::model::DateSystem::D1904).then_some(true),
         };
         let mut ids = HashMap::new();
         for participant in CoordParticipant::ALL {
@@ -1236,6 +1368,7 @@ impl CellShiftOverlay {
         ids: &mut HashMap<u16, u16>,
     ) {
         use crate::participant::CoordParticipant as P;
+        let sheet_count = self.sheets.len();
         match participant {
             P::CellsAndStyles => {
                 for (dst, s) in self.sheets.iter_mut().zip(&wb.sheets) {
@@ -1251,40 +1384,80 @@ impl CellShiftOverlay {
             }
             P::CellNotesAndThreads => {
                 for (dst, s) in self.sheets.iter_mut().zip(&wb.sheets) {
-                    dst.notes = entries(&s.notes);
-                    dst.threads = entries(&s.threads);
+                    dst.notes = entries(&s.notes)
+                        .into_iter()
+                        .filter(|&((r, c), ref n)| valid_point(r, c) && valid_note(r, c, n))
+                        .collect();
+                    dst.threads = entries(&s.threads)
+                        .into_iter()
+                        .filter(|&((r, c), ref t)| valid_point(r, c) && valid_thread(r, c, t))
+                        .collect();
                 }
             }
             P::RichAndHyperlinks => {
                 for (dst, s) in self.sheets.iter_mut().zip(&wb.sheets) {
-                    dst.rich = entries(&s.rich);
-                    dst.links = entries(&s.hyperlinks);
+                    dst.rich = entries(&s.rich)
+                        .into_iter()
+                        .filter(|&((r, c), _)| valid_point(r, c))
+                        .collect();
+                    dst.links = entries(&s.hyperlinks)
+                        .into_iter()
+                        .filter(|&((r, c), ref l)| valid_point(r, c) && valid_link(r, c, l))
+                        .collect();
                 }
             }
             P::Merges => {
                 for (dst, s) in self.sheets.iter_mut().zip(&wb.sheets) {
-                    dst.merges = s.merges.to_vec();
+                    dst.merges = s
+                        .merges
+                        .to_vec()
+                        .into_iter()
+                        .filter(valid_rect)
+                        .collect();
                 }
             }
             P::ConditionalAndValidation => {
                 for (dst, s) in self.sheets.iter_mut().zip(&wb.sheets) {
-                    dst.cf = s.cf.clone();
-                    dst.dv = s.dv.clone();
+                    let mut cf = s.cf.clone();
+                    for b in &mut cf.blocks {
+                        b.ranges.retain(valid_rect);
+                    }
+                    dst.cf = cf;
+                    let mut dv = s.dv.clone();
+                    for d in &mut dv {
+                        d.ranges.retain(valid_rect);
+                    }
+                    dst.dv = dv;
                 }
             }
             P::Charts => {
                 for (dst, s) in self.sheets.iter_mut().zip(&wb.sheets) {
-                    dst.chart_refs = s.charts.iter().map(ChartRefsSnapshot::read).collect();
+                    dst.chart_refs = s
+                        .charts
+                        .iter()
+                        .map(ChartRefsSnapshot::read)
+                        .filter(ChartRefsSnapshot::valid)
+                        .collect();
                     dst.chart_anchors = s
                         .charts
                         .iter()
-                        .map(|ch| (ch.part.clone(), ch.anchor))
+                        .filter_map(|ch| {
+                            let (r1, c1, r2, c2) = ch.anchor;
+                            let norm = (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
+                            (ch.part.len() <= crate::sync::MAX_SHORT_TEXT && valid_rect(&norm))
+                                .then(|| (ch.part.clone(), norm))
+                        })
                         .collect();
                 }
             }
             P::Sparklines => {
                 for (dst, s) in self.sheets.iter_mut().zip(&wb.sheets) {
-                    let mut v = s.sparklines.clone();
+                    let mut v: Vec<_> = s
+                        .sparklines
+                        .iter()
+                        .filter(|sp| valid_sparkline(sp))
+                        .cloned()
+                        .collect();
                     v.sort_by_key(|sp| (sp.r, sp.c));
                     dst.sparklines = v;
                 }
@@ -1293,7 +1466,11 @@ impl CellShiftOverlay {
                 self.names = wb
                     .names
                     .iter()
-                    .filter(|(n, _, _)| shared_name(n))
+                    .filter(|(n, scope, text)| {
+                        valid_defined_name(n, *scope)
+                            && super::valid_name_formula(text)
+                            && scope.is_none_or(|i| i < sheet_count)
+                    })
                     .cloned()
                     .collect();
             }
@@ -1301,24 +1478,42 @@ impl CellShiftOverlay {
                 self.sources = wb
                     .sources
                     .iter()
-                    .map(|s| (s.name.clone(), SourceGeometry::read(s)))
+                    .filter_map(|s| {
+                        let g = SourceGeometry::read(s);
+                        (s.name.len() <= crate::sync::MAX_SHORT_TEXT && g.valid())
+                            .then(|| (s.name.clone(), g))
+                    })
                     .collect();
             }
             P::IgnoredErrors => {
                 for (dst, s) in self.sheets.iter_mut().zip(&wb.sheets) {
-                    let mut v: Vec<_> = s.ignored_errors.iter().copied().collect();
+                    let mut v: Vec<_> = s
+                        .ignored_errors
+                        .iter()
+                        .copied()
+                        .filter(|&(r, c)| valid_point(r, c))
+                        .collect();
                     v.sort_unstable();
                     dst.ignored_errors = v;
                 }
             }
             P::Tables => {
                 for (dst, s) in self.sheets.iter_mut().zip(&wb.sheets) {
-                    dst.tables = s.tables.clone();
+                    dst.tables = s
+                        .tables
+                        .iter()
+                        .filter(|t| valid_table(t))
+                        .cloned()
+                        .collect();
                 }
             }
             P::AutoFilter => {
                 for (dst, s) in self.sheets.iter_mut().zip(&wb.sheets) {
-                    dst.filter = s.filter.as_ref().map(OverlayFilter::capture);
+                    dst.filter = s
+                        .filter
+                        .as_ref()
+                        .map(OverlayFilter::capture)
+                        .filter(OverlayFilter::valid);
                 }
             }
             P::ArraysAndSpills => {
@@ -1326,20 +1521,53 @@ impl CellShiftOverlay {
                     dst.arrays = s
                         .arrays
                         .iter()
+                        .filter(|&&(anchor, rect)| {
+                            valid_point(anchor.row, anchor.col) && valid_rect(&rect)
+                        })
                         .map(|&(anchor, rect)| ((anchor.row, anchor.col), rect))
                         .collect();
-                    let mut sp: Vec<(u32, u32)> =
-                        s.spilled.iter().map(|k| (k.row, k.col)).collect();
+                    let mut sp: Vec<(u32, u32)> = s
+                        .spilled
+                        .iter()
+                        .map(|k| (k.row, k.col))
+                        .filter(|&(r, c)| valid_point(r, c))
+                        .collect();
                     sp.sort_unstable();
                     dst.spilled = sp;
-                    dst.spill_shapes = entries(&s.spill_shapes);
+                    dst.spill_shapes = entries(&s.spill_shapes)
+                        .into_iter()
+                        .filter(|&((r, c), (h, w))| {
+                            valid_point(r, c)
+                                && (h == 0
+                                    || r.checked_add(h - 1)
+                                        .is_some_and(|e| e < crate::sync::MAX_ROWS))
+                                && (w == 0
+                                    || c.checked_add(w - 1)
+                                        .is_some_and(|e| e < crate::sync::MAX_COLS))
+                        })
+                        .collect();
                 }
             }
             P::ScenariosAndProtectedRanges => {
                 for (dst, s) in self.sheets.iter_mut().zip(&wb.sheets) {
-                    dst.scenarios = s.scenarios.iter().map(OverlayScenario::capture).collect();
-                    dst.scenario_settings = OverlayScenarioSettings::capture(&s.scenario_settings);
-                    dst.protected_ranges = s.protected_ranges.clone();
+                    dst.scenarios = s
+                        .scenarios
+                        .iter()
+                        .map(OverlayScenario::capture)
+                        .filter(OverlayScenario::valid)
+                        .collect();
+                    let ss = OverlayScenarioSettings::capture(&s.scenario_settings);
+                    dst.scenario_settings = if ss.valid() {
+                        ss
+                    } else {
+                        OverlayScenarioSettings::default()
+                    };
+                    dst.protected_ranges = s
+                        .protected_ranges
+                        .iter()
+                        .filter(|pr| valid_protected_range(pr))
+                        .cloned()
+                        .collect();
                 }
             }
             P::LayoutAndPage => {
@@ -1348,7 +1576,12 @@ impl CellShiftOverlay {
                 }
             }
             P::Pivots => {
-                self.pivots = wb.pivots.iter().map(PivotGeometry::read).collect();
+                self.pivots = wb
+                    .pivots
+                    .iter()
+                    .map(PivotGeometry::read)
+                    .filter(|p| p.valid(sheet_count))
+                    .collect();
                 self.pivots_pending = wb
                     .pivots_pending
                     .iter()
@@ -1361,6 +1594,7 @@ impl CellShiftOverlay {
                         value_field: spec.value_field,
                         value_caption: caption.clone(),
                     })
+                    .filter(|p| p.valid(sheet_count))
                     .collect();
                 self.pivots_pending2 = wb
                     .pivots_pending2
@@ -1378,17 +1612,58 @@ impl CellShiftOverlay {
                             .collect(),
                         filter_cols: spec.filters.iter().map(|f| f.col).collect(),
                     })
+                    .filter(|p| p.valid(sheet_count))
                     .collect();
-                self.pivot_shifts = wb.pivot_shifts.clone();
+                self.pivot_shifts = wb
+                    .pivot_shifts
+                    .iter()
+                    .filter(|(name, axis, at, n, _)| {
+                        name.len() <= crate::sync::MAX_SHORT_TEXT
+                            && *axis <= 1
+                            && {
+                                let lim = if *axis == 0 {
+                                    crate::sync::MAX_ROWS
+                                } else {
+                                    crate::sync::MAX_COLS
+                                };
+                                *at < lim && *n <= lim
+                            }
+                    })
+                    .cloned()
+                    .collect();
             }
         }
     }
 
     pub fn apply_to(&self, wb: &mut Workbook) -> bool {
+        self.apply_to_inner(wb, false)
+    }
+
+    /// Authoritative full-snapshot install when joining without a local `.xlsx`
+    /// file (single-file LAN share starting from a blank workbook): adopts the
+    /// host's sheet count, sheet names, view flags, and all 16 metadata subsystems.
+    pub fn apply_to_adopting_sheets(&self, wb: &mut Workbook) -> bool {
+        self.apply_to_inner(wb, true)
+    }
+
+    fn apply_to_inner(&self, wb: &mut Workbook, adopt_sheets: bool) -> bool {
         use crate::participant::CoordParticipant;
 
-        if !self.wire_valid()
-            || self.sheets.len() != wb.sheets.len()
+        if !self.wire_valid() || self.sheets.is_empty() {
+            return false;
+        }
+        if adopt_sheets {
+            while wb.sheets.len() < self.sheets.len() {
+                let idx = wb.sheets.len();
+                wb.sheets.push(Sheet::new(self.sheets[idx].name.clone()));
+            }
+            wb.sheets.truncate(self.sheets.len());
+            for (src, dst) in self.sheets.iter().zip(&mut wb.sheets) {
+                if dst.name != src.name {
+                    dst.name.clone_from(&src.name);
+                }
+            }
+        } else if self.sheets.len() != wb.sheets.len()
             || self
                 .sheets
                 .iter()
@@ -1408,8 +1683,62 @@ impl CellShiftOverlay {
         for participant in CoordParticipant::ALL {
             self.apply_participant(participant, wb, &palette);
         }
-        for sh in &mut wb.sheets {
-            sh.coordinates_shifted();
+        for (src, dst) in self.sheets.iter().zip(&mut wb.sheets) {
+            if src.tab_color.is_some() || adopt_sheets {
+                if dst.tab_color != src.tab_color {
+                    dst.tab_color = src.tab_color;
+                    dst.tab_color_dirty = true;
+                }
+            }
+            if let Some(grid) = src.show_gridlines {
+                if dst.show_gridlines != grid {
+                    dst.show_gridlines = grid;
+                    dst.view_dirty = true;
+                }
+            } else if adopt_sheets && !dst.show_gridlines {
+                dst.show_gridlines = true;
+                dst.view_dirty = true;
+            }
+            if let Some(head) = src.show_headings {
+                if dst.show_headings != head {
+                    dst.show_headings = head;
+                    dst.view_dirty = true;
+                }
+            } else if adopt_sheets && !dst.show_headings {
+                dst.show_headings = true;
+                dst.view_dirty = true;
+            }
+            if let Some(z) = src.zoom_scale {
+                if dst.zoom_scale != z {
+                    dst.zoom_scale = z;
+                    dst.view_dirty = true;
+                }
+            } else if adopt_sheets && dst.zoom_scale != 100 {
+                dst.zoom_scale = 100;
+                dst.view_dirty = true;
+            }
+            if let Some(vis) = src.sheet_visibility {
+                let (h, vh) = (vis >= 1, vis == 2);
+                if dst.hidden != h || dst.very_hidden != vh {
+                    dst.hidden = h;
+                    dst.very_hidden = vh;
+                    dst.hidden_dirty = true;
+                }
+            } else if adopt_sheets && (dst.hidden || dst.very_hidden) {
+                dst.hidden = false;
+                dst.very_hidden = false;
+                dst.hidden_dirty = true;
+            }
+            dst.coordinates_shifted();
+        }
+        if let Some(d1904) = self.date_system_1904 {
+            wb.date_system = if d1904 {
+                crate::model::DateSystem::D1904
+            } else {
+                crate::model::DateSystem::D1900
+            };
+        } else if adopt_sheets {
+            wb.date_system = crate::model::DateSystem::D1900;
         }
         wb.bump_coord_epoch();
         wb.dirty = true;

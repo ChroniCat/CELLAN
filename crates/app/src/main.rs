@@ -48119,6 +48119,9 @@ fn elide(s: &str, max_chars: usize) -> String {
                     }
                     let mut overlay_needs_full_recalc = false;
                     let mut overlay_applied = false;
+                    let adopt_host_sheets = !self.snapshot_is_delta && self.wb.path.is_none();
+                    let was_clean_remote_book =
+                        adopt_host_sheets && !self.wb.dirty && self.rejoin_outbox.is_none();
                     if let Some((seq, overlay)) = pending_overlay {
                         let names_before = self.wb.names.clone();
                         let tables_before: Vec<_> = self
@@ -48127,9 +48130,33 @@ fn elide(s: &str, max_chars: usize) -> String {
                             .iter()
                             .map(|s| (s.tables.clone(), s.arrays.clone(), s.spilled.clone()))
                             .collect();
-                        if overlay.apply_to(&mut self.wb) {
+                        let applied = if adopt_host_sheets {
+                            overlay.apply_to_adopting_sheets(&mut self.wb)
+                        } else {
+                            overlay.apply_to(&mut self.wb)
+                        };
+                        if applied {
                             overlay_applied = true;
+                            if adopt_host_sheets {
+                                let target_idx = if self.sheet_idx < self.wb.sheets.len()
+                                    && !self.wb.sheets[self.sheet_idx].hidden
+                                {
+                                    self.sheet_idx
+                                } else {
+                                    self.wb
+                                        .sheets
+                                        .iter()
+                                        .position(|s| !s.hidden)
+                                        .unwrap_or(0)
+                                };
+                                self.sheet_views.clear();
+                                self.load_sheet_view(target_idx);
+                                if was_clean_remote_book {
+                                    self.wb.dirty = false;
+                                }
+                            }
                             overlay_needs_full_recalc = self.wb.names != names_before
+                                || self.wb.sheets.len() != tables_before.len()
                                 || self.wb.sheets.iter().zip(&tables_before).any(
                                     |(s, (tables, arrays, spilled))| {
                                         s.tables != *tables
@@ -48143,6 +48170,10 @@ fn elide(s: &str, max_chars: usize) -> String {
                                 net.ack_cell_shift(seq);
                             }
                         } else {
+                            eprintln!(
+                                "[net] CellShiftOverlay apply failed (adopt_sheets={adopt_host_sheets}, local_sheets={}), requesting resync",
+                                self.wb.sheets.len()
+                            );
                             self.retire_struct_history();
                             self.shift_intro.baseline_struct_rev = 0;
                             self.resync_room_cell_shift();
