@@ -1462,8 +1462,8 @@ struct SheetApp {
     cycles: Vec<(u32, u32)>,
     /// 是否已有用户实际打开/创建的工作簿会话（区分冷启动占位空表与已打开文档）
     has_open_workbook: bool,
-    /// 从首页发起协作加入、尚在等待宿主鉴权完成 (`Welcome`) 的文档 `(doc_uid, created_new_tab)`
-    pending_home_join_doc: Option<(u64, bool)>,
+    /// 从首页发起协作加入、尚在等待宿主鉴权完成 (`Welcome`) 的文档 `(doc_uid, created_new_tab, prev_has_open_workbook)`
+    pending_home_join_doc: Option<(u64, bool, bool)>,
     /// 协作加入面板内联错误提示（鉴权失败/连接失败/格式错误时展示）
     members_join_error: Option<String>,
     /// 开始页/后台页最近文件内存缓存（避免每帧读盘与 UNC 网络路径阻塞 UI 线程）
@@ -5326,16 +5326,16 @@ impl SheetApp {
         !self.wb.dirty || self.shared_cell_generation == Some((self.doc_uid, self.doc_gen))
     }
 
-    /// 当前客户端是否作为活跃协作访客连入宿主（含共享盘委托访客与单文件邀请访客）
-    fn is_active_collab_guest(&self) -> bool {
-        self.net.as_ref().is_some_and(|n| !n.hosting) && !self.room_lost && self.joined_doc
+    /// 当前标签页是否处于协作访客会话中（含已连入与断线后台重连态，防止断线期间创建重连后会被宿主快照覆盖的孤立对象）
+    fn is_collab_guest(&self) -> bool {
+        self.net.as_ref().is_some_and(|n| !n.hosting) && (self.joined_doc || self.room_lost)
     }
 
     // The legacy room protocol acknowledges cell clocks. Other workbook edits can
     // coexist with a cell generation, including metadata handlers which don't bump it.
     pub(crate) fn block_unsynced_guest_edit(&mut self, what: &str) -> bool {
-        if self.is_active_collab_guest() {
-            self.status = format!("协同访客暂不支持同步「{what}」，请由宿主操作或先「另存为」本地副本");
+        if self.is_collab_guest() {
+            self.status = format!("协同访客暂不支持同步「{what}」，请由宿主操作，或先「断开协作」/「另存为」本地副本");
             return true;
         }
         false
@@ -11123,7 +11123,7 @@ impl SheetApp {
         let home_joining = from_home_join_only
             && self
                 .pending_home_join_doc
-                .is_some_and(|(uid, _)| uid == self.doc_uid)
+                .is_some_and(|(uid, _, _)| uid == self.doc_uid)
             && self.net.is_some()
             && !hosting
             && !self.joined_doc;
@@ -44686,13 +44686,15 @@ impl SheetApp {
         } else {
             String::new()
         };
-        match net::join_discovered_with_base(
+        let expected_session = (!info.session.is_empty()).then(|| info.session.clone());
+        match net::join_discovered_with_session(
             site,
             self.my_name.clone(),
             self.wb.title(),
             &spec,
             secret,
             base_hash,
+            expected_session,
         ) {
             Ok(n) => {
                 self.shared_client_source = self.wb.path.clone().map(|path| (self.doc_uid, path));
@@ -47543,17 +47545,17 @@ fn elide(s: &str, max_chars: usize) -> String {
         if let Some(msg) = err_msg {
             self.members_join_error = Some(msg);
         }
-        if let Some((uid, created_new_tab)) = self.pending_home_join_doc.take() {
+        if let Some((uid, created_new_tab, prev_has_open_workbook)) =
+            self.pending_home_join_doc.take()
+        {
             if uid == self.doc_uid {
                 if created_new_tab && self.tabs.len() > 1 {
                     self.force_close_tab(self.active_tab);
-                    self.show_start = true;
-                    self.members_open = true;
-                } else {
-                    self.has_open_workbook = false;
-                    self.show_start = true;
-                    self.members_open = true;
                 }
+                // 恢复进入首页加入前的窗口状态；若仍有多个标签存在，绝不把窗口错标为“未打开工作簿”
+                self.has_open_workbook = prev_has_open_workbook || self.tabs.len() > 1;
+                self.show_start = true;
+                self.members_open = true;
             }
         }
     }
@@ -47577,13 +47579,17 @@ fn elide(s: &str, max_chars: usize) -> String {
         if self.editing.is_some() && !self.finish_pending_edit() {
             return;
         }
+        let prev_has_open_workbook = self.has_open_workbook;
         let started_from_home = self.show_start || !self.has_open_workbook;
         let is_invite_link =
             invite_secret.is_some() || raw_input.to_ascii_lowercase().contains("cellan://");
         let current_lock = self.wb.path.as_ref().and_then(|p| session_lock::read(p));
-        let same_shared_doc = current_lock
-            .as_ref()
-            .is_some_and(|info| info.matches_addr(&addr));
+        // 仅当不是粘贴外部邀请链接，且当前文件旁存在匹配该地址的“新鲜”占用卡时才视为同文档就地接入，
+        // 并在握手阶段二次校验宿主文档名与会话号，杜绝端口复用时用 B 的快照覆盖 A。
+        let same_shared_doc = !is_invite_link
+            && current_lock
+                .as_ref()
+                .is_some_and(|info| session_lock::is_fresh(info) && info.matches_addr(&addr));
         let reconnecting_guest =
             !is_invite_link && !self.show_start && self.net.as_ref().is_some_and(|n| !n.hosting);
         let current_is_empty_blank = !self.has_open_workbook
@@ -47591,7 +47597,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                 && !self.wb.dirty
                 && self.net.is_none()
                 && self.wb.sheets.iter().all(|s| s.used_bounds().is_none()));
-        let mut pending_home_join: Option<(u64, bool)> = None;
+        let mut pending_home_join: Option<(u64, bool, bool)> = None;
         if !self.has_open_workbook {
             let typed_pw = self.room_password.clone();
             self.new_document();
@@ -47599,7 +47605,7 @@ fn elide(s: &str, max_chars: usize) -> String {
             // 鉴权（Welcome）完成前停留在首页与加入面板，避免口令错误或连接失败后把用户丢在空白表
             self.has_open_workbook = false;
             self.show_start = true;
-            pending_home_join = Some((self.doc_uid, false));
+            pending_home_join = Some((self.doc_uid, false, prev_has_open_workbook));
         } else if protect_unrelated_workbook
             && !same_shared_doc
             && !current_is_empty_blank
@@ -47611,11 +47617,11 @@ fn elide(s: &str, max_chars: usize) -> String {
             self.room_password = typed_pw;
             if started_from_home {
                 self.show_start = true;
-                pending_home_join = Some((self.doc_uid, true));
+                pending_home_join = Some((self.doc_uid, true, prev_has_open_workbook));
             }
         } else if started_from_home {
             self.show_start = true;
-            pending_home_join = Some((self.doc_uid, false));
+            pending_home_join = Some((self.doc_uid, false, prev_has_open_workbook));
         } else {
             self.show_start = false;
             self.has_open_workbook = true;
@@ -47632,14 +47638,31 @@ fn elide(s: &str, max_chars: usize) -> String {
         } else {
             String::new()
         };
-        match net::join_with_base(
-            site,
-            self.my_name.clone(),
-            self.wb.title(),
-            &addr,
-            secret,
-            base_hash,
-        ) {
+        let join_res = if same_shared_doc {
+            let expected_session = lock
+                .as_ref()
+                .filter(|info| !info.session.is_empty())
+                .map(|info| info.session.clone());
+            net::join_discovered_with_session(
+                site,
+                self.my_name.clone(),
+                self.wb.title(),
+                &addr,
+                secret,
+                base_hash,
+                expected_session,
+            )
+        } else {
+            net::join_with_base(
+                site,
+                self.my_name.clone(),
+                self.wb.title(),
+                &addr,
+                secret,
+                base_hash,
+            )
+        };
+        match join_res {
             Ok(n) => {
                 self.members_join_error = None;
                 self.pending_home_join_doc = pending_home_join;
@@ -48064,7 +48087,37 @@ fn elide(s: &str, max_chars: usize) -> String {
                                 revert_patch.rows.push((r, auth));
                                 continue;
                             }
-                            let id = match st_opt {
+                            let sanitized_opt = if prot.is_some() {
+                                let cur = self.wb.sheets[sheet].row_styles.get(&r).copied().unwrap_or(0);
+                                let cur_st = self.wb.styles.get(cur).clone();
+                                match st_opt {
+                                    Some(mut st) => {
+                                        if st.locked != cur_st.locked || st.hidden != cur_st.hidden {
+                                            st.locked = cur_st.locked;
+                                            st.hidden = cur_st.hidden;
+                                            revert_patch.rows.push((r, Some(st.clone())));
+                                        }
+                                        Some(st)
+                                    }
+                                    None => {
+                                        let def_st = sheetcore::style::CellStyle::default();
+                                        if def_st.locked != cur_st.locked
+                                            || def_st.hidden != cur_st.hidden
+                                        {
+                                            let mut fixed = def_st;
+                                            fixed.locked = cur_st.locked;
+                                            fixed.hidden = cur_st.hidden;
+                                            revert_patch.rows.push((r, Some(fixed.clone())));
+                                            Some(fixed)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                }
+                            } else {
+                                st_opt
+                            };
+                            let id = match sanitized_opt {
                                 Some(st) => self.wb.styles.intern(st),
                                 None => 0,
                             };
@@ -48078,7 +48131,37 @@ fn elide(s: &str, max_chars: usize) -> String {
                                 revert_patch.cols.push((c, auth));
                                 continue;
                             }
-                            let id = match st_opt {
+                            let sanitized_opt = if prot.is_some() {
+                                let cur = self.wb.sheets[sheet].col_styles.get(&c).copied().unwrap_or(0);
+                                let cur_st = self.wb.styles.get(cur).clone();
+                                match st_opt {
+                                    Some(mut st) => {
+                                        if st.locked != cur_st.locked || st.hidden != cur_st.hidden {
+                                            st.locked = cur_st.locked;
+                                            st.hidden = cur_st.hidden;
+                                            revert_patch.cols.push((c, Some(st.clone())));
+                                        }
+                                        Some(st)
+                                    }
+                                    None => {
+                                        let def_st = sheetcore::style::CellStyle::default();
+                                        if def_st.locked != cur_st.locked
+                                            || def_st.hidden != cur_st.hidden
+                                        {
+                                            let mut fixed = def_st;
+                                            fixed.locked = cur_st.locked;
+                                            fixed.hidden = cur_st.hidden;
+                                            revert_patch.cols.push((c, Some(fixed.clone())));
+                                            Some(fixed)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                }
+                            } else {
+                                st_opt
+                            };
+                            let id = match sanitized_opt {
                                 Some(st) => self.wb.styles.intern(st),
                                 None => 0,
                             };
@@ -48277,7 +48360,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                 net::NetEvent::Welcome { peers, delta_sync, clock } => {
                     if self
                         .pending_home_join_doc
-                        .is_some_and(|(uid, _)| uid == self.doc_uid)
+                        .is_some_and(|(uid, _, _)| uid == self.doc_uid)
                     {
                         self.pending_home_join_doc = None;
                         self.has_open_workbook = true;
@@ -48417,6 +48500,19 @@ fn elide(s: &str, max_chars: usize) -> String {
                         if applied {
                             overlay_applied = true;
                             self.manual_calc = self.wb.calc_manual;
+                            let skipped_pics = overlay.skipped_pictures();
+                            if adopt_host_sheets && skipped_pics > 0 {
+                                self.set_notice(NoticeBanner {
+                                    level: NoticeLevel::Warn,
+                                    title: "部分图片未随本次共享同步".into(),
+                                    detail: format!(
+                                        "有 {skipped_pics} 张图片因超出单图 8 MB / 总计 24 MB 同步上限或原图不可读而跳过；当前另存副本将不包含这些图片。"
+                                    ),
+                                    actions: Vec::new(),
+                                    tag: Some("collab_skipped_pictures"),
+                                    target_doc_uid: Some(self.doc_uid),
+                                });
+                            }
                             if adopt_host_sheets {
                                 let target_idx = if self.sheet_idx < self.wb.sheets.len()
                                     && !self.wb.sheets[self.sheet_idx].hidden
@@ -48822,7 +48918,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                         self.shift_intro.overlay = None;
                         if self
                             .pending_home_join_doc
-                            .is_some_and(|(uid, _)| uid == self.doc_uid)
+                            .is_some_and(|(uid, _, _)| uid == self.doc_uid)
                         {
                             let err_msg = format!("连接失败：{msg}");
                             self.status = err_msg.clone();

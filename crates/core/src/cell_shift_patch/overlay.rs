@@ -12,14 +12,22 @@ const MAX_AXIS_SIZE: f32 = 100_000.0;
 /// Excel 允许表格名、列名与受保护区域标题最长 255 个 Unicode 字符（UTF-8 最长 1020 字节）。
 const MAX_EXCEL_LABEL_CHARS: usize = 255;
 const MAX_EXCEL_LABEL_BYTES: usize = 1024;
-/// 单文件共享快照允许随同携带的图片体积上限（避免超大二进制撑爆单帧内存）。
-const MAX_OVERLAY_PICTURE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_OVERLAY_TOTAL_PICTURE_BYTES: usize = 8 * 1024 * 1024;
+/// 单文件共享快照允许随同携带的图片体积上限（单图 8 MiB、总计 24 MiB，base64 后仍在 48 MiB 帧上限内）。
+const MAX_OVERLAY_PICTURE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_OVERLAY_TOTAL_PICTURE_BYTES: usize = 24 * 1024 * 1024;
 const MAX_OVERLAY_PICTURE_B64_BYTES: usize = MAX_OVERLAY_PICTURE_BYTES * 4 / 3 + 16;
 const MAX_OVERLAY_TOTAL_PICTURE_B64_BYTES: usize = MAX_OVERLAY_TOTAL_PICTURE_BYTES * 4 / 3 + 1024;
 
 fn is_zero_u8(v: &u8) -> bool {
     *v == 0
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 fn is_zero_f32(v: &f32) -> bool {
@@ -1110,6 +1118,13 @@ pub struct CellShiftOverlay {
     calc_max_iterations: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     calc_max_change: Option<f64>,
+    /// 宿主是否权威携带了各工作表的保护状态（旧版 1.90 宿主省略此字段时为 false，
+    /// 防止新版访客连接旧宿主时把缺失的 protection 误解释成“关闭本地保护”）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    has_protection_state: bool,
+    /// 快照捕获期间因超限或原图无法读取而未能随同发送的图片数量（用于向访客显式提示，不再静默丢图）。
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    skipped_pictures: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1234,6 +1249,11 @@ impl CellShiftOverlay {
     #[inline]
     pub fn is_full_state(&self) -> bool {
         self.format_version >= 1 && self.format_version <= CURRENT_OVERLAY_FORMAT_VERSION
+    }
+
+    #[inline]
+    pub fn skipped_pictures(&self) -> u32 {
+        self.skipped_pictures
     }
 
     pub fn wire_valid(&self) -> bool {
@@ -1407,6 +1427,8 @@ impl CellShiftOverlay {
         use crate::participant::CoordParticipant;
 
         let mut total_pic_bytes = 0usize;
+        let mut skipped_pictures = 0u32;
+        let mut encrypted_zip: Option<Option<zip::ZipArchive<std::io::Cursor<Vec<u8>>>>> = None;
         let mut overlay = Self {
             format_version: CURRENT_OVERLAY_FORMAT_VERSION,
             sheets: wb
@@ -1427,9 +1449,10 @@ impl CellShiftOverlay {
                         let (r1, c1, r2, c2) = pic.rect;
                         let norm_rect = (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
                         if !valid_rect(&norm_rect) || pic.part.len() > crate::sync::MAX_SHORT_TEXT {
+                            skipped_pictures = skipped_pictures.saturating_add(1);
                             continue;
                         }
-                        let raw_bytes: Option<Vec<u8>> = pic
+                        let mut raw_bytes: Option<Vec<u8>> = pic
                             .data
                             .as_ref()
                             .map(|b| (**b).clone())
@@ -1438,7 +1461,28 @@ impl CellShiftOverlay {
                                     .as_deref()
                                     .and_then(|p| crate::pic::read_part(p, &pic.part))
                             });
+                        // 加密工作簿（OLE 容器）不能直接按普通 ZIP 读取，需用源文件打开密码解密后再提取图片部件
+                        if raw_bytes.is_none() && wb.path.is_some() {
+                            let archive_opt = encrypted_zip.get_or_insert_with(|| {
+                                let path = wb.path.as_deref()?;
+                                let enc = wb
+                                    .source_encryption
+                                    .as_ref()
+                                    .or(wb.encryption.as_ref())?;
+                                let decrypted = crate::crypto::decrypt(path, &enc.password).ok()?;
+                                zip::ZipArchive::new(std::io::Cursor::new(decrypted)).ok()
+                            });
+                            if let Some(archive) = archive_opt.as_mut() {
+                                if let Ok(mut entry) = archive.by_name(&pic.part) {
+                                    let mut buf = Vec::new();
+                                    if std::io::Read::read_to_end(&mut entry, &mut buf).is_ok() {
+                                        raw_bytes = Some(buf);
+                                    }
+                                }
+                            }
+                        }
                         let Some(bytes) = raw_bytes else {
+                            skipped_pictures = skipped_pictures.saturating_add(1);
                             continue;
                         };
                         if bytes.is_empty()
@@ -1446,6 +1490,7 @@ impl CellShiftOverlay {
                             || total_pic_bytes.saturating_add(bytes.len())
                                 > MAX_OVERLAY_TOTAL_PICTURE_BYTES
                         {
+                            skipped_pictures = skipped_pictures.saturating_add(1);
                             continue;
                         }
                         let ext = if pic.ext.trim().is_empty() {
@@ -1483,6 +1528,8 @@ impl CellShiftOverlay {
                         if asset.valid() {
                             total_pic_bytes = total_pic_bytes.saturating_add(bytes.len());
                             picture_assets.push(asset);
+                        } else {
+                            skipped_pictures = skipped_pictures.saturating_add(1);
                         }
                     }
                     SheetOverlay {
@@ -1531,15 +1578,16 @@ impl CellShiftOverlay {
             pivots_pending2: Vec::new(),
             pivot_shifts: Vec::new(),
             date_system_1904: (wb.date_system == crate::model::DateSystem::D1904).then_some(true),
-            calc_manual: wb.calc_manual.then_some(true),
-            calc_iterate: wb.calc_iterate.then_some(true),
-            calc_max_iterations: (wb.calc_max_iterations != 100
-                && (1..=10_000).contains(&wb.calc_max_iterations))
-            .then_some(wb.calc_max_iterations),
-            calc_max_change: (wb.calc_max_change.is_finite()
-                && wb.calc_max_change >= 0.0
-                && (wb.calc_max_change - 0.001).abs() > f64::EPSILON)
-            .then_some(wb.calc_max_change),
+            // 始终显式携带布尔/数值（Some(false)/Some(true)），以便与省略这些字段的旧版 1.90 宿主（None）严格区分
+            calc_manual: Some(wb.calc_manual),
+            calc_iterate: Some(wb.calc_iterate),
+            calc_max_iterations: (1..=10_000)
+                .contains(&wb.calc_max_iterations)
+                .then_some(wb.calc_max_iterations),
+            calc_max_change: (wb.calc_max_change.is_finite() && wb.calc_max_change >= 0.0)
+                .then_some(wb.calc_max_change),
+            has_protection_state: true,
+            skipped_pictures,
         };
         let mut ids = HashMap::new();
         for participant in CoordParticipant::ALL {
@@ -1942,25 +1990,26 @@ impl CellShiftOverlay {
         } else if adopt_sheets {
             wb.date_system = crate::model::DateSystem::D1900;
         }
-        let full = self.is_full_state();
+        // 仅当新版宿主显式携带计算模式字段（Some）时才覆盖；旧版 1.90 宿主省略字段（None）时，
+        // 已有本地文件的访客必须保留其本地计算设置，仅空白单文件访客按默认初始化。
         if let Some(manual) = self.calc_manual {
             wb.calc_manual = manual;
-        } else if full || adopt_sheets {
+        } else if adopt_sheets {
             wb.calc_manual = false;
         }
         if let Some(iterate) = self.calc_iterate {
             wb.calc_iterate = iterate;
-        } else if full || adopt_sheets {
+        } else if adopt_sheets {
             wb.calc_iterate = false;
         }
         if let Some(max_iter) = self.calc_max_iterations {
             wb.calc_max_iterations = max_iter;
-        } else if full || adopt_sheets {
+        } else if adopt_sheets {
             wb.calc_max_iterations = 100;
         }
         if let Some(max_chg) = self.calc_max_change {
             wb.calc_max_change = max_chg;
-        } else if full || adopt_sheets {
+        } else if adopt_sheets {
             wb.calc_max_change = 0.001;
         }
         wb.bump_coord_epoch();
@@ -2154,7 +2203,7 @@ impl CellShiftOverlay {
                             sh.scenarios_dirty = true;
                         }
                     }
-                    if (full || overlay.protection.is_some())
+                    if (self.has_protection_state || overlay.protection.is_some())
                         && sh.protection != overlay.protection
                     {
                         sh.protection.clone_from(&overlay.protection);

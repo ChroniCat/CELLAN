@@ -8149,7 +8149,7 @@ pub fn join(
     addr: &str,
     password: String,
 ) -> std::io::Result<Net> {
-    join_session(site, name, doc, addr, password, false, String::new())
+    join_session(site, name, doc, addr, password, false, String::new(), None)
 }
 
 pub fn join_with_base(
@@ -8160,7 +8160,7 @@ pub fn join_with_base(
     password: String,
     base_hash: String,
 ) -> std::io::Result<Net> {
-    join_session(site, name, doc, addr, password, false, base_hash)
+    join_session(site, name, doc, addr, password, false, base_hash, None)
 }
 
 /// Discovery cards can outlive their room, and the port may have been reused.
@@ -8171,7 +8171,7 @@ pub fn join_discovered(
     addr: &str,
     password: String,
 ) -> std::io::Result<Net> {
-    join_session(site, name, doc, addr, password, true, String::new())
+    join_session(site, name, doc, addr, password, true, String::new(), None)
 }
 
 pub fn join_discovered_with_base(
@@ -8182,7 +8182,29 @@ pub fn join_discovered_with_base(
     password: String,
     base_hash: String,
 ) -> std::io::Result<Net> {
-    join_session(site, name, doc, addr, password, true, base_hash)
+    join_session(site, name, doc, addr, password, true, base_hash, None)
+}
+
+/// 校验文档名与宿主会话号（首次握手）：防止旧占用卡指向的端口被另一份文档复用后原地覆盖当前工作簿。
+pub fn join_discovered_with_session(
+    site: u32,
+    name: String,
+    doc: String,
+    addr: &str,
+    password: String,
+    base_hash: String,
+    expected_session: Option<String>,
+) -> std::io::Result<Net> {
+    join_session(
+        site,
+        name,
+        doc,
+        addr,
+        password,
+        true,
+        base_hash,
+        expected_session,
+    )
 }
 
 fn parse_join_targets(raw: &str) -> std::io::Result<(String, u16, Vec<String>)> {
@@ -8474,6 +8496,7 @@ fn join_session(
     password: String,
     require_same_document: bool,
     initial_base_hash: String,
+    expected_session: Option<String>,
 ) -> std::io::Result<Net> {
     if site == 0 {
         return Err(std::io::Error::new(
@@ -8972,6 +8995,18 @@ fn join_session(
                         } if !got_welcome => {
                             if require_same_document && remote_doc != doc {
                                 let _ = evt_tx.send(NetEvent::Denied("共享地址已属于另一工作簿，请刷新协作会话".into()));
+                                denied = true;
+                                break;
+                            }
+                            if !synced_once
+                                && let Some(ref want_session) = expected_session
+                                && !want_session.is_empty()
+                                && !room_id.is_empty()
+                                && room_id != *want_session
+                            {
+                                let _ = evt_tx.send(NetEvent::Denied(
+                                    "共享地址上的协作会话已变更，为保护当前工作簿未直接覆盖，请在新标签页重新加入".into(),
+                                ));
                                 denied = true;
                                 break;
                             }

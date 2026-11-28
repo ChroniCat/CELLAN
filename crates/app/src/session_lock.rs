@@ -52,6 +52,18 @@ pub fn new_invite_code() -> std::io::Result<String> {
     Ok(out)
 }
 
+fn is_chat_token_end_punct(c: char) -> bool {
+    matches!(
+        c,
+        '。' | '，' | '；' | '！' | '？' | '）' | '】' | '》' | '"' | '\'' | ')' | ']' | '>' | ',' | ';'
+    )
+}
+
+fn secret_needs_link_encoding(secret: &str) -> bool {
+    secret.chars().any(|c| c.is_whitespace() || matches!(c, '#' | '?'))
+        || secret.chars().last().is_some_and(is_chat_token_end_punct)
+}
+
 fn encode_share_secret(secret: &str) -> String {
     let mut out = String::with_capacity(secret.len());
     for b in secret.as_bytes() {
@@ -85,15 +97,18 @@ fn decode_share_secret(raw: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
 }
 
-/// 组装 `cellan://IP:端口#口令` 一键邀请链接（供粘贴加入或微信/钉钉转发）。
-/// 对口令中的空格、标点、非 ASCII 字符做百分号编码，避免经聊天软件转发后被空白或句末标点截断。
+/// 组装 `cellan://IP:端口#口令`（或含空格/句末标点时用 `cellan://IP:端口?kp=编码口令`）一键邀请链接。
+/// - 普通中文/ASCII/含 `%` 等无需转义的口令（如 `财务部`、`%41`、`7K9M2PX4Q8NR`）直接走原样 `#口令`，与 1.90 旧版双向互通；
+/// - 含空白、`#`、`?` 或以聊天句末标点结尾的口令（如 `财务 二组`、`财务。`）改走 `?kp=` 百分号编码，避免聊天软件截断。
 pub fn format_share_link(addr: &str, secret: &str) -> String {
     let addr = addr.trim();
     let secret = secret.trim();
     if secret.is_empty() {
         format!("cellan://{addr}")
+    } else if secret_needs_link_encoding(secret) {
+        format!("cellan://{addr}?kp={}", encode_share_secret(secret))
     } else {
-        format!("cellan://{addr}#{}", encode_share_secret(secret))
+        format!("cellan://{addr}#{secret}")
     }
 }
 
@@ -111,7 +126,7 @@ pub fn format_share_invite_message(doc_title: &str, addr: &str, secret: &str) ->
 }
 
 /// 智能解析其他用户发来的邀请内容：
-/// - 含 `cellan://IP:端口#口令`（或 `?k=口令`）的整段聊天消息；
+/// - 含 `cellan://IP:端口#口令`、`cellan://IP:端口?kp=编码口令` 或 `?k=口令` 的整段聊天消息；
 /// - 裸 `cellan://IP:端口#口令`、`IP:端口#口令`、`IP#口令`；
 /// - 普通 `IP:端口` 或 `IP`。
 pub fn parse_share_invite(raw: &str) -> Option<(String, Option<String>)> {
@@ -120,14 +135,9 @@ pub fn parse_share_invite(raw: &str) -> Option<(String, Option<String>)> {
         return None;
     }
     fn trim_token_end(s: &str) -> &str {
-        s.trim_end_matches(|c: char| {
-            matches!(
-                c,
-                '。' | '，' | '；' | '！' | '？' | '）' | '】' | '》' | '"' | '\'' | ')' | ']' | '>' | ',' | ';'
-            )
-        })
+        s.trim_end_matches(is_chat_token_end_punct)
     }
-    let (addr_raw, sec_raw) = if let Some(idx) = trimmed.find("cellan://").or_else(|| {
+    let (addr_raw, sec_raw, sec_is_pct_encoded) = if let Some(idx) = trimmed.find("cellan://").or_else(|| {
         trimmed
             .to_ascii_lowercase()
             .find("cellan://")
@@ -141,19 +151,23 @@ pub fn parse_share_invite(raw: &str) -> Option<(String, Option<String>)> {
         if candidate.is_empty() {
             return None;
         }
-        if let Some((a, s)) = candidate.split_once('#') {
-            (a, Some(s))
+        if let Some((a, s)) = candidate.split_once("?kp=") {
+            (a, Some(s), true)
+        } else if let Some((a, s)) = candidate.split_once('#') {
+            (a, Some(s), false)
         } else if let Some((a, q)) = candidate.split_once("?k=") {
-            (a, Some(q))
+            (a, Some(q), false)
         } else {
-            (candidate, None)
+            (candidate, None, false)
         }
+    } else if let Some((a, s)) = trimmed.split_once("?kp=") {
+        (a, Some(s), true)
     } else if let Some((a, s)) = trimmed.split_once('#') {
-        (a, Some(s))
+        (a, Some(s), false)
     } else if let Some((a, q)) = trimmed.split_once("?k=") {
-        (a, Some(q))
+        (a, Some(q), false)
     } else {
-        (trim_token_end(trimmed), None)
+        (trim_token_end(trimmed), None, false)
     };
     fn is_valid_single_addr(s: &str) -> bool {
         if s.is_empty() || !s.is_ascii() || s.contains("://") {
@@ -185,7 +199,13 @@ pub fn parse_share_invite(raw: &str) -> Option<(String, Option<String>)> {
         return None;
     }
     let secret = sec_raw
-        .map(decode_share_secret)
+        .map(|s| {
+            if sec_is_pct_encoded {
+                decode_share_secret(s)
+            } else {
+                s.to_string()
+            }
+        })
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     Some((addr.to_string(), secret))
@@ -1544,19 +1564,46 @@ beat={}
 
     #[test]
     fn share_invite_roundtrips_passwords_with_spaces_and_trailing_punctuation() {
-        // 纯 ASCII 12 位随机码保持原样可读，不引入无谓百分号
+        // 纯 ASCII、普通中文及字面量 %41 均保持原样 #口令格式，确保与 1.90 旧版双向互通
         assert_eq!(
             format_share_link("192.168.1.20:7878", "7K9M2PX4Q8NR"),
             "cellan://192.168.1.20:7878#7K9M2PX4Q8NR"
+        );
+        assert_eq!(
+            format_share_link("192.168.1.20:7878", "财务部"),
+            "cellan://192.168.1.20:7878#财务部"
+        );
+        assert_eq!(
+            format_share_link("192.168.1.20:7878", "%41"),
+            "cellan://192.168.1.20:7878#%41"
+        );
+        // 旧版 1.90 发出的 #口令 / ?k=口令 不会被误做百分号解码
+        assert_eq!(
+            parse_share_invite("cellan://192.168.1.20:7878#%41"),
+            Some(("192.168.1.20:7878".to_string(), Some("%41".to_string())))
+        );
+        assert_eq!(
+            parse_share_invite("cellan://192.168.1.20:7878?k=%41"),
+            Some(("192.168.1.20:7878".to_string(), Some("%41".to_string())))
+        );
+        assert_eq!(
+            parse_share_invite("邀请你协作：cellan://192.168.1.20:7878#财务部。"),
+            Some(("192.168.1.20:7878".to_string(), Some("财务部".to_string())))
         );
 
         for pw in [
             "财务 二组",
             "财务。",
             "2026 Q4（审定）。",
+            "a%41 b",
             "a%20b#c)?！",
             "pass with   spaces!",
         ] {
+            let link = format_share_link("192.168.3.10:7878", pw);
+            assert!(
+                link.contains("?kp="),
+                "含空白/特殊字符/句末标点的口令 {pw:?} 应走 ?kp= 编码，实际：{link}"
+            );
             let msg = format_share_invite_message("资产负债表.xlsx", "192.168.3.10:7878", pw);
             let parsed = parse_share_invite(&msg)
                 .unwrap_or_else(|| panic!("应成功解析包含口令 {pw:?} 的邀请消息：{msg}"));
@@ -1567,14 +1614,14 @@ beat={}
             );
 
             // 聊天软件在链接末尾紧贴中文句号时仍应准确还原原口令
-            let wrapped = format!("请加入：{}。", format_share_link("192.168.3.10:7878", pw));
+            let wrapped = format!("请加入：{link}。");
             assert_eq!(
                 parse_share_invite(&wrapped),
                 Some(("192.168.3.10:7878".to_string(), Some(pw.to_string())))
             );
         }
 
-        // 手工直接输入裸 IP:端口#口令（含空格或中文句号）同样不截断
+        // 手工直接输入裸 IP:端口#口令（含空格、中文句号或 %41）同样原样保留
         assert_eq!(
             parse_share_invite("192.168.3.10:7878#财务 二组"),
             Some(("192.168.3.10:7878".to_string(), Some("财务 二组".to_string())))
@@ -1582,6 +1629,10 @@ beat={}
         assert_eq!(
             parse_share_invite("192.168.3.10:7878#财务。"),
             Some(("192.168.3.10:7878".to_string(), Some("财务。".to_string())))
+        );
+        assert_eq!(
+            parse_share_invite("192.168.3.10:7878#%41"),
+            Some(("192.168.3.10:7878".to_string(), Some("%41".to_string())))
         );
     }
 }
