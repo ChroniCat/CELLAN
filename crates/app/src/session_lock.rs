@@ -60,7 +60,7 @@ fn is_chat_token_end_punct(c: char) -> bool {
 }
 
 fn secret_needs_link_encoding(secret: &str) -> bool {
-    secret.chars().any(|c| c.is_whitespace() || matches!(c, '#' | '?'))
+    secret.chars().any(char::is_whitespace)
         || secret.chars().last().is_some_and(is_chat_token_end_punct)
 }
 
@@ -137,6 +137,25 @@ pub fn parse_share_invite(raw: &str) -> Option<(String, Option<String>)> {
     fn trim_token_end(s: &str) -> &str {
         s.trim_end_matches(is_chat_token_end_punct)
     }
+    fn split_addr_and_secret(s: &str) -> (&str, Option<&str>, bool) {
+        // 地址段本身不含 `#` 或 `?`，取最早出现的分隔符，确保 `addr#team#2`、`addr#Q?3`、
+        // `addr#a?kp=1` 均与 1.90 旧版一致按 `#` 原文解析，仅以 `?kp=` 开头的参数做百分号解码。
+        let hash_pos = s.find('#');
+        let kp_pos = s.find("?kp=");
+        let k_pos = s.find("?k=");
+        let best = [
+            hash_pos.map(|i| (i, 1usize, false)),
+            kp_pos.map(|i| (i, 4usize, true)),
+            k_pos.map(|i| (i, 3usize, false)),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by_key(|(i, _, _)| *i);
+        match best {
+            Some((pos, delim_len, pct)) => (&s[..pos], Some(&s[pos + delim_len..]), pct),
+            None => (s, None, false),
+        }
+    }
     let (addr_raw, sec_raw, sec_is_pct_encoded) = if let Some(idx) = trimmed.find("cellan://").or_else(|| {
         trimmed
             .to_ascii_lowercase()
@@ -151,23 +170,14 @@ pub fn parse_share_invite(raw: &str) -> Option<(String, Option<String>)> {
         if candidate.is_empty() {
             return None;
         }
-        if let Some((a, s)) = candidate.split_once("?kp=") {
-            (a, Some(s), true)
-        } else if let Some((a, s)) = candidate.split_once('#') {
-            (a, Some(s), false)
-        } else if let Some((a, q)) = candidate.split_once("?k=") {
-            (a, Some(q), false)
-        } else {
-            (candidate, None, false)
-        }
-    } else if let Some((a, s)) = trimmed.split_once("?kp=") {
-        (a, Some(s), true)
-    } else if let Some((a, s)) = trimmed.split_once('#') {
-        (a, Some(s), false)
-    } else if let Some((a, q)) = trimmed.split_once("?k=") {
-        (a, Some(q), false)
+        split_addr_and_secret(candidate)
     } else {
-        (trim_token_end(trimmed), None, false)
+        let (a, s, pct) = split_addr_and_secret(trimmed);
+        if s.is_some() {
+            (a, s, pct)
+        } else {
+            (trim_token_end(trimmed), None, false)
+        }
     };
     fn is_valid_single_addr(s: &str) -> bool {
         if s.is_empty() || !s.is_ascii() || s.contains("://") {
@@ -1577,7 +1587,19 @@ beat={}
             format_share_link("192.168.1.20:7878", "%41"),
             "cellan://192.168.1.20:7878#%41"
         );
-        // 旧版 1.90 发出的 #口令 / ?k=口令 不会被误做百分号解码
+        assert_eq!(
+            format_share_link("192.168.1.20:7878", "team#2"),
+            "cellan://192.168.1.20:7878#team#2"
+        );
+        assert_eq!(
+            format_share_link("192.168.1.20:7878", "Q?3"),
+            "cellan://192.168.1.20:7878#Q?3"
+        );
+        assert_eq!(
+            format_share_link("192.168.1.20:7878", "a?kp=1"),
+            "cellan://192.168.1.20:7878#a?kp=1"
+        );
+        // 旧版 1.90 发出的 #口令 / ?k=口令 不会被误做百分号解码，且含 #/? 同样双向兼容
         assert_eq!(
             parse_share_invite("cellan://192.168.1.20:7878#%41"),
             Some(("192.168.1.20:7878".to_string(), Some("%41".to_string())))
@@ -1585,6 +1607,18 @@ beat={}
         assert_eq!(
             parse_share_invite("cellan://192.168.1.20:7878?k=%41"),
             Some(("192.168.1.20:7878".to_string(), Some("%41".to_string())))
+        );
+        assert_eq!(
+            parse_share_invite("cellan://192.168.1.20:7878#team#2"),
+            Some(("192.168.1.20:7878".to_string(), Some("team#2".to_string())))
+        );
+        assert_eq!(
+            parse_share_invite("cellan://192.168.1.20:7878#Q?3"),
+            Some(("192.168.1.20:7878".to_string(), Some("Q?3".to_string())))
+        );
+        assert_eq!(
+            parse_share_invite("cellan://192.168.1.20:7878#a?kp=1"),
+            Some(("192.168.1.20:7878".to_string(), Some("a?kp=1".to_string())))
         );
         assert_eq!(
             parse_share_invite("邀请你协作：cellan://192.168.1.20:7878#财务部。"),

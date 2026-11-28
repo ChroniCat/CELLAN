@@ -18,6 +18,11 @@ const MAX_OVERLAY_TOTAL_PICTURE_BYTES: usize = 24 * 1024 * 1024;
 const MAX_OVERLAY_PICTURE_B64_BYTES: usize = MAX_OVERLAY_PICTURE_BYTES * 4 / 3 + 16;
 const MAX_OVERLAY_TOTAL_PICTURE_B64_BYTES: usize = MAX_OVERLAY_TOTAL_PICTURE_BYTES * 4 / 3 + 1024;
 
+#[inline]
+const fn base64_encoded_len(raw_len: usize) -> usize {
+    raw_len.div_ceil(3).saturating_mul(4)
+}
+
 fn is_zero_u8(v: &u8) -> bool {
     *v == 0
 }
@@ -1256,6 +1261,28 @@ impl CellShiftOverlay {
         self.skipped_pictures
     }
 
+    /// 供连接本宿主的 1.90 旧版访客使用的兼容降级视图：
+    /// 过滤超出旧版 `MAX_SHORT_TEXT` (256 字节) 校验的表格/保护区条目，并略去旧版不会消费的图片载荷，
+    /// 避免分批升级期间旧版访客因 `wire_valid` 拒绝整份快照而无法入房。
+    pub fn to_legacy_v190_compatible(&self) -> Self {
+        let max_short = crate::sync::MAX_SHORT_TEXT;
+        let mut out = self.clone();
+        for sh in &mut out.sheets {
+            sh.tables.retain(|t| {
+                t.name.len() <= max_short
+                    && t.display.len() <= max_short
+                    && t.style_name.len() <= max_short
+                    && t.columns.iter().all(|c| c.len() <= max_short)
+                    && t.totals_fns.iter().all(|f| f.len() <= max_short)
+            });
+            sh.protected_ranges
+                .retain(|pr| pr.title.len() <= max_short);
+            sh.picture_assets.clear();
+        }
+        out.skipped_pictures = 0;
+        out
+    }
+
     pub fn wire_valid(&self) -> bool {
         if self.format_version > CURRENT_OVERLAY_FORMAT_VERSION {
             return false;
@@ -1427,6 +1454,7 @@ impl CellShiftOverlay {
         use crate::participant::CoordParticipant;
 
         let mut total_pic_bytes = 0usize;
+        let mut total_pic_b64 = 0usize;
         let mut skipped_pictures = 0u32;
         let mut encrypted_zip: Option<Option<zip::ZipArchive<std::io::Cursor<Vec<u8>>>>> = None;
         let mut overlay = Self {
@@ -1485,10 +1513,14 @@ impl CellShiftOverlay {
                             skipped_pictures = skipped_pictures.saturating_add(1);
                             continue;
                         };
+                        let encoded_len = base64_encoded_len(bytes.len());
                         if bytes.is_empty()
                             || bytes.len() > MAX_OVERLAY_PICTURE_BYTES
+                            || encoded_len > MAX_OVERLAY_PICTURE_B64_BYTES
                             || total_pic_bytes.saturating_add(bytes.len())
                                 > MAX_OVERLAY_TOTAL_PICTURE_BYTES
+                            || total_pic_b64.saturating_add(encoded_len)
+                                > MAX_OVERLAY_TOTAL_PICTURE_B64_BYTES
                         {
                             skipped_pictures = skipped_pictures.saturating_add(1);
                             continue;
@@ -1527,6 +1559,7 @@ impl CellShiftOverlay {
                         };
                         if asset.valid() {
                             total_pic_bytes = total_pic_bytes.saturating_add(bytes.len());
+                            total_pic_b64 = total_pic_b64.saturating_add(asset.data_b64.len());
                             picture_assets.push(asset);
                         } else {
                             skipped_pictures = skipped_pictures.saturating_add(1);

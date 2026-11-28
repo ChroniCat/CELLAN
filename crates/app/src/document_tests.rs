@@ -3508,15 +3508,14 @@ fn port_reuse_by_another_document_cannot_overwrite_existing_workbook_tab() {
     guest1.switch_tab(1);
     guest1.leave_session();
 
-    // 2. 用普通 IP:端口 在 A 上尝试接入（A 的占用卡新鲜且地址碰巧相同，但文档名与会话均不同）→ 必须在清空 A 前被拒
+    // 2. 用普通 IP:端口 在干净的 A 上尝试原地接入（A 的占用卡新鲜且地址碰巧相同，但文档名与会话均不同）→ 必须在清空 A 前被拒
     let mut guest2 = app();
     guest2.has_open_workbook = true;
     guest2.wb = sheetcore::xlsx::load(&path_a).unwrap();
-    guest2.wb.sheets[0].set(1, 0, Cell { value: Value::Number(333.0), formula: None });
-    guest2.wb.dirty = true;
     guest2.room_password = "pw-b".into();
     guest2.join_addr = addr_b.clone();
     guest2.join_shared();
+    assert_eq!(guest2.tabs.len(), 1);
     let d2 = Instant::now() + Duration::from_secs(6);
     while guest2.net.is_some() && Instant::now() < d2 {
         host_b.poll_net();
@@ -3525,12 +3524,10 @@ fn port_reuse_by_another_document_cannot_overwrite_existing_workbook_tab() {
     }
     assert!(!guest2.joined_doc && guest2.net.is_none(), "mismatched doc on reused port must be denied before Welcome");
     assert_eq!(guest2.wb.sheet(0).value(0, 0), Value::Number(111.0));
-    assert_eq!(guest2.wb.sheet(0).value(1, 0), Value::Number(333.0));
-    assert!(guest2.wb.dirty);
 
     host_b.leave_session();
 
-    // 3. 即使新房主共享的另一目录文件与 A 同名（也叫 账本A.xlsx），会话号不同同样必须被拦截
+    // 3. 即使新房主共享的另一目录文件与干净的 A 同名（也叫 账本A.xlsx），会话号不同同样必须被拦截
     let mut host_same_name = app();
     host_same_name.has_open_workbook = true;
     host_same_name.wb = sheetcore::xlsx::load(&path_b_same).unwrap();
@@ -3551,11 +3548,10 @@ fn port_reuse_by_another_document_cannot_overwrite_existing_workbook_tab() {
     let mut guest3 = app();
     guest3.has_open_workbook = true;
     guest3.wb = sheetcore::xlsx::load(&path_a).unwrap();
-    guest3.wb.sheets[0].set(1, 0, Cell { value: Value::Number(444.0), formula: None });
-    guest3.wb.dirty = true;
     guest3.room_password = "pw-same".into();
     guest3.join_addr = addr_same;
     guest3.join_shared();
+    assert_eq!(guest3.tabs.len(), 1);
     let d3 = Instant::now() + Duration::from_secs(6);
     while guest3.net.is_some() && Instant::now() < d3 {
         host_same_name.poll_net();
@@ -3567,7 +3563,6 @@ fn port_reuse_by_another_document_cannot_overwrite_existing_workbook_tab() {
         "same filename but different session on reused port must still be denied before Welcome"
     );
     assert_eq!(guest3.wb.sheet(0).value(0, 0), Value::Number(111.0));
-    assert_eq!(guest3.wb.sheet(0).value(1, 0), Value::Number(444.0));
 
     host_same_name.leave_session();
 }
@@ -3888,7 +3883,32 @@ fn disconnected_guest_still_blocks_unsynced_table_creation() {
     }
     assert!(guest.joined_doc);
 
-    // 模拟断线重连态（room_lost == true，仍在协作访客会话中）
+    // 1. 模拟收到 Welcome 正在下载快照期间（in_snapshot == true, joined_doc == false, room_lost == false）
+    guest.net
+        .as_ref()
+        .unwrap()
+        .inject_event_for_test(crate::net::NetEvent::Welcome {
+            peers: vec![(1, "宿主".into(), 0)],
+            delta_sync: false,
+            clock: 1,
+        });
+    guest.poll_net();
+    assert!(guest.in_snapshot && !guest.joined_doc && !guest.room_lost);
+    guest.sel = (0, 0);
+    guest.sel_end = (1, 1);
+    guest.make_table();
+    assert!(
+        guest.wb.sheet(0).tables.is_empty(),
+        "guest downloading snapshot (in_snapshot) must still block unsynced table creation"
+    );
+    guest.net
+        .as_ref()
+        .unwrap()
+        .inject_event_for_test(crate::net::NetEvent::SnapshotDone);
+    guest.poll_net();
+    assert!(guest.joined_doc && !guest.in_snapshot);
+
+    // 2. 模拟断线重连态（room_lost == true，仍在协作访客会话中）
     guest.net
         .as_ref()
         .unwrap()
@@ -3911,4 +3931,455 @@ fn disconnected_guest_still_blocks_unsynced_table_creation() {
     assert_eq!(guest.wb.sheet(0).tables.len(), 1);
 
     host.leave_session();
+}
+
+#[test]
+fn dirty_shared_workbook_joining_same_room_opens_new_tab_without_losing_local_edits() {
+    let env = crate::test_env::TestEnv::new("dirty-shared-join-new-tab");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    let shared_dir = env.path("shared_team");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    let shared_path = shared_dir.join("部门预算.xlsx");
+    sheetcore::xlsx::save_atomic(&shared_path, &book(100.0)).unwrap();
+    session_lock::set_dir_marked_shared(&shared_path, true).unwrap();
+
+    // 房主正在共享这份文件
+    let mut host = app();
+    host.has_open_workbook = true;
+    host.wb = sheetcore::xlsx::load(&shared_path).unwrap();
+    host.room_password = "same-room-pw".into();
+    host.start_host();
+    host.poll_net();
+    let (host_addr, _) = host.active_share_addr_and_secret();
+    let host_addr = host_addr.unwrap();
+
+    // 访客先本地打开同一份共享文件并在 A2 写入未保存的 6789，再用普通 IP:端口 加入房主房间
+    let mut guest = app();
+    guest.has_open_workbook = true;
+    guest.show_start = false;
+    guest.wb = sheetcore::xlsx::load(&shared_path).unwrap();
+    guest.sel = (1, 0);
+    guest.sel_end = (1, 0);
+    guest.begin_edit(Some("6789".into()));
+    assert!(guest.commit_edit(None));
+    assert!(guest.wb.dirty);
+    assert_eq!(guest.wb.sheet(0).value(1, 0), Value::Number(6789.0));
+
+    guest.room_password = "same-room-pw".into();
+    guest.join_addr = host_addr;
+    guest.join_shared();
+
+    // 有独立未保存本地修改时必须保留原标签并在新标签接收快照，绝不可清空 A2
+    assert_eq!(
+        guest.tabs.len(),
+        2,
+        "joining same shared file with unsaved local edits must open a new tab to protect local edits"
+    );
+    assert_eq!(guest.active_tab, 1);
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while (!guest.joined_doc || guest.wb.sheet(0).value(0, 0) != Value::Number(100.0))
+        && Instant::now() < deadline
+    {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(guest.joined_doc);
+    assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(100.0));
+
+    // 切回标签 0，访客加入前在 A2 输入的 6789 毫发无损
+    guest.switch_tab(0);
+    assert!(guest.wb.dirty);
+    assert_eq!(guest.wb.path.as_ref(), Some(&shared_path));
+    assert_eq!(guest.wb.sheet(0).value(1, 0), Value::Number(6789.0));
+
+    guest.switch_tab(1);
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn auto_reconnect_rejects_different_session_on_reused_port_unless_verified_by_lock_card() {
+    let env = crate::test_env::TestEnv::new("reconnect-verify-session-id");
+
+    // 1. 同一端口被另一目录同名文件以相同口令复用：断线自动重连必须拒绝新会话，不覆盖原标签数据
+    let listener1 = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener1.local_addr().unwrap().port();
+    let addr = format!("127.0.0.1:{port}");
+    let host1 = crate::net::host_on_with_session(
+        listener1,
+        1,
+        "房主1".into(),
+        "report.xlsx".into(),
+        "same-pw".into(),
+        "sess-host-1".into(),
+        1000,
+    )
+    .unwrap();
+    let mut wb1 = book(100.0);
+    let mut peer1 = Peer::new(1);
+    peer1.seed_workbook(&wb1);
+    host1.seed_snapshot(
+        &peer1,
+        &wb1,
+        sheetcore::sync::Cursor {
+            sheet: 0,
+            site: 1,
+            name: "房主1".into(),
+            color: 1,
+            row: 0,
+            col: 0,
+            end_row: None,
+            end_col: None,
+        },
+    );
+
+    let mut guest = app();
+    guest.has_open_workbook = true;
+    guest.room_password = "same-pw".into();
+    guest.join_addr = addr.clone();
+    guest.join_shared();
+    let d1 = Instant::now() + Duration::from_secs(6);
+    while (!guest.joined_doc || guest.wb.sheet(0).value(0, 0) != Value::Number(100.0))
+        && Instant::now() < d1
+    {
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(guest.joined_doc);
+    assert_eq!(guest.net.as_ref().unwrap().connected_room_id(), "sess-host-1");
+
+    // 关闭房主 1，并在完全相同的端口、文件名和口令下启动新会话 sess-host-2（内容 999）
+    host1.shutdown();
+    drop(host1);
+    std::thread::sleep(Duration::from_millis(120));
+    let listener2 = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let host2 = crate::net::host_on_with_session(
+        listener2,
+        10,
+        "房主2".into(),
+        "report.xlsx".into(),
+        "same-pw".into(),
+        "sess-host-2".into(),
+        2000,
+    )
+    .unwrap();
+    wb1.sheets[0].set(0, 0, Cell { value: Value::Number(999.0), formula: None });
+    let mut peer2 = Peer::new(10);
+    peer2.seed_workbook(&wb1);
+    host2.seed_snapshot(
+        &peer2,
+        &wb1,
+        sheetcore::sync::Cursor {
+            sheet: 0,
+            site: 10,
+            name: "房主2".into(),
+            color: 2,
+            row: 0,
+            col: 0,
+            end_row: None,
+            end_col: None,
+        },
+    );
+
+    // 后台重连探测到 sess-host-2 != sess-host-1 且无共享文件占用卡背书 → 拒绝并保留原表 100
+    let d2 = Instant::now() + Duration::from_secs(8);
+    while guest.net.is_some() && Instant::now() < d2 {
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        guest.net.is_none(),
+        "auto-reconnect must reject a different room_id on reused port"
+    );
+    assert_eq!(
+        guest.wb.sheet(0).value(0, 0),
+        Value::Number(100.0),
+        "original tab data must NOT be overwritten by new room snapshot"
+    );
+    host2.shutdown();
+    drop(host2);
+
+    // 2. 合法房主接任：同一共享文件旁的新鲜占用卡确认了新宿主会话号 → 自动重连应正常放行
+    let shared_path = env.path("shared_failover.xlsx");
+    sheetcore::xlsx::save_atomic(&shared_path, &book(100.0)).unwrap();
+    let l_a = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let fport = l_a.local_addr().unwrap().port();
+    let faddr = format!("127.0.0.1:{fport}");
+    session_lock::write_session(&shared_path, &faddr, "旧宿主", "failover-s1", session_lock::now_ms())
+        .unwrap();
+    let host_a = crate::net::host_on_with_session(
+        l_a,
+        1,
+        "旧宿主".into(),
+        "shared_failover.xlsx".into(),
+        "fpw".into(),
+        "failover-s1".into(),
+        1000,
+    )
+    .unwrap();
+    let mut fwb = book(100.0);
+    let mut fp1 = Peer::new(1);
+    fp1.seed_workbook(&fwb);
+    host_a.seed_snapshot(
+        &fp1,
+        &fwb,
+        sheetcore::sync::Cursor {
+            sheet: 0,
+            site: 1,
+            name: "旧宿主".into(),
+            color: 1,
+            row: 0,
+            col: 0,
+            end_row: None,
+            end_col: None,
+        },
+    );
+
+    let mut fguest = app();
+    fguest.has_open_workbook = true;
+    fguest.wb = sheetcore::xlsx::load(&shared_path).unwrap();
+    fguest.room_password = "fpw".into();
+    fguest.join_addr = faddr.clone();
+    fguest.join_shared();
+    let df1 = Instant::now() + Duration::from_secs(6);
+    while !fguest.joined_doc && Instant::now() < df1 {
+        fguest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(fguest.joined_doc);
+
+    // 新宿主接任并更新同一文件旁的新鲜占用卡为 failover-s2
+    host_a.shutdown();
+    drop(host_a);
+    std::thread::sleep(Duration::from_millis(120));
+    session_lock::write_session(&shared_path, &faddr, "新宿主", "failover-s2", session_lock::now_ms())
+        .unwrap();
+    let l_b = std::net::TcpListener::bind(("127.0.0.1", fport)).unwrap();
+    let host_b = crate::net::host_on_with_session(
+        l_b,
+        2,
+        "新宿主".into(),
+        "shared_failover.xlsx".into(),
+        "fpw".into(),
+        "failover-s2".into(),
+        2000,
+    )
+    .unwrap();
+    fwb.sheets[0].set(0, 0, Cell { value: Value::Number(250.0), formula: None });
+    let mut fp2 = Peer::new(2);
+    fp2.seed_workbook(&fwb);
+    host_b.seed_snapshot(
+        &fp2,
+        &fwb,
+        sheetcore::sync::Cursor {
+            sheet: 0,
+            site: 2,
+            name: "新宿主".into(),
+            color: 2,
+            row: 0,
+            col: 0,
+            end_row: None,
+            end_col: None,
+        },
+    );
+
+    let df2 = Instant::now() + Duration::from_secs(8);
+    while (fguest.net.as_ref().map(|n| n.connected_room_id()).as_deref() != Some("failover-s2")
+        || fguest.wb.sheet(0).value(0, 0) != Value::Number(250.0))
+        && Instant::now() < df2
+    {
+        fguest.poll_net();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        fguest.net.as_ref().unwrap().connected_room_id(),
+        "failover-s2",
+        "verified host failover via fresh lock card must reconnect smoothly"
+    );
+    assert_eq!(fguest.wb.sheet(0).value(0, 0), Value::Number(250.0));
+    fguest.leave_session();
+    host_b.shutdown();
+}
+
+#[test]
+fn row_axis_style_on_protected_sheet_preserves_column_intersection_protection_both_ways() {
+    let env = crate::test_env::TestEnv::new("row-col-intersection-protection");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    // 模板：工作表受保护但允许设置行格式（FormatRows）；
+    // - 整列 B（col 1，实报金额）显式设为未锁定（locked=false）
+    // - 第 5 行无行样式 → (5, 0) 锁定，(5, 1) 可填
+    // - 第 6 行有显式锁定行样式 → (6, 0) 锁定，(6, 1) 也因行样式优先而锁定
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(5, 0, Cell { value: Value::Text("项目".into()), formula: None });
+    wb.sheets[0].set(5, 1, Cell { value: Value::Number(100.0), formula: None });
+    wb.sheets[0].set(6, 1, Cell { value: Value::Number(999.0), formula: Some("=999".into()) });
+    let mut col_unlocked = sheetcore::style::CellStyle::default();
+    col_unlocked.locked = false;
+    let col_unlocked_id = wb.styles.intern(col_unlocked);
+    wb.sheets[0].set_col_style(1, col_unlocked_id);
+
+    let mut row6_locked = sheetcore::style::CellStyle::default();
+    row6_locked.locked = true;
+    row6_locked.italic = true;
+    let row6_locked_id = wb.styles.intern(row6_locked);
+    wb.sheets[0].set_row_style(6, row6_locked_id);
+
+    let mut prot = sheetcore::protection::SheetProtection::new_with_password("tpl-lock");
+    prot.perms.format_rows = true;
+    wb.sheets[0].protection = Some(prot);
+    wb.sheets[0].protect_dirty = true;
+
+    let mut host = app();
+    host.has_open_workbook = true;
+    host.wb = wb;
+    assert!(host.cell_locked_on(0, 5, 0));
+    assert!(!host.cell_locked_on(0, 5, 1), "(5,1) starts unlocked via col 1");
+    assert!(host.cell_locked_on(0, 6, 1), "(6,1) starts locked via row 6");
+    host.start_host();
+    host.poll_net();
+    let (addr, sec) = host.active_share_addr_and_secret();
+
+    let mut guest = app();
+    guest.show_start = true;
+    guest.has_open_workbook = false;
+    guest.join_addr = session_lock::format_share_invite_message("模板.xlsx", &addr.unwrap(), &sec);
+    guest.join_shared();
+    let d1 = Instant::now() + Duration::from_secs(6);
+    while (!guest.joined_doc || guest.wb.sheet(0).protection.is_none()) && Instant::now() < d1 {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(guest.joined_doc);
+
+    // 1. 访客给第 5 行加粗 + 尝试清除第 6 行行样式（企图露出底层未锁定的第 1 列）
+    let mut row5_bold = sheetcore::style::CellStyle::default();
+    row5_bold.bold = true;
+    guest.net.as_ref().unwrap().broadcast_axis_styles(
+        0,
+        sheetcore::sync::AxisStylePatch {
+            rows: vec![(5, Some(row5_bold)), (6, None)],
+            cols: Vec::new(),
+        },
+    );
+
+    let d2 = Instant::now() + Duration::from_secs(5);
+    while (!host.wb.styles.get(host.wb.sheet(0).style_of(5, 0)).bold
+        || host.wb.sheet(0).explicit_style_of(6, 1).is_none())
+        && Instant::now() < d2
+    {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // 房主校验：
+    // - (5,0) 加粗且仍锁定；(5,1) 加粗且仍可填写（没有被行默认锁定覆盖！）
+    // - (6,1) 即使清除了第 6 行样式，交点仍保持锁定（没有被底层未锁定列绕过保护！）
+    assert!(host.wb.styles.get(host.wb.sheet(0).style_of(5, 0)).bold);
+    assert!(host.wb.styles.get(host.wb.sheet(0).style_of(5, 1)).bold);
+    assert!(host.cell_locked_on(0, 5, 0), "(5,0) must remain locked");
+    assert!(!host.cell_locked_on(0, 5, 1), "(5,1) must remain unlocked after bolding row 5");
+    assert!(host.cell_locked_on(0, 6, 1), "(6,1) must remain locked after clearing row 6 style");
+
+    // 访客也收到交点回滚样式，两端保护语义完全一致
+    let d3 = Instant::now() + Duration::from_secs(5);
+    while (guest.cell_locked_on(0, 5, 1) || !guest.cell_locked_on(0, 6, 1)) && Instant::now() < d3 {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!guest.cell_locked_on(0, 5, 1));
+    assert!(guest.cell_locked_on(0, 6, 1));
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn legacy_v190_overlay_downgrade_and_picture_b64_quota_match_wire_valid() {
+    // 1. 90 汉字列名表格 + 短列名表格：新版保留全部，降级给 1.90 旧访客时过滤超 256 字节表格且通过旧版校验
+    let mut wb = Workbook::new_blank();
+    let long_col = "财".repeat(90);
+    wb.sheets[0].tables.push(sheetcore::table::Table {
+        name: "ShortTbl".into(),
+        display: "ShortTbl".into(),
+        range: (0, 0, 2, 0),
+        columns: vec!["金额".into()],
+        column_ids: vec![1],
+        ..Default::default()
+    });
+    wb.sheets[0].tables.push(sheetcore::table::Table {
+        name: "LongTbl".into(),
+        display: "LongTbl".into(),
+        range: (0, 2, 2, 2),
+        columns: vec![long_col.clone()],
+        column_ids: vec![1],
+        ..Default::default()
+    });
+    let full_ov = sheetcore::cell_shift_patch::CellShiftOverlay::capture(&wb);
+    assert!(full_ov.wire_valid());
+    let mut dst_new = Workbook::new_blank();
+    assert!(full_ov.apply_to_adopting_sheets(&mut dst_new));
+    assert_eq!(dst_new.sheet(0).tables.len(), 2);
+
+    let legacy_ov = full_ov.to_legacy_v190_compatible();
+    assert!(legacy_ov.wire_valid());
+    let mut dst_old = Workbook::new_blank();
+    assert!(legacy_ov.apply_to_adopting_sheets(&mut dst_old));
+    assert_eq!(dst_old.sheet(0).tables.len(), 1);
+    assert_eq!(dst_old.sheet(0).tables[0].name, "ShortTbl");
+    assert!(dst_old.sheet(0).tables[0].columns.iter().all(|c| c.len() <= sheetcore::sync::MAX_SHORT_TEXT));
+
+    // 旧版 1.90 Msg::Hello JSON 不含 overlay_unicode_labels 字段时应默认反序列化为 false
+    let old_hello: sheetcore::sync::Msg = serde_json::from_str(
+        r#"{"t":"Hello","site":2,"name":"旧客户端","doc":"d","proof":"p","cell_shifts_v2":true,"room_tx":true,"full_tx_overlay":true}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        old_hello,
+        sheetcore::sync::Msg::Hello {
+            overlay_unicode_labels: false,
+            ..
+        }
+    ));
+
+    // 2. 多张图片贴近 24 MiB 总限额（每张长度 ≡ 1 mod 3 触发最大 base64 填充膨胀）：
+    //    发送端 capture 与接收端 wire_valid 使用完全一致的 base64 总字节配额，绝不会产出被 wire_valid 拒绝的快照
+    let mut pic_wb = Workbook::new_blank();
+    let chunk_size = 8 * 1024 * 1024 - 2; // 8 MiB - 2 bytes，3 张合计 ≈ 24 MiB - 6 bytes
+    for i in 0..3 {
+        pic_wb.sheets[0].pictures.push(sheetcore::pic::Picture {
+            rect: (i, 0, i + 1, 1),
+            off: [0; 4],
+            part: format!("xl/media/big{i}.png"),
+            data: Some(std::sync::Arc::new(vec![0x42u8; chunk_size])),
+            ext: "png".into(),
+            ..Default::default()
+        });
+    }
+    // 再加 400 张 1 字节图片（每张原始 1B、base64 占 4B，总填充膨胀 +1200B > 1024 缓冲）
+    for i in 0..400u32 {
+        pic_wb.sheets[0].pictures.push(sheetcore::pic::Picture {
+            rect: (10 + i, 0, 11 + i, 1),
+            off: [0; 4],
+            part: format!("xl/media/tiny{i}.png"),
+            data: Some(std::sync::Arc::new(vec![0x01u8])),
+            ext: "png".into(),
+            ..Default::default()
+        });
+    }
+    let pic_ov = sheetcore::cell_shift_patch::CellShiftOverlay::capture(&pic_wb);
+    assert!(
+        pic_ov.wire_valid(),
+        "capture() must obey exact same total base64 picture quota as wire_valid()"
+    );
+    assert!(
+        pic_ov.skipped_pictures() > 0,
+        "overflowing tiny pictures at the 24 MiB b64 boundary must be skipped and accounted for"
+    );
 }

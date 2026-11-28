@@ -840,6 +840,9 @@ pub enum Msg {
         room_tx: bool,
         #[serde(default)]
         full_tx_overlay: bool,
+        /// 客户端是否支持 255 Unicode 字符表格/保护区名称的快照校验（1.90 旧客户端为 false）
+        #[serde(default)]
+        overlay_unicode_labels: bool,
     },
     /// 本机显示名变更（不改变 site；宿主转发给其他参与者）
     Rename { site: u32, name: String },

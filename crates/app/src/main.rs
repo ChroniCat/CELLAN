@@ -5326,9 +5326,11 @@ impl SheetApp {
         !self.wb.dirty || self.shared_cell_generation == Some((self.doc_uid, self.doc_gen))
     }
 
-    /// 当前标签页是否处于协作访客会话中（含已连入与断线后台重连态，防止断线期间创建重连后会被宿主快照覆盖的孤立对象）
+    /// 当前标签页是否处于协作访客会话中（含已连入、下载快照期与断线后台重连态，
+    /// 防止访客在任意阶段创建会被宿主快照覆盖的孤立对象）
     fn is_collab_guest(&self) -> bool {
-        self.net.as_ref().is_some_and(|n| !n.hosting) && (self.joined_doc || self.room_lost)
+        self.net.as_ref().is_some_and(|n| !n.hosting)
+            && (self.joined_doc || self.in_snapshot || self.room_lost)
     }
 
     // The legacy room protocol acknowledges cell clocks. Other workbook edits can
@@ -44695,6 +44697,7 @@ impl SheetApp {
             secret,
             base_hash,
             expected_session,
+            self.wb.path.clone(),
         ) {
             Ok(n) => {
                 self.shared_client_source = self.wb.path.clone().map(|path| (self.doc_uid, path));
@@ -44734,7 +44737,11 @@ impl SheetApp {
 
     fn try_auto_join(&mut self) {
         let Some(path) = self.wb.path.clone() else { return };
-        if self.net.is_some() || !self.auto_share || self.auto_join_tried.as_ref() == Some(&path) {
+        if self.net.is_some()
+            || !self.auto_share
+            || self.wb.dirty
+            || self.auto_join_tried.as_ref() == Some(&path)
+        {
             return;
         }
         // 即使当前路径是本地盘符，只要目录里已有其他用户的新鲜占用卡，也直接自动加入
@@ -47584,9 +47591,12 @@ fn elide(s: &str, max_chars: usize) -> String {
         let is_invite_link =
             invite_secret.is_some() || raw_input.to_ascii_lowercase().contains("cellan://");
         let current_lock = self.wb.path.as_ref().and_then(|p| session_lock::read(p));
-        // 仅当不是粘贴外部邀请链接，且当前文件旁存在匹配该地址的“新鲜”占用卡时才视为同文档就地接入，
-        // 并在握手阶段二次校验宿主文档名与会话号，杜绝端口复用时用 B 的快照覆盖 A。
+        // 仅当不是粘贴外部邀请链接、当前文件没有尚未同步的独立未保存改动，
+        // 且文件旁存在匹配该地址的“新鲜”占用卡时才视为同文档就地接入；
+        // 有未保存本地修改时保留原标签并在新标签接收快照，绝不覆盖用户编辑。
+        let has_unsynced_local_edits = self.wb.dirty && self.net.is_none();
         let same_shared_doc = !is_invite_link
+            && !has_unsynced_local_edits
             && current_lock
                 .as_ref()
                 .is_some_and(|info| session_lock::is_fresh(info) && info.matches_addr(&addr));
@@ -47651,6 +47661,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                 secret,
                 base_hash,
                 expected_session,
+                self.wb.path.clone(),
             )
         } else {
             net::join_with_base(
@@ -48079,6 +48090,8 @@ fn elide(s: &str, max_chars: usize) -> String {
                             .as_ref()
                             .is_none_or(|p| p.can(sheetcore::protection::ProtOp::FormatColumns));
                         let mut revert_patch = sheetcore::sync::AxisStylePatch::default();
+                        let mut intersection_cell_reverts: Vec<(u32, u32, sheetcore::style::CellStyle)> =
+                            Vec::new();
                         let mut applied = 0usize;
                         for (r, st_opt) in patch.rows {
                             if !allow_rows {
@@ -48087,9 +48100,10 @@ fn elide(s: &str, max_chars: usize) -> String {
                                 revert_patch.rows.push((r, auth));
                                 continue;
                             }
+                            let old_row_sid =
+                                self.wb.sheets[sheet].row_styles.get(&r).copied().unwrap_or(0);
                             let sanitized_opt = if prot.is_some() {
-                                let cur = self.wb.sheets[sheet].row_styles.get(&r).copied().unwrap_or(0);
-                                let cur_st = self.wb.styles.get(cur).clone();
+                                let cur_st = self.wb.styles.get(old_row_sid).clone();
                                 match st_opt {
                                     Some(mut st) => {
                                         if st.locked != cur_st.locked || st.hidden != cur_st.hidden {
@@ -48117,11 +48131,63 @@ fn elide(s: &str, max_chars: usize) -> String {
                             } else {
                                 st_opt
                             };
+                            // 样式继承优先级：单元格 > 整行 > 整列 > 默认。
+                            // 受保护工作表改写/清除整行样式时，逐一核对与整列样式交叉且无显式格样式的单元格，
+                            // 若实际继承的 (locked, hidden) 将发生变化则固化交点格样式（超 256 个交点时回滚该行样式），
+                            // 杜绝“整列可填被整行锁死”或“清除整行导致锁定格意外解锁”。
+                            let mut row_intersections: Vec<(u32, sheetcore::style::CellStyle)> =
+                                Vec::new();
+                            let mut row_rejected = false;
+                            if prot.is_some() && !self.wb.sheets[sheet].col_styles.is_empty() {
+                                let mut cols: Vec<(u32, u16)> = self.wb.sheets[sheet]
+                                    .col_styles
+                                    .iter()
+                                    .map(|(&c, &sid)| (c, sid))
+                                    .collect();
+                                cols.sort_unstable_by_key(|(c, _)| *c);
+                                for (c, col_sid) in cols {
+                                    if self.wb.sheets[sheet].explicit_style_of(r, c).is_some() {
+                                        continue;
+                                    }
+                                    let before_sid = if old_row_sid != 0 { old_row_sid } else { col_sid };
+                                    let before_st = self.wb.styles.get(before_sid);
+                                    let (before_locked, before_hidden) =
+                                        (before_st.locked, before_st.hidden);
+                                    let after_st = match &sanitized_opt {
+                                        Some(st) => st,
+                                        None => self.wb.styles.get(col_sid),
+                                    };
+                                    if (after_st.locked, after_st.hidden)
+                                        != (before_locked, before_hidden)
+                                    {
+                                        if row_intersections.len() >= 256 {
+                                            row_rejected = true;
+                                            break;
+                                        }
+                                        let mut fixed = after_st.clone();
+                                        fixed.locked = before_locked;
+                                        fixed.hidden = before_hidden;
+                                        row_intersections.push((c, fixed));
+                                    }
+                                }
+                            }
+                            if row_rejected {
+                                let auth = (old_row_sid != 0)
+                                    .then(|| self.wb.styles.get(old_row_sid).clone());
+                                revert_patch.rows.retain(|(rr, _)| *rr != r);
+                                revert_patch.rows.push((r, auth));
+                                continue;
+                            }
                             let id = match sanitized_opt {
                                 Some(st) => self.wb.styles.intern(st),
                                 None => 0,
                             };
                             self.wb.sheet_mut(sheet).set_row_style(r, id);
+                            for (c, fixed_st) in row_intersections {
+                                let cid = self.wb.styles.intern(fixed_st.clone());
+                                self.wb.sheet_mut(sheet).set_style(r, c, cid);
+                                intersection_cell_reverts.push((r, c, fixed_st));
+                            }
                             applied += 1;
                         }
                         for (c, st_opt) in patch.cols {
@@ -48171,6 +48237,11 @@ fn elide(s: &str, max_chars: usize) -> String {
                         if !revert_patch.rows.is_empty() || !revert_patch.cols.is_empty() {
                             if let Some(net) = self.net.as_ref() {
                                 net.broadcast_axis_styles(sheet, revert_patch);
+                            }
+                        }
+                        if !intersection_cell_reverts.is_empty() {
+                            if let Some(net) = self.net.as_ref() {
+                                net.broadcast_style(sheet, intersection_cell_reverts);
                             }
                         }
                         if !snapshot && applied > 0 {

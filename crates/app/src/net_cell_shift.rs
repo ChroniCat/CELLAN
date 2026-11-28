@@ -671,6 +671,7 @@ impl CellShiftHost {
         capable: bool,
         room_tx_capable: bool,
         full_tx_overlay_capable: bool,
+        overlay_unicode_labels: bool,
     ) -> Result<(MutexGuard<'a, ()>, ShiftIntro), String> {
         for _ in 0..4 {
             let (seq, coord_ack_seq, used_room_tx, used_full_overlay_tx, receipt) = {
@@ -717,9 +718,16 @@ impl CellShiftHost {
                 // Name-manager edits are local workbook changes and need not advance the room clock.
                 // A live host must snapshot its current metadata even before the first shift.
                 if !self.has_app.load(Ordering::Acquire) {
-                    let overlay = lock_unpoison(&self.seed).as_ref()
+                    let overlay = lock_unpoison(&self.seed)
+                        .as_ref()
                         .filter(|(wm, _)| *wm == lock_unpoison(&self.wm).seq)
-                        .map(|(_, overlay)| overlay.clone());
+                        .map(|(_, overlay)| {
+                            if overlay_unicode_labels {
+                                overlay.clone()
+                            } else {
+                                Arc::new(overlay.to_legacy_v190_compatible())
+                            }
+                        });
                     return Ok((order, ShiftIntro { overlay, ..Default::default() }));
                 }
             }
@@ -738,6 +746,11 @@ impl CellShiftHost {
             let overlay = rx
                 .recv_timeout(Duration::from_secs(12))
                 .map_err(|_| "无法取得宿主元数据快照，请重试".to_string())?;
+            let overlay = if overlay_unicode_labels {
+                overlay
+            } else {
+                overlay.to_legacy_v190_compatible()
+            };
             order = lock_unpoison(&self.order);
             if lock_unpoison(&self.wm).seq == wm {
                 return Ok((

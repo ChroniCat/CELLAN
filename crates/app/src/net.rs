@@ -6328,6 +6328,7 @@ fn host_initialized(
                                 resume_struct_rev,
                                 binary_v3,
                                 compact_v3,
+                                overlay_unicode_labels,
                             } => {
                                 can_sort.store(sort_permutation, Ordering::Release);
                                 let use_compact_v3 = binary_v3 && compact_v3;
@@ -6350,6 +6351,7 @@ fn host_initialized(
                                     cell_shifts,
                                     room_tx,
                                     full_tx_overlay,
+                                    overlay_unicode_labels,
                                 ) {
                                     Ok(pair) => pair,
                                     Err(reason) => {
@@ -6920,6 +6922,7 @@ fn host_initialized(
                                     resume_struct_rev: 0,
                                     binary_v3: false,
                                     compact_v3: false,
+                                    overlay_unicode_labels: false,
                                 })
                                 .unwrap();
                                 broadcast_line_to(&other_peers, hello);
@@ -8149,7 +8152,7 @@ pub fn join(
     addr: &str,
     password: String,
 ) -> std::io::Result<Net> {
-    join_session(site, name, doc, addr, password, false, String::new(), None)
+    join_session(site, name, doc, addr, password, false, String::new(), None, None)
 }
 
 pub fn join_with_base(
@@ -8160,7 +8163,7 @@ pub fn join_with_base(
     password: String,
     base_hash: String,
 ) -> std::io::Result<Net> {
-    join_session(site, name, doc, addr, password, false, base_hash, None)
+    join_session(site, name, doc, addr, password, false, base_hash, None, None)
 }
 
 /// Discovery cards can outlive their room, and the port may have been reused.
@@ -8171,7 +8174,7 @@ pub fn join_discovered(
     addr: &str,
     password: String,
 ) -> std::io::Result<Net> {
-    join_session(site, name, doc, addr, password, true, String::new(), None)
+    join_session(site, name, doc, addr, password, true, String::new(), None, None)
 }
 
 pub fn join_discovered_with_base(
@@ -8182,10 +8185,12 @@ pub fn join_discovered_with_base(
     password: String,
     base_hash: String,
 ) -> std::io::Result<Net> {
-    join_session(site, name, doc, addr, password, true, base_hash, None)
+    join_session(site, name, doc, addr, password, true, base_hash, None, None)
 }
 
-/// 校验文档名与宿主会话号（首次握手）：防止旧占用卡指向的端口被另一份文档复用后原地覆盖当前工作簿。
+/// 校验文档名与宿主会话号（首次握手及断线重连）：
+/// 防止旧占用卡或断线重连时端口被另一份文档复用而覆盖当前工作簿；
+/// 正常房主接任时可通过同一共享文件旁的新鲜占用卡确认新宿主会话号。
 pub fn join_discovered_with_session(
     site: u32,
     name: String,
@@ -8194,6 +8199,7 @@ pub fn join_discovered_with_session(
     password: String,
     base_hash: String,
     expected_session: Option<String>,
+    lock_path: Option<std::path::PathBuf>,
 ) -> std::io::Result<Net> {
     join_session(
         site,
@@ -8204,6 +8210,7 @@ pub fn join_discovered_with_session(
         true,
         base_hash,
         expected_session,
+        lock_path,
     )
 }
 
@@ -8497,6 +8504,7 @@ fn join_session(
     require_same_document: bool,
     initial_base_hash: String,
     expected_session: Option<String>,
+    lock_path: Option<std::path::PathBuf>,
 ) -> std::io::Result<Net> {
     if site == 0 {
         return Err(std::io::Error::new(
@@ -8955,6 +8963,7 @@ fn join_session(
                                 resume_struct_rev,
                                 binary_v3: true,
                                 compact_v3: true,
+                                overlay_unicode_labels: true,
                                 base_hash: if synced_once || force_snapshot {
                                     String::new()
                                 } else {
@@ -9009,6 +9018,32 @@ fn join_session(
                                 ));
                                 denied = true;
                                 break;
+                            }
+                            let prev_room_id = connected_room_id_for_reader
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            // 断线自动重连时同样核实会话身份：
+                            // 同会话直接放行；若会话号已变，仅当共享原文件旁的新鲜占用卡确认了新宿主（合法房主接任）时才允许覆盖。
+                            if synced_once
+                                && !prev_room_id.is_empty()
+                                && !room_id.is_empty()
+                                && room_id != prev_room_id
+                            {
+                                let verified_failover = lock_path.as_deref().is_some_and(|p| {
+                                    crate::session_lock::read(p).is_some_and(|info| {
+                                        crate::session_lock::is_fresh(&info)
+                                            && !info.session.is_empty()
+                                            && info.session == room_id
+                                    })
+                                });
+                                if !verified_failover {
+                                    let _ = evt_tx.send(NetEvent::Denied(
+                                        "原共享会话已结束且该地址已被新房间占用，已停止自动重连以保护当前工作簿".into(),
+                                    ));
+                                    denied = true;
+                                    break;
+                                }
                             }
                             let same_room = {
                                 let mut rid = connected_room_id_for_reader
@@ -10216,6 +10251,7 @@ mod integrity_tests {
             resume_struct_rev: 0,
             binary_v3: false,
             compact_v3: false,
+            overlay_unicode_labels: false,
         };
         let mut w = write_half;
         let frame = sess.seal(&serde_json::to_string(&hello).unwrap());
@@ -11358,6 +11394,7 @@ mod integrity_tests {
             resume_struct_rev: 0,
             binary_v3,
             compact_v3: false,
+            overlay_unicode_labels: false,
         };
         let frame = sess.seal(&serde_json::to_string(&hello).unwrap());
         write_line(&mut w, &frame).unwrap();
