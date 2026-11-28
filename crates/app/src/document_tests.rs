@@ -151,7 +151,8 @@ fn autosave_guest_writes_its_local_copy_without_writing_host_original() {
     guest.wb = sheetcore::xlsx::load(&local).unwrap();
     guest.room_password = "room".into();
     guest.join_addr = address;
-    guest.join_shared();
+    // 显式模拟打开本地副本文件并用 --join 就地接入宿主的非委托访客
+    guest.join_shared_in_place();
     let deadline = Instant::now() + Duration::from_secs(5);
     while !guest.joined_doc && Instant::now() < deadline {
         host.poll_net();
@@ -2577,22 +2578,35 @@ fn home_page_collab_join_does_not_create_blank_workbook_until_joining() {
     );
     assert!(guest.members_open, "invalid invite should keep join modal open");
 
-    // 3. 粘贴有效邀请消息后，自动离开首页、关闭加入弹窗并接入共享表格
+    // 2.5 粘贴错误口令时：鉴权失败后必须继续停留在首页与加入弹窗并提示错误，绝不把用户丢在空白工作簿
+    guest.join_addr = session_lock::format_share_invite_message("报价表.xlsx", &host_addr, "WRONG-CODE");
+    guest.join_shared();
+    assert!(guest.show_start, "while authenticating from home must stay on home");
+    assert!(guest.members_open, "while authenticating from home must keep modal open");
+    let deny_deadline = Instant::now() + Duration::from_secs(6);
+    while guest.net.is_some() && Instant::now() < deny_deadline {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(guest.net.is_none(), "wrong invite code must be denied by host");
+    assert!(guest.show_start, "denied join from home must stay on home");
+    assert!(
+        !guest.has_open_workbook,
+        "denied join from home must not strand user on a blank workbook"
+    );
+    assert!(guest.members_open, "denied join from home must keep join modal open");
+    assert!(
+        guest.members_join_error.as_deref().is_some_and(|e| e.contains("加入失败")),
+        "denied join should expose inline error, got: {:?}",
+        guest.members_join_error
+    );
+
+    // 3. 粘贴有效邀请消息后：在收到宿主 Welcome 鉴权成功前保留首页与弹窗，鉴权通过后自动进入表格并关闭弹窗
     guest.join_addr = invite_msg;
     guest.join_shared();
-    assert!(
-        !guest.show_start,
-        "successful join from home should leave start screen"
-    );
-    assert!(
-        guest.has_open_workbook,
-        "successful join from home should open workbook"
-    );
-    assert!(
-        !guest.members_open,
-        "successful join from home should auto-close join modal"
-    );
-    assert_eq!(guest.tabs.len(), 1, "should not leave an extra blank tab behind");
+    assert!(guest.show_start, "before Welcome arrives, home screen should remain visible");
+    assert!(guest.members_open, "before Welcome arrives, join modal should remain open");
 
     let deadline = Instant::now() + Duration::from_secs(6);
     while (!guest.joined_doc || guest.wb.sheet(0).value(0, 0) != Value::Number(512.0))
@@ -2603,10 +2617,44 @@ fn home_page_collab_join_does_not_create_blank_workbook_until_joining() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(guest.joined_doc);
+    assert!(
+        !guest.show_start,
+        "authenticated join from home should leave start screen"
+    );
+    assert!(
+        guest.has_open_workbook,
+        "authenticated join from home should open workbook"
+    );
+    assert!(
+        !guest.members_open,
+        "authenticated join from home should auto-close join modal"
+    );
+    assert_eq!(guest.tabs.len(), 1, "should not leave an extra blank tab behind");
     assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(512.0));
     assert_eq!(guest.tab_title(0), "报价表.xlsx（共享）");
 
+    // 4. 已有打开标签页时切回首页加入失败：不应残留下多余空白标签，原标签保持完好
     guest.leave_session();
+    let own_path = env.path("个人台账.xlsx");
+    sheetcore::xlsx::save_atomic(&own_path, &book(77.0)).unwrap();
+    let mut guest2 = app();
+    guest2.has_open_workbook = true;
+    guest2.wb = sheetcore::xlsx::load(&own_path).unwrap();
+    guest2.show_start = true;
+    guest2.members_open = true;
+    guest2.join_addr = session_lock::format_share_invite_message("报价表.xlsx", &host_addr, "BAD-PASS");
+    guest2.join_shared();
+    let deny2_deadline = Instant::now() + Duration::from_secs(6);
+    while guest2.net.is_some() && Instant::now() < deny2_deadline {
+        host.poll_net();
+        guest2.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(guest2.show_start && guest2.members_open);
+    assert_eq!(guest2.tabs.len(), 1, "failed home join must clean up temporary tab");
+    assert_eq!(guest2.wb.path.as_ref(), Some(&own_path));
+    assert_eq!(guest2.wb.sheet(0).value(0, 0), Value::Number(77.0));
+
     host.leave_session();
 }
 
@@ -2770,4 +2818,575 @@ fn cold_start_without_file_enters_home_without_creating_blank_workbook() {
     cli_host.show_start = false;
     cli_host.apply_cold_start_mode(None, true, false);
     assert!(cli_host.has_open_workbook && !cli_host.show_start);
+}
+
+#[test]
+fn plain_ip_port_join_opens_new_tab_without_overwriting_active_workbook() {
+    let env = crate::test_env::TestEnv::new("plain-ip-join-new-tab");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    let host_path = env.path("共享报价.xlsx");
+    sheetcore::xlsx::save_atomic(&host_path, &book(321.0)).unwrap();
+    let mut host = app();
+    host.has_open_workbook = true;
+    host.wb = sheetcore::xlsx::load(&host_path).unwrap();
+    host.room_password = "pw-plain-ip".into();
+    host.start_host();
+    host.poll_net();
+    let (host_addr, _) = host.active_share_addr_and_secret();
+    let host_addr = host_addr.expect("host must expose plain IP:port");
+
+    // 访客编辑界面里正打开着一份有未保存修改的本地账本，直接填普通 IP:端口 加入
+    let mine_path = env.path("我的财务草稿.xlsx");
+    sheetcore::xlsx::save_atomic(&mine_path, &book(42.0)).unwrap();
+    let mut guest = app();
+    guest.has_open_workbook = true;
+    guest.show_start = false;
+    guest.wb = sheetcore::xlsx::load(&mine_path).unwrap();
+    guest.wb.sheets[0].set(1, 0, Cell { value: Value::Number(99.0), formula: None });
+    guest.wb.dirty = true;
+    guest.room_password = "pw-plain-ip".into();
+    guest.join_addr = host_addr; // 纯 IP:端口，不带 cellan://
+    guest.join_shared();
+
+    assert_eq!(guest.tabs.len(), 2, "plain IP:port join must open a new tab instead of overwriting active workbook");
+    assert_eq!(guest.active_tab, 1);
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while (!guest.joined_doc || guest.wb.sheet(0).value(0, 0) != Value::Number(321.0))
+        && Instant::now() < deadline
+    {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(guest.joined_doc);
+    assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(321.0));
+    assert!(guest.wb.path.is_none(), "shared tab must not hijack original local file path");
+
+    // 切回原标签，未保存的本地草稿和路径毫发无损
+    guest.switch_tab(0);
+    assert_eq!(guest.wb.path.as_ref(), Some(&mine_path));
+    assert!(guest.wb.dirty);
+    assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(42.0));
+    assert_eq!(guest.wb.sheet(0).value(1, 0), Value::Number(99.0));
+
+    guest.switch_tab(1);
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn single_file_guest_inherits_sheet_protection_and_host_rejects_remote_locked_edits() {
+    let env = crate::test_env::TestEnv::new("single-file-sheet-protection");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    // 构造受保护报表模板：A1 锁定公式 (=100)，B1 显式解锁可编辑 (50)，C1 在免密允许编辑区域内
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, Cell { value: Value::Number(100.0), formula: Some("=100".into()) });
+    wb.sheets[0].set(0, 1, Cell { value: Value::Number(50.0), formula: None });
+    wb.sheets[0].set(0, 2, Cell { value: Value::Number(10.0), formula: None });
+    let mut unlocked = sheetcore::style::CellStyle::default();
+    unlocked.locked = false;
+    let unlocked_id = wb.styles.intern(unlocked);
+    wb.sheets[0].set_style(0, 1, unlocked_id);
+    wb.sheets[0].protection = Some(sheetcore::protection::SheetProtection::new_with_password("sec-123"));
+    wb.sheets[0].protect_dirty = true;
+    wb.sheets[0].protected_ranges.push(sheetcore::protection::ProtectedRange {
+        title: "可填区".into(),
+        sqref: vec![(0, 2, 0, 2)],
+        algorithm: String::new(),
+        hash: String::new(),
+        salt: String::new(),
+        spin: 0,
+        legacy: None,
+    });
+    wb.sheets[0].protected_ranges_dirty = true;
+
+    let tpl_path = env.path("受保护模板.xlsx");
+    sheetcore::xlsx::save_atomic(&tpl_path, &wb).unwrap();
+
+    let mut host = app();
+    host.has_open_workbook = true;
+    host.wb = sheetcore::xlsx::load(&tpl_path).unwrap();
+    assert!(host.wb.sheet(0).protection.is_some());
+    host.start_host();
+    host.poll_net();
+    let (host_addr, share_secret) = host.active_share_addr_and_secret();
+    let invite = session_lock::format_share_invite_message("受保护模板.xlsx", &host_addr.unwrap(), &share_secret);
+
+    let mut guest = app();
+    guest.show_start = true;
+    guest.has_open_workbook = false;
+    guest.join_addr = invite;
+    guest.join_shared();
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while (!guest.joined_doc || guest.wb.sheet(0).protection.is_none()) && Instant::now() < deadline {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(guest.joined_doc);
+    let gprot = guest.wb.sheet(0).protection.as_ref().expect("guest must receive SheetProtection");
+    assert!(gprot.sheet);
+    assert!(gprot.verify("sec-123"));
+    assert!(!gprot.verify("wrong"));
+    assert!(guest.cell_locked_on(0, 0, 0), "A1 must stay locked on guest");
+    assert!(!guest.cell_locked_on(0, 0, 1), "B1 must stay unlocked on guest");
+    assert!(!guest.cell_locked_on(0, 0, 2), "C1 inside passwordless ProtectedRange must be editable");
+
+    // 1. 访客本地尝试编辑受保护的锁定单元格 A1 → 被本地保护拦截
+    guest.sel = (0, 0);
+    guest.sel_end = (0, 0);
+    guest.begin_edit(Some("999".into()));
+    assert!(guest.editing.is_none(), "guest UI must refuse editing locked A1");
+
+    // 2. 访客编辑未锁定单元格 B1 → 正常同步给房主
+    guest.sel = (0, 1);
+    guest.sel_end = (0, 1);
+    guest.begin_edit(Some("88".into()));
+    assert!(guest.commit_edit(None));
+    let sync_b1 = Instant::now() + Duration::from_secs(5);
+    while host.wb.sheet(0).value(0, 1) != Value::Number(88.0) && Instant::now() < sync_b1 {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(host.wb.sheet(0).value(0, 1), Value::Number(88.0));
+
+    // 3. 模拟旧版/绕过客户端直接通过网络发 Op 强改锁定单元格 A1 → 房主拒绝并广播回滚
+    let forged_cell = Cell { value: Value::Number(999.0), formula: None };
+    let forged_op = guest.peer.as_mut().unwrap().local_set(0, 0, 0, &forged_cell);
+    guest.wb.sheet_mut(0).set(0, 0, forged_cell);
+    guest.net.as_ref().unwrap().broadcast_op(forged_op);
+    let rollback_deadline = Instant::now() + Duration::from_secs(5);
+    while guest.wb.sheet(0).value(0, 0) != Value::Number(100.0) && Instant::now() < rollback_deadline {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(host.wb.sheet(0).value(0, 0), Value::Number(100.0), "host must reject remote edit to locked A1");
+    assert_eq!(host.wb.sheet(0).formula_of(0, 0), Some("=100"));
+    assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(100.0), "guest must receive authoritative rollback");
+
+    // 4. 访客另存的副本应保留工作表保护
+    let copy_path = env.path("访客副本_受保护.xlsx");
+    sheetcore::xlsx::save_atomic(&copy_path, &guest.wb).unwrap();
+    let reopened = sheetcore::xlsx::load(&copy_path).unwrap();
+    assert!(reopened.sheet(0).protection.as_ref().is_some_and(|p| p.sheet && p.verify("sec-123")));
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn single_file_guest_syncs_manual_calc_mode_and_matches_host_cached_formula_value() {
+    let env = crate::test_env::TestEnv::new("single-file-manual-calc");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    // 房主处于手动计算模式：A1=20，但 B1==A1 仍保留上次计算的缓存值 10
+    let mut host = app();
+    host.has_open_workbook = true;
+    host.manual_calc = true;
+    host.wb.calc_manual = true;
+    host.wb.sheets[0].set(0, 0, Cell { value: Value::Number(20.0), formula: None });
+    host.wb.sheets[0].set(0, 1, Cell { value: Value::Number(10.0), formula: Some("=A1".into()) });
+    host.start_host();
+    host.poll_net();
+    let (host_addr, share_secret) = host.active_share_addr_and_secret();
+    let invite = session_lock::format_share_invite_message("手动重算报表.xlsx", &host_addr.unwrap(), &share_secret);
+
+    let mut guest = app();
+    guest.show_start = true;
+    guest.has_open_workbook = false;
+    guest.join_addr = invite;
+    guest.join_shared();
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !guest.joined_doc && Instant::now() < deadline {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(guest.joined_doc);
+    assert!(guest.manual_calc, "guest must adopt host's manual_calc UI mode");
+    assert!(guest.wb.calc_manual, "guest must adopt host's workbook calc_manual flag");
+    assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(20.0));
+    assert_eq!(
+        guest.wb.sheet(0).value(0, 1),
+        Value::Number(10.0),
+        "guest must display host's cached formula result (10) instead of auto-recalculating to 20"
+    );
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn encrypted_workbook_manual_share_generates_ephemeral_invite_code_each_session() {
+    let env = crate::test_env::TestEnv::new("encrypted-ephemeral-invite");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    let p1 = env.path("密件A.xlsx");
+    let p2 = env.path("密件B.xlsx");
+    sheetcore::xlsx::save_atomic(&p1, &book(11.0)).unwrap();
+    sheetcore::xlsx::save_atomic(&p2, &book(22.0)).unwrap();
+
+    let enc = sheetcore::crypto::EncryptionSettings::new("same-open-password");
+
+    let mut host = app();
+    host.has_open_workbook = true;
+    host.wb = sheetcore::xlsx::load(&p1).unwrap();
+    host.wb.encryption = Some(enc.clone());
+    host.wb.source_encryption = Some(enc.clone());
+    let deterministic_open_hash = host.workbook_open_password_secret();
+    assert!(!deterministic_open_hash.is_empty());
+
+    // 第 1 次手动共享（未另设口令）→ 必须生成独立 12 位随机码，且绝不使用打开密码固定哈希、不写入占用卡
+    host.start_host();
+    let (addr1, code1) = host.active_share_addr_and_secret();
+    assert!(addr1.is_some());
+    assert_eq!(code1.len(), 12);
+    assert_ne!(code1, deterministic_open_hash, "manual share must NOT expose open-password derived hash");
+    if let Some(lock) = session_lock::read(&p1) {
+        assert!(lock.secret.is_empty(), "encrypted workbook lock card must not expose invite secret");
+    }
+
+    // 停止共享后重新共享 → 必须生成全新随机码，旧码自动失效
+    host.leave_session();
+    host.start_host();
+    let (addr2, code2) = host.active_share_addr_and_secret();
+    let addr2 = addr2.expect("restarted host must expose address");
+    assert_eq!(code2.len(), 12);
+    assert_ne!(code2, code1, "re-sharing must generate a fresh ephemeral invite code");
+    assert_ne!(code2, deterministic_open_hash);
+
+    // 旧邀请码必须被新会话拒绝
+    let mut bad_guest = app();
+    bad_guest.show_start = true;
+    bad_guest.has_open_workbook = false;
+    bad_guest.join_addr = session_lock::format_share_invite_message("密件A.xlsx", &addr2, &code1);
+    bad_guest.join_shared();
+    let deny_deadline = Instant::now() + Duration::from_secs(5);
+    while bad_guest.net.is_some() && Instant::now() < deny_deadline {
+        host.poll_net();
+        bad_guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!bad_guest.joined_doc && bad_guest.net.is_none(), "previous session invite code must fail");
+
+    // 另一份使用相同打开密码的文件手动共享 → 生成不同随机码
+    let mut host_b = app();
+    host_b.has_open_workbook = true;
+    host_b.wb = sheetcore::xlsx::load(&p2).unwrap();
+    host_b.wb.encryption = Some(enc.clone());
+    host_b.wb.source_encryption = Some(enc);
+    host_b.start_host();
+    let (_, code_b) = host_b.active_share_addr_and_secret();
+    assert_eq!(code_b.len(), 12);
+    assert_ne!(code_b, code2);
+    assert_ne!(code_b, deterministic_open_hash);
+
+    host_b.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn single_file_guest_save_as_preserves_long_chinese_table_columns_and_pictures() {
+    let env = crate::test_env::TestEnv::new("single-file-table-pic-saveas");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    // 最小合法 1x1 PNG 图片
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+        0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60, 0x00, 0x00, 0x00,
+        0x02, 0x00, 0x01, 0xE2, 0x21, 0xBC, 0x33, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+        0x42, 0x60, 0x82,
+    ];
+
+    // 90 个汉字列名 = 270 UTF-8 字节（超过旧 256 字节限制）
+    let long_zh_col: String = "财".repeat(90);
+    assert_eq!(long_zh_col.chars().count(), 90);
+    assert_eq!(long_zh_col.len(), 270);
+
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, Cell { value: Value::Text(long_zh_col.clone().into()), formula: None });
+    wb.sheets[0].set(1, 0, Cell { value: Value::Number(100.0), formula: None });
+    wb.sheets[0].tables.push(sheetcore::table::Table {
+        name: "TableLongZh".into(),
+        display: "TableLongZh".into(),
+        range: (0, 0, 1, 0),
+        columns: vec![long_zh_col.clone()],
+        column_ids: vec![1],
+        header_row: true,
+        totals_row: false,
+        style_name: "TableStyleMedium2".into(),
+        totals_fns: Vec::new(),
+    });
+    wb.sheets[0].tables_dirty = true;
+    wb.sheets[0].pictures.push(sheetcore::pic::Picture {
+        rect: (0, 2, 3, 4),
+        off: [0; 4],
+        part: "xl/media/image1.png".into(),
+        data: Some(std::sync::Arc::new(PNG_1X1.to_vec())),
+        ext: "png".into(),
+        name: "公司徽标".into(),
+        rot_deg: 0.0,
+        crop: [0.0; 4],
+    });
+    wb.sheets[0].pictures_dirty = true;
+
+    // 先保存再从磁盘重新打开，模拟真实场景（重开后 pic.data 为 None，需从宿主 zip 读取）
+    let host_sample = env.path("host_sample.xlsx");
+    sheetcore::xlsx::save_atomic(&host_sample, &wb).unwrap();
+    let loaded_host = sheetcore::xlsx::load(&host_sample).unwrap();
+    assert_eq!(loaded_host.sheet(0).tables.len(), 1);
+    assert_eq!(loaded_host.sheet(0).pictures.len(), 1);
+    assert!(loaded_host.sheet(0).pictures[0].data.is_none());
+
+    let mut host = app();
+    host.has_open_workbook = true;
+    host.wb = loaded_host;
+    host.start_host();
+    host.poll_net();
+    let (host_addr, share_secret) = host.active_share_addr_and_secret();
+    let invite = session_lock::format_share_invite_message("host_sample.xlsx", &host_addr.unwrap(), &share_secret);
+
+    let mut guest = app();
+    guest.show_start = true;
+    guest.has_open_workbook = false;
+    guest.join_addr = invite;
+    guest.join_shared();
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while (!guest.joined_doc || guest.wb.sheet(0).tables.is_empty()) && Instant::now() < deadline {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(guest.joined_doc);
+    assert_eq!(guest.wb.sheet(0).tables.len(), 1, "table with 90-Chinese-char column must survive snapshot");
+    assert_eq!(guest.wb.sheet(0).tables[0].columns, vec![long_zh_col.clone()]);
+    assert_eq!(guest.wb.sheet(0).pictures.len(), 1, "embedded picture must survive single-file snapshot");
+
+    // 访客另存为 guest_copy.xlsx 再重新打开，表格对象和图片都应完整保留
+    let guest_copy = env.path("guest_copy.xlsx");
+    sheetcore::xlsx::save_atomic(&guest_copy, &guest.wb).unwrap();
+    let reopened = sheetcore::xlsx::load(&guest_copy).unwrap();
+    assert_eq!(reopened.sheet(0).value(1, 0), Value::Number(100.0));
+    assert_eq!(reopened.sheet(0).tables.len(), 1, "long-column Table must survive guest Save As");
+    assert_eq!(reopened.sheet(0).tables[0].columns, vec![long_zh_col]);
+    assert_eq!(reopened.sheet(0).pictures.len(), 1, "Picture must survive guest Save As");
+    let pic_bytes = sheetcore::pic::read_part(&guest_copy, &reopened.sheet(0).pictures[0].part)
+        .expect("saved guest copy must contain actual PNG image bytes");
+    assert_eq!(pic_bytes.as_slice(), PNG_1X1);
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn single_file_guest_blocks_unsynced_table_creation() {
+    let env = crate::test_env::TestEnv::new("single-file-guest-block-table");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, Cell { value: Value::Text("项目".into()), formula: None });
+    wb.sheets[0].set(0, 1, Cell { value: Value::Text("金额".into()), formula: None });
+    wb.sheets[0].set(1, 0, Cell { value: Value::Text("差旅".into()), formula: None });
+    wb.sheets[0].set(1, 1, Cell { value: Value::Number(200.0), formula: None });
+
+    let mut host = app();
+    host.has_open_workbook = true;
+    host.wb = wb;
+    host.start_host();
+    host.poll_net();
+    let (host_addr, share_secret) = host.active_share_addr_and_secret();
+    let invite = session_lock::format_share_invite_message("费用表.xlsx", &host_addr.unwrap(), &share_secret);
+
+    let mut guest = app();
+    guest.show_start = true;
+    guest.has_open_workbook = false;
+    guest.join_addr = invite;
+    guest.join_shared();
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !guest.joined_doc && Instant::now() < deadline {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(guest.joined_doc && guest.wb.path.is_none());
+
+    // 单文件邀请访客执行「创建表格」必须被拦截，避免产生房主收不到的孤立对象
+    guest.sel = (0, 0);
+    guest.sel_end = (1, 1);
+    guest.make_table();
+    assert!(guest.wb.sheet(0).tables.is_empty(), "single-file guest must not create unsynced Table");
+    assert!(
+        guest.status.contains("暂不支持同步"),
+        "expected unsynced-guest block message, got: {}",
+        guest.status
+    );
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn guest_invite_forwarding_uses_active_tab_addr_and_auto_join_secret() {
+    let env = crate::test_env::TestEnv::new("guest-forward-invite");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    // 1. 双标签访客场景：依次加入房间 A 和房间 B，切回 A 复制邀请必须得到 A 的地址与 A 的口令
+    let mut host_a = app();
+    host_a.has_open_workbook = true;
+    host_a.wb = book(111.0);
+    host_a.start_host();
+    host_a.poll_net();
+    let (addr_a, sec_a) = host_a.active_share_addr_and_secret();
+    let addr_a = addr_a.unwrap();
+
+    let mut host_b = app();
+    host_b.has_open_workbook = true;
+    host_b.wb = book(222.0);
+    host_b.start_host();
+    host_b.poll_net();
+    let (addr_b, sec_b) = host_b.active_share_addr_and_secret();
+    let addr_b = addr_b.unwrap();
+    assert_ne!(addr_a, addr_b);
+    assert_ne!(sec_a, sec_b);
+
+    let mut guest = app();
+    guest.show_start = true;
+    guest.has_open_workbook = false;
+    guest.join_addr = session_lock::format_share_invite_message("表A.xlsx", &addr_a, &sec_a);
+    guest.join_shared();
+    let t1 = Instant::now() + Duration::from_secs(6);
+    while !guest.joined_doc && Instant::now() < t1 {
+        host_a.poll_net();
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(guest.joined_doc);
+
+    guest.join_addr = session_lock::format_share_invite_message("表B.xlsx", &addr_b, &sec_b);
+    guest.join_shared();
+    assert_eq!(guest.tabs.len(), 2);
+    let t2 = Instant::now() + Duration::from_secs(6);
+    while !guest.joined_doc && Instant::now() < t2 {
+        host_b.poll_net();
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(guest.joined_doc);
+
+    // 切回标签 0（房间 A），转发邀请的地址和口令必须严格属于房间 A
+    guest.switch_tab(0);
+    let (fwd_addr_a, fwd_sec_a) = guest.active_share_addr_and_secret();
+    assert_eq!(fwd_addr_a.as_deref(), Some(addr_a.as_str()));
+    assert_eq!(fwd_sec_a, sec_a);
+
+    guest.switch_tab(1);
+    let (fwd_addr_b, fwd_sec_b) = guest.active_share_addr_and_secret();
+    assert_eq!(fwd_addr_b.as_deref(), Some(addr_b.as_str()));
+    assert_eq!(fwd_sec_b, sec_b);
+
+    guest.leave_session();
+    guest.switch_tab(0);
+    guest.leave_session();
+    host_a.leave_session();
+    host_b.leave_session();
+
+    // 2. 共享目录自动加入的访客（未手动填 room_password）：转发邀请也必须带出真实房间密钥
+    let shared_dir = env.path("shared_team");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    let shared_file = shared_dir.join("团队预算.xlsx");
+    sheetcore::xlsx::save_atomic(&shared_file, &book(333.0)).unwrap();
+    session_lock::set_dir_marked_shared(&shared_file, true).unwrap();
+
+    let mut auto_host = app();
+    auto_host.has_open_workbook = true;
+    auto_host.wb = sheetcore::xlsx::load(&shared_file).unwrap();
+    auto_host.start_host_auto(&shared_file);
+    auto_host.poll_net();
+    let (auto_host_addr, auto_host_secret) = auto_host.active_share_addr_and_secret();
+    let auto_host_addr = auto_host_addr.unwrap();
+    assert!(!auto_host_secret.is_empty());
+
+    let mut auto_guest = app();
+    auto_guest.has_open_workbook = true;
+    auto_guest.auto_share = true;
+    auto_guest.wb = sheetcore::xlsx::load(&shared_file).unwrap();
+    auto_guest.try_auto_join();
+    let t3 = Instant::now() + Duration::from_secs(6);
+    while !auto_guest.joined_doc && Instant::now() < t3 {
+        auto_host.poll_net();
+        auto_guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(auto_guest.joined_doc);
+    assert!(auto_guest.room_password.is_empty());
+
+    let (fwd_addr, fwd_sec) = auto_guest.active_share_addr_and_secret();
+    assert_eq!(fwd_addr.as_deref(), Some(auto_host_addr.as_str()));
+    assert_eq!(fwd_sec, auto_host_secret, "auto-joined guest must forward actual auth secret");
+
+    // 第三位用户用转发出的邀请可直接鉴权入房
+    let mut third = app();
+    third.show_start = true;
+    third.has_open_workbook = false;
+    third.join_addr = session_lock::format_share_invite_message("团队预算.xlsx", &fwd_addr.unwrap(), &fwd_sec);
+    third.join_shared();
+    let t4 = Instant::now() + Duration::from_secs(6);
+    while !third.joined_doc && Instant::now() < t4 {
+        auto_host.poll_net();
+        third.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(third.joined_doc);
+    assert_eq!(third.wb.sheet(0).value(0, 0), Value::Number(333.0));
+
+    third.leave_session();
+    auto_guest.leave_session();
+    auto_host.leave_session();
+}
+
+#[test]
+fn custom_password_with_space_and_punctuation_joins_end_to_end() {
+    let env = crate::test_env::TestEnv::new("custom-pw-space-punct");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    for pw in ["财务 二组", "财务。"] {
+        let mut host = app();
+        host.has_open_workbook = true;
+        host.wb = book(666.0);
+        host.room_password = pw.into();
+        host.start_host();
+        host.poll_net();
+        let (addr, sec) = host.active_share_addr_and_secret();
+        assert_eq!(sec, pw);
+        let msg = session_lock::format_share_invite_message("核算表.xlsx", &addr.unwrap(), &sec);
+
+        let mut guest = app();
+        guest.show_start = true;
+        guest.has_open_workbook = false;
+        guest.join_addr = msg;
+        guest.join_shared();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while (!guest.joined_doc || guest.wb.sheet(0).value(0, 0) != Value::Number(666.0))
+            && Instant::now() < deadline
+        {
+            host.poll_net();
+            guest.poll_net();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(guest.joined_doc, "guest must authenticate with custom password {pw:?}");
+        assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(666.0));
+
+        guest.leave_session();
+        host.leave_session();
+    }
 }

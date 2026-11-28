@@ -10,7 +10,7 @@
 use base64::Engine;
 use sha2::{Digest, Sha512};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SheetProtection {
     /// "SHA-512" 或空（旧格式）
     pub algorithm: String,
@@ -32,7 +32,7 @@ pub struct SheetProtection {
 ///
 /// OOXML 里这些属性缺省是 **0 = 禁止**，Excel 也只写「允许」的那几个；
 /// 所以解析时缺省一律 false，写回时显式写 0/1，避免重开后被别的软件按缺省值放宽。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProtPerms {
     pub select_locked: bool,
     pub select_unlocked: bool,

@@ -2,15 +2,36 @@ use super::*;
 use crate::cf::CfSheet;
 use crate::layout::{Axis as LayoutAxis, DEFAULT_COL_W, DEFAULT_ROW_H, HiddenIndices};
 use crate::page::PageSetup;
-use crate::protection::ProtectedRange;
+use crate::protection::{ProtectedRange, SheetProtection};
 use crate::sort_filter::{ColorFilter, Criterion, DateGroupItem, DynamicFilter, Filter, TopFilter};
 use crate::table::Table;
+use base64::Engine as _;
 
 pub const CURRENT_OVERLAY_FORMAT_VERSION: u8 = 1;
 const MAX_AXIS_SIZE: f32 = 100_000.0;
+/// Excel 允许表格名、列名与受保护区域标题最长 255 个 Unicode 字符（UTF-8 最长 1020 字节）。
+const MAX_EXCEL_LABEL_CHARS: usize = 255;
+const MAX_EXCEL_LABEL_BYTES: usize = 1024;
+/// 单文件共享快照允许随同携带的图片体积上限（避免超大二进制撑爆单帧内存）。
+const MAX_OVERLAY_PICTURE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_OVERLAY_TOTAL_PICTURE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_OVERLAY_PICTURE_B64_BYTES: usize = MAX_OVERLAY_PICTURE_BYTES * 4 / 3 + 16;
+const MAX_OVERLAY_TOTAL_PICTURE_B64_BYTES: usize = MAX_OVERLAY_TOTAL_PICTURE_BYTES * 4 / 3 + 1024;
 
 fn is_zero_u8(v: &u8) -> bool {
     *v == 0
+}
+
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
+fn is_zero_crop(v: &[f32; 4]) -> bool {
+    v.iter().all(|x| *x == 0.0)
+}
+
+fn valid_excel_label(s: &str) -> bool {
+    s.len() <= MAX_EXCEL_LABEL_BYTES && s.chars().count() <= MAX_EXCEL_LABEL_CHARS
 }
 
 fn default_row_axis() -> OverlayAxis {
@@ -141,19 +162,27 @@ fn valid_table(t: &Table) -> bool {
     let max_short = crate::sync::MAX_SHORT_TEXT;
     let max_cols = crate::sync::MAX_COLS as usize;
     valid_rect(&t.range)
-        && t.name.len() <= max_short
-        && t.display.len() <= max_short
+        && valid_excel_label(&t.name)
+        && valid_excel_label(&t.display)
         && t.style_name.len() <= max_short
         && t.columns.len() <= max_cols
         && t.column_ids.len() <= max_cols
         && t.totals_fns.len() <= max_cols
-        && t.columns.iter().all(|c| c.len() <= max_short)
+        && t.columns.iter().all(|c| valid_excel_label(c))
         && t.totals_fns.iter().all(|f| f.len() <= max_short)
+}
+
+fn valid_sheet_protection(p: &SheetProtection) -> bool {
+    let max_short = crate::sync::MAX_SHORT_TEXT;
+    p.algorithm.len() <= max_short
+        && p.hash.len() <= max_short
+        && p.salt.len() <= max_short
+        && p.spin <= 10_000_000
 }
 
 fn valid_protected_range(pr: &ProtectedRange) -> bool {
     let max_short = crate::sync::MAX_SHORT_TEXT;
-    pr.title.len() <= max_short
+    valid_excel_label(&pr.title)
         && pr.algorithm.len() <= max_short
         && pr.hash.len() <= max_short
         && pr.salt.len() <= max_short
@@ -949,6 +978,58 @@ impl PendingPivot2Geometry {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct OverlayPictureAsset {
+    part: String,
+    rect: Rect,
+    off: [i64; 4],
+    ext: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    name: String,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    rot_deg: f32,
+    #[serde(default, skip_serializing_if = "is_zero_crop")]
+    crop: [f32; 4],
+    data_b64: String,
+}
+
+impl OverlayPictureAsset {
+    fn valid(&self) -> bool {
+        let max_short = crate::sync::MAX_SHORT_TEXT;
+        self.part.len() <= max_short
+            && !self.ext.is_empty()
+            && self.ext.len() <= 16
+            && self.name.len() <= max_short
+            && valid_rect(&self.rect)
+            && self.rot_deg.is_finite()
+            && self
+                .crop
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=0.95).contains(v))
+            && !self.data_b64.is_empty()
+            && self.data_b64.len() <= MAX_OVERLAY_PICTURE_B64_BYTES
+    }
+
+    fn to_picture(&self) -> Option<crate::pic::Picture> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&self.data_b64)
+            .ok()?;
+        if bytes.is_empty() || bytes.len() > MAX_OVERLAY_PICTURE_BYTES {
+            return None;
+        }
+        Some(crate::pic::Picture {
+            rect: self.rect,
+            off: self.off,
+            part: self.part.clone(),
+            data: Some(std::sync::Arc::new(bytes)),
+            ext: self.ext.clone(),
+            name: self.name.clone(),
+            rot_deg: self.rot_deg,
+            crop: self.crop,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct SheetOverlay {
     name: String,
     styles: OverlayStyles,
@@ -981,10 +1062,14 @@ struct SheetOverlay {
     scenarios: Vec<OverlayScenario>,
     #[serde(default, skip_serializing_if = "is_default_scenario_settings")]
     scenario_settings: OverlayScenarioSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protection: Option<SheetProtection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     protected_ranges: Vec<ProtectedRange>,
     #[serde(default, skip_serializing_if = "OverlayLayout::is_default")]
     layout: OverlayLayout,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    picture_assets: Vec<OverlayPictureAsset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tab_color: Option<[u8; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1017,6 +1102,14 @@ pub struct CellShiftOverlay {
     pivot_shifts: Vec<(String, u8, u32, u32, bool)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     date_system_1904: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    calc_manual: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    calc_iterate: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    calc_max_iterations: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    calc_max_change: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1191,8 +1284,15 @@ impl CellShiftOverlay {
                         .map(|pr| 1usize.saturating_add(pr.sqref.len()))
                         .fold(0usize, usize::saturating_add),
                 )
-                .saturating_add(s.layout.item_count());
+                .saturating_add(s.layout.item_count())
+                .saturating_add(s.picture_assets.len());
         }
+        let total_pic_b64: usize = self
+            .sheets
+            .iter()
+            .flat_map(|s| &s.picture_assets)
+            .map(|p| p.data_b64.len())
+            .fold(0usize, usize::saturating_add);
         count = count
             .saturating_add(self.sources.len())
             .saturating_add(self.names.len())
@@ -1268,11 +1368,20 @@ impl CellShiftOverlay {
                     })
                     && s.scenarios.iter().all(OverlayScenario::valid)
                     && s.scenario_settings.valid()
+                    && s.protection.as_ref().is_none_or(valid_sheet_protection)
                     && s.protected_ranges.iter().all(valid_protected_range)
                     && s.layout.valid()
+                    && s.picture_assets.iter().all(OverlayPictureAsset::valid)
                     && s.zoom_scale.is_none_or(|z| (10..=400).contains(&z))
                     && s.sheet_visibility.is_none_or(|v| v <= 2)
             })
+            && total_pic_b64 <= MAX_OVERLAY_TOTAL_PICTURE_B64_BYTES
+            && self
+                .calc_max_iterations
+                .is_none_or(|n| (1..=10_000).contains(&n))
+            && self
+                .calc_max_change
+                .is_none_or(|v| v.is_finite() && v >= 0.0)
             && self
                 .sources
                 .iter()
@@ -1297,6 +1406,7 @@ impl CellShiftOverlay {
     pub fn capture(wb: &Workbook) -> Self {
         use crate::participant::CoordParticipant;
 
+        let mut total_pic_bytes = 0usize;
         let mut overlay = Self {
             format_version: CURRENT_OVERLAY_FORMAT_VERSION,
             sheets: wb
@@ -1312,6 +1422,69 @@ impl CellShiftOverlay {
                     } else {
                         None
                     };
+                    let mut picture_assets = Vec::new();
+                    for pic in &s.pictures {
+                        let (r1, c1, r2, c2) = pic.rect;
+                        let norm_rect = (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
+                        if !valid_rect(&norm_rect) || pic.part.len() > crate::sync::MAX_SHORT_TEXT {
+                            continue;
+                        }
+                        let raw_bytes: Option<Vec<u8>> = pic
+                            .data
+                            .as_ref()
+                            .map(|b| (**b).clone())
+                            .or_else(|| {
+                                wb.path
+                                    .as_deref()
+                                    .and_then(|p| crate::pic::read_part(p, &pic.part))
+                            });
+                        let Some(bytes) = raw_bytes else {
+                            continue;
+                        };
+                        if bytes.is_empty()
+                            || bytes.len() > MAX_OVERLAY_PICTURE_BYTES
+                            || total_pic_bytes.saturating_add(bytes.len())
+                                > MAX_OVERLAY_TOTAL_PICTURE_BYTES
+                        {
+                            continue;
+                        }
+                        let ext = if pic.ext.trim().is_empty() {
+                            "png".to_string()
+                        } else {
+                            let mut e = pic.ext.trim().to_ascii_lowercase();
+                            truncate_utf8_bytes(&mut e, 16);
+                            e
+                        };
+                        let mut pic_name = pic.name.clone();
+                        truncate_utf8_bytes(&mut pic_name, crate::sync::MAX_SHORT_TEXT);
+                        let rot_deg = if pic.rot_deg.is_finite() {
+                            pic.rot_deg
+                        } else {
+                            0.0
+                        };
+                        let mut crop = pic.crop;
+                        for v in &mut crop {
+                            if !v.is_finite() {
+                                *v = 0.0;
+                            } else {
+                                *v = v.clamp(0.0, 0.95);
+                            }
+                        }
+                        let asset = OverlayPictureAsset {
+                            part: pic.part.clone(),
+                            rect: norm_rect,
+                            off: pic.off,
+                            ext,
+                            name: pic_name,
+                            rot_deg,
+                            crop,
+                            data_b64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                        };
+                        if asset.valid() {
+                            total_pic_bytes = total_pic_bytes.saturating_add(bytes.len());
+                            picture_assets.push(asset);
+                        }
+                    }
                     SheetOverlay {
                         name,
                         styles: OverlayStyles::default(),
@@ -1333,8 +1506,14 @@ impl CellShiftOverlay {
                         spill_shapes: Vec::new(),
                         scenarios: Vec::new(),
                         scenario_settings: OverlayScenarioSettings::default(),
+                        protection: s
+                            .protection
+                            .as_ref()
+                            .filter(|p| valid_sheet_protection(p))
+                            .cloned(),
                         protected_ranges: Vec::new(),
                         layout: OverlayLayout::default(),
+                        picture_assets,
                         tab_color: s.tab_color,
                         show_gridlines: (!s.show_gridlines).then_some(false),
                         show_headings: (!s.show_headings).then_some(false),
@@ -1352,6 +1531,15 @@ impl CellShiftOverlay {
             pivots_pending2: Vec::new(),
             pivot_shifts: Vec::new(),
             date_system_1904: (wb.date_system == crate::model::DateSystem::D1904).then_some(true),
+            calc_manual: wb.calc_manual.then_some(true),
+            calc_iterate: wb.calc_iterate.then_some(true),
+            calc_max_iterations: (wb.calc_max_iterations != 100
+                && (1..=10_000).contains(&wb.calc_max_iterations))
+            .then_some(wb.calc_max_iterations),
+            calc_max_change: (wb.calc_max_change.is_finite()
+                && wb.calc_max_change >= 0.0
+                && (wb.calc_max_change - 0.001).abs() > f64::EPSILON)
+            .then_some(wb.calc_max_change),
         };
         let mut ids = HashMap::new();
         for participant in CoordParticipant::ALL {
@@ -1729,6 +1917,20 @@ impl CellShiftOverlay {
                 dst.very_hidden = false;
                 dst.hidden_dirty = true;
             }
+            if adopt_sheets && !src.picture_assets.is_empty() {
+                let decoded: Vec<_> = src
+                    .picture_assets
+                    .iter()
+                    .filter_map(OverlayPictureAsset::to_picture)
+                    .collect();
+                if dst.pictures != decoded {
+                    dst.pictures = decoded;
+                    dst.pictures_dirty = true;
+                }
+            } else if adopt_sheets && !dst.pictures.is_empty() && src.picture_assets.is_empty() {
+                dst.pictures.clear();
+                dst.pictures_dirty = true;
+            }
             dst.coordinates_shifted();
         }
         if let Some(d1904) = self.date_system_1904 {
@@ -1739,6 +1941,27 @@ impl CellShiftOverlay {
             };
         } else if adopt_sheets {
             wb.date_system = crate::model::DateSystem::D1900;
+        }
+        let full = self.is_full_state();
+        if let Some(manual) = self.calc_manual {
+            wb.calc_manual = manual;
+        } else if full || adopt_sheets {
+            wb.calc_manual = false;
+        }
+        if let Some(iterate) = self.calc_iterate {
+            wb.calc_iterate = iterate;
+        } else if full || adopt_sheets {
+            wb.calc_iterate = false;
+        }
+        if let Some(max_iter) = self.calc_max_iterations {
+            wb.calc_max_iterations = max_iter;
+        } else if full || adopt_sheets {
+            wb.calc_max_iterations = 100;
+        }
+        if let Some(max_chg) = self.calc_max_change {
+            wb.calc_max_change = max_chg;
+        } else if full || adopt_sheets {
+            wb.calc_max_change = 0.001;
         }
         wb.bump_coord_epoch();
         wb.dirty = true;
@@ -1930,6 +2153,12 @@ impl CellShiftOverlay {
                                 .clone_from(&overlay.scenario_settings.sqref);
                             sh.scenarios_dirty = true;
                         }
+                    }
+                    if (full || overlay.protection.is_some())
+                        && sh.protection != overlay.protection
+                    {
+                        sh.protection.clone_from(&overlay.protection);
+                        sh.protect_dirty = true;
                     }
                     if (full || !overlay.protected_ranges.is_empty())
                         && sh.protected_ranges != overlay.protected_ranges

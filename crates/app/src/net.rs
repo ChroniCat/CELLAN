@@ -8483,6 +8483,7 @@ fn join_session(
     }
     // 仅在调用线程做毫秒级纯文本语法归一化；真正 TCP 连接全部放入后台监督线程执行，绝不卡死 UI！
     let (display_addr, first_port, targets) = parse_join_targets(addr)?;
+    let share_secret = password.clone();
     let _ = crate::update::try_cached_local_signed_bundle();
     let sockets = Arc::new(Mutex::new(Vec::new()));
 
@@ -9678,7 +9679,7 @@ fn join_session(
         acked_op_ts,
         connected_room_id,
         connected_doc_title,
-        share_secret: String::new(),
+        share_secret,
         structural_ack,
         palette_styles_cap,
         thread_changes_cap,

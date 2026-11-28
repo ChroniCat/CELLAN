@@ -1462,6 +1462,10 @@ struct SheetApp {
     cycles: Vec<(u32, u32)>,
     /// 是否已有用户实际打开/创建的工作簿会话（区分冷启动占位空表与已打开文档）
     has_open_workbook: bool,
+    /// 从首页发起协作加入、尚在等待宿主鉴权完成 (`Welcome`) 的文档 `(doc_uid, created_new_tab)`
+    pending_home_join_doc: Option<(u64, bool)>,
+    /// 协作加入面板内联错误提示（鉴权失败/连接失败/格式错误时展示）
+    members_join_error: Option<String>,
     /// 开始页/后台页最近文件内存缓存（避免每帧读盘与 UNC 网络路径阻塞 UI 线程）
     recent_cache: Option<Vec<HomeRecentEntry>>,
     frame_probe: Option<FrameProbe>,
@@ -2702,6 +2706,8 @@ impl SheetApp {
             error_marks: std::collections::HashSet::new(),
             cycles: Vec::new(),
             has_open_workbook: cfg!(test),
+            pending_home_join_doc: None,
+            members_join_error: None,
             recent_cache: None,
             cf_cache: None,
             frame_probe: FrameProbe::from_env(),
@@ -4903,7 +4909,7 @@ impl SheetApp {
                         self.start_host();
                     } else if let Some(addr) = self.tasks.pending_join.take() {
                         self.join_addr = addr;
-                        self.join_shared();
+                        self.join_shared_in_place();
                     } else if self
                         .wb
                         .path
@@ -5320,10 +5326,15 @@ impl SheetApp {
         !self.wb.dirty || self.shared_cell_generation == Some((self.doc_uid, self.doc_gen))
     }
 
+    /// 当前客户端是否作为活跃协作访客连入宿主（含共享盘委托访客与单文件邀请访客）
+    fn is_active_collab_guest(&self) -> bool {
+        self.net.as_ref().is_some_and(|n| !n.hosting) && !self.room_lost && self.joined_doc
+    }
+
     // The legacy room protocol acknowledges cell clocks. Other workbook edits can
     // coexist with a cell generation, including metadata handlers which don't bump it.
     pub(crate) fn block_unsynced_guest_edit(&mut self, what: &str) -> bool {
-        if self.is_delegated_collab_client() {
+        if self.is_active_collab_guest() {
             self.status = format!("协同访客暂不支持同步「{what}」，请由宿主操作或先「另存为」本地副本");
             return true;
         }
@@ -10993,26 +11004,48 @@ impl SheetApp {
         let addr = if net.hosting {
             Some(format!("{}:{}", local_ip_hint(), self.active_net_port()))
         } else {
-            self.wb
-                .path
-                .as_ref()
-                .and_then(|p| session_lock::read(p))
-                .map(|i| i.host)
+            // 优先取当前标签页活动连接自身的宿主地址，避免多标签切换后误用全局 join_addr
+            let from_net = net
+                .addr
+                .split(',')
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+                .map(str::to_string);
+            from_net
+                .or_else(|| {
+                    self.wb
+                        .path
+                        .as_ref()
+                        .and_then(|p| session_lock::read(p))
+                        .map(|i| i.host)
+                })
                 .or_else(|| {
                     let a = self.join_addr.trim();
                     (!a.is_empty()).then(|| a.to_string())
                 })
         };
-        let secret = if net.hosting {
+        let implicit_open_pw = self.workbook_open_password_secret();
+        let raw_secret = if net.hosting {
             if !net.share_secret.is_empty() {
                 net.share_secret.clone()
             } else if !net.lock_secret.is_empty() {
                 net.lock_secret.clone()
             } else {
-                self.effective_collab_secret()
+                self.room_password.trim().to_string()
             }
+        } else if !net.share_secret.is_empty() {
+            net.share_secret.clone()
         } else {
             self.room_password.trim().to_string()
+        };
+        // 绝不把按文件打开密码固定派生的隐式哈希放进可转发邀请链接
+        let secret = if !implicit_open_pw.is_empty()
+            && raw_secret == implicit_open_pw
+            && self.room_password.trim() != implicit_open_pw
+        {
+            String::new()
+        } else {
+            raw_secret
         };
         (addr, secret)
     }
@@ -11082,12 +11115,20 @@ impl SheetApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         let mut folder_opts_open = ctx.data(|d| d.get_temp::<bool>(folder_opts_id).unwrap_or(false));
-        let join_err_id = egui::Id::new("members_join_err");
-        let join_err = ctx.data(|d| d.get_temp::<String>(join_err_id)).unwrap_or_default();
+        let join_err = self.members_join_error.clone().unwrap_or_default();
         let mut clear_join_err = false;
+        let mut do_cancel_home_join = false;
 
         let from_home_join_only = self.show_start || !self.has_open_workbook;
-        let win_title = if !connected && from_home_join_only {
+        let home_joining = from_home_join_only
+            && self
+                .pending_home_join_doc
+                .is_some_and(|(uid, _)| uid == self.doc_uid)
+            && self.net.is_some()
+            && !hosting
+            && !self.joined_doc;
+        let show_home_join_card = from_home_join_only && (!connected || home_joining);
+        let win_title = if show_home_join_card {
             "加入局域网协作"
         } else {
             "共享与局域网协作"
@@ -11100,7 +11141,7 @@ impl SheetApp {
             .show(ctx, |ui| {
                 let pal = theme::palette();
 
-                if !connected && from_home_join_only {
+                if show_home_join_card {
                     // 首页入口：不新建空白工作簿，直接展示精简的「加入局域网协作」卡片
                     egui::Frame::NONE
                         .fill(pal.accent_tint)
@@ -11131,34 +11172,49 @@ impl SheetApp {
                             );
                             ui.add_space(8.0);
                             let w = ui.available_width().max(200.0);
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(w, 34.0),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    let r = ui_kit::text_input(
-                                        ui,
-                                        &mut self.join_addr,
-                                        "粘贴邀请消息 / cellan:// 邀请码 / IP:端口",
-                                    );
-                                    if r.changed() {
-                                        clear_join_err = true;
-                                    }
-                                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                                        do_join = true;
-                                    }
-                                },
-                            );
+                            ui.add_enabled_ui(!home_joining, |ui| {
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(w, 34.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        let r = ui_kit::text_input(
+                                            ui,
+                                            &mut self.join_addr,
+                                            "粘贴邀请消息 / cellan:// 邀请码 / IP:端口",
+                                        );
+                                        if r.changed() {
+                                            clear_join_err = true;
+                                        }
+                                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                            do_join = true;
+                                        }
+                                    },
+                                );
+                            });
                             ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                if ui_kit::primary_button(ui, "粘贴并加入").clicked() {
-                                    do_paste_join = true;
-                                }
-                                ui.add_enabled_ui(!self.join_addr.trim().is_empty(), |ui| {
-                                    if ui_kit::secondary_button(ui, "加入").clicked() {
-                                        do_join = true;
+                            if home_joining {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("正在连接并验证口令…")
+                                            .size(11.5)
+                                            .color(pal.accent),
+                                    );
+                                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                                        do_cancel_home_join = true;
                                     }
                                 });
-                            });
+                            } else {
+                                ui.horizontal(|ui| {
+                                    if ui_kit::primary_button(ui, "粘贴并加入").clicked() {
+                                        do_paste_join = true;
+                                    }
+                                    ui.add_enabled_ui(!self.join_addr.trim().is_empty(), |ui| {
+                                        if ui_kit::secondary_button(ui, "加入").clicked() {
+                                            do_join = true;
+                                        }
+                                    });
+                                });
+                            }
                             if !join_err.is_empty() {
                                 ui.add_space(6.0);
                                 ui.label(
@@ -11685,7 +11741,12 @@ impl SheetApp {
             }
         }
         if clear_join_err || !open || do_host {
-            ctx.data_mut(|d| d.remove::<String>(join_err_id));
+            self.members_join_error = None;
+        }
+        if do_cancel_home_join {
+            self.leave_session();
+            self.revert_pending_home_join(None);
+            self.status = "已取消加入协作".into();
         }
         if do_host {
             self.start_host();
@@ -11698,22 +11759,23 @@ impl SheetApp {
             if clip.trim().is_empty() {
                 let msg = "剪贴板为空，请先复制其他用户发来的邀请消息或邀请码".to_string();
                 self.status = msg.clone();
-                ctx.data_mut(|d| d.insert_temp(join_err_id, msg));
+                self.members_join_error = Some(msg);
             } else {
                 self.join_addr = clip;
                 do_join = true;
             }
         }
         if !open {
+            if home_joining {
+                self.leave_session();
+                self.revert_pending_home_join(None);
+            }
             self.members_open = false;
         }
         if do_join {
             self.join_shared();
-            if self.net.is_none() {
-                let msg = self.status.clone();
-                ctx.data_mut(|d| d.insert_temp(join_err_id, msg));
-            } else {
-                ctx.data_mut(|d| d.remove::<String>(join_err_id));
+            if self.net.is_none() && self.members_join_error.is_none() {
+                self.members_join_error = Some(self.status.clone());
             }
         }
         if do_leave {
@@ -43972,10 +44034,7 @@ impl SheetApp {
             .unwrap_or_default()
     }
 
-    fn effective_collab_secret(&self) -> String {
-        if !self.room_password.trim().is_empty() {
-            return self.room_password.trim().to_string();
-        }
+    fn workbook_open_password_secret(&self) -> String {
         if let Some(enc) = self.wb.encryption.as_ref().or(self.wb.source_encryption.as_ref()) {
             use sha2::{Digest, Sha256};
             let mut h = Sha256::new();
@@ -43984,6 +44043,13 @@ impl SheetApp {
             return hex::encode(h.finalize());
         }
         String::new()
+    }
+
+    fn effective_collab_secret(&self) -> String {
+        if !self.room_password.trim().is_empty() {
+            return self.room_password.trim().to_string();
+        }
+        self.workbook_open_password_secret()
     }
 
     /// 切换标签、关闭标签或打开新工作簿时静默释放当前活动会话，但不关闭后续自动协作开关
@@ -44343,16 +44409,18 @@ impl SheetApp {
         }
 
         let site = rand_site();
-        // 设了房间口令（或工作簿有打开密码）就用它；
-        // 手动点「共享当前文件」且未设口令时自动生成 12 位清晰随机邀请码（本地单文件/未保存空白表均可直接一键共享）；
-        // 共享盘自动协作则生成 256 位随机密钥写入文件旁占用卡。
-        let typed_secret = self.effective_collab_secret();
-        let (secret, lock_secret) = if !typed_secret.is_empty() {
-            (typed_secret, String::new())
+        // 优先使用用户显式设置的房间口令；
+        // 手动点「共享当前文件」且未设口令时，无论文件是否加密，每次共享均独立生成 12 位随机邀请码（停止共享即失效，且加密文件绝不写入占用卡）；
+        // 共享盘自动协作时：加密文件按文件打开密码派生（仅已解锁原文件的用户可自动连入），普通文件生成 256 位随机密钥写入占用卡。
+        let user_room_pw = self.room_password.trim().to_string();
+        let workbook_encrypted =
+            self.wb.encryption.is_some() || self.wb.source_encryption.is_some();
+        let (secret, lock_secret) = if !user_room_pw.is_empty() {
+            (user_room_pw, String::new())
         } else if !allow_auto_join {
             match session_lock::new_invite_code() {
                 Ok(code) => {
-                    let ls = if self.wb.path.is_some() {
+                    let ls = if self.wb.path.is_some() && !workbook_encrypted {
                         code.clone()
                     } else {
                         String::new()
@@ -44367,19 +44435,24 @@ impl SheetApp {
                     return;
                 }
             }
-        } else if self.wb.path.is_none() {
-            self.status = "尚未保存的工作簿开启共享前，请先在协作面板设置房间口令".into();
-            self.members_open = true;
-            return;
         } else {
-            match session_lock::new_room_secret() {
-                Ok(s) => (s.clone(), s),
-                Err(e) => {
-                    if let Some(p) = self.wb.path.as_ref() {
-                        session_lock::release_election_for(p, &session_id);
+            let auto_open_pw = self.workbook_open_password_secret();
+            if !auto_open_pw.is_empty() {
+                (auto_open_pw, String::new())
+            } else if self.wb.path.is_none() {
+                self.status = "尚未保存的工作簿开启共享前，请先在协作面板设置房间口令".into();
+                self.members_open = true;
+                return;
+            } else {
+                match session_lock::new_room_secret() {
+                    Ok(s) => (s.clone(), s),
+                    Err(e) => {
+                        if let Some(p) = self.wb.path.as_ref() {
+                            session_lock::release_election_for(p, &session_id);
+                        }
+                        self.status = format!("开启共享失败：{e}");
+                        return;
                     }
-                    self.status = format!("开启共享失败：{e}");
-                    return;
                 }
             }
         };
@@ -47466,10 +47539,39 @@ fn elide(s: &str, max_chars: usize) -> String {
         self.deps_pending = false;
     }
 
+    fn revert_pending_home_join(&mut self, err_msg: Option<String>) {
+        if let Some(msg) = err_msg {
+            self.members_join_error = Some(msg);
+        }
+        if let Some((uid, created_new_tab)) = self.pending_home_join_doc.take() {
+            if uid == self.doc_uid {
+                if created_new_tab && self.tabs.len() > 1 {
+                    self.force_close_tab(self.active_tab);
+                    self.show_start = true;
+                    self.members_open = true;
+                } else {
+                    self.has_open_workbook = false;
+                    self.show_start = true;
+                    self.members_open = true;
+                }
+            }
+        }
+    }
+
     fn join_shared(&mut self) {
+        self.join_shared_with_mode(true);
+    }
+
+    fn join_shared_in_place(&mut self) {
+        self.join_shared_with_mode(false);
+    }
+
+    fn join_shared_with_mode(&mut self, protect_unrelated_workbook: bool) {
         let raw_input = self.join_addr.trim().to_string();
         let Some((addr, invite_secret)) = session_lock::parse_share_invite(&raw_input) else {
-            self.status = "请粘贴其他用户发来的邀请消息 / cellan:// 邀请码，或填写宿主地址（如 192.168.1.20:7878）".into();
+            let msg = "请粘贴其他用户发来的邀请消息 / cellan:// 邀请码，或填写宿主地址（如 192.168.1.20:7878）".to_string();
+            self.status = msg.clone();
+            self.members_join_error = Some(msg);
             return;
         };
         if self.editing.is_some() && !self.finish_pending_edit() {
@@ -47482,19 +47584,38 @@ fn elide(s: &str, max_chars: usize) -> String {
         let same_shared_doc = current_lock
             .as_ref()
             .is_some_and(|info| info.matches_addr(&addr));
+        let reconnecting_guest =
+            !is_invite_link && !self.show_start && self.net.as_ref().is_some_and(|n| !n.hosting);
         let current_is_empty_blank = !self.has_open_workbook
             || (self.wb.path.is_none()
                 && !self.wb.dirty
                 && self.net.is_none()
                 && self.wb.sheets.iter().all(|s| s.used_bounds().is_none()));
+        let mut pending_home_join: Option<(u64, bool)> = None;
         if !self.has_open_workbook {
             let typed_pw = self.room_password.clone();
             self.new_document();
             self.room_password = typed_pw;
-        } else if (is_invite_link || self.show_start) && !same_shared_doc && !current_is_empty_blank {
+            // 鉴权（Welcome）完成前停留在首页与加入面板，避免口令错误或连接失败后把用户丢在空白表
+            self.has_open_workbook = false;
+            self.show_start = true;
+            pending_home_join = Some((self.doc_uid, false));
+        } else if protect_unrelated_workbook
+            && !same_shared_doc
+            && !current_is_empty_blank
+            && !reconnecting_guest
+        {
+            // 无论输入 cellan:// 邀请码还是普通 IP:端口，只要当前标签是无关工作簿就开新标签，绝不覆盖原表
             let typed_pw = self.room_password.clone();
             self.open_in_new_tab(PathBuf::new());
             self.room_password = typed_pw;
+            if started_from_home {
+                self.show_start = true;
+                pending_home_join = Some((self.doc_uid, true));
+            }
+        } else if started_from_home {
+            self.show_start = true;
+            pending_home_join = Some((self.doc_uid, false));
         } else {
             self.show_start = false;
             self.has_open_workbook = true;
@@ -47520,9 +47641,8 @@ fn elide(s: &str, max_chars: usize) -> String {
             base_hash,
         ) {
             Ok(n) => {
-                if started_from_home {
-                    self.members_open = false;
-                }
+                self.members_join_error = None;
+                self.pending_home_join_doc = pending_home_join;
                 self.shared_client_source = self.wb.path.clone().filter(|_| {
                     lock.as_ref().is_some_and(|info| info.matches_addr(&n.addr))
                 }).map(|path| (self.doc_uid, path));
@@ -47541,7 +47661,12 @@ fn elide(s: &str, max_chars: usize) -> String {
                 self.undo.set_site(site);
                 self.status = format!("正在后台连接 {addr} …");
             }
-            Err(e) => self.status = format!("连接失败: {e}"),
+            Err(e) => {
+                let msg = format!("连接失败: {e}");
+                self.status = msg.clone();
+                self.pending_home_join_doc = pending_home_join;
+                self.revert_pending_home_join(Some(msg));
+            }
         }
     }
 
@@ -47590,6 +47715,7 @@ fn elide(s: &str, max_chars: usize) -> String {
         for e in events {
             match e {
                 net::NetEvent::CaptureCellShiftOverlay(reply) => {
+                    self.wb.calc_manual |= self.manual_calc;
                     let _ = reply.send(sheetcore::cell_shift_patch::CellShiftOverlay::capture(&self.wb));
                 }
                 net::NetEvent::CellShiftOverlay { overlay, seq } => {
@@ -47825,15 +47951,46 @@ fn elide(s: &str, max_chars: usize) -> String {
                     }
                 }
                 crate::net::NetEvent::Styles { site, items, snapshot } => {
-                    let count = items.len();
-                    let first_sheet = items.first().map(|(sh, _, _, _)| *sh);
+                    let hosting = self.net.as_ref().is_some_and(|n| n.hosting);
+                    let mut applied_count = 0usize;
+                    let mut first_sheet: Option<usize> = None;
+                    let mut revert_by_sheet: std::collections::BTreeMap<
+                        usize,
+                        Vec<(u32, u32, sheetcore::style::CellStyle)>,
+                    > = std::collections::BTreeMap::new();
                     let mut intern_cache: std::collections::HashMap<
                         u64,
                         Vec<(sheetcore::style::CellStyle, u16)>,
                     > = std::collections::HashMap::new();
-                    for (sheet, row, col, st) in items {
+                    for (sheet, row, col, mut st) in items {
                         if sheet >= self.wb.sheets.len() {
                             continue;
+                        }
+                        if hosting && !snapshot {
+                            if let Some(p) = self.wb.sheets[sheet]
+                                .protection
+                                .as_ref()
+                                .filter(|p| p.sheet)
+                            {
+                                let cur_id = self.wb.sheets[sheet].style_of(row, col);
+                                let cur_st = self.wb.styles.get(cur_id).clone();
+                                if !p.can(sheetcore::protection::ProtOp::FormatCells) {
+                                    revert_by_sheet
+                                        .entry(sheet)
+                                        .or_default()
+                                        .push((row, col, cur_st));
+                                    continue;
+                                }
+                                // 即使允许设置单元格格式，也不允许访客篡改锁定/隐藏公式标志以绕过工作表保护
+                                if st.locked != cur_st.locked || st.hidden != cur_st.hidden {
+                                    st.locked = cur_st.locked;
+                                    st.hidden = cur_st.hidden;
+                                    revert_by_sheet
+                                        .entry(sheet)
+                                        .or_default()
+                                        .push((row, col, st.clone()));
+                                }
+                            }
                         }
                         let h = sheetcore::sync::cell_style_hash(&st);
                         let bucket = intern_cache.entry(h).or_default();
@@ -47845,12 +48002,23 @@ fn elide(s: &str, max_chars: usize) -> String {
                             id
                         };
                         self.wb.sheet_mut(sheet).set_style(row, col, id);
+                        if first_sheet.is_none() {
+                            first_sheet = Some(sheet);
+                        }
+                        applied_count += 1;
                     }
-                    if !snapshot {
+                    if !revert_by_sheet.is_empty() {
+                        if let Some(net) = self.net.as_ref() {
+                            for (sheet, rev) in revert_by_sheet {
+                                net.broadcast_style(sheet, rev);
+                            }
+                        }
+                    }
+                    if !snapshot && applied_count > 0 {
                         self.tasks.last_edit = Some(std::time::Instant::now());
                         self.wb.dirty = true;
                         if let Some(sh) = first_sheet {
-                            let summary = format!("格式变更（{count} 格）");
+                            let summary = format!("格式变更（{applied_count} 格）");
                             self.audit_note_remote_bulk(site, sh, "格式变更", summary.clone());
                             self.record_remote_note_revision(
                                 site,
@@ -47860,7 +48028,9 @@ fn elide(s: &str, max_chars: usize) -> String {
                             );
                         }
                     }
-                    self.doc_gen = self.doc_gen.wrapping_add(1);
+                    if snapshot || applied_count > 0 {
+                        self.doc_gen = self.doc_gen.wrapping_add(1);
+                    }
                 }
                 crate::net::NetEvent::AxisStyles {
                     site,
@@ -47869,25 +48039,61 @@ fn elide(s: &str, max_chars: usize) -> String {
                     snapshot,
                 } => {
                     if sheet < self.wb.sheets.len() {
-                        let axis_count = patch.rows.len() + patch.cols.len();
+                        let hosting = self.net.as_ref().is_some_and(|n| n.hosting);
+                        let prot = if hosting && !snapshot {
+                            self.wb.sheets[sheet]
+                                .protection
+                                .as_ref()
+                                .filter(|p| p.sheet)
+                                .cloned()
+                        } else {
+                            None
+                        };
+                        let allow_rows = prot
+                            .as_ref()
+                            .is_none_or(|p| p.can(sheetcore::protection::ProtOp::FormatRows));
+                        let allow_cols = prot
+                            .as_ref()
+                            .is_none_or(|p| p.can(sheetcore::protection::ProtOp::FormatColumns));
+                        let mut revert_patch = sheetcore::sync::AxisStylePatch::default();
+                        let mut applied = 0usize;
                         for (r, st_opt) in patch.rows {
+                            if !allow_rows {
+                                let cur = self.wb.sheets[sheet].row_styles.get(&r).copied().unwrap_or(0);
+                                let auth = (cur != 0).then(|| self.wb.styles.get(cur).clone());
+                                revert_patch.rows.push((r, auth));
+                                continue;
+                            }
                             let id = match st_opt {
                                 Some(st) => self.wb.styles.intern(st),
                                 None => 0,
                             };
                             self.wb.sheet_mut(sheet).set_row_style(r, id);
+                            applied += 1;
                         }
                         for (c, st_opt) in patch.cols {
+                            if !allow_cols {
+                                let cur = self.wb.sheets[sheet].col_styles.get(&c).copied().unwrap_or(0);
+                                let auth = (cur != 0).then(|| self.wb.styles.get(cur).clone());
+                                revert_patch.cols.push((c, auth));
+                                continue;
+                            }
                             let id = match st_opt {
                                 Some(st) => self.wb.styles.intern(st),
                                 None => 0,
                             };
                             self.wb.sheet_mut(sheet).set_col_style(c, id);
+                            applied += 1;
                         }
-                        if !snapshot {
+                        if !revert_patch.rows.is_empty() || !revert_patch.cols.is_empty() {
+                            if let Some(net) = self.net.as_ref() {
+                                net.broadcast_axis_styles(sheet, revert_patch);
+                            }
+                        }
+                        if !snapshot && applied > 0 {
                             self.tasks.last_edit = Some(std::time::Instant::now());
                             self.wb.dirty = true;
-                            let summary = format!("整行/整列格式变更（{axis_count} 项）");
+                            let summary = format!("整行/整列格式变更（{applied} 项）");
                             self.audit_note_remote_bulk(site, sheet, "格式变更", summary.clone());
                             self.record_remote_note_revision(
                                 site,
@@ -47896,29 +48102,54 @@ fn elide(s: &str, max_chars: usize) -> String {
                                 summary,
                             );
                         }
-                        self.doc_gen = self.doc_gen.wrapping_add(1);
+                        if snapshot || applied > 0 {
+                            self.doc_gen = self.doc_gen.wrapping_add(1);
+                        }
                     }
                 }
                 crate::net::NetEvent::Merge { site, sheet, rect, on } => {
                     if sheet < self.wb.sheets.len() {
-                        let sh = self.wb.sheet_mut(sheet);
-                        if on {
-                            sh.merge_range(rect.0, rect.1, rect.2, rect.3);
+                        let hosting = self.net.as_ref().is_some_and(|n| n.hosting);
+                        let blocked = hosting
+                            && self.wb.sheets[sheet]
+                                .protection
+                                .as_ref()
+                                .is_some_and(|p| {
+                                    p.sheet
+                                        && (!p.can(sheetcore::protection::ProtOp::FormatCells)
+                                            || Self::rect_has_protected_locked_cell(
+                                                &self.wb,
+                                                &self.wb.sheets[sheet],
+                                                rect,
+                                            ))
+                                });
+                        if blocked {
+                            if let Some(net) = self.net.as_ref() {
+                                let cur_merged = self.wb.sheets[sheet].merges.contains(&rect);
+                                if cur_merged != on {
+                                    net.broadcast_merge(sheet, rect, cur_merged);
+                                }
+                            }
                         } else {
-                            sh.unmerge_range(rect.0, rect.1, rect.2, rect.3);
+                            let sh = self.wb.sheet_mut(sheet);
+                            if on {
+                                sh.merge_range(rect.0, rect.1, rect.2, rect.3);
+                            } else {
+                                sh.unmerge_range(rect.0, rect.1, rect.2, rect.3);
+                            }
+                            self.tasks.last_edit = Some(std::time::Instant::now());
+                            self.wb.dirty = true;
+                            self.audit_note_merge(Some(site), sheet, rect);
+                            let note = format!(
+                                "{} {}:{}{}",
+                                if on { "合并" } else { "取消合并" },
+                                cell_name(rect.0, rect.1),
+                                sheetcore::model::col_label(rect.3),
+                                rect.2 + 1
+                            );
+                            self.record_remote_note_revision(site, "远端合并变更", sheet, note);
+                            self.doc_gen = self.doc_gen.wrapping_add(1);
                         }
-                        self.tasks.last_edit = Some(std::time::Instant::now());
-                        self.wb.dirty = true;
-                        self.audit_note_merge(Some(site), sheet, rect);
-                        let note = format!(
-                            "{} {}:{}{}",
-                            if on { "合并" } else { "取消合并" },
-                            cell_name(rect.0, rect.1),
-                            sheetcore::model::col_label(rect.3),
-                            rect.2 + 1
-                        );
-                        self.record_remote_note_revision(site, "远端合并变更", sheet, note);
-                        self.doc_gen = self.doc_gen.wrapping_add(1);
                     }
                 }
                 crate::net::NetEvent::LockDeny { holder, holder_name, sheet, row, col } => {
@@ -48044,6 +48275,16 @@ fn elide(s: &str, max_chars: usize) -> String {
                     self.status = "已连接".into();
                 }
                 net::NetEvent::Welcome { peers, delta_sync, clock } => {
+                    if self
+                        .pending_home_join_doc
+                        .is_some_and(|(uid, _)| uid == self.doc_uid)
+                    {
+                        self.pending_home_join_doc = None;
+                        self.has_open_workbook = true;
+                        self.show_start = false;
+                        self.members_open = false;
+                    }
+                    self.members_join_error = None;
                     let was_in_snapshot = self.in_snapshot;
                     let prev_coord = self.current_outbox_coord();
                     let new_room = self
@@ -48175,6 +48416,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                         };
                         if applied {
                             overlay_applied = true;
+                            self.manual_calc = self.wb.calc_manual;
                             if adopt_host_sheets {
                                 let target_idx = if self.sheet_idx < self.wb.sheets.len()
                                     && !self.wb.sheets[self.sheet_idx].hidden
@@ -48261,6 +48503,16 @@ fn elide(s: &str, max_chars: usize) -> String {
                             self.deps = sheetcore::formula::deps::Deps::empty().into();
                             self.deps_built = true;
                             self.bg_deps_rx = None;
+                        } else if self.manual_calc || self.wb.calc_manual {
+                            // 宿主处于手动计算模式：保留快照中宿主已缓存的公式结果，严禁入房私自重算导致房主与访客金额不一致
+                            if total_cells <= 1_200 && total_formulas <= 600 {
+                                self.deps = sheetcore::formula::deps::Deps::build(&self.wb).into();
+                                self.deps_built = true;
+                                self.bg_deps_rx = None;
+                            } else {
+                                self.deps_built = false;
+                                self.ensure_deps_ready_or_bg();
+                            }
                         } else if total_cells <= 1_200 && total_formulas <= 600 {
                             sheetcore::formula::recalc_all(&mut self.wb);
                             self.deps = sheetcore::formula::deps::Deps::build_after_recalc(&self.wb).into();
@@ -48408,12 +48660,28 @@ fn elide(s: &str, max_chars: usize) -> String {
                     let mut touched: Vec<(usize, u32, u32)> = Vec::new();
                     let mut applied_ops: Vec<sheetcore::sync::Op> = Vec::new();
                     let mut before_ops: Vec<Option<sheetcore::model::Cell>> = Vec::new();
+                    let mut rejected_protected: std::collections::BTreeMap<(usize, u32, u32), u64> =
+                        std::collections::BTreeMap::new();
                     let want_rev = !is_snapshot && self.wb.path.is_some();
                     let mut group_key: Option<(u32, usize)> = None;
                     let mut group_sampled = 0usize;
-                    if let Some(peer) = self.peer.as_mut() {
-                        for op in ops {
-                            let key = (op.sheet, op.row, op.col);
+                    let mut ops_iter = ops.into_iter();
+                    while let Some(op) = ops_iter.next() {
+                        let key = (op.sheet, op.row, op.col);
+                        if hosting
+                            && !is_snapshot
+                            && op.sheet < self.wb.sheets.len()
+                            && self.wb.sheets[op.sheet]
+                                .protection
+                                .as_ref()
+                                .is_some_and(|p| p.sheet)
+                            && self.cell_locked_on(op.sheet, op.row, op.col)
+                        {
+                            let entry = rejected_protected.entry(key).or_insert(0);
+                            *entry = (*entry).max(op.ts);
+                            continue;
+                        }
+                        if let Some(peer) = self.peer.as_mut() {
                             if is_snapshot {
                                 if peer.apply(op) {
                                     touched.push(key);
@@ -48455,6 +48723,31 @@ fn elide(s: &str, max_chars: usize) -> String {
                             }
                         }
                     }
+                    if !rejected_protected.is_empty() {
+                        let mut revert_ops = Vec::with_capacity(rejected_protected.len());
+                        if let Some(peer) = self.peer.as_mut() {
+                            for ((sh, r, c), bad_ts) in rejected_protected {
+                                peer.clock = peer.clock.max(bad_ts);
+                                let auth_cell = self
+                                    .wb
+                                    .sheets
+                                    .get(sh)
+                                    .and_then(|s| s.get(r, c))
+                                    .map(|cell| cell.into_owned())
+                                    .unwrap_or_default();
+                                revert_ops.push(peer.local_set(sh, r, c, &auth_cell));
+                            }
+                        }
+                        if !revert_ops.is_empty() {
+                            if let Some(net) = self.net.as_ref() {
+                                net.broadcast_ops(revert_ops.clone());
+                            }
+                            self.status = format!(
+                                "已拦截访客对受保护锁定单元格的 {} 处修改并通知回滚",
+                                revert_ops.len()
+                            );
+                        }
+                    }
                     if is_snapshot {
                         // 分片接收期间只累计到副本表，等 SnapshotDone 一次性落盘重算；
                         // 若单测直接注入无 Welcome 的单包快照（!in_snapshot），则立即套用。
@@ -48462,8 +48755,12 @@ fn elide(s: &str, max_chars: usize) -> String {
                             if let Some(peer) = self.peer.as_ref() {
                                 peer.apply_all_to_workbook(&mut self.wb);
                             }
-                            sheetcore::formula::recalc_all(&mut self.wb);
-                            self.deps = sheetcore::formula::deps::Deps::build_after_recalc(&self.wb).into();
+                            if self.manual_calc || self.wb.calc_manual {
+                                self.deps = sheetcore::formula::deps::Deps::build(&self.wb).into();
+                            } else {
+                                sheetcore::formula::recalc_all(&mut self.wb);
+                                self.deps = sheetcore::formula::deps::Deps::build_after_recalc(&self.wb).into();
+                            }
                             self.doc_gen = self.doc_gen.wrapping_add(1);
                         }
                     } else if !touched.is_empty() {
@@ -48523,9 +48820,21 @@ fn elide(s: &str, max_chars: usize) -> String {
                         self.reset_struct_history();
                         self.shift_intro.baseline_struct_rev = 0;
                         self.shift_intro.overlay = None;
-                        self.status = format!(
-                            "{msg}（对端防火墙可能拦截了连接；已通知对方一键放行，后台将自动重连）"
-                        );
+                        if self
+                            .pending_home_join_doc
+                            .is_some_and(|(uid, _)| uid == self.doc_uid)
+                        {
+                            let err_msg = format!("连接失败：{msg}");
+                            self.status = err_msg.clone();
+                            self.revert_pending_home_join(Some(err_msg));
+                        } else {
+                            self.status = format!(
+                                "{msg}（对端防火墙可能拦截了连接；已通知对方一键放行，后台将自动重连）"
+                            );
+                            if self.members_open {
+                                self.members_join_error = Some(format!("连接失败：{msg}"));
+                            }
+                        }
                     } else {
                         self.room_lost = true;
                         self.set_notice(NoticeBanner {
@@ -48564,6 +48873,9 @@ fn elide(s: &str, max_chars: usize) -> String {
                     self.reset_struct_history();
                     self.shift_intro.baseline_struct_rev = 0;
                     self.shift_intro.overlay = None;
+                    let err_msg = format!("加入失败：{reason}");
+                    self.status = err_msg.clone();
+                    self.revert_pending_home_join(Some(err_msg));
                 }
                 net::NetEvent::SaveRequested { .. } => {
                     if self.net.as_ref().is_some_and(|n| n.hosting) && self.wb.path.is_some() {
