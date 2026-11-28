@@ -2738,3 +2738,36 @@ fn local_single_file_share_preserves_non_default_sheets_merges_layout_and_stays_
     guest.leave_session();
     host.leave_session();
 }
+
+#[test]
+fn cold_start_without_file_enters_home_without_creating_blank_workbook() {
+    let env = crate::test_env::TestEnv::new("cold-start-home");
+
+    // 1. 普通冷启动（无传入文件、无更新重启恢复会话）：直接进入首页且不创建空白工作簿
+    let mut cold = app();
+    cold.has_open_workbook = false;
+    cold.show_start = false;
+    cold.apply_cold_start_mode(None, false, false);
+    assert!(cold.show_start, "cold start without initial file must show Home page");
+    assert!(!cold.has_open_workbook, "cold start without initial file must not create blank workbook");
+
+    // 2. 更新重启恢复已有标签页后，不得被首页遮挡
+    let saved = env.path("已打开报表.xlsx");
+    sheetcore::xlsx::save_atomic(&saved, &book(7.0)).unwrap();
+    let sess_path = crate::debug_flags::app_dir().join("restart-session.txt");
+    std::fs::create_dir_all(sess_path.parent().unwrap()).unwrap();
+    std::fs::write(&sess_path, format!("active=0\ntab={}\n", saved.display())).unwrap();
+    let mut restored = app();
+    restored.has_open_workbook = false;
+    restored.show_start = false;
+    assert!(restored.restore_restart_session());
+    restored.apply_cold_start_mode(None, false, false);
+    assert!(restored.has_open_workbook && !restored.show_start, "restored session must stay on workbook");
+
+    // 3. CLI --host 无文件启动时应进入空白工作簿以承载共享
+    let mut cli_host = app();
+    cli_host.has_open_workbook = false;
+    cli_host.show_start = false;
+    cli_host.apply_cold_start_mode(None, true, false);
+    assert!(cli_host.has_open_workbook && !cli_host.show_start);
+}

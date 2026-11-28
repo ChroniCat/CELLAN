@@ -2701,7 +2701,7 @@ impl SheetApp {
             proof_only_sel: false,
             error_marks: std::collections::HashSet::new(),
             cycles: Vec::new(),
-            has_open_workbook: true,
+            has_open_workbook: cfg!(test),
             recent_cache: None,
             cf_cache: None,
             frame_probe: FrameProbe::from_env(),
@@ -3055,46 +3055,59 @@ impl SheetApp {
                     app.about_open = true;
                 }
                 "format" => {
+                    app.has_open_workbook = true;
                     app.show_start = false;
                     app.open_format_dialog();
                 }
                 "format_border" => {
+                    app.has_open_workbook = true;
                     app.show_start = false;
                     app.open_format_dialog();
                     app.fmt_tab = 3;
                 }
                 "find" => {
+                    app.has_open_workbook = true;
+                    app.show_start = false;
                     app.find.open = true;
                     app.find.tab = 1;
                 }
                 "palette" => {
+                    app.has_open_workbook = true;
+                    app.show_start = false;
                     app.palette_open = true;
                 }
                 "members" => {
                     app.members_open = true;
                 }
                 "close_confirm" => {
+                    app.has_open_workbook = true;
+                    app.show_start = false;
                     app.resume_exit_after_close_choice = true;
                     app.tab_close_confirm = Some(app.doc_uid);
                 }
                 "print" => {
+                    app.has_open_workbook = true;
                     app.show_start = false;
                     app.print_preview = true;
                 }
                 "filemenu" => {
+                    app.has_open_workbook = true;
                     app.show_start = false;
                     app.file_menu_open = true;
                 }
                 "ai" => {
+                    app.has_open_workbook = true;
                     app.show_start = false;
                     app.ai.open = true;
                 }
                 "pivot_wizard" => {
+                    app.has_open_workbook = true;
                     app.show_start = false;
                     app.seed_pivot_demo_data();
                     app.open_pivot_create_wizard(None);
                 }
                 "pivot_demo" => {
+                    app.has_open_workbook = true;
                     app.show_start = false;
                     app.seed_pivot_demo_workbook();
                 }
@@ -3102,6 +3115,31 @@ impl SheetApp {
             }
         }
         app
+    }
+
+    /// 决定无参/带参冷启动后的首页与工作簿状态：
+    /// - 已有恢复会话、命令行传入文件或调试开关打开工作簿视图时保持工作簿态；
+    /// - `--host` / 打印预览无文件启动时进入空白工作簿；
+    /// - 其余普通冷启动直接进入首页，不新建空白「未命名」文件。
+    fn apply_cold_start_mode(
+        &mut self,
+        initial: Option<&std::path::Path>,
+        auto_host: bool,
+        auto_join: bool,
+    ) {
+        if self.has_open_workbook {
+            return;
+        }
+        if self.print_preview || auto_host {
+            self.has_open_workbook = true;
+            self.show_start = false;
+        } else if initial.is_none() && !auto_join {
+            self.show_start = true;
+            self.has_open_workbook = false;
+        } else {
+            self.show_start = initial.is_none();
+            self.has_open_workbook = initial.is_some();
+        }
     }
 
     fn open(&mut self) {
@@ -53572,10 +53610,7 @@ fn run_app(
                 win_chrome::install_snap_layouts(cc);
                 app.grid_paste = Some(grid_paste);
                 app.open_requests = open_requests.borrow_mut().take();
-                if !app.has_open_workbook {
-                    app.show_start = initial.is_none();
-                    app.has_open_workbook = initial.is_some();
-                }
+                app.apply_cold_start_mode(initial.as_deref(), auto_host, auto_join.is_some());
                 if std::env::var("SC_SHOW_HOME").is_ok() {
                     app.wb = templates::build(0);
                     app.deps = sheetcore::formula::deps::Deps::build(&app.wb).into();
