@@ -48,7 +48,9 @@ impl SheetApp {
         // 内部剪贴板：matrix 是要粘贴的格子，coords 记录每格在源表里的绝对坐标。
         // 外部文本没有源坐标，公式只能按原文粘贴（不偏移）。
         // 关键：内部 Clip 不能遮盖后复制到系统剪贴板的新内容——与普通粘贴同一判定。
-        let internal = self.internal_clip_for(ext_text.as_deref(), true);
+        let use_internal = self.internal_clip_for(ext_text.as_deref(), true).is_some();
+        if use_internal && !self.refresh_cut_sheet() { return; }
+        let internal = self.clip.as_ref().filter(|_| use_internal);
         if self.ps_kind == 5 {
             let Some(clip) = internal else { self.status = "外部剪贴板不含源列宽信息".into(); return };
             let (first_row, first_col, last_row, last_col) = clip.rect;
@@ -344,6 +346,7 @@ impl SheetApp {
         let carry_cf = coords.is_some() && matches!(self.ps_kind,0|3|4)
             && self.clip_cf.touches(&self.wb.sheet(si_cur).cf,c0,(base_rows,base_cols),(rows,cols),at,self.ps_transpose,mask.as_deref());
         if !self.can_paste_rules(carry_cf) { return; }
+        let room_original = self.room_paste_original(carry_cf);
         let cf_before = carry_cf.then(|| self.wb.sheet(si_cur).clone());
         let before_dv = (self.ps_kind == 9).then(|| self.wb.sheet(si_cur).dv.clone());
         // 预先快照源批注、线程批注与源数据验证规则，防止源区与目标区重叠时读到刚被覆写的新值
@@ -706,6 +709,10 @@ impl SheetApp {
         } else {
             if let Some(before) = cf_before {
                 self.clip_cf.paste(self.wb.sheet_mut(si_cur),c0,(base_rows,base_cols),(rows,cols),at,self.ps_transpose,mask.as_deref());
+                if let Some(original) = room_original {
+                    self.submit_room_paste(original, false, false);
+                    return;
+                }
                 self.commit_cow_batch_tx("选择性粘贴",si_cur,&before,(si_cur,r0,c0),sheetcore::tx::RecalcScope::None,true);
             } else { self.txn_end("选择性粘贴", txn); }
         }

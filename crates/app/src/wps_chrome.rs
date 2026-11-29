@@ -1282,6 +1282,7 @@ impl SheetApp {
         let mut do_switch: Option<usize> = None;
         let mut do_close: Option<usize> = None;
         let mut do_move: Option<(usize, usize)> = None;
+        let mut tear_out = None;
         let mut new_tab = false;
 
         egui::TopBottomPanel::top("titlebar")
@@ -1442,7 +1443,7 @@ impl SheetApp {
                         d.get_temp::<DocTabAnimState>(doc_anim_id).unwrap_or_default()
                     });
                     anim.springs.retain(|uid, _| tab_metas.iter().any(|(u, ..)| u == uid));
-                    let can_drag = vis_items.len() > 1;
+                    let can_drag = !vis_items.is_empty();
                     let (pointer_pos, press_origin, primary_down, esc_pressed) = ctx.input(|i| {
                         (
                             i.pointer.interact_pos(),
@@ -1517,6 +1518,9 @@ impl SheetApp {
                                 }
                                 anim.dragged_uid = None;
                             } else if !primary_down || drag_stopped || !can_drag {
+                                if pointer_pos.is_some_and(|p| p.y > rect.bottom() + 22. || p.y < rect.top() - 16.) {
+                                    tear_out = Some(drag_uid);
+                                }
                                 anim.dragged_uid = None;
                             } else {
                                 ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -1958,6 +1962,7 @@ impl SheetApp {
                 }
             });
 
+        if let Some(uid) = tear_out { self.open_workbook_window(uid); }
         if let Some((from, to)) = do_move {
             self.move_tab(from, to);
         }

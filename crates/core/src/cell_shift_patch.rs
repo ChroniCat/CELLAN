@@ -1,4 +1,6 @@
 //! Portable compare-and-swap history for a partial row or column shift in a room.
+mod conditional_paste;
+pub use conditional_paste::ConditionalPastePatch;
 mod merge_history;
 mod overlay;
 use merge_history::MergeHistory;
@@ -124,6 +126,10 @@ pub struct ShiftCell {
 }
 
 impl ShiftCell {
+    pub fn changes_style(&self) -> bool {
+        self.before_style != self.after_style || self.before_extras != self.after_extras
+    }
+
     /// Restore an explicit format, including theme/pattern/quotePrefix, for a winning cell write.
     pub fn apply_style(&self, wb: &mut Workbook, forward: bool) {
         let Some(sh) = wb.sheets.get_mut(self.sheet) else {

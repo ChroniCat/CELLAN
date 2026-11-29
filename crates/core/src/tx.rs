@@ -391,6 +391,7 @@ pub enum SheetTabChange {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum TxPatch {
+    ConditionalPaste(crate::cell_shift_patch::ConditionalPastePatch),
     CellShift(CellShiftPatch),
     AxisPermute(AxisPermutePatch),
     DefinedNames(DefinedNamesPatch),
@@ -501,6 +502,7 @@ impl TxPatch {
             Self::CellShift(p) => p.target_sheet(),
             Self::DefinedNames(p) => p.target_sheet(),
             Self::AxisPermute(p) => p.target_sheet(),
+            Self::ConditionalPaste(p) => p.target_sheet(),
         }
     }
 
@@ -509,6 +511,7 @@ impl TxPatch {
             Self::CellShift(p) => p.referenced_sheets(),
             Self::DefinedNames(p) => p.referenced_sheets(),
             Self::AxisPermute(p) => p.referenced_sheets(),
+            Self::ConditionalPaste(p) => p.referenced_sheets(),
         }
     }
 
@@ -517,6 +520,7 @@ impl TxPatch {
             Self::CellShift(p) => p.wire_valid(),
             Self::DefinedNames(p) => p.wire_valid(),
             Self::AxisPermute(p) => p.wire_valid(),
+            Self::ConditionalPaste(p) => p.wire_valid(),
         }
     }
 
@@ -525,6 +529,7 @@ impl TxPatch {
             Self::CellShift(p) => p.can_install(wb),
             Self::DefinedNames(p) => p.can_install(wb),
             Self::AxisPermute(p) => p.can_install(wb),
+            Self::ConditionalPaste(p) => p.can_install(wb),
         }
     }
 
@@ -533,6 +538,7 @@ impl TxPatch {
             Self::CellShift(p) => p.canonical_forward(wb).map(Self::CellShift),
             Self::DefinedNames(p) => p.canonical_forward(wb).map(Self::DefinedNames),
             Self::AxisPermute(p) => p.canonical_forward(wb).map(Self::AxisPermute),
+            Self::ConditionalPaste(p) => p.canonical_forward(wb).map(Self::ConditionalPaste),
         }
     }
 
@@ -541,6 +547,7 @@ impl TxPatch {
             Self::CellShift(p) => p.matches(wb, forward),
             Self::DefinedNames(p) => p.matches(wb, forward),
             Self::AxisPermute(p) => p.matches(wb, forward),
+            Self::ConditionalPaste(p) => p.matches(wb, forward),
         }
     }
 
@@ -549,6 +556,7 @@ impl TxPatch {
             Self::CellShift(p) => p.matches_replica(wb, forward),
             Self::DefinedNames(p) => p.matches_replica(wb, forward),
             Self::AxisPermute(p) => p.matches_replica(wb, forward),
+            Self::ConditionalPaste(p) => p.matches_replica(wb, forward),
         }
     }
 
@@ -557,6 +565,7 @@ impl TxPatch {
             Self::CellShift(p) => p.apply(wb, forward),
             Self::DefinedNames(p) => p.apply(wb, forward),
             Self::AxisPermute(p) => p.apply(wb, forward),
+            Self::ConditionalPaste(p) => p.apply(wb, forward),
         }
     }
 
@@ -565,6 +574,7 @@ impl TxPatch {
             Self::CellShift(p) => p.apply_committed(wb, forward),
             Self::DefinedNames(p) => p.apply_committed(wb, forward),
             Self::AxisPermute(p) => p.apply_committed(wb, forward),
+            Self::ConditionalPaste(p) => p.apply_committed(wb, forward),
         }
     }
 
@@ -579,6 +589,7 @@ impl TxPatch {
             }
             Self::DefinedNames(p) => p.label(),
             Self::AxisPermute(p) => p.label(),
+            Self::ConditionalPaste(p) => p.label(),
         }
     }
 
@@ -587,6 +598,7 @@ impl TxPatch {
             Self::CellShift(p) => p.is_empty(),
             Self::DefinedNames(p) => p.is_empty(),
             Self::AxisPermute(p) => p.is_empty(),
+            Self::ConditionalPaste(p) => p.is_empty(),
         }
     }
 }
@@ -596,6 +608,7 @@ impl TxPatch {
 /// in both undo and redo directions.
 #[derive(Clone, Debug)]
 pub struct CellRichDelta {
+    pub sheet: usize,
     pub row: u32,
     pub col: u32,
     pub before_cell: Cell,
@@ -1607,6 +1620,7 @@ impl WorkbookTx {
                         .map(|c| c.into_owned())
                         .unwrap_or_default();
                     rich.push(CellRichDelta {
+                        sheet: sheet_idx,
                         row: pos.0,
                         col: pos.1,
                         before_cell,

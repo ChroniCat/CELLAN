@@ -801,9 +801,32 @@ impl SheetApp {
     }
 
     pub(crate) fn copy_selection_as_picture(&mut self, _ctx: &egui::Context) {
+        if let Some(i) = self.chart_sel {
+            self.copy_chart_as_picture(i);
+            return;
+        }
         let rect = self.sel_rect();
         let (w, h, rgba) = self.render_range_to_rgba(self.sheet_idx, rect);
         let png = encode_rgba_png(w, h, &rgba);
+        self.set_picture_clipboard(w, h, rgba, png, "选区");
+    }
+
+    pub(crate) fn copy_chart_as_picture(&mut self, i: usize) {
+        let sh = self.wb.sheet(self.sheet_idx);
+        let Some(ch) = sh.charts.get(i) else { return };
+        let (r1,c1,r2,c2) = ch.anchor;
+        let w = ((sh.cols.pos(c2) - sh.cols.pos(c1)) * 0.75).clamp(72., 1600.);
+        let h = ((sh.rows.pos(r2) - sh.rows.pos(r1)) * 0.75).clamp(54., 1200.);
+        let mut ops = sheetcore::print::Out::default();
+        sheetcore::print::draw_chart_in_bounds(ch, (0., 0., w, h), false, &mut ops);
+        match crate::native_print::render_out_to_png_bytes(w, h, 144, &ops)
+            .and_then(|png| Ok((image::load_from_memory(&png)?.to_rgba8(), png))) {
+            Ok((img, png)) => self.set_picture_clipboard(img.width(), img.height(), img.into_raw(), png, "图表"),
+            Err(err) => self.status = format!("复制图表图片失败：{err}"),
+        }
+    }
+
+    fn set_picture_clipboard(&mut self, w: u32, h: u32, rgba: Vec<u8>, png: Vec<u8>, label: &str) {
         self.retire_previous_clipboard();
         self.clip_pic = Some((w, h, png));
         self.clip = None;
@@ -822,7 +845,7 @@ impl SheetApp {
                 let _ = cb.set_image(img);
             }
         }
-        self.status = format!("已将选区复制为图片（{w}×{h} px，可直接粘贴到本表或聊天软件）");
+        self.status = format!("已将{label}复制为图片（{w}×{h} px，可直接粘贴到本表或聊天软件）");
     }
 
     pub(crate) fn copy_values_text_only(&mut self, ctx: &egui::Context) {
@@ -1004,7 +1027,9 @@ impl SheetApp {
         if self.edit_blocked() {
             return;
         }
-        let internal = self.internal_clip_for(ext_text.as_deref(), true).cloned();
+        let use_internal = self.internal_clip_for(ext_text.as_deref(), true).is_some();
+        if use_internal && !self.refresh_cut_sheet() { return; }
+        let internal = self.clip.as_ref().filter(|_| use_internal).cloned();
         let values_only_rich = matches!(
             mode,
             PasteMode::Values | PasteMode::ValuesNumFmt | PasteMode::ValuesSourceFmt
@@ -1085,6 +1110,7 @@ impl SheetApp {
             && self.clip_cf.touches(&self.wb.sheet(si).cf,c0,(rows,cols),(rows,cols),|i|dst_rows.at(i),false,None);
         if !self.can_paste_rules(carry_cf) { return; }
         let mut last_rules = self.last_paste_rules(coords.is_some(),(rows,cols));
+        let room_original = self.room_paste_original(carry_cf);
         let cf_before = carry_cf.then(|| self.wb.sheet(self.sheet_idx).clone());
         let txn = self.txn_begin(&keys);
         let mut wire_styles = Vec::new();
@@ -1186,15 +1212,8 @@ impl SheetApp {
             PasteMode::ColWidths => "保留源列宽粘贴",
             _ => "粘贴",
         };
-        if let Some(before) = cf_before {
+        if carry_cf {
             self.clip_cf.paste(self.wb.sheet_mut(si),c0,(rows,cols),(rows,cols),|i|dst_rows.at(i),false,None);
-            self.commit_cow_batch_tx(label,si,&before,(si,r0,c0),sheetcore::tx::RecalcScope::None,true);
-        } else { self.txn_end(label, txn); }
-        if !wire_styles.is_empty() {
-            self.queue_or_broadcast_style(si, wire_styles);
-        }
-        if !touched_cells.is_empty() {
-            self.recalc_and_broadcast(&touched_cells);
         }
         let badge_mode = match mode {
             PasteMode::Values => 1,
@@ -1209,7 +1228,7 @@ impl SheetApp {
         if carry_cf && let Some(rules) = &mut last_rules {
             rules.expected = std::sync::Arc::new(self.wb.sheet(si).cf.clone());
         }
-        self.last_paste = Some(LastPasteState {
+        let badge = Some(LastPasteState {
             cf: last_rules,
             target: crate::sheet_edit_target::SheetEditTarget::current(self, (r0,c0)),
             rect: (dst_rows.at(0), c0, last_row, c0 + cols - 1),
@@ -1219,6 +1238,20 @@ impl SheetApp {
             before: paste_before,
             popup_open: false,
         });
+        if let Some(original) = room_original {
+            self.submit_room_paste_with_badge(original, false, false, badge);
+            return;
+        }
+        if let Some(before) = cf_before {
+            self.commit_cow_batch_tx(label,si,&before,(si,r0,c0),sheetcore::tx::RecalcScope::None,true);
+        } else { self.txn_end(label, txn); }
+        if !wire_styles.is_empty() {
+            self.queue_or_broadcast_style(si, wire_styles);
+        }
+        if !touched_cells.is_empty() {
+            self.recalc_and_broadcast(&touched_cells);
+        }
+        self.last_paste = badge;
         self.sel_end = (last_row, c0 + cols - 1);
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);

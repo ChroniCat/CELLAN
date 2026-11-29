@@ -166,16 +166,16 @@ pub fn parse_drawing_full(xml: &str) -> Vec<(u32, u32, u32, u32, [i64; 4], Strin
                         let (fx, fy) = off_of(chunk, "from");
                         let (tx, ty) = off_of(chunk, "to");
                         let (rot_deg, crop) = parse_pic_transform(chunk);
-                        out.push((
+                        out.push((start, (
                             fr,
                             fc,
-                            tr.max(fr + 1),
-                            tc.max(fc + 1),
+                            tr.max(if ty > fy { fr } else { fr + 1 }),
+                            tc.max(if tx > fx { fc } else { fc + 1 }),
                             [fx, fy, tx, ty],
                             rid,
                             rot_deg,
                             crop,
-                        ));
+                        )));
                     }
                 }
                 from = end;
@@ -185,7 +185,8 @@ pub fn parse_drawing_full(xml: &str) -> Vec<(u32, u32, u32, u32, [i64; 4], Strin
             }
         }
     }
-    out
+    out.sort_unstable_by_key(|(position, _)| *position);
+    out.into_iter().map(|(_, picture)| picture).collect()
 }
 
 /// 从 drawing XML 里挑出图片（不含图表）

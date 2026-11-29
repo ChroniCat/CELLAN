@@ -1,11 +1,12 @@
 //! Individual workbook references changed by a cut, kept with the cell action.
-use crate::model::Workbook;
+use crate::{charts::ChartFormula, model::Workbook};
 
 #[derive(Default)]
 pub struct MoveReferences {
     names: Vec<(String, Option<usize>, String, String)>,
+    cut_rich: Vec<(u64,crate::tx::CellRichDelta)>,
     pasted_cf: Vec<(u64, crate::cf::CfSheet, crate::cf::CfSheet)>,
-    charts: Vec<(u64, u64, usize, usize, String, String)>,
+    charts: Vec<(u64, u64, ChartFormula, String, String)>,
 }
 
 impl MoveReferences {
@@ -22,30 +23,19 @@ impl MoveReferences {
         }
         for sh in &wb.sheets {
             for chart in sh.charts.iter() {
-                for (si, series) in chart.series.iter().enumerate() {
-                    for (field, text) in [
-                        &series.name_ref,
-                        &series.cat_ref,
-                        &series.val_ref,
-                        &series.size_ref,
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        if text.is_empty() {
-                            continue;
-                        }
-                        let new = rewrite(text, &sh.name);
-                        if new != *text {
-                            edits.charts.push((
-                                sh.identity,
-                                chart.uid.raw(),
-                                si,
-                                field,
-                                text.clone(),
-                                new,
-                            ));
-                        }
+                for field in ChartFormula::fields(chart) {
+                    let Some(text) = field.get(chart).filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let new = rewrite(text, &sh.name);
+                    if new != text {
+                        edits.charts.push((
+                            sh.identity,
+                            chart.uid.raw(),
+                            field,
+                            text.to_owned(),
+                            new,
+                        ));
                     }
                 }
             }
@@ -64,18 +54,46 @@ impl MoveReferences {
         !self.pasted_cf.is_empty()
     }
 
+    /// Install rich text after all cell writes, then retain the before/after states with the cut.
+    pub fn install_cut_rich(&mut self, wb: &mut Workbook, edits: Vec<crate::tx::CellRichDelta>) {
+        for mut edit in edits {
+            let sh=wb.sheet_mut(edit.sheet);
+            edit.after_cell=sh.get(edit.row,edit.col).map(|c|c.into_owned()).unwrap_or_default();
+            Self::set_runs(sh,&edit,true);
+            if edit.before_runs!=edit.after_runs || !edit.before_cell.same_input(&edit.after_cell) {
+                self.cut_rich.push((sh.identity,edit));
+            }
+        }
+    }
+
+    fn set_runs(sh: &mut crate::Sheet, edit: &crate::tx::CellRichDelta, forward: bool) {
+        let key=(edit.row,edit.col);
+        let runs=if forward { &edit.after_runs } else { &edit.before_runs };
+        if sh.rich.get(&key) == runs.as_ref() { return; }
+        match runs {
+            Some(runs) => {sh.rich.insert(key,runs.clone());}
+            None => {sh.rich.remove(&key);}
+        }
+        sh.rich_dirty=true;
+        sh.bump_display_style_revision();
+    }
+
     pub fn names_changed(&self) -> bool {
         !self.names.is_empty()
     }
     pub fn is_empty(&self) -> bool {
-        self.names.is_empty() && self.charts.is_empty() && self.pasted_cf.is_empty()
+        self.names.is_empty() && self.charts.is_empty() && self.pasted_cf.is_empty() && self.cut_rich.is_empty()
     }
     pub(super) fn bytes(&self) -> usize {
         let mut cf_bytes = super::CountBytes(0);
         if !self.pasted_cf.is_empty() {
             let _ = serde_json::to_writer(&mut cf_bytes, &self.pasted_cf);
         }
+        for (_,d) in &self.cut_rich {
+            let _=serde_json::to_writer(&mut cf_bytes,&(&d.before_runs,&d.after_runs));
+        }
         cf_bytes.0
+            + self.cut_rich.capacity()*std::mem::size_of::<(u64,crate::tx::CellRichDelta)>()
             + self.names.capacity() * std::mem::size_of::<(String, Option<usize>, String, String)>()
             + self
                 .names
@@ -83,48 +101,43 @@ impl MoveReferences {
                 .map(|(n, _, a, b)| n.len() + a.len() + b.len())
                 .sum::<usize>()
             + self.charts.capacity()
-                * std::mem::size_of::<(u64, u64, usize, usize, String, String)>()
+                * std::mem::size_of::<(u64, u64, ChartFormula, String, String)>()
             + self
                 .charts
                 .iter()
-                .map(|(_, _, _, _, a, b)| a.len() + b.len())
+                .map(|(_, _, _, a, b)| a.len() + b.len())
                 .sum::<usize>()
     }
 
     fn apply_charts(&mut self, wb: &mut Workbook, redo: bool) {
-        self.charts
-            .retain(|(sheet, chart, si, field, before, after)| {
-                let Some(sh) = wb.sheets.iter_mut().find(|sh| sh.identity == *sheet) else {
-                    return false;
-                };
-                let Some(ch) = sh.charts.iter_mut().find(|ch| ch.uid.raw() == *chart) else {
-                    return false;
-                };
-                let Some(series) = ch.series.get_mut(*si) else {
-                    return false;
-                };
-                let text = match field {
-                    0 => &mut series.name_ref,
-                    1 => &mut series.cat_ref,
-                    2 => &mut series.val_ref,
-                    _ => &mut series.size_ref,
-                };
-                let (expected, new) = if redo {
-                    (before, after)
-                } else {
-                    (after, before)
-                };
-                if text != expected {
-                    return false;
-                }
-                text.clone_from(new);
-                ch.ref_fixes.push((expected.clone(), new.clone()));
-                sh.charts_dirty = true;
-                true
-            });
+        self.charts.retain(|(sheet, chart, field, before, after)| {
+            let Some(sh) = wb.sheets.iter_mut().find(|sh| sh.identity == *sheet) else {
+                return false;
+            };
+            let Some(ch) = sh.charts.iter_mut().find(|ch| ch.uid.raw() == *chart) else {
+                return false;
+            };
+            let (expected, new) = if redo {
+                (before, after)
+            } else {
+                (after, before)
+            };
+            if field.get(ch) != Some(expected.as_str()) || field.set(ch, new).is_none() {
+                return false;
+            }
+            sh.charts_dirty = true;
+            true
+        });
     }
 
     pub(super) fn matches(&self, wb: &Workbook, redo: bool) -> bool {
+        self.cut_rich.iter().all(|(id,d)| {
+            let Some(sh)=wb.sheets.iter().find(|sh|sh.identity==*id) else { return false; };
+            let cell=sh.get(d.row,d.col);
+            let (value,runs)=if redo {(&d.before_cell,&d.before_runs)} else {(&d.after_cell,&d.after_runs)};
+            cell.as_deref().map_or_else(||value.is_blank(),|c| c.same_input(value))
+                && sh.rich.get(&(d.row,d.col))==runs.as_ref()
+        }) &&
         self.pasted_cf.iter().all(|(id, before, after)| {
             wb.sheets
                 .iter()
@@ -137,22 +150,17 @@ impl MoveReferences {
         }) && self
             .charts
             .iter()
-            .all(|(sheet, chart, idx, field, before, after)| {
-                let series = wb
-                    .sheets
+            .all(|(sheet, chart, field, before, after)| {
+                wb.sheets
                     .iter()
                     .find(|sh| sh.identity == *sheet)
                     .and_then(|sh| sh.charts.iter().find(|ch| ch.uid.raw() == *chart))
-                    .and_then(|ch| ch.series.get(*idx));
-                series.is_some_and(|s| {
-                    let text = match field {
-                        0 => &s.name_ref,
-                        1 => &s.cat_ref,
-                        2 => &s.val_ref,
-                        _ => &s.size_ref,
-                    };
-                    text == if redo { before } else { after }
-                })
+                    .and_then(|ch| field.get(ch))
+                    == Some(if redo {
+                        before.as_str()
+                    } else {
+                        after.as_str()
+                    })
             })
     }
 
@@ -182,6 +190,11 @@ impl MoveReferences {
                 sh.cf.clone_from(if redo { after } else { before });
                 sh.cf_dirty = true;
                 sh.bump_display_style_revision();
+            }
+        }
+        for (id,d) in &self.cut_rich {
+            if let Some(sh)=wb.sheets.iter_mut().find(|sh|sh.identity==*id) {
+                Self::set_runs(sh,d,redo);
             }
         }
         self.apply_charts(wb, redo);

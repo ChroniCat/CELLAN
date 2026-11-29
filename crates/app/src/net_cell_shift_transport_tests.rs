@@ -520,6 +520,7 @@ fn phase7_f2_rejects_unknown_future_overlay_format_version() {
             cell_shifts: true,
             room_tx: true,
             full_tx_overlay: true,
+            conditional_paste: true,
             sort_permutation: true,
             structural_ack: true,
             thread_changes: true,
@@ -717,3 +718,60 @@ fn phase7_f2_direction_b_rejects_post_axis_permute_v0_overlay_from_legacy_host()
     let _ = server.join();
 }
 
+
+#[test]
+fn conditional_paste_room_negotiates_old_guests_before_and_after_first_commit() {
+    use sheetcore::{
+        cell_shift_patch::ConditionalPastePatch,
+        cf::{CfBlock, CfKind, CfRule, Dxf},
+    };
+    let _env = crate::test_env::TestEnv::new("cf-paste-wire-legacy");
+    let (host, port) = tests::host_for_test(1, "Host", "doc", "test-pw");
+    let (before, _) = seed(&host);
+    let mut after = before.clone();
+    let cf = &mut after.sheet_mut(0).cf;
+    cf.dxfs.push(Dxf {
+        bold: true,
+        ..Default::default()
+    });
+    cf.blocks.push(CfBlock {
+        ranges: vec![(0, 2, 0, 2)],
+        rules: vec![CfRule {
+            kind: CfKind::Expr {
+                formula: "C1>0".into(),
+                dxf: 0,
+            },
+            priority: 1,
+            stop: false,
+        }],
+    });
+    let patch = Arc::new(RoomTxPatch::ConditionalPaste(
+        ConditionalPastePatch::between(&before, &after, 0, false, false).unwrap(),
+    ));
+    let (reader, writer, _, hello) = handshake_legacy_room_tx(port, 2, true);
+    assert_eq!(hello["t"], "Welcome");
+    assert_eq!(hello["conditional_paste"], true);
+    wait_event(&host, |e| matches!(e, NetEvent::PeerJoined(2, ..)));
+    host.request_room_tx(4, CellShiftPhase::Forward, patch.clone())
+        .unwrap();
+    let ev = wait_event(&host, |e| matches!(e, NetEvent::StructuralRejected(_)));
+    assert!(matches!(ev,NetEvent::StructuralRejected(s) if s.contains("升级")));
+    host.finish_structure();
+    drop((reader, writer));
+    wait_event(&host, |e| matches!(e, NetEvent::PeerLeft(2)));
+    host.request_room_tx(5, CellShiftPhase::Forward, patch.clone())
+        .unwrap();
+    let NetEvent::CheckRoomTx { reply, .. } =
+        wait_event(&host, |e| matches!(e, NetEvent::CheckRoomTx { .. }))
+    else {
+        unreachable!()
+    };
+    reply.send(Ok(patch)).unwrap();
+    wait_event(&host, |e| {
+        matches!(e, NetEvent::RoomTxCommitted { id: 5, .. })
+    });
+    host.finish_structure();
+    let (_, _, _, denied) = handshake_legacy_room_tx(port, 2, true);
+    assert_eq!(denied["t"], "Denied");
+    assert!(denied["reason"].as_str().unwrap().contains("升级"));
+}

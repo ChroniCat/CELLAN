@@ -12,6 +12,7 @@ use csv_import::CsvDlg;
 mod document_tasks;
 mod column_clip;
 mod clipboard;
+mod rich_edit;
 use clipboard::{Clip, LastPasteState, current_os_clipboard_seq, read_system_clip};
 #[cfg(test)]
 use clipboard::{TEST_CLIP_GEN, clear_test_clipboard, set_test_clipboard};
@@ -61,6 +62,8 @@ mod pivot_ui;
 mod chart_ui;
 mod native_print;
 mod page_setup;
+mod workbook_views;
+mod layout_drag;
 mod print_studio;
 mod audit_store;
 mod audit_ui;
@@ -485,6 +488,9 @@ enum EditSpot {
 #[derive(Default, Clone)]
 struct EditState {
     buf: String,
+    rich: std::cell::RefCell<Option<Vec<sheetcore::richtext::RichRun>>>,
+    rich_color: [u8; 3],
+    rich_format_changed: bool,
     spot: EditSpot,
     /// 自动补全当前高亮项；缓冲区/候选变化时会被夹到范围内。
     complete_idx: usize,
@@ -510,11 +516,12 @@ struct EditState {
     /// 缓存格内浮层宽度测量 `(buf, font_size_bits, max_line_w)`。
     cached_max_line_w: std::cell::RefCell<Option<(String, u32, f32)>>,
     /// 缓存本表公式多引用彩色高亮框 `(buf, sheet_idx, Arc<Vec<((u32, u32, u32, u32), usize)>>)`。
+    reference_resize: Option<formula_edit::references::ReferenceResize>,
     cached_local_refs: std::cell::RefCell<
         Option<(
             String,
             usize,
-            std::sync::Arc<Vec<((u32, u32, u32, u32), usize)>>,
+            std::sync::Arc<Vec<((u32, u32, u32, u32), usize, usize, usize)>>,
         )>,
     >,
 }
@@ -525,6 +532,9 @@ impl EditState {
         Self {
             buf,
             spot: EditSpot::Grid,
+            rich: Default::default(),
+            rich_color: [0; 3],
+            rich_format_changed: false,
             complete_idx: 0,
             alt_frame: u64::MAX,
             caret,
@@ -536,8 +546,35 @@ impl EditState {
             ime_composing: false,
             cached_galley: std::cell::RefCell::new(None),
             cached_max_line_w: std::cell::RefCell::new(None),
+            reference_resize: None,
             cached_local_refs: std::cell::RefCell::new(None),
         }
+    }
+
+    fn guard_ime_keys(&mut self, ctx: &egui::Context) -> bool {
+        ctx.input_mut(|input| {
+            let mut active = self.ime_composing;
+            for event in &input.events {
+                if let egui::Event::Ime(ime) = event {
+                    match ime {
+                        egui::ImeEvent::Preedit(text) => self.ime_composing = !text.is_empty(),
+                        egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => {
+                            self.ime_composing = false;
+                            active = true;
+                        }
+                        egui::ImeEvent::Enabled => {}
+                    }
+                    active |= self.ime_composing;
+                }
+            }
+            if active {
+                input.events.retain(|event| !matches!(event, egui::Event::Key {
+                    key: Key::Enter | Key::Escape | Key::Tab | Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight,
+                    ..
+                }));
+            }
+            active
+        })
     }
 
     fn layout_formula_cached(
@@ -654,6 +691,7 @@ fn parse_calc_field(s: &str) -> Option<(String, String)> {
 /// 停止样式不弹这个框：它留在编辑框里让用户重试。
 #[derive(Clone)]
 struct DvAlert {
+    draft: Option<EditState>,
     r: u32,
     c: u32,
     buf: String,
@@ -856,6 +894,8 @@ impl Default for CsvExportDlg {
 /// 富文本编辑对话框
 #[derive(Clone, Default)]
 struct RichDlg {
+    doc_uid: u64,
+    sheet_id: u64,
     r: u32,
     c: u32,
     runs: Vec<sheetcore::richtext::RichRun>,
@@ -981,8 +1021,8 @@ struct ChartDrag {
     start: egui::Pos2,
     rect: (f32, f32, f32, f32),
     anchor: (u32, u32, u32, u32),
-    before_charts: sheetcore::model::SharedList<sheetcore::charts::Chart>,
-    before_deleted: Vec<(String, String)>,
+    uid: u64,
+    preview: Option<(u32, u32, u32, u32)>,
 }
 
 /// 图片拖动/缩放：松手才进撤销栈
@@ -992,7 +1032,8 @@ struct PicDrag {
     mode: u8,
     start: egui::Pos2,
     rect: (f32, f32, f32, f32),
-    before: Vec<sheetcore::pic::Picture>,
+    before: sheetcore::pic::Picture,
+    preview: Option<((u32, u32, u32, u32), [i64; 4])>,
 }
 
 #[derive(Default)]
@@ -1089,7 +1130,8 @@ struct FilterPopup {
 #[derive(Clone, Debug)]
 struct AxisDrag {
     anchor: u32,
-    targets: Vec<(u32, f32)>,
+    targets: std::sync::Arc<[(u32, f32)]>,
+    preview: Option<(f32, std::sync::Arc<sheetcore::layout::Axis>)>,
     start_pos: f32,
     start_size: f32,
 }
@@ -1151,6 +1193,8 @@ struct SheetApp {
     /// 打开不完整时自动弹出的「加载问题」窗口是否显示
     show_load_diag: bool,
     /// C09 导入 CSV 的选择对话框
+    dropped_workbooks: std::collections::VecDeque<PathBuf>,
+    drop_waits_for_edit: bool,
     csv_dlg: Option<CsvDlg>,
     csv_job: Option<csv_import::PendingImport>,
     sheet_idx: usize,
@@ -1369,10 +1413,12 @@ struct SheetApp {
     painter_double: bool,
     /// 最近一次 app 复制时写入系统剪贴板的文本；用于识别之后的外部复制
     clip_stamp: Option<String>,
+    clip_generation:u64,
     /// 最近一次写入系统剪贴板时的 Win32 `GetClipboardSequenceNumber()` 序列号（用于 O(1) 判定剪贴板是否已被外部进程覆盖）
     pub(crate) clip_seq: Option<u32>,
     pub(crate) clip_seq_pending_sync: bool,
     /// 最近一次设置内部复制选区的时刻（用于蚂蚁线 6Hz 低频动画与 20 秒自动静止休眠）
+    clip_outline: clipboard::CopyOutline,
     pub(crate) clip_copied_at: Option<std::time::Instant>,
     clipboard_owner: Option<office_clipboard::delayed::Owner>,
     grid_paste: Option<std::rc::Rc<office_clipboard::shortcut::GridPaste>>,
@@ -1477,7 +1523,7 @@ struct SheetApp {
     normal_page_breaks: grid_render_cache::PageBreaks,
     cf_inputs: grid_render_cache::Rules,
     outline_cache: Option<((u64, u64, u64), std::sync::Arc<OutlineGroups>)>,
-    page_geometry: Option<((u64, u64, u64, u64, u8), sheetcore::page::PageSetup, std::sync::Arc<PageGeo>)>,
+    page_geometry: Option<((u64, u64, u64, u64, u8, u32), sheetcore::page::PageSetup, std::sync::Arc<PageGeo>)>,
     /// Evaluated cells and matching overlays for the last viewport.
     cf_cache: Option<grid_render_cache::CfViewportCache>,
     /// 状态栏选区统计文本缓存：避免中小选区每帧重扫单元格
@@ -1487,6 +1533,7 @@ struct SheetApp {
     tab_scroll: f32,
     /// 拖表头边界改列宽（支持多列同时调整与可撤销元数据记录）
     col_drag: Option<AxisDrag>,
+    layout_drag_target: Option<sheet_edit_target::SheetEditTarget>,
     /// 拖行号下边界改行高（支持多行同时调整与可撤销元数据记录）
     row_drag: Option<AxisDrag>,
     /// 功能区收起（Ctrl+F1 / 双击页签）
@@ -1757,6 +1804,10 @@ struct SheetApp {
     compare_sync: bool,
     /// 用独立窗口显示比较文件（否则同窗左右分栏）
     compare_window: bool,
+    detached_canvas: bool,
+    detached_pick: Option<((u32,u32),bool)>,
+    workbook_windows: Vec<workbook_views::WorkbookWindow>,
+    split_grids: HashMap<(u64,u64), workbook_views::SplitGrid>,
     editing: Option<EditState>,
     status: String,
     /// 状态消息出现的时间（秒）；超过 8 秒淡出，避免状态栏永久挂着日志
@@ -2441,14 +2492,21 @@ impl SheetApp {
     }
 
     fn new_with_context(ctx: &egui::Context, initial: Option<PathBuf>) -> Self {
-        install_fonts(ctx);
-        ui_kit::apply_theme(ctx);
+        Self::new_with_prefs(ctx,initial,None)
+    }
+
+    fn new_with_prefs(ctx:&egui::Context, initial:Option<PathBuf>, view_prefs:Option<ui_prefs::UiPrefs>) -> Self {
+        let canvas_only = view_prefs.is_some();
+        if !canvas_only {
+            install_fonts(ctx);
+            ui_kit::apply_theme(ctx);
+        }
         // 截图时关掉淡入动画，否则会抓到窗口半透明的中间帧
         if debug_flags::shot() {
             ctx.style_mut(|s| s.animation_time = 0.0);
         }
         // 启动期只读一次 UiPrefs，同时服务 zh_preview_variant / prefs / my_name，避免 3 次重复读盘。
-        let mut loaded_prefs = ui_prefs::UiPrefs::load();
+        let mut loaded_prefs = view_prefs.unwrap_or_else(ui_prefs::UiPrefs::load);
         if let Some(v) = debug_flags::var("SC_STAT_MASK") {
             if let Ok(m) = v.parse::<u8>() {
                 loaded_prefs.stat_mask = m & 0b11_1111;
@@ -2463,6 +2521,8 @@ impl SheetApp {
             wb: initial_wb,
             load_diag: None,
             show_load_diag: false,
+            dropped_workbooks: Default::default(),
+            drop_waits_for_edit: false,
             csv_dlg: None,
             csv_job: None,
             sheet_idx: 0,
@@ -2654,8 +2714,10 @@ impl SheetApp {
             format_painter: None,
             painter_double: false,
             clip_stamp: None,
+            clip_generation:0,
             clip_seq: None,
             clip_seq_pending_sync: false,
+            clip_outline: Default::default(),
             clip_copied_at: None,
             clipboard_owner: None,
             grid_paste: None,
@@ -2801,6 +2863,7 @@ impl SheetApp {
             size_dlg: None,
             tab_scroll: 0.0,
             col_drag: None,
+            layout_drag_target: None,
             row_drag: None,
             backstage: debug_flags::is_set("SC_BACKSTAGE"),
             backstage_page: 0,
@@ -2906,6 +2969,10 @@ impl SheetApp {
             },
             compare_sync: true,
             compare_window: debug_flags::is_set("SC_WIN"),
+            detached_canvas: false,
+            detached_pick: None,
+            workbook_windows: Vec::new(),
+            split_grids: HashMap::new(),
             editing: None,
             file_menu_open: false,
             file_menu_anchor: None,
@@ -3024,6 +3091,12 @@ impl SheetApp {
             tasks: DocumentTasks::default(),
             doc_gen: 0,
         };
+        if canvas_only {
+            app.show_start=false;
+            app.has_open_workbook=true;
+            app.detached_canvas=true;
+            return app;
+        }
         app.autosave = app.prefs.autosave;
         theme::set_current_theme(theme::AppTheme::from_u8(app.prefs.theme));
         if !debug_flags::has_any_sc() && !cfg!(test) {
@@ -3182,6 +3255,51 @@ impl SheetApp {
         } else {
             self.show_start = false;
             self.open_in_new_tab(PathBuf::new());
+        }
+    }
+
+    fn open_dropped_workbooks(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
+        for file in dropped {
+            if let Some(path) = file.path {
+                let supported = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| {
+                        ["xlsx", "xlsm", "xls", "ods", "csv", "tsv"]
+                            .iter()
+                            .any(|kind| ext.eq_ignore_ascii_case(kind))
+                    });
+                if supported && path.is_file() {
+                    self.dropped_workbooks.push_back(path);
+                } else {
+                    self.status = format!("无法作为工作簿打开 {}", path.display());
+                }
+            }
+        }
+        if self.dropped_workbooks.is_empty()
+            || self.dialog_modal
+            || self.csv_dlg.is_some()
+            || self.csv_job.is_some()
+            || self.pw_prompt.is_some()
+            || self.dv_alert.is_some()
+            || self.tab_close_confirm.is_some()
+            || self.tasks.open_path.is_some()
+        {
+            return;
+        }
+        // Let the user finish an invalid cell entry before switching documents.
+        if self.drop_waits_for_edit && self.editing.is_some() {
+            return;
+        }
+        if self.editing.is_some() && !self.finish_pending_edit() {
+            self.drop_waits_for_edit = true;
+            return;
+        }
+        self.drop_waits_for_edit = false;
+        if let Some(path) = self.dropped_workbooks.pop_front() {
+            self.open_any(path);
+            ctx.request_repaint();
         }
     }
 
@@ -5912,10 +6030,21 @@ impl SheetApp {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
+        if let Some(view) = self.workbook_draft_window(None) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd_to(view, egui::ViewportCommand::Focus);
+            self.status = "请先在独立窗口确认或取消正在编辑的单元格".into();
+            return;
+        }
         if self.win_geom_dirty_at.take().is_some() {
             self.prefs.save();
         }
         if !self.finish_pending_edit() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return;
+        }
+        if let Some(idx)=(0..self.tabs.len()).find(|&idx|self.tab_has_queued_edits(idx)) {
+            self.request_close_tab(idx);
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             return;
         }
@@ -7696,6 +7825,7 @@ impl SheetApp {
         } else {
             EditMode::Edit
         };
+        let rich = initial.is_none().then(|| self.wb.sheet(self.sheet_idx).rich.get(&(r, c)).cloned()).flatten();
         let buf = initial.unwrap_or_else(|| {
             let sh = self.wb.sheet(self.sheet_idx);
             let fx_hidden = sh.protection.is_some()
@@ -7710,6 +7840,7 @@ impl SheetApp {
         let caret = buf.chars().count();
         self.editing = Some(EditState {
             buf,
+            rich: std::cell::RefCell::new(rich),
             spot,
             complete_idx: 0,
             alt_frame: u64::MAX,
@@ -10132,8 +10263,12 @@ impl SheetApp {
 impl SheetApp {
     /// 记录一次图片改动（插入/移动/缩放/删除）到撤销栈
     fn pic_commit(&mut self, label: &str, before: Vec<sheetcore::pic::Picture>) {
+        self.pic_commit_layers(label,before,vec![]);
+    }
+
+    fn pic_commit_layers(&mut self,label:&str,before:Vec<sheetcore::pic::Picture>,chart_depths:Vec<(u64,usize,usize)>) {
         let after = self.wb.sheet(self.sheet_idx).pictures.clone();
-        if before == after {
+        if before == after && chart_depths.is_empty() {
             return;
         }
         self.wb.sheet_mut(self.sheet_idx).pictures_dirty = true;
@@ -10149,7 +10284,7 @@ impl SheetApp {
                 pictures: Some(sheetcore::undo::PictureEdit {
                     sheet: self.sheet_idx,
                     before,
-                    after,
+                    after, chart_depths,
                 }),
                 shapes: None,
                 refresh_sizes: None,
@@ -10225,29 +10360,38 @@ impl SheetApp {
 
     /// Delete 命中选中的图片：删除并进撤销栈
     fn pic_delete(&mut self, i: usize) {
-        if self.prot_denied(sheetcore::protection::ProtOp::EditObjects, "删除图片") {
+        if !self.object_edit_allowed("删除图片") {
             return;
         }
         let before = self.wb.sheet(self.sheet_idx).pictures.clone();
         if i >= before.len() {
             return;
         }
-        {
+        let depths = {
             let sh = self.wb.sheet_mut(self.sheet_idx);
             sh.pictures.remove(i);
-        }
+            let mut depths = Vec::new();
+            for chart in &mut sh.charts {
+                let old = chart.picture_depth;
+                if old != usize::MAX && i < old {
+                    chart.picture_depth -= 1;
+                    depths.push((chart.uid.raw(), old, chart.picture_depth));
+                }
+            }
+            sh.charts_dirty |= !depths.is_empty();
+            depths
+        };
         self.pic_sel = None;
         if self.pic_crop_dlg == Some(i) {
             self.pic_crop_dlg = None;
         }
-        self.pic_commit("删除图片", before);
+        self.pic_commit_layers("删除图片", before, depths);
         self.status = "已删除图片（可撤销）".into();
     }
 
     /// 顺时针旋转选中图片 90°（可撤销，OOXML `<a:xfrm rot="..."/>` 持久化）
     pub(crate) fn pic_rotate_90(&mut self, i: usize) {
-        if self.prot_denied(sheetcore::protection::ProtOp::EditObjects, "旋转图片")
-            || self.block_unsynced_guest_edit("旋转图片")
+        if !self.object_edit_allowed("旋转图片")
         {
             return;
         }
@@ -10266,19 +10410,25 @@ impl SheetApp {
 
     /// 调整图片叠放次序（置顶/置底，可撤销）
     pub(crate) fn pic_zorder(&mut self, i: usize, to_front: bool) {
-        if self.prot_denied(sheetcore::protection::ProtOp::EditObjects, "调整图片层级")
-            || self.block_unsynced_guest_edit("调整图片层级")
+        if !self.object_edit_allowed("调整图片层级")
         {
             return;
         }
         let before = self.wb.sheet(self.sheet_idx).pictures.clone();
-        if before.len() < 2 || i >= before.len() {
+        if i >= before.len() {
             return;
         }
         let target = if to_front { before.len() - 1 } else { 0 };
-        if i == target {
-            return;
+        let count = before.len();
+        let mut chart_depths = Vec::new();
+        for chart in &mut self.wb.sheet_mut(self.sheet_idx).charts {
+            let old = chart.picture_depth;
+            let depth = old.min(count);
+            let next = depth - usize::from(i < depth) + usize::from(!to_front);
+            if next != depth { chart.picture_depth = next; chart_depths.push((chart.uid.raw(),old,next)); }
         }
+        if i == target && chart_depths.is_empty() { return; }
+        if !chart_depths.is_empty() { self.wb.sheet_mut(self.sheet_idx).charts_dirty = true; }
         {
             let sh = self.wb.sheet_mut(self.sheet_idx);
             let pic = sh.pictures.remove(i);
@@ -10288,14 +10438,13 @@ impl SheetApp {
         if self.pic_crop_dlg == Some(i) {
             self.pic_crop_dlg = Some(target);
         }
-        self.pic_commit(if to_front { "图片置顶" } else { "图片置底" }, before);
+        self.pic_commit_layers(if to_front { "图片置顶" } else { "图片置底" }, before,chart_depths);
         self.status = if to_front { "已将图片置于顶层" } else { "已将图片置于底层" }.into();
     }
 
     /// 复制一份图片副本并偏移 1 行 1 列（保留旋转与裁剪，可撤销）
     pub(crate) fn pic_duplicate(&mut self, i: usize) {
-        if self.prot_denied(sheetcore::protection::ProtOp::EditObjects, "复制图片")
-            || self.block_unsynced_guest_edit("复制图片")
+        if !self.object_edit_allowed("复制图片")
         {
             return;
         }
@@ -10320,8 +10469,7 @@ impl SheetApp {
 
     /// 设置图片四边裁剪比例 `[left, top, right, bottom]`（0.0..0.45，可撤销）
     pub(crate) fn pic_set_crop(&mut self, i: usize, mut crop: [f32; 4]) {
-        if self.prot_denied(sheetcore::protection::ProtOp::EditObjects, "裁剪图片")
-            || self.block_unsynced_guest_edit("裁剪图片")
+        if !self.object_edit_allowed("裁剪图片")
         {
             return;
         }
@@ -12946,12 +13094,12 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         }
         let changes_cf = self.undo.next_changes_conditional_formats(redo);
         if changes_cf && (self.net.is_some() || self.room_lost) {
-            self.status = "当前协作协议不能同步条件格式，请退出共享后再撤销或重做".into();
+            self.status = "此条条件格式历史来自本地编辑，尚无宿主事务记录，请在本地副本中撤销或重做".into();
             return false;
         }
         let moves_references = self.undo.next_moves_references(redo);
         if moves_references && self.net.is_some() {
-            self.status = "当前协作协议不能同步名称或图表引用，请断开协作后再撤销或重做剪切".into();
+            self.status = "此条名称或图表引用历史来自本地剪切，尚无宿主事务记录，请在本地副本中撤销或重做".into();
             return false;
         }
         let structural = if redo { self.undo.redo_is_structure() } else { self.undo.undo_is_structure() };
@@ -13886,7 +14034,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             if !a.fill_selection {
                 self.sel = (a.r, a.c);
             }
-            self.editing = Some(EditState::new(a.buf));
+            self.editing = Some(a.draft.unwrap_or_else(|| EditState::new(a.buf)));
             self.dv_force_once = true;
             if a.fill_selection {
                 self.commit_edit_fill_selection();
@@ -13897,7 +14045,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             if !a.fill_selection {
                 self.sel = (a.r, a.c);
             }
-            self.editing = Some(EditState::new(a.buf));
+            self.editing = Some(a.draft.unwrap_or_else(|| EditState::new(a.buf)));
             self.status = a.msg;
         } else {
             self.status = format!("已取消输入：{}", a.msg);
@@ -14093,6 +14241,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                     return Err((
                         None,
                         Some(DvAlert {
+                            draft: None,
                             r,
                             c,
                             buf: buf.to_string(),
@@ -14107,6 +14256,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                     return Err((
                         None,
                         Some(DvAlert {
+                            draft: None,
                             r,
                             c,
                             buf: buf.to_string(),
@@ -14142,7 +14292,8 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             // 确认后才写入；showErrorMessage=0 时按 Excel 语义静默放行。
             if !force {
                 if let Err((rejected, pending_alert)) = self.check_dv_for_cell(r, c, &ed.buf, false) {
-                    if let Some(alert) = pending_alert {
+                    if let Some(mut alert) = pending_alert {
+                        alert.draft = Some(ed);
                         self.dv_alert = Some(alert);
                         self.editing = None;
                         return false;
@@ -14193,6 +14344,16 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                     }
                 }
             }
+            let target_sheets = std::iter::once(self.sheet_idx).chain(extra_sheets.iter().copied());
+            if ed.rich_format_changed && target_sheets.clone().any(|si| self.wb.sheet(si).protection.as_ref()
+                .is_some_and(|p| !p.can(sheetcore::protection::ProtOp::FormatCells))) {
+                self.status = "工作表受保护，不能更改文字格式".into();
+                self.editing = Some(ed);
+                return false;
+            }
+            let rich_edit = !is_cse && (ed.rich.borrow().is_some() ||
+                target_sheets.clone().any(|si| self.wb.sheet(si).rich.contains_key(&(r, c))));
+            let room_original = (rich_edit && (self.net.is_some() || self.room_lost)).then(|| self.wb.clone());
             let mut style_update: Option<(u16, sheetcore::style::CellStyle)> = None;
             let cell = if let Some(mut text) = normalized_formula {
                 // 手输的 [预算.xlsx]Sheet!A1：先把工作簿登记成链接（能读到就带缓存），
@@ -14215,7 +14376,12 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                 }
                 Cell { value: Value::Text(text.as_str().into()), formula: Some(text.as_str().into()) }
             } else {
-                let (val, mut st_upd) = self.parse_input_for_cell(self.sheet_idx, r, c, &ed.buf);
+                let (mut val, mut st_upd) = self.parse_input_for_cell(self.sheet_idx, r, c, &ed.buf);
+                if ed.rich.borrow().as_ref().is_some_and(|runs| runs.iter().any(|r| !r.is_plain()))
+                    && !ed.buf.is_empty() && !matches!(val, Value::Text(_)) {
+                    val = Value::Text(ed.buf.as_str().into());
+                    st_upd = None;
+                }
                 // Alt+Enter 多行文本自动开启自动换行（随后自动撑高行高）
                 if ed.buf.contains('\n') {
                     let cur_sid = st_upd
@@ -14258,6 +14424,24 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                 .collect();
             let before_arrays = is_cse.then(|| self.wb.sheet(self.sheet_idx).arrays.clone());
 
+            let next_runs = if cell.formula.is_none() && let Value::Text(text) = &cell.value {
+                ed.resolved_runs(text)
+            } else { None };
+            let mut rich_changes = Vec::new();
+            if rich_edit {
+                for si in std::iter::once(self.sheet_idx).chain(extra_sheets.iter().copied()) {
+                    let sheet = self.wb.sheet(si);
+                    let previous = sheet.rich.get(&(r, c));
+                    if previous != next_runs.as_ref() {
+                        rich_changes.push(sheetcore::tx::CellRichDelta {
+                            sheet: si, row: r, col: c,
+                            before_cell: sheet.get(r,c).map(|v|v.into_owned()).unwrap_or_default(),
+                            after_cell: cell.clone(), before_runs: previous.cloned(), after_runs: next_runs.clone(),
+                        });
+                    }
+                }
+            }
+
             self.wb.sheet_mut(self.sheet_idx).set(r, c, cell);
             if let Some((new_sid, _)) = &style_update {
                 self.wb.sheet_mut(self.sheet_idx).set_style(r, c, *new_sid);
@@ -14279,6 +14463,22 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                 if let Some((new_sid, _)) = &style_update {
                     sh.set_style(r, c, *new_sid);
                 }
+            }
+            for change in &rich_changes {
+                let sheet = self.wb.sheet_mut(change.sheet);
+                if let Some(runs) = &change.after_runs { sheet.rich.insert((r,c), runs.clone()); }
+                else { sheet.rich.remove(&(r,c)); }
+                sheet.rich_dirty = true;
+                sheet.bump_display_style_revision();
+            }
+            if let Some(original) = room_original && !rich_changes.is_empty() {
+                if !self.submit_room_paste(original, false, true) {
+                    self.editing = Some(ed);
+                    return false;
+                }
+                self.release_lock();
+                if let Some((dr,dc)) = advance { self.advance_active(dr, dc); }
+                return true;
             }
             self.cf_inputs.grid.mark_cells_dirty([(r, c)]);
             wrote = true;
@@ -14316,6 +14516,8 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                     sheetcore::model::col_label(cse_c2),
                     cse_r2 + 1
                 );
+            } else if !rich_changes.is_empty() {
+                self.record_rich_edit("编辑富文本", all_deltas, rich_changes);
             } else {
                 self.record_deltas("编辑单元格", all_deltas);
             }
@@ -14520,18 +14722,6 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                 self.wb.dirty = true;
             }
         }
-        // 文本被改写后旧的富文本段就失效了（避免保存时把旧分段盖回去）
-        {
-            let (rr, cc) = self.sel;
-            let sheet = self.wb.sheet_mut(self.sheet_idx);
-            if let Some(runs) = sheet.rich.get(&(rr, cc)).cloned() {
-                let t = sheetcore::richtext::runs_text(&runs);
-                if t != sheet.value(rr, cc).display() {
-                    sheet.rich.remove(&(rr, cc));
-                    sheet.rich_dirty = true;
-                }
-            }
-        }
         if wrote {
             if let Some((dr, dc)) = advance {
                 self.advance_active(dr as i32, dc as i32);
@@ -14559,7 +14749,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             let area = u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
             if keys.len() as u64 + area > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64 {
                 self.status = "Ctrl+Enter 选区过大（超过 50 万格）".into();
-                self.release_lock();
+                self.editing = Some(ed);
                 return false;
             }
             keys.extend(sheetcore::undo::rect_keys(r1, c1, r2, c2));
@@ -14598,6 +14788,11 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         } else {
             sheetcore::input_parse::normalize_formula_input(&ed.buf)
         };
+        if ed.rich_format_changed && self.prot_denied(sheetcore::protection::ProtOp::FormatCells, "设置文字格式") {
+            self.editing = Some(ed);
+            return false;
+        }
+        let fill_runs = normalized_formula.is_none().then(|| ed.resolved_runs(&ed.buf)).flatten();
         // 批量填充数据验证：
         // 1) 在写时复制预览工作簿上先一次性写入整批目标格并求值（覆盖组内互相引用的链式公式，如 B2=B1+1、B3=B2+1）；
         // 2) 停止型规则拥有最高优先级，即使 `force == true`（确认了其他格警告）也绝不允许绕过任何格的停止型校验。
@@ -14654,7 +14849,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                         r,
                         c,
                         Cell {
-                            value: parsed.value,
+                            value: if fill_runs.is_some() && !matches!(parsed.value, Value::Text(_)) { Value::Text(ed.buf.as_str().into()) } else { parsed.value },
                             formula: None,
                         },
                     );
@@ -14700,12 +14895,18 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             if let Some(note) = status_note {
                 self.status = note;
             }
-            if let Some(alert) = first_alert {
+            if let Some(mut alert) = first_alert {
+                alert.draft = Some(ed);
                 self.dv_alert = Some(alert);
                 self.editing = None;
                 return false;
             }
         }
+        let source = self.wb.sheet(si);
+        let possible_rich = fill_runs.is_some() || (!source.rich.is_empty() && keys.iter().any(|key| source.rich.contains_key(key)));
+        let before_rich = possible_rich.then(|| source.clone());
+        let room_original = self.room_paste_original(possible_rich);
+        let mut rich_changes = Vec::new();
         let is_formula = normalized_formula.is_some();
         let mut base_formula = if let Some(mut text) = normalized_formula {
             if sheetcore::xlinks::is_external_formula(&text) {
@@ -14744,7 +14945,11 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                 };
                 self.wb.sheet_mut(si).set(r, c, cell);
             } else {
-                let (val, mut st_upd) = self.parse_input_for_cell(si, r, c, &ed.buf);
+                let (mut val, mut st_upd) = self.parse_input_for_cell(si, r, c, &ed.buf);
+                if fill_runs.is_some() && !matches!(val, Value::Text(_)) {
+                    val = Value::Text(ed.buf.as_str().into());
+                    st_upd = None;
+                }
                 if ed.buf.contains('\n') {
                     let cur_sid = st_upd
                         .as_ref()
@@ -14768,14 +14973,43 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                     style_wire.push((r, c, st));
                 }
             }
+            if let Some(before) = &before_rich {
+                let sh = self.wb.sheet_mut(si);
+                let previous = before.rich.get(&(r,c));
+                let cell = sh.get(r,c).map(|v|v.into_owned()).unwrap_or_default();
+                let after_runs = match &cell.value {
+                    Value::Text(t) if cell.formula.is_none() && fill_runs.is_some() => ed.resolved_runs(t),
+                    _ => None,
+                };
+                if previous != after_runs.as_ref() {
+                    if let Some(runs) = &after_runs { sh.rich.insert((r,c),runs.clone()); }
+                    else { sh.rich.remove(&(r,c)); }
+                    sh.rich_dirty = true;
+                    rich_changes.push(sheetcore::tx::CellRichDelta {
+                        sheet:si,row:r,col:c,before_cell:before.get(r,c).map(|v|v.into_owned()).unwrap_or_default(),
+                        after_cell:cell,before_runs:previous.cloned(),after_runs,
+                    });
+                }
+            }
             touched.push((si, r, c));
+        }
+        if let Some(original) = room_original && !rich_changes.is_empty() {
+            if !self.submit_room_paste(original, false, true) { self.editing = Some(ed); return false; }
+            self.release_lock();
+            return true;
         }
         for wr in wrap_rows {
             self.autofit_row_for_wrap(wr);
         }
         let _ = &mut base_formula;
         self.cf_inputs.grid.mark_cells_dirty(keys.iter().copied());
-        self.txn_end("批量填充选区", txn);
+        if rich_changes.is_empty() {
+            self.txn_end("批量填充选区", txn);
+        } else {
+            self.wb.sheet_mut(si).bump_display_style_revision();
+            let deltas = sheetcore::undo::finish(txn,self.wb.sheet(si));
+            self.record_rich_edit("批量填充选区",deltas,rich_changes);
+        }
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.set_repeat_action(RepeatAction::CommitText(ed.buf.clone()));
@@ -15331,6 +15565,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
 
     /// 把目标表自己的视图装回活动字段；调用方负责 sheet_idx 边界。
     fn load_sheet_view(&mut self, idx: usize) {
+        if idx != self.sheet_idx { self.cancel_layout_drags(); }
         self.sheet_idx = idx;
         let (id, persisted_zoom, persisted_grid, persisted_head) = {
             let sh = self.wb.sheet(idx);
@@ -15837,8 +16072,10 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             }
         }
         if self.editing.is_some() {
-            // 编辑框内的按键交给 TextEdit 自己处理
-            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            // The grid key handler runs before the active TextEdit gets its IME events.
+            if ctx.input(|i| i.key_pressed(Key::Escape))
+                && !self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx))
+            {
                 self.cancel_edit();
             }
             return;
@@ -16557,6 +16794,74 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
     /// 画表格：行列标题、单元格、选区、远端光标
 
     /// 选区矩形列表：主选区 + Ctrl+点击追加的块
+    fn select_axis_header(&mut self, index: u32, columns: bool, add: bool) {
+        let previous = self.sel_rect();
+        if add {
+            if !self.extra_sel.contains(&previous) {
+                self.extra_sel.push(previous);
+            }
+        } else {
+            self.extra_sel.clear();
+        }
+        self.nav_rect = None;
+        if columns {
+            self.sel = (0, index);
+            self.sel_end = (sheetcore::sync::MAX_ROWS - 1, index);
+        } else {
+            self.sel = (index, 0);
+            self.sel_end = (index, sheetcore::sync::MAX_COLS - 1);
+        }
+    }
+
+    fn axis_drag_targets(
+        &mut self,
+        anchor: u32,
+        columns: bool,
+    ) -> Option<std::sync::Arc<[(u32, f32)]>> {
+        use sheetcore::{
+            protection::ProtOp,
+            sync::{MAX_COLS, MAX_ROWS},
+        };
+        let (op, label) = if columns {
+            (ProtOp::FormatColumns, "调整列宽")
+        } else {
+            (ProtOp::FormatRows, "调整行高")
+        };
+        if self.prot_denied(op, label) {
+            return None;
+        }
+        let mut intervals = sheetcore::layout::HiddenIndices::from_intervals(
+            self.sel_rects().into_iter().filter_map(|(r1, c1, r2, c2)| {
+                if columns && r1 == 0 && r2 == MAX_ROWS - 1 {
+                    Some((c1, c2))
+                } else if !columns && c1 == 0 && c2 == MAX_COLS - 1 {
+                    Some((r1, r2))
+                } else {
+                    None
+                }
+            }),
+        );
+        if !intervals.contains(&anchor) {
+            self.select_axis_header(anchor, columns, false);
+            intervals = Default::default();
+            intervals.insert_range(anchor, anchor);
+        }
+        if self.net.is_some() && intervals.len() > 100_000 {
+            self.status = "协作模式下单次最多调整 100,000 行，请缩小选区后分批操作".into();
+            return None;
+        }
+        let sheet = self.wb.sheet(self.sheet_idx);
+        let axis = if columns { &sheet.cols } else { &sheet.rows };
+        Some(
+            intervals
+                .intervals()
+                .iter()
+                .flat_map(|&(lo, hi)| lo..=hi)
+                .map(|i| (i, axis.size(i)))
+                .collect(),
+        )
+    }
+
     fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)> {
         let mut v: Vec<(u32, u32, u32, u32)> = self.extra_sel.clone();
         v.push(self.sel_rect());
@@ -20472,8 +20777,10 @@ fn clear_selection(&mut self) {
         ui_kit::window(ctx, "富文本", 480.0).open(&mut open).show(ctx, |ui| {
             ui.label("先选中文字，再点下面的按钮；不选表示整格");
             let text = sheetcore::richtext::runs_text(&d.runs);
-            let mut buf = text.clone();
-            let out = egui::TextEdit::multiline(&mut buf)
+            let mut buf = text;
+            let rich = std::cell::RefCell::new(Some(std::mem::take(&mut d.runs)));
+            let mut editor = rich_edit::RunBuffer::new(&mut buf, &rich);
+            let out = egui::TextEdit::multiline(&mut editor)
                 .desired_rows(4)
                 .desired_width(440.0)
                 .show(ui);
@@ -20482,9 +20789,7 @@ fn clear_selection(&mut self) {
                 let b = range.secondary.ccursor.index;
                 d.sel = if a <= b { (a, b) } else { (b, a) };
             }
-            if out.response.changed() {
-                d.runs = vec![sheetcore::richtext::RichRun::plain(buf)];
-            }
+            d.runs = rich.into_inner().unwrap_or_default();
             let (start, end) = if d.sel.0 == d.sel.1 {
                 (0, d.runs.iter().map(|r| r.text.chars().count()).sum())
             } else {
@@ -20521,12 +20826,8 @@ fn clear_selection(&mut self) {
                         r.vert_align = if r.vert_align == 2 { 0 } else { 2 };
                     });
                 }
-                for (name, c) in [("红", [192, 0, 0]), ("蓝", [0, 70, 180]), ("绿", [16, 124, 65])] {
-                    if ui.button(name).clicked() {
-                        sheetcore::richtext::apply_range(&mut d.runs, start, end, &move |r| {
-                            r.color = Some(c)
-                        });
-                    }
+                if ui.color_edit_button_srgb(&mut d.color).on_hover_text("选中文字颜色").changed() {
+                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| r.color = Some(d.color));
                 }
                 if ui.button("恢复默认").clicked() {
                     sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
@@ -20614,12 +20915,18 @@ fn clear_selection(&mut self) {
             });
         });
         if apply {
-            if self.edit_blocked() || !self.write_preflight(&[(d.r, d.c)], "富文本") {
+            if d.doc_uid != self.doc_uid || d.sheet_id != self.wb.sheet(self.sheet_idx).identity {
+                self.status = "编辑目标已切换，请在原工作表重新打开富文本编辑".into();
+                return;
+            }
+            if self.prot_denied(sheetcore::protection::ProtOp::FormatCells, "设置文字格式")
+                || self.edit_blocked() || !self.write_preflight(&[(d.r, d.c)], "富文本") {
                 return;
             }
             let si = self.sheet_idx;
             let key = (d.r, d.c);
-            let runs = std::mem::take(&mut d.runs);
+            let original = self.room_paste_original(true);
+            let runs = d.runs.clone();
             let text = sheetcore::richtext::runs_text(&runs);
             let before_cell = self
                 .wb
@@ -20649,6 +20956,10 @@ fn clear_selection(&mut self) {
                     }
                 }
                 sheet.rich_dirty = true;
+            }
+            if let Some(original) = original {
+                if !self.submit_room_paste(original, false, true) { self.rich_dlg = Some(d); }
+                return;
             }
             self.commit_meta_tx(
                 "富文本",
@@ -21308,58 +21619,22 @@ fn clear_selection(&mut self) {
 
     /// O(1) 检查单个单元格的错误检查类型（供网格「!」浮标使用，不扫描整表）。
     fn issue_at_cell(&self, r: u32, c: u32) -> Option<sheetcore::errors::IssueKind> {
-        let sh = self.wb.sheet(self.sheet_idx);
-        if sh.ignored_errors.contains(&(r, c)) {
-            return None;
-        }
-        let cell = sh.get(r, c)?;
-        match &cell.value {
-            Value::Error(e) if self.ec.check_errors => sheetcore::errors::error_kind(e.text()),
-            Value::Text(s) => {
-                if self.ec.check_errors {
-                    if let Some(k) = sheetcore::errors::error_kind(s) {
-                        return Some(k);
-                    }
-                }
-                if self.ec.check_text
-                    && cell.formula.is_none()
-                    && sheetcore::errors::looks_numeric(s)
-                {
-                    return Some(sheetcore::errors::IssueKind::NumberAsText);
-                }
-                None
-            }
-            _ => None,
-        }
+        sheetcore::errors::issue_at(&self.wb,self.sheet_idx,r,c).filter(|kind| match kind {
+            sheetcore::errors::IssueKind::NumberAsText => self.ec.check_text,
+            _ => self.ec.check_errors,
+        })
     }
 
     /// 一键将当前选区中所有「文本型数字」转换为真实数值并清除文本格式 `@` / 撇号标记。
     pub(crate) fn convert_selection_text_to_numbers(&mut self) -> usize {
         let rects = self.visible_rects_for_filter(&self.sel_rects());
         let mut targets: Vec<(u32, u32)> = Vec::new();
-        {
-            let sh = self.wb.sheet(self.sheet_idx);
-            for (r1, c1, r2, c2) in rects {
-                if (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64 > 200_000 {
-                    for (cr, cell) in sh.iter_rect((r1, c1, r2, c2)) {
-                        if cell.formula.is_none()
-                            && matches!(&cell.value, Value::Text(s) if sheetcore::errors::looks_numeric(s))
-                        {
-                            targets.push((cr.row, cr.col));
-                        }
-                    }
-                } else {
-                    for r in r1..=r2 {
-                        for c in c1..=c2 {
-                            if let Some(cell) = sh.get(r, c) {
-                                if cell.formula.is_none()
-                                    && matches!(&cell.value, Value::Text(s) if sheetcore::errors::looks_numeric(s))
-                                {
-                                    targets.push((r, c));
-                                }
-                            }
-                        }
-                    }
+        let sh = self.wb.sheet(self.sheet_idx);
+        for rect in rects {
+            for (cr, _) in sh.iter_rect(rect) {
+                if sheetcore::errors::issue_at(&self.wb,self.sheet_idx,cr.row,cr.col)
+                    == Some(sheetcore::errors::IssueKind::NumberAsText) {
+                    targets.push((cr.row,cr.col));
                 }
             }
         }
@@ -21384,6 +21659,7 @@ fn clear_selection(&mut self) {
             let raw = match self.wb.sheet(si).get(r, c) {
                 Some(cell) if cell.formula.is_none() => match &cell.value {
                     Value::Text(s) => s.to_string(),
+                    Value::Number(n) if self.wb.styles.get(self.wb.sheet(si).style_of(r,c)).format.trim() == "@" => n.to_string(),
                     _ => continue,
                 },
                 _ => continue,
@@ -36243,8 +36519,7 @@ impl SheetApp {
         }
         // 二级基础轴缓存（`z = 1.0`）：
         // 1) 连续滚轮缩放时直接对已合入隐藏行的 `base_rows`/`base_cols` 线性缩放，零 `HashSet` 遍历；
-        // 2) 拖拽单行行高/单列列宽且隐藏集未变时，仅增量更新被拖动的单行/单列，消除百万隐藏行重建风暴；
-        // 3) 隐藏集变化时先归并排序再 `hide_many`，以升序追加代替随机哈希序平衡树插入。
+        // 2) 隐藏集变化时先归并排序再 `hide_many`，以升序追加代替随机哈希序平衡树插入。
         let (base_cols, base_rows) = {
             let mut slot = self.normal_page_breaks.base_axes.borrow_mut();
             let hid_r_rev = (s.hidden_rows.revision(), s.hidden_rows_user.revision());
@@ -36254,16 +36529,6 @@ impl SheetApp {
             let same_sheet = slot.as_ref().is_some_and(|b| b.sheet_id == s.identity);
             let base_cols = match slot.as_ref().filter(|b| same_sheet && b.hidden_cols_rev == hid_c_rev) {
                 Some(b) if b.cols_rev == cols_rev => b.base_cols.clone(),
-                Some(b) if self.col_drag.is_some() => {
-                    let drag = self.col_drag.as_ref().unwrap();
-                    let mut next = (*b.base_cols).clone();
-                    for &(drag_c, _) in &drag.targets {
-                        if !s.hidden_cols.contains(&drag_c) {
-                            next.set(drag_c, s.cols.size(drag_c));
-                        }
-                    }
-                    std::sync::Arc::new(next)
-                }
                 _ => {
                     let mut c_axis = s.cols.clone();
                     c_axis.hide_hidden(&s.hidden_cols);
@@ -36272,16 +36537,6 @@ impl SheetApp {
             };
             let base_rows = match slot.as_ref().filter(|b| same_sheet && b.hidden_rows_rev == hid_r_rev) {
                 Some(b) if b.rows_rev == rows_rev => b.base_rows.clone(),
-                Some(b) if self.row_drag.is_some() => {
-                    let drag = self.row_drag.as_ref().unwrap();
-                    let mut next = (*b.base_rows).clone();
-                    for &(drag_r, _) in &drag.targets {
-                        if !s.hidden_rows.contains(&drag_r) && !s.hidden_rows_user.contains(&drag_r) {
-                            next.set(drag_r, s.rows.size(drag_r));
-                        }
-                    }
-                    std::sync::Arc::new(next)
-                }
                 _ => {
                     let mut r_axis = s.rows.clone();
                     r_axis.hide_hidden(&s.hidden_rows);
@@ -36914,6 +37169,19 @@ impl SheetApp {
     }
 
     fn draw_grid_pane(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, readonly: bool) {
+        if !readonly && self.view_mode == 0 && self.wb.sheet(self.sheet_idx).freeze.is_none()
+            && let Some(split) = self.split_panes.take()
+        {
+            self.draw_split_grid(ui,ctx,split);
+        } else {
+            self.draw_grid_contents(ui,ctx,readonly);
+        }
+    }
+
+    fn draw_grid_contents(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, readonly: bool) {
+        if self.layout_drag_target.as_ref().is_some_and(|target| target.sheet != self.sheet_idx || !target.valid(self)) {
+            self.cancel_layout_drags();
+        }
         let avail = ui.available_size();
         let previous_view = self.last_view;
         self.last_view = avail;
@@ -36965,7 +37233,9 @@ impl SheetApp {
         painter.rect_filled(resp.rect, 0.0, grid_pal.grid_bg);
 
         // 版式快照：列宽/行高随文件而变；被筛选/手动隐藏的行列按 0 尺寸处理
-        let (cols, rows) = self.view_axes();
+        let (base_cols, base_rows) = self.view_axes();
+        let cols = self.col_drag.as_ref().and_then(|d| d.preview.as_ref()).map_or_else(|| base_cols.clone(), |(_, axis)| axis.clone());
+        let rows = self.row_drag.as_ref().and_then(|d| d.preview.as_ref()).map_or_else(|| base_rows.clone(), |(_, axis)| axis.clone());
         // ---- 页面布局 / 分页预览几何 ----
         let page_mode = self.view_mode != 0;
         // 冻结窗格 / 拆分窗格：页面视图下关闭（与页间距叠在一起会错位）
@@ -37048,7 +37318,7 @@ impl SheetApp {
         self.paint_scale = 1.0;
         if page_mode {
             let sh = self.wb.sheet(self.sheet_idx);
-            let key = (sh.identity, sh.cell_revision(), rows.revision(), cols.revision(), self.view_mode);
+            let key = (sh.identity, sh.cell_revision(), rows.revision(), cols.revision(), self.view_mode, self.zoom.to_bits());
             if let Some((_, _, existing)) = self.page_geometry.as_ref()
                 .filter(|(k, setup, _)| *k == key && setup == &sh.page) {
                 self.paint_scale = existing.scale;
@@ -37057,16 +37327,17 @@ impl SheetApp {
                 let ps = sh.page.clone();
                 let scale = ps.scale_factor(sh).max(0.1);
                 let (pw_print, ph_print) = ps.printable_px();
+                let (pw_print, ph_print) = (pw_print * self.zoom, ph_print * self.zoom);
                 let content_w = pw_print / scale;
                 let content_h = ph_print / scale;
                 let (ml, mr, mt, mb) = if self.view_mode == 2 {
                     (0.0, 0.0, 0.0, 0.0)
                 } else {
                     (
-                        ps.margins[0] * 96.0,
-                        ps.margins[1] * 96.0,
-                        ps.margins[2] * 96.0,
-                        ps.margins[3] * 96.0,
+                        ps.margins[0] * 96.0 * self.zoom,
+                        ps.margins[1] * 96.0 * self.zoom,
+                        ps.margins[2] * 96.0 * self.zoom,
+                        ps.margins[3] * 96.0 * self.zoom,
                     )
                 };
                 // 纸张尺寸按 100% 的可打印区 + 页边距；content_w/h 是能放进一页的内容量
@@ -37074,8 +37345,8 @@ impl SheetApp {
                 let paper_h = ph_print + mt + mb;
                 let (bx, by) = sheetcore::page::page_breaks(sh);
                 // 分页位置是内容坐标；画到纸面上要乘缩放比例
-                let bx: Vec<f32> = bx.iter().map(|v| v * scale).collect();
-                let by: Vec<f32> = by.iter().map(|v| v * scale).collect();
+                let bx: Vec<f32> = bx.iter().map(|v| v * scale * self.zoom).collect();
+                let by: Vec<f32> = by.iter().map(|v| v * scale * self.zoom).collect();
                 let pages_x = bx.len() + 1;
                 let pages_y = by.len() + 1;
                 let total_w =
@@ -37283,6 +37554,11 @@ impl SheetApp {
                 rows.index_at((frozen_h + off_y + (y - body_y)).max(0.0))
             }
         };
+        if self.detached_canvas && (resp.clicked() || resp.double_clicked())
+            && let Some(p) = resp.interact_pointer_pos() && p.x >= origin.x+head_w && p.y >= origin.y+hh {
+            let target=self.merge_anchor_at(row_at(p.y),col_at(p.x));
+            self.detached_pick=Some((target,resp.double_clicked()));
+        }
         // 冻结区、标题、正文及覆盖层共用同一组可见行列。页面视图滚动后也从当前页开始。
         let first_row = if pg.is_some() { first_row.max(row_at(body_y)) } else { first_row };
         let first_col = if pg.is_some() { first_col.max(col_at(body_x)) } else { first_col };
@@ -39292,24 +39568,27 @@ impl SheetApp {
 
         // 图片（在单元格之上、图表之下；后台异步读 ZIP + 解码 + 64 张有界 LRU 纹理缓存）
         self.img_cache.poll(ctx);
-        let pics = if self.wb.sheet(self.sheet_idx).pictures.is_empty() {
-            Vec::new()
-        } else {
-            self.wb.sheet(self.sheet_idx).pictures.clone()
-        };
-        for (i, pic) in pics.iter().enumerate() {
+        let mut pics = self.wb.sheet(self.sheet_idx).pictures.clone();
+        if let Some(drag) = &self.pic_drag
+            && let Some((rect, off)) = drag.preview
+            && let Some(pic) = pics.get_mut(drag.idx)
+        {
+            pic.rect = rect;
+            pic.off = off;
+        }
+        let paint_picture = |app: &mut Self, pic: &sheetcore::pic::Picture, dump: &mut Vec<String>| {
             let rect = pic_rect(pic);
             let clip = egui::Rect::from_min_max(
                 egui::pos2(origin.x + head_w, origin.y + hh),
                 egui::pos2(origin.x + avail.x, origin.y + avail.y),
             );
             if !rect.intersects(clip) {
-                continue;
+                return;
             }
             let max_dim = ImgCache::bucket_dim(
                 rect.width().max(rect.height()) * ctx.pixels_per_point(),
             );
-            let wb_tag = self
+            let wb_tag = app
                 .wb
                 .path
                 .as_ref()
@@ -39320,8 +39599,8 @@ impl SheetApp {
                 None => format!("{wb_tag}#{}@{max_dim}", pic.part),
             };
             let tex = match pic.data.as_ref() {
-                Some(d) => self.mem_texture_state(&key, d, max_dim, dumping, ctx),
-                None => self.img_texture_state(&key, &pic.part, max_dim, dumping, ctx),
+                Some(d) => app.mem_texture_state(&key, d, max_dim, dumping, ctx),
+                None => app.img_texture_state(&key, &pic.part, max_dim, dumping, ctx),
             };
             let p2 = painter.with_clip_rect(clip);
             match tex {
@@ -39376,8 +39655,164 @@ impl SheetApp {
                     }
                 }
             }
+        };
+        // 图表（浮在单元格之上；实时响应公式/筛选变动 + 源数据彩色高亮 + 零延迟交互浮层）
+        self.sync_live_charts();
+        let chart_rect_of = |ch: &sheetcore::charts::Chart| {
+            let (r1, c1, r2, c2) = ch.anchor;
+            Rect::from_min_max(
+                egui::pos2(px_of(c1), py_of(r1)),
+                egui::pos2(px_of(c2), py_of(r2)),
+            )
+        };
+        // The numeric depth is the number of pictures painted before a chart.
+        // Picture i therefore follows every chart at depth i.
+        let top_object = |sh: &sheetcore::model::Sheet, pos: egui::Pos2| {
+            let cp = sh.charts.iter().enumerate().filter(|(_,ch)| chart_rect_of(ch).contains(pos))
+                .map(|(i,ch)| ((ch.picture_depth.min(sh.pictures.len()),0,i),(true,i)));
+            let pp = sh.pictures.iter().enumerate().filter(|(_,p)| pic_rect(p).contains(pos))
+                .map(|(i,_)| ((i,1,i),(false,i)));
+            cp.chain(pp).max_by_key(|o|o.0).map(|o|o.1)
+        };
+        let mut painted_pictures=0;
+        let mut chart_ui_consumed = false;
+        let mut pending_chart_interaction: Option<(usize, chart_view::ChartInteractionOut)> = None;
+        if !self.wb.sheet(self.sheet_idx).charts.is_empty() {
+            let sig = (self.wb_epoch, self.doc_gen, self.sheet_idx);
+            if self.charts_refresh_sig != sig {
+                let si = self.sheet_idx;
+                let mut charts = std::mem::take(&mut self.wb.sheets[si].charts);
+                for ch in &mut charts {
+                    sheetcore::charts::refresh_chart_from_sheets(
+                        ch,
+                        &self.wb.sheets,
+                        si,
+                        Some(&self.wb.styles),
+                        self.wb.date_system,
+                    );
+                }
+                self.wb.sheets[si].charts = charts;
+                self.charts_refresh_sig = sig;
+            }
+            let clip = egui::Rect::from_min_max(
+                egui::pos2(origin.x + head_w, origin.y + hh),
+                egui::pos2(origin.x + avail.x, origin.y + avail.y),
+            );
+            if !dumping && self.chart_sel.is_some() {
+                self.paint_selected_chart_source_highlight(&painter, clip, &px_of, &py_of);
+            }
+            let fonts_gen = system_fonts::generation();
+            let date_sys = self.wb.date_system;
+            let ptr_pos = (!dumping).then(|| resp.hover_pos()).flatten();
+            let click_pos = (!dumping && !readonly && resp.clicked())
+                .then(|| resp.interact_pointer_pos())
+                .flatten();
+            let dbl_pos = (!dumping && !readonly && resp.double_clicked())
+                .then(|| resp.interact_pointer_pos())
+                .flatten();
+            let chart_len = self.wb.sheet(self.sheet_idx).charts.len();
+            let sh = self.wb.sheet(self.sheet_idx);
+            let mut chart_order: Vec<_> = (0..chart_len).collect();
+            chart_order.sort_by_key(|&i| sh.charts[i].picture_depth.min(pics.len()));
+            let hovered_object = ptr_pos.and_then(|p| top_object(sh,p));
+            for ci in chart_order {
+                let depth = self.wb.sheet(self.sheet_idx).charts[ci].picture_depth.min(pics.len());
+                while painted_pictures < depth {
+                    paint_picture(self,&pics[painted_pictures],&mut dump);
+                    painted_pictures += 1;
+                }
+                let chart = &self.wb.sheet(self.sheet_idx).charts[ci];
+                let (r1, c1, r2, c2) = self.chart_drag.as_ref()
+                    .filter(|d| d.uid == chart.uid.raw())
+                    .and_then(|d| d.preview)
+                    .unwrap_or(chart.anchor);
+                let rect = Rect::from_min_max(
+                    egui::pos2(px_of(c1), py_of(r1)),
+                    egui::pos2(px_of(c2), py_of(r2)),
+                );
+                if rect.intersects(clip) {
+                    let p2 = painter.with_clip_rect(clip);
+                    if dumping {
+                        let ch = &self.wb.sheet(self.sheet_idx).charts[ci];
+                        chart_view::paint_chart(&p2, rect, ch);
+                        dump.push(format!(
+                            "chart {:?} 标题={:?} 系列={} 锚点=({},{},{},{})",
+                            ch.kind, ch.title, ch.series.len(), r1, c1, r2, c2
+                        ));
+                    } else {
+                        let sh = &self.wb.sheets[self.sheet_idx];
+                        let ch = &sh.charts[ci];
+                        let shapes = self.cf_inputs.chart_shapes_in(
+                            &p2,
+                            sh,
+                            self.doc_gen,
+                            self.wb_epoch,
+                            fonts_gen,
+                            ci,
+                            rect,
+                            ch,
+                            date_sys,
+                        );
+                        grid_render_cache::paint_translated_shapes(&p2, &shapes, rect.min.to_vec2());
+                    }
+                    if self.chart_sel == Some(ci) {
+                        painter.rect_stroke(
+                            rect,
+                            4.0,
+                            Stroke::new(1.5, theme::palette().accent),
+                            egui::StrokeKind::Inside,
+                        );
+                        for p in [
+                            rect.left_top(),
+                            rect.right_top(),
+                            rect.left_bottom(),
+                            rect.right_bottom(),
+                            egui::pos2(rect.center().x, rect.top()),
+                            egui::pos2(rect.center().x, rect.bottom()),
+                            egui::pos2(rect.left(), rect.center().y),
+                            egui::pos2(rect.right(), rect.center().y),
+                        ] {
+                            painter.rect_filled(
+                                Rect::from_center_size(p, Vec2::splat(6.0)),
+                                1.0,
+                                Color32::WHITE,
+                            );
+                            painter.rect_stroke(
+                                Rect::from_center_size(p, Vec2::splat(6.0)),
+                                1.0,
+                                Stroke::new(1.0, theme::palette().accent),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                    }
+                    if !dumping && self.chart_drag.is_none() && (hovered_object == Some((true,ci)) || self.chart_sel == Some(ci)) {
+                        let ch = &self.wb.sheets[self.sheet_idx].charts[ci];
+                        let out = chart_view::paint_chart_interactive_overlay(
+                            &p2,
+                            rect,
+                            ch,
+                            ptr_pos.filter(|_| hovered_object == Some((true,ci))),
+                            click_pos.filter(|_| hovered_object == Some((true,ci))),
+                            dbl_pos.filter(|_| hovered_object == Some((true,ci))),
+                            self.chart_sel == Some(ci),
+                            date_sys,
+                        );
+                        if out.hovered {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if out.quick_action.is_some()
+                            || out.toggled_legend_series.is_some()
+                            || out.isolated_legend_series.is_some()
+                            || out.title_double_clicked
+                        {
+                            chart_ui_consumed = true;
+                            pending_chart_interaction = Some((ci, out));
+                        }
+                    }
+                }
+            }
         }
-
+        for pic in &pics[painted_pictures..] { paint_picture(self,pic,&mut dump); }
         // 选中的图片：8 向缩放手柄 + 悬浮快捷工具条（旋转/裁剪/置顶/置底/复制/删除）
         let mut pic_bar_act: Option<(usize, u8)> = None;
         if let Some(i) = self.pic_sel {
@@ -39439,139 +39874,6 @@ impl SheetApp {
             }
         }
 
-        // 图表（浮在单元格之上；实时响应公式/筛选变动 + 源数据彩色高亮 + 零延迟交互浮层）
-        self.sync_live_charts();
-        let chart_rect_of = |ch: &sheetcore::charts::Chart| {
-            let (r1, c1, r2, c2) = ch.anchor;
-            Rect::from_min_max(
-                egui::pos2(px_of(c1), py_of(r1)),
-                egui::pos2(px_of(c2), py_of(r2)),
-            )
-        };
-        let mut chart_ui_consumed = false;
-        let mut pending_chart_interaction: Option<(usize, chart_view::ChartInteractionOut)> = None;
-        if !self.wb.sheet(self.sheet_idx).charts.is_empty() {
-            let sig = (self.wb_epoch, self.doc_gen, self.sheet_idx);
-            if self.charts_refresh_sig != sig {
-                let si = self.sheet_idx;
-                let mut charts = std::mem::take(&mut self.wb.sheets[si].charts);
-                for ch in &mut charts {
-                    sheetcore::charts::refresh_chart_from_sheets(
-                        ch,
-                        &self.wb.sheets,
-                        si,
-                        Some(&self.wb.styles),
-                        self.wb.date_system,
-                    );
-                }
-                self.wb.sheets[si].charts = charts;
-                self.charts_refresh_sig = sig;
-            }
-            let clip = egui::Rect::from_min_max(
-                egui::pos2(origin.x + head_w, origin.y + hh),
-                egui::pos2(origin.x + avail.x, origin.y + avail.y),
-            );
-            if !dumping && self.chart_sel.is_some() {
-                self.paint_selected_chart_source_highlight(&painter, clip, &px_of, &py_of);
-            }
-            let fonts_gen = system_fonts::generation();
-            let date_sys = self.wb.date_system;
-            let ptr_pos = (!dumping).then(|| resp.hover_pos()).flatten();
-            let click_pos = (!dumping && !readonly && resp.clicked())
-                .then(|| resp.interact_pointer_pos())
-                .flatten();
-            let dbl_pos = (!dumping && !readonly && resp.double_clicked())
-                .then(|| resp.interact_pointer_pos())
-                .flatten();
-            let chart_len = self.wb.sheet(self.sheet_idx).charts.len();
-            for ci in 0..chart_len {
-                let (r1, c1, r2, c2) = self.wb.sheet(self.sheet_idx).charts[ci].anchor;
-                let rect = Rect::from_min_max(
-                    egui::pos2(px_of(c1), py_of(r1)),
-                    egui::pos2(px_of(c2), py_of(r2)),
-                );
-                if rect.intersects(clip) {
-                    let p2 = painter.with_clip_rect(clip);
-                    if dumping {
-                        let ch = &self.wb.sheet(self.sheet_idx).charts[ci];
-                        chart_view::paint_chart(&p2, rect, ch);
-                        dump.push(format!(
-                            "chart {:?} 标题={:?} 系列={} 锚点=({},{},{},{})",
-                            ch.kind, ch.title, ch.series.len(), r1, c1, r2, c2
-                        ));
-                    } else {
-                        let sh = &self.wb.sheets[self.sheet_idx];
-                        let ch = &sh.charts[ci];
-                        let shapes = self.cf_inputs.chart_shapes_in(
-                            &p2,
-                            sh,
-                            self.doc_gen,
-                            self.wb_epoch,
-                            fonts_gen,
-                            ci,
-                            rect,
-                            ch,
-                            date_sys,
-                        );
-                        grid_render_cache::paint_translated_shapes(&p2, &shapes, rect.min.to_vec2());
-                    }
-                    if self.chart_sel == Some(ci) {
-                        painter.rect_stroke(
-                            rect,
-                            4.0,
-                            Stroke::new(1.5, theme::palette().accent),
-                            egui::StrokeKind::Inside,
-                        );
-                        for p in [
-                            rect.left_top(),
-                            rect.right_top(),
-                            rect.left_bottom(),
-                            rect.right_bottom(),
-                            egui::pos2(rect.center().x, rect.top()),
-                            egui::pos2(rect.center().x, rect.bottom()),
-                            egui::pos2(rect.left(), rect.center().y),
-                            egui::pos2(rect.right(), rect.center().y),
-                        ] {
-                            painter.rect_filled(
-                                Rect::from_center_size(p, Vec2::splat(6.0)),
-                                1.0,
-                                Color32::WHITE,
-                            );
-                            painter.rect_stroke(
-                                Rect::from_center_size(p, Vec2::splat(6.0)),
-                                1.0,
-                                Stroke::new(1.0, theme::palette().accent),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                    }
-                    if !dumping && self.chart_drag.is_none() {
-                        let ch = &self.wb.sheets[self.sheet_idx].charts[ci];
-                        let out = chart_view::paint_chart_interactive_overlay(
-                            &p2,
-                            rect,
-                            ch,
-                            ptr_pos,
-                            click_pos,
-                            dbl_pos,
-                            self.chart_sel == Some(ci),
-                            date_sys,
-                        );
-                        if out.hovered {
-                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if out.quick_action.is_some()
-                            || out.toggled_legend_series.is_some()
-                            || out.isolated_legend_series.is_some()
-                            || out.title_double_clicked
-                        {
-                            chart_ui_consumed = true;
-                            pending_chart_interaction = Some((ci, out));
-                        }
-                    }
-                }
-            }
-        }
         if let Some((ci, out)) = pending_chart_interaction {
             self.apply_chart_interaction(ci, out);
         }
@@ -39637,10 +39939,9 @@ impl SheetApp {
         // 图表拖动 / 缩放（手柄优先，其次拖图表本体；松手写入可撤销历史）
         if !readonly {
             if resp.drag_started() && !chart_ui_consumed {
-                if let Some(pos) = resp.interact_pointer_pos() {
+                if let Some(pos) = ctx.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
+                    && !matches!(top_object(self.wb.sheet(self.sheet_idx),pos), Some((false,_))) {
                     let sh = self.wb.sheet(self.sheet_idx);
-                    let before_charts = sh.charts.clone();
-                    let before_deleted = sh.deleted_charts.clone();
                     let mut started: Option<ChartDrag> = None;
                     if let Some(i) = self.chart_sel {
                         if let Some(ch) = sh.charts.get(i) {
@@ -39652,8 +39953,8 @@ impl SheetApp {
                                     start: pos,
                                     rect: (r.left(), r.top(), r.right(), r.bottom()),
                                     anchor: ch.anchor,
-                                    before_charts: before_charts.clone(),
-                                    before_deleted: before_deleted.clone(),
+                                    uid: ch.uid.raw(),
+                                    preview: None,
                                 });
                             }
                         }
@@ -39675,8 +39976,8 @@ impl SheetApp {
                                             start: pos,
                                             rect: (r.left(), r.top(), r.right(), r.bottom()),
                                             anchor: ch.anchor,
-                                            before_charts: before_charts.clone(),
-                                            before_deleted: before_deleted.clone(),
+                                            uid: ch.uid.raw(),
+                                            preview: None,
                                         },
                                     )
                                 })
@@ -39686,10 +39987,11 @@ impl SheetApp {
                             started = Some(drag);
                         }
                     }
-                    self.chart_drag = started;
+                    self.chart_drag = started.filter(|_| self.object_edit_allowed("调整图表"));
+                    if self.chart_drag.is_some() { self.bind_layout_drag(); }
                 }
             }
-            if resp.dragged() {
+            if resp.dragged() || resp.drag_stopped() {
                 if let (Some(d), Some(pos)) = (self.chart_drag.clone(), resp.interact_pointer_pos()) {
                     let dx = pos.x - d.start.x;
                     let dy = pos.y - d.start.y;
@@ -39723,14 +40025,19 @@ impl SheetApp {
                         _ => x0 += dx,
                     }
                     if x1 - x0 >= 48.0 && y1 - y0 >= 36.0 {
-                        let c1 = col_at(x0 + 1.0);
-                        let r1 = row_at(y0 + 1.0);
-                        let c2 = col_at(x1 - 1.0).max(c1 + 1);
-                        let r2 = row_at(y1 - 1.0).max(r1 + 1);
-                        let sh = self.wb.sheet_mut(self.sheet_idx);
-                        if let Some(ch) = sh.charts.get_mut(d.idx) {
-                            ch.anchor = (r1, c1, r2, c2);
-                        }
+                        let nearest_col = |x: f32| {
+                            let col = col_at(x);
+                            if col < 16_383 && x - px_of(col) > px_of(col+1) - x { col+1 } else { col }
+                        };
+                        let nearest_row = |y: f32| {
+                            let row = row_at(y);
+                            if row < 1_048_575 && y - py_of(row) > py_of(row+1) - y { row+1 } else { row }
+                        };
+                        let c1 = nearest_col(x0);
+                        let r1 = nearest_row(y0);
+                        let c2 = nearest_col(x1).max(c1+1);
+                        let r2 = nearest_row(y1).max(r1+1);
+                        self.chart_drag.as_mut().unwrap().preview = Some((r1, c1, r2, c2));
                         self.status = format!(
                             "图表{} {}",
                             if d.mode == 0 { "移动" } else { "调整大小" },
@@ -39741,37 +40048,13 @@ impl SheetApp {
             }
             if resp.drag_stopped() {
                 if let Some(d) = self.chart_drag.take() {
-                    let sh_idx = self.sheet_idx;
-                    let sh = self.wb.sheet_mut(sh_idx);
-                    sh.charts_dirty = true;
-                    let changed = sh
-                        .charts
-                        .get(d.idx)
-                        .is_some_and(|ch| ch.anchor != d.anchor);
-                    let after_charts = sh.charts.clone();
-                    let after_deleted = sh.deleted_charts.clone();
-                    if changed {
-                        self.commit_chart_tx(
-                            if d.mode == 0 { "移动图表" } else { "调整图表大小" },
-                            (sh_idx, self.sel.0, self.sel.1),
-                            sheetcore::undo::ChartUndoEdit {
-                                sheet: sh_idx,
-                                charts_before: d.before_charts,
-                                charts_after: after_charts,
-                                deleted_before: d.before_deleted,
-                                deleted_after: after_deleted,
-                            },
-                        );
-                    } else {
-                        self.wb.dirty = true;
-                    }
-                    self.status = "图表位置已更新（Ctrl+Z 可撤销，保存后写回 Excel）".into();
+                    self.finish_chart_drag(d);
                 }
             }
 
             // 图片拖动 / 缩放（和图表同一套手柄判定；松手进撤销栈）
             if resp.drag_started() && self.chart_drag.is_none() {
-                if let Some(pos) = resp.interact_pointer_pos() {
+                if let Some(pos) = ctx.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()) {
                     let pics = self.wb.sheet(self.sheet_idx).pictures.clone();
                     let mut started: Option<PicDrag> = None;
                     if let Some(i) = self.pic_sel {
@@ -39783,7 +40066,8 @@ impl SheetApp {
                                     mode,
                                     start: pos,
                                     rect: (r.left(), r.top(), r.right(), r.bottom()),
-                                    before: pics.clone(),
+                                    before: pic.clone(),
+                                    preview: None,
                                 });
                             }
                         }
@@ -39798,16 +40082,18 @@ impl SheetApp {
                                     mode: 0,
                                     start: pos,
                                     rect: (r.left(), r.top(), r.right(), r.bottom()),
-                                    before: pics.clone(),
+                                    before: pic.clone(),
+                                    preview: None,
                                 });
                                 break;
                             }
                         }
                     }
-                    self.pic_drag = started;
+                    self.pic_drag = started.filter(|_| self.object_edit_allowed("调整图片"));
+                    if self.pic_drag.is_some() { self.bind_layout_drag(); }
                 }
             }
-            if resp.dragged() {
+            if resp.dragged() || resp.drag_stopped() {
                 if let (Some(d), Some(pos)) = (self.pic_drag.as_ref(), resp.interact_pointer_pos()) {
                     let dx = pos.x - d.start.x;
                     let dy = pos.y - d.start.y;
@@ -39829,19 +40115,15 @@ impl SheetApp {
                         _ => x0 += dx,
                     }
                     if x1 - x0 >= 24.0 && y1 - y0 >= 16.0 {
-                        let c1 = col_at(x0 + 1.0);
-                        let r1 = row_at(y0 + 1.0);
-                        let c2 = col_at(x1 - 1.0).max(c1 + 1);
-                        let r2 = row_at(y1 - 1.0).max(r1 + 1);
-                        let idx = d.idx;
-                        let sh = self.wb.sheet_mut(self.sheet_idx);
-                        if let Some(pic) = sh.pictures.get_mut(idx) {
-                            pic.rect = (r1, c1, r2, c2);
-                            pic.off = [0; 4];
-                        }
+                        let c1 = col_at(x0); let r1 = row_at(y0);
+                        let c2 = col_at(x1); let r2 = row_at(y1);
+                        let offs = [x0-px_of(c1),y0-py_of(r1),x1-px_of(c2),y1-py_of(r2)]
+                            .map(|v| (v * 9525. / pic_zoom.max(0.01)).round().max(0.) as i64);
+                        let mode = d.mode;
+                        self.pic_drag.as_mut().unwrap().preview = Some(((r1, c1, r2, c2), offs));
                         self.status = format!(
                             "图片{} {}",
-                            if d.mode == 0 { "移动" } else { "缩放" },
+                            if mode == 0 { "移动" } else { "缩放" },
                             cell_name(r1, c1)
                         );
                     }
@@ -39849,130 +40131,61 @@ impl SheetApp {
             }
             if resp.drag_stopped() {
                 if let Some(d) = self.pic_drag.take() {
-                    self.pic_commit(
-                        if d.mode == 0 { "移动图片" } else { "缩放图片" },
-                        d.before,
-                    );
-                    self.status = "图片位置已更新（保存后写回 Excel）".into();
+                    self.finish_picture_drag(d);
                 }
             }
         }
 
-        // 分页虚线（打印预览用）；页面布局/分页预览自己画页框
-        if self.show_pages && !page_mode {
-            let lines = self.normal_page_breaks.get(self.wb.sheet(self.sheet_idx));
-            let (xs, ys) = lines.as_ref();
-            let dash = Color32::from_rgb(120, 140, 180);
-            let (r0, c0) = (first_row, first_col);
-            let (pr1, pc1, pr2, pc2) = self
-                .wb
-                .sheet(self.sheet_idx)
-                .page
-                .print_area
-                .unwrap_or((r0, c0, r0 + 500, c0 + 40));
-            let x_off = cols.pos(pc1);
-            let y_off = rows.pos(pr1);
-            for x in xs.iter() {
-                let px = gx(pc1) + x;
-                if px >= body_x && px <= origin.x + avail.x {
-                    let mut y = py_of(pr1).max(origin.y + hh) + 0.0;
-                    while y < origin.y + avail.y {
-                        let y2 = (y + 4.0).min(origin.y + avail.y);
-                        painter.line_segment(
-                            [egui::pos2(px, y), egui::pos2(px, y2)],
-                            Stroke::new(1.0, dash),
-                        );
-                        y += 7.0;
+        if (self.show_pages && !page_mode) || self.view_mode == 2 {
+            let sh = self.wb.sheet(self.sheet_idx);
+            let (r1, c1, _, _) = sh.page.print_area.or_else(|| sh.used_bounds()).unwrap_or_default();
+            let sh_id_for_break = sh.identity;
+            let breaks = self.normal_page_breaks.get(sh);
+            let clip = Rect::from_min_max(egui::pos2(body_x, body_y), resp.rect.max);
+            for horizontal in [false, true] {
+                let positions = if horizontal { &breaks.1 } else { &breaks.0 };
+                for (i, distance) in positions.iter().enumerate() {
+                    let (index, edge) = if horizontal {
+                        let index = rows.index_at(rows.pos(r1) + distance * self.zoom);
+                        let edge = pg.as_ref().map_or_else(|| gy(index), |g| {
+                            body_y + PAGE_PAD + (i + 1) as f32 * (g.paper_h + PAGE_GAP) - PAGE_GAP - off_y
+                        });
+                        (index, edge)
+                    } else {
+                        let index = cols.index_at(cols.pos(c1) + distance * self.zoom);
+                        let edge = pg.as_ref().map_or_else(|| gx(index), |g| {
+                            body_x + PAGE_PAD + (i + 1) as f32 * (g.paper_w + PAGE_GAP) - PAGE_GAP - off_x
+                        });
+                        (index, edge)
+                    };
+                    let pos = if horizontal { egui::pos2(clip.left(), edge) } else { egui::pos2(edge, clip.top()) };
+                    let end = if horizontal { egui::pos2(clip.right(), edge) } else { egui::pos2(edge, clip.bottom()) };
+                    if !page_mode {
+                        painter.extend(egui::Shape::dashed_line(&[pos, end], Stroke::new(1., Color32::from_rgb(120,140,180)), 4., 3.));
                     }
-                }
-            }
-            for y in ys.iter() {
-                let py = gy(pr1) + y;
-                if py >= body_y && py <= origin.y + avail.y {
-                    let mut x = px_of(pc1).max(origin.x + head_w);
-                    while x < origin.x + avail.x {
-                        let x2 = (x + 4.0).min(origin.x + avail.x);
-                        painter.line_segment(
-                            [egui::pos2(x, py), egui::pos2(x2, py)],
-                            Stroke::new(1.0, dash),
-                        );
-                        x += 7.0;
+                    if readonly || self.dialog_modal { continue; }
+                    let gap = if page_mode { PAGE_GAP } else { 0. };
+                    let far = if horizontal { end + Vec2::new(0., gap) } else { end + Vec2::new(gap, 0.) };
+                    let hit = Rect::from_two_pos(pos, far).expand(4.).intersect(clip);
+                    let id = ui.make_persistent_id(("page_break", sh_id_for_break, horizontal, index));
+                    let drag = ui.interact(hit, id, Sense::drag());
+                    if drag.hovered() || drag.dragged() {
+                        ctx.set_cursor_icon(if horizontal { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal });
                     }
-                }
-            }
-            let _ = (pr2, pc2, x_off, y_off);
-            // 拖分页线：仅更新当前被拖拽的分页符（保留其余手动分页符），并给出双箭头光标提示
-            if !readonly {
-                for (i, x) in xs.iter().enumerate() {
-                    let px = gx(pc1) + x;
-                    let orig_col = cols.index_at((cols.pos(pc1) + x).max(0.0)).max(1);
-                    let strip = Rect::from_min_size(
-                        egui::pos2(px - 3.5, origin.y + hh),
-                        Vec2::new(7.0, (origin.y + avail.y - origin.y - hh).max(4.0)),
-                    );
-                    let r = ui.interact(
-                        strip,
-                        egui::Id::new(("pbx", self.sheet_idx, i)),
-                        Sense::drag(),
-                    );
-                    if r.hovered() || r.dragged() {
-                        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                    }
-                    if r.dragged() {
-                        if let Some(p) = r.interact_pointer_pos() {
-                            let content = off_x + p.x - (origin.x + head_w);
-                            let c = cols.index_at(content.max(0.0)).max(1);
-                            self.set_page(move |ps| {
-                                if let Some(pos) = ps.col_breaks.iter().position(|&b| b == orig_col) {
-                                    ps.col_breaks[pos] = c;
-                                } else {
-                                    ps.col_breaks.push(c);
-                                }
-                                ps.col_breaks.sort_unstable();
-                                ps.col_breaks.dedup();
-                            });
-                            self.status = format!("垂直分页：第 {} 列前", c + 1);
+                    if let Some(p) = drag.interact_pointer_pos() {
+                        if drag.dragged() {
+                            let delta = if horizontal { Vec2::new(0., p.y - edge) } else { Vec2::new(p.x - edge, 0.) };
+                            painter.line_segment([pos + delta, end + delta], Stroke::new(2., Color32::from_rgb(37,99,235)));
                         }
-                    }
-                }
-                for (i, y) in ys.iter().enumerate() {
-                    let py = gy(pr1) + y;
-                    let orig_row = rows.index_at((rows.pos(pr1) + y).max(0.0)).max(1);
-                    let strip = Rect::from_min_size(
-                        egui::pos2(origin.x + head_w, py - 3.5),
-                        Vec2::new((origin.x + avail.x - origin.x - head_w).max(4.0), 7.0),
-                    );
-                    let r = ui.interact(
-                        strip,
-                        egui::Id::new(("pby", self.sheet_idx, i)),
-                        Sense::drag(),
-                    );
-                    if r.hovered() || r.dragged() {
-                        ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
-                    }
-                    if r.dragged() {
-                        if let Some(p) = r.interact_pointer_pos() {
-                            let content = off_y + p.y - (origin.y + hh);
-                            let rr = rows.index_at(content.max(0.0)).max(1);
-                            self.set_page(move |ps| {
-                                if let Some(pos) = ps.row_breaks.iter().position(|&b| b == orig_row) {
-                                    ps.row_breaks[pos] = rr;
-                                } else {
-                                    ps.row_breaks.push(rr);
-                                }
-                                ps.row_breaks.sort_unstable();
-                                ps.row_breaks.dedup();
-                            });
-                            self.status = format!("水平分页：第 {} 行前", rr + 1);
+                        if drag.drag_stopped() {
+                            let target = if horizontal { row_at(p.y).max(r1.saturating_add(1)) } else { col_at(p.x).max(c1.saturating_add(1)) };
+                            self.move_page_break(horizontal, index, target);
                         }
                     }
                 }
             }
-            if dumping {
-                dump.push(format!("page-breaks x={} y={}", xs.len(), ys.len()));
-            }
+            if dumping { dump.push(format!("page-breaks x={} y={}", breaks.0.len(), breaks.1.len())); }
         }
-
 
         // Ctrl+点击追加的选区：同样的浅绿底 + 边框
         for (er1, ec1, er2, ec2) in self.extra_sel.clone() {
@@ -40198,93 +40411,94 @@ impl SheetApp {
 
         // 复制/剪切选区蚂蚁线（仅在可见视口交集内生成单 Mesh 虚线框；聚焦且 20s 内 6Hz 步进，失焦或超时后静止 0Hz 保空闲休眠）
         if !readonly {
-            if let Some(clip) = self.clip.as_ref().filter(|c| c.sheet == self.sheet_idx) {
-                let (cr1, cc1, cr2, cc2) = clip.rect;
-                let cx0 = px_of(cc1);
-                let cy0 = py_of(cr1);
-                let cx1 = px_of(cc2 + 1);
-                let cy1 = py_of(cr2 + 1);
-                let grid_vis = Rect::from_min_max(
-                    egui::pos2(origin.x + head_w, origin.y + hh),
-                    resp.rect.max,
-                )
-                .intersect(painter.clip_rect());
-                let raw_r = Rect::from_min_max(egui::pos2(cx0, cy0), egui::pos2(cx1, cy1));
-                if raw_r.intersects(grid_vis) && grid_vis.width() > 1.0 && grid_vis.height() > 1.0 {
-                    let focused = ctx.input(|i| i.focused);
-                    let phase = if focused {
-                        self.clip_copied_at
-                            .filter(|t| t.elapsed() < std::time::Duration::from_secs(20))
-                            .map(|t| ((t.elapsed().as_millis() / 166) % 8) as f32)
-                            .unwrap_or(0.0)
-                    } else {
-                        0.0
-                    };
-                    let mut ants_mesh = egui::Mesh::default();
-                    let accent = grid_pal.accent;
-                    let vis_pad = grid_vis.expand(12.0);
-                    let hx0 = cx0.max(vis_pad.left());
-                    let hx1 = cx1.min(vis_pad.right());
-                    let vy0 = cy0.max(vis_pad.top());
-                    let vy1 = cy1.min(vis_pad.bottom());
-                    let draw_h_ants = |mesh: &mut egui::Mesh, y: f32, rev: bool| {
-                        if y < vis_pad.top() || y > vis_pad.bottom() || hx1 <= hx0 {
-                            return;
-                        }
-                        mesh.add_colored_rect(
-                            Rect::from_min_max(egui::pos2(hx0, y - 1.0), egui::pos2(hx1, y + 1.0)),
-                            Color32::WHITE,
-                        );
-                        let shift = if rev { 8.0 - phase } else { phase };
-                        let start_k = ((hx0 - cx0 - shift) / 8.0).floor() as i64;
-                        let end_k = ((hx1 - cx0 - shift) / 8.0).ceil() as i64;
-                        for k in start_k..=end_k {
-                            let s0 = (cx0 + shift + k as f32 * 8.0).max(hx0);
-                            let s1 = (cx0 + shift + k as f32 * 8.0 + 4.0).min(hx1);
-                            if s1 > s0 {
-                                mesh.add_colored_rect(
-                                    Rect::from_min_max(
-                                        egui::pos2(s0, y - 1.0),
-                                        egui::pos2(s1, y + 1.0),
-                                    ),
-                                    accent,
-                                );
+            if let Some(clip) = self.clip.as_ref().filter(|c| self.clip_outline.on_sheet(self.doc_uid, self.wb.sheet(self.sheet_idx).identity, c.sheet == self.sheet_idx)) {
+                for (cr1, cc1, cr2, cc2) in self.clip_outline.visible(clip.rect, &body_rows, &body_cols, &frozen_rows, &frozen_cols) {
+                    let cx0 = px_of(cc1);
+                    let cy0 = py_of(cr1);
+                    let cx1 = px_of(cc2 + 1);
+                    let cy1 = py_of(cr2 + 1);
+                    let grid_vis = Rect::from_min_max(
+                        egui::pos2(origin.x + head_w, origin.y + hh),
+                        resp.rect.max,
+                    )
+                    .intersect(painter.clip_rect());
+                    let raw_r = Rect::from_min_max(egui::pos2(cx0, cy0), egui::pos2(cx1, cy1));
+                    if raw_r.intersects(grid_vis) && grid_vis.width() > 1.0 && grid_vis.height() > 1.0 {
+                        let focused = ctx.input(|i| i.focused);
+                        let phase = if focused {
+                            self.clip_copied_at
+                                .filter(|t| t.elapsed() < std::time::Duration::from_secs(20))
+                                .map(|t| ((t.elapsed().as_millis() / 166) % 8) as f32)
+                                .unwrap_or(0.0)
+                        } else {
+                            0.0
+                        };
+                        let mut ants_mesh = egui::Mesh::default();
+                        let accent = grid_pal.accent;
+                        let vis_pad = grid_vis.expand(12.0);
+                        let hx0 = cx0.max(vis_pad.left());
+                        let hx1 = cx1.min(vis_pad.right());
+                        let vy0 = cy0.max(vis_pad.top());
+                        let vy1 = cy1.min(vis_pad.bottom());
+                        let draw_h_ants = |mesh: &mut egui::Mesh, y: f32, rev: bool| {
+                            if y < vis_pad.top() || y > vis_pad.bottom() || hx1 <= hx0 {
+                                return;
                             }
-                        }
-                    };
-                    let draw_v_ants = |mesh: &mut egui::Mesh, x: f32, rev: bool| {
-                        if x < vis_pad.left() || x > vis_pad.right() || vy1 <= vy0 {
-                            return;
-                        }
-                        mesh.add_colored_rect(
-                            Rect::from_min_max(egui::pos2(x - 1.0, vy0), egui::pos2(x + 1.0, vy1)),
-                            Color32::WHITE,
-                        );
-                        let shift = if rev { 8.0 - phase } else { phase };
-                        let start_k = ((vy0 - cy0 - shift) / 8.0).floor() as i64;
-                        let end_k = ((vy1 - cy0 - shift) / 8.0).ceil() as i64;
-                        for k in start_k..=end_k {
-                            let s0 = (cy0 + shift + k as f32 * 8.0).max(vy0);
-                            let s1 = (cy0 + shift + k as f32 * 8.0 + 4.0).min(vy1);
-                            if s1 > s0 {
-                                mesh.add_colored_rect(
-                                    Rect::from_min_max(
-                                        egui::pos2(x - 1.0, s0),
-                                        egui::pos2(x + 1.0, s1),
-                                    ),
-                                    accent,
-                                );
+                            mesh.add_colored_rect(
+                                Rect::from_min_max(egui::pos2(hx0, y - 1.0), egui::pos2(hx1, y + 1.0)),
+                                Color32::WHITE,
+                            );
+                            let shift = if rev { 8.0 - phase } else { phase };
+                            let start_k = ((hx0 - cx0 - shift) / 8.0).floor() as i64;
+                            let end_k = ((hx1 - cx0 - shift) / 8.0).ceil() as i64;
+                            for k in start_k..=end_k {
+                                let s0 = (cx0 + shift + k as f32 * 8.0).max(hx0);
+                                let s1 = (cx0 + shift + k as f32 * 8.0 + 4.0).min(hx1);
+                                if s1 > s0 {
+                                    mesh.add_colored_rect(
+                                        Rect::from_min_max(
+                                            egui::pos2(s0, y - 1.0),
+                                            egui::pos2(s1, y + 1.0),
+                                        ),
+                                        accent,
+                                    );
+                                }
                             }
+                        };
+                        let draw_v_ants = |mesh: &mut egui::Mesh, x: f32, rev: bool| {
+                            if x < vis_pad.left() || x > vis_pad.right() || vy1 <= vy0 {
+                                return;
+                            }
+                            mesh.add_colored_rect(
+                                Rect::from_min_max(egui::pos2(x - 1.0, vy0), egui::pos2(x + 1.0, vy1)),
+                                Color32::WHITE,
+                            );
+                            let shift = if rev { 8.0 - phase } else { phase };
+                            let start_k = ((vy0 - cy0 - shift) / 8.0).floor() as i64;
+                            let end_k = ((vy1 - cy0 - shift) / 8.0).ceil() as i64;
+                            for k in start_k..=end_k {
+                                let s0 = (cy0 + shift + k as f32 * 8.0).max(vy0);
+                                let s1 = (cy0 + shift + k as f32 * 8.0 + 4.0).min(vy1);
+                                if s1 > s0 {
+                                    mesh.add_colored_rect(
+                                        Rect::from_min_max(
+                                            egui::pos2(x - 1.0, s0),
+                                            egui::pos2(x + 1.0, s1),
+                                        ),
+                                        accent,
+                                    );
+                                }
+                            }
+                        };
+                        draw_h_ants(&mut ants_mesh, cy0, false);
+                        draw_h_ants(&mut ants_mesh, cy1, true);
+                        draw_v_ants(&mut ants_mesh, cx0, true);
+                        draw_v_ants(&mut ants_mesh, cx1, false);
+                        if !ants_mesh.is_empty() {
+                            painter
+                                .with_clip_rect(grid_vis)
+                                .add(egui::Shape::mesh(ants_mesh));
                         }
-                    };
-                    draw_h_ants(&mut ants_mesh, cy0, false);
-                    draw_h_ants(&mut ants_mesh, cy1, true);
-                    draw_v_ants(&mut ants_mesh, cx0, true);
-                    draw_v_ants(&mut ants_mesh, cx1, false);
-                    if !ants_mesh.is_empty() {
-                        painter
-                            .with_clip_rect(grid_vis)
-                            .add(egui::Shape::mesh(ants_mesh));
                     }
                 }
             }
@@ -40295,7 +40509,7 @@ impl SheetApp {
         let (mut er1, mut ec1, mut er2, mut ec2) = self.sel_rect();
         if er1 == er2 && ec1 == ec2 {
             let sh_m = if readonly && active_brush.is_none() {
-                self.compare.as_ref().map(|(w, s, _)| w.sheet(*s))
+                self.compare.as_ref().map(|(w, s, _)| w.sheet(*s)).or_else(|| Some(self.wb.sheet(self.sheet_idx)))
             } else {
                 Some(self.wb.sheet(self.sheet_idx))
             };
@@ -40872,10 +41086,129 @@ impl SheetApp {
             return;
         }
 
+        // 公式编辑态（格内浮层或顶部编辑栏）本表多引用彩色高亮框（对齐 Excel 多色选区框）
+        let mut resizing_reference = false;
+        if !readonly {
+            if let Some(ed) = self.editing.as_mut().filter(|ed| ed.buf.starts_with('=')) {
+                let si = self.sheet_idx;
+                let local_refs = {
+                    let hit = ed
+                        .cached_local_refs
+                        .borrow()
+                        .as_ref()
+                        .filter(|(b, s, _)| *s == si && b == &ed.buf)
+                        .map(|(_, _, r)| r.clone());
+                    hit.unwrap_or_else(|| {
+                        let sh_name = &self.wb.sheet(si).name;
+                        let mut parsed = Vec::new();
+                        let local_sheet = self.edit_sheet.is_none_or(|origin| origin == si);
+                        for (bs, be, ci) in ref_byte_spans(&ed.buf) {
+                            let token = &ed.buf[bs..be];
+                            if (local_sheet || token.contains('!')) && let Some(rc) = parse_local_ref_token(token, sh_name) {
+                                parsed.push((rc,ci,bs,be));
+                            }
+                        }
+                        let arc = std::sync::Arc::new(parsed);
+                        *ed.cached_local_refs.borrow_mut() = Some((ed.buf.clone(), si, arc.clone()));
+                        arc
+                    })
+                };
+                let ref_clip = Rect::from_min_max(
+                    egui::pos2(origin.x + head_w, origin.y + hh),
+                    resp.rect.max,
+                )
+                .intersect(painter.clip_rect());
+                let ref_painter = painter.with_clip_rect(ref_clip);
+                let vis_pad = ref_clip.expand(8.0);
+                let pointer = ctx.input(|i| i.pointer.interact_pos());
+                let mut hit = None;
+                let mut seen = std::collections::HashSet::new();
+                for &((rr1, rc1, rr2, rc2), ci, bs, be) in local_refs.iter() {
+                    let x0 = px_of(rc1);
+                    let y0 = py_of(rr1);
+                    let x1 = px_of(rc2 + 1);
+                    let y1 = py_of(rr2 + 1);
+                    let raw = Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
+                    if !raw.intersects(ref_clip) {
+                        continue;
+                    }
+                    let clamped = raw.intersect(vis_pad);
+                    let col = ref_color(ci);
+                    let handles = if (rr1==0 && rr2==1_048_575) || (rc1==0 && rc2==16_383) {
+                        raw.intersect(ref_clip)
+                    } else { raw };
+                    for (corner,fixed) in [(handles.left_top(),(rr2,rc2)),(handles.left_bottom(),(rr1,rc2)),
+                        (handles.right_top(),(rr2,rc1)),(handles.right_bottom(),(rr1,rc1))] {
+                        if !ref_clip.contains(corner) { continue; }
+                        ref_painter.rect_filled(Rect::from_center_size(corner,egui::vec2(5.0,5.0)),0.0,col);
+                        if pointer.is_some_and(|p| p.distance(corner) <= 6.0)
+                            && (hit.is_none() || (ed.buf[..bs].chars().count()..=ed.buf[..be].chars().count()).contains(&ed.caret)) {
+                            hit = Some((bs..be,fixed));
+                        }
+                    }
+                    if !seen.insert(((rr1,rc1,rr2,rc2),ci)) { continue; }
+                    ref_painter.rect_filled(
+                        clamped,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 18),
+                    );
+                    ref_painter.rect_stroke(
+                        clamped.shrink(0.5),
+                        0.0,
+                        egui::Stroke::new(1.5, col),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if let Some(p) = pointer {
+                    if let Some((span,fixed)) = hit && !self.dialog_modal && !self.palette_open && !self.file_menu_open
+                        && !self.ctx_rects.iter().any(|rect| rect.contains(p)) && !ui_kit::pointer_over_floating_window(ctx,p)
+                        && ctx.layer_id_at(p).is_none_or(|lid| lid.order <= ui.layer_id().order) {
+                        ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                        if ctx.input(|i| i.pointer.primary_pressed()) {
+                            ed.reference_resize = Some(formula_edit::references::ReferenceResize::new(&ed.buf,span,fixed,p));
+                            self.pick_anchor = None;
+                            self.pick_span = None;
+                        }
+                    }
+                    if let Some(drag) = ed.reference_resize.as_mut() {
+                        resizing_reference = true;
+                        if p.distance(drag.press) >= 3.0 {
+                            let caret = drag.update(&mut ed.buf,(row_at(p.y),col_at(p.x)));
+                            ed.caret = caret;
+                            ed.caret_override = Some(caret);
+                            ctx.request_repaint();
+                        }
+                        ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                    }
+                }
+                if !ctx.input(|i| i.pointer.primary_down()) && ed.reference_resize.take().is_some() {
+                    resizing_reference = true;
+                    ed.focus_requested = true;
+                }
+                if local_refs.is_empty() {
+                    if let Some((pr1, pc1, pr2, pc2)) = self.pick_rect {
+                        let r = Rect::from_min_max(
+                            egui::pos2(px_of(pc1), py_of(pr1)),
+                            egui::pos2(px_of(pc2 + 1), py_of(pr2 + 1)),
+                        );
+                        if r.intersects(ref_clip) {
+                            ref_painter.rect_stroke(
+                                r.intersect(vis_pad).shrink(0.5),
+                                0.0,
+                                egui::Stroke::new(1.5, ref_color(0)),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let grid_input_enabled = !readonly && !resizing_reference;
         // UI-11.5：编辑公式时按行号/列标 = 整行/整列引用（A:A / 1:1）。
         // 要在下面的「提交草稿」判断之前处理，否则这一按会先把编辑提交掉。
         let mut header_ref_done = false;
-        if !readonly
+        if grid_input_enabled
             && !self.dialog_modal
             && (resp.drag_started() || resp.clicked())
             && self
@@ -40918,7 +41251,7 @@ impl SheetApp {
         // UI-11.3：正在用鼠标给公式取引用时不提交（Excel 里点/拖格子是建引用，不是结束编辑）
         let picking_ref = self.pick_rect.is_some()
             && self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('='));
-        if !readonly
+        if grid_input_enabled
             && (resp.clicked() || resp.drag_started() || resp.dragged())
             && self.editing.is_some()
             && !picking_ref
@@ -40931,7 +41264,7 @@ impl SheetApp {
         // UI-11.5：按住拖动 = 把引用扩成「锚点:当前格」，原地改写上次插入的那串。
         // 这里用全局指针状态而不是 resp.dragged()：这块是自绘面板，
         // Response 的 drag 状态不会随指针按住而成立（既有拖动选区也走全局指针）。
-        if !readonly
+        if grid_input_enabled
             && self.pick_anchor.is_some()
             && self.pick_span.is_some()
             && self
@@ -41018,11 +41351,12 @@ impl SheetApp {
         }
 
         // 拖动选区边框 = 移动单元格（Excel 的基础操作）
-        if !readonly
+        if grid_input_enabled
             && resp.drag_started()
             && self.col_drag.is_none()
             && self.row_drag.is_none()
             && self.chart_drag.is_none()
+            && self.pic_drag.is_none()
         {
             // drag_started 在指针已经移动后才触发：必须用「按下时」的位置判边框，
             // 否则永远点不中那 3~4px 的边（以前就是这么点不动的）
@@ -41094,15 +41428,22 @@ impl SheetApp {
 
         // 拖拽框选（正在拖列宽/行高时不要改选区）
         // 焦点：按下后就跟着指针扩，不用等 egui 的拖动阈值——否则快速点按拖动会有明显延迟
-        let dragging_sel = resp.dragged()
+        // A header resize starts before col_drag/row_drag is initialized. Only
+        // a press that began in the cell area may change the selection endpoint.
+        let body_drag = resp.dragged()
+            && ui.input(|i| i.pointer.press_origin().is_some_and(|p| {
+                p.x >= origin.x + head_w && p.y >= origin.y + hh
+            }));
+        let dragging_sel = body_drag
             || (self.grid_press.is_some() && ui.input(|i| i.pointer.primary_down()));
-        if !readonly
+        if grid_input_enabled
             && dragging_sel
             && self.tb_drag.is_none()
             && self.fill_drag.is_none()
             && self.col_drag.is_none()
             && self.row_drag.is_none()
             && self.chart_drag.is_none()
+            && self.pic_drag.is_none()
             && self.cell_move.is_none()
         {
             if let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.ctx().pointer_interact_pos()) {
@@ -41130,7 +41471,7 @@ impl SheetApp {
         }
 
         // 悬停在选区边框：给四向移动光标（不然用户根本不知道能拖）
-        if !readonly && self.cell_move.is_none() && resp.hovered() {
+        if grid_input_enabled && self.cell_move.is_none() && resp.hovered() {
             if let Some(p) = ui.ctx().pointer_interact_pos() {
                 if p.x > origin.x + head_w && p.y > origin.y + hh {
                     let (r1, c1, r2, c2) = self.sel_rect();
@@ -41146,7 +41487,7 @@ impl SheetApp {
         }
 
         // 表头边界拖拽：列宽 / 行高（Excel 的基础操作）
-        if !readonly {
+        if grid_input_enabled {
             let edge_zone = 3.5;
             if resp.hovered() {
                 if let Some(p) = ui.ctx().pointer_interact_pos() {
@@ -41175,7 +41516,7 @@ impl SheetApp {
                     }
                 }
             }
-            if resp.drag_started() && !header_ref_done {
+            if resp.drag_started() && !header_ref_done && self.chart_drag.is_none() && self.pic_drag.is_none() {
                 // drag_started 在指针已经移动后才触发，起点要用按下时的位置
                 let press = ui
                     .ctx()
@@ -41190,21 +41531,10 @@ impl SheetApp {
                         if (p.x - (px_of(c) + cols.size(c))).abs() <= edge_zone + 2.0 {
                             // 记模型宽度；若当前选中了包含 c 的连续多整列，保持多列选区并同步拖动全部选中列宽
                             let raw_w = self.wb.sheet(self.sheet_idx).cols.size(c);
-                            let (sr1, sc1, sr2, sc2) = self.sel_rect();
-                            let multi_cols = sc2 > sc1
-                                && c >= sc1
-                                && c <= sc2
-                                && sr1 == 0
-                                && sr2 >= 1_000_000;
-                            let targets = if multi_cols {
-                                let sh = self.wb.sheet(self.sheet_idx);
-                                (sc1..=sc2).map(|tc| (tc, sh.cols.size(tc))).collect()
-                            } else {
-                                self.sel = (0, c);
-                                self.sel_end = (1_048_575, c);
-                                vec![(c, raw_w)]
-                            };
+                            let Some(targets) = self.axis_drag_targets(c, true) else { return };
+                            self.bind_layout_drag();
                             self.col_drag = Some(AxisDrag {
+                                preview: None,
                                 anchor: c,
                                 targets,
                                 start_pos: p.x,
@@ -41229,22 +41559,10 @@ impl SheetApp {
                         let r = rows.index_at((off_y + p.y - (origin.y + hh) - 1.0).max(0.0));
                         if (p.y - (py_of(r) + rows.size(r))).abs() <= edge_zone + 2.0 {
                             let raw_h = self.wb.sheet(self.sheet_idx).rows.size(r);
-                            let (sr1, sc1, sr2, sc2) = self.sel_rect();
-                            let multi_rows = sr2 > sr1
-                                && r >= sr1
-                                && r <= sr2
-                                && sc1 == 0
-                                && sc2 >= 16_000
-                                && sr2.saturating_sub(sr1) <= 200_000;
-                            let targets = if multi_rows {
-                                let sh = self.wb.sheet(self.sheet_idx);
-                                (sr1..=sr2).map(|tr| (tr, sh.rows.size(tr))).collect()
-                            } else {
-                                self.sel = (r, 0);
-                                self.sel_end = (r, 16_383);
-                                vec![(r, raw_h)]
-                            };
+                            let Some(targets) = self.axis_drag_targets(r, false) else { return };
+                            self.bind_layout_drag();
                             self.row_drag = Some(AxisDrag {
+                                preview: None,
                                 anchor: r,
                                 targets,
                                 start_pos: p.y,
@@ -41290,156 +41608,18 @@ impl SheetApp {
                     self.header_sel_drag = None;
                 }
             }
-            if let Some(drag) = self.col_drag.clone() {
-                if let Some(p) = ui.ctx().pointer_interact_pos() {
-                    let w = (drag.start_size + (p.x - drag.start_pos) / self.zoom).clamp(8.0, 1500.0);
-                    let mut changed = false;
-                    {
-                        let sh = self.wb.sheet_mut(self.sheet_idx);
-                        for &(tc, _) in &drag.targets {
-                            if (sh.cols.size(tc) - w).abs() > 0.3 {
-                                sh.cols.set(tc, w);
-                                changed = true;
-                            }
-                        }
-                        if changed {
-                            sh.layout_dirty = true;
-                        }
-                    }
-                    if changed {
-                        self.wb.dirty = true;
-                    }
-                    self.status = if drag.targets.len() > 1 {
-                        format!("列宽 {:.0} 像素（共 {} 列）", w, drag.targets.len())
-                    } else {
-                        format!(
-                            "{} 列宽 {:.0} 像素",
-                            cell_name(0, drag.anchor).trim_end_matches('1'),
-                            w
-                        )
-                    };
-                }
-                if !ui.ctx().input(|i| i.pointer.any_down()) {
-                    self.col_drag = None;
-                    let si = self.sheet_idx;
-                    let mut diffs = Vec::new();
-                    {
-                        let sh = self.wb.sheet(si);
-                        for &(tc, old_w) in &drag.targets {
-                            let new_w = sh.cols.size(tc);
-                            if (new_w - old_w).abs() > 0.3 {
-                                diffs.push((tc, Some(old_w), Some(new_w)));
-                            }
-                        }
-                    }
-                    if !diffs.is_empty() {
-                        let was_shared_only = self.only_shared_cell_edits();
-                        let sync_widths: Vec<(u32, f32)> = diffs
-                            .iter()
-                            .filter_map(|&(tc, _, new_w)| new_w.map(|w| (tc, w)))
-                            .collect();
-                        if let Some(net) = self.net.as_ref() {
-                            let synced = net.broadcast_sheet_meta(
-                                si,
-                                sheetcore::sync::SheetMetaKind::ColWidths(sync_widths),
-                            );
-                            self.mark_sheet_layout_synced(si, synced);
-                        }
-                        self.commit_meta_tx(
-                            "调整列宽",
-                            (si, self.sel.0, drag.anchor),
-                            sheetcore::undo::MetaEdit {
-                                sheet: si,
-                                col_widths: diffs,
-                                ..Default::default()
-                            },
-                            sheetcore::tx::RecalcScope::None,
-                            false,
-                            Vec::new(),
-                        );
-                        if was_shared_only && self.is_delegated_collab_client() {
-                            self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
-                        }
-                    } else if self.wb.sheet(si).layout_dirty {
-                        self.doc_gen = self.doc_gen.wrapping_add(1);
-                    }
-                }
-            }
-            if let Some(drag) = self.row_drag.clone() {
-                if let Some(p) = ui.ctx().pointer_interact_pos() {
-                    let h = (drag.start_size + (p.y - drag.start_pos) / self.zoom).clamp(4.0, 600.0);
-                    let mut changed = false;
-                    {
-                        let sh = self.wb.sheet_mut(self.sheet_idx);
-                        for &(tr, _) in &drag.targets {
-                            if (sh.rows.size(tr) - h).abs() > 0.3 {
-                                sh.rows.set(tr, h);
-                                changed = true;
-                            }
-                        }
-                        if changed {
-                            sh.layout_dirty = true;
-                        }
-                    }
-                    if changed {
-                        self.wb.dirty = true;
-                    }
-                    self.status = if drag.targets.len() > 1 {
-                        format!("行高 {:.0} 像素（共 {} 行）", h, drag.targets.len())
-                    } else {
-                        format!("第 {} 行行高 {:.0} 像素", drag.anchor + 1, h)
-                    };
-                }
-                if !ui.ctx().input(|i| i.pointer.any_down()) {
-                    self.row_drag = None;
-                    let si = self.sheet_idx;
-                    let mut diffs = Vec::new();
-                    {
-                        let sh = self.wb.sheet(si);
-                        for &(tr, old_h) in &drag.targets {
-                            let new_h = sh.rows.size(tr);
-                            if (new_h - old_h).abs() > 0.3 {
-                                diffs.push((tr, Some(old_h), Some(new_h)));
-                            }
-                        }
-                    }
-                    if !diffs.is_empty() {
-                        let was_shared_only = self.only_shared_cell_edits();
-                        let sync_heights: Vec<(u32, f32)> = diffs
-                            .iter()
-                            .filter_map(|&(tr, _, new_h)| new_h.map(|h| (tr, h)))
-                            .collect();
-                        if let Some(net) = self.net.as_ref() {
-                            let synced = net.broadcast_sheet_meta(
-                                si,
-                                sheetcore::sync::SheetMetaKind::RowHeights(sync_heights),
-                            );
-                            self.mark_sheet_layout_synced(si, synced);
-                        }
-                        self.commit_meta_tx(
-                            "调整行高",
-                            (si, drag.anchor, self.sel.1),
-                            sheetcore::undo::MetaEdit {
-                                sheet: si,
-                                row_heights: diffs,
-                                ..Default::default()
-                            },
-                            sheetcore::tx::RecalcScope::None,
-                            false,
-                            Vec::new(),
-                        );
-                        if was_shared_only && self.is_delegated_collab_client() {
-                            self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
-                        }
-                    } else if self.wb.sheet(si).layout_dirty {
-                        self.doc_gen = self.doc_gen.wrapping_add(1);
-                    }
+            if self.col_drag.is_some() || self.row_drag.is_some() {
+                let columns = self.col_drag.is_some();
+                let base = if columns { &base_cols } else { &base_rows };
+                self.preview_axis_drag(columns, base, ctx.pointer_interact_pos());
+                if !ctx.input(|i| i.pointer.any_down()) {
+                    self.finish_axis_drag(columns);
                 }
             }
         }
 
         // 点表头：整列 / 整行 / 全选
-        if !readonly && resp.clicked() {
+        if grid_input_enabled && resp.clicked() {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let in_head_x = pos.x < origin.x + head_w;
                 let in_head_y = pos.y < origin.y + hh;
@@ -41474,9 +41654,7 @@ impl SheetApp {
                         }
                         return;
                     }
-                    self.extra_sel.clear();
-                    self.sel = (0, c);
-                    self.sel_end = (1_048_575, c);
+                    self.select_axis_header(c, true, ui.input(|i| i.modifiers.command));
                     self.status = format!("已选中 {} 列", cell_name(0, c).trim_end_matches('1'));
                 } else if in_head_x {
                     let r = row_at(pos.y);
@@ -41503,10 +41681,7 @@ impl SheetApp {
                         }
                         return;
                     }
-                    self.extra_sel.clear();
-                    self.sel = (r, 0);
-                    self.sel_end = (r, 16_383);
-                    self.nav_rect = None;
+                    self.select_axis_header(r, false, ui.input(|i| i.modifiers.command));
                     self.status = format!("已选中第 {} 行", r + 1);
                 }
             }
@@ -41553,7 +41728,7 @@ impl SheetApp {
         // 按下即落锚点（Excel 的行为）。egui 的 clicked() 要等松开、drag_started() 要等超过阈值，
         // 只靠它们的话「快速点按后马上拖」会从上一个选区开始长，手感上也像延迟了一拍。
         // 必须过滤掉所有浮层菜单/弹窗区域（ctx_rects 及更高 Order 的 Area），防止点击菜单项时穿透篡改底层选区。
-        if !readonly {
+        if grid_input_enabled {
             let pressed = !self.dialog_modal
                 && !self.palette_open
                 && !self.file_menu_open
@@ -41702,23 +41877,11 @@ impl SheetApp {
         // 图表浮在单元格之上：先判断点是否落在图表里（直接借用只读切片，消除 `charts.clone()` 深拷贝）
         let mut chart_hit = chart_ui_consumed;
         let mut pic_hit = false;
-        if !readonly && resp.clicked() && !chart_ui_consumed {
+        if grid_input_enabled && resp.clicked() && !chart_ui_consumed {
             if let Some(pos) = resp.interact_pointer_pos() {
-                let found_chart = self
-                    .wb
-                    .sheet(self.sheet_idx)
-                    .charts
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find_map(|(i, ch)| {
-                        let (cr1, cc1, cr2, cc2) = ch.anchor;
-                        let rect = Rect::from_min_max(
-                            egui::pos2(px_of(cc1), py_of(cr1)),
-                            egui::pos2(px_of(cc2), py_of(cr2)),
-                        );
-                        rect.contains(pos).then(|| (i, ch.title.clone()))
-                    });
+                let sh = self.wb.sheet(self.sheet_idx);
+                let hit = top_object(sh,pos);
+                let found_chart = hit.and_then(|(chart,i)| chart.then(||(i,sh.charts[i].title.clone())));
                 if let Some((i, title)) = found_chart {
                     chart_hit = true;
                     self.chart_sel = Some(i);
@@ -41726,6 +41889,8 @@ impl SheetApp {
                         "已选中图表：{}（点击右上角「设计」可打开 Chart Studio，Delete 可删除）",
                         if title.is_empty() { "未命名图表" } else { title.as_str() }
                     );
+                    self.pic_sel=None;
+                    if resp.double_clicked() { self.open_chart_studio_for_selected(); }
                 } else {
                     self.chart_sel = None;
                     self.chart_studio.sidebar_open = false;
@@ -41758,7 +41923,7 @@ impl SheetApp {
         }
 
         // 点击选中
-        if !readonly && resp.clicked() && !chart_hit && !pic_hit {
+        if grid_input_enabled && resp.clicked() && !chart_hit && !pic_hit {
             // 点到别人正在编辑的格子，直接告诉他
             if let Some(pos) = resp.interact_pointer_pos() {
                 if pos.x > origin.x + head_w && pos.y > origin.y + hh {
@@ -41868,7 +42033,7 @@ impl SheetApp {
             }
         }
         // 拖选目标区域后松手再套格式（按下时选区还没长完）
-        if !readonly && self.format_painter.is_some() && resp.drag_stopped() {
+        if grid_input_enabled && self.format_painter.is_some() && resp.drag_stopped() {
             if let Some(pos) = resp.interact_pointer_pos() {
                 if pos.x > origin.x + head_w && pos.y > origin.y + hh {
                     self.apply_format_painter();
@@ -41985,129 +42150,14 @@ impl SheetApp {
             }
         }
 
-        // 公式编辑态（格内浮层或顶部编辑栏）本表多引用彩色高亮框（对齐 Excel 多色选区框）
-        if !readonly {
-            if let Some(ed) = self.editing.as_ref().filter(|ed| ed.buf.starts_with('=')) {
-                let si = self.sheet_idx;
-                let local_refs = {
-                    let hit = ed
-                        .cached_local_refs
-                        .borrow()
-                        .as_ref()
-                        .filter(|(b, s, _)| *s == si && b == &ed.buf)
-                        .map(|(_, _, r)| r.clone());
-                    hit.unwrap_or_else(|| {
-                        let sh_name = &self.wb.sheet(si).name;
-                        let mut parsed = Vec::new();
-                        let mut seen_rect = std::collections::HashSet::new();
-                        for (bs, be, ci) in ref_byte_spans(&ed.buf) {
-                            if let Some(rc) = parse_local_ref_token(&ed.buf[bs..be], sh_name) {
-                                if seen_rect.insert((rc, ci)) {
-                                    parsed.push((rc, ci));
-                                }
-                            }
-                        }
-                        let arc = std::sync::Arc::new(parsed);
-                        *ed.cached_local_refs.borrow_mut() = Some((ed.buf.clone(), si, arc.clone()));
-                        arc
-                    })
-                };
-                let ref_clip = Rect::from_min_max(
-                    egui::pos2(origin.x + head_w, origin.y + hh),
-                    resp.rect.max,
-                )
-                .intersect(painter.clip_rect());
-                let ref_painter = painter.with_clip_rect(ref_clip);
-                let vis_pad = ref_clip.expand(8.0);
-                for &((rr1, rc1, rr2, rc2), ci) in local_refs.iter() {
-                    let x0 = px_of(rc1);
-                    let y0 = py_of(rr1);
-                    let x1 = px_of(rc2 + 1);
-                    let y1 = py_of(rr2 + 1);
-                    let raw = Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
-                    if !raw.intersects(ref_clip) {
-                        continue;
-                    }
-                    let clamped = raw.intersect(vis_pad);
-                    let col = ref_color(ci);
-                    ref_painter.rect_filled(
-                        clamped,
-                        0.0,
-                        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 18),
-                    );
-                    ref_painter.rect_stroke(
-                        clamped.shrink(0.5),
-                        0.0,
-                        egui::Stroke::new(1.5, col),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                if local_refs.is_empty() {
-                    if let Some((pr1, pc1, pr2, pc2)) = self.pick_rect {
-                        let r = Rect::from_min_max(
-                            egui::pos2(px_of(pc1), py_of(pr1)),
-                            egui::pos2(px_of(pc2 + 1), py_of(pr2 + 1)),
-                        );
-                        if r.intersects(ref_clip) {
-                            ref_painter.rect_stroke(
-                                r.intersect(vis_pad).shrink(0.5),
-                                0.0,
-                                egui::Stroke::new(1.5, ref_color(0)),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
         // 编辑框（只读面板不画）。缓冲的唯一所有者是 self.editing：这里借用它画
         // TextEdit，不再 take 出去；提交/取消统一走 commit_edit / cancel_edit。
         // 在编辑栏里编辑时不画格内编辑框（Excel 同款，也避免两个 TextEdit 抢焦点）。
         if !readonly && self.editing.as_ref().is_some_and(|ed| ed.spot == EditSpot::Grid) {
-            let (alt_enter, shift, ctrl, f2_pressed, ime_events) = ctx.input(|i| {
-                let mut evs = Vec::new();
-                for e in &i.events {
-                    if let egui::Event::Ime(ie) = e {
-                        evs.push(ie.clone());
-                    }
-                }
-                (
-                    i.modifiers.alt && i.key_pressed(Key::Enter),
-                    i.modifiers.shift,
-                    i.modifiers.command,
-                    i.key_pressed(Key::F2),
-                    evs,
-                )
-            });
-            // 持久追踪输入法组字态：在中文输入法用 ↑/↓ 选候选词的帧里不会产生 Preedit 事件，
-            // 仅靠单帧 Preedit 判断会误把 ↑/↓ 当成提交拼音；同时保留 `was_composing` 以拦截
-            // Windows IME 取消拼音时同帧发出的 `Preedit("") + Key::Escape`，防止 Esc 误毁整格草稿。
-            let was_composing = self.editing.as_ref().is_some_and(|ed| ed.ime_composing);
-            let mut ime_active = was_composing;
-            if let Some(ed) = self.editing.as_mut() {
-                for ie in &ime_events {
-                    match ie {
-                        egui::ImeEvent::Preedit(s) => {
-                            if !s.is_empty() {
-                                ed.ime_composing = true;
-                                ime_active = true;
-                            } else {
-                                // 若刚从组字态退出（例如按 Esc 取消拼音），本帧仍需拦截 Esc/Enter
-                                if ed.ime_composing {
-                                    ime_active = true;
-                                }
-                                ed.ime_composing = false;
-                            }
-                        }
-                        egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => {
-                            ed.ime_composing = false;
-                            ime_active = true;
-                        }
-                        egui::ImeEvent::Enabled => {}
-                    }
-                }
-            }
+            let ime_active = self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx));
+            let (alt_enter, shift, ctrl, f2_pressed) = ctx.input(|i| (
+                i.modifiers.alt && i.key_pressed(Key::Enter), i.modifiers.shift, i.modifiers.command, i.key_pressed(Key::F2),
+            ));
             // F2 在「输入 ↔ 编辑」子模式间切换（Excel 同款）；排除刚由 F2 进入编辑的首帧，防止同帧被翻转回输入模式。
             let just_started = self.editing.as_ref().is_some_and(|ed| ed.focus_requested);
             if f2_pressed && !just_started {
@@ -42275,15 +42325,16 @@ impl SheetApp {
                             return g.clone();
                         }
                     }
-                    let mut job = formula_layout_job(text, layouter_font.clone(), pal.default_cell_text);
+                    let mut job = rich_edit::text_job(&ed.rich, text, layouter_font.clone(), pal.default_cell_text);
                     job.wrap.max_width = wrap_width;
                     let g = ui.fonts(|f| f.layout_job(job));
                     *ed_cache_galley.borrow_mut() =
                         Some((text.to_owned(), f_bits, w_bits, g.clone()));
                     g
                 };
-                let out = if multiline {
-                    egui::TextEdit::multiline(&mut ed.buf)
+                let mut buffer = rich_edit::RunBuffer::new(&mut ed.buf, &ed.rich);
+                        let out = if multiline {
+                    egui::TextEdit::multiline(&mut buffer)
                         .id(egui::Id::new("grid_edit"))
                         .frame(false)
                         .margin(egui::Margin::ZERO)
@@ -42292,7 +42343,7 @@ impl SheetApp {
                         .layouter(&mut layouter)
                         .show(&mut child)
                 } else {
-                    egui::TextEdit::singleline(&mut ed.buf)
+                    egui::TextEdit::singleline(&mut buffer)
                         .id(egui::Id::new("grid_edit"))
                         .frame(false)
                         .margin(egui::Margin::ZERO)
@@ -42300,6 +42351,7 @@ impl SheetApp {
                         .layouter(&mut layouter)
                         .show(&mut child)
                 };
+                ed.selection_format_ui(ctx, &out.response);
                 if ed.focus_requested || picked {
                     out.response.request_focus();
                     ed.focus_requested = false;
@@ -44169,7 +44221,7 @@ impl SheetApp {
         self.room_lost = false;
         self.joined_doc = false;
         self.in_snapshot = false;
-        self.shift_intro = Default::default();
+        self.reset_room_tracking();
         self.snapshot_is_delta = false;
         self.fw_blocked_peer = None;
         self.bg_beat_rx = None;
@@ -44207,7 +44259,7 @@ impl SheetApp {
         self.room_lost = false;
         self.joined_doc = false;
         self.in_snapshot = false;
-        self.shift_intro = Default::default();
+        self.reset_room_tracking();
         self.snapshot_is_delta = false;
         self.fw_blocked_peer = None;
         self.bg_beat_rx = None;
@@ -44242,7 +44294,7 @@ impl SheetApp {
         self.auto_probe = None;
         // 主动离开就不会再重连补发；本地表格里的修改仍在，按普通未保存修改处理
         self.clear_doc_rejoin_outboxes();
-        self.shift_intro = Default::default();
+        self.reset_room_tracking();
         self.reset_struct_history();
         self.release_lock();
         let host_session = self
@@ -44318,7 +44370,7 @@ impl SheetApp {
 
     fn finish_guest_promotion(&mut self) {
         self.clear_doc_rejoin_outboxes();
-        self.shift_intro = Default::default();
+        self.reset_room_tracking();
         self.reset_struct_history();
         if let Some(n) = self.net.take() {
             n.shutdown();
@@ -47139,6 +47191,7 @@ fn elide(s: &str, max_chars: usize) -> String {
 
     /// 把当前文档从 self 上"取下来"
     fn park_current(&mut self) -> Box<ParkedDoc> {
+        self.cancel_layout_drags();
         self.clear_cancelled_offline_drafts();
         self.drop_merge_confirmation();
         self.selected_sheets.clear();
@@ -47432,6 +47485,15 @@ fn elide(s: &str, max_chars: usize) -> String {
         if idx >= self.tabs.len() {
             return;
         }
+        if self.workbook_draft_window(self.tab_uid(idx)).is_some() {
+            self.status = "请先在独立窗口确认或取消正在编辑的单元格".into();
+            return;
+        }
+        if self.tab_has_queued_edits(idx) {
+            if idx != self.active_tab { self.switch_tab(idx); }
+            self.status="此工作簿有待宿主确认的编辑，确认后可关闭，也可在状态栏处理排队的编辑".into();
+            return;
+        }
         let (uid, dirty, saving, has_reorder) = match &self.tabs[idx] {
             TabSlot::Active => (
                 self.doc_uid,
@@ -47512,6 +47574,13 @@ fn elide(s: &str, max_chars: usize) -> String {
         if idx >= self.tabs.len() {
             return;
         }
+        if self.workbook_draft_window(self.tab_uid(idx)).is_some() {
+            self.status = "请先在独立窗口确认或取消正在编辑的单元格".into();
+            return;
+        }
+        if let Some(uid) = self.tab_uid(idx) {
+            self.split_grids.retain(|(doc, _), _| *doc != uid);
+        }
         if idx == self.active_tab {
             self.clear_cancelled_offline_drafts();
             self.detach_session_for_navigation();
@@ -47589,6 +47658,7 @@ fn elide(s: &str, max_chars: usize) -> String {
 
     /// 打开一个新文档时把编辑态清干净
     fn reset_editor_state(&mut self) {
+        self.cancel_layout_drags();
         self.clear_cancelled_offline_drafts();
         self.reset_struct_history();
         self.auto_probe = None;
@@ -47807,6 +47877,7 @@ fn elide(s: &str, max_chars: usize) -> String {
             }
         }
         if raw_events.is_empty() {
+            self.poll_queued_paste();
             return;
         }
         // 合并同一轮通道中连续的实时 Ops / Styles / ConfirmedStyles 分片，
@@ -47899,7 +47970,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                     };
                     let _ = reply.send(res);
                 }
-                net::NetEvent::RoomTxCommitted { site, id, phase, patch, snapshot, seq } => {
+                net::NetEvent::RoomTxCommitted { site, id, phase, patch, snapshot, seq, first_ts } => {
                     if snapshot {
                         self.shift_intro.room_tx_receipt = Some((id, phase, patch));
                     } else {
@@ -47910,7 +47981,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                             sheetcore::tx::RoomTxPatch::AxisPermute(_)
                                 | sheetcore::tx::RoomTxPatch::CellShift(_)
                         );
-                        if self.commit_room_tx(site, id, phase, patch, seq, old_seq, pre_clock)
+                        if self.commit_room_tx(site, id, phase, patch, seq, old_seq, pre_clock,first_ts)
                             && needs_ack
                         {
                             if let Some(net) = &self.net {
@@ -48032,6 +48103,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                     self.shift_intro.sync_struct_rev(revision);
                 }
                 crate::net::NetEvent::StructuralRejected(reason) => {
+                    self.reject_queued_paste(&reason);
                     if let Some(net) = &self.net { net.finish_structure(); }
                     self.status = reason;
                 }
@@ -49786,6 +49858,7 @@ impl eframe::App for SheetApp {
             if let TabSlot::Parked(doc) = tab { compacting |= doc.undo.poll_compaction(); }
         }
         if compacting { ctx.request_repaint_after(std::time::Duration::from_millis(120)); }
+        self.open_dropped_workbooks(ctx);
         let frame_start = std::time::Instant::now();
         if let Some(hook) = &self.grid_paste { hook.begin_frame(); }
         // UI-25.1 无界面验收：SC_FRAME_TIMES=<path> 逐帧记「距上一帧的毫秒数」，
@@ -50546,6 +50619,7 @@ impl eframe::App for SheetApp {
         self.refresh_diagnostics(ctx);
         self.commit_edit_before_close(ctx);
         self.poll_net();
+        self.poll_queued_paste();
         self.poll_open();
         self.poll_reorder();
         self.sync_history();
@@ -50613,6 +50687,7 @@ impl eframe::App for SheetApp {
         self.draw_chart_create_wizard(ctx);
         self.draw_chart_inline_title_modal(ctx);
         self.show_compare_window(ctx);
+        self.show_workbook_windows(ctx);
         self.draw_modern_chart_manager(ctx);
         self.macro_window(ctx);
         self.poll_find_scan();
@@ -51513,44 +51588,10 @@ impl eframe::App for SheetApp {
                     }
                 } else if self.editing.as_ref().is_some_and(|ed| ed.spot == EditSpot::FormulaBar) {
                     // 编辑栏获得焦点：补齐 IME 组字态、Alt+Enter 换行、Tab 提交、Esc 取消与方向键点选引用
-                    let (alt_enter, shift, ctrl, ime_events) = ui.ctx().input(|i| {
-                        let mut evs = Vec::new();
-                        for e in &i.events {
-                            if let egui::Event::Ime(ie) = e {
-                                evs.push(ie.clone());
-                            }
-                        }
-                        (
-                            i.modifiers.alt && i.key_pressed(Key::Enter),
-                            i.modifiers.shift,
-                            i.modifiers.command,
-                            evs,
-                        )
-                    });
-                    let was_composing = self.editing.as_ref().is_some_and(|ed| ed.ime_composing);
-                    let mut ime_active = was_composing;
-                    if let Some(ed) = self.editing.as_mut() {
-                        for ie in &ime_events {
-                            match ie {
-                                egui::ImeEvent::Preedit(s) => {
-                                    if !s.is_empty() {
-                                        ed.ime_composing = true;
-                                        ime_active = true;
-                                    } else {
-                                        if ed.ime_composing {
-                                            ime_active = true;
-                                        }
-                                        ed.ime_composing = false;
-                                    }
-                                }
-                                egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => {
-                                    ed.ime_composing = false;
-                                    ime_active = true;
-                                }
-                                egui::ImeEvent::Enabled => {}
-                            }
-                        }
-                    }
+                    let ime_active = self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ui.ctx()));
+                    let (alt_enter, shift, ctrl) = ui.input(|i| (
+                        i.modifiers.alt && i.key_pressed(Key::Enter), i.modifiers.shift, i.modifiers.command,
+                    ));
                     let help0 = self
                         .editing
                         .as_ref()
@@ -51638,7 +51679,7 @@ impl eframe::App for SheetApp {
                                     return g.clone();
                                 }
                             }
-                            let mut job = formula_layout_job(text, font, theme::palette().text);
+                            let mut job = rich_edit::text_job(&ed.rich, text, font, theme::palette().text);
                             job.wrap.max_width = wrap_width;
                             let g = ui.fonts(|f| f.layout_job(job));
                             *ed_cache_galley.borrow_mut() =
@@ -51646,10 +51687,11 @@ impl eframe::App for SheetApp {
                             g
                         };
                         let use_multiline = self.fx_expanded || ed.buf.contains('\n');
+                        let mut buffer = rich_edit::RunBuffer::new(&mut ed.buf, &ed.rich);
                         let te = if use_multiline {
                             child.add_sized(
                                 Vec2::new(ed_rect.width(), ed_rect.height()),
-                                egui::TextEdit::multiline(&mut ed.buf)
+                                egui::TextEdit::multiline(&mut buffer)
                                     .id(egui::Id::new("fx_edit"))
                                     .frame(false)
                                     .desired_rows(3)
@@ -51658,12 +51700,13 @@ impl eframe::App for SheetApp {
                         } else {
                             child.add_sized(
                                 Vec2::new(ed_rect.width(), 24.0),
-                                egui::TextEdit::singleline(&mut ed.buf)
+                                egui::TextEdit::singleline(&mut buffer)
                                     .id(egui::Id::new("fx_edit"))
                                     .frame(false)
                                     .layouter(&mut layouter),
                             )
                         };
+                        ed.selection_format_ui(ui.ctx(), &te);
                         // UI-24.2：编辑栏在 UIA 里要有名字（值本身由 TextEdit 的 Value 给出）
                         let _ = ui.ctx().accesskit_node_builder(te.id, |node| {
                             node.set_label("编辑栏".to_string());
@@ -52278,6 +52321,7 @@ impl eframe::App for SheetApp {
                     if show_msg && ui.cursor().left() + 18.0 < left_rect.right() {
                         ui.add_space(6.0);
                         let max_width = (left_rect.right() - ui.cursor().left()).max(1.0);
+                        self.show_queued_paste(ui);
                         ui.add_sized(
                             [max_width, 18.0],
                             egui::Label::new(egui::RichText::new(&self.status).size(11.0)
@@ -53966,6 +54010,7 @@ fn main() -> eframe::Result<()> {
         .or_else(|| boot_prefs.win_h.filter(|&h| h >= 420.0))
         .unwrap_or(900.0);
     let mut vp = egui::ViewportBuilder::default()
+        .with_drag_and_drop(true)
         .with_inner_size([win_w, win_h])
         .with_min_inner_size([760.0, 420.0])
         .with_decorations(false)

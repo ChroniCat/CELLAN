@@ -127,6 +127,7 @@ pub struct PictureEdit {
     pub sheet: usize,
     pub before: Vec<crate::pic::Picture>,
     pub after: Vec<crate::pic::Picture>,
+    pub chart_depths: Vec<(u64, usize, usize)>,
 }
 
 type MergeRect = (u32, u32, u32, u32);
@@ -687,6 +688,8 @@ fn apply_thread_change(
 #[derive(Clone, Debug, Default)]
 pub struct MetaEdit {
     pub sheet: usize,
+    /// Manual row (true) or column (false) page breaks before and after a drag.
+    pub page_breaks: Option<(bool, Vec<u32>, Vec<u32>)>,
     pub col_widths: Vec<(u32, Option<f32>, Option<f32>)>,
     pub row_heights: Vec<(u32, Option<f32>, Option<f32>)>,
     pub hidden_rows_user: Vec<(u32, bool, bool)>,
@@ -734,7 +737,7 @@ pub struct MetaEdit {
 
 impl MetaEdit {
     pub fn is_empty(&self) -> bool {
-        self.col_widths.is_empty()
+        self.page_breaks.is_none() && self.col_widths.is_empty()
             && self.row_heights.is_empty()
             && self.hidden_rows_user.is_empty()
             && self.hidden_cols.is_empty()
@@ -770,6 +773,11 @@ impl MetaEdit {
         let Some(sh) = sheets.get_mut(self.sheet) else {
             return (syncs, rich_touched, rich_skipped, 0);
         };
+        if let Some((horizontal, before, after)) = &self.page_breaks {
+            let target = if *horizontal { &mut sh.page.row_breaks } else { &mut sh.page.col_breaks };
+            target.clone_from(if redo { after } else { before });
+            sh.page_dirty = true;
+        }
         if !self.col_widths.is_empty() {
             let def = sh.cols.default_size();
             let mut items = Vec::with_capacity(self.col_widths.len());
@@ -1255,21 +1263,9 @@ impl Entry {
             Self::Cells(_, a, _, None, None) if a.snap_before.is_none() && a.snap_after.is_none()
                 && a.merges.is_none() && a.shapes.is_none() && a.pictures.is_none()
                 && a.refresh_sizes.is_none() => Some(Box::new(a.deltas.iter().map(|d| (d.sheet, d.row, d.col)))),
-            Self::Tx(_, TxAction { delta: crate::tx::TxDelta::CellBatch { deltas, sheet_ids, rich }, .. }) => {
-                let fallback_sheet = deltas
-                    .first()
-                    .map(|d| d.sheet)
-                    .or_else(|| sheet_ids.first().map(|&(idx, _)| idx));
-                Some(Box::new(
-                    deltas
-                        .iter()
-                        .map(|d| (d.sheet, d.row, d.col))
-                        .chain(
-                            rich.iter()
-                                .filter_map(move |rd| fallback_sheet.map(|s| (s, rd.row, rd.col))),
-                        ),
-                ))
-            }
+            Self::Tx(_, TxAction { delta: crate::tx::TxDelta::CellBatch { deltas, rich, .. }, .. }) =>
+                Some(Box::new(deltas.iter().map(|d| (d.sheet, d.row, d.col))
+                    .chain(rich.iter().map(|d| (d.sheet, d.row, d.col))))),
             Self::CowBatch(_, a)
                 if a.row_style_deltas.is_empty()
                     && a.col_style_deltas.is_empty()
@@ -1397,23 +1393,19 @@ impl TxAction {
         let mut excluded = std::collections::HashSet::new();
         let mut applied_coords = std::collections::HashSet::new();
         let mut skipped_coords = std::collections::HashSet::new();
-        let batch_sheet = deltas
-            .first()
-            .map(|d| d.sheet)
-            .or_else(|| sheet_ids.first().map(|&(idx, _)| idx));
         let id_matches = |sheet_idx: usize, sh: &Sheet| -> bool {
             sheet_ids
                 .iter()
                 .find(|&&(idx, _)| idx == sheet_idx)
                 .is_none_or(|&(_, id)| sh.identity == id)
         };
-        let rich_by_coord: std::collections::HashMap<(u32, u32), usize> = rich
+        let rich_by_coord: std::collections::HashMap<(usize, u32, u32), usize> = rich
             .iter()
             .enumerate()
-            .map(|(idx, rd)| ((rd.row, rd.col), idx))
+            .map(|(idx, rd)| ((rd.sheet, rd.row, rd.col), idx))
             .collect();
-        let rich_matches_expected = |sheet: &Sheet, r: u32, c: u32| -> bool {
-            let Some(&ri) = rich_by_coord.get(&(r, c)) else {
+        let rich_matches_expected = |si: usize, sheet: &Sheet, r: u32, c: u32| -> bool {
+            let Some(&ri) = rich_by_coord.get(&(si, r, c)) else {
                 return true;
             };
             let rd = &rich[ri];
@@ -1429,7 +1421,7 @@ impl TxAction {
                     continue;
                 };
                 if !id_matches(d.sheet, sheet)
-                    || !rich_matches_expected(sheet, d.row, d.col)
+                    || !rich_matches_expected(d.sheet, sheet, d.row, d.col)
                     || !d.can_replay(sheet, true, guard)
                 {
                     excluded.insert(i);
@@ -1448,7 +1440,7 @@ impl TxAction {
                     continue;
                 };
                 if !id_matches(d.sheet, sheet)
-                    || !rich_matches_expected(sheet, d.row, d.col)
+                    || !rich_matches_expected(d.sheet, sheet, d.row, d.col)
                     || !d.can_replay(sheet, false, guard)
                 {
                     excluded.insert(i);
@@ -1464,62 +1456,55 @@ impl TxAction {
         // Restore/clear `RichRun`s AFTER `delta.replay` (which calls `Sheet::set` and strips runs).
         let mut excluded_rich = std::collections::HashSet::new();
         let mut standalone_rich_skipped = 0usize;
-        if !rich.is_empty() {
-            if let Some(sheet_idx) = batch_sheet
-                && let Some(sheet) = sheets.get_mut(sheet_idx)
-            {
-                let mut any_rich_changed = false;
-                for (ri, rd) in rich.iter().enumerate() {
-                    let (r, c) = (rd.row, rd.col);
-                    if skipped_coords.contains(&(sheet_idx, r, c)) {
-                        excluded_rich.insert(ri);
-                        continue;
-                    }
-                    if !applied_coords.contains(&(sheet_idx, r, c)) {
-                        let blank = Cell::default();
-                        let cur_cell = sheet.get(r, c);
-                        let cur_cell = cur_cell.as_deref().unwrap_or(&blank);
-                        let expected_cell = if redo { &rd.before_cell } else { &rd.after_cell };
-                        let expected_runs = if redo { &rd.before_runs } else { &rd.after_runs };
-                        if !id_matches(sheet_idx, sheet)
-                            || !cur_cell.same_input(expected_cell)
-                            || sheet.rich.get(&(r, c)) != expected_runs.as_ref()
-                            || !guard(sheet_idx, r, c, cur_cell)
-                        {
-                            excluded_rich.insert(ri);
-                            standalone_rich_skipped += 1;
-                            continue;
-                        }
-                        touched.push((sheet_idx, r, c));
-                    }
-                    let target_runs = if redo { &rd.after_runs } else { &rd.before_runs };
-                    let expected_runs = if redo { &rd.before_runs } else { &rd.after_runs };
-                    match target_runs {
-                        Some(runs) if !runs.is_empty() => {
-                            if sheet.rich.get(&(r, c)) != Some(runs) {
-                                sheet.rich.insert((r, c), runs.clone());
-                                any_rich_changed = true;
-                            }
-                        }
-                        _ => {
-                            if sheet.rich.remove(&(r, c)).is_some() || expected_runs.is_some() {
-                                any_rich_changed = true;
-                            }
-                        }
-                    }
-                }
-                if any_rich_changed {
-                    sheet.rich_dirty = true;
-                    sheet.bump_display_style_revision();
-                }
-            } else {
-                for (ri, rd) in rich.iter().enumerate() {
+        let mut changed_sheets = std::collections::HashSet::new();
+        for (ri, rd) in rich.iter().enumerate() {
+            let sheet_idx = rd.sheet;
+            let Some(sheet) = sheets.get_mut(sheet_idx) else {
+                excluded_rich.insert(ri);
+                if !skipped_coords.contains(&(sheet_idx, rd.row, rd.col)) { standalone_rich_skipped += 1; }
+                continue;
+            };
+            let (r, c) = (rd.row, rd.col);
+            if skipped_coords.contains(&(sheet_idx, r, c)) {
+                excluded_rich.insert(ri);
+                continue;
+            }
+            if !applied_coords.contains(&(sheet_idx, r, c)) {
+                let blank = Cell::default();
+                let cur_cell = sheet.get(r, c);
+                let cur_cell = cur_cell.as_deref().unwrap_or(&blank);
+                let expected_cell = if redo { &rd.before_cell } else { &rd.after_cell };
+                let expected_runs = if redo { &rd.before_runs } else { &rd.after_runs };
+                if !id_matches(sheet_idx, sheet)
+                    || !cur_cell.same_input(expected_cell)
+                    || sheet.rich.get(&(r, c)) != expected_runs.as_ref()
+                    || !guard(sheet_idx, r, c, cur_cell)
+                {
                     excluded_rich.insert(ri);
-                    if batch_sheet.is_none_or(|s| !skipped_coords.contains(&(s, rd.row, rd.col))) {
-                        standalone_rich_skipped += 1;
+                    standalone_rich_skipped += 1;
+                    continue;
+                }
+                touched.push((sheet_idx, r, c));
+            }
+            let target_runs = if redo { &rd.after_runs } else { &rd.before_runs };
+            let expected_runs = if redo { &rd.before_runs } else { &rd.after_runs };
+            match target_runs {
+                Some(runs) if !runs.is_empty() => {
+                    if sheet.rich.get(&(r, c)) != Some(runs) {
+                        sheet.rich.insert((r, c), runs.clone());
+                        changed_sheets.insert(sheet_idx);
+                    }
+                }
+                _ => {
+                    if sheet.rich.remove(&(r, c)).is_some() || expected_runs.is_some() {
+                        changed_sheets.insert(sheet_idx);
                     }
                 }
             }
+        }
+        for si in changed_sheets {
+            sheets[si].rich_dirty = true;
+            sheets[si].bump_display_style_revision();
         }
 
         let skipped = excluded.len() + standalone_rich_skipped;
@@ -3738,6 +3723,8 @@ impl UndoStack {
                     (p.sheet, p.at, 0)
                 }
             }
+            crate::tx::TxPatch::ConditionalPaste(p) => p.cells.iter().find(|c|c.sheet==p.destination)
+                .map_or((p.destination,0,0),|c|(c.sheet,c.row,c.col)),
             crate::tx::TxPatch::DefinedNames(p) => (p.target_sheet(), 0, 0),
         };
         self.push_tx_delta(
@@ -4338,6 +4325,12 @@ impl UndoStack {
         if let Some(p) = action.pictures.clone() {
             if let Some(sheet) = sheets.get_mut(p.sheet) {
                 sheet.pictures = p.before;
+                for &(id, before, _) in &p.chart_depths {
+                    if let Some(ch) = sheet.charts.iter_mut().find(|ch| ch.uid.raw() == id) {
+                        ch.picture_depth = before;
+                        sheet.charts_dirty = true;
+                    }
+                }
                 sheet.pictures_dirty = true;
             }
             let applied = Applied {
@@ -4537,6 +4530,12 @@ impl UndoStack {
         if let Some(p) = action.pictures.clone() {
             if let Some(sheet) = sheets.get_mut(p.sheet) {
                 sheet.pictures = p.after;
+                for &(id, _, after) in &p.chart_depths {
+                    if let Some(ch) = sheet.charts.iter_mut().find(|ch| ch.uid.raw() == id) {
+                        ch.picture_depth = after;
+                        sheet.charts_dirty = true;
+                    }
+                }
                 sheet.pictures_dirty = true;
             }
             let applied = Applied {

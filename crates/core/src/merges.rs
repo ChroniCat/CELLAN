@@ -1160,6 +1160,18 @@ impl ConflictIndex {
     }
 }
 
+/// Check a complete merge list using the same conflict index used to add merged ranges.
+pub(crate) fn are_disjoint(rects: &[MergeRect]) -> bool {
+    let mut index = ConflictIndex::default();
+    rects.iter().all(|&rect| {
+        if index.overlaps_any(rect) {
+            return false;
+        }
+        index.insert(rect);
+        true
+    })
+}
+
 pub(crate) fn groups_overlap(
     existing: impl Iterator<Item = MergeRect>, mut incoming: impl Iterator<Item = MergeRect>,
 ) -> bool {

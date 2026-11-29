@@ -712,6 +712,55 @@ pub struct LabelOpts {
     pub num_fmt: String,
 }
 
+/// Formula-bearing chart fields addressed by a clipboard move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub(crate) enum ChartFormula {
+    Source,
+    Name(usize),
+    Categories(usize),
+    Values(usize),
+    Sizes(usize),
+}
+
+impl ChartFormula {
+    pub(crate) fn fields(chart: &Chart) -> impl Iterator<Item = Self> {
+        std::iter::once(Self::Source).chain((0..chart.series.len()).flat_map(|n| {
+            [
+                Self::Name(n),
+                Self::Categories(n),
+                Self::Values(n),
+                Self::Sizes(n),
+            ]
+        }))
+    }
+    pub(crate) fn get(self, ch: &Chart) -> Option<&str> {
+        Some(match self {
+            Self::Source => &ch.source_range,
+            Self::Name(n) => &ch.series.get(n)?.name_ref,
+            Self::Categories(n) => &ch.series.get(n)?.cat_ref,
+            Self::Values(n) => &ch.series.get(n)?.val_ref,
+            Self::Sizes(n) => &ch.series.get(n)?.size_ref,
+        })
+    }
+    pub(crate) fn set(self, ch: &mut Chart, text: &str) -> Option<()> {
+        let slot = match self {
+            Self::Source => &mut ch.source_range,
+            Self::Name(n) => ch.series.get_mut(n).map(|s| &mut s.name_ref)?,
+            Self::Categories(n) => ch.series.get_mut(n).map(|s| &mut s.cat_ref)?,
+            Self::Values(n) => ch.series.get_mut(n).map(|s| &mut s.val_ref)?,
+            Self::Sizes(n) => ch.series.get_mut(n).map(|s| &mut s.size_ref)?,
+        };
+        if slot == text {
+            return Some(());
+        }
+        if self != Self::Source {
+            ch.ref_fixes.push((slot.clone(), text.to_owned()));
+        }
+        *slot = text.to_owned();
+        Some(())
+    }
+}
+
 /// 运行期图表实例标识：克隆快照与活文档共享同一标识，用于后台保存回执精准匹配新建图表；
 /// 不参与内容相等性比较（`PartialEq` 恒真），避免影响已有按内容比较图表的逻辑与单测。
 #[derive(Clone, Copy, Debug)]
@@ -747,6 +796,10 @@ impl Eq for ChartUid {}
 pub struct Chart {
     /// 运行期唯一标识（跨快照克隆保持不变，供后台保存回执精准关联新建图表）
     pub uid: ChartUid,
+    /// Clockwise DrawingML graphic-frame rotation, in 1/60000 degree.
+    pub rotation: i32,
+    /// Number of picture anchors below this chart in the sheet drawing.
+    pub picture_depth: usize,
     pub kind: ChartKind,
     pub title: String,
     pub series: Vec<Series>,
@@ -800,6 +853,8 @@ impl Default for Chart {
     fn default() -> Self {
         Self {
             uid: ChartUid::next(),
+            rotation: 0,
+            picture_depth: usize::MAX,
             kind: ChartKind::Column,
             title: String::new(),
             series: Vec::new(),
@@ -1020,7 +1075,8 @@ fn load_charts_for_part(
         anyhow::bail!("drawing 部件 {drawing_path} 有图表引用，但缺少关系部件 {d_rels}");
     }
     let mut out = Vec::new();
-    for (anchor, rid) in anchors {
+    let frames = crate::chart_write::chart_frame_layouts(&drawing_xml);
+    for (n, (anchor, rid)) in anchors.into_iter().enumerate() {
         let (cp, is_ex) = chart_targets
             .get(&rid)
             .cloned()
@@ -1063,6 +1119,7 @@ fn load_charts_for_part(
             ..Chart::default()
         });
         ch.anchor = anchor;
+        (ch.rotation,ch.picture_depth) = frames.get(n).copied().unwrap_or((0,usize::MAX));
         ch.part = cp;
         ch.drawing = drawing_path.clone();
         ch.is_chartex = is_ex;
@@ -1188,9 +1245,9 @@ pub(crate) fn parse_drawing_anchors(xml: &str) -> Vec<((u32, u32, u32, u32), Str
             None => {
                 let cx = extract_ext(chunk, "cx").unwrap_or(4_000_000) as f32 / 9525.0;
                 let cy = extract_ext(chunk, "cy").unwrap_or(2_000_000) as f32 / 9525.0;
-                let dcol = (cx / 104.0).round().max(2.0) as u32;
-                let drow = (cy / 22.0).round().max(4.0) as u32;
-                (fc + dcol, fr + drow)
+                let dcol = (cx / 104.0).round().max(1.0) as u32;
+                let drow = (cy / 22.0).round().max(1.0) as u32;
+                (fc.saturating_add(dcol), fr.saturating_add(drow))
             }
         };
         if let Some(rid) = extract_attr(chunk, "r:id") {
@@ -1200,7 +1257,7 @@ pub(crate) fn parse_drawing_anchors(xml: &str) -> Vec<((u32, u32, u32, u32), Str
                 || chunk.contains(":chart")
                 || chunk.contains("<chart ")
             {
-                out.push(((fr, fc, tr.max(fr + 2), tc.max(fc + 3)), rid));
+                out.push(((fr, fc, tr.max(fr.saturating_add(1)), tc.max(fc.saturating_add(1))), rid));
             }
         }
         rest = &chunk_rest[end_pos.max(1)..];
@@ -1243,7 +1300,7 @@ fn extract_ext(chunk: &str, key: &str) -> Option<i64> {
     chunk[start..end].parse().ok()
 }
 
-fn extract_attr(chunk: &str, key: &str) -> Option<String> {
+pub(crate) fn extract_attr(chunk: &str, key: &str) -> Option<String> {
     let pat = format!("{key}=\"");
     let i = chunk.find(&pat)?;
     let start = i + pat.len();
@@ -2284,52 +2341,89 @@ pub fn refresh_chart_from_sheets(
     styles: Option<&crate::style::StyleTable>,
     sys: crate::model::DateSystem,
 ) {
-    let sheet_for = |r: &str| -> Option<&Sheet> {
-        if let Some((prefix, _)) = r.rsplit_once('!') {
-            let name = prefix.trim().trim_matches('\'').replace("''", "'");
-            sheets
-                .iter()
-                .find(|s| s.name.eq_ignore_ascii_case(&name))
-                .or_else(|| sheets.get(default_sheet_idx))
-        } else {
-            sheets.get(default_sheet_idx)
-        }
+    let strings = |r: &str, visible| {
+        read_chart_areas(r, sheets, default_sheet_idx, |sh, area| {
+            read_ref_in_vis(sh, area, styles, sys, visible)
+        })
+    };
+    let numbers = |r: &str, visible| {
+        read_chart_areas(r, sheets, default_sheet_idx, |sh, area| {
+            read_ref_numbers_aligned(sh, area, visible)
+        })
     };
     let vis_only = chart.style.plot_vis_only;
     for s in chart.series.iter_mut() {
-        let skind = s.kind.unwrap_or(chart.kind);
         if !s.name_ref.is_empty()
-            && let Some(sh) = sheet_for(&s.name_ref)
-            && let Some(cells) = read_ref_in_vis(sh, &s.name_ref, styles, sys, false)
+            && let Some(cells) = strings(&s.name_ref, false)
             && let Some((_, v)) = cells.first()
         {
-            s.name = v.clone();
+            s.name.clone_from(v);
         }
-        if !s.cat_ref.is_empty()
-            && let Some(sh) = sheet_for(&s.cat_ref)
-        {
-            if let Some(cells) = read_ref_in_vis(sh, &s.cat_ref, styles, sys, vis_only) {
-                s.cats = cells.iter().map(|(_, v)| v.clone()).collect();
+        if !s.cat_ref.is_empty() {
+            if let Some(cells) = strings(&s.cat_ref, vis_only) {
+                s.cats = cells.into_iter().map(|(_, v)| v).collect();
             }
-            if matches!(skind, ChartKind::Scatter | ChartKind::Bubble)
-                && let Some(nums) = read_ref_numbers_aligned(sh, &s.cat_ref, vis_only)
+            if matches!(
+                s.kind.unwrap_or(chart.kind),
+                ChartKind::Scatter | ChartKind::Bubble
+            ) && let Some(nums) = numbers(&s.cat_ref, vis_only)
             {
                 s.xv = nums;
             }
         }
         if !s.val_ref.is_empty()
-            && let Some(sh) = sheet_for(&s.val_ref)
-            && let Some(nums) = read_ref_numbers_aligned(sh, &s.val_ref, vis_only)
+            && let Some(nums) = numbers(&s.val_ref, vis_only)
         {
             s.vals = nums;
         }
         if !s.size_ref.is_empty()
-            && let Some(sh) = sheet_for(&s.size_ref)
-            && let Some(nums) = read_ref_numbers_aligned(sh, &s.size_ref, vis_only)
+            && let Some(nums) = numbers(&s.size_ref, vis_only)
         {
             s.sizes = nums;
         }
     }
+}
+
+/// Chart SERIES formulas can reference a parenthesized union after moving cells
+/// to filtered rows. A quoted sheet name can itself contain commas or apostrophes.
+fn read_chart_areas<T>(
+    reference: &str,
+    sheets: &[Sheet],
+    default: usize,
+    mut read: impl FnMut(&Sheet, &str) -> Option<Vec<T>>,
+) -> Option<Vec<T>> {
+    let text = reference.trim();
+    let text = text
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(text);
+    let mut quoted = false;
+    let mut start = 0;
+    let mut out = Vec::new();
+    for (i, b) in text.bytes().chain(std::iter::once(b',')).enumerate() {
+        if b == b'\'' {
+            quoted = !quoted;
+        }
+        if b == b',' && !quoted {
+            let area = text[start..i].trim();
+            let sheet = if let Some((prefix, _)) = area.rsplit_once('!') {
+                let name = prefix.trim().trim_matches('\'').replace("''", "'");
+                sheets
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(&name))
+                    .or_else(|| sheets.get(default))?
+            } else {
+                sheets.get(default)?
+            };
+            let cells = read(sheet, area)?;
+            if out.len() + cells.len() > 200_000 {
+                return None;
+            }
+            out.extend(cells);
+            start = i + 1;
+        }
+    }
+    (!quoted && start == text.len() + 1).then_some(out)
 }
 
 /// 用表里的实际值回填（图表只写了区间引用、没有缓存值的时候）

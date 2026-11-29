@@ -1320,6 +1320,8 @@ impl SheetApp {
                         vec![sheetcore::richtext::RichRun::plain(t)]
                     });
                 self.rich_dlg = Some(crate::RichDlg {
+                    doc_uid: self.doc_uid,
+                    sheet_id: self.wb.sheet(self.sheet_idx).identity,
                     r,
                     c,
                     runs,
@@ -1663,6 +1665,7 @@ impl SheetApp {
             "RejectDuplicates" => self.reject_duplicates(),
             "MergeSameCells" => self.merge_same_cells(),
             "ToggleSpotlight" => self.toggle_spotlight(),
+            "WorkbookNewWindow" => self.open_workbook_window(self.doc_uid),
             "SplitPanes" => self.toggle_split_panes(),
             "TextRotateUp" => self.apply_style(|s| s.rotation = 45),
             "TextRotateDown" => self.apply_style(|s| s.rotation = -45),

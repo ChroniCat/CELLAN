@@ -85,6 +85,7 @@ pub(super) struct ShiftJournal {
     seq: u64,
     coord_ack_seq: u64,
     used_room_tx: bool,
+    used_conditional_paste: bool,
     used_full_overlay_tx: bool,
     latest: HashMap<u32, CommittedShift>,
     acks: HashMap<u32, (u64, u64)>,
@@ -123,8 +124,16 @@ pub(crate) fn cell_shift_ops(
     patch: &CellShiftPatch,
     phase: CellShiftPhase,
 ) -> Vec<Op> {
-    patch
-        .cells
+    paste_cell_ops(site, first_ts, &patch.cells, phase)
+}
+
+pub(crate) fn paste_cell_ops(
+    site: u32,
+    first_ts: u64,
+    cells: &[sheetcore::cell_shift_patch::ShiftCell],
+    phase: CellShiftPhase,
+) -> Vec<Op> {
+    cells
         .iter()
         .enumerate()
         .map(|(i, c)| {
@@ -180,6 +189,7 @@ impl CellShiftHost {
         conn: Option<u64>,
         revision: usize,
         requires_full_overlay: bool,
+        conditional_paste: bool,
     ) -> Result<(), String> {
         let roster = lock_unpoison(&self.roster);
         if conn.is_some_and(|id| roster.peers.get(&site).is_none_or(|peer| peer.0 != id)) {
@@ -191,6 +201,14 @@ impl CellShiftHost {
             .any(|(site, (id, _, _))| roster.room_tx_members.get(site) != Some(id))
         {
             return Err("房间中有旧版本客户端，请所有成员升级后再执行该协作操作".into());
+        }
+        if conditional_paste
+            && roster
+                .peers
+                .iter()
+                .any(|(site, (id, ..))| roster.conditional_paste_members.get(site) != Some(id))
+        {
+            return Err("房间中有旧版本客户端，请所有成员升级后再粘贴条件格式".into());
         }
         if requires_full_overlay
             && roster
@@ -218,20 +236,43 @@ impl CellShiftHost {
         patch: &RoomTxPatch,
     ) -> Result<(), String> {
         match patch {
-            RoomTxPatch::DefinedNames(_) => Ok(()),
-            RoomTxPatch::AxisPermute(ap) => {
-                let (axis, eff_from, eff_n, eff_at) = ap.effective_move(phase != CellShiftPhase::Undo);
+            RoomTxPatch::ConditionalPaste(p) => {
                 let locks = lock_unpoison(&self.locks);
                 let now = self.t0.elapsed().as_millis() as u64;
-                if let Some(((r, c), holder)) = locks.conflicts_axis_permute(
-                    ap.sheet,
-                    axis,
-                    eff_from,
-                    eff_n,
-                    eff_at,
-                    site,
-                    now,
-                ) {
+                let state = lock_unpoison(&self.state);
+                for c in &p.cells {
+                    if locks
+                        .holder_other(c.sheet, c.row, c.col, site, now)
+                        .is_some()
+                    {
+                        return Err("关联单元格正由其他成员编辑".into());
+                    }
+                    if phase != CellShiftPhase::Forward
+                        && state
+                            .get(&(c.sheet, c.row, c.col))
+                            .is_none_or(|op| op.site != site)
+                    {
+                        return Err("粘贴区域已由其他成员更改，已保留历史记录".into());
+                    }
+                }
+                for ((si, r, c), _) in locks.iter() {
+                    if locks.holder_other(si, r, c, site, now).is_some()
+                        && p.affects_metadata(si, r, c)
+                    {
+                        return Err("粘贴区域正由其他成员编辑".into());
+                    }
+                }
+                Ok(())
+            }
+            RoomTxPatch::DefinedNames(_) => Ok(()),
+            RoomTxPatch::AxisPermute(ap) => {
+                let (axis, eff_from, eff_n, eff_at) =
+                    ap.effective_move(phase != CellShiftPhase::Undo);
+                let locks = lock_unpoison(&self.locks);
+                let now = self.t0.elapsed().as_millis() as u64;
+                if let Some(((r, c), holder)) =
+                    locks.conflicts_axis_permute(ap.sheet, axis, eff_from, eff_n, eff_at, site, now)
+                {
                     return Err(format!(
                         "{} 正在编辑 {}，无法移动行或列",
                         holder.name,
@@ -374,50 +415,8 @@ impl CellShiftHost {
         if first_ts + canonical.cells.len() as u64 > sheetcore::sync::MAX_LOGICAL_TS {
             return Err("协作时钟超出范围".into());
         }
-        let ops = cell_shift_ops(site, first_ts, &canonical, phase);
-        wm.record_ops(ops.iter());
-        update_host_shared_ops(
-            &self.state,
-            &self.delta,
-            &self.formula_keys,
-            &self.clock,
-            ops.into_iter().map(Arc::new),
-        );
-        self.clock.fetch_max(first_ts, Ordering::AcqRel);
+        self.record_paste_cells(&mut wm, site, first_ts, &canonical.cells, phase);
         let forward = phase != CellShiftPhase::Undo;
-        let mut by_sheet = BTreeMap::new();
-        let mut cleared = Vec::new();
-        for c in &canonical.cells {
-            if c.before_style != c.after_style {
-                let st = if forward {
-                    &c.after_style
-                } else {
-                    &c.before_style
-                };
-                if st.is_none() {
-                    cleared.push((c.sheet, c.row, c.col));
-                }
-                by_sheet.entry(c.sheet).or_insert_with(Vec::new).push((
-                    c.row,
-                    c.col,
-                    st.clone()
-                        .unwrap_or_else(sheetcore::style::CellStyle::default_dark),
-                ));
-            }
-        }
-        for (sheet, items) in by_sheet {
-            update_host_styles(&self.styles, &self.delta_styles, sheet, &items);
-            wm.record_styles(sheet, &items);
-        }
-        // The delta retains the clear marker for snapshot projections. The live table
-        // omits cleared styles to preserve row/column inheritance on authoritative repair.
-        if !cleared.is_empty() {
-            let mut styles = lock_unpoison(&self.styles);
-            let values = Arc::make_mut(&mut styles);
-            for key in cleared {
-                values.remove_cow(&key);
-            }
-        }
         let sheet = canonical.target_sheet();
         let mut comments = lock_unpoison(&self.threads);
         for change in &canonical.threads {
@@ -516,6 +515,60 @@ impl CellShiftHost {
         Ok(())
     }
 
+    fn record_paste_cells(
+        &self,
+        wm: &mut HostWatermark,
+        site: u32,
+        first_ts: u64,
+        cells: &[sheetcore::cell_shift_patch::ShiftCell],
+        phase: CellShiftPhase,
+    ) {
+        let ops = paste_cell_ops(site, first_ts, cells, phase);
+        wm.record_ops(ops.iter());
+        update_host_shared_ops(
+            &self.state,
+            &self.delta,
+            &self.formula_keys,
+            &self.clock,
+            ops.into_iter().map(Arc::new),
+        );
+        self.clock.fetch_max(first_ts, Ordering::AcqRel);
+        let forward = phase != CellShiftPhase::Undo;
+        let mut by_sheet = BTreeMap::new();
+        let mut cleared = Vec::new();
+        for c in cells {
+            if c.before_style != c.after_style {
+                let st = if forward {
+                    &c.after_style
+                } else {
+                    &c.before_style
+                };
+                if st.is_none() {
+                    cleared.push((c.sheet, c.row, c.col));
+                }
+                by_sheet.entry(c.sheet).or_insert_with(Vec::new).push((
+                    c.row,
+                    c.col,
+                    st.clone()
+                        .unwrap_or_else(sheetcore::style::CellStyle::default_dark),
+                ));
+            }
+        }
+        for (sheet, items) in by_sheet {
+            update_host_styles(&self.styles, &self.delta_styles, sheet, &items);
+            wm.record_styles(sheet, &items);
+        }
+        // The delta retains the clear marker for snapshot projections. The live table
+        // omits cleared styles to preserve row/column inheritance on authoritative repair.
+        if !cleared.is_empty() {
+            let mut styles = lock_unpoison(&self.styles);
+            let values = Arc::make_mut(&mut styles);
+            for key in cleared {
+                values.remove_cow(&key);
+            }
+        }
+    }
+
     pub(super) fn validate_and_commit_room_tx(
         &self,
         site: u32,
@@ -548,7 +601,13 @@ impl CellShiftHost {
             {
                 return Ok(());
             }
-            self.check_room_tx(site, conn, revision, requires_full_overlay)?;
+            self.check_room_tx(
+                site,
+                conn,
+                revision,
+                requires_full_overlay,
+                matches!(*patch, RoomTxPatch::ConditionalPaste(_)),
+            )?;
             self.check_room_tx_locks(site, phase, &patch)?;
             let journal = lock_unpoison(&self.transactions);
             match (phase, journal.entries.get(&(site, id))) {
@@ -581,14 +640,83 @@ impl CellShiftHost {
         }
         let canonical_requires_full_overlay = matches!(*canonical, RoomTxPatch::AxisPermute(_));
         let _order = lock_unpoison(&self.order);
-        self.check_room_tx(site, conn, revision, canonical_requires_full_overlay)?;
+        self.check_room_tx(
+            site,
+            conn,
+            revision,
+            canonical_requires_full_overlay,
+            matches!(*canonical, RoomTxPatch::ConditionalPaste(_)),
+        )?;
         self.check_room_tx_locks(site, phase, &canonical)?;
         let mut wm = lock_unpoison(&self.wm);
         if wm.seq != observed {
             return Err("核对期间工作簿已有新编辑，请重新执行".into());
         }
         let forward = phase != CellShiftPhase::Undo;
+        let mut first_ts = 0;
         let (seq, advances_coord_ack) = match &*canonical {
+            RoomTxPatch::ConditionalPaste(p) => {
+                first_ts = self.clock.load(Ordering::Acquire).max(1) + 1;
+                if first_ts + p.cells.len() as u64 > sheetcore::sync::MAX_LOGICAL_TS {
+                    return Err("协作时钟超出范围".into());
+                }
+                self.record_paste_cells(&mut wm, site, first_ts, &p.cells, phase);
+                for s in &p.sheets {
+                    let mut comments = lock_unpoison(&self.threads);
+                    for change in &s.threads {
+                        let key = (s.sheet, change.row, change.col);
+                        comments.remove(&key);
+                        if let Some(thread) = if forward {
+                            &change.after
+                        } else {
+                            &change.before
+                        } {
+                            comments.insert(key, HostComment::Thread(thread.clone()));
+                        }
+                    }
+                    for change in &s.notes {
+                        let key = (s.sheet, change.row, change.col);
+                        if !matches!(comments.get(&key), Some(HostComment::Thread(_))) {
+                            if let Some(note) = if forward {
+                                &change.after
+                            } else {
+                                &change.before
+                            } {
+                                comments.insert(key, HostComment::Note(note.clone()));
+                            } else {
+                                comments.remove(&key);
+                            }
+                        }
+                    }
+                    drop(comments);
+                    if let Some((old, new)) = &s.merges {
+                        let (old, new) = if forward { (old, new) } else { (new, old) };
+                        let before: BTreeSet<_> = old.iter().copied().collect();
+                        let after: BTreeSet<_> = new.iter().copied().collect();
+                        let mut merges = lock_unpoison(&self.merges);
+                        for (rect, on) in before
+                            .difference(&after)
+                            .map(|r| (r, false))
+                            .chain(after.difference(&before).map(|r| (r, true)))
+                        {
+                            merges.push((s.sheet, rect.0, rect.1, rect.2, rect.3, on));
+                            wm.record_merge(s.sheet, *rect, on);
+                        }
+                    }
+                    if !s.widths.is_empty() {
+                        wm.record_sheet_meta(
+                            s.sheet,
+                            sheetcore::sync::SheetMetaKind::ColWidths(
+                                s.widths
+                                    .iter()
+                                    .map(|(c, a, b)| (*c, if forward { *b } else { *a }))
+                                    .collect(),
+                            ),
+                        );
+                    }
+                }
+                (wm.bump(), false)
+            }
             RoomTxPatch::DefinedNames(_) => (wm.bump(), false),
             RoomTxPatch::AxisPermute(ap) => {
                 let (axis, eff_from, eff_n, eff_at) = ap.effective_move(forward);
@@ -619,13 +747,22 @@ impl CellShiftHost {
                 return Err("局部单元格插删请使用标准位移通道".into());
             }
         };
-        let first_ts = 0u64;
+        let accepted_ts = canonical
+            .cell_op_count()
+            .checked_sub(1)
+            .map(|last| first_ts + last as u64);
+        if let Some(ts) = accepted_ts {
+            let mut acks = lock_unpoison(&self.acked_ts);
+            let entry = acks.entry(site).or_default();
+            *entry = (*entry).max(ts);
+        }
         let mut journal = lock_unpoison(&self.transactions);
         journal
             .entries
             .insert((site, id), (canonical_digest, (phase, first_ts, seq)));
         journal.seq = seq;
         journal.used_room_tx = true;
+        journal.used_conditional_paste |= matches!(*canonical, RoomTxPatch::ConditionalPaste(_));
         if canonical_requires_full_overlay {
             journal.used_full_overlay_tx = true;
         }
@@ -657,10 +794,15 @@ impl CellShiftHost {
             id,
             phase,
             seq,
+            first_ts,
             patch: canonical,
             snapshot: false,
         });
-        emit_room_watermark(&self.cmd, &self.roster, seq, revision);
+        if let Some(ts) = accepted_ts {
+            emit_room_watermark_ack(&self.cmd, &self.roster, seq, revision, site, ts);
+        } else {
+            emit_room_watermark(&self.cmd, &self.roster, seq, revision);
+        }
         Ok(())
     }
 
@@ -671,11 +813,15 @@ impl CellShiftHost {
         capable: bool,
         room_tx_capable: bool,
         full_tx_overlay_capable: bool,
+        conditional_paste: bool,
         overlay_unicode_labels: bool,
     ) -> Result<(MutexGuard<'a, ()>, ShiftIntro), String> {
         for _ in 0..4 {
             let (seq, coord_ack_seq, used_room_tx, used_full_overlay_tx, receipt) = {
                 let j = lock_unpoison(&self.transactions);
+                if j.used_conditional_paste && !(conditional_paste && room_tx_capable && capable && full_tx_overlay_capable) {
+                    return Err("该房间已使用协作条件格式粘贴，请升级客户端后加入".into());
+                }
                 let rec = j.latest.get(&site).map(|receipt| {
                     let (phase, first_ts, rseq) = receipt.stamp;
                     match &receipt.payload {
@@ -919,6 +1065,9 @@ impl Net {
         }
         if id == 0 || !patch.wire_valid() {
             return Err("无效的协作事务操作".into());
+        }
+        if matches!(*patch, RoomTxPatch::ConditionalPaste(_)) && !self.supports_conditional_paste() {
+            return Err("协作宿主版本较旧，请升级后再粘贴条件格式".into());
         }
         fingerprint_room_tx(&patch)?;
         if self.pending_structure.swap(true, Ordering::AcqRel) {

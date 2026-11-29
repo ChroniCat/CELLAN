@@ -113,6 +113,7 @@ impl SheetApp {
             }
         }
         if use_internal {
+            if !self.refresh_cut_sheet() { return; }
             let use_sparse_internal = self.clip.as_ref().is_some_and(|clip| {
                 clip.deferred.as_ref().is_some_and(|range| {
                     let (h, w) = range.dimensions();
@@ -148,7 +149,15 @@ impl SheetApp {
             let (sr1, sc1, sr2, sc2) = clip.rect;
             let dr = r as i64 - sr1 as i64;
             let dc = c as i64 - sc1 as i64;
-            cut_move = clip.cut.then(|| super::cut::CutRange::new(clip, &self.wb, si, (r,c)));
+            if clip.cut {
+                let height = clip.cells().len() as u32;
+                let Some(mapped) = super::PasteRows::new(self.wb.sheet(si), r, height) else {
+                    self.status = "剪切目标超出工作表行列边界".into();
+                    return;
+                };
+                let physical = mapped.filtered.then(|| (0..height).map(|i| mapped.at(i)).collect());
+                cut_move = Some(super::cut::CutRange::new(clip, &self.wb, si, (r,c), physical));
+            }
             let target_sheet_name = self.wb.sheet(si).name.clone();
             for (index, row) in clip.cells().iter().enumerate() {
                 let row_shift = r as i64 + index as i64 - clip.source_row(index) as i64;
@@ -379,10 +388,6 @@ impl SheetApp {
             return;
         }
         // 筛选态下粘贴多行：若目标行跨过被筛选隐藏的行，则只落到可见行上，绝不暗中覆写隐藏行
-        if cut_src.is_some() && self.wb.sheet(si).hidden_rows.intersects_range(r, r + h - 1) {
-            self.status = "剪切目标跨越筛选隐藏行，请选择连续可见区域".into();
-            return;
-        }
         let dst_rows: Option<Vec<u32>> = if let Some(pre) = tiled_dst_rows {
             Some(pre)
         } else if self.wb.sheet(si).hidden_rows.intersects_range(r, r + h - 1) {
@@ -392,7 +397,7 @@ impl SheetApp {
             };
             let out: Vec<_> = (0..h).map(|i| mapped.at(i)).collect();
             // 若是内部复制带公式，同步按每个目标可见行的实际行偏移平移引用
-            if use_internal && !values_only {
+            if use_internal && !values_only && cut_src.is_none() {
                 let target_sheet_name = self.wb.sheet(si).name.clone();
                 for (i, row) in rows.iter_mut().enumerate() {
                     let actual_r = out[i];
@@ -539,10 +544,7 @@ impl SheetApp {
             movement.external_formulas(&self.wb, si, (target_last_row, c + w - 1))
         });
         let mut move_refs = cut_move.as_ref().map_or_else(Default::default, |m| m.workbook_references(&self.wb));
-        if (self.net.is_some() || self.room_lost) && !move_refs.is_empty() {
-            self.status = "当前协作协议不能同步名称或图表引用，请断开协作后再剪切粘贴".into();
-            return;
-        }
+
         if !cut_rewrites.is_empty() {
             touched.extend(cut_rewrites.iter().map(|&(s, rr, cc, _)| (s, rr, cc)));
             touched.sort_unstable();
@@ -591,6 +593,10 @@ impl SheetApp {
                 Err(message) => { self.status = message.into(); return; }
             }
         };
+        let cut_rich = cut_move.as_ref().map_or_else(Vec::new,|m|m.rich_changes(&self.wb,si,values_only));
+        let room_original = self.room_paste_original(
+            carry_cf || !cut_rich.is_empty() || !move_refs.is_empty() || cut_move.as_ref().is_some_and(|cut| cut.filtered()),
+        );
         let merge_changes = if let Some(edit) = &merge_edit {
             let Some(changes) = edit.apply(&mut self.wb.sheets, true) else {
                 self.status = "粘贴区域中的合并单元格相互冲突".into();
@@ -634,6 +640,7 @@ impl SheetApp {
             }
         }
         let names_changed = move_refs.replay(&mut self.wb, true);
+        move_refs.install_cut_rich(&mut self.wb,cut_rich);
         if carry_cf {
             self.paste_rules_with_history(c,(clip_base_h,clip_base_w),(h,w),|i| dst_rows.as_ref().map_or(r+i,|v| v[i as usize]), &mut move_refs);
         }
@@ -655,6 +662,43 @@ impl SheetApp {
         } else {
             sheetcore::undo::NoteUndoEdit::default()
         };
+        let badge = if cut_src.is_none() && h > 0 && w > 0 {
+            if carry_cf && let Some(rules) = &mut last_rules {
+                rules.expected = std::sync::Arc::new(self.wb.sheet(si).cf.clone());
+            }
+            if values_only && use_internal && let Some(clip) = &self.clip {
+                // Retain the source styles and formulas for later paste-option switches.
+                for (i,row) in rows.iter_mut().enumerate() {
+                    let source_i = i % clip_base_h as usize;
+                    let rr = dst_rows.as_ref().map_or(r+i as u32,|v|v[i]);
+                    for (j,(cell,sid)) in row.iter_mut().enumerate() {
+                        let source_j = j % clip_base_w as usize;
+                        if let Some((src,style)) = clip.cells()[source_i].get(source_j) {
+                            *sid = *style;
+                            cell.formula = src.formula.as_ref().map(|f| sheetcore::refs::translate(f,
+                                i64::from(rr)-i64::from(clip.source_row(source_i)),
+                                i64::from(c+j as u32)-i64::from(clip.source_col(source_j)), &self.wb.sheet(si).name).into());
+                        }
+                    }
+                }
+            }
+            let original_rows = dst_rows.as_deref().map(super::PasteRows::from_visible)
+                .unwrap_or_else(|| super::PasteRows::from_runs(&[(r, target_last_row)]));
+            Some(LastPasteState {
+                original_rows,
+                cf: last_rules,
+                target: crate::sheet_edit_target::SheetEditTarget::current(self, (r,c)),
+                rect: (dst_rows.as_ref().map_or(r, |v| v[0]), c, target_last_row, c + w - 1),
+                cells: rows,
+                mode: if values_only { 1 } else { 0 },
+                before: paste_before,
+                popup_open: false,
+            })
+        } else { None };
+        if let Some(original) = room_original {
+            self.submit_room_paste_with_badge(original, cut_src.is_some(), false, badge);
+            return;
+        }
         let label = if cut_src.is_some() { "剪切粘贴" } else if values_only { "粘贴数值" } else { "粘贴" };
         let mut deltas = Vec::new();
         for (sheet, captured) in before {
@@ -694,41 +738,7 @@ impl SheetApp {
         } else {
             self.recalc_and_broadcast(&touched);
         }
-        if cut_src.is_none() && h > 0 && w > 0 {
-            if carry_cf && let Some(rules) = &mut last_rules {
-                rules.expected = std::sync::Arc::new(self.wb.sheet(si).cf.clone());
-            }
-            if values_only && use_internal && let Some(clip) = &self.clip {
-                // Retain the source styles and formulas for later paste-option switches.
-                for (i,row) in rows.iter_mut().enumerate() {
-                    let source_i = i % clip_base_h as usize;
-                    let rr = dst_rows.as_ref().map_or(r+i as u32,|v|v[i]);
-                    for (j,(cell,sid)) in row.iter_mut().enumerate() {
-                        let source_j = j % clip_base_w as usize;
-                        if let Some((src,style)) = clip.cells()[source_i].get(source_j) {
-                            *sid = *style;
-                            cell.formula = src.formula.as_ref().map(|f| sheetcore::refs::translate(f,
-                                i64::from(rr)-i64::from(clip.source_row(source_i)),
-                                i64::from(c+j as u32)-i64::from(clip.source_col(source_j)), &self.wb.sheet(si).name).into());
-                        }
-                    }
-                }
-            }
-            let original_rows = dst_rows.as_deref().map(super::PasteRows::from_visible)
-                .unwrap_or_else(|| super::PasteRows::from_runs(&[(r, target_last_row)]));
-            self.last_paste = Some(LastPasteState {
-                original_rows,
-                cf: last_rules,
-                target: crate::sheet_edit_target::SheetEditTarget::current(self, (r,c)),
-                rect: (dst_rows.as_ref().map_or(r, |v| v[0]), c, target_last_row, c + w - 1),
-                cells: rows,
-                mode: if values_only { 1 } else { 0 },
-                before: paste_before,
-                popup_open: false,
-            });
-        } else {
-            self.last_paste = None;
-        }
+        self.last_paste = badge;
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.tasks.last_edit = Some(std::time::Instant::now());
@@ -742,20 +752,19 @@ impl SheetApp {
         cut: Option<&Clip>,
         rows: Option<&super::PasteRows>,
     ) -> Result<Option<sheetcore::undo::MergeEdit>, &'static str> {
-        let overlaps = |a: (u32,u32,u32,u32), b: (u32,u32,u32,u32)| a.0 <= b.2 && b.0 <= a.2 && a.1 <= b.3 && b.1 <= a.3;
-        let contains = |a: (u32,u32,u32,u32), b: (u32,u32,u32,u32)| a.0 <= b.0 && a.1 <= b.1 && a.2 >= b.2 && a.3 >= b.3;
         let mut mapped = Vec::new();
-        let incoming = if let Some(rows) = rows.filter(|p| p.filtered) {
-            for &(top, left, bottom, right) in incoming {
+        for &(top, left, bottom, right) in incoming {
+            if let Some(rows) = rows {
                 let first = rows.at(top - target.0);
                 let last = rows.at(bottom - target.0);
-                if last - first != bottom - top {
-                    return Err("源合并单元格会跨越筛选隐藏行，请选择连续可见区域");
-                }
-                mapped.push((first, left, last, right));
+                mapped.extend(rows.visible_bands(first, last)
+                    .filter(|&(a, b)| a < b || left < right)
+                    .map(|(a, b)| (a, left, b, right)));
+            } else {
+                mapped.push((top, left, bottom, right));
             }
-            mapped.as_slice()
-        } else { incoming };
+        }
+        let source_rows = cut.and_then(|clip| clip.source_rows.as_deref()).map(super::PasteRows::from_visible);
         let mut affected = vec![self.sheet_idx];
         if let Some(clip) = cut.filter(|c| c.sheet != self.sheet_idx) {
             affected.push(clip.sheet);
@@ -763,24 +772,47 @@ impl SheetApp {
         let mut edits = Vec::new();
         for sheet in affected {
             let mut removed = Vec::new();
-            for &rect in &self.wb.sheet(sheet).merges {
-                if let Some(clip) = cut.filter(|c| c.sheet == sheet && overlaps(c.rect, rect)) {
-                    if !contains(clip.rect, rect) || clip.source_rows.is_some() {
-                        return Err("剪切区域包含部分合并单元格，请选择完整区域");
+            let mut added = if sheet == self.sheet_idx { mapped.clone() } else { Vec::new() };
+            for &rect @ (top,left,bottom,right) in &self.wb.sheet(sheet).merges {
+                let mut covered = Vec::new();
+                let source = cut.filter(|c| c.sheet == sheet).map(|c| (c.rect, source_rows.as_ref()));
+                let dest = (sheet == self.sheet_idx).then_some((target, rows));
+                for ((r1,c1,r2,c2), mask) in source.into_iter().chain(dest) {
+                    if top > r2 || bottom < r1 || left > c2 || right < c1 { continue; }
+                    let first = top.max(r1);
+                    let last = bottom.min(r2);
+                    let bands = match mask {
+                        Some(rows) => rows.visible_bands(first, last).collect::<Vec<_>>(),
+                        None => vec![(first, last)],
+                    };
+                    if bands.is_empty() { continue; }
+                    if top < r1 || bottom > r2 || left < c1 || right > c2 {
+                        // An overlapping destination can touch only part of a merge already
+                        // removed by this same cut. Its covered rows no longer obstruct the paste.
+                        if bands.iter().all(|&(a,b)| covered.iter().any(|&(x,y)| x<=a && b<=y)) {
+                            continue;
+                        }
+                        return Err("所选区域包含部分合并单元格，请选择完整区域");
                     }
-                    removed.push(rect);
-                } else if sheet == self.sheet_idx && overlaps(target, rect) {
-                    if let Some(rows) = rows && !rows.covers_merge_rows(rect.0, rect.2)? {
-                        continue;
+                    covered.extend(bands);
+                }
+                if covered.is_empty() { continue; }
+                removed.push(rect);
+                // A merge must be rectangular. Preserve untouched (hidden) bands as separate
+                // rectangles and drop singleton fragments, which are ordinary cells.
+                covered.sort_unstable();
+                let mut next = top;
+                for (first,last) in covered {
+                    if next < first && (first - next > 1 || left != right) {
+                        added.push((next,left,first-1,right));
                     }
-                    if !contains(target, rect) {
-                        return Err("粘贴区域包含部分合并单元格，请选择完整区域");
-                    }
-                    removed.push(rect);
+                    next = next.max(last+1);
+                }
+                if next <= bottom && (next < bottom || left != right) {
+                    added.push((next,left,bottom,right));
                 }
             }
-            let added = if sheet == self.sheet_idx { incoming } else { &[] };
-            if let Some(edit) = sheetcore::undo::MergeEdit::between(sheet, &removed, added) {
+            if let Some(edit) = sheetcore::undo::MergeEdit::between(sheet, &removed, &added) {
                 edits.push(edit);
             }
         }

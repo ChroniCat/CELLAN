@@ -240,6 +240,61 @@ fn audit_3_6_convert_number_as_text_to_real_number() {
 }
 
 #[test]
+fn audit_column_consistency_and_numeric_badge_match_sheet_scan() {
+    use sheetcore::errors::IssueKind;
+    let _env = crate::test_env::TestEnv::new("column-consistency-badge");
+    let mut app = super::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+    let at = app.wb.styles.intern(sheetcore::style::CellStyle {
+        format: "@".into(),
+        ..Default::default()
+    });
+    let sh = app.wb.sheet_mut(0);
+    for (r, f) in ["=A1+1", "=A2+1", "=A3+7", "=A4+1", "=A5+1"]
+        .into_iter()
+        .enumerate()
+    {
+        sh.set(
+            r as u32,
+            1,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(1.),
+                formula: Some(f.into()),
+            },
+        );
+    }
+    sh.set(
+        0,
+        3,
+        sheetcore::Cell {
+            value: sheetcore::Value::Number(12.0),
+            formula: None,
+        },
+    );
+    sh.set_style(0, 3, at);
+    sh.set(
+        0,
+        4,
+        sheetcore::Cell {
+            value: sheetcore::Value::Text("12".into()),
+            formula: Some(r#"=TEXT(12,"0")"#.into()),
+        },
+    );
+    let issues = app.scan_issues();
+    assert_eq!(issues.len(), 2);
+    assert_eq!(
+        app.issue_at_cell(2, 1),
+        Some(IssueKind::InconsistentFormula)
+    );
+    assert_eq!(app.issue_at_cell(0, 3), Some(IssueKind::NumberAsText));
+    app.sel = (0, 3);
+    app.sel_end = app.sel;
+    assert_eq!(app.convert_selection_text_to_numbers(), 1);
+    assert_eq!(app.issue_at_cell(0, 3), None);
+    app.do_undo(false);
+    assert_eq!(app.issue_at_cell(0, 3), Some(IssueKind::NumberAsText));
+}
+
+#[test]
 fn audit_3_7_and_3_9_undoable_meta_multi_step_and_merge_variants() {
     let ctx = egui::Context::default();
     let mut app = new_app(&ctx);

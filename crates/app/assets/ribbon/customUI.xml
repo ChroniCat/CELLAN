@@ -983,6 +983,7 @@
           <button id="ViewNew" label="新建" size="large" imageMso="NewView" screentip="新建一个工作表视图" onAction="ViewNew" keytip="VN"/>
         </group>
         <group id="GroupWindow" label="窗口">
+          <button id="WorkbookNewWindow" label="新建窗口" imageMso="NewView" onAction="WorkbookNewWindow" screentip="在独立窗口查看和编辑同一工作簿"/>
           <button id="FreezePanes" label="冻结窗格" size="large" sizeString="56" imageMso="Freeze" keytip="F" screentip="冻结当前单元格上方的行与左侧的列" onAction="FreezePanes"/>
           <box boxStyle="vertical" paddingTop="0" gap="2">
             <toggleButton id="FreezeTopRow" label="冻结首行" imageMso="FreezeRow" screentip="滚动时第一行保持可见" onAction="FreezeTopRow" sizeString="86"/>

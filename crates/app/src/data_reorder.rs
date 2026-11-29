@@ -57,6 +57,193 @@ fn until(h: &mut SheetApp,g: &mut SheetApp,mut done: impl FnMut(&SheetApp,&Sheet
 }
 
 #[test]
+fn filtered_cut_syncs_visible_targets_formulas_and_split_merges_with_undo() {
+    use sheetcore::{Cell, Value};
+    let env = crate::test_env::TestEnv::new("peer-filtered-cut");
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+        let sh = wb.sheet_mut(0);
+        sh.hidden_rows.insert(4);
+        sh.set(
+            4,
+            3,
+            Cell {
+                value: Value::Number(900.),
+                formula: None,
+            },
+        );
+        sh.set(
+            4,
+            5,
+            Cell {
+                value: Value::Number(1.),
+                formula: Some("=A2".into()),
+            },
+        );
+        sh.merges.push((0, 1, 1, 2));
+    });
+    crate::clear_test_clipboard();
+    guest.sel = (0, 0);
+    guest.sel_end = (1, 2);
+    guest.clip_copy(true, &eframe::egui::Context::default());
+    let stamp = guest.clip_stamp.clone();
+    guest.sel = (3, 3);
+    guest.sel_end = guest.sel;
+    guest.clip_paste(false, stamp);
+    until(&mut host, &mut guest, |h, g| {
+        [h, g].into_iter().all(|a| {
+            let sh = a.wb.sheet(0);
+            sh.value(3, 3) == Value::Number(2.)
+                && sh.value(5, 3) == Value::Number(1.)
+                && sh.formula_of(4, 5) == Some("=D6")
+                && sh.merges.contains(&(5, 4, 5, 5))
+        })
+    });
+    guest.do_undo(false);
+    until(&mut host, &mut guest, |h, g| {
+        [h, g].into_iter().all(|a| {
+            let sh = a.wb.sheet(0);
+            sh.value(0, 0) == Value::Number(2.)
+                && sh.value(4, 3) == Value::Number(900.)
+                && sh.formula_of(4, 5) == Some("=A2")
+                && sh.merges == vec![(0, 1, 1, 2)]
+        })
+    });
+}
+
+#[test]
+fn filtered_cut_names_and_charts_converge_on_host_guest_late_join_and_undo() {
+    use sheetcore::{
+        Cell, Value,
+        charts::{Chart, Series},
+    };
+    let env = crate::test_env::TestEnv::new("filtered-cut-refs-room");
+    let baseline = |wb: &mut sheetcore::Workbook| {
+        wb.sheets.push(Sheet::new("Summary"));
+        wb.names.push(("Amount".into(), None, "Sheet1!$A$2".into()));
+        wb.names
+            .push(("Band".into(), Some(1), "Sheet1!$A$1:$A$2".into()));
+        let sh = wb.sheet_mut(1);
+        sh.hidden_rows.insert(1);
+        sh.set(
+            1,
+            2,
+            Cell {
+                value: Value::Number(900.),
+                formula: None,
+            },
+        );
+        sh.charts.push(Chart {
+            source_range: "Sheet1!$A$1:$A$2".into(),
+            series: vec![Series {
+                val_ref: "Sheet1!$A$1:$A$2".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    };
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, baseline);
+    crate::clear_test_clipboard();
+    guest.sel = (0, 0);
+    guest.sel_end = (1, 0);
+    guest.clip_copy(true, &eframe::egui::Context::default());
+    let stamp = guest.clip_stamp.clone();
+    guest.switch_sheet_view(1);
+    guest.sel = (0, 2);
+    guest.sel_end = guest.sel;
+    guest.clip_paste(false, stamp);
+    let moved = |app: &SheetApp| {
+        let wb = &app.wb;
+        let ch = &wb.sheet(1).charts[0];
+        wb.sheet(0).value(0, 0) == Value::Empty
+            && wb.sheet(1).value(2, 2) == Value::Number(1.)
+            && wb
+                .names
+                .iter()
+                .any(|(n, _, f)| n == "Amount" && f == "Summary!$C$3")
+            && wb
+                .names
+                .iter()
+                .any(|(n, _, f)| n == "Band" && f == "(Summary!$C$1:$C$1,Summary!$C$3:$C$3)")
+            && ch.source_range == "(Summary!$C$1:$C$1,Summary!$C$3:$C$3)"
+            && ch.series[0].val_ref == ch.source_range
+    };
+    until(&mut host, &mut guest, |h, g| moved(h) && moved(g));
+    let mut late = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+    baseline(&mut late.wb);
+    late.wb.path = Some(env.path("late.xlsx"));
+    let port = host.net.as_ref().unwrap().addr.rsplit(':').next().unwrap();
+    late.net = Some(
+        crate::net::join(
+            3,
+            "L".into(),
+            "doc".into(),
+            &format!("127.0.0.1:{port}"),
+            "sort".into(),
+        )
+        .unwrap(),
+    );
+    late.peer = Some(sheetcore::sync::Peer::new(3));
+    late.undo.set_site(3);
+    until(&mut host, &mut late, |_, l| !l.in_snapshot && moved(l));
+    for app in [&host, &guest, &late] {
+        let mut chart = app.wb.sheet(1).charts[0].clone();
+        sheetcore::charts::refresh_chart_from_sheets(
+            &mut chart,
+            &app.wb.sheets,
+            1,
+            None,
+            app.wb.date_system,
+        );
+        assert_eq!(chart.series[0].vals, vec![2., 1.]);
+        assert_eq!(app.wb.sheet(1).value(1, 2), Value::Number(900.));
+    }
+    guest.do_undo(false);
+    let restored = |a: &SheetApp| {
+        a.wb.sheet(0).value(0, 0) == Value::Number(2.)
+            && a.wb
+                .names
+                .iter()
+                .any(|(n, _, f)| n == "Amount" && f == "Sheet1!$A$2")
+            && a.wb.sheet(1).charts[0].series[0].val_ref == "Sheet1!$A$1:$A$2"
+    };
+    until(&mut host, &mut guest, |h, g| restored(h) && restored(g));
+    until(&mut host, &mut late, |_, l| restored(l));
+    guest.do_undo(true);
+    until(&mut host, &mut guest, |h, g| moved(h) && moved(g));
+    until(&mut host, &mut late, |_, l| moved(l));
+}
+
+#[test]
+fn rich_cut_room_uses_a_single_commit_and_undo_for_same_text_runs() {
+    use sheetcore::{Cell,Value,richtext::RichRun};
+    let env=crate::test_env::TestEnv::new("peer-rich-cut");
+    let (mut host,mut guest)=sort_apps_with_baseline(&env,|wb|{
+        let sh=wb.sheet_mut(0);
+        for (col,bold) in [(3,true),(4,false)] {
+            sh.set(0,col,Cell {value:Value::Text("A".into()),formula:None});
+            sh.rich.insert((0,col),vec![RichRun {bold,italic:!bold,..RichRun::plain("A")}]);
+        }
+    });
+    crate::clear_test_clipboard();
+    guest.sel=(0,3);guest.sel_end=guest.sel;
+    guest.clip_copy(true,&eframe::egui::Context::default());
+    let stamp=guest.clip_stamp.clone();
+    guest.sel=(0,4);guest.sel_end=guest.sel;
+    guest.clip_paste(false,stamp);
+    until(&mut host,&mut guest,|h,g|[h,g].into_iter().all(|a|{
+        let sh=a.wb.sheet(0);
+        sh.value(0,3)==Value::Empty && sh.rich.get(&(0,3)).is_none()
+            && sh.rich.get(&(0,4)).is_some_and(|rs|rs[0].bold)
+    }));
+    guest.do_undo(false);
+    until(&mut host,&mut guest,|h,g|[h,g].into_iter().all(|a|{
+        let sh=a.wb.sheet(0);
+        sh.rich.get(&(0,3)).is_some_and(|rs|rs[0].bold) &&
+        sh.rich.get(&(0,4)).is_some_and(|rs|rs[0].italic)
+    }));
+}
+
+#[test]
 fn merge_same_cells_replaces_peer_merges_and_undo_restores_them() {
     use sheetcore::{Cell, Value};
     let env = crate::test_env::TestEnv::new("merge-same-peers");

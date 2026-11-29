@@ -276,6 +276,7 @@ impl SheetApp {
     }
 
     pub(crate) fn clip_copy(&mut self, cut: bool, ctx: &egui::Context) {
+        self.clip_generation=self.clip_generation.wrapping_add(1);
         let si = self.sheet_idx;
         // 多区域复制（Excel 语义：多个非连续区域若同行或同列对齐，自动拼接成连续矩形复制）
         if !self.extra_sel.is_empty() {
@@ -364,6 +365,8 @@ impl SheetApp {
             self.clip_stamp = Some(tsv);
             self.clip_seq = None;
             self.clip_seq_pending_sync = true;
+            self.clip_outline = super::CopyOutline::from_areas(&rects, same_cols);
+            self.clip_outline.source = Some((self.doc_uid, self.wb.sheet(si).identity));
             self.clip_copied_at = Some(std::time::Instant::now());
             self.clip_pic = None;
             let r_min = rects.iter().map(|x| x.0).min().unwrap_or(0);
@@ -405,9 +408,9 @@ impl SheetApp {
             }
         }
         // Excel 的筛选复制只带走可见行；hidden_rows 是被筛选/分级折叠掉的行，
-        // hidden_rows_user 是用户手动隐藏的行，Excel 仍会复制后者。
+        // 单独手动隐藏时使用普通复制；有筛选隐藏行时只取实际可见的行。
         let filter_hidden = &self.wb.sheet(si).hidden_rows;
-        let filtered = filter_hidden.iter().any(|row| (r1..=r2).contains(row));
+        let filtered = filter_hidden.intersects_range(r1,r2);
         if full_columns && column_clip::intersects_array(self.wb.sheet(si), c1, c2) {
             self.status = "整列包含数组公式或溢出区域，请选中具体数据区域后复制".into();
             return;
@@ -423,7 +426,17 @@ impl SheetApp {
             return;
         }
         let precomputed_visible: Option<Vec<u32>> =
-            filtered.then(|| (r1..=r2).filter(|r| !filter_hidden.contains(r)).collect());
+            filtered.then(|| (r1..=r2).filter(|r| !filter_hidden.contains(r) && !self.wb.sheet(si).hidden_rows_user.contains(r)).collect());
+        let filtered_merges = |visible: &[u32]| {
+            self.wb.sheet(si).merges.iter().filter_map(|&(top,left,bottom,right)| {
+                if top < r1 || left < c1 || bottom > r2 || right > c2 { return None; }
+                let first = visible.partition_point(|&row| row < top);
+                let end = visible.partition_point(|&row| row <= bottom);
+                (end > first && (end - first > 1 || left < right))
+                    .then(|| (r1 + first as u32,left,r1 + end as u32 - 1,right))
+            }).collect::<Vec<_>>()
+        };
+        let compact_merges = precomputed_visible.as_deref().map(filtered_merges).unwrap_or_default();
         let effective_area = match &precomputed_visible {
             Some(vr) => (vr.len() as u64) * u64::from(c2 - c1 + 1),
             None => area,
@@ -444,7 +457,7 @@ impl SheetApp {
                     c2 - c1 + 1,
                     (r2 - r1 + 1) as usize - visible_count
                 );
-                (range, Some(visible_rows), Vec::new(), status)
+                (range, Some(visible_rows), compact_merges, status)
             } else {
                 let range = std::sync::Arc::new(office_clipboard::delayed::Range::new(&self.wb, si, rect));
                 let merges = self
@@ -481,6 +494,7 @@ impl SheetApp {
                 self.clip_seq = None;
                 self.clip_seq_pending_sync = true;
             }
+            self.clip_outline.source = Some((self.doc_uid, self.wb.sheet(si).identity));
             self.clip_copied_at = Some(std::time::Instant::now());
             self.clipboard_owner = owner;
             self.clip_pic = None;
@@ -489,9 +503,7 @@ impl SheetApp {
             self.status = status_msg;
             return;
         }
-        let visible_rows: Vec<u32> = (r1..=r2)
-            .filter(|r| !filter_hidden.contains(r))
-            .collect();
+        let visible_rows: Vec<u32> = precomputed_visible.unwrap_or_else(|| (r1..=r2).collect());
         let filtered_copy = visible_rows.len() != (r2 - r1 + 1) as usize;
         let mut cells = Vec::with_capacity(visible_rows.len());
         let mut tsv = String::new();
@@ -519,6 +531,7 @@ impl SheetApp {
             self.clip_stamp = Some(tsv);
             self.clip_seq = None;
             self.clip_seq_pending_sync = true;
+            self.clip_outline.source = Some((self.doc_uid, self.wb.sheet(si).identity));
             self.clip_copied_at = Some(std::time::Instant::now());
             let visible_count = visible_rows.len();
             self.clip_pic = None;
@@ -532,7 +545,7 @@ impl SheetApp {
                 source_rows: Some(visible_rows),
                 source_cols: None,
                 cells,
-                merges: Vec::new(),
+                merges: compact_merges,
                 cut,
             });
             self.status = format!(
@@ -570,6 +583,7 @@ impl SheetApp {
             self.clip_seq = None;
             self.clip_seq_pending_sync = true;
         }
+        self.clip_outline.source = Some((self.doc_uid, self.wb.sheet(si).identity));
         self.clip_copied_at = Some(std::time::Instant::now());
         let merges = self.wb.sheet(si).merges.iter()
             .filter(|(a, b, c, d)| *a >= r1 && *b >= c1 && *c <= r2 && *d <= c2)

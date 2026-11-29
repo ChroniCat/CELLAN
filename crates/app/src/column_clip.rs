@@ -358,6 +358,7 @@ impl SheetApp {
         self.last_paste = None;
         let count = changes.len();
         if count > 0 || carry_cf {
+            let room_original = self.room_paste_original(carry_cf);
             let before = carry_cf.then(|| self.wb.sheet(si).clone());
             let mut value_keys = Vec::new();
             let sheet = self.wb.sheet_mut(si);
@@ -369,6 +370,11 @@ impl SheetApp {
                 if delta.before_style != delta.after_style {
                     sheet.set_style(delta.row, delta.col, delta.after_style);
                 }
+            }
+            if let Some(original) = room_original {
+                self.clip_cf.paste(self.wb.sheet_mut(si),dest,size,size,|i|i,false,None);
+                self.submit_room_paste(original, false, false);
+                return;
             }
             self.wb.dirty = true;
             self.doc_gen = self.doc_gen.wrapping_add(1);

@@ -9,22 +9,34 @@ pub(super) struct CutRange {
     rect: (u32, u32, u32, u32),
     dest: (u32, u32),
     rows: Option<Vec<u32>>,
+    dest_rows: Option<Vec<u32>>,
 }
 
 impl CutRange {
-    pub(super) fn new(clip: &Clip, wb: &Workbook, si: usize, dest: (u32, u32)) -> Self {
+    pub(super) fn new(
+        clip: &Clip,
+        wb: &Workbook,
+        si: usize,
+        dest: (u32, u32),
+        dest_rows: Option<Vec<u32>>,
+    ) -> Self {
         Self {
             sheet: clip.sheet,
             source_name: wb.sheet(clip.sheet).name.clone(),
             destination_name: wb.sheet(si).name.clone(),
             rect: clip.rect,
             dest,
+            dest_rows,
             rows: clip.source_rows.clone(),
         }
     }
 
-    fn rewrite(&self, f: &str, own: &str, formula_moves: bool) -> String {
-        sheetcore::refs::relocate_moved_rows(
+    pub(super) fn filtered(&self) -> bool {
+        self.rows.is_some() || self.dest_rows.is_some()
+    }
+
+    fn rewrite(&self, f: &str, own: &str, formula_moves: bool, qualify: bool) -> String {
+        sheetcore::refs::relocate_mapped_rows(
             f,
             own,
             &self.source_name,
@@ -33,12 +45,14 @@ impl CutRange {
             i64::from(self.dest.0) - i64::from(self.rect.0),
             i64::from(self.dest.1) - i64::from(self.rect.1),
             self.rows.as_deref(),
+            self.dest_rows.as_deref(),
             formula_moves,
+            qualify,
         )
     }
 
     pub(super) fn moved_formula(&self, f: &str) -> String {
-        self.rewrite(f, &self.source_name, true)
+        self.rewrite(f, &self.source_name, true, false)
     }
 
     pub(super) fn external_formulas(
@@ -64,10 +78,14 @@ impl CutRange {
                 if si == dest_sheet
                     && (self.dest.0..=end.0).contains(&row)
                     && (self.dest.1..=end.1).contains(&col)
+                    && self
+                        .dest_rows
+                        .as_ref()
+                        .is_none_or(|rows| rows.binary_search(&row).is_ok())
                 {
                     continue;
                 }
-                let new = self.rewrite(f, &sh.name, false);
+                let new = self.rewrite(f, &sh.name, false, false);
                 if new != f.as_ref() {
                     out.push((si, row, col, new));
                 }
@@ -76,7 +94,43 @@ impl CutRange {
         out
     }
 
+    /// Plan both sides before clearing any source cells, including intersecting cuts.
+    pub(super) fn rich_changes(&self, wb: &Workbook, dst: usize, values_only: bool) -> Vec<sheetcore::tx::CellRichDelta> {
+        use std::collections::BTreeMap;
+        let (r1,c1,r2,c2)=self.rect;
+        let (dr,dc)=self.dest;
+        let height=self.rows.as_ref().map_or(r2-r1+1,|rows| rows.len() as u32);
+        let mut edits=BTreeMap::new();
+        let mut incoming=Vec::new();
+        for (&(r,c),runs) in &wb.sheet(self.sheet).rich {
+            if !(r1..=r2).contains(&r) || !(c1..=c2).contains(&c) { continue; }
+            let index=if let Some(rows)=&self.rows {
+                let Ok(i)=rows.binary_search(&r) else {continue}; i as u32
+            } else {r-r1};
+            edits.insert((self.sheet,r,c),None);
+            if !values_only {
+                let physical=self.dest_rows.as_ref().map_or(dr+index,|rows| rows[index as usize]);
+                incoming.push(((dst,physical,dc+c-c1),Some(runs.clone())));
+            }
+        }
+        for &(r,c) in wb.sheet(dst).rich.keys() {
+            if (dc..=dc+c2-c1).contains(&c) && self.dest_rows.as_ref()
+                .map_or((dr..dr+height).contains(&r),|rows|rows.binary_search(&r).is_ok()) {
+                edits.insert((dst,r,c),None);
+            }
+        }
+        edits.extend(incoming);
+        edits.into_iter().map(|((sheet,row,col),after_runs)| {
+            let sh=wb.sheet(sheet);
+            sheetcore::tx::CellRichDelta {
+                sheet,row,col,
+                before_cell:sh.get(row,col).map(|c|c.into_owned()).unwrap_or_default(),
+                after_cell:Default::default(),before_runs:sh.rich.get(&(row,col)).cloned(),after_runs,
+            }
+        }).collect()
+    }
+
     pub(super) fn workbook_references(&self, wb: &Workbook) -> sheetcore::undo::MoveReferences {
-        sheetcore::undo::MoveReferences::plan(wb, |f, own| self.rewrite(f, own, false))
+        sheetcore::undo::MoveReferences::plan(wb, |f, own| self.rewrite(f, own, false, true))
     }
 }

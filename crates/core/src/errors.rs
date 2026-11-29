@@ -16,6 +16,7 @@ pub enum IssueKind {
     Null,
     Spill,
     NumberAsText,
+    InconsistentFormula,
 }
 
 impl IssueKind {
@@ -30,7 +31,7 @@ impl IssueKind {
             IssueKind::Na => "#N/A",
             IssueKind::Null => "#NULL!",
             IssueKind::Spill => "#SPILL!",
-            IssueKind::NumberAsText => "",
+            IssueKind::NumberAsText | IssueKind::InconsistentFormula => "",
         }
     }
 
@@ -45,6 +46,7 @@ impl IssueKind {
             IssueKind::Na => "找不到匹配值：查找函数没有命中",
             IssueKind::Null => "空交集：两个区域没有公共单元格",
             IssueKind::Spill => "溢出区域被占用",
+            IssueKind::InconsistentFormula => "同列公式不一致：上下相邻公式使用相同的相对引用模式，此格公式不同",
             IssueKind::NumberAsText => "数字存为文本：这个单元格里是文本，但看起来像数字",
         }
     }
@@ -134,7 +136,11 @@ pub fn scan(sheet: &Sheet) -> Vec<Issue> {
 pub fn scan_wb(wb: &crate::model::Workbook, si: usize) -> Vec<Issue> {
     let mut out = Vec::new();
     visit_issues(wb, si, &std::sync::atomic::AtomicBool::new(false), |key, cell, kind| {
-        let text = if kind == IssueKind::NumberAsText { cell.value().display() } else { kind.error_text().into() };
+        let text = match kind {
+            IssueKind::NumberAsText => cell.value().display(),
+            IssueKind::InconsistentFormula => cell.value().display(),
+            _ => kind.error_text().into(),
+        };
         out.push(Issue { row: key.row, col: key.col, kind, text });
     });
     out.sort_by_key(|i| (i.row, i.col));
@@ -159,16 +165,58 @@ fn visit_issues(wb: &crate::Workbook, si:usize, stop:&std::sync::atomic::AtomicB
     let sheet = wb.sheet(si);
     for (i, (key, cell)) in sheet.stored_cells().enumerate() {
         if i % 256 == 0 && stop.load(std::sync::atomic::Ordering::Relaxed) { return; }
-        if sheet.ignored_errors.contains(&(key.row, key.col)) { continue; }
-        let kind = match cell.value().as_ref() {
-            Value::Error(e) => error_kind(e.text()),
-            Value::Text(t) => error_kind(t)
-                .or_else(|| looks_numeric(t).then_some(IssueKind::NumberAsText)),
-            Value::Number(_) if wb.styles.get(sheet.style_of(key.row,key.col)).format.trim() == "@" => Some(IssueKind::NumberAsText),
-            _ => None,
-        };
+        let kind = classify(wb, si, key, &cell);
         if let Some(kind) = kind { visit(key,cell,kind); }
     }
+}
+
+/// The badge and background scan use the same single-cell classification.
+pub fn issue_at(wb: &crate::Workbook, si: usize, row: u32, col: u32) -> Option<IssueKind> {
+    let cell = wb.sheet(si).get_view(row, col)?;
+    classify(wb, si, crate::CellRef { row, col }, &cell)
+}
+
+fn classify(
+    wb: &crate::Workbook,
+    si: usize,
+    key: crate::CellRef,
+    cell: &crate::store::CellView<'_>,
+) -> Option<IssueKind> {
+    let sh = wb.sheet(si);
+    if sh.ignored_errors.contains(&(key.row, key.col)) {
+        return None;
+    }
+    let kind = match cell.value().as_ref() {
+        Value::Error(e) => error_kind(e.text()),
+        Value::Text(t) => error_kind(t).or_else(|| {
+            (cell.formula().is_none() && looks_numeric(t)).then_some(IssueKind::NumberAsText)
+        }),
+        Value::Number(_)
+            if cell.formula().is_none()
+                && wb.styles.get(sh.style_of(key.row, key.col)).format.trim() == "@" =>
+        {
+            Some(IssueKind::NumberAsText)
+        }
+        _ => None,
+    };
+    if kind.is_some() {
+        return kind;
+    }
+    let formula = cell.formula()?;
+    let row = key.row;
+    let above = sh.formula_of(row.checked_sub(1)?, key.col)?;
+    let below = sh.formula_of(row + 1, key.col)?;
+    // Require agreement on both sides, so formula boundaries and subtotals at the end
+    // of a column do not generate warnings. Use the shared-formula R1C1 representation.
+    use crate::formula::compiled::encode_relative_formula_key as encode;
+    let mut expected = Vec::new();
+    let mut actual = Vec::new();
+    encode(above, row - 1, key.col, &mut expected)?;
+    if encode(formula, row, key.col, &mut actual).is_some() && actual == expected {
+        return None;
+    }
+    encode(below, row + 1, key.col, &mut actual)?;
+    (actual == expected).then_some(IssueKind::InconsistentFormula)
 }
 
 /// 找循环引用：在「公式格 → 它引用的公式格」这张图上做 DFS，遇到回边就把环上的格子标出来。

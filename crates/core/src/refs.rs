@@ -812,8 +812,16 @@ pub fn relocate_moved_rows(
     formula: &str, own_sheet: &str, src_sheet: &str, src_rect: (u32,u32,u32,u32),
     dst_sheet: &str, dr: i64, dc: i64, rows: Option<&[u32]>, formula_moves: bool,
 ) -> String {
+    relocate_mapped_rows(formula, own_sheet, src_sheet, src_rect, dst_sheet, dr, dc, rows, None, formula_moves, false)
+}
+
+/// The two sorted row lists describe the physical coordinates of each compact clipboard row.
+pub fn relocate_mapped_rows(
+    formula: &str, own_sheet: &str, src_sheet: &str, src_rect: (u32,u32,u32,u32),
+    dst_sheet: &str, dr: i64, dc: i64, rows: Option<&[u32]>, dest_rows: Option<&[u32]>, formula_moves: bool, qualify: bool,
+) -> String {
     let same_sheet = src_sheet.eq_ignore_ascii_case(dst_sheet);
-    if rows.is_none() && same_sheet && dr == 0 && dc == 0 {
+    if rows.is_none() && dest_rows.is_none() && same_sheet && dr == 0 && dc == 0 {
         return formula.to_string();
     }
     let (sr1, sc1, sr2, sc2) = (
@@ -835,7 +843,10 @@ pub fn relocate_moved_rows(
             Some(visible) => sr1 + visible.binary_search(&r).ok()? as u32,
             None => r,
         };
-        let nr = i64::from(offset_row).checked_add(dr)?;
+        let nr = match dest_rows {
+            Some(physical) => i64::from(*physical.get((offset_row - sr1) as usize)?),
+            None => i64::from(offset_row).checked_add(dr)?,
+        };
         let nc = (c as i64).checked_add(dc)?;
         if (0..1_048_576).contains(&nr) && (0..16_384).contains(&nc) {
             Some((nr as u32, nc as u32))
@@ -988,12 +999,62 @@ pub fn relocate_moved_rows(
                             && !b.get(q).is_some_and(|x| *x == b'(' || is_ident_byte(*x) || *x == b'$')
                             && let (Some(c2), Some(r2)) = (col_index(letters2), row_index(digits2))
                         {
-                            if targets_src && in_rect(r1, c1) && in_rect(r2, c2) && whole_range_moved(r1, r2) {
-                                if !same_sheet {
+                            let covered = targets_src && r1.min(r2)>=sr1 && r1.max(r2)<=sr2
+                                && c1.min(c2)>=sc1 && c1.max(c2)<=sc2;
+                            let all_moved = covered && whole_range_moved(r1,r2);
+                            let split_destination = all_moved && dest_rows.is_some()
+                                && map_pt(r1,c1).zip(map_pt(r2,c2))
+                                    .is_some_and(|(a,b)| a.0.abs_diff(b.0)>r1.abs_diff(r2));
+                            if covered && (!all_moved || split_destination) {
+                                // A filtered cut can split a range into source and destination areas.
+                                // Keep hidden source rows in place and preserve the order of the areas.
+                                let lo = r1.min(r2);
+                                let hi = r1.max(r2);
+                                let visible = rows.map(|rs| &rs[rs.partition_point(|&r|r<lo)..rs.partition_point(|&r|r<=hi)]);
+                                if visible.is_none_or(|rs| !rs.is_empty()) {
+                                    let mut bands: Vec<(bool,u32,u32)> = Vec::new();
+                                    let mut push = |moved: bool,first: u32,last: u32| {
+                                        if let Some((prev,_,end))=bands.last_mut() && *prev==moved && *end+1==first { *end=last; }
+                                        else { bands.push((moved,first,last)); }
+                                    };
+                                    let mut next = lo;
+                                    let mut record = |r| {
+                                        if next<r { push(false,next,r-1); }
+                                        if let Some((nr,_))=map_pt(r,c1) { push(true,nr,nr); }
+                                        next=r+1;
+                                    };
+                                    match visible {
+                                        Some(actual) => actual.iter().copied().for_each(&mut record),
+                                        None => (lo..=hi).for_each(&mut record),
+                                    }
+                                    if next<=hi { push(false,next,hi); }
+                                    if r1>r2 { bands.reverse(); }
+                                    let explicit=qual.is_some();
+                                    if let Some((_,start))=qual.take() { out.truncate(start); }
+                                    let context=if formula_moves {dst_sheet} else {own_sheet};
+                                    let mut areas=Vec::with_capacity(bands.len());
+                                    for (moved,mut a,mut z) in bands {
+                                        if r1>r2 { std::mem::swap(&mut a,&mut z); }
+                                        let sh=if moved {dst_sheet} else {src_sheet};
+                                        let prefix=if qualify || !sh.eq_ignore_ascii_case(context) || (same_sheet && explicit) { fmt_qual(sh) } else { String::new() };
+                                        let col=|c:u32| col_label(if moved {(i64::from(c)+dc) as u32} else {c});
+                                        areas.push(format!("{prefix}{}{}{}{}:{}{}{}{}",
+                                            if d1 {"$"} else {""},col(c1),if d2 {"$"} else {""},a+1,
+                                            if d3 {"$"} else {""},col(c2),if d4 {"$"} else {""},z+1));
+                                    }
+                                    out.push(b'(');
+                                    out.extend_from_slice(areas.join(",").as_bytes());
+                                    out.push(b')');
+                                    i=q;
+                                    continue;
+                                }
+                            }
+                            if all_moved {
+                                if !same_sheet || qualify {
                                     if let Some((_, qstart)) = qual.take() {
                                         out.truncate(qstart);
                                     }
-                                    if !formula_moves && !own_sheet.eq_ignore_ascii_case(dst_sheet) {
+                                    if qualify || !formula_moves && !own_sheet.eq_ignore_ascii_case(dst_sheet) {
                                         out.extend_from_slice(fmt_qual(dst_sheet).as_bytes());
                                     }
                                 }
@@ -1020,11 +1081,11 @@ pub fn relocate_moved_rows(
                         }
                     }
                     if targets_src && in_rect(r1, c1) {
-                        if !same_sheet {
+                        if !same_sheet || qualify {
                             if let Some((_, qstart)) = qual.take() {
                                 out.truncate(qstart);
                             }
-                            if !formula_moves && !own_sheet.eq_ignore_ascii_case(dst_sheet) {
+                            if qualify || !formula_moves && !own_sheet.eq_ignore_ascii_case(dst_sheet) {
                                 out.extend_from_slice(fmt_qual(dst_sheet).as_bytes());
                             }
                         }

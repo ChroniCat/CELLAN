@@ -83,15 +83,12 @@ impl PasteRows {
         Self { runs, filtered: true }
     }
 
-    /// A merge may only be replaced when it lies wholly inside one visible run.
-    pub(super) fn covers_merge_rows(&self, top: u32, bottom: u32) -> Result<bool, &'static str> {
+    /// Physical portions of a rectangle that participate in the paste.
+    pub(super) fn visible_bands(&self, top: u32, bottom: u32) -> impl Iterator<Item = (u32, u32)> + '_ {
         let i = self.runs.partition_point(|&(_, _, last)| last < top);
-        match self.runs.get(i) {
-            Some(&(_, first, _)) if first > bottom => Ok(false),
-            Some(&(_, first, last)) if first <= top && bottom <= last => Ok(true),
-            Some(_) => Err("粘贴区域包含部分合并单元格，请选择完整区域"),
-            None => Ok(false),
-        }
+        self.runs[i..].iter()
+            .take_while(move |&&(_, first, _)| first <= bottom)
+            .map(move |&(_, first, last)| (first.max(top), last.min(bottom)))
     }
 
     pub(crate) fn keys(&self, left: u32, right: u32) -> Vec<(u32, u32)> {
@@ -198,6 +195,7 @@ impl SheetApp {
     /// 内部延迟大选区（含超 50 万格稀疏区域与筛选可见行）稀疏粘贴路径：
     /// 零空格稠密物化、完整记录稀疏 `CellDelta` 并将 `self.last_paste` 置 `None`。
     pub(crate) fn paste_deferred_sparse(&mut self, values_only: bool) {
+        if !self.refresh_cut_sheet() { return; }
         use std::collections::{BTreeMap, BTreeSet, HashMap};
         let (r, c) = self.sel;
         let si = self.sheet_idx;
@@ -225,17 +223,14 @@ impl SheetApp {
             self.status = "粘贴区域超出工作表行列边界".into();
             return;
         }
-        if clip_cut && self.wb.sheet(si).hidden_rows.intersects_range(r, r + h - 1) {
-            self.status = "剪切目标跨越筛选隐藏行，请选择连续可见区域".into();
-            return;
-        }
         let Some(dest_rows) = PasteRows::new(self.wb.sheet(si), r, h) else {
             self.status = "粘贴区域超出工作表行列边界".into();
             return;
         };
         let target_rect = (r, c, dest_rows.at(h - 1), c + w - 1);
         let movement = self.clip.as_ref().filter(|clip| clip.cut)
-            .map(|clip| super::cut::CutRange::new(clip, &self.wb, si, (r,c)));
+            .map(|clip| super::cut::CutRange::new(clip, &self.wb, si, (r,c),
+                dest_rows.filtered.then(|| (0..h).map(|i|dest_rows.at(i)).collect())));
         if !values_only && self.net.as_ref().is_some_and(|net| !net.supports_thread_changes()) {
             let carries_threads = self.clip.as_ref().is_some_and(|clip| !self.resolve_clip_notes_for_paste(clip).1.is_empty());
             if !self.thread_change_allowed(carries_threads) || !dest_rows.rects(c, target_rect.3).all(|rect| self.thread_rects_allowed(si, &[rect]))
@@ -449,13 +444,14 @@ impl SheetApp {
         let rewrites = movement.as_ref().map_or_else(Vec::new, |m|
             m.external_formulas(&self.wb, si, (target_rect.2,target_rect.3)));
         let mut move_refs = movement.as_ref().map_or_else(Default::default, |m| m.workbook_references(&self.wb));
-        if (self.net.is_some() || self.room_lost) && !move_refs.is_empty() {
-            self.status = "当前协作协议不能同步名称或图表引用，请断开协作后再剪切粘贴".into();
-            return;
-        }
+
         let mut ref_keys: BTreeMap<usize, Vec<(u32,u32)>> = BTreeMap::new();
         for &(sheet, row, col, _) in &rewrites { ref_keys.entry(sheet).or_default().push((row,col)); }
         if ref_keys.iter().any(|(&sheet, keys)| !self.write_preflight_on(sheet, keys, "剪切")) { return; }
+        let cut_rich = movement.as_ref().map_or_else(Vec::new,|m|m.rich_changes(&self.wb,si,values_only));
+        let room_original = self.room_paste_original(
+            carry_cf || !cut_rich.is_empty() || !move_refs.is_empty() || movement.as_ref().is_some_and(|cut| cut.filtered()),
+        );
         let merge_changes = if let Some(edit) = &merge_edit {
             let Some(changes) = edit.apply(&mut self.wb.sheets, true) else {
                 self.status = "粘贴区域中的合并单元格相互冲突".into();
@@ -543,6 +539,7 @@ impl SheetApp {
             }
         }
         let names_changed = move_refs.replay(&mut self.wb, true);
+        move_refs.install_cut_rich(&mut self.wb,cut_rich);
         if carry_cf {
             self.paste_rules_with_history(c,(h,w),(h,w),|i| dest_rows.at(i), &mut move_refs);
         }
@@ -568,6 +565,10 @@ impl SheetApp {
         } else {
             sheetcore::undo::NoteUndoEdit::default()
         };
+        if let Some(original) = room_original {
+            self.submit_room_paste(original, clip_cut, false);
+            return;
+        }
         let label = if cut_keys.is_some() {
             "剪切粘贴"
         } else if values_only {

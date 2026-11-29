@@ -840,6 +840,8 @@ pub enum Msg {
         room_tx: bool,
         #[serde(default)]
         full_tx_overlay: bool,
+        #[serde(default)]
+        conditional_paste: bool,
         /// 客户端是否支持 255 Unicode 字符表格/保护区名称的快照校验（1.90 旧客户端为 false）
         #[serde(default)]
         overlay_unicode_labels: bool,
@@ -884,6 +886,8 @@ pub enum Msg {
         room_tx: bool,
         #[serde(default)]
         full_tx_overlay: bool,
+        #[serde(default)]
+        conditional_paste: bool,
     },
     Snapshot { ops: Vec<Op> },
     /// 大文件分片下发（last=1 表示这是最后一片）
@@ -1411,7 +1415,8 @@ impl Msg {
             Msg::RoomTxRejected { reason, .. } => reason.len() <= MAX_SHORT_TEXT,
             Msg::RoomTxAck { seq, .. } => ts_ok(*seq),
             Msg::RoomTxReceipt { id, first_ts, seq, patch, .. } => {
-                *id > 0 && ts_ok(*seq) && ts_ok(*first_ts) && patch.wire_valid()
+                *id > 0 && ts_ok(*seq) && first_ts.checked_add(patch.cell_op_count() as u64).is_some_and(ts_ok)
+                    && patch.wire_valid()
             }
             Msg::LockReq { sheet, row, col, name, .. } | Msg::LockOk { sheet, row, col, name, .. } => {
                 cell_in_bounds(*sheet, *row, *col) && name.len() <= MAX_SHORT_TEXT
@@ -1550,7 +1555,7 @@ const COMPACT_TAG_CURSOR: u8 = 0x07;
 const COMPACT_TAG_WATERMARK: u8 = 0x08;
 const COMPACT_TAG_UPDATE_SLICE: u8 = 0x09;
 
-const MAX_COMPACT_TEXT_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_COMPACT_TEXT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_COMPACT_PALETTE_JSON_BYTES: usize = 8 * 1024 * 1024;
 
 #[inline]

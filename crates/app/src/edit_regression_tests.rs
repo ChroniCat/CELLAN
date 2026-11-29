@@ -713,6 +713,68 @@ fn press_anchors_selection_before_release() {
     assert_eq!(app.sel_end, (2, 2));
 }
 
+#[test]
+fn dragging_existing_formula_four_grid_corners_keeps_edit_session_and_other_refs() {
+    let _env = crate::test_env::TestEnv::new("formula-corner-events");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let original = "=SUM(B2:C4,A1)";
+    app.wb.sheet_mut(0).set(
+        8,
+        5,
+        Cell {
+            value: Value::Empty,
+            formula: Some(original.into()),
+        },
+    );
+    app.sel = (8, 5);
+    app.sel_end = app.sel;
+    let step = |app: &mut SheetApp, p: egui::Pos2, pressed: Option<bool>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(850., 640.),
+            )),
+            ..Default::default()
+        };
+        input.events.push(egui::Event::PointerMoved(p));
+        if let Some(pressed) = pressed {
+            input.events.push(egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            });
+        }
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+        });
+    };
+    for (row, col, expected) in [
+        (1, 1, "C4:E6"),
+        (1, 3, "B4:E6"),
+        (4, 1, "C2:E6"),
+        (4, 3, "B2:E6"),
+    ] {
+        app.begin_edit(None);
+        let sh = app.wb.sheet(0);
+        let corner = egui::pos2(HEAD_W + sh.cols.pos(col), HEAD_H + sh.rows.pos(row));
+        let dest = egui::pos2(HEAD_W + sh.cols.pos(4) + 12., HEAD_H + sh.rows.pos(5) + 6.);
+        step(&mut app, corner, None);
+        step(&mut app, corner, Some(true));
+        step(&mut app, dest, None);
+        step(&mut app, dest, Some(false));
+        assert_eq!(
+            app.editing.as_ref().unwrap().buf,
+            format!("=SUM({expected},A1)")
+        );
+        assert_eq!(app.sel, (8, 5));
+        app.cancel_edit();
+    }
+}
+
 /// 按住拖动：还没松开、也不依赖 egui 的拖动阈值，选区终点就要跟着指针走
 #[test]
 fn drag_extends_selection_while_button_is_down() {
@@ -15087,3 +15149,495 @@ fn phase7_r2_app_subtotal_replace_existing_overflow_atomic_and_success_undo_redo
 
 
 
+
+#[test]
+fn review_interaction_ime_and_modified_enter_reach_both_editors() {
+    let _env = crate::test_env::TestEnv::new("interaction-edit");
+    for spot in [EditSpot::Grid, EditSpot::FormulaBar] {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.show_start = false;
+        app.has_open_workbook = true;
+        ui_frame(&mut app, &ctx, vec![]);
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        app.begin_edit_at(Some("=SU".into()), spot);
+        ui_frame(&mut app, &ctx, vec![]);
+        ui_frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Preedit("pin".into())),
+                key(egui::Key::Enter, Default::default()),
+            ],
+        );
+        assert!(app.editing.is_some());
+        assert!(
+            !app.editing.as_ref().unwrap().buf.contains('('),
+            "候选词 Enter 不能选中函数"
+        );
+        ui_frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Preedit(String::new())),
+                key(egui::Key::Escape, Default::default()),
+            ],
+        );
+        assert!(app.editing.is_some(), "候选词 Esc 不能关闭编辑");
+        app.cancel_edit();
+        app.sel = (0, 1);
+        app.sel_end = (1, 1);
+        app.extra_sel = vec![(3, 1, 3, 1)];
+        app.begin_edit_at(Some("=A1+1".into()), spot);
+        ui_frame(&mut app, &ctx, vec![]);
+        let mut modifiers = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        ui_frame(&mut app, &ctx, vec![key(egui::Key::Enter, modifiers)]);
+        for (r, expected) in [(0, "=A1+1"), (1, "=A2+1"), (3, "=A4+1")] {
+            assert_eq!(app.wb.sheet(0).formula_of(r, 1), Some(expected));
+        }
+        assert!(app.wb.sheet(0).get(2, 1).is_none());
+        app.sel = (0, 3);
+        app.sel_end = (1, 3);
+        app.extra_sel.clear();
+        app.nav_rect = None;
+        app.begin_edit_at(Some("=A1:A2".into()), spot);
+        ui_frame(&mut app, &ctx, vec![]);
+        modifiers.shift = true;
+        ui_frame(&mut app, &ctx, vec![key(egui::Key::Enter, modifiers)]);
+        assert!(
+            app.wb
+                .sheet(0)
+                .arrays
+                .iter()
+                .any(|(_, rect)| *rect == (0, 3, 1, 3))
+        );
+    }
+}
+
+#[test]
+fn review_interaction_in_cell_rich_replace_shortcut_undo_and_roundtrip() {
+    use sheetcore::richtext::{RichRun, runs_text};
+    let env = crate::test_env::TestEnv::new("interaction-rich");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.show_start = false;
+    app.has_open_workbook = true;
+    let old = vec![
+        RichRun {
+            bold: true,
+            ..RichRun::plain("字字")
+        },
+        RichRun {
+            color: Some([5, 14, 94]),
+            ..RichRun::plain("字字")
+        },
+    ];
+    app.wb.sheet_mut(0).set(0, 0, text("字字字字"));
+    app.wb.sheet_mut(0).rich.insert((0, 0), old.clone());
+    ui_frame(&mut app, &ctx, vec![]);
+    app.begin_edit(None);
+    ui_frame(&mut app, &ctx, vec![]);
+    let id = egui::Id::new("grid_edit");
+    let select = |start, end| {
+        let mut st = egui::TextEdit::load_state(&ctx, id).unwrap();
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(start),
+            egui::text::CCursor::new(end),
+        )));
+        st.store(&ctx, id);
+        ctx.memory_mut(|m| m.request_focus(id));
+    };
+    select(2, 3);
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("额".into())]);
+    select(0, 1);
+    ui_frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Key {
+            key: egui::Key::I,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        }],
+    );
+    assert!(app.commit_edit(None));
+    let changed = app.wb.sheet(0).rich.get(&(0, 0)).unwrap().clone();
+    assert_eq!(runs_text(&changed), "字字额字");
+    assert!(changed[0].bold && changed[0].italic);
+    assert_eq!(changed.last().unwrap().color, Some([5, 14, 94]));
+    assert_eq!(changed.last().unwrap().text, "额字");
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).rich.get(&(0, 0)), Some(&old));
+    app.do_undo(true);
+    assert_eq!(app.wb.sheet(0).rich.get(&(0, 0)), Some(&changed));
+    let path = env.path("rich.xlsx");
+    sheetcore::xlsx::save(&path, &app.wb).unwrap();
+    assert_eq!(
+        sheetcore::xlsx::load(&path)
+            .unwrap()
+            .sheet(0)
+            .rich
+            .get(&(0, 0)),
+        Some(&changed)
+    );
+}
+
+#[test]
+fn review_interaction_disjoint_header_drag_preserves_gap_and_undo() {
+    let _env = crate::test_env::TestEnv::new("interaction-header");
+    for cols in [true, false] {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let size = |app: &SheetApp, i| {
+            if cols {
+                app.wb.sheet(0).cols.size(i)
+            } else {
+                app.wb.sheet(0).rows.size(i)
+            }
+        };
+        let old = size(&app, 0);
+        run_grid_frame(&mut app, &ctx, vec![]);
+        for index in [0, 2] {
+            let coord = (index as f32 + 0.5) * old;
+            let pos = if cols {
+                egui::pos2(HEAD_W + coord, HEAD_H / 2.)
+            } else {
+                egui::pos2(HEAD_W / 2., HEAD_H + coord)
+            };
+            let mods = if index == 2 {
+                egui::Modifiers::CTRL | egui::Modifiers::COMMAND
+            } else {
+                Default::default()
+            };
+            for pressed in [true, false] {
+                let button = egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: mods,
+                };
+                run_grid_frame_mods(
+                    &mut app,
+                    &ctx,
+                    vec![egui::Event::PointerMoved(pos), button],
+                    mods,
+                );
+            }
+        }
+        let expected = if cols {
+            vec![(0, 0, 1_048_575, 0), (0, 2, 1_048_575, 2)]
+        } else {
+            vec![(0, 0, 0, 16_383), (2, 0, 2, 16_383)]
+        };
+        assert_eq!(app.sel_rects(), expected, "Ctrl-click must retain both complete headers");
+        assert_eq!(app.axis_drag_targets(0, cols).unwrap().len(), 2);
+        let pos = if cols {
+            egui::pos2(HEAD_W + old, HEAD_H / 2.)
+        } else {
+            egui::pos2(HEAD_W / 2., HEAD_H + old)
+        };
+        let end = pos
+            + if cols {
+                egui::vec2(20., 0.)
+            } else {
+                egui::vec2(0., 20.)
+            };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        for events in [
+            vec![egui::Event::PointerMoved(pos)],
+            vec![button(pos, true)],
+            vec![egui::Event::PointerMoved(end)],
+            vec![button(end, false)],
+        ] {
+            run_grid_frame(&mut app, &ctx, events);
+        }
+        assert!((size(&app, 0) - old - 20.).abs() < 3.);
+        assert_eq!(size(&app, 2), size(&app, 0), "{} {:?}", app.status, app.sel_rects());
+        assert_eq!(size(&app, 1), old);
+        app.do_undo(false);
+        assert_eq!(size(&app, 0), old);
+        assert_eq!(size(&app, 2), old);
+        app.do_undo(true);
+        assert_eq!(size(&app, 2), size(&app, 0));
+    }
+}
+
+#[test]
+fn review_interaction_native_file_drop_opens_workbook_then_csv_in_separate_tabs() {
+    let env = crate::test_env::TestEnv::new("interaction-drop");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let x = env.path("first.XLSX");
+    let csv = env.path("second.csv");
+    let mut wb = Workbook::new_blank();
+    wb.sheet_mut(0).set(0, 0, number(46.));
+    sheetcore::xlsx::save(&x, &wb).unwrap();
+    std::fs::write(&csv, "amount\n12").unwrap();
+    let mut raw = egui::RawInput::default();
+    raw.screen_rect = Some(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(1024., 768.),
+    ));
+    raw.dropped_files = [&x, &csv]
+        .into_iter()
+        .map(|path| egui::DroppedFile {
+            path: Some(path.clone()),
+            ..Default::default()
+        })
+        .collect();
+    let mut frame = eframe::Frame::_new_kittest();
+    let _ = ctx.run(raw, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while app.csv_dlg.is_none() {
+        ui_frame(&mut app, &ctx, vec![]);
+        assert!(std::time::Instant::now() < deadline, "{}", app.status);
+        std::thread::yield_now();
+    }
+    assert_eq!(app.tabs.len(), 2);
+    assert!(app.dropped_workbooks.is_empty());
+    app.csv_dlg.take();
+    app.switch_tab(0);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(46.));
+}
+
+#[test]
+fn review_interaction_rich_fill_preserves_each_destination_on_undo() {
+    use sheetcore::richtext::RichRun;
+    let _env = crate::test_env::TestEnv::new("rich-fill");
+    let mut app = app();
+    let old = vec![RichRun {
+        italic: true,
+        ..RichRun::plain("账目")
+    }];
+    app.wb.sheet_mut(0).set(3, 0, text("账目"));
+    app.wb.sheet_mut(0).rich.insert((3, 0), old.clone());
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.extra_sel = vec![(3, 0, 3, 0)];
+    app.begin_edit(Some("新金额".into()));
+    app.editing
+        .as_mut()
+        .unwrap()
+        .format_selection(1..3, |r| r.bold = true);
+    assert!(app.commit_edit_fill_selection());
+    let runs = app.wb.sheet(0).rich.get(&(0, 0)).unwrap().clone();
+    assert_eq!(app.wb.sheet(0).rich.get(&(3, 0)), Some(&runs));
+    assert!(runs[1].bold);
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).rich.get(&(3, 0)), Some(&old));
+    assert!(app.wb.sheet(0).get(0, 0).is_none());
+    app.do_undo(true);
+    assert_eq!(app.wb.sheet(0).rich.get(&(3, 0)), Some(&runs));
+}
+
+#[test]
+fn review_interaction_rejected_draft_preserves_dropped_files() {
+    let env = crate::test_env::TestEnv::new("dropped-files-after-validation");
+    let ctx = egui::Context::default();
+    let mut app = app();
+    app.show_start = false;
+    app.has_open_workbook = true;
+    let csv = env.path("waiting.csv");
+    std::fs::write(&csv, "x\n1").unwrap();
+    restrict_a1(&mut app);
+    app.dropped_workbooks.push_back(csv.clone());
+    let _ = ctx.run(Default::default(), |ctx| app.open_dropped_workbooks(ctx));
+    assert!(app.drop_waits_for_edit);
+    assert_eq!(app.dropped_workbooks.front(), Some(&csv));
+    assert!(app.editing.is_some());
+    app.editing.as_mut().unwrap().buf = "3".into();
+    assert!(app.commit_edit(None));
+    let _ = ctx.run(Default::default(), |ctx| app.open_dropped_workbooks(ctx));
+    assert!(app.csv_dlg.is_some() && app.dropped_workbooks.is_empty());
+}
+
+#[test]
+fn review_interaction_copy_outline_follows_disjoint_sources_and_sheet_identity() {
+    let _env = crate::test_env::TestEnv::new("interaction-copy-outline");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.sel = (4, 2);
+    app.sel_end = (5, 2);
+    app.extra_sel = vec![(0, 2, 1, 2)];
+    app.clip_copy(false, &ctx);
+    let clip = app.clip.as_ref().unwrap();
+    let outline = &app.clip_outline;
+    assert_eq!(
+        outline.visible(clip.rect, &[3, 4, 5], &[], &[0], &[]),
+        vec![(0, 2, 1, 2), (4, 2, 5, 2)]
+    );
+    let sheet = app.wb.sheet(0).identity;
+    assert!(outline.on_sheet(app.doc_uid, sheet, false));
+    assert!(!outline.on_sheet(app.doc_uid, sheet + 1, true));
+    assert!(!outline.on_sheet(app.doc_uid + 1, sheet, true));
+}
+
+
+#[test]
+fn switching_sheet_or_document_cancels_pending_layout_drags_before_release() {
+    let env = crate::test_env::TestEnv::new("layout-drag-owner");
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: Default::default(),
+    };
+    let layout = |sh: &sheetcore::Sheet| {
+        (
+            sh.cols.size(0),
+            sh.rows.size(0),
+            sh.charts[0].anchor,
+            sh.pictures[0].rect,
+            sh.pictures[0].off,
+        )
+    };
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let pixels = std::sync::Arc::new(png.into_inner());
+    let populate = |sh: &mut sheetcore::Sheet, src: bool| {
+        sh.cols.set(0, if src { 68. } else { 102. });
+        sh.rows.set(0, if src { 26. } else { 33. });
+        sh.charts.push(sheetcore::charts::Chart {
+            series: vec![sheetcore::charts::Series {
+                vals: vec![1., 2.],
+                ..Default::default()
+            }],
+            anchor: if src { (2, 1, 6, 3) } else { (3, 2, 7, 4) },
+            ..Default::default()
+        });
+        sh.pictures.push(sheetcore::pic::Picture {
+            part: "xl/media/layout-drag.png".into(),
+            data: Some(pixels.clone()),
+            rect: if src { (7, 1, 11, 3) } else { (8, 2, 12, 4) },
+            ..Default::default()
+        });
+    };
+    for documents in [false, true] {
+        for kind in ["chart", "picture", "width", "height"] {
+            let ctx = egui::Context::default();
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.show_start = false;
+            app.has_open_workbook = true;
+            if documents {
+                app.open_in_new_tab(std::path::PathBuf::new());
+                populate(app.wb.sheet_mut(0), false);
+                app.switch_tab(0);
+            } else {
+                let mut other = sheetcore::Sheet::new("Other");
+                populate(&mut other, false);
+                app.wb.sheets.push(other);
+            }
+            populate(app.wb.sheet_mut(0), true);
+            run_grid_frame(&mut app, &ctx, vec![]);
+            let initial = layout(app.wb.sheet(0));
+            let sh = app.wb.sheet(0);
+            let xy = |c, r| egui::pos2(HEAD_W + sh.cols.pos(c), HEAD_H + sh.rows.pos(r));
+            let pos = match kind {
+                "chart" => xy(3, 6),
+                "picture" => xy(2, 9),
+                "width" => egui::pos2(HEAD_W + sh.cols.size(0), HEAD_H / 2.),
+                _ => egui::pos2(HEAD_W / 2., HEAD_H + sh.rows.size(0)),
+            };
+            if kind == "chart" {
+                app.chart_sel = Some(0);
+            }
+            let end = pos + egui::vec2(70., 40.);
+            for events in [
+                vec![egui::Event::PointerMoved(pos)],
+                vec![button(pos, true)],
+                vec![egui::Event::PointerMoved(end)],
+            ] {
+                run_grid_frame(&mut app, &ctx, events);
+            }
+            assert!(
+                app.layout_drag_target.is_some(),
+                "drag did not begin for {kind} (cross-document={documents}, position={pos:?}, status={})", app.status
+            );
+            assert_eq!(
+                layout(app.wb.sheet(0)),
+                initial,
+                "preview modified the model for {kind}"
+            );
+            let key = if documents {
+                egui::Key::Tab
+            } else {
+                egui::Key::PageDown
+            };
+            run_keys(&mut app, &ctx, vec![ctrl_key_event(key)]);
+            let target = if documents {
+                assert_eq!(app.active_tab, 1);
+                0
+            } else {
+                assert_eq!(app.sheet_idx, 1);
+                1
+            };
+            let untouched = layout(app.wb.sheet(target));
+            run_grid_frame(
+                &mut app,
+                &ctx,
+                vec![egui::Event::PointerMoved(end + egui::vec2(30., 10.))],
+            );
+            run_grid_frame(&mut app, &ctx, vec![button(end, false)]);
+            assert!(app.layout_drag_target.is_none());
+            assert!(app.undo.undo_label().is_none());
+            assert_eq!(layout(app.wb.sheet(target)), untouched);
+            if documents {
+                app.switch_tab(0);
+            } else {
+                app.switch_sheet_view(0);
+            }
+            assert_eq!(layout(app.wb.sheet(0)), initial);
+            assert!(app.undo.undo_label().is_none());
+            run_grid_frame(&mut app, &ctx, vec![]);
+            for events in [
+                vec![egui::Event::PointerMoved(pos)],
+                vec![button(pos, true)],
+                vec![egui::Event::PointerMoved(end)],
+                vec![button(end, false)],
+            ] {
+                run_grid_frame(&mut app, &ctx, events);
+            }
+            assert_ne!(
+                layout(app.wb.sheet(0)),
+                initial,
+                "release did not persist {kind}"
+            );
+            if !documents {
+                let saved = env.path(&format!("{kind}.xlsx"));
+                sheetcore::xlsx::save_atomic(&saved, &app.wb).unwrap();
+                let loaded = sheetcore::xlsx::load(&saved).unwrap();
+                let expected = layout(app.wb.sheet(0));
+                let disk = layout(loaded.sheet(0));
+                assert!(
+                    (disk.0 - expected.0).abs() < 1. && (disk.1 - expected.1).abs() < 1.,
+                    "axis sizes of {kind}"
+                );
+                assert_eq!(
+                    (disk.2, disk.3, disk.4),
+                    (expected.2, expected.3, expected.4),
+                    "anchors of {kind}"
+                );
+            }
+            app.do_undo(false);
+            assert_eq!(
+                layout(app.wb.sheet(0)),
+                initial,
+                "undo moved the wrong {kind}"
+            );
+        }
+    }
+}

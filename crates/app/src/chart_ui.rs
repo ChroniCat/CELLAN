@@ -300,8 +300,19 @@ impl SheetApp {
         self.chart_studio.sidebar_open = true;
     }
 
+    pub(super) fn object_edit_allowed(&mut self, action: &str) -> bool {
+        if self.room_lost {
+            self.status = format!("协作连接中断，重连后再{action}");
+            return false;
+        }
+        !self.waiting_for_shared_snapshot()
+            && !self.prot_denied(sheetcore::protection::ProtOp::EditObjects, action)
+            && !self.block_unsynced_guest_edit(action)
+    }
+
     /// 立即向当前表插入一张纯内存图表（支持未保存工作簿，进入撤销栈，自动选中并打开设计器）。
-    pub(crate) fn insert_chart_in_memory(&mut self, mut ch: Chart) -> usize {
+    pub(crate) fn insert_chart_in_memory(&mut self, mut ch: Chart) -> Option<usize> {
+        if !self.object_edit_allowed("插入图表") { return None; }
         self.flush_chart_pending_undo();
         let sh_idx = self.sheet_idx;
         let existing_count = self.wb.sheets[sh_idx].charts.len() as u32;
@@ -357,7 +368,7 @@ impl SheetApp {
         self.chart_studio.sidebar_open = true;
         self.chart_studio.selected_series = 0;
         self.status = format!("已插入{kind_label}（{series_cnt} 个系列，Ctrl+Z 可撤销）");
-        new_idx
+        Some(new_idx)
     }
 
     /// 修改指定下标的图表并立即写入单条撤销记录（按钮、复选框、下拉选择等离散动作使用）。
@@ -367,6 +378,7 @@ impl SheetApp {
         label: &str,
         f: impl FnOnce(&mut Chart) -> bool,
     ) -> bool {
+        if !self.object_edit_allowed(label) { return false; }
         self.flush_chart_pending_undo();
         let sh_idx = self.sheet_idx;
         if idx >= self.wb.sheets[sh_idx].charts.len() {
@@ -463,8 +475,31 @@ impl SheetApp {
         );
     }
 
+    pub(crate) fn reorder_chart(&mut self, idx: usize, front: bool) {
+        if !self.object_edit_allowed("调整图表层级") { return; }
+        self.flush_chart_pending_undo();
+        let si = self.sheet_idx;
+        let sh = self.wb.sheet_mut(si);
+        if idx >= sh.charts.len() { return; }
+        let target = if front { sh.charts.len() - 1 } else { 0 };
+        let depth = if front { sh.pictures.len() } else { 0 };
+        if target == idx && sh.charts[idx].picture_depth.min(sh.pictures.len()) == depth { return; }
+        let before = sh.charts.clone();
+        sh.charts[idx].picture_depth = depth;
+        let chart = sh.charts.remove(idx);
+        sh.charts.insert(target, chart);
+        sh.charts_dirty = true;
+        let edit = ChartUndoEdit {
+            sheet: si, charts_before: before, charts_after: sh.charts.clone(),
+            deleted_before: sh.deleted_charts.clone(), deleted_after: sh.deleted_charts.clone(),
+        };
+        self.chart_sel = Some(target);
+        self.commit_chart_tx("调整图表层级", (si, self.sel.0, self.sel.1), edit);
+    }
+
     /// 删除指定下标的图表（纯内存 + 登记 `deleted_charts` 以便保存时清理 zip 部件 + 完整可撤销）。
     pub(crate) fn delete_chart_at(&mut self, idx: usize) {
+        if !self.object_edit_allowed("删除图表") { return; }
         self.flush_chart_pending_undo();
         let sh_idx = self.sheet_idx;
         if idx >= self.wb.sheets[sh_idx].charts.len() {
@@ -536,8 +571,7 @@ impl SheetApp {
         if !copy.title.is_empty() {
             copy.title = format!("{} (副本)", copy.title);
         }
-        self.insert_chart_in_memory(copy);
-        self.status = "已复制图表副本".into();
+        if self.insert_chart_in_memory(copy).is_some() { self.status = "已复制图表副本".into(); }
     }
 
     /// 一键行列互换（Switch Row / Column）
@@ -734,6 +768,15 @@ impl SheetApp {
                     self.toggle_selected_chart_trendline()
                 }
                 chart_view::ChartQuickAction::OpenStudio => self.open_chart_studio_for_selected(),
+                chart_view::ChartQuickAction::CopyPicture => self.copy_chart_as_picture(ci),
+                chart_view::ChartQuickAction::Rotate => {
+                    self.mutate_chart_at(ci, "旋转图表", |ch| {
+                        ch.rotation = (ch.rotation.rem_euclid(360*60_000) + 90*60_000) % (360*60_000);
+                        true
+                    });
+                }
+                chart_view::ChartQuickAction::BringToFront => self.reorder_chart(ci, true),
+                chart_view::ChartQuickAction::SendToBack => self.reorder_chart(ci, false),
                 chart_view::ChartQuickAction::ExportSvg => self.export_chart_svg_dialog(ci),
                 chart_view::ChartQuickAction::Duplicate => self.duplicate_chart_at(ci),
                 chart_view::ChartQuickAction::Delete => self.delete_chart_at(ci),
@@ -1367,6 +1410,7 @@ impl SheetApp {
     }
 
     fn live_edit_chart(&mut self, ci: usize, label: &str, f: impl FnOnce(&mut Chart)) {
+        if !self.object_edit_allowed(label) { return; }
         self.capture_chart_pending_undo(label);
         let sh = self.wb.sheet_mut(self.sheet_idx);
         if let Some(ch) = sh.charts.get_mut(ci) {
@@ -3018,7 +3062,7 @@ mod tests {
         );
 
         let idx = app.insert_chart_in_memory(wiz.preview_chart);
-        assert_eq!(idx, 0);
+        assert_eq!(idx, Some(0));
         assert_eq!(app.wb.sheet(0).charts.len(), 1);
         assert_eq!(app.chart_sel, Some(0));
         assert!(app.chart_studio.sidebar_open);

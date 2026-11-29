@@ -137,6 +137,93 @@ fn parse_ref_token(chars: &[char], i: usize) -> Option<(usize, String)> {
     Some((end, chars[i..end].iter().collect()))
 }
 
+/// Whole-column and whole-row A1 ranges, including independent absolute markers.
+fn axis_pair(tail: &str) -> Option<(bool,u32,u32)> {
+    let (a,b) = tail.split_once(':')?;
+    let (a,b) = (a.trim_start_matches('$'),b.trim_start_matches('$'));
+    if !a.is_empty() && !b.is_empty() && [a,b].iter().all(|s| s.len()<=3 && s.bytes().all(|c|c.is_ascii_alphabetic())) {
+        let (_,a) = parse_a1_ref(&format!("{a}1"))?;
+        let (_,b) = parse_a1_ref(&format!("{b}1"))?;
+        return (a<16_384 && b<16_384).then_some((true,a,b));
+    }
+    if [a,b].iter().any(|s|s.starts_with('0') || !s.bytes().all(|c|c.is_ascii_digit())) { return None; }
+    let (a,b) = (a.parse::<u32>().ok()?.checked_sub(1)?, b.parse::<u32>().ok()?.checked_sub(1)?);
+    (a<1_048_576 && b<1_048_576).then_some((false,a,b))
+}
+
+/// One reference occurrence owns the drag until release. Byte offsets are safe even
+/// following a non-ASCII sheet name. The opposite corner and original locks stay fixed.
+#[derive(Clone)]
+pub(crate) struct ReferenceResize {
+    pub span: std::ops::Range<usize>,
+    token: String,
+    fixed: (u32, u32),
+    reversed: (bool, bool),
+    pub press: egui::Pos2,
+}
+
+impl ReferenceResize {
+    pub fn new(
+        buf: &str,
+        span: std::ops::Range<usize>,
+        fixed: (u32, u32),
+        press: egui::Pos2,
+    ) -> Self {
+        let token = buf[span.clone()].to_owned();
+        let tail = token.rsplit('!').next().unwrap();
+        let reversed = axis_pair(tail).map(|(cols,a,b)| (!cols && a>b,cols && a>b)).or_else(||tail
+            .split_once(':')
+            .and_then(|(a, b)| {
+                let a = parse_a1_ref(&a.replace('$', ""))?;
+                let b = parse_a1_ref(&b.replace('$', ""))?;
+                Some((a.0 > b.0, a.1 > b.1))
+            })).unwrap_or_default();
+        Self {
+            span,
+            token,
+            fixed,
+            reversed,
+            press,
+        }
+    }
+
+    pub fn update(&mut self, buf: &mut String, point: (u32, u32)) -> usize {
+        let prefix = self.token.rfind('!').map_or(0, |i| i + 1);
+        let tail = &self.token[prefix..];
+        let (a, b) = tail.split_once(':').unwrap_or((tail, tail));
+        let (mut top, mut bottom) = (self.fixed.0.min(point.0), self.fixed.0.max(point.0));
+        let (mut left, mut right) = (self.fixed.1.min(point.1), self.fixed.1.max(point.1));
+        if self.reversed.0 {
+            std::mem::swap(&mut top, &mut bottom);
+        }
+        if self.reversed.1 {
+            std::mem::swap(&mut left, &mut right);
+        }
+        let axis = axis_pair(tail);
+        let endpoint = |mask: &str, row, col| {
+            if let Some((columns,_,_))=axis {
+                let lock=if mask.starts_with('$') {"$"} else {""};
+                return if columns {format!("{lock}{}",col_label(col))} else {format!("{lock}{}",row+1u32)};
+            }
+            let col_lock = if mask.starts_with('$') { "$" } else { "" };
+            let row_lock = if mask.trim_start_matches('$').contains('$') {
+                "$"
+            } else {
+                ""
+            };
+            format!("{col_lock}{}{row_lock}{}", col_label(col), row + 1u32)
+        };
+        let mut label = format!("{}{}", &self.token[..prefix], endpoint(a, top, left));
+        if point != self.fixed || tail.contains(':') {
+            label.push(':');
+            label.push_str(&endpoint(b, bottom, right));
+        }
+        buf.replace_range(self.span.clone(), &label);
+        self.span.end = self.span.start + label.len();
+        buf[..self.span.end].chars().count()
+    }
+}
+
 /// UI-11.3：点选单元格建立引用 —— 光标左侧若是引用/正在输入的引用就整段替换，
 /// 否则在光标处插入。返回新缓冲与新光标（字符下标）。Excel 同款行为。
 /// 工作表名在引用里的写法：名字含空格、标点、以数字开头等要加单引号（Excel 规则）。
@@ -233,7 +320,11 @@ fn parse_ref_token_bytes(buf: &str, i: usize) -> Option<usize> {
     let mut j = i;
     if i < bytes.len() && bytes[i] == b'\'' {
         let mut k = i + 1;
-        while k < bytes.len() && bytes[k] != b'\'' {
+        while k < bytes.len() {
+            if bytes[k] == b'\'' {
+                if bytes.get(k+1) == Some(&b'\'') { k += 2; continue; }
+                break;
+            }
             k += 1;
         }
         if k >= bytes.len() {
@@ -272,7 +363,11 @@ fn parse_ref_token_bytes(buf: &str, i: usize) -> Option<usize> {
         }
         j += 1;
     }
-    let mut end = a1_end_bytes(bytes, j)?;
+    let Some(mut end) = a1_end_bytes(bytes, j) else {
+        let mut end=j;
+        while bytes.get(end).is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b,b'$'|b':')) {end+=1;}
+        return axis_pair(&buf[j..end]).map(|_|end);
+    };
     if end < bytes.len() && bytes[end] == b':' {
         if let Some(e2) = a1_end_bytes(bytes, end + 1) {
             end = e2;
@@ -311,12 +406,24 @@ pub(crate) fn ref_byte_spans(buf: &str) -> Vec<(usize, usize, usize)> {
             prev_ident = false;
             continue;
         }
+        if bytes[i]==b'[' {
+            let mut depth=1;
+            i+=1;
+            while i<bytes.len() && depth>0 {
+                match bytes[i] { b'['=>depth+=1,b']'=>depth-=1,_=>{} }
+                i+=1;
+            }
+            // An immediately following sheet qualifier belongs to an external workbook.
+            if let Some(end)=parse_ref_token_bytes(buf,i) && buf[i..end].contains('!') { i=end; }
+            prev_ident=false;
+            continue;
+        }
         let ch = buf[i..].chars().next().unwrap();
         if !prev_ident {
             if let Some(end) = parse_ref_token_bytes(buf, i) {
                 let right_ok = end == buf.len() || {
                     let rc = buf[end..].chars().next().unwrap();
-                    !(rc.is_alphanumeric() || matches!(rc, '_' | '$'))
+                    !(rc.is_alphanumeric() || matches!(rc, '_' | '$' | '(' | '['))
                 };
                 if right_ok {
                     let slice = &buf[i..end];
@@ -394,6 +501,9 @@ pub(crate) fn parse_local_ref_token(tok: &str, cur_sheet_name: &str) -> Option<(
     } else {
         tok
     };
+    if let Some((columns,a,b))=axis_pair(tail) {
+        return Some(if columns {(0,a.min(b),1_048_575,a.max(b))} else {(a.min(b),0,a.max(b),16_383)});
+    }
     let parse_one = |part: &str| -> Option<(u32, u32)> {
         let clean: String = part.bytes().filter(|&b| b != b'$').map(char::from).collect();
         let (r, c) = parse_a1_ref(&clean)?;
@@ -576,4 +686,36 @@ pub(crate) fn cycle_formula_ref_at(buf: &mut String, caret_chars: usize) -> Opti
 #[cfg(test)]
 pub(crate) fn cycle_formula_ref(buf: &mut String) -> bool {
     cycle_formula_ref_at(buf, buf.chars().count()).is_some()
+}
+
+
+#[test]
+fn dragging_a_formula_corner_rewrites_only_its_locked_qualified_occurrence() {
+    let mut buf = r#"=SUM('Q''1 表'!$B2:C$7,A1,"A1",A1)"#.to_string();
+    let spans = ref_byte_spans(&buf);
+    assert_eq!(spans.len(),3);
+    let (start,end,_) = spans[0];
+    assert_eq!(parse_local_ref_token(&buf[start..end],"Q'1 表"),Some((1,1,6,2)));
+    let mut drag = ReferenceResize::new(&buf,start..end,(1,1),egui::Pos2::ZERO);
+    drag.update(&mut buf,(10,5));
+    assert_eq!(buf,r#"=SUM('Q''1 表'!$B2:F$11,A1,"A1",A1)"#);
+    drag.update(&mut buf,(0,0));
+    assert_eq!(buf,r#"=SUM('Q''1 表'!$A1:B$2,A1,"A1",A1)"#);
+    let (start,end,_) = *ref_byte_spans(&buf).last().unwrap();
+    ReferenceResize::new(&buf,start..end,(0,0),egui::Pos2::ZERO).update(&mut buf,(2,3));
+    assert!(buf.ends_with(r#",A1,"A1",A1:D3)"#));
+}
+
+#[test]
+fn whole_row_and_column_frames_keep_axis_and_omit_foreign_workbooks() {
+    let mut text="=SUM($A:$C,2:5,[Foreign.xlsx]Sheet1!B2,表1[C3])".to_owned();
+    let references=ref_byte_spans(&text);
+    assert_eq!(references.len(),2);
+    let (start,end,_) = references[1];
+    assert_eq!(parse_local_ref_token(&text[start..end],"Sheet1"),Some((1,0,4,16_383)));
+    ReferenceResize::new(&text,start..end,(1,0),egui::Pos2::ZERO).update(&mut text,(8,2));
+    let (start,end,_) = references[0];
+    assert_eq!(parse_local_ref_token(&text[start..end],"Sheet1"),Some((0,0,1_048_575,2)));
+    ReferenceResize::new(&text,start..end,(0,0),egui::Pos2::ZERO).update(&mut text,(8,5));
+    assert!(text.starts_with("=SUM($A:$F,2:9,"));
 }

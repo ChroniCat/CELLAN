@@ -231,15 +231,23 @@ fn cut_reference_conflicts_leave_values_history_and_clipboard_intact() {
     sh.set(0, 0, number(11.0));
     sh.set(1, 0, number(12.0));
     sh.set(0, 1, number(22.0));
+    let original = app.wb.clone();
     app.net = Some(crate::net::host_for_test(91, "host", "cut", "pw").0);
+    app.peer = Some(sheetcore::sync::Peer::new(91));
+    app.undo.set_site(91);
     let history = app.undo.depth();
     paste(&mut app, (0, 0, 1, 0), 0, (0, 1), true);
-    assert!(app.status.contains("协作协议"));
+    // The source and clipboard stay live until host acceptance of the complete transaction.
+    assert_eq!(app.shift_intro.conditional_queue.len(),1,"{}",app.status);
     assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(11.0));
     assert_eq!(app.undo.depth(), history);
     assert!(app.clip.as_ref().is_some_and(|clip| clip.cut));
-    let net = app.net.take();
-    app.clip_paste(false, app.clip_stamp.clone());
+    drop(app);
+    // A previous local cut still requires its exact source/target values to undo.
+    let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+    app.wb=original;
+    paste(&mut app, (0,0,1,0),0,(0,1),true);
+    let net = Some(crate::net::host_for_test(92,"host","cut-undo","pw").0);
     let history = app.undo.depth();
     assert_eq!(app.wb.names[0].2, "Sheet1!$B$1");
     app.net = net;
@@ -429,9 +437,12 @@ fn filtered_office_html_and_cut_preserve_hidden_records() {
     app.do_undo(false);
     app.wb.sheet_mut(0).merges.push((0, 2, 1, 2));
     assert!(app.paste_office_block(&html));
-    assert!(app.status.contains("部分合并"));
-    assert_eq!(app.wb.sheet(0).value(0, 2), Value::Empty);
-    assert_eq!(app.wb.sheet(0).value(2, 2), Value::Empty);
+    assert!(app.wb.sheet(0).merges.is_empty());
+    assert_eq!(app.wb.sheet(0).value(0, 2).display(), "X");
+    assert_eq!(app.wb.sheet(0).value(2, 2).display(), "Y");
+    assert_eq!(app.wb.sheet(0).value(1, 2), Value::Number(500.0));
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).merges, vec![(0,2,1,2)]);
     app.wb.sheet_mut(0).merges.clear();
     let horizontal = crate::office_clipboard::parse_html_checked(
         "<table><tr><td>X</td></tr><tr><td colspan='2'>Y</td></tr></table>").unwrap();
@@ -441,11 +452,176 @@ fn filtered_office_html_and_cut_preserve_hidden_records() {
     assert!(app.wb.sheet(0).merges.is_empty());
     app.wb.sheet_mut(0).set(5, 0, number(4.0));
     app.wb.sheet_mut(0).set(6, 0, number(5.0));
+    app.wb.sheet_mut(0).set(0,5,formula("=SUM($A$6:$A$7)"));
     paste(&mut app, (5, 0, 6, 0), 0, (0, 2), true);
-    assert!(app.status.contains("剪切目标"));
-    assert_eq!(app.wb.sheet(0).value(5, 0), Value::Number(4.0));
-    assert_eq!(app.wb.sheet(0).value(0, 2), Value::Empty);
+    assert_eq!(app.wb.sheet(0).value(5, 0), Value::Empty, "{}", app.status);
+    assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(4.0));
+    assert_eq!(app.wb.sheet(0).value(2, 2), Value::Number(5.0));
+    assert_eq!(app.wb.sheet(0).formula_of(0,5),Some("=SUM(($C$1:$C$1,$C$3:$C$3))"));
+    assert_eq!(app.wb.sheet(0).value(0,5),Value::Number(9.0));
     assert_eq!(app.wb.sheet(0).value(1, 2), Value::Number(500.0));
+}
+
+#[test]
+fn filtered_cut_preserves_reference_areas_and_hidden_merge_fragments_on_undo_redo() {
+    let _env = TestEnv::new("filtered-cut-merged-formulas");
+    for height in [3, 4097] {
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.wb.sheets.push(Sheet::new("Dest"));
+        let src = app.wb.sheet_mut(0);
+        src.hidden_rows.insert(1);
+        src.set(0, 0, number(4.0));
+        src.set(1, 0, number(100.0));
+        src.set(2, 0, number(5.0));
+        src.merges.push((0, 1, 2, 2));
+        let src_name = src.name.clone();
+        let dest = app.wb.sheet_mut(1);
+        dest.hidden_rows.insert(1);
+        dest.set(1, 2, formula(&format!("={src_name}!A3")));
+        dest.set(4, 5, formula(&format!("=SUM({src_name}!A1:A3)")));
+
+        paste(&mut app, (0, 0, height - 1, 2), 1, (0, 2), true);
+        let dst = app.wb.sheet(1);
+        assert_eq!(dst.value(0, 2), Value::Number(4.0), "{}", app.status);
+        assert_eq!(dst.value(2, 2), Value::Number(5.0));
+        assert_eq!(dst.get(1, 2).unwrap().formula.as_deref(), Some("=C3"));
+        assert_eq!(dst.value(4, 5), Value::Number(109.0));
+        assert_eq!(dst.merges, vec![(0, 3, 0, 4), (2, 3, 2, 4)]);
+        assert_eq!(app.wb.sheet(0).merges, vec![(1, 1, 1, 2)]);
+        assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(100.0));
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).merges, vec![(0, 1, 2, 2)]);
+        assert!(app.wb.sheet(1).merges.is_empty());
+        assert_eq!(app.wb.sheet(0).value(2, 0), Value::Number(5.0));
+        app.do_undo(true);
+        assert_eq!(app.wb.sheet(1).value(4, 5), Value::Number(109.0));
+        assert_eq!(app.wb.sheet(1).merges.len(), 2);
+    }
+}
+
+#[test]
+fn filtered_cut_can_overlap_its_own_source_merge() {
+    let _env = TestEnv::new("cut-overlapping-visible-merge");
+    let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+    let sh = app.wb.sheet_mut(0);
+    sh.set(0,0,number(7.0));
+    sh.set(1,0,number(900.0));
+    sh.hidden_rows.insert(1);
+    sh.merges.push((0,0,2,1));
+    paste(&mut app,(0,0,2,1),0,(0,1),true);
+    assert_eq!(app.wb.sheet(0).value(0,1),Value::Number(7.0),"{}",app.status);
+    assert_eq!(app.wb.sheet(0).value(1,0),Value::Number(900.0));
+    let mut actual=app.wb.sheet(0).merges.to_vec();
+    actual.sort_unstable();
+    assert_eq!(actual,vec![(0,1,0,2),(1,0,1,1),(2,1,2,2)]);
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).merges,vec![(0,0,2,1)]);
+}
+
+#[test]
+fn filtered_cut_tracks_reordered_source_and_refuses_removed_or_replaced_sheet() {
+    let _env=TestEnv::new("cut-stable-sheet");
+    let ctx=egui::Context::default();
+    for height in [3,4097] {
+        for removed in [false,true] {
+            let mut app=SheetApp::new_with_context(&ctx,None);
+            app.wb.sheets.push(Sheet::new("Other"));
+            app.wb.sheet_mut(0).hidden_rows.insert(1);
+            app.wb.sheet_mut(0).set(0,0,number(11.0));
+            app.wb.sheet_mut(0).set(2,0,number(33.0));
+            app.wb.sheet_mut(1).set(0,0,number(77.0));
+            app.sel=(0,0); app.sel_end=(height-1,0);
+            crate::clear_test_clipboard();
+            app.clip_copy(true,&ctx);
+            let stamp=app.clip_stamp.clone();
+            if removed {
+                let mut replacement=Sheet::new("Sheet1");
+                replacement.set(0,0,number(11.0));
+                app.wb.sheets[0]=replacement;
+            } else {
+                assert!(sheetcore::sheet_ops::reorder_sheet(&mut app.wb,0,1));
+            }
+            app.sheet_idx=0; app.sel=(0,3); app.sel_end=app.sel;
+            app.clip_paste(false,stamp);
+            if removed {
+                assert_eq!(app.wb.sheet(0).value(0,0),Value::Number(11.0));
+                assert_eq!(app.wb.sheet(0).value(0,3),Value::Empty);
+                assert!(app.status.contains("剪切源"));
+            } else {
+                assert_eq!(app.wb.sheet(0).value(0,0),Value::Number(77.0));
+                assert_eq!(app.wb.sheet(0).value(0,3),Value::Number(11.0),"{}",app.status);
+                assert_eq!(app.wb.sheet(1).value(0,0),Value::Empty);
+                app.do_undo(false);
+                assert_eq!(app.wb.sheet(1).value(2,0),Value::Number(33.0));
+            }
+        }
+    }
+}
+
+#[test]
+fn filtered_cut_refuses_rows_hidden_after_cut() {
+    let _env=TestEnv::new("cut-changed-filter");
+    let ctx=egui::Context::default();
+    let mut app=SheetApp::new_with_context(&ctx,None);
+    app.wb.sheet_mut(0).set(2,0,number(9.0));
+    app.wb.sheet_mut(0).hidden_rows.insert(1);
+    app.sel=(0,0); app.sel_end=(2,0);
+    crate::clear_test_clipboard();
+    app.clip_copy(true,&ctx);
+    let stamp=app.clip_stamp.clone();
+    app.wb.sheet_mut(0).hidden_rows.insert(2);
+    app.sel=(3,2); app.sel_end=app.sel;
+    app.clip_paste(false,stamp);
+    assert!(app.status.contains("剪切源"));
+    assert_eq!(app.wb.sheet(0).value(2,0),Value::Number(9.0));
+    assert_eq!(app.wb.sheet(0).value(4,2),Value::Empty);
+}
+
+#[test]
+fn rich_cut_moves_runs_and_restores_same_text_destination_with_undo_and_redo() {
+    use sheetcore::richtext::RichRun;
+    let _env=TestEnv::new("rich-cut-round-trip");
+    let ctx=egui::Context::default();
+    let runs=|italic:bool| vec![RichRun::plain("期"),RichRun {italic,bold:!italic,..RichRun::plain("末")}];
+    for (height, filtered) in [(3,false),(3,true),(4097,true)] {
+        let mut app=SheetApp::new_with_context(&ctx,None);
+        app.wb.sheets.push(Sheet::new("Dest"));
+        for (i,style) in [(0,true),(1,false)] {
+            let sh=app.wb.sheet_mut(i);
+            for r in 0..=2 {
+                sh.set(r,0,Cell {value:Value::Text("期末".into()),formula:None});
+                sh.rich.insert((r,0),runs(style));
+            }
+            if filtered {sh.hidden_rows.insert(1);}
+        }
+        paste(&mut app,(0,0,height-1,0),1,(0,0),true);
+        for r in [0,2] {
+            assert!(app.wb.sheet(0).rich.get(&(r,0)).is_none(),"{}",app.status);
+            assert_eq!(app.wb.sheet(1).rich.get(&(r,0)),Some(&runs(true)));
+        }
+        if filtered {
+            assert_eq!(app.wb.sheet(0).rich.get(&(1,0)),Some(&runs(true)));
+            assert_eq!(app.wb.sheet(1).rich.get(&(1,0)),Some(&runs(false)));
+        }
+        app.do_undo(false);
+        for r in [0,2] {
+            assert_eq!(app.wb.sheet(0).rich.get(&(r,0)),Some(&runs(true)));
+            assert_eq!(app.wb.sheet(1).rich.get(&(r,0)),Some(&runs(false)));
+        }
+        app.do_undo(true);
+        assert_eq!(app.wb.sheet(1).rich.get(&(2,0)),Some(&runs(true)));
+        app.switch_sheet_view(1);
+        crate::clear_test_clipboard();
+        app.sel=(0,0);app.sel_end=(height-1,0);
+        app.clip_copy(true,&ctx);
+        let stamp=app.clip_stamp.clone();
+        app.wb.sheet_mut(1).rich.insert((0,0),runs(false));
+        app.sel=(0,4);app.sel_end=app.sel;
+        app.clip_paste(false,stamp);
+        assert!(app.status.contains("剪切源"),"{}",app.status);
+        assert_eq!(app.wb.sheet(1).value(0,4),Value::Empty);
+        assert_eq!(app.wb.sheet(1).rich.get(&(0,0)),Some(&runs(false)));
+    }
 }
 
 #[test]
@@ -508,7 +684,7 @@ fn paste_options_restore_conditional_rules_when_switching_to_values_and_back() {
     assert_eq!(pasted.blocks.len(),2);
     app.room_lost = true;
     app.do_undo(false);
-    assert!(app.status.contains("同步条件格式"));
+    assert!(app.status.contains("尚无宿主事务记录"), "{}",app.status);
     assert_eq!(app.wb.sheet(0).cf,pasted);
     app.room_lost = false;
     app.reapply_last_paste(1);
@@ -580,7 +756,7 @@ fn conditional_rule_paste_respects_room_reconnect_and_cut_source_permissions() {
     app.switch_sheet_view(0);
     app.room_lost = true;
     paste(&mut app,(0,0,0,0),1,(1,1),false);
-    assert!(app.status.contains("同步条件格式"),"{}",app.status);
+    assert!(app.status.contains("尚未协商条件格式"),"{}",app.status);
     assert_eq!(app.wb.sheet(1).value(1,1),Value::Empty);
     app.switch_sheet_view(0);
     paste(&mut app,(0,1,0,1),1,(1,1),false);

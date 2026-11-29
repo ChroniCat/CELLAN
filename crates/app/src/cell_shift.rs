@@ -134,6 +134,7 @@ pub(super) struct ShiftIntro {
     /// settled, so `SnapshotDone` must trigger a full authoritative resync.
     pub(super) needs_delta_resync_for_stale: bool,
     deferred_pastes: Vec<DeferredPasteWrites>,
+    pub(super) conditional_queue: std::collections::VecDeque<crate::clipboard::QueuedPaste>,
 }
 
 impl ShiftIntro {
@@ -1417,6 +1418,9 @@ impl SheetApp {
             };
             return true;
         };
+        if matches!(*patch,RoomTxPatch::ConditionalPaste(_)) {
+            return self.queue_room_paste(id,phase,patch,None);
+        }
         let site = net.site;
         let result = self
             .check_room_tx(site, phase, &patch)
@@ -1448,7 +1452,7 @@ impl SheetApp {
         Ok(canonical)
     }
 
-    fn check_room_tx(
+    pub(super) fn check_room_tx(
         &self,
         site: u32,
         phase: CellShiftPhase,
@@ -1459,6 +1463,56 @@ impl SheetApp {
         }
         let forward = !matches!(phase, CellShiftPhase::Undo);
         match patch {
+            RoomTxPatch::ConditionalPaste(p) => {
+                if !p.references_allowed(&self.wb) {
+                    return Err("工作簿或图表受保护，无法更新其引用".into());
+                }
+                if !p.matches(&self.wb, forward) {
+                    return Err("粘贴或编辑所依据的内容已更改，请核对后重试".into());
+                }
+                for s in &p.sheets {
+                    if let Some(protection) = &self.wb.sheet(s.sheet).protection {
+                        if (s.rules.is_some()
+                            || s.merges.is_some()
+                            || s.changes_rich_text()
+                            || p.cells
+                                .iter()
+                                .any(|c| c.sheet == s.sheet && c.changes_style()))
+                            && !protection.can(sheetcore::protection::ProtOp::FormatCells)
+                        {
+                            return Err("工作表受保护，不能更改粘贴格式".into());
+                        }
+                        if s.changed_format_ranges().into_iter().any(|area| {
+                            crate::column_clip::rect_has_any_locked(
+                                &self.wb,
+                                self.wb.sheet(s.sheet),
+                                area,
+                            )
+                        }) {
+                            return Err("受保护工作表的条件格式或合并区域包含锁定单元格".into());
+                        }
+                        if !s.widths.is_empty()
+                            && !protection.can(sheetcore::protection::ProtOp::FormatColumns)
+                        {
+                            return Err("工作表受保护，不能更改列宽".into());
+                        }
+                        if p.cells
+                            .iter()
+                            .filter(|c| c.sheet == s.sheet)
+                            .any(|c| self.cell_locked_on(c.sheet, c.row, c.col))
+                            || s.notes
+                                .iter()
+                                .any(|p| self.cell_locked_on(s.sheet, p.row, p.col))
+                            || s.threads
+                                .iter()
+                                .any(|p| self.cell_locked_on(s.sheet, p.row, p.col))
+                        {
+                            return Err("工作表受保护，不能编辑锁定单元格".into());
+                        }
+                    }
+                }
+                Ok(())
+            }
             RoomTxPatch::DefinedNames(dn) => {
                 if !dn.matches(&self.wb, forward) {
                     return Err("定义名称已由其他成员修改，请重新操作".into());
@@ -1510,6 +1564,7 @@ impl SheetApp {
         seq: u64,
         old_seq: u64,
         pre_clock: u64,
+        first_ts: u64,
     ) -> bool {
         let forward = !matches!(phase, CellShiftPhase::Undo);
         if !patch.can_install(&self.wb) {
@@ -1519,6 +1574,62 @@ impl SheetApp {
         let local = self.net.as_ref().is_some_and(|n| n.site == site);
         let label = patch.label();
         match &*patch {
+            RoomTxPatch::ConditionalPaste(p) => {
+                if local && !p.cells.is_empty() {
+                    self.shift_intro
+                        .committed_shift_ts_ranges
+                        .push((first_ts, first_ts + p.cells.len() as u64 - 1));
+                }
+                let mut newer = std::collections::HashSet::new();
+                for (c, op) in p
+                    .cells
+                    .iter()
+                    .zip(crate::net::paste_cell_ops(site, first_ts, &p.cells, phase))
+                {
+                    let v = if forward { &c.after } else { &c.before };
+                    if self.peer.as_mut().is_none_or(|peer| peer.apply(op)) {
+                        let sh = self.wb.sheet_mut(c.sheet);
+                        let value = v.to_cell();
+                        if !sh
+                            .get(c.row, c.col)
+                            .map_or_else(|| value.is_blank(), |old| old.same_input(&value))
+                        {
+                            sh.set(c.row, c.col, value);
+                        }
+                        c.apply_style(&mut self.wb, forward);
+                    } else {
+                        newer.insert((c.sheet, c.row, c.col));
+                    }
+                }
+                p.apply_metadata(&mut self.wb, forward, |s, r, c| !newer.contains(&(s, r, c)));
+                self.apply_tx_effects(
+                    label,
+                    &TxEffects {
+                        recalc: RecalcScope::Full,
+                        invalidate_deps: true,
+                        invalidate_render_caches: true,
+                        ..Default::default()
+                    },
+                );
+                if local {
+                    if let Some(net) = &self.net {
+                        net.finish_structure();
+                    }
+                    self.finish_room_tx_history(id, phase, Arc::new(patch.to_tx_patch()));
+                } else {
+                    self.record_remote_note_revision(site, label, p.destination, label.into());
+                }
+                self.status = format!(
+                    "已{}{}",
+                    match phase {
+                        CellShiftPhase::Undo => "撤销",
+                        CellShiftPhase::Redo => "重做",
+                        _ => "",
+                    },
+                    label
+                );
+                true
+            }
             RoomTxPatch::DefinedNames(dn) => {
                 if !dn.apply_committed(&mut self.wb, forward) {
                     self.resync_room_cell_shift();
@@ -1665,6 +1776,7 @@ impl SheetApp {
         phase: CellShiftPhase,
         patch: Arc<TxPatch>,
     ) {
+        self.finish_queued_paste(id,phase);
         if matches!(phase, CellShiftPhase::Forward) {
             if patch.can_install(&self.wb) {
                 self.undo.push_room_tx_patch(id, patch, &self.wb);

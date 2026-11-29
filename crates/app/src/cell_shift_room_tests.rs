@@ -3587,3 +3587,203 @@ fn phase7_r1_aborted_snapshot_denied_or_disconnected_clears_struct_history() {
 
 
 
+
+#[test]
+fn conditional_paste_room_copies_cuts_undo_redo_and_late_join() {
+    use sheetcore::{
+        Value,
+        cf::{CfBlock, CfKind, CfRule, Dxf},
+    };
+    let env = crate::test_env::TestEnv::new("cf-paste-room-atomic");
+    let baseline = |wb: &mut sheetcore::Workbook| {
+        wb.sheets.push(sheetcore::Sheet::new("目标"));
+        let sh = wb.sheet_mut(0);
+        sh.cf.dxfs.push(Dxf {
+            bold: true,
+            ..Default::default()
+        });
+        sh.cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 0, 0)],
+            rules: vec![CfRule {
+                kind: CfKind::Expr {
+                    formula: "A1>0".into(),
+                    dxf: 0,
+                },
+                priority: 1,
+                stop: false,
+            }],
+        });
+    };
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, baseline);
+    let original = host.wb.sheet(0).cf.clone();
+    let initial = guest.undo.depth();
+    for cut in [false, true] {
+        guest.switch_sheet_view(0);
+        guest.sel = (0, 0);
+        guest.sel_end = guest.sel;
+        guest.clip_copy(cut, &eframe::egui::Context::default());
+        let text = guest.clip_stamp.clone();
+        guest.switch_sheet_view(1);
+        guest.sel = (2, 2);
+        guest.sel_end = guest.sel;
+        guest.clip_paste(false, text);
+        assert_eq!(
+            guest.wb.sheet(1).value(2, 2),
+            Value::Empty,
+            "{}",
+            guest.status
+        );
+        let pasted =
+            |app: &SheetApp| {
+                let dst = app.wb.sheet(1);
+                dst.value(2, 2) == Value::Number(2.) && dst.cf.blocks.iter().any(|b| {
+                    b.ranges == [(2, 2, 2, 2)]
+                        && matches!(&b.rules[0].kind,CfKind::Expr{formula,..} if formula=="C3>0")
+                }) && app.wb.sheet(0).cf.blocks.is_empty() == cut
+            };
+        until(&mut host, &mut guest, |h, g| pasted(h) && pasted(g));
+        assert_eq!(guest.undo.depth().0, initial.0 + 1);
+        if cut {
+            let mut late = late_join(&env, &guest, baseline);
+            until(&mut host, &mut late, |_, l| l.joined_doc && pasted(l));
+        }
+        assert!(guest.apply_undo(false), "{}", guest.status);
+        until(&mut host, &mut guest, |h, g| {
+            [h, g].iter().all(|v| {
+                v.wb.sheet(0).cf == original
+                    && v.wb.sheet(1).cf.blocks.is_empty()
+                    && v.wb.sheet(1).value(2, 2) == Value::Empty
+            })
+        });
+        if cut {
+            assert!(guest.apply_undo(true), "{}", guest.status);
+            until(&mut host, &mut guest, |h, g| pasted(h) && pasted(g));
+        }
+    }
+}
+
+#[test]
+fn conditional_paste_room_retains_offline_request_across_reconnect() {
+    use sheetcore::{
+        Value,
+        cf::{CfBlock, CfKind, CfRule, Dxf},
+    };
+    let env = crate::test_env::TestEnv::new("cf-paste-offline");
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+        let cf = &mut wb.sheet_mut(0).cf;
+        cf.dxfs.push(Dxf {
+            bold: true,
+            ..Default::default()
+        });
+        cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 0, 0)],
+            rules: vec![CfRule {
+                kind: CfKind::Expr {
+                    formula: "A1>0".into(),
+                    dxf: 0,
+                },
+                priority: 1,
+                stop: false,
+            }],
+        });
+    });
+    guest.net.as_ref().unwrap().disconnect_socket_for_test();
+    guest.room_lost = true;
+    guest.sel = (0, 0);
+    guest.sel_end = guest.sel;
+    guest.clip_copy(false, &eframe::egui::Context::default());
+    let text = guest.clip_stamp.clone();
+    guest.sel = (3, 2);
+    guest.sel_end = guest.sel;
+    guest.clip_paste(false, text);
+    assert!(
+        !guest.shift_intro.conditional_queue.is_empty(),
+        "{}",
+        guest.status
+    );
+    assert_eq!(guest.wb.sheet(0).value(3, 2), Value::Empty);
+    guest.clear_internal_clip();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        host.poll_net();
+        guest.poll_net();
+        if [&host, &guest].into_iter().all(|a| {
+            a.wb.sheet(0).value(3, 2) == Value::Number(2.) && a.wb.sheet(0).cf.blocks.len() == 2
+        }) && guest.shift_intro.conditional_queue.is_empty()
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "host={} guest={} queue={:?} net={:?} joined={} snap={} lost={} pending={} host/guest cells={:?}/{:?}",
+            host.status,
+            guest.status,
+            guest
+                .shift_intro
+                .conditional_queue
+                .front()
+                .map(|q| q.test_state()),
+            guest.current_outbox_coord(),
+            guest.joined_doc,
+            guest.in_snapshot,
+            guest.room_lost,
+            guest.net.as_ref().is_some_and(|n| n.pending_structure()),
+            host.wb.sheet(0).value(3, 2),
+            guest.wb.sheet(0).value(3, 2)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    guest.net.as_ref().unwrap().disconnect_socket_for_test();
+    guest.room_lost=true;
+    assert!(guest.apply_undo(false),"{}",guest.status);
+    assert_eq!(guest.wb.sheet(0).value(3,2),Value::Number(2.));
+    until(&mut host,&mut guest,|h,g|g.shift_intro.conditional_queue.is_empty() && [h,g].into_iter().all(|v|v.wb.sheet(0).value(3,2)==Value::Empty && v.wb.sheet(0).cf.blocks.len()==1));
+
+}
+
+#[test]
+fn conditional_paste_room_host_enforces_rich_format_permission_on_unlocked_cell() {
+    use sheetcore::{
+        Cell, Value, cell_shift_patch::ConditionalPastePatch, protection::SheetProtection,
+        richtext::RichRun, style::CellStyle, sync::CellShiftPhase, tx::RoomTxPatch,
+    };
+    let env = crate::test_env::TestEnv::new("cf-paste-room-protected-rich");
+    let baseline = |wb: &mut sheetcore::Workbook| {
+        let unlocked = wb.styles.intern(CellStyle {
+            locked: false,
+            ..Default::default()
+        });
+        let sh = wb.sheet_mut(0);
+        sh.set(
+            0,
+            1,
+            Cell {
+                value: Value::Text("ab".into()),
+                formula: None,
+            },
+        );
+        sh.set_style(0, 1, unlocked);
+        sh.protection = Some(SheetProtection::default());
+    };
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, baseline);
+    let before = host.wb.clone();
+    let mut after = before.clone();
+    let mut a = RichRun::plain("a");
+    a.bold = true;
+    after
+        .sheet_mut(0)
+        .rich
+        .insert((0, 1), vec![a, RichRun::plain("b")]);
+    let patch = std::sync::Arc::new(RoomTxPatch::ConditionalPaste(
+        ConditionalPastePatch::between(&before, &after, 0, false, true).unwrap(),
+    ));
+    guest
+        .net
+        .as_ref()
+        .unwrap()
+        .request_room_tx(234, CellShiftPhase::Forward, patch)
+        .unwrap();
+    until(&mut host, &mut guest, |_, g| g.status.contains("受保护"));
+    assert!(host.wb.sheet(0).rich.is_empty());
+    assert!(guest.wb.sheet(0).rich.is_empty());
+}

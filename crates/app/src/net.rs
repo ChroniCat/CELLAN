@@ -15,7 +15,7 @@ use std::time::Duration;
 
 #[path = "net_cell_shift.rs"]
 mod cell_shift;
-pub(crate) use cell_shift::cell_shift_ops;
+pub(crate) use cell_shift::{cell_shift_ops,paste_cell_ops};
 use cell_shift::{
     CellShiftHost, RoomTxPending, ShiftPending, finish_shift_snapshot, reject_pending_room_tx,
     reject_pending_shift, structural_anchor,
@@ -99,7 +99,7 @@ pub enum NetEvent {
     CheckCellShift { site: u32, id: u64, phase: CellShiftPhase, patch: Arc<CellShiftPatch>, reply: Sender<Result<Arc<CellShiftPatch>, String>> },
     CellShiftCommitted { site: u32, id: u64, phase: CellShiftPhase, patch: Arc<CellShiftPatch>, first_ts: u64, seq: u64, snapshot: bool },
     CheckRoomTx { site: u32, phase: CellShiftPhase, patch: Arc<RoomTxPatch>, reply: Sender<Result<Arc<RoomTxPatch>, String>> },
-    RoomTxCommitted { site: u32, id: u64, phase: CellShiftPhase, patch: Arc<RoomTxPatch>, seq: u64, snapshot: bool },
+    RoomTxCommitted { site: u32, id: u64, phase: CellShiftPhase, patch: Arc<RoomTxPatch>, seq: u64, first_ts:u64, snapshot: bool },
     CaptureCellShiftOverlay(Sender<CellShiftOverlay>),
     CellShiftOverlay { overlay: Arc<CellShiftOverlay>, seq: u64 },
     StructureRevision(usize),
@@ -618,6 +618,7 @@ struct RoomRoster {
     shift_members: HashMap<u32, u64>,
     room_tx_members: HashMap<u32, u64>,
     full_overlay_members: HashMap<u32, u64>,
+    conditional_paste_members: HashMap<u32, u64>,
 }
 
 fn sha256_bytes(input: &[u8]) -> [u8; 32] {
@@ -660,6 +661,7 @@ impl RoomRoster {
             shift_members: HashMap::new(),
             room_tx_members: HashMap::new(),
             full_overlay_members: HashMap::new(),
+            conditional_paste_members: HashMap::new(),
         }
     }
 
@@ -785,6 +787,7 @@ impl RoomRoster {
                 self.shift_members.remove(&site);
                 self.room_tx_members.remove(&site);
                 self.full_overlay_members.remove(&site);
+                self.conditional_paste_members.remove(&site);
             }
             self.names.remove(&site);
         }
@@ -2140,6 +2143,7 @@ pub struct Net {
     cell_shift_cap: Arc<AtomicBool>,
     room_tx_cap: Arc<AtomicBool>,
     full_tx_overlay_cap: Arc<AtomicBool>,
+    conditional_paste_cap: Arc<AtomicBool>,
     shift_host: Option<Arc<CellShiftHost>>,
     shift_pending: ShiftPending,
     room_tx_pending: RoomTxPending,
@@ -4357,6 +4361,9 @@ impl Net {
 
     pub fn supports_thread_changes(&self) -> bool { self.thread_changes_cap.load(Ordering::Acquire) }
     pub(crate) fn supports_room_tx(&self) -> bool { self.room_tx_cap.load(Ordering::Acquire) }
+    pub(crate) fn supports_conditional_paste(&self) -> bool {
+        self.conditional_paste_cap.load(Ordering::Acquire)
+    }
     pub(crate) fn supports_full_tx_overlay(&self) -> bool {
         self.full_tx_overlay_cap.load(Ordering::Acquire)
     }
@@ -6417,6 +6424,7 @@ fn host_initialized(
                                 cell_shifts,
                                 room_tx,
                                 full_tx_overlay,
+                                conditional_paste,
                                 sort_permutation,
                                 palette_styles,
                                 resume_room,
@@ -6448,6 +6456,7 @@ fn host_initialized(
                                     cell_shifts,
                                     room_tx,
                                     full_tx_overlay,
+                                    conditional_paste,
                                     overlay_unicode_labels,
                                 ) {
                                     Ok(pair) => pair,
@@ -6487,6 +6496,11 @@ fn host_initialized(
                                         r.room_tx_members.insert(site, conn_id);
                                     } else {
                                         r.room_tx_members.remove(&site);
+                                    }
+                                    if conditional_paste && full_tx_overlay && cell_shifts && room_tx {
+                                        r.conditional_paste_members.insert(site, conn_id);
+                                    } else {
+                                        r.conditional_paste_members.remove(&site);
                                     }
                                     if full_tx_overlay {
                                         r.full_overlay_members.insert(site, conn_id);
@@ -6618,6 +6632,7 @@ fn host_initialized(
                                         cell_shifts: true,
                                         room_tx: true,
                                         full_tx_overlay: true,
+                                        conditional_paste: true,
                                         sort_permutation: true,
                                         structural_ack: true,
                                         thread_changes: true,
@@ -7012,6 +7027,7 @@ fn host_initialized(
                                     cell_shifts: true,
                                     room_tx: true,
                                     full_tx_overlay,
+                                    conditional_paste,
                                     sort_permutation: false,
                                     palette_styles: false,
                                     resume_room: String::new(),
@@ -8213,6 +8229,7 @@ fn host_initialized(
         cell_shift_cap: Arc::new(AtomicBool::new(true)),
         room_tx_cap: Arc::new(AtomicBool::new(true)),
         full_tx_overlay_cap: Arc::new(AtomicBool::new(true)),
+        conditional_paste_cap: Arc::new(AtomicBool::new(true)),
         shift_host: Some(shift_host_for_self), shift_pending: Default::default(), room_tx_pending: Default::default(), force_full: Default::default(),
         connection_generation: Default::default(),
         sheet_names,
@@ -8633,7 +8650,9 @@ fn join_session(
     let room_tx_cap = Arc::new(AtomicBool::new(false));
     let room_tx_cap_reader = room_tx_cap.clone();
     let full_tx_overlay_cap = Arc::new(AtomicBool::new(false));
+    let conditional_paste_cap = Arc::new(AtomicBool::new(false));
     let full_tx_overlay_cap_reader = full_tx_overlay_cap.clone();
+    let conditional_paste_cap_reader = conditional_paste_cap.clone();
     let shift_pending: ShiftPending = Default::default();
     let shift_pending_reader = shift_pending.clone();
     let room_tx_pending: RoomTxPending = Default::default();
@@ -9053,6 +9072,7 @@ fn join_session(
                                 cell_shifts: true,
                                 room_tx: true,
                                 full_tx_overlay: true,
+                                conditional_paste: true,
                                 sort_permutation: true,
                                 palette_styles: true,
                                 resume_room,
@@ -9087,6 +9107,7 @@ fn join_session(
                             cell_shifts,
                             room_tx,
                             full_tx_overlay,
+                            conditional_paste,
                             sort_permutation,
                             structural_ack,
                             thread_changes,
@@ -9171,6 +9192,7 @@ fn join_session(
                             shift_cap_reader.store(cell_shifts, Ordering::Release);
                             room_tx_cap_reader.store(room_tx, Ordering::Release);
                             full_tx_overlay_cap_reader.store(full_tx_overlay, Ordering::Release);
+                            conditional_paste_cap_reader.store(conditional_paste, Ordering::Release);
                             thread_changes_for_reader.store(thread_changes, Ordering::Release);
                             palette_for_reader.store(palette_styles, Ordering::Release);
                             got_welcome = true;
@@ -9435,22 +9457,22 @@ fn join_session(
                         Msg::RoomTxRejected { id, phase, reason } if room_tx_cap_reader.load(Ordering::Acquire) => {
                             reject_pending_room_tx(&evt_tx, &room_tx_pending_reader, id, phase, reason);
                         }
-                        Msg::RoomTxCommitted { site, id, phase, first_ts: _, seq, patch } => {
-                            if in_initial_snapshot || !room_tx_cap_reader.load(Ordering::Acquire) { break; }
+                        Msg::RoomTxCommitted { site, id, phase, first_ts, seq, patch } => {
+                            if in_initial_snapshot || !room_tx_cap_reader.load(Ordering::Acquire) || (matches!(*patch,RoomTxPatch::ConditionalPaste(_)) && !conditional_paste_cap_reader.load(Ordering::Acquire)) { break; }
                             if seq > room_tx_seq {
                                 room_tx_seq = seq;
                                 if matches!(*patch, RoomTxPatch::AxisPermute(_) | RoomTxPatch::CellShift(_)) {
                                     shift_seq = shift_seq.max(seq);
                                 }
-                                let _ = evt_tx.send(NetEvent::RoomTxCommitted { site, id, phase, seq, patch, snapshot: false });
+                                let _ = evt_tx.send(NetEvent::RoomTxCommitted { site, id, phase, seq, first_ts, patch, snapshot: false });
                             }
                         }
-                        Msg::RoomTxReceipt { site: author, id, phase, first_ts: _, seq, patch } => {
+                        Msg::RoomTxReceipt { site: author, id, phase, first_ts, seq, patch } => {
                             if !in_initial_snapshot || author != site { break; }
                             let pending = lock_unpoison(&room_tx_pending_reader);
                             if pending.as_ref().is_some_and(|(tid, p, _)| *tid == id && *p == phase) {
                                 shift_receipt = true;
-                                let _ = evt_tx.send(NetEvent::RoomTxCommitted { site, id, phase, seq, patch, snapshot: true });
+                                let _ = evt_tx.send(NetEvent::RoomTxCommitted { site, id, phase, seq, first_ts, patch, snapshot: true });
                             }
                         }
                         Msg::StructureRevision { revision } => {
@@ -9854,7 +9876,7 @@ fn join_session(
         structural_ack,
         palette_styles_cap,
         thread_changes_cap,
-        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, shift_host: None, shift_pending, room_tx_pending, force_full,
+        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, shift_host: None, shift_pending, room_tx_pending, force_full,
         connection_generation,
         pending_sorts: pending_for_net,
         local_sort_ranges: Default::default(),
@@ -10370,6 +10392,7 @@ mod integrity_tests {
             cell_shifts: true,
             room_tx: false,
             full_tx_overlay: false,
+            conditional_paste: false,
             sort_permutation: false,
             palette_styles: false,
             resume_room: String::new(),
@@ -11513,6 +11536,7 @@ mod integrity_tests {
             cell_shifts: true,
             room_tx: false,
             full_tx_overlay: false,
+            conditional_paste: false,
             sort_permutation: false,
             palette_styles: true,
             resume_room: String::new(),

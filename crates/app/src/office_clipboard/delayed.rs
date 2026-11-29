@@ -51,6 +51,7 @@ impl Range {
         book.sheets[0] = source.search_snapshot();
         book.sheets[0].identity = source.identity;
         book.sheets[0].merges = source.merges.clone();
+        book.sheets[0].rich = source.rich.clone();
         book.sheets[0].hidden_cols = source.hidden_cols.clone();
         book.sheets[0].hidden_rows = source.hidden_rows.clone();
         book.sheets[0].hidden_rows_user = source.hidden_rows_user.clone();
@@ -104,10 +105,22 @@ impl Range {
             return false;
         }
         let (r1, c1, r2, c2) = self.rect;
-        let overlaps =
-            |&&(a, b, c, d): &&(u32, u32, u32, u32)| a <= r2 && b <= c2 && c >= r1 && d >= c1;
-        if !self.is_filtered()
-            && !source
+        let visible_mask_changed = |before: &sheetcore::layout::HiddenIndices,
+                                    after: &sheetcore::layout::HiddenIndices| {
+            let clipped = |&(a,b): &(u32,u32)| (a<=r2 && b>=r1).then_some((a.max(r1),b.min(r2)));
+            before.intervals().iter().filter_map(clipped).ne(after.intervals().iter().filter_map(clipped))
+        };
+        if visible_mask_changed(&source.hidden_rows,&live.hidden_rows)
+            || (self.is_filtered() && visible_mask_changed(&source.hidden_rows_user,&live.hidden_rows_user)) {
+            return false;
+        }
+        let overlaps = |&&(a,b,c,d): &&(u32,u32,u32,u32)| {
+            a <= r2 && b <= c2 && c >= r1 && d >= c1 && self.visible_rows.as_ref().is_none_or(|rows| {
+                let i = rows.partition_point(|&r| r < a.max(r1));
+                rows.get(i).is_some_and(|&r| r <= c.min(r2))
+            })
+        };
+        if !source
                 .merges
                 .iter()
                 .filter(overlaps)
@@ -131,6 +144,11 @@ impl Range {
             if row_in_scope(r) && source.row_styles.get(&r) != live.row_styles.get(&r) {
                 return false;
             }
+        }
+        // Rich runs can change while the displayed string and cell style remain identical.
+        if source.rich.keys().chain(live.rich.keys()).any(|&(r,c)|
+            row_in_scope(r) && (c1..=c2).contains(&c) && source.rich.get(&(r,c)) != live.rich.get(&(r,c))) {
+            return false;
         }
         let same_cell = |r: u32, c: u32| {
             let same_input = match (source.get(r,c), live.get(r,c)) {

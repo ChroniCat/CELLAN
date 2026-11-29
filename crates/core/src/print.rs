@@ -1951,9 +1951,54 @@ fn draw_chart(
     bw: bool,
     out: &mut Out,
 ) {
-    use crate::charts::ChartKind;
     let (a, b, c, d) = ch.anchor;
-    let (x, y, w, h) = grid_rect_in_page(sheet, span, a, b, c, d, [0; 4], sx, sy, px);
+    let bounds = grid_rect_in_page(sheet, span, a, b, c, d, [0; 4], sx, sy, px);
+    draw_chart_in_bounds(ch, bounds, bw, out);
+}
+
+/// Paint an entire chart into a vector display list, independent of the current viewport.
+pub fn draw_chart_in_bounds(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), bw: bool, out: &mut Out) {
+    if ch.rotation.rem_euclid(360*60_000) == 0 {
+        draw_chart_content(ch,bounds,bw,out);
+        return;
+    }
+    let degrees = -(ch.rotation as f32 / 60_000.);
+    let (sin,cos) = degrees.to_radians().sin_cos();
+    let (x,y,w,h) = bounds;
+    let (cx,cy) = (x+w/2.,y+h/2.);
+    let (local_w,local_h) = (w*cos.abs()+h*sin.abs(),h*cos.abs()+w*sin.abs());
+    let rotate = |(x,y): (f32,f32)| (cx+cos*(x-cx)-sin*(y-cy),cy+sin*(x-cx)+cos*(y-cy));
+    let mut local = Out { metric: out.metric.clone(), vmetric: out.vmetric.clone(), ..Default::default() };
+    draw_chart_content(ch,(cx-local_w/2.,cy-local_h/2.,local_w,local_h),bw,&mut local);
+    for (x,y,w,h,color) in local.rects {
+        let points = [(x,y),(x+w,y),(x+w,y+h),(x,y+h)].map(rotate);
+        if ch.rotation % (90*60_000) == 0 {
+            let x0 = points.iter().map(|p|p.0).fold(f32::INFINITY,f32::min);
+            let y0 = points.iter().map(|p|p.1).fold(f32::INFINITY,f32::min);
+            let x1 = points.iter().map(|p|p.0).fold(f32::NEG_INFINITY,f32::max);
+            let y1 = points.iter().map(|p|p.1).fold(f32::NEG_INFINITY,f32::max);
+            out.rects.push((x0,y0,x1-x0,y1-y0,color));
+        } else { out.polys.push((points.to_vec(),color)); }
+    }
+    for (x0,y0,x1,y1,width,color) in local.lines {
+        let (x0,y0) = rotate((x0,y0)); let (x1,y1) = rotate((x1,y1));
+        out.lines.push((x0,y0,x1,y1,width,color));
+    }
+    for (points,color) in local.polys { out.polys.push((points.into_iter().map(rotate).collect(),color)); }
+    for mut path in local.stroke_polys {
+        for p in &mut path.pts { *p = rotate(*p); }
+        out.stroke_polys.push(path);
+    }
+    for mut text in local.texts {
+        (text.x,text.baseline) = rotate((text.x,text.baseline));
+        text.rotation += degrees;
+        out.texts.push(text);
+    }
+}
+
+fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: bool, out: &mut Out) {
+    use crate::charts::ChartKind;
+    let (x, y, w, h) = bounds;
     if w < 20.0 || h < 20.0 {
         return;
     }

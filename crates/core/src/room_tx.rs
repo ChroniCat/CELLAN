@@ -421,6 +421,7 @@ impl AxisPermutePatch {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum RoomTxPatch {
+    ConditionalPaste(crate::cell_shift_patch::ConditionalPastePatch),
     DefinedNames(DefinedNamesPatch),
     AxisPermute(AxisPermutePatch),
     CellShift(CellShiftPatch),
@@ -450,6 +451,7 @@ impl From<TxPatch> for RoomTxPatch {
             TxPatch::CellShift(p) => Self::CellShift(p),
             TxPatch::DefinedNames(p) => Self::DefinedNames(p),
             TxPatch::AxisPermute(p) => Self::AxisPermute(p),
+            TxPatch::ConditionalPaste(p) => Self::ConditionalPaste(p),
         }
     }
 }
@@ -460,6 +462,7 @@ impl From<RoomTxPatch> for TxPatch {
             RoomTxPatch::CellShift(p) => Self::CellShift(p),
             RoomTxPatch::DefinedNames(p) => Self::DefinedNames(p),
             RoomTxPatch::AxisPermute(p) => Self::AxisPermute(p),
+            RoomTxPatch::ConditionalPaste(p) => Self::ConditionalPaste(p),
         }
     }
 }
@@ -498,6 +501,7 @@ impl RoomTxPatch {
     pub fn cell_op_count(&self) -> usize {
         match self {
             Self::CellShift(p) => p.cells.len(),
+            Self::ConditionalPaste(p) => p.cells.len(),
             Self::DefinedNames(_) | Self::AxisPermute(_) => 0,
         }
     }
@@ -506,6 +510,7 @@ impl RoomTxPatch {
         match self {
             Self::DefinedNames(p) => p.target_sheet(),
             Self::AxisPermute(p) => p.target_sheet(),
+            Self::ConditionalPaste(p) => p.target_sheet(),
             Self::CellShift(p) => p.target_sheet(),
         }
     }
@@ -514,6 +519,7 @@ impl RoomTxPatch {
         match self {
             Self::DefinedNames(p) => p.referenced_sheets(),
             Self::AxisPermute(p) => p.referenced_sheets(),
+            Self::ConditionalPaste(p) => p.referenced_sheets(),
             Self::CellShift(p) => p.referenced_sheets(),
         }
     }
@@ -522,6 +528,7 @@ impl RoomTxPatch {
         match self {
             Self::DefinedNames(p) => p.wire_valid(),
             Self::AxisPermute(p) => p.wire_valid(),
+            Self::ConditionalPaste(p) => p.wire_valid(),
             Self::CellShift(p) => p.wire_valid(),
         }
     }
@@ -530,6 +537,7 @@ impl RoomTxPatch {
         match self {
             Self::DefinedNames(p) => p.can_install(wb),
             Self::AxisPermute(p) => p.can_install(wb),
+            Self::ConditionalPaste(p) => p.can_install(wb),
             Self::CellShift(p) => p.can_install(wb),
         }
     }
@@ -538,6 +546,7 @@ impl RoomTxPatch {
         match self {
             Self::DefinedNames(p) => p.canonical_forward(wb).map(Self::DefinedNames),
             Self::AxisPermute(p) => p.canonical_forward(wb).map(Self::AxisPermute),
+            Self::ConditionalPaste(p) => p.canonical_forward(wb).map(Self::ConditionalPaste),
             Self::CellShift(p) => p.canonical_forward(wb).map(Self::CellShift),
         }
     }
@@ -546,6 +555,7 @@ impl RoomTxPatch {
         match self {
             Self::DefinedNames(p) => p.matches(wb, forward),
             Self::AxisPermute(p) => p.matches(wb, forward),
+            Self::ConditionalPaste(p) => p.matches(wb, forward),
             Self::CellShift(p) => p.matches(wb, forward),
         }
     }
@@ -554,6 +564,7 @@ impl RoomTxPatch {
         match self {
             Self::DefinedNames(p) => p.matches_replica(wb, forward),
             Self::AxisPermute(p) => p.matches_replica(wb, forward),
+            Self::ConditionalPaste(p) => p.matches_replica(wb, forward),
             Self::CellShift(p) => p.matches_replica(wb, forward),
         }
     }
@@ -562,6 +573,7 @@ impl RoomTxPatch {
         match self {
             Self::DefinedNames(p) => p.apply(wb, forward),
             Self::AxisPermute(p) => p.apply(wb, forward),
+            Self::ConditionalPaste(p) => p.apply(wb, forward),
             Self::CellShift(p) => p.apply(wb, forward),
         }
     }
@@ -570,6 +582,7 @@ impl RoomTxPatch {
         match self {
             Self::DefinedNames(p) => p.apply_committed(wb, forward),
             Self::AxisPermute(p) => p.apply_committed(wb, forward),
+            Self::ConditionalPaste(p) => p.apply_committed(wb, forward),
             Self::CellShift(p) => p.apply_committed(wb, forward),
         }
     }
@@ -578,6 +591,7 @@ impl RoomTxPatch {
         match self {
             Self::DefinedNames(p) => p.label(),
             Self::AxisPermute(p) => p.label(),
+            Self::ConditionalPaste(p) => p.label(),
             Self::CellShift(p) => {
                 if p.insert {
                     "插入单元格"
@@ -592,6 +606,7 @@ impl RoomTxPatch {
         match self {
             Self::DefinedNames(p) => p.is_empty(),
             Self::AxisPermute(p) => p.is_empty(),
+            Self::ConditionalPaste(p) => p.is_empty(),
             Self::CellShift(p) => p.is_empty(),
         }
     }

@@ -59,6 +59,7 @@ impl SheetApp {
 
     /// 拆分窗格开关：与冻结窗格互斥
     pub(crate) fn toggle_split_panes(&mut self) {
+        self.split_grids.remove(&(self.doc_uid, self.wb.sheet(self.sheet_idx).identity));
         if self.split_panes.is_some() {
             self.split_panes = None;
             self.split_scroll = egui::Vec2::ZERO;
@@ -985,6 +986,7 @@ impl SheetApp {
             self.status = "目标条件格式已更改，请重新粘贴".into();
             return;
         }
+        let room_original = self.room_paste_original(change_cf);
         let before_sheet = change_cf.then(|| self.wb.sheet(si).clone());
         let txn = self.txn_begin(&affected);
         // 先恢复粘前原貌
@@ -1067,7 +1069,7 @@ impl SheetApp {
         let deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
         let touched: Vec<_> = deltas.iter()
             .map(|d| (si, d.row, d.col)).collect();
-        if self.net.is_some() || self.room_lost {
+        if room_original.is_none() && (self.net.is_some() || self.room_lost) {
             let styles: Vec<_> = deltas.iter().filter(|d| d.before_style != d.after_style)
                 .map(|d| (si, d.row, d.col)).collect();
             self.broadcast_cell_styles(&styles);
@@ -1081,7 +1083,20 @@ impl SheetApp {
             }
             sh.cf_dirty = true;
             sh.bump_display_style_revision();
-            rules.expected = if wants_cf { std::sync::Arc::new(sh.cf.clone()) } else { rules.original.clone() };
+            let expected = if wants_cf { std::sync::Arc::new(sh.cf.clone()) } else { rules.original.clone() };
+            if let Some(original) = room_original {
+                let mut badge = lp.clone();
+                badge.cf.as_mut().unwrap().expected = expected;
+                badge.rect = (r0, c0, dst_rows.at(h as u32 - 1), c0 + w as u32 - 1);
+                badge.mode = mode;
+                badge.before = new_before;
+                badge.popup_open = false;
+                if !self.submit_room_paste_with_badge(original, false, false, Some(badge)) {
+                    self.last_paste = Some(lp);
+                }
+                return;
+            }
+            rules.expected = expected;
             self.commit_cow_batch_tx("更改粘贴方式",si,&before,(si,r0,c0),sheetcore::tx::RecalcScope::None,true);
         } else { self.record_deltas("更改粘贴方式", deltas); }
         self.recalc_and_broadcast(&touched);

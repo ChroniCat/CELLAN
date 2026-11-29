@@ -305,8 +305,35 @@ pub fn build_chart_shapes_in(
         painter,
         shapes: Vec::with_capacity(64),
     };
-    paint_chart_into(&mut cv, rect, chart, sys);
-    cv.shapes
+    if chart.rotation.rem_euclid(360 * 60_000) == 0 {
+        paint_chart_into(&mut cv, rect, chart, sys);
+        return cv.shapes;
+    }
+    let (local, rotation) = chart_local_rect(rect, chart);
+    paint_chart_into(&mut cv, local, chart, sys);
+    rotate_shapes(painter, cv.shapes, rect.center(), rotation)
+}
+
+fn chart_local_rect(rect: Rect, chart: &Chart) -> (Rect, egui::emath::Rot2) {
+    let angle = (chart.rotation as f32 / 60_000.).to_radians();
+    let rotation = egui::emath::Rot2::from_angle(angle);
+    let (sin, cos) = angle.sin_cos();
+    let size = Vec2::new(
+        rect.width() * cos.abs() + rect.height() * sin.abs(),
+        rect.height() * cos.abs() + rect.width() * sin.abs(),
+    );
+    (Rect::from_center_size(rect.center(), size), rotation)
+}
+
+fn rotate_shapes(painter: &egui::Painter, shapes: Vec<egui::Shape>, center: Pos2, rotation: egui::emath::Rot2) -> Vec<egui::Shape> {
+    let clip = shapes.into_iter().map(|shape| egui::epaint::ClippedShape { shape, clip_rect: Rect::EVERYTHING }).collect();
+    painter.ctx().tessellate(clip, painter.ctx().pixels_per_point()).into_iter().filter_map(|item| {
+        let egui::epaint::Primitive::Mesh(mut mesh) = item.primitive else { return None };
+        for vertex in &mut mesh.vertices {
+            vertex.pos = center + rotation * (vertex.pos - center);
+        }
+        Some(egui::Shape::mesh(mesh))
+    }).collect()
 }
 
 /// 直接在 rect 里画一张图
@@ -2158,6 +2185,10 @@ pub enum ChartQuickAction {
     ToggleTrendline,
     OpenStudio,
     ExportSvg,
+    CopyPicture,
+    Rotate,
+    BringToFront,
+    SendToBack,
     Duplicate,
     Delete,
 }
@@ -2173,6 +2204,31 @@ pub struct ChartInteractionOut {
 
 /// 在已绘制的图表之上叠加实时交互视觉（十字准线、悬停 Tooltip、图例点击与选中态快捷浮条）
 pub fn paint_chart_interactive_overlay(
+    painter: &egui::Painter,
+    rect: Rect,
+    chart: &Chart,
+    pointer_pos: Option<Pos2>,
+    clicked_pos: Option<Pos2>,
+    double_clicked_pos: Option<Pos2>,
+    selected: bool,
+    sys: DateSystem,
+) -> ChartInteractionOut {
+    if chart.rotation.rem_euclid(360 * 60_000) == 0 {
+        return paint_chart_overlay_local(painter, rect, chart, pointer_pos, clicked_pos, double_clicked_pos, selected, sys);
+    }
+    let (local, rotation) = chart_local_rect(rect, chart);
+    let into_local = |pos: Pos2| rect.center() + rotation.inverse() * (pos - rect.center());
+    let scratch = egui::LayerId::new(egui::Order::Background, egui::Id::new(("rotated_chart_overlay", chart.uid.raw())));
+    let temporary = painter.ctx().layer_painter(scratch).with_clip_rect(Rect::EVERYTHING);
+    let result = paint_chart_overlay_local(&temporary, local, chart, pointer_pos.map(into_local),
+        clicked_pos.map(into_local), double_clicked_pos.map(into_local), selected, sys);
+    let overlay = painter.ctx().graphics_mut(|graphics| std::mem::take(graphics.entry(scratch)));
+    let shapes = overlay.all_entries().map(|item| item.shape.clone()).collect();
+    painter.extend(rotate_shapes(painter, shapes, rect.center(), rotation));
+    result
+}
+
+fn paint_chart_overlay_local(
     painter: &egui::Painter,
     rect: Rect,
     chart: &Chart,
@@ -2223,6 +2279,10 @@ pub fn paint_chart_interactive_overlay(
             ("标签", ChartQuickAction::ToggleLabels),
             ("趋势", ChartQuickAction::ToggleTrendline),
             ("设计", ChartQuickAction::OpenStudio),
+            ("图片", ChartQuickAction::CopyPicture),
+            ("旋转", ChartQuickAction::Rotate),
+            ("置顶", ChartQuickAction::BringToFront),
+            ("置底", ChartQuickAction::SendToBack),
             ("SVG", ChartQuickAction::ExportSvg),
             ("复制", ChartQuickAction::Duplicate),
             ("删", ChartQuickAction::Delete),
@@ -2233,10 +2293,21 @@ pub fn paint_chart_interactive_overlay(
             .map(|(l, _)| if l.chars().count() <= 1 { 22.0 } else { 34.0 })
             .sum::<f32>()
             + (pills.len() as f32 + 1.0) * 3.0;
-        let bar_y = (rect.min.y - pill_h - 4.0).max(rect.min.y + 2.0);
+        let bar_width = total_w.min(rect.width());
+        let mut positions = Vec::with_capacity(pills.len());
+        let mut offset = Vec2::new(3., 2.);
+        for &(label, _) in pills {
+            let width = if label.chars().count() <= 1 { 22. } else { 34. };
+            if offset.x + width + 3. > bar_width && offset.x > 3. {
+                offset.x = 3.;
+                offset.y += pill_h + 2.;
+            }
+            positions.push((offset, width));
+            offset.x += width + 3.;
+        }
         let bar_r = Rect::from_min_size(
-            Pos2::new((rect.max.x - total_w).max(rect.min.x), bar_y),
-            Vec2::new(total_w, pill_h + 4.0),
+            Pos2::new(rect.max.x - bar_width, rect.min.y + 2.),
+            Vec2::new(bar_width, offset.y + pill_h + 2.),
         );
         painter.rect_filled(bar_r, 6.0, Color32::from_rgba_unmultiplied(24, 34, 52, 232));
         painter.rect_stroke(
@@ -2245,10 +2316,8 @@ pub fn paint_chart_interactive_overlay(
             Stroke::new(1.0, Color32::from_rgb(70, 92, 128)),
             egui::StrokeKind::Inside,
         );
-        let mut bx = bar_r.min.x + 3.0;
-        for &(lbl, act) in pills {
-            let bw = if lbl.chars().count() <= 1 { 22.0 } else { 34.0 };
-            let r = Rect::from_min_size(Pos2::new(bx, bar_r.min.y + 2.0), Vec2::new(bw, pill_h));
+        for (&(lbl, act), (offset, width)) in pills.iter().zip(positions) {
+            let r = Rect::from_min_size(bar_r.min + offset, Vec2::new(width, pill_h));
             let hov = pointer_pos.is_some_and(|p| r.contains(p));
             if hov {
                 let bg = if act == ChartQuickAction::Delete {
@@ -2269,7 +2338,6 @@ pub fn paint_chart_interactive_overlay(
             if clicked_pos.is_some_and(|p| r.contains(p)) {
                 out.quick_action = Some(act);
             }
-            bx += bw + 3.0;
         }
     }
 

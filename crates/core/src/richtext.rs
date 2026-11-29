@@ -413,6 +413,52 @@ pub fn inline_cells(xml: &str) -> std::collections::HashMap<(u32, u32), Vec<Rich
     out
 }
 
+/// Replace a character range and retain formatting on both sides. The caller can
+/// supply the style of a just-deleted selection when an editor sends delete and
+/// insert as two events. Returns that style without retaining the deleted text.
+pub fn splice_runs(
+    runs: &mut Vec<RichRun>, range: std::ops::Range<usize>, text: &str, style: Option<&RichRun>,
+) -> Option<RichRun> {
+    let mut output = Vec::new();
+    let mut removed = None;
+    let mut left = None;
+    let mut position = 0;
+    let mut insertion = None;
+    for run in std::mem::take(runs) {
+        let count = run.text.chars().count();
+        let end = position + count;
+        if end <= range.start {
+            output.push(run);
+        } else {
+            if insertion.is_none() {
+                let prefix: String = run.text.chars().take(range.start.saturating_sub(position)).collect();
+                if !prefix.is_empty() { output.push(RichRun { text: prefix, ..run.clone() }); }
+                left = output.last().or(Some(&run)).map(|r| RichRun { text: String::new(), ..r.clone() });
+                insertion = Some(output.len());
+            }
+            if range.start < range.end && position < range.end && removed.is_none() {
+                removed = Some(RichRun { text: String::new(), ..run.clone() });
+            }
+            if position >= range.end {
+                output.push(run);
+            } else if end > range.end {
+                let suffix = run.text.chars().skip(range.end - position).collect();
+                output.push(RichRun { text: suffix, ..run });
+            }
+        }
+        position = end;
+    }
+    if !text.is_empty() {
+        let at = insertion.unwrap_or(output.len());
+        let mut run = style.or(removed.as_ref()).or(left.as_ref()).or(output.last()).cloned()
+            .unwrap_or_else(|| RichRun::plain(""));
+        run.text = text.to_owned();
+        output.insert(at, run);
+    }
+    *runs = coalesce_runs(output);
+    removed
+}
+
 /// 对字符区间 [start, end) 套格式；区间会切开 run 边界
 pub fn apply_range(runs: &mut Vec<RichRun>, start: usize, end: usize, f: &dyn Fn(&mut RichRun)) {
     if start >= end {
@@ -450,7 +496,10 @@ pub fn apply_range(runs: &mut Vec<RichRun>, start: usize, end: usize, f: &dyn Fn
             });
         }
     }
-    // 合并相邻同样式的段
+    *runs = coalesce_runs(out);
+}
+
+fn coalesce_runs(out: Vec<RichRun>) -> Vec<RichRun> {
     let mut merged: Vec<RichRun> = Vec::new();
     for r in out {
         if let Some(last) = merged.last_mut() {
@@ -469,7 +518,7 @@ pub fn apply_range(runs: &mut Vec<RichRun>, start: usize, end: usize, f: &dyn Fn
         }
         merged.push(r);
     }
-    *runs = merged;
+    merged
 }
 
 #[cfg(test)]

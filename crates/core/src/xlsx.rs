@@ -3993,20 +3993,8 @@ fn save_plain_at(
             let _ = crate::chart_write::delete_chart(path, drawing, part);
         }
         // 2. 更新已有图表的锚点、内容或引用
-        for (idx, ch) in sheet.charts.iter().enumerate() {
-            if ch.part.is_empty() {
-                continue;
-            }
-            if !ch.drawing.is_empty() {
-                let ord = sheet.charts[..idx]
-                    .iter()
-                    .filter(|c| !c.part.is_empty() && c.drawing == ch.drawing)
-                    .count();
-                must_save!(
-                    "chart-anchor",
-                    crate::chart_write::write_anchor(path, &ch.drawing, ord, ch.anchor)
-                );
-            }
+        for ch in &sheet.charts {
+            if ch.part.is_empty() { continue; }
             if ch.content_dirty && !ch.is_chartex && !matches!(ch.kind, crate::charts::ChartKind::Unknown) {
                 let mut committed = ch.clone();
                 if committed.series.iter().any(|s| !s.val_ref.is_empty()) {
@@ -4391,6 +4379,19 @@ fn save_plain_at(
             .zip(generated.into_iter().skip(tail_start))
         {
             created_charts.insert((sheet.identity, i), (chart.part, chart.drawing));
+        }
+    }
+    for sheet in wb.sheets.iter().filter(|sh| (sh.charts_dirty || sh.pictures_dirty) && !sh.charts.is_empty()) {
+        let on_disk = crate::charts::load_charts(path, &sheet.name)?;
+        let drawings: std::collections::HashSet<_> = on_disk.iter().map(|c| c.drawing.as_str()).collect();
+        for drawing in drawings {
+            let original: Vec<_> = on_disk.iter().filter(|ch| ch.drawing == drawing).collect();
+            let wanted: Vec<_> = sheet.charts.iter().enumerate().filter_map(|(i, ch)| {
+                let (part, owner) = created_charts.get(&(sheet.identity, i))
+                    .map_or((ch.part.as_str(), ch.drawing.as_str()), |(part, owner)| (part.as_str(), owner.as_str()));
+                (owner == drawing).then_some((part,ch.anchor,ch.rotation,ch.picture_depth))
+            }).collect();
+            must_save!("chart-anchor", crate::chart_write::write_chart_layout(path,drawing,&original,&wanted));
         }
     }
     crate::audit::sync_package_audit(path, wb)?;

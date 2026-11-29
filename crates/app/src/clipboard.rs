@@ -1,6 +1,8 @@
 //! Internal clipboard snapshots, ownership and source selection.
 
 mod copy;
+mod room_paste;
+pub(crate) use room_paste::QueuedPaste;
 mod rules;
 pub(crate) use rules::{CopiedRules, LastPasteRules};
 mod cut;
@@ -31,6 +33,77 @@ pub(super) struct Clip {
     /// 选区内的合并区域，已裁到选区范围（0 基绝对坐标）
     pub(super) merges: Vec<(u32, u32, u32, u32)>,
     pub(super) cut: bool,
+}
+
+/// Source areas of a multi-selection, ordered along its single varying axis.
+#[derive(Default)]
+pub(crate) struct CopyOutline {
+    areas: Vec<(u32, u32, u32, u32)>,
+    by_row: bool,
+    pub(super) source: Option<(u64, u64)>,
+}
+
+impl CopyOutline {
+    pub(super) fn from_areas(rects: &[(u32, u32, u32, u32)], by_row: bool) -> Self {
+        let mut outline = Self {
+            areas: Vec::new(),
+            by_row,
+            source: None,
+        };
+        for &rect in rects {
+            if let Some(last) = outline.areas.last_mut() {
+                if by_row && rect.0 <= last.2 + 1 {
+                    last.2 = last.2.max(rect.2);
+                    continue;
+                }
+                if !by_row && rect.1 <= last.3 + 1 {
+                    last.3 = last.3.max(rect.3);
+                    continue;
+                }
+            }
+            outline.areas.push(rect);
+        }
+        outline
+    }
+
+    pub(crate) fn on_sheet(&self, doc: u64, sheet: u64, legacy_index_matches: bool) -> bool {
+        self.source
+            .map_or(legacy_index_matches, |source| source == (doc, sheet))
+    }
+
+    pub(crate) fn visible(
+        &self,
+        fallback: (u32, u32, u32, u32),
+        body_rows: &[u32],
+        body_cols: &[u32],
+        frozen_rows: &[u32],
+        frozen_cols: &[u32],
+    ) -> Vec<(u32, u32, u32, u32)> {
+        if self.areas.is_empty() {
+            return vec![fallback];
+        }
+        let (body, frozen) = if self.by_row {
+            (body_rows, frozen_rows)
+        } else {
+            (body_cols, frozen_cols)
+        };
+        let mut visible = Vec::new();
+        for indices in [frozen, body] {
+            let (Some(&lo), Some(&hi)) = (indices.first(), indices.last()) else {
+                continue;
+            };
+            let start = self
+                .areas
+                .partition_point(|r| (if self.by_row { r.2 } else { r.3 }) < lo);
+            let end = self
+                .areas
+                .partition_point(|r| (if self.by_row { r.0 } else { r.1 }) <= hi);
+            visible.extend_from_slice(&self.areas[start..end]);
+        }
+        visible.sort_unstable();
+        visible.dedup();
+        visible
+    }
 }
 
 impl Clip {
@@ -151,6 +224,7 @@ impl SheetApp {
         if let Some(owner) = self.clipboard_owner.take() {
             owner.after_replacement();
         }
+        self.clip_outline = Default::default();
         self.clip_notes.clear();
         self.clip_threads.clear();
         self.clip_notes_captured = false;
@@ -160,6 +234,20 @@ impl SheetApp {
 
     /// All cuts retain an input snapshot, even when the OS clipboard is published eagerly.
     /// Comments are compared separately because their current contents will also be cleared.
+    pub(super) fn refresh_cut_sheet(&mut self) -> bool {
+        let Some(clip) = self.clip.as_mut().filter(|clip| clip.cut) else { return true; };
+        let source = self.clip_outline.source
+            .or_else(|| clip.deferred.as_deref().or(self.eager_cut_source.as_deref())
+                .map(|range| (self.doc_uid,range.book().sheet(0).identity)));
+        let Some((doc,identity)) = source else { return true; };
+        if doc == self.doc_uid && let Some(index)=self.wb.sheets.iter().position(|sh| sh.identity==identity) {
+            clip.sheet=index;
+            return true;
+        }
+        self.status="剪切源工作表已移除或已切换工作簿，请重新剪切".into();
+        false
+    }
+
     fn cut_source_matches(&self, clip: &Clip) -> bool {
         let Some(live) = self.wb.sheets.get(clip.sheet) else { return false };
         let snapshot = clip.deferred.as_deref().or(self.eager_cut_source.as_deref());
@@ -247,7 +335,9 @@ impl SheetApp {
     }
 
     pub(super) fn clear_internal_clip(&mut self) {
+        self.clip_generation=self.clip_generation.wrapping_add(1);
         self.clip = None;
+        self.clip_outline = Default::default();
         self.clip_notes.clear();
         self.clip_threads.clear();
         self.clip_notes_captured = false;

@@ -1,0 +1,252 @@
+use super::*;
+use eframe::egui;
+use sheetcore::{
+    Workbook, cell_shift_patch::ConditionalPastePatch, sync::CellShiftPhase, tx::RoomTxPatch,
+};
+use std::sync::Arc;
+
+#[derive(Debug)]
+enum State {
+    Waiting,
+    Submitted,
+    Conflict(String),
+}
+pub(crate) struct QueuedPaste {
+    id: u64,
+    phase: CellShiftPhase,
+    doc: u64,
+    clipboard_generation: u64,
+    patch: Arc<RoomTxPatch>,
+    coord: crate::cell_shift::OutboxCoord,
+    state: State,
+    badge: Option<LastPasteState>,
+}
+
+#[cfg(test)]
+impl QueuedPaste {
+    pub(crate) fn test_state(&self) -> String {
+        format!("{:?} {:?}", self.state, self.coord)
+    }
+}
+
+impl SheetApp {
+    pub(crate) fn tab_has_queued_edits(&self, idx: usize) -> bool {
+        match &self.tabs[idx] {
+            crate::TabSlot::Active => !self.shift_intro.conditional_queue.is_empty(),
+            crate::TabSlot::Parked(doc) => !doc.shift_intro.conditional_queue.is_empty(),
+        }
+    }
+    pub(crate) fn reset_room_tracking(&mut self) {
+        let mut queue = std::mem::take(&mut self.shift_intro.conditional_queue);
+        for q in &mut queue {
+            q.state =
+                State::Conflict("协作会话已切换，此笔编辑仍保留在原房间的坐标与内容上".into());
+        }
+        self.shift_intro = Default::default();
+        self.shift_intro.conditional_queue = queue;
+    }
+    pub(crate) fn room_paste_original(&self, carry: bool) -> Option<Workbook> {
+        (carry && (self.net.is_some() || self.room_lost)).then(|| self.wb.clone())
+    }
+
+    /// Restore the authoritative document before submitting the complete in-memory edit.
+    /// No history, broadcast or autosave runs until the host accepts the transaction.
+    pub(crate) fn submit_room_paste(
+        &mut self,
+        original: Workbook,
+        cut: bool,
+        rich_edit: bool,
+    ) -> bool {
+        self.submit_room_paste_with_badge(original, cut, rich_edit, None)
+    }
+
+    pub(crate) fn submit_room_paste_with_badge(
+        &mut self,
+        original: Workbook,
+        cut: bool,
+        rich_edit: bool,
+        badge: Option<LastPasteState>,
+    ) -> bool {
+        let draft = std::mem::replace(&mut self.wb, original);
+        let Some(net) = &self.net else {
+            self.status = "协作房间已关闭，已保留输入".into();
+            return false;
+        };
+        if !net.supports_conditional_paste() {
+            self.status = "协作宿主版本较旧，请升级后再执行此编辑".into();
+            return false;
+        }
+        let Some(p) =
+            ConditionalPastePatch::between(&self.wb, &draft, self.sheet_idx, cut, rich_edit)
+        else {
+            self.status = "编辑超出协作事务范围，未写入".into();
+            return false;
+        };
+        if p.is_empty() {
+            if !rich_edit {
+                self.last_paste = badge;
+            }
+            return true;
+        }
+        let Ok(id) = getrandom::u64() else {
+            self.status = "无法创建协作事务，请重试".into();
+            return false;
+        };
+        self.queue_room_paste(
+            id,
+            CellShiftPhase::Forward,
+            Arc::new(RoomTxPatch::ConditionalPaste(p)),
+            badge,
+        )
+    }
+
+    pub(crate) fn queue_room_paste(
+        &mut self,
+        id: u64,
+        phase: CellShiftPhase,
+        patch: Arc<RoomTxPatch>,
+        badge: Option<LastPasteState>,
+    ) -> bool {
+        let Some(net) = self.net.as_ref() else {
+            return false;
+        };
+        if !net.supports_conditional_paste() {
+            self.status = "协作宿主版本较旧，请升级后重试".into();
+            return false;
+        }
+        if self
+            .shift_intro
+            .conditional_queue
+            .iter()
+            .any(|q| q.id == id && q.phase == phase)
+        {
+            self.status = "此笔协作编辑已排队，等待宿主确认".into();
+            return true;
+        }
+        if let Err(reason) = self.check_room_tx(net.site, phase, &patch) {
+            self.status = reason;
+            return false;
+        }
+        let coord = self.current_outbox_coord();
+        let offline = self.room_lost || !net.is_live();
+        let state = if offline || !self.shift_intro.conditional_queue.is_empty() {
+            self.status = "编辑已排队，连接恢复后将由宿主核对并提交".into();
+            State::Waiting
+        } else {
+            if let Err(reason) = net.request_room_tx(id, phase, patch.clone()) {
+                self.status = reason;
+                return false;
+            }
+            self.status = "正在等待宿主确认编辑".into();
+            State::Submitted
+        };
+        self.shift_intro.conditional_queue.push_back(QueuedPaste {
+            id,
+            phase,
+            doc: self.doc_uid,
+            clipboard_generation: self.clip_generation,
+            patch,
+            coord,
+            state,
+            badge,
+        });
+        true
+    }
+    pub(crate) fn finish_queued_paste(&mut self, id: u64, phase: CellShiftPhase) {
+        if self
+            .shift_intro
+            .conditional_queue
+            .front()
+            .is_some_and(|q| q.id == id && q.phase == phase)
+        {
+            let pending = self.shift_intro.conditional_queue.pop_front().unwrap();
+            if let RoomTxPatch::ConditionalPaste(p) = &*pending.patch
+                && !p.rich_edit
+                && phase == CellShiftPhase::Forward
+            {
+                self.last_paste = pending.badge;
+                if p.cut
+                    && pending.doc == self.doc_uid
+                    && pending.clipboard_generation == self.clip_generation
+                {
+                    self.clear_internal_clip();
+                }
+            }
+        }
+    }
+    pub(crate) fn reject_queued_paste(&mut self, reason: &str) {
+        if let Some(q) = self.shift_intro.conditional_queue.front_mut()
+            && matches!(q.state, State::Submitted)
+        {
+            q.state = if reason.contains("重连后宿主未确认") {
+                State::Waiting
+            } else {
+                State::Conflict(reason.into())
+            };
+        }
+    }
+    pub(crate) fn poll_queued_paste(&mut self) {
+        let Some(q) = self.shift_intro.conditional_queue.front() else {
+            return;
+        };
+        let Some(net) = &self.net else {
+            if matches!(q.state, State::Submitted) {
+                self.reject_queued_paste("已失去原协作会话，核对宿主状态后可以重试或放弃此笔编辑");
+            }
+            return;
+        };
+        if !matches!(q.state, State::Waiting)
+            || !net.is_live()
+            || self.room_lost
+            || self.in_snapshot
+            || net.pending_structure()
+            || self.deps_pending
+            || (!net.hosting && !self.joined_doc)
+        {
+            return;
+        }
+        let current = self.current_outbox_coord();
+        let history_ok = q.phase == CellShiftPhase::Forward
+            || self
+                .undo
+                .next_room_tx_patch(q.phase == CellShiftPhase::Redo)
+                .is_some_and(|(id, _)| id == q.id);
+        let result = if !history_ok {
+            Err("撤销或重做的历史已变更，请核对原编辑".into())
+        } else if q.doc != self.doc_uid || q.coord != current {
+            Err("共享房间或工作表坐标已变更，请核对排队的编辑".into())
+        } else {
+            self.check_room_tx(net.site, q.phase, &q.patch)
+                .and_then(|()| net.request_room_tx(q.id, q.phase, q.patch.clone()))
+        };
+        let q = self.shift_intro.conditional_queue.front_mut().unwrap();
+        match result {
+            Ok(()) => q.state = State::Submitted,
+            Err(reason) => {
+                self.status = reason.clone();
+                q.state = State::Conflict(reason);
+            }
+        }
+    }
+    pub(crate) fn show_queued_paste(&mut self, ui: &mut egui::Ui) {
+        let Some(q) = self.shift_intro.conditional_queue.front_mut() else {
+            return;
+        };
+        if matches!(q.state, State::Waiting) && ui.small_button("取消排队编辑").clicked() {
+            self.shift_intro.conditional_queue.pop_front();
+            return;
+        }
+        if let State::Conflict(reason) = &q.state {
+            if ui
+                .small_button("重试协作编辑")
+                .on_hover_text(reason)
+                .clicked()
+            {
+                q.state = State::Waiting;
+            }
+            if ui.small_button("放弃此笔编辑").clicked() {
+                self.shift_intro.conditional_queue.pop_front();
+            }
+        }
+    }
+}
