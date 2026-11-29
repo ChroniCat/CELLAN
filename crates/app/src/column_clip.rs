@@ -345,6 +345,9 @@ impl SheetApp {
             self.status = "工作表受保护：目标列含锁定单元格，不能粘贴".into();
             return;
         }
+        let size = (ROWS,last-first+1);
+        let carry_cf = !values_only && self.clip_cf.touches(&self.wb.sheet(si).cf,dest,size,size,|i|i,false,None);
+        if !self.can_paste_rules(carry_cf) { return; }
         let changes = match plan(&self.wb, si, copied, first, last, dest, values_only) {
             Ok(changes) => changes,
             Err(message) => {
@@ -354,7 +357,8 @@ impl SheetApp {
         };
         self.last_paste = None;
         let count = changes.len();
-        if count > 0 {
+        if count > 0 || carry_cf {
+            let before = carry_cf.then(|| self.wb.sheet(si).clone());
             let mut value_keys = Vec::new();
             let sheet = self.wb.sheet_mut(si);
             for delta in &changes {
@@ -371,7 +375,10 @@ impl SheetApp {
             self.tasks.last_edit = Some(std::time::Instant::now());
             self.fast_recalc_cells(&value_keys);
             self.broadcast_sheet_deltas(si, &changes);
-            self.record_deltas("整列粘贴", changes);
+            if let Some(before) = before {
+                self.clip_cf.paste(self.wb.sheet_mut(si),dest,size,size,|i|i,false,None);
+                self.undo.push_cow_batch("整列粘贴",si,&before,self.wb.sheet(si),(si,r,dest));
+            } else { self.record_deltas("整列粘贴", changes); }
         }
         self.status = format!("已粘贴 {} 整列，更新 {count} 个单元格", last - first + 1);
     }

@@ -1029,8 +1029,11 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 2)?,
                 _ => 1,
             };
-            if inst == 0 {
+            if inst == 0 || (!s.is_empty() && inst > 0 && inst as usize > s.chars().count()) {
                 return Err(ErrKind::Value);
+            }
+            if s.is_empty() && name == "TEXTBEFORE" {
+                return Ok(FValue::Text("".into()));
             }
             let match_mode = match args.get(3) {
                 Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 3)?,
@@ -1077,7 +1080,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 }
                 fallback(args)
             } else {
-                let k = (-inst) as usize;
+                let k = inst.unsigned_abs() as usize;
                 if k <= matches.len() {
                     let (start, end) = matches[matches.len() - k];
                     return Ok(FValue::Text(if name == "TEXTBEFORE" {
@@ -1404,7 +1407,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let mut v = first_numbers(args)?;
             let p = check_p(num(args, 1)?)?;
             v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            if p <= 0.0 || p >= 1.0 || v.len() < 2 {
+            if p <= 0.0 || p >= 1.0 || v.is_empty() {
                 return Err(ErrKind::Num);
             }
             let pos = p * (v.len() + 1) as f64 - 1.0;
@@ -1419,7 +1422,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         "QUARTILE.EXC" => r(|| {
             let v = first_numbers(args)?;
             let q = int_arg(args, 1)?;
-            if !(1..=3).contains(&q) {
+            if !(1..=3).contains(&q) || v.is_empty() {
                 return Err(ErrKind::Num);
             }
             let mut sorted = v;
@@ -1639,39 +1642,53 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             Ok(FValue::Array(Arc::new(super::value::Array::new(1, vals.len(), vals))))
         }),
         "AGGREGATE" => r(|| {
+            const FUNCTIONS: [&str; 19] = [
+                "AVERAGE", "COUNT", "COUNTA", "MAX", "MIN", "PRODUCT", "STDEV.S", "STDEV.P",
+                "SUM", "VAR.S", "VAR.P", "MEDIAN", "MODE.SNGL", "LARGE", "SMALL",
+                "PERCENTILE.INC", "QUARTILE.INC", "PERCENTILE.EXC", "QUARTILE.EXC",
+            ];
             let func = int_arg(args, 0)?;
-            let opts = int_arg(args, 1)?;
-            let ignore_errors = matches!(opts, 2 | 3 | 6 | 7);
-            let mut vals: Vec<FValue> = args.iter().skip(2).flat_map(|a| a.slice().iter().cloned()).collect();
-            if ignore_errors {
-                vals.retain(|v| !v.is_error());
+            let option = int_arg(args, 1)?;
+            if !(1..=19).contains(&func) || !(0..=7).contains(&option) || args.len() < 3
+                || (func >= 14 && args.len() != 4)
+            {
+                return Err(ErrKind::Value);
             }
-            let nums: Vec<f64> = vals.iter().filter_map(|v| v.to_number().ok()).collect();
-            let r = match func {
-                1 => {
-                    if nums.is_empty() { return Err(ErrKind::Div0); }
-                    nums.iter().sum::<f64>() / nums.len() as f64
+            let operation = FUNCTIONS[func as usize - 1];
+            let data = if func >= 14 { &args[2..3] } else { &args[2..] };
+            for item in data {
+                match item {
+                    Arg::Val(FValue::Error(e)) => return Err(*e),
+                    Arg::Val(_) if func < 14 => return Err(ErrKind::Value),
+                    _ => {}
                 }
-                2 | 3 => {
-                    let n = if func == 2 { nums.len() } else { vals.iter().filter(|v| **v != FValue::Empty).count() };
-                    n as f64
-                }
-                4 => nums.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
-                5 => nums.iter().cloned().fold(f64::INFINITY, f64::min),
-                6 => nums.iter().product::<f64>(),
-                7 | 8 => super::functions::std_dev(&nums, func == 7)?,
-                9 => nums.iter().sum::<f64>(),
-                10 | 11 => super::functions::std_dev(&nums, func == 10)?.powi(2),
-                12 => {
-                    let mut v = nums.clone();
-                    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                    if v.is_empty() { return Err(ErrKind::Num); }
-                    let m = v.len() / 2;
-                    if v.len() % 2 == 0 { (v[m - 1] + v[m]) / 2.0 } else { v[m] }
-                }
-                _ => return Err(ErrKind::Value),
+            }
+            let cleaned;
+            let data = if matches!(option, 2 | 3 | 6 | 7) {
+                cleaned = data.iter().map(|arg| {
+                    if !arg.slice().iter().any(FValue::is_error) {
+                        return arg.clone();
+                    }
+                    let values: Vec<_> = arg.slice().iter().filter(|v| !v.is_error()).cloned().collect();
+                    Arg::Range { rows: values.len(), cols: 1, values: values.into() }
+                }).collect::<Vec<_>>();
+                cleaned.as_slice()
+            } else {
+                data
             };
-            Ok(FValue::number(r))
+            if func < 14 {
+                return Ok(super::functions::call(operation, data));
+            }
+            // k is an argument to the statistic, never part of the data or error filtering.
+            let k = &args[3];
+            let compute = |k: &FValue| super::functions::call(operation, &[data[0].clone(), Arg::Val(k.clone())]);
+            let (rows, cols) = range_dims(k);
+            if rows * cols <= 1 {
+                Ok(compute(&k.first()))
+            } else {
+                let values = k.slice().iter().map(compute).collect();
+                Ok(FValue::Array(Arc::new(super::value::Array::new(rows, cols, values))))
+            }
         }),
 
         // ============================ 统计补充
@@ -2449,7 +2466,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 let k = (occurrence - 1) as usize;
                 (k < caps_list.len()).then_some(k)
             } else {
-                let k = (-occurrence) as usize;
+                let k = occurrence.unsigned_abs() as usize;
                 (k > 0 && k <= caps_list.len()).then(|| caps_list.len() - k)
             };
             let Some(ti) = target_idx else {

@@ -358,43 +358,40 @@ impl SheetApp {
             self.status = "选区中没有可合并的连续相同单元格".into();
             return;
         }
-        if !self.write_preflight(&keys, "合并相同单元格") {
-            return;
+        let si = self.sheet_idx;
+        let previous = &self.wb.sheet(si).merges;
+        // New runs are sorted by (column, row). Only replaced merges need permission checks
+        // outside the selection, and they must be removed on peers before adding new runs.
+        let removed: Vec<_> = previous.iter().copied().filter(|&(top, left, bottom, right)| {
+            (left.max(c1)..=right.min(c2)).any(|col| {
+                let i = to_merge.partition_point(|m| (m.1, m.2) < (col, top));
+                to_merge.get(i).is_some_and(|m| m.1 == col && m.0 <= bottom)
+            })
+        }).collect();
+        for &rect in to_merge.iter().chain(&removed) {
+            if !self.check_sparse_rect_preflight(si, rect, &[], "合并相同单元格") { return; }
         }
-        let before_merges = self.wb.sheet(self.sheet_idx).merges.clone();
         let txn = self.txn_begin(&keys);
-        {
-            let sh = self.wb.sheet_mut(self.sheet_idx);
-            // New runs are disjoint and sorted by (column, row). Test each old merge once.
-            sh.merges.retain(|&(top, left, bottom, right)| {
-                !(left.max(c1)..=right.min(c2)).any(|col| {
-                    let i = to_merge.partition_point(|m| (m.1, m.2) < (col, top));
-                    to_merge.get(i).is_some_and(|m| m.1 == col && m.0 <= bottom)
-                })
-            });
-            sh.merges.extend_from_slice(&to_merge);
-            for (mr1, mc1, mr2, _) in &to_merge {
-                for rr in (*mr1 + 1)..=*mr2 {
-                    sh.remove(rr, *mc1);
-                }
-            }
-            sh.merges_dirty = true;
+        let merges = sheetcore::undo::MergeEdit::between(si, &removed, &to_merge);
+        let removed_set: std::collections::HashSet<_> = removed.iter().copied().collect();
+        let sh = self.wb.sheet_mut(si);
+        sh.merges.retain(|rect| !removed_set.contains(rect));
+        sh.merges.extend_from_slice(&to_merge);
+        sh.merges_dirty = true;
+        for &(rr, cc) in &keys {
+            sh.remove(rr, cc);
         }
-        let after_merges = self.wb.sheet(self.sheet_idx).merges.clone();
-        let before = self.wb.sheet(self.sheet_idx);
-        let deltas = sheetcore::undo::finish(txn, before);
-        self.undo.push(sheetcore::undo::Action {
-            label: "合并相同单元格".into(),
-            deltas,
-            focus: (self.sheet_idx, r1, c1),
-            merges: sheetcore::undo::MergeEdit::between(self.sheet_idx, &before_merges, &after_merges),
-            snap_before: None,
-            snap_after: None,
-            by_site: 0,
-            pictures: None,
-            shapes: None,
-            refresh_sizes: None,
-        });
+        let deltas = sheetcore::undo::finish(txn, sh);
+        if self.net.is_some() || self.room_lost {
+            let new_set: std::collections::HashSet<_> = to_merge.iter().copied().collect();
+            for &rect in removed.iter().filter(|rect| !new_set.contains(*rect)) {
+                self.queue_or_broadcast_merge(si, rect, false);
+            }
+            for &rect in to_merge.iter().filter(|rect| !removed_set.contains(*rect)) {
+                self.queue_or_broadcast_merge(si, rect, true);
+            }
+        }
+        self.record_deltas_and_merges("合并相同单元格", deltas, merges);
         let touched: Vec<_> = keys.into_iter().map(|(r, c)| (self.sheet_idx, r, c)).collect();
         self.recalc_and_broadcast(&touched);
         self.wb.dirty = true;
@@ -929,13 +926,13 @@ impl SheetApp {
 
     /// 切换浮动「粘贴选项」：0=保留源格式 1=仅值 2=仅公式 3=仅格式 4=转置 5=值和数字格式 6=值和源格式 7=无边框粘贴
     pub(crate) fn reapply_last_paste(&mut self, mode: u8) {
-        let Some(lp) = self.last_paste.take() else {
+        let Some(mut lp) = self.last_paste.take() else {
             return;
         };
-        if lp.sheet_idx != self.sheet_idx || lp.cells.is_empty() {
+        if !lp.is_current(self) || lp.cells.is_empty() {
             return;
         }
-        let si = lp.sheet_idx;
+        let si = lp.target.sheet;
         let (r0, c0, _, _) = lp.rect;
         let orig_h = lp.cells.len();
         let orig_w = lp.cells.iter().map(|r| r.len()).max().unwrap_or(0);
@@ -947,12 +944,49 @@ impl SheetApp {
             self.status = "转置后超出工作表边界".into();
             return;
         }
-        let keys = sheetcore::undo::rect_keys(r0, c0, r0 + h as u32 - 1, c0 + w as u32 - 1);
-        if !self.write_preflight(&keys, "粘贴选项") {
+        let transposed_rows;
+        let dst_rows = if h == orig_h {
+            Some(&lp.original_rows)
+        } else {
+            transposed_rows = crate::clipboard::PasteRows::new(self.wb.sheet(si), r0, h as u32);
+            transposed_rows.as_ref()
+        };
+        let Some(dst_rows) = dst_rows else {
+            self.status = "粘贴选项超出工作表边界".into();
+            self.last_paste = Some(lp);
+            return;
+        };
+        let keys = dst_rows.keys(c0, c0 + w as u32 - 1);
+        let hidden = &self.wb.sheet(si).hidden_rows;
+        if !hidden.is_empty() && (lp.before.iter().any(|(r, _, _, _)| hidden.contains(r))
+            || keys.iter().any(|(r, _)| hidden.contains(r))) {
+            self.status = "粘贴区域的筛选已改变，请重新粘贴".into();
             return;
         }
-        let old_keys: Vec<_> = lp.before.iter().map(|&(r, c, _, _)| (r, c)).collect();
-        if !self.write_preflight(&old_keys, "恢复粘贴区域") { self.last_paste = Some(lp); return; }
+        let mut affected = keys.clone();
+        affected.extend(lp.before.iter().map(|&(r, c, _, _)| (r, c)));
+        affected.sort_unstable();
+        affected.dedup();
+        if !self.write_preflight(&affected, "粘贴选项") {
+            self.last_paste = Some(lp);
+            return;
+        }
+        let wants_cf = matches!(mode, 0 | 3 | 4 | 6 | 7 | 8);
+        let change_cf = lp.cf.as_ref().is_some_and(|rules| {
+            let tile = if mode == 4 { (rules.tile.1,rules.tile.0) } else { rules.tile };
+            rules.original != rules.expected || (wants_cf && rules.source.touches(&rules.original,
+                c0,tile,(h as u32,w as u32),|i|dst_rows.at(i),mode == 4,None))
+        });
+        if !self.can_paste_rules(change_cf) {
+            self.last_paste = Some(lp);
+            return;
+        }
+        if change_cf && lp.cf.as_ref().is_some_and(|r| r.expected.as_ref() != &self.wb.sheet(si).cf) {
+            self.status = "目标条件格式已更改，请重新粘贴".into();
+            return;
+        }
+        let before_sheet = change_cf.then(|| self.wb.sheet(si).clone());
+        let txn = self.txn_begin(&affected);
         // 先恢复粘前原貌
         for (rr, cc, cell, sid) in &lp.before {
             match cell {
@@ -970,8 +1004,6 @@ impl SheetApp {
                 (rr, cc, sh.get(rr, cc).map(|c| c.into_owned()), sh.style_of(rr, cc))
             })
             .collect();
-        let txn = self.txn_begin(&keys);
-        let mut touched = Vec::new();
         for i in 0..h {
             for j in 0..w {
                 let (cell, sid) = if mode == 4 {
@@ -987,7 +1019,7 @@ impl SheetApp {
                         .cloned()
                         .unwrap_or_default()
                 };
-                let rr = r0 + i as u32;
+                let rr = dst_rows.at(i as u32);
                 let cc = c0 + j as u32;
                 match mode {
                     1 => {
@@ -1030,16 +1062,36 @@ impl SheetApp {
                         self.wb.sheet_mut(si).set_style(rr, cc, sid);
                     }
                 }
-                touched.push((si, rr, cc));
             }
         }
-        self.txn_end("更改粘贴方式", txn);
+        let deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
+        let touched: Vec<_> = deltas.iter()
+            .map(|d| (si, d.row, d.col)).collect();
+        if self.net.is_some() || self.room_lost {
+            let styles: Vec<_> = deltas.iter().filter(|d| d.before_style != d.after_style)
+                .map(|d| (si, d.row, d.col)).collect();
+            self.broadcast_cell_styles(&styles);
+        }
+        if let Some(before) = before_sheet && let Some(rules) = &mut lp.cf {
+            let sh = self.wb.sheet_mut(si);
+            sh.cf.clone_from(&rules.original);
+            if wants_cf {
+                let tile = if mode == 4 { (rules.tile.1, rules.tile.0) } else { rules.tile };
+                rules.source.paste(sh,c0,tile,(h as u32,w as u32),|i| dst_rows.at(i),mode == 4,None);
+            }
+            sh.cf_dirty = true;
+            sh.bump_display_style_revision();
+            rules.expected = if wants_cf { std::sync::Arc::new(sh.cf.clone()) } else { rules.original.clone() };
+            self.commit_cow_batch_tx("更改粘贴方式",si,&before,(si,r0,c0),sheetcore::tx::RecalcScope::None,true);
+        } else { self.record_deltas("更改粘贴方式", deltas); }
         self.recalc_and_broadcast(&touched);
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.last_paste = Some(LastPasteState {
-            sheet_idx: si,
-            rect: (r0, c0, r0 + h as u32 - 1, c0 + w as u32 - 1),
+            cf: lp.cf,
+            target: lp.target,
+            rect: (r0, c0, dst_rows.at(h as u32 - 1), c0 + w as u32 - 1),
+            original_rows: lp.original_rows,
             cells: lp.cells,
             mode,
             before: new_before,

@@ -249,7 +249,7 @@ pub(crate) fn compute_chart_layout(rect: Rect, chart: &Chart) -> ChartLayout {
     let has_y2 = chart.has_secondary_axis()
         && matches!(
             chart.kind,
-            ChartKind::Combo | ChartKind::Column | ChartKind::Line | ChartKind::Area
+            ChartKind::Combo | ChartKind::Column | ChartKind::Line | ChartKind::Area | ChartKind::Scatter | ChartKind::Bubble
         );
     let non_axis = matches!(
         chart.kind,
@@ -772,22 +772,6 @@ pub(crate) fn decimate_line_points(
     pts
 }
 
-fn series_effective_kind(s: &Series, chart_kind: ChartKind) -> ChartKind {
-    match s.kind {
-        Some(k) if !matches!(k, ChartKind::Combo) => k,
-        _ => match chart_kind {
-            ChartKind::Combo => {
-                if s.secondary {
-                    ChartKind::Line
-                } else {
-                    ChartKind::Column
-                }
-            }
-            k => k,
-        },
-    }
-}
-
 fn compute_cartesian_scales(chart: &Chart, vis: &[(usize, &Series)]) -> (AxisScale, AxisScale, Vec<f64>) {
     let n = vis
         .iter()
@@ -861,6 +845,28 @@ fn compute_cartesian_scales(chart: &Chart, vis: &[(usize, &Series)]) -> (AxisSca
     (sc1, sc2, totals)
 }
 
+fn paint_secondary_axis(
+    cv: &mut ChartCanvas<'_>, plot: Rect, chart: &Chart, th: &ChartThemeSpec,
+    sc2: &AxisScale, sys: DateSystem,
+) {
+    if chart.has_secondary_axis() {
+        cv.line_segment(
+            [Pos2::new(plot.max.x, plot.min.y), Pos2::new(plot.max.x, plot.max.y)],
+            Stroke::new(1.1, rgb(th.axis_line)),
+        );
+        for &t in &sc2.ticks {
+            let y = plot.max.y - plot.height() * sc2.norm(t);
+            cv.text(
+                Pos2::new(plot.max.x + 5.0, y),
+                Align2::LEFT_CENTER,
+                format_chart_number(t, &chart.y2_axis.num_fmt, sys),
+                FontId::proportional(9.5),
+                rgb(th.muted_fg),
+            );
+        }
+    }
+}
+
 fn paint_cartesian(
     cv: &mut ChartCanvas<'_>,
     plot: Rect,
@@ -897,22 +903,7 @@ fn paint_cartesian(
     paint_category_labels(cv, plot, cats, n, th);
 
     // 次 Y 轴（右侧）
-    if chart.has_secondary_axis() {
-        cv.line_segment(
-            [Pos2::new(plot.max.x, plot.min.y), Pos2::new(plot.max.x, plot.max.y)],
-            Stroke::new(1.1, rgb(th.axis_line)),
-        );
-        for &t in &sc2.ticks {
-            let y = plot.max.y - plot.height() * sc2.norm(t);
-            cv.text(
-                Pos2::new(plot.max.x + 5.0, y),
-                Align2::LEFT_CENTER,
-                format_chart_number(t, &chart.y2_axis.num_fmt, sys),
-                FontId::proportional(9.5),
-                rgb(th.muted_fg),
-            );
-        }
-    }
+    paint_secondary_axis(cv, plot, chart, th, &sc2, sys);
 
     let primary_vals: Vec<f64> = vis
         .iter()
@@ -926,12 +917,13 @@ fn paint_cartesian(
         .collect();
     paint_reference_lines(cv, plot, chart, &sc1, &sc2, &primary_vals, &secondary_vals);
 
+    let xy = scatter_scales(chart, &vis);
     let bar_vis_indices: Vec<usize> = vis
         .iter()
         .enumerate()
         .filter(|(_, (_, s))| {
             matches!(
-                series_effective_kind(s, chart.kind),
+                s.effective_kind(chart.kind),
                 ChartKind::Column | ChartKind::ColumnStacked | ChartKind::ColumnStacked100
             )
         })
@@ -949,12 +941,18 @@ fn paint_cartesian(
     // 先画柱形与面积，再画折线（避免柱形遮挡折线）
     for pass in 0..2 {
         for (vis_i, &(si, s)) in vis.iter().enumerate() {
-            let skind = series_effective_kind(s, chart.kind);
-            let is_line_pass = matches!(skind, ChartKind::Line | ChartKind::LineStacked);
+            let skind = s.effective_kind(chart.kind);
+            let is_line_pass = matches!(skind, ChartKind::Line | ChartKind::LineStacked | ChartKind::Scatter | ChartKind::Bubble);
             if (pass == 0 && is_line_pass) || (pass == 1 && !is_line_pass) {
                 continue;
             }
             let sc = if s.secondary { &sc2 } else { &sc1 };
+            if matches!(skind, ChartKind::Scatter | ChartKind::Bubble) {
+                if let Some((xsc, _, _, smax)) = &xy {
+                    paint_xy_series(cv, plot, chart, si, s, xsc, sc, *smax, skind == ChartKind::Bubble);
+                }
+                continue;
+            }
             let col = series_color(chart, si);
             let y_of = |v: f64| plot.max.y - plot.height() * sc.norm(v);
             let zero_y = plot.max.y - plot.height() * sc.zero_norm();
@@ -1237,7 +1235,7 @@ fn paint_cartesian(
                         }
                         let last = tpts[tpts.len() - 1];
                         let anchor_p = Pos2::new(
-                            last.x.clamp(plot.min.x + 80.0, plot.max.x - 4.0),
+                            last.x.clamp((plot.min.x + 80.0).min(plot.max.x - 4.0), plot.max.x - 4.0),
                             (last.y - 6.0).clamp(plot.min.y + 12.0, plot.max.y - 6.0),
                         );
                         cv.text(anchor_p, Align2::RIGHT_BOTTOM, txt, FontId::proportional(9.5), tcol);
@@ -1723,6 +1721,37 @@ fn paint_box_whisker(
     }
 }
 
+fn xy_points(series: &Series) -> impl Iterator<Item = (usize, f64, f64)> + '_ {
+    let has_x = series.xv.len() == series.vals.len();
+    series.vals.iter().enumerate().filter_map(move |(i, &y)| {
+        let x = if has_x { series.xv[i] } else { (i + 1) as f64 };
+        (x.is_finite() && y.is_finite()).then_some((i, x, y))
+    })
+}
+
+fn scatter_scales(chart: &Chart, vis: &[(usize, &Series)]) -> Option<(AxisScale, AxisScale, AxisScale, f64)> {
+    let (mut xmin, mut xmax) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut ybounds = [(f64::INFINITY, f64::NEG_INFINITY); 2];
+    let mut smax = 1.0_f64;
+    for &(_, s) in vis {
+        if !matches!(s.effective_kind(chart.kind), ChartKind::Scatter | ChartKind::Bubble) { continue; }
+        let bounds = &mut ybounds[usize::from(s.secondary)];
+        for (_, x, y) in xy_points(s) {
+            xmin = xmin.min(x);
+            xmax = xmax.max(x);
+            bounds.0 = bounds.0.min(y);
+            bounds.1 = bounds.1.max(y);
+        }
+        for &size in &s.sizes { if size.is_finite() { smax = smax.max(size); } }
+    }
+    xmin.is_finite().then(|| (
+        compute_axis_scale(xmin, xmax, &chart.effective_x_axis(), false, 5),
+        compute_axis_scale(ybounds[0].0, ybounds[0].1, &chart.effective_y_axis(), false, 5),
+        compute_axis_scale(ybounds[1].0, ybounds[1].1, &chart.y2_axis, false, 5),
+        smax,
+    ))
+}
+
 fn paint_scatter_bubble(
     cv: &mut ChartCanvas<'_>,
     plot: Rect,
@@ -1736,36 +1765,10 @@ fn paint_scatter_bubble(
         .enumerate()
         .filter(|(_, s)| !s.hidden)
         .collect();
-    let mut xmin = f64::INFINITY;
-    let mut xmax = f64::NEG_INFINITY;
-    let mut ymin = f64::INFINITY;
-    let mut ymax = f64::NEG_INFINITY;
-    let mut smax = 1.0f64;
-    for (_, s) in &vis {
-        let has_x = s.xv.len() == s.vals.len() && !s.xv.is_empty();
-        for (i, &y) in s.vals.iter().enumerate() {
-            let x = if has_x { s.xv[i] } else { (i + 1) as f64 };
-            if x.is_finite() && y.is_finite() {
-                xmin = xmin.min(x);
-                xmax = xmax.max(x);
-                ymin = ymin.min(y);
-                ymax = ymax.max(y);
-            }
-        }
-        for &sz in &s.sizes {
-            if sz.is_finite() && sz > 0.0 {
-                smax = smax.max(sz);
-            }
-        }
-    }
-    if !xmin.is_finite() || !ymin.is_finite() {
-        return;
-    }
+    let Some((xsc, ysc, y2sc, smax)) = scatter_scales(chart, &vis) else { return; };
     let x_ax = chart.effective_x_axis();
-    let y_ax = chart.effective_y_axis();
-    let xsc = compute_axis_scale(xmin, xmax, &x_ax, false, 5);
-    let ysc = compute_axis_scale(ymin, ymax, &y_ax, false, 5);
-    paint_plot_frame_and_y_grid(cv, plot, chart, th, &ysc, &y_ax, sys);
+    paint_plot_frame_and_y_grid(cv, plot, chart, th, &ysc, &chart.effective_y_axis(), sys);
+    paint_secondary_axis(cv, plot, chart, th, &y2sc, sys);
     for &tx in &xsc.ticks {
         let x = plot.min.x + plot.width() * xsc.norm(tx);
         if x_ax.show_major_grid {
@@ -1785,79 +1788,81 @@ fn paint_scatter_bubble(
         );
     }
 
-    let is_bubble = chart.kind == ChartKind::Bubble;
     for &(si, s) in &vis {
-        let rgb_c = series_rgb(chart, si);
-        let col = rgb(rgb_c);
-        let has_x = s.xv.len() == s.vals.len() && !s.xv.is_empty();
-        let mut raw_xy = Vec::new();
-        for (i, &y) in s.vals.iter().enumerate() {
-            let x = if has_x { s.xv[i] } else { (i + 1) as f64 };
-            if !x.is_finite() || !y.is_finite() {
-                continue;
-            }
-            raw_xy.push((x, y));
-            let px = plot.min.x + plot.width() * xsc.norm(x);
-            let py = plot.max.y - plot.height() * ysc.norm(y);
-            if is_bubble {
-                let sz = s.sizes.get(i).copied().unwrap_or(10.0).max(0.1);
-                let r = (4.5 + 22.0 * (sz / smax).sqrt() as f32).clamp(4.0, 26.0);
-                cv.circle_filled(Pos2::new(px, py), r, rgba(rgb_c, 130));
-                cv.circle_stroke(Pos2::new(px, py), r, Stroke::new(1.4, col));
-            } else {
-                cv.marker(
-                    Pos2::new(px, py),
-                    3.8,
-                    if s.marker == MarkerStyle::Auto {
-                        MarkerStyle::Circle
-                    } else {
-                        s.marker
-                    },
-                    col,
-                    col,
-                );
-            }
+        let yscale = if s.secondary { &y2sc } else { &ysc };
+        paint_xy_series(cv, plot, chart, si, s, &xsc, yscale, smax, chart.kind == ChartKind::Bubble);
+    }
+}
+
+fn paint_xy_series(
+    cv: &mut ChartCanvas<'_>, plot: Rect, chart: &Chart, si: usize, s: &Series,
+    xsc: &AxisScale, ysc: &AxisScale, smax: f64, is_bubble: bool,
+) {
+    let rgb_c = series_rgb(chart, si);
+    let col = rgb(rgb_c);
+    let mut raw_xy = Vec::new();
+    for (i, x, y) in xy_points(s) {
+        raw_xy.push((x, y));
+        let px = plot.min.x + plot.width() * xsc.norm(x);
+        let py = plot.max.y - plot.height() * ysc.norm(y);
+        if is_bubble {
+            let sz = s.sizes.get(i).copied().unwrap_or(10.0).max(0.1);
+            let r = (4.5 + 22.0 * (sz / smax).sqrt() as f32).clamp(4.0, 26.0);
+            cv.circle_filled(Pos2::new(px, py), r, rgba(rgb_c, 130));
+            cv.circle_stroke(Pos2::new(px, py), r, Stroke::new(1.4, col));
+        } else {
+            cv.marker(
+                Pos2::new(px, py),
+                3.8,
+                if s.marker == MarkerStyle::Auto {
+                    MarkerStyle::Circle
+                } else {
+                    s.marker
+                },
+                col,
+                col,
+            );
         }
-        for tl in &s.trendlines {
-            if let Some(comp) = compute_trendline(&raw_xy, tl) {
-                let tcol = tl.color.map(rgb).unwrap_or(col);
-                let tpts: Vec<Pos2> = comp
-                    .points
-                    .iter()
-                    .map(|&(tx, ty)| {
-                        Pos2::new(
-                            plot.min.x + plot.width() * xsc.norm(tx),
-                            plot.max.y - plot.height() * ysc.norm(ty),
-                        )
-                    })
-                    .collect();
-                cv.dashed_polyline(&tpts, Stroke::new(1.7, tcol), tl.dash);
-                if (tl.show_equation || tl.show_r2) && !tpts.is_empty() {
-                    let mut txt = if tl.show_equation {
-                        comp.equation.clone()
-                    } else {
-                        String::new()
-                    };
-                    if tl.show_r2
-                        && let Some(r2) = comp.r_squared
-                    {
-                        if !txt.is_empty() {
-                            txt.push_str("  ");
-                        }
-                        txt.push_str(&format!("R²={r2:.3}"));
+    }
+    for tl in &s.trendlines {
+        if let Some(comp) = compute_trendline(&raw_xy, tl) {
+            let tcol = tl.color.map(rgb).unwrap_or(col);
+            let tpts: Vec<Pos2> = comp
+                .points
+                .iter()
+                .map(|&(tx, ty)| {
+                    Pos2::new(
+                        plot.min.x + plot.width() * xsc.norm(tx),
+                        plot.max.y - plot.height() * ysc.norm(ty),
+                    )
+                })
+                .collect();
+            cv.dashed_polyline(&tpts, Stroke::new(1.7, tcol), tl.dash);
+            if (tl.show_equation || tl.show_r2) && !tpts.is_empty() {
+                let mut txt = if tl.show_equation {
+                    comp.equation.clone()
+                } else {
+                    String::new()
+                };
+                if tl.show_r2
+                    && let Some(r2) = comp.r_squared
+                {
+                    if !txt.is_empty() {
+                        txt.push_str("  ");
                     }
-                    let last = tpts[tpts.len() - 1];
-                    cv.text(
-                        Pos2::new(
-                            last.x.clamp(plot.min.x + 80.0, plot.max.x - 4.0),
-                            (last.y - 6.0).clamp(plot.min.y + 12.0, plot.max.y - 6.0),
-                        ),
-                        Align2::RIGHT_BOTTOM,
-                        txt,
-                        FontId::proportional(9.5),
-                        tcol,
-                    );
+                    txt.push_str(&format!("R²={r2:.3}"));
                 }
+                let last = tpts[tpts.len() - 1];
+                cv.text(
+                    Pos2::new(
+                        last.x.clamp((plot.min.x + 80.0).min(plot.max.x - 4.0), plot.max.x - 4.0),
+                        (last.y - 6.0).clamp(plot.min.y + 12.0, plot.max.y - 6.0),
+                    ),
+                    Align2::RIGHT_BOTTOM,
+                    txt,
+                    FontId::proportional(9.5),
+                    tcol,
+                );
             }
         }
     }
@@ -2302,7 +2307,44 @@ fn paint_hover_tooltip(
     let mut header = String::new();
     let mut rows: Vec<(Option<Color32>, String)> = Vec::new();
 
+    if let Some((xsc, mut primary, mut secondary, _)) = scatter_scales(chart, &vis) {
+        if chart.kind == ChartKind::Combo {
+            (primary, secondary, _) = compute_cartesian_scales(chart, &vis);
+        }
+        let mut best: Option<(f32, usize, usize, Pos2, f64, f64, Option<f64>)> = None;
+        for &(si, s) in &vis {
+            if !matches!(s.effective_kind(chart.kind), ChartKind::Scatter | ChartKind::Bubble) { continue; }
+            let ysc = if s.secondary { &secondary } else { &primary };
+            for (i, x, y) in xy_points(s) {
+                let pos = Pos2::new(
+                    plot.min.x + plot.width() * xsc.norm(x),
+                    plot.max.y - plot.height() * ysc.norm(y),
+                );
+                let dist = pos.distance(pp);
+                if dist <= 26.0 && best.is_none_or(|b| dist < b.0) {
+                    best = Some((dist, si, i, pos, x, y, s.sizes.get(i).copied()));
+                }
+            }
+        }
+        if let Some((_, si, _, pos, x, y, sz)) = best {
+            let c = series_color(chart, si);
+            painter.circle_stroke(pos, 7.0, Stroke::new(2.0, c));
+            header = chart.series[si].name.clone();
+            let mut line = format!(
+                "X={}  Y={}",
+                format_chart_number(x, &chart.effective_x_axis().num_fmt, sys),
+                format_chart_number(y, if chart.series[si].secondary { &chart.y2_axis.num_fmt } else { &fmt }, sys)
+            );
+            if chart.series[si].effective_kind(chart.kind) == ChartKind::Bubble
+                && let Some(sv) = sz
+            {
+                line.push_str(&format!("  体量={}", format_chart_number(sv, "", sys)));
+            }
+            rows.push((Some(c), line));
+        }
+    }
     match chart.kind {
+        _ if !rows.is_empty() => {},
         ChartKind::Pie | ChartKind::Doughnut => {
             let s = vis[0].1;
             let total: f64 = s.vals.iter().copied().filter(|v| v.is_finite() && *v > 0.0).sum();
@@ -2440,63 +2482,7 @@ fn paint_hover_tooltip(
                 rows.push((None, format!("Q1/下须: {} / {}  (离群 {})", format_chart_number(b.q1, &fmt, sys), format_chart_number(b.whisker_lo, &fmt, sys), b.outliers.len())));
             }
         }
-        ChartKind::Scatter | ChartKind::Bubble => {
-            // 找最近数据点
-            let mut xmin = f64::INFINITY;
-            let mut xmax = f64::NEG_INFINITY;
-            let mut ymin = f64::INFINITY;
-            let mut ymax = f64::NEG_INFINITY;
-            for (_, s) in &vis {
-                let has_x = s.xv.len() == s.vals.len() && !s.xv.is_empty();
-                for (i, &y) in s.vals.iter().enumerate() {
-                    let x = if has_x { s.xv[i] } else { (i + 1) as f64 };
-                    if x.is_finite() && y.is_finite() {
-                        xmin = xmin.min(x);
-                        xmax = xmax.max(x);
-                        ymin = ymin.min(y);
-                        ymax = ymax.max(y);
-                    }
-                }
-            }
-            if xmin.is_finite() && ymin.is_finite() {
-                let xsc = compute_axis_scale(xmin, xmax, &chart.effective_x_axis(), false, 5);
-                let ysc = compute_axis_scale(ymin, ymax, &chart.effective_y_axis(), false, 5);
-                let mut best: Option<(f32, usize, usize, Pos2, f64, f64, Option<f64>)> = None;
-                for &(si, s) in &vis {
-                    let has_x = s.xv.len() == s.vals.len() && !s.xv.is_empty();
-                    for (i, &y) in s.vals.iter().enumerate() {
-                        let x = if has_x { s.xv[i] } else { (i + 1) as f64 };
-                        if !x.is_finite() || !y.is_finite() {
-                            continue;
-                        }
-                        let pos = Pos2::new(
-                            plot.min.x + plot.width() * xsc.norm(x),
-                            plot.max.y - plot.height() * ysc.norm(y),
-                        );
-                        let dist = pos.distance(pp);
-                        if dist <= 26.0 && best.is_none_or(|b| dist < b.0) {
-                            best = Some((dist, si, i, pos, x, y, s.sizes.get(i).copied()));
-                        }
-                    }
-                }
-                if let Some((_, si, _, pos, x, y, sz)) = best {
-                    let c = series_color(chart, si);
-                    painter.circle_stroke(pos, 7.0, Stroke::new(2.0, c));
-                    header = chart.series[si].name.clone();
-                    let mut line = format!(
-                        "X={}  Y={}",
-                        format_chart_number(x, &chart.effective_x_axis().num_fmt, sys),
-                        format_chart_number(y, &fmt, sys)
-                    );
-                    if chart.kind == ChartKind::Bubble
-                        && let Some(sv) = sz
-                    {
-                        line.push_str(&format!("  体量={}", format_chart_number(sv, "", sys)));
-                    }
-                    rows.push((Some(c), line));
-                }
-            }
-        }
+        ChartKind::Scatter | ChartKind::Bubble => {}
         ChartKind::Radar => {}
         _ => {
             let n = vis
@@ -2530,7 +2516,8 @@ fn paint_hover_tooltip(
                 ));
                 let (sc1, sc2, _) = compute_cartesian_scales(chart, &vis);
                 for &(si, s) in &vis {
-                    if let Some(&v) = s.vals.get(i)
+                    if !matches!(s.effective_kind(chart.kind), ChartKind::Scatter | ChartKind::Bubble)
+                        && let Some(&v) = s.vals.get(i)
                         && v.is_finite()
                         && !chart.kind.is_stacked()
                     {
@@ -2554,7 +2541,9 @@ fn paint_hover_tooltip(
                 .filter(|(_, s)| !s.secondary)
                 .filter_map(|(_, s)| s.vals.get(idx).copied().filter(|v| v.is_finite()))
                 .sum();
-            for &(si, s) in vis.iter().take(6) {
+            for &(si, s) in vis.iter().filter(|(_, s)| !matches!(
+                s.effective_kind(chart.kind), ChartKind::Scatter | ChartKind::Bubble
+            )).take(6) {
                 let Some(&v) = s.vals.get(idx) else { continue };
                 if !v.is_finite() {
                     continue;
@@ -2651,5 +2640,39 @@ mod tests {
         assert!(pts.len() <= 300 * 4);
         assert!(pts.iter().any(|p| (p.y - plot.min.y).abs() < 0.01));
         assert!(pts.iter().any(|p| (p.y - plot.max.y).abs() < 0.01));
+    }
+
+    #[test]
+    fn combo_scatter_uses_numeric_x_and_its_own_y_axis() {
+        let _env = crate::test_env::TestEnv::new("combo-xy-axis");
+        let color = [170, 14, 140];
+        let chart = Chart {
+            kind: ChartKind::Combo,
+            legend: false,
+            series: vec![
+                Series {
+                    kind: Some(ChartKind::Scatter), secondary: true, color: Some(color),
+                    marker: MarkerStyle::Circle, xv: vec![0., 1., 10.], vals: vec![0., 50., 100.],
+                    ..Default::default()
+                },
+                Series { kind: Some(ChartKind::Column), vals: vec![1., 2., 3.], ..Default::default() },
+            ],
+            y2_axis: AxisConfig { min: Some(0.), max: Some(200.), ..Default::default() },
+            ..Default::default()
+        };
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(500., 320.));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let points: Vec<_> = build_chart_shapes(&painter, rect, &chart).into_iter().filter_map(|s| match s {
+                egui::Shape::Circle(p) if p.fill == rgb(color) => Some(p.center),
+                _ => None,
+            }).collect();
+            assert_eq!(points.len(), 3);
+            let ratio = (points[1].x - points[0].x) / (points[2].x - points[0].x);
+            assert!((ratio - 0.1).abs() < 1e-3);
+            let plot = compute_chart_layout(rect, &chart).plot;
+            assert!((points[2].y - plot.center().y).abs() < 1.);
+        });
     }
 }

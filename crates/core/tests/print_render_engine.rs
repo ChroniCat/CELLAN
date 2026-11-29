@@ -422,6 +422,46 @@ fn all_13_border_styles_diagonals_and_rich_decorations_icons_sparklines() {
 }
 
 #[test]
+fn rotated_and_vertical_runs_print_their_decorations_and_unsorted_sparklines() {
+    let mut wb = Workbook::new_blank();
+    let sh = &mut wb.sheets[0];
+    sh.page.print_area = Some((0, 0, 4, 3));
+    for r in 0..3 {
+        sh.set(r, 0, Cell { value: Value::Number((r + 1) as f64), formula: None });
+        sh.rows.set(r, 90.0);
+    }
+    let rotated = [53, 39, 120];
+    let vertical = [15, 91, 42];
+    for (r, color) in [(0, rotated), (1, vertical)] {
+        let st = CellStyle {
+            rotation: if r == 0 { 45 } else { 0 },
+            vertical_text: r == 1,
+            ..Default::default()
+        };
+        push_style(&mut wb, 0, r, 1, st);
+        let sh = &mut wb.sheets[0];
+        sh.set(r, 1, Cell { value: Value::Text("AB".into()), formula: None });
+        sh.rich.insert((r, 1), vec![RichRun {
+            italic: true, underline: true, color: Some(color), ..RichRun::plain("AB")
+        }]);
+    }
+    for (r, c, color) in [(2, 3, [103, 57, 11]), (3, 2, [111, 12, 81])] {
+        wb.sheets[0].sparklines.push(Sparkline {
+            r, c, color, rect: (0, 0, 2, 0), kind: SparkKind::Line, ..Default::default()
+        });
+    }
+    let layout = paginate(&wb.sheets[0], &wb.sheets[0].page);
+    let out = page_ops_with(&wb, 0, &layout, 0, None);
+    assert!(out.texts.iter().any(|t| t.text == "AB" && t.rotation == 45.0 && t.italic && t.color == rotated));
+    assert!(out.lines.iter().any(|&(x0, y0, x1, y1, _, c)| c == rotated && x1 > x0 && y1 > y0));
+    assert_eq!(out.texts.iter().filter(|t| t.color == vertical && t.italic).count(), 2);
+    assert_eq!(out.lines.iter().filter(|line| line.5 == vertical).count(), 2);
+    for color in [[103, 57, 11], [111, 12, 81]] {
+        assert!(out.stroke_polys.iter().any(|path| path.color == color));
+    }
+}
+
+#[test]
 fn bw_draft_errors_comments_and_watermarks() {
     let mut wb = Workbook::new_blank();
     push_style(

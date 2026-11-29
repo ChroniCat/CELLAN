@@ -301,3 +301,22 @@ fn cf_meta_edit_undo_redo_roundtrip() {
     assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
     assert_eq!(wb.sheet(0).cf.blocks.len(), 1);
 }
+
+#[test]
+fn cell_is_can_reference_cells_above_and_left_of_a_multi_area_anchor() {
+    let mut sh = Sheet::new("CF");
+    sh.set(1, 0, num_cell(7.0));
+    sh.set(1, 1, num_cell(3.0));
+    sh.set(2, 3, num_cell(9.0));
+    sh.cf.dxfs.push(Dxf { bold: true, ..Default::default() });
+    sh.cf.blocks.push(CfBlock {
+        ranges: vec![(2, 2, 2, 2), (1, 0, 1, 0)],
+        rules: vec![CfRule {
+            kind: CfKind::CellIs { op: CfOp::Greater, a: "D3".into(), b: String::new(), dxf: 0 },
+            priority: 1,
+            stop: true,
+        }],
+    });
+    let stats = CfStats::default();
+    assert!(overlay_at_with_eval(&sh.cf, &stats, &sh, 1, 0, |_, _, _| None).bold);
+}

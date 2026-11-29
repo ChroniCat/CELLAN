@@ -145,6 +145,9 @@ pub struct CellStyle {
     /// 双下划线（underline 打开时生效）
     #[serde(default)]
     pub double_underline: bool,
+    /// Accounting underlines span the cell's content width, independently of text length.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accounting_underline: bool,
     /// 竖排文字（OOXML textRotation=255，字符正立纵向排列）
     #[serde(default)]
     pub vertical_text: bool,
@@ -201,6 +204,7 @@ impl Default for CellStyle {
             italic: false,
             underline: false,
             double_underline: false,
+            accounting_underline: false,
             vertical_text: false,
             strikethrough: false,
             vert_align: 0,
@@ -281,6 +285,7 @@ fn hash_of(s: &CellStyle) -> u64 {
     s.italic.hash(&mut h);
     s.underline.hash(&mut h);
         s.double_underline.hash(&mut h);
+    if s.accounting_underline { s.accounting_underline.hash(&mut h); }
         s.vertical_text.hash(&mut h);
     s.strikethrough.hash(&mut h);
     s.vert_align.hash(&mut h);

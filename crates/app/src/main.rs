@@ -398,6 +398,7 @@ struct FmtState {
     italic: bool,
     underline: bool,
     double_underline: bool,
+    accounting_underline: bool,
     vertical_text: bool,
     strikethrough: bool,
     rotation: i16,
@@ -426,6 +427,7 @@ struct FmtMixed {
     italic: bool,
     underline: bool,
     double_underline: bool,
+    accounting_underline: bool,
     vertical_text: bool,
     strikethrough: bool,
     rotation: bool,
@@ -451,6 +453,7 @@ struct FmtTouched {
     italic: bool,
     underline: bool,
     double_underline: bool,
+    accounting_underline: bool,
     vertical_text: bool,
     strikethrough: bool,
     rotation: bool,
@@ -1236,6 +1239,7 @@ struct SheetApp {
     clip_notes: Vec<(u32, u32, sheetcore::notes::Note)>,
     clip_threads: Vec<(u32, u32, sheetcore::notes::ThreadedComment)>,
     clip_notes_captured: bool,
+    clip_cf: clipboard::CopiedRules,
     eager_cut_source: Option<Box<office_clipboard::delayed::Range>>,
     /// 右侧批注管理侧边栏与财务常用语模板状态
     comments_panel: comments_panel::CommentsPanelState,
@@ -2562,6 +2566,7 @@ impl SheetApp {
             clip_notes: Vec::new(),
             clip_threads: Vec::new(),
             clip_notes_captured: false,
+            clip_cf: Default::default(),
             eager_cut_source: None,
             comments_panel: comments_panel::CommentsPanelState::default(),
             link_dlg: None,
@@ -12939,6 +12944,11 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                 ),
             };
         }
+        let changes_cf = self.undo.next_changes_conditional_formats(redo);
+        if changes_cf && (self.net.is_some() || self.room_lost) {
+            self.status = "当前协作协议不能同步条件格式，请退出共享后再撤销或重做".into();
+            return false;
+        }
         let moves_references = self.undo.next_moves_references(redo);
         if moves_references && self.net.is_some() {
             self.status = "当前协作协议不能同步名称或图表引用，请断开协作后再撤销或重做剪切".into();
@@ -12980,7 +12990,9 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             self.undo.undo_workbook(&mut self.wb, guard)
         };
         let Some(applied) = applied else {
-            self.status = if moves_references {
+            self.status = if changes_cf {
+                "粘贴涉及的单元格或条件格式已变更，已保留历史记录".into()
+            } else if moves_references {
                 "剪切涉及的单元格、名称或图表引用已变更，已保留历史记录".into()
             } else if structural {
                 format!("无法{}结构操作：工作表或相关引用已变更，已保留当前内容和历史记录",
@@ -13299,6 +13311,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             italic: st.italic,
             underline: st.underline,
             double_underline: st.double_underline,
+            accounting_underline: st.accounting_underline,
             vertical_text: st.vertical_text,
             strikethrough: st.strikethrough,
             rotation: st.rotation,
@@ -13383,6 +13396,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                 m.bold |= s.bold != first.bold;
                 m.italic |= s.italic != first.italic;
                 m.underline |= s.underline != first.underline;
+                m.accounting_underline |= s.accounting_underline != first.accounting_underline;
                 m.double_underline |= s.double_underline != first.double_underline;
                 m.vertical_text |= s.vertical_text != first.vertical_text;
                 m.strikethrough |= s.strikethrough != first.strikethrough;
@@ -13431,6 +13445,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         let want_bold = st.bold != orig.bold || touched.bold;
         let want_italic = st.italic != orig.italic || touched.italic;
         let want_underline = st.underline != orig.underline || touched.underline;
+        let want_accounting_u = st.accounting_underline != orig.accounting_underline || touched.accounting_underline;
         let want_double_u = st.double_underline != orig.double_underline || touched.double_underline;
         let want_vertical = st.vertical_text != orig.vertical_text || touched.vertical_text;
         let want_strike = st.strikethrough != orig.strikethrough || touched.strikethrough;
@@ -13455,6 +13470,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             || want_bold
             || want_italic
             || want_underline
+            || want_accounting_u
             || want_double_u
             || want_vertical
             || want_strike
@@ -13548,6 +13564,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                 if want_bold { s.bold = st.bold; }
                 if want_italic { s.italic = st.italic; }
                 if want_underline { s.underline = st.underline; }
+                if want_accounting_u { s.accounting_underline = st.accounting_underline; }
                 if want_double_u { s.double_underline = st.double_underline; }
                 if want_vertical { s.vertical_text = st.vertical_text; }
                 if want_strike { s.strikethrough = st.strikethrough; }
@@ -28806,12 +28823,7 @@ fn clear_selection(&mut self) {
                 for (si, side) in b.sides.iter().enumerate() {
                     let Some((style, color)) = side else { continue };
                     let col = Color32::from_rgb(color[0], color[1], color[2]);
-                    let w = match style.as_str() {
-                        "medium" | "mediumDashed" | "mediumDashDot" | "mediumDashDotDot" => 2.0,
-                        "thick" => 3.0,
-                        "double" => 1.5,
-                        _ => 1.0,
-                    };
+                    let kind = sheetcore::style::Border::from_ooxml_name(style);
                     let rr = rect.shrink(0.5);
                     let (a, z) = match si {
                         0 => (rr.left_top(), rr.left_bottom()),
@@ -28819,7 +28831,7 @@ fn clear_selection(&mut self) {
                         2 => (rr.left_top(), rr.right_top()),
                         _ => (rr.left_bottom(), rr.right_bottom()),
                     };
-                    painter.line_segment([a, z], Stroke::new(w, col));
+                    border_lines::paint(painter, a, z, kind, col, 1.0);
                     if dumping {
                         dump.push(format!("cf-border ({},{}) side={} style={} rgb={:?}", r, c, si, style, color));
                     }
@@ -28916,6 +28928,7 @@ fn clear_selection(&mut self) {
                 // 条件格式里指定的字体优先，其次单元格样式；未知字体回退默认
                 let font_name = ov.and_then(|o| o.font.as_deref()).unwrap_or(st.font.as_str());
                 let bold = st.bold || cf_bold || table_header;
+                let italic = st.italic || ov.is_some_and(|o| o.italic);
                 // 样式里的 size 是磅值（Excel 的 11 磅 ≈ 14.7px），画到屏幕上要换算
                 let fs = (st.size * 4.0 / 3.0 * self.paint_scale * self.zoom).max(5.0);
                 let (family, fs_bold, _synth_bold) = if bold {
@@ -28942,6 +28955,11 @@ fn clear_selection(&mut self) {
                 } else {
                     Color32::from_rgb(base_color[0], base_color[1], base_color[2])
                 };
+                if st.underline && st.accounting_underline {
+                    for line in accounting_underlines(rect, st.double_underline, color) {
+                        painter.add(line);
+                    }
+                }
                 let align = cell_text_align(st.halign, &cell.value);
                 let pane_clip = if dumping { Rect::EVERYTHING } else { painter.clip_rect() };
                 let icon_shift = if ov.and_then(|o| o.icon.as_ref()).is_some() {
@@ -28991,7 +29009,8 @@ fn clear_selection(&mut self) {
                 }
                 // 多行/自动换行要按单元格宽度排版并裁到格子里，
                 // 否则长地址会溢出到右边的发票号上（Excel 会裁掉）。
-                let multiline = st.wrap || txt.contains("\n");
+                let is_num_display = matches!(cell.value, Value::Number(_)) && !showing_formula;
+                let multiline = (st.wrap && !is_num_display) || txt.contains('\n');
                 if dumping {
                     dump.push(format!("branch ({},{}) ml={} wrap={}", r, c, multiline, st.wrap));
                 }
@@ -29031,7 +29050,10 @@ fn clear_selection(&mut self) {
                     let galleys: Vec<_> = runs
                         .iter()
                         .zip(fonts.iter())
-                        .map(|(run, (f, c))| painter.layout_no_wrap(run.text.clone(), f.clone(), *c))
+                        .map(|(run, (f, c))| Self::layout_cell_galley(
+                            painter, run.text.clone(), f.clone(), *c, run.italic || italic,
+                            run.vert_align, None, egui::Align::Min,
+                        ))
                         .collect();
                     let total: f32 = galleys.iter().map(|g| g.size().x).sum();
                     let mut x = match align {
@@ -29064,7 +29086,7 @@ fn clear_selection(&mut self) {
                         };
 
                         clipped.galley(egui::pos2(x, y), g.clone(), *c);
-                        if st.underline {
+                        if st.underline && !st.accounting_underline {
                             let uy = y + gh - 1.0;
                             clipped.line_segment(
                                 [egui::pos2(x, uy), egui::pos2(x + w, uy)],
@@ -29082,7 +29104,10 @@ fn clear_selection(&mut self) {
                     }
                 } else if multiline && !st.vertical_text {
                     let max_w = (rect.width() - 12.0).max(8.0);
-                    let galley = painter.layout(txt.clone(), font.clone(), color, max_w);
+                    let galley = Self::layout_cell_galley(
+                        painter, txt.clone(), font.clone(), color, italic, st.vert_align,
+                        Some(max_w), egui::Align::Min,
+                    );
                     let h = galley.size().y;
                     let top = if st.valign == 1 {
                         rect.min.y + 3.0
@@ -29103,7 +29128,7 @@ fn clear_selection(&mut self) {
                     let uw = galley.size().x;
                     let uh = galley.size().y;
                     clipped.galley(egui::pos2(x, top), galley.clone(), color);
-                    if st.underline {
+                    if st.underline && !st.accounting_underline {
                         let uy = top + uh - 1.0;
                         clipped.line_segment(
                             [egui::pos2(x, uy), egui::pos2(x + uw, uy)],
@@ -29127,24 +29152,24 @@ fn clear_selection(&mut self) {
                 } else {
                     // 缩小字体填充（shrink_to_fit）与窄列数值 ### 提示
                     let mut eff_font = font.clone();
-                    let mut g = painter.layout_no_wrap(txt.clone(), eff_font.clone(), color);
-                    let is_num_display = matches!(cell.value, Value::Number(_)) && !showing_formula;
+                    let layout = |text, font| Self::layout_cell_galley(
+                        painter, text, font, color, italic, st.vert_align, None, egui::Align::Min,
+                    );
+                    let mut g = layout(txt.clone(), eff_font.clone());
                     if st.shrink_to_fit && !st.vertical_text && st.rotation == 0 && rect.width() > 8.0 {
                         let avail_w = (rect.width() - 8.0).max(4.0);
                         if g.size().x > avail_w && g.size().x > 1.0 {
                             eff_font.size = (eff_font.size * avail_w / g.size().x).max(5.0);
-                            g = painter.layout_no_wrap(txt.clone(), eff_font.clone(), color);
+                            g = layout(txt.clone(), eff_font.clone());
                         }
-                    } else if is_num_display && !st.vertical_text && st.rotation == 0 && st.halign != 4 {
-                        let avail_w = (rect.width() - 4.0 - icon_shift).max(4.0);
-                        if g.size().x > avail_w {
-                            let hash_w = painter
-                                .layout_no_wrap("#".into(), eff_font.clone(), color)
-                                .size()
-                                .x
-                                .max(4.0);
-                            let n_hash = ((avail_w / hash_w).floor() as usize).max(1);
-                            g = painter.layout_no_wrap("#".repeat(n_hash), eff_font.clone(), color);
+                    }
+                    if is_num_display && !st.vertical_text && st.rotation == 0 && st.halign != 4 {
+                        let indent_px = st.indent as f32 * st.size * (4.0 / 3.0) * 2.0;
+                        let available = (rect.width() - 6.0 - icon_shift - indent_px).max(0.0);
+                        if g.size().x > available {
+                            g = Self::overflow_hashes(
+                                painter, available, eff_font.clone(), color, italic, st.vert_align,
+                            );
                         }
                     }
                     let w = g.size().x;
@@ -29212,7 +29237,7 @@ fn clear_selection(&mut self) {
                         let total = line_h * chs.len() as f32;
                         let mut yy = (rect.center().y - total / 2.0).max(rect.min.y + 1.0);
                         for ch in chs {
-                            let cg = painter.layout_no_wrap(ch.to_string(), eff_font.clone(), color);
+                            let cg = layout(ch.to_string(), eff_font.clone());
                             let xx = rect.center().x - cg.size().x / 2.0;
                             clipped.galley(egui::pos2(xx, yy), cg, color);
                             yy += line_h;
@@ -29231,12 +29256,12 @@ fn clear_selection(&mut self) {
                             egui::epaint::TextShape::new(egui::pos2(px, py), g.clone(), color)
                                 .with_angle(angle),
                         ));
-                    } else if st.halign == 5 && txt.chars().count() >= 2 && w < (rect.width() - 12.0) {
+                    } else if st.halign == 5 && g.job.text.chars().nth(1).is_some() && w < (rect.width() - 12.0) {
                         // 分散对齐：将字符按等距分布铺满单元格宽度
-                        let chs: Vec<char> = txt.chars().collect();
+                        let chs: Vec<char> = g.job.text.chars().collect();
                         let cg_list: Vec<_> = chs
                             .iter()
-                            .map(|ch| painter.layout_no_wrap(ch.to_string(), eff_font.clone(), color))
+                            .map(|ch| layout(ch.to_string(), eff_font.clone()))
                             .collect();
                         let sum_w: f32 = cg_list.iter().map(|gg| gg.size().x).sum();
                         let gap = ((rect.width() - 12.0 - sum_w) / (chs.len() - 1) as f32).max(0.0);
@@ -29249,7 +29274,7 @@ fn clear_selection(&mut self) {
                     } else {
                         clipped.galley(egui::pos2(x0, y0), g.clone(), color);
                     }
-                    if st.underline && st.rotation == 0 {
+                    if st.underline && !st.accounting_underline && st.rotation == 0 {
                         let uy = y0 + gh - 1.0;
                         clipped.line_segment(
                             [egui::pos2(x0, uy), egui::pos2(x0 + w, uy)],
@@ -29290,10 +29315,9 @@ fn clear_selection(&mut self) {
             }
         }
         // 迷你图：画在文字之上、边框与锁标记之下
-        // 迷你图按 (列, 行) 有序，二分查找：每格 O(log n) 而不是 O(n)
         let sparks = &self.wb.sheet(self.sheet_idx).sparklines;
         if !sparks.is_empty() {
-            if let Ok(si) = sparks.binary_search_by_key(&(c, r), |s| (s.c, s.r)) {
+            if let Some(si) = sparks.iter().position(|s| (s.r, s.c) == (r, c)) {
                 let sp = &sparks[si];
                 let vals = spark_view::values(&self.wb, self.sheet_idx, sp);
                 spark_view::draw(painter, rect, sp, &vals);
@@ -29566,6 +29590,26 @@ impl SheetApp {
         painter.layout_job(job)
     }
 
+    fn overflow_hashes(
+        painter: &egui::Painter,
+        available: f32,
+        font: FontId,
+        color: Color32,
+        italic: bool,
+        vert_align: u8,
+    ) -> std::sync::Arc<egui::Galley> {
+        let hash = Self::layout_cell_galley(
+            painter, "#".into(), font.clone(), color, italic, vert_align, None, egui::Align::Min,
+        );
+        let count = (available / hash.size().x.max(1.0)).floor() as usize;
+        if count <= 1 {
+            return hash;
+        }
+        Self::layout_cell_galley(
+            painter, "#".repeat(count), font, color, italic, vert_align, None, egui::Align::Min,
+        )
+    }
+
     fn append_pattern_to_mesh(
         mesh: &mut egui::Mesh,
         rect: Rect,
@@ -29651,6 +29695,7 @@ impl SheetApp {
         rect: Rect,
         r: u32,
         c: u32,
+        spark_idx: Option<usize>,
     ) -> grid_render_cache::PreparedCell {
         let sh = rc.wb.sheet(rc.sheet_idx);
         let ov = rc.cf_map.get(&(r, c));
@@ -29693,16 +29738,11 @@ impl SheetApp {
             .map(|rgb| Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
             .or(table_fill);
         let cf_borders = ov.and_then(|o| o.border.as_ref()).map(|b| {
-            let mut sides: [Option<(f32, Color32)>; 4] = [None; 4];
+            let mut sides = [None; 4];
             for (si, side) in b.sides.iter().enumerate() {
                 if let Some((style, color)) = side {
-                    let w = match style.as_str() {
-                        "medium" | "mediumDashed" | "mediumDashDot" | "mediumDashDotDot" => 2.0,
-                        "thick" => 3.0,
-                        "double" => 1.5,
-                        _ => 1.0,
-                    };
-                    sides[si] = Some((w, Color32::from_rgb(color[0], color[1], color[2])));
+                    let kind = sheetcore::style::Border::from_ooxml_name(style);
+                    sides[si] = Some((kind, Color32::from_rgb(color[0], color[1], color[2])));
                 }
             }
             Box::new(sides)
@@ -29721,7 +29761,7 @@ impl SheetApp {
         let h_rect = rect.height();
         let local_rect = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(w_rect, h_rect));
         let zoom_scale = rc.layout_zoom * rc.paint_scale;
-        let underline_code = if st.underline {
+        let underline_code = if st.underline && !st.accounting_underline {
             if st.double_underline { 2u8 } else { 1u8 }
         } else {
             0u8
@@ -29732,6 +29772,7 @@ impl SheetApp {
         let has_rich = !sh.rich.is_empty() && sh.rich.contains_key(&(r, c));
         let mut depends_on_row_neighbors = false;
 
+        let mut accounting_line = None;
         let text = if let Some(cell) = cell_opt.as_deref() {
             let cap = (((w_rect / rc.layout_zoom.max(0.01)) - 5.0) / 8.0)
                 .floor()
@@ -29799,6 +29840,9 @@ impl SheetApp {
                 } else {
                     Color32::from_rgb(base_color[0], base_color[1], base_color[2])
                 };
+                if st.underline && st.accounting_underline {
+                    accounting_line = Some((color, st.double_underline));
+                }
                 let align = cell_text_align(st.halign, &cell.value);
                 let job_halign = match align {
                     Align2::CENTER_CENTER => egui::Align::Center,
@@ -29812,7 +29856,8 @@ impl SheetApp {
                     Align2::RIGHT_CENTER => w_rect - 6.0,
                     _ => 6.0 + icon_shift + indent_px,
                 };
-                let multiline = st.wrap || txt.contains('\n');
+                let is_num_display = matches!(cell.value, Value::Number(_)) && !showing_formula;
+                let multiline = (st.wrap && !is_num_display) || txt.contains('\n');
                 let rich_runs = (has_rich && !st.vertical_text && st.rotation == 0)
                     .then(|| sh.rich.get(&(r, c)))
                     .flatten();
@@ -29913,44 +29958,43 @@ impl SheetApp {
                         multiline,
                     }
                 } else if let Some((left_txt, rep_ch, right_txt)) = acct_split {
-                    let left_g = (!left_txt.is_empty()).then(|| {
-                        Self::layout_cell_galley(
-                            rc.painter,
-                            left_txt,
-                            font.clone(),
-                            color,
-                            italic,
-                            st.vert_align,
-                            None,
-                            egui::Align::Min,
-                        )
-                    });
-                    let right_g = (!right_txt.is_empty()).then(|| {
-                        Self::layout_cell_galley(
-                            rc.painter,
-                            right_txt,
-                            font.clone(),
-                            color,
-                            italic,
-                            st.vert_align,
-                            None,
-                            egui::Align::Min,
-                        )
-                    });
-                    let lw = left_g.as_ref().map_or(0.0, |g| g.size().x);
-                    let rw = right_g.as_ref().map_or(0.0, |g| g.size().x);
+                    let mut eff_font = font.clone();
+                    let layout_parts = |font: &FontId| {
+                        let part = |text: &str| (!text.is_empty()).then(|| Self::layout_cell_galley(
+                            rc.painter, text.to_owned(), font.clone(), color, italic,
+                            st.vert_align, None, egui::Align::Min,
+                        ));
+                        (part(&left_txt), part(&right_txt))
+                    };
+                    let left_x = 6.0 + icon_shift + indent_px;
+                    let available = (w_rect - left_x - 6.0).max(0.0);
+                    let (mut left_g, mut right_g) = layout_parts(&eff_font);
+                    let width = |g: &Option<std::sync::Arc<egui::Galley>>| g.as_ref().map_or(0.0, |g| g.size().x);
+                    let required = width(&left_g) + width(&right_g);
+                    if st.shrink_to_fit && required > available {
+                        eff_font.size = (font.size * available / required).max(5.0);
+                        (left_g, right_g) = layout_parts(&eff_font);
+                    }
+                    let overflow = is_num_display && width(&left_g) + width(&right_g) > available;
+                    if overflow {
+                        left_g = None;
+                        right_g = Some(Self::overflow_hashes(
+                            rc.painter, available, eff_font.clone(), color, italic, st.vert_align,
+                        ));
+                    }
+                    let lw = width(&left_g);
+                    let rw = width(&right_g);
                     let gh = left_g
                         .as_ref()
                         .map_or(0.0, |g| g.size().y)
                         .max(right_g.as_ref().map_or(0.0, |g| g.size().y));
-                    let left_x = 6.0 + icon_shift + indent_px;
                     let right_x = (w_rect - 6.0 - rw).max(left_x + lw);
-                    let fill_g = if rep_ch != ' ' {
+                    let fill_g = if !overflow && rep_ch != ' ' {
                         let gap = (right_x - (left_x + lw)).max(0.0);
                         let rep_w = Self::layout_cell_galley(
                             rc.painter,
                             rep_ch.to_string(),
-                            font.clone(),
+                            eff_font.clone(),
                             color,
                             italic,
                             st.vert_align,
@@ -29968,7 +30012,7 @@ impl SheetApp {
                                 Self::layout_cell_galley(
                                     rc.painter,
                                     s,
-                                    font.clone(),
+                                    eff_font.clone(),
                                     color,
                                     italic,
                                     st.vert_align,
@@ -30047,7 +30091,6 @@ impl SheetApp {
                         None,
                         egui::Align::Min,
                     );
-                    let is_num_display = matches!(cell.value, Value::Number(_)) && !showing_formula;
                     if st.shrink_to_fit && !st.vertical_text && st.rotation == 0 && w_rect > 8.0 {
                         let avail_w = (w_rect - 8.0).max(4.0);
                         if g.size().x > avail_w && g.size().x > 1.0 {
@@ -30063,19 +30106,13 @@ impl SheetApp {
                                 egui::Align::Min,
                             );
                         }
-                    } else if is_num_display && !st.vertical_text && st.rotation == 0 && st.halign != 4 {
-                        let avail_w = (w_rect - 4.0 - icon_shift).max(4.0);
-                        if g.size().x > avail_w {
-                            let hash_w = rc
-                                .painter
-                                .layout_no_wrap("#".into(), eff_font.clone(), color)
-                                .size()
-                                .x
-                                .max(4.0);
-                            let n_hash = ((avail_w / hash_w).floor() as usize).max(1);
-                            g = rc
-                                .painter
-                                .layout_no_wrap("#".repeat(n_hash), eff_font.clone(), color);
+                    }
+                    if is_num_display && !st.vertical_text && st.rotation == 0 && st.halign != 4 {
+                        let available = (w_rect - 6.0 - icon_shift - indent_px).max(0.0);
+                        if g.size().x > available {
+                            g = Self::overflow_hashes(
+                                rc.painter, available, eff_font.clone(), color, italic, st.vert_align,
+                            );
                         }
                     }
                     let gw = g.size().x;
@@ -30123,7 +30160,10 @@ impl SheetApp {
                         let mut out_chars = Vec::with_capacity(char_count);
                         for (idx, ch) in txt.char_indices() {
                             let slice = &txt[idx..idx + ch.len_utf8()];
-                            let cg = rc.painter.layout_no_wrap(slice.to_owned(), eff_font.clone(), color);
+                            let cg = Self::layout_cell_galley(
+                                rc.painter, slice.to_owned(), eff_font.clone(), color, italic,
+                                st.vert_align, None, egui::Align::Min,
+                            );
                             let xx = w_rect * 0.5 - cg.size().x * 0.5;
                             out_chars.push((xx, yy, cg));
                             yy += line_h;
@@ -30139,12 +30179,15 @@ impl SheetApp {
                             color,
                             spill_lr,
                         }
-                    } else if st.rotation == 0 && st.halign == 5 && gw < (w_rect - 12.0) && txt.chars().nth(1).is_some() {
+                    } else if st.rotation == 0 && st.halign == 5 && gw < (w_rect - 12.0) && g.job.text.chars().nth(1).is_some() {
                         let mut cg_list = Vec::new();
                         let mut sum_w = 0.0f32;
-                        for (idx, ch) in txt.char_indices() {
-                            let slice = &txt[idx..idx + ch.len_utf8()];
-                            let cg = rc.painter.layout_no_wrap(slice.to_owned(), eff_font.clone(), color);
+                        for (idx, ch) in g.job.text.char_indices() {
+                            let slice = &g.job.text[idx..idx + ch.len_utf8()];
+                            let cg = Self::layout_cell_galley(
+                                rc.painter, slice.to_owned(), eff_font.clone(), color, italic,
+                                st.vert_align, None, egui::Align::Min,
+                            );
                             sum_w += cg.size().x;
                             cg_list.push(cg);
                         }
@@ -30214,11 +30257,6 @@ impl SheetApp {
             grid_render_cache::PreparedText::Empty
         };
 
-        let spark_idx = if sh.sparklines.is_empty() {
-            None
-        } else {
-            sh.sparklines.binary_search_by_key(&(c, r), |s| (s.c, s.r)).ok()
-        };
         let cf_icon = ov.and_then(|o| o.icon.clone());
 
         grid_render_cache::PreparedCell {
@@ -30236,6 +30274,7 @@ impl SheetApp {
             diagonal,
             borders: st.border,
             cf_icon,
+            accounting_line,
             spark_idx,
             text,
         }
@@ -30258,12 +30297,14 @@ impl SheetApp {
         let wh = (rect.width().to_bits(), rect.height().to_bits());
         let cur_rev = caches.grid.content_rev;
         let sh = rc.wb.sheet(rc.sheet_idx);
+        let spark_idx = caches.grid.spark_index(sh, r, c);
         // 快速路径：单次哈希查找命中并按 `content_rev` 增量校验，未改动单元格零重建、零二次查找！
         if let Some(entry) = caches.grid.cells.get_mut(&(r, c)) {
             if (entry.width_bits, entry.height_bits) == wh {
                 let valid = if entry.verified_rev == cur_rev {
                     true
-                } else if !entry.depends_on_row_neighbors
+                } else if entry.spark_idx == spark_idx
+                    && !entry.depends_on_row_neighbors
                     && !entry.has_rich
                     && (sh.rich.is_empty() || !sh.rich.contains_key(&(r, c)))
                     && entry.has_link
@@ -30297,7 +30338,7 @@ impl SheetApp {
                 }
             }
         }
-        let built = Self::build_prepared_cell(rc, caches, rect, r, c);
+        let built = Self::build_prepared_cell(rc, caches, rect, r, c, spark_idx);
         Self::emit_prepared_cell(
             rc,
             &built,
@@ -30339,15 +30380,14 @@ impl SheetApp {
         if let Some(sides) = &entry.cf_borders {
             let rr = rect.shrink(0.5);
             for (si, side) in sides.iter().enumerate() {
-                if let Some((w, col)) = *side {
+                if let Some((kind, col)) = *side {
                     let (a, z) = match si {
                         0 => (rr.left_top(), rr.left_bottom()),
                         1 => (rr.right_top(), rr.right_bottom()),
                         2 => (rr.left_top(), rr.right_top()),
                         _ => (rr.left_bottom(), rr.right_bottom()),
                     };
-                    let st_code = if w >= 2.5 { 3 } else if w >= 1.8 { 2 } else { 1 };
-                    border_lines::append_to_mesh(fills_mesh, a, z, st_code, col, 1.0);
+                    border_lines::append_to_mesh(fills_mesh, a, z, kind, col, 1.0);
                 }
             }
         }
@@ -30746,6 +30786,11 @@ impl SheetApp {
             }
         }
 
+        if let Some((color, double)) = entry.accounting_line {
+            for line in accounting_underlines(rect, double, color) {
+                text_rec.push_quadrant(quad_clip, rect.intersect(quad_clip), line);
+            }
+        }
         if let Some(si) = entry.spark_idx {
             extra_sparks.push((rect, quad_clip, si));
         }
@@ -40531,7 +40576,7 @@ impl SheetApp {
                 let anchor = egui::pos2(px_of(fr.3 + 1), py_of(fr.2 + 1));
                 self.draw_fill_options_badge(ctx, anchor);
             }
-            if let Some(pr) = self.last_paste.as_ref().filter(|x| x.sheet_idx == self.sheet_idx).map(|x| x.rect) {
+            if let Some(pr) = self.last_paste.as_ref().filter(|x| x.is_current(self)).map(|x| x.rect) {
                 let anchor = egui::pos2(px_of(pr.3 + 1), py_of(pr.2 + 1));
                 self.draw_paste_options_badge(ctx, anchor);
             }
@@ -54146,6 +54191,13 @@ fn run_app(
 }
 
 /// 画一条边框线（支持双线/虚线/点线）
+fn accounting_underlines(rect: Rect, double: bool, color: Color32) -> impl Iterator<Item = egui::Shape> {
+    (0..=u8::from(double)).filter(move |_| rect.width() > 6.0).map(move |i| {
+        let y = rect.bottom() - 2.0 - f32::from(i) * 2.0;
+        egui::Shape::line_segment([egui::pos2(rect.left() + 3.0, y), egui::pos2(rect.right() - 3.0, y)], Stroke::new(1.0, color))
+    })
+}
+
 fn draw_edge(painter: &egui::Painter, a: egui::Pos2, b: egui::Pos2, bd: &sheetcore::style::Border) {
     border_lines::paint(painter, a, b, bd.style, egui::Color32::from_rgb(bd.color[0], bd.color[1], bd.color[2]), 1.0);
 }
@@ -54527,6 +54579,7 @@ mod wave5_ui_tests {
             cf_borders: None,
             diagonal: None,
             borders: [sheetcore::style::Border::default(); 4],
+            accounting_line: None,
             cf_icon: None,
             spark_idx: None,
             text: grid_render_cache::PreparedText::Empty,

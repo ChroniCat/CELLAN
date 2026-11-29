@@ -101,6 +101,7 @@ fn elapsed_time_widths_precision_midnight_carry_and_negative_date() {
     assert_eq!(format_value(&Value::Number(25.0 / 24.0), "[h]:mm:ss"), "25:00:00");
     assert_eq!(format_value(&Value::Number(3.0 / 1440.0), "[mm]:ss"), "03:00");
     assert_eq!(format_value(&Value::Number(7.0 / 86400.0), "[ss]"), "07");
+    assert_eq!(format_value(&Value::Number(1537.0 / 1440.0), "[h]:mm"), "25:37");
     // Midnight carry: 1970-01-01 23:59:59.9 -> 1970-01-02 00:00:00 (not 24:00:00)
     let near_midnight = 25569.0 + 86399.9 / 86400.0;
     assert_eq!(

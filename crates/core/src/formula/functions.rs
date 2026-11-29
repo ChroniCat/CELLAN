@@ -2592,7 +2592,7 @@ pub(super) fn call_by_id_in(
         FuncId::Quartile | FuncId::QuartileInc => r(|| {
             let mut v = first_numbers(args)?;
             let q = int_arg(args, 1)?;
-            if !(0..=4).contains(&q) {
+            if !(0..=4).contains(&q) || v.is_empty() {
                 return Err(ErrKind::Num);
             }
             v.sort_by(|a, b| a.partial_cmp(b).unwrap());

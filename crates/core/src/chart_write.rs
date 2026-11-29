@@ -270,16 +270,16 @@ fn series_sp_pr(color: &str, is_line: bool, s: &Series) -> String {
 }
 
 fn series_body(ch: &Chart) -> String {
-    series_body_at(ch, 0)
+    series_body_at(ch, &[])
 }
 
-fn series_body_at(ch: &Chart, offset: usize) -> String {
+fn series_body_at(ch: &Chart, indices: &[usize]) -> String {
     let theme = crate::chart_engine::theme_spec(ch.style.theme);
     let mut out = String::new();
     let is_line = matches!(ch.kind, ChartKind::Line | ChartKind::LineStacked | ChartKind::Radar);
     let is_pie = matches!(ch.kind, ChartKind::Pie | ChartKind::Doughnut);
     for (i0, s) in ch.series.iter().enumerate() {
-        let i = i0 + offset;
+        let i = indices.get(i0).copied().unwrap_or(i0);
         let color = match s.color {
             Some(c) => hex_rgb(c),
             None => hex_rgb(theme.palette[i % theme.palette.len()]),
@@ -370,10 +370,11 @@ fn series_body_at(ch: &Chart, offset: usize) -> String {
     out
 }
 
-fn scatter_or_bubble_body(ch: &Chart, is_bubble: bool) -> String {
+fn scatter_or_bubble_body(ch: &Chart, is_bubble: bool, indices: &[usize]) -> String {
     let theme = crate::chart_engine::theme_spec(ch.style.theme);
     let mut out = String::new();
-    for (i, s) in ch.series.iter().enumerate() {
+    for (slot, s) in ch.series.iter().enumerate() {
+        let i = indices.get(slot).copied().unwrap_or(slot);
         let color = match s.color {
             Some(c) => hex_rgb(c),
             None => hex_rgb(theme.palette[i % theme.palette.len()]),
@@ -489,10 +490,11 @@ fn axis_title_xml(t: &str) -> String {
 
 fn scaling_xml(ax: &AxisConfig) -> String {
     let orient = if ax.reverse { "maxMin" } else { "minMax" };
-    let mut s = format!("<c:scaling><c:orientation val=\"{orient}\"/>");
+    let mut s = String::from("<c:scaling>");
     if let Some(b) = ax.log_base.filter(|b| *b > 1.0) {
         s.push_str(&format!("<c:logBase val=\"{b}\"/>"));
     }
+    s.push_str(&format!("<c:orientation val=\"{orient}\"/>"));
     // OOXML Schema 顺序：logBase -> orientation -> max -> min（两个独立子元素！）
     if let Some(mx) = ax.max.filter(|v| v.is_finite()) {
         s.push_str(&format!("<c:max val=\"{mx}\"/>"));
@@ -716,27 +718,24 @@ fn chart_xml(ch: &Chart) -> String {
     {
         let mut groups: Vec<(ChartKind, bool, Vec<usize>)> = Vec::new();
         for (i, se) in ch.series.iter().enumerate() {
-            let gk = match se.kind {
-                Some(k) if !matches!(k, Combo) => k,
-                _ => match ch.kind {
-                    Combo | Pie | Doughnut | Scatter => Column,
-                    k => k,
-                },
-            };
+            let gk = se.effective_kind(ch.kind);
             match groups.iter_mut().find(|g| g.0 == gk && g.1 == se.secondary) {
                 Some(g) => g.2.push(i),
                 None => groups.push((gk, se.secondary, vec![i])),
             }
         }
         let has_sub = groups.iter().any(|g| g.1);
-        let mut axis_of: Vec<(usize, usize)> = Vec::new();
+        let numeric_x = |kind: ChartKind| matches!(kind, Scatter | Bubble);
+        let has_category = |secondary: bool| groups.iter().any(|&(k, sub, _)| sub == secondary && !numeric_x(k));
+        let has_xy = |secondary: bool| groups.iter().any(|&(k, sub, _)| sub == secondary && numeric_x(k));
         for (gk, sub, idxs) in &groups {
             let mut tmp = ch.clone();
             tmp.kind = *gk;
             tmp.series = idxs.iter().filter_map(|i| ch.series.get(*i).cloned()).collect();
-            let first = *idxs.first().unwrap_or(&0);
-            let (a1, a2) = if *sub { (3usize, 4usize) } else { (1usize, 2usize) };
-            axis_of.push((a1, a2));
+            let (mut a1, a2) = if *sub { (3usize, 4usize) } else { (1usize, 2usize) };
+            if numeric_x(*gk) && has_category(*sub) {
+                a1 = if *sub { 6 } else { 5 };
+            }
             match gk {
                 Column | ColumnStacked | ColumnStacked100 | Bar | BarStacked | BarStacked100 => {
                     let dir = if gk.is_horizontal() { "bar" } else { "col" };
@@ -750,7 +749,7 @@ fn chart_xml(ch: &Chart) -> String {
                     out.push_str(&format!(
                         "<c:barChart><c:barDir val=\"{dir}\"/><c:grouping val=\"{grp}\"/><c:varyColors val=\"0\"/>"
                     ));
-                    out.push_str(&series_body_at(&tmp, first));
+                    out.push_str(&series_body_at(&tmp, idxs));
                     out.push_str(&format!(
                         "<c:gapWidth val=\"{gap}\"/><c:axId val=\"{a1}\"/><c:axId val=\"{a2}\"/></c:barChart>"
                     ));
@@ -766,7 +765,7 @@ fn chart_xml(ch: &Chart) -> String {
                     out.push_str(&format!(
                         "<c:areaChart><c:grouping val=\"{grp}\"/><c:varyColors val=\"0\"/>"
                     ));
-                    out.push_str(&series_body_at(&tmp, first));
+                    out.push_str(&series_body_at(&tmp, idxs));
                     out.push_str(&format!(
                         "<c:axId val=\"{a1}\"/><c:axId val=\"{a2}\"/></c:areaChart>"
                     ));
@@ -775,10 +774,15 @@ fn chart_xml(ch: &Chart) -> String {
                     out.push_str(
                         "<c:scatterChart><c:scatterStyle val=\"lineMarker\"/><c:varyColors val=\"0\"/>",
                     );
-                    out.push_str(&scatter_or_bubble_body(&tmp, false));
+                    out.push_str(&scatter_or_bubble_body(&tmp, false, idxs));
                     out.push_str(&format!(
                         "<c:axId val=\"{a1}\"/><c:axId val=\"{a2}\"/></c:scatterChart>"
                     ));
+                }
+                Bubble => {
+                    out.push_str("<c:bubbleChart><c:varyColors val=\"0\"/>");
+                    out.push_str(&scatter_or_bubble_body(&tmp, true, idxs));
+                    out.push_str(&format!("<c:bubbleScale val=\"100\"/><c:axId val=\"{a1}\"/><c:axId val=\"{a2}\"/></c:bubbleChart>"));
                 }
                 _ => {
                     let grp = if matches!(gk, LineStacked) {
@@ -789,19 +793,27 @@ fn chart_xml(ch: &Chart) -> String {
                     out.push_str(&format!(
                         "<c:lineChart><c:grouping val=\"{grp}\"/><c:varyColors val=\"0\"/>"
                     ));
-                    out.push_str(&series_body_at(&tmp, first));
+                    out.push_str(&series_body_at(&tmp, idxs));
                     out.push_str(&format!(
                         "<c:marker val=\"0\"/><c:axId val=\"{a1}\"/><c:axId val=\"{a2}\"/></c:lineChart>"
                     ));
                 }
             }
         }
-        let (p1, p2) = axis_of.first().copied().unwrap_or((1, 2));
-        out.push_str(&cat_ax_xml(p1, p2, "b", &x_ax, false));
-        out.push_str(&val_ax_xml(p2, p1, "l", &y_ax, false));
-        if has_sub {
-            out.push_str(&val_ax_xml(4, 3, "r", y2_ax, true));
-            out.push_str(&cat_ax_xml(3, 4, "b", &AxisConfig::default(), true));
+        for sub in [false, true] {
+            if sub && !has_sub { continue; }
+            let (xid, yid) = if sub { (3, 4) } else { (1, 2) };
+            if has_category(sub) || !has_xy(sub) {
+                out.push_str(&cat_ax_xml(xid, yid, "b", &x_ax, sub));
+            }
+            if has_xy(sub) {
+                let xy_id = if has_category(sub) { if sub { 6 } else { 5 } } else { xid };
+                let mut xy = x_ax.clone();
+                xy.hidden |= sub || has_category(sub);
+                out.push_str(&val_ax_xml(xy_id, yid, "b", &xy, false));
+            }
+            let (side, cfg) = if sub { ("r", y2_ax) } else { ("l", &y_ax) };
+            out.push_str(&val_ax_xml(yid, xid, side, cfg, sub));
         }
     } else {
         match ch.kind {
@@ -889,14 +901,14 @@ fn chart_xml(ch: &Chart) -> String {
                 out.push_str(
                     "<c:scatterChart><c:scatterStyle val=\"lineMarker\"/><c:varyColors val=\"0\"/>",
                 );
-                out.push_str(&scatter_or_bubble_body(ch, false));
+                out.push_str(&scatter_or_bubble_body(ch, false, &[]));
                 out.push_str("<c:axId val=\"1\"/><c:axId val=\"2\"/></c:scatterChart>");
                 out.push_str(&val_ax_xml(1, 2, "b", &x_ax, false));
                 out.push_str(&val_ax_xml(2, 1, "l", &y_ax, false));
             }
             Bubble => {
                 out.push_str("<c:bubbleChart><c:varyColors val=\"0\"/>");
-                out.push_str(&scatter_or_bubble_body(ch, true));
+                out.push_str(&scatter_or_bubble_body(ch, true, &[]));
                 out.push_str("<c:bubbleScale val=\"100\"/><c:showNegBubbles val=\"0\"/><c:axId val=\"1\"/><c:axId val=\"2\"/></c:bubbleChart>");
                 out.push_str(&val_ax_xml(1, 2, "b", &x_ax, false));
                 out.push_str(&val_ax_xml(2, 1, "l", &y_ax, false));

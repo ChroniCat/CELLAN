@@ -90,7 +90,7 @@ impl SheetApp {
             return false;
         }
         let area = rows.saturating_mul(cols);
-        if (self.net.is_some() && area > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64)
+        if ((self.net.is_some() || self.room_lost) && area > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64)
             || u64::from(r0) + rows > 1_048_576
             || u64::from(c0) + cols > 16_384
         {
@@ -99,21 +99,18 @@ impl SheetApp {
         }
         let (rows, cols) = (rows as u32, cols as u32);
         let si = self.sheet_idx;
-        let target_rect = (r0, c0, r0 + rows - 1, c0 + cols - 1);
-        let use_cow = self.net.is_none() && area > sheetcore::undo::COW_BATCH_THRESHOLD as u64;
-        let keys = if use_cow {
-            if !self.check_sparse_rect_preflight(si, target_rect, &[], "从 Excel 粘贴") {
-                return true;
-            }
-            Vec::new()
-        } else {
-            let keys = sheetcore::undo::rect_keys(r0, c0, r0 + rows - 1, c0 + cols - 1);
-            if !self.write_preflight(&keys, "从 Excel 粘贴") {
-                return true;
-            }
-            keys
+        let Some(dest_rows) = super::PasteRows::new(self.wb.sheet(si), r0, rows) else {
+            self.status = "粘贴区域超过工作表边界".into();
+            return true;
         };
-        let merge_edit = match self.paste_merge_edit(target_rect, &incoming, None) {
+        let target_rect = (dest_rows.at(0), c0, dest_rows.at(rows - 1), c0 + cols - 1);
+        let use_cow = self.net.is_none() && !self.room_lost && area > sheetcore::undo::COW_BATCH_THRESHOLD as u64;
+        let keys = if use_cow { Vec::new() } else { dest_rows.keys(c0, target_rect.3) };
+        if !dest_rows.preflight(self, si, c0, target_rect.3, &keys, "从 Excel 粘贴") {
+            return true;
+        }
+        let logical_target = (r0, c0, target_rect.2, target_rect.3);
+        let merge_edit = match self.paste_merge_edit(logical_target, &incoming, None, Some(&dest_rows)) {
             Ok(edit) => edit,
             Err(message) => { self.status = message.into(); return true; }
         };
@@ -123,8 +120,8 @@ impl SheetApp {
                 self.status = "粘贴区域中的合并单元格相互冲突".into();
                 return true;
             };
-            if let Some(net) = &self.net {
-                for (sheet, rect, on) in changes { net.broadcast_merge(sheet, rect, on); }
+            if self.net.is_some() || self.room_lost {
+                for (sheet, rect, on) in changes { self.queue_or_broadcast_merge(sheet, rect, on); }
             }
         }
         let txn = if use_cow { Vec::new() } else { self.txn_begin(&keys) };
@@ -138,7 +135,7 @@ impl SheetApp {
             base_id: u16,
             bold: bool,
             italic: bool,
-            underline: bool,
+            underline: (bool, bool, bool),
             strike: bool,
             fill: Option<[u8; 3]>,
             color: Option<[u8; 3]>,
@@ -162,7 +159,7 @@ impl SheetApp {
         };
         for &(ri, ci, rel_r, rel_c) in &placements {
             let cell = &block.rows[ri][ci];
-            let r = r0 + rel_r;
+            let r = dest_rows.at(rel_r);
             let c = c0 + rel_c;
             if !use_cow {
                 touched.push((si, r, c));
@@ -247,7 +244,7 @@ impl SheetApp {
                     base_id,
                     bold: cell.bold,
                     italic: cell.italic,
-                    underline: cell.underline,
+                    underline: (cell.underline, cell.double_underline, cell.accounting_underline),
                     strike: cell.strike,
                     fill: cell.fill,
                     color: cell.color,
@@ -273,8 +270,12 @@ impl SheetApp {
                             st.italic = cell.italic;
                             style_changed = true;
                         }
-                        if cell.underline != st.underline {
+                        if (st.underline, st.double_underline, st.accounting_underline)
+                            != (cell.underline, cell.double_underline, cell.accounting_underline)
+                        {
                             st.underline = cell.underline;
+                            st.double_underline = cell.double_underline;
+                            st.accounting_underline = cell.accounting_underline;
                             style_changed = true;
                         }
                         if cell.strike != st.strikethrough {
@@ -357,7 +358,7 @@ impl SheetApp {
         } else {
             self.fast_recalc_cells(&touched);
             let deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
-            if self.net.is_some() {
+            if self.net.is_some() || self.room_lost {
                 let style_keys: Vec<_> = deltas.iter().filter(|d| d.before_style != d.after_style)
                     .map(|d| (d.sheet, d.row, d.col)).collect();
                 self.broadcast_cell_styles(&style_keys);
@@ -366,7 +367,7 @@ impl SheetApp {
             self.broadcast_cells(&touched);
         }
         self.wb.dirty = true;
-        self.sel_end = (r0 + rows - 1, c0 + cols - 1);
+        self.sel_end = (target_rect.2, target_rect.3);
         self.status = format!("已粘贴 Excel 区域 {rows} 行 × {cols} 列（含格式与合并）");
         if std::env::var_os("SC_CLIP_LOG").is_some() {
             eprintln!("[paste] office 块 {rows}x{cols}");
@@ -377,8 +378,6 @@ impl SheetApp {
     /// 把外部 Excel/WPS 富剪贴板（XMLSS / HTML）转为单元格与样式矩阵，供选择性粘贴和 WPS 粘贴变体共用。
     pub(crate) fn materialize_rich_clipboard_matrix(
         &mut self,
-        r0: u32,
-        c0: u32,
         rich: office_clipboard::RichClipboard,
     ) -> Option<Vec<Vec<(sheetcore::model::Cell, u16)>>> {
         let date_sys = self.wb.date_system;
@@ -397,6 +396,8 @@ impl SheetApp {
                     st.bold = s.bold;
                     st.italic = s.italic;
                     st.underline = s.underline;
+                    st.double_underline = s.double_underline;
+                    st.accounting_underline = s.accounting_underline;
                     st.strikethrough = s.strike;
                     st.fill = s.fill;
                     if let Some(c) = s.color { st.color = c; }
@@ -434,9 +435,8 @@ impl SheetApp {
                             .unwrap_or_else(|| sheetcore::model::Value::Text(sc.text.clone().into())),
                         sheetcore::clipboard_xmlss::Kind::Text => if sc.text.is_empty() { sheetcore::model::Value::Empty } else { sheetcore::model::Value::Text(sc.text.clone().into()) },
                     };
-                    let formula = sc.r1c1_formula.as_deref().map(|f| {
-                        sheetcore::clipboard_xmlss::r1c1_to_a1(f, r0 + sc.row, c0 + sc.col).into()
-                    });
+                    // Resolve relative R1C1 only after filtered rows, tiling and transpose are known.
+                    let formula = sc.r1c1_formula.as_deref().map(Into::into);
                     let sid = sty_map.get(sc.style_idx as usize).copied().unwrap_or(0);
                     grid[rr][cc] = (sheetcore::model::Cell { value: val, formula }, sid);
                 }
@@ -451,6 +451,8 @@ impl SheetApp {
                         st.bold = cell.bold;
                         st.italic = cell.italic;
                         st.underline = cell.underline;
+                        st.double_underline = cell.double_underline;
+                        st.accounting_underline = cell.accounting_underline;
                         st.strikethrough = cell.strike;
                         st.fill = cell.fill;
                         if let Some(c) = cell.color { st.color = c; }

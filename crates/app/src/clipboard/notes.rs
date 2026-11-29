@@ -36,6 +36,7 @@ impl SheetApp {
         self.clip_threads.clear();
         self.clip_notes_captured = true;
         let sh = self.wb.sheet(si);
+        self.clip_cf = super::CopiedRules::capture(sh, rect, source_rows, source_cols);
         if sh.notes.is_empty() && sh.threads.is_empty() {
             return;
         }

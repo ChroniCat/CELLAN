@@ -690,26 +690,34 @@ fn count_rect(sheet: &Sheet, rect: (u32, u32, u32, u32), numeric_only: bool) -> 
 }
 
 /// 列表来源的解析结果：是引用就取项，像引用但坏了就报配置错误，否则交给动态公式。
-enum ListSrc {
-    Items(Vec<String>),
+enum ListSrc<'a> {
+    Reference(&'a Sheet, (u32, u32, u32, u32)),
     Invalid,
     NotRef,
 }
 
-fn static_source(wb: &crate::model::Workbook, si: usize, text: &str) -> ListSrc {
+fn list_reference<'a>(wb: &'a crate::Workbook, si: usize, text: &str, at: (u32, u32)) -> ListSrc<'a> {
+    if func_args(text, "INDIRECT").is_some() {
+        return match crate::formula::validation_reference(wb, si, at, text) {
+            Some(rect) => ListSrc::Reference(
+                wb.sheet(rect.sheet), (rect.r1 as u32, rect.c1 as u32, rect.r2 as u32, rect.c2 as u32),
+            ),
+            None => ListSrc::Invalid,
+        };
+    }
     let (sheet_name, range) = split_sheet_prefix(text);
     // 区域部分必须整段就是一个引用（A1、A1:B2、A:A）；否则这是公式，不是引用。
     let Some(rect) = parse_rect(&range) else {
         return ListSrc::NotRef;
     };
     let sheet = match sheet_name.as_deref() {
-        Some(n) if !n.is_empty() => match wb.sheets.iter().find(|s| s.name == n) {
+        Some(n) if !n.is_empty() => match wb.sheets.iter().find(|s| s.name.eq_ignore_ascii_case(n)) {
             Some(s) => s,
             None => return ListSrc::Invalid,
         },
         _ => wb.sheet(si),
     };
-    ListSrc::Items(collect_rect(sheet, rect))
+    ListSrc::Reference(sheet, rect)
 }
 
 /// 整个表达式就是一个函数调用时取参数文本：`OFFSET(a,b)` → `a,b`。
@@ -857,15 +865,15 @@ fn sort_items(items: &mut [String]) {
 }
 
 /// 把来源文本解析成候选（静态引用或动态公式），供 UNIQUE/SORT 之类包装函数复用。
-fn resolve_any(wb: &crate::model::Workbook, si: usize, text: &str) -> Option<Vec<String>> {
-    match static_source(wb, si, text) {
-        ListSrc::Items(v) => Some(v),
+fn resolve_any(wb: &crate::model::Workbook, si: usize, text: &str, at: (u32, u32)) -> Option<Vec<String>> {
+    match list_reference(wb, si, text, at) {
+        ListSrc::Reference(sheet, rect) => Some(collect_rect(sheet, rect)),
         ListSrc::Invalid => None,
-        ListSrc::NotRef => dynamic_source(wb, si, text),
+        ListSrc::NotRef => dynamic_source(wb, si, text, at),
     }
 }
 
-fn dynamic_source(wb: &crate::model::Workbook, si: usize, expr: &str) -> Option<Vec<String>> {
+fn dynamic_source(wb: &crate::model::Workbook, si: usize, expr: &str, at: (u32, u32)) -> Option<Vec<String>> {
     // FILTER(区域, 区域<>"")：现代 Excel 的动态列表写法
     if let Some(args) = func_args(expr, "FILTER") {
         let parts = split_args(args);
@@ -873,14 +881,14 @@ fn dynamic_source(wb: &crate::model::Workbook, si: usize, expr: &str) -> Option<
             return None;
         }
         if is_nonblank_filter(&parts[0], &parts[1]) {
-            return resolve_any(wb, si, &parts[0]);
+            return resolve_any(wb, si, &parts[0], at);
         }
         return None;
     }
     // UNIQUE(来源)：去重，保留首次出现的顺序
     if let Some(args) = func_args(expr, "UNIQUE") {
         let parts = split_args(args);
-        let mut items = resolve_any(wb, si, parts.first()?)?;
+        let mut items = resolve_any(wb, si, parts.first()?, at)?;
         let mut seen = std::collections::HashSet::new();
         items.retain(|it| seen.insert(it.clone()));
         return Some(items);
@@ -888,7 +896,7 @@ fn dynamic_source(wb: &crate::model::Workbook, si: usize, expr: &str) -> Option<
     // SORT(来源[, 排序索引, 方向])：默认按第一列升序
     if let Some(args) = func_args(expr, "SORT") {
         let parts = split_args(args);
-        let mut items = resolve_any(wb, si, parts.first()?)?;
+        let mut items = resolve_any(wb, si, parts.first()?, at)?;
         let desc = parts
             .get(2)
             .map(|d| d.trim() == "-1")
@@ -898,14 +906,6 @@ fn dynamic_source(wb: &crate::model::Workbook, si: usize, expr: &str) -> Option<
             items.reverse();
         }
         return Some(items);
-    }
-    if let Some(args) = func_args(expr, "INDIRECT") {
-        let parts = split_args(args);
-        let text = parts.first()?.trim().trim_matches('"');
-        return match static_source(wb, si, text) {
-            ListSrc::Items(v) => Some(v),
-            _ => None,
-        };
     }
     if let Some(args) = func_args(expr, "OFFSET") {
         let parts = split_args(args);
@@ -999,7 +999,7 @@ pub fn list_items_wb(
     let expr = list_expression(wb, si, dv);
     let (ar, ac) = range_anchor(dv, r, c);
     let shifted = crate::cf::shift_formula(expr, r - ar, c - ac);
-    resolve_list(wb, si, &shifted)
+    resolve_list(wb, si, &shifted, (r, c))
 }
 
 fn list_expression<'a>(wb: &'a crate::Workbook, si: usize, dv: &'a DataValidation) -> &'a str {
@@ -1017,12 +1017,12 @@ fn list_expression<'a>(wb: &'a crate::Workbook, si: usize, dv: &'a DataValidatio
     expr
 }
 
-fn resolve_list(wb: &crate::Workbook, si: usize, expr: &str) -> Option<Vec<String>> {
+fn resolve_list(wb: &crate::Workbook, si: usize, expr: &str, at: (u32, u32)) -> Option<Vec<String>> {
     if expr.is_empty() {
         return Some(Vec::new());
     }
     inline_items(expr)
-        .or_else(|| resolve_any(wb, si, expr))
+        .or_else(|| resolve_any(wb, si, expr, at))
         .or_else(|| inline_items_unquoted(expr))
 }
 
@@ -1034,19 +1034,23 @@ pub struct ListMembership<'a> {
     rule: &'a DataValidation,
     expr: &'a str,
     last_expression: Option<String>,
+    uses_indirect: bool,
     items: Option<std::sync::Arc<std::collections::HashSet<String>>>,
 }
 
 impl<'a> ListMembership<'a> {
     pub fn new(wb: &'a crate::Workbook, si: usize, dv: &'a DataValidation) -> Self {
-        Self { wb, sheet: si, rule: dv, expr: list_expression(wb, si, dv), last_expression: None, items: None }
+        let expr = list_expression(wb, si, dv);
+        let uses_indirect = expr.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"INDIRECT"));
+        Self { wb, sheet: si, rule: dv, expr, uses_indirect, last_expression: None, items: None }
     }
 
     pub fn contains(&mut self, value: &Value, r: u32, c: u32) -> Option<bool> {
         let (ar, ac) = range_anchor(self.rule, r, c);
         let expr = crate::cf::shift_formula(self.expr, r - ar, c - ac);
-        if self.last_expression.as_ref() != Some(&expr) {
-            self.items = cached_list_set_for_shifted(self.wb, self.sheet, &expr);
+        // INDIRECT may depend on the evaluation cell even when its text is unchanged (ROW or R1C1).
+        if self.uses_indirect || self.last_expression.as_ref() != Some(&expr) {
+            self.items = cached_list_set_for_shifted(self.wb, self.sheet, &expr, (r, c));
             self.last_expression = Some(expr);
         }
         self.items.as_ref().map(|items| match value {
@@ -1270,6 +1274,7 @@ fn cached_list_set_for_shifted(
     wb: &crate::model::Workbook,
     si: usize,
     shifted: &str,
+    at: (u32, u32),
 ) -> Option<std::sync::Arc<std::collections::HashSet<String>>> {
     if shifted.is_empty() {
         return Some(Default::default());
@@ -1297,15 +1302,11 @@ fn cached_list_set_for_shifted(
             Some(set)
         });
     }
-    let (sheet_name, range) = split_sheet_prefix(shifted);
-    if let Some(rect) = parse_rect(&range) {
-        let sheet = match sheet_name.as_deref() {
-            Some(n) if !n.is_empty() => wb
-                .sheets
-                .iter()
-                .find(|s| s.name == n || s.name.eq_ignore_ascii_case(n))?,
-            _ => wb.sheet(si),
-        };
+    let reference = list_reference(wb, si, shifted, at);
+    if matches!(reference, ListSrc::Invalid) {
+        return None;
+    }
+    if let ListSrc::Reference(sheet, rect) = reference {
         thread_local! {
             static RECT_CACHE: std::cell::RefCell<Vec<CachedRectEntry>> =
                 const { std::cell::RefCell::new(Vec::new()) };
@@ -1343,7 +1344,7 @@ fn cached_list_set_for_shifted(
             Some(set)
         });
     }
-    dynamic_source(wb, si, shifted)
+    dynamic_source(wb, si, shifted, at)
         .or_else(|| inline_items_unquoted(shifted))
         .map(|v| std::sync::Arc::new(v.into_iter().collect()))
 }
@@ -1358,7 +1359,7 @@ fn cached_list_set_wb(
     let expr = list_expression(wb, si, dv);
     let (ar, ac) = range_anchor(dv, r, c);
     let shifted = crate::cf::shift_formula(expr, r - ar, c - ac);
-    cached_list_set_for_shifted(wb, si, &shifted)
+    cached_list_set_for_shifted(wb, si, &shifted, (r, c))
 }
 
 /// 带工作簿上下文的校验入口：列表来源可解析为命名区域或跨表区域，并复用版本安全的候选集合缓存。

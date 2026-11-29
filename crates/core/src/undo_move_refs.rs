@@ -4,6 +4,7 @@ use crate::model::Workbook;
 #[derive(Default)]
 pub struct MoveReferences {
     names: Vec<(String, Option<usize>, String, String)>,
+    pasted_cf: Vec<(u64, crate::cf::CfSheet, crate::cf::CfSheet)>,
     charts: Vec<(u64, u64, usize, usize, String, String)>,
 }
 
@@ -52,14 +53,30 @@ impl MoveReferences {
         edits
     }
 
+    pub fn record_pasted_cf(&mut self, sheet: &crate::Sheet, before: crate::cf::CfSheet) {
+        if before != sheet.cf {
+            self.pasted_cf
+                .push((sheet.identity, before, sheet.cf.clone()));
+        }
+    }
+
+    pub(super) fn changes_conditional_formats(&self) -> bool {
+        !self.pasted_cf.is_empty()
+    }
+
     pub fn names_changed(&self) -> bool {
         !self.names.is_empty()
     }
     pub fn is_empty(&self) -> bool {
-        self.names.is_empty() && self.charts.is_empty()
+        self.names.is_empty() && self.charts.is_empty() && self.pasted_cf.is_empty()
     }
     pub(super) fn bytes(&self) -> usize {
-        self.names.capacity() * std::mem::size_of::<(String, Option<usize>, String, String)>()
+        let mut cf_bytes = super::CountBytes(0);
+        if !self.pasted_cf.is_empty() {
+            let _ = serde_json::to_writer(&mut cf_bytes, &self.pasted_cf);
+        }
+        cf_bytes.0
+            + self.names.capacity() * std::mem::size_of::<(String, Option<usize>, String, String)>()
             + self
                 .names
                 .iter()
@@ -108,7 +125,12 @@ impl MoveReferences {
     }
 
     pub(super) fn matches(&self, wb: &Workbook, redo: bool) -> bool {
-        self.names.iter().all(|(key, scope, before, after)| {
+        self.pasted_cf.iter().all(|(id, before, after)| {
+            wb.sheets
+                .iter()
+                .find(|s| s.identity == *id)
+                .is_some_and(|s| &s.cf == if redo { before } else { after })
+        }) && self.names.iter().all(|(key, scope, before, after)| {
             wb.names.iter().any(|(n, s, text)| {
                 n == key && s == scope && text == if redo { before } else { after }
             })
@@ -155,6 +177,13 @@ impl MoveReferences {
             wb.names_dirty = true;
             true
         });
+        for (id, before, after) in &self.pasted_cf {
+            if let Some(sh) = wb.sheets.iter_mut().find(|s| s.identity == *id) {
+                sh.cf.clone_from(if redo { after } else { before });
+                sh.cf_dirty = true;
+                sh.bump_display_style_revision();
+            }
+        }
         self.apply_charts(wb, redo);
         self.names_changed()
     }

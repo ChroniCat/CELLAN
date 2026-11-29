@@ -458,6 +458,7 @@ struct FontKey {
     size: u16,
     bold: bool,
     italic: bool,
+    underline: u8,
     color: u8,
 }
 
@@ -594,6 +595,9 @@ impl Tables {
             size: (st.size * 20.0).round().max(20.0) as u16,
             bold: st.bold,
             italic: st.italic,
+            underline: if st.underline {
+                (if st.double_underline { 2 } else { 1 }) | (if st.accounting_underline { 0x20 } else { 0 })
+            } else { 0 },
             color: self.palette.index(st.color),
         };
         if let Some(id) = self.font_ids.get(&key) {
@@ -667,7 +671,7 @@ fn font_record(f: &FontKey) -> Vec<u8> {
     b.extend_from_slice(&w16(if f.color == 0 { 0x7FFF } else { f.color as u16 })); // icv
     b.extend_from_slice(&w16(if f.bold { 700 } else { 400 }));
     b.extend_from_slice(&w16(0)); // sss
-    b.push(0); // uls
+    b.push(f.underline); // uls
     b.push(2); // bFamily
     b.push(0x86); // bCharSet = GB2312
     b.push(0); // reserved

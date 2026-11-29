@@ -32,6 +32,8 @@ pub struct Style {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    pub double_underline: bool,
+    pub accounting_underline: bool,
     pub strike: bool,
     pub font: String,
     pub size: f32,
@@ -46,6 +48,17 @@ pub struct Style {
     /// 0 下 1 中 2 上
     pub valign: u8,
     pub wrap: bool,
+}
+
+/// SpreadsheetML 2003 spells out both the weight and the accounting variant.
+pub fn underline_attribute(style: &crate::style::CellStyle) -> &'static str {
+    match (style.underline, style.double_underline, style.accounting_underline) {
+        (false, _, _) => "",
+        (true, false, false) => r#" ss:Underline="Single""#,
+        (true, true, false) => r#" ss:Underline="Double""#,
+        (true, false, true) => r#" ss:Underline="SingleAccounting""#,
+        (true, true, true) => r#" ss:Underline="DoubleAccounting""#,
+    }
 }
 
 /// 序列号（含小数时间部分）→ XMLSS ISO DateTime 字符串（保留毫秒精度）
@@ -892,9 +905,12 @@ fn apply_style_tag(tag_local: &[u8], e: &quick_xml::events::BytesStart<'_>, cur_
         b"Font" => {
             cur_style.bold = matches!(attr_cow(e, b"Bold").as_deref(), Some("1" | "true"));
             cur_style.italic = matches!(attr_cow(e, b"Italic").as_deref(), Some("1" | "true"));
-            cur_style.underline = attr_cow(e, b"Underline").as_deref().is_some_and(|u| {
-                !u.is_empty() && !u.eq_ignore_ascii_case("None") && u != "0" && !u.eq_ignore_ascii_case("false")
-            });
+            let underline = attr_cow(e, b"Underline");
+            let kind = underline.as_deref().unwrap_or_default();
+            cur_style.underline = !kind.is_empty() && !kind.eq_ignore_ascii_case("None")
+                && kind != "0" && !kind.eq_ignore_ascii_case("false");
+            cur_style.double_underline = kind.eq_ignore_ascii_case("Double") || kind.eq_ignore_ascii_case("DoubleAccounting");
+            cur_style.accounting_underline = kind.eq_ignore_ascii_case("SingleAccounting") || kind.eq_ignore_ascii_case("DoubleAccounting");
             cur_style.strike = matches!(attr_cow(e, b"StrikeThrough").as_deref(), Some("1" | "true"));
             cur_style.font = attr_cow(e, b"FontName").map(|c| c.into_owned()).unwrap_or_default();
             if let Some(sz) = attr_cow(e, b"Size").and_then(|s| s.parse::<f32>().ok()) {
@@ -2189,6 +2205,14 @@ pub fn apply_borrowed_sparse_to_sheet<'a>(
                         }
                         if st.italic != cs.italic {
                             cs.italic = st.italic;
+                            changed = true;
+                        }
+                        if (cs.underline, cs.double_underline, cs.accounting_underline)
+                            != (st.underline, st.double_underline, st.accounting_underline)
+                        {
+                            cs.underline = st.underline;
+                            cs.double_underline = st.double_underline;
+                            cs.accounting_underline = st.accounting_underline;
                             changed = true;
                         }
                         if let Some(fill) = st.fill {

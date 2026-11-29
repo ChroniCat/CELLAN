@@ -1,6 +1,8 @@
 //! Internal clipboard snapshots, ownership and source selection.
 
 mod copy;
+mod rules;
+pub(crate) use rules::{CopiedRules, LastPasteRules};
 mod cut;
 mod notes;
 mod office;
@@ -10,7 +12,7 @@ mod special;
 #[cfg(test)]
 mod regression_tests;
 
-pub(super) use sparse::BackgroundPaste;
+pub(super) use sparse::{BackgroundPaste, PasteRows};
 
 use crate::{SheetApp, office_clipboard};
 use sheetcore::{Cell, Workbook};
@@ -52,7 +54,7 @@ impl Clip {
             .unwrap_or_else(|| self.rect.0 + index as u32)
     }
 
-    fn source_col(&self, index: usize) -> u32 {
+    pub(super) fn source_col(&self, index: usize) -> u32 {
         self.source_cols
             .as_ref()
             .and_then(|cols| cols.get(index).copied())
@@ -62,12 +64,20 @@ impl Clip {
 
 #[derive(Clone)]
 pub(crate) struct LastPasteState {
-    pub(crate) sheet_idx: usize,
+    pub(crate) original_rows: PasteRows,
+    pub(crate) target: crate::sheet_edit_target::SheetEditTarget,
     pub(crate) rect: (u32, u32, u32, u32),
     pub(crate) cells: Vec<Vec<(sheetcore::model::Cell, u16)>>,
     pub(crate) mode: u8,
     pub(crate) before: Vec<(u32, u32, Option<sheetcore::model::Cell>, u16)>,
     pub(crate) popup_open: bool,
+    pub(crate) cf: Option<LastPasteRules>,
+}
+
+impl LastPasteState {
+    pub(crate) fn is_current(&self, app: &SheetApp) -> bool {
+        self.target.sheet == app.sheet_idx && self.target.valid(app)
+    }
 }
 
 fn copied_text_matches(copied: &str, current: &str) -> bool {
@@ -144,6 +154,7 @@ impl SheetApp {
         self.clip_notes.clear();
         self.clip_threads.clear();
         self.clip_notes_captured = false;
+        self.clip_cf = Default::default();
         self.eager_cut_source = None;
     }
 
@@ -153,6 +164,9 @@ impl SheetApp {
         let Some(live) = self.wb.sheets.get(clip.sheet) else { return false };
         let snapshot = clip.deferred.as_deref().or(self.eager_cut_source.as_deref());
         if snapshot.is_some_and(|source| !source.matches_cut_source(live)) { return false; }
+        if self.clip_notes_captured && self.clip_cf != CopiedRules::capture(live,clip.rect,clip.source_rows.as_deref(),clip.source_cols.as_deref()) {
+            return false;
+        }
         if !self.clip_notes_captured { return true; }
         let (top,left,bottom,right) = clip.rect;
         let inside = |k: &sheetcore::CellRef| {
@@ -237,6 +251,7 @@ impl SheetApp {
         self.clip_notes.clear();
         self.clip_threads.clear();
         self.clip_notes_captured = false;
+        self.clip_cf = Default::default();
         self.eager_cut_source = None;
     }
 

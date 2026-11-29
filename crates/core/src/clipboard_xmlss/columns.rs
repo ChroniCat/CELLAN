@@ -136,18 +136,7 @@ fn write_style(xml: &mut String, id: u16, styles: &StyleTable) {
     if s.italic {
         xml.push_str(" ss:Italic=\"1\"");
     }
-    if s.underline {
-        write!(
-            xml,
-            " ss:Underline=\"{}\"",
-            if s.double_underline {
-                "Double"
-            } else {
-                "Single"
-            }
-        )
-        .unwrap();
-    }
+    xml.push_str(super::underline_attribute(s));
     if s.strikethrough {
         xml.push_str(" ss:StrikeThrough=\"1\"");
     }

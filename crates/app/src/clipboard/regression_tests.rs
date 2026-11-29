@@ -354,3 +354,235 @@ fn filtered_eager_cut_validates_visible_notes_and_explicit_styles_before_clearin
         assert!(app.status.contains("剪切源已更改"));
     }
 }
+
+#[test]
+fn filtered_menu_paste_and_floating_options_preserve_skipped_rows() {
+    use crate::wps_menus::PasteMode;
+    let _env = TestEnv::new("filtered-menu-paste");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let st = app.wb.styles.intern(sheetcore::style::CellStyle { bold: true, ..Default::default() });
+    let sh = app.wb.sheet_mut(0);
+    sh.set(0, 0, number(9.0));
+    sh.set(1, 0, formula("=A1"));
+    sh.set_style(1, 0, st);
+    sh.set(3, 2, number(456.0));
+    sh.hidden_rows.insert(3);
+    app.recalc_all_and_deps_adaptive();
+    app.sel = (0, 0);
+    app.sel_end = (1, 0);
+    app.clip_copy(false, &ctx);
+    app.sel = (2, 2);
+    app.sel_end = app.sel;
+    app.apply_wps_paste_variant_rich(PasteMode::Formulas, app.clip_stamp.clone(), None);
+    assert_eq!(app.wb.sheet(0).formula_of(4, 2), Some("=C4"));
+    assert_eq!(app.sel_end, (4, 2));
+    // A floating option switches the cells actually pasted, even if the gap becomes visible.
+    app.wb.sheet_mut(0).hidden_rows.remove(&3);
+    app.reapply_last_paste(3);
+    app.wb.sheet_mut(0).hidden_rows.insert(3);
+    assert_eq!(app.wb.sheet(0).style_of(4, 2), st);
+    assert_eq!(app.wb.sheet(0).value(4, 2), Value::Empty);
+    assert_eq!(app.wb.sheet(0).style_of(3, 2), 0);
+    assert_eq!(app.wb.sheet(0).value(3, 2), Value::Number(456.0));
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).formula_of(4, 2), Some("=C4"));
+    assert_eq!(app.wb.sheet(0).style_of(4, 2), 0);
+    app.sel = (0, 0);
+    app.sel_end = app.sel;
+    app.clip_copy(false, &ctx);
+    app.sel = (2, 3);
+    app.sel_end = (4, 3);
+    app.paste_link();
+    for r in [2, 4] {
+        assert_eq!(app.wb.sheet(0).formula_of(r, 3), Some("=A1"));
+    }
+    assert_eq!(app.wb.sheet(0).value(3, 3), Value::Empty);
+    assert_eq!(app.wb.sheet(0).value(5, 3), Value::Empty);
+    app.sel = (0, 0);
+    app.sel_end = (1, 0);
+    app.clip_copy(false, &ctx);
+    // At the last two rows there is only one visible slot. No partial write is allowed.
+    let last = sheetcore::sync::MAX_ROWS - 1;
+    app.wb.sheet_mut(0).hidden_rows.insert(last);
+    app.sel = (last - 1, 1);
+    app.sel_end = app.sel;
+    app.apply_wps_paste_variant_rich(PasteMode::Values, app.clip_stamp.clone(), None);
+    assert!(app.status.contains("上限"));
+    assert_eq!(app.wb.sheet(0).value(last - 1, 1), Value::Empty);
+}
+
+#[test]
+fn filtered_office_html_and_cut_preserve_hidden_records() {
+    let _env = TestEnv::new("filtered-office-and-cut");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let sh = app.wb.sheet_mut(0);
+    sh.hidden_rows.insert(1);
+    sh.set(1, 2, number(500.0));
+    let html = crate::office_clipboard::parse_html_checked("<table><tr><td>X</td></tr><tr><td>Y</td></tr></table>").unwrap();
+    app.sel = (0, 2);
+    app.sel_end = app.sel;
+    assert!(app.paste_office_block(&html));
+    assert_eq!(app.wb.sheet(0).value(2, 2).display(), "Y");
+    assert_eq!(app.wb.sheet(0).value(1, 2), Value::Number(500.0));
+    app.do_undo(false);
+    app.wb.sheet_mut(0).merges.push((0, 2, 1, 2));
+    assert!(app.paste_office_block(&html));
+    assert!(app.status.contains("部分合并"));
+    assert_eq!(app.wb.sheet(0).value(0, 2), Value::Empty);
+    assert_eq!(app.wb.sheet(0).value(2, 2), Value::Empty);
+    app.wb.sheet_mut(0).merges.clear();
+    let horizontal = crate::office_clipboard::parse_html_checked(
+        "<table><tr><td>X</td></tr><tr><td colspan='2'>Y</td></tr></table>").unwrap();
+    assert!(app.paste_office_block(&horizontal));
+    assert!(app.wb.sheet(0).merges.contains(&(2, 2, 2, 3)));
+    app.do_undo(false);
+    assert!(app.wb.sheet(0).merges.is_empty());
+    app.wb.sheet_mut(0).set(5, 0, number(4.0));
+    app.wb.sheet_mut(0).set(6, 0, number(5.0));
+    paste(&mut app, (5, 0, 6, 0), 0, (0, 2), true);
+    assert!(app.status.contains("剪切目标"));
+    assert_eq!(app.wb.sheet(0).value(5, 0), Value::Number(4.0));
+    assert_eq!(app.wb.sheet(0).value(0, 2), Value::Empty);
+    assert_eq!(app.wb.sheet(0).value(1, 2), Value::Number(500.0));
+}
+
+#[test]
+fn goto_visible_selects_every_disjoint_area() {
+    let _env = TestEnv::new("goto-visible-many-areas");
+    let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+    let last = 131_074;
+    app.wb.sheet_mut(0).hidden_rows = sheetcore::layout::HiddenIndices::from_intervals(
+        (1..last).step_by(2).map(|r| (r, r)));
+    app.sel = (0, 0);
+    app.sel_end = (last, 0);
+    app.select_special(crate::wps_menus::SpecialTarget::VisibleCells);
+    assert_eq!(app.extra_sel.len(), 65_537);
+    assert_eq!(app.extra_sel.last(), Some(&(last, 0, last, 0)));
+}
+
+#[test]
+fn paste_copies_conditional_rules_across_sheets_and_preserves_their_formula_anchor() {
+    use sheetcore::cf::{CfBlock, CfKind, CfRule, Dxf};
+    let _env = TestEnv::new("paste-rules-across-sheets");
+    for height in [3,4097,16_385] {
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.wb.sheets.push(Sheet::new("Dest"));
+        let src = app.wb.sheet_mut(0);
+        src.cf.dxfs.push(Dxf { bold:true,..Default::default() });
+        src.cf.blocks.push(CfBlock {
+            ranges:vec![(0,0,height+1,0)],
+            rules:vec![CfRule {kind:CfKind::Expr { formula:"B1>$C$1".into(),dxf:0 },stop:true,priority:1}],
+        });
+        src.set(1,0,number(9.));
+        let dest=app.wb.sheet_mut(1);
+        dest.cf.dxfs.push(Dxf {italic:true,..Default::default()});
+        dest.hidden_rows.insert(4);
+        paste(&mut app,(1,0,height,0),1,(3,2),false);
+        let cf=&app.wb.sheet(1).cf;
+        assert_eq!(cf.blocks[0].ranges,[(3,2,3,2),(5,2,3+height,2)]);
+        assert!(matches!(&cf.blocks[0].rules[0].kind, CfKind::Expr {formula,dxf:1} if formula == "D4>$C$1"));
+        assert!(cf.dxfs[1].bold);
+        app.do_undo(false);
+        assert!(app.wb.sheet(1).cf.blocks.is_empty());
+        assert_eq!(app.wb.sheet(1).value(3,2),Value::Empty);
+        app.do_undo(true);
+        assert_eq!(app.wb.sheet(1).value(3,2), Value::Number(9.));
+        assert_eq!(app.wb.sheet(1).cf.blocks.len(),1);
+    }
+}
+
+#[test]
+fn paste_options_restore_conditional_rules_when_switching_to_values_and_back() {
+    use sheetcore::cf::{CfBlock, CfKind, CfRule, Dxf};
+    let _env = TestEnv::new("paste-options-cf");
+    let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+    let sh = app.wb.sheet_mut(0);
+    sh.set(0,0,number(4.));
+    sh.cf.dxfs.push(Dxf {bold:true,..Default::default()});
+    sh.cf.blocks.push(CfBlock {ranges: vec![(0,0,0,0)],rules:vec![CfRule {kind:CfKind::Expr {formula:"A1>2".into(),dxf:0}, stop:false,priority:1}]});
+    let original=sh.cf.clone();
+    paste(&mut app,(0,0,0,0),0,(2,2),false);
+    let pasted=app.wb.sheet(0).cf.clone();
+    assert_eq!(pasted.blocks.len(),2);
+    app.room_lost = true;
+    app.do_undo(false);
+    assert!(app.status.contains("同步条件格式"));
+    assert_eq!(app.wb.sheet(0).cf,pasted);
+    app.room_lost = false;
+    app.reapply_last_paste(1);
+    assert_eq!(app.wb.sheet(0).cf,original);
+    app.reapply_last_paste(0);
+    assert_eq!(app.wb.sheet(0).cf,pasted);
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).cf,original);
+    app.wb.sheets[0] = Sheet::new("Replacement");
+    app.reapply_last_paste(0);
+    assert!(app.wb.sheet(0).cf.blocks.is_empty());
+    assert_eq!(app.wb.sheet(0).value(2,2),Value::Empty);
+}
+
+#[test]
+fn paste_plain_source_removes_destination_rules_only_for_written_cells() {
+    use sheetcore::cf::{CfBlock, CfKind, CfRule, Dxf};
+    let _env = TestEnv::new("paste-remove-cf");
+    for special in [false,true] {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets.push(Sheet::new("Dest"));
+        app.wb.sheet_mut(0).set(0,0,number(11.));
+        app.wb.sheet_mut(0).set(2,0,number(33.));
+        let sh = app.wb.sheet_mut(1);
+        sh.hidden_rows.insert(1);
+        sh.cf.dxfs.push(Dxf{bold:true,..Default::default()});
+        sh.cf.blocks.push(CfBlock{ranges:vec![(0,3,4,3)],rules:vec![CfRule{
+            kind:CfKind::Expr{formula:"D1>0".into(),dxf:0},priority:1,stop:true
+        }]});
+        let original = sh.cf.clone();
+        if special {
+            app.sel=(0,0); app.sel_end=(2,0);
+            app.clip_copy(false,&ctx);
+            let stamp = app.clip_stamp.clone();
+            app.switch_sheet_view(1); app.sel=(0,3); app.sel_end=app.sel;
+            app.ps_kind=3; app.ps_skip_blanks=true;
+            app.paste_special_apply_text(&ctx,stamp);
+        } else { paste(&mut app,(0,0,2,0),1,(0,3),false); }
+        let remaining=&app.wb.sheet(1).cf.blocks[0];
+        if special { assert_eq!(remaining.ranges,[(1,3,2,3),(4,3,4,3)]); }
+        else { assert_eq!(remaining.ranges,[(1,3,1,3),(4,3,4,3)]); }
+        assert!(matches!(&remaining.rules[0].kind, CfKind::Expr{formula,..} if formula=="D2>0"));
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(1).cf,original);
+    }
+}
+
+#[test]
+fn conditional_rule_paste_respects_room_reconnect_and_cut_source_permissions() {
+    use sheetcore::cf::{CfBlock, CfKind, CfRule, Dxf};
+    let _env = TestEnv::new("paste-cf-permission");
+    let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+    let unlocked = app.wb.styles.intern(sheetcore::style::CellStyle { locked:false,..Default::default() });
+    app.wb.sheets.push(Sheet::new("Dest"));
+    let src = app.wb.sheet_mut(0);
+    src.set(0,0,number(9.));
+    src.set(0,1,number(7.));
+    src.set_style(0,0,unlocked);
+    src.cf.dxfs.push(Dxf { bold:true,..Default::default() });
+    src.cf.blocks.push(CfBlock { ranges:vec![(0,0,0,0)],rules:vec![CfRule {
+        kind:CfKind::Expr {formula:"A1>0".into(),dxf:0}, stop:false,priority:1,
+    }] });
+    src.protection=Some(sheetcore::protection::SheetProtection::default());
+    paste(&mut app,(0,0,0,0),1,(1,1),true);
+    assert!(app.status.contains("剪切来源"),"{}",app.status);
+    assert_eq!(app.wb.sheet(0).value(0,0),Value::Number(9.));
+    assert_eq!(app.wb.sheet(1).value(1,1),Value::Empty);
+    app.switch_sheet_view(0);
+    app.room_lost = true;
+    paste(&mut app,(0,0,0,0),1,(1,1),false);
+    assert!(app.status.contains("同步条件格式"),"{}",app.status);
+    assert_eq!(app.wb.sheet(1).value(1,1),Value::Empty);
+    app.switch_sheet_view(0);
+    paste(&mut app,(0,1,0,1),1,(1,1),false);
+    assert_eq!(app.wb.sheet(1).value(1,1),Value::Number(7.));
+}

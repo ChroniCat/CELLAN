@@ -739,7 +739,7 @@ impl SheetApp {
             }
             "Underline" => {
                 let v = !self.current_style().underline;
-                self.apply_style(move |s| s.underline = v);
+                self.apply_style(move |s| { s.underline = v; s.double_underline = false; s.accounting_underline = false; });
                 self.set_repeat_action(crate::RepeatAction::RibbonCmd("Underline".into()));
             }
             "StrikeThrough" => {
@@ -1650,6 +1650,7 @@ impl SheetApp {
             "DoubleUnderline" => {
                 let on = !self.current_style().double_underline;
                 self.apply_style(move |s| {
+                    s.accounting_underline = false;
                     s.double_underline = on;
                     s.underline = on;
                 });

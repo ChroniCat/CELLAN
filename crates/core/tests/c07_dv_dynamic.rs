@@ -79,3 +79,46 @@ fn dynamic_sources_work_and_survive_save_reload() {
     check(&back);
     let _ = std::fs::remove_file(&out);
 }
+
+#[test]
+fn cascading_lists_resolve_parent_values_scoped_names_and_addresses() {
+    use sheetcore::{Cell, Sheet, Workbook};
+    use sheetcore::dv::{DataValidation, DvKind, ListMembership, list_items_wb};
+
+    let mut wb = Workbook::new_blank();
+    wb.sheets.push(Sheet::new("来源"));
+    for (sheet, row, col, text) in [
+        (0, 1, 0, "浙江"), (0, 2, 0, "来源!B1:B2"), (0, 1, 1, "杭州"),
+        (1, 0, 0, "杭州"), (1, 1, 0, "宁波"), (1, 0, 1, "上海"), (1, 1, 1, "北京"),
+        (1, 0, 2, "西湖区"),
+    ] {
+        wb.sheets[sheet].set(row, col, Cell { value: Value::Text(text.into()), formula: None });
+    }
+    wb.names.push(("浙江".into(), None, "来源!$B$1:$B$2".into()));
+    wb.names.push(("浙江".into(), Some(0), "来源!$A$1:$A$2".into()));
+    wb.names.push(("杭州".into(), None, "来源!$C$1".into()));
+    let city = DataValidation {
+        ranges: vec![(1, 1, 3, 1)], kind: DvKind::List, f1: "=INDIRECT($A2)".into(),
+        ..Default::default()
+    };
+    let district = DataValidation { ranges: vec![(1, 2, 3, 2)], f1: "=INDIRECT(B2)".into(), ..city.clone() };
+    assert_eq!(list_items_wb(&wb, 0, &city, 1, 1).unwrap(), ["杭州", "宁波"]);
+    assert_eq!(list_items_wb(&wb, 0, &city, 2, 1).unwrap(), ["上海", "北京"]);
+    assert_eq!(list_items_wb(&wb, 0, &city, 3, 1), None);
+    assert_eq!(list_items_wb(&wb, 0, &district, 1, 2).unwrap(), ["西湖区"]);
+    let r1c1 = DataValidation {
+        f1: r#"=INDIRECT("RC[-1]",FALSE)"#.into(),
+        ..city.clone()
+    };
+    let mut coordinates = ListMembership::new(&wb, 0, &r1c1);
+    assert_eq!(coordinates.contains(&Value::Text("浙江".into()), 1, 1), Some(true));
+    assert_eq!(coordinates.contains(&Value::Text("浙江".into()), 2, 1), Some(false));
+    let mut check = ListMembership::new(&wb, 0, &city);
+    let chosen = Value::Text("杭州".into());
+    assert_eq!(check.contains(&chosen, 1, 1), Some(true));
+    assert_eq!(check.contains(&chosen, 2, 1), Some(false));
+    assert_eq!(check.contains(&chosen, 3, 1), None);
+    wb.names.push(("循环".into(), None, r#"=INDIRECT("循环")"#.into()));
+    wb.sheets[0].set(3, 0, Cell { value: Value::Text("循环".into()), formula: None });
+    assert_eq!(list_items_wb(&wb, 0, &city, 3, 1), None);
+}

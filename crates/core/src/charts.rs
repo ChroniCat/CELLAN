@@ -682,6 +682,17 @@ pub struct Series {
     pub error_bars: Option<ErrorBar>,
 }
 
+impl Series {
+    pub fn effective_kind(&self, chart_kind: ChartKind) -> ChartKind {
+        match self.kind.filter(|kind| *kind != ChartKind::Combo).unwrap_or(chart_kind) {
+            ChartKind::Combo if self.secondary => ChartKind::Line,
+            ChartKind::Combo => ChartKind::Column,
+            kind => kind,
+        }
+    }
+}
+
+
 /// 数据标签的逐项选项（Excel「设置数据标签格式」里的那组勾选）
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LabelOpts {
@@ -1508,8 +1519,6 @@ fn post_fill(ch: &mut Chart, xml: &str) {
         ch.y2_axis = y2.clone();
     }
 
-    // 3. 解析 CELLAN 专属 `<cellanChart .../>` 扩展块（标准 OOXML `<c:extLst>` 内）
-    parse_cellan_ext(ch, xml);
 }
 
 fn parse_cellan_ext(ch: &mut Chart, xml: &str) {
@@ -1661,9 +1670,10 @@ pub fn parse_chart(xml: &str) -> Option<Chart> {
     let mut in_dlbls = false;
     let mut in_title = false;
     let mut in_axis = false;
-    let mut saw_bar = false;
-    let mut saw_line = false;
-    let mut saw_area = false;
+    let mut val_axis_id = None;
+    let mut right_axes = Vec::new();
+    let mut series_order = None;
+    let mut orders = Vec::new();
     let mut plot: Option<(ChartKind, Vec<String>, usize)> = None;
     let mut plot_dir = String::new();
     let mut plot_grouping = String::new();
@@ -1678,21 +1688,18 @@ pub fn parse_chart(xml: &str) -> Option<Chart> {
                 let name = local(nm.as_ref()).to_string();
                 match name.as_str() {
                     "barChart" | "bar3DChart" => {
-                        saw_bar = true;
                         kind.get_or_insert(ChartKind::Column);
                         plot = Some((ChartKind::Column, Vec::new(), series.len()));
                         plot_dir.clear();
                         plot_grouping.clear();
                     }
                     "lineChart" | "line3DChart" => {
-                        saw_line = true;
                         kind.get_or_insert(ChartKind::Line);
                         plot = Some((ChartKind::Line, Vec::new(), series.len()));
                         plot_dir.clear();
                         plot_grouping.clear();
                     }
                     "areaChart" | "area3DChart" => {
-                        saw_area = true;
                         kind.get_or_insert(ChartKind::Area);
                         plot = Some((ChartKind::Area, Vec::new(), series.len()));
                         plot_dir.clear();
@@ -1749,6 +1756,7 @@ pub fn parse_chart(xml: &str) -> Option<Chart> {
                     "xVal" => in_x = true,
                     "bubbleSize" => in_bubble_size = true,
                     "valAx" => {
+                        val_axis_id = None;
                         in_valax = true;
                         in_axis = true;
                     }
@@ -1841,8 +1849,16 @@ pub fn parse_chart(xml: &str) -> Option<Chart> {
                         if let Some(v) = val_attr() {
                             if let Some(p) = plot.as_mut() {
                                 p.1.push(v);
+                            } else if in_valax {
+                                val_axis_id = Some(v);
                             }
                         }
+                    }
+                    "axPos" if in_valax && val_attr().as_deref() == Some("r") => {
+                        if let Some(id) = val_axis_id.take() { right_axes.push(id); }
+                    }
+                    "order" if cur.is_some() && series_order.is_none() => {
+                        series_order = val_attr().and_then(|val| val.parse::<usize>().ok());
                     }
                     "legendPos" => {
                         if let Some(v) = val_attr() {
@@ -1893,6 +1909,7 @@ pub fn parse_chart(xml: &str) -> Option<Chart> {
                     "ser" => {
                         if let Some(mut s) = cur.take() {
                             s.kind = plot.as_ref().map(|p| p.0);
+                            orders.push(series_order.take().unwrap_or(series.len()));
                             series.push(s);
                         }
                     }
@@ -2000,8 +2017,13 @@ pub fn parse_chart(xml: &str) -> Option<Chart> {
 
     let base_k = kind?;
     if let Some((_, _, primary, _)) = containers.first() {
-        for (start, end, ids, _) in containers.iter().skip(1) {
-            if !primary.is_empty() && ids != primary {
+        for (start, end, ids, _) in &containers {
+            let secondary = if right_axes.is_empty() {
+                !primary.is_empty() && ids.last() != primary.last()
+            } else {
+                ids.iter().any(|id| right_axes.contains(id))
+            };
+            if secondary {
                 for se in series.iter_mut().take(*end).skip(*start) {
                     se.secondary = true;
                 }
@@ -2013,7 +2035,7 @@ pub fn parse_chart(xml: &str) -> Option<Chart> {
     } else {
         resolve_plot_kind(base_k, &bar_dir, &grouping)
     };
-    let multi_kind = (saw_bar as u8 + saw_line as u8 + saw_area as u8) >= 2;
+    let multi_kind = containers.iter().any(|(_, _, _, kind)| *kind != resolved_k);
     let final_k = if multi_kind {
         ChartKind::Combo
     } else {
@@ -2043,6 +2065,12 @@ pub fn parse_chart(xml: &str) -> Option<Chart> {
         ..Chart::default()
     };
     post_fill(&mut chart, xml);
+    if !orders.is_sorted() {
+        let mut ordered: Vec<_> = orders.into_iter().zip(chart.series).collect();
+        ordered.sort_by_key(|(order, _)| *order);
+        chart.series = ordered.into_iter().map(|(_, s)| s).collect();
+    }
+    parse_cellan_ext(&mut chart, xml);
     Some(chart)
 }
 

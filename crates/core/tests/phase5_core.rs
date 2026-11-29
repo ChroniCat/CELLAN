@@ -866,6 +866,7 @@ fn sync_room_tx_messages_peer_axis_permute_and_lock_table() {
             compact_v3: true,
             room_tx: true,
             full_tx_overlay: true,
+            overlay_unicode_labels: true,
         },
         Msg::Welcome {
             site: 1,
@@ -1485,6 +1486,7 @@ fn sync_full_tx_overlay_negotiation_wire_compat_and_future_overlay_version_rejec
             cell_shifts: true,
             room_tx: true,
             full_tx_overlay: false,
+            overlay_unicode_labels: false,
             ..
         }
     ));
@@ -1523,6 +1525,7 @@ fn sync_full_tx_overlay_negotiation_wire_compat_and_future_overlay_version_rejec
         compact_v3: true,
         room_tx: true,
         full_tx_overlay: true,
+        overlay_unicode_labels: true,
     };
     let hello_json = serde_json::to_string(&new_hello).unwrap();
     let decoded_hello: Msg = serde_json::from_str(&hello_json).unwrap();
@@ -1532,6 +1535,7 @@ fn sync_full_tx_overlay_negotiation_wire_compat_and_future_overlay_version_rejec
             cell_shifts: true,
             room_tx: true,
             full_tx_overlay: true,
+            overlay_unicode_labels: true,
             ..
         }
     ));

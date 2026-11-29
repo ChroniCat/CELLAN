@@ -66,3 +66,41 @@ fn double_underline_and_vertical_text_survive_xlsx_roundtrip() {
     assert!(xml.contains(r#"textRotation="255""#), "styles.xml 应有 textRotation=255");
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn accounting_underlines_keep_their_distinct_font_and_print_lines() {
+    let path = temp("accounting");
+    let mut wb = Workbook::new_blank();
+    for (col, double) in [(0, false), (1, true)] {
+        let style = CellStyle {
+            underline: true,
+            double_underline: double,
+            accounting_underline: true,
+            color: [70, 20, 40],
+            ..Default::default()
+        };
+        let id = wb.styles.intern(style);
+        wb.sheet_mut(0).set(0, col, Cell { value: Value::Number(12.), formula: None });
+        wb.sheet_mut(0).set_style(0, col, id);
+    }
+    let check = |book: &Workbook, format: &str| {
+        for (col, double) in [(0, false), (1, true)] {
+            let style = book.styles.get(book.sheet(0).style_of(0, col));
+            assert!(style.underline && style.accounting_underline, "{format} col {col}: {style:?}");
+            assert_eq!(style.double_underline, double);
+        }
+    };
+    sheetcore::xlsx::save(&path, &wb).unwrap();
+    check(&sheetcore::xlsx::load(&path).unwrap(), "XLSX");
+    std::fs::remove_file(&path).unwrap();
+    let xls = path.with_extension("xls");
+    sheetcore::xls_write::write(&xls, &wb).unwrap();
+    check(&sheetcore::xlsx::load(&xls).unwrap(), "XLS");
+    std::fs::remove_file(xls).unwrap();
+
+    let layout = sheetcore::print::paginate(wb.sheet(0), &wb.sheet(0).page);
+    let ops = sheetcore::print::page_ops(&wb, 0, &layout, 0);
+    let lines: Vec<_> = ops.lines.iter().filter(|line| line.5 == [70, 20, 40]).collect();
+    assert_eq!(lines.len(), 3);
+    assert!(lines.iter().all(|line| line.2 - line.0 > 30. && line.1 == line.3));
+}

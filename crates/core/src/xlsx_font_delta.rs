@@ -917,6 +917,7 @@ impl<'a> Styles<'a> {
         expected.italic = new.italic;
         expected.underline = new.underline;
         expected.double_underline = new.double_underline;
+        expected.accounting_underline = new.accounting_underline;
         expected.size = new.size;
         expected.strikethrough = new.strikethrough;
         expected.color = new.color;
@@ -946,7 +947,7 @@ impl<'a> Styles<'a> {
             || old.bold != new.bold
             || was_theme.font != want_theme.font
             || old.italic != new.italic
-            || (old.underline, old.double_underline) != (new.underline, new.double_underline)
+            || (old.underline, old.double_underline, old.accounting_underline) != (new.underline, new.double_underline, new.accounting_underline)
             || old.size != new.size
             || old.color != new.color
             || old.strikethrough != new.strikethrough
@@ -1127,24 +1128,28 @@ impl<'a> Styles<'a> {
                 prefix.push_str(&format!("<{name}/>"));
             }
         }
-        if (old.underline, old.double_underline) != (new.underline, new.double_underline) {
+        if (old.underline, old.double_underline, old.accounting_underline) != (new.underline, new.double_underline, new.accounting_underline) {
             let mut props = font.children().filter(|n| n.has_tag_name((NS, "u")));
             let prop = props.next();
             let source = match prop.map(|p| p.attribute("val").unwrap_or("single")) {
-                None | Some("none") => (false, false),
-                Some("single") => (true, false),
-                Some("double") => (true, true),
-                _ => return None, // Accounting underlines are not represented by CellStyle.
+                None | Some("none") => (false, false, false),
+                Some("single") => (true, false, false),
+                Some("double") => (true, true, false),
+                Some("singleAccounting") => (true, false, true),
+                Some("doubleAccounting") => (true, true, true),
+                _ => return None,
             };
             if props.next().is_some()
-                || source != (old.underline, old.double_underline)
+                || source != (old.underline, old.double_underline, old.accounting_underline)
                 || (!new.underline && new.double_underline)
             {
                 return None;
             }
-            let replacement = match (new.underline, new.double_underline) {
-                (true, true) => r#"<u val="double"/>"#,
-                (true, false) => "<u/>",
+            let replacement = match (new.underline, new.double_underline, new.accounting_underline) {
+                (true, true, false) => r#"<u val="double"/>"#,
+                (true, false, false) => "<u/>",
+                (true, true, true) => r#"<u val="doubleAccounting"/>"#,
+                (true, false, true) => r#"<u val="singleAccounting"/>"#,
                 _ => "",
             };
             if let Some(prop) = prop {

@@ -4115,6 +4115,16 @@ impl UndoStack {
         self.trim_history(HISTORY_PAYLOAD_BUDGET);
     }
 
+    pub fn next_changes_conditional_formats(&self, redo: bool) -> bool {
+        let next = if redo { self.undone.last() } else { self.done.last() };
+        match next {
+            Some(Entry::CowBatch(_, batch)) => batch.cf.is_some(),
+            Some(Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::Meta(edit), .. })) => edit.cf.is_some(),
+            Some(entry) => entry.stamp().move_refs.as_ref().is_some_and(|r| r.changes_conditional_formats()),
+            None => false,
+        }
+    }
+
     pub fn next_moves_references(&self, redo: bool) -> bool {
         (if redo { self.undone.last() } else { self.done.last() })
             .is_some_and(|entry| entry.stamp().move_refs.is_some())

@@ -289,3 +289,35 @@ fn fncat_has_zero_bogus_entries() {
     assert!(sheetcore::formula::fncat::all().iter().any(|(n, _)| *n == "LENB"));
     assert!(sheetcore::formula::fncat::all().iter().any(|(n, _)| *n == "ACCRINT"));
 }
+
+#[test]
+fn rectangular_wrap_scan_and_match_directions() {
+    let wb = Workbook::new_blank();
+    for (expression, expected) in [
+        ("=INDEX(WRAPCOLS({1,2,3,4,5},2,0),1,3)", 5.0),
+        ("=INDEX(WRAPCOLS({1,2,3,4,5},2,0),2,2)", 4.0),
+        ("=INDEX(TOCOL({1,2,3;4,5,6}),2)", 2.0),
+        ("=INDEX(TOCOL({1,2,3;4,5,6},0,TRUE),2)", 4.0),
+        ("=XMATCH(25,{10,20,30},-1)", 2.0),
+        ("=XMATCH(25,{10,20,30},1)", 3.0),
+        ("=LET(f,LAMBDA(a,b,a+b),REDUCE(0,{1,2;3,4},f))", 10.0),
+        ("=LET(f,LAMBDA(v,SUM(v)),INDEX(BYCOL({1,2;3,4},f),1,2))", 6.0),
+    ] {
+        assert_eq!(formula::eval_formula(&wb, 0, expression), formula::FValue::Number(expected), "{expression}");
+    }
+}
+
+#[test]
+fn text_instance_outside_input_and_extreme_reverse_occurrence() {
+    let wb = Workbook::new_blank();
+    for f in [r#"=TEXTBEFORE("金额:税",":",8,0,0,"无")"#, r#"=TEXTAFTER("abc","b",4)"#] {
+        assert_eq!(formula::eval_formula(&wb, 0, f), formula::FValue::Error(ErrKind::Value), "{f}");
+    }
+    for (f, expected) in [
+        (r#"=TEXTBEFORE("","-")"#, ""),
+        (r#"=REGEXREPLACE("aba","a","X",-1E25)"#, "aba"),
+        (r#"=TEXTAFTER("abc","b",-1E25,0,0,"无")"#, "无"),
+    ] {
+        assert_eq!(formula::eval_formula(&wb, 0, f), formula::FValue::Text(expected.into()), "{f}");
+    }
+}

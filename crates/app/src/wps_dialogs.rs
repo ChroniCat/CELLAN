@@ -455,7 +455,7 @@ impl SheetApp {
         let Some((cur_mode, is_open)) = self
             .last_paste
             .as_ref()
-            .filter(|lp| lp.sheet_idx == self.sheet_idx)
+            .filter(|lp| lp.is_current(self))
             .map(|lp| (lp.mode, lp.popup_open))
         else {
             return;
@@ -895,14 +895,22 @@ impl SheetApp {
 
                             crate::dlg_cell_label(ui, "下划线");
                             let underline_mixed = (mixed.underline && !self.fmt_touched.underline)
-                                || (mixed.double_underline && !self.fmt_touched.double_underline);
-                            ui.horizontal(|ui| {
-                                for (label, single, double) in [("无", false, false), ("单下划线", true, false), ("双下划线", true, true)] {
+                                || (mixed.double_underline && !self.fmt_touched.double_underline)
+                                || (mixed.accounting_underline && !self.fmt_touched.accounting_underline);
+                            ui.horizontal_wrapped(|ui| {
+                                for (label, single, double, accounting) in [
+                                    ("无", false, false, false), ("单下划线", true, false, false),
+                                    ("双下划线", true, true, false), ("会计单下划线", true, false, true),
+                                    ("会计双下划线", true, true, true),
+                                ] {
                                     let selected = !underline_mixed && self.fmt_state.double_underline == double
-                                        && (double || self.fmt_state.underline == single);
+                                        && self.fmt_state.underline == single
+                                        && self.fmt_state.accounting_underline == accounting;
                                     if ui.radio(selected, label).clicked() {
                                         self.fmt_state.underline = single;
                                         self.fmt_state.double_underline = double;
+                                        self.fmt_state.accounting_underline = accounting;
+                                        self.fmt_touched.accounting_underline = true;
                                         self.fmt_touched.underline = true;
                                         self.fmt_touched.double_underline = true;
                                     }

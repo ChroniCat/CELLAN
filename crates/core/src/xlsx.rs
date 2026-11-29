@@ -5817,7 +5817,8 @@ fn convert_style(st: &calamine::Style) -> crate::style::CellStyle {
         out.bold = matches!(f.weight, calamine::FontWeight::Bold);
         out.italic = matches!(f.style, calamine::FontStyle::Italic);
         out.underline = !matches!(f.underline, calamine::UnderlineStyle::None);
-        out.double_underline = matches!(f.underline, calamine::UnderlineStyle::Double);
+        out.double_underline = matches!(f.underline, calamine::UnderlineStyle::Double | calamine::UnderlineStyle::DoubleAccounting);
+        out.accounting_underline = matches!(f.underline, calamine::UnderlineStyle::SingleAccounting | calamine::UnderlineStyle::DoubleAccounting);
         out.strikethrough = f.strikethrough;
         if let Some(n) = &f.name {
             out.font = crate::style::normalize_font(n);

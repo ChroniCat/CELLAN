@@ -130,6 +130,7 @@ impl SheetApp {
         }
         let src_sheet_idx = internal.and_then(|clip| clip.live_sheet_index(&self.wb));
         let mut src_sheet_name: Option<String> = None;
+        let mut xmlss_formulas = false;
         let (mut matrix, mut coords) = if let Some(clip) = internal {
             src_sheet_name = clip.deferred.as_ref().map(|range| range.book().sheet(0).name.clone())
                 .or_else(|| self.wb.sheets.get(clip.sheet).map(|sh| sh.name.clone()));
@@ -149,7 +150,8 @@ impl SheetApp {
                 .then(|| office_clipboard::read_rich_table_ext(self.ps_kind == 1))
                 .flatten()
         }) {
-            let Some(grid) = self.materialize_rich_clipboard_matrix(r0, c0, rich) else {
+            xmlss_formulas = matches!(rich, office_clipboard::RichClipboard::Sparse(_));
+            let Some(grid) = self.materialize_rich_clipboard_matrix(rich) else {
                 return;
             };
             (grid, None)
@@ -293,25 +295,12 @@ impl SheetApp {
         // 若多行选择性粘贴跨越筛选隐藏行，则只落到可见行上，不覆盖隐藏记录
         let dst_rows: Option<Vec<u32>> = if let Some(pre) = pre_dst_rows {
             Some(pre)
-        } else if rows > 1
-            && !self.wb.sheet(si_cur).hidden_rows.is_empty()
-            && (r0..r0.saturating_add(rows))
-                .any(|rr| self.wb.sheet(si_cur).hidden_rows.contains(&rr))
-        {
-            let sh = self.wb.sheet(si_cur);
-            let mut out = Vec::with_capacity(rows as usize);
-            let mut cur = r0;
-            while out.len() < rows as usize {
-                if cur > 1_048_575 {
-                    self.status = "选择性粘贴超出工作表行列边界".into();
-                    return;
-                }
-                if !sh.hidden_rows.contains(&cur) && !sh.hidden_rows_user.contains(&cur) {
-                    out.push(cur);
-                }
-                cur = cur.saturating_add(1);
-            }
-            Some(out)
+        } else if self.wb.sheet(si_cur).hidden_rows.intersects_range(r0, r0.saturating_add(rows - 1)) {
+            let Some(mapped) = super::PasteRows::new(self.wb.sheet(si_cur), r0, rows) else {
+                self.status = "选择性粘贴超出工作表行列边界".into();
+                return;
+            };
+            Some((0..rows).map(|i| mapped.at(i)).collect())
         } else {
             None
         };
@@ -337,6 +326,25 @@ impl SheetApp {
         if !self.write_preflight(&keys, "选择性粘贴") {
             return;
         }
+        let at = |i:u32| dst_rows.as_ref().map_or(r0+i,|v|v[i as usize]);
+        let mask = (self.ps_skip_blanks && coords.is_some() && matches!(self.ps_kind,0|3|4) && (!self.clip_cf.is_empty() || !self.wb.sheet(si_cur).cf.blocks.is_empty())).then(|| {
+            let mut ranges = Vec::new();
+            for (i,row) in matrix.iter().enumerate() {
+                let r = at(i as u32);
+                let mut j = 0;
+                while j < row.len() {
+                    if row[j].0.is_blank() { j += 1; continue; }
+                    let start = j;
+                    while j < row.len() && !row[j].0.is_blank() { j += 1; }
+                    ranges.push((r,c0+start as u32,r,c0+j as u32-1));
+                }
+            }
+            ranges
+        });
+        let carry_cf = coords.is_some() && matches!(self.ps_kind,0|3|4)
+            && self.clip_cf.touches(&self.wb.sheet(si_cur).cf,c0,(base_rows,base_cols),(rows,cols),at,self.ps_transpose,mask.as_deref());
+        if !self.can_paste_rules(carry_cf) { return; }
+        let cf_before = carry_cf.then(|| self.wb.sheet(si_cur).clone());
         let before_dv = (self.ps_kind == 9).then(|| self.wb.sheet(si_cur).dv.clone());
         // 预先快照源批注、线程批注与源数据验证规则，防止源区与目标区重叠时读到刚被覆写的新值
         let src_notes_snap: Option<Vec<Vec<Option<sheetcore::notes::Note>>>> =
@@ -424,7 +432,8 @@ impl SheetApp {
         let mut note_undo: Vec<((u32, u32), Option<sheetcore::notes::Note>, Option<sheetcore::notes::Note>)> = Vec::new();
         let mut thread_undo: Vec<((u32, u32), Option<sheetcore::notes::ThreadedComment>, Option<sheetcore::notes::ThreadedComment>)> = Vec::new();
         let txn = if matches!(self.ps_kind, 8 | 9) { Vec::new() } else { self.txn_begin(&keys) };
-        let mut wire_styles: Vec<(u32, u32, sheetcore::style::CellStyle)> = Vec::new();
+        let mut wire_styles = Vec::new();
+        let mut touched = Vec::new();
         for (i, row) in matrix.iter().enumerate() {
             let r = dst_rows
                 .as_ref()
@@ -523,6 +532,7 @@ impl SheetApp {
                                 &target_sheet_name,
                             )
                         }
+                        _ if xmlss_formulas => sheetcore::clipboard_xmlss::r1c1_to_a1(f, r, c),
                         _ => f.to_string(),
                     }
                 };
@@ -646,10 +656,15 @@ impl SheetApp {
                     }
                 }
                 let sheet = self.wb.sheet_mut(self.sheet_idx);
-                sheet.set(r, c, cell);
+                if self.ps_kind != 3 {
+                    sheet.set(r, c, cell);
+                    touched.push((si_cur, r, c));
+                }
                 if matches!(self.ps_kind, 0 | 3 | 4 | 6 | 7) {
                     sheet.set_style(r, c, style);
-                    wire_styles.push((r, c, self.wb.styles.get(style).clone()));
+                    if self.net.is_some() || self.room_lost {
+                        wire_styles.push((r, c, self.wb.styles.get(style).clone()));
+                    }
                 }
             }
         }
@@ -689,37 +704,21 @@ impl SheetApp {
                 }
             }
         } else {
-            self.txn_end("选择性粘贴", txn);
+            if let Some(before) = cf_before {
+                self.clip_cf.paste(self.wb.sheet_mut(si_cur),c0,(base_rows,base_cols),(rows,cols),at,self.ps_transpose,mask.as_deref());
+                self.commit_cow_batch_tx("选择性粘贴",si_cur,&before,(si_cur,r0,c0),sheetcore::tx::RecalcScope::None,true);
+            } else { self.txn_end("选择性粘贴", txn); }
         }
-        // 与普通粘贴一致：值/公式和样式都同步给协作者（仅限实际写入的可见目标格）
-        if !matches!(self.ps_kind, 8 | 9)
-            && let (Some(peer), Some(net)) = (self.peer.as_mut(), self.net.as_ref())
-        {
-            for (i, row) in matrix.iter().enumerate() {
-                let r = dst_rows
-                    .as_ref()
-                    .and_then(|vr| vr.get(i).copied())
-                    .unwrap_or_else(|| r0 + i as u32);
-                for j in 0..row.len() {
-                    let c = c0 + j as u32;
-                    let cell = self.wb.sheet(self.sheet_idx).get(r, c).map(|c| c.into_owned()).unwrap_or_default();
-                    let op = peer.local_set(self.sheet_idx, r, c, &cell);
-                    net.broadcast_op(op);
-                }
-            }
-            if !wire_styles.is_empty() {
-                net.broadcast_style(self.sheet_idx, wire_styles);
-            }
+        if self.ps_kind == 3 && !wire_styles.is_empty() {
+            // Per-cell undo ownership follows the cell operation, including format-only edits.
+            let owners: Vec<_> = wire_styles.iter().map(|(r, c, _)| (si_cur, *r, *c)).collect();
+            self.broadcast_cells(&owners);
+        }
+        self.queue_or_broadcast_style(si_cur, wire_styles);
+        if !touched.is_empty() {
+            self.recalc_and_broadcast(&touched);
         }
         self.sel_end = (target_last_row, c0 + cols - 1);
-        if !matches!(self.ps_kind, 3 | 8 | 9) {
-            let si = self.sheet_idx;
-            let touched: Vec<(usize, u32, u32)> = keys
-                .iter()
-                .map(|&(r, c)| (si, r, c))
-                .collect();
-            self.fast_recalc_cells(&touched);
-        }
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.tasks.last_edit = Some(std::time::Instant::now());

@@ -390,6 +390,7 @@ struct ParsedFont {
     italic: bool,
     underline: bool,
     double_underline: bool,
+    accounting_underline: bool,
     strikethrough: bool,
     color: RawColor,
     has_color: bool,
@@ -404,6 +405,7 @@ impl Default for ParsedFont {
             italic: false,
             underline: false,
             double_underline: false,
+            accounting_underline: false,
             strikethrough: false,
             color: RawColor::default(),
             has_color: false,
@@ -577,6 +579,7 @@ impl ParsedStylesBook {
             cs.italic = f.italic;
             cs.underline = f.underline;
             cs.double_underline = f.double_underline;
+            cs.accounting_underline = f.accounting_underline;
             cs.strikethrough = f.strikethrough;
             if !f.name.is_empty() {
                 cs.font.clone_from(&f.name);
@@ -929,20 +932,10 @@ impl ParsedStylesBook {
                                                 val = Some(a.value);
                                             }
                                         }
-                                        match val.as_deref() {
-                                            None | Some("single" | "singleAccounting" | "doubleAccounting") => {
-                                                cur_font.underline = true;
-                                                cur_font.double_underline = false;
-                                            }
-                                            Some("double") => {
-                                                cur_font.underline = true;
-                                                cur_font.double_underline = true;
-                                            }
-                                            _ => {
-                                                cur_font.underline = false;
-                                                cur_font.double_underline = false;
-                                            }
-                                        }
+                                        let kind = val.as_deref().unwrap_or("single");
+                                        cur_font.underline = matches!(kind, "single" | "double" | "singleAccounting" | "doubleAccounting");
+                                        cur_font.double_underline = matches!(kind, "double" | "doubleAccounting");
+                                        cur_font.accounting_underline = matches!(kind, "singleAccounting" | "doubleAccounting");
                                     }
                                     "strike" => {
                                         let mut val = None;

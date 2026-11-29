@@ -2297,7 +2297,10 @@ fn format_font_xml(
         let _ = write!(out, "<{prefix}strike/>");
     }
     if st.underline {
-        if st.double_underline {
+        if st.accounting_underline {
+            let val = if st.double_underline { "doubleAccounting" } else { "singleAccounting" };
+            let _ = write!(out, "<{prefix}u val=\"{val}\"/>");
+        } else if st.double_underline {
             let _ = write!(out, "<{prefix}u val=\"double\"/>");
         } else {
             let _ = write!(out, "<{prefix}u/>");

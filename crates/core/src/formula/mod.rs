@@ -101,12 +101,13 @@ pub enum Node {
     Array(usize, usize, Vec<crate::Value>),
 }
 
-/// Excel omits referenced cells containing a nested SUBTOTAL. Check the AST
-/// only for possible calls, so text literals and similarly named identifiers count normally.
-fn contains_subtotal(wb: &Workbook, sheet: usize, src: &str, row: u32, col: u32) -> bool {
+/// Excel omits nested SUBTOTAL and AGGREGATE calls from summary references.
+fn contains_summary(wb: &Workbook, sheet: usize, src: &str, row: u32, col: u32) -> bool {
     fn has_call(n: &Node) -> bool {
         match n {
-            Node::Func(name, args) => name.id() == FuncId::Subtotal || args.iter().any(has_call),
+            Node::Func(name, args) => {
+                matches!(name.id(), FuncId::Subtotal | FuncId::Aggregate) || args.iter().any(has_call)
+            }
             Node::Unary(_, n) | Node::Implicit(n) | Node::Percent(n) => has_call(n),
             Node::Binary(_, left, right)
             | Node::DynRange(left, right)
@@ -115,7 +116,11 @@ fn contains_subtotal(wb: &Workbook, sheet: usize, src: &str, row: u32, col: u32)
             _ => false,
         }
     }
-    if !src.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"SUBTOTAL")) { return false; }
+    if ![b"SUBTOTAL".as_slice(), b"AGGREGATE"].iter().any(|name| {
+        src.as_bytes().windows(name.len()).any(|w| w.eq_ignore_ascii_case(name))
+    }) {
+        return false;
+    }
     let raw = src.strip_prefix('=').unwrap_or(src);
     let expanded = if wb.sheets.iter().any(|s| !s.tables.is_empty()) && raw.contains('[') {
         crate::table::expand_structured_at(wb, sheet, Some(row), Some(col), raw)
@@ -7213,37 +7218,52 @@ impl<'a> Calc<'a> {
         (r2 >= r1 && c2 >= c1).then_some((si, r1, c1, r2, c2))
     }
 
-    fn visible_summary_values(
-        &self, arg: Arg, origin: (u32, u32), si: usize, skip_manual: bool, skip_subtotals: bool,
-    ) -> Arg {
-        let Arg::Range { values, rows, cols } = arg else { return arg };
-        let sheet = &self.wb.sheets[si];
-        if !skip_subtotals && sheet.hidden_rows.is_empty() && (!skip_manual || sheet.hidden_rows_user.is_empty()) {
-            return Arg::Range { values, rows, cols };
+    fn summary_argument(
+        &mut self, part: &Node, si: usize, skip_filtered: bool, skip_manual: bool, skip_nested: bool,
+    ) -> Result<Arg, ErrKind> {
+        if matches!(part, Node::Ref(r) if r.sheet2.is_some())
+            || matches!(part, Node::Range(a,b) if a.sheet2.is_some() || b.sheet2.is_some())
+        {
+            return Err(ErrKind::Value);
         }
+        let Ok((source, r1, c1, r2, c2)) = self.resolve_node_rect(part, si) else {
+            return match self.resolve_range_node(part, si) {
+                Some(range) => self.range_values_resolved(&range, si),
+                None => Ok(Arg::Val(self.eval_node(part, si))),
+            };
+        };
+        if !matches!(part, Node::Ref(_) | Node::Range(_, _)) && let Some(watch) = self.deps_watch {
+            watch.record_dynamic_watch((self.cur_sheet, self.cur.0, self.cur.1), source, r1, c1, r2, c2);
+        }
+        let arg = self.range_values_coords(source, r1, c1, r2, c2)?;
+        let sheet = &self.wb.sheets[source];
+        let Arg::Range { ref values, rows, cols } = arg else { return Ok(arg) };
+        if !skip_nested && (!skip_filtered || sheet.hidden_rows.is_empty())
+            && (!skip_manual || sheet.hidden_rows_user.is_empty())
+        {
+            return Ok(arg);
+        }
+        let (r1, c1) = (r1 as u32, c1 as u32);
         let mut out: Option<Vec<FValue>> = None;
-        let mut kept_rows = 0;
         for i in 0..rows {
-            let row = origin.0 + i as u32;
-            let hidden = sheet.hidden_rows.contains(&row) || (skip_manual && sheet.hidden_rows_user.contains(&row));
-            if !hidden { kept_rows += 1; }
+            let row = r1 + i as u32;
+            let hidden = (skip_filtered && sheet.hidden_rows.contains(&row))
+                || (skip_manual && sheet.hidden_rows_user.contains(&row));
             for j in 0..cols {
-                let col = origin.1 + j as u32;
+                let col = c1 + j as u32;
                 let index = i * cols + j;
-                if hidden || (skip_subtotals && sheet.formula_of(row, col)
-                    .is_some_and(|src| contains_subtotal(self.wb, si, src, row, col))) {
-                    // Preserve shared materialized ranges until a value is actually omitted.
+                if hidden || (skip_nested && sheet.formula_of(row, col)
+                    .is_some_and(|src| contains_summary(self.wb, source, src, row, col))) {
                     out.get_or_insert_with(|| values[..index].to_vec());
                 } else if let Some(out) = &mut out {
                     out.push(values[index].clone());
                 }
             }
         }
-        match out {
-            Some(out) if skip_subtotals => Arg::Range { rows: out.len(), cols: 1, values: out.into() },
-            Some(out) => Arg::Range { rows: kept_rows, cols, values: out.into() },
-            None => Arg::Range { rows, cols, values },
-        }
+        Ok(match out {
+            Some(out) => Arg::Range { rows: out.len(), cols: 1, values: out.into() },
+            None => arg,
+        })
     }
 
     fn function_args(&mut self, id: FuncId, nodes: &[Node], si: usize) -> Vec<Arg> {
@@ -7251,29 +7271,40 @@ impl<'a> Calc<'a> {
         let amounts = if matches!(id, FuncId::SumIf | FuncId::AverageIf) { self.sumif_amount_node_shifted(nodes) } else { None };
         for (i, n) in nodes.iter().enumerate() {
             let n = if i == 2 { amounts.as_ref().unwrap_or(n) } else { n };
-            // Every SUBTOTAL excludes filtered rows. Codes 101..111 also exclude manual hiding.
             let visibility = match id {
-                FuncId::Subtotal if i > 0 => Some(args[0].first().to_number().unwrap_or(0.0) >= 100.0),
-                FuncId::Aggregate if i > 1 && matches!(args[1].first().to_number(), Ok(5.0 | 6.0)) => Some(true),
+                FuncId::Subtotal if i > 0 => {
+                    let skip_manual = args[0].first().to_number().unwrap_or_default() >= 100.0;
+                    Some((true, skip_manual, true))
+                }
+                FuncId::Aggregate if i == 2 || (i > 2 && args[0].first().to_number().is_ok_and(|f| f < 14.0)) => {
+                    let option = args[1].first().to_number().unwrap_or_default() as i64;
+                    let skip_hidden = matches!(option, 1 | 3 | 5 | 7);
+                    Some((skip_hidden, skip_hidden, option < 4))
+                }
                 _ => None,
             };
-            let preserve_cell_ref = visibility.is_some()
-                || matches!(
-                    id,
-                    FuncId::Sum
-                        | FuncId::Average
-                        | FuncId::AverageA
-                        | FuncId::Max
-                        | FuncId::MaxA
-                        | FuncId::Min
-                        | FuncId::MinA
-                        | FuncId::Count
-                );
-            let refs = match n {
-                Node::Range(a, b) => Some((a, b)),
-                Node::Ref(a) if visibility.is_some() => Some((a, a)),
-                _ => None,
-            };
+            if let Some((filtered, manual, nested)) = visibility {
+                let parts = match n {
+                    Node::Union(parts) => parts.as_slice(),
+                    _ => std::slice::from_ref(n),
+                };
+                for part in parts {
+                    let arg = self.summary_argument(part, si, filtered, manual, nested)
+                        .unwrap_or_else(|e| Arg::Val(FValue::Error(e)));
+                    args.push(arg);
+                }
+                continue;
+            }
+            if id == FuncId::Aggregate && i == 3 && matches!(n, Node::Ref(_) | Node::Range(_, _)) {
+                let k = self.implicit_value(n, si);
+                args.push(Arg::Val(if k.is_error() { FValue::Error(ErrKind::Value) } else { k }));
+                continue;
+            }
+            let preserve_cell_ref = matches!(
+                id,
+                FuncId::Sum | FuncId::Average | FuncId::AverageA | FuncId::Max | FuncId::MaxA
+                    | FuncId::Min | FuncId::MinA | FuncId::Count
+            );
             if let Node::Union(parts) = n
                 && id != FuncId::Areas
                 && id != FuncId::Index
@@ -7303,23 +7334,8 @@ impl<'a> Calc<'a> {
                 }
                 continue;
             }
-            if let Some((a, b)) = refs.filter(|(a, b)| a.sheet2.is_none() && b.sheet2.is_none()) {
-                match self.range_values(a, b, si) {
-                    Ok(mut arg) => {
-                        if let Some(skip_manual) = visibility
-                            && a.book.is_none() && b.book.is_none()
-                            && let Ok(source) = self.sheet_index(a.sheet.as_deref(), si)
-                        {
-                            let origin = (
-                                self.r_row(a).min(self.r_row(b)).max(0) as u32,
-                                self.r_col(a).min(self.r_col(b)).max(0) as u32,
-                            );
-                            arg = self.visible_summary_values(arg, origin, source, skip_manual, id == FuncId::Subtotal);
-                        }
-                        args.push(arg);
-                    }
-                    Err(error) => args.push(Arg::Val(FValue::Error(error))),
-                }
+            if let Node::Range(a, b) = n && a.sheet2.is_none() && b.sheet2.is_none() {
+                args.push(self.range_values(a, b, si).unwrap_or_else(|e| Arg::Val(FValue::Error(e))));
             } else if preserve_cell_ref
                 && (matches!(n, Node::Ref(_) | Node::Spill(_))
                     || (matches!(n, Node::Name(_) | Node::ScopedName { .. })
@@ -7813,26 +7829,13 @@ impl<'a> Calc<'a> {
                 let sh_clean = sh.trim().trim_matches('\'').replace("''", "'");
                 if parse_a1(nm.trim()).is_none()
                     && let Ok(target) = self.sheet_index(Some(&sh_clean), si)
-                    && let Some(nidx) = self.defined_name_index(nm.trim(), target, true)
+                    && self.defined_name_index(nm.trim(), target, true).is_some()
                 {
-                    let body = self.wb.names[nidx].2.trim_start_matches('=').to_string();
-                    let parsed = compile_at(&body, self.cur.0, self.cur.1)?;
-                    let prev_off = self.ref_offset;
-                    self.ref_offset = (0, 0);
-                    let res = self.resolve_node_rect(&parsed, target);
-                    self.ref_offset = prev_off;
-                    return res;
+                    let node = Node::ScopedName { book: None, sheet: Some(sh_clean), name: nm.trim().into() };
+                    return self.resolve_node_rect(&node, si);
                 }
-            } else if parse_a1(trimmed).is_none()
-                && let Some(nidx) = self.defined_name_index(trimmed, si, false)
-            {
-                let body = self.wb.names[nidx].2.trim_start_matches('=').to_string();
-                let parsed = compile_at(&body, self.cur.0, self.cur.1)?;
-                let prev_off = self.ref_offset;
-                self.ref_offset = (0, 0);
-                let res = self.resolve_node_rect(&parsed, si);
-                self.ref_offset = prev_off;
-                return res;
+            } else if parse_a1(trimmed).is_none() && self.defined_name_index(trimmed, si, false).is_some() {
+                return self.resolve_node_rect(&Node::Name(trimmed.into()), si);
             }
         }
         let (sheet, rest) = match trimmed.split_once('!') {
@@ -10338,6 +10341,17 @@ pub fn eval_data_tables_in_workbook(
 pub fn eval_cell(wb: &Workbook, si: usize, r: u32, c: u32) -> FValue {
     let mut calc = Calc::new(wb);
     calc.cell_value(si, r, c)
+}
+
+/// Resolve a validation formula after its relative references have been shifted
+/// for the target cell. Keep whole-row/column references sparse in the caller.
+pub(crate) fn validation_reference(wb: &Workbook, si: usize, at: (u32, u32), formula: &str) -> Option<deps::Rect> {
+    let node = compile_at(formula, at.0, at.1).ok()?;
+    let mut calc = Calc::new(wb);
+    calc.cur = at;
+    calc.cur_sheet = si;
+    let (sheet, r1, c1, r2, c2) = calc.resolve_node_rect(&node, si).ok()?;
+    Some(deps::Rect { sheet, r1, c1, r2, c2 })
 }
 
 /// 直接求一段公式文本（测试用）

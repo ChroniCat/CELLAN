@@ -112,6 +112,8 @@ pub struct OfficeCell {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    pub double_underline: bool,
+    pub accounting_underline: bool,
     pub strike: bool,
     pub fill: Option<[u8; 3]>,
     pub color: Option<[u8; 3]>,
@@ -954,6 +956,8 @@ pub(crate) fn convert_block(b: sheetcore::clipboard_xmlss::Block) -> OfficeBlock
                 bold: c.style.bold,
                 italic: c.style.italic,
                 underline: c.style.underline,
+                double_underline: c.style.double_underline,
+                accounting_underline: c.style.accounting_underline,
                 strike: c.style.strike,
                 fill: c.style.fill,
                 color: c.style.color,
@@ -1152,12 +1156,47 @@ fn write_office_clipboard_native(xmlss: &str, html: &str, text: &str) -> bool {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn xmlss_accounting_underlines_survive_dense_filtered_and_sparse_pastes() {
+    use sheetcore::clipboard_xmlss::{parse, parse_sparse};
+    use sheetcore::{Cell, Workbook, Value, style::CellStyle};
+    let _env = crate::test_env::TestEnv::new("xmlss-accounting-underlines");
+    let mut wb = Workbook::new_blank();
+    let weights = [(false, false), (true, true), (true, false), (false, true)];
+    for (col, &(double, accounting)) in weights.iter().enumerate() {
+        let id = wb.styles.intern(CellStyle {
+            underline: true, double_underline: double, accounting_underline: accounting,
+            ..Default::default()
+        });
+        wb.sheets[0].set(0, col as u32, Cell { value: Value::Number(1.0), formula: None });
+        wb.sheets[0].set_style(0, col as u32, id);
+    }
+    let rect = (0, 0, 0, 3);
+    let ctx = eframe::egui::Context::default();
+    for xml in [selection_xmlss(&wb, 0, rect), selection_xmlss_filtered(&wb, 0, rect, &[0])] {
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        assert!(app.paste_office_block(&convert_block(parse(&xml))));
+        for (col, &(double, accounting)) in weights.iter().enumerate() {
+            let s = app.wb.styles.get(app.wb.sheets[0].style_of(0, col as u32));
+            assert_eq!((s.underline, s.double_underline, s.accounting_underline), (true, double, accounting));
+        }
+    }
+    let xml = sparse_column_xmlss(&wb, 0, (0, 0, 1_048_575, 3)).unwrap();
+    let mut app = crate::SheetApp::new_with_context(&ctx, None);
+    assert!(app.paste_sparse_xmlss(&parse_sparse(&xml).unwrap()));
+    for (col, &(double, accounting)) in weights.iter().enumerate() {
+        let s = app.wb.styles.get(app.wb.sheets[0].style_of(0, col as u32));
+        assert_eq!((s.underline, s.double_underline, s.accounting_underline), (true, double, accounting));
+    }
+}
+
 /// 把选区写成 XML Spreadsheet 文本（公式转 R1C1，日期写 DateTime 含毫秒精度，完整输出对齐/换行/四边独立边框/文本保前导零）。
 pub fn selection_xmlss(wb: &sheetcore::Workbook, si: usize, rect: (u32, u32, u32, u32)) -> String {
     build_xmlss_rows(wb, si, rect, None, &|st| {
         format!(
             "{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{}|{}|{:?}|{}",
-            st.font, st.size, st.bold, st.italic, st.underline, st.strikethrough,
+            st.font, st.size, st.bold, st.italic, sheetcore::clipboard_xmlss::underline_attribute(st), st.strikethrough,
             st.color, st.fill, st.halign, st.valign, st.wrap, st.border, st.format
         )
     })
@@ -1173,7 +1212,7 @@ pub fn selection_xmlss_filtered(
     build_xmlss_rows(wb, si, rect, Some(visible_rows), &|st| {
         format!(
             "{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{}|{}|{:?}|{}",
-            st.font, st.size, st.bold, st.italic, st.underline, st.strikethrough,
+            st.font, st.size, st.bold, st.italic, sheetcore::clipboard_xmlss::underline_attribute(st), st.strikethrough,
             st.color, st.fill, st.halign, st.valign, st.wrap, st.border, st.format
         )
     })
@@ -1231,7 +1270,7 @@ pub fn build_xmlss_rows(
             let size = if st.size > 0.0 { st.size } else { 11.0 };
             let bold = if st.bold { " ss:Bold=\"1\"" } else { "" };
             let italic = if st.italic { " ss:Italic=\"1\"" } else { "" };
-            let underline = if st.underline { " ss:Underline=\"Single\"" } else { "" };
+            let underline = sheetcore::clipboard_xmlss::underline_attribute(st);
             let strike = if st.strikethrough { " ss:StrikeThrough=\"1\"" } else { "" };
             let halign = match st.halign {
                 1 => " ss:Horizontal=\"Left\"",

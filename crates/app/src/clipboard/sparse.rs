@@ -15,18 +15,19 @@ pub(crate) struct BackgroundPaste {
 
 /// Maps compact clipboard rows to contiguous visible runs. Storage is proportional to
 /// the number of hidden intervals, including for a mostly empty million-row clipboard.
-pub(super) struct PasteRows {
+#[derive(Clone)]
+pub(crate) struct PasteRows {
     runs: Vec<(u32, u32, u32)>, // first clipboard offset, first/last physical rows
-    filtered: bool,
+    pub(super) filtered: bool,
 }
 
 impl PasteRows {
-    fn new(sh: &sheetcore::Sheet, start: u32, height: u32, skip_filtered: bool) -> Option<Self> {
+    pub(crate) fn new(sh: &sheetcore::Sheet, start: u32, height: u32) -> Option<Self> {
         let end = start.checked_add(height.checked_sub(1)?)?;
         if end >= sheetcore::sync::MAX_ROWS {
             return None;
         }
-        if !skip_filtered || height == 1 || !sh.hidden_rows.intersects_range(start, end) {
+        if !sh.hidden_rows.intersects_range(start, end) {
             return Some(Self {
                 runs: vec![(0, start, end)],
                 filtered: false,
@@ -55,16 +56,55 @@ impl PasteRows {
         None
     }
 
-    pub(super) fn at(&self, offset: u32) -> u32 {
+    pub(crate) fn at(&self, offset: u32) -> u32 {
         let i = self.runs.partition_point(|&(base, _, _)| base <= offset) - 1;
         let (base, first, _) = self.runs[i];
         first + (offset - base)
     }
+    pub(crate) fn from_runs(intervals: &[(u32, u32)]) -> Self {
+        let mut offset = 0;
+        let runs = intervals.iter().map(|&(top, bottom)| {
+            let run = (offset, top, bottom);
+            offset += bottom - top + 1;
+            run
+        }).collect();
+        Self { runs, filtered: intervals.len() > 1 }
+    }
+
+    pub(super) fn from_visible(rows: &[u32]) -> Self {
+        let mut runs: Vec<(u32, u32, u32)> = Vec::new();
+        for (offset, &row) in rows.iter().enumerate() {
+            if let Some(last) = runs.last_mut() && last.2 + 1 == row {
+                last.2 = row;
+            } else {
+                runs.push((offset as u32, row, row));
+            }
+        }
+        Self { runs, filtered: true }
+    }
+
+    /// A merge may only be replaced when it lies wholly inside one visible run.
+    pub(super) fn covers_merge_rows(&self, top: u32, bottom: u32) -> Result<bool, &'static str> {
+        let i = self.runs.partition_point(|&(_, _, last)| last < top);
+        match self.runs.get(i) {
+            Some(&(_, first, _)) if first > bottom => Ok(false),
+            Some(&(_, first, last)) if first <= top && bottom <= last => Ok(true),
+            Some(_) => Err("粘贴区域包含部分合并单元格，请选择完整区域"),
+            None => Ok(false),
+        }
+    }
+
+    pub(crate) fn keys(&self, left: u32, right: u32) -> Vec<(u32, u32)> {
+        self.runs.iter().flat_map(|&(_, top, bottom)| {
+            (top..=bottom).flat_map(move |row| (left..=right).map(move |col| (row, col)))
+        }).collect()
+    }
+
     pub(super) fn contains(&self, row: u32) -> bool {
         let i = self.runs.partition_point(|&(_, first, _)| first <= row);
         i > 0 && self.runs[i - 1].2 >= row
     }
-    fn rects(&self, left: u32, right: u32) -> impl Iterator<Item = (u32, u32, u32, u32)> + '_ {
+    pub(super) fn rects(&self, left: u32, right: u32) -> impl Iterator<Item = (u32, u32, u32, u32)> + '_ {
         self.runs
             .iter()
             .map(move |&(_, first, last)| (first, left, last, right))
@@ -79,7 +119,7 @@ impl PasteRows {
         }
     }
 
-    fn preflight(
+    pub(super) fn preflight(
         &self,
         app: &mut SheetApp,
         si: usize,
@@ -185,7 +225,11 @@ impl SheetApp {
             self.status = "粘贴区域超出工作表行列边界".into();
             return;
         }
-        let Some(dest_rows) = PasteRows::new(self.wb.sheet(si), r, h, !clip_cut) else {
+        if clip_cut && self.wb.sheet(si).hidden_rows.intersects_range(r, r + h - 1) {
+            self.status = "剪切目标跨越筛选隐藏行，请选择连续可见区域".into();
+            return;
+        }
+        let Some(dest_rows) = PasteRows::new(self.wb.sheet(si), r, h) else {
             self.status = "粘贴区域超出工作表行列边界".into();
             return;
         };
@@ -197,7 +241,10 @@ impl SheetApp {
             if !self.thread_change_allowed(carries_threads) || !dest_rows.rects(c, target_rect.3).all(|rect| self.thread_rects_allowed(si, &[rect]))
                 || (clip_cut && !self.thread_rects_allowed(clip_sheet, &[clip_rect])) { return; }
         }
-        let uncapped_cow = self.net.is_none() && !clip_cut;
+        let carry_cf = !values_only && self.clip_cf.touches(&self.wb.sheet(si).cf,c,(h,w),(h,w),|i|dest_rows.at(i),false,None);
+        if carry_cf && !self.can_cut_rules(clip_cut.then_some(clip_sheet)) { return; }
+        if !self.can_paste_rules(carry_cf) { return; }
+        let uncapped_cow = self.net.is_none() && !self.room_lost && !clip_cut;
         let sparse_entries = match range.sparse_entries_with_limit(
             (!uncapped_cow).then_some(sheetcore::undo::MAX_DENSE_RECT_KEYS),
         ) {
@@ -234,10 +281,10 @@ impl SheetApp {
                     })
                     .collect()
             };
-            let merge_edit = if values_only || dest_rows.filtered {
+            let merge_edit = if values_only {
                 None
             } else {
-                match self.paste_merge_edit(target_rect, &pasted_merges, None) {
+                match self.paste_merge_edit(target_rect, &pasted_merges, None, Some(&dest_rows)) {
                     Ok(edit) => edit,
                     Err(message) => {
                         self.status = message.into();
@@ -290,6 +337,9 @@ impl SheetApp {
                 let (notes, threads) = self.resolve_clip_notes_for_paste(self.clip.as_ref().unwrap());
                 self.apply_pasted_notes(si, (r,c), Some(super::notes::NoteRows::Sparse(&dest_rows)),
                     h, w, h, w, &notes, &threads, None);
+            }
+            if carry_cf {
+                self.clip_cf.paste(self.wb.sheet_mut(si),c,(h,w),(h,w),|i| dest_rows.at(i),false,None);
             }
             let label = if values_only { "粘贴数值" } else { "粘贴" };
             self.undo
@@ -384,11 +434,11 @@ impl SheetApp {
                 })
                 .collect()
         };
-        let merge_edit = if values_only || dest_rows.filtered {
+        let merge_edit = if values_only {
             None
         } else {
             let cut_clip_ref = self.clip.as_ref().filter(|_| cut_keys.is_some());
-            match self.paste_merge_edit(target_rect, &pasted_merges, cut_clip_ref) {
+            match self.paste_merge_edit(target_rect, &pasted_merges, cut_clip_ref, Some(&dest_rows)) {
                 Ok(edit) => edit,
                 Err(message) => {
                     self.status = message.into();
@@ -399,7 +449,7 @@ impl SheetApp {
         let rewrites = movement.as_ref().map_or_else(Vec::new, |m|
             m.external_formulas(&self.wb, si, (target_rect.2,target_rect.3)));
         let mut move_refs = movement.as_ref().map_or_else(Default::default, |m| m.workbook_references(&self.wb));
-        if self.net.is_some() && !move_refs.is_empty() {
+        if (self.net.is_some() || self.room_lost) && !move_refs.is_empty() {
             self.status = "当前协作协议不能同步名称或图表引用，请断开协作后再剪切粘贴".into();
             return;
         }
@@ -493,6 +543,9 @@ impl SheetApp {
             }
         }
         let names_changed = move_refs.replay(&mut self.wb, true);
+        if carry_cf {
+            self.paste_rules_with_history(c,(h,w),(h,w),|i| dest_rows.at(i), &mut move_refs);
+        }
         let deferred_note_edit = if !values_only {
             let (cn, ct, cut_rows) = if let Some(clip) = self.clip.as_ref() {
                 let (cn, ct) = self.resolve_clip_notes_for_paste(clip);
@@ -609,13 +662,13 @@ impl SheetApp {
             return true;
         }
         let si = self.sheet_idx;
-        let Some(dest_rows) = PasteRows::new(self.wb.sheet(si), r0, block.rows, true) else {
+        let Some(dest_rows) = PasteRows::new(self.wb.sheet(si), r0, block.rows) else {
             self.status = "粘贴区域超过工作表边界".into();
             return true;
         };
         let target_rect = (r0, c0, dest_rows.at(block.rows-1), c0 + block.cols - 1);
         let max_keys = sheetcore::undo::MAX_DENSE_RECT_KEYS;
-        let use_cow = self.net.is_none()
+        let use_cow = self.net.is_none() && !self.room_lost
             && (block.cells.len() > sheetcore::undo::COW_BATCH_THRESHOLD
                 || u64::from(block.rows) * u64::from(block.cols)
                     > sheetcore::undo::COW_BATCH_THRESHOLD as u64);
@@ -669,13 +722,13 @@ impl SheetApp {
             keys
         };
 
-        let merge_edit = if values_only || dest_rows.filtered {
+        let merge_edit = if values_only {
             None
         } else {
             let mut incoming_merges = Vec::new();
             for sc in &block.cells {
                 if sc.colspan > 1 || sc.rowspan > 1 {
-                    let r = dest_rows.at(sc.row);
+                    let r = r0 + sc.row;
                     let c = c0 + sc.col;
                     incoming_merges.push((
                         r,
@@ -685,7 +738,7 @@ impl SheetApp {
                     ));
                 }
             }
-            match self.paste_merge_edit(target_rect, &incoming_merges, None) {
+            match self.paste_merge_edit(target_rect, &incoming_merges, None, Some(&dest_rows)) {
                 Ok(edit) => edit,
                 Err(message) => {
                     self.status = message.into();
@@ -843,8 +896,12 @@ impl SheetApp {
                             st.italic = cell.italic;
                             changed = true;
                         }
-                        if cell.underline != st.underline {
+                        if (st.underline, st.double_underline, st.accounting_underline)
+                            != (cell.underline, cell.double_underline, cell.accounting_underline)
+                        {
                             st.underline = cell.underline;
+                            st.double_underline = cell.double_underline;
+                            st.accounting_underline = cell.accounting_underline;
                             changed = true;
                         }
                         if cell.strike != st.strikethrough {

@@ -1163,6 +1163,7 @@ pub fn cell_style_hash(s: &crate::style::CellStyle) -> u64 {
     s.italic.hash(&mut h);
     s.underline.hash(&mut h);
     s.double_underline.hash(&mut h);
+    if s.accounting_underline { s.accounting_underline.hash(&mut h); }
     s.vertical_text.hash(&mut h);
     s.strikethrough.hash(&mut h);
     s.vert_align.hash(&mut h);

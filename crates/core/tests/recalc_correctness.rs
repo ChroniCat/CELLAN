@@ -308,3 +308,61 @@ fn divergent_spill_cycle_returns_an_error_instead_of_partial_numbers() {
     assert!((0.0..=1.0).contains(&cached(&wb, 0, 4)));
     assert!(!wb.sheets[0].spilled.contains(&CellRef::new(1, 0)));
 }
+
+#[test]
+fn aggregate_honors_all_options_and_nested_summaries_in_references() {
+    let mut wb = Workbook::new_blank();
+    wb.names.push(("Figures".into(), None, "Sheet1!$A$1:$A$6".into()));
+    for (row, n) in [10.0, 20.0, 30.0].into_iter().enumerate() {
+        set(&mut wb, row as u32, 0, n);
+    }
+    wb.sheets[0].hidden_rows_user.insert(1);
+    wb.sheets[0].hidden_rows.insert(2);
+    setf(&mut wb, 3, 0, "=SUBTOTAL(9,A1)");
+    setf(&mut wb, 4, 0, "=AGGREGATE(9,0,A1)");
+    setf(&mut wb, 5, 0, "=1/0");
+    let err = formula::FValue::Error(formula::ErrKind::Div0);
+    let number = formula::FValue::Number;
+    for (option, expected) in [err.clone(), err.clone(), number(60.0), number(10.0),
+        err.clone(), err, number(80.0), number(30.0)].into_iter().enumerate() {
+        let expression = format!("=AGGREGATE(9,{option},Figures)");
+        assert_eq!(formula::eval_formula(&wb, 0, &expression), expected, "{expression}");
+    }
+    for (expr, expected) in [
+        ("=AGGREGATE(3,0,Figures)", 4.0), ("=AGGREGATE(3,2,Figures)", 3.0),
+        ("=SUBTOTAL(9,(A1:A2,A4:A5))", 30.0), ("=SUBTOTAL(109,(A1:A2,A4:A5))", 10.0),
+        ("=AGGREGATE(2,0,Figures)", 3.0),
+        ("=SUBTOTAL(109,OFFSET(A1,0,0,5,1))", 10.0),
+        ("=AGGREGATE(18,3,A1:A6,0.5)", 10.0),
+    ] {
+        assert_eq!(formula::eval_formula(&wb, 0, expr), number(expected), "{expr}");
+    }
+}
+
+#[test]
+fn aggregate_order_statistics_keep_k_separate_and_propagate_errors() {
+    let mut wb = Workbook::new_blank();
+    for (row, n) in [1.0, 2.0, 2.0, 5.0, 10.0].into_iter().enumerate() {
+        set(&mut wb, row as u32, 0, n);
+    }
+    setf(&mut wb, 5, 0, "=1/0");
+    for (expr, expected) in [
+        ("=AGGREGATE(13,6,A1:A6)", 2.0), ("=AGGREGATE(14,6,A1:A6,2)", 5.0),
+        ("=AGGREGATE(15,6,A1:A6,2)", 2.0), ("=AGGREGATE(16,6,A1:A6,0.75)", 5.0),
+        ("=AGGREGATE(17,6,A1:A6,3)", 5.0), ("=AGGREGATE(18,6,A1:A6,0.75)", 7.5),
+        ("=AGGREGATE(19,6,A1:A6,3)", 7.5),
+    ] {
+        assert_eq!(formula::eval_formula(&wb, 0, expr), formula::FValue::Number(expected), "{expr}");
+    }
+    for (expr, err) in [
+        ("=AGGREGATE(14,4,A1:A6,1)", formula::ErrKind::Div0),
+        ("=AGGREGATE(14,6,A1:A6,A6)", formula::ErrKind::Value),
+        ("=AGGREGATE(14,6,A1:A6,1/0)", formula::ErrKind::Div0),
+        ("=AGGREGATE(9,6,1/0)", formula::ErrKind::Div0),
+        ("=AGGREGATE(14,6,A1:A6)", formula::ErrKind::Value),
+        ("=AGGREGATE(19,6,B1:B2,2)", formula::ErrKind::Num),
+        ("=AGGREGATE(9,8,A1:A5)", formula::ErrKind::Value),
+    ] {
+        assert_eq!(formula::eval_formula(&wb, 0, expr), formula::FValue::Error(err), "{expr}");
+    }
+}

@@ -112,6 +112,7 @@ struct FontRec {
     italic: bool,
     underline: bool,
     double_underline: bool,
+    accounting_underline: bool,
     strikethrough: bool,
     color: [u8; 3],
     name: String,
@@ -299,6 +300,7 @@ fn parse_global_xf_styles(stream: &[u8]) -> (Vec<u32>, Vec<Option<CellStyle>>) {
                 italic: f.italic,
                 underline: f.underline,
                 double_underline: f.double_underline,
+                accounting_underline: f.accounting_underline,
                 strikethrough: f.strikethrough,
                 color: f.color,
                 fill: xf.fill,
@@ -474,6 +476,7 @@ fn parse_font(b: &[u8], palette: &[[u8; 3]; 64]) -> Option<FontRec> {
         strikethrough: grbit & 8 != 0,
         underline: uls != 0,
         double_underline: uls == 2 || uls == 0x22,
+        accounting_underline: matches!(uls, 0x21 | 0x22),
         color: lookup_palette(palette, icv),
         name,
     })

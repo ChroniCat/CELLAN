@@ -752,6 +752,7 @@ impl TextOp {
 
 struct PageState<'a> {
     stats: Option<crate::cf::CfStats>,
+    spark_anchors: std::collections::HashMap<(u32, u32), usize>,
     merges: crate::merges::MergeIndex,
     formulas: crate::formula::RuleFormulas,
     calc: crate::formula::Calc<'a>,
@@ -770,6 +771,7 @@ impl<'a> PageState<'a> {
         merges.refresh(&sheet.merges);
         Self {
             stats,
+            spark_anchors: sheet.sparklines.iter().enumerate().map(|(i, sp)| ((sp.r, sp.c), i)).collect(),
             merges,
             formulas: Default::default(),
             calc: crate::formula::Calc::new(wb),
@@ -1231,6 +1233,7 @@ fn draw_cell(
         let px_w: f32 = (c..=c2).map(|cc| col_w(sheet, cc)).sum();
         (((px_w - 5.0) / 8.0).floor().max(1.0)) as usize
     };
+    let spark = state.spark_anchors.get(&(r, c)).map(|&i| &sheet.sparklines[i]);
     let Some(view) = display::view_with_merge(
         wb,
         sheet,
@@ -1242,8 +1245,8 @@ fn draw_cell(
         merge,
     ) else {
         // 空单元格也可能有迷你图
-        if let Ok(sp_idx) = sheet.sparklines.binary_search_by_key(&(c, r), |s| (s.c, s.r)) {
-            draw_sparkline(wb, si, &sheet.sparklines[sp_idx], x, y_bottom, w, h, setup.black_and_white, out);
+        if let Some(sp) = spark.filter(|_| !setup.draft) {
+            draw_sparkline(wb, si, sp, x, y_bottom, w, h, setup.black_and_white, out);
         }
         return;
     };
@@ -1257,7 +1260,7 @@ fn draw_cell(
     // 修复 P0 合并格反向绘制 bug：PDF y 向上，y_bottom 是首行底边，首行顶边是 y_bottom + h，
     // 跨多行合并格必须向下延伸，底边 = (y_bottom + h) - ch = y_bottom + h - ch！
     let box_bottom = y_bottom + h - ch;
-    draw_view(wb, sheet, si, setup, r, c, x, box_bottom, cw, ch, scale, &view, out);
+    draw_view(wb, sheet, si, setup, r, c, x, box_bottom, cw, ch, scale, &view, spark, out);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1274,6 +1277,7 @@ fn draw_view(
     ch: f32,
     scale: f32,
     view: &CellView,
+    spark: Option<&crate::sparkline::Sparkline>,
     out: &mut Out,
 ) {
     let bw = setup.black_and_white;
@@ -1313,10 +1317,8 @@ fn draw_view(
     }
 
     // 3. 单元格迷你图
-    if !draft
-        && let Ok(sp_idx) = sheet.sparklines.binary_search_by_key(&(c, r), |s| (s.c, s.r))
-    {
-        draw_sparkline(wb, si, &sheet.sparklines[sp_idx], x, top, cw, ch, bw, out);
+    if let Some(sp) = spark.filter(|_| !draft) {
+        draw_sparkline(wb, si, sp, x, top, cw, ch, bw, out);
     }
 
     // 4. 全部 13 种边框线型 + 对角线边框 + 条件格式差异边框
@@ -1423,33 +1425,43 @@ fn draw_view(
     };
     let line_h = asc + desc;
 
+    let ordinary_underline = view.underline && !view.accounting_underline;
+    let ordinary_double = ordinary_underline && view.double_underline;
+    if view.accounting_underline && cw > pad * 2.0 {
+        let low = top + pad;
+        let weight = (size * 0.06).clamp(0.45, 1.4);
+        out.lines.push((x + pad, low, x + cw - pad, low, weight, text_color));
+        if view.double_underline {
+            let high = low + 2.0 * scale;
+            out.lines.push((x + pad, high, x + cw - pad, high, weight, text_color));
+        }
+    }
+
     // 竖排文字（中文报表表头高频场景）
     if view.vertical_text {
-        let chars: Vec<char> = effective_text.chars().filter(|c| *c != '\n').collect();
         let fit = ((ch / line_h).floor() as usize).max(1);
-        let show = chars.len().min(fit);
-        let total_h = line_h * show as f32;
+        let runs = view.rich_runs.as_deref().filter(|_| !view.is_error);
+        let chars: Vec<_> = if let Some(runs) = runs {
+            runs.iter().flat_map(|run| run.text.chars().map(move |c| (c, Some(run))))
+                .filter(|(c, _)| *c != '\n').take(fit).collect()
+        } else {
+            effective_text.chars().filter(|&c| c != '\n').take(fit).map(|c| (c, None)).collect()
+        };
+        let total_h = line_h * chars.len() as f32;
         let mut ty = cell_baseline(view.valign, top, ch, total_h, line_h, asc, desc);
         let clip = Some([x, top, cw, ch]);
-        for &ch_c in chars.iter().take(show) {
+        for (ch_c, run) in chars {
             let s = ch_c.to_string();
-            let tw = out.tw(&s, size);
+            let sz = run.and_then(|r| r.size).map_or(size, |v| (v * scale).max(3.0));
+            let color = run.and_then(|r| r.color).map_or(text_color, |col| bw_color(col, bw));
+            let tw = out.tw(&s, sz);
             let tx = x + (cw - tw) * 0.5;
-            out.texts.push(TextOp {
-                x: tx,
-                baseline: ty,
-                size,
-                text: s,
-                color: text_color,
-                bold: view.bold,
-                italic: view.italic,
-                rotation: 0.0,
-                underline: view.underline,
-                double_underline: view.double_underline,
-                strikethrough: view.strikethrough,
-                clip,
-                alpha: 1.0,
-            });
+            emit_text_with_decorations(
+                tx, ty, sz, tw, s, color, view.bold || run.is_some_and(|r| r.bold),
+                view.italic || run.is_some_and(|r| r.italic), 0.0,
+                ordinary_underline || run.is_some_and(|r| r.underline), ordinary_double,
+                view.strikethrough || run.is_some_and(|r| r.strikethrough), clip, out,
+            );
             ty -= line_h;
         }
         return;
@@ -1460,6 +1472,14 @@ fn draw_view(
     let right_occupied = sheet.get(r, right_col).is_some_and(|cell| !cell.value.is_empty());
     let need_clip = view.wrap || right_occupied || view.halign != 0 || view.rotation != 0;
     let clip_box = need_clip.then_some([x, top, cw, ch]);
+    let rotation = f32::from(view.rotation);
+    let rotate = |tx: f32, baseline: f32| {
+        if view.rotation == 0 { return (tx, baseline); }
+        let (sin, cos) = rotation.to_radians().sin_cos();
+        let (cx, cy) = (x + cw * 0.5, top + ch * 0.5);
+        let (dx, dy) = (tx - cx, baseline - cy);
+        (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos)
+    };
 
     // 会计/重复填充拆分（`*<ch>`：左段靠左、右段靠右、中间用重复字符填满）
     if let Some((left, rep, right)) = &view.accounting
@@ -1489,8 +1509,8 @@ fn draw_view(
                 view.bold,
                 view.italic,
                 0.0,
-                view.underline,
-                view.double_underline,
+                ordinary_underline,
+                ordinary_double,
                 view.strikethrough,
                 clip_box,
                 out,
@@ -1514,8 +1534,8 @@ fn draw_view(
                     view.bold,
                     view.italic,
                     0.0,
-                    view.underline,
-                    view.double_underline,
+                    ordinary_underline,
+                    ordinary_double,
                     view.strikethrough,
                     clip_box,
                     out,
@@ -1533,8 +1553,8 @@ fn draw_view(
                 view.bold,
                 view.italic,
                 0.0,
-                view.underline,
-                view.double_underline,
+                ordinary_underline,
+                ordinary_double,
                 view.strikethrough,
                 clip_box,
                 out,
@@ -1546,7 +1566,6 @@ fn draw_view(
     // 富文本逐段渲染（支持单行、显式 \n 多行及自动换行，保留每段独立粗/斜/下划线/删除线/上下标/色/字号）
     if let Some(runs) = &view.rich_runs
         && !view.is_error
-        && view.rotation == 0
     {
         // 按 \n 和（启用 wrap 时）按可用宽度切分为视觉行，每行含若干 (text, run_ref, eff_sz, width)
         type RichSeg<'a> = (String, &'a crate::richtext::RichRun, f32, f32);
@@ -1607,6 +1626,7 @@ fn draw_view(
         for line_segs in rich_lines {
             let line_w: f32 = line_segs.iter().map(|s| s.3).sum();
             let mut cur_x = match view.halign {
+                _ if view.rotation != 0 => x + (cw - line_w) * 0.5,
                 1 => x + icon_gutter + (cw - icon_gutter - line_w) * 0.5,
                 2 => x + cw - pad - line_w,
                 _ => x + pad + indent + icon_gutter,
@@ -1618,18 +1638,19 @@ fn draw_view(
                     2 => -eff_rsz * 0.20,
                     _ => 0.0,
                 };
+                let (tx, base_y) = rotate(cur_x, ty + dy_va);
                 emit_text_with_decorations(
-                    cur_x,
-                    ty + dy_va,
+                    tx,
+                    base_y,
                     eff_rsz,
                     rw,
                     seg_txt,
                     rc,
                     rr.bold || view.bold,
                     rr.italic || view.italic,
-                    0.0,
-                    rr.underline || view.underline,
-                    view.double_underline,
+                    rotation,
+                    rr.underline || ordinary_underline,
+                    ordinary_double,
                     rr.strikethrough || view.strikethrough,
                     clip_box,
                     out,
@@ -1659,17 +1680,13 @@ fn draw_view(
     let mut ty = cell_baseline(view.valign, top, ch, total_h, line_h, asc, desc);
     for line in &lines_txt {
         let tw = out.tw(line, eff_size);
-        let (tx, base_y) = if view.rotation != 0 {
-            // 旋转文字锚在单元格中心附近，避免飞出格框
-            (x + cw * 0.5 - tw * 0.25 * (view.rotation as f32).to_radians().cos(), top + ch * 0.5 - eff_size * 0.25)
-        } else {
-            let lx = match view.halign {
-                1 => x + icon_gutter + (cw - icon_gutter - tw) * 0.5,
-                2 => x + cw - pad - tw,
-                _ => x + pad + indent + icon_gutter,
-            };
-            (lx, ty + dy_va)
+        let lx = match view.halign {
+            _ if view.rotation != 0 => x + (cw - tw) * 0.5,
+            1 => x + icon_gutter + (cw - icon_gutter - tw) * 0.5,
+            2 => x + cw - pad - tw,
+            _ => x + pad + indent + icon_gutter,
         };
+        let (tx, base_y) = rotate(lx, ty + dy_va);
         emit_text_with_decorations(
             tx,
             base_y,
@@ -1680,8 +1697,8 @@ fn draw_view(
             view.bold,
             view.italic,
             view.rotation as f32,
-            view.underline,
-            view.double_underline,
+            ordinary_underline,
+            ordinary_double,
             view.strikethrough,
             clip_box,
             out,
@@ -1801,21 +1818,43 @@ fn emit_text_with_decorations(
         clip,
         alpha: 1.0,
     });
-    if rotation == 0.0 && tw > 0.5 {
-        let lw = (size * 0.06).clamp(0.45, 1.4);
-        if double_underline {
-            let y1 = baseline - size * 0.14;
-            let y2 = baseline - size * 0.28;
-            out.lines.push((x, y1, x + tw, y1, lw, color));
-            out.lines.push((x, y2, x + tw, y2, lw, color));
-        } else if underline {
-            let y1 = baseline - size * 0.16;
-            out.lines.push((x, y1, x + tw, y1, lw, color));
+    if tw <= 0.5 || !(underline || double_underline || strikethrough) {
+        return;
+    }
+    let (sin, cos) = rotation.to_radians().sin_cos();
+    let lw = (size * 0.06).clamp(0.45, 1.4);
+    let mut line = |offset: f32| {
+        let x0 = x - offset * sin;
+        let y0 = baseline + offset * cos;
+        let (mut from, mut to) = (0.0_f32, tw);
+        if let Some([left, bottom, width, height]) = clip {
+            // Intersect the decoration with the same cell clip as its text.
+            for (origin, dir, lower, upper) in [
+                (x0, cos, left, left + width),
+                (y0, sin, bottom, bottom + height),
+            ] {
+                if dir.abs() < 1e-6 {
+                    if origin < lower || origin > upper { return; }
+                } else {
+                    let a = (lower - origin) / dir;
+                    let b = (upper - origin) / dir;
+                    from = from.max(a.min(b));
+                    to = to.min(a.max(b));
+                }
+            }
         }
-        if strikethrough {
-            let ym = baseline + size * 0.30;
-            out.lines.push((x, ym, x + tw, ym, lw, color));
+        if from < to {
+            out.lines.push((x0 + cos * from, y0 + sin * from, x0 + cos * to, y0 + sin * to, lw, color));
         }
+    };
+    if double_underline {
+        line(-size * 0.14);
+        line(-size * 0.28);
+    } else if underline {
+        line(-size * 0.16);
+    }
+    if strikethrough {
+        line(size * 0.30);
     }
 }
 
@@ -1992,7 +2031,7 @@ fn draw_chart(
                     if s.secondary != secondary {
                         continue;
                     }
-                    let sk = series_kind(s, ch.kind);
+                    let sk = s.effective_kind(ch.kind);
                     if sk.is_stacked()
                         && let Some(&v) = s.vals.get(i)
                         && v.is_finite()
@@ -2032,7 +2071,7 @@ fn draw_chart(
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
         for &(_, se) in &vis_series {
-            if matches!(series_kind(se, ch.kind), ChartKind::Scatter | ChartKind::Bubble)
+            if matches!(se.effective_kind(ch.kind), ChartKind::Scatter | ChartKind::Bubble)
                 && se.xv.len() == se.vals.len()
                 && !se.xv.is_empty()
             {
@@ -2112,7 +2151,7 @@ fn draw_chart(
             let scatter = !vis_series.is_empty()
                 && vis_series
                     .iter()
-                    .all(|(_, se)| matches!(series_kind(se, ch.kind), ChartKind::Scatter | ChartKind::Bubble));
+                    .all(|(_, se)| matches!(se.effective_kind(ch.kind), ChartKind::Scatter | ChartKind::Bubble));
             if scatter {
                 if let Some((xmin, xspan)) = scatter_x_bounds {
                     let x_steps = 4usize;
@@ -2321,12 +2360,12 @@ fn draw_chart(
     } else {
         let clustered_col_slots: Vec<usize> = vis_series
             .iter()
-            .filter(|(_, s)| series_kind(s, ch.kind) == ChartKind::Column)
+            .filter(|(_, s)| s.effective_kind(ch.kind) == ChartKind::Column)
             .map(|(i, _)| *i)
             .collect();
         let clustered_bar_slots: Vec<usize> = vis_series
             .iter()
-            .filter(|(_, s)| series_kind(s, ch.kind) == ChartKind::Bar)
+            .filter(|(_, s)| s.effective_kind(ch.kind) == ChartKind::Bar)
             .map(|(i, _)| *i)
             .collect();
         let groups = n.max(1);
@@ -2341,7 +2380,7 @@ fn draw_chart(
         let cat_abs_totals = |pred: fn(ChartKind) -> bool| -> Vec<f64> {
             let mut tot = vec![0.0f64; n];
             for &(_, s) in &vis_series {
-                if !pred(series_kind(s, ch.kind)) {
+                if !pred(s.effective_kind(ch.kind)) {
                     continue;
                 }
                 for (i, &v) in s.vals.iter().enumerate().take(n) {
@@ -2364,7 +2403,7 @@ fn draw_chart(
         for &(si, se) in &vis_series {
             let color = gray_shade(si, se.color.unwrap_or(CHART_COLORS[si % CHART_COLORS.len()]));
             let scale = if se.secondary { max_sub } else { max_main };
-            let sk = series_kind(se, ch.kind);
+            let sk = se.effective_kind(ch.kind);
             match sk {
                 ChartKind::Line | ChartKind::LineStacked | ChartKind::Scatter | ChartKind::Bubble => {
                     let is_scatter = matches!(sk, ChartKind::Scatter | ChartKind::Bubble);
@@ -3745,20 +3784,6 @@ fn fvalue_to_value(v: crate::formula::FValue) -> crate::model::Value {
             .map(fvalue_to_value)
             .unwrap_or(Value::Empty),
         FValue::Lambda(_) => Value::Error(crate::formula::ErrKind::Value),
-    }
-}
-
-fn series_kind(
-    se: &crate::charts::Series,
-    chart_kind: crate::charts::ChartKind,
-) -> crate::charts::ChartKind {
-    use crate::charts::ChartKind;
-    if let Some(k) = se.kind {
-        return k;
-    }
-    match chart_kind {
-        ChartKind::Combo => ChartKind::Column,
-        k => k,
     }
 }
 

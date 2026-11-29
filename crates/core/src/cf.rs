@@ -1900,12 +1900,22 @@ impl<'a> RowRules<'a> {
                 .unwrap_or((0, 0));
             let dr = r.saturating_sub(ar);
             let dc = c.saturating_sub(ac);
+            // In a multi-area sqref a later area can lie above or left of the anchor.
+            // The cached evaluator accepts forward shifts; apply any backward component first.
+            let backward = |formula: &str| {
+                (r < ar || c < ac).then(|| crate::refs::translate(formula,
+                    -i64::from(ar.saturating_sub(r)), -i64::from(ac.saturating_sub(c)), &sheet.name))
+            };
             let mut hit = false;
             match &rule.kind {
                 CfKind::CellIs { op, a, b, dxf } => {
                     if matches!(raw, Value::Empty) {
                         continue;
                     }
+                    let shifted_a = backward(a);
+                    let shifted_b = backward(b);
+                    let a = shifted_a.as_deref().unwrap_or(a);
+                    let b = shifted_b.as_deref().unwrap_or(b);
                     // 零分配快路径：字面量直接比较；含单元格引用/公式时回退至完整值求值
                     if let Some(av) = parse_lit_ref(a) {
                         if matches!(op, CfOp::Between | CfOp::NotBetween) {
@@ -2052,7 +2062,8 @@ impl<'a> RowRules<'a> {
                     }
                 }
                 CfKind::Expr { formula, dxf } => {
-                    let truthy = match eval_val(formula, dr, dc) {
+                    let shifted = backward(formula);
+                    let truthy = match eval_val(shifted.as_deref().unwrap_or(formula), dr, dc) {
                         Some(Value::Bool(b)) => b,
                         Some(Value::Number(n)) => n != 0.0 && n.is_finite(),
                         _ => false,

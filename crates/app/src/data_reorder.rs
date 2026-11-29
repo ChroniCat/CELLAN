@@ -46,6 +46,7 @@ fn sort_apps_with_baseline(
 }
 
 #[cfg(test)]
+#[track_caller]
 fn until(h: &mut SheetApp,g: &mut SheetApp,mut done: impl FnMut(&SheetApp,&SheetApp)-> bool) {
     let start=std::time::Instant::now();
     while !done(h,g) {
@@ -53,6 +54,45 @@ fn until(h: &mut SheetApp,g: &mut SheetApp,mut done: impl FnMut(&SheetApp,&Sheet
         assert!(start.elapsed().as_secs()<10, "H={} G={}",h.status,g.status);
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
+}
+
+#[test]
+fn merge_same_cells_replaces_peer_merges_and_undo_restores_them() {
+    use sheetcore::{Cell, Value};
+    let env = crate::test_env::TestEnv::new("merge-same-peers");
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+        wb.sheet_mut(0).merges.push((0, 2, 0, 3));
+        for row in 0..2 {
+            wb.sheet_mut(0).set(row, 2, Cell { value: Value::Number(2.), formula: None });
+        }
+    });
+    guest.sel = (0, 2);
+    guest.sel_end = (1, 2);
+    // D1 belongs to the old merge and is outside the selected column.
+    host.sel = (0, 3);
+    host.pending_edit = Some(String::new());
+    host.net.as_ref().unwrap().request_lock(0, 0, 3, "H");
+    until(&mut host, &mut guest, |h, g| {
+        h.my_lock == Some((0, 0, 3)) && g.lock_holder_on(0, 0, 3).is_some()
+    });
+    let history = guest.undo.depth();
+    guest.merge_same_cells();
+    assert_eq!(guest.undo.depth(), history);
+    assert!(guest.wb.sheet(0).merges.contains(&(0, 2, 0, 3)));
+    assert_eq!(guest.wb.sheet(0).value(1, 2), Value::Number(2.));
+    host.cancel_edit();
+    until(&mut host, &mut guest, |_, g| g.locks.is_empty());
+    guest.merge_same_cells();
+    let matches = |app: &SheetApp, merged: bool| {
+        let sh = app.wb.sheet(0);
+        sh.merges.contains(&(0, 2, 1, 2)) == merged && sh.merges.contains(&(0, 2, 0, 3)) != merged
+            && sh.value(1, 2) == if merged { Value::Empty } else { Value::Number(2.) }
+    };
+    until(&mut host, &mut guest, |h, g| matches(h, true) && matches(g, true));
+    guest.do_undo(false);
+    until(&mut host, &mut guest, |h, g| matches(h, false) && matches(g, false));
+    guest.do_undo(true);
+    until(&mut host, &mut guest, |h, g| matches(h, true) && matches(g, true));
 }
 
 #[test]
@@ -635,7 +675,7 @@ impl SheetApp {
         sheet: usize,
         deltas: &[sheetcore::undo::CellDelta],
     ) {
-        if self.net.is_none() {
+        if self.net.is_none() && !self.room_lost {
             return;
         }
         for chunk in deltas.chunks(sheetcore::sync::LIVE_OP_BATCH) {
@@ -646,9 +686,7 @@ impl SheetApp {
                 .filter(|d| d.before_style != d.after_style)
                 .map(|d| (d.row, d.col, self.wb.styles.get(d.after_style).clone()))
                 .collect();
-            if let Some(net) = &self.net {
-                net.broadcast_style(sheet, styles);
-            }
+            self.queue_or_broadcast_style(sheet, styles);
         }
     }
 

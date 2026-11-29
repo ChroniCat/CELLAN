@@ -525,10 +525,11 @@ pub(crate) struct PreparedCell {
     pub bg_fill: Option<Color32>,
     pub pattern: Option<sheetcore::style_ext::FillPattern>,
     pub cf_bar: Option<cf::BarOverlay>,
-    pub cf_borders: Option<Box<[Option<(f32, Color32)>; 4]>>,
+    pub cf_borders: Option<Box<[Option<(u8, Color32)>; 4]>>,
     pub diagonal: Option<(u8, Color32, bool, bool)>,
     pub borders: [Border; 4],
     pub cf_icon: Option<cf::IconMark>,
+    pub accounting_line: Option<(Color32, bool)>,
     pub spark_idx: Option<usize>,
     pub text: PreparedText,
 }
@@ -782,6 +783,7 @@ pub(crate) struct RetainedGridCache {
     pub cells: HashMap<(u32, u32), PreparedCell>,
     /// 行内非空列有序缓存（加速 `spill_clip` 左右邻居探测，避免重复访问 `Store` 页哈希表）。
     pub row_occupied_cols: HashMap<u32, Vec<u32>>,
+    spark_anchors: Option<HashMap<(u32, u32), usize>>,
     pub viewport: RetainedViewport,
 }
 
@@ -816,10 +818,20 @@ impl RetainedGridCache {
         self.invalidate_viewport();
     }
 
+    pub fn spark_index(&mut self, sheet: &Sheet, row: u32, col: u32) -> Option<usize> {
+        if sheet.sparklines.is_empty() {
+            return None;
+        }
+        self.spark_anchors.get_or_insert_with(|| {
+            sheet.sparklines.iter().enumerate().map(|(i, sp)| ((sp.r, sp.c), i)).collect()
+        }).get(&(row, col)).copied()
+    }
+
     pub fn ensure_epoch(&mut self, epoch: &CellCacheEpoch) {
         if self.epoch.as_ref() == Some(epoch) {
             return;
         }
+        self.spark_anchors = None;
         let same_layout = self.epoch.as_ref().is_some_and(|prev| prev.same_layout(epoch));
         if same_layout {
             // 仅值/公式变化：保留未改动单元的 `PreparedCell`，递增 `content_rev` 在命中时按单元增量校验。
@@ -2253,6 +2265,64 @@ mod tests {
     }
 
     #[test]
+    fn narrow_financial_cells_hide_the_entire_amount_and_transformed_text_keeps_italics() {
+        let _env = crate::test_env::TestEnv::new("grid-financial-overflow");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let wb = &mut app.wb;
+        wb.sheets[0].cols.set(0, 25.0);
+        wb.sheets[0].cols.set(1, 240.0);
+        for (r, shrink, wrap, format) in [
+            (0, false, false, "$* #,##0.00"),
+            (1, true, false, "0.00"),
+            (2, false, true, "0.00"),
+        ] {
+            let mut st = wb.styles.get(0).clone();
+            st.format = format.into();
+            st.shrink_to_fit = shrink;
+            st.wrap = wrap;
+            let sid = wb.styles.intern(st);
+            for c in 0..2 {
+                wb.sheets[0].set(r, c, Cell { value: Value::Number(987654321.25), formula: None });
+                wb.sheets[0].set_style(r, c, sid);
+            }
+        }
+        for (r, vertical) in [(3, true), (4, false)] {
+            let mut st = wb.styles.get(0).clone();
+            st.vertical_text = vertical;
+            st.halign = if vertical { 0 } else { 5 };
+            st.italic = true;
+            let sid = wb.styles.intern(st);
+            wb.sheets[0].set(r, 1, Cell { value: Value::Text("AB".into()), formula: None });
+            wb.sheets[0].set_style(r, 1, sid);
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 420.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+        });
+        let cells = &app.cf_inputs.grid.cells;
+        for r in 0..3 {
+            let number = |col| match &cells[&(r, col)].text {
+                PreparedText::Accounting { right: Some(g), .. } | PreparedText::Single { galley: g, .. } => g.text(),
+                _ => panic!("unexpected numeric layout"),
+            };
+            assert!(!number(0).is_empty() && number(0).chars().all(|c| c == '#'));
+            assert!(number(1).ends_with(".25"), "{}", number(1));
+        }
+        for r in [3, 4] {
+            let chars = match &cells[&(r, 1)].text {
+                PreparedText::Vertical { chars, .. } | PreparedText::Distributed { chars, .. } => chars,
+                _ => panic!("expected per-character layout"),
+            };
+            assert_eq!(chars.len(), 2);
+            assert!(chars.iter().all(|(_, _, g)| g.job.sections[0].format.italics));
+        }
+    }
+
+    #[test]
     fn retained_grid_uses_the_current_font_atlas_after_dpi_or_font_changes() {
         let _env = crate::test_env::TestEnv::new("grid-font-atlas");
         let ctx = egui::Context::default();
@@ -2332,6 +2402,7 @@ mod tests {
             cf_borders: None,
             diagonal: None,
             borders: Default::default(),
+            accounting_line: None,
             cf_icon: None,
             spark_idx: None,
             text: PreparedText::Empty,
