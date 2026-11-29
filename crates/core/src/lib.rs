@@ -92,6 +92,7 @@ pub mod wire;
 pub mod sync;
 pub mod xlsx;
 pub mod office_compat;
+pub mod document_sign;
 
 pub use model::*;
 

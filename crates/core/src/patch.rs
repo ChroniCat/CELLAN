@@ -751,6 +751,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn filter_database_tracks_moved_range_in_the_correct_sheet_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("filter.xlsx");
+        let mut wb = crate::Workbook::new_blank();
+        crate::xlsx::save(&path, &wb).unwrap();
+        let xml = r#"<workbook><definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0">Prior!$A$1:$A$3</definedName><definedName name="_xlnm._FilterDatabase" localSheetId="1">Other!$C$1:$C$2</definedName></definedNames></workbook>"#;
+        append_entry(&path, "xl/workbook.xml", xml.as_bytes()).unwrap();
+        wb.sheets[0].name = "本期'&".into();
+        wb.sheets[0].filter_dirty = true;
+        wb.sheets[0].filter = Some(crate::sort_filter::Filter {
+            range: (1, 1, 3, 1),
+            ..Default::default()
+        });
+        update_filter_database_ranges(&path, &wb).unwrap();
+        let bytes = crate::fixups::read_part(&path, "xl/workbook.xml").unwrap();
+        let doc = roxmltree::Document::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        let names: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name("definedName"))
+            .map(|n| n.text().unwrap())
+            .collect();
+        assert_eq!(names, ["'本期''&'!$B$2:$B$4", "Other!$C$1:$C$2"]);
+    }
+
+    #[test]
     fn staged_sheet_targets_follow_metadata_replacements_deletions_and_new_sessions() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sheets.xlsx");
@@ -1545,6 +1570,73 @@ fn write_manual_hidden_encoded(path: &Path, text: &str) -> Result<()> {
                 }
             }
             out.into_bytes()
+        },
+    )
+}
+
+/// Excel uses this local built-in name when converting an AutoFilter to BIFF.
+pub(crate) fn update_filter_database_ranges(path: &Path, wb: &crate::Workbook) -> Result<()> {
+    if !wb
+        .sheets
+        .iter()
+        .any(|s| s.filter_dirty && s.filter.is_some())
+    {
+        return Ok(());
+    }
+    rewrite_zip_borrowed(
+        path,
+        |n| n == "xl/workbook.xml",
+        |_, bytes| {
+            let xml = std::str::from_utf8(bytes)?;
+            if !xml.contains("_FilterDatabase") {
+                return Ok(None);
+            }
+            let doc = roxmltree::Document::parse(xml)?;
+            let main = doc.root_element().tag_name().namespace();
+            let mut edits = Vec::new();
+            for node in doc.descendants().filter(|n| {
+                n.is_element()
+                    && n.tag_name().namespace() == main
+                    && n.tag_name().name() == "definedName"
+                    && n.attribute("name")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("_xlnm._FilterDatabase"))
+            }) {
+                let Some(sheet) = node
+                    .attribute("localSheetId")
+                    .and_then(|i| i.parse::<usize>().ok())
+                    .and_then(|i| wb.sheets.get(i))
+                else {
+                    continue;
+                };
+                let Some(filter) = sheet.filter.as_ref().filter(|_| sheet.filter_dirty) else {
+                    continue;
+                };
+                let (r, c, rr, cc) = filter.range;
+                let range = format!(
+                    "${}${}:${}${}",
+                    crate::model::col_label(c),
+                    r + 1,
+                    crate::model::col_label(cc),
+                    rr + 1
+                );
+                let formula = format!("'{}'!{range}", sheet.name.replace('\'', "''"));
+                let Some(text) = node.first_child().filter(|n| n.is_text()) else {
+                    continue;
+                };
+                if text.text() != Some(&formula)
+                    && text.text() != Some(&format!("{}!{range}", sheet.name))
+                {
+                    edits.push((text.range(), esc(&formula)));
+                }
+            }
+            if edits.is_empty() {
+                return Ok(None);
+            }
+            let mut out = xml.to_string();
+            for (range, value) in edits.into_iter().rev() {
+                out.replace_range(range, &value);
+            }
+            Ok(Some(out.into_bytes()))
         },
     )
 }

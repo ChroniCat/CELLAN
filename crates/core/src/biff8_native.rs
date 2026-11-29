@@ -31,7 +31,7 @@ pub(super) fn known_diagnostics(diag: &LoadDiag) -> bool {
 pub(crate) fn ensure_unsigned<F: Read + Seek>(cf: &cfb::CompoundFile<F>) -> Result<()> {
     ensure!(
         !cf.exists("/_signatures") && !cf.exists("/_xmlsignatures"),
-        "工作簿含整份文档数字签名，修改内容需由签署者重新签名"
+        "工作簿含整份文档数字签名，请打开原件并使用「保存并重新签名」选择本人的证书"
     );
     Ok(())
 }
@@ -155,7 +155,7 @@ fn globals(data: &[u8]) -> Result<Layout> {
     Ok(layout)
 }
 
-pub(super) fn check_source(path: &Path) -> Result<()> {
+pub(crate) fn check_source(path: &Path) -> Result<()> {
     let (_, bytes) = workbook_stream(path)?;
     ensure!(
         !globals(&bytes)?.sheets.is_empty(),

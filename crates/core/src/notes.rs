@@ -2027,7 +2027,12 @@ pub fn restore_external_rels(path: &std::path::Path, captured: &[(String, Vec<St
             let id = node.attribute("Id").unwrap_or("");
             let cur_target = node.attribute("Target").unwrap_or("");
             let cur_external = node.attribute("TargetMode") == Some("External");
-            let cap = tags.iter().find(|t| id_of(t) == id);
+            // Saving edited sheet objects may reuse the previous hyperlink's rId
+            // for an internal comment or drawing. The id alone is not an edge identity.
+            let kind = node.attribute("Type").unwrap_or("");
+            let cap = tags.iter().find(|tag| {
+                id_of(tag) == id && attr_of(tag, "Type").as_deref() == Some(kind)
+            });
             let rebuilt = match cap {
                 Some(tag) if !cur_external && cur_target.is_empty() => Some(tag.to_string()),
                 Some(tag) => {

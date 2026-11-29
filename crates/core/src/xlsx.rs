@@ -6,6 +6,7 @@ mod binary;
 #[path = "biff8_native.rs"]
 mod biff8;
 pub(crate) use biff8::ensure_unsigned as ensure_unsigned_biff;
+pub(crate) use biff8::check_source as check_detached_biff_source;
 #[path = "xlsx_office.rs"]
 mod office;
 use anyhow::{Context, Result};
@@ -384,12 +385,61 @@ pub fn load_diag_with_control(
     path: &Path,
     ctrl: Option<std::sync::Arc<LoadControl>>,
 ) -> Result<(Workbook, LoadDiag)> {
+    if !crate::document_sign::is_signed(path)? {
+        return load_document_contents(path, ctrl);
+    }
+    let digest = binary::native::digest(path)?;
+    // Native Office opens an explicitly unsigned private input to expose the complete
+    // editable model. The public file stays signed throughout the editing session.
+    let mut native_error = None;
+    let native = if crate::office_compat::format(path).is_some()
+        && crate::office_compat::enabled()
+        && !is_password_encrypted(path)
+    {
+        let dir = private_workbook_dir()?;
+        let copy = dir.path().join("unsigned").with_extension(path.extension().unwrap_or_default());
+        match crate::document_sign::unsigned_copy(path, &copy)
+            .and_then(|()| load_document_contents(&copy, ctrl.clone()))
+        {
+            Ok(data) => Some(data),
+            Err(e) if is_load_cancelled_err(&e) => return Err(e),
+            Err(e) => {
+                native_error = Some(e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let (mut wb, mut diag) = match native {
+        Some(data) => data,
+        None => load_document_contents(path, ctrl)?,
+    };
+    anyhow::ensure!(
+        binary::native::digest(path)? == digest,
+        "打开期间已签名原件发生变化，请重新打开"
+    );
+    if let Some(error) = native_error {
+        diag.push(None, "Workbook", "签名原件编辑基准", format!("无法准备原生编辑副本：{error:#}"), false);
+    }
+    wb.path = Some(path.to_owned());
+    wb.document_signature_source = Some(digest);
+    if let Some(s) = wb.office_source.as_mut() {
+        std::sync::Arc::make_mut(s).original_digest = digest;
+    }
+    Ok((wb, diag))
+}
+
+fn load_document_contents(
+    path: &Path,
+    ctrl: Option<std::sync::Arc<LoadControl>>,
+) -> Result<(Workbook, LoadDiag)> {
     let biff = biff8::is_container(path);
     let source_digest = biff.then(|| binary::native::digest(path)).transpose()?;
     let (mut wb, mut diag) = load_rust(path, ctrl.clone())?;
     let inspection = biff.then(|| crate::office_compat::inspect(path));
     let opaque = inspection.as_ref().is_some_and(Result::is_err);
-    if !opaque && crate::office_compat::enabled() && crate::office_compat::format(path).is_some() {
+    if crate::office_compat::enabled() && crate::office_compat::format(path).is_some() {
         match office::load(path,&wb,ctrl) {
             Ok(result) => return Ok(result),
             Err(e) if is_load_cancelled_err(&e) => return Err(e),
@@ -621,6 +671,7 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
         source_encryption: None,
         xlsb_source: None,
         biff8_source: None,
+        document_signature_source: None,
         office_source:None,
         protection: crate::protection::parse_workbook_tag(&workbook_xml),
         file_sharing: crate::file_sharing::FileSharing::parse(&workbook_xml),
@@ -1383,6 +1434,7 @@ pub struct SaveReceipt {
     source_encryption: Option<crate::crypto::EncryptionSettings>,
     xlsb_source: Option<[u8;32]>,
     biff8_source: Option<[u8;32]>,
+    document_signature_source: Option<[u8;32]>,
     office_source: Option<std::sync::Arc<crate::office_compat::Source>>,
     committed_charts: std::collections::HashMap<u64, (Vec<SavedChart>, Vec<(String, String)>)>,
     /// 本次落盘的防篡改审计日志快照（后台保存完成后回写至活动工作簿）
@@ -1431,10 +1483,24 @@ impl Drop for RestoreFile {
 }
 
 impl SaveReceipt {
+    pub(crate) fn set_source_encryption(&mut self, settings: Option<crate::crypto::EncryptionSettings>) {
+        self.source_encryption = settings;
+    }
+
+    pub(crate) fn set_document_signature_source(&mut self, digest: [u8;32]) {
+        self.document_signature_source = Some(digest);
+        if self.xlsb_source.is_some() { self.xlsb_source = Some(digest); }
+        if self.biff8_source.is_some() { self.biff8_source = Some(digest); }
+        if let Some(source) = self.office_source.as_mut() {
+            std::sync::Arc::make_mut(source).original_digest = digest;
+        }
+    }
+
     pub fn apply_to(&self, wb: &mut Workbook) {
         wb.source_encryption.clone_from(&self.source_encryption);
         wb.xlsb_source=self.xlsb_source;
         wb.biff8_source=self.biff8_source;
+        wb.document_signature_source=self.document_signature_source;
         wb.office_source.clone_from(&self.office_source);
         let mut any_charts_still_dirty = false;
         for sheet in &mut wb.sheets {
@@ -1698,6 +1764,7 @@ fn package_receipt(path: &Path, wb: &Workbook, write: CellWrite) -> Result<SaveR
         source_encryption: wb.encryption.clone(),
         xlsb_source:None,
         biff8_source:None,
+        document_signature_source:None,
         office_source:None,
         committed_audit: if wb.audit.strip_on_save { None } else { wb.audit.log.clone() },
         cleared_audit: wb.audit.strip_on_save,
@@ -2480,7 +2547,43 @@ pub fn save_snapshot_with_receipt(path: &Path, wb: Workbook) -> Result<(SaveRece
     Ok((receipt, snapshot.into_owned()))
 }
 
+fn save_unsigned_copy(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
+    anyhow::ensure!(
+        !wb.path.as_deref().is_some_and(|source| same_file(source, path)),
+        "此工作簿带有整簿签名。请使用「保存并重新签名」选择本人的证书"
+    );
+    anyhow::ensure!(!path.try_exists()?, "未签名副本需要新的文件名，原件和已有目标已保留");
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let extension = path.extension().and_then(|ext| ext.to_str()).context("副本缺少文件扩展名")?;
+    let pending = tempfile::Builder::new()
+        .prefix(".cellan-copy-")
+        .suffix(&format!(".{extension}"))
+        .tempfile_in(parent)?
+        .into_temp_path();
+    let receipt = crate::document_sign::with_unsigned_snapshot(wb, |copy| {
+        let source = copy.path.clone().context("缺少独立保存基准")?;
+        // The offline binary patcher requires its original path and digest.
+        // This source is the unsigned working copy in a private directory.
+        let patch_original = (copy.biff8_source.is_some() || copy.xlsb_source.is_some())
+            && source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case(extension));
+        let mut model = Cow::Owned(copy);
+        if patch_original {
+            let receipt = save_atomic_model(&source, &mut model)?;
+            std::fs::copy(source, &pending)?;
+            Ok(receipt)
+        } else {
+            save_atomic_model(&pending, &mut model)
+        }
+    })?;
+    pending.persist_noclobber(path).context("目标已存在或无法写入，未替换原文件")?;
+    Ok(receipt)
+}
+
 fn save_atomic_model(path: &Path, wb: &mut Cow<'_, Workbook>) -> Result<SaveReceipt> {
+    if wb.document_signature_source.is_some() {
+        return save_unsigned_copy(path, wb);
+    }
     refuse_overwrite_of_source(wb, path)?;
     if std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
         anyhow::bail!("替换 {} 失败：目标文件为只读属性，原文件未被修改", path.display());
@@ -2613,15 +2716,30 @@ fn save_atomic_model(path: &Path, wb: &mut Cow<'_, Workbook>) -> Result<SaveRece
             .map(|source| source.original_digest)
     };
     let replace_staged = || -> std::io::Result<()> {
-        // Serialize competing saves from CELLAN between their final source check
-        // and rename. Rediscover changes on every retry after a sharing violation.
-        static GUARDED_COMMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _commit = guarded_digest.map(|_| GUARDED_COMMIT.lock().unwrap_or_else(|p|p.into_inner()));
-        if let Some(digest) = guarded_digest {
-            if binary::native::digest(path).ok() != Some(digest) {
-                return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists,
-                    "原文件已被其他进程修改，请重新打开或另存副本"));
+        if let Some(expected) = guarded_digest {
+            #[cfg(windows)]
+            {
+                let saved = receipt.biff8_source.or(receipt.xlsb_source)
+                    .or_else(|| receipt.office_source.as_ref().map(|s| s.original_digest))
+                    .ok_or_else(|| std::io::Error::other("缺少已校验的原生文件摘要"))?;
+                return crate::document_sign::replace_verified(path, &tmp, expected, saved)
+                    .map_err(|e| e.downcast::<std::io::Error>().unwrap_or_else(std::io::Error::other));
             }
+            #[cfg(not(windows))]
+            {
+                static COMMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                let _commit = COMMIT.lock().unwrap_or_else(|p| p.into_inner());
+                if binary::native::digest(path).ok() != Some(expected) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists,
+                        "原文件已被其他进程修改，请重新打开或另存副本"));
+                }
+                return std::fs::rename(&tmp, path);
+            }
+        }
+        if path.is_file()
+            && crate::document_sign::is_signed(path).map_err(std::io::Error::other)? {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists,
+                "目标已变为签名工作簿，原件已保留"));
         }
         std::fs::rename(&tmp, path)
     };
@@ -2676,7 +2794,8 @@ fn save_atomic_model(path: &Path, wb: &mut Cow<'_, Workbook>) -> Result<SaveRece
                 // 写失败或校验不过，就用这份副本把原文件写回去。拷不出副本就不冒这个险。
                 let rollback_scratch = private_workbook_dir()?;
                 let rollback = rollback_scratch.path().join(format!("rollback-{name}"));
-                let have_rollback = std::fs::copy(path, &rollback).is_ok();
+                let have_rollback = std::fs::copy(path, &rollback).is_ok()
+                    && !crate::document_sign::is_signed(&rollback).unwrap_or(true);
                 match std::fs::OpenOptions::new().write(true).open(path) {
                     Ok(mut dst_f) if have_rollback => {
                         original_state = OriginalState::Overwritten;
@@ -2747,6 +2866,9 @@ fn save_atomic_model(path: &Path, wb: &mut Cow<'_, Workbook>) -> Result<SaveRece
             } else {
                 e.to_string()
             };
+            if guarded_digest.is_some() {
+                return Err(anyhow::anyhow!("替换 {} 失败（{}）", path.display(), detail));
+            }
             let outcome = match &original_state {
                 OriginalState::Untouched => "原文件未被修改".to_string(),
                 OriginalState::Overwritten => "原文件状态未知，请先确认它能否正常打开".to_string(),
@@ -2800,6 +2922,7 @@ fn keep_rescue_copy(rollback: &Path, name: &str) -> Option<std::path::PathBuf> {
 
 /// 保存：原文件带打开密码时，先写明文到临时文件，再加密回目标路径。
 pub fn save(path: &Path, wb: &Workbook) -> Result<()> {
+    if wb.document_signature_source.is_some() { return save_atomic(path, wb); }
     refuse_overwrite_of_source(wb, path)?;
     if crate::office_compat::format(path).is_some() {
         return save_atomic(path, wb);
@@ -3149,6 +3272,11 @@ fn try_load_ooxml_from_memory(
         Err(e) => return Some(Err(e)),
     };
     if shared_zip.index_for_name("xl/workbook.bin").is_some() { return None; }
+    match crate::document_sign::signed_opc(&mut shared_zip) {
+        Ok(true) => return None,
+        Ok(false) => {}
+        Err(error) => return Some(Err(error)),
+    }
     let mut zip_has_vba = false;
     for name in shared_zip.file_names() {
         if name == "xl/vbaProject.bin" {
@@ -3227,6 +3355,7 @@ fn try_load_ooxml_from_memory(
         source_encryption: None,
         xlsb_source: None,
         biff8_source: None,
+        document_signature_source: None,
         office_source:None,
         protection: crate::protection::parse_workbook_tag(&workbook_xml),
         file_sharing: crate::file_sharing::FileSharing::parse(&workbook_xml),
@@ -3520,7 +3649,7 @@ pub fn load_with_password_diag_with_control(
     let native_digest=if crate::office_compat::enabled() && crate::office_compat::format(path).is_some() {
         Some(binary::native::digest(path)?)
     }else{None};
-    let (plain, len, fp) = crate::crypto::decrypt_with_fingerprint(path, password)?;
+    let (plain, len, fp, encrypted_digest) = crate::crypto::decrypt_with_fingerprint(path, password)?;
     if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
         anyhow::bail!(LOAD_CANCELLED_ERR);
     }
@@ -3541,13 +3670,17 @@ pub fn load_with_password_diag_with_control(
     std::fs::write(&tmp, &plain).with_context(|| "写入解密临时文件失败")?;
     decrypted_cache_put_with_meta(path, password, plain, Some((len, fp)));
     let (mut wb, mut diag) = load_diag_with_control(&tmp, ctrl)?;
+    if wb.document_signature_source.is_some() {
+        anyhow::ensure!(binary::native::digest(path)? == encrypted_digest, "打开期间加密原件发生变化，请重新打开");
+        wb.document_signature_source = Some(encrypted_digest);
+    }
     wb.biff8_source = None;
     wb.xlsb_source = None;
     if let Some(src)=wb.office_source.as_mut().and_then(std::sync::Arc::get_mut) {
         let digest=binary::native::digest(path)?;
         anyhow::ensure!(Some(digest)==native_digest,"打开期间来源已变化，请重新打开");
         src.original_digest=digest;
-        if crate::office_compat::format(path)==Some(56) {
+        if matches!(crate::office_compat::format(path), Some(56 | 65521 | 65522)) {
             src.password_mode=crate::crypto::biff::password_mode(path)?;
             if let Some(message)=crate::xls_write::legacy_encryption_upgrade(&wb) {
                 diag.push(None,"Workbook","打开密码兼容提示",message.to_owned(),false);
@@ -3628,7 +3761,10 @@ macro_rules! must_save {
 /// must keep their original bytes and be exported to a supported target.
 pub(crate) fn will_use_native_xls(wb:&Workbook)->bool {office::uses_provider(wb,Path::new("workbook.xls"))}
 pub fn can_save_document_to(wb:&Workbook,path:&Path)->bool{
-    can_save_to(path) || biff8::is_original(wb, path) || (wb.xlsb_source.is_some() && wb.path.as_ref().is_some_and(|p|same_file(p,path)))
+    can_save_to(path) || (wb.document_signature_source.is_some()
+        && crate::office_compat::format(path).is_some_and(|format|
+            wb.path.as_deref().and_then(crate::office_compat::format) == Some(format)))
+        || biff8::is_original(wb, path) || (wb.xlsb_source.is_some() && wb.path.as_ref().is_some_and(|p|same_file(p,path)))
         || office::uses_provider(wb,path)
 }
 pub fn can_save_compat_diagnostics(wb:&Workbook,d:&LoadDiag)->bool{
@@ -3646,6 +3782,11 @@ pub fn can_save_to(path: &Path) -> bool {
 /// 放在每个公开保存入口的最前面：另存/原子保存都会先写临时文件，
 /// 只在底层比较临时路径会被整条绕过。
 fn refuse_overwrite_of_source(wb: &Workbook, target: &Path) -> Result<()> {
+    anyhow::ensure!(wb.document_signature_source.is_none(),
+        "此工作簿带有整簿签名。请使用「保存并重新签名」选择本人的证书");
+    if target.is_file() && crate::document_sign::is_signed(target)? {
+        anyhow::bail!("目标文件带有整簿签名，请打开该文件并使用「保存并重新签名」");
+    }
     if wb.file_sharing.as_ref().is_some_and(|f| f.requires_password())
         && wb.path.as_deref().is_some_and(|source| same_file(source,target)) {
         anyhow::bail!("原文件设置了修改密码。请输入修改密码或将改动另存到其他文件");
@@ -4401,6 +4542,7 @@ fn save_plain_at(
         "manual-hidden",
         crate::patch::write_manual_hidden_intervals(path, &manual_hidden)
     );
+    must_save!("filter-range", crate::patch::update_filter_database_ranges(path, wb));
     // 关闭筛选后清掉 workbook.xml 的 _FilterDatabase
     for sheet in &wb.sheets {
         if sheet.filter_dirty && sheet.filter.is_none() && sheet.tables.is_empty() {

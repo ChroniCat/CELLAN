@@ -63,6 +63,8 @@ mod wps_data_tools;
 mod cell_images;
 mod excel_multiselect_addin;
 mod excel_multiselect_export;
+mod document_sign_ui;
+mod native_edit_ui;
 mod wps_menus;
 mod pivot_ui;
 mod chart_ui;
@@ -1595,6 +1597,8 @@ struct SheetApp {
     /// 打开加密工作簿的口令框：(路径, 口令, 错误)
     pw_prompt: Option<(PathBuf, String, String)>,
     modify_password_prompt: Option<(u64,String,bool)>,
+    resign_dialog: Option<document_sign_ui::ResignDialog>,
+    native_edit_dialog: Option<native_edit_ui::PrivatePartEdit>,
     /// 设置打开密码：(口令, 确认, 错误)
     enc_dlg: Option<(String, String, String)>,
     rich_dlg: Option<RichDlg>,
@@ -2830,6 +2834,8 @@ impl SheetApp {
             charts_refresh_sig: (u64::MAX, u64::MAX, usize::MAX),
             pw_prompt: None,
             modify_password_prompt: None,
+            resign_dialog: None,
+            native_edit_dialog: None,
             enc_dlg: None,
             rich_dlg: None,
             name_mgr: false,
@@ -5617,11 +5623,21 @@ impl SheetApp {
     }
 
     fn save(&mut self, force_dialog: bool) {
+        self.save_with_certificate(force_dialog, None);
+    }
+
+    fn save_with_certificate(
+        &mut self, force_dialog: bool, certificate: Option<document_sign_ui::SignatureChoice>,
+    ) {
         if !self.finish_pending_edit() {
             return;
         }
         if !force_dialog && self.tasks.saving.is_some() {
-            self.tasks.manual_save_queued |= self.wb.dirty;
+            if self.wb.document_signature_source.is_some() {
+                self.status = "正在保存签名工作簿，新改动可在完成后再次签署".into();
+            } else {
+                self.tasks.manual_save_queued |= self.wb.dirty;
+            }
             return;
         }
         let force_dialog = force_dialog
@@ -5656,6 +5672,10 @@ impl SheetApp {
                 return;
             }
             other_paths.extend(self.wb.path.clone());
+        }
+        if !force_dialog && self.wb.document_signature_source.is_some() && certificate.is_none() {
+            self.open_resign_dialog();
+            return;
         }
         let chosen = if force_dialog || self.wb.path.is_none() {
             let Some(path) = Self::pick_save_path(&self.wb, true) else {
@@ -5700,7 +5720,7 @@ impl SheetApp {
         );
         self.status = Self::start_document_save_to(
             &mut self.wb, &mut self.tasks, self.load_diag.as_ref(), force_dialog, &other_paths,
-            host, self.doc_gen, self.deps_built.then(|| self.deps.clone()), chosen,
+            host, self.doc_gen, self.deps_built.then(|| self.deps.clone()), chosen, certificate,
         ).unwrap_or_else(|message| message);
     }
 
@@ -5764,7 +5784,13 @@ impl SheetApp {
                 .add_filter("TSV（当前工作表，UTF-8）", &["tsv"]);
         }
         let stem = wb.path.as_deref().and_then(|p| p.file_stem()).and_then(|s| s.to_str()).unwrap_or("未命名");
-        dialog.set_file_name(format!("{stem}.{}", if wb.has_vba { "xlsm" } else { "xlsx" })).save_file()
+        let suffix = if wb.document_signature_source.is_some() {
+            dialog = dialog.set_title("另存未签名副本，请使用新文件名");
+            "-未签名副本"
+        } else { "" };
+        let extension = wb.document_signature_source.and_then(|_| wb.path.as_ref()?.extension()?.to_str())
+            .unwrap_or(if wb.has_vba { "xlsm" } else { "xlsx" });
+        dialog.set_file_name(format!("{stem}{suffix}.{extension}")).save_file()
     }
 
     fn start_document_save(
@@ -5777,7 +5803,7 @@ impl SheetApp {
         generation: u64,
         deps: Option<std::sync::Arc<sheetcore::formula::deps::Deps>>,
     ) -> Result<String, String> {
-        Self::start_document_save_to(wb, tasks, diagnostic, force_dialog, other_paths, host, generation, deps, None)
+        Self::start_document_save_to(wb, tasks, diagnostic, force_dialog, other_paths, host, generation, deps, None, None)
     }
 
     fn start_document_save_to(
@@ -5790,6 +5816,7 @@ impl SheetApp {
         generation: u64,
         deps: Option<std::sync::Arc<sheetcore::formula::deps::Deps>>,
         chosen: Option<PathBuf>,
+        certificate: Option<document_sign_ui::SignatureChoice>,
     ) -> Result<String, String> {
         if !force_dialog && wb.path.is_some() {
             if let Some(d) = diagnostic.filter(|d| d.has_fatal() && !sheetcore::xlsx::can_save_compat_diagnostics(wb, d)) {
@@ -5834,7 +5861,11 @@ impl SheetApp {
         };
         let session = host.as_ref().map(|(session, _, _)| session.clone());
         let others = other_paths.to_vec();
-        tasks.start_save_checked(wb, path, deps, Some(generation), move |target| {
+        let resigning = certificate.is_some();
+        if resigning && (!original || wb.document_signature_source.is_none()) {
+            return Err("工作簿来源已变化，请重新选择要签署的文件".into());
+        }
+        tasks.start_save_checked(wb, path, deps, Some(generation), certificate, move |target| {
             if others.iter().any(|p| single_instance::same_file_path(p, target)) {
                 return Some(format!("{} 已由其他标签页打开或正在保存，请选择其他目标", target.display()));
             }
@@ -5845,8 +5876,10 @@ impl SheetApp {
                 pending.host = host;
             }
         }
-        if preserving_biff {
-            Ok("正在原文件中更新单元格记录并校验其余部件…".into())
+        if resigning {
+            Ok("正在保存，并使用所选证书重新签署工作簿…".into())
+        } else if preserving_biff {
+            Ok("正在核验并保存原格式工作簿…".into())
         } else if !xls_warns.is_empty() {
             Ok(format!("正在保存 .xls（兼容提示：{}）…", xls_warns.join("；")))
         } else {
@@ -5931,6 +5964,8 @@ impl SheetApp {
                             note
                         } else if self.wb.dirty {
                             "仍有新改动待保存".into()
+                        } else if self.wb.document_signature_source.is_some() {
+                            "已保存并重新签名".into()
                         } else {
                             "已保存".into()
                         };
@@ -6222,8 +6257,8 @@ impl SheetApp {
         let title = self.tab_title(idx);
         let retry = self.close_save_error.is_some();
         let has_saveable_path = match &self.tabs[idx] {
-            TabSlot::Active => self.wb.path.as_deref().is_some_and(sheetcore::xlsx::can_save_to),
-            TabSlot::Parked(doc) => doc.wb.path.as_deref().is_some_and(sheetcore::xlsx::can_save_to),
+            TabSlot::Active => self.wb.path.as_deref().is_some_and(|p| sheetcore::xlsx::can_save_document_to(&self.wb, p)),
+            TabSlot::Parked(doc) => doc.wb.path.as_deref().is_some_and(|p| sheetcore::xlsx::can_save_document_to(&doc.wb, p)),
         };
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             action = 3;
@@ -6823,7 +6858,7 @@ impl SheetApp {
     // An entire window saves one document per receipt. Later edits, including
     // edits made during serialization, remain dirty and get their own receipt.
     fn advance_save_and_exit(&mut self, ctx: &egui::Context) {
-        if self.tab_close_confirm.is_some() { return; }
+        if self.tab_close_confirm.is_some() || self.resign_dialog.is_some() { return; }
         if self.save_all_before_exit {
             if self.has_pending_save() { return; }
             if !self.finish_pending_edit() {
@@ -6920,6 +6955,14 @@ impl SheetApp {
                 self.pause_close(uid, Some("请重新连接协作宿主后保存，或另存为副本。".into()));
                 return;
             }
+        }
+        if !choose_path && wb.document_signature_source.is_some() {
+            if idx != self.active_tab { self.switch_tab(idx); }
+            self.save(false);
+            if self.resign_dialog.is_none() && self.tasks.saving.is_none() {
+                self.pause_close(uid, Some(self.status.clone()));
+            }
+            return;
         }
         let mut paths = self.other_document_paths(idx);
         // Choosing a rescue copy must never grant permission to overwrite the source.
@@ -33255,6 +33298,7 @@ impl SheetApp {
             );
             return;
         }
+        if self.confirm_native_edit(native_edit_ui::AxisEdit::Structural(op.clone())) { return; }
         if let Some(net) = &self.net {
             if let Err(message) = net.broadcast_structural(idx, &op) {
                 self.status = message;
@@ -33359,6 +33403,7 @@ impl SheetApp {
                 return;
             }
         }
+        if self.confirm_native_edit(native_edit_ui::AxisEdit::DeleteVisibleRows(r1, r2)) { return; }
         if self.net.is_some() {
             for &(lo, hi) in intervals.iter().rev() {
                 self.structural(sheetcore::structural::Structural::DeleteRows {
@@ -49386,6 +49431,11 @@ fn elide(s: &str, max_chars: usize) -> String {
                             && self.tasks.saving.is_none()
                             && self.tasks.open_rx.is_none()
                         {
+                            if self.wb.document_signature_source.is_some() {
+                                self.status = "协作成员请求保存，请选择签署此工作簿的证书".into();
+                                self.open_resign_dialog();
+                                continue;
+                            }
                             let other_paths = self.other_document_paths(self.active_tab);
                             let host = self.save_host();
                             Self::prepare_audit_save_ctx_for(
@@ -50958,6 +51008,8 @@ impl eframe::App for SheetApp {
         self.name_manager_window(ctx);
         self.protect_dialog(ctx);
         self.load_diag_ui(ctx);
+        self.draw_resign_dialog(ctx);
+        self.draw_native_edit_dialog(ctx);
         self.csv_dlg_ui(ctx);
         self.csv_job_ui(ctx);
         self.password_prompt_ui(ctx);

@@ -9,7 +9,7 @@ pub(super) fn load(
     ctrl: Option<Arc<LoadControl>>,
 ) -> Result<(Workbook, LoadDiag)> {
     let format = office::format(path).context("不支持的原生格式")?;
-    office::check_model(raw)?;
+    office::check_project_model(raw, raw.has_vba)?;
     let directory = Arc::new(private_workbook_dir()?);
     let input = directory
         .path()
@@ -25,19 +25,25 @@ pub(super) fn load(
         }
     }
     let digest = binary::native::digest(&input)?;
-    office::inspect(&input)?;
-    let normalized = directory.path().join("source.xlsx");
+    let attachments = office::attachments::prepare(&input, &directory, format, raw.has_vba)?;
+    office::inspect_project(&input, raw.has_vba)?;
+    let normalized = directory.path().join(if raw.has_vba {
+        "source.xlsm"
+    } else {
+        "source.xlsx"
+    });
     office::convert(
         &input,
         &normalized,
         None,
         format,
-        51,
+        if raw.has_vba { 52 } else { 51 },
         "",
         raw.calc_manual,
+        raw.has_vba,
         ctrl.as_deref(),
     )?;
-    let (mut wb, diag) = load_rust(&normalized, ctrl)?;
+    let (mut wb, mut diag) = load_rust(&normalized, ctrl)?;
     anyhow::ensure!(
         !diag.has_fatal(),
         "中间工作簿无法完整读取：{}",
@@ -47,12 +53,26 @@ pub(super) fn load(
         binary::native::digest(path)? == digest,
         "打开期间来源已变化，请重新打开"
     );
-    office::check_model(&wb)?;
+    office::check_project_model(&wb, raw.has_vba)?;
+    if let Some(parts) = &attachments {
+        diag.push(
+            None,
+            "Workbook",
+            "原生格式附属部件",
+            format!(
+                "已保留 {}。专有部件内的地址不随行列移动。",
+                parts.description()?
+            ),
+            false,
+        );
+    }
     std::fs::remove_file(input)?;
     wb.path = Some(path.to_path_buf());
     wb.office_source = Some(Arc::new(Source {
         original_digest: digest,
-        simple_biff_source: format == 56
+        attachments: attachments.clone(),
+        simple_biff_source: attachments.is_none()
+            && format == 56
             && !raw.load_incomplete
             && crate::xls_write::lossy_features(raw).is_empty(),
         password_mode: None,
@@ -188,16 +208,122 @@ fn verify_cells(expected: &Workbook, actual: &Workbook) -> Result<()> {
     Ok(())
 }
 
+fn vba_bindings(path: &Path) -> Result<std::collections::BTreeMap<String, Option<String>>> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+    let parts: Vec<_> = zip
+        .file_names()
+        .filter(|n| {
+            *n == "xl/workbook.xml"
+                || (n.starts_with("xl/worksheets/")
+                    && !n["xl/worksheets/".len()..].contains('/')
+                    && n.ends_with(".xml"))
+        })
+        .map(str::to_owned)
+        .collect();
+    let mut bindings = std::collections::BTreeMap::new();
+    for part in parts {
+        // The code name lives in the early worksheet properties, before sheetData.
+        let mut xml = quick_xml::Reader::from_reader(std::io::BufReader::new(zip.by_name(&part)?));
+        let mut buf = Vec::new();
+        let value = loop {
+            match xml.read_event_into(&mut buf)? {
+                quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e) => {
+                    match e.local_name().as_ref() {
+                        "workbookPr" | "sheetPr" => {
+                            break e
+                                .try_get_attribute("codeName")?
+                                .map(|a| {
+                                    a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                        .map(|v| v.into_owned())
+                                })
+                                .transpose()?;
+                        }
+                        "sheetData" | "sheets" => break None,
+                        _ => {}
+                    }
+                }
+                quick_xml::events::Event::Eof => break None,
+                _ => {}
+            }
+            buf.clear();
+        };
+        bindings.insert(part, value);
+    }
+    Ok(bindings)
+}
+
 pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
     let format = office::format(path).context("不支持的原生格式")?;
     office::check_model(wb)?;
     let directory = Arc::new(private_workbook_dir()?);
-    let normalized = directory.path().join("edited.xlsx");
+    let attachments = wb
+        .office_source
+        .as_ref()
+        .and_then(|s| s.attachments.clone());
+    if let Some(original) = &attachments {
+        anyhow::ensure!(
+            original.same_format(format),
+            "此副本含原格式私有部件，请选择原文件格式"
+        );
+    }
+    if attachments.is_some() {
+        let source = wb
+            .office_source
+            .as_ref()
+            .context("缺少原格式工作簿的来源")?;
+        let (baseline, diag) = load_rust(&source.normalized, None)?;
+        anyhow::ensure!(!diag.has_fatal(), "无法验证原工作簿保护");
+        if let Some(protection) = &baseline.protection {
+            anyhow::ensure!(
+                wb.protection.as_ref() == Some(protection),
+                "不能在附属部件写回时移除或更改工作簿保护"
+            );
+            if protection.lock_structure {
+                anyhow::ensure!(
+                    baseline
+                        .sheets
+                        .iter()
+                        .map(|s| (&s.name, s.visibility()))
+                        .eq(wb.sheets.iter().map(|s| (&s.name, s.visibility()))),
+                    "工作簿结构受保护"
+                );
+            }
+        }
+        for before in baseline
+            .sheets
+            .iter()
+            .filter(|s| s.protection.as_ref().is_some_and(|p| p.sheet))
+        {
+            let after = wb
+                .sheets
+                .iter()
+                .find(|s| s.name == before.name)
+                .context("不能删除或重命名受保护的工作表")?;
+            anyhow::ensure!(
+                biff8::same_sheet_metadata(before, after)
+                    && before.len() == after.len()
+                    && before
+                        .iter()
+                        .all(|(p, c)| after.get(p.row, p.col).is_some_and(|v| v.same_input(&c))),
+                "工作表「{}」受保护",
+                before.name
+            );
+        }
+    }
+    let normalized = directory.path().join(if wb.has_vba {
+        "edited.xlsm"
+    } else {
+        "edited.xlsx"
+    });
     let output = directory
         .path()
         .join("output")
         .with_extension(path.extension().unwrap_or_default());
-    let echo = directory.path().join("reopened.xlsx");
+    let echo = directory.path().join(if wb.has_vba {
+        "reopened.xlsm"
+    } else {
+        "reopened.xlsx"
+    });
     let mut copy = wb.clone();
     if let Some(source) = &wb.office_source {
         copy.path = Some(source.normalized.clone());
@@ -217,7 +343,14 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
     copy.xlsb_source = None;
     copy.biff8_source = None;
     let mut receipt = write_ooxml_with_cache(&normalized, &mut Cow::Owned(copy), None, None)?;
-    office::inspect(&normalized)?;
+    office::inspect_project(&normalized, wb.has_vba)?;
+    if wb.has_vba {
+        let before = wb.office_source.as_ref().context("缺少 VBA 工作簿的来源")?;
+        anyhow::ensure!(
+            vba_bindings(&before.normalized)? == vba_bindings(&normalized)?,
+            "VBA 工程所绑定的工作簿或工作表 CodeName 发生变化"
+        );
+    }
     let (expected, diag) = load_rust(&normalized, None)?;
     anyhow::ensure!(!diag.has_fatal(), "暂存模型含读取错误");
     let password = wb
@@ -231,28 +364,57 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
         Some(&echo),
         format,
         format,
-        password,
+        if format == 50 { "" } else { password },
         wb.calc_manual,
+        wb.has_vba,
         None,
     )?;
+    // WPS keeps the native workbook's open password on this verification copy
+    // even when SaveAs explicitly requests an empty password.
+    if crate::crypto::needs_password(&echo) {
+        let plain = crate::crypto::decrypt(&echo, password).context("解密原生复开验证副本失败")?;
+        std::fs::write(&echo, plain)?;
+    }
     let (actual, diag) = load_rust(&echo, None)?;
     anyhow::ensure!(!diag.has_fatal(), "原生复开模型无法完整读取");
     verify_cells(&expected, &actual)?;
-    let actual_cipher = if format == 56 {
+    let biff_password = matches!(format, 56 | 65521 | 65522);
+    let actual_cipher = if biff_password {
         crate::crypto::biff::password_mode(&output)?
     } else {
         None
     };
-    if format == 56 {
+    if biff_password {
         let source = wb.office_source.as_ref().and_then(|s| s.password_mode);
         crate::crypto::biff::verify_native_cipher(source, actual_cipher)?;
     }
-    if !password.is_empty() {
+    if let Some(original) = &attachments {
+        original.restore(&output)?;
+    }
+    if format == 50
+        && let Some(key) = &wb.encryption
+    {
+        // The XLSB attachment graph lives inside the OPC package. Encrypt only
+        // after restoring its relationships, declarations, project and payloads.
+        let plain = std::fs::read(&output)?;
+        crate::crypto::encrypt(&output, &plain, key)?;
+        anyhow::ensure!(
+            crate::crypto::decrypt(&output, &key.password)? == plain,
+            "加密后的 XLSB 包与已核验的原格式内容不一致"
+        );
+    } else if !password.is_empty() {
+        anyhow::ensure!(
+            actual_cipher.is_some(),
+            "原生工作簿未以可验证的打开密码加密"
+        );
+        // Verify the assembled native document, including the actual FILEPASS /
+        // Workbook stream written into the original compound container.
         crate::crypto::verify_password(&output, password)?;
     }
     std::fs::copy(&output, path)?;
     receipt.office_source = Some(Arc::new(Source {
         original_digest: binary::native::digest(&output)?,
+        attachments,
         simple_biff_source: false,
         password_mode: actual_cipher,
         normalized,
@@ -282,6 +444,7 @@ pub(super) fn simple_biff_receipt(path: &Path, wb: &Workbook) -> Result<SaveRece
         receipt.office_source = Some(Arc::new(Source {
             original_digest: binary::native::digest(path)?,
             normalized,
+            attachments: None,
             simple_biff_source: true,
             password_mode: crate::crypto::biff::password_mode(path)?,
             _directory: directory,

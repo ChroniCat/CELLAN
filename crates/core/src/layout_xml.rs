@@ -576,6 +576,36 @@ fn patch_columns(
             let mut text = String::new();
             for (a, b, ch) in pieces {
                 let mut attrs = ch.map(|v| v.attrs(false)).unwrap_or_default();
+                // Excel treats a <col> with an omitted width as zero-width on
+                // binary export. A vacated column should inherit the sheet width.
+                let clearing_width = ch.is_some_and(|v| v.size == Some(None));
+                let unhiding_zero = ch.is_some_and(|v| v.hidden == Some(false) && v.size.is_none())
+                    && col.attribute("width").and_then(|v| v.parse::<f32>().ok()) == Some(0.0);
+                if clearing_width || unhiding_zero {
+                    if unhiding_zero {
+                        attrs.push(("width", None));
+                        attrs.push(("customWidth", None));
+                    }
+                    if !col.has_children()
+                        && attrs.iter().all(|(_, value)| value.is_none())
+                        && col.attributes().all(|a| {
+                            a.namespace().is_none()
+                                && (matches!(a.name(), "min" | "max")
+                                    || attrs.iter().any(|(key, _)| *key == a.name()))
+                        })
+                    {
+                        continue;
+                    }
+                    // Clearing a visible, styled column's explicit size preserves the
+                    // ordinary OOXML inheritance. A truly zero-width hidden column
+                    // needs a visible width when the user explicitly unhides it.
+                    if unhiding_zero
+                        && let Some((_, width)) = attrs.iter_mut().find(|(key, _)| *key == "width")
+                    {
+                        *width = root.children().find(|n| name(*n, "sheetFormatPr"))
+                            .and_then(|n| n.attribute("defaultColWidth")).map(str::to_owned);
+                    }
+                }
                 if a != first {
                     attrs.push(("min", Some((a + 1).to_string())));
                 }
@@ -847,6 +877,28 @@ pub(super) fn apply_bytes(raw: &[u8], changes: &Changes) -> Result<Option<Vec<u8
 mod tests {
     use super::*;
     const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+
+    #[test]
+    fn unhiding_zero_width_column_restores_default_without_losing_styles() {
+        let header = r#"<worksheet><sheetFormatPr defaultColWidth="12"/><cols><col min="5" max="5" hidden="1" width="0" customWidth="1"/><col min="9" max="9" hidden="1" width="0.0" style="3"/></cols>"#;
+        let unhide = Change {
+            hidden: Some(false),
+            ..Default::default()
+        };
+        let edits = [(4, unhide.clone()), (8, unhide)].into_iter().collect();
+        let xml = apply_header(header, &edits).unwrap() + "</worksheet>";
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let cols: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name("col"))
+            .collect();
+        assert_eq!(cols.len(), 1);
+        let col = cols[0];
+        assert_eq!(col.attribute("min"), Some("9"));
+        assert_eq!(col.attribute("width"), Some("12"));
+        assert_eq!(col.attribute("style"), Some("3"));
+        assert!(col.attribute("hidden").is_none());
+    }
 
     #[test]
     fn removed_outline_levels_are_cleared_even_after_a_structural_move() {

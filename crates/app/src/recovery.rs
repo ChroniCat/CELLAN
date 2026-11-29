@@ -178,7 +178,19 @@ pub fn write_recovery_snapshot(entry: &RecoveryEntry, wb: &Workbook) -> anyhow::
     std::fs::create_dir_all(&dir)?;
     let snap = entry.snapshot_path();
     let meta = entry.meta_path();
-    sheetcore::xlsx::save_atomic(&snap, wb)?;
+    if wb.document_signature_source.is_some() {
+        // A signed workbook exports an unsigned copy only to a new path. Publish
+        // each completed draft over the previous recovery generation.
+        let nonce = getrandom::u64().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let draft = dir.join(format!("{}.draft-{nonce:016x}.{}", entry.token, entry.ext));
+        sheetcore::xlsx::save_atomic(&draft, wb)?;
+        if let Err(error) = replace_file_atomic(&draft, &snap) {
+            let _ = std::fs::remove_file(draft);
+            return Err(error.into());
+        }
+    } else {
+        sheetcore::xlsx::save_atomic(&snap, wb)?;
+    }
     let tmp_meta = dir.join(format!("{}.meta.tmp", entry.token));
     std::fs::write(&tmp_meta, entry.encode_meta())?;
     replace_file_atomic(&tmp_meta, &meta)?;

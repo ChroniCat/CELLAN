@@ -82,6 +82,7 @@ pub(crate) struct DocumentTasks {
     pub save_started_at: Option<Instant>,
     /// Ctrl+S requested a second snapshot while the previous one was being written.
     pub manual_save_queued: bool,
+    pub private_part_edit_consent: Option<u64>,
     /// A shared document inherits the host preference until the room switch is changed.
     pub shared_autosave: Option<bool>,
     /// Preserve save authority when a tab leaves its collaboration session.
@@ -454,7 +455,7 @@ impl DocumentTasks {
         // source/diagnostic checks as an immediate manual save of a binary edit.
         let queued_binary_save =
             self.manual_save_queued && (wb.xlsb_source.is_some() || wb.biff8_source.is_some());
-        if !wb.dirty
+        if !wb.dirty || wb.document_signature_source.is_some()
             || (wb.load_incomplete && !queued_binary_save)
             || wb.path.as_deref().is_none_or(|p| !sheetcore::xlsx::can_save_document_to(wb, p))
         {
@@ -496,7 +497,7 @@ impl DocumentTasks {
     }
 
     pub fn start_save(&mut self, wb: &mut Workbook, target: PathBuf) {
-        self.start_save_checked(wb, target, None, None, |_| None);
+        self.start_save_checked(wb, target, None, None, None, |_| None);
     }
 
     pub fn start_save_checked(
@@ -505,6 +506,7 @@ impl DocumentTasks {
         target: PathBuf,
         deps: Option<std::sync::Arc<sheetcore::formula::deps::Deps>>,
         generation: Option<u64>,
+        signing_certificate: Option<crate::document_sign_ui::SignatureChoice>,
         check_target: impl FnOnce(&Path) -> Option<String> + Send + 'static,
     ) {
         debug_assert!(self.saving.is_none());
@@ -693,8 +695,14 @@ impl DocumentTasks {
                 let _ = tx.send(Err(error));
                 return;
             }
-            let result = sheetcore::xlsx::save_snapshot_with_receipt(&target, snapshot)
-                .map(|(receipt, snapshot)| {
+            let result = match signing_certificate {
+                Some(cert) if snapshot.path.as_deref() == Some(target.as_path()) =>
+                    sheetcore::document_sign::resign_snapshot_with_wps_mode(
+                        snapshot, &cert.thumbprint, cert.use_wps_results,
+                    ),
+                Some(_) => Err(anyhow::anyhow!("待签署的工作簿路径已变化")),
+                None => sheetcore::xlsx::save_snapshot_with_receipt(&target, snapshot),
+            }.map(|(receipt, snapshot)| {
                     if let (Some(atx), Some(audit_rcpt)) = (audit_base_tx, audit_saved_receipt) {
                         let _ = atx.send(audit_rcpt);
                     }

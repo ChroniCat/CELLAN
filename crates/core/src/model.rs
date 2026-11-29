@@ -2239,6 +2239,8 @@ pub struct Workbook {
     pub xlsb_source: Option<[u8;32]>,
     /// Exact source accepted for lossless, fixed-size BIFF8 cell edits.
     pub biff8_source: Option<[u8;32]>,
+    /// Digest of the signed file the user actually opened (ciphertext for protected files).
+    pub document_signature_source: Option<[u8;32]>,
     pub office_source:Option<std::sync::Arc<crate::office_compat::Source>>,
     /// 工作簿结构/窗口保护（`<workbookProtection .../>`）
     pub protection: Option<crate::protection::WorkbookProtection>,
@@ -2286,6 +2288,7 @@ impl Workbook {
             source_encryption: None,
             xlsb_source: None,
             biff8_source: None,
+            document_signature_source: None,
             office_source:None,
             protection: None,
             protection_dirty: false,

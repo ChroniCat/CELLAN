@@ -858,6 +858,10 @@ impl SheetApp {
                         if row(ui, Icon::Save, "保存", "Ctrl+S", false, false).clicked() {
                             act = Some(FileMenuAction::Save);
                         }
+                        if self.wb.document_signature_source.is_some()
+                            && row(ui, Icon::Save, "保存并重新签名…", "", false, false).clicked() {
+                            act = Some(FileMenuAction::Save);
+                        }
                         if row(ui, Icon::SaveAs, "另存为…", "F12", false, false).clicked() {
                             act = Some(FileMenuAction::SaveAs);
                         }

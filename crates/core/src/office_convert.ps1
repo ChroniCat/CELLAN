@@ -25,12 +25,13 @@ try {
     $missing = [Type]::Missing
     $stage = '只读打开暂存副本'
     $book = $app.Workbooks.Open($request.source, 0, $true)
-    if ($book.HasVBProject -or $book.Sheets.Count -ne $book.Worksheets.Count) {
+    if (([bool]$book.HasVBProject -ne [bool]$request.project) -or $book.Sheets.Count -ne $book.Worksheets.Count) {
         throw '需要纯工作表工作簿'
     }
     if ($book.Connections.Count -gt 0) { throw '工作簿含数据连接' }
     function Inventory($w) {
         $items = foreach ($sh in $w.Worksheets) {
+            $codeName = if ($request.project) { [string]$sh.CodeName } else { "" }
             $comments = foreach ($item in $sh.Comments) {
                 @([string]$item.Parent.Address(), [string]$item.Text()) -join '|'
             }
@@ -69,7 +70,7 @@ try {
                 if ($window.FreezePanes) { $pane=@([int]$window.SplitRow, [int]$window.SplitColumn) }
             }
             [pscustomobject]@{
-                sheet=[string]$sh.Name; hidden=[int]$sh.Visible
+                codeName=$codeName; sheet=[string]$sh.Name; hidden=[int]$sh.Visible
                 charts=@($charts); shapes=[int]$sh.Shapes.Count; notes=@($comments); rules=@($rules)
                 validations=@($validationRanges); hyperlinks=@($links); filter=[bool]$sh.AutoFilterMode
                 filterCriteria=@($filters); freeze=$pane; tables=[int]$sh.ListObjects.Count
@@ -79,7 +80,19 @@ try {
         ConvertTo-Json -Depth 8 -Compress -InputObject @($items)
     }
     $stage = '读取工作表对象'
+    $bookCodeName = if ($request.project) { [string]$book.CodeName } else { "" }
     $active = $book.ActiveSheet.Name
+    foreach ($entry in $request.inheritedWidths) {
+        $sheet = $book.Worksheets.Item([string]$entry[0])
+        $cols = $sheet.Range([string]$entry[1]).EntireColumn
+        if ($cols.Hidden -ne $false -or $cols.ColumnWidth -eq 0) {
+            $cols.Hidden = $false
+            $defaultWidth = [double]$sheet.StandardWidth
+            if ($cols.ColumnWidth -ne $defaultWidth) {
+                $cols.ColumnWidth = $defaultWidth
+            }
+        }
+    }
     $before = Inventory $book
     $book.Worksheets.Item($active).Activate()
     $stage = '生成原生格式暂存件'
@@ -95,6 +108,7 @@ try {
     } else {
         $check = $app.Workbooks.Open($request.target,0,$true)
     }
+    if (([bool]$check.HasVBProject -ne [bool]$request.project) -or ($request.project -and $bookCodeName -cne [string]$check.CodeName)) { throw "VBA project identity changed" }
     $after = Inventory $check
     if ($after -ne $before) { throw '工作表或对象属性改变' }
     $actual = [int]$check.FileFormat
@@ -104,7 +118,8 @@ try {
     }
     if ($request.echo) {
         $check.Worksheets.Item($active).Activate()
-        $check.SaveAs($request.echo,51,'')
+        $echoFormat = if ($request.project) {52} else {51}
+        $check.SaveAs($request.echo,$echoFormat,'')
     }
     [Console]::Out.WriteLine('OK')
 } catch {

@@ -240,7 +240,7 @@ fn incremental_save_updates_dependents_and_preserves_clean_formula_caches() {
     let path = env.path("edited.xlsx");
     let mut tasks = DocumentTasks::default();
     tasks.dirty_recalc_seeds.insert((0, 0, 0));
-    tasks.start_save_checked(&mut wb, path.clone(), Some(graph.into()), None, |_| None);
+    tasks.start_save_checked(&mut wb, path.clone(), Some(graph.into()), None, None, |_| None);
     assert!(wait_for_document_save(&mut tasks, &mut wb).unwrap().1);
     let saved = sheetcore::xlsx::load(&path).unwrap();
     assert_eq!(saved.sheet(0).value(0, 1), Value::Number(8.0));
@@ -264,7 +264,7 @@ fn structural_save_uses_only_the_plan_for_the_current_document_generation() {
             generation:2,sheet:0,op,complex:true,graph,
         }),..Default::default() };
         let path = env.path(&format!("save-{generation}.xlsx"));
-        tasks.start_save_checked(&mut wb,path,None,Some(generation),|_| None);
+        tasks.start_save_checked(&mut wb,path,None,Some(generation),None,|_| None);
         assert!(wait_for_document_save(&mut tasks,&mut wb).unwrap().1);
         assert_eq!(wb.sheets[1].value(0,0),Value::Number(expected_cache));
         assert!(matches!(wb.sheets[0].value(0,0),Value::Error(_)));

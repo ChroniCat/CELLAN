@@ -8,6 +8,11 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+#[path = "office_records.rs"]
+mod records;
+#[path = "office_attachments.rs"]
+pub(crate) mod attachments;
+
 static ENABLED: AtomicBool = AtomicBool::new(false);
 pub fn enable() {
     ENABLED.store(cfg!(windows), Ordering::Release);
@@ -24,13 +29,19 @@ pub(crate) fn format(path: &Path) -> Option<i32> {
         _ => None,
     }
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Source {
     pub(crate) original_digest: [u8; 32],
     pub(crate) normalized: PathBuf,
+    pub(crate) attachments: Option<Arc<attachments::Original>>,
     pub(crate) simple_biff_source: bool,
     pub(crate) password_mode: Option<crate::crypto::biff::PasswordMode>,
     pub(crate) _directory: Arc<tempfile::TempDir>,
+}
+
+impl Source {
+    /// The original container carries private attachments or an unchanged VBA project.
+    pub fn has_private_parts(&self) -> bool { self.attachments.is_some() }
 }
 
 fn passive_formula(s: &str) -> bool {
@@ -51,8 +62,11 @@ fn passive_formula(s: &str) -> bool {
         .any(|k| folded.contains(k))
 }
 pub(crate) fn check_model(wb: &Workbook) -> Result<()> {
+    check_project_model(wb, wb.office_source.as_ref().and_then(|s| s.attachments.as_ref()).is_some_and(|a| a.project))
+}
+pub(crate) fn check_project_model(wb: &Workbook, project: bool) -> Result<()> {
     ensure!(
-        !wb.has_vba
+        wb.has_vba == project
             && wb.links.is_empty()
             && wb.sources.is_empty()
             && wb.external_pivots.is_empty(),
@@ -80,39 +94,13 @@ pub(crate) fn check_model(wb: &Workbook) -> Result<()> {
 /// A VBA-project signature covers the project, not the workbook or worksheet bytes.
 pub fn ensure_unsigned_package(path: &Path) -> Result<()> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
-    ensure!(
-        !zip.file_names().any(|name| name.to_ascii_lowercase().starts_with("_xmlsignatures/")),
-        "工作簿含整份文档数字签名，修改内容需由签署者重新签名"
-    );
-    for part in ["_rels/.rels", "[Content_Types].xml"] {
-        let mut file = zip.by_name(part).context("缺少工作簿根关系或内容类型")?;
-        ensure!(file.size() <= 16 * 1024 * 1024, "签名检查 XML 过大");
-        let mut xml = String::new();
-        file.read_to_string(&mut xml)?;
-        let doc = roxmltree::Document::parse(&xml)?;
-        let signed = doc.descendants().filter(|node| node.is_element()).any(|node| {
-            let ty = node.attribute("Type").unwrap_or_default().to_ascii_lowercase();
-            let ct = node.attribute("ContentType").unwrap_or_default().to_ascii_lowercase();
-            ty.contains("/digital-signature/") || ct.starts_with("application/vnd.openxmlformats-package.digital-signature-")
-        });
-        ensure!(!signed, "工作簿含整份文档数字签名，修改内容需由签署者重新签名");
-    }
+    ensure!(!crate::document_sign::signed_opc(&mut zip)?,
+        "工作簿含整份文档数字签名，请打开原件并使用「保存并重新签名」选择本人的证书");
     Ok(())
 }
 
-pub(crate) fn inspect(path: &Path) -> Result<()> {
-    let file = std::fs::File::open(path)?;
-    if crate::crypto::has_magic(path, b"PK") {
-        ensure_unsigned_package(path)?;
-        let mut zip = zip::ZipArchive::new(file)?;
-        for i in 0..zip.len() {
-            let mut member = zip.by_index(i)?;
-            let original = member.name().to_owned();
-            let name = original.to_ascii_lowercase();
-            if member.is_dir() {
-                continue;
-            }
-            let allowed = [
+pub(super) fn known_package_member(name: &str) -> bool {
+    [
                 "[content_types].xml",
                 "_rels/.rels",
                 "xl/workbook.",
@@ -130,11 +118,34 @@ pub(crate) fn inspect(path: &Path) -> Result<()> {
                 "xl/calcchain.",
                 "docprops/",
                 "xl/metadata.",
-            ];
+    ].iter().any(|prefix| name.starts_with(prefix))
+}
+
+pub(crate) fn inspect(path: &Path) -> Result<()> {
+    inspect_project(path, false)
+}
+
+pub(crate) fn inspect_project(path: &Path, project: bool) -> Result<()> {
+    let file = std::fs::File::open(path)?;
+    if crate::crypto::has_magic(path, b"PK") {
+        ensure_unsigned_package(path)?;
+        let mut zip = zip::ZipArchive::new(file)?;
+        for i in 0..zip.len() {
+            let mut member = zip.by_index(i)?;
+            let original = member.name().to_owned();
+            let name = original.to_ascii_lowercase();
+            if member.is_dir() {
+                continue;
+            }
             ensure!(
-                allowed.iter().any(|prefix| name.starts_with(prefix)),
+                known_package_member(&name) || (project && attachments::vba_member(&name)),
                 "该工作簿含无法核验的部件 {original}"
             );
+            if name.ends_with(".bin") && (name == "xl/workbook.bin" || name.starts_with("xl/worksheets/") ||
+                    name.starts_with("xl/charts/") || name.starts_with("xl/tables/") || name.starts_with("xl/comments")
+                    || matches!(name.as_str(),"xl/styles.bin"|"xl/sharedstrings.bin"|"xl/metadata.bin"|"xl/calcchain.bin")) {
+                records::inspect_biff12(&mut member, &name)?;
+            }
             if name.ends_with(".rels") {
                 ensure!(member.size() < 16 * 1024 * 1024, "关系文件过大");
                 let mut data = String::new();
@@ -144,7 +155,7 @@ pub(crate) fn inspect(path: &Path) -> Result<()> {
                     let ty = n.attribute("Type").unwrap_or_default();
                     let kind = ty.rsplit('/').next().unwrap_or_default();
                     if n.attribute("TargetMode") == Some("External") {
-                        ensure!(kind == "hyperlink", "工作簿含外部关系");
+                        ensure!(kind == "hyperlink", "工作簿含外部关系 {kind}（{name}）");
                     }
                     let passive = [
                         "officeDocument",
@@ -169,7 +180,7 @@ pub(crate) fn inspect(path: &Path) -> Result<()> {
                         "chartColorStyle",
                         "xlBinaryIndex",
                     ];
-                    ensure!(passive.contains(&kind), "工作簿含未核验关系 {kind}");
+                    ensure!(passive.contains(&kind) || (project && (kind == "vbaProject" || kind.starts_with("vbaProjectSignature"))), "工作簿含未核验关系 {kind}");
                 }
             }
         }
@@ -183,12 +194,16 @@ pub(crate) fn inspect(path: &Path) -> Result<()> {
                     name.as_str(),
                     "workbook"
                         | "book"
+                        | "\u{1}compobj"
                         | "etextdata"
                         | "\u{5}summaryinformation"
                         | "\u{5}documentsummaryinformation"
-                ),
+                ) && e.path().parent() == Some(Path::new("/")) || (project && attachments::project_path(e.path())),
                 "文件含额外嵌入流，无法核验转换"
             );
+        }
+        if cf.is_stream("ETExtData") {
+            records::inspect_wps_extension(&mut cf.open_stream("ETExtData")?)?;
         }
         let part = if cf.exists("Workbook") {
             "Workbook"
@@ -202,6 +217,8 @@ pub(crate) fn inspect(path: &Path) -> Result<()> {
         while let Some(head) = bytes.get(offset..offset + 4) {
             let tag = u16::from_le_bytes([head[0], head[1]]);
             let size = usize::from(u16::from_le_bytes([head[2], head[3]]));
+            if tag == 0 && bytes[offset..].iter().all(|b|*b==0) {break}
+            ensure!(records::biff8(tag), "工作簿数据流含未识别的 BIFF8 记录 0x{tag:04X}，无法迁移其中的位置引用");
             let end = offset + 4 + size;
             let body = bytes.get(offset + 4..end).context("BIFF 记录不完整")?;
             match tag {
@@ -212,6 +229,7 @@ pub(crate) fn inspect(path: &Path) -> Result<()> {
                 ),
                 0x18 if body.len() >= 2 => ensure!(body[0] & 0x0e == 0, "文件含宏定义名称"),
                 0x1b8 | 0x1b6 | 0x5d | 0x1af => {} // Hyperlink, drawing text, shape object and drawing groups.
+                0xd3 if project && body.is_empty() => {} // ObProj marks an embedded VBA project, disabled throughout conversion.
                 0x50 | 0x51 | 0x52 | 0xd3 | 0x1ad | 0x1b5 | 0x876 | 0x801 => {
                     anyhow::bail!("文件含外部查询、链接或宏")
                 }
@@ -223,6 +241,63 @@ pub(crate) fn inspect(path: &Path) -> Result<()> {
     Ok(())
 }
 
+// Excel opens a style-only <col> as zero-width when converting to XLS/XLSB.
+// Locate the visible inherited-width ranges before native import so the private
+// conversion instance can use its actual Normal font and sheet StandardWidth.
+#[cfg(windows)]
+fn inherited_width_ranges(source: &Path) -> Result<Vec<(String, String)>> {
+    use quick_xml::events::Event;
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(source)?)?;
+    let mut ranges = Vec::new();
+    for (sheet, part) in crate::patch::sheet_targets(source)? {
+        let mut xml = quick_xml::Reader::from_reader(std::io::BufReader::new(zip.by_name(&part)?));
+        let mut buf = Vec::new();
+        let mut columns = false;
+        loop {
+            match xml.read_event_into(&mut buf)? {
+                Event::Start(e) if e.local_name().as_ref() == "cols" => columns = true,
+                Event::End(e) if e.local_name().as_ref() == "cols" => columns = false,
+                Event::Empty(e) | Event::Start(e) => {
+                    if e.local_name().as_ref() == "sheetData" {
+                        break;
+                    }
+                    if columns
+                        && e.local_name().as_ref() == "col"
+                        && e.try_get_attribute("width")?.is_none()
+                        && !e
+                            .try_get_attribute("hidden")?
+                            .is_some_and(|v| matches!(v.value.as_ref(), "1" | "true"))
+                    {
+                        let index = |key| -> Result<u32> {
+                            let n = e
+                                .try_get_attribute(key)?
+                                .context("缺少列区间")?
+                                .value
+                                .parse()?;
+                            ensure!((1..=16384).contains(&n), "列区间越界");
+                            Ok(n)
+                        };
+                        let (first, last) = (index("min")?, index("max")?);
+                        ensure!(first <= last, "无效的列区间");
+                        ranges.push((
+                            sheet.clone(),
+                            format!(
+                                "{}:{}",
+                                crate::model::col_label(first - 1),
+                                crate::model::col_label(last - 1)
+                            ),
+                        ));
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+    }
+    Ok(ranges)
+}
+
 #[cfg(windows)]
 pub(crate) fn convert(
     source: &Path,
@@ -232,6 +307,7 @@ pub(crate) fn convert(
     output: i32,
     password: &str,
     manual: bool,
+    project: bool,
     control: Option<&LoadControl>,
 ) -> Result<()> {
     use base64::Engine;
@@ -252,6 +328,7 @@ pub(crate) fn convert(
     let shell =
         PathBuf::from(std::env::var_os("SystemRoot").context("无法定位 Windows PowerShell")?)
             .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let widths = if echo.is_some() { inherited_width_ranges(source)? } else { Vec::new() };
     let mut child = Command::new(shell)
         .args([
             "-NoLogo",
@@ -266,7 +343,7 @@ pub(crate) fn convert(
         .stderr(Stdio::piped())
         .spawn()
         .context("无法启动本机 Office 转换器")?;
-    let req = serde_json::json!({"source":source,"target":target,"echo":echo,"format":output,"password":password,"manual":manual,"provider":if native>65000{"Ket.Application"}else{"Excel.Application"}});
+    let req = serde_json::json!({"source":source,"target":target,"echo":echo,"inheritedWidths":widths,"format":output,"password":password,"manual":manual,"project":project,"provider":if native>65000{"Ket.Application"}else{"Excel.Application"}});
     let write = (|| -> Result<()> {
         let mut pipe = child.stdin.take().context("转换通道不可用")?;
         serde_json::to_writer(&mut pipe, &req)?;
@@ -315,6 +392,7 @@ pub(crate) fn convert(
     _: i32,
     _: i32,
     _: &str,
+    _: bool,
     _: bool,
     _: Option<&LoadControl>,
 ) -> Result<()> {

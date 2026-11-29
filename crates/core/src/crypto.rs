@@ -1026,13 +1026,13 @@ pub fn decrypt(path: &Path, password: &str) -> Result<Vec<u8>> {
     decrypt_bytes(&bytes, password)
 }
 
-/// 解出明文 xlsx 字节并顺手返回 `(file_len, cfb_fingerprint)`，供 `load_with_password_diag` 写入缓存时免去二次打开源文件。
-pub(crate) fn decrypt_with_fingerprint(path: &Path, password: &str) -> Result<(Vec<u8>, u64, [u8; 32])> {
+/// Return the plaintext, encrypted length, cache fingerprint and full source digest from the same read.
+pub(crate) fn decrypt_with_fingerprint(path: &Path, password: &str) -> Result<(Vec<u8>, u64, [u8; 32], [u8; 32])> {
     let bytes = std::fs::read(path).with_context(|| format!("读取 {} 失败", path.display()))?;
     let len = bytes.len() as u64;
     let fp = cfb_fingerprint_bytes(&bytes);
     let plain = decrypt_bytes(&bytes, password)?;
-    Ok((plain, len, fp))
+    Ok((plain, len, fp, Sha256::digest(&bytes).into()))
 }
 
 pub fn decrypt_bytes(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
