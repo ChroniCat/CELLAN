@@ -108,6 +108,7 @@ impl TableGrowth {
                 }
             };
             after.columns.push(heading);
+            after.column_ids = after.stable_column_ids();
         }
         if sheet.tables.iter().enumerate().any(|(i, t)| {
             i != index && {

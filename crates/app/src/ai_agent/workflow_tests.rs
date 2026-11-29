@@ -49,8 +49,10 @@ impl Conversation {
             std::thread::sleep(Duration::from_millis(5));
         };
         stream.set_nonblocking(false).unwrap();
+        // Reading the first request can include WinHTTP connection setup. The
+        // subsequent workflow assertions keep their independent short deadlines.
         stream
-            .set_read_timeout(Some(Duration::from_secs(4)))
+            .set_read_timeout(Some(Duration::from_secs(15)))
             .unwrap();
         let mut reader = BufReader::new(&stream);
         let mut size = None;
@@ -69,6 +71,7 @@ impl Conversation {
         let mut body = vec![0; size.unwrap()];
         reader.read_exact(&mut body).unwrap();
         let body = serde_json::from_slice(&body).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
         (stream, body)
     }
 }

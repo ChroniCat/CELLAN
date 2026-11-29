@@ -15,6 +15,7 @@ hex = "0.4.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "tiff", "ico", "webp"] }
 immutable-chunkmap = "2.1.5"
 microlp = "0.7"
+cobyla = "1.0.4"
 quick-xml = "0.42"
 rfd = "0.17.2"
 serde = { version = "1.0.229", features = ["derive"] }

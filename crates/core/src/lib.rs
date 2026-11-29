@@ -26,6 +26,7 @@ pub mod external;
 pub mod csv;
 pub mod fixups;
 pub mod dv;
+mod excel_multiselect;
 pub mod layout;
 pub mod merges;
 pub mod notes;
@@ -89,6 +90,7 @@ pub mod xls_write;
 pub mod wire;
 pub mod sync;
 pub mod xlsx;
+pub mod office_compat;
 
 pub use model::*;
 
@@ -230,6 +232,42 @@ fn formula_call_args(chars: &[char], mask: &[bool], open: usize) -> Vec<(usize, 
     args
 }
 
+pub(crate) fn is_group_reducer(name: &str) -> bool {
+    matches!(
+        name,
+        "SUM" | "AVERAGE" | "COUNT" | "COUNTA" | "MAX" | "MIN" | "MEDIAN" |
+        "PRODUCT" | "STDEV.S" | "STDEV.P" | "VAR.S" | "VAR.P" | "PERCENTOF" |
+        "ARRAYTOTEXT" | "CONCAT"
+    )
+}
+
+fn mark_group_reducers(
+    chars: &[char],
+    mask: &[bool],
+    range: (usize, usize),
+    positions: &mut std::collections::HashSet<usize>,
+) {
+    let mut pending = vec![range];
+    while let Some((mut start, end)) = pending.pop() {
+        while start < end && chars[start].is_whitespace() {
+            start += 1;
+        }
+        let mut j = start;
+        while j < end && mask[j] && formula_id_char(chars[j]) {
+            j += 1;
+        }
+        let ident = chars[start..j].iter().collect::<String>().to_ascii_uppercase();
+        let k = j + chars[j..end].iter().take_while(|c| c.is_whitespace()).count();
+        if k == end && is_group_reducer(&ident) {
+            positions.insert(start);
+        } else if k < end && chars[k] == '('
+            && matches!(ident.trim_start_matches("_XLFN."), "HSTACK" | "VSTACK")
+        {
+            pending.extend(formula_call_args(chars, mask, k).into_iter().filter(|arg| arg.1 <= end));
+        }
+    }
+}
+
 /// 保存前把公式写回 OOXML 的函数名形式（`normalize_formula` 剥前缀的逆操作）：
 /// 新函数加 `_xlfn.`（FILTER/SORT 是 `_xlfn._xlws.`），LET/LAMBDA 的参数名加 `_xlpm.`。
 /// 只改引号与结构化引用方括号之外的标识符；已带前缀的不再重复加。传入的公式不带开头的 `=`。
@@ -255,13 +293,21 @@ pub fn add_fn_prefixes(text: &str) -> String {
     };
 
     // 1. 收集 LET / LAMBDA 的参数名
-    let mut params: Vec<String> = Vec::new();
+    let mut params: Vec<(String, std::ops::Range<usize>)> = Vec::new();
+    let mut group_reducers = std::collections::HashSet::new();
     let mut i = 0;
     while i < chars.len() {
         if mask[i] && formula_id_start(chars[i]) && at_boundary(i) {
             let j = ident_end(i);
             let name: String = chars[i..j].iter().collect::<String>().to_ascii_uppercase();
             let k = next_non_space(j);
+            let function = name.strip_prefix("_XLFN.").unwrap_or(&name);
+            if k < chars.len() && chars[k] == '(' && matches!(function, "GROUPBY" | "PIVOTBY") {
+                let args = formula_call_args(&chars, &mask, k);
+                if let Some(&arg) = args.get(if function == "GROUPBY" { 2 } else { 3 }) {
+                    mark_group_reducers(&chars, &mask, arg, &mut group_reducers);
+                }
+            }
             if k < chars.len() && chars[k] == '(' && (name == "LET" || name == "LAMBDA") {
                 let args = formula_call_args(&chars, &mask, k);
                 let n = args.len();
@@ -274,8 +320,14 @@ pub fn add_fn_prefixes(text: &str) -> String {
                     let valid = p.chars().next().is_some_and(formula_id_start)
                         && p.chars().all(formula_id_char)
                         && !p.starts_with("_xlpm.");
-                    if valid && !params.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
-                        params.push(p);
+                    if valid {
+                        params.push((p.clone(), *s..*e));
+                        // LET binds after evaluating the initializer. A LAMBDA parameter
+                        // is in scope in the body, and neither binding escapes the call.
+                        let first_use = if name == "LET" { idx + 2 } else { n - 1 };
+                        if let (Some(first), Some(last)) = (args.get(first_use), args.last()) {
+                            params.push((p, first.0..last.1));
+                        }
                     }
                 }
             }
@@ -300,11 +352,13 @@ pub fn add_fn_prefixes(text: &str) -> String {
             let in_col_range = chars.get(j) == Some(&':') || (i > 0 && chars[i - 1] == ':');
             let is_param = !before_sheet_bang
                 && !in_col_range
-                && params.iter().any(|p| p.eq_ignore_ascii_case(&name));
+                && params.iter().any(|(p, scope)| scope.contains(&i) && p.eq_ignore_ascii_case(&name));
             if upper.starts_with("_XL") {
                 // 已经是文件形式
             } else if is_param {
                 out.push_str("_xlpm.");
+            } else if group_reducers.contains(&i) {
+                out.push_str("_xleta.");
             } else if is_call && XLWS_FUNCTIONS.contains(&upper.as_str()) {
                 out.push_str("_xlfn._xlws.");
             } else if is_call && XLFN_FUNCTIONS.binary_search(&upper.as_str()).is_ok() {

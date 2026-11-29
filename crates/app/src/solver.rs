@@ -1,5 +1,8 @@
 //! Linear spreadsheet models for the planning solver. Compile references symbolically so
 //! variable products and unsupported functions cannot silently produce a false optimum.
+#[path = "solver_nonlinear.rs"]
+mod nonlinear;
+
 use super::{Cell, SheetApp, Value, Workbook};
 use eframe::egui;
 use microlp::{ComparisonOp, OptimizationDirection, Problem};
@@ -17,16 +20,36 @@ enum Mode {
     Min,
     Target,
 }
+#[derive(Clone, Copy, PartialEq, Default)]
+enum Method {
+    #[default]
+    Auto,
+    Linear,
+    Nonlinear,
+    Evolutionary,
+}
+impl Method {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Auto => "自动",
+            Self::Linear => "线性 / 混合整数",
+            Self::Nonlinear => "连续非线性（COBYLA）",
+            Self::Evolutionary => "进化搜索（支持整数）",
+        }
+    }
+}
 #[derive(Clone, Default, PartialEq)]
 struct Model {
     target: String,
     variables: String,
     constraints: String,
     mode: Mode,
+    method: Method,
     goal: String,
     nonnegative: bool,
 }
 struct Answer {
+    method: Method,
     values: Vec<(Pos, f64)>,
     target: f64,
     optimal: bool,
@@ -337,27 +360,6 @@ fn solve(mut wb: Workbook, si: usize, m: Model) -> R<Answer> {
     if positions.is_empty() {
         return Err("请选择可变单元格".into());
     }
-    let mut compiler = Compiler {
-        wb: &wb,
-        variables: positions
-            .iter()
-            .enumerate()
-            .map(|(i, &(r, c))| ((si, r, c), i))
-            .collect(),
-        memo: HashMap::new(),
-        visiting: HashSet::new(),
-        remaining: 200_000,
-    };
-    let obj = target.lin(&mut compiler, si)?;
-    let mut p = Problem::new(if m.mode == Mode::Max {
-        OptimizationDirection::Maximize
-    } else {
-        OptimizationDirection::Minimize
-    });
-    p.set_time_limit(std::time::Duration::from_secs(20));
-    if !obj.offset.is_finite() || obj.terms.values().any(|n| !n.is_finite()) {
-        return Err("目标公式的系数超出数值范围".into());
-    }
     let mut domains = HashMap::new();
     let mut checks = Vec::new();
     if m.mode == Mode::Target {
@@ -403,6 +405,47 @@ fn solve(mut wb: Workbook, si: usize, m: Model) -> R<Answer> {
             checks.push((Bound::parse(a)?, op, Bound::parse(b)?));
         }
     }
+    let mut compiler = Compiler {
+        wb: &wb,
+        variables: positions
+            .iter()
+            .enumerate()
+            .map(|(i, &(r, c))| ((si, r, c), i))
+            .collect(),
+        memo: HashMap::new(),
+        visiting: HashSet::new(),
+        remaining: 200_000,
+    };
+    let objective = target.lin(&mut compiler, si);
+    let constraints: R<Vec<_>> = checks
+        .iter()
+        .map(|&(a, op, b)| {
+            Ok((
+                a.lin(&mut compiler, si)?
+                    .add(&b.lin(&mut compiler, si)?, -1.),
+                op,
+            ))
+        })
+        .collect();
+    let use_nonlinear = match m.method {
+        Method::Auto => objective.is_err() || constraints.is_err(),
+        Method::Linear => false,
+        Method::Nonlinear | Method::Evolutionary => true,
+    };
+    if use_nonlinear {
+        let result = nonlinear::optimize(&mut wb, si, &m, target, &positions, &checks, &domains)?;
+        return verify(wb, si, &checks, target, result);
+    }
+    let obj = objective?;
+    let mut p = Problem::new(if m.mode == Mode::Max {
+        OptimizationDirection::Maximize
+    } else {
+        OptimizationDirection::Minimize
+    });
+    p.set_time_limit(std::time::Duration::from_secs(20));
+    if !obj.offset.is_finite() || obj.terms.values().any(|n| !n.is_finite()) {
+        return Err("目标公式的系数超出数值范围".into());
+    }
     let vars: Vec<_> = positions
         .iter()
         .enumerate()
@@ -427,10 +470,7 @@ fn solve(mut wb: Workbook, si: usize, m: Model) -> R<Answer> {
             }
         })
         .collect();
-    for &(lhs, op, rhs) in &checks {
-        let v = lhs
-            .lin(&mut compiler, si)?
-            .add(&rhs.lin(&mut compiler, si)?, -1.);
+    for (v, op) in constraints? {
         if !v.offset.is_finite() || v.terms.values().any(|n| !n.is_finite()) {
             return Err("约束公式的系数超出数值范围".into());
         }
@@ -461,6 +501,37 @@ fn solve(mut wb: Workbook, si: usize, m: Model) -> R<Answer> {
             )
         })
         .collect();
+    let expected = obj
+        .terms
+        .iter()
+        .fold(obj.offset, |n, (&i, &k)| n + k * values[i].1);
+    verify(
+        wb,
+        si,
+        &checks,
+        target,
+        Answer {
+            method: Method::Linear,
+            values,
+            target: expected,
+            optimal,
+        },
+    )
+}
+
+fn verify(
+    mut wb: Workbook,
+    si: usize,
+    checks: &[(Bound, ComparisonOp, Bound)],
+    target: Bound,
+    answer: Answer,
+) -> R<Answer> {
+    let Answer {
+        method,
+        values,
+        target: expected,
+        optimal,
+    } = answer;
     for &((r, c), n) in &values {
         wb.sheet_mut(si).set(
             r,
@@ -492,7 +563,7 @@ fn solve(mut wb: Workbook, si: usize, m: Model) -> R<Answer> {
             ));
         }
     }
-    for &(lhs, op, rhs) in &checks {
+    for &(lhs, op, rhs) in checks {
         let (a, b) = (lhs.value(&wb, si)?, rhs.value(&wb, si)?);
         let eps = 1e-7 + 1e-10 * a.abs().max(b.abs());
         if !match op {
@@ -504,20 +575,54 @@ fn solve(mut wb: Workbook, si: usize, m: Model) -> R<Answer> {
         }
     }
     let actual = target.value(&wb, si)?;
-    let expected = obj
-        .terms
-        .iter()
-        .fold(obj.offset, |n, (&i, &k)| n + k * values[i].1);
     if (actual - expected).abs() > 1e-7 + 1e-10 * actual.abs() {
         return Err("工作簿重算的目标值与模型不一致".into());
     }
     Ok(Answer {
+        method,
         values,
         target: actual,
         optimal,
     })
 }
 impl SheetApp {
+    fn apply_solver_answer(
+        &mut self,
+        result: &Answer,
+        revision: (u64, u64, u64),
+        source_revisions: &[(u64, u64, u64)],
+    ) -> R<()> {
+        if !self.finish_pending_edit() {
+            return Err("请先完成当前单元格编辑".into());
+        }
+        let sheet = self.sheet_idx;
+        let keys: Vec<_> = result.values.iter().map(|item| item.0).collect();
+        if revision != (self.doc_uid, self.doc_gen, self.wb.sheet(sheet).identity)
+            || source_revisions != sheet_revisions(&self.wb)
+            || keys
+                .iter()
+                .any(|&p| !writable_variable(self.wb.sheet(sheet), p))
+        {
+            return Err("工作簿或可变单元格已改变，请重新求解".into());
+        }
+        if !self.write_preflight(&keys, "写入规划求解结果") {
+            return Err(self.status.clone());
+        }
+        let txn = self.txn_begin(&keys);
+        for &((r, c), v) in &result.values {
+            self.wb.sheet_mut(sheet).set(
+                r,
+                c,
+                Cell {
+                    value: Value::Number(v),
+                    formula: None,
+                },
+            );
+        }
+        self.txn_end("规划求解", txn);
+        self.recalc_and_broadcast(&keys.iter().map(|&(r, c)| (sheet, r, c)).collect::<Vec<_>>());
+        Ok(())
+    }
     pub(super) fn solver_window(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.solver.take() else {
             return;
@@ -550,11 +655,16 @@ impl SheetApp {
             }
         }
         let mut open = true;
-        egui::Window::new("规划求解 · 线性模型")
+        egui::Window::new("规划求解")
             .open(&mut open)
             .show(ctx, |ui| {
                 let before = d.model.clone();
                 ui.add_enabled_ui(d.pending.is_none(), |ui| {
+                    egui::ComboBox::from_label("求解方法").selected_text(d.model.method.title()).show_ui(ui, |ui| {
+                        for method in [Method::Auto,Method::Linear,Method::Nonlinear,Method::Evolutionary] {
+                            ui.selectable_value(&mut d.model.method, method, method.title());
+                        }
+                    });
                     ui.label("目标单元格");
                     ui.text_edit_singleline(&mut d.model.target);
                     ui.horizontal(|ui| {
@@ -603,47 +713,16 @@ impl SheetApp {
                 }
                 if let Some(sol) = &d.preview {
                     ui.label(format!(
-                        "{}目标值 {}，{} 个可变单元格",
+                        "{} · {}目标值 {}，{} 个可变单元格",
+                        sol.method.title(),
                         if sol.optimal { "最优" } else { "可行" },
                         sol.target,
                         sol.values.len()
                     ));
                     if ui.button("采用结果").clicked() {
-                        let keys: Vec<_> = sol.values.iter().map(|x| x.0).collect();
-                        if !self.finish_pending_edit() {
-                            d.message = "请先完成当前单元格编辑".into();
-                            return;
-                        }
-                        if d.revision != (self.doc_uid, self.doc_gen, self.wb.sheet(self.sheet_idx).identity)
-                            || d.source_revisions != sheet_revisions(&self.wb)
-                            || keys.iter().any(|p| !writable_variable(self.wb.sheet(self.sheet_idx), *p))
-                        {
-                            d.message="工作簿或可变单元格已改变，请重新求解".into(); d.preview=None;
-                            return;
-                        }
-                        if self.write_preflight(&keys, "写入规划求解结果") {
-                            let txn = self.txn_begin(&keys);
-                            for &((r, c), v) in &sol.values {
-                                self.wb.sheet_mut(self.sheet_idx).set(
-                                    r,
-                                    c,
-                                    Cell {
-                                        value: Value::Number(v),
-                                        formula: None,
-                                    },
-                                );
-                            }
-                            self.txn_end("规划求解", txn);
-                            self.recalc_and_broadcast(
-                                &keys
-                                    .iter()
-                                    .map(|&(r, c)| (self.sheet_idx, r, c))
-                                    .collect::<Vec<_>>(),
-                            );
-                            d.preview = None;
-                            d.message = "已采用结果".into()
-                        } else {
-                            d.message = "无法写入，检查单元格保护和数据验证规则".into();
+                        match self.apply_solver_answer(sol, d.revision, &d.source_revisions) {
+                            Ok(()) => { d.preview = None; d.message = "已采用结果".into(); }
+                            Err(reason) => { d.preview = None; d.message = reason; }
                         }
                     }
                 }
@@ -747,6 +826,16 @@ mod tests {
                 formula: Some("=A1*B1".into()),
             },
         );
-        assert!(solve(wb, 0, m).is_err());
+        assert!(
+            solve(
+                wb,
+                0,
+                Model {
+                    method: Method::Linear,
+                    ..m
+                }
+            )
+            .is_err()
+        );
     }
 }

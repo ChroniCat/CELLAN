@@ -45,6 +45,15 @@ fn new_functions_get_their_file_prefixes_back() {
 }
 
 #[test]
+fn a_local_reducer_name_only_applies_within_its_let_binding() {
+    let formula = "LET(SUM,LAMBDA(x,x),GROUPBY(A1:A2,B1:B2,SUM))+GROUPBY(C1:C2,D1:D2,SUM)";
+    let expected = "_xlfn.LET(_xlpm.SUM,_xlfn.LAMBDA(_xlpm.x,_xlpm.x),_xlfn.GROUPBY(A1:A2,B1:B2,_xlpm.SUM))+_xlfn.GROUPBY(C1:C2,D1:D2,_xleta.SUM)";
+    assert_eq!(add_fn_prefixes(formula), expected);
+    assert_eq!(add_fn_prefixes("LET(SUM,SUM(1,2),SUM)+SUM(3)"),
+               "_xlfn.LET(_xlpm.SUM,SUM(1,2),_xlpm.SUM)+SUM(3)");
+}
+
+#[test]
 fn prefix_table_is_sorted_for_binary_search() {
     // add_fn_prefixes 用二分查找；名单乱序会让部分函数漏加前缀
     let probe = ["ACOT", "BINOM.DIST.RANGE", "CONCAT", "FORECAST.ETS.STAT", "T.DIST.2T", "Z.TEST"];

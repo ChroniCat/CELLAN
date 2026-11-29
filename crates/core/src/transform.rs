@@ -269,6 +269,8 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
         // ---- CoordFree: package/path/calc/encryption/protection/audit ----
         load_incomplete,
         cell_images,
+        cell_image_catalog,
+        retired_cell_images,
         has_vba,
         links,
         pivot_cache_base,
@@ -286,6 +288,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
         encryption,
         source_encryption,
         xlsb_source,
+        office_source,
         file_sharing,
         protection,
         audit,
@@ -309,12 +312,15 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
         pivots_pending,
         pivots_pending2,
         pivots,
+        external_pivots,
         sheets,
     } = wb;
 
     // CoordFree
     assert_field_policy(load_incomplete, FieldCoordPolicy::CoordFree);
     assert_field_policy(cell_images, FieldCoordPolicy::CoordFree);
+    assert_field_policy(cell_image_catalog, FieldCoordPolicy::CoordFree);
+    assert_field_policy(retired_cell_images, FieldCoordPolicy::CoordFree);
     assert_field_policy(has_vba, FieldCoordPolicy::CoordFree);
     assert_field_policy(links, FieldCoordPolicy::CoordFree);
     assert_field_policy(pivot_cache_base, FieldCoordPolicy::CoordFree);
@@ -332,6 +338,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
     assert_field_policy(encryption, FieldCoordPolicy::CoordFree);
     assert_field_policy(source_encryption, FieldCoordPolicy::CoordFree);
     assert_field_policy(xlsb_source, FieldCoordPolicy::CoordFree);
+    assert_field_policy(office_source, FieldCoordPolicy::CoordFree);
     assert_field_policy(file_sharing, FieldCoordPolicy::CoordFree);
     assert_field_policy(protection, FieldCoordPolicy::CoordFree);
     assert_field_policy(audit, FieldCoordPolicy::CoordFree);
@@ -359,6 +366,8 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
     assert_field_participant(pivots_pending, CoordParticipant::Pivots);
     assert_field_policy(pivots_pending2, FieldCoordPolicy::CoordBound);
     assert_field_participant(pivots_pending2, CoordParticipant::Pivots);
+    assert_field_policy(external_pivots, FieldCoordPolicy::CoordBound);
+    assert_field_participant(external_pivots, CoordParticipant::Pivots);
     assert_field_policy(pivots, FieldCoordPolicy::CoordBound);
     assert_field_participant(pivots, CoordParticipant::Pivots);
     assert_field_policy(sheets, FieldCoordPolicy::CoordBound);
@@ -1370,6 +1379,16 @@ impl CoordTransform {
             true
         });
 
+        wb.external_pivots.retain_mut(|p| {
+            if p.sheet_id != target_sid { return true }
+            if let Some(rect) = self.map_rect(p.rect) {
+                p.rect = rect;
+                true
+            } else {
+                wb.pivots_removed_parts.push(p.part.clone());
+                false
+            }
+        });
         wb.pivots.retain_mut(|p| {
             let is_src = p.source_sheet_id == Some(target_sid)
                 || p.source_sheet.eq_ignore_ascii_case(target_name);

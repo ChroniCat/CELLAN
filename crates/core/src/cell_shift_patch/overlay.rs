@@ -171,7 +171,7 @@ fn sanitize_page_setup(src: &PageSetup) -> PageSetup {
     p
 }
 
-fn valid_table(t: &Table) -> bool {
+pub(super) fn valid_table(t: &Table) -> bool {
     let max_short = crate::sync::MAX_SHORT_TEXT;
     let max_cols = crate::sync::MAX_COLS as usize;
     valid_rect(&t.range)
@@ -179,6 +179,8 @@ fn valid_table(t: &Table) -> bool {
         && valid_excel_label(&t.display)
         && t.style_name.len() <= max_short
         && t.columns.len() <= max_cols
+        && t.calculated_columns.len() <= max_cols
+        && t.calculated_columns.iter().all(|(name, formula)| valid_excel_label(name) && formula.len() <= crate::sync::MAX_COMPACT_TEXT_BYTES)
         && t.column_ids.len() <= max_cols
         && t.totals_fns.len() <= max_cols
         && t.columns.iter().all(|c| valid_excel_label(c))
@@ -1102,6 +1104,8 @@ pub struct CellShiftOverlay {
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     format_version: u8,
     sheets: Vec<SheetOverlay>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cell_images: Option<crate::cell_images::Assets>,
     palette: Vec<(CellStyle, StyleExtras)>,
     sources: Vec<(String, SourceGeometry)>,
     names: Vec<(String, Option<usize>, String)>,
@@ -1257,6 +1261,10 @@ impl CellShiftOverlay {
     }
 
     #[inline]
+    pub fn has_cell_images(&self) -> bool {
+        self.cell_images.as_ref().is_some_and(|images| !images.is_empty())
+    }
+
     pub fn skipped_pictures(&self) -> u32 {
         self.skipped_pictures
     }
@@ -1284,6 +1292,9 @@ impl CellShiftOverlay {
     }
 
     pub fn wire_valid(&self) -> bool {
+        if self.cell_images.as_ref().is_some_and(|assets| assets.iter().any(|(id, a)| !crate::cell_images::valid_asset(id, a))) {
+            return false;
+        }
         if self.format_version > CURRENT_OVERLAY_FORMAT_VERSION {
             return false;
         }
@@ -1459,6 +1470,7 @@ impl CellShiftOverlay {
         let mut encrypted_zip: Option<Option<zip::ZipArchive<std::io::Cursor<Vec<u8>>>>> = None;
         let mut overlay = Self {
             format_version: CURRENT_OVERLAY_FORMAT_VERSION,
+            cell_images: Some(crate::cell_images::used_assets(wb)),
             sheets: wb
                 .sheets
                 .iter()
@@ -1940,6 +1952,10 @@ impl CellShiftOverlay {
                 .any(|(a, b)| a.name != b.name)
         {
             return false;
+        }
+        if let Some(assets) = &self.cell_images {
+            wb.cell_image_catalog = assets.keys().cloned().collect();
+            wb.cell_images.clone_from(assets);
         }
         let palette: Vec<_> = self
             .palette

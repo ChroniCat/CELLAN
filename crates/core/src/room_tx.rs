@@ -497,6 +497,10 @@ impl RoomTxPatch {
         TxPatch::from(self.clone())
     }
 
+    pub fn needs_table_image_sync(&self) -> bool {
+        matches!(self, Self::ConditionalPaste(p) if p.uses_table_or_image())
+    }
+
     /// Number of per-cell LWW op timestamps consumed by this patch on commit.
     pub fn cell_op_count(&self) -> usize {
         match self {

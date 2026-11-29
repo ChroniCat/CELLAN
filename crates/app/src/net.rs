@@ -619,6 +619,7 @@ struct RoomRoster {
     room_tx_members: HashMap<u32, u64>,
     full_overlay_members: HashMap<u32, u64>,
     conditional_paste_members: HashMap<u32, u64>,
+    table_image_sync_members: HashMap<u32, u64>,
 }
 
 fn sha256_bytes(input: &[u8]) -> [u8; 32] {
@@ -662,6 +663,7 @@ impl RoomRoster {
             room_tx_members: HashMap::new(),
             full_overlay_members: HashMap::new(),
             conditional_paste_members: HashMap::new(),
+            table_image_sync_members: HashMap::new(),
         }
     }
 
@@ -788,6 +790,7 @@ impl RoomRoster {
                 self.room_tx_members.remove(&site);
                 self.full_overlay_members.remove(&site);
                 self.conditional_paste_members.remove(&site);
+                self.table_image_sync_members.remove(&site);
             }
             self.names.remove(&site);
         }
@@ -2144,6 +2147,7 @@ pub struct Net {
     room_tx_cap: Arc<AtomicBool>,
     full_tx_overlay_cap: Arc<AtomicBool>,
     conditional_paste_cap: Arc<AtomicBool>,
+    table_image_sync_cap: Arc<AtomicBool>,
     shift_host: Option<Arc<CellShiftHost>>,
     shift_pending: ShiftPending,
     room_tx_pending: RoomTxPending,
@@ -6425,6 +6429,7 @@ fn host_initialized(
                                 room_tx,
                                 full_tx_overlay,
                                 conditional_paste,
+                                table_image_sync,
                                 sort_permutation,
                                 palette_styles,
                                 resume_room,
@@ -6457,6 +6462,7 @@ fn host_initialized(
                                     room_tx,
                                     full_tx_overlay,
                                     conditional_paste,
+                                    table_image_sync,
                                     overlay_unicode_labels,
                                 ) {
                                     Ok(pair) => pair,
@@ -6496,6 +6502,11 @@ fn host_initialized(
                                         r.room_tx_members.insert(site, conn_id);
                                     } else {
                                         r.room_tx_members.remove(&site);
+                                    }
+                                    if table_image_sync && conditional_paste && full_tx_overlay && cell_shifts && room_tx {
+                                        r.table_image_sync_members.insert(site, conn_id);
+                                    } else {
+                                        r.table_image_sync_members.remove(&site);
                                     }
                                     if conditional_paste && full_tx_overlay && cell_shifts && room_tx {
                                         r.conditional_paste_members.insert(site, conn_id);
@@ -6633,6 +6644,7 @@ fn host_initialized(
                                         room_tx: true,
                                         full_tx_overlay: true,
                                         conditional_paste: true,
+                                        table_image_sync: true,
                                         sort_permutation: true,
                                         structural_ack: true,
                                         thread_changes: true,
@@ -7028,6 +7040,7 @@ fn host_initialized(
                                     room_tx: true,
                                     full_tx_overlay,
                                     conditional_paste,
+                                    table_image_sync,
                                     sort_permutation: false,
                                     palette_styles: false,
                                     resume_room: String::new(),
@@ -8230,6 +8243,7 @@ fn host_initialized(
         room_tx_cap: Arc::new(AtomicBool::new(true)),
         full_tx_overlay_cap: Arc::new(AtomicBool::new(true)),
         conditional_paste_cap: Arc::new(AtomicBool::new(true)),
+        table_image_sync_cap: Arc::new(AtomicBool::new(true)),
         shift_host: Some(shift_host_for_self), shift_pending: Default::default(), room_tx_pending: Default::default(), force_full: Default::default(),
         connection_generation: Default::default(),
         sheet_names,
@@ -8651,8 +8665,10 @@ fn join_session(
     let room_tx_cap_reader = room_tx_cap.clone();
     let full_tx_overlay_cap = Arc::new(AtomicBool::new(false));
     let conditional_paste_cap = Arc::new(AtomicBool::new(false));
+    let table_image_sync_cap = Arc::new(AtomicBool::new(false));
     let full_tx_overlay_cap_reader = full_tx_overlay_cap.clone();
     let conditional_paste_cap_reader = conditional_paste_cap.clone();
+    let table_image_sync_cap_reader = table_image_sync_cap.clone();
     let shift_pending: ShiftPending = Default::default();
     let shift_pending_reader = shift_pending.clone();
     let room_tx_pending: RoomTxPending = Default::default();
@@ -9073,6 +9089,7 @@ fn join_session(
                                 room_tx: true,
                                 full_tx_overlay: true,
                                 conditional_paste: true,
+                                table_image_sync: true,
                                 sort_permutation: true,
                                 palette_styles: true,
                                 resume_room,
@@ -9108,6 +9125,7 @@ fn join_session(
                             room_tx,
                             full_tx_overlay,
                             conditional_paste,
+                            table_image_sync,
                             sort_permutation,
                             structural_ack,
                             thread_changes,
@@ -9193,6 +9211,7 @@ fn join_session(
                             room_tx_cap_reader.store(room_tx, Ordering::Release);
                             full_tx_overlay_cap_reader.store(full_tx_overlay, Ordering::Release);
                             conditional_paste_cap_reader.store(conditional_paste, Ordering::Release);
+                            table_image_sync_cap_reader.store(table_image_sync, Ordering::Release);
                             thread_changes_for_reader.store(thread_changes, Ordering::Release);
                             palette_for_reader.store(palette_styles, Ordering::Release);
                             got_welcome = true;
@@ -9458,7 +9477,7 @@ fn join_session(
                             reject_pending_room_tx(&evt_tx, &room_tx_pending_reader, id, phase, reason);
                         }
                         Msg::RoomTxCommitted { site, id, phase, first_ts, seq, patch } => {
-                            if in_initial_snapshot || !room_tx_cap_reader.load(Ordering::Acquire) || (matches!(*patch,RoomTxPatch::ConditionalPaste(_)) && !conditional_paste_cap_reader.load(Ordering::Acquire)) { break; }
+                            if in_initial_snapshot || !room_tx_cap_reader.load(Ordering::Acquire) || (patch.needs_table_image_sync() && !table_image_sync_cap_reader.load(Ordering::Acquire)) || (matches!(*patch,RoomTxPatch::ConditionalPaste(_)) && !conditional_paste_cap_reader.load(Ordering::Acquire)) { break; }
                             if seq > room_tx_seq {
                                 room_tx_seq = seq;
                                 if matches!(*patch, RoomTxPatch::AxisPermute(_) | RoomTxPatch::CellShift(_)) {
@@ -9876,7 +9895,7 @@ fn join_session(
         structural_ack,
         palette_styles_cap,
         thread_changes_cap,
-        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, shift_host: None, shift_pending, room_tx_pending, force_full,
+        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, table_image_sync_cap, shift_host: None, shift_pending, room_tx_pending, force_full,
         connection_generation,
         pending_sorts: pending_for_net,
         local_sort_ranges: Default::default(),
@@ -10393,6 +10412,7 @@ mod integrity_tests {
             room_tx: false,
             full_tx_overlay: false,
             conditional_paste: false,
+            table_image_sync: false,
             sort_permutation: false,
             palette_styles: false,
             resume_room: String::new(),
@@ -11537,6 +11557,7 @@ mod integrity_tests {
             room_tx: false,
             full_tx_overlay: false,
             conditional_paste: false,
+            table_image_sync: false,
             sort_permutation: false,
             palette_styles: true,
             resume_room: String::new(),

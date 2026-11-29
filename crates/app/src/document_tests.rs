@@ -4781,6 +4781,24 @@ fn native_xlsb_ctrl_s_updates_its_original_and_keeps_conversion_diagnostic() {
         );
         assert!(app.wb.load_incomplete && app.load_diag.is_some());
     }
+
+    // With autosave off, the second explicit save must flush edits made while
+    // the first worker was still active. Both saves use the original BIFF12 file.
+    app.autosave = false;
+    for new in ["42", "53"] {
+        app.sel = (0, 0);
+        app.sel_end = app.sel;
+        app.begin_edit(Some(new.into()));
+        assert!(app.commit_edit(None));
+        app.save(false);
+    }
+    assert!(app.tasks.manual_save_queued);
+    wait_for_background_saves(&mut app);
+    assert!(app.wb.dirty);
+    app.tick_autosave(None);
+    wait_for_background_saves(&mut app);
+    assert!(!app.tasks.manual_save_queued && !app.wb.dirty, "{}", app.status);
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(53.));
 }
 
 #[test]
@@ -4797,4 +4815,44 @@ fn workbench_review_changed_source_with_uri_punctuation_resolves_after_reopen() 
     let saved=sheetcore::xlsx::load(&book).unwrap();
     assert_eq!(saved.links[0].file_name(),"预算 100%20#1.xlsx");
     assert_eq!(sheetcore::xlinks::resolve_link_path_with_hints(&saved,&saved.links[0],&[]),Some(file));
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "uses private Excel automation to save a native XLSB"]
+fn native_xlsb_desktop_autosave_then_ctrl_s_preserves_new_formula_after_reopen() {
+    let env = crate::test_env::TestEnv::new("xlsb-edit-autosave");
+    sheetcore::office_compat::enable();
+    let path = env.path("quarterly.xlsb");
+    std::fs::write(&path, include_bytes!("../../core/tests/fixtures/office-compat/real.xlsb")).unwrap();
+    let mut app = app();
+    app.open_path(path.clone());
+    let deadline = Instant::now() + Duration::from_secs(100);
+    while app.tasks.open_rx.is_some() && Instant::now() < deadline {
+        app.poll_open();
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(app.wb.office_source.is_some(), "{}",app.status);
+    app.autosave = true;
+    for (index,formula) in ["=8+9","=7*8"].into_iter().enumerate() {
+        app.sel = (8,7);
+        app.sel_end=app.sel;
+        app.begin_edit(Some(formula.into()));
+        assert!(app.commit_edit(None),"{}",app.status);
+        if index == 0 {
+            app.tasks.last_edit=Some(Instant::now()-Duration::from_secs(6));
+            app.tick_autosave(None);
+        } else {
+            app.save(false);
+        }
+        let deadline = Instant::now() + Duration::from_secs(100);
+        while app.has_pending_save() && Instant::now() < deadline {
+            app.poll_save();
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(!app.wb.dirty && !app.has_pending_save(),"{}",app.status);
+        let saved=sheetcore::xlsx::load(&path).unwrap();
+        assert_eq!(saved.sheet(0).formula_of(8,7),Some(formula));
+        assert_eq!(saved.sheet(0).value(8,7),Value::Number(if index==0 {17.} else {56.}));
+    }
 }

@@ -20,6 +20,7 @@ pub(crate) struct QueuedPaste {
     coord: crate::cell_shift::OutboxCoord,
     state: State,
     badge: Option<LastPasteState>,
+    pub(crate) local_image_redo: Option<u64>,
 }
 
 #[cfg(test)]
@@ -149,9 +150,14 @@ impl SheetApp {
             coord,
             state,
             badge,
+            local_image_redo: None,
         });
         true
     }
+    pub(crate) fn queued_local_image_redo(&self, id: u64) -> Option<u64> {
+        self.shift_intro.conditional_queue.iter().find(|q|q.id==id).and_then(|q|q.local_image_redo)
+    }
+
     pub(crate) fn finish_queued_paste(&mut self, id: u64, phase: CellShiftPhase) {
         if self
             .shift_intro

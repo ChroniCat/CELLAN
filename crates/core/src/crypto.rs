@@ -5,7 +5,7 @@
 //! `EncryptedPackage`（8 字节明文长度 + 分段密文）。
 
 #[path = "crypto_biff.rs"]
-mod biff;
+pub(crate) mod biff;
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
 use sha2::{Digest, Sha256, Sha384, Sha512};

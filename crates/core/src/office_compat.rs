@@ -1,0 +1,342 @@
+//! Optional desktop conversion of passive workbooks with an isolated Office instance.
+use crate::{Workbook, xlsx::LoadControl};
+use anyhow::{Context, Result, ensure};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+pub fn enable() {
+    ENABLED.store(cfg!(windows), Ordering::Release);
+}
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Acquire)
+}
+pub(crate) fn format(path: &Path) -> Option<i32> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "xls" => Some(56),
+        "xlsb" => Some(50),
+        "et" => Some(65521),
+        "ett" => Some(65522),
+        _ => None,
+    }
+}
+#[derive(Debug)]
+pub struct Source {
+    pub(crate) original_digest: [u8; 32],
+    pub(crate) normalized: PathBuf,
+    pub(crate) simple_biff_source: bool,
+    pub(crate) password_mode: Option<crate::crypto::biff::PasswordMode>,
+    pub(crate) _directory: Arc<tempfile::TempDir>,
+}
+
+fn passive_formula(s: &str) -> bool {
+    let folded = s.to_ascii_uppercase();
+    !folded.contains('|')
+        && ![
+            "CALL(",
+            "REGISTER(",
+            "REGISTER.ID(",
+            "EXEC(",
+            "WEBSERVICE(",
+            "RTD(",
+            "SQL.REQUEST(",
+            "RUN(",
+            "EVALUATE(",
+        ]
+        .iter()
+        .any(|k| folded.contains(k))
+}
+pub(crate) fn check_model(wb: &Workbook) -> Result<()> {
+    ensure!(
+        !wb.has_vba
+            && wb.links.is_empty()
+            && wb.sources.is_empty()
+            && wb.external_pivots.is_empty(),
+        "含宏、外部链接或数据连接，请保留原件并另存 XLSX"
+    );
+    ensure!(
+        wb.audit.log.is_none() && !wb.audit.has_anomaly(),
+        "原生格式不能保存 CELLAN 审计记录，请另存 XLSX"
+    );
+    ensure!(
+        wb.file_sharing.is_none() && wb.sheets.iter().all(|s| s.protected_ranges.is_empty()),
+        "转换不能核验修改密码或允许编辑区域，请保留原件"
+    );
+    ensure!(
+        wb.names.iter().all(|n| passive_formula(&n.2))
+            && wb.sheets.iter().all(|s| s
+                .formula_cells()
+                .all(|(_, c)| c.formula.as_deref().is_none_or(passive_formula))),
+        "工作簿包含外部调用公式"
+    );
+    Ok(())
+}
+
+pub(crate) fn inspect(path: &Path) -> Result<()> {
+    let file = std::fs::File::open(path)?;
+    if crate::crypto::has_magic(path, b"PK") {
+        let mut zip = zip::ZipArchive::new(file)?;
+        for i in 0..zip.len() {
+            let mut member = zip.by_index(i)?;
+            let original = member.name().to_owned();
+            let name = original.to_ascii_lowercase();
+            if member.is_dir() {
+                continue;
+            }
+            let allowed = [
+                "[content_types].xml",
+                "_rels/.rels",
+                "xl/workbook.",
+                "xl/styles.",
+                "xl/sharedstrings.",
+                "xl/theme/",
+                "xl/_rels/",
+                "xl/worksheets/",
+                "xl/drawings/",
+                "xl/charts/",
+                "xl/tables/",
+                "xl/comments",
+                "xl/media/",
+                "xl/printersettings/",
+                "xl/calcchain.",
+                "docprops/",
+                "xl/metadata.",
+            ];
+            ensure!(
+                allowed.iter().any(|prefix| name.starts_with(prefix)),
+                "该工作簿含无法核验的部件 {original}"
+            );
+            if name.ends_with(".rels") {
+                ensure!(member.size() < 16 * 1024 * 1024, "关系文件过大");
+                let mut data = String::new();
+                member.read_to_string(&mut data)?;
+                let doc = roxmltree::Document::parse(&data)?;
+                for n in doc.descendants().filter(|n| n.has_tag_name("Relationship")) {
+                    let ty = n.attribute("Type").unwrap_or_default();
+                    let kind = ty.rsplit('/').next().unwrap_or_default();
+                    if n.attribute("TargetMode") == Some("External") {
+                        ensure!(kind == "hyperlink", "工作簿含外部关系");
+                    }
+                    let passive = [
+                        "officeDocument",
+                        "core-properties",
+                        "extended-properties",
+                        "custom-properties",
+                        "worksheet",
+                        "styles",
+                        "theme",
+                        "sharedStrings",
+                        "calcChain",
+                        "drawing",
+                        "vmlDrawing",
+                        "chart",
+                        "image",
+                        "comments",
+                        "table",
+                        "hyperlink",
+                        "printerSettings",
+                        "sheetMetadata",
+                        "chartStyle",
+                        "chartColorStyle",
+                        "xlBinaryIndex",
+                    ];
+                    ensure!(passive.contains(&kind), "工作簿含未核验关系 {kind}");
+                }
+            }
+        }
+    } else {
+        let mut cf = cfb::CompoundFile::open(file)?;
+        for e in cf.walk().filter(|e| e.is_stream()) {
+            let name = e.name().to_ascii_lowercase();
+            ensure!(
+                matches!(
+                    name.as_str(),
+                    "workbook"
+                        | "book"
+                        | "etextdata"
+                        | "\u{5}summaryinformation"
+                        | "\u{5}documentsummaryinformation"
+                ),
+                "文件含额外嵌入流，无法核验转换"
+            );
+        }
+        let part = if cf.exists("Workbook") {
+            "Workbook"
+        } else {
+            "Book"
+        };
+        let mut input = cf.open_stream(part)?;
+        let mut bytes = Vec::new();
+        input.read_to_end(&mut bytes)?;
+        let mut offset = 0;
+        while let Some(head) = bytes.get(offset..offset + 4) {
+            let tag = u16::from_le_bytes([head[0], head[1]]);
+            let size = usize::from(u16::from_le_bytes([head[2], head[3]]));
+            let end = offset + 4 + size;
+            let body = bytes.get(offset + 4..end).context("BIFF 记录不完整")?;
+            match tag {
+                0x85 => ensure!(body.get(5) == Some(&0), "只支持普通工作表"),
+                0x1ae => ensure!(
+                    body.len() == 4 && body[2..] == [1, 4],
+                    "文件含外部或加载项引用"
+                ),
+                0x18 if body.len() >= 2 => ensure!(body[0] & 0x0e == 0, "文件含宏定义名称"),
+                0x1b8 | 0x1b6 | 0x5d | 0x1af => {} // Hyperlink, drawing text, shape object and drawing groups.
+                0x50 | 0x51 | 0x52 | 0xd3 | 0x1ad | 0x1b5 | 0x876 | 0x801 => {
+                    anyhow::bail!("文件含外部查询、链接或宏")
+                }
+                _ => {}
+            }
+            offset = end;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn convert(
+    source: &Path,
+    target: &Path,
+    echo: Option<&Path>,
+    native: i32,
+    output: i32,
+    password: &str,
+    manual: bool,
+    control: Option<&LoadControl>,
+) -> Result<()> {
+    use base64::Engine;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let script = concat!(
+        include_str!("office_instance.ps1"),
+        "\n",
+        include_str!("office_convert.ps1")
+    );
+    let script = base64::engine::general_purpose::STANDARD.encode(
+        script
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>(),
+    );
+    let shell =
+        PathBuf::from(std::env::var_os("SystemRoot").context("无法定位 Windows PowerShell")?)
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let mut child = Command::new(shell)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            &script,
+        ])
+        .creation_flags(0x08000000)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("无法启动本机 Office 转换器")?;
+    let req = serde_json::json!({"source":source,"target":target,"echo":echo,"format":output,"password":password,"manual":manual,"provider":if native>65000{"Ket.Application"}else{"Excel.Application"}});
+    let write = (|| -> Result<()> {
+        let mut pipe = child.stdin.take().context("转换通道不可用")?;
+        serde_json::to_writer(&mut pipe, &req)?;
+        pipe.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
+    let start = Instant::now();
+    loop {
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        if control.is_some_and(LoadControl::is_cancelled)
+            || start.elapsed() > Duration::from_secs(90)
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            if control.is_some_and(LoadControl::is_cancelled) {
+                anyhow::bail!(crate::xlsx::LOAD_CANCELLED_ERR)
+            }
+            anyhow::bail!("本机 Office 转换超时");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let result = child.wait_with_output()?;
+    ensure!(
+        result.status.success() && String::from_utf8_lossy(&result.stdout).trim() == "OK",
+        "本机 Office 转换失败，原件保留。{}",
+        String::from_utf8_lossy(&result.stderr)
+            .trim()
+            .chars()
+            .take(450)
+            .collect::<String>()
+    );
+    Ok(())
+}
+#[cfg(not(windows))]
+pub(crate) fn convert(
+    _: &Path,
+    _: &Path,
+    _: Option<&Path>,
+    _: i32,
+    _: i32,
+    _: &str,
+    _: bool,
+    _: Option<&LoadControl>,
+) -> Result<()> {
+    anyhow::bail!("此系统无本机 Office 转换器")
+}
+
+/// Protect the empty directory before writing any decrypted file or launching Office.
+/// The owner and LocalSystem receive inheritable access; the parent TEMP ACL is discarded.
+#[cfg(windows)]
+pub(crate) fn restrict_scratch(path: &Path) -> Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            input: *const u16,
+            revision: u32,
+            descriptor: *mut *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+        fn SetFileSecurityW(path: *const u16, information: u32, descriptor: *mut c_void) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    }
+    let acl: Vec<u16> = "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut descriptor = std::ptr::null_mut();
+    let created = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            acl.as_ptr(),
+            1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    if created == 0 {
+        return Err(std::io::Error::last_os_error()).context("无法创建暂存目录权限");
+    }
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let assigned = unsafe { SetFileSecurityW(path.as_ptr(), 0x8000_0004, descriptor) };
+    let error = (assigned == 0).then(std::io::Error::last_os_error);
+    unsafe { LocalFree(descriptor) };
+    if let Some(error) = error {
+        return Err(error).context("无法保护明文暂存目录");
+    }
+    Ok(())
+}

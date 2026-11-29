@@ -80,15 +80,17 @@ fn encrypted_saves_can_overlap_in_the_same_destination_directory() {
 }
 
 #[test]
-fn biff_rejects_passwords_and_out_of_grid_coordinates_without_overwrite() {
+fn biff_keeps_open_password_and_rejects_out_of_grid_coordinates_without_overwrite() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("budget.xls");
     std::fs::write(&path, b"original").unwrap();
     let mut wb = Workbook::new_blank();
     wb.encryption = Some(test_password("secret"));
-    let err = xlsx::save_atomic_with_receipt(&path, &wb).unwrap_err();
-    assert!(err.to_string().contains("打开密码"));
-    assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+    assert!(sheetcore::crypto::needs_password(&path));
+    assert!(xlsx::load_with_password(&path,"wrong").is_err());
+    assert!(xlsx::load_with_password(&path,"secret").is_ok());
+    let original=std::fs::read(&path).unwrap();
 
     for (r, c) in [(65_536, 0), (0, 256)] {
         let mut wb = Workbook::new_blank();
@@ -96,7 +98,7 @@ fn biff_rejects_passwords_and_out_of_grid_coordinates_without_overwrite() {
         put(&mut wb, r, c, 2.0);
         let err = xls_write::write(&path, &wb).unwrap_err();
         assert!(err.to_string().contains("超出"));
-        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
     }
     let mut wb = Workbook::new_blank();
     put(&mut wb, 65_535, 255, 7.0);

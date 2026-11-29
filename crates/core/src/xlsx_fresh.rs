@@ -706,6 +706,7 @@ pub(super) fn can_write_direct(wb: &Workbook, wants_macro: bool) -> bool {
         || !wb.pivots_pending.is_empty()
         || !wb.pivots_pending2.is_empty()
         || !wb.pivots.is_empty()
+        || wb.external_pivots.iter().any(|p| p.rect != p.original_rect)
         || !wb.pivots_removed_parts.is_empty()
         || !wb.pivot_calc_fields.is_empty()
         || !wb.pivot_shifts.is_empty()

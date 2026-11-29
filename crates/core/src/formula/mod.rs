@@ -1632,6 +1632,7 @@ pub struct Calc<'a> {
     visiting_overflow: FxHashSet<deps::CellKey>,
     /// LET / LAMBDA 词法环境帧栈（`<= 4` 绑定内联零堆分配）
     env_stack: EvalEnvironment,
+    traced_image_ids: Option<HashSet<String>>,
     /// 当前活跃 LAMBDA 调用栈槽位计数（与 Excel 1024 槽上限对齐，防自调用爆栈）
     lambda_slots: usize,
     active_names: FxHashSet<(usize, deps::CellKey, usize)>,
@@ -1842,6 +1843,7 @@ impl<'a> Calc<'a> {
             visiting: FxHashSet::default(),
             visiting_overflow: FxHashSet::default(),
             env_stack: Vec::new(),
+            traced_image_ids: None,
             lambda_slots: 0,
             cur: (0, 0),
             ref_offset: (0, 0),
@@ -2047,6 +2049,13 @@ impl<'a> Calc<'a> {
     /// 本次求值实际读取的区域单元格数；用于验证整行/整列没有逐格扫全表。
     pub fn range_reads(&self) -> usize {
         self.range_reads
+    }
+
+    /// Resolve computed WPS image IDs in the same cell and LET/LAMBDA environment as recalculation.
+    pub(crate) fn collect_image_ids(&mut self, si: usize, row: u32, col: u32, ids: &mut HashSet<String>) {
+        self.traced_image_ids = Some(std::mem::take(ids));
+        self.cell_value(si, row, col);
+        *ids = self.traced_image_ids.take().unwrap_or_default();
     }
 
     fn sheet_index(&self, name: Option<&str>, cur: usize) -> Result<usize, ErrKind> {
@@ -3340,6 +3349,9 @@ impl<'a> Calc<'a> {
             };
             let alt = if spec.remote { spec.alt } else {
                 let Some(asset) = self.wb.cell_images.get(&spec.source) else { return FValue::Error(ErrKind::Ref) };
+                if let Some(ids) = &mut self.traced_image_ids {
+                    ids.insert(spec.source);
+                }
                 asset.alt.clone()
             };
             return FValue::Text(if alt.is_empty() { "图片".into() } else { alt.into() });

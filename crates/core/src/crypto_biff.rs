@@ -4,6 +4,8 @@ use anyhow::{Context, Result, bail, ensure};
 use md5::{Digest, Md5};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 
+#[path = "biff_xor.rs"]
+mod xor;
 const FILEPASS: u16 = 0x002f;
 
 fn word(b: &[u8], at: usize) -> Result<u16> {
@@ -47,12 +49,14 @@ pub(super) fn encrypted<R: Read + Seek>(cf: &mut cfb::CompoundFile<R>) -> bool {
 }
 
 enum Key {
+    Xor([u8; 16]),
     Standard(Vec<u8>),
     CryptoApi(Vec<u8>, usize),
 }
 impl Key {
     fn block(&self, index: u32) -> Vec<u8> {
         match self {
+            Self::Xor(_) => unreachable!("XOR does not use RC4 blocks"),
             Self::Standard(h) => {
                 Md5::digest([h.as_slice(), &index.to_le_bytes()].concat()).to_vec()
             }
@@ -85,10 +89,15 @@ fn rc4(key: &[u8], data: &mut [u8]) {
 }
 
 fn verified_key(info: &[u8], pw: &str) -> Result<Key> {
-    ensure!(
-        word(info, 0)? == 1,
-        "当前版本不支持 XOR 混淆的早期 XLS，请先用原办公软件另存为加密 XLSX"
-    );
+    if word(info, 0)? == 0 {
+        let (key, verifier, mask) = xor::derive(pw)?;
+        ensure!(
+            word(info, 2)? == key && word(info, 4)? == verifier,
+            "打开密码不正确"
+        );
+        return Ok(Key::Xor(mask));
+    }
+    ensure!(word(info, 0)? == 1, "不支持的 XLS 密码类型");
     let pw = utf16le(pw);
     let (key, mut check, hash_len) = match (word(info, 2)?, word(info, 4)?) {
         (1, 1) => {
@@ -160,36 +169,191 @@ pub(super) fn decrypt(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
     let mut stream = cf.open_stream(name)?;
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw)?;
-    let mut mask = vec![0; raw.len()];
-    for (n, chunk) in mask.chunks_mut(1024).enumerate() {
-        rc4(&key.block(n as u32), chunk);
-    }
-    let mut at = 0;
-    while at + 4 <= raw.len() {
-        let id = word(&raw, at)?;
-        let len = usize::from(word(&raw, at + 2)?);
-        let next = at + 4 + len;
-        ensure!(next <= raw.len(), "XLS 记录在解密时截断");
-        match id {
-            FILEPASS => {
-                // Keep all absolute BIFF offsets. A zero-filled continuation of BOF is ignored by our reader.
-                raw[at..at + 2].copy_from_slice(&0x003cu16.to_le_bytes());
-                raw[at + 4..next].fill(0);
-            }
-            0x0809 | 0x0194 | 0x0195 | 0x00e1 | 0x0196 | 0x0138 => {}
-            _ => {
-                let start = at + 4 + if id == 0x0085 { 4 } else { 0 };
-                ensure!(start <= next, "XLS 工作表偏移记录截断");
-                for i in start..next {
-                    raw[i] ^= mask[i];
-                }
-            }
-        }
-        at = next;
-    }
+    transform_stream(&mut raw, &key, false)?;
     stream.rewind()?;
     stream.write_all(&raw)?;
     drop(stream);
     cf.flush()?;
     Ok(cf.into_inner().into_inner())
+}
+
+fn transform_stream(raw: &mut [u8], key: &Key, encrypt: bool) -> Result<()> {
+    let mut mask = Vec::new();
+    if !matches!(key, Key::Xor(_)) {
+        mask.resize(raw.len(), 0);
+        for (n, chunk) in mask.chunks_mut(1024).enumerate() {
+            rc4(&key.block(n as u32), chunk);
+        }
+    }
+    let mut at = 0;
+    while at + 4 <= raw.len() {
+        let id = word(raw, at)?;
+        let len = usize::from(word(raw, at + 2)?);
+        let next = at + 4 + len;
+        ensure!(next <= raw.len(), "XLS 记录被截断");
+        match id {
+            FILEPASS if !encrypt => {
+                raw[at..at + 2].copy_from_slice(&0x003cu16.to_le_bytes());
+                raw[at + 4..next].fill(0);
+            }
+            FILEPASS | 0x0809 | 0x0194 | 0x0195 | 0x00e1 | 0x0196 | 0x0138 => {}
+            _ => {
+                let keep = if id == 0x0085 { 4 } else { 0 };
+                let start = at + 4 + keep;
+                ensure!(start <= next, "XLS 工作表偏移记录截断");
+                match key {
+                    Key::Xor(array) => {
+                        for (offset, b) in raw[start..next].iter_mut().enumerate() {
+                            let v = array[(next + keep + offset) & 15];
+                            *b = if encrypt {
+                                b.rotate_left(5) ^ v
+                            } else {
+                                (*b ^ v).rotate_right(5)
+                            };
+                        }
+                    }
+                    _ => {
+                        for i in start..next {
+                            raw[i] ^= mask[i];
+                        }
+                    }
+                }
+            }
+        }
+        at = next;
+    }
+    Ok(())
+}
+
+pub(crate) struct WriteCipher {
+    pub(crate) header: Vec<u8>,
+    key: Key,
+}
+impl WriteCipher {
+    pub(crate) fn for_workbook(wb: &crate::Workbook) -> Result<Option<Self>> {
+        let Some(settings) = &wb.encryption else {
+            return Ok(None);
+        };
+        let original = wb
+            .path
+            .as_ref()
+            .and_then(|p| cfb::open(p).ok())
+            .and_then(|mut cf| filepass(&mut cf));
+        let pw = &settings.password;
+        let mut hdr = Vec::new();
+        let key = if original.as_ref().is_some_and(|h| h.starts_with(&[0, 0])) {
+            let (k, verify, mask) = xor::derive(pw)?;
+            hdr.extend([0, 0]);
+            hdr.extend(k.to_le_bytes());
+            hdr.extend(verify.to_le_bytes());
+            Key::Xor(mask)
+        } else {
+            let salt = super::random_bytes(16)?;
+            let mut verifier = super::random_bytes(16)?;
+            let is_standard = original
+                .as_ref()
+                .is_some_and(|s| s.starts_with(&[1, 0, 1, 0, 1, 0]));
+            let (key, hash) = if is_standard {
+                hdr.extend([1, 0, 1, 0, 1, 0]);
+                hdr.extend(&salt);
+                let h = Md5::digest(utf16le(pw));
+                let h = Md5::digest([&h[..5], &salt].concat().repeat(16));
+                (
+                    Key::Standard(h[..5].to_vec()),
+                    Md5::digest(&verifier).to_vec(),
+                )
+            } else {
+                let mut h = Vec::new();
+                for v in [4u32, 0, 0x6801, 0x8004, 128, 1, 0, 0] {
+                    h.extend(v.to_le_bytes());
+                }
+                h.extend(
+                    "Microsoft Enhanced Cryptographic Provider v1.0"
+                        .encode_utf16()
+                        .chain([0])
+                        .flat_map(u16::to_le_bytes),
+                );
+                hdr.extend([1, 0, 4, 0, 2, 0]);
+                hdr.extend(4u32.to_le_bytes());
+                hdr.extend((h.len() as u32).to_le_bytes());
+                hdr.extend(h);
+                hdr.extend(16u32.to_le_bytes());
+                hdr.extend(&salt);
+                (
+                    Key::CryptoApi(HashAlg::Sha1.hash_slices(&[&salt, &utf16le(pw)]), 16),
+                    HashAlg::Sha1.hash_slices(&[&verifier]),
+                )
+            };
+            verifier.extend(hash);
+            rc4(&key.block(0), &mut verifier);
+            hdr.extend(&verifier[..16]);
+            if !is_standard {
+                hdr.extend(20u32.to_le_bytes());
+            }
+            hdr.extend(&verifier[16..]);
+            key
+        };
+        Ok(Some(Self { header: hdr, key }))
+    }
+    pub(crate) fn encrypt(&self, data: &mut [u8]) -> Result<()> {
+        transform_stream(data, &self.key, true)
+    }
+}
+
+/// The password family and effective key length in a BIFF8 FilePass header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PasswordMode {
+    Xor,
+    Standard,
+    CryptoApi(u32),
+}
+
+pub(crate) fn password_mode(path: &std::path::Path) -> Result<Option<PasswordMode>> {
+    let mut package = cfb::open(path)?;
+    let Some(header) = filepass(&mut package) else {
+        return Ok(None);
+    };
+    let mode = if header.starts_with(&[0, 0]) {
+        PasswordMode::Xor
+    } else if header.starts_with(&[1, 0, 1, 0, 1, 0]) {
+        PasswordMode::Standard
+    } else if matches!(
+        (word(&header, 0)?, word(&header, 2)?, word(&header, 4)?),
+        (1, 2..=4, 2)
+    ) {
+        ensure!(
+            dword(&header, 22)? == 0x6801 && dword(&header, 26)? == 0x8004,
+            "原生软件使用未知的 XLS 加密算法"
+        );
+        let bits = dword(&header, 30)?;
+        let bits = if bits == 0 { 40 } else { bits };
+        ensure!(
+            (40..=128).contains(&bits) && bits % 8 == 0,
+            "XLS 密钥长度异常"
+        );
+        PasswordMode::CryptoApi(bits)
+    } else {
+        bail!("不支持的 XLS 密码方案")
+    };
+    Ok(Some(mode))
+}
+
+pub(crate) fn verify_native_cipher(
+    source: Option<PasswordMode>,
+    native: Option<PasswordMode>,
+) -> Result<()> {
+    let supported = match (source, native) {
+        (None, _) => true,
+        (Some(a), Some(b)) if a == b => true,
+        (Some(PasswordMode::Xor | PasswordMode::Standard), Some(PasswordMode::CryptoApi(128))) => {
+            true
+        }
+        (Some(PasswordMode::CryptoApi(old)), Some(PasswordMode::CryptoApi(new))) => new >= old,
+        _ => false,
+    };
+    ensure!(
+        supported,
+        "本机软件无法保持 XLS 的打开密码保护强度，请保留原件并另存受密码保护的 XLSX"
+    );
+    Ok(())
 }

@@ -331,6 +331,7 @@ const HISTORY_PAYLOAD_BUDGET: usize = 256 * 1024 * 1024;
 static NEXT_ENTRY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 struct EntryStamp {
+    added_image: Option<Box<(String, crate::cell_images::CellImage)>>,
     link_source: Option<Box<crate::external::Source>>,
     move_refs: Option<Box<MoveReferences>>,
     sort_created: Option<u64>,
@@ -340,7 +341,7 @@ struct EntryStamp {
 }
 
 fn next_entry(payload_bytes: usize) -> EntryStamp {
-    EntryStamp { link_source: None, move_refs: None, sort_created: None, sort_replay: None, id: NEXT_ENTRY.fetch_add(1, std::sync::atomic::Ordering::Relaxed), payload_bytes }
+    EntryStamp { added_image: None, link_source: None, move_refs: None, sort_created: None, sort_replay: None, id: NEXT_ENTRY.fetch_add(1, std::sync::atomic::Ordering::Relaxed), payload_bytes }
 }
 
 impl EntryStamp {
@@ -348,6 +349,18 @@ impl EntryStamp {
         self.link_source.as_deref().is_none_or(|src| {
             wb.sources.iter().find(|s| s.name == src.name) == if redo { None } else { Some(src) }
         })
+    }
+
+    fn replay_image(&self, wb: &mut Workbook, redo: bool) {
+        if let Some((id, asset)) = self.added_image.as_deref() {
+            if redo {
+                wb.retired_cell_images.remove(id);
+                wb.cell_images.insert(id.clone(), asset.clone());
+                wb.cell_image_catalog.insert(id.clone());
+            } else {
+                crate::cell_images::undo_image_additions(wb, std::iter::once(id.clone()));
+            }
+        }
     }
 
     fn replay_link(&self, wb: &mut Workbook, redo: bool) {
@@ -2665,6 +2678,7 @@ pub struct StructureSnapshot {
     pending_pivots: Vec<PendingPivot>,
     pending_pivots2: Vec<PendingPivot2>,
     pivots: Vec<crate::pivot_engine::PivotTableModel>,
+    external_pivots: Vec<crate::pivot_parse::external::ExternalPivot>,
     pivots_removed_parts: Vec<String>,
 }
 
@@ -2732,6 +2746,7 @@ fn snapshot_with_mapping(wb: &Workbook, sheet: usize, shift: crate::refs::Shift,
         pending_pivots: wb.pivots_pending.clone(),
         pending_pivots2: wb.pivots_pending2.clone(),
         pivots: wb.pivots.clone(),
+        external_pivots: wb.external_pivots.clone(),
         pivots_removed_parts: wb.pivots_removed_parts.clone(),
     }
 }
@@ -2837,6 +2852,7 @@ impl StructureSnapshot {
             pending_pivots: wb.pivots_pending.clone(),
             pending_pivots2: wb.pivots_pending2.clone(),
             pivots: wb.pivots.clone(),
+            external_pivots: wb.external_pivots.clone(),
             pivots_removed_parts: wb.pivots_removed_parts.clone(),
         }
     }
@@ -2956,6 +2972,7 @@ impl StructureSnapshot {
             && (self.pending_pivots == desired.pending_pivots || wb.pivots_pending == self.pending_pivots)
             && (self.pending_pivots2 == desired.pending_pivots2 || wb.pivots_pending2 == self.pending_pivots2)
             && (self.pivots == desired.pivots || wb.pivots == self.pivots)
+            && (self.external_pivots == desired.external_pivots || wb.external_pivots == self.external_pivots)
             && (self.pivots_removed_parts == desired.pivots_removed_parts
                 || wb.pivots_removed_parts == self.pivots_removed_parts)
             && self.foreign.iter().all(|expected| {
@@ -3223,6 +3240,9 @@ fn restore_structure(wb: &mut Workbook, snap: &StructureSnapshot, expected: &Str
     if expected.pivots != snap.pivots {
         wb.pivots.clone_from(&snap.pivots);
     }
+    if expected.external_pivots != snap.external_pivots {
+        wb.external_pivots.clone_from(&snap.external_pivots);
+    }
     if expected.pivots_removed_parts != snap.pivots_removed_parts {
         wb.pivots_removed_parts.clone_from(&snap.pivots_removed_parts);
     }
@@ -3465,6 +3485,53 @@ impl UndoStack {
             stamp.move_refs = Some(Box::new(refs));
         }
         self.trim_history(HISTORY_PAYLOAD_BUDGET);
+    }
+
+    /// Becoming host starts a new ownership history. An undone, unpublished local
+    /// image can be proposed as a fresh room edit after an explicit Redo; its old
+    /// action cannot directly mutate the shared workbook. Preserve only the leading
+    /// contiguous image redos so unrelated edits are never skipped.
+    pub fn begin_host_history(&mut self, site: u32) {
+        if self.site != 0 || site == 0 {
+            self.set_site(site);
+            return;
+        }
+        let keep = self.undone.iter().rev().take_while(|entry|entry.stamp().added_image.is_some()).count();
+        let images = self.undone.split_off(self.undone.len() - keep);
+        self.set_site(site);
+        self.undone = images;
+    }
+
+    pub fn pending_local_image_redo(&self, wb: &Workbook) -> Option<Result<(u64, CellDelta, String, crate::cell_images::CellImage), &'static str>> {
+        let entry = self.undone.last()?;
+        let (id, asset) = entry.stamp().added_image.as_deref()?;
+        let Entry::Tx(_, action) = entry else { return Some(Err("图片历史记录不完整")) };
+        let crate::tx::TxDelta::CellBatch { deltas, sheet_ids, .. } = &action.delta else { return Some(Err("图片历史记录不完整")) };
+        let [d] = deltas.as_slice() else { return Some(Err("图片历史记录不完整")) };
+        let valid = sheet_ids.iter().all(|(i,id)| wb.sheets.get(*i).is_some_and(|s| s.identity==*id))
+            && wb.sheets.get(d.sheet).is_some_and(|s| d.can_replay(s,true,&mut |_,_,_,_|true));
+        Some(if valid { Ok((entry.id(),d.clone(),id.clone(),asset.clone())) } else { Err("原单元格已发生变化，未重做图片") })
+    }
+
+    /// Convert a locally undone insertion to its first authenticated room receipt.
+    /// Pending approval leaves history intact, while the next undo uses the same receipt as peers.
+    pub fn commit_local_image_redo(&mut self, entry: u64, transaction: u64, patch: std::sync::Arc<crate::tx::TxPatch>, wb: &Workbook) -> bool {
+        if self.top_redo_id()!=Some(entry) { return false; }
+        self.undone.pop();
+        let future=std::mem::take(&mut self.undone);
+        self.push_room_tx_patch(transaction,patch,wb);
+        if let Some(accepted) = self.done.last_mut() { accepted.stamp_mut().id = entry; }
+        self.undone=future;
+        true
+    }
+
+    pub fn attach_added_image(&mut self, entry_id: u64, id: String, asset: crate::cell_images::CellImage) {
+        if let Some(entry) = self.done.last_mut().filter(|entry| entry.id() == entry_id) {
+            let stamp = entry.stamp_mut();
+            stamp.payload_bytes += id.len() + asset.data.len() + asset.alt.len();
+            stamp.added_image = Some(Box::new((id, asset)));
+            self.trim_history(HISTORY_PAYLOAD_BUDGET);
+        }
     }
 
     pub fn attach_notes_to_last(&mut self, edit: NoteUndoEdit) {
@@ -4157,6 +4224,7 @@ impl UndoStack {
             if let Some(entry) = self.undone.last_mut().filter(|e| e.id() == entry_id) {
                 if result.skipped == 0 && !result.merge_conflict {
                     entry.stamp().replay_link(wb, false);
+                    entry.stamp().replay_image(wb, false);
                 } else {
                     entry.stamp_mut().link_source = None;
                 }
@@ -4216,6 +4284,7 @@ impl UndoStack {
             if let Some(entry) = self.done.last_mut().filter(|e| e.id() == entry_id) {
                 if result.skipped == 0 && !result.merge_conflict {
                     entry.stamp().replay_link(wb, true);
+                    entry.stamp().replay_image(wb, true);
                 } else {
                     entry.stamp_mut().link_source = None;
                 }

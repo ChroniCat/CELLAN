@@ -255,6 +255,11 @@ fn handshake_legacy_room_tx(
     site: u32,
     full_tx_overlay: bool,
 ) -> (BufReader<TcpStream>, TcpStream, sheetcore::wire::Session, serde_json::Value) {
+    handshake_room_with_features(port, site, full_tx_overlay, false)
+}
+
+fn handshake_room_with_features(port: u16, site: u32, full_tx_overlay: bool, conditional: bool)
+    -> (BufReader<TcpStream>, TcpStream, sheetcore::wire::Session, serde_json::Value) {
     use serde_json::{json, Value};
     let writer = TcpStream::connect(("127.0.0.1", port)).unwrap();
     writer
@@ -290,6 +295,10 @@ fn handshake_legacy_room_tx(
         "binary_v3": false,
         "compact_v3": false
     });
+    if conditional {
+        hello["conditional_paste"] = json!(true);
+        hello["overlay_unicode_labels"] = json!(true);
+    }
     if full_tx_overlay {
         hello["full_tx_overlay"] = json!(true);
     }
@@ -521,6 +530,7 @@ fn phase7_f2_rejects_unknown_future_overlay_format_version() {
             room_tx: true,
             full_tx_overlay: true,
             conditional_paste: true,
+            table_image_sync: true,
             sort_permutation: true,
             structural_ack: true,
             thread_changes: true,
@@ -772,6 +782,59 @@ fn conditional_paste_room_negotiates_old_guests_before_and_after_first_commit() 
     });
     host.finish_structure();
     let (_, _, _, denied) = handshake_legacy_room_tx(port, 2, true);
+    assert_eq!(denied["t"], "Denied");
+    assert!(denied["reason"].as_str().unwrap().contains("升级"));
+}
+
+#[test]
+fn room_cell_images_require_support_before_a_legacy_member_can_join_or_edit() {
+    use sheetcore::{Cell, Value, cell_images::CellImage, cell_shift_patch::ConditionalPastePatch};
+    let _env = crate::test_env::TestEnv::new("cell-image-capabilities");
+    let (host, port) = tests::host_for_test(1, "Host", "doc", "test-pw");
+    let (before, _) = seed(&host);
+    let mut after = before.clone();
+    let asset = CellImage {
+        data: Arc::new(vec![1, 2, 3]),
+        width: 1,
+        height: 1,
+        ext: "png".into(),
+        alt: String::new(),
+    };
+    after.cell_images.insert("ID_TEST".into(), asset);
+    after.sheet_mut(0).set(
+        2,
+        1,
+        Cell {
+            formula: Some(r#"_xlfn.DISPIMG("ID_TEST",1)"#.into()),
+            value: Value::Empty,
+        },
+    );
+    let patch = Arc::new(RoomTxPatch::ConditionalPaste(
+        ConditionalPastePatch::between(&before, &after, 0, false, false).unwrap(),
+    ));
+    let (reader, writer, _, hello) = handshake_room_with_features(port, 2, true, true);
+    assert_eq!(hello["table_image_sync"], true);
+    wait_event(&host, |e| matches!(e, NetEvent::PeerJoined(2, ..)));
+    host.request_room_tx(7, CellShiftPhase::Forward, patch.clone())
+        .unwrap();
+    let ev = wait_event(&host, |e| matches!(e, NetEvent::StructuralRejected(_)));
+    assert!(matches!(ev, NetEvent::StructuralRejected(s) if s.contains("升级")));
+    host.finish_structure();
+    drop((reader, writer));
+    wait_event(&host, |e| matches!(e, NetEvent::PeerLeft(2)));
+    host.request_room_tx(8, CellShiftPhase::Forward, patch.clone())
+        .unwrap();
+    let NetEvent::CheckRoomTx { reply, .. } =
+        wait_event(&host, |e| matches!(e, NetEvent::CheckRoomTx { .. }))
+    else {
+        unreachable!()
+    };
+    reply.send(Ok(patch)).unwrap();
+    wait_event(&host, |e| {
+        matches!(e, NetEvent::RoomTxCommitted { id: 8, .. })
+    });
+    host.finish_structure();
+    let (_, _, _, denied) = handshake_room_with_features(port, 2, true, true);
     assert_eq!(denied["t"], "Denied");
     assert!(denied["reason"].as_str().unwrap().contains("升级"));
 }

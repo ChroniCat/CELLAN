@@ -25,7 +25,17 @@ impl Calc<'_> {
             .iter()
             .find(|p| p.contains_cell(sheet, r as u32, c as u32))
         else {
-            return FValue::Error(ErrKind::Ref);
+            let host = self.wb.sheet(sheet);
+            let Some((row,col,heading)) = self.wb.external_pivots.iter()
+                .find(|p|p.contains(host.identity(), (r as u32,c as u32)))
+                .and_then(|p|p.cached_data_cell(&name,&fields)) else {
+                return FValue::Error(ErrKind::Ref);
+            };
+            let value = host.value(row,col);
+            if heading && matches!(value,crate::Value::Empty) {
+                return FValue::Error(ErrKind::Ref);
+            }
+            return to_fvalue(&value);
         };
         let Some(src) = self
             .wb
@@ -159,6 +169,7 @@ impl Axis {
     fn ordered(
         &self,
         depth: i32,
+        auto_depth: bool,
         sort: &[i32],
         table: bool,
         metric: &std::collections::HashMap<(Key, usize), FValue>,
@@ -219,13 +230,20 @@ impl Axis {
         if depth == 0 || self.levels == 0 {
             return leaves;
         }
+        let mut child_counts = std::collections::HashMap::new();
+        if auto_depth && self.levels > 1 {
+            for key in self.labels.keys().filter(|key| key.len() > 1) {
+                *child_counts.entry(&key[..key.len() - 1]).or_insert(0_usize) += 1;
+            }
+        }
         let mut out = Vec::new();
         let count = depth.unsigned_abs() as usize;
         if depth < 0 {
             out.push(vec![]);
         }
         for (i, key) in leaves.iter().enumerate() {
-            let subtotal = (1..self.levels).filter(|&n| self.levels - n < count);
+            let subtotal = (1..self.levels).filter(|&n| self.levels - n < count
+                && (!auto_depth || child_counts.get(&key[..n]).copied().unwrap_or(0) > 1));
             if depth < 0 {
                 for n in subtotal.clone() {
                     if i == 0 || leaves[i - 1][..n] != key[..n] {
@@ -249,10 +267,10 @@ impl Axis {
     }
     fn label(&self, k: &Key) -> Vec<FValue> {
         let mut result = self.labels[k].clone();
-        if k.len() < self.levels {
-            result.push(FValue::text(if k.is_empty() { "总计" } else { "小计" }));
-            result.resize(self.levels, FValue::Empty);
+        if k.is_empty() && self.levels > 0 {
+            result.push(FValue::text("总计"));
         }
+        result.resize(self.levels, FValue::text(""));
         result
     }
 }
@@ -308,27 +326,15 @@ impl Calc<'_> {
             .collect()
     }
     fn grouped_reducer(&mut self, node: &Node, si: usize) -> Result<Reducer, ErrKind> {
-        if let Node::Name(s) = node
-            && matches!(
-                s.to_ascii_uppercase().as_str(),
-                "SUM"
-                    | "AVERAGE"
-                    | "COUNT"
-                    | "COUNTA"
-                    | "MAX"
-                    | "MIN"
-                    | "MEDIAN"
-                    | "PRODUCT"
-                    | "STDEV.S"
-                    | "STDEV.P"
-                    | "VAR.S"
-                    | "VAR.P"
-                    | "PERCENTOF"
-                    | "ARRAYTOTEXT"
-                    | "CONCAT"
-            )
-        {
-            return Ok(Reducer::Builtin(s.to_ascii_uppercase()));
+        if let Node::Name(name) = node {
+            let upper = name.to_ascii_uppercase();
+            let builtin = upper.strip_prefix("_XLETA.").unwrap_or(&upper);
+            if crate::is_group_reducer(builtin) {
+                if !upper.starts_with("_XLETA.") && let FValue::Lambda(lambda) = self.eval_node(node, si) {
+                    return Ok(Reducer::Lambda(lambda));
+                }
+                return Ok(Reducer::Builtin(builtin.to_owned()));
+            }
         }
         if let FValue::Lambda(l) = self.eval_node(node, si) {
             return Ok(Reducer::Lambda(l));
@@ -427,7 +433,7 @@ impl Calc<'_> {
                 && height > 1
                 && matches!(values.slice()[0], FValue::Text(_))
                 && matches!(values.slice()[nv], FValue::Number(_));
-        let show_header = matches!(headers, 2 | 3) || headers == -1 && (nr > 1 || nc > 1);
+        let show_header = matches!(headers, 2 | 3) || headers == -1 && input_header && (nr > 1 || nc > 1);
         let table = if pivot {
             false
         } else {
@@ -537,8 +543,9 @@ impl Calc<'_> {
                 }
             }
         }
-        let rkeys = row_axis.ordered(rd, &rs, table, &rm);
-        let ckeys = col_axis.ordered(cd, &cs, false, &cm);
+        let automatic = |idx: usize| nodes.get(idx).is_none_or(|n| matches!(n, Node::Empty));
+        let rkeys = row_axis.ordered(rd, automatic(4 + offset), &rs, table, &rm);
+        let ckeys = col_axis.ordered(cd, automatic(7), &cs, false, &cm);
         let nout = nv
             .checked_mul(reducers.len())
             .and_then(|n| n.checked_mul(ckeys.len()))
@@ -561,7 +568,7 @@ impl Calc<'_> {
         };
         if pivot {
             for level in 0..nc {
-                let mut line = vec![FValue::Empty; nr];
+                let mut line = vec![FValue::text(""); nr];
                 for ck in &ckeys {
                     line.extend(std::iter::repeat_n(
                         col_axis.label(ck)[level].clone(),
@@ -571,8 +578,15 @@ impl Calc<'_> {
                 output.push(line);
             }
         }
-        if show_header || (pivot && nv * reducers.len() > 1) {
-            let mut line = field_names(&rows, nr);
+        // A horizontal function vector generates a function-name header even when the
+        // input has no headers. Explicit field_headers continues to control field captions.
+        let function_header = headers == -1 && !vertical && reducers.len() > 1;
+        if show_header || function_header || (pivot && nv * reducers.len() > 1) {
+            let mut line = if function_header && !show_header {
+                vec![FValue::text(""); nr]
+            } else {
+                field_names(&rows, nr)
+            };
             for _ in &ckeys {
                 for v in field_names(&values, nv) {
                     for r in &reducers {
@@ -583,7 +597,11 @@ impl Calc<'_> {
                                 Reducer::Builtin(n) => n.as_str(),
                                 Reducer::Lambda(_) => "LAMBDA",
                             };
-                            FValue::text(format!("{} {f}", v.display()))
+                            if function_header && !show_header {
+                                FValue::text(f)
+                            } else {
+                                FValue::text(format!("{} {f}", v.display()))
+                            }
                         });
                     }
                 }
@@ -606,6 +624,10 @@ impl Calc<'_> {
                 let total = buckets.get(&total).map_or(&[][..], Vec::as_slice);
                 for c in 0..nv {
                     for reducer in &reducers {
+                        if index.is_empty() {
+                            line.push(FValue::text(""));
+                            continue;
+                        }
                         line.push(self.grouped_reduce(
                             reducer,
                             index,

@@ -1464,6 +1464,11 @@ impl SheetApp {
         let forward = !matches!(phase, CellShiftPhase::Undo);
         match patch {
             RoomTxPatch::ConditionalPaste(p) => {
+                for (id, asset) in p.image_assets() {
+                    if !self.wb.cell_images.contains_key(id) {
+                        crate::cell_images::check_shared_asset(asset).map_err(|e| e.to_string())?;
+                    }
+                }
                 if !p.references_allowed(&self.wb) {
                     return Err("工作簿或图表受保护，无法更新其引用".into());
                 }
@@ -1472,6 +1477,13 @@ impl SheetApp {
                 }
                 for s in &p.sheets {
                     if let Some(protection) = &self.wb.sheet(s.sheet).protection {
+                        if s.table_edit.is_some() {
+                            return Err("工作表受保护，不能扩展表格或更改计算列".into());
+                        }
+                        if p.adds_images() && s.sheet == p.destination
+                            && !protection.can(sheetcore::protection::ProtOp::EditObjects) {
+                            return Err("工作表受保护，不能插入单元格图片".into());
+                        }
                         if (s.rules.is_some()
                             || s.merges.is_some()
                             || s.changes_rich_text()
@@ -1575,6 +1587,7 @@ impl SheetApp {
         let label = patch.label();
         match &*patch {
             RoomTxPatch::ConditionalPaste(p) => {
+                let previously_shared = p.uses_table_or_image() && self.host_receipt_covers_workbook();
                 if local && !p.cells.is_empty() {
                     self.shift_intro
                         .committed_shift_ts_ranges
@@ -1618,6 +1631,15 @@ impl SheetApp {
                     self.finish_room_tx_history(id, phase, Arc::new(patch.to_tx_patch()));
                 } else {
                     self.record_remote_note_revision(site, label, p.destination, label.into());
+                }
+                if previously_shared {
+                    for s in &p.sheets {
+                        if s.table_edit.is_some() {
+                            let sh = self.wb.sheet(s.sheet);
+                            self.synced_tables.insert((self.doc_uid, sh.identity), (sh.tables.clone(), sh.filter.clone()));
+                        }
+                    }
+                    self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
                 }
                 self.status = format!(
                     "已{}{}",
@@ -1776,8 +1798,14 @@ impl SheetApp {
         phase: CellShiftPhase,
         patch: Arc<TxPatch>,
     ) {
+        let image_redo = self.queued_local_image_redo(id);
         self.finish_queued_paste(id,phase);
         if matches!(phase, CellShiftPhase::Forward) {
+            if let Some(entry) = image_redo
+                && self.undo.commit_local_image_redo(entry,id,patch.clone(),&self.wb) {
+                self.audit_on_redo(entry);
+                return;
+            }
             if patch.can_install(&self.wb) {
                 self.undo.push_room_tx_patch(id, patch, &self.wb);
             }

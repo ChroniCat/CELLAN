@@ -2161,6 +2161,10 @@ impl Drop for BasePackage {
 #[derive(Clone, Debug, Default)]
 pub struct Workbook {
     pub cell_images: crate::cell_images::Assets,
+    /// Assets supplied by the source package or explicitly added to the live workbook.
+    pub cell_image_catalog: std::collections::BTreeSet<String>,
+    /// Remove these undone local insertions when saving over a previously saved package.
+    pub retired_cell_images: std::collections::BTreeSet<String>,
     /// 打开时有关键部件没读全（C14）。这类簿子不能用原文件当保存基准，
     /// 也不能就地覆盖——原文件里的东西我们根本没读到。
     pub load_incomplete: bool,
@@ -2200,6 +2204,7 @@ pub struct Workbook {
     )>,
     /// 现代化一等公民数据透视表对象集合（包含导入还原与会话新建，支持跨表/样式/下钻/持久化）
     pub pivots: Vec<crate::pivot_engine::PivotTableModel>,
+    pub external_pivots: Vec<crate::pivot_parse::external::ExternalPivot>,
     /// 被用户修改或删除的导入透视表部件路径，保存时从基准包中干净剥离
     pub pivots_removed_parts: Vec<String>,
     /// 样式表（单元格只存索引，见 Sheet.styles）
@@ -2232,6 +2237,7 @@ pub struct Workbook {
     pub source_encryption: Option<crate::crypto::EncryptionSettings>,
     /// Digest of the XLSB package this open document was imported from.
     pub xlsb_source: Option<[u8;32]>,
+    pub office_source:Option<std::sync::Arc<crate::office_compat::Source>>,
     /// 工作簿结构/窗口保护（`<workbookProtection .../>`）
     pub protection: Option<crate::protection::WorkbookProtection>,
     pub file_sharing: Option<crate::file_sharing::FileSharing>,
@@ -2252,6 +2258,8 @@ impl Workbook {
     pub fn new_blank() -> Self {
         Self {
             cell_images: Default::default(),
+            cell_image_catalog: Default::default(),
+            retired_cell_images: Default::default(),
             load_incomplete: false,
             has_vba: false,
             names: Vec::new(),
@@ -2266,6 +2274,7 @@ impl Workbook {
             pivot_calc_fields: Vec::new(),
             pivots_pending2: Vec::new(),
             pivots: Vec::new(),
+            external_pivots: Vec::new(),
             pivots_removed_parts: Vec::new(),
             sheets: vec![Sheet::new("Sheet1")],
             path: None,
@@ -2274,6 +2283,7 @@ impl Workbook {
             encryption: None,
             source_encryption: None,
             xlsb_source: None,
+            office_source:None,
             protection: None,
             protection_dirty: false,
             file_sharing: None,

@@ -9,6 +9,8 @@ use moved_refs::PasteReferences;
 pub struct PasteSheet {
     pub sheet: usize,
     name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_edit: Option<TableEdit>,
     pub rules: Option<(CfSheet, CfSheet)>,
     pub merges: Option<(Vec<Rect>, Vec<Rect>)>,
     pub notes: Vec<ShiftPoint<Option<Note>>>,
@@ -17,9 +19,81 @@ pub struct PasteSheet {
     pub widths: Vec<(u32, f32, f32)>,
 }
 
+/// The table and its attached filter move together with the edited cells. Tracking
+/// one table by name lets independent edits to other tables survive an undo.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TableEdit {
+    before: crate::table::Table,
+    after: crate::table::Table,
+    filter: bool,
+}
+
+impl TableEdit {
+    fn valid(&self) -> bool {
+        let (a, b) = (&self.before, &self.after);
+        let (r, c, er, ec) = a.range;
+        let (nr, nc, ner, nec) = b.range;
+        super::overlay::valid_table(a)
+            && super::overlay::valid_table(b)
+            && a.name == b.name
+            && a.display == b.display
+            && a.header_row == b.header_row
+            && a.totals_row == b.totals_row
+            && a.style_name == b.style_name
+            && (a.column_ids == b.column_ids && ec == nec
+                || nec == ec + 1 && b.column_ids.len() == b.columns.len()
+                    && b.column_ids == b.stable_column_ids() && b.column_ids.starts_with(&a.stable_column_ids()))
+            && a != b
+            && (r, c) == (nr, nc)
+            && ((er, ec) == (ner, nec) || (er + 1, ec) == (ner, nec) || (er, ec + 1) == (ner, nec))
+            && a.columns.len() == (ec - c + 1) as usize
+            && b.columns.len() == (nec - nc + 1) as usize
+            && b.columns.starts_with(&a.columns)
+            && (!self.filter || a.range != b.range)
+    }
+
+    fn matches(&self, sheet: &Sheet, forward: bool) -> bool {
+        let baseline = pick(&self.before, &self.after, !forward);
+        let next = pick(&self.before, &self.after, forward);
+        sheet.tables.iter().any(|t| t == baseline)
+            && sheet
+                .tables
+                .iter()
+                .filter(|t| t.name != baseline.name)
+                .all(|t| {
+                    let (r, c, er, ec) = t.range;
+                    er < next.range.0 || ec < next.range.1 || r > next.range.2 || c > next.range.3
+                })
+            && (baseline.range == next.range
+                || self.filter
+                    == sheet
+                        .filter
+                        .as_ref()
+                        .is_some_and(|f| f.range == baseline.range))
+    }
+
+    fn apply(&self, sheet: &mut Sheet, forward: bool) {
+        if let Some(t) = sheet.tables.iter_mut().find(|t| t.name == self.before.name) {
+            let next = pick(&self.before, &self.after, forward);
+            t.clone_from(next);
+            sheet.tables_dirty = true;
+            if self.filter
+                && let Some(filter) = &mut sheet.filter
+            {
+                filter.range = next.range;
+                sheet.filter_dirty = true;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConditionalPastePatch {
     pub destination: usize,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    images: crate::cell_images::Assets,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    added_images: std::collections::BTreeSet<String>,
     references: PasteReferences,
     pub cut: bool,
     pub rich_edit: bool,
@@ -127,6 +201,37 @@ fn runs_match_value(runs: Option<&Vec<RichRun>>, value: &ShiftValue) -> bool {
     remaining.is_empty()
 }
 
+fn referenced_images(
+    cells: &[ShiftCell],
+    destination: usize,
+) -> (std::collections::HashSet<String>, Vec<(u32, u32)>) {
+    let mut computed = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    for cell in cells.iter().filter(|c| c.sheet == destination) {
+        if let Some(formula) = &cell.after.formula
+            && !crate::cell_images::referenced_ids(formula, cell.row, cell.col, &mut ids)
+        {
+            computed.push((cell.row, cell.col));
+        }
+    }
+    (ids, computed)
+}
+
+fn resolve_image_ids(
+    book: &Workbook,
+    sheet: usize,
+    cells: &[(u32, u32)],
+    ids: &mut std::collections::HashSet<String>,
+) {
+    if cells.is_empty() {
+        return;
+    }
+    let mut calc = crate::formula::Calc::new(book);
+    for &(r, c) in cells {
+        calc.collect_image_ids(sheet, r, c, ids);
+    }
+}
+
 impl PasteSheet {
     pub fn changes_rich_text(&self) -> bool {
         !self.rich.is_empty()
@@ -193,6 +298,25 @@ impl ConditionalPastePatch {
                 // Clipboard edits set cell overrides. Axis formatting has its own protocol.
                 return None;
             }
+            let table_edit = if a.tables == b.tables {
+                None
+            } else {
+                if a.tables.len() != b.tables.len() {
+                    return None;
+                }
+                let mut changes = a.tables.iter().zip(&b.tables).filter(|(x, y)| x != y);
+                let (old, new) = changes.next()?;
+                if changes.next().is_some() {
+                    return None;
+                }
+                Some(TableEdit {
+                    before: old.clone(),
+                    after: new.clone(),
+                    filter: old.range != new.range
+                        && a.filter.as_ref().is_some_and(|f| f.range == old.range)
+                        && b.filter.as_ref().is_some_and(|f| f.range == new.range),
+                })
+            };
             let rich = changes(&a.rich, &b.rich);
             let mut touched = CellJournal::default();
             a.cells().diff_into_journal(b.cells(), &mut touched);
@@ -237,6 +361,7 @@ impl ConditionalPastePatch {
                 Vec::new()
             };
             if sheet == destination
+                || table_edit.is_some()
                 || reference_sheets.contains(&sheet)
                 || start != cells.len()
                 || rules.is_some()
@@ -249,6 +374,7 @@ impl ConditionalPastePatch {
                 sheets.push(PasteSheet {
                     sheet,
                     name: a.name.clone(),
+                    table_edit,
                     rules,
                     merges,
                     notes,
@@ -258,7 +384,16 @@ impl ConditionalPastePatch {
                 });
             }
         }
+        let images: crate::cell_images::Assets = if after.cell_images.is_empty() {
+            Default::default()
+        } else {
+            let (mut ids, computed) = referenced_images(&cells, destination);
+            resolve_image_ids(after, destination, &computed, &mut ids);
+            ids.into_iter().filter_map(|id| after.cell_images.get(&id).map(|asset| (id, asset.clone()))).collect()
+        };
         let patch = Self {
+            added_images: images.keys().filter(|id| !before.cell_image_catalog.contains(*id)).cloned().collect(),
+            images,
             destination,
             references,
             cut,
@@ -274,11 +409,25 @@ impl ConditionalPastePatch {
             return false;
         };
         let covers = |&(r1, c1, r2, c2): &Rect| (r1..=r2).contains(&r) && (c1..=c2).contains(&c);
-        s.notes.iter().any(|p| (p.row, p.col) == (r, c))
+        s.table_edit
+            .as_ref()
+            .is_some_and(|t| covers(&t.before.range) || covers(&t.after.range))
+            || s.notes.iter().any(|p| (p.row, p.col) == (r, c))
             || s.threads.iter().any(|p| (p.row, p.col) == (r, c))
             || s.widths.iter().any(|(col, ..)| *col == c)
             || s.changed_format_ranges().iter().any(covers)
     }
+    pub fn uses_table_or_image(&self) -> bool {
+        !self.images.is_empty() || self.sheets.iter().any(|s| s.table_edit.is_some())
+    }
+    pub fn image_assets(&self) -> impl Iterator<Item = (&String, &crate::cell_images::CellImage)> {
+        self.images.iter()
+    }
+
+    pub fn adds_images(&self) -> bool {
+        !self.images.is_empty()
+    }
+
     pub fn references_allowed(&self, wb: &Workbook) -> bool {
         self.references.allowed(wb)
     }
@@ -292,6 +441,16 @@ impl ConditionalPastePatch {
         let ordered = self.sheets.windows(2).all(|ss| ss[0].sheet < ss[1].sheet);
         ordered
             && self.references.valid()
+            && self.images.len() <= MAX_ENTRIES
+            && self.added_images.iter().all(|id| self.images.contains_key(id))
+            && self
+                .images
+                .iter()
+                .all(|(id, asset)| crate::cell_images::valid_asset(id, asset))
+            && (self.images.is_empty() || {
+                let (referenced, computed) = referenced_images(&self.cells, self.destination);
+                !computed.is_empty() || self.images.keys().all(|id| referenced.contains(id))
+            })
             && self
                 .references
                 .affected_sheets()
@@ -311,6 +470,7 @@ impl ConditionalPastePatch {
             })
             && self.sheets.iter().all(|s| {
                 s.sheet < crate::sync::MAX_SHEET_INDEX
+                    && s.table_edit.as_ref().is_none_or(TableEdit::valid)
                     && !s.name.is_empty()
                     && s.name.len() <= crate::sync::MAX_SHORT_TEXT
                     && s.rules
@@ -351,9 +511,40 @@ impl ConditionalPastePatch {
                     })
             })
     }
+    // A computed DISPIMG id depends on other cells, including cells updated in this
+    // same patch. Validate new bytes against the resulting sheet before installing.
+    fn image_references_match(&self, wb: &Workbook) -> bool {
+        if self.images.is_empty() { return true; }
+        let (mut ids, computed) = referenced_images(&self.cells, self.destination);
+        if self.images.keys().all(|id| ids.contains(id) || wb.cell_image_catalog.contains(id)) {
+            return true;
+        }
+        if computed.is_empty() { return false; }
+        let mut projected = wb.clone();
+        for cell in &self.cells {
+            let Some(sheet) = projected.sheets.get_mut(cell.sheet) else { return false };
+            sheet.set(cell.row, cell.col, cell.after.to_cell());
+        }
+        projected.cell_images.extend(self.images.clone());
+        resolve_image_ids(&projected, self.destination, &computed, &mut ids);
+        self.images.keys().all(|id| ids.contains(id) || wb.cell_image_catalog.contains(id))
+    }
+
     pub fn can_install(&self, wb: &Workbook) -> bool {
         self.wire_valid()
             && self.references.can_install(wb)
+            && self.image_references_match(wb)
+            && self
+                .images
+                .iter()
+                .all(|(id, asset)| wb.cell_images.get(id).is_none_or(|old| old == asset))
+            && self.sheets.iter().all(|s| {
+                s.table_edit.as_ref().is_none_or(|t| {
+                    wb.sheets
+                        .get(s.sheet)
+                        .is_some_and(|sh| sh.tables.iter().any(|v| v.name == t.before.name))
+                })
+            })
             && self
                 .sheets
                 .iter()
@@ -371,9 +562,10 @@ impl ConditionalPastePatch {
             })
             && self.sheets.iter().all(|s| {
                 let sh = wb.sheet(s.sheet);
-                s.rules
-                    .as_ref()
-                    .is_none_or(|(a, b)| &sh.cf == pick(a, b, !forward))
+                s.table_edit.as_ref().is_none_or(|t| t.matches(sh, forward))
+                    && s.rules
+                        .as_ref()
+                        .is_none_or(|(a, b)| &sh.cf == pick(a, b, !forward))
                     && s.merges.as_ref().is_none_or(|(a, b)| {
                         sh.merges.as_slice() == pick(a, b, !forward).as_slice()
                     })
@@ -386,7 +578,11 @@ impl ConditionalPastePatch {
             })
     }
     pub fn canonical_forward(&self, wb: &Workbook) -> Option<Self> {
-        self.matches(wb, true).then(|| self.clone())
+        self.matches(wb, true).then(|| {
+            let mut accepted = self.clone();
+            accepted.added_images = accepted.images.keys().filter(|id| !wb.cell_image_catalog.contains(*id)).cloned().collect();
+            accepted
+        })
     }
     pub fn matches_replica(&self, wb: &Workbook, forward: bool) -> bool {
         self.matches(wb, forward)
@@ -415,8 +611,20 @@ impl ConditionalPastePatch {
         forward: bool,
         accepts: impl Fn(usize, u32, u32) -> bool,
     ) {
+        if forward {
+            for (id, asset) in &self.images {
+                wb.retired_cell_images.remove(id);
+                wb.cell_image_catalog.insert(id.clone());
+                wb.cell_images.entry(id.clone()).or_insert_with(|| asset.clone());
+            }
+        } else {
+            crate::cell_images::undo_image_additions(wb, self.added_images.iter().cloned());
+        }
         for s in &self.sheets {
             let sh = wb.sheet_mut(s.sheet);
+            if let Some(edit) = &s.table_edit {
+                edit.apply(sh, forward);
+            }
             if let Some((a, b)) = &s.rules {
                 sh.cf.clone_from(pick(a, b, forward));
                 sh.cf_dirty = true;
@@ -448,10 +656,12 @@ impl ConditionalPastePatch {
         wb.dirty = true;
     }
     pub fn is_empty(&self) -> bool {
-        self.references.is_empty()
+        self.images.is_empty()
+            && self.references.is_empty()
             && self.cells.is_empty()
             && self.sheets.iter().all(|s| {
-                s.rules.is_none()
+                s.table_edit.is_none()
+                    && s.rules.is_none()
                     && s.merges.is_none()
                     && s.notes.is_empty()
                     && s.threads.is_empty()
@@ -460,7 +670,11 @@ impl ConditionalPastePatch {
             })
     }
     pub fn label(&self) -> &'static str {
-        if self.rich_edit {
+        if !self.images.is_empty() {
+            "插入单元格图片"
+        } else if self.sheets.iter().any(|s| s.table_edit.is_some()) {
+            "编辑表格"
+        } else if self.rich_edit {
             "编辑富文本"
         } else if self.cut {
             "剪切粘贴"
@@ -505,5 +719,240 @@ mod tests {
         let mut wrong = patch;
         wrong.cells[0].before.formula = Some("1+2".into());
         assert!(!wrong.wire_valid());
+    }
+}
+
+#[test]
+fn table_edit_compares_the_affected_table_and_preserves_independent_filters() {
+    use crate::{sort_filter::Filter, table::Table};
+    let mut before = Workbook::new_blank();
+    let sh = before.sheet_mut(0);
+    let table = Table {
+        name: "Qty".into(),
+        display: "Qty".into(),
+        columns: vec!["Q".into()],
+        range: (2, 1, 6, 1),
+        ..Default::default()
+    };
+    sh.filter = Some(Filter {
+        range: table.range,
+        ..Default::default()
+    });
+    sh.tables.push(table);
+    let mut after = before.clone();
+    after.sheet_mut(0).tables[0].range.2 = 7;
+    after.sheet_mut(0).filter.as_mut().unwrap().range.2 = 7;
+    let patch = ConditionalPastePatch::between(&before, &after, 0, false, false).unwrap();
+    let mut concurrent = before.clone();
+    concurrent.sheet_mut(0).tables[0].style_name = "TableStyleLight1".into();
+    assert!(!patch.apply(&mut concurrent, true));
+    assert_eq!(concurrent.sheet(0).filter.as_ref().unwrap().range.2, 6);
+    let mut replica = before;
+    replica
+        .sheet_mut(0)
+        .filter
+        .as_mut()
+        .unwrap()
+        .allows
+        .insert(1, ["Y".to_string()].into());
+    assert!(patch.apply(&mut replica, true));
+    assert!(patch.apply(&mut replica, false));
+    let filter = replica.sheet(0).filter.as_ref().unwrap();
+    assert_eq!(filter.range.2, 6);
+    assert!(filter.allows.get(&1).unwrap().contains("Y"));
+}
+
+#[test]
+fn snapshots_exclude_undone_images_and_edits_recognize_excel_formula_spelling() {
+    use crate::cell_images::CellImage;
+    let mut book = Workbook::new_blank();
+    let asset=CellImage {data: std::sync::Arc::new(vec![1,2]), width:1,height:1,ext:"png".into(),alt:"test".into()};
+    book.cell_images.insert("ID_keep".into(),asset.clone());
+    book.cell_images.insert("ID_undone".into(),asset);
+    let blank = book.clone();
+    book.sheet_mut(0).set(2,1,Cell {value: crate::Value::Empty,formula:Some("=DISPIMG(\"ID_keep\", 1)".into())});
+    let patch=ConditionalPastePatch::between(&blank,&book,0,false,false).unwrap();
+    assert!(patch.adds_images());
+    let overlay=super::overlay::CellShiftOverlay::capture(&book);
+    let mut guest=Workbook::new_blank();
+    assert!(overlay.apply_to_adopting_sheets(&mut guest));
+    assert!(guest.cell_images.contains_key("ID_keep"));
+    assert!(!guest.cell_images.contains_key("ID_undone"));
+    assert!(!super::overlay::CellShiftOverlay::capture(&blank).has_cell_images());
+}
+
+#[test]
+fn image_snapshots_resolve_dynamic_ids_without_exporting_undo_history() {
+    use crate::cell_images::{CellImage, used_assets};
+    let mut book = Workbook::new_blank();
+    let asset = CellImage {
+        data: std::sync::Arc::new(vec![1, 2]), width: 1, height: 1,
+        ext: "png".into(), alt: "visible".into(),
+    };
+    for id in ["ID_active", "ID_alternate", "ID_private"] {
+        book.cell_images.insert(id.into(), asset.clone());
+    }
+    book.sheet_mut(0).set(0, 0, Cell { value: crate::Value::Text("ID_active".into()), formula: None });
+    let blank = book.clone();
+    book.sheet_mut(0).set(0, 1, Cell {
+        value: crate::Value::Empty,
+        formula: Some(r#"=LET(photo,A1,IF(TRUE,DISPIMG(photo,1),DISPIMG("ID_alternate",1)))"#.into()),
+    });
+    book.sheet_mut(0).set(1, 1, Cell { value: crate::Value::Empty, formula: Some("=DISPIMG(".into()) });
+    let assets = used_assets(&book);
+    assert_eq!(assets.len(), 2);
+    assert!(assets.contains_key("ID_active") && assets.contains_key("ID_alternate"));
+
+    let mut two = blank.clone();
+    two.sheet_mut(0).set(0, 1, Cell {
+        value: crate::Value::Empty,
+        formula: Some(r#"=IF(TRUE,DISPIMG("ID_active",1),DISPIMG("ID_alternate",1))"#.into()),
+    });
+    let patch = ConditionalPastePatch::between(&blank, &two, 0, false, false).unwrap();
+    assert_eq!(patch.images.len(), 2);
+    assert!(patch.wire_valid());
+}
+
+
+#[test]
+fn image_transactions_resolve_staged_dynamic_inputs_and_reject_unreferenced_new_bytes() {
+    use crate::{Value, cell_images::CellImage};
+    let original = Workbook::new_blank();
+    let mut edited = original.clone();
+    let asset = CellImage {
+        data: std::sync::Arc::new(vec![1, 2]),
+        width: 1,
+        height: 1,
+        ext: "png".into(),
+        alt: "选中".into(),
+    };
+    edited.cell_images.insert("ID_pick".into(), asset.clone());
+    edited.sheet_mut(0).set(
+        0,
+        0,
+        Cell {
+            value: Value::Text("ID_pick".into()),
+            formula: None,
+        },
+    );
+    edited.sheet_mut(0).set(
+        0,
+        1,
+        Cell {
+            value: Value::Empty,
+            formula: Some("=LET(key,A1,DISPIMG(key,1))".into()),
+        },
+    );
+    let patch = ConditionalPastePatch::between(&original, &edited, 0, false, false).unwrap();
+    assert_eq!(patch.images.keys().collect::<Vec<_>>(), vec!["ID_pick"]);
+    let mut replica = original.clone();
+    let mut invalid = patch.clone();
+    invalid.images.insert("ID_unrelated".into(), asset);
+    assert!(!invalid.can_install(&replica));
+    assert!(patch.apply(&mut replica, true));
+    assert!(replica.cell_image_catalog.contains("ID_pick"));
+    assert!(patch.apply(&mut replica, false));
+    assert!(replica.cell_images.is_empty() && replica.cell_image_catalog.is_empty());
+    assert!(patch.apply(&mut replica, true));
+    assert!(replica.cell_images.contains_key("ID_pick"));
+}
+
+#[test]
+fn image_package_keeps_inactive_selector_assets_after_save_and_snapshot() {
+    use crate::{
+        Value,
+        cell_images::{CellImage, resolve, used_assets},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.xlsx");
+    let mut book = Workbook::new_blank();
+    for (col, id) in [(0, "PhotoA"), (1, "PhotoB"), (2, "UndoOnly")] {
+        book.cell_images.insert(
+            id.into(),
+            CellImage {
+                data: std::sync::Arc::new(vec![col as u8 + 1]),
+                width: 1,
+                height: 1,
+                ext: "png".into(),
+                alt: id.into(),
+            },
+        );
+        if col < 2 {
+            book.cell_image_catalog.insert(id.into());
+            book.sheet_mut(0).set(
+                0,
+                col,
+                Cell {
+                    value: Value::Text(id.into()),
+                    formula: None,
+                },
+            );
+        }
+    }
+    crate::cell_images::undo_image_additions(&mut book, std::iter::once("UndoOnly".into()));
+    assert!(!book.cell_images.contains_key("UndoOnly"));
+    let lookup = "=DISPIMG(IF(D1,A1,B1),1)";
+    book.sheet_mut(0).set(
+        0,
+        3,
+        Cell {
+            value: Value::Bool(true),
+            formula: None,
+        },
+    );
+    book.sheet_mut(0).set(
+        0,
+        4,
+        Cell {
+            value: Value::Empty,
+            formula: Some(lookup.into()),
+        },
+    );
+    crate::xlsx::save_atomic(&path, &book).unwrap();
+    let mut host = crate::xlsx::load(&path).unwrap();
+    assert_eq!(
+        host.cell_image_catalog
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["PhotoA", "PhotoB"]
+    );
+    let encrypted = dir.path().join("protected-catalog.xlsx");
+    let mut protected = host.clone();
+    protected.encryption = Some(crate::crypto::EncryptionSettings { password: "test".into(), spin: 5 });
+    crate::xlsx::save_atomic(&encrypted,&protected).unwrap();
+    let mut reopened = crate::xlsx::load_with_password(&encrypted,"test").unwrap();
+    assert_eq!(reopened.cell_image_catalog, host.cell_image_catalog);
+
+    // Overwriting the source removes just the retired addition, even if another
+    // live photo is being written in the same save.
+    reopened.encryption = None;
+    reopened.sheet_mut(0).set(0,4,Cell::default());
+    crate::cell_images::undo_image_additions(&mut reopened, std::iter::once("PhotoA".into()));
+    let replacement = reopened.cell_images["PhotoB"].clone();
+    reopened.cell_images.insert("PhotoC".into(),replacement);
+    reopened.cell_image_catalog.insert("PhotoC".into());
+    let plain = dir.path().join("pruned.xlsx");
+    crate::xlsx::save_atomic(&plain,&reopened).unwrap();
+    let pruned = crate::xlsx::load(&plain).unwrap();
+    assert_eq!(pruned.cell_image_catalog.iter().map(String::as_str).collect::<Vec<_>>(), ["PhotoB","PhotoC"]);
+
+    let mut guest = host.clone();
+    guest.cell_images.clear();
+    guest.cell_image_catalog.clear();
+    assert!(super::overlay::CellShiftOverlay::capture(&host).apply_to_adopting_sheets(&mut guest));
+    for replica in [&mut host, &mut guest] {
+        replica.sheet_mut(0).set(
+            0,
+            3,
+            Cell {
+                value: Value::Bool(false),
+                formula: None,
+            },
+        );
+        let selected = resolve(replica, 0, 0, 4, lookup).unwrap();
+        assert_eq!(selected.source, "PhotoB");
+        assert_eq!(replica.cell_images[&selected.source].alt, "PhotoB");
+        assert!(!used_assets(replica).contains_key("UndoOnly"));
     }
 }

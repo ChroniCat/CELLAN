@@ -867,6 +867,7 @@ fn sync_room_tx_messages_peer_axis_permute_and_lock_table() {
             room_tx: true,
             full_tx_overlay: true,
             conditional_paste: true,
+            table_image_sync: true,
             overlay_unicode_labels: true,
         },
         Msg::Welcome {
@@ -890,6 +891,7 @@ fn sync_room_tx_messages_peer_axis_permute_and_lock_table() {
             room_tx: true,
             full_tx_overlay: true,
             conditional_paste: true,
+            table_image_sync: true,
         },
         Msg::RoomTxRequest {
             site: 2,
@@ -1490,6 +1492,7 @@ fn sync_full_tx_overlay_negotiation_wire_compat_and_future_overlay_version_rejec
             room_tx: true,
             full_tx_overlay: false,
             conditional_paste: false,
+            table_image_sync: false,
             overlay_unicode_labels: false,
             ..
         }
@@ -1507,6 +1510,7 @@ fn sync_full_tx_overlay_negotiation_wire_compat_and_future_overlay_version_rejec
             room_tx: true,
             full_tx_overlay: false,
             conditional_paste: false,
+            table_image_sync: false,
             ..
         }
     ));
@@ -1531,6 +1535,7 @@ fn sync_full_tx_overlay_negotiation_wire_compat_and_future_overlay_version_rejec
         room_tx: true,
         full_tx_overlay: true,
         conditional_paste: true,
+        table_image_sync: true,
         overlay_unicode_labels: true,
     };
     let hello_json = serde_json::to_string(&new_hello).unwrap();
@@ -1542,6 +1547,7 @@ fn sync_full_tx_overlay_negotiation_wire_compat_and_future_overlay_version_rejec
             room_tx: true,
             full_tx_overlay: true,
             conditional_paste: true,
+            table_image_sync: true,
             overlay_unicode_labels: true,
             ..
         }
@@ -1569,6 +1575,7 @@ fn sync_full_tx_overlay_negotiation_wire_compat_and_future_overlay_version_rejec
         room_tx: true,
         full_tx_overlay: true,
         conditional_paste: true,
+        table_image_sync: true,
     };
     let welcome_json = serde_json::to_string(&new_welcome).unwrap();
     let decoded_welcome: Msg = serde_json::from_str(&welcome_json).unwrap();
@@ -1579,6 +1586,7 @@ fn sync_full_tx_overlay_negotiation_wire_compat_and_future_overlay_version_rejec
             room_tx: true,
             full_tx_overlay: true,
             conditional_paste: true,
+            table_image_sync: true,
             ..
         }
     ));

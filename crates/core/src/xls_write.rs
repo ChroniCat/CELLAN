@@ -1039,8 +1039,15 @@ pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
     warns
 }
 
+pub(crate) fn legacy_encryption_upgrade(wb:&Workbook)->Option<&'static str> {
+    if wb.office_source.as_ref().is_some_and(|s|s.simple_biff_source) && lossy_features(wb).is_empty(){return None;}
+    matches!(wb.office_source.as_ref().and_then(|s|s.password_mode),
+        Some(crate::crypto::biff::PasswordMode::Xor | crate::crypto::biff::PasswordMode::Standard))
+        .then_some("保存此富对象 XLS 时，本机 Excel 可将旧密码算法升级为 128 位 RC4，打开密码保持有效。")
+}
 pub fn compatibility_warnings(wb: &Workbook) -> Vec<String> {
-    let mut warns = lossy_features(wb);
+    let mut warns = if crate::xlsx::will_use_native_xls(wb) {Vec::new()} else {lossy_features(wb)};
+    if let Some(message)=legacy_encryption_upgrade(wb){warns.push(message.into());}
     if wb.date_system.is_1904() {
         warns.push("工作簿采用 1904 日期体系，请确认目标环境兼容".into());
     }
@@ -1048,14 +1055,17 @@ pub fn compatibility_warnings(wb: &Workbook) -> Vec<String> {
 }
 
 pub fn write(path: &Path, wb: &Workbook) -> Result<()> {
+    if wb.encryption.is_some() { bail!("请通过原子保存入口写入带打开密码的 XLS 文件"); }
+    write_atomic_payload(path,wb)
+}
+
+pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
+    let cipher=crate::crypto::biff::WriteCipher::for_workbook(wb)?;
     if wb.protection.as_ref().is_some_and(|p| !p.hash.is_empty() || !p.algorithm.is_empty())
         || wb.file_sharing.as_ref().is_some_and(|p| !p.verifier.algorithm.is_empty() || !p.verifier.hash.is_empty())
         || wb.sheets.iter().any(|s| !s.protected_ranges.is_empty()
             || s.protection.as_ref().is_some_and(|p| !p.hash.is_empty() || !p.algorithm.is_empty())) {
         bail!("旧版 XLS 无法保留此工作簿的现代密码或允许编辑的区域，请另存为 XLSX");
-    }
-    if wb.encryption.is_some() {
-        bail!("当前 .xls 写入器无法保留打开密码，请另存为 .xlsx 或 .xlsm");
     }
     if wb.has_vba {
         bail!("当前 .xls 写入器无法保留 VBA 工程。请用 Excel 将原文件另存为 .xlsm，再用 CELLAN 编辑");
@@ -1215,6 +1225,7 @@ pub fn write(path: &Path, wb: &Workbook) -> Result<()> {
             if let Some(value)=value && len==2 {prefix[globals+4..globals+6].copy_from_slice(&w16(value));}
         }
         g.extend_from_slice(&prefix[globals..globals+4+len]);
+        if typ==0x0809 && let Some(cipher)=&cipher {rec(&mut g,0x002f,&cipher.header);}
         globals+=4+len;
     }
     if tables.palette.colors != crate::xls_style::DEFAULT_PALETTE {
@@ -1321,10 +1332,14 @@ pub fn write(path: &Path, wb: &Workbook) -> Result<()> {
     }
     // 小于 4096 字节的流会落进 CFB 的 mini-stream，部分读取器（calamine/旧版 Excel）
     // 处理得不好；补零到 4096 之后，EOF 后面的字节会被忽略。
-    while stream.len() < 4096 {
-        stream.push(0);
+    if stream.len()<4096 {
+        // Keep the padding an integral number of empty BIFF records for
+        // readers which walk every header while decrypting the stream.
+        let padding=(4096-stream.len()).div_ceil(4)*4;
+        stream.resize(stream.len()+padding,0);
     }
 
+    if let Some(cipher)=cipher {cipher.encrypt(&mut stream)?;}
     crate::ole_write::write(path, &stream)
         .with_context(|| format!("写 {} 失败", path.display()))?;
     Ok(())

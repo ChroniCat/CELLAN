@@ -6,6 +6,8 @@
 //! - 现代卡片式多字段多列按钮切片器（即点即刷）
 //! - 全流程可撤销/重做（不清空历史撤销栈）
 
+#[path = "pivot_desktop.rs"]
+mod desktop;
 use crate::{cell_name, theme, ui_kit, SheetApp};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use sheetcore::model::{Cell, Sheet, Value};
@@ -143,6 +145,7 @@ pub(crate) struct BgModelPivotDone {
 
 #[derive(Default)]
 pub(crate) struct PivotUiState {
+    desktop: desktop::DesktopState,
     pub sidebar_open: bool,
     pub sidebar_pinned: bool,
     pub sidebar_dismissed_id: Option<u64>,
@@ -905,6 +908,10 @@ impl SheetApp {
 
     /// 双击透视表数据/小计/总计格 → 自动新建明细工作表展示构成该数字的全部源记录。
     pub(crate) fn try_drill_down_pivot_at(&mut self, r: u32, c: u32) -> bool {
+        if self.external_pivot_at((r,c)).is_some() {
+            self.sel=(r,c);
+            return self.external_pivot_command("PivotDrillDown");
+        }
         let Some(pidx) = self
             .wb
             .pivots
@@ -1084,6 +1091,7 @@ impl SheetApp {
 
     /// 供「透视表分析 / 透视表设计」与右键菜单调用的快捷命令执行。
     pub(crate) fn run_pivot_command(&mut self, action: &str) -> bool {
+        if self.external_pivot_command(action) {return true}
         let pid_opt = self.active_pivot().map(|p| p.id);
         match action {
             "PivotRefresh" => {
@@ -1593,6 +1601,7 @@ impl SheetApp {
     }
 
     pub(crate) fn draw_pivot_sidebar(&mut self, ctx: &egui::Context) {
+        if self.draw_external_pivot(ctx) { return }
         self.sync_pivot_sidebar_selection();
         if !self.pivot_ui.sidebar_open {
             return;

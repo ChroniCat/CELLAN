@@ -842,6 +842,8 @@ pub enum Msg {
         full_tx_overlay: bool,
         #[serde(default)]
         conditional_paste: bool,
+        #[serde(default)]
+        table_image_sync: bool,
         /// 客户端是否支持 255 Unicode 字符表格/保护区名称的快照校验（1.90 旧客户端为 false）
         #[serde(default)]
         overlay_unicode_labels: bool,
@@ -888,6 +890,8 @@ pub enum Msg {
         full_tx_overlay: bool,
         #[serde(default)]
         conditional_paste: bool,
+        #[serde(default)]
+        table_image_sync: bool,
     },
     Snapshot { ops: Vec<Op> },
     /// 大文件分片下发（last=1 表示这是最后一片）
@@ -2113,6 +2117,7 @@ pub fn calc_snapshot_workbook(wb: &crate::model::Workbook) -> crate::model::Work
     let mut out = crate::model::Workbook::new_blank();
     out.names = wb.names.clone();
     out.cell_images = wb.cell_images.clone();
+    out.cell_image_catalog = wb.cell_image_catalog.clone();
     out.links = wb.links.clone();
     out.styles = wb.styles.clone();
     out.path = wb.path.clone();

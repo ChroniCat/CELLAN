@@ -82,9 +82,8 @@ impl ImageLinks {
     }
 }
 
-fn make_asset(data: Vec<u8>, alt: String) -> Result<CellImage> {
-    ensure!(data.len() <= LIMIT, "图片大于 32 MiB");
-    let reader = image::ImageReader::new(std::io::Cursor::new(&data)).with_guessed_format()?;
+fn image_header(data: &[u8]) -> Result<(&'static str, u32, u32)> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
     let ext = match reader.format() {
         Some(image::ImageFormat::Jpeg) => "jpeg",
         Some(image::ImageFormat::Png) => "png",
@@ -100,6 +99,22 @@ fn make_asset(data: Vec<u8>, alt: String) -> Result<CellImage> {
         width > 0 && height > 0 && u64::from(width) * u64::from(height) <= 64 * 1024 * 1024,
         "图片像素数过大"
     );
+    Ok((ext, width, height))
+}
+
+pub(super) fn check_shared_asset(asset: &CellImage) -> Result<()> {
+    let (actual, _, _) = image_header(asset.data.as_slice())?;
+    let ext = asset.ext.to_ascii_lowercase();
+    ensure!(actual == ext || matches!((actual,ext.as_str()), ("jpeg","jpg") | ("tiff","tif")),
+        "单元格图片内容与扩展名不匹配");
+    // The OOXML extent is a display size and may differ from the encoded raster.
+    ensure!(u64::from(asset.width) * u64::from(asset.height) <= 64 * 1024 * 1024, "图片显示尺寸过大");
+    Ok(())
+}
+
+fn make_asset(data: Vec<u8>, alt: String) -> Result<CellImage> {
+    ensure!(data.len() <= LIMIT, "图片大于 32 MiB");
+    let (ext, width, height) = image_header(&data)?;
     Ok(CellImage {
         data: Arc::new(data),
         ext: ext.into(),
@@ -112,7 +127,7 @@ fn make_asset(data: Vec<u8>, alt: String) -> Result<CellImage> {
 impl SheetApp {
     pub(super) fn choose_cell_image(&mut self) {
         if !self.write_preflight(&[self.sel], "插入单元格图片")
-            || !self.object_edit_allowed("插入单元格图片")
+            || self.prot_denied(sheetcore::protection::ProtOp::EditObjects, "插入单元格图片")
         {
             return;
         }
@@ -143,10 +158,36 @@ impl SheetApp {
             }
         }
     }
+    pub(super) fn replay_local_image_in_room(&mut self) -> Option<bool> {
+        let next = self.undo.pending_local_image_redo(&self.wb)?;
+        let (entry, cell, key, asset) = match next {
+            Ok(next) => next,
+            Err(reason) => { self.status=reason.into(); return Some(false); }
+        };
+        if self.shift_intro.conditional_queue.iter().any(|q| q.local_image_redo==Some(entry)) {
+            self.status="正在等待宿主确认图片重做".into();
+            return Some(true);
+        }
+        let mut draft = self.wb.clone();
+        draft.cell_images.insert(key,asset);
+        draft.sheet_mut(cell.sheet).set(cell.row,cell.col,cell.after);
+        let Some(patch)=sheetcore::cell_shift_patch::ConditionalPastePatch::between(&self.wb,&draft,cell.sheet,false,false) else {
+            self.status="图片重做所依赖的单元格已变化".into();
+            return Some(false);
+        };
+        let Ok(id)=getrandom::u64() else { self.status="无法创建图片协作事务".into(); return Some(false) };
+        let submitted=self.queue_room_paste(id,sheetcore::sync::CellShiftPhase::Forward,
+            Arc::new(sheetcore::tx::RoomTxPatch::ConditionalPaste(patch)),None);
+        if submitted && let Some(last)=self.shift_intro.conditional_queue.back_mut() {
+            last.local_image_redo=Some(entry);
+        }
+        Some(submitted)
+    }
+
     pub(super) fn insert_cell_image(&mut self, asset: CellImage) -> Result<()> {
         use sha2::{Digest, Sha256};
         ensure!(
-            self.object_edit_allowed("插入单元格图片")
+            !self.prot_denied(sheetcore::protection::ProtOp::EditObjects, "插入单元格图片")
                 && self.write_preflight(&[self.sel], "插入单元格图片"),
             "{}",
             self.status
@@ -161,26 +202,41 @@ impl SheetApp {
             formula: Some(formula.into()),
             value: sheetcore::model::Value::Text(asset.alt.clone().into()),
         };
-        self.wb.cell_images.insert(id.clone(), asset);
+        if self.net.is_some() || self.room_lost {
+            let original = self.wb.clone();
+            self.wb.cell_images.insert(id, asset);
+            self.wb
+                .sheet_mut(self.sheet_idx)
+                .set(self.sel.0, self.sel.1, cell);
+            ensure!(
+                self.submit_room_paste(original, false, false),
+                "{}",
+                self.status
+            );
+            return Ok(());
+        }
+        self.wb.cell_images.insert(id.clone(), asset.clone());
         let batch = sheetcore::tx::CellBatchIntent {
             sheet: self.sheet_idx,
             writes: vec![sheetcore::tx::CellWrite::cell(self.sel.0, self.sel.1, cell)],
         };
-        if let Err(e) = self.execute_cell_batch_tx(
+        match self.execute_cell_batch_tx(
             batch,
             Some("插入单元格图片".into()),
             (self.sheet_idx, self.sel.0, self.sel.1),
         ) {
-            if !existed {
-                self.wb.cell_images.remove(&id);
+            Ok((entry_id, _)) => {
+                self.wb.retired_cell_images.remove(&id);
+                if self.wb.cell_image_catalog.insert(id.clone()) {
+                    self.undo.attach_added_image(entry_id, id, asset);
+                }
             }
-            anyhow::bail!("{e:?}");
+            Err(e) => {
+                if !existed { self.wb.cell_images.remove(&id); }
+                anyhow::bail!("{e:?}");
+            }
         }
-        self.status = if self.net.is_some() {
-            "已插入单元格图片。图片随工作簿保存，请协作成员打开新保存的文件查看".into()
-        } else {
-            "已插入单元格图片".into()
-        };
+        self.status = "已插入单元格图片".into();
         Ok(())
     }
     pub(super) fn enable_image_links(&mut self) {
@@ -418,6 +474,56 @@ mod tests {
         }
     }
 
+    /// Native WinHTTP probe for machines with outbound HTTPS, including Office
+    /// interoperability verification. Offline test runs use the document-cache test.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a public HTTPS image and network access"]
+    fn approved_online_image_formula_downloads_and_draws_a_texture() {
+        let _env = crate::test_env::TestEnv::new("image-online");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let url = "https://www.python.org/static/apple-touch-icon-144x144-precomposed.png";
+        let spec = sheetcore::cell_images::resolve(
+            &app.wb,
+            0,
+            0,
+            0,
+            &format!("IMAGE(\"{url}\",\"Python\",0)"),
+        )
+        .unwrap();
+        assert!(spec.remote);
+        assert!(matches!(
+            app.image_links.request(app.doc_uid, url, &ctx),
+            Err("#BLOCKED!")
+        ));
+        app.enable_image_links();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        let asset = loop {
+            if let Some(a) = app.image_links.request(app.doc_uid, url, &ctx).unwrap() {
+                break a;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "image download did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert_eq!((asset.width, asset.height), (144, 144));
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            app.paint_cell_image(
+                spec.clone(),
+                Rect::from_min_size(Pos2::ZERO, Vec2::splat(160.0)),
+                &ctx.debug_painter(),
+                ctx,
+                Color32::WHITE,
+                true,
+            );
+        });
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Mesh(m) if m.texture_id != egui::TextureId::default())));
+    }
+
     #[test]
     fn wps_image_link_permission_failure_and_cache_are_document_scoped() {
         let _env = crate::test_env::TestEnv::new("wps-image-permissions");
@@ -483,8 +589,16 @@ mod tests {
                 .unwrap()
                 .contains("DISPIMG")
         );
+        let previously_saved = env.path("已保存过的图片.xlsx");
+        sheetcore::xlsx::save_atomic(&previously_saved, &app.wb).unwrap();
+        app.wb.path = Some(previously_saved.clone());
         app.do_undo(false);
         assert!(app.wb.sheets[0].get(0, 0).is_none());
+        sheetcore::xlsx::save_atomic(&previously_saved, &app.wb).unwrap();
+        let reopened = sheetcore::xlsx::load(&previously_saved).unwrap();
+        assert!(reopened.cell_images.is_empty());
+        assert!(!sheetcore::fixups::entries_of(&previously_saved).iter().any(|s|s.starts_with("xl/media/cellan_")));
+        assert!(app.wb.cell_images.is_empty() && app.wb.cell_image_catalog.is_empty());
         let undone = env.path("撤销后的空白表.xlsx");
         sheetcore::xlsx::save_atomic(&undone, &app.wb).unwrap();
         assert!(

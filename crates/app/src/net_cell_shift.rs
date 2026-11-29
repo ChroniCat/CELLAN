@@ -86,6 +86,7 @@ pub(super) struct ShiftJournal {
     coord_ack_seq: u64,
     used_room_tx: bool,
     used_conditional_paste: bool,
+    used_table_image_sync: bool,
     used_full_overlay_tx: bool,
     latest: HashMap<u32, CommittedShift>,
     acks: HashMap<u32, (u64, u64)>,
@@ -190,6 +191,7 @@ impl CellShiftHost {
         revision: usize,
         requires_full_overlay: bool,
         conditional_paste: bool,
+        table_image_sync: bool,
     ) -> Result<(), String> {
         let roster = lock_unpoison(&self.roster);
         if conn.is_some_and(|id| roster.peers.get(&site).is_none_or(|peer| peer.0 != id)) {
@@ -201,6 +203,9 @@ impl CellShiftHost {
             .any(|(site, (id, _, _))| roster.room_tx_members.get(site) != Some(id))
         {
             return Err("房间中有旧版本客户端，请所有成员升级后再执行该协作操作".into());
+        }
+        if table_image_sync && roster.peers.iter().any(|(site, (id, ..))| roster.table_image_sync_members.get(site) != Some(id)) {
+            return Err("房间中有旧版本客户端，请所有成员升级后再同步表格和单元格图片".into());
         }
         if conditional_paste
             && roster
@@ -607,6 +612,7 @@ impl CellShiftHost {
                 revision,
                 requires_full_overlay,
                 matches!(*patch, RoomTxPatch::ConditionalPaste(_)),
+                patch.needs_table_image_sync(),
             )?;
             self.check_room_tx_locks(site, phase, &patch)?;
             let journal = lock_unpoison(&self.transactions);
@@ -646,6 +652,7 @@ impl CellShiftHost {
             revision,
             canonical_requires_full_overlay,
             matches!(*canonical, RoomTxPatch::ConditionalPaste(_)),
+            canonical.needs_table_image_sync(),
         )?;
         self.check_room_tx_locks(site, phase, &canonical)?;
         let mut wm = lock_unpoison(&self.wm);
@@ -762,6 +769,7 @@ impl CellShiftHost {
             .insert((site, id), (canonical_digest, (phase, first_ts, seq)));
         journal.seq = seq;
         journal.used_room_tx = true;
+        journal.used_table_image_sync |= canonical.needs_table_image_sync();
         journal.used_conditional_paste |= matches!(*canonical, RoomTxPatch::ConditionalPaste(_));
         if canonical_requires_full_overlay {
             journal.used_full_overlay_tx = true;
@@ -814,11 +822,15 @@ impl CellShiftHost {
         room_tx_capable: bool,
         full_tx_overlay_capable: bool,
         conditional_paste: bool,
+        table_image_sync: bool,
         overlay_unicode_labels: bool,
     ) -> Result<(MutexGuard<'a, ()>, ShiftIntro), String> {
         for _ in 0..4 {
             let (seq, coord_ack_seq, used_room_tx, used_full_overlay_tx, receipt) = {
                 let j = lock_unpoison(&self.transactions);
+                if j.used_table_image_sync && !table_image_sync {
+                    return Err("房间已使用表格或单元格图片同步，请升级客户端后加入".into());
+                }
                 if j.used_conditional_paste && !(conditional_paste && room_tx_capable && capable && full_tx_overlay_capable) {
                     return Err("该房间已使用协作条件格式粘贴，请升级客户端后加入".into());
                 }
@@ -866,6 +878,9 @@ impl CellShiftHost {
                 let seed = lock_unpoison(&self.seed);
                 let mut intro = ShiftIntro::default();
                 if let Some((seed_wm, overlay)) = seed.as_ref() {
+                    if !table_image_sync && overlay.has_cell_images() {
+                        return Err("此工作簿含单元格图片，请升级客户端后加入".into());
+                    }
                     if !supports_current_overlay {
                         overlay.check_legacy_v190_compatibility()?;
                     }
@@ -888,6 +903,9 @@ impl CellShiftHost {
                 .map_err(|_| "无法取得宿主元数据快照，请重试".to_string())?;
             order = lock_unpoison(&self.order);
             if lock_unpoison(&self.wm).seq == wm {
+                if !table_image_sync && overlay.has_cell_images() {
+                    return Err("此工作簿含单元格图片，请升级客户端后加入".into());
+                }
                 if !supports_current_overlay {
                     overlay.check_legacy_v190_compatibility()?;
                 }
@@ -1068,6 +1086,9 @@ impl Net {
         }
         if matches!(*patch, RoomTxPatch::ConditionalPaste(_)) && !self.supports_conditional_paste() {
             return Err("协作宿主版本较旧，请升级后再粘贴条件格式".into());
+        }
+        if patch.needs_table_image_sync() && !self.table_image_sync_cap.load(Ordering::Acquire) {
+            return Err("协作宿主版本较旧，请升级后再同步表格和单元格图片".into());
         }
         fingerprint_room_tx(&patch)?;
         if self.pending_structure.swap(true, Ordering::AcqRel) {

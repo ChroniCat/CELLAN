@@ -268,14 +268,29 @@ pub fn load_pivots_from_zip<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     wb: &Workbook,
 ) -> Vec<PivotTableModel> {
+    load_all_from_zip(zip, wb).0
+}
+
+#[path = "pivot_external.rs"]
+pub mod external;
+
+pub(crate) fn load_all_from_zip<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    wb: &Workbook,
+) -> (Vec<PivotTableModel>, Vec<external::ExternalPivot>) {
     let mut out = Vec::new();
+    let mut external_pivots = Vec::new();
     let Some(wb_xml) = read_zip_part(zip, "xl/workbook.xml") else {
-        return out;
+        return (out, external_pivots);
     };
     let Some(wb_rels_xml) = read_zip_part(zip, "xl/_rels/workbook.xml.rels") else {
-        return out;
+        return (out, external_pivots);
     };
     let wb_rels = parse_rels(&wb_rels_xml, "xl/workbook.xml");
+    let connections = wb_rels.iter().find(|(_, kind, _)| kind.ends_with("/connections"))
+        .and_then(|(_, _, part)| read_zip_part(zip, part))
+        .map(|bytes| external::connections(&bytes)).unwrap_or_default();
+    let mut external_caches = HashMap::new();
     let rid_to_target: HashMap<String, String> = wb_rels
         .iter()
         .map(|(id, _, target)| (id.clone(), target.clone()))
@@ -283,6 +298,7 @@ pub fn load_pivots_from_zip<R: Read + Seek>(
 
     // 1. 解析 workbook.xml 的 sheet 顺序 -> worksheet part 路径 & cacheId -> cache part 路径
     let mut sheet_parts: Vec<(String, String)> = Vec::new();
+    let mut external_sheet_ids=HashMap::new();
     let mut cache_parts: HashMap<u32, String> = HashMap::new();
     {
         let mut reader = Reader::from_reader(wb_xml.as_slice());
@@ -293,6 +309,7 @@ pub fn load_pivots_from_zip<R: Read + Seek>(
                         if let (Some(name), Some(rid)) = (attr(&e, "name"), rel_id_attr(&e))
                             && let Some(target) = rid_to_target.get(&rid)
                         {
+                            if let Some(tab_id)=attr(&e,"sheetId") {external_sheet_ids.insert(tab_id,name.clone());}
                             sheet_parts.push((name, target.clone()));
                         }
                     }
@@ -356,11 +373,23 @@ pub fn load_pivots_from_zip<R: Read + Seek>(
             ) {
                 model.imported_cache=cache_part_opt;
                 out.push(model);
+            } else if let Some((name, rect, cache_id)) = external::location(&pt_xml)
+                && let Some(part) = cache_part_opt.as_ref().or_else(|| cache_parts.get(&cache_id))
+            {
+                let cache = external_caches.entry(part.clone()).or_insert_with(||
+                    read_zip_part(zip, part).and_then(|bytes| external::cache(&bytes, &connections))
+                        .map(std::sync::Arc::new));
+                if let Some(cache) = cache {
+                    external_pivots.push(external::ExternalPivot {
+                        sheet_id: wb.sheets[target_sheet_idx].identity(), lookup:std::sync::Arc::new(external::lookup::layout(&pt_xml).unwrap_or_default()), controls:Vec::new(), name, part: pt_part, original_rect: rect, rect, cache: cache.clone(),
+                    });
+                }
             }
         }
     }
+    external::load_controls(zip,wb,&external_sheet_ids,&wb_rels,&mut external_pivots);
     controls::load(zip, wb, &sheet_parts, &wb_rels, &mut out);
-    out
+    (out, external_pivots)
 }
 
 #[path = "pivot_controls.rs"]

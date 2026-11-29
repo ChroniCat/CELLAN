@@ -16,8 +16,9 @@ const OFFICE_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/
 const WPS: &str = "http://www.wps.cn/officeDocument/2017/etCustomData";
 const SIZE_LIMIT: u64 = 64 * 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CellImage {
+    #[serde(with = "image_bytes")]
     pub data: Arc<Vec<u8>>,
     pub ext: String,
     pub alt: String,
@@ -25,6 +26,45 @@ pub struct CellImage {
     pub height: u32,
 }
 pub type Assets = BTreeMap<String, CellImage>;
+
+mod image_bytes {
+    use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(
+        value: &Arc<Vec<u8>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(value.as_slice()))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Arc<Vec<u8>>, D::Error> {
+        let text = std::borrow::Cow::<'de, str>::deserialize(de)?;
+        if text.len() > (SIZE_LIMIT as usize).div_ceil(3) * 4 {
+            return Err(D::Error::custom("image exceeds workbook asset limit"));
+        }
+        let bytes = STANDARD.decode(text.as_bytes()).map_err(D::Error::custom)?;
+        if bytes.len() as u64 > SIZE_LIMIT {
+            return Err(D::Error::custom("image exceeds workbook asset limit"));
+        }
+        Ok(Arc::new(bytes))
+    }
+}
+
+pub(crate) fn valid_asset(id: &str, asset: &CellImage) -> bool {
+    !id.is_empty()
+        && id.len() <= 32_767
+        && !id.chars().any(char::is_control)
+        && !asset.data.is_empty()
+        && asset.data.len() as u64 <= SIZE_LIMIT
+        && !asset.ext.is_empty()
+        && asset.ext.len() <= 16
+        && asset.ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        && asset.alt.len() <= crate::sync::MAX_COMPACT_TEXT_BYTES
+        && asset.width > 0
+        && asset.height > 0
+}
 
 fn xml<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, part: &str) -> Result<Option<String>> {
     match zip.by_name(part) {
@@ -136,41 +176,215 @@ fn append_xml(out: &mut String, fragment: &str) -> Result<()> {
     Ok(())
 }
 
-/// Keep assets available in memory for redo without writing photos from undone insertions.
-pub(crate) fn write_workbook(path: &Path, book: &Workbook) -> Result<()> {
-    if book.cell_images.is_empty() {
-        return Ok(());
+/// Collect literal IDs in native WPS and normalized formulas, including nested
+/// calls. False means that evaluation is needed to resolve a computed ID.
+pub(crate) fn referenced_ids(formula: &str, row: u32, col: u32, ids: &mut HashSet<String>) -> bool {
+    fn visit(node: &Node, ids: &mut HashSet<String>) -> bool {
+        match node {
+            Node::Func(name, args) if name.as_str().rsplit('.').next() == Some("DISPIMG") => {
+                match args.first() {
+                    Some(Node::Text(id)) => {
+                        ids.insert(id.to_string());
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            Node::Func(_, args) | Node::Union(args) => {
+                let mut complete = true;
+                for arg in args {
+                    complete &= visit(arg, ids);
+                }
+                complete
+            }
+            Node::Unary(_, n) | Node::Percent(n) | Node::Implicit(n) => visit(n, ids),
+            Node::Binary(_, a, b) | Node::DynRange(a, b) | Node::Intersect(a, b) => {
+                visit(a, ids) & visit(b, ids)
+            }
+            _ => true,
+        }
     }
-    let mut used = Assets::new();
-    for sheet in &book.sheets {
+    if !formula
+        .as_bytes()
+        .windows(7)
+        .any(|s| s.eq_ignore_ascii_case(b"DISPIMG"))
+    {
+        return true;
+    }
+    crate::formula::compile_at(formula.trim_start_matches('='), row, col)
+        .is_ok_and(|n| visit(&n, ids))
+}
+
+/// Embedded image IDs referenced by this workbook's formulas. A split export
+/// uses these IDs to copy only the photos belonging to its output sheets.
+pub fn formula_image_ids(book: &Workbook) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    let mut calc = None;
+    for (si, sheet) in book.sheets.iter().enumerate() {
         for (loc, cell) in sheet.formula_cells() {
-            let Some(formula) = cell.formula.as_deref() else {
-                continue;
-            };
-            if !formula.to_ascii_uppercase().contains("DISPIMG") {
-                continue;
-            }
-            // A dynamic identifier (or a nested call) can refer to any package image.
-            let Ok(node) =
-                crate::formula::compile_at(formula.trim_start_matches('='), loc.row, loc.col)
-            else {
-                return write(path, &book.cell_images);
-            };
-            let Node::Func(name, args) = node.as_ref() else {
-                return write(path, &book.cell_images);
-            };
-            if !name.to_ascii_uppercase().ends_with("DISPIMG") {
-                return write(path, &book.cell_images);
-            }
-            let Some(Node::Text(id)) = args.first() else {
-                return write(path, &book.cell_images);
-            };
-            if let Some(asset) = book.cell_images.get(id.as_ref()) {
-                used.insert(id.to_string(), asset.clone());
+            if let Some(formula) = cell.formula.as_deref()
+                && !referenced_ids(formula, loc.row, loc.col, &mut ids)
+            {
+                calc.get_or_insert_with(|| Calc::new(book))
+                    .collect_image_ids(si, loc.row, loc.col, &mut ids);
             }
         }
     }
-    write(path, &used)
+    ids
+}
+
+pub(crate) fn used_assets(book: &Workbook) -> Assets {
+    if book
+        .cell_images
+        .keys()
+        .all(|id| book.cell_image_catalog.contains(id))
+    {
+        return book.cell_images.clone();
+    }
+    let mut ids = formula_image_ids(book);
+    ids.extend(book.cell_image_catalog.iter().cloned());
+    ids.into_iter()
+        .filter_map(|id| book.cell_images.get(&id).map(|asset| (id, asset.clone())))
+        .collect()
+}
+
+/// The receipt still owns its bytes for redo. A separate surviving formula may own the same image.
+pub(crate) fn undo_image_additions(book: &mut Workbook, introduced: impl Iterator<Item = String>) {
+    let ids: Vec<_> = introduced.collect();
+    if ids.is_empty() {
+        return;
+    }
+    let live = formula_image_ids(book);
+    for id in ids {
+        if !live.contains(&id) {
+            book.cell_image_catalog.remove(&id);
+            book.cell_images.remove(&id);
+            book.retired_cell_images.insert(id);
+        }
+    }
+}
+
+/// Save the workbook's gallery, including assets added through the core API
+/// before a formula selects them. Undo transfers private bytes to the receipt.
+pub(crate) fn write_workbook(path: &Path, book: &Workbook) -> Result<()> {
+    if book.retired_cell_images.is_empty() {
+        return write(path, &book.cell_images);
+    }
+    let mut assets = book.cell_images.clone();
+    assets.retain(|id, _| !book.retired_cell_images.contains(id));
+    write(path, &assets)?;
+    prune_retired(path, &book.retired_cell_images, &assets)
+}
+
+fn without_nodes(xml: &str, nodes: Vec<std::ops::Range<usize>>) -> String {
+    let mut result = xml.to_owned();
+    for range in nodes.into_iter().rev() {
+        result.replace_range(range, "");
+    }
+    result
+}
+
+fn output_xml<R: Read + Seek>(
+    path: &Path,
+    zip: &mut zip::ZipArchive<R>,
+    name: &str,
+) -> Result<Option<String>> {
+    if let Some(staged) = crate::patch::staged_at(path, name) {
+        return staged
+            .map(|bytes| {
+                ensure!(bytes.len() as u64 <= SIZE_LIMIT, "图片部件过大");
+                Ok(String::from_utf8(bytes)?)
+            })
+            .transpose();
+    }
+    xml(zip, name)
+}
+
+/// Remove a previously saved insertion only after its owning undo has removed it.
+/// Images can share a relationship or media part with surviving photos or drawings.
+fn prune_retired(
+    path: &Path,
+    retired: &std::collections::BTreeSet<String>,
+    active: &Assets,
+) -> Result<()> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+    let Some(index) = output_xml(path, &mut zip, PART)? else {
+        return Ok(());
+    };
+    let doc = roxmltree::Document::parse(&index)?;
+    let mut removed = Vec::new();
+    let mut links = HashSet::new();
+    for picture in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "cellImage")
+    {
+        let Some(id) = named(picture, "cNvPr").and_then(|n| n.attribute("name")) else {
+            continue;
+        };
+        if retired.contains(id) && !active.contains_key(id) {
+            if let Some(link) =
+                named(picture, "blip").and_then(|n| n.attribute((OFFICE_REL, "embed")))
+            {
+                links.insert(link.to_owned());
+            }
+            removed.push(picture.range());
+        }
+    }
+    if removed.is_empty() {
+        return Ok(());
+    }
+    let index = without_nodes(&index, removed);
+    for n in roxmltree::Document::parse(&index)?.descendants() {
+        if let Some(link) = n.attribute((OFFICE_REL, "embed")) {
+            links.remove(link);
+        }
+    }
+    let relations = output_xml(path, &mut zip, RELS)?.context("缺少工作簿图片关系")?;
+    let mut removed = Vec::new();
+    let mut media = HashSet::new();
+    for rel in roxmltree::Document::parse(&relations)?
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
+    {
+        if rel.attribute("Id").is_some_and(|id| links.contains(id)) {
+            if let Some(target) = rel.attribute("Target") {
+                let part = crate::fixups::resolve_target(RELS, target);
+                if part.starts_with("xl/media/cellan_") {
+                    media.insert(part);
+                }
+            }
+            removed.push(rel.range());
+        }
+    }
+    let relations = without_nodes(&relations, removed);
+    let relation_parts: Vec<_> = crate::fixups::entries_of(path)
+        .into_iter()
+        .filter(|s| s.ends_with(".rels"))
+        .collect();
+    for part in relation_parts {
+        if media.is_empty() {
+            break;
+        }
+        let text = if part == RELS {
+            relations.clone()
+        } else {
+            output_xml(path, &mut zip, &part)?.unwrap_or_default()
+        };
+        for n in roxmltree::Document::parse(&text)?.descendants() {
+            if let Some(target) = n.attribute("Target") {
+                media.remove(&crate::fixups::resolve_target(&part, target));
+            }
+        }
+    }
+    drop(zip);
+    crate::patch::append_entries(
+        path,
+        &[
+            (PART.into(), index.into_bytes()),
+            (RELS.into(), relations.into_bytes()),
+        ],
+    )?;
+    crate::patch::remove_entries(path, &media.into_iter().collect::<Vec<_>>())
 }
 
 fn write(path: &Path, assets: &Assets) -> Result<()> {
@@ -179,7 +393,7 @@ fn write(path: &Path, assets: &Assets) -> Result<()> {
         return Ok(());
     }
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
-    let index = xml(&mut zip, PART)?
+    let index = output_xml(path,&mut zip, PART)?
         .unwrap_or_else(|| format!(r#"<etc:cellImages xmlns:etc="{WPS}"></etc:cellImages>"#));
     let doc = roxmltree::Document::parse(&index)?;
     let ids: HashSet<_> = doc
@@ -194,9 +408,9 @@ fn write(path: &Path, assets: &Assets) -> Result<()> {
         return Ok(());
     }
     let mut pictures = index.clone();
-    let mut rels=xml(&mut zip,RELS)?.unwrap_or_else(||r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.into());
-    let mut types = xml(&mut zip, "[Content_Types].xml")?.context("缺少内容类型")?;
-    let mut wb_rels = xml(&mut zip, "xl/_rels/workbook.xml.rels")?.context("缺少工作簿关系")?;
+    let mut rels=output_xml(path,&mut zip,RELS)?.unwrap_or_else(||r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.into());
+    let mut types = output_xml(path,&mut zip, "[Content_Types].xml")?.context("缺少内容类型")?;
+    let mut wb_rels = output_xml(path,&mut zip, "xl/_rels/workbook.xml.rels")?.context("缺少工作簿关系")?;
     let mut entries = vec![];
     let mut media_names: HashSet<String> = zip.file_names().map(str::to_owned).collect();
     let mut number = 1usize;

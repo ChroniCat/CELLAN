@@ -3787,3 +3787,209 @@ fn conditional_paste_room_host_enforces_rich_format_permission_on_unlocked_cell(
     assert!(host.wb.sheet(0).rich.is_empty());
     assert!(guest.wb.sheet(0).rich.is_empty());
 }
+
+#[test]
+fn room_table_growth_and_cell_images_converge_on_live_peers_undo_and_late_join() {
+    use sheetcore::{Cell, Value, cell_images::CellImage, table::Table};
+    let env = crate::test_env::TestEnv::new("room-table-cell-image");
+    let baseline = |wb: &mut sheetcore::Workbook| {
+        let sh = wb.sheet_mut(0);
+        let mut t = Table::default();
+        t.name = "Amounts".into();
+        t.display = t.name.clone();
+        t.header_row = true;
+        t.range = (3, 0, 4, 1);
+        t.columns = vec!["Qty".into(), "Total".into()];
+        t.column_ids = vec![3,1];
+        t.calculated_columns.insert("Total".into(), "A5*2".into());
+        sh.tables.push(t);
+        sh.set(
+            3,
+            0,
+            Cell {
+                formula: None,
+                value: Value::Text("Qty".into()),
+            },
+        );
+        sh.set(
+            3,
+            1,
+            Cell {
+                formula: None,
+                value: Value::Text("Total".into()),
+            },
+        );
+    };
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, baseline);
+    guest.sel = (5, 0);
+    guest.sel_end = guest.sel;
+    guest.begin_edit(Some("11".into()));
+    assert!(guest.commit_edit(None), "{}", guest.status);
+    let grown = |app: &SheetApp| {
+        app.wb.sheet(0).tables[0].range.2 == 5 && app.wb.sheet(0).value(5, 1) == Value::Number(22.0)
+    };
+    until(&mut host, &mut guest, |h, g| grown(h) && grown(g));
+    assert!(
+        guest.host_receipt_covers_workbook(),
+        "host acknowledged the table and its formulas"
+    );
+    guest.wb.sheet_mut(0).tables[0]
+        .style_name
+        .push_str("local change");
+    assert!(
+        !guest.host_receipt_covers_workbook(),
+        "a local table edit is outside the receipt"
+    );
+    guest.wb.sheet_mut(0).tables[0].style_name = host.wb.sheet(0).tables[0].style_name.clone();
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    until(&mut host, &mut guest, |h, g| {
+        [h, g].iter().all(|a| {
+            a.wb.sheet(0).tables[0].range.2 == 4 && a.wb.sheet(0).value(5, 1) == Value::Empty
+        })
+    });
+    assert!(guest.apply_undo(true), "{}", guest.status);
+    until(&mut host, &mut guest, |h, g| grown(h) && grown(g));
+
+    guest.sel = (3, 2);
+    guest.sel_end = guest.sel;
+    guest.begin_edit(Some("Margin".into()));
+    assert!(guest.commit_edit(None), "{}", guest.status);
+    until(&mut host, &mut guest, |h,g| [h,g].iter().all(|a| a.wb.sheet(0).tables[0].column_ids == [3,1,2]));
+    let asset = {
+        let mut data = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(3, 2, image::Rgba([88, 26, 203, 255]))
+            .write_to(&mut data, image::ImageFormat::Png)
+            .unwrap();
+        CellImage {
+            data: std::sync::Arc::new(data.into_inner()),
+            width: 3,
+            height: 2,
+            ext: "png".into(),
+            alt: "商品".into(),
+        }
+    };
+    guest.sel = (8, 1);
+    guest.sel_end = guest.sel;
+    guest.insert_cell_image(asset.clone()).unwrap();
+    let has_image = |app: &SheetApp| {
+        app.wb
+            .sheet(0)
+            .formula_of(8, 1)
+            .is_some_and(|f| f.contains("DISPIMG"))
+            && app.wb.cell_images.values().any(|a| a == &asset)
+    };
+    until(&mut host, &mut guest, |h, g| has_image(h) && has_image(g));
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    until(&mut host, &mut guest, |h, g| {
+        [h, g]
+            .iter()
+            .all(|a| a.wb.sheet(0).formula_of(8, 1).is_none())
+    });
+    assert!(guest.apply_undo(true), "{}", guest.status);
+    until(&mut host, &mut guest, |h, g| has_image(h) && has_image(g));
+    let mut late = late_join(&env, &guest, |_| {});
+    until(&mut host, &mut late, |_, l| {
+        l.joined_doc && grown(l) && has_image(l)
+    });
+    let saved = env.path("guest-copy.xlsx");
+    sheetcore::xlsx::save_atomic(&saved, &late.wb).unwrap();
+    let reopened = sheetcore::xlsx::load(&saved).unwrap();
+    assert_eq!(reopened.sheet(0).tables[0].range, (3, 0, 5, 2));
+    assert_eq!(reopened.sheet(0).tables[0].column_ids, [3,1,2]);
+    assert_eq!(reopened.cell_images.values().next(), Some(&asset));
+}
+
+
+#[test]
+fn room_image_catalog_converges_when_selector_changes_after_late_join() {
+    use sheetcore::{Value, cell_images::CellImage};
+    let env = crate::test_env::TestEnv::new("room-image-catalog-selector");
+    let baseline = |wb: &mut sheetcore::Workbook| {
+        for (id, color) in [("ID_first", 40), ("ID_second", 80)] {
+            let mut data = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([color, 0, 0, 255]))
+                .write_to(&mut data, image::ImageFormat::Png)
+                .unwrap();
+            wb.cell_images.insert(
+                id.into(),
+                CellImage {
+                    data: std::sync::Arc::new(data.into_inner()),
+                    width: 2,
+                    height: 2,
+                    ext: "png".into(),
+                    alt: id.into(),
+                },
+            );
+            wb.cell_image_catalog.insert(id.into());
+        }
+    };
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, baseline);
+    let formula = "=DISPIMG(IF(D7,B7,C7),1)";
+    for (col, input) in [(1, "ID_first"), (2, "ID_second"), (3, "1"), (4, formula)] {
+        host.sel = (6, col);
+        host.sel_end = host.sel;
+        host.begin_edit(Some(input.into()));
+        assert!(host.commit_edit(None), "{}", host.status);
+    }
+    let selected = |app: &SheetApp, id: &str| {
+        let sh = app.wb.sheet(0);
+        sh.formula_of(6, 4).is_some_and(|f| {
+            sheetcore::cell_images::resolve(&app.wb, 0, 6, 4, f).is_some_and(|s| {
+                s.source == id
+                    && app
+                        .wb
+                        .cell_images
+                        .get(&s.source)
+                        .is_some_and(|a| a.alt == id)
+            })
+        })
+    };
+    until(&mut host, &mut guest, |h, g| {
+        selected(h, "ID_first") && selected(g, "ID_first")
+    });
+    let mut late = late_join(&env, &guest, |_| {});
+    until(&mut host, &mut late, |_, l| {
+        l.joined_doc && selected(l, "ID_first")
+    });
+    assert!(late.wb.cell_image_catalog.contains("ID_second"));
+    guest.sel = (6, 3);
+    guest.sel_end = guest.sel;
+    guest.begin_edit(Some("0".into()));
+    assert!(guest.commit_edit(None), "{}", guest.status);
+    until(&mut host, &mut guest, |h, g| {
+        selected(h, "ID_second") && selected(g, "ID_second")
+    });
+    until(&mut host, &mut late, |_, l| selected(l, "ID_second"));
+    assert_eq!(late.wb.sheet(0).value(6, 3), Value::Number(0.0));
+}
+
+
+#[test]
+fn room_image_redo_after_local_undo_sends_only_on_explicit_redo() {
+    use sheetcore::{cell_images::CellImage, sync::{Cursor, Peer}};
+    let env = crate::test_env::TestEnv::new("image-redo-after-room-creation");
+    let mut host = SheetApp::new_with_context(&eframe::egui::Context::default(),None);
+    let mut guest = SheetApp::new_with_context(&eframe::egui::Context::default(),None);
+    host.wb.path=Some(env.path("host.xlsx"));
+    guest.wb.path=Some(env.path("guest.xlsx"));
+    let mut data=std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(2,2,image::Rgba([63,20,100,255])).write_to(&mut data,image::ImageFormat::Png).unwrap();
+    host.insert_cell_image(CellImage{data: std::sync::Arc::new(data.into_inner()),width:2,height:2,ext:"png".into(),alt:"前期".into()}).unwrap();
+    assert!(host.apply_undo(false));
+    assert!(host.wb.cell_images.is_empty());
+    let (net,port)=crate::net::host_for_test(1,"Host","doc","sort");
+    let mut peer=Peer::new(1);
+    peer.seed_workbook(&host.wb);
+    net.seed_snapshot(&peer,&host.wb,Cursor {site:1,name:"Host".into(),color:1,sheet:0,row:0,col:0,end_row:None,end_col:None});
+    host.net=Some(net); host.peer=Some(peer); host.undo.begin_host_history(1);
+    guest.net=Some(crate::net::join(2,"Guest".into(),"doc".into(),&format!("127.0.0.1:{port}"),"sort".into()).unwrap());
+    guest.peer=Some(Peer::new(2)); guest.undo.set_site(2);
+    until(&mut host,&mut guest,|_,g|g.joined_doc && !g.in_snapshot);
+    assert!(guest.wb.cell_images.is_empty());
+    assert!(host.apply_undo(true),"{}",host.status);
+    until(&mut host,&mut guest,|h,g| h.wb.cell_image_catalog.len()==1 && g.wb.cell_image_catalog==h.wb.cell_image_catalog);
+    assert!(host.apply_undo(false),"{}",host.status);
+    until(&mut host,&mut guest,|h,g|h.wb.cell_images.is_empty() && g.wb.cell_images.is_empty());
+    assert!(host.apply_undo(true),"{}",host.status);
+    until(&mut host,&mut guest,|h,g|h.wb.cell_image_catalog.len()==1 && h.wb.cell_images==g.wb.cell_images);
+}

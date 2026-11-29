@@ -557,6 +557,10 @@ fn export_sheets(
             book.styles = styles.clone();
             book.date_system = date;
             book.sheets = vec![sh];
+            if !book.cell_images.is_empty() {
+                let ids = sheetcore::cell_images::formula_image_ids(&book);
+                book.cell_images.retain(|id, _| ids.contains(id));
+            }
             sheetcore::xlsx::save_atomic(&file, &book)?;
             written.push(file);
         }

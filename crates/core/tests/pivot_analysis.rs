@@ -297,3 +297,97 @@ fn editing_one_report_preserves_shared_pivot_cache_connections() {
     assert_eq!(back.pivots[0].imported_cache, back.pivots[1].imported_cache);
     assert!(back.pivots.iter().all(|p| p.options.slicers.len() == 2));
 }
+
+#[test]
+fn excel_eta_reduced_aggregations_round_trip_and_recalculate() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("eta.xlsx");
+    let mut wb = Workbook::new_blank();
+    for (r, group, axis, val) in [(0, "A", "Q1", 2.),(1,"A","Q1",3.),(2,"B","Q2",9.)] {
+        for (c,value) in [Value::Text(group.into()),Value::Text(axis.into()),Value::Number(val)].into_iter().enumerate() {
+            wb.sheet_mut(0).set(r,c as u32,Cell {value,formula:None});
+        }
+    }
+    let formula = "_xlfn.PIVOTBY(A1:A3,B1:B3,C1:C3,_xleta.SUM,0,0,,0)";
+    formula_cell(&mut wb,0,0,5,formula);
+    formula_cell(&mut wb,0,0,10,"=GROUPBY(A1:A3,C1:C3,SUM,0,0)");
+    formula::recalc_all(&mut wb);
+    assert_eq!(wb.sheet(0).value(1,6), Value::Number(5.));
+    assert_eq!(wb.sheet(0).value(0,11), Value::Number(5.));
+    xlsx::save_atomic(&path,&wb).unwrap();
+    let xml=String::from_utf8(xlsx::read_part(&path,"xl/worksheets/sheet1.xml").unwrap()).unwrap();
+    assert!(xml.contains("_xlfn.GROUPBY(A1:A3,C1:C3,_xleta.SUM,0,0)"),"{xml}");
+    assert!(xml.contains(formula), "{xml}");
+    let mut reopened=xlsx::load(&path).unwrap();
+    reopened.sheet_mut(0).set(0,2,Cell {value:Value::Number(17.),formula:None});
+    formula::recalc_all(&mut reopened);
+    assert_eq!(reopened.sheet(0).value(1,6), Value::Number(20.));
+    assert_eq!(reopened.sheet(0).value(0,11), Value::Number(20.));
+    assert_eq!(sheetcore::add_fn_prefixes("GROUPBY(A1:A2,B1:B2,HSTACK(SUM,MAX),0)"),
+        "_xlfn.GROUPBY(A1:A2,B1:B2,_xlfn.HSTACK(_xleta.SUM,_xleta.MAX),0)");
+}
+
+#[test]
+fn pivotby_auto_depth_only_subtotals_groups_with_distinct_children() {
+    let mut w=Workbook::new_blank();
+    for (r,(parent,child,metric,v)) in [("A",1.,"x",10.),("B",2.,"y",20.),("B",3.,"y",30.)].into_iter().enumerate() {
+        for (c,val) in [Value::Text(parent.into()),Value::Number(child),Value::Text(metric.into()),Value::Number(v)].into_iter().enumerate() {
+            w.sheet_mut(0).set(r as u32,c as u32,Cell {value:val,formula:None});
+        }
+    }
+    formula_cell(&mut w,0,0,6,"=PIVOTBY(A1:B3,C1:C3,D1:D3,SUM)");
+    formula::recalc_all(&mut w);
+    let sh=w.sheet(0);
+    assert_eq!(sh.value(0,6),Value::Text("".into()));
+    assert_eq!(sh.value(1,7),Value::Number(1.));
+    assert_eq!(sh.value(1,9),Value::Text("".into()));
+    assert_eq!(sh.value(2,7),Value::Number(2.));
+    assert_eq!(sh.value(4,10),Value::Number(50.));
+    assert_eq!(sh.value(5,10),Value::Number(60.));
+}
+
+#[test]
+fn excel_groupby_subtotals_leave_the_child_empty_and_hstack_names_its_reducers() {
+    let mut wb = Workbook::new_blank();
+    for (row, (region, product, amount)) in [
+        ("North", "A", 10.),
+        ("North", "B", 20.),
+        ("South", "A", 40.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (col, value) in [
+            Value::text(region),
+            Value::text(product),
+            Value::Number(amount),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            wb.sheet_mut(0).set(
+                row as u32,
+                col as u32,
+                Cell {
+                    value,
+                    formula: None,
+                },
+            );
+        }
+    }
+    formula_cell(&mut wb, 0, 0, 4, "=GROUPBY(A1:B3,C1:C3,SUM,,2)");
+    formula_cell(&mut wb, 0, 0, 9, "=GROUPBY(A1:A3,C1:C3,HSTACK(SUM,COUNT))");
+    formula::recalc_all(&mut wb);
+    let sheet = wb.sheet(0);
+    assert_eq!(sheet.value(2, 4).display(), "North");
+    assert_eq!(sheet.value(2, 5).display(), "");
+    assert_eq!(sheet.value(2, 6), Value::Number(30.));
+    assert_eq!(sheet.value(5, 4).display(), "总计");
+    assert_eq!(sheet.value(5, 5).display(), "");
+    assert_eq!(sheet.value(0, 9).display(), "");
+    assert_eq!(sheet.value(0, 10).display(), "SUM");
+    assert_eq!(sheet.value(0, 11).display(), "COUNT");
+    assert_eq!(sheet.value(1, 9).display(), "North");
+    assert_eq!(sheet.value(1, 10), Value::Number(30.));
+    assert_eq!(sheet.value(1, 11), Value::Number(2.));
+}

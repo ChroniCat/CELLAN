@@ -338,11 +338,29 @@ pub fn load(path: &Path) -> HashMap<String, Vec<Table>> {
     out
 }
 
+impl Table {
+    /// Keep every existing distinct positive ID, then allocate IDs for new columns.
+    pub fn stable_column_ids(&self) -> Vec<u32> {
+        let mut reserved = std::collections::HashSet::new();
+        let mut ids: Vec<_> = (0..self.columns.len()).map(|i| {
+            self.column_ids.get(i).copied().filter(|&id| id != 0 && reserved.insert(id)).unwrap_or(0)
+        }).collect();
+        let mut next = 1;
+        for id in ids.iter_mut().filter(|id| **id == 0) {
+            while reserved.contains(&next) { next += 1; }
+            *id = next;
+            next += 1;
+        }
+        ids
+    }
+}
+
 /// 生成 tableN.xml
 pub fn table_xml(t: &Table, id: u32) -> String {
     let mut cols = String::new();
+    let ids = t.stable_column_ids();
     for (i, name) in t.columns.iter().enumerate() {
-        let id = t.column_ids.get(i).copied().unwrap_or(i as u32 + 1);
+        let id = ids[i];
         if t.totals_row {
             let custom_fn = t.totals_fns.get(i).map(|s| s.as_str()).unwrap_or("");
             if i == 0 && (custom_fn.is_empty() || custom_fn == "none") {
@@ -908,14 +926,7 @@ pub fn rename_table_column(
         t.calculated_columns.insert(new.to_owned(), formula);
     }
     t.columns[idx] = new.to_string();
-    if t.column_ids.len() < t.columns.len() {
-        t.column_ids.resize(t.columns.len(), 0);
-        for (j, id) in t.column_ids.iter_mut().enumerate() {
-            if *id == 0 {
-                *id = j as u32 + 1;
-            }
-        }
-    }
+    t.column_ids = t.stable_column_ids();
     if let Some(hr) = header_row {
         let old_cell = wb.sheets[si].get(hr, header_col).map(|c| c.into_owned());
         let mut cell = old_cell.unwrap_or_default();

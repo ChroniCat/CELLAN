@@ -3,6 +3,8 @@ use crate::model::{Cell, DateSystem, Sheet, Value, Workbook};
 mod ods_formula;
 #[path = "xlsx_binary.rs"]
 mod binary;
+#[path = "xlsx_office.rs"]
+mod office;
 use anyhow::{Context, Result};
 use calamine::{open_workbook_auto, Data, Reader};
 use std::borrow::Cow;
@@ -379,6 +381,33 @@ pub fn load_diag_with_control(
     path: &Path,
     ctrl: Option<std::sync::Arc<LoadControl>>,
 ) -> Result<(Workbook, LoadDiag)> {
+    let (mut wb, mut diag) = load_rust(path, ctrl.clone())?;
+    if crate::office_compat::enabled() && crate::office_compat::format(path)==Some(56)
+        && !diag.has_fatal() && crate::xls_write::lossy_features(&wb).is_empty()
+        && let Err(e)=crate::office_compat::inspect(path) {
+        diag.push(None,"Workbook","原生部件未完整建模",e.to_string(),true);
+        wb.load_incomplete=true;
+        return Ok((wb,diag));
+    }
+    if crate::office_compat::enabled()
+        && crate::office_compat::format(path).is_some() {
+        match office::load(path,&wb,ctrl) {
+            Ok(result) => return Ok(result),
+            Err(e) if is_load_cancelled_err(&e) => return Err(e),
+            Err(e) => {
+                if diag.has_fatal() {
+                    if let Some(first)=diag.problems.first_mut(){first.detail.push_str(&format!(" 本机转换未完成：{e}"));}
+                } else if crate::office_compat::format(path)!=Some(56) || !crate::xls_write::lossy_features(&wb).is_empty() {
+                    diag.push(None,"","原生转换未完成",e.to_string(),true);
+                }
+                wb.load_incomplete=diag.has_fatal();
+            }
+        }
+    }
+    Ok((wb,diag))
+}
+
+fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workbook,LoadDiag)> {
     set_load_kind(LOAD_KIND_UNKNOWN);
     if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
         anyhow::bail!(LOAD_CANCELLED_ERR);
@@ -520,6 +549,7 @@ pub fn load_diag_with_control(
     };
 
     let mut defined_names = crate::patch::defined_names_xml(&workbook_xml);
+    let multi_select_names = crate::excel_multiselect::markers(&workbook_xml);
     let manual_hidden = crate::patch::manual_hidden_intervals_from_names(&defined_names);
     defined_names.retain(|(name, _, _)| name != crate::patch::MANUAL_HIDDEN_NAME);
     let has_source_names = defined_names.iter().any(|(n, _, _)| n.starts_with("_sc_src_"))
@@ -528,6 +558,8 @@ pub fn load_diag_with_control(
         crate::patch::calc_iteration_xml(&workbook_xml).unwrap_or((false, 100, 0.001));
     let mut wb = Workbook {
         cell_images: Default::default(),
+        cell_image_catalog: Default::default(),
+        retired_cell_images: Default::default(),
         load_incomplete: false,
         names: defined_names,
         // 数据源存在 `docProps/custom.xml` 或旧版 `_sc_src_*` 名称里，按需读出来重建
@@ -556,6 +588,7 @@ pub fn load_diag_with_control(
         pivots_pending: Vec::new(),
         pivots_pending2: Vec::new(),
         pivots: Vec::new(),
+        external_pivots: Vec::new(),
         pivots_removed_parts: Vec::new(),
         calc_manual: crate::patch::calc_manual_xml(&workbook_xml),
         // calcPr/@iterate / maxIterations / maxChange（缺省 = 关闭 / 100 / 0.001）
@@ -572,6 +605,7 @@ pub fn load_diag_with_control(
         encryption: None,
         source_encryption: None,
         xlsb_source: None,
+        office_source:None,
         protection: crate::protection::parse_workbook_tag(&workbook_xml),
         file_sharing: crate::file_sharing::FileSharing::parse(&workbook_xml),
         protection_dirty: false,
@@ -1139,9 +1173,12 @@ pub fn load_diag_with_control(
             sheets: wb.sheets.iter().map(|s| (s.identity, s.name.clone())).collect(),
         });
         if let Some(zip) = shared_zip.as_mut() {
-            wb.pivots = crate::pivot_parse::load_pivots_from_zip(zip, &wb);
+            (wb.pivots, wb.external_pivots) = crate::pivot_parse::load_all_from_zip(zip, &wb);
             match crate::cell_images::read(zip) {
-                Ok(assets) => wb.cell_images = assets,
+                Ok(assets) => {
+                    wb.cell_image_catalog = assets.keys().cloned().collect();
+                    wb.cell_images = assets;
+                },
                 Err(err) => diag.push(None, "xl/cellimages.xml", "单元格嵌入图片", format!("{err:#}"), true),
             }
             wb.audit = crate::audit::read_from_zip(zip);
@@ -1153,6 +1190,7 @@ pub fn load_diag_with_control(
             eprintln!("[load] 总计 {:.2}s", t_all_load.elapsed().as_secs_f64());
         }
     }
+    crate::excel_multiselect::restore(&mut wb, &multi_select_names);
     wb.load_incomplete = diag.has_fatal();
     // C11：合法但引擎尚未实现的引用组合，必须在打开时就给出可见诊断；
     // 重算会保留文件缓存，读入后不把已知结果覆盖成错误。
@@ -1275,6 +1313,7 @@ pub fn workbook_formula_count(wb: &Workbook) -> usize {
 pub fn formula_skeleton(wb: &Workbook) -> Workbook {
     let mut sk = Workbook::new_blank();
     sk.cell_images = wb.cell_images.clone();
+    sk.cell_image_catalog = wb.cell_image_catalog.clone();
     sk.calc_manual = wb.calc_manual;
     sk.calc_pending = wb.calc_pending;
     sk.calc_iterate = wb.calc_iterate;
@@ -1327,6 +1366,7 @@ pub struct SaveReceipt {
     sheets: std::collections::HashMap<u64, SavedSheet>,
     source_encryption: Option<crate::crypto::EncryptionSettings>,
     xlsb_source: Option<[u8;32]>,
+    office_source: Option<std::sync::Arc<crate::office_compat::Source>>,
     committed_charts: std::collections::HashMap<u64, (Vec<SavedChart>, Vec<(String, String)>)>,
     /// 本次落盘的防篡改审计日志快照（后台保存完成后回写至活动工作簿）
     pub committed_audit: Option<std::sync::Arc<crate::audit::AuditLog>>,
@@ -1377,6 +1417,7 @@ impl SaveReceipt {
     pub fn apply_to(&self, wb: &mut Workbook) {
         wb.source_encryption.clone_from(&self.source_encryption);
         wb.xlsb_source=self.xlsb_source;
+        wb.office_source.clone_from(&self.office_source);
         let mut any_charts_still_dirty = false;
         for sheet in &mut wb.sheets {
             if let Some(saved) = self.sheets.get(&sheet.identity) {
@@ -1638,6 +1679,7 @@ fn package_receipt(path: &Path, wb: &Workbook, write: CellWrite) -> Result<SaveR
         sheets,
         source_encryption: wb.encryption.clone(),
         xlsb_source:None,
+        office_source:None,
         committed_audit: if wb.audit.strip_on_save { None } else { wb.audit.log.clone() },
         cleared_audit: wb.audit.strip_on_save,
         committed_charts: wb.sheets.iter().filter(|s| s.charts_dirty || !s.deleted_charts.is_empty() || write.created_charts.keys().any(|(id, _)| *id == s.identity)).map(|sheet| {
@@ -2447,14 +2489,15 @@ fn save_atomic_model(path: &Path, wb: &mut Cow<'_, Workbook>) -> Result<SaveRece
     let mut trusted_sigs = (!is_xls && !is_xlsb && std::env::var("SC_CORRUPT_TMP").is_err())
         .then(|| collect_trusted_signatures(wb));
     let mut pending_decrypted_cache: Option<(String, Vec<u8>, Option<(u64, [u8; 32])>)> = None;
-    let receipt = if is_xlsb {
+    let provider = office::uses_provider(wb,path);
+    let receipt = if provider {
+        office::stage(&staged, wb)?
+    } else if is_xlsb {
         let digest=binary::native::stage(path,&staged,wb).context("此改动无法原样写回 XLSB，请另存为 XLSX 副本")?;
         SaveReceipt {xlsb_source:Some(digest), ..Default::default()}
     } else if is_xls {
-        crate::xls_write::write(&staged, wb).map(|_| SaveReceipt {
-            cleared_audit: true,
-            ..SaveReceipt::default()
-        })?
+        crate::xls_write::write_atomic_payload(&staged,wb)?;
+        office::simple_biff_receipt(&staged,wb)?
     } else {
         write_ooxml_with_cache(
             &staged,
@@ -2484,6 +2527,13 @@ fn save_atomic_model(path: &Path, wb: &mut Cow<'_, Workbook>) -> Result<SaveRece
                 path.display()
             ));
         }
+    } else if is_xls && !provider && wb.encryption.is_some(){
+        let plain=crate::crypto::decrypt(&staged,&wb.encryption.as_ref().unwrap().password)?;
+        let package=crate::cfb::Compound::open(plain)?;
+        let stream=package.stream_by_path("Workbook").context("加密 XLS 缺工作簿流")?;
+        crate::xls_read::read_stream(&stream)?;
+    } else if let Some(source)=receipt.office_source.as_ref() {
+        anyhow::ensure!(binary::native::digest(&staged)?==source.original_digest,"原生暂存文件校验失败");
     } else if is_xlsb {
         anyhow::ensure!(Some(binary::native::digest(&staged)?)==receipt.xlsb_source,"XLSB 暂存文件校验失败");
     } else if let Err(e) = verify_saved_package_against(&staged, verify_trusted) {
@@ -2528,13 +2578,19 @@ fn save_atomic_model(path: &Path, wb: &mut Cow<'_, Workbook>) -> Result<SaveRece
     #[cfg(windows)]
     set_win_file_attrs(&tmp, orig_attrs & !0x01); // rename 前恢复目标文件原有可见属性（去掉只读位）
 
-    if is_xlsb && Some(binary::native::digest(path)?)!=wb.xlsb_source {
+    if let Some(original)=&wb.office_source
+        && wb.path.as_deref().is_some_and(|base|same_file(base,path))
+        && !binary::native::digest(path).is_ok_and(|v|v==original.original_digest) {
+        let _=std::fs::remove_file(&tmp);
+        anyhow::bail!("原文件已被其他进程修改，请重新打开或另存副本");
+    }
+    if is_xlsb && !provider && binary::native::digest(path).ok()!=wb.xlsb_source {
         let _=std::fs::remove_file(&tmp);
         anyhow::bail!("原 XLSB 文件已被其他进程修改，请重新打开或另存副本");
     }
     // Recheck an in-place note edit after serializing: another editor may have
     // saved the comments while the private package was being built or verified.
-    if !is_xls && wb.source_encryption.is_none() && wb.sheets.iter().any(|s| s.notes_dirty)
+    if !provider && !is_xls && wb.source_encryption.is_none() && wb.sheets.iter().any(|s| s.notes_dirty)
         && wb.path.as_ref().is_some_and(|base| same_file(base, path))
     {
         if let Err(err) = delta::verify_note_sources(path, wb) {
@@ -2707,13 +2763,13 @@ fn keep_rescue_copy(rollback: &Path, name: &str) -> Option<std::path::PathBuf> {
 /// 保存：原文件带打开密码时，先写明文到临时文件，再加密回目标路径。
 pub fn save(path: &Path, wb: &Workbook) -> Result<()> {
     refuse_overwrite_of_source(wb, path)?;
-    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("xls") || ext.eq_ignore_ascii_case("xlsb")) {
+    if crate::office_compat::format(path).is_some() {
         return save_atomic(path, wb);
     }
     write_ooxml(path, &mut Cow::Borrowed(wb)).map(|_| ())
 }
 
-fn private_workbook_dir() -> Result<tempfile::TempDir> {
+pub(crate) fn private_workbook_dir() -> Result<tempfile::TempDir> {
     let base_tmp = std::env::temp_dir();
     let _ = std::fs::create_dir_all(&base_tmp);
     let mut builder = tempfile::Builder::new();
@@ -2724,13 +2780,16 @@ fn private_workbook_dir() -> Result<tempfile::TempDir> {
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
-    builder
+    let directory=builder
         .tempdir_in(&base_tmp)
         .or_else(|_| {
             let _ = std::fs::create_dir_all(&base_tmp);
             builder.tempdir()
         })
-        .context("无法创建本机工作簿临时目录")
+        .context("无法创建本机工作簿临时目录")?;
+    #[cfg(windows)]
+    crate::office_compat::restrict_scratch(directory.path())?;
+    Ok(directory)
 }
 
 /// 进程启动时清理上次异常退出/崩溃遗留在 `%TEMP%` 的 `cellan-workbook-*` 临时明文目录。
@@ -2975,7 +3034,7 @@ fn write_ooxml_with_cache(
         .as_ref()
         .or_else(|| wb.base_package.as_ref().map(|b| &b.path))
         .filter(|src| {
-            !wb.load_incomplete && src.is_file() && crate::crypto::needs_password(src)
+            wb.office_source.is_none() && !wb.load_incomplete && src.is_file() && crate::crypto::needs_password(src)
         });
     let base_override = if let Some(src) = encrypted_source {
         let credentials = wb.source_encryption.as_ref().or(wb.encryption.as_ref())
@@ -3051,11 +3110,13 @@ fn try_load_ooxml_from_memory(
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
+    if shared_zip.index_for_name("xl/workbook.bin").is_some() { return None; }
     let mut zip_has_vba = false;
     for name in shared_zip.file_names() {
         if name == "xl/vbaProject.bin" {
             zip_has_vba = true;
         } else if name == "docProps/custom.xml"
+            || name.eq_ignore_ascii_case("xl/cellimages.xml")
             || name.contains("worksheets/_rels/")
             || name.contains("externalLink")
             || name.contains("drawing")
@@ -3083,12 +3144,15 @@ fn try_load_ooxml_from_memory(
     set_load_kind(LOAD_KIND_OOXML);
     let mut diag = LoadDiag::default();
     let mut defined_names = crate::patch::defined_names_xml(&workbook_xml);
+    let multi_select_names = crate::excel_multiselect::markers(&workbook_xml);
     let manual_hidden = crate::patch::manual_hidden_intervals_from_names(&defined_names);
     defined_names.retain(|(name, _, _)| name != crate::patch::MANUAL_HIDDEN_NAME);
     let (calc_iterate, calc_max_iterations, calc_max_change) =
         crate::patch::calc_iteration_xml(&workbook_xml).unwrap_or((false, 100, 0.001));
     let mut wb = Workbook {
         cell_images: Default::default(),
+        cell_image_catalog: Default::default(),
+        retired_cell_images: Default::default(),
         load_incomplete: false,
         names: defined_names,
         sources: Vec::new(),
@@ -3108,6 +3172,7 @@ fn try_load_ooxml_from_memory(
         pivots_pending: Vec::new(),
         pivots_pending2: Vec::new(),
         pivots: Vec::new(),
+        external_pivots: Vec::new(),
         pivots_removed_parts: Vec::new(),
         calc_manual: crate::patch::calc_manual_xml(&workbook_xml),
         calc_iterate,
@@ -3123,6 +3188,7 @@ fn try_load_ooxml_from_memory(
         encryption: None,
         source_encryption: None,
         xlsb_source: None,
+        office_source:None,
         protection: crate::protection::parse_workbook_tag(&workbook_xml),
         file_sharing: crate::file_sharing::FileSharing::parse(&workbook_xml),
         protection_dirty: false,
@@ -3368,11 +3434,12 @@ fn try_load_ooxml_from_memory(
         definitions: pivot_definitions_with_zip(Some(&mut shared_zip), path),
         sheets: wb.sheets.iter().map(|s| (s.identity, s.name.clone())).collect(),
     });
-    wb.pivots = crate::pivot_parse::load_pivots_from_zip(&mut shared_zip, &wb);
+    (wb.pivots, wb.external_pivots) = crate::pivot_parse::load_all_from_zip(&mut shared_zip, &wb);
     wb.audit = crate::audit::read_from_zip(&mut shared_zip);
     if let Some(log) = wb.audit.log.as_ref().cloned() {
         log.bind_workbook_sheets(&mut wb);
     }
+    crate::excel_multiselect::restore(&mut wb, &multi_select_names);
     wb.load_incomplete = diag.has_fatal();
     for sheet in &wb.sheets {
         for (cref, cell) in sheet.formula_cells() {
@@ -3411,6 +3478,9 @@ pub fn load_with_password_diag_with_control(
     if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
         anyhow::bail!(LOAD_CANCELLED_ERR);
     }
+    let native_digest=if crate::office_compat::enabled() && crate::office_compat::format(path).is_some() {
+        Some(binary::native::digest(path)?)
+    }else{None};
     let (plain, len, fp) = crate::crypto::decrypt_with_fingerprint(path, password)?;
     if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
         anyhow::bail!(LOAD_CANCELLED_ERR);
@@ -3426,10 +3496,23 @@ pub fn load_with_password_diag_with_control(
         return Ok((wb, diag));
     }
     let scratch = private_workbook_dir()?;
-    let tmp = scratch.path().join(if plain.starts_with(&[0xD0,0xCF,0x11,0xE0]) { "source.xls" } else { "source.xlsx" });
+    let tmp = if crate::office_compat::format(path).is_some() {
+        scratch.path().join("source").with_extension(path.extension().unwrap_or_default())
+    } else {scratch.path().join(if plain.starts_with(&[0xD0,0xCF,0x11,0xE0]) {"source.xls"} else {"source.xlsx"})};
     std::fs::write(&tmp, &plain).with_context(|| "写入解密临时文件失败")?;
     decrypted_cache_put_with_meta(path, password, plain, Some((len, fp)));
-    let (mut wb, diag) = load_diag_with_control(&tmp, ctrl)?;
+    let (mut wb, mut diag) = load_diag_with_control(&tmp, ctrl)?;
+    if let Some(src)=wb.office_source.as_mut().and_then(std::sync::Arc::get_mut) {
+        let digest=binary::native::digest(path)?;
+        anyhow::ensure!(Some(digest)==native_digest,"打开期间来源已变化，请重新打开");
+        src.original_digest=digest;
+        if crate::office_compat::format(path)==Some(56) {
+            src.password_mode=crate::crypto::biff::password_mode(path)?;
+            if let Some(message)=crate::xls_write::legacy_encryption_upgrade(&wb) {
+                diag.push(None,"Workbook","打开密码兼容提示",message.to_owned(),false);
+            }
+        }
+    }
     wb.path = Some(path.to_path_buf());
     wb.decrypted = None;
     wb.encryption = Some(crate::crypto::EncryptionSettings::new(password));
@@ -3502,6 +3585,15 @@ macro_rules! must_save {
 
 /// The workbook writers can produce OOXML and BIFF8. Other readable formats
 /// must keep their original bytes and be exported to a supported target.
+pub(crate) fn will_use_native_xls(wb:&Workbook)->bool {office::uses_provider(wb,Path::new("workbook.xls"))}
+pub fn can_save_document_to(wb:&Workbook,path:&Path)->bool{
+    can_save_to(path) || (wb.xlsb_source.is_some() && wb.path.as_ref().is_some_and(|p|same_file(p,path)))
+        || office::uses_provider(wb,path)
+}
+pub fn can_save_compat_diagnostics(wb:&Workbook,d:&LoadDiag)->bool{
+    wb.office_source.is_some() && !d.has_fatal() ||
+        wb.xlsb_source.is_some() && d.problems.iter().all(|p|p.what=="XLSB 兼容导入")
+}
 pub fn can_save_to(path: &Path) -> bool {
     path.extension().is_some_and(|ext| {
         ["xlsx", "xlsm", "xls"].iter().any(|format| ext.eq_ignore_ascii_case(format))
@@ -3515,6 +3607,13 @@ fn refuse_overwrite_of_source(wb: &Workbook, target: &Path) -> Result<()> {
     if wb.file_sharing.as_ref().is_some_and(|f| f.requires_password())
         && wb.path.as_deref().is_some_and(|source| same_file(source,target)) {
         anyhow::bail!("原文件设置了修改密码。请输入修改密码或将改动另存到其他文件");
+    }
+    if office::uses_provider(wb,target) {
+        if let Some(source)=wb.office_source.as_ref()
+            && wb.path.as_deref().is_some_and(|p|same_file(p,target)) {
+            anyhow::ensure!(binary::native::digest(target)?==source.original_digest,"原文件已被其他进程修改，请重新打开或另存副本");
+        }
+        return crate::office_compat::check_model(wb)
     }
     if target.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("xlsb")){
         anyhow::ensure!(wb.xlsb_source.is_some() && wb.path.as_ref().is_some_and(|p|same_file(p,target)),
@@ -3793,6 +3892,7 @@ fn save_plain_at(
     let original_base = match base_override
         .filter(|p| p.exists() && usable_base)
         .map(|p| p.to_path_buf())
+        .or_else(|| wb.office_source.as_ref().map(|s|s.normalized.clone()).filter(|p|p.exists() && usable_base))
         .or_else(|| wb.decrypted.as_ref().filter(|p| p.exists() && usable_base).cloned())
         .or_else(|| wb.path.as_ref().filter(|p| p.exists() && !wb.load_incomplete).cloned())
         .or_else(|| {
@@ -3855,6 +3955,7 @@ fn save_plain_at(
     // 快路径 1：全新工作簿且无需任何后置元数据补丁 → 单遍原生纯流式直接落盘！
     if fresh_base && fresh::can_write_direct(wb, wants_macro) {
         let fresh_res = fresh::write_direct(path, wb)?;
+        crate::excel_multiselect::sync(path, wb)?;
         crate::cell_images::write_workbook(path, wb)?;
         crate::audit::sync_package_audit(path, wb)?;
         if prof {
@@ -4028,6 +4129,9 @@ fn save_plain_at(
     crate::patch::commit_stage(path).context("保存第一阶段补丁落盘失败")?;
 
     // 透视表缓存里的源区域
+    if !wb.external_pivots.is_empty() {
+        must_save!("external-pivot-location", crate::pivot_parse::external::write_locations(path, wb));
+    }
     if !wb.pivot_shifts.is_empty() {
         must_save!("pivot-shifts", crate::patch::shift_pivot_caches(path, &wb.pivot_shifts));
     }
@@ -4456,6 +4560,7 @@ fn save_plain_at(
             must_save!("chart-anchor", crate::chart_write::write_chart_layout(path,drawing,&original,&wanted));
         }
     }
+    crate::excel_multiselect::sync(path, wb)?;
     crate::cell_images::write_workbook(path, wb)?;
     crate::audit::sync_package_audit(path, wb)?;
     Ok(CellWrite {

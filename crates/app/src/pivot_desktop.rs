@@ -1,0 +1,682 @@
+use super::{SheetApp, egui};
+use sheetcore::model::Workbook;
+use sheetcore::pivot_parse::external::{ExternalPivot, SourceKind};
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Operation {
+    #[default]
+    Refresh,
+    Layout,
+    Drill,
+    Slicer,
+    Timeline,
+    Chart,
+    Filter,
+}
+impl Operation {
+    fn caption(self) -> &'static str {
+        match self {
+            Self::Refresh => "刷新透视表",
+            Self::Layout => "调整字段位置",
+            Self::Drill => "下钻所选数值",
+            Self::Slicer => "创建切片器",
+            Self::Timeline => "创建时间线",
+            Self::Chart => "创建透视图",
+            Self::Filter => "使用现有切片器或时间线",
+        }
+    }
+    fn needs_field(self) -> bool {
+        matches!(self, Self::Layout | Self::Slicer | Self::Timeline)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DesktopState {
+    op: Operation,
+    field: String,
+    orientation: i32,
+    table: Option<(u64, String)>,
+    pending: Option<Receiver<Result<DesktopResult, String>>>,
+    preview: Option<(u64, u64)>,
+    control: String,
+    members: Vec<String>,
+    start: String,
+    end: String,
+}
+
+struct DesktopResult {
+    workbook: Workbook,
+    origin: (u64, u64),
+    sheet: String,
+    cell: (u32, u32),
+}
+
+impl SheetApp {
+    pub(crate) fn external_pivot_at(&self, cell: (u32, u32)) -> Option<&ExternalPivot> {
+        let id = self.wb.sheets.get(self.sheet_idx)?.identity();
+        self.wb
+            .external_pivots
+            .iter()
+            .find(|p| p.contains(id, cell))
+    }
+
+    pub(super) fn external_pivot_command(&mut self, action: &str) -> bool {
+        if self.external_pivot_at(self.sel).is_none() {
+            return false;
+        }
+        let op = match action {
+            "PivotRefresh" => Operation::Refresh,
+            "PivotDrillDown" => Operation::Drill,
+            "PivotInsertSlicer" => Operation::Slicer,
+            "PivotTimeline" => Operation::Timeline,
+            "PivotChart" => Operation::Chart,
+            "PivotFieldList" => Operation::Layout,
+            _ => return false,
+        };
+        self.select_external_pivot();
+        self.pivot_ui.desktop.op = op;
+        true
+    }
+
+    fn select_external_pivot(&mut self) {
+        let Some(p) = self.external_pivot_at(self.sel) else {
+            return;
+        };
+        let key = (self.doc_uid, p.part.clone());
+        if self.pivot_ui.desktop.table.as_ref() != Some(&key) {
+            let field = p
+                .cache
+                .fields
+                .first()
+                .map(|f| f.name.clone())
+                .unwrap_or_default();
+            let state = &mut self.pivot_ui.desktop;
+            state.table = Some(key);
+            state.op = Operation::Refresh;
+            state.orientation = 1;
+            state.field = field;
+            state.control.clear();
+        }
+    }
+
+    pub(super) fn draw_external_pivot(&mut self, ctx: &egui::Context) -> bool {
+        let state = &mut self.pivot_ui.desktop;
+        if self.editing.is_none()
+            && let Some(rx) = &state.pending
+        {
+            match rx.try_recv() {
+                Ok(result) => {
+                    state.pending = None;
+                    match result {
+                        Ok(result) => {
+                            self.accept_desktop_result(result);
+                            return true;
+                        }
+                        Err(msg) => self.status = msg,
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(150))
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    state.pending = None;
+                    self.status = "Excel 处理进程意外终止".into();
+                }
+            }
+        }
+        self.select_external_pivot();
+        let Some(p) = self.external_pivot_at(self.sel).cloned() else {
+            return false;
+        };
+        let run = egui::SidePanel::right("pivot_external_fields")
+            .resizable(true)
+            .default_width(340.0)
+            .show(ctx, |ui| self.pivot_ui.desktop.show(ui, &p))
+            .inner;
+        if run {
+            self.start_desktop_pivot(p);
+        }
+        true
+    }
+
+    fn accept_desktop_result(&mut self, result: DesktopResult) {
+        let revision = (self.doc_uid, self.doc_gen);
+        let reuse = self.pivot_ui.desktop.preview == Some(revision)
+            && result.origin == revision
+            && self.wb.path.is_none()
+            && self.net.is_none()
+            && self.tasks.saving.is_none();
+        if reuse {
+            self.cancel_bg_recalc_on_switch();
+            self.reset_editor_state();
+        } else {
+            self.open_in_new_tab(PathBuf::new());
+        }
+        self.wb = result.workbook;
+        self.wb_epoch = self.wb_epoch.wrapping_add(1);
+        self.doc_gen = self.doc_gen.wrapping_add(1);
+        self.sheet_idx = self
+            .wb
+            .sheets
+            .iter()
+            .position(|s| s.name == result.sheet)
+            .unwrap_or(0);
+        self.load_sheet_view(self.sheet_idx);
+        self.sel = result.cell;
+        self.on_workbook_loaded_audit();
+        self.recalc_all_and_deps_adaptive();
+        self.pivot_ui.desktop.preview = Some((self.doc_uid, self.doc_gen));
+        self.status = "已应用 Excel 透视操作。可继续操作，或另存为工作簿。".into();
+    }
+
+    fn start_desktop_pivot(&mut self, p: ExternalPivot) {
+        let wb = self.wb.clone();
+        let origin = (self.doc_uid, self.doc_gen);
+        let state = &mut self.pivot_ui.desktop;
+        let args = DesktopRequest {
+            sheet: self.wb.sheets[self.sheet_idx].name.clone(),
+            table: p.name,
+            field: state.field.clone(),
+            op: state.op,
+            orientation: state.orientation,
+            cell: self.sel,
+            control: state.control.clone(),
+            members: state.members.clone(),
+            start: state.start.clone(),
+            end: state.end.clone(),
+        };
+        let (tx, rx) = mpsc::channel();
+        state.pending = Some(rx);
+        std::thread::spawn(move || {
+            let outcome =
+                sheetcore::pivot_parse::external::desktop_snapshot(&wb, |src, stage, password| {
+                    args.run(src, stage, password)
+                })
+                .map(|workbook| {
+                    let mut sheet = args.sheet;
+                    let mut cell = args.cell;
+                    if args.op == Operation::Drill
+                        && let Some(detail) = workbook
+                            .sheets
+                            .iter()
+                            .find(|s| !wb.sheets.iter().any(|original| original.name == s.name))
+                    {
+                        sheet = detail.name.clone();
+                        cell = (0, 0);
+                    } else if let Some(current) = workbook
+                        .external_pivots
+                        .iter()
+                        .find(|p| p.name == args.table)
+                    {
+                        cell = (
+                            cell.0.clamp(current.rect.0, current.rect.2),
+                            cell.1.clamp(current.rect.1, current.rect.3),
+                        );
+                    }
+                    DesktopResult {
+                        workbook,
+                        origin,
+                        sheet,
+                        cell,
+                    }
+                })
+                .map_err(|e| format!("Excel 未生成透视结果。{e:#}"));
+            let _ = tx.send(outcome);
+        });
+    }
+}
+
+struct DesktopRequest {
+    sheet: String,
+    table: String,
+    field: String,
+    op: Operation,
+    orientation: i32,
+    cell: (u32, u32),
+    control: String,
+    members: Vec<String>,
+    start: String,
+    end: String,
+}
+impl DesktopRequest {
+    fn run(&self, src: &Path, stage: &Path, password: Option<&str>) -> anyhow::Result<()> {
+        use std::io::{Read, Write};
+        use std::process::Stdio;
+        let program = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let mut cmd = crate::hidden_console_cmd(
+            program
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("PowerShell 路径无法读取"))?,
+        );
+        let script = concat!(
+            include_str!("../../core/src/office_instance.ps1"),
+            "\n",
+            include_str!("pivot_native.ps1")
+        );
+        cmd.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            script,
+        ])
+        .env("CELLAN_PIVOT_SOURCE", src)
+        .env("CELLAN_PIVOT_RESULT", stage)
+        .env("CELLAN_PIVOT_SHEET", &self.sheet)
+        .env("CELLAN_PIVOT_TABLE", &self.table)
+        .env("CELLAN_PIVOT_FIELD", &self.field)
+        .env("CELLAN_PIVOT_OPERATION", format!("{:?}", self.op))
+        .env("CELLAN_PIVOT_ORIENTATION", self.orientation.to_string())
+        .env("CELLAN_PIVOT_ROW", (self.cell.0 + 1).to_string())
+        .env("CELLAN_PIVOT_COL", (self.cell.1 + 1).to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        let mut child = cmd.spawn()?;
+        if let Some(mut input) = child.stdin.take() {
+            let data = serde_json::json!({"password":password.unwrap_or(""),"control":self.control,"members":self.members,
+                "start":self.start,"end":self.end});
+            input.write_all(serde_json::to_string(&data)?.as_bytes())?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(180);
+        loop {
+            if let Some(status) = child.try_wait()? {
+                if status.success() {
+                    return Ok(());
+                }
+                let mut diagnostic = String::new();
+                if let Some(output) = child.stdout.take() {
+                    let _ = output.take(512).read_to_string(&mut diagnostic);
+                }
+                anyhow::bail!(
+                    "请检查本机 Excel、数据源权限和字段类型。{}",
+                    diagnostic.trim()
+                );
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("Excel 或数据源响应超时（180 秒）")
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    #[test]
+    fn desktop_pivot_reuses_an_untouched_preview_and_preserves_a_newer_draft() {
+        let _env = crate::test_env::TestEnv::new("external-pivot-result-tabs");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.has_open_workbook = true;
+        app.show_start = false;
+        let prepare = |app: &SheetApp| DesktopResult {
+            workbook: Workbook::new_blank(),
+            origin: (app.doc_uid, app.doc_gen),
+            sheet: app.wb.sheets[0].name.clone(),
+            cell: (0, 0),
+        };
+        let original = app.doc_uid;
+        app.accept_desktop_result(prepare(&app));
+        let preview = app.doc_uid;
+        assert_ne!(preview, original);
+        assert_eq!(app.tabs.len(), 2);
+        app.accept_desktop_result(prepare(&app));
+        assert_eq!((app.doc_uid, app.tabs.len()), (preview, 2));
+        let pending = prepare(&app);
+        app.wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::text("concurrent draft"),
+                formula: None,
+            },
+        );
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        app.accept_desktop_result(pending);
+        assert_eq!(app.tabs.len(), 3);
+        app.switch_tab(1);
+        assert_eq!(app.wb.sheets[0].value(0, 0).display(), "concurrent draft");
+    }
+
+    #[test]
+    #[ignore = "requires Microsoft desktop Excel, ACE, and the companion external source fixture"]
+    fn native_flat_slicer_applies_shared_item_selection_and_reopens_it() {
+        let _env = crate::test_env::TestEnv::new("external-pivot-native-flat-slicer");
+        let model = PathBuf::from(
+            std::env::var_os("CELLAN_TEST_EXTERNAL_PIVOT").expect("generate native fixture"),
+        );
+        let path = model.with_file_name(format!(
+            "{}-ole.xlsx",
+            model.file_stem().unwrap().to_string_lossy()
+        ));
+        let wb = sheetcore::xlsx::load(&path).unwrap();
+        let pivot = &wb.external_pivots[0];
+        assert_eq!(pivot.cache.kind, SourceKind::Relational);
+        let slicer = pivot.controls.iter().find(|c| !c.timeline).unwrap();
+        let east = slicer
+            .members
+            .iter()
+            .find(|(_, c)| c == "East")
+            .unwrap()
+            .0
+            .clone();
+        let before = wb.sheets[0].value(3, 1);
+        assert_ne!(before, wb.sheets[0].value(5, 1));
+        let req = DesktopRequest {
+            sheet: "Report".into(),
+            table: pivot.name.clone(),
+            field: "Group".into(),
+            op: Operation::Filter,
+            orientation: 0,
+            cell: (3, 1),
+            control: slicer.name.clone(),
+            members: vec![east.clone()],
+            start: String::new(),
+            end: String::new(),
+        };
+        let result = sheetcore::pivot_parse::external::desktop_snapshot(&wb, |src, out, pw| {
+            req.run(src, out, pw)
+        })
+        .unwrap();
+        let after = &result.external_pivots[0];
+        assert_eq!(after.controls[0].selected, vec![east]);
+        assert_eq!(result.sheets[0].value(3, 1), before);
+        assert_eq!(result.sheets[0].value(4, 1), before);
+    }
+
+    // Native acceptance fixture is generated locally by scripts/excel_external_model_fixture.ps1.
+    #[test]
+    #[ignore = "requires Microsoft desktop Excel and the generated disposable embedded model"]
+    fn native_model_snapshot_calls_excel_and_returns_editable_results() {
+        let _env = crate::test_env::TestEnv::new("external-pivot-native-model");
+        let path = PathBuf::from(
+            std::env::var_os("CELLAN_TEST_EXTERNAL_PIVOT")
+                .expect("set CELLAN_TEST_EXTERNAL_PIVOT to generated fixture"),
+        );
+        let mut wb = sheetcore::xlsx::load(&path).unwrap();
+        let sheet = wb.sheets.iter().position(|s| s.name == "Data").unwrap();
+        wb.sheets[sheet].set(
+            1,
+            1,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(17.0),
+                formula: None,
+            },
+        );
+        let measure = wb.external_pivots[0]
+            .cache
+            .fields
+            .iter()
+            .find(|f| f.measure && f.name.contains("Amount"))
+            .unwrap()
+            .name
+            .clone();
+        let report = wb.sheets.iter().position(|s| s.name == "Report").unwrap();
+        for (i, args) in [
+            "".to_owned(),
+            r#","[Sales].[Group].[Group]","[Sales].[Group].&[East]""#.to_owned(),
+            r#","Group","West""#.to_owned(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let f = format!(r#"=GETPIVOTDATA("{measure}",$A$3{args})"#);
+            wb.sheets[report].set(
+                i as u32,
+                8,
+                sheetcore::Cell {
+                    formula: Some(f.into()),
+                    value: sheetcore::Value::Empty,
+                },
+            );
+        }
+        let assert_formula = |wb: &Workbook, expected: [&str; 3]| {
+            let mut current = wb.clone();
+            sheetcore::formula::recalc_all(&mut current);
+            let sheet = current.sheets.iter().find(|s| s.name == "Report").unwrap();
+            for (r, text) in expected.into_iter().enumerate() {
+                assert_eq!(sheet.value(r as u32, 8).display(), text)
+            }
+        };
+        wb.dirty = true;
+        let run = |wb: &Workbook,
+                   op: Operation,
+                   field: &str,
+                   control: &str,
+                   members: Vec<String>,
+                   period: (&str, &str)| {
+            let args = DesktopRequest {
+                sheet: "Report".into(),
+                table: "SalesPivot".into(),
+                field: field.into(),
+                op,
+                orientation: 2,
+                cell: (3, 1),
+                control: control.into(),
+                members,
+                start: period.0.into(),
+                end: period.1.into(),
+            };
+            sheetcore::pivot_parse::external::desktop_snapshot(wb, |src, out, pw| {
+                args.run(src, out, pw)
+            })
+            .unwrap_or_else(|e| panic!("{op:?}: {e:#}"))
+        };
+        let result = run(&wb, Operation::Refresh, "", "", vec![], ("", ""));
+        assert_formula(&result, ["67", "37", "30"]);
+        let report = result.sheets.iter().find(|s| s.name == "Report").unwrap();
+        assert_eq!(report.value(3, 1), sheetcore::Value::Number(37.0)); // changed the worksheet input in memory
+        let drilled = run(&result, Operation::Drill, "", "", vec![], ("", ""));
+        assert_eq!(drilled.sheets.len(), result.sheets.len() + 1);
+        let layout = run(
+            &result,
+            Operation::Layout,
+            "[Sales].[Group]",
+            "",
+            vec![],
+            ("", ""),
+        );
+        let report = layout.sheets.iter().find(|s| s.name == "Report").unwrap();
+        assert_eq!(report.value(3, 1).display(), "East");
+        let slicer = run(
+            &result,
+            Operation::Slicer,
+            "[Sales].[Group]",
+            "",
+            vec![],
+            ("", ""),
+        );
+        let c = slicer.external_pivots[0]
+            .controls
+            .iter()
+            .find(|c| !c.timeline)
+            .unwrap();
+        let member = c
+            .members
+            .iter()
+            .find(|(_, caption)| caption == "East")
+            .unwrap()
+            .0
+            .clone();
+        let filtered = run(
+            &slicer,
+            Operation::Filter,
+            "",
+            &c.name,
+            vec![member],
+            ("", ""),
+        );
+        assert_formula(&filtered, ["37", "37", "#REF!"]);
+        let r = filtered.sheets.iter().find(|s| s.name == "Report").unwrap();
+        assert_eq!(r.value(4, 1), sheetcore::Value::Number(37.0));
+        let timeline = run(
+            &result,
+            Operation::Timeline,
+            "[Sales].[Date]",
+            "",
+            vec![],
+            ("", ""),
+        );
+        let t = timeline.external_pivots[0]
+            .controls
+            .iter()
+            .find(|c| c.timeline)
+            .unwrap();
+        let dated = run(
+            &timeline,
+            Operation::Filter,
+            "",
+            &t.name,
+            vec![],
+            ("2024-01-01", "2024-01-31"),
+        );
+        let r = dated.sheets.iter().find(|s| s.name == "Report").unwrap();
+        assert_eq!(r.value(4, 1), sheetcore::Value::Number(37.0));
+        let chart = run(&result, Operation::Chart, "", "", vec![], ("", ""));
+        assert!(
+            chart
+                .sheets
+                .iter()
+                .flat_map(|s| s.charts.iter())
+                .any(|c| !c.pivot_source.is_empty())
+        );
+        assert_eq!(
+            sheetcore::xlsx::load(&path).unwrap().sheets[sheet].value(1, 1),
+            sheetcore::Value::Number(10.0)
+        );
+    }
+}
+impl DesktopState {
+    fn show(&mut self, ui: &mut egui::Ui, pivot: &ExternalPivot) -> bool {
+        ui.heading("数据透视表字段");
+        ui.strong(&pivot.name);
+        ui.label(match pivot.cache.kind {
+            SourceKind::WorkbookModel => "工作簿数据模型",
+            SourceKind::Olap => "外部 OLAP 多维数据集",
+            SourceKind::Relational => "外部数据连接",
+            SourceKind::LinkedWorkbook => "外部工作簿数据源",
+        });
+        if !pivot.cache.connection_name.is_empty() {
+            ui.label(&pivot.cache.connection_name);
+        }
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .id_salt("external_fields")
+            .max_height(230.0)
+            .show(ui, |ui| {
+                for field in &pivot.cache.fields {
+                    let caption = if field.measure {
+                        format!("Σ  {}", field.caption)
+                    } else {
+                        field.caption.clone()
+                    };
+                    ui.selectable_value(&mut self.field, field.name.clone(), caption)
+                        .on_hover_text(&field.name);
+                }
+            });
+        ui.separator();
+        egui::ComboBox::from_label("操作")
+            .selected_text(self.op.caption())
+            .show_ui(ui, |ui| {
+                for op in [
+                    Operation::Refresh,
+                    Operation::Layout,
+                    Operation::Drill,
+                    Operation::Slicer,
+                    Operation::Timeline,
+                    Operation::Chart,
+                ] {
+                    ui.selectable_value(&mut self.op, op, op.caption());
+                }
+                if !pivot.controls.is_empty() {
+                    ui.selectable_value(
+                        &mut self.op,
+                        Operation::Filter,
+                        Operation::Filter.caption(),
+                    );
+                }
+            });
+        if self.op == Operation::Filter {
+            self.show_filter(ui, pivot);
+        }
+        if self.op == Operation::Layout {
+            let labels = ["移出报表", "行", "列", "筛选器", "值"];
+            egui::ComboBox::from_label("字段位置")
+                .selected_text(labels[self.orientation as usize])
+                .show_ui(ui, |ui| {
+                    for (i, label) in labels.into_iter().enumerate() {
+                        ui.selectable_value(&mut self.orientation, i as i32, label);
+                    }
+                });
+        }
+        if self.op.needs_field() && !self.field.is_empty() {
+            ui.label(&self.field);
+        }
+        ui.label("字段与数值来自工作簿缓存。执行后允许本机 Excel 访问此工作簿的数据源。当前编辑将随快照送入 Excel，结果在 CELLAN 透视副本中打开。");
+        if self.pending.is_some() {
+            ui.spinner();
+        }
+        let enabled = self.pending.is_none() && (!self.op.needs_field() || !self.field.is_empty());
+        ui.add_enabled(enabled, egui::Button::new("允许访问数据源并应用到透视副本"))
+            .clicked()
+    }
+
+    fn show_filter(&mut self, ui: &mut egui::Ui, pivot: &ExternalPivot) {
+        for control in &pivot.controls {
+            if ui
+                .selectable_label(self.control == control.name, &control.name)
+                .clicked()
+                || self.control.is_empty()
+            {
+                self.control = control.name.clone();
+                self.members = control
+                    .selected
+                    .iter()
+                    .filter(|id| control.members.iter().any(|(member, _)| member == *id))
+                    .cloned()
+                    .collect();
+                let dates = control.range.clone().unwrap_or_default();
+                self.start = dates.0.chars().take(10).collect();
+                self.end = dates.1.chars().take(10).collect();
+            }
+        }
+        let Some(control) = pivot.controls.iter().find(|c| c.name == self.control) else {
+            return;
+        };
+        if control.timeline {
+            ui.label("起止日期（YYYY-MM-DD），清空可取消筛选");
+            ui.text_edit_singleline(&mut self.start);
+            ui.text_edit_singleline(&mut self.end);
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("external_members")
+                .max_height(180.0)
+                .show(ui, |ui| {
+                    for (member, caption) in &control.members {
+                        let mut chosen = self.members.contains(member);
+                        if ui.checkbox(&mut chosen, caption).changed() {
+                            if chosen {
+                                self.members.push(member.clone());
+                            } else {
+                                self.members.retain(|v| v != member);
+                            }
+                        }
+                    }
+                });
+            if ui.button("清除筛选").clicked() {
+                self.members.clear();
+            }
+        }
+    }
+}

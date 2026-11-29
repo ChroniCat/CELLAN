@@ -64,7 +64,9 @@ fn accept_request(listener: &TcpListener) -> TcpStream {
         }
     };
     stream.set_nonblocking(false).unwrap();
-    stream.set_read_timeout(Some(DEADLINE)).unwrap();
+    // The real asynchronous WinHTTP client allows 15 seconds to establish its
+    // request. Keep the short assertion deadlines for streaming and cancellation.
+    stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
@@ -79,7 +81,9 @@ fn accept_request(listener: &TcpListener) -> TcpStream {
     let mut body = [0; 2];
     reader.read_exact(&mut body).unwrap();
     assert_eq!(&body, b"{}");
-    reader.into_inner()
+    let stream = reader.into_inner();
+    stream.set_read_timeout(Some(DEADLINE)).unwrap();
+    stream
 }
 
 fn chunk(stream: &mut TcpStream, data: &[u8]) {

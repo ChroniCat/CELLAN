@@ -61,6 +61,7 @@ mod format_borders;
 mod wps_tools;
 mod wps_data_tools;
 mod cell_images;
+mod excel_multiselect_addin;
 mod wps_menus;
 mod pivot_ui;
 mod chart_ui;
@@ -1342,6 +1343,7 @@ struct SheetApp {
     shared_cell_generation: Option<(u64, u64)>,
     /// Per-(doc_uid, sheet.identity) layout revisions whose `layout_dirty` state was synced to the collab host.
     synced_layout_revs: std::collections::HashMap<(u64, u64), (u64, u64, u64, u64)>,
+    synced_tables: std::collections::HashMap<(u64, u64), (Vec<sheetcore::table::Table>, Option<sheetcore::sort_filter::Filter>)>,
     /// 缩放对话框（百分比）
     zoom_dlg: Option<f32>,
     /// 手动计算模式
@@ -2678,6 +2680,7 @@ impl SheetApp {
             shared_client_source: None,
             shared_cell_generation: None,
             synced_layout_revs: std::collections::HashMap::new(),
+            synced_tables: Default::default(),
             zoom_dlg: None,
             manual_calc: false,
             watch_open: false,
@@ -5549,6 +5552,11 @@ impl SheetApp {
         }
     }
 
+    fn tables_and_filter_synced(&self, sh: &sheetcore::Sheet) -> bool {
+        (!sh.tables_dirty && !sh.filter_dirty) || self.synced_tables.get(&(self.doc_uid, sh.identity))
+            .is_some_and(|(tables, filter)| *tables == sh.tables && *filter == sh.filter)
+    }
+
     fn host_receipt_covers_workbook(&self) -> bool {
         let wb = &self.wb;
         !wb.dirty || (self.only_shared_cell_edits() && !wb.names_dirty
@@ -5561,8 +5569,8 @@ impl SheetApp {
                 || sh.col_styles_dirty || sh.row_styles_dirty || sh.cf_dirty || sh.dv_dirty
                 || sh.freeze_dirty || (sh.layout_dirty && !self.sheet_layout_is_synced(sh))
                 || sh.scenarios_dirty || sh.ignored_errors_dirty
-                || sh.outline_pr_dirty || sh.filter_dirty || sh.charts_dirty || sh.tab_color_dirty
-                || sh.tables_dirty || sh.protect_dirty || sh.rich_dirty || sh.hyperlinks_dirty
+                || sh.outline_pr_dirty || !self.tables_and_filter_synced(sh) || sh.charts_dirty || sh.tab_color_dirty
+                || sh.protect_dirty || sh.rich_dirty || sh.hyperlinks_dirty
                 || sh.sparklines_dirty || sh.textboxes_dirty || sh.hidden_dirty))
     }
 
@@ -5616,7 +5624,7 @@ impl SheetApp {
             return;
         }
         let force_dialog = force_dialog
-            || self.wb.path.as_deref().is_some_and(|p| !sheetcore::xlsx::can_save_to(p) && self.wb.xlsb_source.is_none());
+            || self.wb.path.as_deref().is_some_and(|p| !sheetcore::xlsx::can_save_document_to(&self.wb, p));
         if !force_dialog && self.wb.file_sharing.as_ref().is_some_and(|f| f.requires_password())
             && !self.is_delegated_collab_client() {
             self.modify_password_prompt = Some((self.doc_uid, String::new(), false));
@@ -5746,7 +5754,10 @@ impl SheetApp {
         let mut dialog = rfd::FileDialog::new()
             .add_filter("Excel 工作簿", &["xlsx"])
             .add_filter("Excel 启用宏的工作簿", &["xlsm"])
-            .add_filter("Excel 97-2003 工作簿", &["xls"]);
+            .add_filter("Excel 97-2003 工作簿", &["xls"])
+            .add_filter("Excel 二进制工作簿", &["xlsb"])
+            .add_filter("WPS 表格", &["et"])
+            .add_filter("WPS 表格模板", &["ett"]);
         if offer_text {
             dialog = dialog.add_filter("CSV（当前工作表，UTF-8）", &["csv"])
                 .add_filter("TSV（当前工作表，UTF-8）", &["tsv"]);
@@ -5780,7 +5791,7 @@ impl SheetApp {
         chosen: Option<PathBuf>,
     ) -> Result<String, String> {
         if !force_dialog && wb.path.is_some() {
-            if let Some(d) = diagnostic.filter(|d| d.has_fatal() && !(wb.xlsb_source.is_some() && d.problems.iter().all(|p|p.what=="XLSB 兼容导入"))) {
+            if let Some(d) = diagnostic.filter(|d| d.has_fatal() && !sheetcore::xlsx::can_save_compat_diagnostics(wb, d)) {
                 return Err(format!("打开不完整，已禁止覆盖保存：{}。请用「另存为」保存抢救副本", d.summary()));
             }
         }
@@ -5796,7 +5807,7 @@ impl SheetApp {
             _ => Self::pick_save_path(wb, false),
         };
         let path = path.ok_or_else(|| "已取消保存".to_string())?;
-        if !sheetcore::xlsx::can_save_to(&path) && !(wb.xlsb_source.is_some() && wb.path.as_ref().is_some_and(|p|sheetcore::xlsx::same_file(p,&path))) {
+        if !sheetcore::xlsx::can_save_document_to(wb, &path) {
             return Err("此格式仅支持导入，请另存为 .xlsx、.xlsm 或 .xls 工作簿".into());
         }
 
@@ -6872,7 +6883,7 @@ impl SheetApp {
         }
         let original = wb.path.clone();
         if !choose_path {
-            if original.as_deref().is_none_or(|path| !sheetcore::xlsx::can_save_to(path)) {
+            if original.as_deref().is_none_or(|path| !sheetcore::xlsx::can_save_document_to(wb, path)) {
                 self.pause_close(uid, None);
                 return;
             }
@@ -13260,6 +13271,9 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         if self.editing.is_some() || self.waiting_for_shared_snapshot() {
             return false;
         }
+        if redo && (self.net.is_some() || self.room_lost) {
+            if let Some(submitted) = self.replay_local_image_in_room() { return submitted; }
+        }
         let next_label = if redo { self.undo.redo_label() } else { self.undo.undo_label() };
         if (self.net.is_some() || self.room_lost) && next_label == Some(protected_axis::UNDO_LABEL) {
             self.status = "协作期间无法同步撤销或重做受保护行生成的交点格式，请先退出共享".into();
@@ -14541,7 +14555,6 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             }
             let rich_edit = !is_cse && (ed.rich.borrow().is_some() ||
                 target_sheets.clone().any(|si| self.wb.sheet(si).rich.contains_key(&(r, c))));
-            let room_original = (rich_edit && (self.net.is_some() || self.room_lost)).then(|| self.wb.clone());
             let mut style_update: Option<(u16, sheetcore::style::CellStyle)> = None;
             let cell = if let Some(mut text) = normalized_formula {
                 // 手输的 [预算.xlsx]Sheet!A1：先把工作簿登记成链接（能读到就带缓存），
@@ -14592,13 +14605,12 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             };
             let cell_clone = cell.clone();
             // 统一事务：把主表、CSE 锚点与所有成组工作表的改动收进同一条撤销步骤
-            let growth = if !is_cse && !cell_clone.is_blank() && self.net.is_none() && !self.room_lost &&
+            let growth = if !is_cse && !cell_clone.is_blank() &&
                 self.wb.sheet(self.sheet_idx).protection.is_none() {
                 table_growth::TableGrowth::plan(self.wb.sheet(self.sheet_idx), r, c, &cell_clone)
             } else { None };
             let table_grew = growth.is_some();
-            let edit_outside_shared_table = !is_cse && !cell_clone.is_blank() && (self.net.is_some() || self.room_lost)
-                && table_growth::TableGrowth::adjacent_table(self.wb.sheet(self.sheet_idx),r,c).is_some();
+            let room_original = ((rich_edit || table_grew) && (self.net.is_some() || self.room_lost)).then(|| self.wb.clone());
             let fill_keys: Vec<_> = growth.iter().flat_map(|g| g.additional_cells()).collect();
             if !fill_keys.is_empty() && !self.write_preflight(&fill_keys, "延续表格计算列") {
                 self.editing = Some(ed);
@@ -14673,8 +14685,8 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                 sheet.rich_dirty = true;
                 sheet.bump_display_style_revision();
             }
-            if let Some(original) = room_original && !rich_changes.is_empty() {
-                if !self.submit_room_paste(original, false, true) {
+            if let Some(original) = room_original && (table_grew || !rich_changes.is_empty()) {
+                if !self.submit_room_paste(original, false, !rich_changes.is_empty()) {
                     self.editing = Some(ed);
                     return false;
                 }
@@ -14872,9 +14884,6 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                 }
             }
             self.release_lock();
-            if edit_outside_shared_table {
-                self.status = "已录入单元格。协作中表格范围保持原边界，计算列未自动扩展。".into();
-            }
             if table_grew { self.recalc_all_and_deps_adaptive(); }
             else if !is_cse {
                 if seed_ok || self.wb.sheets.iter().map(|s| s.len()).sum::<usize>() <= 1_200 {
@@ -28271,7 +28280,15 @@ fn clear_selection(&mut self) {
                                 DvKind::List => {
                                     dv_text(ui, "来源", &mut draft.f1, "甲,乙,丙 或 $A$1:$A$5");
                                     ui.checkbox(&mut draft.show_dropdown, "显示下拉箭头");
-                                    ui.checkbox(&mut draft.multi_select, "允许多选（CELLAN）");
+                                    ui.checkbox(&mut draft.multi_select, "允许多选");
+                                    if draft.multi_select && ui.button("导出 Windows Excel 多选加载项…")
+                                        .on_hover_text("安装后，在桌面 Excel 下拉中再次选取即可追加或移除一项").clicked() {
+                                        match excel_multiselect_addin::export() {
+                                            Ok(Some(dir)) => self.status = format!("已导出 Excel 多选加载项：{}", dir.display()),
+                                            Ok(None) => {}
+                                            Err(e) => self.status = e.to_string(),
+                                        }
+                                    }
                                 }
                                 DvKind::Custom => {
                                     dv_text(ui, "公式", &mut draft.f1, "例如 MOD(A1,2)=0");
@@ -36743,7 +36760,7 @@ impl SheetApp {
         };
 
         let mut rows = ctx_menu_rows(has_filter);
-        if self.pivot_at_sel().is_some() {
+        if self.pivot_at_sel().is_some() || self.external_pivot_at(self.sel).is_some() {
             let mut pivot_rows = vec![
                 CtxRow::item("刷新透视表", Some(Icon::PivotRefresh), "", CtxAct::PivotRefresh),
                 CtxRow::item("查看明细（下钻）", Some(Icon::Find), "双击", CtxAct::PivotDrillDown),
@@ -44802,7 +44819,7 @@ impl SheetApp {
                     n.broadcast_audit_sync(log);
                 }
                 self.net = Some(n);
-                self.undo.set_site(site);
+                self.undo.begin_host_history(site);
                 let ips = session_lock::local_lan_ips();
                 let primary_addr = format!("{}:{port}", ips[0]);
                 // 在文件旁边放占用卡：UNC 网络共享路径走后台线程避免 SMB 元数据 I/O 阻塞主线程
@@ -47732,6 +47749,7 @@ fn elide(s: &str, max_chars: usize) -> String {
         if let Some(uid) = self.tab_uid(idx) {
             self.split_grids.retain(|(doc, _), _| *doc != uid);
             self.image_links.forget(uid);
+            self.synced_tables.retain(|&(doc, _), _| doc != uid);
         }
         if idx == self.active_tab {
             self.clear_cancelled_offline_drafts();
@@ -54048,6 +54066,7 @@ fn install_crash_hook() {
 }
 
 fn main() -> eframe::Result<()> {
+    sheetcore::office_compat::enable();
     // QA-07：进程起点，用于量「冷启动 → 首帧」「打开 → 可编辑」
     let _ = START.set(std::time::Instant::now());
     install_crash_hook();
