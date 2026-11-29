@@ -53,7 +53,7 @@ pub(super) fn load_xlsb(
         "正在读取时 XLSB 文件被其他进程修改"
     );
     wb.xlsb_source = Some(source_digest);
-    diag.push(None, "xl/workbook.bin", "XLSB 兼容导入", "已导入单元格、可解析的公式、常用样式、合并区域、行列尺寸和工作表可见性。可原位保存符合条件的原有数值与纯文本编辑。其他改动请另存 XLSX，复杂填充、对象和保护设置可能不能完整转换。".into(), true);
+    diag.push(None, "xl/workbook.bin", "XLSB 兼容导入", "已导入单元格、可解析的公式、常用样式、合并区域、行列尺寸和工作表可见性。可原位保存符合条件的原有数值、布尔值与纯文本编辑。其他改动请另存 XLSX，复杂填充、对象和保护设置可能不能完整转换。".into(), true);
     wb.load_incomplete = true;
     Ok((wb, diag))
 }

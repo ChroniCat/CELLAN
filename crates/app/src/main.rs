@@ -62,6 +62,7 @@ mod wps_tools;
 mod wps_data_tools;
 mod cell_images;
 mod excel_multiselect_addin;
+mod excel_multiselect_export;
 mod wps_menus;
 mod pivot_ui;
 mod chart_ui;
@@ -5824,7 +5825,9 @@ impl SheetApp {
             return Err(format!("{} 已由其他标签页打开或正在保存，请选择其他目标", path.display()));
         }
         let original = !force_dialog && wb.path.as_ref() == Some(&path);
-        let xls_warns = if ext == "xls" {
+        let preserving_biff = wb.biff8_source.is_some()
+            && wb.path.as_deref().is_some_and(|source| sheetcore::xlsx::same_file(source, &path));
+        let xls_warns = if ext == "xls" && !preserving_biff {
             sheetcore::xls_write::compatibility_warnings(wb)
         } else {
             Vec::new()
@@ -5842,7 +5845,9 @@ impl SheetApp {
                 pending.host = host;
             }
         }
-        if !xls_warns.is_empty() {
+        if preserving_biff {
+            Ok("正在原文件中更新单元格记录并校验其余部件…".into())
+        } else if !xls_warns.is_empty() {
             Ok(format!("正在保存 .xls（兼容提示：{}）…", xls_warns.join("；")))
         } else {
             Ok("正在保存…".into())
@@ -5885,7 +5890,7 @@ impl SheetApp {
                     // 另存成功后新文件是按当前已知内容完整写出的；诊断清掉，
                     // 后续对这份新文件的覆盖保存不再被旧文件的缺口挡住。
                     if self.wb.path.as_deref() == Some(path.as_path()) {
-                        if self.wb.xlsb_source.is_none() {
+                        if self.wb.xlsb_source.is_none() && self.wb.biff8_source.is_none() {
                             self.load_diag = None;
                             self.wb.load_incomplete = false;
                         }
@@ -5970,7 +5975,7 @@ impl SheetApp {
                         // 挂起的文档保存成功同样要解除旧诊断：否则切回来还会拿
                         // 已经修好的旧缺口挡住保存。
                         if doc.wb.path.as_deref() == Some(path.as_path()) {
-                            if doc.wb.xlsb_source.is_none() {
+                            if doc.wb.xlsb_source.is_none() && doc.wb.biff8_source.is_none() {
                                 doc.load_diag = None;
                                 doc.wb.load_incomplete = false;
                             }
@@ -28231,6 +28236,12 @@ fn clear_selection(&mut self) {
                 self.dv_edit = Some(draft);
                 ui.close_menu();
             }
+            if ui.button("导出免加载项 Excel 多选副本…").clicked() {
+                ui.close_menu();
+                if let Some(path) = self.pick_excel_multiselect_copy_path() {
+                    self.start_excel_multiselect_copy(path);
+                }
+            }
             if ui.button("清除所选范围的验证").clicked() {
                 self.clear_dv_in_sel();
                 ui.close_menu();
@@ -28245,6 +28256,7 @@ fn clear_selection(&mut self) {
     fn dv_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.dv_edit.take() else { return };
         let tab_id = egui::Id::new("data_validation_tab");
+        let mut export_copy = false;
         let mut open = true;
         let mut apply = false;
         let mut cancel = false;
@@ -28281,6 +28293,11 @@ fn clear_selection(&mut self) {
                                     dv_text(ui, "来源", &mut draft.f1, "甲,乙,丙 或 $A$1:$A$5");
                                     ui.checkbox(&mut draft.show_dropdown, "显示下拉箭头");
                                     ui.checkbox(&mut draft.multi_select, "允许多选");
+                                    if draft.multi_select {
+                                        export_copy = ui.button("确定并导出免加载项 Excel 副本…")
+                                            .on_hover_text("在副本的下拉框中选择下一步的完整结果，追加或移除一项")
+                                            .clicked();
+                                    }
                                     if draft.multi_select && ui.button("导出 Windows Excel 多选加载项…")
                                         .on_hover_text("安装后，在桌面 Excel 下拉中再次选取即可追加或移除一项").clicked() {
                                         match excel_multiselect_addin::export() {
@@ -28320,6 +28337,8 @@ fn clear_selection(&mut self) {
                     apply = ui_kit::primary_button(ui, "确定").clicked();
                 });
             });
+        let export_path = if export_copy { self.pick_excel_multiselect_copy_path() } else { None };
+        apply |= export_path.is_some();
         if apply || cancel || !open {
             ctx.data_mut(|d| d.remove::<u8>(tab_id));
         }
@@ -28344,8 +28363,12 @@ fn clear_selection(&mut self) {
             }
             let rect = draft.ranges.first().copied().unwrap_or_else(|| self.sel_rect());
             let rule = (draft.kind != sheetcore::dv::DvKind::Any).then_some(draft);
-            self.replace_validation_rule(rect, rule);
-            self.status = "已设置数据验证".into();
+            if self.replace_validation_rule(rect, rule) {
+                self.status = "已设置数据验证".into();
+                if let Some(path) = export_path {
+                    self.start_excel_multiselect_copy(path);
+                }
+            }
         } else if !cancel && open {
             self.dv_edit = Some(draft);
         }

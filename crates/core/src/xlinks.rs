@@ -72,7 +72,7 @@ impl PartialEq<BTreeMap<(usize, u32, u32), Value>> for ExternalCache {
 }
 
 /// 一个外部工作簿（对应 `xl/externalLinks/externalLinkN.xml`）
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExternalBook {
     /// 1 起，与公式里的 `[N]` 对应
     pub index: usize,

@@ -2237,6 +2237,8 @@ pub struct Workbook {
     pub source_encryption: Option<crate::crypto::EncryptionSettings>,
     /// Digest of the XLSB package this open document was imported from.
     pub xlsb_source: Option<[u8;32]>,
+    /// Exact source accepted for lossless, fixed-size BIFF8 cell edits.
+    pub biff8_source: Option<[u8;32]>,
     pub office_source:Option<std::sync::Arc<crate::office_compat::Source>>,
     /// 工作簿结构/窗口保护（`<workbookProtection .../>`）
     pub protection: Option<crate::protection::WorkbookProtection>,
@@ -2283,6 +2285,7 @@ impl Workbook {
             encryption: None,
             source_encryption: None,
             xlsb_source: None,
+            biff8_source: None,
             office_source:None,
             protection: None,
             protection_dirty: false,

@@ -3,6 +3,10 @@
 //! 语义对齐 Excel：序列类型可以内联写 "甲,乙,丙"，也可以引用区域（$A$1:$A$5）；
 //! 校验失败时拒绝写入（Excel 里是弹「重试/取消」，这里保持编辑框并提示原因）。
 
+#[path = "dv_portable.rs"]
+mod portable;
+pub use portable::excel_multiselect_copy;
+
 use crate::model::{Sheet, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1043,6 +1047,9 @@ pub fn list_items_wb(
     r: u32,
     c: u32,
 ) -> Option<Vec<String>> {
+    if let Some(original) = portable::original(wb, si, dv) {
+        return portable::next_choices(wb, si, original, r, c);
+    }
     let expr = list_expression(wb, si, dv);
     let (ar, ac) = range_anchor(dv, r, c);
     let shifted = crate::cf::shift_formula(expr, r - ar, c - ac);
@@ -1093,6 +1100,13 @@ impl<'a> ListMembership<'a> {
     }
 
     pub fn contains(&mut self, value: &Value, r: u32, c: u32) -> Option<bool> {
+        if let Some(original) = portable::original(self.wb, self.sheet, self.rule) {
+            return portable::next_choices(self.wb, self.sheet, original, r, c)
+                .map(|choices| match value {
+                    Value::Empty => self.rule.allow_blank,
+                    _ => choices.contains(&value.display()),
+                });
+        }
         let (ar, ac) = range_anchor(self.rule, r, c);
         let expr = crate::cf::shift_formula(self.expr, r - ar, c - ac);
         // INDIRECT may depend on the evaluation cell even when its text is unchanged (ROW or R1C1).
@@ -1403,6 +1417,10 @@ pub fn cached_list_set_wb(
     r: u32,
     c: u32,
 ) -> Option<std::sync::Arc<std::collections::HashSet<String>>> {
+    if let Some(original) = portable::original(wb, si, dv) {
+        return portable::next_choices(wb, si, original, r, c)
+            .map(|choices| std::sync::Arc::new(choices.into_iter().collect()));
+    }
     let expr = list_expression(wb, si, dv);
     let (ar, ac) = range_anchor(dv, r, c);
     let shifted = crate::cf::shift_formula(expr, r - ar, c - ac);

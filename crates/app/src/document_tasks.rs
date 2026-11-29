@@ -105,6 +105,7 @@ pub(crate) struct DocumentTasks {
     pub base_hash_rx: Option<Receiver<(PathBuf, String)>>,
     /// 大表后台 PDF 导出通道
     pub pdf_export: Option<Receiver<Result<(PathBuf, usize), String>>>,
+    pub multiselect_export: Option<Receiver<Result<(PathBuf, usize), String>>>,
     /// 下一次保存时自动附加防篡改审计提交所需的基线与署名上下文（由 `start_save_checked` 消费）
     pub next_audit_ctx: Option<AuditSaveContext>,
     /// 后台保存线程回传的新审计基线与消费游标通道（不改动 `PendingSave` 签名，兼容既有单测）
@@ -450,10 +451,11 @@ impl DocumentTasks {
     /// Save a quiet edit promptly, or snapshot an ongoing stream of committed edits.
     pub fn autosave_due(&mut self, wb: &Workbook, ctx: Option<&egui::Context>) -> bool {
         // A second Ctrl+S while the first save is running must reach the same
-        // source/diagnostic checks as an immediate manual save of a BIFF12 edit.
-        let queued_xlsb = self.manual_save_queued && wb.xlsb_source.is_some();
+        // source/diagnostic checks as an immediate manual save of a binary edit.
+        let queued_binary_save =
+            self.manual_save_queued && (wb.xlsb_source.is_some() || wb.biff8_source.is_some());
         if !wb.dirty
-            || (wb.load_incomplete && !queued_xlsb)
+            || (wb.load_incomplete && !queued_binary_save)
             || wb.path.as_deref().is_none_or(|p| !sheetcore::xlsx::can_save_document_to(wb, p))
         {
             self.autosave_dirty_since = None;

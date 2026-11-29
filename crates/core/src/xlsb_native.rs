@@ -5,7 +5,7 @@ use crate::{Value, Workbook};
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{Read, Write},
     ops::Range,
@@ -62,7 +62,7 @@ fn next(b: &[u8], pos: &mut usize) -> Result<Option<(u16, Range<usize>)>> {
     Ok(Some((id, start..*pos)))
 }
 
-fn rk(value: f64) -> Option<u32> {
+pub(in crate::xlsx) fn rk(value: f64) -> Option<u32> {
     for (scaled, bit) in [(value, 0u32), (value * 100., 1u32)] {
         let integer = scaled.round();
         if integer.is_finite()
@@ -79,9 +79,33 @@ fn rk(value: f64) -> Option<u32> {
     None
 }
 
+/// Accept ordinary RichStr values and Excel's empty phonetic display settings.
+/// Keep actual formatting runs and phonetic annotations opaque.
+fn plain_string(b: &[u8]) -> Option<String> {
+    let units = u32::from_le_bytes(b.get(1..5)?.try_into().ok()?);
+    let end = usize::try_from(units)
+        .ok()?
+        .checked_mul(2)?
+        .checked_add(5)?;
+    let suffix = b.get(end..)?;
+    if !(b[0] == 0 && suffix.is_empty()
+        || b[0] == 2 && suffix.len() == 12 && suffix[..8].iter().all(|&v| v == 0))
+    {
+        return None;
+    }
+    let units = b[5..end]
+        .chunks_exact(2)
+        .map(|s| u16::from_le_bytes([s[0], s[1]]))
+        .collect::<Vec<_>>();
+    String::from_utf16(&units).ok()
+}
+
 #[derive(Default)]
 struct Shared {
     plain: Vec<bool>,
+    reserved: HashSet<u32>,
+    can_replace: bool,
+    total: usize,
     uses: Vec<u32>,
     edits: HashMap<u32, String>,
     added: Vec<String>,
@@ -106,29 +130,34 @@ impl Shared {
         if let Some(&i) = self.indices.get(text) {
             return Ok(i);
         }
-        if *uses == 0 {
+        if *uses == 0 && self.can_replace && !self.reserved.contains(&old) {
             self.edits.insert(old, text.to_owned());
             self.indices.insert(text.to_owned(), old);
             return Ok(old);
         }
         let i = u32::try_from(self.plain.len() + self.added.len())?;
+        ensure!(
+            usize::try_from(i)? < self.total,
+            "没有可安全追加的共享字符串项，请另存副本"
+        );
         self.added.push(text.to_owned());
         self.indices.insert(text.to_owned(), i);
         Ok(i)
     }
     fn append(&self, b: &mut Vec<u8>) -> Result<()> {
-        fn record(s: &str) -> Vec<u8> {
+        fn record(s: &str, flags: u8, suffix: &[u8]) -> Vec<u8> {
             let units: Vec<_> = s.encode_utf16().collect();
-            let mut n = 5 + 2 * units.len();
+            let mut n = 5 + 2 * units.len() + suffix.len();
             let mut out = vec![0x13];
             while n >= 128 {
                 out.push((n as u8 & 127) | 128);
                 n >>= 7;
             }
             out.push(n as u8);
-            out.push(0);
+            out.push(flags);
             out.extend((units.len() as u32).to_le_bytes());
             out.extend(units.into_iter().flat_map(u16::to_le_bytes));
+            out.extend_from_slice(suffix);
             out
         }
         if !self.edits.is_empty() {
@@ -137,10 +166,12 @@ impl Shared {
             let mut index = 0;
             while p < b.len() {
                 let start = p;
-                let (id, _) = next(b, &mut p)?.unwrap();
+                let (id, range) = next(b, &mut p)?.unwrap();
                 if id == 0x13 {
                     if let Some(s) = self.edits.get(&index) {
-                        output.extend(record(s));
+                        let source = &b[range];
+                        let end = 5 + usize::try_from(word(source, 1))? * 2;
+                        output.extend(record(s, source[0], &source[end..]));
                     } else {
                         output.extend(&b[start..p]);
                     }
@@ -173,7 +204,7 @@ impl Shared {
                 ensure!(found, "缺少共享字符串表记录");
                 let mut insert = Vec::new();
                 for s in &self.added {
-                    insert.extend(record(s));
+                    insert.extend(record(s, 0, &[]));
                 }
                 b.splice(head..head, insert);
                 return Ok(());
@@ -200,28 +231,20 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
             && wb.file_sharing.is_none()
             && !wb.protection_dirty
             && !wb.names_dirty
-            && wb.names.is_empty()
-            && wb.sources.is_empty()
-            && wb.links.is_empty()
             && !wb.links_removed
             && wb.pivot_shifts.is_empty()
             && wb.pivots_pending.is_empty()
             && wb.pivots_pending2.is_empty()
             && wb.pivot_calc_fields.is_empty()
-            && wb.pivots.is_empty()
             && wb.pivots_removed_parts.is_empty()
             && wb.chart_edits.is_empty()
             && wb.cell_images.is_empty()
             && wb.audit.log.is_none()
             && !wb.audit.strip_on_save,
-        "工作簿含数值与文本之外的待写入更改"
+        "工作簿含数值、布尔值与文本之外的待写入更改"
     );
     let mut zip = zip::ZipArchive::new(File::open(source)?)?;
-    ensure!(
-        !zip.file_names()
-            .any(|n| n.to_ascii_lowercase().starts_with("_xmlsignatures/")),
-        "签名工作簿需另存副本"
-    );
+    crate::office_compat::ensure_unsigned_package(source)?;
     ensure!(
         zip.index_for_name(crate::audit::AUDIT_CUSTOM_XML_PART)
             .is_none(),
@@ -236,6 +259,11 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
     );
     ensure!(
         base.sheets.len() == wb.sheets.len()
+            && base.names == wb.names
+            && base.sources == wb.sources
+            && base.links == wb.links
+            && base.pivots == wb.pivots
+            && base.external_pivots == wb.external_pivots
             && base.date_system == wb.date_system
             && base.calc_manual == wb.calc_manual
             && base.calc_iterate == wb.calc_iterate
@@ -250,11 +278,39 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
     } else {
         Vec::new()
     };
-    let mut shared = Shared::default();
+    let mut shared = Shared {
+        can_replace: crate::office_compat::inspect(source).is_ok(),
+        ..Default::default()
+    };
+    let mut originals = HashMap::<String, u32>::new();
     let mut pos = 0;
     while let Some((id, r)) = next(&sst, &mut pos)? {
+        if id == 0x9f && r.len() == 8 {
+            shared.total = usize::try_from(word(&sst, r.start))?;
+        }
         if id == 0x13 {
-            shared.plain.push(sst.get(r.start) == Some(&0));
+            let entry = plain_string(&sst[r]);
+            if let Some(value) = &entry {
+                originals
+                    .entry(value.clone())
+                    .or_insert(u32::try_from(shared.plain.len())?);
+            }
+            shared.plain.push(entry.is_some());
+        }
+    }
+    // Reserve all original strings requested by edits up front, independent of
+    // iteration order (including swaps). Never rewrite a reserved item's text.
+    for (before, after) in base.sheets.iter().zip(&wb.sheets) {
+        for (pos, cell) in after.iter() {
+            if let Value::Text(text) = &cell.value
+                && before
+                    .get(pos.row, pos.col)
+                    .is_some_and(|old| old.value != cell.value)
+                && let Some(&id) = originals.get(text.as_ref())
+            {
+                shared.reserved.insert(id);
+                shared.indices.insert(text.to_string(), id);
+            }
         }
     }
     shared.uses = vec![0; shared.plain.len()];
@@ -272,6 +328,12 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
             }
         }
     }
+    let refs_counted = shared
+        .uses
+        .iter()
+        .map(|&count| u64::from(count))
+        .sum::<u64>()
+        == shared.total as u64;
     let mut book = read(&mut zip, "xl/workbook.bin")?;
     let mut pos = 0;
     let mut calc = None;
@@ -291,15 +353,7 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
     let mut changed_input = false;
     for (before, after) in base.sheets.iter().zip(&wb.sheets) {
         ensure!(
-            before.name == after.name
-                && before.visibility() == after.visibility()
-                && !after.has_pending_sheet_metadata()
-                && after.protection.is_none()
-                && after.filter.is_none()
-                && after.notes.is_empty()
-                && after.tables.is_empty()
-                && after.charts.is_empty()
-                && after.rich.is_empty(),
+            super::super::biff8::same_sheet_metadata(before, after) && after.protection.is_none(),
             "表名、格式、对象或版式有更改"
         );
         ensure!(before.len() == after.len(), "尚不支持插入或删除单元格");
@@ -348,6 +402,9 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
                         (Value::Number(n), 2) if b.len() == 12 => b[8..].copy_from_slice(
                             &rk(*n).context("数值超出原 RK 记录精度")?.to_le_bytes(),
                         ),
+                        (Value::Bool(value), 4) if b.len() == 9 && b[8] <= 1 => {
+                            b[8] = u8::from(*value);
+                        }
                         (Value::Number(n), 5) if b.len() == 16 && n.is_finite() => {
                             b[8..].copy_from_slice(&n.to_le_bytes())
                         }
@@ -355,7 +412,7 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
                             let i = shared.index(word(b, 8), s)?;
                             b[8..].copy_from_slice(&i.to_le_bytes());
                         }
-                        _ => bail!("仅支持原有数值和无格式文本单元格"),
+                        _ => bail!("仅支持原有数值、布尔值和无格式文本单元格"),
                     }
                 }
             }
@@ -370,6 +427,7 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
         replaced.insert("xl/workbook.bin".into(), book);
     }
     if !shared.edits.is_empty() || !shared.added.is_empty() {
+        ensure!(refs_counted, "共享字符串可能被其他部件引用");
         ensure!(
             !zip.file_names()
                 .any(|n| n.starts_with("xl/macrosheets/") || n.starts_with("xl/dialogsheets/")),
@@ -383,10 +441,15 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
         return digest(staged);
     }
     let mut out = zip::ZipWriter::new(File::create(staged)?);
+    out.set_raw_comment(zip.comment().into())?;
+    // Older ZIP writers used this optional field; carry existing bytes through
+    // without defining any new application metadata in it.
+    #[allow(deprecated)]
+    out.set_raw_zip64_comment(zip.zip64_comment().map(Into::into))?;
     for i in 0..zip.len() {
         let f = zip.by_index(i)?;
         if let Some(bytes) = replaced.remove(f.name()) {
-            let opts = zip::write::SimpleFileOptions::default().compression_method(f.compression());
+            let opts = f.options();
             out.start_file(f.name(), opts)?;
             out.write_all(&bytes)?;
         } else {

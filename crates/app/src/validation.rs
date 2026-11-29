@@ -113,6 +113,30 @@ mod tests {
     }
 
     #[test]
+    fn protected_sheet_keeps_its_rule_when_applying_a_multiselect_draft() {
+        let _env = crate::test_env::TestEnv::new("protected-multiselect-draft");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        let rect = (0, 0, 0, 0);
+        let mut draft = dv::DataValidation {
+            kind: dv::DvKind::List, f1: r#""甲,乙""#.into(), ranges: vec![rect],
+            ..Default::default()
+        };
+        app.wb.sheets[0].dv.push(draft.clone());
+        app.wb.sheets[0].protection = Some(sheetcore::protection::SheetProtection {
+            sheet: true, ..Default::default()
+        });
+        draft.multi_select = true;
+        assert!(!app.replace_validation_rule(rect, Some(draft.clone())));
+        assert!(!app.wb.sheets[0].dv[0].multi_select);
+        assert!(app.status.contains("受保护"));
+        let protection = app.wb.sheets[0].protection.as_mut().unwrap();
+        protection.sheet = false;
+        protection.objects = true;
+        assert!(app.replace_validation_rule(rect, Some(draft)));
+        assert!(app.wb.sheets[0].dv[0].multi_select);
+    }
+
+    #[test]
     fn editing_and_clearing_rules_refresh_circles_dropdown_and_in_flight_save() {
         let env = crate::test_env::TestEnv::new("validation-rule-save");
         let ctx = egui::Context::default();
@@ -226,6 +250,10 @@ pub(crate) fn subtract_rect(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) ->
 impl SheetApp {
     pub(super) fn replace_validation_rule(&mut self, rect: (u32, u32, u32, u32),
                                           rule: Option<dv::DataValidation>) -> bool {
+        if self.wb.sheet(self.sheet_idx).protection.as_ref().is_some_and(|p| p.sheet) {
+            self.status = "工作表受保护，无法更改数据验证".into();
+            return false;
+        }
         if self.block_unsynced_guest_edit("数据验证") {
             return false;
         }

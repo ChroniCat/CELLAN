@@ -4856,3 +4856,71 @@ fn native_xlsb_desktop_autosave_then_ctrl_s_preserves_new_formula_after_reopen()
         assert_eq!(saved.sheet(0).value(8,7),Value::Number(if index==0 {17.} else {56.}));
     }
 }
+
+#[test]
+fn opaque_biff_ctrl_s_queue_keeps_the_vendor_stream_and_refreshed_source() {
+    use std::io::{Read, Write};
+    let env = crate::test_env::TestEnv::new("biff-opaque-queue");
+    let path = env.path("with-attachment.xls");
+    let mut seed = Workbook::new_blank();
+    put(&mut seed, 10.);
+    sheetcore::xlsx::save_atomic(&path, &seed).unwrap();
+    {
+        let mut cf = cfb::open_rw(&path).unwrap();
+        cf.create_stream("VendorAttachment").unwrap().write_all(b"attachment v1").unwrap();
+    }
+    let mut app = app();
+    app.autosave = false;
+    app.open_path(path.clone());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while app.tasks.open_rx.is_some() && Instant::now() < deadline {
+        app.poll_open();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.wb.biff8_source.is_some(), "{}", app.status);
+    for new in ["21", "39"] {
+        app.sel = (0, 0);
+        app.sel_end = app.sel;
+        app.begin_edit(Some(new.into()));
+        assert!(app.commit_edit(None));
+        app.save(false);
+    }
+    assert!(app.tasks.manual_save_queued);
+    wait_for_background_saves(&mut app);
+    app.tick_autosave(None);
+    wait_for_background_saves(&mut app);
+    assert!(!app.wb.dirty && app.wb.biff8_source.is_some(), "{}", app.status);
+    assert!(app.wb.load_incomplete && app.load_diag.is_some());
+    let reopened = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(reopened.sheet(0).value(0, 0), Value::Number(39.));
+    let mut cf = cfb::open(&path).unwrap();
+    let mut attachment = Vec::new();
+    cf.open_stream("VendorAttachment").unwrap().read_to_end(&mut attachment).unwrap();
+    assert_eq!(attachment, b"attachment v1");
+}
+
+#[test]
+fn excel_multiselect_export_reports_the_result_without_switching_the_active_file() {
+    let env = crate::test_env::TestEnv::new("portable-multiselect-export");
+    let mut app = app();
+    app.wb.sheet_mut(0).dv.push(sheetcore::dv::DataValidation {
+        kind: sheetcore::dv::DvKind::List,
+        f1: r#""红,蓝""#.into(),
+        ranges: vec![(0, 1, 0, 1)],
+        multi_select: true,
+        show_dropdown: true,
+        ..Default::default()
+    });
+    app.wb.dirty = true;
+    let out = env.path("部门选项.xlsx");
+    let ctx = egui::Context::default();
+    app.start_excel_multiselect_copy(out.clone());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while app.tasks.multiselect_export.is_some() && Instant::now() < deadline {
+        app.poll_excel_multiselect_copy(&ctx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.status.contains("已导出含 1"), "{}", app.status);
+    assert!(app.wb.path.is_none() && app.wb.dirty && app.wb.sheets.len() == 1);
+    assert!(sheetcore::xlsx::load(&out).unwrap().sheets.iter().any(|s| s.very_hidden));
+}

@@ -27,6 +27,7 @@ pub mod csv;
 pub mod fixups;
 pub mod dv;
 mod excel_multiselect;
+pub mod excel_multiselect_file;
 pub mod layout;
 pub mod merges;
 pub mod notes;

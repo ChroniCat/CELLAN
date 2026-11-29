@@ -215,6 +215,7 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
     copy.encryption = None;
     copy.source_encryption = None;
     copy.xlsb_source = None;
+    copy.biff8_source = None;
     let mut receipt = write_ooxml_with_cache(&normalized, &mut Cow::Owned(copy), None, None)?;
     office::inspect(&normalized)?;
     let (expected, diag) = load_rust(&normalized, None)?;

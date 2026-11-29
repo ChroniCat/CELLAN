@@ -288,6 +288,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
         encryption,
         source_encryption,
         xlsb_source,
+        biff8_source,
         office_source,
         file_sharing,
         protection,
@@ -338,6 +339,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
     assert_field_policy(encryption, FieldCoordPolicy::CoordFree);
     assert_field_policy(source_encryption, FieldCoordPolicy::CoordFree);
     assert_field_policy(xlsb_source, FieldCoordPolicy::CoordFree);
+    assert_field_policy(biff8_source, FieldCoordPolicy::CoordFree);
     assert_field_policy(office_source, FieldCoordPolicy::CoordFree);
     assert_field_policy(file_sharing, FieldCoordPolicy::CoordFree);
     assert_field_policy(protection, FieldCoordPolicy::CoordFree);

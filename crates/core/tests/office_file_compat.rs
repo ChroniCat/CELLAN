@@ -267,14 +267,6 @@ fn native_xlsb_updates_existing_inputs_and_preserves_unknown_parts() {
             formula: None,
         },
     );
-    wb.sheet_mut(0).set(
-        1,
-        3,
-        Cell {
-            value: Value::Text("new text".into()),
-            formula: None,
-        },
-    );
     sheetcore::formula::recalc_all(&mut wb);
     let receipt = xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
     receipt.apply_to(&mut wb);
@@ -286,10 +278,15 @@ fn native_xlsb_updates_existing_inputs_and_preserves_unknown_parts() {
     assert_eq!(reloaded.sheet(0).value(0, 1), Value::Number(42.5));
     assert_eq!(
         reloaded.sheet(0).value(1, 3),
-        Value::Text("new text".into())
+        Value::Text("merged".into())
     );
     check_format(&reloaded, "native XLSB");
     let before = std::fs::read(&path).unwrap();
+    wb.sheet_mut(0).set(1,3,Cell{value:Value::Text("全新备注".into()),formula:None});
+    let result=xlsx::save_atomic(&path,&wb).unwrap_err();
+    assert!(format!("{result:#}").contains("没有可安全追加的共享字符串项"),"{result:#}");
+    assert_eq!(std::fs::read(&path).unwrap(),before);
+    wb.sheet_mut(0).set(1,3,Cell{value:Value::Text("merged".into()),formula:None});
     wb.sheet_mut(0).set(
         9,
         9,

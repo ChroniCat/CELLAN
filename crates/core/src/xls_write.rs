@@ -1055,6 +1055,9 @@ pub fn compatibility_warnings(wb: &Workbook) -> Vec<String> {
 }
 
 pub fn write(path: &Path, wb: &Workbook) -> Result<()> {
+    if wb.path.as_deref().is_some_and(|p| crate::xlsx::same_file(p, path)) {
+        return crate::xlsx::save_atomic(path, wb);
+    }
     if wb.encryption.is_some() { bail!("请通过原子保存入口写入带打开密码的 XLS 文件"); }
     write_atomic_payload(path,wb)
 }

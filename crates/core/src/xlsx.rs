@@ -3,6 +3,9 @@ use crate::model::{Cell, DateSystem, Sheet, Value, Workbook};
 mod ods_formula;
 #[path = "xlsx_binary.rs"]
 mod binary;
+#[path = "biff8_native.rs"]
+mod biff8;
+pub(crate) use biff8::ensure_unsigned as ensure_unsigned_biff;
 #[path = "xlsx_office.rs"]
 mod office;
 use anyhow::{Context, Result};
@@ -381,16 +384,12 @@ pub fn load_diag_with_control(
     path: &Path,
     ctrl: Option<std::sync::Arc<LoadControl>>,
 ) -> Result<(Workbook, LoadDiag)> {
+    let biff = biff8::is_container(path);
+    let source_digest = biff.then(|| binary::native::digest(path)).transpose()?;
     let (mut wb, mut diag) = load_rust(path, ctrl.clone())?;
-    if crate::office_compat::enabled() && crate::office_compat::format(path)==Some(56)
-        && !diag.has_fatal() && crate::xls_write::lossy_features(&wb).is_empty()
-        && let Err(e)=crate::office_compat::inspect(path) {
-        diag.push(None,"Workbook","原生部件未完整建模",e.to_string(),true);
-        wb.load_incomplete=true;
-        return Ok((wb,diag));
-    }
-    if crate::office_compat::enabled()
-        && crate::office_compat::format(path).is_some() {
+    let inspection = biff.then(|| crate::office_compat::inspect(path));
+    let opaque = inspection.as_ref().is_some_and(Result::is_err);
+    if !opaque && crate::office_compat::enabled() && crate::office_compat::format(path).is_some() {
         match office::load(path,&wb,ctrl) {
             Ok(result) => return Ok(result),
             Err(e) if is_load_cancelled_err(&e) => return Err(e),
@@ -400,10 +399,26 @@ pub fn load_diag_with_control(
                 } else if crate::office_compat::format(path)!=Some(56) || !crate::xls_write::lossy_features(&wb).is_empty() {
                     diag.push(None,"","原生转换未完成",e.to_string(),true);
                 }
-                wb.load_incomplete=diag.has_fatal();
             }
         }
     }
+    if let Some(Err(e)) = inspection {
+        diag.push(None, "Workbook", "原生部件未完整建模", e.to_string(), true);
+    }
+    if let Some(digest) = source_digest {
+        anyhow::ensure!(binary::native::digest(path)? == digest, "打开期间来源已变化，请重新打开");
+        if (opaque || wb.has_vba || diag.has_fatal()) && biff8::known_diagnostics(&diag) {
+            match biff8::check_source(path) {
+                Ok(()) => {
+                    wb.biff8_source = Some(digest);
+                    diag.push(None, "Workbook", "BIFF8 原包写回",
+                        "已保留原文件。普通工作表中可原位更新符合原记录布局的数值、布尔值和文本；其他编辑需另存。".into(), false);
+                }
+                Err(e) => diag.push(None, "Workbook", "原格式写回受限", e.to_string(), true),
+            }
+        }
+    }
+    wb.load_incomplete=diag.has_fatal();
     Ok((wb,diag))
 }
 
@@ -605,6 +620,7 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
         encryption: None,
         source_encryption: None,
         xlsb_source: None,
+        biff8_source: None,
         office_source:None,
         protection: crate::protection::parse_workbook_tag(&workbook_xml),
         file_sharing: crate::file_sharing::FileSharing::parse(&workbook_xml),
@@ -1366,6 +1382,7 @@ pub struct SaveReceipt {
     sheets: std::collections::HashMap<u64, SavedSheet>,
     source_encryption: Option<crate::crypto::EncryptionSettings>,
     xlsb_source: Option<[u8;32]>,
+    biff8_source: Option<[u8;32]>,
     office_source: Option<std::sync::Arc<crate::office_compat::Source>>,
     committed_charts: std::collections::HashMap<u64, (Vec<SavedChart>, Vec<(String, String)>)>,
     /// 本次落盘的防篡改审计日志快照（后台保存完成后回写至活动工作簿）
@@ -1417,6 +1434,7 @@ impl SaveReceipt {
     pub fn apply_to(&self, wb: &mut Workbook) {
         wb.source_encryption.clone_from(&self.source_encryption);
         wb.xlsb_source=self.xlsb_source;
+        wb.biff8_source=self.biff8_source;
         wb.office_source.clone_from(&self.office_source);
         let mut any_charts_still_dirty = false;
         for sheet in &mut wb.sheets {
@@ -1679,6 +1697,7 @@ fn package_receipt(path: &Path, wb: &Workbook, write: CellWrite) -> Result<SaveR
         sheets,
         source_encryption: wb.encryption.clone(),
         xlsb_source:None,
+        biff8_source:None,
         office_source:None,
         committed_audit: if wb.audit.strip_on_save { None } else { wb.audit.log.clone() },
         cleared_audit: wb.audit.strip_on_save,
@@ -2490,7 +2509,11 @@ fn save_atomic_model(path: &Path, wb: &mut Cow<'_, Workbook>) -> Result<SaveRece
         .then(|| collect_trusted_signatures(wb));
     let mut pending_decrypted_cache: Option<(String, Vec<u8>, Option<(u64, [u8; 32])>)> = None;
     let provider = office::uses_provider(wb,path);
-    let receipt = if provider {
+    let patch_biff = biff8::is_original(wb, path);
+    let receipt = if patch_biff {
+        let digest = biff8::stage(path, &staged, wb)?;
+        SaveReceipt { biff8_source: Some(digest), ..Default::default() }
+    } else if provider {
         office::stage(&staged, wb)?
     } else if is_xlsb {
         let digest=binary::native::stage(path,&staged,wb).context("此改动无法原样写回 XLSB，请另存为 XLSX 副本")?;
@@ -2527,6 +2550,8 @@ fn save_atomic_model(path: &Path, wb: &mut Cow<'_, Workbook>) -> Result<SaveRece
                 path.display()
             ));
         }
+    } else if patch_biff {
+        anyhow::ensure!(Some(binary::native::digest(&staged)?) == receipt.biff8_source, "BIFF8 暂存文件校验失败");
     } else if is_xls && !provider && wb.encryption.is_some(){
         let plain=crate::crypto::decrypt(&staged,&wb.encryption.as_ref().unwrap().password)?;
         let package=crate::cfb::Compound::open(plain)?;
@@ -2578,16 +2603,28 @@ fn save_atomic_model(path: &Path, wb: &mut Cow<'_, Workbook>) -> Result<SaveRece
     #[cfg(windows)]
     set_win_file_attrs(&tmp, orig_attrs & !0x01); // rename 前恢复目标文件原有可见属性（去掉只读位）
 
-    if let Some(original)=&wb.office_source
-        && wb.path.as_deref().is_some_and(|base|same_file(base,path))
-        && !binary::native::digest(path).is_ok_and(|v|v==original.original_digest) {
-        let _=std::fs::remove_file(&tmp);
-        anyhow::bail!("原文件已被其他进程修改，请重新打开或另存副本");
-    }
-    if is_xlsb && !provider && binary::native::digest(path).ok()!=wb.xlsb_source {
-        let _=std::fs::remove_file(&tmp);
-        anyhow::bail!("原 XLSB 文件已被其他进程修改，请重新打开或另存副本");
-    }
+    let guarded_digest = if patch_biff {
+        wb.biff8_source
+    } else if is_xlsb && !provider {
+        wb.xlsb_source
+    } else {
+        wb.office_source.as_ref()
+            .filter(|_| wb.path.as_deref().is_some_and(|base| same_file(base, path)))
+            .map(|source| source.original_digest)
+    };
+    let replace_staged = || -> std::io::Result<()> {
+        // Serialize competing saves from CELLAN between their final source check
+        // and rename. Rediscover changes on every retry after a sharing violation.
+        static GUARDED_COMMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _commit = guarded_digest.map(|_| GUARDED_COMMIT.lock().unwrap_or_else(|p|p.into_inner()));
+        if let Some(digest) = guarded_digest {
+            if binary::native::digest(path).ok() != Some(digest) {
+                return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists,
+                    "原文件已被其他进程修改，请重新打开或另存副本"));
+            }
+        }
+        std::fs::rename(&tmp, path)
+    };
     // Recheck an in-place note edit after serializing: another editor may have
     // saved the comments while the private package was being built or verified.
     if !provider && !is_xls && wb.source_encryption.is_none() && wb.sheets.iter().any(|s| s.notes_dirty)
@@ -2602,7 +2639,7 @@ fn save_atomic_model(path: &Path, wb: &mut Cow<'_, Workbook>) -> Result<SaveRece
     let mut occupied_by_app = false;
     // 流式覆写一旦开始，原文件就不再是「未被修改」；记下它最终的状态，报错时如实告诉用户
     let mut original_state = OriginalState::Untouched;
-    let replace_res: std::io::Result<()> = match std::fs::rename(&tmp, path) {
+    let replace_res: std::io::Result<()> = match replace_staged() {
         Ok(()) => Ok(()),
         Err(mut last_err) => {
             // Windows 桌面下杀毒实时扫描 (Defender)、资源管理器缩略图/索引器或云盘同步会短暂以无 FILE_SHARE_DELETE
@@ -2613,18 +2650,19 @@ fn save_atomic_model(path: &Path, wb: &mut Cow<'_, Workbook>) -> Result<SaveRece
             {
                 for wait_ms in [15u64, 25, 40, 60, 90, 120, 150, 180] {
                     std::thread::sleep(std::time::Duration::from_millis(wait_ms));
-                    match std::fs::rename(&tmp, path) {
+                    match replace_staged() {
                         Ok(()) => {
                             last_err = std::io::Error::new(std::io::ErrorKind::Other, "");
                             break;
                         }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => { last_err = e; break; }
                         Err(e) => last_err = e,
                     }
                 }
             }
             if last_err.kind() == std::io::ErrorKind::Other && last_err.to_string().is_empty() {
                 Ok(())
-            } else if !target_readonly
+            } else if guarded_digest.is_none() && !target_readonly
                 && path.exists()
                 && (last_err.kind() == std::io::ErrorKind::PermissionDenied
                     || last_err.raw_os_error() == Some(5))
@@ -3188,6 +3226,7 @@ fn try_load_ooxml_from_memory(
         encryption: None,
         source_encryption: None,
         xlsb_source: None,
+        biff8_source: None,
         office_source:None,
         protection: crate::protection::parse_workbook_tag(&workbook_xml),
         file_sharing: crate::file_sharing::FileSharing::parse(&workbook_xml),
@@ -3502,6 +3541,8 @@ pub fn load_with_password_diag_with_control(
     std::fs::write(&tmp, &plain).with_context(|| "写入解密临时文件失败")?;
     decrypted_cache_put_with_meta(path, password, plain, Some((len, fp)));
     let (mut wb, mut diag) = load_diag_with_control(&tmp, ctrl)?;
+    wb.biff8_source = None;
+    wb.xlsb_source = None;
     if let Some(src)=wb.office_source.as_mut().and_then(std::sync::Arc::get_mut) {
         let digest=binary::native::digest(path)?;
         anyhow::ensure!(Some(digest)==native_digest,"打开期间来源已变化，请重新打开");
@@ -3587,11 +3628,12 @@ macro_rules! must_save {
 /// must keep their original bytes and be exported to a supported target.
 pub(crate) fn will_use_native_xls(wb:&Workbook)->bool {office::uses_provider(wb,Path::new("workbook.xls"))}
 pub fn can_save_document_to(wb:&Workbook,path:&Path)->bool{
-    can_save_to(path) || (wb.xlsb_source.is_some() && wb.path.as_ref().is_some_and(|p|same_file(p,path)))
+    can_save_to(path) || biff8::is_original(wb, path) || (wb.xlsb_source.is_some() && wb.path.as_ref().is_some_and(|p|same_file(p,path)))
         || office::uses_provider(wb,path)
 }
 pub fn can_save_compat_diagnostics(wb:&Workbook,d:&LoadDiag)->bool{
-    wb.office_source.is_some() && !d.has_fatal() ||
+    wb.biff8_source.is_some() && biff8::known_diagnostics(d) ||
+        wb.office_source.is_some() && !d.has_fatal() ||
         wb.xlsb_source.is_some() && d.problems.iter().all(|p|p.what=="XLSB 兼容导入")
 }
 pub fn can_save_to(path: &Path) -> bool {
@@ -3608,6 +3650,13 @@ fn refuse_overwrite_of_source(wb: &Workbook, target: &Path) -> Result<()> {
         && wb.path.as_deref().is_some_and(|source| same_file(source,target)) {
         anyhow::bail!("原文件设置了修改密码。请输入修改密码或将改动另存到其他文件");
     }
+    if wb.path.as_deref().is_some_and(|p| same_file(p, target)) && biff8::is_container(target) {
+        biff8::ensure_unsigned(&cfb::open(target).context("无法核验原件的文档签名")?)?;
+        if biff8::is_original(wb, target) {
+            anyhow::ensure!(wb.source_encryption.is_none() && wb.encryption.is_none(), "受限写回不能更改加密设置");
+            return Ok(());
+        }
+    }
     if office::uses_provider(wb,target) {
         if let Some(source)=wb.office_source.as_ref()
             && wb.path.as_deref().is_some_and(|p|same_file(p,target)) {
@@ -3617,7 +3666,7 @@ fn refuse_overwrite_of_source(wb: &Workbook, target: &Path) -> Result<()> {
     }
     if target.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("xlsb")){
         anyhow::ensure!(wb.xlsb_source.is_some() && wb.path.as_ref().is_some_and(|p|same_file(p,target)),
-            "只能在现有 XLSB 原件中更新数值和文本，请另存为 XLSX");
+            "只能在现有 XLSB 原件中更新数值、布尔值和文本，请另存为 XLSX");
         return Ok(());
     }
     if !can_save_to(target) {

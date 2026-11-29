@@ -192,6 +192,7 @@ version = "1.91.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "cfb",
  "cobyla",
  "eframe",
  "getrandom 0.3.4",

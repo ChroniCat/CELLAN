@@ -76,9 +76,34 @@ pub(crate) fn check_model(wb: &Workbook) -> Result<()> {
     Ok(())
 }
 
+/// Detect an OPC document signature even when its origin part is not in the usual directory.
+/// A VBA-project signature covers the project, not the workbook or worksheet bytes.
+pub fn ensure_unsigned_package(path: &Path) -> Result<()> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+    ensure!(
+        !zip.file_names().any(|name| name.to_ascii_lowercase().starts_with("_xmlsignatures/")),
+        "工作簿含整份文档数字签名，修改内容需由签署者重新签名"
+    );
+    for part in ["_rels/.rels", "[Content_Types].xml"] {
+        let mut file = zip.by_name(part).context("缺少工作簿根关系或内容类型")?;
+        ensure!(file.size() <= 16 * 1024 * 1024, "签名检查 XML 过大");
+        let mut xml = String::new();
+        file.read_to_string(&mut xml)?;
+        let doc = roxmltree::Document::parse(&xml)?;
+        let signed = doc.descendants().filter(|node| node.is_element()).any(|node| {
+            let ty = node.attribute("Type").unwrap_or_default().to_ascii_lowercase();
+            let ct = node.attribute("ContentType").unwrap_or_default().to_ascii_lowercase();
+            ty.contains("/digital-signature/") || ct.starts_with("application/vnd.openxmlformats-package.digital-signature-")
+        });
+        ensure!(!signed, "工作簿含整份文档数字签名，修改内容需由签署者重新签名");
+    }
+    Ok(())
+}
+
 pub(crate) fn inspect(path: &Path) -> Result<()> {
     let file = std::fs::File::open(path)?;
     if crate::crypto::has_magic(path, b"PK") {
+        ensure_unsigned_package(path)?;
         let mut zip = zip::ZipArchive::new(file)?;
         for i in 0..zip.len() {
             let mut member = zip.by_index(i)?;
@@ -150,6 +175,7 @@ pub(crate) fn inspect(path: &Path) -> Result<()> {
         }
     } else {
         let mut cf = cfb::CompoundFile::open(file)?;
+        crate::xlsx::ensure_unsigned_biff(&cf)?;
         for e in cf.walk().filter(|e| e.is_stream()) {
             let name = e.name().to_ascii_lowercase();
             ensure!(

@@ -1075,6 +1075,7 @@ impl SheetApp {
             }
         }
         self.tasks.poll_pdf_export(&mut self.status, ctx);
+        self.poll_excel_multiselect_copy(ctx);
         if self.csv_job.is_none() {
             return;
         }
