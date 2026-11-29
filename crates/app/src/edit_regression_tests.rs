@@ -1652,6 +1652,25 @@ fn plain_range_filter_opens_from_header_arrow() {
 }
 
 #[test]
+fn merged_filter_arrow_opens_the_anchor_column_in_both_panes() {
+    let _env = crate::test_env::TestEnv::new("merged_filter_arrow");
+    for freeze in [None, Some((1,0))] {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let sh = app.wb.sheet_mut(0);
+        sh.freeze = freeze;
+        sh.merges.push((0,0,0,1));
+        sh.filter = Some(sheetcore::sort_filter::Filter::new(0,0,4,2));
+        sh.set(0,0,Cell {value:Value::Text("金额".into()),formula:None});
+        run_grid_frame(&mut app,&ctx,vec![]);
+        let (cols,rows) = app.view_axes();
+        let pos = egui::pos2(HEAD_W+cols.pos(2)-8., HEAD_H+rows.size(0)/2.);
+        click_grid(&mut app,&ctx,pos);
+        assert_eq!(app.filter_popup.as_ref().map(|f|f.col),Some(0),"{freeze:?}");
+    }
+}
+
+#[test]
 fn making_a_table_enables_filter_and_second_click_clears_it() {
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
@@ -11199,6 +11218,9 @@ fn every_dialog_primary_action_uses_the_default_button_helper() {
     // 这条用例扫源码，把「对话框里剩下的裸主按钮」钉死。
     let sources = [
         ("main.rs", include_str!("main.rs")),
+        ("app_dialogs/data.rs", include_str!("app_dialogs/data.rs")),
+        ("app_dialogs/formulas.rs", include_str!("app_dialogs/formulas.rs")),
+        ("app_dialogs/objects.rs", include_str!("app_dialogs/objects.rs")),
         ("page_setup.rs", include_str!("page_setup.rs")),
         ("spark_edit.rs", include_str!("spark_edit.rs")),
     ];

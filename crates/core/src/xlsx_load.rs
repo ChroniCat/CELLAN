@@ -2585,6 +2585,12 @@ pub(super) fn worksheets<'a>(
                         loaded.sheet.sparklines.sort_by_key(|s| (s.c, s.r));
                     }
                 }
+                // Preserve the existing diagnostic/salvage path for unsupported
+                // OOXML. A ZIP read or inflate failure is a broken source stream:
+                // the apparent last row can be anywhere in the middle of the file.
+                Err(e) if e.downcast_ref::<std::io::Error>().is_some() => {
+                    return Err(e).with_context(|| format!("工作表「{name}」的文件数据损坏或无法完整读取（{part}）"));
+                }
                 Err(e) => loaded.diag.push(
                     Some(name),
                     part,

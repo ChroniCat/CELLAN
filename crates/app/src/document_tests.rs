@@ -191,7 +191,7 @@ fn autosave_two_successive_cell_commits_reach_disk_promptly() {
         assert!(app.commit_edit(None));
         assert!(app.wb.dirty);
         while app.wb.dirty || app.has_pending_save() {
-            assert!(started.elapsed() < Duration::from_secs(8), "a small workbook took too long to autosave");
+            assert!(started.elapsed() < Duration::from_secs(8), "autosave pending: status={}, prior write={:?} ms, retry={:?}",app.status,app.tasks.last_save_ms,app.tasks.autosave_retry_at);
             app.tick_autosave(None);
             app.poll_save();
             std::thread::sleep(Duration::from_millis(10));
@@ -366,7 +366,7 @@ fn book(number: f64) -> Workbook {
     wb
 }
 
-fn delayed_save(app: &mut SheetApp, target: &str) -> Sender<Result<(sheetcore::xlsx::SaveReceipt, Option<CalculatedSnapshot>), String>> {
+fn delayed_save(app: &mut SheetApp, target: &str) -> Sender<Result<(sheetcore::xlsx::SaveReceipt, Option<CalculatedSnapshot>, Duration), String>> {
     let (tx, rx) = mpsc::channel();
     app.tasks.saving = Some(document_tasks::PendingSave {
         used_dirty_graph: false,
@@ -425,7 +425,7 @@ fn save_completion_updates_its_parked_document_only() {
     let tx = delayed_save(&mut app, "a-saved.xlsx");
     app.open_in_new_tab(PathBuf::new());
     put(&mut app.wb, 22.0);
-    tx.send(Ok((sheetcore::xlsx::SaveReceipt::default(), None))).unwrap();
+    tx.send(Ok((sheetcore::xlsx::SaveReceipt::default(), None, Duration::ZERO))).unwrap();
     app.poll_save();
 
     assert_eq!(app.wb.path, None, "A must not assign its save path to B");
@@ -444,12 +444,12 @@ fn saves_completing_out_of_order_keep_their_own_paths() {
     let a = delayed_save(&mut app, "a.xlsx");
     app.open_in_new_tab(PathBuf::new());
     let b = delayed_save(&mut app, "b.xlsx");
-    b.send(Ok((sheetcore::xlsx::SaveReceipt::default(), None))).unwrap();
+    b.send(Ok((sheetcore::xlsx::SaveReceipt::default(), None, Duration::ZERO))).unwrap();
     app.poll_save();
     assert_eq!(app.wb.path, Some(PathBuf::from("b.xlsx")));
     assert!(parked(&app, 0).tasks.saving.is_some());
     app.switch_tab(0);
-    a.send(Ok((sheetcore::xlsx::SaveReceipt::default(), None))).unwrap();
+    a.send(Ok((sheetcore::xlsx::SaveReceipt::default(), None, Duration::ZERO))).unwrap();
     app.poll_save();
     assert_eq!(app.wb.path, Some(PathBuf::from("a.xlsx")));
     assert_eq!(parked(&app, 1).wb.path, Some(PathBuf::from("b.xlsx")));
@@ -553,7 +553,7 @@ fn recalculation_cannot_restore_the_path_from_before_save_as() {
     app.wb.dirty = true;
     let old_snapshot = app.wb.clone();
     let save = delayed_save(&mut app, "new.xlsx");
-    save.send(Ok((sheetcore::xlsx::SaveReceipt::default(), None))).unwrap();
+    save.send(Ok((sheetcore::xlsx::SaveReceipt::default(), None, Duration::ZERO))).unwrap();
     app.poll_save();
     let (tx, rx) = mpsc::channel();
     app.tasks.open_rx = Some(rx);
@@ -602,7 +602,7 @@ fn opening_another_file_while_saving_preserves_the_saving_tab() {
     app.open_path(std::env::temp_dir().join("sheetflow-no-such-doc-for-save-test.xlsx"));
     assert_eq!(app.tabs.len(), 2);
     assert_eq!(app.active_tab, 1);
-    tx.send(Ok((sheetcore::xlsx::SaveReceipt::default(), None))).unwrap();
+    tx.send(Ok((sheetcore::xlsx::SaveReceipt::default(), None, Duration::ZERO))).unwrap();
     app.poll_save();
     assert_eq!(app.wb.path, None);
     assert_eq!(parked(&app, 0).wb.path, Some(PathBuf::from("a.xlsx")));
@@ -618,7 +618,7 @@ fn closing_a_saving_tab_waits_for_its_result() {
     app.switch_tab(0);
     app.close_tab(0);
     assert_eq!(app.tabs.len(), 2);
-    tx.send(Ok((sheetcore::xlsx::SaveReceipt::default(), None))).unwrap();
+    tx.send(Ok((sheetcore::xlsx::SaveReceipt::default(), None, Duration::ZERO))).unwrap();
     app.poll_save();
     app.close_tab(0);
     assert_eq!(app.tabs.len(), 1);
@@ -727,7 +727,7 @@ fn close_named_tab_during_a_save_flushes_later_edits_without_another_click() {
     app.request_close_tab(0);
     assert!(app.has_open_workbook && app.tab_close_confirm.is_none());
     put(&mut app.wb, 45.0);
-    tx.send(Ok((Default::default(), None))).unwrap();
+    tx.send(Ok((Default::default(), None, Duration::ZERO))).unwrap();
     let ctx = egui::Context::default();
     let deadline = Instant::now() + Duration::from_secs(10);
     while app.has_open_workbook && Instant::now() < deadline {
@@ -980,7 +980,8 @@ fn duplicate_insertion_keeps_existing_local_name_scopes() {
 
 #[test]
 fn ordinary_app_save_keeps_real_file_history_and_later_edits() {
-    let dir = crate::test_env::scratch("sheetflow-app-save");
+    let env = crate::test_env::TestEnv::new("sheetflow-app-save");
+    let dir = env.root().to_path_buf();
     let path = dir.join("book.xlsx");
     sheetcore::xlsx::save_atomic(&path, &book(11.0)).unwrap();
     let mut app = app();
@@ -998,9 +999,41 @@ fn ordinary_app_save_keeps_real_file_history_and_later_edits() {
     assert!(app.wb.dirty, "edits after the snapshot must remain unsaved");
     assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(33.0));
     assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheets[0].value(0, 0), Value::Number(22.0));
-    assert!(sheetcore::backup::list(&path).is_empty(), "Ctrl+S must not create automatic backup copies");
+    let history = sheetcore::backup::timeline::list(&env.profile().join("CELLAN/versions"), &path).unwrap();
+    assert_eq!(history.len(), 2, "preserve the prior original and the successful save: {:?}",app.notice);
+    let previous = env.path("previous.xlsx");
+    history[1].export_new(&previous).unwrap();
+    assert_eq!(sheetcore::xlsx::load(&previous).unwrap().sheet(0).value(0,0), Value::Number(11.0));
+    assert!(history[0].export_new(&path).is_err());
+    assert!(sheetcore::backup::list(&path).is_empty(), "leave the legacy TEMP cache untouched");
     assert!(!dir.join(".~sheetflow-history").exists());
     assert!(sheetcore::backup::list(&path.with_extension("xlsx.tmp")).is_empty());
+}
+
+#[test]
+fn history_preference_and_failed_storage_do_not_lose_a_successful_save() {
+    let env = crate::test_env::TestEnv::new("version-history-failure");
+    let path = env.path("book.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(1.0)).unwrap();
+    let mut app = app();
+    app.wb = sheetcore::xlsx::load(&path).unwrap();
+    let root = crate::version_history::storage_root().unwrap();
+    app.prefs.local_history = false;
+    app.prefs.save();
+    put(&mut app.wb, 2.0);
+    app.save(false);
+    wait_for_background_saves(&mut app);
+    assert!(!root.exists());
+    app.prefs.local_history = true;
+    app.prefs.save();
+    std::fs::write(&root,b"unavailable").unwrap();
+    put(&mut app.wb, 3.0);
+    app.save(false);
+    wait_for_background_saves(&mut app);
+    app.poll_history_warnings();
+    assert_eq!(app.notice.as_ref().and_then(|n| n.tag), Some("local_history"));
+    assert!(!app.wb.dirty);
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0,0),Value::Number(3.0));
 }
 
 #[test]

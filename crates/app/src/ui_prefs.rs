@@ -38,6 +38,7 @@ pub struct UiPrefs {
     pub autorecover: bool,
     /// 后台自动恢复草稿间隔（秒），默认 60 秒。
     pub autorecover_secs: u32,
+    pub local_history: bool,
     /// 应用主题：0 浅色 / 1 护眼 / 2 深色 / 3 高对比。
     pub theme: u8,
     /// 记忆的窗口位置与尺寸（逻辑像素）及最大化状态。
@@ -70,6 +71,7 @@ impl Default for UiPrefs {
             autosave: false,
             autorecover: true,
             autorecover_secs: 60,
+            local_history: true,
             theme: 0,
             win_x: None,
             win_y: None,
@@ -98,17 +100,44 @@ fn sanitize_ini_value(raw: &str) -> String {
     raw.chars().filter(|c| !c.is_control()).collect()
 }
 
-/// 生成与持久化图形后端绑定的轻量环境特征（零外设/零 COM 调用）。
-/// 区分本机桌面（`console`）与远程桌面（`rdp`）以及主机名，环境变化时自动重探。
-pub fn gpu_env_fingerprint() -> String {
+/// Identifies the display session for renderer fallback and cache lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoRenderer {
+    WgpuFirst,
+    GlowFirst,
+    ExplicitWgpuApi,
+}
+
+pub fn gpu_environment(wgpu_api_requested: bool) -> (String, AutoRenderer) {
     let host = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_default();
     let session = std::env::var("SESSIONNAME").unwrap_or_default();
-    gpu_env_fingerprint_from(std::env::consts::OS, std::env::consts::ARCH, &host, &session)
+    #[cfg(windows)]
+    let remote = unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+        GetSystemMetrics(SM_REMOTESESSION) != 0
+    };
+    #[cfg(not(windows))]
+    let remote = false;
+    gpu_environment_from(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        &host,
+        &session,
+        remote,
+        wgpu_api_requested,
+    )
 }
 
-pub fn gpu_env_fingerprint_from(os: &str, arch: &str, host: &str, session: &str) -> String {
+fn gpu_environment_from(
+    os: &str,
+    arch: &str,
+    host: &str,
+    session: &str,
+    remote: bool,
+    wgpu_api_requested: bool,
+) -> (String, AutoRenderer) {
     let clean_host: String = host
         .trim()
         .chars()
@@ -116,14 +145,24 @@ pub fn gpu_env_fingerprint_from(os: &str, arch: &str, host: &str, session: &str)
         .take(48)
         .collect();
     let sess_lower = session.trim().to_ascii_lowercase();
-    let sess_kind = if sess_lower.starts_with("rdp") {
-        "rdp"
+    let is_rdp = os == "windows" && (remote || sess_lower.starts_with("rdp"));
+    let sess_kind = if is_rdp {
+        // Earlier records only verified that wgpu could start. Re-probe once
+        // under the RDP-specific policy, retaining future successful fallbacks.
+        "rdp-glow-first"
     } else if sess_lower.is_empty() || sess_lower == "console" {
         "console"
     } else {
         "other"
     };
-    format!("{os}-{arch}|{clean_host}|{sess_kind}")
+    let order = if wgpu_api_requested {
+        AutoRenderer::ExplicitWgpuApi
+    } else if os == "windows" && !is_rdp {
+        AutoRenderer::WgpuFirst
+    } else {
+        AutoRenderer::GlowFirst
+    };
+    (format!("{os}-{arch}|{clean_host}|{sess_kind}"), order)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,7 +178,10 @@ pub fn resolve_backend_request(
     sc_backend: Option<&str>,
     sc_renderer: Option<&str>,
 ) -> String {
-    for raw in [cli_renderer, sc_backend, sc_renderer].into_iter().flatten() {
+    for raw in [cli_renderer, sc_backend, sc_renderer]
+        .into_iter()
+        .flatten()
+    {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             return trimmed.to_ascii_lowercase();
@@ -151,25 +193,28 @@ pub fn resolve_backend_request(
 /// 计算启动时尝试的图形后端顺序：
 /// - 显式指定 `wgpu` / `glow` 时严格尊重覆盖，不依赖缓存；
 /// - `auto` 模式下优先命中已验证缓存后端（避免重复双窗口冷启动）；
-/// - 无有效缓存时，Windows 默认优先 `wgpu`（DX12），初始化失败再自动回退 `glow`（OpenGL 3.3）。
+/// - Windows 本地桌面优先 wgpu，远程桌面优先 glow。显式指定 WGPU_BACKEND 时优先尝试该 API。
 pub fn plan_gpu_backends(
     request: &str,
     cached: Option<&str>,
     has_wgpu: bool,
     has_glow: bool,
-    is_windows: bool,
+    order: AutoRenderer,
 ) -> BackendPlan {
     let req = request.trim().to_ascii_lowercase();
     let (mut candidates, is_auto, mut used_cache) = match req.as_str() {
         "wgpu" => (vec!["wgpu"], false, false),
         "glow" => (vec!["glow"], false, false),
         _ => {
-            let default_order: Vec<&'static str> = if is_windows {
+            let default_order: Vec<&'static str> = if order != AutoRenderer::GlowFirst {
                 vec!["wgpu", "glow"]
             } else {
                 vec!["glow", "wgpu"]
             };
-            if let Some(hit) = cached.and_then(normalize_gpu_backend) {
+            if let Some(hit) = cached
+                .filter(|_| order != AutoRenderer::ExplicitWgpuApi)
+                .and_then(normalize_gpu_backend)
+            {
                 let mut ordered = vec![hit];
                 for b in default_order {
                     if b != hit {
@@ -281,6 +326,7 @@ impl UiPrefs {
                 "spotlight" => me.spotlight = v == "1",
                 "autosave" => me.autosave = v == "1",
                 "autorecover" => me.autorecover = v == "1",
+                "local_history" => me.local_history = v == "1",
                 "autorecover_secs" => {
                     if let Ok(n) = v.parse::<u32>() {
                         me.autorecover_secs = n.clamp(10, 3600);
@@ -329,7 +375,7 @@ impl UiPrefs {
             let _ = std::fs::create_dir_all(dir);
         }
         let fmt_opt = |v: Option<f32>| v.map(|n| format!("{n:.1}")).unwrap_or_default();
-        let text = format!(
+        let mut text = format!(
             "zh_variant={}\nproof_group={}\nstat_mask={}\nuser_name={}\nspotlight={}\nautosave={}\nautorecover={}\nautorecover_secs={}\ntheme={}\nwin_x={}\nwin_y={}\nwin_w={}\nwin_h={}\nwin_maximized={}\nupdate_snoozed_version={}\nupdate_snoozed_until={}\nsmooth_scroll={}\nautocomplete={}\ngpu_backend={}\ngpu_backend_env={}\n",
             self.zh_variant,
             self.proof_group as u8,
@@ -352,6 +398,7 @@ impl UiPrefs {
             normalize_gpu_backend(&self.gpu_backend).unwrap_or(""),
             sanitize_ini_value(&self.gpu_backend_env),
         );
+        text.push_str(if self.local_history { "local_history=1\n" } else { "local_history=0\n" });
         let _ = std::fs::write(p, text);
     }
 
@@ -386,6 +433,7 @@ mod tests {
             user_name: "张三".into(),
             spotlight: true,
             autosave: true,
+            local_history: false,
             gpu_backend: "wgpu".into(),
             gpu_backend_env: "windows-x86_64|DEVBOX|console".into(),
             ..UiPrefs::default()
@@ -399,44 +447,106 @@ mod tests {
         assert_eq!(got.user_name, "张三");
         assert!(got.spotlight);
         assert!(got.autosave);
+        assert!(!got.local_history);
         assert_eq!(got.gpu_backend, "wgpu");
         assert_eq!(got.gpu_backend_env, "windows-x86_64|DEVBOX|console");
     }
 
     #[test]
     fn gpu_backend_windows_default_prefers_wgpu_with_glow_fallback() {
-        let win = plan_gpu_backends("auto", None, true, true, true);
+        let win = plan_gpu_backends("auto", None, true, true, AutoRenderer::WgpuFirst);
         assert_eq!(win.candidates, vec!["wgpu", "glow"]);
         assert!(win.is_auto);
         assert!(!win.used_cache);
 
-        let non_win = plan_gpu_backends("auto", None, true, true, false);
+        let non_win = plan_gpu_backends("auto", None, true, true, AutoRenderer::GlowFirst);
         assert_eq!(non_win.candidates, vec!["glow", "wgpu"]);
         assert!(non_win.is_auto);
         assert!(!non_win.used_cache);
 
-        let glow_only = plan_gpu_backends("auto", Some("wgpu"), false, true, true);
+        let glow_only =
+            plan_gpu_backends("auto", Some("wgpu"), false, true, AutoRenderer::WgpuFirst);
         assert_eq!(glow_only.candidates, vec!["glow"]);
         assert!(!glow_only.used_cache);
 
-        let wgpu_only = plan_gpu_backends("auto", Some("glow"), true, false, true);
+        let wgpu_only =
+            plan_gpu_backends("auto", Some("glow"), true, false, AutoRenderer::WgpuFirst);
         assert_eq!(wgpu_only.candidates, vec!["wgpu"]);
         assert!(!wgpu_only.used_cache);
+    }
+
+    #[test]
+    fn gpu_backend_remote_desktop_recognizes_windows_metric_and_ignores_old_success_cache() {
+        let (fingerprint, order) =
+            gpu_environment_from("windows", "x86_64", "BOX", "", true, false);
+        let (rdp_named, _) =
+            gpu_environment_from("windows", "x86_64", "BOX", "RDP-Tcp#3", false, false);
+        let (_, desktop) =
+            gpu_environment_from("windows", "x86_64", "BOX", "Console", false, false);
+        assert_eq!(fingerprint, rdp_named);
+        assert_eq!(order, AutoRenderer::GlowFirst);
+        assert_eq!(desktop, AutoRenderer::WgpuFirst);
+        let mut prefs = UiPrefs::default();
+        for legacy in ["windows-x86_64|BOX|rdp", "windows-x86_64|BOX|console"] {
+            prefs.set_gpu_backend("wgpu", legacy);
+            let plan = plan_gpu_backends(
+                "auto",
+                prefs.cached_gpu_backend(&fingerprint),
+                true,
+                true,
+                order,
+            );
+            assert_eq!(plan.candidates, ["glow", "wgpu"]);
+            assert!(!plan.used_cache);
+        }
+        // A successful fallback under the new session policy is reusable.
+        prefs.set_gpu_backend("wgpu", &fingerprint);
+        let fallback = plan_gpu_backends(
+            "auto",
+            prefs.cached_gpu_backend(&fingerprint),
+            true,
+            true,
+            order,
+        );
+        assert_eq!(fallback.candidates, ["wgpu", "glow"]);
+        assert!(fallback.used_cache);
+        let (_, explicit_api) = gpu_environment_from("windows", "x86_64", "BOX", "", true, true);
+        let api_plan = plan_gpu_backends("auto", Some("glow"), true, true, explicit_api);
+        assert_eq!(api_plan.candidates, ["wgpu", "glow"]);
+        assert!(!api_plan.used_cache);
+        assert_eq!(
+            plan_gpu_backends("glow", None, true, true, explicit_api).candidates,
+            ["glow"]
+        );
+        assert_eq!(
+            plan_gpu_backends("wgpu", None, true, true, order).candidates,
+            ["wgpu"]
+        );
+        assert_eq!(
+            plan_gpu_backends("auto", None, true, false, order).candidates,
+            ["wgpu"]
+        );
     }
 
     #[test]
     fn gpu_backend_env_and_cli_overrides_take_precedence() {
         assert_eq!(resolve_backend_request(None, None, None), "auto");
         assert_eq!(resolve_backend_request(None, None, Some("glow")), "glow");
-        assert_eq!(resolve_backend_request(None, Some("wgpu"), Some("glow")), "wgpu");
-        assert_eq!(resolve_backend_request(Some("glow"), Some("wgpu"), Some("wgpu")), "glow");
+        assert_eq!(
+            resolve_backend_request(None, Some("wgpu"), Some("glow")),
+            "wgpu"
+        );
+        assert_eq!(
+            resolve_backend_request(Some("glow"), Some("wgpu"), Some("wgpu")),
+            "glow"
+        );
 
-        let env_glow = plan_gpu_backends("glow", Some("wgpu"), true, true, true);
+        let env_glow = plan_gpu_backends("glow", Some("wgpu"), true, true, AutoRenderer::WgpuFirst);
         assert_eq!(env_glow.candidates, vec!["glow"]);
         assert!(!env_glow.is_auto);
         assert!(!env_glow.used_cache);
 
-        let env_wgpu = plan_gpu_backends("wgpu", Some("glow"), true, true, true);
+        let env_wgpu = plan_gpu_backends("wgpu", Some("glow"), true, true, AutoRenderer::WgpuFirst);
         assert_eq!(env_wgpu.candidates, vec!["wgpu"]);
         assert!(!env_wgpu.is_auto);
         assert!(!env_wgpu.used_cache);
@@ -445,9 +555,26 @@ mod tests {
     #[test]
     fn gpu_backend_persistence_env_invalidation_and_fallback_reset() {
         let _env = crate::test_env::TestEnv::new("gpu-backend-persist");
-        let fp_console = gpu_env_fingerprint_from("windows", "x86_64", "WORKSTATION", "Console");
-        let fp_rdp_1 = gpu_env_fingerprint_from("windows", "x86_64", "WORKSTATION", "RDP-Tcp#1");
-        let fp_rdp_42 = gpu_env_fingerprint_from("windows", "x86_64", "WORKSTATION", "RDP-Tcp#42");
+        let fp_console =
+            gpu_environment_from("windows", "x86_64", "WORKSTATION", "Console", false, false).0;
+        let fp_rdp_1 = gpu_environment_from(
+            "windows",
+            "x86_64",
+            "WORKSTATION",
+            "RDP-Tcp#1",
+            false,
+            false,
+        )
+        .0;
+        let fp_rdp_42 = gpu_environment_from(
+            "windows",
+            "x86_64",
+            "WORKSTATION",
+            "RDP-Tcp#42",
+            false,
+            false,
+        )
+        .0;
         assert_eq!(fp_rdp_1, fp_rdp_42, "RDP 会话编号变化不应导致重复探测");
         assert_ne!(fp_console, fp_rdp_1, "本机桌面与 RDP 会话应区分缓存环境");
 
@@ -464,12 +591,24 @@ mod tests {
         assert_eq!(loaded.cached_gpu_backend(&fp_console), Some("glow"));
         assert_eq!(loaded.cached_gpu_backend(&fp_rdp_1), None);
 
-        let hit_plan = plan_gpu_backends("auto", loaded.cached_gpu_backend(&fp_console), true, true, true);
+        let hit_plan = plan_gpu_backends(
+            "auto",
+            loaded.cached_gpu_backend(&fp_console),
+            true,
+            true,
+            AutoRenderer::WgpuFirst,
+        );
         assert_eq!(hit_plan.candidates, vec!["glow", "wgpu"]);
         assert!(hit_plan.used_cache);
 
-        let rdp_plan = plan_gpu_backends("auto", loaded.cached_gpu_backend(&fp_rdp_1), true, true, true);
-        assert_eq!(rdp_plan.candidates, vec!["wgpu", "glow"]);
+        let rdp_plan = plan_gpu_backends(
+            "auto",
+            loaded.cached_gpu_backend(&fp_rdp_1),
+            true,
+            true,
+            AutoRenderer::GlowFirst,
+        );
+        assert_eq!(rdp_plan.candidates, vec!["glow", "wgpu"]);
         assert!(!rdp_plan.used_cache);
 
         // 模拟缓存后端失效后的回退清除

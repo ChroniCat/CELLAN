@@ -3,6 +3,8 @@
 //! 正常保存或显式放弃更改后清理对应草稿；下次启动时自动发现崩溃残留草稿并提示恢复。
 
 use sheetcore::Workbook;
+mod panel;
+pub(crate) use panel::PendingRestore;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -70,8 +72,13 @@ impl RecoveryEntry {
                 _ => {}
             }
         }
+        let token = token?;
+        let legacy = format!("rec-{pid}-{doc_uid}");
+        if token != legacy && token_generation(&token, pid, doc_uid).is_none() {
+            return None;
+        }
         Some(Self {
-            token: token?,
+            token,
             title,
             original_path,
             saved_unix_secs,
@@ -87,7 +94,12 @@ pub fn recovery_dir() -> PathBuf {
 }
 
 pub fn make_token(pid: u32, doc_uid: u64) -> String {
-    format!("rec-{pid}-{doc_uid}")
+    if pid != std::process::id() {
+        return format!("rec-{pid}-{doc_uid}");
+    }
+    static GENERATION: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let generation = GENERATION.get_or_init(current_generation);
+    format!("rec-{pid}-{doc_uid}-{generation:016x}")
 }
 
 fn now_unix_secs() -> u64 {
@@ -97,52 +109,71 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn token_generation(token: &str, pid: u32, uid: u64) -> Option<u64> {
+    let suffix = token.strip_prefix(&format!("rec-{pid}-{uid}-"))?;
+    (suffix.len() == 16 && suffix.bytes().all(|v| v.is_ascii_hexdigit()))
+        .then(|| u64::from_str_radix(suffix, 16).ok()).flatten()
+}
+
 #[cfg(windows)]
-fn is_process_alive(pid: u32) -> bool {
+fn creation_time(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    let mut times = [FILETIME::default(); 4];
+    let [created, exited, kernel, user] = &mut times;
+    let ok = unsafe { GetProcessTimes(handle, created, exited, kernel, user) };
+    (ok != 0).then(|| u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
+}
+
+fn current_generation() -> u64 {
+    #[cfg(windows)]
+    if let Some(time) = creation_time(unsafe {
+        windows_sys::Win32::System::Threading::GetCurrentProcess()
+    }) {
+        return time;
+    }
+    // Fallback cannot collide with a stale draft from an earlier process.
+    getrandom::u64().unwrap_or_else(|_| {
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64
+    })
+}
+
+fn draft_owner_alive(entry: &RecoveryEntry) -> bool {
+    let pid = entry.pid;
     if pid == 0 {
         return false;
     }
     if pid == std::process::id() {
-        return true;
+        return entry.token == make_token(pid, entry.doc_uid);
     }
+    #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
         use windows_sys::Win32::System::Threading::{
-            GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW,
-            PROCESS_QUERY_LIMITED_INFORMATION,
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
         };
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
             return false;
         }
-        let mut code: u32 = 0;
-        let ok = GetExitCodeProcess(handle, &mut code);
-        let mut same_exe = true;
-        if ok != 0 && code == STILL_ACTIVE as u32 {
-            let mut buf = [0u16; 1024];
-            let mut len = buf.len() as u32;
-            if QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) != 0 && len > 0 {
-                let other_path = String::from_utf16_lossy(&buf[..len as usize]);
-                let other_name = Path::new(&other_path)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("");
-                if let Ok(cur_exe) = std::env::current_exe() {
-                    let cur_name = cur_exe.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                    if !cur_name.is_empty() && !other_name.is_empty() {
-                        same_exe = other_name.eq_ignore_ascii_case(cur_name);
-                    }
-                }
-            }
-        }
+        let mut code = 0;
+        let live = GetExitCodeProcess(handle, &mut code) != 0 && code == STILL_ACTIVE as u32;
+        let created = creation_time(handle);
         CloseHandle(handle);
-        ok != 0 && code == STILL_ACTIVE as u32 && same_exe
+        if !live { return false }
+        if let Some(created) = created {
+            if let Some(generation) = token_generation(&entry.token, pid, entry.doc_uid) {
+                return generation == created;
+            }
+            // Legacy drafts lacked the process creation FILETIME. A process
+            // which started after the last snapshot cannot own that draft.
+            const EPOCH: u64 = 116_444_736_000_000_000;
+            return created.saturating_sub(EPOCH) / 10_000_000 <= entry.saved_unix_secs;
+        }
+        true
     }
-}
-
-#[cfg(not(windows))]
-fn is_process_alive(pid: u32) -> bool {
-    pid == std::process::id()
+    #[cfg(not(windows))]
+    false
 }
 
 fn replace_file_atomic(tmp: &Path, dest: &Path) -> std::io::Result<()> {
@@ -175,9 +206,20 @@ fn replace_file_atomic(tmp: &Path, dest: &Path) -> std::io::Result<()> {
 /// 同步写入一份恢复草稿（供后台线程与单测调用）。
 pub fn write_recovery_snapshot(entry: &RecoveryEntry, wb: &Workbook) -> anyhow::Result<()> {
     let dir = recovery_dir();
-    std::fs::create_dir_all(&dir)?;
+    sheetcore::backup::timeline::protect_directory(&dir)?;
+    let mut entry = entry.clone();
+    if entry.original_path.is_none()
+        && let Ok(text) = std::fs::read_to_string(entry.meta_path())
+        && let Some(previous) = RecoveryEntry::decode_meta(&text)
+        && previous.token == entry.token
+    {
+        // A restored workbook deliberately has no writable path. Keep the
+        // provenance and macro extension through every subsequent checkpoint.
+        entry.original_path = previous.original_path;
+        entry.title = previous.title;
+        if previous.ext == "xlsm" { entry.ext = previous.ext; }
+    }
     let snap = entry.snapshot_path();
-    let meta = entry.meta_path();
     if wb.document_signature_source.is_some() {
         // A signed workbook exports an unsigned copy only to a new path. Publish
         // each completed draft over the previous recovery generation.
@@ -191,9 +233,55 @@ pub fn write_recovery_snapshot(entry: &RecoveryEntry, wb: &Workbook) -> anyhow::
     } else {
         sheetcore::xlsx::save_atomic(&snap, wb)?;
     }
-    let tmp_meta = dir.join(format!("{}.meta.tmp", entry.token));
-    std::fs::write(&tmp_meta, entry.encode_meta())?;
-    replace_file_atomic(&tmp_meta, &meta)?;
+    publish_metadata(&entry)
+}
+
+fn publish_metadata(entry: &RecoveryEntry) -> anyhow::Result<()> {
+    use std::io::Write;
+    let tmp = entry.meta_path().with_extension("meta.tmp");
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(entry.encode_meta().as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    replace_file_atomic(&tmp, &entry.meta_path())?;
+    Ok(())
+}
+
+/// Publish an indexed draft owned by the new session before consuming the old
+/// one. A second crash can occur at any point; at least one index stays valid.
+#[cfg(test)]
+pub fn adopt_draft(source: &RecoveryEntry, pid: u32, doc_uid: u64) -> anyhow::Result<()> {
+    publish_successor(source, pid, doc_uid)?;
+    remove_entry(source);
+    Ok(())
+}
+
+fn publish_successor(source: &RecoveryEntry, pid: u32, doc_uid: u64) -> anyhow::Result<()> {
+    sheetcore::backup::timeline::protect_directory(&recovery_dir())?;
+    let adopted = RecoveryEntry {
+        token: make_token(pid, doc_uid), pid, doc_uid, ..source.clone()
+    };
+    anyhow::ensure!(source.token != adopted.token, "恢复草稿标识冲突");
+    let from = source.snapshot_path();
+    let to = adopted.snapshot_path();
+    // A private local volume normally supports hard links. Copy to an
+    // exclusively-created file on volumes where hard links are unavailable.
+    if let Err(error) = std::fs::hard_link(&from, &to) {
+        if error.kind() == std::io::ErrorKind::AlreadyExists { return Err(error.into()) }
+        let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(&to)?;
+        let copied = std::fs::File::open(&from)
+            .and_then(|mut input| std::io::copy(&mut input, &mut output))
+            .and_then(|_| output.sync_all());
+        drop(output);
+        if let Err(error) = copied {
+            let _ = std::fs::remove_file(&to);
+            return Err(error.into());
+        }
+    }
+    if let Err(error) = publish_metadata(&adopted) {
+        let _ = std::fs::remove_file(&to);
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -209,6 +297,14 @@ pub fn remove_recovery(token: &str) {
 
 pub fn remove_for_doc(doc_uid: u64) {
     remove_recovery(&make_token(std::process::id(), doc_uid));
+}
+
+pub fn retire(worker: Option<&RecoveryWorker>, uid: u64) {
+    if let Some(worker) = worker {
+        worker.enqueue_remove(make_token(std::process::id(), uid));
+    } else {
+        remove_for_doc(uid);
+    }
 }
 
 pub fn remove_entry(entry: &RecoveryEntry) {
@@ -236,7 +332,7 @@ pub fn scan_orphaned_entries() -> Vec<RecoveryEntry> {
         let Some(entry) = RecoveryEntry::decode_meta(&text) else {
             continue;
         };
-        if is_process_alive(entry.pid) {
+        if entry.meta_path() != p || draft_owner_alive(&entry) {
             continue;
         }
         if entry.snapshot_path().is_file() {
@@ -289,7 +385,7 @@ pub struct RecoveryWorker {
 }
 
 impl RecoveryWorker {
-    pub fn new() -> Self {
+    pub fn new(wake: Option<eframe::egui::Context>) -> Self {
         let (tx, rx_cmd) = mpsc::channel::<WorkerCmd>();
         let (tx_res, rx) = mpsc::channel::<RecoveryResult>();
         let _ = std::thread::Builder::new()
@@ -312,6 +408,7 @@ impl RecoveryWorker {
                                 doc_gen,
                                 err,
                             });
+                            if let Some(ctx) = &wake { ctx.request_repaint(); }
                         }
                         WorkerCmd::Remove(token) => {
                             remove_recovery(&token);
@@ -322,8 +419,8 @@ impl RecoveryWorker {
         Self { tx, rx }
     }
 
-    pub fn enqueue_save(&self, entry: RecoveryEntry, wb: Workbook, doc_gen: u64) {
-        let _ = self.tx.send(WorkerCmd::Save(entry, wb, doc_gen));
+    pub fn enqueue_save(&self, entry: RecoveryEntry, wb: Workbook, doc_gen: u64) -> bool {
+        self.tx.send(WorkerCmd::Save(entry, wb, doc_gen)).is_ok()
     }
 
     pub fn poll_results(&self) -> Vec<RecoveryResult> {
@@ -341,7 +438,7 @@ impl RecoveryWorker {
 
 impl Default for RecoveryWorker {
     fn default() -> Self {
-        Self::new()
+        Self::new(None)
     }
 }
 
@@ -350,6 +447,129 @@ mod tests {
     use super::*;
     use crate::test_env::TestEnv;
     use sheetcore::{Cell, Value};
+
+    // The parent starts just this test in an isolated TestEnv, waits for a
+    // durable checkpoint, and terminates the process without Rust destructors.
+    #[test]
+    fn crash_process_helper() {
+        let Ok(mode) = std::env::var("CELLAN_TEST_DRAFT_PHASE") else { return };
+        let ready = PathBuf::from(std::env::var_os("CELLAN_TEST_DRAFT_READY").unwrap());
+        assert!(ready.starts_with(crate::test_env::run_root()));
+        assert!(recovery_dir().starts_with(crate::test_env::run_root()));
+        match mode.as_str() {
+            "edit" => {
+                let mut wb = Workbook::new_blank();
+                wb.sheet_mut(0).set(0,0,Cell {value:Value::Number(127.0),formula:None});
+                let entry = build_entry(311,"未命名测试",None,false);
+                write_recovery_snapshot(&entry,&wb).unwrap();
+            }
+            "restore" => {
+                let old = scan_orphaned_entries().pop().unwrap();
+                let path = old.snapshot_path();
+                let mut wb = sheetcore::xlsx::load(&path).unwrap();
+                sheetcore::xlsx::detach_as_base_package(&mut wb,&path).unwrap();
+                adopt_draft(&old,std::process::id(),312).unwrap();
+            }
+            _ => panic!("unknown test phase"),
+        }
+        std::fs::write(ready,b"ready").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(20));
+    }
+
+    #[test]
+    fn recovery_scan_after_two_terminated_processes_keeps_the_unnamed_draft() {
+        let env = TestEnv::new("second-crash-process");
+        for phase in ["edit","restore"] {
+            let ready = env.path(phase);
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","recovery::tests::crash_process_helper","--nocapture"])
+                .env("CELLAN_TEST_DRAFT_PHASE",phase)
+                .env("CELLAN_TEST_DRAFT_READY",&ready)
+                .spawn().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while !ready.exists() && std::time::Instant::now() < deadline {
+                if child.try_wait().unwrap().is_some() { break }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let _ = child.kill();
+            let exit = child.wait().unwrap();
+            assert!(ready.exists() && !exit.success(), "failed to terminate test phase {phase}");
+        }
+        sheetcore::xlsx::cleanup_stale_workbook_temp_dirs();
+        let entries = scan_orphaned_entries();
+        assert_eq!(entries.len(),1);
+        assert!(entries[0].original_path.is_none());
+        assert_eq!(sheetcore::xlsx::load(&entries[0].snapshot_path()).unwrap().sheet(0).value(0,0), Value::Number(127.0));
+    }
+
+    #[test]
+    fn draft_survives_a_second_crash_before_save_as_or_next_tick() {
+        let env = TestEnv::new("recovery-adoption");
+        for (uid, named) in [(7,false),(8,true)] {
+            let original = env.path("finance.xlsx");
+            let mut wb = Workbook::new_blank();
+            if named {
+                sheetcore::xlsx::save_atomic(&original, &wb).unwrap();
+                wb.encryption = Some(sheetcore::crypto::EncryptionSettings {
+                    password: "test-password".into(), spin: 1000,
+                });
+            }
+            wb.sheet_mut(0).set(0, 0, Cell { value: Value::Text("draft".into()), formula: None });
+            let entry = RecoveryEntry {
+                token: make_token(0, uid), title: "草稿".into(),
+                original_path: named.then(|| original.display().to_string()),
+                saved_unix_secs: 1, pid: 0, doc_uid: uid, ext: "xlsx".into(),
+            };
+            write_recovery_snapshot(&entry,&wb).unwrap();
+            let original_bytes = std::fs::read(entry.snapshot_path()).unwrap();
+            // Use another dead process identity to model an immediate second kill.
+            adopt_draft(&entry, 0, uid + 100).unwrap();
+            let surviving = scan_orphaned_entries().pop().unwrap();
+            assert_eq!(surviving.doc_uid, uid + 100);
+            assert_eq!(surviving.original_path, entry.original_path);
+            assert!(!entry.meta_path().exists());
+            assert_eq!(std::fs::read(surviving.snapshot_path()).unwrap(), original_bytes);
+            let path = surviving.snapshot_path();
+            let loaded = if named {
+                assert!(sheetcore::crypto::needs_password(&path));
+                assert_eq!(sheetcore::xlsx::load(&original).unwrap().sheet(0).value(0,0),Value::Empty);
+                sheetcore::xlsx::load_with_password(&path,"test-password").unwrap()
+            } else { sheetcore::xlsx::load(&path).unwrap() };
+            assert_eq!(loaded.sheet(0).value(0,0),Value::Text("draft".into()));
+            let mut later = surviving.clone();
+            later.original_path = None;
+            later.title = "new unsaved tab".into();
+            let mut edited = loaded;
+            sheetcore::xlsx::detach_as_base_package(&mut edited, &path).unwrap();
+            edited.sheet_mut(0).set(0, 0, Cell { value: Value::Number(77.0), formula: None });
+            write_recovery_snapshot(&later, &edited).unwrap();
+            let saved_again = scan_orphaned_entries().pop().unwrap();
+            assert_eq!(saved_again.original_path, entry.original_path);
+            assert_eq!(saved_again.title, entry.title);
+            remove_entry(&surviving);
+        }
+    }
+
+    #[test]
+    fn reused_pid_and_document_number_cannot_hide_or_retire_older_drafts() {
+        let _env = TestEnv::new("reused-recovery-pid");
+        let current = build_entry(7, "current", None, false);
+        let pid = current.pid;
+        let wb = Workbook::new_blank();
+        let mut old = current.clone();
+        old.token = format!("rec-{pid}-7-0000000000000000");
+        write_recovery_snapshot(&old, &wb).unwrap();
+        let mut legacy = old.clone();
+        legacy.token = format!("rec-{pid}-7");
+        write_recovery_snapshot(&legacy, &wb).unwrap();
+        write_recovery_snapshot(&current, &wb).unwrap();
+        let found = scan_orphaned_entries();
+        assert_eq!(found.len(), 2);
+        assert!(found.contains(&legacy) && found.contains(&old));
+        remove_for_doc(7);
+        assert!(!current.snapshot_path().exists());
+        assert!(old.snapshot_path().exists() && legacy.snapshot_path().exists());
+    }
 
     #[test]
     fn recovery_snapshot_and_orphan_scan_isolated_in_test_env() {

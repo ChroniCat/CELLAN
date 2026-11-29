@@ -1,0 +1,634 @@
+//! Formula inspection, function selection and external workbook references.
+
+use crate::*;
+
+impl SheetApp {
+    pub(crate) fn eval_formula_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.eval_formula_dlg.take() else {
+            return;
+        };
+        let mut open = true;
+        let step = dlg.evaluator.current(&self.wb);
+        let (cur_si, cur_r, cur_c) = dlg.evaluator.active_cell();
+        let sheet_name = self
+            .wb
+            .sheets
+            .get(cur_si)
+            .map(|s| s.name.as_str())
+            .unwrap_or("Sheet1");
+        let ref_label = format!("{sheet_name}!{}", cell_name(cur_r, cur_c));
+        let depth = dlg.evaluator.depth();
+        let mut do_step = false;
+        let mut do_step_in = false;
+        let mut do_step_out = false;
+        let mut do_restart = false;
+
+        ui_kit::window(ctx, "公式求值", 480.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("引用：{ref_label}"))
+                            .size(12.0)
+                            .strong(),
+                    );
+                    if depth > 1 {
+                        ui.label(
+                            egui::RichText::new(format!("（步入深度 {depth}）"))
+                                .size(11.0)
+                                .color(theme::palette().accent),
+                        );
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("求值（带下划线部分将在下一步计算）：")
+                        .size(11.0)
+                        .color(theme::palette().text_weak),
+                );
+                egui::Frame::group(ui.style())
+                    .fill(theme::palette().card_bg)
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.set_min_height(48.0);
+                        let mut job = egui::text::LayoutJob::default();
+                        let font = FontId::monospace(13.0);
+                        let pal = theme::palette();
+                        let normal = egui::TextFormat {
+                            font_id: font.clone(),
+                            color: pal.text,
+                            ..Default::default()
+                        };
+                        let under = egui::TextFormat {
+                            font_id: font,
+                            color: pal.accent,
+                            underline: Stroke::new(1.5, pal.accent),
+                            ..Default::default()
+                        };
+                        if let Some((s, e)) = step.highlight
+                            && s <= e
+                            && e <= step.expr.len()
+                            && step.expr.is_char_boundary(s)
+                            && step.expr.is_char_boundary(e)
+                        {
+                            job.append(&step.expr[..s], 0.0, normal.clone());
+                            job.append(&step.expr[s..e], 0.0, under);
+                            job.append(&step.expr[e..], 0.0, normal);
+                        } else {
+                            job.append(&step.expr, 0.0, normal);
+                        }
+                        ui.label(job);
+                    });
+                ui.add_space(8.0);
+                ui_kit::footer(ui, |ui| {
+                    if step.done {
+                        if ui_kit::primary_button(ui, "重新开始").clicked() {
+                            do_restart = true;
+                        }
+                    } else if ui_kit::primary_button(ui, "求值").clicked() {
+                        do_step = true;
+                    }
+                    if ui
+                        .add_enabled(step.step_in_target.is_some(), egui::Button::new("步入"))
+                        .clicked()
+                    {
+                        do_step_in = true;
+                    }
+                    if ui
+                        .add_enabled(depth > 1, egui::Button::new("步出"))
+                        .clicked()
+                    {
+                        do_step_out = true;
+                    }
+                    if !step.done && ui.button("重新开始").clicked() {
+                        do_restart = true;
+                    }
+                    if ui_kit::secondary_button(ui, "关闭").clicked() {
+                        open = false;
+                    }
+                });
+            });
+        if do_step {
+            dlg.evaluator.step(&self.wb);
+            let next = dlg.evaluator.current(&self.wb);
+            if next.done {
+                dlg.finished_value = Some(next.expr);
+            }
+        } else if do_step_in {
+            dlg.evaluator.step_in(&self.wb);
+        } else if do_step_out {
+            dlg.evaluator.step_out(&self.wb);
+        } else if do_restart {
+            dlg.evaluator.restart(&self.wb);
+            dlg.finished_value = None;
+        }
+        if open {
+            self.eval_formula_dlg = Some(dlg);
+        }
+    }
+
+    /// UI-11.4：功能区「插入函数」与编辑栏 fx 共用同一个入口。
+    /// 若当前编辑缓冲或活动单元格已包含公式（如 `=VLOOKUP(A1,B1:D10,2,FALSE)`），自动回填函数名与参数列表。
+    pub(crate) fn open_fn_wizard(&mut self) {
+        let existing_src = if let Some(ed) = self.editing.as_ref() {
+            Some(ed.buf.clone())
+        } else {
+            let (r, c) = self.sel;
+            let sh = self.wb.sheet(self.sheet_idx);
+            let hidden = sh.protection.is_some()
+                && self.wb.styles.get(sh.style_of(r, c)).hidden;
+            if hidden {
+                None
+            } else {
+                sh.formula_of(r, c).map(str::to_string)
+            }
+        };
+        let (name, args) = existing_src
+            .as_deref()
+            .and_then(parse_outer_formula_call)
+            .map(|(n, mut a)| {
+                let labels = fn_arg_names(&n);
+                if !labels.is_empty() && a.len() < labels.len() {
+                    a.resize(labels.len(), String::new());
+                }
+                (n, a)
+            })
+            .unwrap_or_else(|| ("SUM".into(), Vec::new()));
+        self.fn_wizard = Some(FnWizard {
+            query: String::new(),
+            name,
+            args,
+            scrolled: false,
+            editing: self.editing.is_some(),
+            cat: String::new(),
+            orig_sel: self.sel,
+        });
+    }
+
+    /// UI-11.4：插入函数向导 —— 搜索 + 参数填空 + 插到光标处。
+    pub(crate) fn fn_wizard_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut w) = self.fn_wizard.take() else {
+            return;
+        };
+        if w.name.is_empty() {
+            w.name = "SUM".into();
+        }
+        let mut pick_req: Option<usize> = None;
+        let q = w.query.trim().to_ascii_uppercase();
+        let mut list: Vec<&'static str> = sheetcore::formula::functions::implemented()
+            .into_iter()
+            .filter(|n| {
+                (q.is_empty() || n.contains(&q))
+                    && (w.cat.is_empty() || sheetcore::formula::fncat::category(n) == w.cat)
+            })
+            .collect();
+        list.sort_unstable();
+        if !q.is_empty() {
+            // 前缀命中的排前面
+            list.sort_by_key(|n| (!n.starts_with(q.as_str())) as u8);
+        }
+        let mut open = true;
+        let mut apply = false;
+        if !list.is_empty() && !list.iter().any(|n| **n == w.name) {
+            // 搜索把当前函数过滤掉了：选中第一个匹配项
+            w.name = list[0].to_string();
+            w.args.clear();
+            w.scrolled = false;
+        }
+        let mut cancel = false;
+        // 在画控件之前读回车：单行 TextEdit 拿到焦点后会消费这个按键事件
+        let enter_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        let dlg_out = ui_kit::window(ctx, "插入函数", 620.0)
+            .open(&mut open)
+            .resizable(true)
+            .block_background(self.wiz_pick.is_none())
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("fn_wizard_cat")
+                        .selected_text(if w.cat.is_empty() {
+                            "全部".to_string()
+                        } else {
+                            w.cat.clone()
+                        })
+                        .width(140.0)
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(w.cat.is_empty(), "全部").clicked() {
+                                w.cat.clear();
+                            }
+                            for c in sheetcore::formula::fncat::CATEGORIES {
+                                if ui.selectable_label(w.cat == *c, *c).clicked() {
+                                    w.cat = (*c).to_string();
+                                }
+                            }
+                        });
+                    ui.label("搜索函数");
+                    let search = ui.add(
+                        egui::TextEdit::singleline(&mut w.query)
+                            .desired_width(220.0)
+                            .hint_text("输入函数名或首字母"),
+                    );
+                    ui_kit::autofocus(ui, &search);
+                    ui.weak(format!("{} 个", list.len()));
+                });
+                ui.separator();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 330.0),
+                    egui::Layout::left_to_right(egui::Align::TOP),
+                    |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_width(250.0)
+                        .id_salt("fn_wizard_list")
+                        .max_height(300.0)
+                        .auto_shrink([false, false])
+                        .min_scrolled_height(300.0)
+                        .show(ui, |ui| {
+                            ui.set_min_width(244.0);
+                            // 关键：ScrollArea 会继承外层 horizontal 的布局，
+                            // 不显式 vertical 的话 400 行会被排成一行（窗口宽 4 万像素）
+                            ui.vertical(|ui| {
+                                for name in list.iter().take(400) {
+                                    let label = format!("{name:<14} {}", function_desc(name));
+                                    let resp = ui.selectable_label(w.name == **name, label);
+                                    if w.name == **name && !w.scrolled {
+                                        // 打开时把当前函数滚进视野（和 Excel 的对话框一致）
+                                        resp.scroll_to_me(Some(egui::Align::Center));
+                                        w.scrolled = true;
+                                    }
+                                    if resp.clicked() {
+                                        w.name = (*name).to_string();
+                                        w.args.clear();
+                                    }
+                                }
+                            });
+                        });
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        ui.set_min_width(280.0);
+                        ui.set_max_width(300.0);
+                        ui.horizontal(|ui| {
+                            ui.heading(&w.name);
+                            ui.hyperlink_to("帮助", help_url(&w.name))
+                                .on_hover_text("在浏览器里打开这个函数的官方说明");
+                        });
+                        ui.label(function_desc(&w.name));
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(formula_signature(&w.name)).monospace(),
+                        );
+                        ui.add_space(6.0);
+                        let labels = fn_arg_names(&w.name);
+                        if labels.is_empty() {
+                            ui.weak("签名不固定：参数直接在编辑框里输入。");
+                        } else {
+                            if w.args.len() != labels.len() {
+                                w.args.resize(labels.len(), String::new());
+                            }
+                            egui::Grid::new("fn_wizard_args")
+                                .num_columns(2)
+                                .spacing([8.0, 6.0])
+                                .show(ui, |ui| {
+                                    for (i, label) in labels.iter().enumerate() {
+                                        ui.label(fn_arg_plain(label));
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut w.args[i])
+                                                .desired_width(140.0)
+                                                .hint_text(if label.ends_with("（可选）") {
+                                                    "可空"
+                                                } else {
+                                                    ""
+                                                }),
+                                        );
+                                        if ui
+                                            .small_button("拾取")
+                                            .on_hover_text("点这里，然后在表格里拖选区域")
+                                            .clicked()
+                                        {
+                                            pick_req = Some(i);
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                        }
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(fn_formula_from_args(&w.name, &w.args))
+                                .monospace()
+                                .color(theme::palette().accent),
+                        );
+                    });
+                });
+                ui.separator();
+                // Enter = 确定（Excel 里在向导里回车就是确定）
+                if enter_pressed {
+                    apply = true;
+                }
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::primary_button(ui, "确定").clicked {
+                        apply = true;
+                    }
+                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        let dlg_rect = dlg_out.map(|r| r.response.rect);
+        let n_args = w.args.len();
+        if std::env::var("SC_WIZ_LOG").is_ok() {
+            eprintln!(
+                "[wiz] name={:?} matches={} args={} open={} apply={} last_view={:?} used={:?} rect={:?}",
+                w.name,
+                list.len(),
+                n_args,
+                open,
+                apply,
+                self.last_view,
+                ctx.used_rect(),
+                dlg_rect
+            );
+        }
+        if apply {
+            // 回车确定后要把这个按键吃掉：同一帧稍后画的格内编辑器
+            // 会把它当成「提交并下移」，导致刚插进去的公式被立刻写死。
+            ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            });
+            if !w.editing {
+                self.sel = w.orig_sel;
+                self.sel_end = w.orig_sel;
+            }
+            let formula = fn_formula_from_args(&w.name, &w.args);
+            self.insert_formula_at_caret(&formula);
+            crate::fnrecent::record(&w.name);
+            self.status = format!("已插入函数 {}", w.name);
+            if std::env::var("SC_WIZ_LOG").is_ok() {
+                eprintln!(
+                    "[wiz] applied formula={:?} editing={:?} sel={:?}",
+                    formula,
+                    self.editing.as_ref().map(|e| (e.buf.clone(), e.caret)),
+                    self.sel
+                );
+            }
+        } else if !cancel && open {
+            self.fn_wizard = Some(w);
+        }
+        if let Some(i) = pick_req {
+            self.wiz_pick = Some(i);
+            self.wiz_pick_time = ctx.input(|i| i.time);
+            self.status = "在表格里拖选区域，松手后填进参数".into();
+        }
+        // 拾取：松手那一帧把当前选区写成 A1 或 A1:B2，并把活动格还原回打开向导时的目标格，防止覆写源格
+        if let Some(i) = self.wiz_pick {
+            if ctx.input(|i| i.time) > self.wiz_pick_time
+                && ctx.input(|inp| inp.pointer.any_released())
+            {
+                let label = wiz_range_label(self.sel, self.sel_end);
+                let mut restore = None;
+                if let Some(w) = self.fn_wizard.as_mut() {
+                    if i < w.args.len() {
+                        w.args[i] = label.clone();
+                    }
+                    restore = Some(w.orig_sel);
+                }
+                if let Some(orig) = restore {
+                    self.sel = orig;
+                    self.sel_end = orig;
+                }
+                self.status = format!("拾取 {label}");
+                self.wiz_pick = None;
+            }
+        }
+    }
+
+    /// 外部链接：看看有哪些、缓存多少格、需不需要更新、打开源工作簿或断开链接
+    pub(crate) fn xlink_dialog(&mut self, ctx: &egui::Context) {
+        if !self.xlink_dlg {
+            return;
+        }
+        let mut open = self.xlink_dlg;
+        let mut do_refresh = false;
+        let mut forget: Option<usize> = None;
+        let mut change: Option<usize> = None;
+        let mut open_source: Option<PathBuf> = None;
+        let mut switch_open_tab: Option<usize> = None;
+        let hints = self.xlink_hint_paths();
+        let uid = self.doc_uid;
+        ui_kit::window(ctx, "外部链接", 580.0)
+            .open(&mut open)
+            .resizable(true)
+            .default_width(580.0)
+            .show(ctx, |ui| {
+                if self.wb.links.is_empty() {
+                    ui.label("这个工作簿没有跨工作簿引用。");
+                    ui.weak("支持 =[预算.xlsx]Sheet1!A1、=SUM([预算.xlsx]First:Third!A1) 等跨工作簿公式。");
+                } else {
+                    egui::Grid::new("xlink_grid")
+                        .striped(true)
+                        .num_columns(6)
+                        .show(ui, |ui| {
+                            ui.strong("工作簿");
+                            ui.strong("引用工作表");
+                            ui.strong("状态 / 缓存");
+                            ui.strong("更新");
+                            ui.strong("源文件");
+                            ui.strong("操作");
+                            ui.end_row();
+                            for (i, l) in self.wb.links.iter().enumerate() {
+                                let open_tab = self.find_open_tab_for_link(l);
+                                // 区分“尚未解析(None)”与“已解析但文件缺失(Some(None))”，绝不在每帧渲染时重复扫目录或访问离线网络盘
+                                let resolved = match self.xlink_resolved.get(&(uid, l.index)) {
+                                    Some(cached) => cached.clone(),
+                                    None => {
+                                        let found = sheetcore::xlinks::resolve_link_path_with_hints(&self.wb, l, &hints);
+                                        self.xlink_resolved.insert((uid, l.index), found.clone());
+                                        found
+                                    }
+                                };
+                                let hover_src = resolved
+                                    .as_ref()
+                                    .map(|p| format!("已关联源文件：{}", p.display()))
+                                    .unwrap_or_else(|| {
+                                        if l.target.is_empty() {
+                                            l.abs.clone().unwrap_or_default()
+                                        } else {
+                                            l.target.clone()
+                                        }
+                                    });
+                                ui.label(sheetcore::xlinks::label(l)).on_hover_text(hover_src);
+                                ui.label(if l.sheets.is_empty() {
+                                    "—".to_string()
+                                } else {
+                                    l.sheets.join("、")
+                                });
+                                let (status_txt, status_col, status_tip) = if open_tab.is_some() {
+                                    (
+                                        format!("实时联动中（{} 格）", l.cache.len()),
+                                        Color32::from_rgb(22, 118, 66),
+                                        "该源工作簿已在当前窗口标签页中打开，修改将实时自动同步",
+                                    )
+                                } else if resolved.is_some() {
+                                    (
+                                        format!("自动同步中（{} 格）", l.cache.len()),
+                                        Color32::from_rgb(22, 118, 66),
+                                        "源文件已就绪，磁盘保存修改后会自动读取最新数据并重算",
+                                    )
+                                } else if !l.cache.is_empty() {
+                                    (
+                                        format!("内嵌缓存（{} 格）", l.cache.len()),
+                                        Color32::from_rgb(168, 108, 12),
+                                        "暂未在原路径、同目录、子目录或最近打开记录中找到该源文件；将源文件放入同目录或点「更改源…」后即会自动同步",
+                                    )
+                                } else {
+                                    (
+                                        "未找到源文件".to_string(),
+                                        Color32::from_rgb(196, 43, 28),
+                                        "未找到该源文件且无内嵌缓存，请放入同目录或点击「更改源…」定位文件",
+                                    )
+                                };
+                                ui.label(egui::RichText::new(status_txt).color(status_col))
+                                    .on_hover_text(status_tip);
+                                if ui.small_button("立即同步").on_hover_text("立即强制重读源文件并重算").clicked() {
+                                    do_refresh = true;
+                                }
+                                ui.horizontal(|ui| {
+                                    if let Some(ti) = open_tab {
+                                        if ui.small_button("切到源表").clicked() {
+                                            switch_open_tab = Some(ti);
+                                        }
+                                    } else if let Some(ref p) = resolved {
+                                        if ui.small_button("打开").clicked() {
+                                            open_source = Some(p.clone());
+                                        }
+                                    }
+                                    if ui.small_button("更改源…").clicked() {
+                                        change = Some(i);
+                                    }
+                                });
+                                if ui
+                                    .small_button("断开")
+                                    .on_hover_text("断开外部链接并将关联公式替换为当前数值")
+                                    .clicked()
+                                {
+                                    forget = Some(i);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if !self.wb.links.is_empty()
+                        && ui
+                            .button("全部立即同步")
+                            .on_hover_text("立即重读全部外部源文件与已打开标签页并重算")
+                            .clicked()
+                    {
+                        do_refresh = true;
+                    }
+                    if ui_kit::secondary_button(ui, "关闭").clicked() {
+                        self.xlink_dlg = false;
+                    }
+                });
+                ui.weak("已启用全自动同步：源工作簿（原路径 / 同级目录 / 子目录 / 本窗口标签页）修改保存后会自动拉取并重算；断开链接会将公式转为静态数值。");
+            });
+        if let Some(ti) = switch_open_tab {
+            self.xlink_dlg = false;
+            self.switch_tab(ti);
+            return;
+        }
+        if let Some(p) = open_source {
+            self.open_in_new_tab(p);
+            self.xlink_dlg = false;
+        }
+        if let Some(i) = change {
+            if i < self.wb.links.len() {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("Excel 工作簿", &["xlsx", "xlsm", "xls"])
+                    .pick_file()
+                {
+                    recent::touch(&p);
+                    self.recent_cache = None;
+                    let Some((target,absolute))=Self::xlink_file_targets(self.wb.path.as_deref(),&p) else {
+                        self.status="文件路径无法写入工作簿外部关系".into(); return;
+                    };
+                    let link_idx = self.wb.links[i].index;
+                    {
+                        let l = &mut self.wb.links[i];
+                        l.target = target;
+                        l.abs = Some(absolute);
+                        l.cache.clear();
+                        l.refreshed = true; // persist the cleared cache even when the new source cannot be read
+                    }
+                    self.xlinks_trusted_docs.insert(uid);
+                    self.xlink_stamps.remove(&(uid, link_idx));
+                    self.xlink_resolved.insert((uid, link_idx), Some(p));
+                    let new_hints = self.xlink_hint_paths();
+                    let (rep, _) = sheetcore::xlinks::refresh_with_hints(&mut self.wb, &new_hints);
+                    self.wb.dirty = true;
+                    self.doc_gen = self.doc_gen.wrapping_add(1);
+                    self.cf_stats_gen = u64::MAX;
+                    self.tasks.last_edit = None;
+                    self.request_silent_bg_recalc();
+                    self.status = if rep.failed.is_empty() {
+                        format!("已更改源并自动同步 {} 个链接", rep.ok)
+                    } else {
+                        format!(
+                            "改源后仍有 {} 个失败：{}",
+                            rep.failed.len(),
+                            rep.failed.iter().map(|(n, e)| format!("{n}（{e}）")).collect::<Vec<_>>().join("，")
+                        )
+                    };
+                }
+            }
+        }
+        if let Some(i) = forget {
+            if i < self.wb.links.len() {
+                let link_idx = self.wb.links[i].index;
+                let name = sheetcore::xlinks::label(&self.wb.links[i]);
+                let converted = sheetcore::xlinks::break_link(&mut self.wb, i);
+                self.xlink_stamps.remove(&(uid, link_idx));
+                self.xlink_resolved.remove(&(uid, link_idx));
+                self.deps = sheetcore::formula::deps::Deps::build(&self.wb).into();
+                self.deps_built = true;
+                self.wb.dirty = true;
+                self.doc_gen = self.doc_gen.wrapping_add(1);
+                self.status = format!("已断开 {name}，并将 {converted} 处公式转为当前数值");
+            }
+        }
+        if do_refresh {
+            self.xlinks_trusted_docs.insert(uid);
+            if self
+                .notice
+                .as_ref()
+                .is_some_and(|n| n.tag == Some("xlink_trust"))
+            {
+                self.notice = None;
+            }
+            let tab_synced = self.sync_xlinks_from_open_tabs(Some(ctx));
+            let (rep, _) = sheetcore::xlinks::refresh_with_hints(&mut self.wb, &hints);
+            for l in &mut self.wb.links {
+                if !l.cache.is_empty() {
+                    l.refreshed = true;
+                }
+            }
+            self.wb.dirty = true;
+            self.doc_gen = self.doc_gen.wrapping_add(1);
+            self.cf_stats_gen = u64::MAX;
+            self.tasks.last_edit = None;
+            self.request_silent_bg_recalc();
+            self.status = if rep.failed.is_empty() {
+                format!("已同步 {} 个外部链接", rep.ok.max(tab_synced.len()))
+            } else {
+                format!(
+                    "已同步 {} 个，未找到源文件 {} 个（保留内嵌缓存）：{}",
+                    rep.ok,
+                    rep.failed.len(),
+                    rep.failed.iter().map(|(n, e)| format!("{n}（{e}）")).collect::<Vec<_>>().join("，")
+                )
+            };
+        }
+        if !open {
+            self.xlink_dlg = false;
+        }
+    }
+}

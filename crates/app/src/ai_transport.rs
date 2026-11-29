@@ -236,6 +236,21 @@ mod route_cache {
     }
 }
 
+fn private_dns_target(addresses: impl Iterator<Item = std::net::IpAddr>) -> Result<std::net::IpAddr, String> {
+    let mut first = None;
+    for ip in addresses {
+        let private = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_private(),
+            std::net::IpAddr::V6(v6) => v6.is_unique_local(),
+        };
+        if !private {
+            return Err("内网 DNS 返回非私有 IP，已停止请求。".into());
+        }
+        first.get_or_insert(ip);
+    }
+    first.ok_or_else(|| "内网 DNS 没有返回可连接的私有 IP。".into())
+}
+
 pub(super) fn stream_post(
     ep: &ParsedUrl,
     api_key: &str,
@@ -245,17 +260,33 @@ pub(super) fn stream_post(
     wake: Option<egui::Context>,
     allow_unframed_text: bool,
 ) -> Result<(), String> {
+    use std::net::ToSocketAddrs;
+    cancel.check()?;
+    let pinned = if ep.pin_private_dns {
+        if ep.https || !api_key.trim().is_empty() {
+            return Err("内网 DNS 的 HTTP 连接仅适用于免密钥服务。".into());
+        }
+        let addresses = (ep.host.as_str(), ep.port).to_socket_addrs()
+            .map_err(|e| format!("内网 DNS 解析失败：{e}"))?;
+        Some(private_dns_target(addresses.map(|address| address.ip()))?)
+    } else {
+        None
+    };
     #[cfg(windows)]
     let route_key = route_cache::key_for(ep);
     #[cfg(windows)]
-    let routes = route_cache::ordered_routes(&route_key);
+    let proxy_routes = route_cache::ordered_routes(&route_key);
+    // Consent to a local cleartext endpoint does not extend to a system proxy.
+    #[cfg(windows)]
+    let routes: &[&str] = if ep.https { &proxy_routes } else { &["direct"] };
     #[cfg(not(windows))]
-    let routes = ["direct"];
-    for (idx, route) in routes.into_iter().enumerate() {
+    let routes = &["direct"];
+    for (idx, &route) in routes.iter().enumerate() {
         cancel.check()?;
         let mut trace = Attempt::new();
         let result = platform::post(
             ep,
+            pinned,
             api_key,
             body,
             cancel,
@@ -287,7 +318,7 @@ pub(super) fn stream_post(
         // WinHttpConnect doesn't actually open a socket until SendRequest. Only failures
         // before a TCP connection existed can be replayed without duplicating a POST.
         #[cfg(windows)]
-        if idx == 0 && trace.connect_failed {
+        if idx + 1 < routes.len() && trace.connect_failed {
             route_cache::invalidate(&route_key, route);
             continue;
         }
@@ -453,6 +484,7 @@ mod platform {
     // owns both buffers until HANDLE_CLOSING, including after a cancelled read.
     pub(super) fn post(
         ep: &ParsedUrl,
+        pinned: Option<std::net::IpAddr>,
         api_key: &str,
         body: &[u8],
         cancel: &RequestCancel,
@@ -463,8 +495,11 @@ mod platform {
         allow_unframed_text: bool,
     ) -> Result<(), String> {
         let session = shared_session(route)?;
+        // With a private DNS grant the connection target is a numeric literal.
+        // WinHTTP cannot re-resolve the user-facing hostname during the POST.
+        let connect_host = pinned.map(|ip| ip.to_string()).unwrap_or_else(|| ep.host.clone());
         let conn = handle(
-            unsafe { WinHttpConnect(session, wide(&ep.host).as_ptr(), ep.port, 0) },
+            unsafe { WinHttpConnect(session, wide(&connect_host).as_ptr(), ep.port, 0) },
             "连接模型服务器失败",
         )?;
         let req = handle(
@@ -492,6 +527,15 @@ mod platform {
         } == 0
         {
             return Err(win_error("设置重定向策略失败", unsafe { GetLastError() }));
+        }
+        if pinned.is_some() {
+            let host_header = wide(&format!("Host: {}:{}\r\n", ep.host, ep.port));
+            if unsafe {
+                WinHttpAddRequestHeaders(req.0, host_header.as_ptr(), u32::MAX,
+                    WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)
+            } == 0 {
+                return Err(win_error("设置内网模型主机名失败", unsafe { GetLastError() }));
+            }
         }
 
         let (events, rx) = mpsc::channel();
@@ -707,6 +751,7 @@ mod platform {
 
     pub(super) fn post(
         ep: &ParsedUrl,
+        pinned: Option<std::net::IpAddr>,
         api_key: &str,
         body: &[u8],
         cancel: &RequestCancel,
@@ -719,7 +764,8 @@ mod platform {
         if ep.https {
             return Err("当前非 Windows 测试构建仅支持明文 HTTP 回环测试".into());
         }
-        let socket = TcpStream::connect((ep.host.as_str(), ep.port))
+        let connect_host = pinned.map(|ip| ip.to_string()).unwrap_or_else(|| ep.host.clone());
+        let socket = TcpStream::connect((connect_host.as_str(), ep.port))
             .map(Arc::new)
             .map_err(|e| format!("连接模型服务失败：{e}"))?;
         let mut stream = socket.as_ref();

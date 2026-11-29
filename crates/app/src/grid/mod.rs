@@ -1,0 +1,2008 @@
+//! Grid panes, viewport layout, painting and input routing.
+
+mod geometry;
+mod frozen;
+mod retained;
+pub(crate) use retained::CellRenderCtx;
+use cells::effective_borders;
+mod headers;
+mod page_view;
+use headers::GridLines;
+mod gestures;
+mod cells;
+mod accessibility;
+mod comments;
+mod editor;
+mod overlays;
+mod canvas;
+use geometry::GridViewport;
+use super::*;
+
+const PAGE_GAP: f32 = 26.0;
+const PAGE_PAD: f32 = 18.0;
+
+/// Geometry and clipping shared by all layers of a single grid pane.
+struct GridSurface<'a, 'axis> {
+    view: &'a GridViewport<'axis>,
+    response: &'a egui::Response,
+    painter: &'a egui::Painter,
+    readonly: bool,
+}
+
+#[derive(Clone, Copy)]
+struct VisibleCells<'a> {
+    body_rows: &'a [u32],
+    body_cols: &'a [u32],
+    frozen_rows: &'a [u32],
+    frozen_cols: &'a [u32],
+}
+
+impl SheetApp {
+    /// 主入口：没有比较对象时整块画；有就左右各一半
+    pub(crate) fn draw_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.compare.is_none() || self.compare_window {
+            self.grid_scrollbars(ui);
+            self.draw_grid_pane(ui, ctx, false);
+            self.flush_dump();
+            return;
+        }
+        let avail = ui.available_size();
+        let half = (avail.x - 8.0) / 2.0;
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui(Vec2::new(half, avail.y), |ui| {
+                self.draw_grid_pane(ui, ctx, false);
+            });
+            ui.separator();
+            ui.allocate_ui(Vec2::new(half, avail.y), |ui| {
+                self.draw_compare_pane(ui, ctx);
+            });
+        });
+        self.flush_dump();
+    }
+
+    /// 把这一帧两个面板的绘制记录写出去（只写一次）
+    pub(crate) fn flush_dump(&mut self) {
+        if self.dump_accum.is_empty() {
+            return;
+        }
+        // 可选：等到第 N 秒再落盘（验证「运行一段时间后」的状态）
+        if let Ok(v) = std::env::var("SC_DUMP_AT") {
+            if let Ok(secs) = v.parse::<u64>() {
+                if self.t0.elapsed().as_secs() < secs {
+                    // 还没到时候：丢掉这一帧的记录，否则文件里会混进历史帧
+                    self.dump_accum.clear();
+                    return;
+                }
+            }
+        }
+        if let Ok(path) = std::env::var("SC_DUMP") {
+            eprintln!(
+                "[dbg] t={}s 写 dump: (0,0)={:?} (2,0)={:?} 格数={}",
+                self.t0.elapsed().as_secs(),
+                self.wb.sheet(0).get(0, 0).map(|c| c.value.display()),
+                self.wb.sheet(0).get(2, 0).map(|c| c.value.display()),
+                self.wb.sheet(0).len()
+            );
+            let _ = std::fs::write(path, &self.dump_accum);
+            self.dump_once = false;
+            self.dump_accum.clear();
+        }
+    }
+
+    /// Excel 的滚动条：右侧 17px 竖条 + 底部 17px 横条，两端的箭头都在
+    pub(crate) fn grid_scrollbars(&mut self, ui: &mut egui::Ui) {
+        let (_, rows) = self.view_axes();
+        let view = self.last_view;
+        let view_h = (view.y - HEAD_H).max(1.0);
+        let hard_max_y = (rows.pos(1_048_576) - view_h).max(0.0);
+        let mut sy = self.scroll.y;
+        let total_h = {
+            let sh = self.wb.sheet(self.sheet_idx);
+            self.cf_inputs.merges.ensure(sh, self.doc_gen, self.wb_epoch);
+            let used_r2 = sh.used_bounds().map(|(_, _, r2, _)| r2).unwrap_or(0);
+            let merge_r2 = self.cf_inputs.merges.max_row();
+            let sel_r2 = self.sel.0.max(self.sel_end.0);
+            let view_r2 = rows.index_at((sy + view_h).max(0.0));
+            let eff_rows = (used_r2.max(merge_r2).max(sel_r2).max(view_r2) + 32).clamp(80, 1_048_576);
+            rows.pos(eff_rows).max(view_h + 1.0)
+        };
+        egui::SidePanel::right("grid_vsb")
+            .exact_width(SB)
+            .frame(egui::Frame::NONE.fill(theme::palette().status_bg))
+            .show_inside(ui, |ui| {
+                let r = ui.max_rect();
+                ui.painter().rect_filled(
+                    Rect::from_min_size(r.min, Vec2::new(r.width(), HEAD_H)),
+                    0.0,
+                    theme::palette().header_bg,
+                );
+                let track = Rect::from_min_max(
+                    egui::pos2(r.left(), r.top() + HEAD_H),
+                    r.max,
+                );
+                if !self.dialog_modal && self.ctx_menu.is_none() {
+                    let hover_vsb = ui
+                        .ctx()
+                        .input(|ip| ip.pointer.hover_pos().is_some_and(|p| track.contains(p)));
+                    if hover_vsb {
+                        let (ctrl, d) = ui.input(|ip| (ip.modifiers.command, ip.raw_scroll_delta));
+                        if !ctrl && d.y.abs() > 0.1 {
+                            sy = (sy - d.y).clamp(0.0, hard_max_y);
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                }
+                scrollbar(ui, "vsb", track, false, &mut sy, total_h, view_h);
+            });
+        self.scroll.y = sy.clamp(0.0, hard_max_y);
+    }
+
+    /// 当前表的显示版式：隐藏的行/列按 0 尺寸（和 Excel 一样，不是删数据）
+    pub(crate) fn view_axes(&self) -> (std::sync::Arc<sheetcore::layout::Axis>, std::sync::Arc<sheetcore::layout::Axis>) {
+        let s = self.wb.sheet(self.sheet_idx);
+        // UI-12：缩放只作用于表格几何（行高/列宽/命中），不回写模型，也不缩放功能区。
+        let z = self.zoom.clamp(0.1, 4.0);
+        let revisions = [
+            s.cols.revision(),
+            s.rows.revision(),
+            s.hidden_cols.revision(),
+            s.hidden_rows.revision(),
+            s.hidden_rows_user.revision(),
+            u64::from(z.to_bits()),
+        ];
+        if let Some(cache) = self.view_axes_cache.borrow().as_ref() {
+            if cache.revisions == revisions {
+                return (cache.cols.clone(), cache.rows.clone());
+            }
+        }
+        // 二级基础轴缓存（`z = 1.0`）：
+        // 1) 连续滚轮缩放时直接对已合入隐藏行的 `base_rows`/`base_cols` 线性缩放，零 `HashSet` 遍历；
+        // 2) 隐藏集变化时先归并排序再 `hide_many`，以升序追加代替随机哈希序平衡树插入。
+        let (base_cols, base_rows) = {
+            let mut slot = self.normal_page_breaks.base_axes.borrow_mut();
+            let hid_r_rev = (s.hidden_rows.revision(), s.hidden_rows_user.revision());
+            let hid_c_rev = s.hidden_cols.revision();
+            let cols_rev = s.cols.revision();
+            let rows_rev = s.rows.revision();
+            let same_sheet = slot.as_ref().is_some_and(|b| b.sheet_id == s.identity);
+            let base_cols = match slot.as_ref().filter(|b| same_sheet && b.hidden_cols_rev == hid_c_rev) {
+                Some(b) if b.cols_rev == cols_rev => b.base_cols.clone(),
+                _ => {
+                    let mut c_axis = s.cols.clone();
+                    c_axis.hide_hidden(&s.hidden_cols);
+                    std::sync::Arc::new(c_axis)
+                }
+            };
+            let base_rows = match slot.as_ref().filter(|b| same_sheet && b.hidden_rows_rev == hid_r_rev) {
+                Some(b) if b.rows_rev == rows_rev => b.base_rows.clone(),
+                _ => {
+                    let mut r_axis = s.rows.clone();
+                    r_axis.hide_hidden(&s.hidden_rows);
+                    r_axis.hide_hidden(&s.hidden_rows_user);
+                    std::sync::Arc::new(r_axis)
+                }
+            };
+            *slot = Some(grid_render_cache::BaseAxesCache {
+                sheet_id: s.identity,
+                cols_rev,
+                rows_rev,
+                hidden_cols_rev: hid_c_rev,
+                hidden_rows_rev: hid_r_rev,
+                base_cols: base_cols.clone(),
+                base_rows: base_rows.clone(),
+            });
+            (base_cols, base_rows)
+        };
+        let (cols, rows) = if (z - 1.0).abs() < 1e-6 {
+            (base_cols, base_rows)
+        } else {
+            (
+                std::sync::Arc::new(base_cols.scaled(z)),
+                std::sync::Arc::new(base_rows.scaled(z)),
+            )
+        };
+        *self.view_axes_cache.borrow_mut() = Some(ViewAxesCache {
+            revisions,
+            cols: cols.clone(),
+            rows: rows.clone(),
+        });
+        (cols, rows)
+    }
+
+    /// UI-12.2：缩放时保持表格左上角那个单元格不动（Excel 的行为）。
+    /// 冻结区不随滚动，所以锚点按「冻结宽度 + scroll」换算（直接按缩放比线性换算新滚动偏移，消除单帧二次重建 `view_axes`）。
+    pub(crate) fn set_zoom(&mut self, z: f32) {
+        let z = z.clamp(0.1, 4.0);
+        let old_z = self.zoom.clamp(0.1, 4.0);
+        if (z - old_z).abs() < 0.0001 {
+            return;
+        }
+        let (cols, rows) = self.view_axes();
+        let (fx, fy) = {
+            // 模型里的 freeze 是 (冻结行数, 冻结列数)
+            let (fy, fx) = self.wb.sheet(self.sheet_idx).freeze.unwrap_or((0, 0));
+            (fx.min(16_383), fy.min(1_048_575))
+        };
+        let fw = cols.pos(fx);
+        let fh = rows.pos(fy);
+        let ax = fw + self.scroll.x;
+        let ay = fh + self.scroll.y;
+        let cx = cols.index_at(ax);
+        let cy = rows.index_at(ay);
+        let fx_frac = ((ax - cols.pos(cx)) / cols.size(cx).max(1.0)).clamp(0.0, 1.0);
+        let fy_frac = ((ay - rows.pos(cy)) / rows.size(cy).max(1.0)).clamp(0.0, 1.0);
+        let ratio = z / old_z;
+        self.zoom = z;
+        self.scroll.x = ((cols.pos(cx) + fx_frac * cols.size(cx) - fw) * ratio).max(0.0);
+        self.scroll.y = ((rows.pos(cy) + fy_frac * rows.size(cy) - fh) * ratio).max(0.0);
+        let pct = (z * 100.0).round().clamp(10.0, 400.0) as u16;
+        let sh = self.wb.sheet_mut(self.sheet_idx);
+        if sh.zoom_scale != pct {
+            sh.zoom_scale = pct;
+            sh.view_dirty = true;
+        }
+    }
+
+    /// 交互式连续缩放（Ribbon 视图滑杆 / 状态栏滑杆）：统一走表格几何缩放（绝不污染 `egui::Context::set_zoom_factor`），
+    /// 并在连续拖动期间启用 5% 档位字号光栅防抖，松手 100ms 后补绘最终清晰字号。
+    pub(crate) fn set_zoom_interactive(&mut self, z: f32, ctx: &egui::Context) {
+        let prev = self.zoom;
+        self.set_zoom(z);
+        if (self.zoom - prev).abs() >= 0.0001 {
+            self.normal_page_breaks.wheel_zoom_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(100));
+            ctx.request_repaint_after(std::time::Duration::from_millis(110));
+        }
+    }
+
+    /// UI-24.2：活动单元格的可访问名字（所有字符串格式化与合并格二分查询全部放入惰性闭包，无读屏器时每帧零堆分配）。
+    pub(crate) fn draw_grid_pane(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, readonly: bool) {
+        if !readonly && self.view_mode == 0 && self.wb.sheet(self.sheet_idx).freeze.is_none()
+            && let Some(split) = self.split_panes.take()
+        {
+            self.draw_split_grid(ui,ctx,split);
+        } else {
+            self.draw_grid_contents(ui,ctx,readonly);
+        }
+    }
+
+    pub(crate) fn draw_grid_contents(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, readonly: bool) {
+        if self.layout_drag_target.as_ref().is_some_and(|target| target.sheet != self.sheet_idx || !target.valid(self)) {
+            self.cancel_layout_drags();
+        }
+        let avail = ui.available_size();
+        let previous_view = self.last_view;
+        self.last_view = avail;
+        if self.reveal_probe_selection && !readonly && !self.show_start {
+            // SC_PPP takes effect on the following frame. Wait for the real pane before
+            // revealing the requested cell, including when the workbook opens on the first frame.
+            let dpi_ready = debug_flags::var("SC_PPP")
+                .and_then(|v| v.parse::<f32>().ok())
+                .is_none_or(|ppp| (ctx.pixels_per_point() - ppp).abs() < 0.001);
+            if dpi_ready && avail == previous_view && avail.x > HEAD_W && avail.y > HEAD_H {
+                self.ensure_visible();
+                self.reveal_probe_selection = false;
+            } else {
+                ctx.request_repaint();
+            }
+        }
+        if self.dialog_modal {
+            self.grid_press = None;
+        }
+        let active_brush = self.border_brush.filter(|_| !readonly);
+        let readonly = readonly || active_brush.is_some();
+        let pane_sense = if self.dialog_modal {
+            egui::Sense::hover()
+        } else {
+            Sense::click_and_drag()
+        };
+        let (resp, painter) = ui.allocate_painter(avail, pane_sense);
+        let origin = resp.rect.min;
+        self.last_pane = origin;
+        // UI-24：把活动单元格发布到可访问树（Narrator/UIA 读「A1、金额、已选中」）
+        self.publish_grid_a11y(ctx, &resp);
+        // 视图 → 标题：关掉列标/行号后表头占 0 像素，网格从左上角开始
+        // 列头高度：有列分级时每级留 11px 放 +/- 按钮
+        let outline = self.outline_groups();
+        let col_depth = outline.cols.last().map_or(0, |group| group.2) as f32;
+        let hh = if self.show_headings {
+            HEAD_H + col_depth * 11.0
+        } else {
+            0.0
+        };
+
+        // 右键菜单（选区操作）；点在列标/行号上时留给表头自己的菜单
+        let secondary_in_head = resp.secondary_clicked()
+            && resp
+                .interact_pointer_pos()
+                .map(|p| p.x < origin.x + HEAD_W + 12.0 || p.y < origin.y + hh)
+                .unwrap_or(false);
+        let grid_pal = theme::palette();
+        painter.rect_filled(resp.rect, 0.0, grid_pal.grid_bg);
+
+        // 版式快照：列宽/行高随文件而变；被筛选/手动隐藏的行列按 0 尺寸处理
+        let (base_cols, base_rows) = self.view_axes();
+        let cols = self.col_drag.as_ref().and_then(|d| d.preview.as_ref()).map_or_else(|| base_cols.clone(), |(_, axis)| axis.clone());
+        let rows = self.row_drag.as_ref().and_then(|d| d.preview.as_ref()).map_or_else(|| base_rows.clone(), |(_, axis)| axis.clone());
+        // ---- 页面布局 / 分页预览几何 ----
+        let page_mode = self.view_mode != 0;
+        // 冻结窗格 / 拆分窗格：页面视图下关闭（与页间距叠在一起会错位）
+        let is_split = !page_mode && self.wb.sheet(self.sheet_idx).freeze.is_none() && self.split_panes.is_some();
+        let (fy, fx) = if page_mode {
+            (0, 0)
+        } else if is_split {
+            let s = self.split_panes.unwrap_or((0, 0));
+            (s.0.min(200), s.1.min(50))
+        } else {
+            let f = self.wb.sheet(self.sheet_idx).freeze.unwrap_or((0, 0));
+            (f.0.min(200), f.1.min(50))
+        };
+        let frozen_w = cols.pos(fx);
+        let frozen_h = rows.pos(fy);
+
+        // 滚轮：Ctrl+滚轮仅缩放松手不滚动；Shift+滚轮横向滚动；
+        // 拆分窗格开启时，悬停在上方/左侧拆分窗格的滚轮仅独立滚动对应拆分窗格（self.split_scroll）；
+        // 按 Windows 系统滚动行数（SPI_GETWHEELSCROLLLINES）换算像素，并支持平滑缓动。
+        if resp.hovered() && !self.dialog_modal {
+            let (ctrl, shift, d, hover_pos) = ui.input(|i| (i.modifiers.command, i.modifiers.shift, i.raw_scroll_delta, i.pointer.hover_pos()));
+            if !ctrl && (d.x.abs() > 0.01 || d.y.abs() > 0.01) {
+                let scale_y = if self.wheel_scroll_lines == u32::MAX {
+                    (avail.y * 0.85) / 50.0
+                } else {
+                    (self.wheel_scroll_lines.max(1) as f32 * ROW_H * self.zoom) / 50.0
+                };
+                let delta = if shift && d.x.abs() < 0.5 {
+                    Vec2::new(-d.y * scale_y, 0.0)
+                } else {
+                    Vec2::new(-d.x * scale_y, -d.y * scale_y)
+                };
+                let pre_head_w = if self.show_headings {
+                    let lr = rows.index_at(self.scroll.y + avail.y - hh) + 1;
+                    let rd = outline.rows.last().map_or(0, |group| group.2) as f32;
+                    ((lr.to_string().len() as f32) * 6.5 + 10.0).max(HEAD_W) + rd * 11.0
+                } else {
+                    0.0
+                };
+                let in_split_top = is_split && fy > 0 && hover_pos.is_some_and(|p| p.y >= origin.y + hh && p.y < origin.y + hh + frozen_h);
+                let in_split_left = is_split && fx > 0 && hover_pos.is_some_and(|p| p.x >= origin.x + pre_head_w && p.x < origin.x + pre_head_w + frozen_w);
+                if in_split_top || in_split_left {
+                    if in_split_left {
+                        self.split_scroll.x = (self.split_scroll.x + delta.x).max(0.0);
+                    } else if delta.x.abs() > 0.01 {
+                        self.scroll.x = (self.scroll.x + delta.x).max(0.0);
+                        self.scroll_target = None;
+                    }
+                    if in_split_top {
+                        self.split_scroll.y = (self.split_scroll.y + delta.y).max(0.0);
+                    } else if delta.y.abs() > 0.01 {
+                        self.scroll.y = (self.scroll.y + delta.y).max(0.0);
+                        self.scroll_target = None;
+                    }
+                } else if self.prefs.smooth_scroll && !cfg!(test) && !debug_flags::is_set("SC_DUMP") {
+                    let base = self.scroll_target.unwrap_or(self.scroll);
+                    self.scroll_target = Some(Vec2::new((base.x + delta.x).max(0.0), (base.y + delta.y).max(0.0)));
+                } else {
+                    self.scroll_target = None;
+                    self.scroll = Vec2::new((self.scroll.x + delta.x).max(0.0), (self.scroll.y + delta.y).max(0.0));
+                }
+            }
+        }
+        if let Some(target) = self.scroll_target {
+            let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.05);
+            let alpha = 1.0 - (-18.0 * dt).exp();
+            let diff = target - self.scroll;
+            if diff.length_sq() <= 0.36 {
+                self.scroll = target;
+                self.scroll_target = None;
+            } else {
+                self.scroll += diff * alpha;
+                ctx.request_repaint();
+            }
+        }
+
+        let mut pg: Option<std::sync::Arc<PageGeo>> = None;
+        self.paint_scale = 1.0;
+        if page_mode {
+            let sh = self.wb.sheet(self.sheet_idx);
+            let key = (sh.identity, sh.cell_revision(), rows.revision(), cols.revision(), self.view_mode, self.zoom.to_bits());
+            if let Some((_, _, existing)) = self.page_geometry.as_ref()
+                .filter(|(k, setup, _)| *k == key && setup == &sh.page) {
+                self.paint_scale = existing.scale;
+                pg = Some(existing.clone());
+            } else if let Some((pr1, pc1, _, _)) = sh.page.print_area.or_else(|| sh.used_bounds()) {
+                let ps = sh.page.clone();
+                let scale = ps.scale_factor(sh).max(0.1);
+                let (pw_print, ph_print) = ps.printable_px();
+                let (pw_print, ph_print) = (pw_print * self.zoom, ph_print * self.zoom);
+                let content_w = pw_print / scale;
+                let content_h = ph_print / scale;
+                let (ml, mr, mt, mb) = if self.view_mode == 2 {
+                    (0.0, 0.0, 0.0, 0.0)
+                } else {
+                    (
+                        ps.margins[0] * 96.0 * self.zoom,
+                        ps.margins[1] * 96.0 * self.zoom,
+                        ps.margins[2] * 96.0 * self.zoom,
+                        ps.margins[3] * 96.0 * self.zoom,
+                    )
+                };
+                // 纸张尺寸按 100% 的可打印区 + 页边距；content_w/h 是能放进一页的内容量
+                let paper_w = pw_print + ml + mr;
+                let paper_h = ph_print + mt + mb;
+                let (bx, by) = sheetcore::page::page_breaks(sh);
+                // 分页位置是内容坐标；画到纸面上要乘缩放比例
+                let bx: Vec<f32> = bx.iter().map(|v| v * scale * self.zoom).collect();
+                let by: Vec<f32> = by.iter().map(|v| v * scale * self.zoom).collect();
+                let pages_x = bx.len() + 1;
+                let pages_y = by.len() + 1;
+                let total_w =
+                    pages_x as f32 * paper_w + pages_x.saturating_sub(1) as f32 * PAGE_GAP;
+                let total_h =
+                    pages_y as f32 * paper_h + pages_y.saturating_sub(1) as f32 * PAGE_GAP;
+                let geometry = std::sync::Arc::new(PageGeo {
+                    bx,
+                    by,
+                    paper_w,
+                    paper_h,
+                    ml,
+                    mr,
+                    mt,
+                    mb,
+                    content_w,
+                    content_h,
+                    origin_x: cols.pos(pc1),
+                    origin_y: rows.pos(pr1),
+                    area_r1: pr1,
+                    area_c1: pc1,
+                    pages_x,
+                    pages_y,
+                    total_w,
+                    total_h,
+                    scale,
+                });
+                self.page_geometry = Some((key, ps, geometry.clone()));
+                pg = Some(geometry);
+                self.paint_scale = scale;
+            }
+        }
+        let max_x = match &pg {
+            Some(g) => (g.total_w + PAGE_PAD - (avail.x - HEAD_W)).max(0.0),
+            None => (cols.pos(16_384) - avail.x).max(0.0),
+        };
+        let max_y = match &pg {
+            Some(g) => (g.total_h + PAGE_PAD - (avail.y - hh)).max(0.0),
+            None => (rows.pos(1_048_576) - avail.y).max(0.0),
+        };
+        self.scroll.x = self.scroll.x.clamp(0.0, max_x);
+        self.scroll.y = self.scroll.y.clamp(0.0, max_y);
+        if is_split {
+            self.split_scroll.x = self.split_scroll.x.clamp(0.0, max_x);
+            self.split_scroll.y = self.split_scroll.y.clamp(0.0, max_y);
+        }
+
+        let (off_x, off_y) = (self.scroll.x, self.scroll.y);
+        let split_off_x = if is_split { self.split_scroll.x } else { 0.0 };
+        let split_off_y = if is_split { self.split_scroll.y } else { 0.0 };
+        if debug_flags::scroll_dbg() {
+            static ONCE3: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if ONCE3.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 10 == 0 {
+                eprintln!(
+                    "[draw] sheet={} freeze={:?} -> fy={fy} fx={fx} scroll=({:.0},{:.0})",
+                    self.sheet_idx,
+                    self.wb.sheet(self.sheet_idx).freeze,
+                    off_x,
+                    off_y
+                );
+            }
+        }
+        // 行号列宽跟着最多位数的行号走（Excel 在滚到 5 位数行时会变宽）
+        let last_vis_row = rows.index_at(off_y.max(split_off_y) + avail.y - hh) + 1;
+        // 行头宽度按分级深度加宽：每级 11px，最里层放 +/- 按钮（Excel 也是这样加宽的）
+        let row_depth = outline.rows.last().map_or(0, |group| group.2) as f32;
+        let head_w = if self.show_headings {
+            ((last_vis_row.to_string().len() as f32) * 6.5 + 10.0).max(HEAD_W) + row_depth * 11.0
+        } else {
+            0.0
+        };
+        let body_x = origin.x + head_w + frozen_w;
+        let body_y = origin.y + hh + frozen_h;
+        let first_col = if page_mode {
+            pg.as_ref().map(|g| g.area_c1).unwrap_or(0)
+        } else {
+            cols.index_at(frozen_w + off_x).max(if is_split { 0 } else { fx })
+        };
+        let first_row = if page_mode {
+            pg.as_ref().map(|g| g.area_r1).unwrap_or(0)
+        } else {
+            rows.index_at(frozen_h + off_y).max(if is_split { 0 } else { fy })
+        };
+        if debug_flags::dbg_grid() {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 3 || n % 120 == 0 {
+                eprintln!("[grid] f={n} avail={:?} scroll={:?} fy={fy} fx={fx} hh={hh:.0} body=({:.0},{:.0}) first=({},{}) colw0={:.0} rowh0={:.0}",
+                    avail, (off_x, off_y), body_x, body_y, first_col, first_row, cols.size(0), rows.size(0));
+            }
+        }
+        let view = GridViewport::new(
+            resp.rect, egui::vec2(head_w, hh), egui::pos2(body_x, body_y),
+            (&cols, &rows), (fy, fx), egui::vec2(off_x, off_y),
+            egui::vec2(split_off_x, split_off_y), is_split, pg.as_deref(), self.zoom,
+        );
+        let surface = GridSurface { view: &view, response: &resp, painter: &painter, readonly };
+        if self.detached_canvas && (resp.clicked() || resp.double_clicked())
+            && let Some(p) = resp.interact_pointer_pos() && p.x >= origin.x+head_w && p.y >= origin.y+hh {
+            let target=self.merge_anchor_at(view.y.index_at(p.y),view.x.index_at(p.x));
+            self.detached_pick=Some((target,resp.double_clicked()));
+        }
+        // 冻结区、标题、正文及覆盖层共用同一组可见行列。页面视图滚动后也从当前页开始。
+        let first_row = if pg.is_some() { first_row.max(view.y.index_at(body_y)) } else { first_row };
+        let first_col = if pg.is_some() { first_col.max(view.x.index_at(body_x)) } else { first_col };
+        let body_rows: Vec<_> = rows.visible_indices(first_row..1_048_576)
+            .take_while(|&r| view.y.body(r) < resp.rect.bottom()).take(8192).collect();
+        let body_cols: Vec<_> = cols.visible_indices(first_col..16_384)
+            .take_while(|&c| view.x.body(c) < resp.rect.right()).take(4096).collect();
+        let first_split_row = if is_split && fy > 0 { rows.index_at(split_off_y) } else { 0 };
+        let first_split_col = if is_split && fx > 0 { cols.index_at(split_off_x) } else { 0 };
+        let frozen_rows: Vec<_> = if is_split && fy > 0 {
+            rows.visible_indices(first_split_row..1_048_576)
+                .take_while(|&r| view.y.frozen(r) < body_y.min(resp.rect.bottom()))
+                .take(4096)
+                .collect()
+        } else {
+            rows.visible_indices(0..fy)
+                .take_while(|&r| view.y.frozen(r) < resp.rect.bottom())
+                .collect()
+        };
+        let frozen_cols: Vec<_> = if is_split && fx > 0 {
+            cols.visible_indices(first_split_col..16_384)
+                .take_while(|&c| view.x.frozen(c) < body_x.min(resp.rect.right()))
+                .take(2048)
+                .collect()
+        } else {
+            cols.visible_indices(0..fx)
+                .take_while(|&c| view.x.frozen(c) < resp.rect.right())
+                .collect()
+        };
+        // 无界面验收：SC_HIT="x,y" 走一遍和鼠标点击一样的命中测试，打印命中的格子
+        if let Some(spec) = debug_flags::var("SC_HIT") {
+            static ONCE: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            let want_freeze = debug_flags::var("SC_FREEZE").and_then(|v| {
+                let p: Vec<u32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                (p.len() == 2 && !(p[0] == 0 && p[1] == 0)).then(|| (p[0], p[1]))
+            });
+            let ready = self.tasks.open_rx.is_none()
+                && self.wb.sheets.iter().any(|s| s.len() > 0)
+                && want_freeze.map_or(true, |f| {
+                    self.wb.sheet(self.sheet_idx).freeze == Some(f)
+                });
+            if ready && !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                for one in spec.split(';') {
+                    if let Some((xs, ys)) = one.split_once(',') {
+                        if let (Ok(x), Ok(y)) = (xs.trim().parse::<f32>(), ys.trim().parse::<f32>()) {
+                            let c = view.x.index_at(x);
+                            let r = view.y.index_at(y);
+                            let cx = origin.x + head_w + cols.pos(c) - if fx > 0 && x < body_x { 0.0 } else { off_x };
+                            let cy = origin.y + hh + rows.pos(r) - if fy > 0 && y < body_y { 0.0 } else { off_y };
+                            eprintln!(
+                                "[hit] ({x:.0},{y:.0}) -> {} cell_rect=({cx:.0},{cy:.0},{:.0},{:.0}) origin=({:.0},{:.0}) head=({:.0},{:.0}) off=({:.0},{:.0}) freeze=({fx},{fy}) sheet={:?} custom=({},{}) sheet_freeze={:?}",
+                                cell_name(r, c),
+                                cols.size(c),
+                                rows.size(r),
+                                origin.x,
+                                origin.y,
+                                head_w,
+                                hh,
+                                off_x,
+                                off_y,
+                                self.wb.sheet(self.sheet_idx).name,
+                                cols.len(),
+                                rows.len(),
+                                self.wb.sheet(self.sheet_idx).freeze
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        self.draw_page_paper(&surface);
+        let mut dump: Vec<String> = Vec::new();
+        let dumping = debug_flags::dump()
+            && self.dump_once
+            && self.tasks.open_rx.is_none()
+            && self.wb.sheets.iter().any(|s| s.len() > 0);
+        if dumping {
+            dump.push(format!("pane readonly={readonly} rect=({:.0},{:.0},{:.0},{:.0})", resp.rect.min.x, resp.rect.min.y, resp.rect.max.x, resp.rect.max.y));
+            dump.push(format!("avail={:?} scroll=({:.0},{:.0}) first=({},{}) sel={:?} dv={} cf={}", avail, off_x, off_y, first_col, first_row, self.sel, self.wb.sheet(self.sheet_idx).dv.len(), self.wb.sheet(self.sheet_idx).cf.blocks.len()));
+        }
+
+        // 对齐到一个设备像素，避免 150% 缩放时线条粗细交替。
+        let pixel = 1.0 / painter.pixels_per_point();
+        let (grid_line, header_line) = if grid_pal.theme == theme::AppTheme::HighContrast {
+            (grid_pal.grid_line, grid_pal.card_border)
+        } else {
+            (grid_pal.grid_bg.lerp_to_gamma(grid_pal.grid_line, 0.82),
+             grid_pal.header_bg.lerp_to_gamma(grid_pal.header_text, 0.19))
+        };
+        let grid_stroke = if self.show_gridlines { Stroke::new(pixel, grid_line) } else { Stroke::NONE };
+        let lines = GridLines {painter: &painter, pixel};
+        let visible = VisibleCells { body_rows: &body_rows, body_cols: &body_cols, frozen_rows: &frozen_rows, frozen_cols: &frozen_cols };
+        let (sr1,sc1,sr2,sc2) = self.draw_grid_headers(ui, ctx, &surface, visible, &outline, &lines, grid_line, header_line, dumping, &mut dump);
+        // 条件格式叠加：精确收敛到当前可视行列（含冻结区）并按 (doc_gen, 视口边界) 缓存，
+        // 大表统计量通过 `refresh_responsive` 后台异步刷新，单格编辑不再整屏清空条件格式与排版缓存。
+        let si = self.sheet_idx;
+        let mut cf_cell_only_dirty = false;
+        if !self.wb.sheet(si).cf.blocks.is_empty() || self.cf_inputs.has_definitions() {
+            let has_wb_names = !self.wb.names.is_empty();
+            match self.cf_inputs.refresh_responsive(
+                self.wb.sheet(si),
+                self.wb.date_system,
+                (self.doc_gen, self.wb_epoch),
+                self.cf_stats_gen == u64::MAX,
+                has_wb_names,
+                dumping,
+                ctx,
+                &mut self.cf_stats,
+            ) {
+                grid_render_cache::CfRefreshOutcome::Full => {
+                    self.cf_cache = None;
+                }
+                grid_render_cache::CfRefreshOutcome::CellOnly => {
+                    cf_cell_only_dirty = true;
+                }
+                grid_render_cache::CfRefreshOutcome::Unchanged => {}
+            }
+            self.cf_stats_gen = self.cf_inputs.generation;
+        }
+        self.cf_inputs
+            .merges
+            .ensure(self.wb.sheet(si), self.doc_gen, self.wb_epoch);
+        if dumping {
+            self.paint_merges.refresh_merges(&self.wb.sheet(si).merges);
+        }
+        let mut vis_merges: Vec<_> = Vec::new();
+        self.cf_inputs.merges.collect_visible(
+            &body_rows,
+            &frozen_rows,
+            &body_cols,
+            &frozen_cols,
+            &mut vis_merges,
+        );
+        let cf_map: std::sync::Arc<std::collections::HashMap<(u32, u32), sheetcore::cf::Overlay>> =
+            if self.wb.sheet(si).cf.blocks.is_empty() {
+                std::sync::Arc::new(std::collections::HashMap::new())
+            } else {
+                let cf_key = (
+                    si, self.cf_inputs.generation, self.wb.sheet(si).identity, first_row, body_rows.last().copied(), first_col, body_cols.last().copied(),
+                    fy, fx, (rows.revision(), frozen_rows.last().copied()),
+                    (cols.revision(), frozen_cols.last().copied()),
+                );
+                if cf_cell_only_dirty {
+                    let sheet = self.wb.sheet(si);
+                    let mut changed_coords: Vec<(u32, u32)> = Vec::new();
+                    let cells = frozen_rows.iter().chain(&body_rows).flat_map(|&r| {
+                        frozen_cols.iter().chain(&body_cols).map(move |&c| (r, c))
+                    });
+                    for (r, c) in cells {
+                        let same = self
+                            .cf_inputs
+                            .grid
+                            .cells
+                            .get(&(r, c))
+                            .is_some_and(|p| {
+                                grid_render_cache::cell_eq_fast(
+                                    p.cell_snap.as_ref(),
+                                    sheet.get(r, c).as_deref(),
+                                )
+                            });
+                        if !same {
+                            changed_coords.push((r, c));
+                        }
+                    }
+                    if let Some((key, cached, _seen)) = self.cf_cache.as_mut().filter(|(k, _, _)| *k == cf_key) {
+                        let _ = key;
+                        if !changed_coords.is_empty() {
+                            let map_mut = std::sync::Arc::make_mut(cached);
+                            let mut row_rules: Option<sheetcore::cf::RowRules<'_>> = None;
+                            let mut calc = sheetcore::formula::Calc::new(&self.wb);
+                            let mut formulas = sheetcore::formula::RuleFormulas::default();
+                            for &(r, c) in &changed_coords {
+                                let rules = match &mut row_rules {
+                                    Some(rules) if rules.row == r => rules,
+                                    slot => slot.insert(self.cf_inputs.index.row(&sheet.cf, r)),
+                                };
+                                let ov = rules.overlay_at_with_eval(
+                                    &self.cf_stats,
+                                    sheet,
+                                    c,
+                                    |f, r0, c0| {
+                                        formulas.shifted(f, r0, c0).ok().map(|node| {
+                                            match calc.eval_node(&node, si) {
+                                                sheetcore::formula::FValue::Number(n) => sheetcore::Value::Number(n),
+                                                sheetcore::formula::FValue::Text(t) => sheetcore::Value::Text(t.into()),
+                                                sheetcore::formula::FValue::Bool(b) => sheetcore::Value::Bool(b),
+                                                sheetcore::formula::FValue::Error(e) => sheetcore::Value::Error(e),
+                                                sheetcore::formula::FValue::Empty => sheetcore::Value::Empty,
+                                                sheetcore::formula::FValue::Array(a) => a.data.first().cloned().map(|v| match v {
+                                                    sheetcore::formula::FValue::Number(n) => sheetcore::Value::Number(n),
+                                                    sheetcore::formula::FValue::Text(t) => sheetcore::Value::Text(t.into()),
+                                                    sheetcore::formula::FValue::Bool(b) => sheetcore::Value::Bool(b),
+                                                    sheetcore::formula::FValue::Error(e) => sheetcore::Value::Error(e),
+                                                    _ => sheetcore::Value::Empty,
+                                                }).unwrap_or(sheetcore::Value::Empty),
+                                                _ => sheetcore::Value::Empty,
+                                            }
+                                        })
+                                    },
+                                );
+                                if ov.is_empty() {
+                                    map_mut.remove(&(r, c));
+                                } else {
+                                    map_mut.insert((r, c), ov);
+                                }
+                            }
+                            self.cf_inputs.grid.mark_cells_dirty(changed_coords);
+                        }
+                    } else if !changed_coords.is_empty() {
+                        // 同一帧既有单元格改动又发生视口滚动：使网格文本缓存失效，并阻止下方复用旧 CF 覆盖。
+                        self.cf_inputs.grid.mark_cells_dirty(changed_coords);
+                    }
+                }
+                if let Some((_, cached, _)) = self.cf_cache.as_ref().filter(|(key, _, _)| *key == cf_key) {
+                    cached.clone()
+                } else {
+                    // Keep exactly one viewport of results, including cells where
+                    // no rule applied. A one-row scroll evaluates only the newly exposed strip;
+                    // if cells changed on the same frame as the scroll, recompute the viewport cleanly.
+                    let previous = if cf_cell_only_dirty {
+                        self.cf_cache = None;
+                        None
+                    } else {
+                        self.cf_cache.take().filter(|(key, _, _)| {
+                            (key.0, key.1, key.2) == (si, self.cf_inputs.generation, self.wb.sheet(si).identity)
+                                && key.9.0 == rows.revision() && key.10.0 == cols.revision()
+                        })
+                    };
+                    let mut overlays = std::collections::HashMap::new();
+                    let mut evaluated = std::collections::HashSet::new();
+                    let mut row_rules: Option<sheetcore::cf::RowRules<'_>> = None;
+                    let sheet = self.wb.sheet(si);
+                    let mut calc = sheetcore::formula::Calc::new(&self.wb);
+                    let mut formulas = sheetcore::formula::RuleFormulas::default();
+                    let cells = frozen_rows.iter().chain(&body_rows).flat_map(|&r| {
+                        frozen_cols.iter().chain(&body_cols).map(move |&c| (r, c))
+                    });
+                    // 可见的合并格要使用锚点的格式，即使锚点位于隐藏区或视口边缘之外。
+                    let extra_anchors = vis_merges.iter().map(|&(r, c, _, _)| (r, c)).filter(|(r, c)| {
+                        (body_rows.binary_search(r).is_err() && frozen_rows.binary_search(r).is_err())
+                            || (body_cols.binary_search(c).is_err() && frozen_cols.binary_search(c).is_err())
+                    });
+                    for (r, c) in cells.chain(extra_anchors) {
+                        if !evaluated.insert((r, c)) { continue; }
+                        if let Some((_, values, _)) = previous.as_ref().filter(|(_, _, seen)| seen.contains(&(r, c))) {
+                            if let Some(ov) = values.get(&(r, c)) { overlays.insert((r, c), ov.clone()); }
+                            continue;
+                        }
+                        let rules = match &mut row_rules {
+                            Some(rules) if rules.row == r => rules,
+                            slot => slot.insert(self.cf_inputs.index.row(&sheet.cf, r)),
+                        };
+                        let ov = rules.overlay_at_with_eval(
+                            &self.cf_stats,
+                            sheet,
+                            c,
+                            |f, r0, c0| {
+                                formulas.shifted(f, r0, c0).ok().map(|node| {
+                                    match calc.eval_node(&node, si) {
+                                        sheetcore::formula::FValue::Number(n) => sheetcore::Value::Number(n),
+                                        sheetcore::formula::FValue::Text(t) => sheetcore::Value::Text(t.into()),
+                                        sheetcore::formula::FValue::Bool(b) => sheetcore::Value::Bool(b),
+                                        sheetcore::formula::FValue::Error(e) => sheetcore::Value::Error(e),
+                                        sheetcore::formula::FValue::Empty => sheetcore::Value::Empty,
+                                        sheetcore::formula::FValue::Array(a) => a.data.first().cloned().map(|v| match v {
+                                            sheetcore::formula::FValue::Number(n) => sheetcore::Value::Number(n),
+                                            sheetcore::formula::FValue::Text(t) => sheetcore::Value::Text(t.into()),
+                                            sheetcore::formula::FValue::Bool(b) => sheetcore::Value::Bool(b),
+                                            sheetcore::formula::FValue::Error(e) => sheetcore::Value::Error(e),
+                                            _ => sheetcore::Value::Empty,
+                                        }).unwrap_or(sheetcore::Value::Empty),
+                                        _ => sheetcore::Value::Empty,
+                                    }
+                                })
+                            },
+                        );
+                        if !ov.is_empty() {
+                            overlays.insert((r, c), ov);
+                        }
+                    }
+                    let arc = std::sync::Arc::new(overlays);
+                    self.cf_cache = Some((cf_key, arc.clone(), evaluated));
+                    arc
+                }
+            };
+
+        if dumping {
+            dump.push(format!("cfmap {} 项", cf_map.len()));
+        }
+        // 合并区内部的网格线要抹掉（Excel 只画合并块外沿）
+        for (mr1, mc1, mr2, mc2) in vis_merges.iter() {
+            let x = view.x.position(*mc1);
+            let y = view.y.position(*mr1);
+            let w = view.x.position(*mc2 + 1) - x;
+            let h = view.y.position(*mr2 + 1) - y;
+            if w < 1.0 || h < 1.0 {
+                continue;
+            }
+            if x > origin.x + avail.x || y > origin.y + avail.y {
+                continue;
+            }
+            painter.rect_filled(
+                Rect::from_min_size(egui::pos2(x, y), Vec2::new(w, h)),
+                0.0,
+                theme::palette().grid_bg,
+            );
+        }
+        // 聚光灯（阅读模式）十字交叉高亮条（在单元格内容与选区底色之下绘制）
+        if self.prefs.spotlight {
+            let grid_area = Rect::from_min_max(
+                egui::pos2(origin.x + head_w, origin.y + hh),
+                resp.rect.max,
+            );
+            let pt = painter.with_clip_rect(grid_area.intersect(painter.clip_rect()));
+            let spot_col = Color32::from_rgba_unmultiplied(16, 124, 65, 22);
+            let ry0 = view.y.position(self.sel.0);
+            let rh = rows.size(self.sel.0);
+            if rh > 0.5 && ry0 + rh > origin.y + hh && ry0 < origin.y + avail.y {
+                pt.rect_filled(
+                    Rect::from_min_max(egui::pos2(origin.x + head_w, ry0), egui::pos2(origin.x + avail.x, ry0 + rh)),
+                    0.0,
+                    spot_col,
+                );
+            }
+            let cx0 = view.x.position(self.sel.1);
+            let cw = cols.size(self.sel.1);
+            if cw > 0.5 && cx0 + cw > origin.x + head_w && cx0 < origin.x + avail.x {
+                pt.rect_filled(
+                    Rect::from_min_max(egui::pos2(cx0, origin.y + hh), egui::pos2(cx0 + cw, origin.y + avail.y)),
+                    0.0,
+                    spot_col,
+                );
+            }
+        }
+        let has_notes = !self.wb.sheet(self.sheet_idx).notes.is_empty();
+        // 选区用主题色轻染，活动格所在合并块保持原有底色。
+        // 画在格子之前，文字才不会被压暗；冻结带用固定坐标，正文用滚动坐标。
+        {
+            let (qr1, qc1, qr2, qc2) = self.sel_rect();
+            let (ar1, ac1, ar2, ac2) = self
+                .cf_inputs
+                .merges
+                .at(self.sel.0, self.sel.1)
+                .unwrap_or((self.sel.0, self.sel.1, self.sel.0, self.sel.1));
+            if (qr1, qc1) != (qr2, qc2) || (ar1, ac1, ar2, ac2) != (qr1, qc1, qr2, qc2) {
+                let tint = grid_pal.accent.gamma_multiply(0.13);
+                let grid_area = Rect::from_min_max(
+                    egui::pos2(origin.x + head_w, origin.y + hh),
+                    resp.rect.max,
+                );
+                let pt = painter.with_clip_rect(grid_area.intersect(painter.clip_rect()));
+                let mut parts: Vec<(u32, u32, u32, u32)> = Vec::new();
+                // 抠掉活动块：上 / 下 / 左 / 右四块
+                if qr1 < ar1 {
+                    parts.push((qr1, ar1 - 1, qc1, qc2));
+                }
+                if qr2 > ar2 {
+                    parts.push((ar2 + 1, qr2, qc1, qc2));
+                }
+                let mr1 = qr1.max(ar1);
+                let mr2 = qr2.min(ar2);
+                if mr1 <= mr2 {
+                    if qc1 < ac1 {
+                        parts.push((mr1, mr2, qc1, ac1 - 1));
+                    }
+                    if qc2 > ac2 {
+                        parts.push((mr1, mr2, ac2 + 1, qc2));
+                    }
+                }
+                for (r1, r2, c1, c2) in parts {
+                    if r1 > r2 || c1 > c2 {
+                        continue;
+                    }
+                    let x0 = view.x.position(c1);
+                    let y0 = view.y.position(r1);
+                    let w = view.x.position(c2 + 1) - x0;
+                    let h = view.y.position(r2 + 1) - y0;
+                    if w > 0.0 && h > 0.0 {
+                        pt.rect_filled(
+                            Rect::from_min_size(egui::pos2(x0, y0), Vec2::new(w, h)),
+                            0.0,
+                            tint,
+                        );
+                    }
+                }
+            }
+        }
+        let filter_range = self.wb.sheet(self.sheet_idx).filter.as_ref().map(|f| f.range);
+        // 正文区 painter：滚到冻结带下面的半行必须裁掉，否则它的文字会压到冻结行上
+        let body_area = Rect::from_min_max(
+            egui::pos2(origin.x + head_w + frozen_w, origin.y + hh + frozen_h),
+            resp.rect.max,
+        );
+        let body_clip = body_area.intersect(painter.clip_rect());
+
+        // 计算当前帧字体缩放与二级保留式缓存键
+        let (font_zoom, zoom_debouncing) = self.normal_page_breaks.effective_font_zoom(self.zoom);
+        if zoom_debouncing {
+            ctx.request_repaint_after(std::time::Duration::from_millis(95));
+        }
+        let net_site = self.net.as_ref().map(|n| n.site);
+        let fonts_gen = system_fonts::generation();
+        let page_breaks_ptr = if page_mode {
+            std::sync::Arc::as_ptr(&self.normal_page_breaks.get(self.wb.sheet(si))) as usize
+        } else {
+            0
+        };
+        let page_geo_fp = if page_mode {
+            Some(match pg.as_ref() {
+                Some(g) => (
+                    std::sync::Arc::as_ptr(g) as usize,
+                    page_breaks_ptr,
+                    [
+                        g.paper_w.to_bits(),
+                        g.paper_h.to_bits(),
+                        g.ml.to_bits(),
+                        g.mt.to_bits(),
+                        g.origin_x.to_bits(),
+                        g.origin_y.to_bits(),
+                        g.scale.to_bits(),
+                    ],
+                    g.pages_x,
+                    g.pages_y,
+                ),
+                None => (0, page_breaks_ptr, [0; 7], 0, 0),
+            })
+        } else {
+            None
+        };
+        let cell_epoch = {
+            let sh = self.wb.sheet(si);
+            grid_render_cache::CellCacheEpoch {
+                sheet_id: sh.identity,
+                doc_gen: self.doc_gen,
+                wb_epoch: self.wb_epoch,
+                cells: sh.cell_version().clone(),
+                style_rev: sh.display_style_revision(),
+                cf_gen: self.cf_inputs.generation,
+                cols_rev: cols.revision(),
+                rows_rev: rows.revision(),
+                hidden_cols_rev: sh.hidden_cols.revision(),
+                font_zoom_bits: font_zoom.to_bits(),
+                layout_zoom_bits: self.zoom.to_bits(),
+                paint_scale_bits: self.paint_scale.to_bits(),
+                show_formulas: self.show_formulas,
+                text_spill: self.text_spill,
+                fonts_gen,
+                font_atlas: grid_render_cache::FontAtlasId::current(ctx),
+                tables_fp: grid_render_cache::tables_fingerprint(&sh.tables),
+                sparklines_len: sh.sparklines.len(),
+            }
+        };
+        let vp_key = {
+            let sh = self.wb.sheet(si);
+            grid_render_cache::ViewportCacheKey {
+                cell_epoch: cell_epoch.clone(),
+                pixels_per_point_bits: ctx.pixels_per_point().to_bits(),
+                scroll_x_bits: off_x.to_bits(),
+                scroll_y_bits: off_y.to_bits(),
+                is_split,
+                split_scroll_x_bits: split_off_x.to_bits(),
+                split_scroll_y_bits: split_off_y.to_bits(),
+                origin_x_bits: origin.x.to_bits(),
+                origin_y_bits: origin.y.to_bits(),
+                avail_x_bits: avail.x.to_bits(),
+                avail_y_bits: avail.y.to_bits(),
+                head_w_bits: head_w.to_bits(),
+                hh_bits: hh.to_bits(),
+                fx,
+                fy,
+                page_mode,
+                view_mode: self.view_mode,
+                show_gridlines: self.show_gridlines,
+                ec_background: self.ec.background,
+                ec_color: self.ec.color,
+                error_marks_fp: if self.ec.background {
+                    grid_render_cache::error_marks_fingerprint(&self.error_marks)
+                } else {
+                    (0, 0)
+                },
+                locks_fp: (net_site.map(u64::from), 0, 0),
+                notes_len: sh.notes.len(),
+                filter_fp: grid_render_cache::filter_fingerprint(sh.filter.as_ref()),
+                page_geo_fp,
+            }
+        };
+
+        let viewport_hit = !dumping
+            && self.cf_inputs.grid.viewport.key.as_ref() == Some(&vp_key);
+
+        if viewport_hit {
+            // Tier 2 整视口命中（纯鼠标移动悬停、选区拖拽、光标闪烁）：零单元循环、零格式化、零排版直接重放！
+            for (clip, shapes) in &self.cf_inputs.grid.viewport.body_batches {
+                if !shapes.is_empty() {
+                    painter.with_clip_rect(*clip).extend(shapes.iter().cloned());
+                }
+            }
+        } else if dumping {
+            let body_painter = painter.with_clip_rect(body_clip);
+            for &(mr1, mc1, mr2, mc2) in vis_merges.iter() {
+                if (mr1 < first_row || mc1 < first_col || rows.size(mr1) == 0.0 || cols.size(mc1) == 0.0)
+                    && mr2 >= first_row
+                    && mc2 >= first_col
+                {
+                    let x = view.x.body(mc1);
+                    let y = view.y.body(mr1);
+                    let w = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(cols.size(mc1));
+                    let h = (rows.pos(mr2 + 1) - rows.pos(mr1)).max(rows.size(mr1));
+                    if w >= 1.0 && h >= 1.0 && x + w > body_x && y + h > body_y {
+                        let rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(w, h));
+                        let cell_note = has_notes
+                            .then(|| self.wb.sheet(si).notes.get(&sheetcore::model::CellRef::new(mr1, mc1)))
+                            .flatten();
+                        self.paint_cell(&body_painter, rect, mr1, mc1, cell_note, cf_map.get(&(mr1, mc1)), true, &mut dump);
+                    }
+                }
+            }
+            for &r in &body_rows {
+                let y = view.y.body(r);
+                let rh = rows.size(r);
+                if rh < 1.0 || y + rh < origin.y + hh {
+                    continue;
+                }
+                for &c in &body_cols {
+                    let x = view.x.body(c);
+                    let cw = cols.size(c);
+                    if x + cw < origin.x + head_w {
+                        continue;
+                    }
+                    let mut rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(cw, rh));
+                    if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(r, c) {
+                        if (r, c) != (mr1, mc1) {
+                            continue;
+                        }
+                        rect.set_width((cols.pos(mc2 + 1) - cols.pos(mc1)).max(cw));
+                        rect.set_height((rows.pos(mr2 + 1) - rows.pos(mr1)).max(rh));
+                    }
+                    let cell_note = has_notes
+                        .then(|| self.wb.sheet(si).notes.get(&sheetcore::model::CellRef::new(r, c)))
+                        .flatten();
+                    self.paint_cell(&body_painter, rect, r, c, cell_note, cf_map.get(&(r, c)), true, &mut dump);
+                    if let Some((fr1, fc1, _, fc2)) = filter_range {
+                        if r == fr1 && c >= fc1 && c <= fc2 {
+                            Self::draw_filter_funnel(&painter, rect);
+                            dump.push(format!("filter-arrow ({},{})", r, c));
+                        }
+                    }
+                }
+            }
+            for t in &self.wb.sheet(si).tables {
+                let (r1, c1, r2, c2) = t.range;
+                let tr = Rect::from_min_max(egui::pos2(view.x.body(c1), view.y.body(r1)), egui::pos2(view.x.body(c2 + 1), view.y.body(r2 + 1)));
+                if tr.intersects(resp.rect) && tr.width() > 0.0 && tr.height() > 0.0 {
+                    painter.rect_stroke(tr, 0.0, Stroke::new(1.0, Color32::from_rgb(33, 122, 76)), egui::StrokeKind::Inside);
+                    if t.header_row {
+                        let y = view.y.body(r1 + 1);
+                        painter.line_segment([egui::pos2(tr.left(), y), egui::pos2(tr.right(), y)], Stroke::new(1.0, Color32::WHITE));
+                    }
+                }
+            }
+        } else {
+            // Tier 1 单元级保留式缓存构建：滚动帧对 95%+ 已在视口内的格子直接复用 `PreparedCell`（`Arc<Galley>`），
+            // 并将象限填充与去重后的自定义边框分别合并为单个 `Arc<egui::Mesh>`。
+            self.cf_inputs.grid.ensure_epoch(&cell_epoch);
+            let view_r1 = body_rows.first().copied().unwrap_or(first_row);
+            let view_r2 = body_rows.last().copied().unwrap_or(first_row);
+            self.cf_inputs.grid.prune_distant_rows(view_r1, view_r2, fy);
+            let mut extra_sparks = Vec::new();
+            let mut extra_icons = Vec::new();
+            let mut body_rec = grid_render_cache::BatchRecorder::default();
+            {
+                let rc = CellRenderCtx {
+                    wb: &self.wb,
+                    sheet_idx: si,
+                    layout_zoom: self.zoom.clamp(0.1, 4.0),
+                    font_zoom,
+                    paint_scale: self.paint_scale,
+                    show_formulas: self.show_formulas,
+                    text_spill: self.text_spill,
+                    ec_bg: self.ec.background,
+                    ec_color: Color32::from_rgb(self.ec.color[0], self.ec.color[1], self.ec.color[2]),
+                    error_marks: &self.error_marks,
+                    net_site,
+                    locks: &self.locks,
+                    has_notes,
+                    cf_map: &cf_map,
+                    painter: &painter,
+                };
+                let mut fills_mesh = egui::Mesh::default();
+                let mut text_rec = grid_render_cache::BatchRecorder::default();
+                let mut border_builder = grid_render_cache::QuadrantBorderBuilder::default();
+
+                for &(mr1, mc1, mr2, mc2) in vis_merges.iter() {
+                    if (mr1 < first_row || mc1 < first_col || rows.size(mr1) == 0.0 || cols.size(mc1) == 0.0)
+                        && mr2 >= first_row
+                        && mc2 >= first_col
+                    {
+                        let x = view.x.body(mc1);
+                        let y = view.y.body(mr1);
+                        let w = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(cols.size(mc1));
+                        let h = (rows.pos(mr2 + 1) - rows.pos(mr1)).max(rows.size(mr1));
+                        if w >= 1.0 && h >= 1.0 && x + w > body_x && y + h > body_y {
+                            let rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(w, h));
+                            Self::record_quadrant_cell(
+                                &rc,
+                                &mut self.cf_inputs,
+                                body_clip,
+                                body_clip,
+                                rect,
+                                mr1,
+                                mc1,
+                                &mut fills_mesh,
+                                &mut text_rec,
+                                &mut border_builder,
+                                &mut extra_sparks,
+                                &mut extra_icons,
+                            );
+                        }
+                    }
+                }
+                for &r in &body_rows {
+                    let y = view.y.body(r);
+                    let rh = rows.size(r);
+                    if rh < 1.0 || y + rh < origin.y + hh {
+                        continue;
+                    }
+                    for &c in &body_cols {
+                        let x = view.x.body(c);
+                        let cw = cols.size(c);
+                        if x + cw < origin.x + head_w {
+                            continue;
+                        }
+                        let mut rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(cw, rh));
+                        if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(r, c) {
+                            if (r, c) != (mr1, mc1) {
+                                continue;
+                            }
+                            rect.set_width((cols.pos(mc2 + 1) - cols.pos(mc1)).max(cw));
+                            rect.set_height((rows.pos(mr2 + 1) - rows.pos(mr1)).max(rh));
+                        }
+                        Self::record_quadrant_cell(
+                            &rc,
+                            &mut self.cf_inputs,
+                            body_clip,
+                            body_clip,
+                            rect,
+                            r,
+                            c,
+                            &mut fills_mesh,
+                            &mut text_rec,
+                            &mut border_builder,
+                            &mut extra_sparks,
+                            &mut extra_icons,
+                        );
+                        if let Some((fr1, fc1, _, fc2)) = filter_range {
+                            if r == fr1 && c >= fc1 && c <= fc2 {
+                                Self::record_filter_funnel(&mut text_rec, painter.clip_rect(), rect);
+                            }
+                        }
+                    }
+                }
+                if !fills_mesh.is_empty() {
+                    body_rec.push(body_clip, egui::Shape::mesh(fills_mesh));
+                }
+                text_rec.flush_into(&mut body_rec);
+                if let Some(bmesh) = border_builder.finish() {
+                    body_rec.push(body_clip, egui::Shape::Mesh(bmesh));
+                }
+                let root_clip = painter.clip_rect();
+                for t in &self.wb.sheet(si).tables {
+                    let (r1, c1, r2, c2) = t.range;
+                    let tr = Rect::from_min_max(egui::pos2(view.x.body(c1), view.y.body(r1)), egui::pos2(view.x.body(c2 + 1), view.y.body(r2 + 1)));
+                    if tr.intersects(resp.rect) && tr.width() > 0.0 && tr.height() > 0.0 {
+                        body_rec.push(
+                            root_clip,
+                            egui::Shape::rect_stroke(
+                                tr,
+                                0.0,
+                                Stroke::new(1.0, Color32::from_rgb(33, 122, 76)),
+                                egui::StrokeKind::Inside,
+                            ),
+                        );
+                        if t.header_row {
+                            let y = view.y.body(r1 + 1);
+                            body_rec.push(
+                                root_clip,
+                                egui::Shape::line_segment(
+                                    [egui::pos2(tr.left(), y), egui::pos2(tr.right(), y)],
+                                    Stroke::new(1.0, Color32::WHITE),
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            body_rec.replay_into(&painter);
+            self.cf_inputs.grid.viewport.body_batches = body_rec.batches;
+            self.cf_inputs.grid.viewport.extra_sparks = extra_sparks;
+            self.cf_inputs.grid.viewport.extra_icons = extra_icons;
+            self.cf_inputs.grid.viewport.frozen_batches.clear();
+        }
+        let tb_rects = self.draw_grid_textboxes(&surface, dumping, &mut dump);
+        self.handle_filter_arrow(ctx, &surface, filter_range);
+
+        let frozen = frozen::FrozenLayer {
+            visible, first_body: (first_row, first_col), first_split: (first_split_row, first_split_col),
+            merges: &vis_merges, conditional: &cf_map, has_notes, filter_range, font_zoom, viewport_hit,
+            grid_line, grid_stroke,
+        };
+        self.draw_frozen_cells(ui, ctx, &surface, &lines, frozen, dumping, &mut dump);
+        // 统一重放正文与冻结区的迷你图和条件格式图标，并落定整视口缓存键（peer_locks 移至顶层覆盖层，不破坏 viewport_hit）
+        if !dumping {
+            if !viewport_hit {
+                self.cf_inputs.grid.viewport.key = Some(vp_key);
+            }
+            for i in 0..self.cf_inputs.grid.viewport.extra_sparks.len() {
+                let (rect, clip, s_idx) = self.cf_inputs.grid.viewport.extra_sparks[i];
+                if let Some(sp) = self.wb.sheet(si).sparklines.get(s_idx).cloned() {
+                    let vals = self
+                        .cf_inputs
+                        .sparks
+                        .get_or_load(&self.wb, si, self.doc_gen, self.wb_epoch, &sp);
+                    let p = painter.with_clip_rect(clip);
+                    spark_view::draw(&p, rect, &sp, &vals);
+                }
+            }
+            for (rect, clip, mark) in &self.cf_inputs.grid.viewport.extra_icons {
+                let p = painter.with_clip_rect(*clip);
+                icons::draw_icon(&p, *rect, mark);
+            }
+        }
+
+        let chart_ui_consumed = self.draw_canvas_objects(ctx, &surface, visible, &tb_rects, dumping, &mut dump);
+
+        if (self.show_pages && !page_mode) || self.view_mode == 2 {
+            let sh = self.wb.sheet(self.sheet_idx);
+            let (r1, c1, _, _) = sh.page.print_area.or_else(|| sh.used_bounds()).unwrap_or_default();
+            let sh_id_for_break = sh.identity;
+            let breaks = self.normal_page_breaks.get(sh);
+            let clip = Rect::from_min_max(egui::pos2(body_x, body_y), resp.rect.max);
+            for horizontal in [false, true] {
+                let positions = if horizontal { &breaks.1 } else { &breaks.0 };
+                for (i, distance) in positions.iter().enumerate() {
+                    let (index, edge) = if horizontal {
+                        let index = rows.index_at(rows.pos(r1) + distance * self.zoom);
+                        let edge = pg.as_ref().map_or_else(|| view.y.body(index), |g| {
+                            body_y + PAGE_PAD + (i + 1) as f32 * (g.paper_h + PAGE_GAP) - PAGE_GAP - off_y
+                        });
+                        (index, edge)
+                    } else {
+                        let index = cols.index_at(cols.pos(c1) + distance * self.zoom);
+                        let edge = pg.as_ref().map_or_else(|| view.x.body(index), |g| {
+                            body_x + PAGE_PAD + (i + 1) as f32 * (g.paper_w + PAGE_GAP) - PAGE_GAP - off_x
+                        });
+                        (index, edge)
+                    };
+                    let pos = if horizontal { egui::pos2(clip.left(), edge) } else { egui::pos2(edge, clip.top()) };
+                    let end = if horizontal { egui::pos2(clip.right(), edge) } else { egui::pos2(edge, clip.bottom()) };
+                    if !page_mode {
+                        painter.extend(egui::Shape::dashed_line(&[pos, end], Stroke::new(1., Color32::from_rgb(120,140,180)), 4., 3.));
+                    }
+                    if readonly || self.dialog_modal { continue; }
+                    let gap = if page_mode { PAGE_GAP } else { 0. };
+                    let far = if horizontal { end + Vec2::new(0., gap) } else { end + Vec2::new(gap, 0.) };
+                    let hit = Rect::from_two_pos(pos, far).expand(4.).intersect(clip);
+                    let id = ui.make_persistent_id(("page_break", sh_id_for_break, horizontal, index));
+                    let drag = ui.interact(hit, id, Sense::drag());
+                    if drag.hovered() || drag.dragged() {
+                        ctx.set_cursor_icon(if horizontal { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal });
+                    }
+                    if let Some(p) = drag.interact_pointer_pos() {
+                        if drag.dragged() {
+                            let delta = if horizontal { Vec2::new(0., p.y - edge) } else { Vec2::new(p.x - edge, 0.) };
+                            painter.line_segment([pos + delta, end + delta], Stroke::new(2., Color32::from_rgb(37,99,235)));
+                        }
+                        if drag.drag_stopped() {
+                            let target = if horizontal { view.y.index_at(p.y).max(r1.saturating_add(1)) } else { view.x.index_at(p.x).max(c1.saturating_add(1)) };
+                            self.move_page_break(horizontal, index, target);
+                        }
+                    }
+                }
+            }
+            if dumping { dump.push(format!("page-breaks x={} y={}", breaks.0.len(), breaks.1.len())); }
+        }
+
+        self.draw_audit_and_selection_overlays(ui, ctx, &surface);
+
+        // 复制/剪切选区蚂蚁线（仅在可见视口交集内生成单 Mesh 虚线框；聚焦且 20s 内 6Hz 步进，失焦或超时后静止 0Hz 保空闲休眠）
+        if !readonly {
+            if let Some(clip) = self.clip.as_ref().filter(|c| self.clip_outline.on_sheet(self.doc_uid, self.wb.sheet(self.sheet_idx).identity, c.sheet == self.sheet_idx)) {
+                for (cr1, cc1, cr2, cc2) in self.clip_outline.visible(clip.rect, &body_rows, &body_cols, &frozen_rows, &frozen_cols) {
+                    let cx0 = view.x.position(cc1);
+                    let cy0 = view.y.position(cr1);
+                    let cx1 = view.x.position(cc2 + 1);
+                    let cy1 = view.y.position(cr2 + 1);
+                    let grid_vis = Rect::from_min_max(
+                        egui::pos2(origin.x + head_w, origin.y + hh),
+                        resp.rect.max,
+                    )
+                    .intersect(painter.clip_rect());
+                    let raw_r = Rect::from_min_max(egui::pos2(cx0, cy0), egui::pos2(cx1, cy1));
+                    if raw_r.intersects(grid_vis) && grid_vis.width() > 1.0 && grid_vis.height() > 1.0 {
+                        let focused = ctx.input(|i| i.focused);
+                        let phase = if focused {
+                            self.clip_copied_at
+                                .filter(|t| t.elapsed() < std::time::Duration::from_secs(20))
+                                .map(|t| ((t.elapsed().as_millis() / 166) % 8) as f32)
+                                .unwrap_or(0.0)
+                        } else {
+                            0.0
+                        };
+                        let mut ants_mesh = egui::Mesh::default();
+                        let accent = grid_pal.accent;
+                        let vis_pad = grid_vis.expand(12.0);
+                        let hx0 = cx0.max(vis_pad.left());
+                        let hx1 = cx1.min(vis_pad.right());
+                        let vy0 = cy0.max(vis_pad.top());
+                        let vy1 = cy1.min(vis_pad.bottom());
+                        let draw_h_ants = |mesh: &mut egui::Mesh, y: f32, rev: bool| {
+                            if y < vis_pad.top() || y > vis_pad.bottom() || hx1 <= hx0 {
+                                return;
+                            }
+                            mesh.add_colored_rect(
+                                Rect::from_min_max(egui::pos2(hx0, y - 1.0), egui::pos2(hx1, y + 1.0)),
+                                Color32::WHITE,
+                            );
+                            let shift = if rev { 8.0 - phase } else { phase };
+                            let start_k = ((hx0 - cx0 - shift) / 8.0).floor() as i64;
+                            let end_k = ((hx1 - cx0 - shift) / 8.0).ceil() as i64;
+                            for k in start_k..=end_k {
+                                let s0 = (cx0 + shift + k as f32 * 8.0).max(hx0);
+                                let s1 = (cx0 + shift + k as f32 * 8.0 + 4.0).min(hx1);
+                                if s1 > s0 {
+                                    mesh.add_colored_rect(
+                                        Rect::from_min_max(
+                                            egui::pos2(s0, y - 1.0),
+                                            egui::pos2(s1, y + 1.0),
+                                        ),
+                                        accent,
+                                    );
+                                }
+                            }
+                        };
+                        let draw_v_ants = |mesh: &mut egui::Mesh, x: f32, rev: bool| {
+                            if x < vis_pad.left() || x > vis_pad.right() || vy1 <= vy0 {
+                                return;
+                            }
+                            mesh.add_colored_rect(
+                                Rect::from_min_max(egui::pos2(x - 1.0, vy0), egui::pos2(x + 1.0, vy1)),
+                                Color32::WHITE,
+                            );
+                            let shift = if rev { 8.0 - phase } else { phase };
+                            let start_k = ((vy0 - cy0 - shift) / 8.0).floor() as i64;
+                            let end_k = ((vy1 - cy0 - shift) / 8.0).ceil() as i64;
+                            for k in start_k..=end_k {
+                                let s0 = (cy0 + shift + k as f32 * 8.0).max(vy0);
+                                let s1 = (cy0 + shift + k as f32 * 8.0 + 4.0).min(vy1);
+                                if s1 > s0 {
+                                    mesh.add_colored_rect(
+                                        Rect::from_min_max(
+                                            egui::pos2(x - 1.0, s0),
+                                            egui::pos2(x + 1.0, s1),
+                                        ),
+                                        accent,
+                                    );
+                                }
+                            }
+                        };
+                        draw_h_ants(&mut ants_mesh, cy0, false);
+                        draw_h_ants(&mut ants_mesh, cy1, true);
+                        draw_v_ants(&mut ants_mesh, cx0, true);
+                        draw_v_ants(&mut ants_mesh, cx1, false);
+                        if !ants_mesh.is_empty() {
+                            painter
+                                .with_clip_rect(grid_vis)
+                                .add(egui::Shape::mesh(ants_mesh));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 选区边框：Excel 365 是整块外框 #217346 2px（合并区按整块算），填充柄在右下角；
+        // 格内浮层编辑器激活时由编辑器自身统一绘制锐角边框，避免与选区边框叠加碰撞。
+        let (mut er1, mut ec1, mut er2, mut ec2) = self.sel_rect();
+        if er1 == er2 && ec1 == ec2 {
+            let sh_m = if readonly && active_brush.is_none() {
+                self.compare.as_ref().map(|(w, s, _)| w.sheet(*s)).or_else(|| Some(self.wb.sheet(self.sheet_idx)))
+            } else {
+                Some(self.wb.sheet(self.sheet_idx))
+            };
+            if let Some((mr1, mc1, mr2, mc2)) = sh_m.and_then(|s| s.merge_at(er1, ec1)) {
+                (er1, ec1, er2, ec2) = (mr1, mc1, mr2, mc2);
+            }
+        }
+        let sx = view.x.position(ec1);
+        let sy = view.y.position(er1);
+        let sw = view.x.position(ec2 + 1) - sx;
+        let sh = view.y.position(er2 + 1) - sy;
+        let grid_editing =
+            !readonly && self.editing.as_ref().is_some_and(|ed| ed.spot == EditSpot::Grid);
+        let sel_clip_x = if ec1 < fx { origin.x + head_w } else { body_x };
+        let sel_clip_y = if er1 < fy { origin.y + hh } else { body_y };
+        let sel_clip = Rect::from_min_max(egui::pos2(sel_clip_x, sel_clip_y), resp.rect.max)
+            .intersect(painter.clip_rect());
+        let sel_painter = painter.with_clip_rect(sel_clip);
+        if sx + sw > sel_clip_x && sy + sh > sel_clip_y {
+            if !grid_editing {
+                sel_painter.rect_stroke(
+                    Rect::from_min_size(egui::pos2(sx, sy), Vec2::new(sw, sh)),
+                    0.0,
+                    Stroke::new(2.0, grid_pal.accent),
+                    egui::StrokeKind::Inside,
+                );
+                // 若选中格含批注，在 2px 选区框内侧补绘清晰的右上角批注红三角，防止被选区边框吃掉
+                if !readonly
+                    && has_notes
+                    && self
+                        .wb
+                        .sheet(self.sheet_idx)
+                        .notes
+                        .contains_key(&sheetcore::model::CellRef::new(er1, ec1))
+                {
+                    let (rx, ry) = (sx + sw, sy);
+                    sel_painter.add(egui::Shape::convex_polygon(
+                        vec![
+                            egui::pos2(rx - 8.0, ry),
+                            egui::pos2(rx, ry),
+                            egui::pos2(rx, ry + 8.0),
+                        ],
+                        Color32::from_rgb(208, 24, 24),
+                        Stroke::NONE,
+                    ));
+                }
+            }
+            if dumping {
+                // QA-05.3：选区外框的实测几何，用来核对缩放后是否和格线对齐
+                dump.push(format!(
+                    "selrect at=({:.2},{:.2},{:.2},{:.2}) zoom={:.2}",
+                    sx, sy, sw, sh, self.zoom
+                ));
+            }
+        }
+
+        // 圈释无效数据：红椭圆
+        if self.circle_invalid && !self.invalid_cells.is_empty() {
+            let cells = frozen_rows.iter().chain(&body_rows).flat_map(|&r| {
+                frozen_cols.iter().chain(&body_cols).map(move |&c| (r, c))
+            }).filter(|rc| self.invalid_cells.contains(rc));
+            for (r, c) in cells {
+                let rect = Rect::from_min_size(
+                    egui::pos2(view.x.position(c) + 1.0, view.y.position(r) + 1.0),
+                    Vec2::new(cols.size(c) - 2.0, rows.size(r) - 2.0),
+                );
+                let center = rect.center();
+                let radius = Vec2::new(rect.width() * 0.52, rect.height() * 0.46);
+                let mut pts = Vec::new();
+                for i in 0..=24 {
+                    let a = i as f32 / 24.0 * std::f32::consts::TAU;
+                    pts.push(egui::pos2(
+                        center.x + radius.x * a.cos(),
+                        center.y + radius.y * a.sin(),
+                    ));
+                }
+                painter.add(egui::Shape::line(
+                    pts,
+                    Stroke::new(1.5, Color32::from_rgb(214, 48, 49)),
+                ));
+            }
+        }
+
+        // 输入提示：选中带提示的验证格时，弹一个黄框
+        if let Some(dv) = sheetcore::dv::find(&self.wb.sheet(self.sheet_idx).dv, self.sel.0, self.sel.1) {
+            if !dv.prompt_msg.is_empty() || !dv.prompt_title.is_empty() {
+                let text = if dv.prompt_title.is_empty() {
+                    dv.prompt_msg.clone()
+                } else if dv.prompt_msg.is_empty() {
+                    dv.prompt_title.clone()
+                } else {
+                    format!("{}\n{}", dv.prompt_title, dv.prompt_msg)
+                };
+                let w = 190.0f32.min(text.chars().count() as f32 * 12.0 + 16.0).max(80.0);
+                let top = sy + sh + 4.0;
+                let box_rect = Rect::from_min_size(egui::pos2(sx, top), Vec2::new(w, 34.0));
+                painter.rect_filled(box_rect, 3.0, Color32::from_rgb(255, 249, 196));
+                painter.rect_stroke(
+                    box_rect,
+                    3.0,
+                    Stroke::new(1.0, Color32::from_rgb(214, 190, 90)),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    box_rect.min + Vec2::new(6.0, 5.0),
+                    Align2::LEFT_TOP,
+                    text,
+                    FontId::proportional(11.0),
+                    Color32::from_rgb(80, 70, 20),
+                );
+                if dumping {
+                    dump.push(format!("dv-prompt at ({},{})", self.sel.0, self.sel.1));
+                }
+            }
+        }
+
+        // 填充柄：选区右下角的小方块，拖到底就填充（编辑单元格时按 Excel/WPS 惯例隐藏）。
+        // 拖拽一旦开始，跟踪指针与边缘自动滚动脱离原始填充柄的可见判定，避免滚出视口后填充卡死。
+        let grid_content_rect = Rect::from_min_max(
+            egui::pos2(origin.x + head_w, origin.y + hh),
+            egui::pos2(origin.x + avail.x, origin.y + avail.y),
+        );
+        if self.editing.is_none() {
+            let hx = sx + sw;
+            let hy = sy + sh;
+            if hx > origin.x + head_w && hy > origin.y + hh {
+                let handle = Rect::from_min_size(egui::pos2(hx - 3.0, hy - 3.0), Vec2::splat(6.0));
+                painter.rect_filled(handle.expand(pixel), 0.0, grid_pal.grid_bg);
+                painter.rect_filled(handle, 0.0, grid_pal.accent);
+                let grab = Rect::from_min_size(egui::pos2(hx - 7.0, hy - 7.0), Vec2::splat(14.0));
+                let resp_h = ui.interact(
+                    grab,
+                    egui::Id::new(("fill_handle", self.sheet_idx)),
+                    egui::Sense::click_and_drag(),
+                );
+                if !readonly && resp_h.double_clicked() {
+                    // Excel：双击填充柄，按相邻列的数据长度向下填
+                    let (sr1, sc1, sr2, sc2) = self.sel_rect();
+                    let last = self.fill_down_limit(sc1, sc2);
+                    if last > sr2 {
+                        self.fill_to(last, true);
+                        self.status = format!("已填充到第 {} 行", last + 1);
+                    }
+                    let _ = sr1;
+                }
+                if !readonly && resp_h.drag_started() {
+                    let (sr1, sc1, sr2, sc2) = self.sel_rect();
+                    let _ = (sr1, sc1);
+                    self.fill_drag = Some((0, sr2, sc2));
+                }
+            }
+            if !readonly && self.fill_drag.is_some() {
+                let down = ui.input(|i| i.pointer.primary_down());
+                if down {
+                    if let Some(p) = ui.ctx().pointer_interact_pos() {
+                        let dt = ui.input(|i| i.stable_dt);
+                        let delta = edge_autoscroll(p, grid_content_rect, dt);
+                        if delta.length_sq() > 0.01 {
+                            self.scroll_target = None;
+                            self.scroll.x = (self.scroll.x + delta.x).max(0.0);
+                            self.scroll.y = (self.scroll.y + delta.y).max(0.0);
+                            ctx.request_repaint();
+                        }
+                        let cp = egui::pos2(
+                            p.x.clamp(grid_content_rect.left() + 1.0, grid_content_rect.right() - 1.0),
+                            p.y.clamp(grid_content_rect.top() + 1.0, grid_content_rect.bottom() - 1.0),
+                        );
+                        let rr = view.y.index_at(cp.y);
+                        let cc = view.x.index_at(cp.x);
+                        let vertical = (p.y - hy).abs() >= (p.x - hx).abs();
+                        self.fill_drag = Some((if vertical { 0 } else { 1 }, rr, cc));
+                        let preview = if vertical && rr > sr2 {
+                            Some((Rect::from_min_max(egui::pos2(sx, sy), egui::pos2(sx + sw, view.y.position(rr + 1))), false))
+                        } else if vertical && rr < sr1 {
+                            Some((Rect::from_min_max(egui::pos2(sx, view.y.position(rr)), egui::pos2(sx + sw, sy + sh)), false))
+                        } else if vertical && rr >= sr1 && rr < sr2 {
+                            // 拖回选区内部：高亮待清除尾部行
+                            Some((Rect::from_min_max(egui::pos2(sx, view.y.position(rr + 1)), egui::pos2(sx + sw, sy + sh)), true))
+                        } else if !vertical && cc > sc2 {
+                            Some((Rect::from_min_max(egui::pos2(sx, sy), egui::pos2(view.x.position(cc + 1), sy + sh)), false))
+                        } else if !vertical && cc < sc1 {
+                            Some((Rect::from_min_max(egui::pos2(view.x.position(cc), sy), egui::pos2(sx + sw, sy + sh)), false))
+                        } else if !vertical && cc >= sc1 && cc < sc2 {
+                            // 拖回选区内部：高亮待清除尾部列
+                            Some((Rect::from_min_max(egui::pos2(view.x.position(cc + 1), sy), egui::pos2(sx + sw, sy + sh)), true))
+                        } else {
+                            None
+                        };
+                        if let Some((pv, is_clear)) = preview {
+                            if is_clear {
+                                painter.rect_filled(pv, 0.0, Color32::from_rgba_unmultiplied(148, 163, 184, 72));
+                            }
+                            painter.rect_stroke(
+                                pv,
+                                0.0,
+                                Stroke::new(1.5, if is_clear { Color32::from_rgb(100, 116, 139) } else { theme::palette().accent }),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if dumping {
+                            dump.push(format!("fill drag to ({rr},{cc})"));
+                        }
+                    }
+                } else if let Some((dir, rr, cc)) = self.fill_drag.take() {
+                    let ctrl_toggle = ui.input(|i| i.modifiers.command);
+                    if dir == 0 && rr >= sr1 && rr < sr2 {
+                        // 拖回选区内部：清除 (rr+1..=sr2, sc1..=sc2) 内容并收缩选区
+                        let clear_keys = sheetcore::undo::rect_keys(rr + 1, sc1, sr2, sc2);
+                        if self.write_preflight(&clear_keys, "填充柄清除") {
+                            let txn = self.txn_begin(&clear_keys);
+                            let si = self.sheet_idx;
+                            for &(r_cl, c_cl) in &clear_keys {
+                                self.wb.sheet_mut(si).remove(r_cl, c_cl);
+                            }
+                            self.txn_end("填充柄清除", txn);
+                            let touched: Vec<_> = clear_keys.into_iter().map(|(r_cl, c_cl)| (si, r_cl, c_cl)).collect();
+                            self.recalc_and_broadcast(&touched);
+                            self.sel = (sr1, sc1);
+                            self.sel_end = (rr, sc2);
+                            self.wb.dirty = true;
+                            self.doc_gen = self.doc_gen.wrapping_add(1);
+                            self.status = format!("已清除第 {}-{} 行内容", rr + 2, sr2 + 1);
+                        }
+                    } else if dir == 1 && cc >= sc1 && cc < sc2 {
+                        // 拖回选区内部：清除 (sr1..=sr2, cc+1..=sc2) 内容并收缩选区
+                        let clear_keys = sheetcore::undo::rect_keys(sr1, cc + 1, sr2, sc2);
+                        if self.write_preflight(&clear_keys, "填充柄清除") {
+                            let txn = self.txn_begin(&clear_keys);
+                            let si = self.sheet_idx;
+                            for &(r_cl, c_cl) in &clear_keys {
+                                self.wb.sheet_mut(si).remove(r_cl, c_cl);
+                            }
+                            self.txn_end("填充柄清除", txn);
+                            let touched: Vec<_> = clear_keys.into_iter().map(|(r_cl, c_cl)| (si, r_cl, c_cl)).collect();
+                            self.recalc_and_broadcast(&touched);
+                            self.sel = (sr1, sc1);
+                            self.sel_end = (sr2, cc);
+                            self.wb.dirty = true;
+                            self.doc_gen = self.doc_gen.wrapping_add(1);
+                            self.status = "已清除尾部列内容".into();
+                        }
+                    } else if dir == 0 && rr != sr2 && (rr > sr2 || rr < sr1) {
+                        let mode = if ctrl_toggle {
+                            // Ctrl 切换复制与序列：单格纯数字默认复制→Ctrl变序列；多格或日期/编号默认序列→Ctrl变复制
+                            let single_plain_num = sr1 == sr2 && sc1 == sc2 && self.wb.sheet(self.sheet_idx)
+                                .get(sr1, sc1)
+                                .is_some_and(|c| c.formula.is_none() && matches!(c.value, sheetcore::model::Value::Number(_)))
+                                && !{
+                                    let fmt = &self.wb.styles.get(self.wb.sheet(self.sheet_idx).style_of(sr1, sc1)).format;
+                                    fmt.bytes().any(|b| matches!(b, b'y' | b'Y'))
+                                };
+                            if single_plain_num { fill_seq::FillMode::FillSeries } else { fill_seq::FillMode::CopyCells }
+                        } else {
+                            fill_seq::FillMode::Smart
+                        };
+                        self.smart_fill_to_mode(rr, true, mode, true);
+                    } else if dir == 1 && cc != sc2 && (cc > sc2 || cc < sc1) {
+                        let mode = if ctrl_toggle {
+                            let single_plain_num = sr1 == sr2 && sc1 == sc2 && self.wb.sheet(self.sheet_idx)
+                                .get(sr1, sc1)
+                                .is_some_and(|c| c.formula.is_none() && matches!(c.value, sheetcore::model::Value::Number(_)))
+                                && !{
+                                    let fmt = &self.wb.styles.get(self.wb.sheet(self.sheet_idx).style_of(sr1, sc1)).format;
+                                    fmt.bytes().any(|b| matches!(b, b'y' | b'Y'))
+                                };
+                            if single_plain_num { fill_seq::FillMode::FillSeries } else { fill_seq::FillMode::CopyCells }
+                        } else {
+                            fill_seq::FillMode::Smart
+                        };
+                        self.smart_fill_to_mode(cc, false, mode, true);
+                    }
+                }
+            }
+        }
+        // 浮动「自动填充选项 ▾」与「粘贴选项 ▾」即时切换器
+        if !readonly && self.editing.is_none() {
+            if let Some(fr) = self.last_fill.as_ref().filter(|x| x.sheet_idx == self.sheet_idx).map(|x| x.fill_rect) {
+                let anchor = egui::pos2(view.x.position(fr.3 + 1), view.y.position(fr.2 + 1));
+                self.draw_fill_options_badge(ctx, anchor);
+            }
+            if let Some(pr) = self.last_paste.as_ref().filter(|x| x.is_current(self)).map(|x| x.rect) {
+                let anchor = egui::pos2(view.x.position(pr.3 + 1), view.y.position(pr.2 + 1));
+                self.draw_paste_options_badge(ctx, anchor);
+            }
+            if self.ec.background && self.error_marks.contains(&self.sel) {
+                let anchor = egui::pos2(view.x.position(self.sel.1), view.y.position(self.sel.0));
+                self.draw_error_badge(ctx, anchor);
+            } else {
+                self.error_badge_open = false;
+            }
+        }
+
+        self.draw_collaborators(ui, &surface);
+
+        if let Some(mode) = active_brush {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) || resp.secondary_clicked() {
+                self.border_brush = None;
+                self.border_brush_start = None;
+                return;
+            }
+            let hit = ctx
+                .pointer_interact_pos()
+                .filter(|&p| {
+                    resp.contains_pointer()
+                        && !self.dialog_modal
+                        && p.x > origin.x + head_w
+                        && p.y > origin.y + hh
+                        && !self.ctx_rects.iter().any(|r| r.contains(p))
+                })
+                .map(|p| {
+                    let row = view.y.index_at(p.y).min(1_048_575);
+                    let col = view.x.index_at(p.x).min(16_383);
+                    let distances = [
+                        p.x - view.x.position(col),
+                        view.x.position(col + 1) - p.x,
+                        p.y - view.y.position(row),
+                        view.y.position(row + 1) - p.y,
+                    ];
+                    let side = distances
+                        .iter()
+                        .enumerate()
+                        .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+                        .filter(|(_, d)| d.abs() <= 5.0)
+                        .map(|(i, _)| i);
+                    BorderHit { row, col, side }
+                });
+            if hit.is_some() {
+                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                self.border_brush_start = hit;
+            }
+            if let (Some(start), Some(end)) = (self.border_brush_start, hit) {
+                let rect = Rect::from_min_max(
+                    egui::pos2(view.x.position(start.col.min(end.col)), view.y.position(start.row.min(end.row))),
+                    egui::pos2(
+                        view.x.position(start.col.max(end.col) + 1),
+                        view.y.position(start.row.max(end.row) + 1),
+                    ),
+                );
+                let preview = Stroke::new(1.5, Color32::from_rgb(32, 120, 83));
+                match start.side.filter(|&s| {
+                    mode != BorderBrush::Grid
+                        && ((s < 2 && start.col == end.col) || (s >= 2 && start.row == end.row))
+                }) {
+                    Some(0) => {
+                        painter.line_segment([rect.left_top(), rect.left_bottom()], preview);
+                    }
+                    Some(1) => {
+                        painter.line_segment([rect.right_top(), rect.right_bottom()], preview);
+                    }
+                    Some(2) => {
+                        painter.line_segment([rect.left_top(), rect.right_top()], preview);
+                    }
+                    Some(3) => {
+                        painter.line_segment([rect.left_bottom(), rect.right_bottom()], preview);
+                    }
+                    _ => {
+                        painter.rect_stroke(rect, 0.0, preview, egui::StrokeKind::Inside);
+                    }
+                }
+            }
+            if ctx.input(|i| i.pointer.primary_released()) {
+                if let (Some(start), Some(end)) = (self.border_brush_start.take(), hit) {
+                    self.paint_border_drag(start, end, mode);
+                }
+            }
+            return;
+        }
+
+        // 公式编辑态（格内浮层或顶部编辑栏）本表多引用彩色高亮框（对齐 Excel 多色选区框）
+        let mut resizing_reference = false;
+        if !readonly {
+            if let Some(ed) = self.editing.as_mut().filter(|ed| ed.buf.starts_with('=')) {
+                let si = self.sheet_idx;
+                let local_refs = {
+                    let hit = ed
+                        .cached_local_refs
+                        .borrow()
+                        .as_ref()
+                        .filter(|(b, s, _)| *s == si && b == &ed.buf)
+                        .map(|(_, _, r)| r.clone());
+                    hit.unwrap_or_else(|| {
+                        let sh_name = &self.wb.sheet(si).name;
+                        let mut parsed = Vec::new();
+                        let local_sheet = self.edit_sheet.is_none_or(|origin| origin == si);
+                        for (bs, be, ci) in ref_byte_spans(&ed.buf) {
+                            let token = &ed.buf[bs..be];
+                            if (local_sheet || token.contains('!')) && let Some(rc) = parse_local_ref_token(token, sh_name) {
+                                parsed.push((rc,ci,bs,be));
+                            }
+                        }
+                        let arc = std::sync::Arc::new(parsed);
+                        *ed.cached_local_refs.borrow_mut() = Some((ed.buf.clone(), si, arc.clone()));
+                        arc
+                    })
+                };
+                let ref_clip = Rect::from_min_max(
+                    egui::pos2(origin.x + head_w, origin.y + hh),
+                    resp.rect.max,
+                )
+                .intersect(painter.clip_rect());
+                let ref_painter = painter.with_clip_rect(ref_clip);
+                let vis_pad = ref_clip.expand(8.0);
+                let pointer = ctx.input(|i| i.pointer.interact_pos());
+                let mut hit = None;
+                let mut seen = std::collections::HashSet::new();
+                for &((rr1, rc1, rr2, rc2), ci, bs, be) in local_refs.iter() {
+                    let x0 = view.x.position(rc1);
+                    let y0 = view.y.position(rr1);
+                    let x1 = view.x.position(rc2 + 1);
+                    let y1 = view.y.position(rr2 + 1);
+                    let raw = Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
+                    if !raw.intersects(ref_clip) {
+                        continue;
+                    }
+                    let clamped = raw.intersect(vis_pad);
+                    let col = ref_color(ci);
+                    let handles = if (rr1==0 && rr2==1_048_575) || (rc1==0 && rc2==16_383) {
+                        raw.intersect(ref_clip)
+                    } else { raw };
+                    for (corner,fixed) in [(handles.left_top(),(rr2,rc2)),(handles.left_bottom(),(rr1,rc2)),
+                        (handles.right_top(),(rr2,rc1)),(handles.right_bottom(),(rr1,rc1))] {
+                        if !ref_clip.contains(corner) { continue; }
+                        ref_painter.rect_filled(Rect::from_center_size(corner,egui::vec2(5.0,5.0)),0.0,col);
+                        if pointer.is_some_and(|p| p.distance(corner) <= 6.0)
+                            && (hit.is_none() || (ed.buf[..bs].chars().count()..=ed.buf[..be].chars().count()).contains(&ed.caret)) {
+                            hit = Some((bs..be,fixed));
+                        }
+                    }
+                    if !seen.insert(((rr1,rc1,rr2,rc2),ci)) { continue; }
+                    ref_painter.rect_filled(
+                        clamped,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 18),
+                    );
+                    ref_painter.rect_stroke(
+                        clamped.shrink(0.5),
+                        0.0,
+                        egui::Stroke::new(1.5, col),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if let Some(p) = pointer {
+                    if let Some((span,fixed)) = hit && !self.dialog_modal && !self.palette_open && !self.file_menu_open
+                        && !self.ctx_rects.iter().any(|rect| rect.contains(p)) && !ui_kit::pointer_over_floating_window(ctx,p)
+                        && ctx.layer_id_at(p).is_none_or(|lid| lid.order <= ui.layer_id().order) {
+                        ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                        if ctx.input(|i| i.pointer.primary_pressed()) {
+                            ed.reference_resize = Some(formula_edit::references::ReferenceResize::new(&ed.buf,span,fixed,p));
+                            self.pick_anchor = None;
+                            self.pick_span = None;
+                        }
+                    }
+                    if let Some(drag) = ed.reference_resize.as_mut() {
+                        resizing_reference = true;
+                        if p.distance(drag.press) >= 3.0 {
+                            let caret = drag.update(&mut ed.buf,(view.y.index_at(p.y),view.x.index_at(p.x)));
+                            ed.caret = caret;
+                            ed.caret_override = Some(caret);
+                            ctx.request_repaint();
+                        }
+                        ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                    }
+                }
+                if !ctx.input(|i| i.pointer.primary_down()) && ed.reference_resize.take().is_some() {
+                    resizing_reference = true;
+                    ed.focus_requested = true;
+                }
+                if local_refs.is_empty() {
+                    if let Some((pr1, pc1, pr2, pc2)) = self.pick_rect {
+                        let r = Rect::from_min_max(
+                            egui::pos2(view.x.position(pc1), view.y.position(pr1)),
+                            egui::pos2(view.x.position(pc2 + 1), view.y.position(pr2 + 1)),
+                        );
+                        if r.intersects(ref_clip) {
+                            ref_painter.rect_stroke(
+                                r.intersect(vis_pad).shrink(0.5),
+                                0.0,
+                                egui::Stroke::new(1.5, ref_color(0)),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let grid_input_enabled = !readonly && !resizing_reference;
+        let Some(header_ref_done) = self.handle_reference_and_selection_drag(ui, ctx, &surface, grid_input_enabled, grid_content_rect) else { return; };
+        if self.handle_grid_headers(ui, ctx, &surface, grid_input_enabled, header_ref_done,
+            secondary_in_head, (&base_cols, &base_rows)) { return; }
+        self.handle_cell_pointer(ui, ctx, &surface, grid_input_enabled, chart_ui_consumed, &tb_rects, (sx,sy,sw,sh));
+
+        self.draw_validation_list(ctx, &surface, (sx, sy, sw, sh), dumping, &mut dump);
+
+        if self.draw_cell_editor(ui, ctx, &surface, (sx, sy, sw, sh)) { return; }
+
+        self.draw_grid_comments(ctx, &surface, has_notes);
+
+        // 表头右键：插入/删除/自适应（Excel 的列标、行号菜单）
+        if !readonly && resp.secondary_clicked() {
+            if self.editing.is_some() && !self.finish_pending_edit() {
+                return;
+            }
+            if let Some(p) = resp.interact_pointer_pos() {
+                let in_col_head = p.y < origin.y + hh && p.x >= origin.x + head_w;
+                let in_row_head = p.x < origin.x + head_w && p.y >= origin.y + hh;
+                if in_col_head {
+                    let c = cols.index_at((off_x + p.x - (origin.x + head_w) - 1.0).max(0.0));
+                    self.sel = (0, c);
+                    self.sel_end = (1_048_575, c);
+                    self.ctx_menu = Some(CtxMenuState {
+                        pos: p,
+                        frame: ui.ctx().cumulative_pass_nr(),
+                        sub: None,
+                        kind: CtxKind::Cols,
+                        idx: c as usize,
+                        key: 0,
+                        sub_key: 0,
+                    });
+                    ui.ctx().request_repaint();
+                } else if in_row_head {
+                    let r = rows.index_at((off_y + p.y - (origin.y + hh) - 1.0).max(0.0));
+                    self.sel = (r, 0);
+                    self.sel_end = (r, 16_383);
+                    self.ctx_menu = Some(CtxMenuState {
+                        pos: p,
+                        frame: ui.ctx().cumulative_pass_nr(),
+                        sub: None,
+                        kind: CtxKind::Rows,
+                        idx: r as usize,
+                        key: 0,
+                        sub_key: 0,
+                    });
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+
+        self.draw_page_gaps(&surface);
+        // 数据验证输入提示：Excel 在选中格下方显示提示框（showInputMessage）
+        if !readonly && self.editing.is_none() {
+            let tip = {
+                let sh = self.wb.sheet(self.sheet_idx);
+                sheetcore::dv::find(&sh.dv, self.sel.0, self.sel.1)
+                    .and_then(|d| d.prompt_text())
+            };
+            if let Some(tip) = tip {
+                let (r, c) = self.sel;
+                let x = view.x.position(c) + 2.0;
+                let y = view.y.position(r + 1) + 3.0;
+                let w = 230.0;
+                let color = Color32::from_rgb(60, 60, 40);
+                let galley =
+                    painter.layout(tip.clone(), FontId::proportional(12.0), color, w - 12.0);
+                let h = galley.size().y + 10.0;
+                let rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(w, h));
+                if painter.clip_rect().intersects(rect) {
+                    painter.rect_filled(rect, 2.0, Color32::from_rgb(255, 255, 225));
+                    painter.rect_stroke(
+                        rect,
+                        2.0,
+                        Stroke::new(1.0, Color32::from_rgb(150, 150, 110)),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.galley(rect.min + egui::vec2(6.0, 5.0), galley, color);
+                    dump.push(format!(
+                        "dv-prompt ({},{}) rect=({:.0},{:.0},{:.0},{:.0}) text={:?}",
+                        r, c, rect.min.x, rect.min.y, rect.max.x, rect.max.y, tip
+                    ));
+                }
+            }
+        }
+
+        if !dump.is_empty() {
+            self.dump_accum.push_str(&dump.join("\n"));
+            self.dump_accum.push_str("
+");
+        }
+    }
+}

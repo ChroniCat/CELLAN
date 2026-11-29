@@ -1,0 +1,1366 @@
+//! Cached cell layout and rendering shared by the body and frozen panes.
+use super::*;
+
+pub(crate) struct CellRenderCtx<'a> {
+    pub(crate) wb: &'a Workbook,
+    pub(crate) sheet_idx: usize,
+    pub(crate) layout_zoom: f32,
+    pub(crate) font_zoom: f32,
+    pub(crate) paint_scale: f32,
+    pub(crate) show_formulas: bool,
+    pub(crate) text_spill: bool,
+    pub(crate) ec_bg: bool,
+    pub(crate) ec_color: Color32,
+    pub(crate) error_marks: &'a std::collections::HashSet<(u32, u32)>,
+    pub(crate) net_site: Option<u32>,
+    pub(crate) locks: &'a sheetcore::sync::LockTable,
+    pub(crate) has_notes: bool,
+    pub(crate) cf_map: &'a std::collections::HashMap<(u32, u32), sheetcore::cf::Overlay>,
+    pub(crate) painter: &'a egui::Painter,
+}
+
+impl SheetApp {
+    pub(crate) fn draw_filter_funnel(painter: &egui::Painter, rect: Rect) {
+        let btn = Self::filter_button(rect);
+        painter.rect_filled(btn, 2.0, Color32::from_rgb(236, 239, 244));
+        let fc = btn.center();
+        let fs = Stroke::new(1.0, Color32::from_rgb(60, 60, 60));
+        painter.line_segment([egui::pos2(fc.x - 4.5, fc.y - 3.5), egui::pos2(fc.x + 4.5, fc.y - 3.5)], fs);
+        painter.line_segment([egui::pos2(fc.x - 4.0, fc.y - 3.0), egui::pos2(fc.x - 1.2, fc.y + 0.8)], fs);
+        painter.line_segment([egui::pos2(fc.x + 4.0, fc.y - 3.0), egui::pos2(fc.x + 1.2, fc.y + 0.8)], fs);
+        painter.line_segment([egui::pos2(fc.x - 1.2, fc.y + 0.8), egui::pos2(fc.x + 1.2, fc.y + 0.8)], fs);
+        painter.line_segment([egui::pos2(fc.x, fc.y + 0.8), egui::pos2(fc.x, fc.y + 3.8)], fs);
+    }
+
+    pub(crate) fn record_filter_funnel(rec: &mut grid_render_cache::BatchRecorder, clip: Rect, rect: Rect) {
+        let pal = theme::palette();
+        let button = Self::filter_button(rect);
+        let c = button.center();
+        rec.push_overlay(clip, egui::Shape::rect_filled(button, 2.0, pal.header_bg));
+        rec.push_overlay(clip, egui::Shape::line(vec![
+            c + Vec2::new(-4.0, -3.0), c + Vec2::new(4.0, -3.0),
+            c + Vec2::new(1.0, 0.5), c + Vec2::new(1.0, 3.5),
+            c + Vec2::new(-1.0, 2.5), c + Vec2::new(-1.0, 0.5), c + Vec2::new(-4.0, -3.0),
+        ], Stroke::new(1.0, pal.header_text)));
+    }
+
+    /// 计算单元格向左/向右可跨列溢出的额外像素跨度 `(left_extra_px, right_extra_px)`，
+    /// 左右统一封顶 64 列并通过 `row_has_cell` 行内有序数组二分探测非空列，存入 `PreparedCell` 避免滚动重复扫描。
+    pub(crate) fn compute_spill_lr(
+        sh: &sheetcore::Sheet,
+        caches: &mut grid_render_cache::Rules,
+        r: u32,
+        c: u32,
+        align: Align2,
+        zoom_scale: f32,
+    ) -> (f32, f32) {
+        let (mr1, mc1, mr2, mc2) = caches.merges.at(r, c).unwrap_or((r, c, r, c));
+        let mut right_extra = 0.0f32;
+        if align != Align2::RIGHT_CENTER {
+            let max_col = mc2.saturating_add(64).min(16_383);
+            let mut cc = mc2 + 1;
+            while cc <= max_col {
+                if sh.hidden_cols.contains(&cc) {
+                    break;
+                }
+                let mut blocked = false;
+                for rr in mr1..=mr2 {
+                    if let Some((_, a, _, b)) = caches.merges.at(rr, cc) {
+                        if !(a == mc1 && b == mc2) {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                    if caches.grid.row_has_cell(sh, rr, cc) {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if blocked {
+                    break;
+                }
+                right_extra += sh.cols.size(cc) * zoom_scale;
+                cc += 1;
+            }
+        }
+        let mut left_extra = 0.0f32;
+        if align == Align2::RIGHT_CENTER || align == Align2::CENTER_CENTER {
+            let min_col = mc1.saturating_sub(64);
+            let mut cc = mc1;
+            while cc > min_col {
+                let prev = cc - 1;
+                if sh.hidden_cols.contains(&prev) {
+                    break;
+                }
+                let mut blocked = false;
+                for rr in mr1..=mr2 {
+                    if let Some((_, a, _, b)) = caches.merges.at(rr, prev) {
+                        if !(a == mc1 && b == mc2) {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                    if caches.grid.row_has_cell(sh, rr, prev) {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if blocked {
+                    break;
+                }
+                cc = prev;
+                left_extra += sh.cols.size(cc) * zoom_scale;
+            }
+        }
+        (left_extra, right_extra)
+    }
+
+    #[inline]
+    pub(crate) fn layout_cell_galley(
+        painter: &egui::Painter,
+        text: String,
+        mut font: FontId,
+        color: Color32,
+        italic: bool,
+        vert_align: u8,
+        max_w: Option<f32>,
+        halign: egui::Align,
+    ) -> std::sync::Arc<egui::Galley> {
+        if !italic && vert_align == 0 && max_w.is_none() {
+            return painter.layout_no_wrap(text, font, color);
+        }
+        if vert_align != 0 {
+            font.size = (font.size * 0.70).max(5.0);
+        }
+        let mut job = egui::text::LayoutJob::default();
+        job.halign = halign;
+        job.wrap.max_width = max_w.unwrap_or(f32::INFINITY);
+        job.append(
+            &text,
+            0.0,
+            egui::TextFormat {
+                font_id: font,
+                color,
+                italics: italic,
+                valign: match vert_align {
+                    1 => egui::Align::TOP,
+                    2 => egui::Align::BOTTOM,
+                    _ => egui::Align::Center,
+                },
+                ..Default::default()
+            },
+        );
+        painter.layout_job(job)
+    }
+
+    pub(crate) fn overflow_hashes(
+        painter: &egui::Painter,
+        available: f32,
+        font: FontId,
+        color: Color32,
+        italic: bool,
+        vert_align: u8,
+    ) -> std::sync::Arc<egui::Galley> {
+        let hash = Self::layout_cell_galley(
+            painter, "#".into(), font.clone(), color, italic, vert_align, None, egui::Align::Min,
+        );
+        let count = (available / hash.size().x.max(1.0)).floor() as usize;
+        if count <= 1 {
+            return hash;
+        }
+        Self::layout_cell_galley(
+            painter, "#".repeat(count), font, color, italic, vert_align, None, egui::Align::Min,
+        )
+    }
+
+    pub(crate) fn append_pattern_to_mesh(
+        mesh: &mut egui::Mesh,
+        rect: Rect,
+        pat: &sheetcore::style_ext::FillPattern,
+    ) {
+        let kind = pat.kind.as_str();
+        if kind == "solid" || kind == "none" || kind.is_empty() || rect.width() < 2.0 || rect.height() < 2.0 {
+            return;
+        }
+        let fg = pat.fg.unwrap_or([120, 128, 138]);
+        let col = Color32::from_rgba_unmultiplied(fg[0], fg[1], fg[2], 170);
+        let step = 5.0f32;
+        let horiz = kind.contains("Horizontal") || kind.contains("Grid");
+        let vert = kind.contains("Vertical") || kind.contains("Grid");
+        let diag_up = kind.contains("Up") || kind.contains("Trellis");
+        let diag_dn = kind.contains("Down") || kind.contains("Trellis");
+        if horiz {
+            let mut y = rect.min.y + step * 0.5;
+            while y < rect.max.y {
+                mesh.add_colored_rect(
+                    Rect::from_min_max(egui::pos2(rect.min.x, y), egui::pos2(rect.max.x, (y + 0.8).min(rect.max.y))),
+                    col,
+                );
+                y += step;
+            }
+        }
+        if vert {
+            let mut x = rect.min.x + step * 0.5;
+            while x < rect.max.x {
+                mesh.add_colored_rect(
+                    Rect::from_min_max(egui::pos2(x, rect.min.y), egui::pos2((x + 0.8).min(rect.max.x), rect.max.y)),
+                    col,
+                );
+                x += step;
+            }
+        }
+        if diag_up || diag_dn {
+            let dstep = step * 1.4;
+            let cw = rect.width();
+            let ch = rect.height();
+            let span = cw + ch;
+            let mut d = 0.0f32;
+            while d < span {
+                if diag_up {
+                    let p1 = egui::pos2(rect.min.x + (d - ch).max(0.0), rect.min.y + d.min(ch));
+                    let p2 = egui::pos2(rect.min.x + d.min(cw), rect.min.y + (d - cw).max(0.0));
+                    if p1.distance_sq(p2) > 0.25 {
+                        border_lines::append_to_mesh(mesh, p1, p2, 7, col, 1.0);
+                    }
+                }
+                if diag_dn {
+                    let p1 = egui::pos2(rect.min.x + (d - ch).max(0.0), rect.max.y - d.min(ch));
+                    let p2 = egui::pos2(rect.min.x + d.min(cw), rect.max.y - (d - cw).max(0.0));
+                    if p1.distance_sq(p2) > 0.25 {
+                        border_lines::append_to_mesh(mesh, p1, p2, 7, col, 1.0);
+                    }
+                }
+                d += dstep;
+            }
+        }
+        if !horiz && !vert && !diag_up && !diag_dn {
+            let dot_step = if kind.contains("0625") { 6.0f32 } else { 4.0f32 };
+            let mut row = 0usize;
+            let mut y = rect.min.y + 1.5;
+            while y < rect.max.y - 1.0 {
+                let mut x = rect.min.x + if row % 2 == 0 { 1.5 } else { 1.5 + dot_step * 0.5 };
+                while x < rect.max.x - 1.0 {
+                    mesh.add_colored_rect(
+                        Rect::from_min_size(egui::pos2(x, y), egui::vec2(1.1, 1.1)),
+                        col,
+                    );
+                    x += dot_step;
+                }
+                y += dot_step;
+                row += 1;
+            }
+        }
+    }
+
+    pub(crate) fn build_prepared_cell(
+        rc: &CellRenderCtx<'_>,
+        caches: &mut grid_render_cache::Rules,
+        rect: Rect,
+        r: u32,
+        c: u32,
+        spark_idx: Option<usize>,
+    ) -> grid_render_cache::PreparedCell {
+        let sh = rc.wb.sheet(rc.sheet_idx);
+        let ov = rc.cf_map.get(&(r, c));
+        let sid = sh.style_of(r, c);
+        let st = rc.wb.styles.get(sid);
+        let pattern = rc.wb.styles.pattern_of(sid).cloned();
+        let (table_header, table_fill) = if sh.tables.is_empty() {
+            (false, None)
+        } else if let Some(t) = sh
+            .tables
+            .iter()
+            .find(|t| r >= t.range.0 && r <= t.range.2 && c >= t.range.1 && c <= t.range.3)
+        {
+            let (hdr_rgb, _, stripe_even, stripe_odd, _) =
+                sheetcore::table::table_style_palette(&t.style_name);
+            let th = t.header_row && r == t.range.0;
+            let fill = if st.fill.is_none() {
+                if th {
+                    Some(Color32::from_rgb(hdr_rgb[0], hdr_rgb[1], hdr_rgb[2]))
+                } else if t.header_row {
+                    let row_rgb = if (r - t.range.0 - 1) % 2 == 1 {
+                        stripe_even
+                    } else {
+                        stripe_odd
+                    };
+                    row_rgb.map(|rgb| Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (th, fill)
+        } else {
+            (false, None)
+        };
+        let bg_fill = ov
+            .and_then(|o| o.fill)
+            .or(st.fill)
+            .map(|rgb| Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+            .or(table_fill);
+        let cf_bar = ov.and_then(|o| o.bar_ext);
+        let diagonal = st.diagonal.as_ref().map(|d| {
+            (
+                sheetcore::style::Border::from_ooxml_name(&d.style),
+                Color32::from_rgb(d.color[0], d.color[1], d.color[2]),
+                d.up,
+                d.down,
+            )
+        });
+
+        let w_rect = rect.width();
+        let h_rect = rect.height();
+        let local_rect = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(w_rect, h_rect));
+        let zoom_scale = rc.layout_zoom * rc.paint_scale;
+        let underline_code = if st.underline && !st.accounting_underline {
+            if st.double_underline { 2u8 } else { 1u8 }
+        } else {
+            0u8
+        };
+
+        let cell_opt = sh.get(r, c);
+        let has_link = !sh.hyperlinks.is_empty() && sh.hyperlinks.contains_key(&(r, c));
+        let has_rich = !sh.rich.is_empty() && sh.rich.contains_key(&(r, c));
+        let mut depends_on_row_neighbors = false;
+
+        let mut accounting_line = None;
+        let text = if let Some(cell) = cell_opt.as_deref() {
+            let cap = (((w_rect / rc.layout_zoom.max(0.01)) - 5.0) / 8.0)
+                .floor()
+                .max(1.0) as usize;
+            let hide_for_icon = ov
+                .and_then(|o| o.icon.as_ref())
+                .is_some_and(|m| !m.show_value)
+                || ov
+                    .and_then(|o| o.bar_ext)
+                    .is_some_and(|b| !b.show_value);
+            let formula_hidden = sh.protection.is_some() && st.hidden;
+            let showing_formula = rc.show_formulas && !formula_hidden && cell.formula.is_some();
+            let txt = if hide_for_icon {
+                String::new()
+            } else if showing_formula {
+                match &cell.formula {
+                    Some(f) if f.starts_with('=') => f.to_string(),
+                    Some(f) => format!("={f}"),
+                    None => sheetcore::style::format_value_in_fit(
+                        rc.wb.date_system,
+                        &cell.value,
+                        &st.format,
+                        cap,
+                    ),
+                }
+            } else {
+                sheetcore::style::format_value_in_fit(
+                    rc.wb.date_system,
+                    &cell.value,
+                    &st.format,
+                    cap,
+                )
+            };
+            if txt.is_empty() {
+                grid_render_cache::PreparedText::Empty
+            } else {
+                let cf_bold = ov.map(|o| o.bold).unwrap_or(false);
+                let cf_italic = ov.map(|o| o.italic).unwrap_or(false);
+                let fmt_color = sheetcore::style::format_color(&cell.value, &st.format);
+                let mut base_color = ov.and_then(|o| o.color).or(fmt_color).unwrap_or(st.color);
+                if table_header && ov.is_none() {
+                    base_color = [255, 255, 255];
+                }
+                let font_name = ov.and_then(|o| o.font.as_deref()).unwrap_or(st.font.as_str());
+                let bold = st.bold || cf_bold || table_header;
+                let italic = st.italic || cf_italic;
+                let fs = (st.size * 4.0 / 3.0 * rc.paint_scale * rc.font_zoom).max(5.0);
+                let (family, fs_bold, _) = if bold {
+                    bold_font(font_name, fs)
+                } else {
+                    (cell_family(font_name), fs, false)
+                };
+                let font = FontId::new(fs_bold, family);
+                let is_link = has_link;
+                if is_link {
+                    base_color = [5, 99, 193];
+                }
+                let color = if !is_link
+                    && base_color == [0, 0, 0]
+                    && st.fill.is_none()
+                    && ov.and_then(|o| o.fill).is_none()
+                    && theme::current_theme().is_dark()
+                {
+                    theme::palette().default_cell_text
+                } else {
+                    Color32::from_rgb(base_color[0], base_color[1], base_color[2])
+                };
+                if st.underline && st.accounting_underline {
+                    accounting_line = Some((color, st.double_underline));
+                }
+                let align = cell_text_align(st.halign, &cell.value);
+                let job_halign = match align {
+                    Align2::CENTER_CENTER => egui::Align::Center,
+                    Align2::RIGHT_CENTER => egui::Align::Max,
+                    _ => egui::Align::Min,
+                };
+                let icon_shift = if ov.and_then(|o| o.icon.as_ref()).is_some() { 18.0 } else { 0.0 };
+                let indent_px = st.indent as f32 * st.size * (4.0 / 3.0) * 2.0;
+                let tx = match align {
+                    Align2::CENTER_CENTER => w_rect * 0.5 + icon_shift * 0.5,
+                    Align2::RIGHT_CENTER => w_rect - 6.0,
+                    _ => 6.0 + icon_shift + indent_px,
+                };
+                let is_num_display = matches!(cell.value, Value::Number(_)) && !showing_formula;
+                let multiline = (st.wrap && !is_num_display) || txt.contains('\n');
+                let rich_runs = (has_rich && !st.vertical_text && st.rotation == 0)
+                    .then(|| sh.rich.get(&(r, c)))
+                    .flatten();
+                let acct_split = if !showing_formula
+                    && !multiline
+                    && !st.vertical_text
+                    && st.rotation == 0
+                    && rich_runs.is_none()
+                    && st.format.contains('*')
+                {
+                    sheetcore::style::format_accounting_split(
+                        rc.wb.date_system,
+                        &cell.value,
+                        &st.format,
+                    )
+                } else {
+                    None
+                };
+
+                if let Some(runs) = rich_runs {
+                    let max_w = (w_rect - 12.0 - icon_shift - indent_px).max(8.0);
+                    let mut job = egui::text::LayoutJob::default();
+                    job.halign = job_halign;
+                    job.wrap.max_width = if multiline { max_w } else { f32::INFINITY };
+                    for run in runs {
+                        let base_rsz = (run.size.unwrap_or(st.size) * 4.0 / 3.0 * rc.paint_scale * rc.font_zoom).max(5.0);
+                        let rsz = if run.vert_align != 0 {
+                            (base_rsz * 0.70).max(5.0)
+                        } else {
+                            base_rsz
+                        };
+                        let run_name = run.font.as_deref().unwrap_or(font_name);
+                        let rb = run.bold || st.bold;
+                        let ri = run.italic || italic;
+                        let (rfam, rfsz, _) = if rb { bold_font(run_name, rsz) } else { (cell_family(run_name), rsz, false) };
+                        let rc_col = run.color.map(|c| Color32::from_rgb(c[0], c[1], c[2])).unwrap_or(color);
+                        job.append(
+                            &run.text,
+                            0.0,
+                            egui::TextFormat {
+                                font_id: FontId::new(rfsz, rfam),
+                                color: rc_col,
+                                italics: ri,
+                                underline: if run.underline {
+                                    Stroke::new(1.0, rc_col)
+                                } else {
+                                    Stroke::NONE
+                                },
+                                strikethrough: if run.strikethrough {
+                                    Stroke::new(1.0, rc_col)
+                                } else {
+                                    Stroke::NONE
+                                },
+                                valign: match run.vert_align {
+                                    1 => egui::Align::TOP,
+                                    2 => egui::Align::BOTTOM,
+                                    _ => egui::Align::Center,
+                                },
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    let galley = rc.painter.layout_job(job);
+                    let gh = galley.size().y;
+                    let grect = galley.rect;
+                    let x = match align {
+                        Align2::CENTER_CENTER => w_rect * 0.5 + icon_shift * 0.5 - (grect.min.x + grect.width() * 0.5),
+                        Align2::RIGHT_CENTER => w_rect - 6.0 - grect.max.x,
+                        _ => 6.0 + icon_shift + indent_px - grect.min.x,
+                    };
+                    let y = if st.valign == 1 {
+                        3.0
+                    } else if st.valign == 3 {
+                        (h_rect - 3.0 - gh).max(if multiline { 2.0 } else { -1e4 })
+                    } else {
+                        let c_y = h_rect * 0.5 - gh * 0.5;
+                        if multiline { c_y.max(2.0) } else { c_y }
+                    };
+                    let fits = underline_code == 0
+                        && !st.strikethrough
+                        && local_rect
+                            .shrink(1.0)
+                            .contains_rect(galley.mesh_bounds.translate(egui::vec2(x, y)));
+                    let spill_lr = if !multiline && !fits && rc.text_spill {
+                        depends_on_row_neighbors = true;
+                        Self::compute_spill_lr(sh, caches, r, c, align, zoom_scale)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    grid_render_cache::PreparedText::Rich {
+                        galley,
+                        offset: egui::vec2(x, y),
+                        color,
+                        fits,
+                        spill_lr,
+                        underline: underline_code,
+                        strikethrough: st.strikethrough,
+                        multiline,
+                    }
+                } else if let Some((left_txt, rep_ch, right_txt)) = acct_split {
+                    let mut eff_font = font.clone();
+                    let layout_parts = |font: &FontId| {
+                        let part = |text: &str| (!text.is_empty()).then(|| Self::layout_cell_galley(
+                            rc.painter, text.to_owned(), font.clone(), color, italic,
+                            st.vert_align, None, egui::Align::Min,
+                        ));
+                        (part(&left_txt), part(&right_txt))
+                    };
+                    let left_x = 6.0 + icon_shift + indent_px;
+                    let available = (w_rect - left_x - 6.0).max(0.0);
+                    let (mut left_g, mut right_g) = layout_parts(&eff_font);
+                    let width = |g: &Option<std::sync::Arc<egui::Galley>>| g.as_ref().map_or(0.0, |g| g.size().x);
+                    let required = width(&left_g) + width(&right_g);
+                    if st.shrink_to_fit && required > available {
+                        eff_font.size = (font.size * available / required).max(5.0);
+                        (left_g, right_g) = layout_parts(&eff_font);
+                    }
+                    let overflow = is_num_display && width(&left_g) + width(&right_g) > available;
+                    if overflow {
+                        left_g = None;
+                        right_g = Some(Self::overflow_hashes(
+                            rc.painter, available, eff_font.clone(), color, italic, st.vert_align,
+                        ));
+                    }
+                    let lw = width(&left_g);
+                    let rw = width(&right_g);
+                    let gh = left_g
+                        .as_ref()
+                        .map_or(0.0, |g| g.size().y)
+                        .max(right_g.as_ref().map_or(0.0, |g| g.size().y));
+                    let right_x = (w_rect - 6.0 - rw).max(left_x + lw);
+                    let fill_g = if !overflow && rep_ch != ' ' {
+                        let gap = (right_x - (left_x + lw)).max(0.0);
+                        let rep_w = Self::layout_cell_galley(
+                            rc.painter,
+                            rep_ch.to_string(),
+                            eff_font.clone(),
+                            color,
+                            italic,
+                            st.vert_align,
+                            None,
+                            egui::Align::Min,
+                        )
+                        .size()
+                        .x
+                        .max(2.0);
+                        let cnt = (gap / rep_w).floor() as usize;
+                        (cnt > 0).then(|| {
+                            let s: String = std::iter::repeat_n(rep_ch, cnt.min(256)).collect();
+                            (
+                                left_x + lw,
+                                Self::layout_cell_galley(
+                                    rc.painter,
+                                    s,
+                                    eff_font.clone(),
+                                    color,
+                                    italic,
+                                    st.vert_align,
+                                    None,
+                                    egui::Align::Min,
+                                ),
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    let y = if st.valign == 1 {
+                        4.0
+                    } else if st.valign == 3 {
+                        h_rect - 4.0 - gh
+                    } else {
+                        h_rect * 0.5 - gh * 0.5
+                    };
+                    grid_render_cache::PreparedText::Accounting {
+                        left: left_g,
+                        fill: fill_g,
+                        right: right_g,
+                        left_x,
+                        right_x,
+                        y,
+                        color,
+                        underline: underline_code,
+                        strikethrough: st.strikethrough,
+                    }
+                } else if multiline && !st.vertical_text {
+                    let max_w = (w_rect - 12.0 - icon_shift - indent_px).max(8.0);
+                    let galley = Self::layout_cell_galley(
+                        rc.painter,
+                        txt,
+                        font,
+                        color,
+                        italic,
+                        st.vert_align,
+                        Some(max_w),
+                        job_halign,
+                    );
+                    let gh = galley.size().y;
+                    let grect = galley.rect;
+                    let top = if st.valign == 1 {
+                        3.0
+                    } else if st.valign == 3 {
+                        (h_rect - 3.0 - gh).max(2.0)
+                    } else {
+                        (h_rect * 0.5 - gh * 0.5).max(2.0)
+                    };
+                    let x = match align {
+                        Align2::CENTER_CENTER => w_rect * 0.5 + icon_shift * 0.5 - (grect.min.x + grect.width() * 0.5),
+                        Align2::RIGHT_CENTER => w_rect - 6.0 - grect.max.x,
+                        _ => 6.0 + icon_shift + indent_px - grect.min.x,
+                    };
+                    let fits = underline_code == 0
+                        && !st.strikethrough
+                        && local_rect.shrink(1.0).contains_rect(galley.mesh_bounds.translate(egui::vec2(x, top)));
+                    grid_render_cache::PreparedText::Multiline {
+                        galley,
+                        offset: egui::vec2(x, top),
+                        color,
+                        fits,
+                        underline: underline_code,
+                        strikethrough: st.strikethrough,
+                    }
+                } else {
+                    let mut eff_font = font.clone();
+                    let mut g = Self::layout_cell_galley(
+                        rc.painter,
+                        txt.clone(),
+                        eff_font.clone(),
+                        color,
+                        italic,
+                        st.vert_align,
+                        None,
+                        egui::Align::Min,
+                    );
+                    if st.shrink_to_fit && !st.vertical_text && st.rotation == 0 && w_rect > 8.0 {
+                        let avail_w = (w_rect - 8.0).max(4.0);
+                        if g.size().x > avail_w && g.size().x > 1.0 {
+                            eff_font.size = (eff_font.size * avail_w / g.size().x).max(5.0);
+                            g = Self::layout_cell_galley(
+                                rc.painter,
+                                txt.clone(),
+                                eff_font.clone(),
+                                color,
+                                italic,
+                                st.vert_align,
+                                None,
+                                egui::Align::Min,
+                            );
+                        }
+                    }
+                    if is_num_display && !st.vertical_text && st.rotation == 0 && st.halign != 4 {
+                        let available = (w_rect - 6.0 - icon_shift - indent_px).max(0.0);
+                        if g.size().x > available {
+                            g = Self::overflow_hashes(
+                                rc.painter, available, eff_font.clone(), color, italic, st.vert_align,
+                            );
+                        }
+                    }
+                    let gw = g.size().x;
+                    let gh = g.size().y;
+                    let mut span_extra_w = 0.0f32;
+                    if st.halign == 4 {
+                        depends_on_row_neighbors = true;
+                        let col_limit = (c + 32).min(16_383);
+                        for nc in (c + 1)..=col_limit {
+                            let blank = !caches.grid.row_has_cell(sh, r, nc);
+                            let nst = rc.wb.styles.get(sh.style_of(r, nc));
+                            if blank && nst.halign == 4 {
+                                span_extra_w += sh.cols.size(nc) * zoom_scale;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    let x0 = if st.halign == 4 {
+                        (w_rect + span_extra_w) * 0.5 - gw * 0.5
+                    } else {
+                        match align {
+                            Align2::CENTER_CENTER => w_rect * 0.5 - gw * 0.5,
+                            Align2::RIGHT_CENTER => w_rect - 6.0 - gw,
+                            _ => tx,
+                        }
+                    };
+                    let dy_va = match st.vert_align {
+                        1 => -eff_font.size * 0.16,
+                        2 => eff_font.size * 0.16,
+                        _ => 0.0,
+                    };
+                    let y0 = (if st.valign == 1 {
+                        4.0
+                    } else if st.valign == 3 {
+                        h_rect - 4.0 - gh
+                    } else {
+                        h_rect * 0.5 - gh * 0.5
+                    }) + dy_va;
+                    if st.vertical_text {
+                        let char_count = txt.chars().count();
+                        let line_h = eff_font.size * 1.35;
+                        let total = line_h * char_count as f32;
+                        let mut yy = (h_rect * 0.5 - total * 0.5).max(1.0);
+                        let mut out_chars = Vec::with_capacity(char_count);
+                        for (idx, ch) in txt.char_indices() {
+                            let slice = &txt[idx..idx + ch.len_utf8()];
+                            let cg = Self::layout_cell_galley(
+                                rc.painter, slice.to_owned(), eff_font.clone(), color, italic,
+                                st.vert_align, None, egui::Align::Min,
+                            );
+                            let xx = w_rect * 0.5 - cg.size().x * 0.5;
+                            out_chars.push((xx, yy, cg));
+                            yy += line_h;
+                        }
+                        let spill_lr = if rc.text_spill {
+                            depends_on_row_neighbors = true;
+                            Self::compute_spill_lr(sh, caches, r, c, align, zoom_scale)
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        grid_render_cache::PreparedText::Vertical {
+                            chars: out_chars.into(),
+                            color,
+                            spill_lr,
+                        }
+                    } else if st.rotation == 0 && st.halign == 5 && gw < (w_rect - 12.0) && g.job.text.chars().nth(1).is_some() {
+                        let mut cg_list = Vec::new();
+                        let mut sum_w = 0.0f32;
+                        for (idx, ch) in g.job.text.char_indices() {
+                            let slice = &g.job.text[idx..idx + ch.len_utf8()];
+                            let cg = Self::layout_cell_galley(
+                                rc.painter, slice.to_owned(), eff_font.clone(), color, italic,
+                                st.vert_align, None, egui::Align::Min,
+                            );
+                            sum_w += cg.size().x;
+                            cg_list.push(cg);
+                        }
+                        let gap = ((w_rect - 12.0 - sum_w) / (cg_list.len() - 1) as f32).max(0.0);
+                        let mut dx = 6.0f32;
+                        let mut out_chars = Vec::with_capacity(cg_list.len());
+                        for cg in cg_list {
+                            let cw_g = cg.size().x;
+                            out_chars.push((dx, y0, cg));
+                            dx += cw_g + gap;
+                        }
+                        let spill_lr = if rc.text_spill {
+                            depends_on_row_neighbors = true;
+                            Self::compute_spill_lr(sh, caches, r, c, align, zoom_scale)
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        grid_render_cache::PreparedText::Distributed {
+                            chars: out_chars.into(),
+                            color,
+                            spill_lr,
+                            underline: underline_code,
+                            strikethrough: st.strikethrough,
+                            text_x0: x0,
+                            text_y0: y0,
+                            text_w: gw,
+                            text_h: gh,
+                        }
+                    } else {
+                        let fits = st.rotation == 0
+                            && st.halign < 4
+                            && underline_code == 0
+                            && !st.strikethrough
+                            && !is_link
+                            && local_rect.shrink(1.0).contains_rect(g.mesh_bounds.translate(egui::vec2(x0, y0)));
+                        let spill_lr = if !fits && st.halign != 4 && rc.text_spill && !is_num_display {
+                            depends_on_row_neighbors = true;
+                            Self::compute_spill_lr(sh, caches, r, c, align, zoom_scale)
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        let link_underline = is_link.then(|| {
+                            let lx0 = match align {
+                                Align2::CENTER_CENTER => tx - gw * 0.5,
+                                Align2::RIGHT_CENTER => tx - gw,
+                                _ => tx,
+                            };
+                            (lx0, y0 + gh - 2.0, gw)
+                        });
+                        grid_render_cache::PreparedText::Single {
+                            galley: g,
+                            offset: egui::vec2(x0, y0),
+                            color,
+                            fits,
+                            spill_lr,
+                            halign: st.halign,
+                            span_extra_w,
+                            underline: underline_code,
+                            strikethrough: st.strikethrough,
+                            link_underline,
+                            rotation: st.rotation,
+                        }
+                    }
+                }
+            }
+        } else {
+            grid_render_cache::PreparedText::Empty
+        };
+
+        let cf_icon = ov.and_then(|o| o.icon.clone());
+
+        grid_render_cache::PreparedCell {
+            width_bits: w_rect.to_bits(),
+            height_bits: h_rect.to_bits(),
+            verified_rev: caches.grid.content_rev,
+            cell_snap: cell_opt.map(|c| c.into_owned()),
+            has_link,
+            has_rich,
+            depends_on_row_neighbors,
+            bg_fill,
+            pattern,
+            cf_bar,
+            diagonal,
+            borders: super::effective_borders(st.border, ov),
+            cf_icon,
+            accounting_line,
+            spark_idx,
+            text,
+        }
+    }
+
+    pub(crate) fn record_quadrant_cell(
+        rc: &CellRenderCtx<'_>,
+        caches: &mut grid_render_cache::Rules,
+        quad_clip: Rect,
+        spill_pane_clip: Rect,
+        rect: Rect,
+        r: u32,
+        c: u32,
+        fills_mesh: &mut egui::Mesh,
+        text_rec: &mut grid_render_cache::BatchRecorder,
+        border_builder: &mut grid_render_cache::QuadrantBorderBuilder,
+        extra_sparks: &mut Vec<(Rect, Rect, usize)>,
+        extra_icons: &mut Vec<(Rect, Rect, sheetcore::cf::IconMark)>,
+    ) {
+        let wh = (rect.width().to_bits(), rect.height().to_bits());
+        let cur_rev = caches.grid.content_rev;
+        let sh = rc.wb.sheet(rc.sheet_idx);
+        let spark_idx = caches.grid.spark_index(sh, r, c);
+        // 快速路径：单次哈希查找命中并按 `content_rev` 增量校验，未改动单元格零重建、零二次查找！
+        if let Some(entry) = caches.grid.cells.get_mut(&(r, c)) {
+            if (entry.width_bits, entry.height_bits) == wh {
+                let valid = if entry.verified_rev == cur_rev {
+                    true
+                } else if entry.spark_idx == spark_idx
+                    && !entry.depends_on_row_neighbors
+                    && !entry.has_rich
+                    && (sh.rich.is_empty() || !sh.rich.contains_key(&(r, c)))
+                    && entry.has_link
+                        == (!sh.hyperlinks.is_empty() && sh.hyperlinks.contains_key(&(r, c)))
+                    && grid_render_cache::cell_eq_fast(
+                        entry.cell_snap.as_ref(),
+                        sh.get(r, c).as_deref(),
+                    )
+                {
+                    entry.verified_rev = cur_rev;
+                    true
+                } else {
+                    false
+                };
+                if valid {
+                    Self::emit_prepared_cell(
+                        rc,
+                        entry,
+                        quad_clip,
+                        spill_pane_clip,
+                        rect,
+                        r,
+                        c,
+                        fills_mesh,
+                        text_rec,
+                        border_builder,
+                        extra_sparks,
+                        extra_icons,
+                    );
+                    return;
+                }
+            }
+        }
+        let built = Self::build_prepared_cell(rc, caches, rect, r, c, spark_idx);
+        Self::emit_prepared_cell(
+            rc,
+            &built,
+            quad_clip,
+            spill_pane_clip,
+            rect,
+            r,
+            c,
+            fills_mesh,
+            text_rec,
+            border_builder,
+            extra_sparks,
+            extra_icons,
+        );
+        caches.grid.cells.insert((r, c), built);
+    }
+
+    #[inline]
+    pub(crate) fn emit_prepared_cell(
+        rc: &CellRenderCtx<'_>,
+        entry: &grid_render_cache::PreparedCell,
+        quad_clip: Rect,
+        spill_pane_clip: Rect,
+        rect: Rect,
+        r: u32,
+        c: u32,
+        fills_mesh: &mut egui::Mesh,
+        text_rec: &mut grid_render_cache::BatchRecorder,
+        border_builder: &mut grid_render_cache::QuadrantBorderBuilder,
+        extra_sparks: &mut Vec<(Rect, Rect, usize)>,
+        extra_icons: &mut Vec<(Rect, Rect, sheetcore::cf::IconMark)>,
+    ) {
+        if let Some(fill) = entry.bg_fill {
+            fills_mesh.add_colored_rect(rect, fill);
+        }
+        if let Some(pat) = &entry.pattern {
+            Self::append_pattern_to_mesh(fills_mesh, rect, pat);
+        }
+        if let Some(bar) = entry.cf_bar {
+            let x0 = rect.min.x + rect.width() * bar.start.clamp(0.0, 1.0);
+            let x1 = rect.min.x + rect.width() * bar.end.clamp(0.0, 1.0);
+            let w = (x1 - x0).max(0.0);
+            if w > 0.5 {
+                let col = Color32::from_rgba_unmultiplied(bar.color[0], bar.color[1], bar.color[2], 165);
+                fills_mesh.add_colored_rect(
+                    Rect::from_min_max(egui::pos2(x0, rect.min.y + 1.5), egui::pos2(x1, rect.max.y - 1.5)),
+                    col,
+                );
+            }
+            if let Some(ax) = bar.axis {
+                let ax_x = rect.min.x + rect.width() * ax.clamp(0.0, 1.0);
+                let ax_col = Color32::from_rgb(100, 108, 120);
+                fills_mesh.add_colored_rect(
+                    Rect::from_min_max(egui::pos2(ax_x - 0.5, rect.min.y + 0.5), egui::pos2(ax_x + 0.5, rect.max.y - 0.5)),
+                    ax_col,
+                );
+            }
+        }
+        if let Some((kind, col, up, down)) = entry.diagonal {
+            if up {
+                border_lines::append_to_mesh(fills_mesh, rect.left_bottom(), rect.right_top(), kind, col, 1.0);
+            }
+            if down {
+                border_lines::append_to_mesh(fills_mesh, rect.left_top(), rect.right_bottom(), kind, col, 1.0);
+            }
+        }
+
+        let spill_rect = |lr: (f32, f32)| -> Rect {
+            let left = (rect.min.x - lr.0).max(spill_pane_clip.min.x).min(rect.min.x);
+            let right = (rect.max.x + lr.1).min(spill_pane_clip.max.x).max(rect.max.x);
+            Rect::from_min_max(egui::pos2(left, rect.min.y), egui::pos2(right, rect.max.y)).intersect(quad_clip)
+        };
+
+        match &entry.text {
+            grid_render_cache::PreparedText::Empty => {}
+            grid_render_cache::PreparedText::Single {
+                galley,
+                offset,
+                color,
+                fits,
+                spill_lr,
+                halign,
+                span_extra_w,
+                underline,
+                strikethrough,
+                link_underline,
+                rotation,
+            } => {
+                let tclip = if *fits {
+                    quad_clip
+                } else if *halign == 4 {
+                    Rect::from_min_max(rect.min, egui::pos2(rect.max.x + *span_extra_w, rect.max.y)).intersect(quad_clip)
+                } else if rc.text_spill {
+                    spill_rect(*spill_lr)
+                } else {
+                    rect.intersect(quad_clip)
+                };
+                if *rotation != 0 {
+                    let angle = -(*rotation as f32).to_radians();
+                    let (sa, ca) = angle.sin_cos();
+                    let hx = galley.size().x * 0.5;
+                    let hy = galley.size().y * 0.5;
+                    let ctr = rect.center();
+                    let px = ctr.x - (hx * ca - hy * sa);
+                    let py = ctr.y - (hx * sa + hy * ca);
+                    text_rec.push_quadrant(
+                        quad_clip,
+                        tclip,
+                        egui::Shape::Text(
+                            egui::epaint::TextShape::new(egui::pos2(px, py), galley.clone(), *color)
+                                .with_angle(angle),
+                        ),
+                    );
+                } else {
+                    let pos = rect.min + *offset;
+                    let gsize = galley.size();
+                    let eff_clip = if tclip != quad_clip
+                        && tclip.contains_rect(Rect::from_min_size(pos, gsize))
+                    {
+                        quad_clip
+                    } else {
+                        tclip
+                    };
+                    text_rec.push_quadrant(
+                        quad_clip,
+                        eff_clip,
+                        egui::Shape::galley(pos, galley.clone(), *color),
+                    );
+                    let w = gsize.x;
+                    let gh = gsize.y;
+                    if *underline > 0 {
+                        let uy = pos.y + gh - 1.0;
+                        text_rec.push_quadrant(
+                            quad_clip,
+                            eff_clip,
+                            egui::Shape::line_segment(
+                                [egui::pos2(pos.x, uy), egui::pos2(pos.x + w, uy)],
+                                Stroke::new(1.0, *color),
+                            ),
+                        );
+                        if *underline == 2 {
+                            text_rec.push_quadrant(
+                                quad_clip,
+                                eff_clip,
+                                egui::Shape::line_segment(
+                                    [egui::pos2(pos.x, uy + 2.0), egui::pos2(pos.x + w, uy + 2.0)],
+                                    Stroke::new(1.0, *color),
+                                ),
+                            );
+                        }
+                    }
+                    if *strikethrough {
+                        let sy = pos.y + gh * 0.52;
+                        text_rec.push_quadrant(
+                            quad_clip,
+                            eff_clip,
+                            egui::Shape::line_segment(
+                                [egui::pos2(pos.x, sy), egui::pos2(pos.x + w, sy)],
+                                Stroke::new(1.0, *color),
+                            ),
+                        );
+                    }
+                }
+                if let Some((lx0, ly, lw)) = *link_underline {
+                    let x0 = rect.min.x + lx0;
+                    let y = rect.min.y + ly;
+                    let lclip = if *fits
+                        || (x0 >= rect.min.x
+                            && x0 + lw <= rect.max.x
+                            && quad_clip.contains(egui::pos2(x0, y))
+                            && quad_clip.contains(egui::pos2(x0 + lw, y)))
+                    {
+                        quad_clip
+                    } else {
+                        rect.intersect(quad_clip)
+                    };
+                    text_rec.push_quadrant(
+                        quad_clip,
+                        lclip,
+                        egui::Shape::line_segment(
+                            [egui::pos2(x0, y), egui::pos2(x0 + lw, y)],
+                            Stroke::new(1.0, *color),
+                        ),
+                    );
+                }
+            }
+            grid_render_cache::PreparedText::Multiline {
+                galley,
+                offset,
+                color,
+                fits,
+                underline,
+                strikethrough,
+            } => {
+                let pos = rect.min + *offset;
+                let gsize = galley.size();
+                let raw_clip = if *fits { quad_clip } else { rect.intersect(quad_clip) };
+                let tclip = if raw_clip != quad_clip
+                    && raw_clip.contains_rect(Rect::from_min_size(pos, gsize))
+                {
+                    quad_clip
+                } else {
+                    raw_clip
+                };
+                text_rec.push_quadrant(
+                    quad_clip,
+                    tclip,
+                    egui::Shape::galley(pos, galley.clone(), *color),
+                );
+                let uw = gsize.x;
+                let uh = gsize.y;
+                if *underline > 0 {
+                    let uy = pos.y + uh - 1.0;
+                    text_rec.push_quadrant(
+                        quad_clip,
+                        tclip,
+                        egui::Shape::line_segment(
+                            [egui::pos2(pos.x, uy), egui::pos2(pos.x + uw, uy)],
+                            Stroke::new(1.0, *color),
+                        ),
+                    );
+                    if *underline == 2 {
+                        text_rec.push_quadrant(
+                            quad_clip,
+                            tclip,
+                            egui::Shape::line_segment(
+                                [egui::pos2(pos.x, uy + 2.0), egui::pos2(pos.x + uw, uy + 2.0)],
+                                Stroke::new(1.0, *color),
+                            ),
+                        );
+                    }
+                }
+                if *strikethrough {
+                    let sy = pos.y + uh * 0.52;
+                    text_rec.push_quadrant(
+                        quad_clip,
+                        tclip,
+                        egui::Shape::line_segment(
+                            [egui::pos2(pos.x, sy), egui::pos2(pos.x + uw, sy)],
+                            Stroke::new(1.0, *color),
+                        ),
+                    );
+                }
+            }
+            grid_render_cache::PreparedText::Rich {
+                galley,
+                offset,
+                color,
+                fits,
+                spill_lr,
+                underline,
+                strikethrough,
+                multiline,
+            } => {
+                let pos = rect.min + *offset;
+                let gsize = galley.size();
+                let raw_clip = if *fits {
+                    quad_clip
+                } else if !*multiline && rc.text_spill {
+                    spill_rect(*spill_lr)
+                } else {
+                    rect.intersect(quad_clip)
+                };
+                let tclip = if raw_clip != quad_clip
+                    && raw_clip.contains_rect(Rect::from_min_size(pos, gsize))
+                {
+                    quad_clip
+                } else {
+                    raw_clip
+                };
+                text_rec.push_quadrant(
+                    quad_clip,
+                    tclip,
+                    egui::Shape::galley(pos, galley.clone(), *color),
+                );
+                let uw = gsize.x;
+                let uh = gsize.y;
+                if *underline > 0 {
+                    let uy = pos.y + uh - 1.0;
+                    text_rec.push_quadrant(
+                        quad_clip,
+                        tclip,
+                        egui::Shape::line_segment(
+                            [egui::pos2(pos.x, uy), egui::pos2(pos.x + uw, uy)],
+                            Stroke::new(1.0, *color),
+                        ),
+                    );
+                    if *underline == 2 {
+                        text_rec.push_quadrant(
+                            quad_clip,
+                            tclip,
+                            egui::Shape::line_segment(
+                                [egui::pos2(pos.x, uy + 2.0), egui::pos2(pos.x + uw, uy + 2.0)],
+                                Stroke::new(1.0, *color),
+                            ),
+                        );
+                    }
+                }
+                if *strikethrough {
+                    let sy = pos.y + uh * 0.52;
+                    text_rec.push_quadrant(
+                        quad_clip,
+                        tclip,
+                        egui::Shape::line_segment(
+                            [egui::pos2(pos.x, sy), egui::pos2(pos.x + uw, sy)],
+                            Stroke::new(1.0, *color),
+                        ),
+                    );
+                }
+            }
+            grid_render_cache::PreparedText::Accounting {
+                left,
+                fill,
+                right,
+                left_x,
+                right_x,
+                y,
+                color,
+                underline,
+                strikethrough,
+            } => {
+                let tclip = rect.intersect(quad_clip);
+                let mut gh = 0.0f32;
+                if let Some(g) = left {
+                    gh = gh.max(g.size().y);
+                    text_rec.push_quadrant(
+                        quad_clip,
+                        tclip,
+                        egui::Shape::galley(egui::pos2(rect.min.x + *left_x, rect.min.y + *y), g.clone(), *color),
+                    );
+                }
+                if let Some((fx, g)) = fill {
+                    gh = gh.max(g.size().y);
+                    text_rec.push_quadrant(
+                        quad_clip,
+                        tclip,
+                        egui::Shape::galley(egui::pos2(rect.min.x + *fx, rect.min.y + *y), g.clone(), *color),
+                    );
+                }
+                if let Some(g) = right {
+                    gh = gh.max(g.size().y);
+                    text_rec.push_quadrant(
+                        quad_clip,
+                        tclip,
+                        egui::Shape::galley(egui::pos2(rect.min.x + *right_x, rect.min.y + *y), g.clone(), *color),
+                    );
+                }
+                let x0 = rect.min.x + *left_x;
+                let x1 = rect.min.x + *right_x + right.as_ref().map_or(0.0, |g| g.size().x);
+                if *underline > 0 && x1 > x0 {
+                    let uy = rect.min.y + *y + gh - 1.0;
+                    text_rec.push_quadrant(
+                        quad_clip,
+                        tclip,
+                        egui::Shape::line_segment([egui::pos2(x0, uy), egui::pos2(x1, uy)], Stroke::new(1.0, *color)),
+                    );
+                    if *underline == 2 {
+                        text_rec.push_quadrant(
+                            quad_clip,
+                            tclip,
+                            egui::Shape::line_segment(
+                                [egui::pos2(x0, uy + 2.0), egui::pos2(x1, uy + 2.0)],
+                                Stroke::new(1.0, *color),
+                            ),
+                        );
+                    }
+                }
+                if *strikethrough && x1 > x0 {
+                    let sy = rect.min.y + *y + gh * 0.52;
+                    text_rec.push_quadrant(
+                        quad_clip,
+                        tclip,
+                        egui::Shape::line_segment([egui::pos2(x0, sy), egui::pos2(x1, sy)], Stroke::new(1.0, *color)),
+                    );
+                }
+            }
+            grid_render_cache::PreparedText::Vertical {
+                chars,
+                color,
+                spill_lr,
+            } => {
+                let tclip = if rc.text_spill { spill_rect(*spill_lr) } else { rect.intersect(quad_clip) };
+                for (dx, dy, cg) in chars.iter() {
+                    let pos = rect.min + egui::vec2(*dx, *dy);
+                    let cclip = if tclip != quad_clip
+                        && tclip.contains_rect(Rect::from_min_size(pos, cg.size()))
+                    {
+                        quad_clip
+                    } else {
+                        tclip
+                    };
+                    text_rec.push_quadrant(quad_clip, cclip, egui::Shape::galley(pos, cg.clone(), *color));
+                }
+            }
+            grid_render_cache::PreparedText::Distributed {
+                chars,
+                color,
+                spill_lr,
+                underline,
+                strikethrough,
+                text_x0,
+                text_y0,
+                text_w,
+                text_h,
+            } => {
+                let tclip = if rc.text_spill { spill_rect(*spill_lr) } else { rect.intersect(quad_clip) };
+                for (dx, dy, cg) in chars.iter() {
+                    let pos = rect.min + egui::vec2(*dx, *dy);
+                    let cclip = if tclip != quad_clip
+                        && tclip.contains_rect(Rect::from_min_size(pos, cg.size()))
+                    {
+                        quad_clip
+                    } else {
+                        tclip
+                    };
+                    text_rec.push_quadrant(quad_clip, cclip, egui::Shape::galley(pos, cg.clone(), *color));
+                }
+                let x0 = rect.min.x + *text_x0;
+                let y0 = rect.min.y + *text_y0;
+                if *underline > 0 {
+                    let uy = y0 + *text_h - 1.0;
+                    text_rec.push_quadrant(quad_clip, tclip, egui::Shape::line_segment([egui::pos2(x0, uy), egui::pos2(x0 + *text_w, uy)], Stroke::new(1.0, *color)));
+                    if *underline == 2 {
+                        text_rec.push_quadrant(quad_clip, tclip, egui::Shape::line_segment([egui::pos2(x0, uy + 2.0), egui::pos2(x0 + *text_w, uy + 2.0)], Stroke::new(1.0, *color)));
+                    }
+                }
+                if *strikethrough {
+                    let sy = y0 + *text_h * 0.52;
+                    text_rec.push_quadrant(quad_clip, tclip, egui::Shape::line_segment([egui::pos2(x0, sy), egui::pos2(x0 + *text_w, sy)], Stroke::new(1.0, *color)));
+                }
+            }
+        }
+
+        if let Some((color, double)) = entry.accounting_line {
+            for line in accounting_underlines(rect, double, color) {
+                text_rec.push_quadrant(quad_clip, rect.intersect(quad_clip), line);
+            }
+        }
+        if let Some(si) = entry.spark_idx {
+            extra_sparks.push((rect, quad_clip, si));
+        }
+        if let Some(mark) = &entry.cf_icon {
+            extra_icons.push((rect, quad_clip, mark.clone()));
+        }
+        if rc.has_notes && rc.wb.sheet(rc.sheet_idx).notes.contains_key(&sheetcore::model::CellRef::new(r, c)) {
+            let (rx, ry) = (rect.right(), rect.top());
+            text_rec.push_quadrant(
+                quad_clip,
+                quad_clip,
+                egui::Shape::convex_polygon(
+                    vec![egui::pos2(rx - 7.0, ry), egui::pos2(rx, ry), egui::pos2(rx, ry + 7.0)],
+                    Color32::from_rgb(192, 0, 0),
+                    Stroke::NONE,
+                ),
+            );
+        }
+        if entry.borders.iter().any(|b| b.style != 0) {
+            border_builder.add_cell_borders(rect, &entry.borders);
+        }
+        if rc.ec_bg && rc.error_marks.contains(&(r, c)) {
+            let s = 5.0;
+            text_rec.push_quadrant(
+                quad_clip,
+                quad_clip,
+                egui::Shape::convex_polygon(
+                    vec![rect.left_top(), rect.left_top() + egui::vec2(s, 0.0), rect.left_top() + egui::vec2(0.0, s)],
+                    rc.ec_color,
+                    Stroke::NONE,
+                ),
+            );
+        }
+    }
+}

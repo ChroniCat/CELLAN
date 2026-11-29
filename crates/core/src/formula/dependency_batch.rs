@@ -1310,7 +1310,8 @@ mod tests {
             ]
         );
         assert_eq!(progress.load(Ordering::Relaxed), keys.len() - pending.len());
-        let mut serial = Calc::new(&wb);
+        // Both sides of the comparison belong to one calculation, including NOW/TODAY.
+        let mut serial = Calc::new_worker(&wb, ctx, None, None);
         for (i, &(s, r, c)) in keys.iter().enumerate() {
             if batch.pending.binary_search(&i).is_err() {
                 assert_eq!(

@@ -202,6 +202,7 @@ fn suite_one(kind: &str, cells: usize, dir: &std::path::Path) -> String {
     let (pages, slabs, slots) = built.sheets[0].cells_stats();
 
     let t = Instant::now();
+    let rss_before_save = rss_mb();
     let sampler = PeakSampler::start();
     let save_used_delta = match sheetcore::xlsx::save_atomic_with_receipt(&path, &built) {
         Ok(receipt) => receipt.used_cell_delta,
@@ -259,6 +260,7 @@ fn suite_one(kind: &str, cells: usize, dir: &std::path::Path) -> String {
     // Keep the pristine GUI fixture; its copy is outside both measured save stages.
     let pristine = dir.join(filename);
     std::fs::copy(&path, &pristine).expect("保留初始样本失败");
+    let rss_before_save2 = rss_mb();
     let sampler = PeakSampler::start();
     let t = Instant::now();
     let save2_used_delta = match sheetcore::xlsx::save_atomic_with_receipt(&path, &wb) {
@@ -267,6 +269,8 @@ fn suite_one(kind: &str, cells: usize, dir: &std::path::Path) -> String {
     };
     let save2_ms = ms(t.elapsed());
     let peak_save2 = sampler.finish();
+    let extra_save = (peak_save - rss_before_save).max(0.0);
+    let extra_save2 = (peak_save2 - rss_before_save2).max(0.0);
     let rss = rss_mb();
     let size = std::fs::metadata(&pristine).map(|m| m.len()).unwrap_or(0) as f64 / 1_048_576.0;
 
@@ -274,7 +278,9 @@ fn suite_one(kind: &str, cells: usize, dir: &std::path::Path) -> String {
         "{{\"kind\":\"{kind}\",\"cells\":{cells},\"source_rows\":{source_rows},\"nonempty_cells\":{nonempty_cells},\"build_ms\":{build_ms:.1},\"save_ms\":{save_ms:.1},\
          \"load_ms\":{load_ms:.1},\"recalc_ms\":{recalc_ms:.1},\"deps_ms\":{deps_ms:.1},\
          \"edit_ms\":{edit_ms:.3},\"edit_formulas\":{edit_formulas},\
-         \"save_used_delta\":{save_used_delta},\"save2_used_delta\":{save2_used_delta},\"peak_save2_mb\":{peak_save2:.0},\
+         \"save_used_delta\":{save_used_delta},\"save2_used_delta\":{save2_used_delta},\"peak_save2_mb\":{peak_save2:.1},\
+         \"rss_before_save_mb\":{rss_before_save:.1},\"save_extra_peak_mb\":{extra_save:.1},\
+         \"rss_before_save2_mb\":{rss_before_save2:.1},\"save2_extra_peak_mb\":{extra_save2:.1},\
          \"save2_ms\":{save2_ms:.1},\"file_mb\":{size:.2},\"rss_mb\":{rss:.1},\
          \"rss_build_mb\":{rss_build:.1},\"rss_save_mb\":{rss_save:.1},\"rss_load_mb\":{rss_load:.1},         \"pages\":{pages},\"slabs\":{slabs},\"slots\":{slots},\"peak_save_mb\":{peak_save:.0}}}"
 

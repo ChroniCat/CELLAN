@@ -329,6 +329,10 @@ impl SheetApp {
 
     /// 根据向导配置创建一等公民透视表并接入可撤销栈。
     pub(crate) fn create_pivot_from_wizard(&mut self, wiz: PivotCreateWizard) {
+        self.create_pivot_from_plan(wiz, None);
+    }
+
+    pub(crate) fn create_pivot_from_plan(&mut self, wiz: PivotCreateWizard, computed: Option<ComputedPivot>) {
         let src_rect = parse_a1_range(&wiz.source_text).unwrap_or(wiz.source_rect);
         if src_rect.2 <= src_rect.0 || src_rect.3 < src_rect.1 {
             self.status = "透视表源区域无效，至少需要 1 行表头和 1 行数据".into();
@@ -393,9 +397,9 @@ impl SheetApp {
         model.last_source_rev = src_rev;
 
         // 计算并写入样式化网格
-        let src_snap = self.wb.sheets[self.source_sheet_index_of(&model).unwrap_or(src_idx)].clone();
-        let computed = sheetcore::formula::with_date_system(self.wb.date_system, || {
-            compute_table(&src_snap, &model)
+        let computed = computed.unwrap_or_else(|| {
+            let src = &self.wb.sheets[self.source_sheet_index_of(&model).unwrap_or(src_idx)];
+            sheetcore::formula::with_date_system(self.wb.date_system, || compute_table(src, &model))
         });
 
         let mut deltas = Vec::new();
@@ -470,6 +474,7 @@ impl SheetApp {
             PivotUndoEdit {
                 target_sheet: target_sheet_idx,
                 inserted_sheet,
+                linked_charts: Vec::new(),
                 deltas,
                 col_widths,
                 pivots_before,
@@ -649,7 +654,7 @@ impl SheetApp {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn commit_computed_pivot(
+    pub(crate) fn commit_computed_pivot(
         &mut self,
         pivot_id: u64,
         src_rev: u64,
@@ -737,17 +742,31 @@ impl SheetApp {
                     .map(move |(i, ch)| (si, i, ch.kind))
             })
             .collect();
+        let mut linked_charts = Vec::new();
         for (si, i, kind) in linked {
-            if let Some(updated) =
-                pivot_chart(&self.wb.pivots[pidx], self.wb.sheet(target_sheet), kind)
-            {
-                let target = &mut self.wb.sheets[si];
-                let ch = &mut target.charts[i];
-                ch.source_range = updated.source_range;
-                ch.series = updated.series;
-                ch.content_dirty = true;
-                target.charts_dirty = true;
+            // An empty pivot has no data range. Its linked charts should clear
+            // the previous report while retaining the pivot link for the next refresh.
+            let (range, series) = pivot_chart(&self.wb.pivots[pidx], self.wb.sheet(target_sheet), kind)
+                .map(|c| (c.source_range, c.series)).unwrap_or_default();
+            let target = &mut self.wb.sheets[si];
+            let ch = &mut target.charts[i];
+            if ch.source_range == range && ch.series == series {
+                continue;
             }
+            let before = (
+                std::mem::replace(&mut ch.source_range, range),
+                std::mem::replace(&mut ch.series, series),
+            );
+            if record_undo {
+                linked_charts.push(sheetcore::undo::PivotChartData {
+                    sheet_id: target.identity,
+                    chart_id: ch.uid.raw(),
+                    before,
+                    after: (ch.source_range.clone(), ch.series.clone()),
+                });
+            }
+            ch.content_dirty = true;
+            target.charts_dirty = true;
         }
 
         if record_undo {
@@ -770,6 +789,7 @@ impl SheetApp {
                 PivotUndoEdit {
                     target_sheet,
                     inserted_sheet: None,
+                    linked_charts,
                     deltas,
                     col_widths,
                     pivots_before,
@@ -831,6 +851,7 @@ impl SheetApp {
             PivotUndoEdit {
                 target_sheet,
                 inserted_sheet: None,
+                linked_charts: Vec::new(),
                 deltas,
                 col_widths: Vec::new(),
                 pivots_before,

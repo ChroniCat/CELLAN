@@ -1,0 +1,1167 @@
+//! Cell editor lifecycle, validation and committed edits.
+
+use super::*;
+
+impl SheetApp {
+    pub(crate) fn begin_edit(&mut self, initial: Option<String>) {
+        self.begin_edit_at(initial, EditSpot::Grid);
+    }
+
+    /// 进入编辑并指定焦点位置。没在编辑时按当前格进；已在编辑时只搬焦点、不重置缓冲
+    /// （在编辑栏点一下不能把刚打的字清掉）。
+    pub(crate) fn focus_edit(&mut self, spot: EditSpot) {
+        if let Some(ed) = self.editing.as_mut() {
+            ed.spot = spot;
+            ed.focus_requested = true;
+            return;
+        }
+        self.begin_edit_at(None, spot);
+    }
+
+    pub(crate) fn toggle_ai_assistant(&mut self, force_open: Option<bool>) {
+        let next = force_open.unwrap_or(!self.ai.open);
+        if next {
+            self.filter_popup = None;
+            if !self.finish_pending_edit() {
+                return;
+            }
+            self.ai.request_input_focus = true;
+        }
+        self.ai.open = next;
+    }
+
+    pub(crate) fn begin_edit_at(&mut self, initial: Option<String>, spot: EditSpot) {
+        if self.edit_blocked() {
+            return;
+        }
+        self.begin_nav_rect();
+        // 落在合并单元格内部被覆盖格时，自动归位到左上角主格，避免盲打写进不可见格
+        let (r, c) = self.merge_anchor_at(self.sel.0, self.sel.1);
+        if (r, c) != self.sel {
+            self.sel = (r, c);
+            if self.nav_rect.is_none() {
+                self.sel_end = (r, c);
+            }
+        }
+        {
+            if self.wb.sheet(self.sheet_idx).protection.is_some() && self.cell_locked_on(self.sheet_idx, r, c) {
+                self.status = "工作表已受保护，该单元格已锁定，无法编辑".into();
+                return;
+            }
+        }
+        // UI-11.6：编辑会话记住所属表与目标格，跨表取引用后仍写回原格
+        self.edit_sheet = Some(self.sheet_idx);
+        self.edit_sel = Some((r, c));
+        if let Some(net) = self.net.as_ref() {
+            if let Some((_, holder, _, _)) = net.host_lock_conflict_cells(self.sheet_idx, &[(r, c)]) {
+                self.status = format!("{} 正在编辑 {}，请稍后", holder, cell_name(r, c));
+                return;
+            }
+        }
+        if let Some(holder) = self.lock_holder(r, c) {
+            self.status = format!("{} 正在编辑 {}，请稍后", holder, cell_name(r, c));
+            return;
+        }
+        let target_lock = (self.sheet_idx, r, c);
+        if self.my_lock.is_some_and(|prev| prev != target_lock)
+            || self.requested_lock.is_some_and(|prev| prev != target_lock)
+        {
+            self.release_lock();
+        }
+        // 乐观零延迟立即开启编辑框（消除按回车切到下一格时的网络往返等待与漏字），
+        // 同时强制将 TextEdit 光标锚定在当前缓冲末尾（杜绝复用上一格旧光标导致倒序或覆盖）。
+        let mode = if initial.is_some() && spot == EditSpot::Grid {
+            EditMode::Enter
+        } else {
+            EditMode::Edit
+        };
+        let rich = initial.is_none().then(|| self.wb.sheet(self.sheet_idx).rich.get(&(r, c)).cloned()).flatten();
+        let buf = initial.unwrap_or_else(|| {
+            let sh = self.wb.sheet(self.sheet_idx);
+            let fx_hidden = sh.protection.is_some()
+                && self.wb.styles.get(sh.style_of(r, c)).hidden
+                && sh.get(r, c).is_some_and(|cell| cell.formula.is_some());
+            if fx_hidden {
+                String::new()
+            } else {
+                self.format_cell_edit_text(r, c)
+            }
+        });
+        let caret = buf.chars().count();
+        self.editing = Some(EditState {
+            buf,
+            rich: std::cell::RefCell::new(rich),
+            spot,
+            complete_idx: 0,
+            alt_frame: u64::MAX,
+            caret,
+            caret_override: Some(caret),
+            focus_requested: true,
+            mode,
+            autocomplete_suffix: None,
+            autocomplete_full: None,
+            ime_composing: false,
+            ..Default::default()
+        });
+        self.pending_edit = None;
+        if let Some(net) = self.net.as_ref().filter(|n| n.is_live()) {
+            let name = self.my_name.clone();
+            self.requested_lock = Some(target_lock);
+            net.request_lock(self.sheet_idx, r, c, &name);
+        }
+        self.status = format!("正在编辑 {}", cell_name(r, c));
+    }
+
+    /// 提交当前编辑。缓冲的唯一所有者是 `self.editing`；数据验证不通过时不写、
+    /// 不移动选区、保留编辑内容和协作租约（Excel 的「重试」）。返回是否真的写入。
+    /// 数据验证警告/信息框的选择：是/确定→写入；否→回编辑框；取消→放弃本次输入。
+    pub(crate) fn resolve_dv_alert(&mut self, choice: DvAlertChoice) {
+        let Some(a) = self.dv_alert.take() else { return };
+        // 只有“确定/是”才写入；取消（含信息框的 Esc）必须原样丢弃，
+        // 否则用户按 Esc 却被写进去，还会平白多一条撤销记录。
+        let commit = choice == DvAlertChoice::Primary;
+        if commit {
+            if !a.fill_selection {
+                self.sel = (a.r, a.c);
+            }
+            self.editing = Some(a.draft.unwrap_or_else(|| EditState::new(a.buf)));
+            self.dv_force_once = true;
+            if a.fill_selection {
+                self.commit_edit_fill_selection();
+            } else {
+                self.commit_edit(None);
+            }
+        } else if choice == DvAlertChoice::Secondary {
+            if !a.fill_selection {
+                self.sel = (a.r, a.c);
+            }
+            self.editing = Some(a.draft.unwrap_or_else(|| EditState::new(a.buf)));
+            self.status = a.msg;
+        } else {
+            self.status = format!("已取消输入：{}", a.msg);
+        }
+    }
+
+    /// 警告/信息提示框。信息样式是“确定/取消”（Excel：取消则不写入），
+    /// 警告样式是“是/否/取消”。Esc 一律等于取消。
+    pub(crate) fn dv_alert_window(&mut self, ctx: &egui::Context) {
+        let Some(a) = self.dv_alert.clone() else { return };
+        let mut choice: Option<DvAlertChoice> = None;
+        // 模态框期间 handle_keys 让路（dialog_modal），键盘在这里收：
+        // Enter = 默认按钮（是/确定），Esc = 取消（三种样式一致，都不写入）。
+        let key_choice = if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            Some(DvAlertChoice::Cancel)
+        } else if ctx.input(|i| i.key_pressed(Key::Enter)) {
+            Some(DvAlertChoice::Primary)
+        } else {
+            None
+        };
+        let mut win_open = true;
+        ui_kit::window(ctx, a.title.clone(), 420.0)
+            .open(&mut win_open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui_kit::state_banner(
+                    ui,
+                    if a.info_only {
+                        ui_kit::StateKind::Empty
+                    } else {
+                        ui_kit::StateKind::Warn
+                    },
+                    &a.msg,
+                    if a.info_only {
+                        "点击「确定」接受此输入值，或点击「取消」放弃写入。"
+                    } else {
+                        "点击「是」接受此输入值，「否」返回继续修改，「取消」放弃写入。"
+                    },
+                );
+                ui.add_space(10.0);
+                ui_kit::footer(ui, |ui| {
+                    if a.info_only {
+                        if ui_kit::secondary_button(ui, "取消").clicked() {
+                            choice = Some(DvAlertChoice::Cancel);
+                        }
+                        if ui_kit::primary_button(ui, "确定").clicked() {
+                            choice = Some(DvAlertChoice::Primary);
+                        }
+                    } else {
+                        if ui_kit::secondary_button(ui, "取消").clicked() {
+                            choice = Some(DvAlertChoice::Cancel);
+                        }
+                        if ui_kit::secondary_button(ui, "否").clicked() {
+                            choice = Some(DvAlertChoice::Secondary);
+                        }
+                        if ui_kit::primary_button(ui, "是").clicked() {
+                            choice = Some(DvAlertChoice::Primary);
+                        }
+                    }
+                });
+            });
+        if !win_open && choice.is_none() {
+            choice = Some(DvAlertChoice::Cancel);
+        }
+        if let Some(c) = choice.or(key_choice) {
+            self.resolve_dv_alert(c);
+        }
+    }
+
+    pub(crate) fn finish_pending_edit(&mut self) -> bool {
+        if self.dv_alert.is_none() && self.editing.is_some() {
+            self.commit_edit(None);
+        }
+        self.editing.is_none() && self.dv_alert.is_none()
+    }
+
+    /// 校验单个单元格输入是否满足数据验证规则（供 `commit_edit` 与 `Ctrl+Enter` 共用）。
+    pub(crate) fn check_dv_for_cell(
+        &mut self,
+        r: u32,
+        c: u32,
+        buf: &str,
+        fill_selection: bool,
+    ) -> Result<(), (Option<String>, Option<DvAlert>)> {
+        let mut status_note = None;
+        let res = Self::check_dv_for_cell_in(
+            &self.wb,
+            self.sheet_idx,
+            r,
+            c,
+            buf,
+            fill_selection,
+            None,
+            &mut status_note,
+        );
+        if let Some(msg) = status_note {
+            self.status = msg;
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_dv_for_cell_in(
+        wb: &Workbook,
+        sheet_idx: usize,
+        r: u32,
+        c: u32,
+        buf: &str,
+        fill_selection: bool,
+        precomputed_probe: Option<Value>,
+        status_note: &mut Option<String>,
+    ) -> Result<(), (Option<String>, Option<DvAlert>)> {
+        let sheet = wb.sheet(sheet_idx);
+        let Some(dv) = sheetcore::dv::find(&sheet.dv, r, c) else {
+            return Ok(());
+        };
+        let existing_fmt = &wb.styles.get(sheet.style_of(r, c)).format;
+        let probe = if let Some(val) = precomputed_probe {
+            val
+        } else if buf.starts_with('=') && existing_fmt.trim() != "@" {
+            let expr = buf.trim_start_matches('=');
+            match sheetcore::formula::parse(expr) {
+                Ok(node) => {
+                    let mut calc = sheetcore::formula::Calc::new(wb);
+                    match calc.eval_node(&node, sheet_idx) {
+                        sheetcore::formula::FValue::Empty => Value::Empty,
+                        sheetcore::formula::FValue::Number(n) => Value::Number(n),
+                        sheetcore::formula::FValue::Text(t) => Value::Text(t),
+                        sheetcore::formula::FValue::Bool(b) => Value::Bool(b),
+                        sheetcore::formula::FValue::Error(e) => Value::Error(e),
+                        sheetcore::formula::FValue::Array(a) => match a.data.first() {
+                            Some(sheetcore::formula::FValue::Number(n)) => Value::Number(*n),
+                            Some(sheetcore::formula::FValue::Text(t)) => Value::Text(t.clone()),
+                            Some(sheetcore::formula::FValue::Bool(b)) => Value::Bool(*b),
+                            Some(sheetcore::formula::FValue::Error(e)) => Value::Error(*e),
+                            _ => Value::Empty,
+                        },
+                        sheetcore::formula::FValue::Lambda(_) => {
+                            Value::Error(sheetcore::formula::ErrKind::Value)
+                        }
+                    }
+                }
+                Err(_) => Value::Text(buf.into()),
+            }
+        } else {
+            sheetcore::input_parse::parse_cell_input(buf, existing_fmt, wb.date_system).value
+        };
+        let mut config_err: Option<String> = None;
+        let ok = if dv.kind == sheetcore::dv::DvKind::List {
+            if sheetcore::dv::cached_list_set_wb(wb, sheet_idx, dv, r, c).is_none() {
+                config_err = Some(format!("列表来源无法解析：{}", dv.f1));
+            }
+            sheetcore::dv::validate_wb(wb, sheet_idx, dv, &probe, r, c, |_,_,_| unreachable!("list validation"))
+        } else {
+            let mut calc = sheetcore::formula::Calc::new(wb);
+            sheetcore::dv::validate_wb(wb, sheet_idx, dv, &probe, r, c, |f, rr, cc| {
+                let (ar, ac) = sheetcore::dv::range_anchor(dv, rr, cc);
+                let shifted = sheetcore::cf::shift_formula(
+                    f.trim_start_matches('='),
+                    rr.saturating_sub(ar),
+                    cc.saturating_sub(ac),
+                );
+                match sheetcore::formula::parse(&shifted) {
+                    Ok(node) => calc.eval_node(&node, sheet_idx),
+                    Err(e) => {
+                        config_err = Some(format!("公式阈值无法解析：{f}（{e}）"));
+                        sheetcore::formula::FValue::Error(sheetcore::formula::ErrKind::Value)
+                    }
+                }
+            })
+        };
+        if !ok {
+            let msg = match &config_err {
+                Some(e) => format!("数据验证配置无效：{e}"),
+                None => sheetcore::dv::error_text(dv),
+            };
+            match dv.verdict(false) {
+                sheetcore::dv::DvVerdict::Reject => return Err((Some(msg), None)),
+                sheetcore::dv::DvVerdict::AcceptSilently => {
+                    if let Some(e) = &config_err {
+                        *status_note = Some(format!("数据验证配置无效：{e}"));
+                    }
+                }
+                sheetcore::dv::DvVerdict::AskWarning => {
+                    return Err((
+                        None,
+                        Some(DvAlert {
+                            draft: None,
+                            r,
+                            c,
+                            buf: buf.to_string(),
+                            info_only: false,
+                            fill_selection,
+                            title: dv.error_title.clone(),
+                            msg,
+                        }),
+                    ));
+                }
+                sheetcore::dv::DvVerdict::InformThenAccept => {
+                    return Err((
+                        None,
+                        Some(DvAlert {
+                            draft: None,
+                            r,
+                            c,
+                            buf: buf.to_string(),
+                            info_only: true,
+                            fill_selection,
+                            title: dv.error_title.clone(),
+                            msg,
+                        }),
+                    ));
+                }
+                sheetcore::dv::DvVerdict::Accept => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit_edit(&mut self, advance: Option<(i32, i32)>) -> bool {
+        let mut wrote = false;
+        let shared_cells_only = self.only_shared_cell_edits() && self.net.as_ref().is_some_and(|n| !n.hosting)
+            && !self.cse_pending;
+        let link_count = self.wb.links.len();
+        // UI-11.6：跨表取引用时视图停在别的表上，提交前先回到编辑所属表与原格
+        self.return_to_edit_origin();
+        // 编辑结束（或退回重试）都清掉点选引用的细框
+        self.pick_rect = None;
+        self.pick_anchor = None;
+        self.pick_span = None;
+        // 用户在警告框里点了“是”：这一笔跳过验证（一次性）
+        let force = std::mem::replace(&mut self.dv_force_once, false);
+        if let Some(ed) = self.editing.take() {
+            let (r, c) = self.sel;
+            // 数据验证：停止样式留在编辑框（Excel 的「重试」）；警告/信息样式先弹框，
+            // 确认后才写入；showErrorMessage=0 时按 Excel 语义静默放行。
+            if !force {
+                if let Err((rejected, pending_alert)) = self.check_dv_for_cell(r, c, &ed.buf, false) {
+                    if let Some(mut alert) = pending_alert {
+                        alert.draft = Some(ed);
+                        self.dv_alert = Some(alert);
+                        self.editing = None;
+                        return false;
+                    }
+                    if let Some(msg) = rejected {
+                        self.status = msg;
+                        let mut again = ed.clone();
+                        again.buf = ed.buf.clone();
+                        self.editing = Some(again);
+                        return false;
+                    }
+                }
+            }
+            let old_sid_for_fmt = self.wb.sheet(self.sheet_idx).style_of(r, c);
+            let is_text_fmt = self.wb.styles.get(old_sid_for_fmt).format.trim() == "@";
+            let normalized_formula = if is_text_fmt {
+                None
+            } else {
+                sheetcore::input_parse::normalize_formula_input(&ed.buf)
+            };
+            let is_cse = !is_text_fmt && self.cse_pending && normalized_formula.is_some();
+            self.cse_pending = false;
+            let (cse_r1, cse_c1, cse_r2, cse_c2) = self.sel_rect();
+            let extra_sheets: Vec<usize> = if !is_cse
+                && self.selected_sheets.len() > 1
+                && self.selected_sheets.contains(&self.sheet_idx)
+            {
+                self.selected_sheets
+                    .iter()
+                    .copied()
+                    .filter(|&si| si != self.sheet_idx && si < self.wb.sheets.len())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            // 成组多表写入与 CSE 数组写入都必须在修改前通过保护与协作锁门禁
+            if is_cse {
+                let cse_keys = sheetcore::undo::rect_keys(cse_r1, cse_c1, cse_r2, cse_c2);
+                if !self.write_preflight(&cse_keys, "写入数组公式") {
+                    self.editing = Some(ed);
+                    return false;
+                }
+            } else {
+                for &si in &extra_sheets {
+                    if !self.write_preflight_on(si, &[(r, c)], "多表成组编辑") {
+                        self.editing = Some(ed);
+                        return false;
+                    }
+                }
+            }
+            let target_sheets = std::iter::once(self.sheet_idx).chain(extra_sheets.iter().copied());
+            if ed.rich_format_changed && target_sheets.clone().any(|si| self.wb.sheet(si).protection.as_ref()
+                .is_some_and(|p| !p.can(sheetcore::protection::ProtOp::FormatCells))) {
+                self.status = "工作表受保护，不能更改文字格式".into();
+                self.editing = Some(ed);
+                return false;
+            }
+            let rich_edit = !is_cse && (ed.rich.borrow().is_some() ||
+                target_sheets.clone().any(|si| self.wb.sheet(si).rich.contains_key(&(r, c))));
+            let mut style_update: Option<(u16, sheetcore::style::CellStyle)> = None;
+            let cell = if let Some(mut text) = normalized_formula {
+                // 手输的 [预算.xlsx]Sheet!A1：先把工作簿登记成链接（能读到就带缓存），
+                // 再折回 Excel 认的 [N] 形式
+                if sheetcore::xlinks::is_external_formula(&text) {
+                    let added = sheetcore::xlinks::absorb_formula(&mut self.wb, &text);
+                    if added > 0 {
+                        self.status = format!("已登记 {added} 个外部工作簿");
+                    }
+                    text = sheetcore::xlinks::raw_formula(&self.wb, &text);
+                }
+                crate::note_formula_use(&text);
+                let old_sid = self.wb.sheet(self.sheet_idx).style_of(r, c);
+                if self.wb.styles.quote_of(old_sid) {
+                    let st = self.wb.styles.get(old_sid).clone();
+                    let new_sid = self.wb.styles.intern_with_quote(st.clone(), false);
+                    if new_sid != old_sid {
+                        style_update = Some((new_sid, st));
+                    }
+                }
+                Cell { value: Value::Text(text.as_str().into()), formula: Some(text.as_str().into()) }
+            } else {
+                let (mut val, mut st_upd) = self.parse_input_for_cell(self.sheet_idx, r, c, &ed.buf);
+                if ed.rich.borrow().as_ref().is_some_and(|runs| runs.iter().any(|r| !r.is_plain()))
+                    && !ed.buf.is_empty() && !matches!(val, Value::Text(_)) {
+                    val = Value::Text(ed.buf.as_str().into());
+                    st_upd = None;
+                }
+                // Alt+Enter 多行文本自动开启自动换行（随后自动撑高行高）
+                if ed.buf.contains('\n') {
+                    let cur_sid = st_upd
+                        .as_ref()
+                        .map(|(sid, _)| *sid)
+                        .unwrap_or_else(|| self.wb.sheet(self.sheet_idx).style_of(r, c));
+                    let cur_quote = self.wb.styles.quote_of(cur_sid);
+                    let mut st = st_upd
+                        .as_ref()
+                        .map(|(_, s)| s.clone())
+                        .unwrap_or_else(|| self.wb.styles.get(cur_sid).clone());
+                    if !st.wrap {
+                        st.wrap = true;
+                        let new_sid = self.wb.styles.intern_with_quote(st.clone(), cur_quote);
+                        st_upd = Some((new_sid, st));
+                    }
+                }
+                style_update = st_upd;
+                Cell { value: val, formula: None }
+            };
+            let cell_clone = cell.clone();
+            // 统一事务：把主表、CSE 锚点与所有成组工作表的改动收进同一条撤销步骤
+            let growth = if !is_cse && !cell_clone.is_blank() &&
+                self.wb.sheet(self.sheet_idx).protection.is_none() {
+                table_growth::TableGrowth::plan(self.wb.sheet(self.sheet_idx), r, c, &cell_clone)
+            } else { None };
+            let table_grew = growth.is_some();
+            let room_original = ((rich_edit || table_grew) && (self.net.is_some() || self.room_lost)).then(|| self.wb.clone());
+            let fill_keys: Vec<_> = growth.iter().flat_map(|g| g.additional_cells()).collect();
+            if !fill_keys.is_empty() && !self.write_preflight(&fill_keys, "延续表格计算列") {
+                self.editing = Some(ed);
+                return false;
+            }
+            let mut main_keys: Vec<(u32, u32)> = if is_cse {
+                let mut k = sheetcore::undo::rect_keys(cse_r1, cse_c1, cse_r2, cse_c2);
+                if !k.contains(&(r, c)) {
+                    k.push((r, c));
+                }
+                k
+            } else {
+                vec![(r, c)]
+            };
+            main_keys.extend_from_slice(&fill_keys);
+            let before_main = sheetcore::undo::capture(
+                self.wb.sheet(self.sheet_idx),
+                self.sheet_idx,
+                &main_keys,
+            );
+            let before_extras: Vec<(usize, Vec<sheetcore::undo::CellDelta>)> = extra_sheets
+                .iter()
+                .map(|&si| (si, sheetcore::undo::capture(self.wb.sheet(si), si, &[(r, c)])))
+                .collect();
+            let before_arrays = is_cse.then(|| self.wb.sheet(self.sheet_idx).arrays.clone());
+
+            let next_runs = if cell.formula.is_none() && let Value::Text(text) = &cell.value {
+                ed.resolved_runs(text)
+            } else { None };
+            let mut rich_changes = Vec::new();
+            if rich_edit {
+                for si in std::iter::once(self.sheet_idx).chain(extra_sheets.iter().copied()) {
+                    let sheet = self.wb.sheet(si);
+                    let previous = sheet.rich.get(&(r, c));
+                    if previous != next_runs.as_ref() {
+                        rich_changes.push(sheetcore::tx::CellRichDelta {
+                            sheet: si, row: r, col: c,
+                            before_cell: sheet.get(r,c).map(|v|v.into_owned()).unwrap_or_default(),
+                            after_cell: cell.clone(), before_runs: previous.cloned(), after_runs: next_runs.clone(),
+                        });
+                    }
+                }
+            }
+
+            self.wb.sheet_mut(self.sheet_idx).set(r, c, cell);
+            if let Some(g) = &growth { g.apply(self.wb.sheet_mut(self.sheet_idx)); }
+            if let Some((new_sid, _)) = &style_update {
+                self.wb.sheet_mut(self.sheet_idx).set_style(r, c, *new_sid);
+            }
+            if is_cse {
+                let sheet = self.wb.sheet_mut(self.sheet_idx);
+                sheet.arrays.retain(|(a, _)| *a != sheetcore::model::CellRef::new(cse_r1, cse_c1));
+                sheet.arrays.push((
+                    sheetcore::model::CellRef::new(cse_r1, cse_c1),
+                    (cse_r1, cse_c1, cse_r2, cse_c2),
+                ));
+                if (cse_r1, cse_c1) != (r, c) {
+                    sheet.set(cse_r1, cse_c1, cell_clone.clone());
+                }
+            }
+            for &si in &extra_sheets {
+                let sh = self.wb.sheet_mut(si);
+                sh.set(r, c, cell_clone.clone());
+                if let Some((new_sid, _)) = &style_update {
+                    sh.set_style(r, c, *new_sid);
+                }
+            }
+            for change in &rich_changes {
+                let sheet = self.wb.sheet_mut(change.sheet);
+                if let Some(runs) = &change.after_runs { sheet.rich.insert((r,c), runs.clone()); }
+                else { sheet.rich.remove(&(r,c)); }
+                sheet.rich_dirty = true;
+                sheet.bump_display_style_revision();
+            }
+            if let Some(original) = room_original && (table_grew || !rich_changes.is_empty()) {
+                if !self.submit_room_paste(original, false, !rich_changes.is_empty()) {
+                    self.editing = Some(ed);
+                    return false;
+                }
+                self.release_lock();
+                if let Some((dr,dc)) = advance { self.advance_active(dr, dc); }
+                return true;
+            }
+            self.cf_inputs.grid.mark_cells_dirty([(r, c)]);
+            wrote = true;
+
+            let mut all_deltas = sheetcore::undo::finish(before_main, self.wb.sheet(self.sheet_idx));
+            for (si, b) in before_extras {
+                all_deltas.extend(sheetcore::undo::finish(b, self.wb.sheet(si)));
+            }
+            if let Some(prev_arrays) = before_arrays {
+                let after_arrays = self.wb.sheet(self.sheet_idx).arrays.clone();
+                self.record_revision("写入数组公式", &all_deltas);
+                self.undo.push_with_arrays(
+                    sheetcore::undo::Action {
+                        label: "写入数组公式".into(),
+                        merges: None,
+                        deltas: all_deltas,
+                        focus: (self.sheet_idx, r, c),
+                        snap_before: None,
+                        snap_after: None,
+                        by_site: 0,
+                        pictures: None,
+                        shapes: None,
+                        refresh_sizes: None,
+                    },
+                    Some(sheetcore::undo::ArrayEdit {
+                        sheet: self.sheet_idx,
+                        before: prev_arrays,
+                        after: after_arrays,
+                    }),
+                );
+                self.status = format!(
+                    "已按数组公式写入 {}{}:{}{}",
+                    sheetcore::model::col_label(cse_c1),
+                    cse_r1 + 1,
+                    sheetcore::model::col_label(cse_c2),
+                    cse_r2 + 1
+                );
+            } else if let Some(growth) = growth {
+                self.record_table_growth(growth, all_deltas, rich_changes);
+            } else if !rich_changes.is_empty() {
+                self.record_rich_edit("编辑富文本", all_deltas, rich_changes);
+            } else {
+                self.record_deltas("编辑单元格", all_deltas);
+            }
+            if let Some(net) = self.net.as_ref() {
+                if let Some((_, st)) = &style_update {
+                    net.broadcast_style(self.sheet_idx, vec![(r, c, st.clone())]);
+                    for &si in &extra_sheets {
+                        net.broadcast_style(si, vec![(r, c, st.clone())]);
+                    }
+                }
+            }
+            // 自动换行单元格输入多行/长文本时按内容撑高行高（不缩窄已有更高行高）。
+            if !ed.buf.is_empty() {
+                let sid_now = self.wb.sheet(self.sheet_idx).style_of(r, c);
+                if self.wb.styles.get(sid_now).wrap {
+                    self.autofit_row_for_wrap(r);
+                }
+            }
+            // 改表格标题行的文字 = 重命名该列（Excel 的行为），公式里的结构化引用跟着改
+            let mut renamed: Option<(String, String)> = None;
+            if let Some(Value::Text(v)) = self.wb.sheet(self.sheet_idx).get(r, c).map(|x| x.value.clone()) {
+                let tb = self
+                    .wb
+                    .sheet(self.sheet_idx)
+                    .tables
+                    .iter()
+                    .find(|t| r == t.range.0 && c >= t.range.1 && c <= t.range.3)
+                    .cloned();
+                if let Some(tb) = tb {
+                    if let Some(old_col) = tb.columns.get((c - tb.range.1) as usize).cloned() {
+                        if old_col != v.as_ref()
+                            && sheetcore::table::rename_table_column(
+                                &mut self.wb,
+                                &tb.name,
+                                &old_col,
+                                v.as_ref(),
+                            )
+                        {
+                            renamed = Some((old_col, v.to_string()));
+                        }
+                    }
+                }
+            }
+            if let Some((old_col, new_col)) = renamed {
+                self.status = format!("已重命名表格列：{old_col} → {new_col}");
+                self.recalc_all_async();
+            }
+            self.wb.dirty = true;
+            let key = (self.sheet_idx, r, c);
+            let mut touched_keys = vec![key];
+            touched_keys.extend(fill_keys.iter().map(|&(row,col)| (self.sheet_idx,row,col)));
+            if is_cse && (cse_r1, cse_c1) != (r, c) {
+                touched_keys.push((self.sheet_idx, cse_r1, cse_c1));
+            }
+            for &si in &extra_sheets {
+                touched_keys.push((si, r, c));
+            }
+            // 表格计算列自动填充：在表格数据区首次输入公式时，自动填满该列空白数据行（与 Excel 一致）
+            if !table_grew && self.wb.sheet(self.sheet_idx).formula_of(r, c).is_some() {
+                let target_tbl = self
+                    .wb
+                    .sheet(self.sheet_idx)
+                    .tables
+                    .iter()
+                    .find(|t| {
+                        let data_r1 = if t.header_row { t.range.0 + 1 } else { t.range.0 };
+                        let data_r2 = if t.totals_row { t.range.2.saturating_sub(1) } else { t.range.2 };
+                        r >= data_r1 && r <= data_r2 && c >= t.range.1 && c <= t.range.3 && data_r2 > data_r1
+                    })
+                    .cloned();
+                if let Some(tb) = target_tbl {
+                    let data_r1 = if tb.header_row { tb.range.0 + 1 } else { tb.range.0 };
+                    let data_r2 = if tb.totals_row { tb.range.2.saturating_sub(1) } else { tb.range.2 };
+                    let col_idx = (c - tb.range.1) as usize;
+                    let others_empty = (data_r1..=data_r2).all(|rr| {
+                        rr == r
+                            || self
+                                .wb
+                                .sheet(self.sheet_idx)
+                                .get(rr, c)
+                                .is_none_or(|x| x.is_blank())
+                    });
+                    if others_empty
+                        && let Some(col_name) = tb.columns.get(col_idx)
+                    {
+                        let fill_keys: Vec<(u32, u32)> =
+                            (data_r1..=data_r2).filter(|&rr| rr != r).map(|rr| (rr, c)).collect();
+                        let fill_txn = self.txn_begin(&fill_keys);
+                        let filled = sheetcore::table::fill_calculated_column(
+                            self.wb.sheet_mut(self.sheet_idx),
+                            &tb.name,
+                            col_name,
+                        );
+                        if filled > 0 {
+                            self.txn_end("自动填充表格计算列", fill_txn);
+                            for rr in data_r1..=data_r2 {
+                                if rr != r {
+                                    touched_keys.push((self.sheet_idx, rr, c));
+                                }
+                            }
+                            self.status = format!("已自动填充表格计算列「{col_name}」（{filled} 行）");
+                        }
+                    }
+                }
+            }
+            self.doc_gen = self.doc_gen.wrapping_add(1);
+            self.set_repeat_action(RepeatAction::CommitText(ed.buf.clone()));
+            self.tasks.last_edit = Some(std::time::Instant::now());
+            // 先 8ms 帧预算内即时求得当前编辑格与成组表自身值并立刻经 TCP 发出广播与释放租约，
+            // 使对端机器在帧内收到更新，且超长区间公式绝不阻塞本机 UI 帧！
+            let seed_ok = if !self.manual_calc {
+                sheetcore::formula::eval_formula_seeds_budgeted(
+                    &mut self.wb,
+                    &touched_keys,
+                    std::time::Duration::from_millis(8),
+                )
+            } else {
+                true
+            };
+            if is_cse && !self.manual_calc {
+                // CSE 数组公式立刻同步重算数组区域，使溢出结果可一起广播给协作者
+                self.fast_recalc_cells(&touched_keys);
+            }
+            if let (Some(peer), Some(net)) = (self.peer.as_mut(), self.net.as_ref()) {
+                let mut broadcast_keys = touched_keys.clone();
+                if is_cse {
+                    for rr in cse_r1..=cse_r2 {
+                        for cc in cse_c1..=cse_c2 {
+                            let bk = (self.sheet_idx, rr, cc);
+                            if !broadcast_keys.contains(&bk) {
+                                broadcast_keys.push(bk);
+                            }
+                        }
+                    }
+                }
+                for &(bsi, br, bc) in &broadcast_keys {
+                    let live_cell = self
+                        .wb
+                        .sheet(bsi)
+                        .get(br, bc)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|| cell_clone.clone());
+                    let op = peer.local_set(bsi, br, bc, &live_cell);
+                    net.broadcast_op(op);
+                }
+                if shared_cells_only && extra_sheets.is_empty() && self.wb.links.len() == link_count {
+                    self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+                }
+            }
+            self.release_lock();
+            if table_grew { self.recalc_all_and_deps_adaptive(); }
+            else if !is_cse {
+                if seed_ok || self.wb.sheets.iter().map(|s| s.len()).sum::<usize>() <= 1_200 {
+                    self.fast_recalc_cells(&touched_keys);
+                } else if self.deps_built {
+                    for &tk in &touched_keys {
+                        self.update_dependency(tk);
+                    }
+                }
+                if !seed_ok {
+                    self.request_silent_bg_recalc();
+                }
+            }
+        }
+        if wrote {
+            if let Some((dr, dc)) = advance {
+                self.advance_active(dr as i32, dc as i32);
+            }
+        }
+        wrote
+    }
+
+    /// 取消编辑：丢弃缓冲、交还租约，不碰模型、不记撤销、不改 dirty。
+    /// Ctrl+Enter：把当前编辑缓冲一次性填满所有选中区域（含不连续多块选区），
+    /// 公式相对活动单元格自动偏移，跳过筛选隐藏行，保持当前选区不变且合并为单步撤销。
+    pub(crate) fn commit_edit_fill_selection(&mut self) -> bool {
+        self.return_to_edit_origin();
+        self.pick_rect = None;
+        self.pick_anchor = None;
+        self.pick_span = None;
+        self.cse_pending = false;
+        let force = std::mem::replace(&mut self.dv_force_once, false);
+        let Some(ed) = self.editing.take() else {
+            return false;
+        };
+        let rects = self.visible_rects_for_filter(&self.sel_rects());
+        let mut keys: Vec<(u32, u32)> = Vec::new();
+        for &(r1, c1, r2, c2) in &rects {
+            let area = u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
+            if keys.len() as u64 + area > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64 {
+                self.status = "Ctrl+Enter 选区过大（超过 50 万格）".into();
+                self.editing = Some(ed);
+                return false;
+            }
+            keys.extend(sheetcore::undo::rect_keys(r1, c1, r2, c2));
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        // 排除合并区域内的非左上角隐藏格，避免污染合并被遮盖单元格
+        {
+            let sh = self.wb.sheet(self.sheet_idx);
+            if !sh.merges.is_empty() {
+                keys.retain(|&(r, c)| match sh.merges.at(r, c) {
+                    Some((mr1, mc1, _, _)) => (r, c) == (mr1, mc1),
+                    None => true,
+                });
+            }
+        }
+        if keys.is_empty() {
+            self.release_lock();
+            return false;
+        }
+        if !self.write_preflight(&keys, "批量填充选区") {
+            self.editing = Some(ed);
+            return false;
+        }
+        let (ar, ac) = self.sel;
+        let si = self.sheet_idx;
+        let anchor_is_text = self
+            .wb
+            .styles
+            .get(self.wb.sheet(si).style_of(ar, ac))
+            .format
+            .trim()
+            == "@";
+        let normalized_formula = if anchor_is_text {
+            None
+        } else {
+            sheetcore::input_parse::normalize_formula_input(&ed.buf)
+        };
+        if ed.rich_format_changed && self.prot_denied(sheetcore::protection::ProtOp::FormatCells, "设置文字格式") {
+            self.editing = Some(ed);
+            return false;
+        }
+        let fill_runs = normalized_formula.is_none().then(|| ed.resolved_runs(&ed.buf)).flatten();
+        // 批量填充数据验证：
+        // 1) 在写时复制预览工作簿上先一次性写入整批目标格并求值（覆盖组内互相引用的链式公式，如 B2=B1+1、B3=B2+1）；
+        // 2) 停止型规则拥有最高优先级，即使 `force == true`（确认了其他格警告）也绝不允许绕过任何格的停止型校验。
+        let dv_targets: Vec<(u32, u32)> = if self.wb.sheet(si).dv.is_empty() {
+            Vec::new()
+        } else {
+            let dv_list = &self.wb.sheet(si).dv;
+            keys.iter()
+                .copied()
+                .filter(|&(r, c)| sheetcore::dv::find(dv_list, r, c).is_some())
+                .collect()
+        };
+        if !dv_targets.is_empty() {
+            let mut preview_wb = self.wb.clone();
+            let mut preview_formulas = sheetcore::refs::FillFormulas::default();
+            let mut formula_seeds: Vec<(usize, u32, u32)> = Vec::new();
+            let mut preview_inputs: std::collections::HashMap<(u32, u32), String> =
+                std::collections::HashMap::with_capacity(dv_targets.len());
+            let dv_target_set: std::collections::HashSet<(u32, u32)> =
+                dv_targets.iter().copied().collect();
+            for &(r, c) in &keys {
+                let sid = preview_wb.sheet(si).style_of(r, c);
+                let existing_fmt = preview_wb.styles.get(sid).format.clone();
+                let cell_is_text = existing_fmt.trim() == "@";
+                if let Some(base) = normalized_formula.as_deref()
+                    && !cell_is_text
+                {
+                    let dr = i64::from(r) - i64::from(ar);
+                    let dc = i64::from(c) - i64::from(ac);
+                    let ftxt = if dr == 0 && dc == 0 {
+                        base.to_string()
+                    } else {
+                        preview_formulas.translate(base, dr, dc)
+                    };
+                    if dv_target_set.contains(&(r, c)) {
+                        preview_inputs.insert((r, c), ftxt.clone());
+                    }
+                    preview_wb.sheet_mut(si).set(
+                        r,
+                        c,
+                        Cell {
+                            value: Value::Empty,
+                            formula: Some(ftxt.as_str().into()),
+                        },
+                    );
+                    formula_seeds.push((si, r, c));
+                } else {
+                    let parsed = sheetcore::input_parse::parse_cell_input(
+                        &ed.buf,
+                        &existing_fmt,
+                        preview_wb.date_system,
+                    );
+                    preview_wb.sheet_mut(si).set(
+                        r,
+                        c,
+                        Cell {
+                            value: if fill_runs.is_some() && !matches!(parsed.value, Value::Text(_)) { Value::Text(ed.buf.as_str().into()) } else { parsed.value },
+                            formula: None,
+                        },
+                    );
+                }
+            }
+            if !formula_seeds.is_empty()
+                && !sheetcore::formula::eval_formula_seeds_immediate(&mut preview_wb, &formula_seeds)
+            {
+                sheetcore::formula::recalc_all(&mut preview_wb);
+            }
+            let mut first_alert: Option<DvAlert> = None;
+            let mut status_note: Option<String> = None;
+            for &(r, c) in &dv_targets {
+                let cell_input = preview_inputs
+                    .get(&(r, c))
+                    .map(String::as_str)
+                    .unwrap_or(ed.buf.as_str());
+                let probe = preview_wb.sheet(si).value(r, c);
+                if let Err((rejected, pending_alert)) = Self::check_dv_for_cell_in(
+                    &preview_wb,
+                    si,
+                    r,
+                    c,
+                    cell_input,
+                    true,
+                    Some(probe),
+                    &mut status_note,
+                ) {
+                    if let Some(msg) = rejected {
+                        self.status = msg;
+                        self.editing = Some(ed);
+                        return false;
+                    }
+                    if !force && first_alert.is_none() {
+                        if let Some(mut alert) = pending_alert {
+                            // 确认弹窗后会用 alert.buf 重跑整块填充，必须保留原始锚点缓冲 ed.buf
+                            alert.buf = ed.buf.clone();
+                            first_alert = Some(alert);
+                        }
+                    }
+                }
+            }
+            if let Some(note) = status_note {
+                self.status = note;
+            }
+            if let Some(mut alert) = first_alert {
+                alert.draft = Some(ed);
+                self.dv_alert = Some(alert);
+                self.editing = None;
+                return false;
+            }
+        }
+        let source = self.wb.sheet(si);
+        let possible_rich = fill_runs.is_some() || (!source.rich.is_empty() && keys.iter().any(|key| source.rich.contains_key(key)));
+        let before_rich = possible_rich.then(|| source.clone());
+        let room_original = self.room_paste_original(possible_rich);
+        let mut rich_changes = Vec::new();
+        let is_formula = normalized_formula.is_some();
+        let mut base_formula = if let Some(mut text) = normalized_formula {
+            if sheetcore::xlinks::is_external_formula(&text) {
+                let _ = sheetcore::xlinks::absorb_formula(&mut self.wb, &text);
+                text = sheetcore::xlinks::raw_formula(&self.wb, &text);
+            }
+            crate::note_formula_use(&text);
+            text
+        } else {
+            String::new()
+        };
+        let mut formulas = sheetcore::refs::FillFormulas::default();
+        let txn = self.txn_begin(&keys);
+        let mut touched = Vec::with_capacity(keys.len());
+        let mut style_wire: Vec<(u32, u32, sheetcore::style::CellStyle)> = Vec::new();
+        let mut wrap_rows = std::collections::BTreeSet::new();
+        for &(r, c) in &keys {
+            let cell_is_text = self
+                .wb
+                .styles
+                .get(self.wb.sheet(si).style_of(r, c))
+                .format
+                .trim()
+                == "@";
+            if is_formula && !cell_is_text {
+                let dr = i64::from(r) - i64::from(ar);
+                let dc = i64::from(c) - i64::from(ac);
+                let ftxt = if dr == 0 && dc == 0 {
+                    base_formula.clone()
+                } else {
+                    formulas.translate(&base_formula, dr, dc)
+                };
+                let cell = Cell {
+                    value: Value::Text(ftxt.as_str().into()),
+                    formula: Some(ftxt.as_str().into()),
+                };
+                self.wb.sheet_mut(si).set(r, c, cell);
+            } else {
+                let (mut val, mut st_upd) = self.parse_input_for_cell(si, r, c, &ed.buf);
+                if fill_runs.is_some() && !matches!(val, Value::Text(_)) {
+                    val = Value::Text(ed.buf.as_str().into());
+                    st_upd = None;
+                }
+                if ed.buf.contains('\n') {
+                    let cur_sid = st_upd
+                        .as_ref()
+                        .map(|(sid, _)| *sid)
+                        .unwrap_or_else(|| self.wb.sheet(si).style_of(r, c));
+                    let cur_quote = self.wb.styles.quote_of(cur_sid);
+                    let mut st = st_upd
+                        .as_ref()
+                        .map(|(_, s)| s.clone())
+                        .unwrap_or_else(|| self.wb.styles.get(cur_sid).clone());
+                    if !st.wrap {
+                        st.wrap = true;
+                        let new_sid = self.wb.styles.intern_with_quote(st.clone(), cur_quote);
+                        st_upd = Some((new_sid, st));
+                    }
+                    wrap_rows.insert(r);
+                }
+                self.wb.sheet_mut(si).set(r, c, Cell { value: val, formula: None });
+                if let Some((sid, st)) = st_upd {
+                    self.wb.sheet_mut(si).set_style(r, c, sid);
+                    style_wire.push((r, c, st));
+                }
+            }
+            if let Some(before) = &before_rich {
+                let sh = self.wb.sheet_mut(si);
+                let previous = before.rich.get(&(r,c));
+                let cell = sh.get(r,c).map(|v|v.into_owned()).unwrap_or_default();
+                let after_runs = match &cell.value {
+                    Value::Text(t) if cell.formula.is_none() && fill_runs.is_some() => ed.resolved_runs(t),
+                    _ => None,
+                };
+                if previous != after_runs.as_ref() {
+                    if let Some(runs) = &after_runs { sh.rich.insert((r,c),runs.clone()); }
+                    else { sh.rich.remove(&(r,c)); }
+                    sh.rich_dirty = true;
+                    rich_changes.push(sheetcore::tx::CellRichDelta {
+                        sheet:si,row:r,col:c,before_cell:before.get(r,c).map(|v|v.into_owned()).unwrap_or_default(),
+                        after_cell:cell,before_runs:previous.cloned(),after_runs,
+                    });
+                }
+            }
+            touched.push((si, r, c));
+        }
+        if let Some(original) = room_original && !rich_changes.is_empty() {
+            if !self.submit_room_paste(original, false, true) { self.editing = Some(ed); return false; }
+            self.release_lock();
+            return true;
+        }
+        for wr in wrap_rows {
+            self.autofit_row_for_wrap(wr);
+        }
+        let _ = &mut base_formula;
+        self.cf_inputs.grid.mark_cells_dirty(keys.iter().copied());
+        if rich_changes.is_empty() {
+            self.txn_end("批量填充选区", txn);
+        } else {
+            self.wb.sheet_mut(si).bump_display_style_revision();
+            let deltas = sheetcore::undo::finish(txn,self.wb.sheet(si));
+            self.record_rich_edit("批量填充选区",deltas,rich_changes);
+        }
+        self.wb.dirty = true;
+        self.doc_gen = self.doc_gen.wrapping_add(1);
+        self.set_repeat_action(RepeatAction::CommitText(ed.buf.clone()));
+        self.tasks.last_edit = Some(std::time::Instant::now());
+        if let Some(net) = self.net.as_ref() {
+            if !style_wire.is_empty() {
+                net.broadcast_style(si, style_wire);
+            }
+        }
+        self.release_lock();
+        self.recalc_and_broadcast(&touched);
+        self.status = format!("已按 Ctrl+Enter 填满 {} 个单元格", keys.len());
+        true
+    }
+
+    pub(crate) fn cancel_edit(&mut self) {
+        self.return_to_edit_origin();
+        self.editing = None;
+        self.cse_pending = false;
+        self.pick_rect = None;
+        self.pick_anchor = None;
+        self.pick_span = None;
+        self.release_lock();
+    }
+
+    /// UI-11.6：把视图切回编辑会话所属的工作表与原格（跨表取引用后提交/取消时用）。
+    pub(crate) fn return_to_edit_origin(&mut self) {
+        let Some(es) = self.edit_sheet else {
+            return;
+        };
+        if es != self.sheet_idx && es < self.wb.sheets.len() {
+            self.remember_sheet_view();
+            self.load_sheet_view(es);
+        }
+        if let Some(sel) = self.edit_sel {
+            self.sel = sel;
+        }
+        self.edit_sheet = None;
+        self.edit_sel = None;
+    }
+
+    /// 打开一个新文档时把编辑态清干净
+    pub(crate) fn reset_editor_state(&mut self) {
+        self.cancel_layout_drags();
+        self.clear_cancelled_offline_drafts();
+        self.reset_struct_history();
+        self.auto_probe = None;
+        self.drop_merge_confirmation();
+        self.selected_sheets.clear();
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.target_doc_uid == Some(self.doc_uid))
+        {
+            self.notice = None;
+        }
+        self.format_painter = None;
+        self.painter_double = false;
+        self.find_scan = None;
+        self.find_navigation = None;
+        self.find.session_rect = None;
+        self.find.session_rects.clear();
+        self.find.find_all = Default::default();
+        self.find.find_all_open = false;
+        // 无界面验收：SC_SEL/SC_SEL2 给定了选区就保留（否则打开文件后会被清掉）。
+        // 格式是「行,列」（0 起），和别处的钩子一致。
+        let rc = |name: &str| -> Option<(u32, u32)> {
+            let v = std::env::var(name).ok()?;
+            let (a, b) = v.split_once(',')?;
+            Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+        };
+        let requested_sel = rc("SC_SEL");
+        self.reveal_probe_selection = requested_sel.is_some() && std::env::var("SC_SCROLL_Y").is_err();
+        let sel = requested_sel.unwrap_or((0, 0));
+        self.sel = sel;
+        self.sel_end = rc("SC_SEL2").unwrap_or(sel);
+        self.nav_rect = None;
+        self.sheet_idx = 0;
+        self.scroll = Vec2::ZERO;
+        self.cancel_edit();
+        self.confirm_close_target = None;
+        self.doc_gen = 0;
+        self.cf_stats_gen = u64::MAX;
+        self.last_seen_coord_epoch = 0;
+        self.undo = sheetcore::undo::UndoStack::new();
+        self.audit_state = audit_ui::DocAuditState::default();
+        self.audit_archive_msg = None;
+        self.deps = sheetcore::formula::deps::Deps::empty().into();
+        self.deps_built = true;
+        self.bg_deps_rx = None;
+        if let Some(c) = self.bg_recalc_cancel.take() {
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.bg_recalc_rx = None;
+        self.deps_pending = false;
+    }
+}

@@ -1079,6 +1079,14 @@ impl ArrayEdit {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct PivotChartData {
+    pub sheet_id: u64,
+    pub chart_id: u64,
+    pub before: (String, Vec<crate::charts::Series>),
+    pub after: (String, Vec<crate::charts::Series>),
+}
+
 /// 一等公民数据透视表撤销/重做记录（支持新建表、改字段、刷新、样式切换、删除，不清空历史撤销栈）
 #[derive(Clone, Debug)]
 pub struct PivotUndoEdit {
@@ -1089,6 +1097,7 @@ pub struct PivotUndoEdit {
     pub deltas: Vec<CellDelta>,
     /// 自动列宽变更
     pub col_widths: Vec<(u32, Option<f32>, Option<f32>)>,
+    pub linked_charts: Vec<PivotChartData>,
     pub pivots_before: Vec<crate::pivot_engine::PivotTableModel>,
     pub pivots_after: Vec<crate::pivot_engine::PivotTableModel>,
     pub removed_before: Vec<String>,
@@ -1137,6 +1146,17 @@ impl PivotUndoEdit {
             }
             sh.styles_dirty = true;
             sh.bump_display_style_revision();
+        }
+        for change in &self.linked_charts {
+            if let Some(sheet) = wb.sheets.iter_mut().find(|s| s.identity == change.sheet_id)
+                && let Some(chart) = sheet.charts.iter_mut().find(|c| c.uid.raw() == change.chart_id)
+            {
+                let (range, series) = if redo { &change.after } else { &change.before };
+                chart.source_range.clone_from(range);
+                chart.series.clone_from(series);
+                chart.content_dirty = true;
+                sheet.charts_dirty = true;
+            }
         }
         wb.pivots = if redo {
             self.pivots_after.clone()
@@ -3393,6 +3413,9 @@ impl UndoStack {
             TxDelta::Pivot(edit) => {
                 512 + edit.deltas.len() * std::mem::size_of::<CellDelta>()
                     + edit.col_widths.len() * 16
+                    + edit.linked_charts.iter().flat_map(|c| c.before.1.iter().chain(&c.after.1))
+                        .map(|s| 256 + 8*(s.vals.len()+s.xv.len()+s.sizes.len())
+                            + s.cats.iter().map(|v| 24 + v.len()).sum::<usize>()).sum::<usize>()
             }
             TxDelta::DefinedNames { before, after } => before
                 .iter()

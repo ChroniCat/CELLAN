@@ -1,0 +1,280 @@
+use super::*;
+use sheetcore::model::{CellRef, Sheet};
+
+type CommentOp = (String, u32, u32, Option<String>, Option<String>, bool);
+
+pub(super) fn parse(
+    sheet: &Sheet,
+    ops: &[JsonValue],
+) -> Result<Vec<CommentOp>, (String, JsonValue)> {
+    let mut parsed_ops = Vec::with_capacity(ops.len());
+    for (idx, op) in ops.iter().enumerate() {
+        let Some(action) = op.get("action").and_then(JsonValue::as_str) else {
+            return Err((
+                format!("管理批注失败：第 {} 项缺少 action", idx + 1),
+                json!({"ok": false, "error": format!("第 {} 项缺少 action", idx + 1)}),
+            ));
+        };
+        let Some(addr) = op.get("cell").and_then(JsonValue::as_str) else {
+            return Err((
+                format!("管理批注失败：第 {} 项缺少 cell", idx + 1),
+                json!({"ok": false, "error": format!("第 {} 项缺少 cell", idx + 1)}),
+            ));
+        };
+        let Some((r, c)) = checked_address(addr) else {
+            return Err((
+                format!("管理批注失败：无效单元格地址 {addr}"),
+                json!({"ok": false, "error": format!("无效单元格地址: {addr}")}),
+            ));
+        };
+        let (nr, nc) = sheet
+            .merge_at(r, c)
+            .map(|(mr1, mc1, _, _)| (mr1, mc1))
+            .unwrap_or((r, c));
+        parsed_ops.push((
+            action.to_string(),
+            nr,
+            nc,
+            op.get("text")
+                .and_then(JsonValue::as_str)
+                .map(str::to_string),
+            op.get("author")
+                .and_then(JsonValue::as_str)
+                .map(str::to_string),
+            op.get("threaded")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+        ));
+    }
+    Ok(parsed_ops)
+}
+
+pub(super) fn apply(
+    sh: &mut Sheet,
+    parsed_ops: Vec<CommentOp>,
+    default_author: &str,
+    ts: &str,
+) -> (usize, usize, Vec<String>, Vec<CellRef>) {
+    let mut removed = Vec::new();
+    let mut applied = 0usize;
+    let mut skipped = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+
+    {
+        for (action, r, c, text_opt, author_opt, threaded) in parsed_ops {
+            let key = sheetcore::model::CellRef::new(r, c);
+            let author = author_opt
+                .as_deref()
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| default_author.to_owned());
+            match action.as_str() {
+                "set" => {
+                    let txt = text_opt
+                        .unwrap_or_default()
+                        .trim_end_matches(&['\r', '\n'][..])
+                        .to_string();
+                    if txt.trim().is_empty() {
+                        errors.push(format!("{}: set 操作缺少非空 text", cell_name(r, c)));
+                        skipped += 1;
+                        continue;
+                    }
+                    if let Some(tc) = sh.threads.get_mut(&key) {
+                        if let Some(first) = tc.entries.first_mut() {
+                            first.text = txt.clone();
+                        } else {
+                            tc.entries.push(sheetcore::notes::ThreadEntry {
+                                id: sheetcore::notes::new_ooxml_guid(),
+                                author: author.clone(),
+                                timestamp: ts.to_owned(),
+                                text: txt.clone(),
+                            });
+                        }
+                        let n = sheetcore::notes::Note {
+                            r,
+                            c,
+                            text: tc.summary_text(),
+                            author: tc.root_author().to_string(),
+                        };
+                        sh.notes.insert(key, n);
+                    } else if threaded {
+                        let tc = sheetcore::notes::ThreadedComment {
+                            r,
+                            c,
+                            resolved: false,
+                            entries: vec![sheetcore::notes::ThreadEntry {
+                                id: sheetcore::notes::new_ooxml_guid(),
+                                author: author.clone(),
+                                timestamp: ts.to_owned(),
+                                text: txt.clone(),
+                            }],
+                        };
+                        let n = sheetcore::notes::Note {
+                            r,
+                            c,
+                            text: tc.summary_text(),
+                            author: author.clone(),
+                        };
+                        sh.threads.insert(key, tc);
+                        sh.notes.insert(key, n);
+                    } else {
+                        sh.notes.insert(
+                            key,
+                            sheetcore::notes::Note {
+                                r,
+                                c,
+                                text: txt,
+                                author,
+                            },
+                        );
+                    }
+                    applied += 1;
+                }
+                "reply" => {
+                    let reply_txt = text_opt.unwrap_or_default().trim().to_string();
+                    if reply_txt.is_empty() {
+                        errors.push(format!("{}: reply 操作缺少非空 text", cell_name(r, c)));
+                        skipped += 1;
+                        continue;
+                    }
+                    let existing_note = sh.notes.get(&key).cloned();
+                    let tc = sh.threads.entry(key).or_insert_with(|| {
+                        let mut entries = Vec::new();
+                        if let Some(ref on) = existing_note
+                            && !on.text.trim().is_empty()
+                        {
+                            entries.push(sheetcore::notes::ThreadEntry {
+                                id: sheetcore::notes::new_ooxml_guid(),
+                                author: if on.author.trim().is_empty() {
+                                    author.clone()
+                                } else {
+                                    on.author.trim().to_string()
+                                },
+                                timestamp: ts.to_owned(),
+                                text: on.text.clone(),
+                            });
+                        }
+                        sheetcore::notes::ThreadedComment {
+                            r,
+                            c,
+                            resolved: false,
+                            entries,
+                        }
+                    });
+                    tc.entries.push(sheetcore::notes::ThreadEntry {
+                        id: sheetcore::notes::new_ooxml_guid(),
+                        author,
+                        timestamp: ts.to_owned(),
+                        text: reply_txt,
+                    });
+                    let n = sheetcore::notes::Note {
+                        r,
+                        c,
+                        text: tc.summary_text(),
+                        author: tc.root_author().to_string(),
+                    };
+                    sh.notes.insert(key, n);
+                    applied += 1;
+                }
+                "resolve" | "reopen" => {
+                    let want_resolved = action == "resolve";
+                    let existing_note = sh.notes.get(&key).cloned();
+                    if !sh.threads.contains_key(&key) && existing_note.is_none() {
+                        skipped += 1;
+                        continue;
+                    }
+                    let tc = sh.threads.entry(key).or_insert_with(|| {
+                        let on = existing_note.as_ref().unwrap();
+                        sheetcore::notes::ThreadedComment {
+                            r,
+                            c,
+                            resolved: want_resolved,
+                            entries: vec![sheetcore::notes::ThreadEntry {
+                                id: sheetcore::notes::new_ooxml_guid(),
+                                author: if on.author.trim().is_empty() {
+                                    author.clone()
+                                } else {
+                                    on.author.trim().to_string()
+                                },
+                                timestamp: ts.to_owned(),
+                                text: on.text.clone(),
+                            }],
+                        }
+                    });
+                    tc.resolved = want_resolved;
+                    let n = sheetcore::notes::Note {
+                        r,
+                        c,
+                        text: tc.summary_text(),
+                        author: tc.root_author().to_string(),
+                    };
+                    sh.notes.insert(key, n);
+                    applied += 1;
+                }
+                "delete" => {
+                    let rm_n = sh.notes.remove(&key).is_some();
+                    let rm_t = sh.threads.remove(&key).is_some();
+                    if rm_n || rm_t {
+                        removed.push(key);
+                        applied += 1;
+                    } else {
+                        skipped += 1;
+                    }
+                }
+                other => {
+                    errors.push(format!("{}: 不支持的 action '{other}'", cell_name(r, c)));
+                    skipped += 1;
+                }
+            }
+        }
+    }
+
+    (applied, skipped, errors, removed)
+}
+
+pub(super) fn preview(app: &SheetApp, idx: usize, args: &JsonValue) -> Option<AiPendingPreview> {
+    let src = app.wb.sheet(idx);
+    let ops = parse(src, args["ops"].as_array()?).ok()?;
+    let coords: BTreeSet<_> = ops.iter().map(|(_, r, c, _, _, _)| (*r, *c)).collect();
+    let mut snapshot = Sheet::new(&src.name);
+    for &(r, c) in &coords {
+        let k = CellRef::new(r, c);
+        if let Some(note) = src.notes.get(&k) {
+            snapshot.notes.insert(k, note.clone());
+        }
+        if let Some(thread) = src.threads.get(&k) {
+            snapshot.threads.insert(k, thread.clone());
+        }
+    }
+    apply(&mut snapshot, ops, &app.comment_author_default(), "");
+    let display = |sh: &Sheet, key: CellRef| {
+        if let Some(t) = sh.threads.get(&key) {
+            format!(
+                "{} [{}]",
+                t.summary_text(),
+                if t.resolved { "已解决" } else { "开放" }
+            )
+        } else if let Some(n) = sh.notes.get(&key) {
+            format!("{}: {}", n.author, n.text)
+        } else {
+            String::new()
+        }
+    };
+    let mut cells = Vec::new();
+    let mut rects = Vec::new();
+    for (r, c) in coords {
+        let k = CellRef::new(r, c);
+        let before = display(src, k);
+        let after = display(&snapshot, k);
+        if before != after {
+            rects.push((r, c, r, c));
+            cells.push((r, c, before, after));
+        }
+    }
+    Some(AiPendingPreview {
+        sheet_idx: idx,
+        rects,
+        cells,
+    })
+}

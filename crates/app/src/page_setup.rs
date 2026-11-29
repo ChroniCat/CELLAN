@@ -18,7 +18,7 @@ impl SheetApp {
         }
         self.page_setup_draft = page;
         self.page_setup_open = true;
-        if self.page_setup_printers.is_empty() {
+        if !self.print_studio.printers_requested {
             self.refresh_printers();
         }
         if self.print_range == 2 {
@@ -55,6 +55,7 @@ impl SheetApp {
         if self.bg_printers_rx.is_some() {
             return;
         }
+        self.print_studio.printers_requested = true;
         let (tx, rx) = std::sync::mpsc::channel();
         self.bg_printers_rx = Some(rx);
         std::thread::spawn(move || {

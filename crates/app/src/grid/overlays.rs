@@ -1,0 +1,456 @@
+use super::*;
+
+impl SheetApp {
+    pub(super) fn draw_collaborators(&mut self, ui: &mut egui::Ui, surface: &GridSurface) {
+        let view = surface.view;
+        let origin = surface.view.rect.min;
+        let avail = surface.view.rect.size();
+        let head_w = surface.view.header.x;
+        let hh = surface.view.header.y;
+        let cols = surface.view.x.axis;
+        let rows = surface.view.y.axis;
+        let painter = surface.painter;
+        let resp = surface.response;
+        // 远端同事实时选区光标与单元格编辑锁定名牌（显示同事 ID + 禁用锁定标识；锁格斜纹覆盖层画在顶层以保护 viewport_hit）
+        {
+            let my_site = self.net.as_ref().map(|n| n.site).unwrap_or(0);
+            let min_vx = origin.x + head_w;
+            let min_vy = origin.y + hh;
+            let max_vx = origin.x + avail.x;
+            let max_vy = origin.y + avail.y;
+            let grid_overlay_clip = Rect::from_min_max(
+                egui::pos2(min_vx, min_vy),
+                egui::pos2(max_vx, max_vy),
+            )
+            .intersect(painter.clip_rect());
+            let cell_visual_rect = |rr: u32, cc: u32| -> Rect {
+                if let Some((r1, c1, r2, c2)) = self.cf_inputs.merges.at(rr, cc) {
+                    let x0 = view.x.position(c1);
+                    let y0 = view.y.position(r1);
+                    let x1 = view.x.position(c2) + cols.size(c2);
+                    let y1 = view.y.position(r2) + rows.size(r2);
+                    Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1))
+                } else {
+                    Rect::from_min_size(
+                        egui::pos2(view.x.position(cc), view.y.position(rr)),
+                        Vec2::new(cols.size(cc), rows.size(rr)),
+                    )
+                }
+            };
+
+            // 鼠标悬停到他人锁定的单元格时切换为「禁止操作」指针并弹出悬浮说明
+            if my_site != 0 {
+                if let Some(hp) = resp.hover_pos() {
+                    if hp.x > min_vx && hp.y > min_vy && hp.x < max_vx && hp.y < max_vy {
+                        let hc = view.x.index_at(hp.x);
+                        let hr = view.y.index_at(hp.y);
+                        let (ar, ac) = self
+                            .cf_inputs
+                            .merges
+                            .at(hr, hc)
+                            .map(|(r1, c1, _, _)| (r1, c1))
+                            .unwrap_or((hr, hc));
+                        if self.lock_holder(ar, ac).is_some() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                        }
+                    }
+                }
+            }
+
+            // 1) 绘制本表其他在线成员的实时多格选区底色、边框与彩色 ID 胶囊标签
+            for (&psite, (sh, name, color, rr, cc, er, ec)) in self.remote.iter() {
+                if *sh != self.sheet_idx || psite == my_site {
+                    continue;
+                }
+                let r1 = (*rr).min(*er);
+                let c1 = (*cc).min(*ec);
+                let r2 = (*rr).max(*er);
+                let c2 = (*cc).max(*ec);
+                let crect = if (r1, c1) == (r2, c2) {
+                    cell_visual_rect(r1, c1)
+                } else {
+                    cell_visual_rect(r1, c1).union(cell_visual_rect(r2, c2))
+                };
+                if crect.right() < min_vx
+                    || crect.bottom() < min_vy
+                    || crect.left() > max_vx
+                    || crect.top() > max_vy
+                {
+                    continue;
+                }
+                let col = ui_kit::peer_color(*color);
+                let same_locked = (r1, c1) == (r2, c2)
+                    && self
+                        .locks
+                        .holder(self.sheet_idx, r1, c1)
+                        .is_some_and(|h| h.site == psite);
+                if !same_locked {
+                    if (r1, c1) != (r2, c2) {
+                        painter.rect_filled(
+                            crect,
+                            0.0,
+                            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 28),
+                        );
+                    }
+                    painter.rect_stroke(
+                        crect,
+                        1.0,
+                        Stroke::new(2.0, col),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            egui::pos2(crect.right() - 5.0, crect.bottom() - 5.0),
+                            Vec2::splat(5.0),
+                        ),
+                        1.0,
+                        col,
+                    );
+                    let ng = painter.layout_no_wrap(
+                        name.clone(),
+                        FontId::proportional(11.0),
+                        Color32::WHITE,
+                    );
+                    let tag_w = (ng.size().x + 12.0).max(28.0);
+                    let tag_h = 18.0;
+                    let tx = crect.left().max(min_vx + 1.0).min((max_vx - tag_w - 2.0).max(min_vx + 1.0));
+                    let ty = if crect.top() - tag_h - 1.0 >= min_vy {
+                        crect.top() - tag_h - 1.0
+                    } else {
+                        (crect.bottom() + 1.0).min(max_vy - tag_h - 1.0)
+                    };
+                    let tag_rect = Rect::from_min_size(egui::pos2(tx, ty), Vec2::new(tag_w, tag_h));
+                    painter.rect_filled(tag_rect.expand(1.0), 5.0, Color32::from_white_alpha(220));
+                    painter.rect_filled(tag_rect, 4.0, col);
+                    ui_kit::paint_medium(
+                        &painter,
+                        tag_rect.center(),
+                        Align2::CENTER_CENTER,
+                        name,
+                        11.0,
+                        Color32::WHITE,
+                    );
+                }
+            }
+
+            // 2) 绘制他人正在编辑并锁定禁用的单元格斜纹覆盖层与徽章（挂锁图标 + 用户 ID + 正在编辑）
+            if my_site != 0 {
+                let mut other_locks: Vec<(u32, u32, u32, String)> = self
+                    .locks
+                    .iter()
+                    .filter(|((sh, _, _), h)| *sh == self.sheet_idx && h.site != my_site)
+                    .map(|((_, lr, lc), h)| (lr, lc, h.site, h.name.clone()))
+                    .collect();
+                other_locks.sort_by_key(|(lr, lc, _, _)| (*lr, *lc));
+                let lock_painter = painter.with_clip_rect(grid_overlay_clip);
+                for (lr, lc, _lsite, lname) in other_locks {
+                    let crect = cell_visual_rect(lr, lc);
+                    if crect.right() < min_vx
+                        || crect.bottom() < min_vy
+                        || crect.left() > max_vx
+                        || crect.top() > max_vy
+                    {
+                        continue;
+                    }
+                    // 顶层覆盖绘制他人锁格底色、斜纹与外边框
+                    lock_painter.rect_filled(
+                        crect.shrink(0.5),
+                        0.0,
+                        Color32::from_rgba_unmultiplied(245, 158, 11, 30),
+                    );
+                    let inner = crect.shrink(1.5);
+                    if inner.width() > 4.0 && inner.height() > 4.0 {
+                        let sp = painter.with_clip_rect(inner.intersect(grid_overlay_clip));
+                        let st_s = Stroke::new(1.0, Color32::from_rgba_unmultiplied(217, 119, 6, 30));
+                        let h = inner.height();
+                        let mut x0 = inner.left() - h;
+                        while x0 < inner.right() {
+                            sp.line_segment(
+                                [egui::pos2(x0, inner.bottom()), egui::pos2(x0 + h, inner.top())],
+                                st_s,
+                            );
+                            x0 += 9.0;
+                        }
+                    }
+                    lock_painter.rect_stroke(
+                        crect,
+                        0.0,
+                        Stroke::new(1.8, Color32::from_rgb(217, 119, 6)),
+                        egui::StrokeKind::Inside,
+                    );
+                    let label = format!("{lname} 正在编辑");
+                    let lg = painter.layout_no_wrap(
+                        label.clone(),
+                        FontId::proportional(11.0),
+                        Color32::WHITE,
+                    );
+                    let badge_w = lg.size().x + 26.0;
+                    let badge_h = 19.0;
+                    let bx = crect
+                        .left()
+                        .max(min_vx + 1.0)
+                        .min((max_vx - badge_w - 2.0).max(min_vx + 1.0));
+                    let by = if crect.top() - badge_h - 1.0 >= min_vy {
+                        crect.top() - badge_h - 1.0
+                    } else {
+                        (crect.bottom() + 1.0).min(max_vy - badge_h - 1.0)
+                    };
+                    let brect = Rect::from_min_size(egui::pos2(bx, by), Vec2::new(badge_w, badge_h));
+                    let lock_bg = Color32::from_rgb(180, 83, 9);
+                    painter.rect_filled(brect.expand(1.0), 5.5, Color32::from_white_alpha(235));
+                    painter.rect_filled(brect, 4.5, lock_bg);
+                    ui_kit::draw_padlock(
+                        &painter,
+                        Rect::from_center_size(
+                            egui::pos2(brect.left() + 10.0, brect.center().y),
+                            Vec2::splat(11.0),
+                        ),
+                        Color32::WHITE,
+                    );
+                    ui_kit::paint_medium(
+                        &painter,
+                        egui::pos2(brect.left() + 19.0, brect.center().y),
+                        Align2::LEFT_CENTER,
+                        &label,
+                        11.0,
+                        Color32::WHITE,
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) fn draw_audit_and_selection_overlays(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, surface: &GridSurface) {
+        let view = surface.view;
+        let origin = surface.view.rect.min;
+        let head_w = surface.view.header.x;
+        let hh = surface.view.header.y;
+        let cols = surface.view.x.axis;
+        let rows = surface.view.y.axis;
+        let painter = surface.painter;
+        let resp = surface.response;
+        let readonly = surface.readonly;
+        let grid_pal = theme::palette();
+        // Ctrl+点击追加的选区：同样的浅绿底 + 边框
+        for (er1, ec1, er2, ec2) in self.extra_sel.clone() {
+            let x0 = view.x.body(ec1);
+            let y0 = view.y.body(er1);
+            let w = cols.pos(ec2 + 1) - cols.pos(ec1);
+            let h = rows.pos(er2 + 1) - rows.pos(er1);
+            let r = Rect::from_min_size(egui::pos2(x0, y0), Vec2::new(w, h));
+            painter.rect_filled(r, 0.0, grid_pal.accent.gamma_multiply(0.12));
+            painter.rect_stroke(
+                r,
+                0.0,
+                Stroke::new(1.5, grid_pal.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        // AI 待确认修改的网格高亮预览：在表格上直接标出受影响区域，悬停显示「原值 → 新值」对比
+        if !readonly {
+            if let Some(preview) = self
+                .ai
+                .pending_preview
+                .as_ref()
+                .filter(|p| p.sheet_idx == self.sheet_idx)
+                .cloned()
+            {
+                let clip = Rect::from_min_max(
+                    egui::pos2(origin.x + head_w, origin.y + hh),
+                    resp.rect.max,
+                )
+                .intersect(painter.clip_rect());
+                let pp = painter.with_clip_rect(clip);
+                let fill = Color32::from_rgba_unmultiplied(245, 158, 11, 42);
+                let border = Color32::from_rgb(217, 119, 6);
+                for (idx, &(pr1, pc1, pr2, pc2)) in preview.rects.iter().enumerate() {
+                    let x0 = view.x.position(pc1);
+                    let y0 = view.y.position(pr1);
+                    let x1 = view.x.position(pc2 + 1);
+                    let y1 = view.y.position(pr2 + 1);
+                    let rr = Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
+                    if !rr.intersects(clip) {
+                        continue;
+                    }
+                    pp.rect_filled(rr, 0.0, fill);
+                    pp.rect_stroke(rr, 0.0, Stroke::new(2.0, border), egui::StrokeKind::Inside);
+                    if idx == 0 {
+                        let tag = Rect::from_min_size(
+                            egui::pos2(rr.left(), (rr.top() - 17.0).max(origin.y + hh + 1.0)),
+                            Vec2::new(56.0, 16.0),
+                        );
+                        pp.rect_filled(tag, 3.0, border);
+                        pp.text(
+                            tag.center(),
+                            Align2::CENTER_CENTER,
+                            "AI 预览",
+                            FontId::proportional(11.0),
+                            Color32::WHITE,
+                        );
+                    }
+                }
+                if let Some(hp) = resp.hover_pos() {
+                    if clip.contains(hp) {
+                        let hr = view.y.index_at(hp.y);
+                        let hc = view.x.index_at(hp.x);
+                        if let Some((_, _, old_v, new_v)) =
+                            preview.cells.iter().find(|(r, c, _, _)| *r == hr && *c == hc)
+                        {
+                            let old_txt = if old_v.is_empty() { "（空）" } else { old_v.as_str() };
+                            let tip_txt = format!(
+                                "AI 即将修改 {}：\n{}  →  {}",
+                                cell_name(hr, hc),
+                                old_txt,
+                                new_v
+                            );
+                            egui::Area::new(egui::Id::new("ai_preview_hover_tip"))
+                                .order(egui::Order::Tooltip)
+                                .fixed_pos(hp + Vec2::new(12.0, 16.0))
+                                .interactable(false)
+                                .show(ctx, |ui| {
+                                    egui::Frame::popup(ui.style())
+                                        .fill(Color32::from_rgb(255, 251, 235))
+                                        .stroke(Stroke::new(1.0, border))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(tip_txt)
+                                                    .size(11.0)
+                                                    .color(Color32::from_rgb(120, 53, 15)),
+                                            );
+                                        });
+                                });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 公式审核箭头：从引用区域边缘画到公式格（Excel 的蓝色追踪线；仅在目标工作表上绘制）
+        if self.trace_sheet_idx == self.sheet_idx && !self.trace_arrows.is_empty() {
+            let clip = painter.clip_rect();
+            let col = Color32::from_rgb(0, 102, 204);
+            for (from, to) in self.trace_arrows.clone() {
+                let (sx0, sy0) = (view.x.body(from.1), view.y.body(from.0));
+                let (sx1, sy1) = (view.x.body(from.3 + 1), view.y.body(from.2 + 1));
+                let (tx0, ty0) = (view.x.body(to.1), view.y.body(to.0));
+                let (tx1, ty1) = (view.x.body(to.1 + 1), view.y.body(to.0 + 1));
+                let sc = ((sx0 + sx1) * 0.5, (sy0 + sy1) * 0.5);
+                let tc = ((tx0 + tx1) * 0.5, (ty0 + ty1) * 0.5);
+                let (ax, ay) = edge_point(sx0, sy0, sx1, sy1, tc.0, tc.1);
+                let (bx, by) = edge_point(tx0, ty0, tx1, ty1, sc.0, sc.1);
+                let a = egui::pos2(ax, ay);
+                let b = egui::pos2(bx, by);
+                if !clip.intersects(Rect::from_two_pos(a, b).expand(18.0)) {
+                    continue;
+                }
+                // 相邻格时 a/b 会贴在一起，直线等于看不见：绕一个 14px 的「桥」再折回目标，
+                // 和 Excel 追踪线的观感一致，也保证任何距离都看得清
+                let d = b - a;
+                let nrm = if d.length() > 0.5 {
+                    egui::vec2(-d.y, d.x).normalized()
+                } else {
+                    egui::vec2(1.0, 0.0)
+                };
+                let off = 14.0;
+                let m1 = a + nrm * off;
+                let m2 = b + nrm * off;
+                painter.add(egui::Shape::line(
+                    vec![a, m1, m2, b],
+                    Stroke::new(1.5, col),
+                ));
+                painter.circle_filled(a, 2.2, col);
+                let dir = (b - m2).normalized();
+                let dir = if dir.length() > 0.0 { dir } else { -nrm };
+                let nn = egui::vec2(-dir.y, dir.x);
+                painter.add(egui::Shape::convex_polygon(
+                    vec![b, b - dir * 10.0 + nn * 4.5, b - dir * 10.0 - nn * 4.5],
+                    col,
+                    Stroke::NONE,
+                ));
+            }
+        }
+        // 跨表公式追踪虚线箭头 + 工作表小图标（点击弹出目标列表并跳转）
+        if self.trace_sheet_idx == self.sheet_idx && !self.cross_sheet_traces.is_empty() {
+            let clip = painter.clip_rect();
+            let dash_col = Color32::from_rgb(35, 35, 35);
+            let mut open_cross: Option<((u32, u32), Vec<(usize, u32, u32, u32, u32)>)> = None;
+            for (idx, (cell_rc, targets)) in self.cross_sheet_traces.clone().into_iter().enumerate() {
+                let cx = view.x.body(cell_rc.1) + cols.size(cell_rc.1) * 0.5;
+                let cy = view.y.body(cell_rc.0) + rows.size(cell_rc.0) * 0.5;
+                let icon_center = egui::pos2(
+                    (cx - 30.0).max(origin.x + head_w + 14.0),
+                    (cy - 18.0).max(origin.y + hh + 12.0),
+                );
+                let icon_rect = Rect::from_center_size(icon_center, Vec2::new(18.0, 14.0));
+                let target_pt = egui::pos2(cx, cy);
+                if !clip.intersects(icon_rect.union(Rect::from_center_size(target_pt, Vec2::splat(8.0)))) {
+                    continue;
+                }
+                // 虚线连接线段
+                let seg_start = icon_rect.right_bottom();
+                let delta = target_pt - seg_start;
+                let len = delta.length().max(1.0);
+                let steps = (len / 6.0).ceil() as usize;
+                for s in (0..steps).step_by(2) {
+                    let t0 = (s as f32 / steps as f32).min(1.0);
+                    let t1 = ((s + 1) as f32 / steps as f32).min(1.0);
+                    painter.line_segment(
+                        [seg_start + delta * t0, seg_start + delta * t1],
+                        Stroke::new(1.3, dash_col),
+                    );
+                }
+                // 迷你工作表图标
+                painter.rect_filled(icon_rect, 2.0, Color32::WHITE);
+                painter.rect_stroke(icon_rect, 2.0, Stroke::new(1.2, dash_col), egui::StrokeKind::Inside);
+                painter.line_segment(
+                    [egui::pos2(icon_rect.left(), icon_rect.top() + 4.5), egui::pos2(icon_rect.right(), icon_rect.top() + 4.5)],
+                    Stroke::new(1.0, Color32::from_rgb(0, 102, 204)),
+                );
+                painter.line_segment(
+                    [egui::pos2(icon_rect.left() + 6.0, icon_rect.top() + 4.5), egui::pos2(icon_rect.left() + 6.0, icon_rect.bottom())],
+                    Stroke::new(0.9, Color32::from_rgb(130, 140, 155)),
+                );
+                let ir = ui.interact(
+                    icon_rect.expand(3.0),
+                    egui::Id::new(("cross_trace_icon", idx)),
+                    Sense::click(),
+                );
+                if ir
+                    .on_hover_text(format!(
+                        "跨表关联 {} 处引用（点击查看并跳转）",
+                        targets.len()
+                    ))
+                    .clicked()
+                {
+                    open_cross = Some((cell_rc, targets));
+                }
+            }
+            if let Some(entry) = open_cross {
+                self.cross_trace_popup = Some(entry);
+            }
+        }
+
+        // 现代化数据透视表网格叠加层：内置数据条、极值高亮、多级展开/折叠 [+]/[-]、行列筛选 ▾、源变更刷新浮标
+        {
+            let piv_grid_vis = Rect::from_min_max(
+                egui::pos2(origin.x + head_w, origin.y + hh),
+                resp.rect.max,
+            )
+            .intersect(painter.clip_rect());
+            if piv_grid_vis.width() > 1.0 && piv_grid_vis.height() > 1.0 {
+                let piv_painter = painter.with_clip_rect(piv_grid_vis);
+                self.draw_pivot_grid_overlays(
+                    ui,
+                    &piv_painter,
+                    &|i| view.x.position(i),
+                    &|i| view.y.position(i),
+                    &cols,
+                    &rows,
+                    piv_grid_vis,
+                    readonly,
+                );
+            }
+        }
+    }
+}

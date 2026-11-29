@@ -7,6 +7,66 @@ use std::path::{Path, PathBuf};
 
 pub const MAX: usize = 24;
 
+/// One bounded worker per UI session. Even a stalled mapped drive or reparse
+/// point can only occupy this worker, never a paint call or an unbounded thread.
+pub struct MetadataWorker {
+    wake: eframe::egui::Context,
+    channels: Option<(std::sync::mpsc::SyncSender<PathBuf>, std::sync::mpsc::Receiver<(PathBuf, String, String)>)>,
+    pending: std::collections::HashSet<PathBuf>,
+}
+
+impl MetadataWorker {
+    pub fn new(wake: &eframe::egui::Context) -> Self {
+        Self { wake: wake.clone(), channels: None, pending: Default::default() }
+    }
+
+    pub fn request(&mut self, path: &Path) {
+        if self.pending.contains(path) { return }
+        let (work, _) = self.channels.get_or_insert_with(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<PathBuf>(MAX);
+            let (result, results) = std::sync::mpsc::channel();
+            let wake = self.wake.clone();
+            std::thread::spawn(move || {
+                for path in rx {
+                    let (size, time) = describe_path(&path);
+                    if result.send((path, size, time)).is_err() { break }
+                    wake.request_repaint();
+                }
+            });
+            (tx, results)
+        });
+        if work.try_send(path.to_owned()).is_ok() { self.pending.insert(path.to_owned()); }
+    }
+
+    pub fn poll(&mut self, rows: Option<&mut Vec<crate::HomeRecentEntry>>) {
+        let Some((_, rx)) = &self.channels else { return };
+        let mut rows = rows;
+        for (path, size, time) in rx.try_iter() {
+            self.pending.remove(&path);
+            if let Some(row) = rows.as_deref_mut().and_then(|list| list.iter_mut().find(|row| row.path == path)) {
+                row.size_txt = size;
+                row.mtime_txt = time;
+            }
+        }
+    }
+}
+
+fn describe_path(path: &Path) -> (String, String) {
+    if is_network_path(path) { return ("共享盘".into(), String::new()) }
+    let Ok(md) = std::fs::metadata(path) else { return ("—".into(), String::new()) };
+    let size = if md.len() >= 1_048_576 {
+        format!("{:.1} MB", md.len() as f64 / 1_048_576.0)
+    } else {
+        format!("{:.1} KB", (md.len() as f64 / 1024.0).max(0.1))
+    };
+    let time = md.modified().ok().and_then(|t| t.elapsed().ok()).map(|d| match d.as_secs() {
+        s @ 0..3600 => format!("{} 分钟前", (s / 60).max(1)),
+        s @ 3600..86400 => format!("{} 小时前", s / 3600),
+        s => format!("{} 天前", s / 86400),
+    }).unwrap_or_default();
+    (size, time)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecentEntry {
     pub path: PathBuf,
@@ -248,6 +308,25 @@ fn save_entries(list: &[RecentEntry]) {
 mod tests {
     use super::*;
     use crate::test_env::TestEnv;
+
+    #[test]
+    fn home_displays_offline_drive_before_its_metadata_worker_replies() {
+        let _env = TestEnv::new("home-mapped-drive");
+        let path = PathBuf::from(r"Z:\finance\closed.xlsx");
+        let ctx = eframe::egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        std::fs::write(store(), format!("{}\n", path.display())).unwrap();
+        let (requests, pending) = std::sync::mpsc::sync_channel(1);
+        let (answer, results) = std::sync::mpsc::channel();
+        app.recent_metadata.channels = Some((requests,results));
+        let rows = app.ensure_recent_cache();
+        assert_eq!(rows[0].path, path);
+        assert_eq!(rows[0].size_txt, "—");
+        assert_eq!(pending.try_recv().unwrap(), path);
+        answer.send((path, "共享盘".into(), String::new())).unwrap();
+        app.recent_metadata.poll(app.recent_cache.as_mut());
+        assert_eq!(app.ensure_recent_cache()[0].size_txt, "共享盘");
+    }
 
     /// QA-03.1：LOCALAPPDATA 由守卫指向本次运行专用目录，测试结束自动恢复原值。
     #[test]

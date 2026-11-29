@@ -118,8 +118,8 @@ fn pdf_export_writes_every_page() {
     let wb = sheetcore::xlsx::load(&fixture()).expect("加载打印夹具");
     let font = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../assets/fonts/subset/NotoSansSC-Regular.subset.ttf");
-    let out = std::env::temp_dir().join("sc_c16_print.pdf");
-    let _ = std::fs::remove_file(&out);
+    let scratch = tempfile::tempdir().expect("打印测试目录");
+    let out = scratch.path().join("pages.pdf");
     let n = print::export_pdf(&wb, 0, &out, &font).expect("导出 PDF");
     assert!(n >= 2);
     let bytes = std::fs::read(&out).expect("读回 PDF");

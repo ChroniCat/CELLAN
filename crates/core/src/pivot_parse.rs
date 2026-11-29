@@ -103,7 +103,7 @@ fn parse_cell_a1(s: &str) -> Option<(u32, u32)> {
         return None;
     }
     let row: u32 = s[i..].parse().ok()?;
-    if row == 0 {
+    if row == 0 || row > crate::sync::MAX_ROWS || col > crate::sync::MAX_COLS {
         return None;
     }
     Some((row - 1, col - 1))
@@ -883,6 +883,13 @@ mod tests {
         compute_table, write_table_styled, PivotStyleTheme, PivotTableModel,
     };
     use crate::pivot_multi::{AxisField, FilterField, PivotLayout, PivotSpec2, ShowAs, ValueField};
+
+    #[test]
+    fn pivot_source_and_location_must_fit_the_excel_grid() {
+        assert!(super::parse_a1_range("A1:XFD1048576").is_some());
+        assert!(super::parse_a1_range("A1:XFE1048576").is_none());
+        assert!(super::parse_a1_range("A1:XFD1048577").is_none());
+    }
 
     #[test]
     fn cross_sheet_pivot_saves_to_ooxml_and_reloads_as_live_model() {

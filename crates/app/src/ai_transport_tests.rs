@@ -27,6 +27,7 @@ fn client_with_unframed_text(allow_unframed_text: bool) -> Client {
         host: "127.0.0.1".into(),
         port: listener.local_addr().unwrap().port(),
         base_path: "/v1/chat/completions".into(),
+        pin_private_dns: false,
     };
     let (tx, events) = mpsc::channel();
     let (send_result, result) = mpsc::channel();
@@ -52,6 +53,10 @@ fn client_with_unframed_text(allow_unframed_text: bool) -> Client {
 }
 
 fn accept_request(listener: &TcpListener) -> TcpStream {
+    accept_request_with_headers(listener).0
+}
+
+fn accept_request_with_headers(listener: &TcpListener) -> (TcpStream, Vec<String>) {
     listener.set_nonblocking(true).unwrap();
     let start = Instant::now();
     let (stream, _) = loop {
@@ -71,19 +76,92 @@ fn accept_request(listener: &TcpListener) -> TcpStream {
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
     assert!(line.starts_with("POST /v1/chat/completions "));
+    let mut headers = Vec::new();
     loop {
         line.clear();
         assert_ne!(reader.read_line(&mut line).unwrap(), 0);
         if line == "\r\n" {
             break;
         }
+        headers.push(line.trim().to_owned());
     }
     let mut body = [0; 2];
     reader.read_exact(&mut body).unwrap();
     assert_eq!(&body, b"{}");
     let stream = reader.into_inner();
     stream.set_read_timeout(Some(DEADLINE)).unwrap();
-    stream
+    (stream, headers)
+}
+
+#[test]
+fn ai_private_dns_requires_exact_consent_and_exclusively_private_answers() {
+    use std::net::IpAddr;
+    let mut cfg = super::super::AiConfig::default();
+    cfg.api_key.clear();
+    cfg.base_url = "http://ollama.intra:11434/v1".into();
+    assert!(cfg.endpoint().is_err());
+    cfg.trusted_lan_endpoint = cfg.base_url.clone();
+    assert!(cfg.endpoint().unwrap().pin_private_dns);
+    cfg.base_url = "http://ollama.intra:11435/v1".into();
+    assert!(cfg.endpoint().is_err());
+    let v4: IpAddr = "10.1.2.3".parse().unwrap();
+    let v6: IpAddr = "fd00::1".parse().unwrap();
+    assert_eq!(private_dns_target([v4, v6].into_iter()).unwrap(), v4);
+    assert!(private_dns_target(std::iter::empty()).is_err());
+    for answer in [
+        "198.51.100.2",
+        "::1",
+        "127.0.0.1",
+        "169.254.1.1",
+        "::ffff:10.1.2.3",
+    ] {
+        assert!(private_dns_target([v4, answer.parse().unwrap()].into_iter()).is_err());
+    }
+}
+
+#[test]
+fn ai_pinned_transport_preserves_the_dns_host_and_refuses_redirects() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let redirect = TcpListener::bind("127.0.0.1:0").unwrap();
+    redirect.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let ep =
+        super::super::parse_endpoint(&format!("http://model.example.invalid:{port}/v1")).unwrap();
+    // Exercise the exact HTTP transport after DNS validation, using only loopback sockets.
+    let job = thread::spawn(move || {
+        platform::post(
+            &ep,
+            Some("127.0.0.1".parse().unwrap()),
+            "",
+            b"{}",
+            &RequestCancel::default(),
+            &mpsc::channel().0,
+            None,
+            "direct",
+            &mut Attempt::new(),
+            false,
+        )
+    });
+    let (mut socket, headers) = accept_request_with_headers(&listener);
+    let hosts: Vec<_> = headers
+        .iter()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .map(|(_, v)| v.trim())
+        .collect();
+    assert_eq!(hosts, vec![format!("model.example.invalid:{port}")]);
+    assert!(
+        !headers
+            .iter()
+            .any(|h| h.to_ascii_lowercase().starts_with("authorization:"))
+    );
+    write!(socket,"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{}/receive\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        redirect.local_addr().unwrap()).unwrap();
+    assert!(job.join().unwrap().unwrap_err().contains("307"));
+    assert_eq!(
+        redirect.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 fn chunk(stream: &mut TcpStream, data: &[u8]) {

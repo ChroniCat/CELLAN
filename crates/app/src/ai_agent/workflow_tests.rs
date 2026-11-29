@@ -45,6 +45,9 @@ impl Conversation {
                 Err(error) => panic!("{error}"),
             }
             self.app.poll_ai(&self.ctx);
+            if self.app.ai.confirmation_label.is_some() {
+                self.app.answer_ai_confirmation(true, &self.ctx);
+            }
             assert!(Instant::now() < deadline, "{}", self.app.ai.status_hint);
             std::thread::sleep(Duration::from_millis(5));
         };
@@ -61,6 +64,10 @@ impl Conversation {
             assert!(reader.read_line(&mut line).unwrap() > 0);
             if line == "\r\n" {
                 break;
+            }
+            if !self.app.ai.cfg.has_api_key() {
+                assert!(!line.to_ascii_lowercase().starts_with("authorization:"),
+                    "免密钥服务不应收到 Authorization 请求头");
             }
             if let Some((key, value)) = line.split_once(':')
                 && key.eq_ignore_ascii_case("content-length")
@@ -84,6 +91,496 @@ fn respond(mut stream: TcpStream, event: JsonValue) {
 fn tool_event(name: &str, args: JsonValue) -> JsonValue {
     json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_unit","type":"function",
         "function":{"name":name,"arguments":args.to_string()}}]},"finish_reason":"tool_calls"}]})
+}
+
+#[test]
+fn ai_keyless_local_model_profiles_all_rows_after_sample() {
+    let mut chat = Conversation::new();
+    chat.app.ai.cfg.api_key.clear();
+    let sh = chat.app.wb.sheet_mut(0);
+    for (row, number) in [(1, 10.), (2, -1.), (4_001, 90.)] {
+        sh.set(
+            row,
+            0,
+            Cell {
+                value: Value::Number(number),
+                formula: None,
+            },
+        );
+    }
+    sh.set(
+        0,
+        0,
+        Cell {
+            value: Value::Text("金额".into()),
+            formula: None,
+        },
+    );
+    chat.app.start_ai_prompt("对金额做列统计".into());
+    let (first, body) = chat.request();
+    assert!(
+        body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["function"]["name"] == "profile_columns")
+    );
+    respond(
+        first,
+        tool_event(
+            "profile_columns",
+            json!({"range":"A1:A4002","header":true,"mode":"sample"}),
+        ),
+    );
+    let (second, sampled) = chat.request();
+    let observation = |body: &JsonValue| {
+        serde_json::from_str::<JsonValue>(
+            body["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let sample = observation(&sampled);
+    assert_eq!(sample["truncated"], true);
+    assert_eq!(sample["scanned_rows"], 4_000);
+    assert_eq!(sample["columns"][0]["sum"], 9.0);
+    respond(
+        second,
+        tool_event(
+            "profile_columns",
+            json!({"range":"A1:A4002","header":true,"mode":"exact"}),
+        ),
+    );
+    let (third, exact) = chat.request();
+    let stats = observation(&exact);
+    assert_eq!(stats["truncated"], false);
+    assert_eq!(stats["columns"][0]["sum"], 99.0);
+    assert_eq!(stats["columns"][0]["mean"], 33.0);
+    assert_eq!(stats["columns"][0]["blank"], 3998);
+    respond(third, json!({"choices":[{"delta":{"content":"99"}}]}));
+    chat.poll_until(|app| !app.ai.busy);
+}
+
+#[test]
+fn ai_workbook_tools_run_through_approved_model_calls_and_undo() {
+    let mut chat = Conversation::new();
+    let sh = chat.app.wb.sheet_mut(0);
+    for (row, name, amount) in [
+        (0, "部门", Value::Text("金额".into())),
+        (1, "甲", Value::Number(18.)),
+        (2, "乙", Value::Number(24.)),
+    ] {
+        sh.set(
+            row,
+            0,
+            Cell {
+                value: Value::Text(name.into()),
+                formula: None,
+            },
+        );
+        sh.set(
+            row,
+            1,
+            Cell {
+                value: amount,
+                formula: None,
+            },
+        );
+    }
+    for (tool, args) in [
+        (
+            "manage_chart",
+            json!({"range":"A1:B3","operation":"create","kind":"column","title":"按部门"}),
+        ),
+        (
+            "manage_pivot",
+            json!({"range":"A1:B3","operation":"create","group_column":1,"value_column":2,"destination":"F1"}),
+        ),
+        (
+            "set_filter",
+            json!({"range":"A1:B3","operation":"values","column":"A","values":["甲"]}),
+        ),
+        (
+            "set_conditional_format",
+            json!({"range":"B2:B3","operation":"data_bar","high_color":"#88AB00"}),
+        ),
+        (
+            "set_validation",
+            json!({"range":"D2:D3","kind":"list","items":["甲","乙"]}),
+        ),
+        (
+            "edit_structure",
+            json!({"range":"B2","operation":"insert_rows"}),
+        ),
+    ] {
+        chat.app.start_ai_prompt(format!("执行 {tool}"));
+        let (first, body) = chat.request();
+        assert!(
+            body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["function"]["name"] == tool)
+        );
+        respond(first, tool_event(tool, args));
+        chat.poll_until(|app| app.ai.confirmation_label.is_some());
+        let diff = chat.app.ai.pending_preview.as_ref().unwrap();
+        assert!(!diff.rects.is_empty() && !diff.cells.is_empty(), "{tool}");
+        chat.app.answer_ai_confirmation(true, &chat.ctx);
+        let (second, body) = chat.request();
+        let msg = body["messages"].as_array().unwrap().last().unwrap();
+        let result: JsonValue = serde_json::from_str(msg["content"].as_str().unwrap()).unwrap();
+        assert_eq!(result["ok"], true, "{tool} failed: {result}");
+        respond(second, json!({"choices":[{"delta":{"content":"已执行"}}]}));
+        chat.poll_until(|app| !app.ai.busy);
+        assert!(
+            !chat.app.ai.messages.last().unwrap().undo_ids.is_empty(),
+            "{tool}"
+        );
+        chat.app.undo_last_ai_change();
+        assert_eq!(chat.app.wb.sheet(0).value(1, 0), Value::Text("甲".into()));
+    }
+}
+
+#[test]
+fn ai_profile_source_changes_block_dependent_writes() {
+    let mut chat = Conversation::new();
+    chat.app.wb.sheet_mut(0).set(
+        0,
+        0,
+        Cell {
+            value: Value::Number(1.),
+            formula: None,
+        },
+    );
+    chat.app.start_ai_prompt("先读取 A 列".into());
+    let (first, _) = chat.request();
+    respond(
+        first,
+        tool_event(
+            "profile_columns",
+            json!({"range":"A1:A4002","mode":"exact"}),
+        ),
+    );
+    let (second, _) = chat.request();
+    chat.app.wb.sheet_mut(0).set(
+        2,
+        0,
+        Cell {
+            value: Value::Number(7.),
+            formula: None,
+        },
+    );
+    chat.app.doc_gen += 1;
+    respond(
+        second,
+        tool_event("set_cells", json!({"edits":[{"cell":"B1","value":5}]})),
+    );
+    chat.poll_until(|app| !app.ai.busy);
+    assert_eq!(chat.app.wb.sheet(0).value(0, 1), Value::Empty);
+    assert!(
+        chat.app
+            .ai
+            .messages
+            .last()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("列统计来源")
+    );
+}
+
+#[test]
+fn ai_prepared_pivot_rechecks_distant_source_and_live_protection() {
+    for lock_after_preview in [false, true] {
+        let mut chat = Conversation::new();
+        let sh = chat.app.wb.sheet_mut(0);
+        for (r, dimension, amount) in [
+            (0, "部门", Value::Text("金额".into())),
+            (1, "采购", Value::Number(11.0)),
+            (5000, "采购", Value::Number(24.0)),
+        ] {
+            sh.set(
+                r,
+                0,
+                Cell {
+                    value: Value::Text(dimension.into()),
+                    formula: None,
+                },
+            );
+            sh.set(
+                r,
+                1,
+                Cell {
+                    value: amount,
+                    formula: None,
+                },
+            );
+        }
+        chat.app.start_ai_prompt("按部门汇总".into());
+        let (first, _) = chat.request();
+        respond(
+            first,
+            tool_event(
+                "manage_pivot",
+                json!({
+                    "range":"A1:B5001","operation":"create","value_column":2,"group_column":1,"destination":"F1"
+                }),
+            ),
+        );
+        chat.poll_until(|app| app.ai.confirmation_label.is_some());
+        assert!(chat.app.wb.pivots.is_empty());
+        if lock_after_preview {
+            chat.app.wb.sheet_mut(0).protection = Some(sheetcore::protection::SheetProtection {
+                sheet: true,
+                ..Default::default()
+            });
+        } else {
+            chat.app.wb.sheet_mut(0).set(
+                5000,
+                1,
+                Cell {
+                    value: Value::Number(71.0),
+                    formula: None,
+                },
+            );
+            chat.app.doc_gen += 1;
+        }
+        chat.app.answer_ai_confirmation(true, &chat.ctx);
+        if lock_after_preview {
+            let (second, body) = chat.request();
+            let tool_message = body["messages"].as_array().unwrap().last().unwrap();
+            let result: JsonValue =
+                serde_json::from_str(tool_message["content"].as_str().unwrap()).unwrap();
+            assert_eq!(result["ok"], false);
+            respond(second, json!({"choices":[{"delta":{"content":"未修改"}}]}));
+        }
+        chat.poll_until(|app| !app.ai.busy);
+        assert!(chat.app.wb.pivots.is_empty());
+        assert!(chat.app.ai.messages.last().unwrap().undo_ids.is_empty());
+    }
+}
+
+#[test]
+fn ai_manual_refresh_uses_existing_pivot_and_calculated_source_values() {
+    let mut chat = Conversation::new();
+    let sh = chat.app.wb.sheet_mut(0);
+    for (r, category, number) in [
+        (0, "部门", Value::Text("金额".into())),
+        (1, "采购", Value::Number(11.0)),
+    ] {
+        sh.set(
+            r,
+            0,
+            Cell {
+                value: Value::Text(category.into()),
+                formula: None,
+            },
+        );
+        sh.set(
+            r,
+            1,
+            Cell {
+                value: number,
+                formula: None,
+            },
+        );
+    }
+    let sheet = chat.app.wb.sheet(0).name.clone();
+    let args = json!({"sheet":sheet,"range":"A1:B2","operation":"create","group_column":1,"value_column":2,"destination":"F1"});
+    let (_, initial) = chat.app.ai_workbook_command("manage_pivot", &args);
+    assert_eq!(initial["ok"], true);
+    let (_, chart) = chat.app.ai_workbook_command(
+        "manage_chart",
+        &json!({
+            "sheet":sheet,"range":"A1:B2","operation":"create","kind":"line","title":"采购金额"
+        }),
+    );
+    assert_eq!(chart["ok"], true);
+    chat.app.manual_calc = true;
+    chat.app.wb.calc_manual = true;
+    chat.app.wb.calc_pending = true;
+    chat.app.wb.sheet_mut(0).set(
+        1,
+        1,
+        Cell {
+            value: Value::Number(0.),
+            formula: Some("18+19".into()),
+        },
+    );
+    chat.app.doc_gen += 1;
+    chat.app.start_ai_prompt("刷新已有透视表".into());
+    let (first, _) = chat.request();
+    respond(
+        first,
+        tool_event(
+            "manage_pivot",
+            json!({"sheet":sheet,"operation":"refresh","range":"F1"}),
+        ),
+    );
+    chat.poll_until(|app| app.ai.confirmation_label.is_some());
+    assert!(
+        chat.app
+            .ai
+            .pending_preview
+            .as_ref()
+            .unwrap()
+            .cells
+            .iter()
+            .any(|(_, _, _, v)| v.contains("37"))
+    );
+    chat.app.answer_ai_confirmation(true, &chat.ctx);
+    let (second, body) = chat.request();
+    let result: JsonValue = serde_json::from_str(
+        body["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    respond(second, json!({"choices":[{"delta":{"content":"已刷新"}}]}));
+    chat.poll_until(|app| !app.ai.busy);
+    let rect = chat.app.wb.pivots[0].rect;
+    assert!(
+        chat.app
+            .wb
+            .sheet(0)
+            .iter_rect(rect)
+            .any(|(_, c)| c.value == Value::Number(37.0))
+    );
+    chat.app.wb.calc_pending = true;
+    chat.app.start_ai_prompt("重命名已有图表".into());
+    let (first, _) = chat.request();
+    respond(
+        first,
+        tool_event(
+            "manage_chart",
+            json!({
+                "sheet":sheet,"operation":"update","range":"A1","target":"采购金额","title":"本期采购"
+            }),
+        ),
+    );
+    chat.poll_until(|app| app.ai.confirmation_label.is_some());
+    assert_eq!(chat.app.wb.sheet(0).charts[0].title, "采购金额");
+    chat.app.answer_ai_confirmation(true, &chat.ctx);
+    let (second, _) = chat.request();
+    assert_eq!(chat.app.wb.sheet(0).charts[0].title, "本期采购");
+    respond(
+        second,
+        json!({"choices":[{"delta":{"content":"已重命名"}}]}),
+    );
+    chat.poll_until(|app| !app.ai.busy);
+}
+
+#[test]
+fn ai_private_endpoint_requires_exact_opt_in_and_legacy_keys_migrate() {
+    let env = crate::test_env::TestEnv::new("ai_private_endpoint");
+    let path = env.path("ai.ini");
+    std::fs::write(&path, "api_key=local-legacy-secret\nmodel=test\n").unwrap();
+    let mut cfg = AiConfig::load_from(&path);
+    assert_eq!(cfg.api_key, "local-legacy-secret");
+    let disk = std::fs::read_to_string(path).unwrap();
+    assert!(!disk.contains("local-legacy-secret"));
+    assert!(disk.contains("api_key=dpapi:"));
+    cfg.api_key.clear();
+    cfg.base_url = "http://192.168.1.16:8000/v1".into();
+    assert!(cfg.endpoint().is_err());
+    cfg.trusted_lan_endpoint = cfg.base_url.clone();
+    assert!(cfg.endpoint().is_ok());
+    cfg.api_key = "remote-credential".into();
+    assert!(cfg.endpoint().is_err());
+    cfg.api_key.clear();
+    cfg.base_url = "http://192.168.1.17:8000/v1".into();
+    assert!(cfg.endpoint().is_err());
+    cfg.base_url = "http://203.0.113.1/v1".into();
+    cfg.trusted_lan_endpoint = cfg.base_url.clone();
+    assert!(cfg.endpoint().is_err());
+    cfg.base_url = "http://[::1]:11434/v1".into();
+    assert!(cfg.endpoint().is_ok());
+}
+
+#[test]
+fn ai_diff_matches_sort_key_and_relative_fill_results() {
+    let mut chat = Conversation::new();
+    let sh = chat.app.wb.sheet_mut(0);
+    for (r, c, v) in [(0, 0, 1.), (1, 0, 2.), (0, 1, 11.), (1, 1, 6.)] {
+        sh.set(
+            r,
+            c,
+            Cell {
+                value: Value::Number(v),
+                formula: None,
+            },
+        );
+    }
+    let mut sort = ToolCallSpec {
+        name: "data_operation".into(),
+        arguments: json!({"range":"A1:B2","key_column":"B","op":"sort_asc"}),
+    };
+    chat.app.stage_ai_confirmation(&mut sort).unwrap().unwrap();
+    let diff = chat.app.build_ai_pending_preview(&sort).unwrap();
+    assert!(diff.cells.contains(&(0, 0, "1".into(), "2".into())));
+    assert!(diff.cells.contains(&(0, 1, "11".into(), "6".into())));
+    let _ = chat.app.execute_ai_tool(&sort, &chat.ctx);
+    for (r, c, _, new) in diff.cells {
+        assert_eq!(chat.app.wb.sheet(0).value(r, c).display(), new);
+    }
+    sort.arguments["key_column"] = json!("C");
+    assert!(chat.app.stage_ai_confirmation(&mut sort).is_err());
+    let fill = ToolCallSpec {
+        name: "fill_formula_range".into(),
+        arguments: json!({"range":"A1:A3","top_left_formula":"=$B1+1"}),
+    };
+    let diff = chat.app.build_ai_pending_preview(&fill).unwrap();
+    assert!(diff.cells.contains(&(2, 0, String::new(), "=$B3+1".into())));
+    let _ = chat.app.execute_ai_tool(&fill, &chat.ctx);
+    for (r, c, _, new) in diff.cells {
+        assert_eq!(
+            format!("={}", chat.app.wb.sheet(0).formula_of(r, c).unwrap()),
+            new
+        );
+    }
+}
+
+#[test]
+fn ai_preview_pins_the_blank_target_and_shows_typed_value_and_final_style() {
+    let mut chat = Conversation::new();
+    chat.app.add_sheet();
+    chat.app.sheet_idx = 0;
+    let sheet = chat.app.wb.sheet(0).name.clone();
+    let mut blank = ToolCallSpec {
+        name: "set_cells".into(),
+        arguments: json!({"edits":[{"cell":"B2","value":"1","font_hex":"#ABCDEF"},{"cell":"B2","font_hex":null}]}),
+    };
+    chat.app.stage_ai_confirmation(&mut blank).unwrap().unwrap();
+    assert_eq!(blank.arguments["sheet"], sheet);
+    chat.app.sheet_idx = 1;
+    let preview = chat.app.build_ai_pending_preview(&blank).unwrap();
+    assert_eq!(preview.sheet_idx, 0);
+    assert!(preview.cells[0].3.starts_with("'1"));
+    assert!(preview.cells[0].3.contains("[171, 205, 239]"));
+    let _ = chat.app.execute_ai_tool(&blank, &chat.ctx);
+    let first = chat.app.wb.sheet(0);
+    assert_eq!(first.value(1, 1), Value::Text("1".into()));
+    assert_eq!(
+        chat.app.wb.styles.get(first.style_of(1, 1)).color,
+        [171, 205, 239]
+    );
+    assert_eq!(chat.app.wb.sheet(1).value(1, 1), Value::Empty);
+    let mut numeric = ToolCallSpec {
+        name: "set_cells".into(),
+        arguments: json!({"sheet":sheet,"edits":[{"cell":"B2","value":1,"font_hex":"#abcdef"}]}),
+    };
+    chat.app
+        .stage_ai_confirmation(&mut numeric)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        chat.app.build_ai_pending_preview(&numeric).unwrap().cells,
+        vec![(1, 1, "'1".into(), "1".into())]
+    );
 }
 
 #[test]
@@ -113,6 +610,10 @@ fn ai_retry_retains_tool_results_and_undo_ids() {
         first,
         tool_event("set_cells", json!({"edits":[{"cell":"A1","value":17}]})),
     );
+    chat.poll_until(|app|app.ai.confirmation_label.is_some());
+    assert_eq!(chat.app.wb.sheet(0).value(0,0),Value::Empty);
+    assert!(chat.app.ai.pending_preview.as_ref().unwrap().cells.contains(&(0,0,String::new(),"17".into())));
+    chat.app.answer_ai_confirmation(true,&chat.ctx);
     let (second, before_retry) = chat.request();
     assert_eq!(chat.app.wb.sheet(0).value(0, 0), Value::Number(17.0));
     let ids = chat.app.ai.messages.last().unwrap().undo_ids.clone();
@@ -179,6 +680,8 @@ fn ai_write_samples_follow_the_written_sheet_after_reordering() {
     respond(first, tool_event("fill_formula_range", json!({
         "sheet": target, "range":"A1", "top_left_formula":"=SEQUENCE(2)"
     })));
+    chat.poll_until(|app| app.ai.confirmation_label.is_some());
+    chat.app.answer_ai_confirmation(true, &chat.ctx);
     chat.poll_until(|app| app.ai.status_hint.starts_with("正在核对表格计算结果"));
 
     chat.app.move_sheet(0, 1);

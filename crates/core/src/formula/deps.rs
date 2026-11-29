@@ -957,12 +957,57 @@ impl Deps {
     }
 
     pub fn requires_full_recalc(&self) -> bool {
+        !self.computed_baseline && self.has_uncertain_anchors()
+    }
+
+    pub(super) fn has_uncertain_anchors(&self) -> bool {
         !self.runtime_refs.is_empty() || !self.untracked_spill_errors.is_empty()
+    }
+
+    pub(super) fn conservatively_tracks_spill(&self, key: CellKey) -> bool {
+        self.untracked_spill_errors.contains(&key)
+    }
+
+    fn possible_obstructions(&self, edits: &[CellKey]) -> Vec<CellKey> {
+        if self.untracked_spill_errors.is_empty() {
+            return Vec::new();
+        }
+        // Spill tails extend down and right. The per-sheet maxima can include
+        // additional anchors but never drop a possible owner of an edited cell.
+        let mut extent = std::collections::HashMap::<usize, (u32, u32)>::new();
+        for &(sheet, row, col) in edits {
+            let edge = extent.entry(sheet).or_default();
+            edge.0 = edge.0.max(row);
+            edge.1 = edge.1.max(col);
+        }
+        self.untracked_spill_errors
+            .iter()
+            .copied()
+            .filter(|&(s, r, c)| {
+                extent
+                    .get(&s)
+                    .is_some_and(|&(er, ec)| er >= r && ec >= c && (er, ec) != (r, c))
+            })
+            .collect()
     }
 
     #[inline]
     pub fn tracks_spill(&self, key: CellKey) -> bool {
         self.spill_watches.contains_key(&key)
+    }
+
+    pub(super) fn covers_spill(&self, key: CellKey, rows: u32, cols: u32) -> bool {
+        rows == 1 && cols == 1
+            || self.spill_watches.get(&key).is_some_and(|(_, rect)| {
+                rect.r2 >= key.1.saturating_add(rows - 1)
+                    && u32::from(rect.c2) >= key.2.saturating_add(cols - 1)
+            })
+    }
+
+    pub(super) fn spill_watch_contains(&self, key: CellKey, r: u32, c: u32) -> bool {
+        self.spill_watches
+            .get(&key)
+            .is_some_and(|(_, rect)| r <= rect.r2 && c <= u32::from(rect.c2))
     }
 
     #[inline]
@@ -1075,6 +1120,9 @@ impl Deps {
         };
         let mut out = Vec::new();
         // 1) Check unique watched target rects in O(unique_rects).
+        // Deep/cyclic names can perform reads beyond the collector's finite
+        // index, even when the same formula recorded an OFFSET rectangle.
+        out.extend(self.runtime_refs.iter().copied());
         for (cr, cells) in &watches.by_rect {
             if rect_hits_sorted_targets(
                 cr.sheet as usize,
@@ -1107,7 +1155,7 @@ impl Deps {
     /// Recalculate visibility-aware formulas that could read the filtered sheet, plus
     /// volatile formulas. Unresolved references require the full calculation path.
     pub fn visibility_seeds(&self, sheet: usize) -> Option<Vec<CellKey>> {
-        if self.requires_full_recalc() {
+        if self.has_uncertain_anchors() {
             return None;
         }
         let mut seeds: HashSet<CellKey> = self
@@ -2067,7 +2115,9 @@ impl Deps {
     /// exist or only `TODAY()` formulas exist whose cached values already match today's date!
     pub fn build_with_cached_baseline(wb: &crate::Workbook, trust_cached_values: bool) -> Self {
         let mut graph = Self::build(wb);
-        if trust_cached_values && !wb.calc_manual && !wb.calc_pending {
+        // Values from a file do not certify hidden name dependencies or a
+        // blocked range whose extent could not be recovered from the package.
+        if trust_cached_values && !wb.calc_manual && !wb.calc_pending && !graph.has_uncertain_anchors() {
             let today_valid = if graph.volatile.is_empty() && graph.volatile_refs.is_empty() {
                 true
             } else if graph.volatile_refs.is_empty()
@@ -2360,7 +2410,7 @@ impl Deps {
     /// without forcing a full-sheet recalculation.
     pub fn supports_structural(&self, wb: &crate::Workbook) -> bool {
         self.computed_baseline
-            && !self.requires_full_recalc()
+            && !self.has_uncertain_anchors()
             && !wb.calc_iterate
             && wb.sheets.iter().all(|s| s.arrays.is_empty())
     }
@@ -2798,7 +2848,7 @@ impl Deps {
     }
 
     pub fn closure(&self, seeds: &[CellKey]) -> HashSet<CellKey> {
-        self.collect(seeds, false, usize::MAX, None, None).unwrap()
+        self.collect(seeds, false, usize::MAX, None, None, false).unwrap()
     }
 
     pub(super) fn closure_excluding_watches(
@@ -2811,11 +2861,22 @@ impl Deps {
             .filter_map(|k| self.spill_watches.get(k).map(|(wid, _)| *wid))
             .collect();
         let ex_opt = (!excluded.is_empty()).then_some(&excluded);
-        self.collect(seeds, false, usize::MAX, None, ex_opt).unwrap()
+        let blocked: Vec<_> = self
+            .possible_obstructions(seeds)
+            .into_iter()
+            .filter(|k| !anchors.contains(k))
+            .collect();
+        let mut sources = seeds.to_vec();
+        sources.extend(blocked.iter().copied());
+        let mut downstream = self
+            .collect(&sources, false, usize::MAX, None, ex_opt, true)
+            .unwrap();
+        downstream.extend(blocked);
+        downstream
     }
 
     pub fn edit_closure(&self, seeds: &[CellKey]) -> HashSet<CellKey> {
-        self.collect(seeds, true, usize::MAX, None, None).unwrap()
+        self.collect(seeds, true, usize::MAX, None, None, true).unwrap()
     }
 
     pub fn edit_closure_limited(
@@ -2823,7 +2884,7 @@ impl Deps {
         seeds: &[CellKey],
         limit: usize,
     ) -> Option<HashSet<CellKey>> {
-        self.collect(seeds, true, limit, None, None)
+        self.collect(seeds, true, limit, None, None, true)
     }
 
     #[allow(dead_code)]
@@ -2832,7 +2893,7 @@ impl Deps {
         seeds: &[CellKey],
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Option<HashSet<CellKey>> {
-        self.collect(seeds, true, usize::MAX, cancel, None)
+        self.collect(seeds, true, usize::MAX, cancel, None, true)
     }
 
     pub(super) fn edit_closure_vec_cancelable(
@@ -2843,7 +2904,7 @@ impl Deps {
         if self.slots.len() >= 512 {
             self.collect_vec_unbounded(seeds, true, cancel)
         } else {
-            let set = self.collect(seeds, true, usize::MAX, cancel, None)?;
+            let set = self.collect(seeds, true, usize::MAX, cancel, None, true)?;
             Some(set.into_iter().collect())
         }
     }
@@ -2913,7 +2974,7 @@ impl Deps {
         let mut dirty_vec: Vec<CellKey> = Vec::new();
         let mut frontier: Vec<CellKey> = seeds.to_vec();
         if edit && !seeds.is_empty() {
-            for &vkey in self.volatile.iter() {
+            for vkey in self.volatile.iter().copied().chain(self.possible_obstructions(seeds)) {
                 if self.is_unchanged_today(skip_today, vkey) {
                     continue;
                 }
@@ -3060,6 +3121,7 @@ impl Deps {
         limit: usize,
         cancel: Option<&std::sync::atomic::AtomicBool>,
         skip_first_wave_ids: Option<&FxHashSet<u32>>,
+        propagate_dynamic: bool,
     ) -> Option<HashSet<CellKey>> {
         let mut dirty = HashSet::new();
         let mut frontier: Vec<CellKey> = seeds.to_vec();
@@ -3068,10 +3130,12 @@ impl Deps {
                 return None;
             }
             dirty.extend(self.volatile.iter().copied());
-            frontier.extend(self.volatile.iter().copied());
+            dirty.extend(self.possible_obstructions(seeds));
+            if dirty.len() > limit { return None }
+            frontier.extend(dirty.iter().copied());
         }
         let mut triggered_areas: FxHashSet<u32> = FxHashSet::default();
-        let has_dyn = edit && !seeds.is_empty() && (!self.volatile_refs.is_empty() || !self.runtime_refs.is_empty());
+        let has_dyn = propagate_dynamic && !seeds.is_empty() && (!self.volatile_refs.is_empty() || !self.runtime_refs.is_empty());
         let mut next = Vec::new();
         let mut first_wave = true;
         let mut cached_sc: Option<(u32, u32)> = None;

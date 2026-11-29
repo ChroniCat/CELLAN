@@ -231,16 +231,7 @@ impl SheetApp {
         edit: PivotUndoEdit,
     ) -> u64 {
         let label = label.into();
-        let inserted_sheet = edit.inserted_sheet.is_some();
-        let sheet = edit.target_sheet;
-        let effects = TxEffects {
-            invalidate_render_caches: true,
-            coord_changed: inserted_sheet,
-            structural: inserted_sheet,
-            touched_sheets: vec![sheet],
-            ..TxEffects::default()
-        };
-        let commit = TxCommit::from_pivot(label.clone(), focus, edit).with_effects(effects);
+        let commit = TxCommit::from_pivot(label.clone(), focus, edit);
         let effects = commit.effects.clone();
         let entry_id = self.undo.push_tx(commit);
         self.apply_tx_effects(&label, &effects);
@@ -476,7 +467,7 @@ mod tests {
         }
     }
 
-    /// Strip line/block comments and `#[cfg(test)]` items/blocks from Rust source
+    /// Strip line/block comments, `#[test]` functions and `#[cfg(test)]` items from Rust source
     /// so architectural guardrails inspect only production code.
     fn strip_comments_and_cfg_tests(src: &str) -> Vec<(usize, String)> {
         let mut cleaned: Vec<(usize, String)> = Vec::new();
@@ -547,7 +538,7 @@ mod tests {
                 }
                 continue;
             }
-            if trimmed.starts_with("#[cfg(test)]") {
+            if trimmed.starts_with("#[cfg(test)]") || trimmed.starts_with("#[test]") {
                 if trimmed.contains('{') {
                     let opens = trimmed.matches('{').count();
                     let closes = trimmed.matches('}').count();
@@ -581,6 +572,15 @@ mod tests {
     }
 
     #[test]
+    fn guardrail_skips_test_fixtures_but_checks_the_next_production_function() {
+        let lines = strip_comments_and_cfg_tests(
+            "#[test]\nfn fixture() {\nwb.names.push(test_name);\n}\nfn actual() {\nwb.names.push(real_name);\n}",
+        );
+        assert_eq!(lines.iter().filter(|(_,line)| line.contains("wb.names.push(")).count(), 1);
+        assert!(lines.iter().any(|(_,line)| line.contains("real_name")));
+    }
+
+    #[test]
     fn phase5_tx_architecture_guardrail_no_bypassed_undo_or_defined_names() {
         let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
@@ -598,7 +598,7 @@ mod tests {
             ".undo.push_pivot_edit(",
             ".undo.push_meta(",
         ];
-        let forbidden_main_names = ["wb.names.push(", "wb.names.remove("];
+        let forbidden_names = ["wb.names.push(", "wb.names.remove("];
         let mut violations = Vec::new();
 
         for path in files {
@@ -627,11 +627,11 @@ mod tests {
                     }
                 }
             }
-            if rel == "main.rs" {
+            if rel != "tx_exec.rs" && file_name != "tests.rs" {
                 for (line_no, line) in &prod_lines {
-                    for pat in forbidden_main_names {
+                    for pat in forbidden_names {
                         if line.contains(pat) {
-                            violations.push(format!("{rel}:{line_no}: forbidden direct `{pat}` in main.rs"));
+                            violations.push(format!("{rel}:{line_no}: direct defined-name mutation `{pat}`"));
                         }
                     }
                 }

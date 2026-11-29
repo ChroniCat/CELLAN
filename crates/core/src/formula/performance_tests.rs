@@ -17,6 +17,139 @@ fn number(wb: &mut Workbook, row: u32, col: u32, value: f64) {
 }
 
 #[test]
+fn uncertain_reference_and_its_cross_sheet_readers_use_the_calculated_baseline() {
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].name = "Inputs".into();
+    wb.sheets.push(crate::Sheet::new("Report"));
+    wb.sheets.push(crate::Sheet::new("Independent"));
+    for n in 0..36 {
+        let target = if n == 35 {
+            "Inputs!A1".into()
+        } else {
+            format!("BoundName_{}", n + 1)
+        };
+        wb.names.push((format!("BoundName_{n}"), None, target));
+    }
+    number(&mut wb, 0, 0, 2.0);
+    set_formula(
+        &mut wb.sheets[1],
+        0,
+        0,
+        "=IF(Inputs!A1<0,BoundName_0,Inputs!A1+1)",
+        FValue::Empty,
+    );
+    formula(&mut wb, 0, 2, "=Report!A1*2");
+    for r in 0..80 {
+        set_formula(&mut wb.sheets[2], r, 0, "=2+2", FValue::Empty);
+    }
+    recalc_all_force(&mut wb);
+    let graph = deps::Deps::build_after_recalc(&wb);
+    assert!(!graph.requires_full_recalc());
+    assert!(
+        deps::Deps::build(&wb).requires_full_recalc(),
+        "uncalculated dependency baseline stays conservative"
+    );
+    assert!(deps::Deps::build_with_cached_baseline(&wb, true).requires_full_recalc());
+    let unrelated = recalc_dirty(&mut wb, &graph, &[(2, 0, 1)]);
+    assert_eq!(
+        unrelated, 2,
+        "only the uncertain anchor and its reader need a conservative refresh"
+    );
+    number(&mut wb, 0, 0, 7.0);
+    let mut oracle = wb.clone();
+    recalc_all_force(&mut oracle);
+    let work = recalc_dirty(&mut wb, &graph, &[(0, 0, 0)]);
+    assert!(work >= 2 && work < 10, "evaluated {work} formulas");
+    assert_eq!(wb.sheets[1].value(0, 0), Value::Number(8.0));
+    assert_eq!(wb.sheets[0].value(0, 2), oracle.sheets[0].value(0, 2));
+}
+
+#[test]
+fn clearing_unknown_spill_obstruction_updates_dynamic_tail_readers_transitively() {
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].name = "Data".into();
+    wb.sheets.push(crate::Sheet::new("Report"));
+    wb.sheets.push(crate::Sheet::new("Independent"));
+    number(&mut wb, 0, 0, 3.0);
+    number(&mut wb, 1, 1, 99.0);
+    wb.sheets[0].set(
+        0,
+        4,
+        Cell {
+            value: Value::Text("A1".into()),
+            formula: None,
+        },
+    );
+    wb.sheets[0].set(
+        0,
+        5,
+        Cell {
+            value: Value::Text("B3".into()),
+            formula: None,
+        },
+    );
+    formula(&mut wb, 0, 1, "=SEQUENCE(INDIRECT(E1),1)");
+    formula(&mut wb, 0, 3, "=INDIRECT(F1)");
+    set_formula(&mut wb.sheets[1], 0, 0, "=Data!D1*5", FValue::Empty);
+    set_formula(&mut wb.sheets[1], 1, 0, "=SUM(Data!B1#)", FValue::Empty);
+    for r in 0..64 {
+        set_formula(&mut wb.sheets[2], r, 0, "=2+2", FValue::Empty);
+    }
+    recalc_all_force(&mut wb);
+    let graph = deps::Deps::build_after_recalc(&wb);
+    assert!(graph.conservatively_tracks_spill((0, 0, 1)));
+    assert!(!graph.requires_full_recalc());
+    recalc_dirty(&mut wb, &graph, &[(0, 0, 5)]);
+    wb.sheets[0].set(1, 1, Cell::default());
+    let mut oracle = wb.clone();
+    recalc_all_force(&mut oracle);
+    let work = recalc_dirty(&mut wb, &graph, &[(0, 1, 1)]);
+    assert!(work > 0 && work < 30, "evaluated {work} formulas");
+    assert_eq!(wb.sheets[0].spill_shapes, oracle.sheets[0].spill_shapes);
+    for (s, r, c) in [(0, 0, 1), (0, 2, 1), (0, 0, 3), (1, 0, 0), (1, 1, 0)] {
+        assert_eq!(
+            wb.sheets[s].value(r, c),
+            oracle.sheets[s].value(r, c),
+            "{s}:{r},{c}"
+        );
+    }
+    assert_eq!(wb.sheets[1].value(0, 0), Value::Number(15.0));
+}
+
+#[test]
+fn stale_spill_watch_finds_new_tail_and_its_later_unblock() {
+    let mut wb = Workbook::new_blank();
+    number(&mut wb, 0, 0, 2.0);
+    formula(&mut wb, 0, 1, "=SEQUENCE(A1,1)");
+    formula(&mut wb, 0, 2, "=SUM(B1#)");
+    wb.sheets.push(crate::Sheet::new("Independent"));
+    for r in 0..40 {
+        set_formula(&mut wb.sheets[1], r, 0, "=8+1", FValue::Empty);
+    }
+    recalc_all_force(&mut wb);
+    let graph = deps::Deps::build_after_recalc(&wb);
+    number(&mut wb, 0, 0, 5.0);
+    recalc_dirty(&mut wb, &graph, &[(0, 0, 0)]);
+    for value in [Value::Number(100.0), Value::Empty] {
+        wb.sheets[0].set(
+            3,
+            1,
+            Cell {
+                value,
+                formula: None,
+            },
+        );
+        let mut oracle = wb.clone();
+        recalc_all_force(&mut oracle);
+        let work = recalc_dirty(&mut wb, &graph, &[(0, 3, 1)]);
+        assert!(work > 0 && work < 16, "evaluated {work} formulas");
+        for (r, c) in [(0, 1), (3, 1), (4, 1), (0, 2)] {
+            assert_eq!(wb.sheets[0].value(r, c), oracle.sheets[0].value(r, c));
+        }
+    }
+}
+
+#[test]
 fn deep_forward_chain_preserves_lazy_reads_and_real_cycles() {
     let mut wb = Workbook::new_blank();
     for r in 0..3_000 {
@@ -482,11 +615,11 @@ fn clearing_a_spill_obstruction_recalculates_evaluated_and_loaded_anchors() {
             if cached {
                 InteractiveRecalc::Complete
             } else {
-                InteractiveRecalc::BackgroundFull
+                InteractiveRecalc::BackgroundDirty
             }
         );
         if !cached {
-            recalc_all_force(&mut wb);
+            assert_eq!(recalc_dirty(&mut wb, &deps, &[(0,1,0)]),1);
         }
         assert_eq!(wb.sheets[0].value(2, 0), Value::Number(3.0));
     }

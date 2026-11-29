@@ -1,0 +1,1684 @@
+//! Workbook data dialogs and their draft state.
+
+use crate::*;
+
+impl SheetApp {
+    /// UI-17.2：打开去重对话框（单格自动扩选当前区域 + 选列 + 实时预览）。
+    pub(crate) fn open_dedup_dialog(&mut self) {
+        let raw = self.sel_rect();
+        let expanded = if raw.0 == raw.2 && raw.1 == raw.3 {
+            let reg = sheetcore::sort_filter::current_region(
+                self.wb.sheet(self.sheet_idx),
+                raw.0,
+                raw.1,
+            );
+            if reg.2 > reg.0 || reg.3 > reg.1 {
+                self.sel = (reg.0, reg.1);
+                self.sel_end = (reg.2, reg.3);
+                reg
+            } else {
+                raw
+            }
+        } else {
+            raw
+        };
+        let rect = self
+            .clamp_rect_to_used(expanded)
+            .unwrap_or((expanded.0, expanded.1, expanded.0, expanded.3.min(expanded.1 + 255)));
+        let c2_clamped = rect.3.min(rect.1 + 511);
+        let rect = (rect.0, rect.1, rect.2, c2_clamped);
+        let header = sheetcore::sort_filter::has_header(
+            self.wb.sheet(self.sheet_idx),
+            rect.0,
+            rect.1,
+            rect.2,
+            rect.3,
+        );
+        let cols = vec![true; (rect.3 - rect.1 + 1) as usize];
+        self.dedup_dlg = Some(DedupDlg {
+            owner: (self.doc_uid, self.wb.sheet(self.sheet_idx).identity),
+            preview: None,
+            rect,
+            header,
+            cols,
+            cached_dup: None,
+        });
+    }
+
+    pub(crate) fn dedup_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.dedup_dlg.take() else { return };
+        let (_, c1, _, c2) = dlg.rect;
+        let chosen: Vec<u32> = (c1..=c2)
+            .filter(|c| dlg.cols.get((c - c1) as usize).copied().unwrap_or(true))
+            .collect();
+        let sheet = self.wb.sheet(self.sheet_idx);
+        if dlg.owner != (self.doc_uid, sheet.identity) { return; }
+        if let Some(preview) = &dlg.preview {
+            match preview.try_recv() {
+                Ok(result) => { dlg.cached_dup = Some(result); dlg.preview = None; }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => dlg.preview = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let config = (dlg.header, dlg.cols.clone(), self.doc_gen, sheet.cell_revision());
+        let mut dup = dlg.cached_dup.as_ref().filter(|(key, _)| key == &config).map(|(_, count)| *count);
+        if dup.is_none() && !chosen.is_empty() && dlg.preview.is_none() {
+            let rect = dlg.rect;
+            let header = dlg.header;
+            let area = u64::from(rect.2 - rect.0 + 1) * u64::from(rect.3 - rect.1 + 1);
+            if area > 100_000 {
+                let snapshot = sheet.search_snapshot();
+                let columns = chosen.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                let repaint = ctx.clone();
+                std::thread::spawn(move || {
+                    let count = sheetcore::data_tools::count_duplicates(&snapshot, rect, &columns, header);
+                    let _ = tx.send((config, count));
+                    repaint.request_repaint();
+                });
+                dlg.preview = Some(rx);
+            } else {
+                let count = sheetcore::data_tools::count_duplicates(sheet, rect, &chosen, header);
+                dlg.cached_dup = Some((config, count));
+                dup = Some(count);
+            }
+        }
+        let mut open = true;
+        let mut run = false;
+        ui_kit::window(ctx, "删除重复", 360.0)
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.checkbox(&mut dlg.header, "数据包含标题");
+                ui.separator();
+                ui.label("用于判断重复的列：");
+                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                    egui::Grid::new("dedup_cols").num_columns(2).show(ui, |ui| {
+                        for c in c1..=c2 {
+                            let i = (c - c1) as usize;
+                            let name = self
+                                .wb
+                                .sheet(self.sheet_idx)
+                                .get(dlg.rect.0, c)
+                                .map(|x| x.value.display())
+                                .unwrap_or_default();
+                            let label = if dlg.header && !name.is_empty() {
+                                format!("{} 列（{}）", col_label(c), name)
+                            } else {
+                                format!("{} 列", col_label(c))
+                            };
+                            let mut on = dlg.cols.get(i).copied().unwrap_or(true);
+                            ui.checkbox(&mut on, label);
+                            if i < dlg.cols.len() {
+                                dlg.cols[i] = on;
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+                ui.separator();
+                ui.label(if chosen.is_empty() {
+                    "至少要选一列".to_string()
+                } else {
+                    match dup {
+                        Some(0) => "没有重复行".to_string(),
+                        Some(count) => format!("预览：将删除 {count} 行重复"),
+                        None => "正在计算重复行数…".to_string(),
+                    }
+                });
+                ui.separator();
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                        open = false;
+                    }
+                    if ui
+                        .add_enabled(!chosen.is_empty(), egui::Button::new("执行"))
+                        .clicked()
+                    {
+                        run = true;
+                    }
+                });
+            });
+        if run {
+            let chosen_now: Vec<u32> = (c1..=c2)
+                .filter(|c| dlg.cols.get((c - c1) as usize).copied().unwrap_or(true))
+                .collect();
+            self.apply_dedup(dlg.rect, dlg.header, &chosen_now);
+        } else if open {
+            self.dedup_dlg = Some(dlg);
+        }
+    }
+
+    /// 预测工作表对话框
+    pub(crate) fn forecast_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.fc_dlg.clone() else { return };
+        let mut open = true;
+        let mut ok = false;
+        ui_kit::window(ctx, "ETS 预测工作表", 450.0)
+            .open(&mut open)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui_kit::field(ui, "数据区域", |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut d.range)
+                            .desired_width(290.0)
+                            .hint_text("A1:B13（时间列+数值列）或 A1:A13"),
+                    );
+                });
+                ui_kit::field(ui, "预测期数", |ui| {
+                    let mut v = d.periods as f64;
+                    if ui_kit::spin(ui, &mut v, 1.0, 120.0, 1.0, 70.0) {
+                        d.periods = v as u32;
+                    }
+                });
+                ui_kit::field(ui, "季节周期", |ui| {
+                    let mut sv = d.season_len as f64;
+                    if ui_kit::spin(ui, &mut sv, 0.0, 52.0, 1.0, 70.0) {
+                        d.season_len = sv as usize;
+                    }
+                    ui.label(egui::RichText::new("0 = 自动检测周期（如 4 季度 / 12 月）").size(11.0).weak());
+                });
+                ui_kit::field(ui, "置信区间", |ui| {
+                    let mut cv = d.confidence as f64;
+                    if ui_kit::spin(ui, &mut cv, 50.0, 99.0, 1.0, 70.0) {
+                        d.confidence = cv as u8;
+                    }
+                    ui.label("%");
+                });
+                ui.label(
+                    egui::RichText::new("采用 Holt-Winters 指数平滑（ETS）模型，自动估计水平/趋势/季节性并输出置信上下界与模型评估指标。")
+                        .size(11.0)
+                        .weak(),
+                );
+                if !d.msg.is_empty() {
+                    ui.label(
+                        egui::RichText::new(&d.msg)
+                            .size(11.0)
+                            .color(egui::Color32::from_rgb(192, 0, 0)),
+                    );
+                }
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                        open = false;
+                    }
+                    if ui_kit::primary_button(ui, "创建").clicked() {
+                        ok = true;
+                    }
+                });
+            });
+        if ok {
+            match self.forecast_run_opts(&d.range, d.periods.max(1), d.season_len, d.confidence) {
+                Ok(_) => self.fc_dlg = None,
+                Err(e) => {
+                    d.msg = e;
+                    self.fc_dlg = Some(d);
+                }
+            }
+        } else {
+            self.fc_dlg = if open { Some(d) } else { None };
+        }
+    }
+
+    /// 分类汇总对话框
+    pub(crate) fn subtotal_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.st_dlg.clone() else { return };
+        let mut open = true;
+        let mut ok = false;
+        ui_kit::window(ctx, "分类汇总", 450.0)
+            .open(&mut open)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui_kit::field(ui, "区域", |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut d.range)
+                            .desired_width(300.0)
+                            .hint_text("A1:C20（含表头）"),
+                    );
+                });
+                ui_kit::field(ui, "分组列", |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut d.key_col)
+                            .desired_width(80.0)
+                            .hint_text("A"),
+                    );
+                });
+                ui_kit::field(ui, "汇总方式", |ui| {
+                    egui::ComboBox::from_id_salt("sub_fn")
+                        .selected_text(d.funcs.label())
+                        .width(120.0)
+                        .show_ui(ui, |ui| {
+                            for f in [
+                                sheetcore::subtotal::SubFn::Sum,
+                                sheetcore::subtotal::SubFn::Average,
+                                sheetcore::subtotal::SubFn::Count,
+                                sheetcore::subtotal::SubFn::Max,
+                                sheetcore::subtotal::SubFn::Min,
+                            ] {
+                                if ui.selectable_label(d.funcs == f, f.label()).clicked() {
+                                    d.funcs = f;
+                                }
+                            }
+                        });
+                });
+                ui_kit::field(ui, "汇总列", |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut d.value_cols)
+                            .desired_width(160.0)
+                            .hint_text("B,C"),
+                    );
+                });
+                ui.checkbox(&mut d.replace_existing, "替换当前分类汇总（取消勾选以支持多级嵌套汇总）");
+                ui.checkbox(&mut d.page_break_between_groups, "每组数据分页（自动在组间插入打印分页符）");
+                ui.label(
+                    egui::RichText::new("同值必须相邻（先按分组列排序）；汇总标签写入分组列，明细自动分级")
+                        .size(11.0)
+                        .weak(),
+                );
+                if !d.msg.is_empty() {
+                    ui.label(
+                        egui::RichText::new(&d.msg)
+                            .size(11.0)
+                            .color(egui::Color32::from_rgb(192, 0, 0)),
+                    );
+                }
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                        open = false;
+                    }
+                    if ui_kit::primary_button(ui, "确定").clicked() {
+                        ok = true;
+                    }
+                });
+            });
+        if ok {
+            let opts = sheetcore::subtotal::SubtotalOpts {
+                replace_existing: d.replace_existing,
+                page_break_between_groups: d.page_break_between_groups,
+                summary_below: true,
+            };
+            match self.subtotal_run_opts(&d.range, &d.key_col, &d.value_cols, d.funcs, opts) {
+                Ok(_) => self.st_dlg = None,
+                Err(e) => {
+                    d.msg = e;
+                    self.st_dlg = Some(d);
+                }
+            }
+        } else {
+            self.st_dlg = if open { Some(d) } else { None };
+        }
+    }
+
+    /// 快速填充对话框
+    pub(crate) fn flashfill_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.ff_dlg.clone() else { return };
+        let mut open = true;
+        let mut ok = false;
+        ui_kit::window(ctx, "规则快速填充", 430.0)
+            .open(&mut open)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui_kit::field(ui, "区域", |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut d.range)
+                            .desired_width(240.0)
+                            .hint_text("A1:C20"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui_kit::field(ui, "源列", |ui| {
+                        ui.add(egui::TextEdit::singleline(&mut d.src_col).desired_width(50.0));
+                    });
+                    ui_kit::field(ui, "目标列", |ui| {
+                        ui.add(egui::TextEdit::singleline(&mut d.dst_col).desired_width(50.0));
+                    });
+                    ui_kit::field(ui, "辅助列", |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut d.aux_col)
+                                .desired_width(50.0)
+                                .hint_text("可空"),
+                        );
+                    });
+                });
+                ui.label(
+                    egui::RichText::new("先在目标列写一个示例；推不出规则会直接报错，不猜")
+                        .size(11.0)
+                        .weak(),
+                );
+                if !d.msg.is_empty() {
+                    ui.label(
+                        egui::RichText::new(&d.msg)
+                            .size(11.0)
+                            .color(egui::Color32::from_rgb(192, 0, 0)),
+                    );
+                }
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                        open = false;
+                    }
+                    if ui_kit::primary_button(ui, "填充").clicked() {
+                        ok = true;
+                    }
+                });
+            });
+        if ok {
+            match self.flashfill_run(&d.range, &d.src_col, &d.dst_col, &d.aux_col) {
+                Ok(_) => self.ff_dlg = None,
+                Err(e) => {
+                    d.msg = e;
+                    self.ff_dlg = Some(d);
+                }
+            }
+        } else {
+            self.ff_dlg = if open { Some(d) } else { None };
+        }
+    }
+
+    /// 合并计算对话框
+    pub(crate) fn consolidate_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.cs_dlg.clone() else { return };
+        let mut open = true;
+        let mut ok = false;
+        ui_kit::window(ctx, "合并计算", 460.0)
+            .open(&mut open)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui_kit::field(ui, "函数", |ui| {
+                    egui::ComboBox::from_id_salt("cons_fn")
+                        .selected_text(d.funcs.label())
+                        .width(120.0)
+                        .show_ui(ui, |ui| {
+                            for f in [
+                                sheetcore::consolidate::ConsFn::Sum,
+                                sheetcore::consolidate::ConsFn::Count,
+                                sheetcore::consolidate::ConsFn::Average,
+                                sheetcore::consolidate::ConsFn::Max,
+                                sheetcore::consolidate::ConsFn::Min,
+                            ] {
+                                if ui.selectable_label(d.funcs == f, f.label()).clicked() {
+                                    d.funcs = f;
+                                }
+                            }
+                        });
+                });
+                ui.label(egui::RichText::new("引用位置（每行一个）").size(12.0).weak());
+                ui.add(
+                    egui::TextEdit::multiline(&mut d.sources)
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("一月!A1:B10\n二月!A1:B10"),
+                );
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut d.row_labels, "首行（列标签）");
+                    ui.checkbox(&mut d.col_labels, "最左列（行标签）");
+                });
+                ui.label(
+                    egui::RichText::new(format!("结果写在当前选中格 {}", cell_name(self.sel.0, self.sel.1)))
+                        .size(11.0)
+                        .weak(),
+                );
+                if !d.msg.is_empty() {
+                    ui.label(
+                        egui::RichText::new(&d.msg)
+                            .size(11.0)
+                            .color(egui::Color32::from_rgb(192, 0, 0)),
+                    );
+                }
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                        open = false;
+                    }
+                    if ui_kit::primary_button(ui, "确定").clicked() {
+                        ok = true;
+                    }
+                });
+            });
+        if ok {
+            let src = d.sources.clone();
+            match self.consolidate_run(&src, d.funcs, d.row_labels, d.col_labels) {
+                Ok(_) => self.cs_dlg = None,
+                Err(e) => {
+                    d.msg = e;
+                    self.cs_dlg = Some(d);
+                }
+            }
+        } else {
+            self.cs_dlg = if open { Some(d) } else { None };
+        }
+    }
+
+    /// 打开高级筛选对话框
+    pub(crate) fn open_adv_filter_dialog(&mut self) {
+        let (r1, c1, r2, c2) = self.sel_rect();
+        let list = if r1 == r2 && c1 == c2 {
+            let reg = sheetcore::sort_filter::current_region(
+                self.wb.sheet(self.sheet_idx),
+                r1,
+                c1,
+            );
+            format!("{}:{}", cell_name(reg.0, reg.1), cell_name(reg.2, reg.3))
+        } else {
+            format!("{}:{}", cell_name(r1, c1), cell_name(r2, c2))
+        };
+        self.adv_filter_dlg = Some(AdvFilterDlg {
+            list_range: list,
+            criteria_range: String::new(),
+            copy_to: String::new(),
+            in_place: true,
+            unique_only: false,
+            msg: String::new(),
+        });
+    }
+
+    /// 高级筛选对话框（支持条件区域 AND/OR/通配符、原地筛选或复制到其他位置、选择不重复记录）
+    pub(crate) fn adv_filter_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.adv_filter_dlg.clone() else { return };
+        let mut open = true;
+        let mut ok = false;
+        ui_kit::window(ctx, "高级筛选", 460.0)
+            .open(&mut open)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut d.in_place, true, "在原有区域显示筛选结果");
+                    ui.radio_value(&mut d.in_place, false, "将筛选结果复制到其他位置");
+                });
+                ui.add_space(4.0);
+                ui_kit::field(ui, "列表区域", |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut d.list_range)
+                            .desired_width(290.0)
+                            .hint_text("如 A1:D20（含表头）"),
+                    );
+                });
+                ui_kit::field(ui, "条件区域", |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut d.criteria_range)
+                            .desired_width(290.0)
+                            .hint_text("可留空（仅去重）或填如 F1:G3（同行AND，多行OR）"),
+                    );
+                });
+                if !d.in_place {
+                    ui_kit::field(ui, "复制到", |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut d.copy_to)
+                                .desired_width(140.0)
+                                .hint_text("目标起点，如 I1"),
+                        );
+                    });
+                }
+                ui.checkbox(&mut d.unique_only, "选择不重复的记录");
+                ui.label(
+                    egui::RichText::new("条件区域支持 >、>=、<、<=、<>、= 以及 * / ? 通配符；同行条件为「且」，多行条件为「或」。")
+                        .size(11.0)
+                        .weak(),
+                );
+                if !d.msg.is_empty() {
+                    ui.label(
+                        egui::RichText::new(&d.msg)
+                            .size(11.0)
+                            .color(egui::Color32::from_rgb(192, 0, 0)),
+                    );
+                }
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                        open = false;
+                    }
+                    if ui_kit::primary_button(ui, "确定").clicked() {
+                        ok = true;
+                    }
+                });
+            });
+        if ok {
+            let res = self.apply_adv_filter_dlg(&d);
+            match res {
+                Ok(msg) => {
+                    self.status = msg;
+                    self.adv_filter_dlg = None;
+                }
+                Err(e) => {
+                    d.msg = e;
+                    self.adv_filter_dlg = Some(d);
+                }
+            }
+        } else {
+            self.adv_filter_dlg = if open { Some(d) } else { None };
+        }
+    }
+
+    pub(crate) fn apply_adv_filter_dlg(&mut self, d: &AdvFilterDlg) -> Result<String, String> {
+        let list_rect = Self::parse_rect(&d.list_range)
+            .ok_or_else(|| format!("列表区域「{}」格式无效", d.list_range))?;
+        let crit_rect = if d.criteria_range.trim().is_empty() {
+            None
+        } else {
+            Some(
+                Self::parse_rect(&d.criteria_range)
+                    .ok_or_else(|| format!("条件区域「{}」格式无效", d.criteria_range))?,
+            )
+        };
+        let copy_to = if d.in_place {
+            None
+        } else {
+            Some(
+                Self::parse_addr(d.copy_to.trim())
+                    .ok_or_else(|| format!("目标位置「{}」格式无效，请写成如 I1", d.copy_to))?,
+            )
+        };
+        let si = self.sheet_idx;
+        if let Some((dr, dc)) = copy_to {
+            let h = list_rect.2.saturating_sub(list_rect.0) + 1;
+            let w = list_rect.3.saturating_sub(list_rect.1) + 1;
+            let keys = sheetcore::undo::rect_keys(
+                dr,
+                dc,
+                (dr + h - 1).min(1_048_575),
+                (dc + w - 1).min(16_383),
+            );
+            if !self.write_preflight(&keys, "高级筛选") {
+                return Err(self.status.clone());
+            }
+            let txn = self.txn_begin(&keys);
+            let rep = sheetcore::sort_filter::advanced_filter(
+                self.wb.sheet_mut(si),
+                list_rect,
+                crit_rect,
+                Some((dr, dc)),
+                d.unique_only,
+            )?;
+            self.txn_end("高级筛选（复制到新位置）", txn);
+            if let Some((cr1, cc1, cr2, cc2)) = rep.copied_range {
+                let copied_keys: Vec<(usize, u32, u32)> =
+                    sheetcore::undo::rect_keys(cr1, cc1, cr2, cc2)
+                        .into_iter()
+                        .map(|(r, c)| (si, r, c))
+                        .collect();
+                self.fast_recalc_cells(&copied_keys);
+            }
+            self.wb.dirty = true;
+            self.doc_gen = self.doc_gen.wrapping_add(1);
+            Ok(format!(
+                "高级筛选完成：匹配 {} / {} 条记录，已复制到 {}",
+                rep.matched,
+                rep.total,
+                cell_name(dr, dc)
+            ))
+        } else {
+            let before_filter = self.wb.sheet(si).filter.clone();
+            let before_hidden = self.wb.sheet(si).hidden_rows.clone();
+            let rep = sheetcore::sort_filter::advanced_filter(
+                self.wb.sheet_mut(si),
+                list_rect,
+                crit_rect,
+                None,
+                d.unique_only,
+            )?;
+            let visibility_changed = self.wb.sheet(si).hidden_rows != before_hidden;
+            self.record_filter_undo("高级筛选", before_filter, before_hidden);
+            if visibility_changed {
+                self.recalc_after_filter_visibility_change(si);
+            }
+            self.wb.dirty = true;
+            self.doc_gen = self.doc_gen.wrapping_add(1);
+            Ok(format!(
+                "高级筛选完成：已筛选，找到 {} / {} 条记录",
+                rep.matched, rep.total
+            ))
+        }
+    }
+
+    /// 表头筛选下拉（照 Excel 那个面板做：排序 / 清除 / 文本筛选 / 搜索框 / 值列表 / 确定取消）
+    pub(crate) fn filter_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut st) = self.filter_popup.take() else {
+            return;
+        };
+        let bounds = ctx.screen_rect().shrink(4.0);
+        let pal = theme::palette();
+        let width = 250.0_f32.min((bounds.width() - 2.0).max(1.0));
+        let sub_width = 156.0_f32.min(bounds.width());
+        let parent_right = (st.anchor.x.max(bounds.left()) + width + 2.0).min(bounds.right());
+        let opens_right = parent_right + 2.0 + sub_width <= bounds.right();
+        let col = st.col;
+        let filter_range = self
+            .wb
+            .sheet(self.sheet_idx)
+            .filter
+            .as_ref()
+            .map(|f| f.range);
+        let col_name = match filter_range {
+            Some((r1, _, _, _)) => {
+                let sh = self.wb.sheet(self.sheet_idx);
+                let h = sh
+                    .get(r1, col)
+                    .map(|c| c.value.display())
+                    .unwrap_or_default();
+                if h.is_empty() {
+                    cell_name(r1, col)
+                } else {
+                    h
+                }
+            }
+            None => cell_name(0, col),
+        };
+        let has_crit = self
+            .wb
+            .sheet(self.sheet_idx)
+            .filter
+            .as_ref()
+            .map(|f| f.criteria.contains_key(&col))
+            .unwrap_or(false);
+        let has_allows = self
+            .wb
+            .sheet(self.sheet_idx)
+            .filter
+            .as_ref()
+            .map(|f| f.allows.contains_key(&col))
+            .unwrap_or(false);
+        let has_date_grp = self
+            .wb
+            .sheet(self.sheet_idx)
+            .filter
+            .as_ref()
+            .map(|f| f.date_groups.contains_key(&col))
+            .unwrap_or(false);
+        let has_color_flt = self
+            .wb
+            .sheet(self.sheet_idx)
+            .filter
+            .as_ref()
+            .map(|f| f.color_filters.contains_key(&col))
+            .unwrap_or(false);
+        let has_top_flt = self
+            .wb
+            .sheet(self.sheet_idx)
+            .filter
+            .as_ref()
+            .map(|f| f.top_filters.contains_key(&col))
+            .unwrap_or(false);
+        let has_dyn_flt = self
+            .wb
+            .sheet(self.sheet_idx)
+            .filter
+            .as_ref()
+            .map(|f| f.dynamic_filters.contains_key(&col))
+            .unwrap_or(false);
+        // 懒扫描日期层级树与单元格填充/字体色元数据
+        if st.meta.is_none() {
+            if let Some(range) = filter_range {
+                let sh = self.wb.sheet(self.sheet_idx);
+                let meta = sheetcore::sort_filter::collect_column_dates_and_colors(
+                    sh,
+                    &self.wb.styles,
+                    self.wb.date_system,
+                    range,
+                    col,
+                );
+                if !meta.dates.is_empty() {
+                    let existing = sh.filter.as_ref().and_then(|f| f.date_groups.get(&col));
+                    st.date_selected.clear();
+                    for (&y, months) in &meta.dates {
+                        for (&m, days) in months {
+                            for &d in days {
+                                let ok = existing.is_none_or(|items| {
+                                    items.iter().any(|g| g.matches(y, m, d))
+                                });
+                                if ok {
+                                    st.date_selected.insert((y, m, d));
+                                }
+                            }
+                        }
+                    }
+                    st.date_mode = existing.is_some() || !meta.dates.is_empty();
+                }
+                st.meta = Some(meta);
+            }
+        }
+        let sh = self.wb.sheet(self.sheet_idx);
+        if !st.refresh_source(sh, self.doc_gen) {
+            return;
+        }
+        if let Some(rx) = &st.loading {
+            match rx.try_recv() {
+                Ok(list) => { st.list = list; st.loading = None; }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.status = "筛选值读取失败，请重新打开筛选".into();
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    let panel = egui::Area::new(egui::Id::new("filter_dd"))
+                        .fixed_pos(st.anchor).constrain_to(bounds).order(egui::Order::Foreground).show(ctx, |ui| {
+                            ui_kit::popup_frame(ui.style()).show(ui, |ui| {
+                                ui.set_width((width - 12.0).max(1.0));
+                                ui.horizontal(|ui| { ui.spinner(); ui.label("正在读取筛选值…"); });
+                            });
+                        });
+                    if !ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !panel.response.clicked_elsewhere() {
+                        self.filter_popup = Some(st);
+                        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                    }
+                    return;
+                }
+            }
+        }
+        let numeric = st.list.numeric;
+
+        let mut apply = false;
+        let mut cancel = false;
+        let mut sort_req: Option<bool> = None;
+        let mut clear_req = false;
+        let mut crit_req: Option<Option<sheetcore::sort_filter::Criterion>> = None;
+        let mut color_req: Option<Option<sheetcore::sort_filter::ColorFilter>> = None;
+        let mut top_req: Option<sheetcore::sort_filter::TopFilter> = None;
+        let mut dyn_req: Option<sheetcore::sort_filter::DynamicFilter> = None;
+        let mut open_crit: Option<sheetcore::sort_filter::CmpOp> = None;
+        let mut open_top = false;
+        let has_dates = st.meta.as_ref().is_some_and(|m| !m.dates.is_empty());
+        let has_colors = st.meta.as_ref().is_some_and(|m| {
+            m.fill_colors.len() > 1
+                || m.font_colors.len() > 1
+                || m.fill_colors.iter().any(|c| c.is_some())
+        });
+        let cur_color = self
+            .wb
+            .sheet(self.sheet_idx)
+            .filter
+            .as_ref()
+            .and_then(|f| f.color_filters.get(&col).copied());
+
+        let menu_row = |ui: &mut egui::Ui, label: &str, enabled: bool, icon: Option<Icon>, arrow: Option<egui::Direction>, active: bool| {
+            let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 25.0), sense);
+            let fg = if enabled { pal.text } else { pal.text_muted };
+            if enabled && (resp.hovered() || active || resp.is_pointer_button_down_on()) {
+                let bg = if resp.is_pointer_button_down_on() { pal.pressed } else { pal.hover };
+                ui.painter().rect_filled(rect.shrink2(egui::vec2(3.0, 1.0)), 4.0, bg);
+            }
+            let start = if let Some(icon) = icon {
+                let ic = Rect::from_center_size(egui::pos2(rect.left() + 16.0, rect.center().y), egui::vec2(15.0, 15.0));
+                ui_icons::draw_mono(ui.painter(), ic, icon, if enabled { pal.text_weak } else { fg });
+                rect.left() + 31.0
+            } else {
+                rect.left() + 10.0
+            };
+            let right = rect.right() - if arrow.is_some() { 24.0 } else { 8.0 };
+            let text: egui::WidgetText = egui::RichText::new(label).size(12.0).color(fg).into();
+            let galley = text.into_galley(ui, Some(egui::TextWrapMode::Truncate), (right - start).max(1.0), egui::TextStyle::Button);
+            let clipped = galley.elided;
+            ui.painter().galley(egui::pos2(start, rect.center().y - galley.size().y / 2.0), galley, fg);
+            if let Some(direction) = arrow {
+                let c = egui::pos2(rect.right() - 13.0, rect.center().y);
+                if direction == egui::Direction::TopDown {
+                    ui_kit::caret(ui, c, pal.text_weak);
+                } else if direction == egui::Direction::RightToLeft {
+                    ui.painter().add(egui::Shape::line(vec![
+                        c + Vec2::new(1.5, -2.5), c + Vec2::new(-1.5, 0.0), c + Vec2::new(1.5, 2.5),
+                    ], Stroke::new(1.0, pal.text_weak)));
+                } else {
+                    ui_kit::caret_right(ui, c, pal.text_weak);
+                }
+            }
+            ui_kit::a11y_name(&resp, label, enabled, None);
+            let _ = ui.ctx().accesskit_node_builder(resp.id, |node| {
+                node.set_role(egui::accesskit::Role::MenuItem);
+                if arrow.is_some() { node.set_expanded(active); }
+            });
+            ui_kit::focus_ring(ui, &resp, rect.shrink(2.0), 4.0);
+            if resp.gained_focus() { resp.scroll_to_me(None); }
+            if clipped { resp.on_hover_text(label) } else { resp }
+        };
+        let area = egui::Area::new(egui::Id::new("filter_dd"))
+            .fixed_pos(st.anchor)
+            .constrain_to(bounds)
+            .order(egui::Order::Foreground);
+        let resp = area.show(ctx, |ui| {
+            ui_kit::popup_frame(ui.style())
+                .inner_margin(egui::Margin::ZERO)
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    egui::ScrollArea::vertical().id_salt("filter_controls")
+                        .min_scrolled_height(0.0).max_height((bounds.height() - 47.0).max(1.0))
+                        .auto_shrink([false, true]).show(ui, |ui| {
+                    let sep_row = |ui: &mut egui::Ui| {
+                        let (r, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 7.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(
+                            egui::Rect::from_center_size(
+                                r.center(),
+                                egui::vec2(r.width() - 8.0, 1.0),
+                            ),
+                            0.0,
+                            pal.card_border,
+                        );
+                    };
+                    if menu_row(ui, "升序", true, Some(Icon::SortAsc), None, false).clicked() {
+                        sort_req = Some(true);
+                    }
+                    if menu_row(ui, "降序", true, Some(Icon::SortDesc), None, false).clicked() {
+                        sort_req = Some(false);
+                    }
+                    sep_row(ui);
+                    if menu_row(
+                        ui,
+                        &format!("从“{col_name}”中清除筛选器"),
+                        has_crit || has_allows || has_date_grp || has_color_flt || has_top_flt || has_dyn_flt,
+                        Some(Icon::Eraser), None, false,
+                    ).clicked() {
+                        clear_req = true;
+                    }
+                    // 按颜色筛选（出现多种填充色或字体色时展示）
+                    if has_colors {
+                        if menu_row(
+                            ui,
+                            "按颜色筛选", true, Some(Icon::Fill),
+                            Some(if st.color_open { egui::Direction::TopDown } else { egui::Direction::LeftToRight }), st.color_open,
+                        ).clicked() {
+                            st.color_open = !st.color_open;
+                        }
+                        if st.color_open {
+                            if let Some(meta) = st.meta.as_ref() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add_space(10.0);
+                                    for &fill in &meta.fill_colors {
+                                        let cf = sheetcore::sort_filter::ColorFilter::Fill(fill);
+                                        let active = cur_color == Some(cf);
+                                        let (sw, sw_resp) = ui.allocate_exact_size(
+                                            egui::vec2(20.0, 18.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let bg = fill
+                                            .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+                                            .unwrap_or(Color32::WHITE);
+                                        ui.painter().rect_filled(sw, 2.0, bg);
+                                        if fill.is_none() {
+                                            ui.painter().line_segment(
+                                                [sw.left_bottom(), sw.right_top()],
+                                                Stroke::new(1.0, Color32::from_rgb(190, 60, 60)),
+                                            );
+                                        }
+                                        ui.painter().rect_stroke(
+                                            sw,
+                                            2.0,
+                                            Stroke::new(
+                                                if active { 2.0 } else { 1.0 },
+                                                if active { pal.accent } else { pal.text_muted },
+                                            ),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        let tip = match fill {
+                                            Some([r, g, b]) => format!("按填充色 #{r:02X}{g:02X}{b:02X} 筛选"),
+                                            None => "按无填充筛选".into(),
+                                        };
+                                        if sw_resp.on_hover_text(tip).clicked() {
+                                            color_req = Some(Some(cf));
+                                        }
+                                    }
+                                    if meta.font_colors.len() > 1 {
+                                        for &fc in &meta.font_colors {
+                                            let cf = sheetcore::sort_filter::ColorFilter::Font(fc);
+                                            let active = cur_color == Some(cf);
+                                            let (sw, sw_resp) = ui.allocate_exact_size(
+                                                egui::vec2(20.0, 18.0),
+                                                egui::Sense::click(),
+                                            );
+                                            ui.painter().rect_filled(sw, 2.0, Color32::WHITE);
+                                            ui.painter().text(
+                                                sw.center(),
+                                                Align2::CENTER_CENTER,
+                                                "A",
+                                                FontId::proportional(11.0),
+                                                Color32::from_rgb(fc[0], fc[1], fc[2]),
+                                            );
+                                            ui.painter().rect_stroke(
+                                                sw,
+                                                2.0,
+                                                Stroke::new(
+                                                    if active { 2.0 } else { 1.0 },
+                                                    if active { pal.accent } else { pal.text_muted },
+                                                ),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            if sw_resp
+                                                .on_hover_text(format!(
+                                                    "按字体色 #{:02X}{:02X}{:02X} 筛选",
+                                                    fc[0], fc[1], fc[2]
+                                                ))
+                                                .clicked()
+                                            {
+                                                color_req = Some(Some(cf));
+                                            }
+                                        }
+                                    }
+                                    if cur_color.is_some()
+                                        && ui.small_button("清除").clicked()
+                                    {
+                                        color_req = Some(None);
+                                    }
+                                });
+                                ui.add_space(4.0);
+                            }
+                        }
+                    }
+                    // 文本筛选 / 数字筛选：点开是二级面板
+                    let condition_label = if has_dates && st.date_mode {
+                        "日期筛选"
+                    } else if numeric {
+                        "数字筛选"
+                    } else {
+                        "文本筛选"
+                    };
+                    let condition = menu_row(ui, condition_label, true, Some(Icon::Filter),
+                        Some(if opens_right { egui::Direction::LeftToRight } else { egui::Direction::RightToLeft }), st.ops_open);
+                    st.ops_anchor = condition.rect.right_top();
+                    if condition.clicked() {
+                        st.ops_open = !st.ops_open;
+                    }
+                    sep_row(ui);
+
+                    // 日期列支持在「按日期层级(年/月/日)」与「按原始值」之间一键切换
+                    if has_dates {
+                        ui.horizontal(|ui| {
+                            ui.add_space(6.0);
+                            ui.visuals_mut().selection.bg_fill = pal.accent_tint;
+                            ui.visuals_mut().selection.stroke.color = pal.text;
+                            for (mode, label) in [(true, "按年/月日期"), (false, "按原始值")] {
+                                let selected = mode == st.date_mode;
+                                let button = ui.selectable_label(selected, egui::RichText::new(label)
+                                    .color(if selected { pal.text } else { pal.text_weak }));
+                                ui_kit::a11y_role(&button, label, egui::accesskit::Role::RadioButton, Some(selected));
+                                ui_kit::focus_ring(ui, &button, button.rect, 4.0);
+                                if button.clicked() { st.date_mode = mode; }
+                            }
+                        });
+                    }
+
+                    // 搜索框（Excel：细边框、灰色占位「搜索」）
+                    ui.add_space(6.0);
+                    let w = ui.available_width() - 12.0;
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        let field = ui.allocate_ui_with_layout(egui::vec2(w, 34.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui_kit::text_input(ui, &mut st.search, "搜索")
+                        });
+                        let te = field.inner;
+                        let _ = te.ctx.accesskit_node_builder(te.id, |node| node.set_label("搜索筛选值"));
+                        if std::env::var("SC_FILTER_Q").is_ok() {
+                            eprintln!("[fdd] search={:?} te=({:.0},{:.0},{:.0},{:.0}) clip={:?}",
+                                st.search, te.rect.min.x, te.rect.min.y, te.rect.width(),
+                                te.rect.height(), ui.clip_rect());
+                        }
+                        if std::env::var("SC_FILTER_Q").is_ok() && !st.search.is_empty() {
+                            // 无界面验收时不要抢焦点，免得截图里没有光标
+                            st.focus_search = false;
+                        } else if st.focus_search {
+                            te.request_focus();
+                            st.focus_search = false;
+                        }
+                    });
+                    ui.add_space(6.0);
+
+                    // 值列表（带边框，Excel 里是一个列表框）
+                    let list_h = (bounds.height() - 250.0).clamp(64.0, 168.0);
+                    let mut list_rect = None;
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        let (r, _) =
+                            ui.allocate_exact_size(egui::vec2(w, list_h), egui::Sense::hover());
+                        list_rect = Some(r);
+                    });
+                    if let Some(r) = list_rect {
+                        ui.painter().rect_stroke(
+                            r,
+                            0.0,
+                            egui::Stroke::new(1.0, pal.card_border),
+                            egui::StrokeKind::Inside,
+                        );
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(r.shrink(1.0))
+                                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                        );
+                        child.set_clip_rect(r.shrink(1.0).intersect(ui.clip_rect()));
+                        if st.date_mode && has_dates {
+                            let dates = st.meta.as_ref().map(|m| m.dates.clone()).unwrap_or_default();
+                            let query = st.search.trim().to_lowercase();
+                            egui::ScrollArea::vertical().max_height(list_h - 4.0).show(&mut child, |ui| {
+                                let total_days: usize = dates
+                                    .values()
+                                    .flat_map(|ms| ms.values())
+                                    .map(|ds| ds.len())
+                                    .sum();
+                                let mut all_checked = st.date_selected.len() == total_days;
+                                if ui.checkbox(&mut all_checked, "(全选日期)").changed() {
+                                    if all_checked {
+                                        for (&y, ms) in &dates {
+                                            for (&m, ds) in ms {
+                                                for &d in ds {
+                                                    st.date_selected.insert((y, m, d));
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        st.date_selected.clear();
+                                    }
+                                }
+                                for (&year, months) in &dates {
+                                    let y_str = format!("{year}年");
+                                    if !query.is_empty() && !y_str.contains(&query) {
+                                        let any_month = months
+                                            .keys()
+                                            .any(|m| format!("{year}-{m:02}").contains(&query));
+                                        if !any_month {
+                                            continue;
+                                        }
+                                    }
+                                    let expanded = self.filter_expanded_years.contains(&year);
+                                    let y_days: Vec<(i32, u32, u32)> = months
+                                        .iter()
+                                        .flat_map(|(&m, ds)| ds.iter().map(move |&d| (year, m, d)))
+                                        .collect();
+                                    let mut y_on = y_days.iter().all(|k| st.date_selected.contains(k));
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .small_button(if expanded { "▼" } else { "▶" })
+                                            .clicked()
+                                        {
+                                            if expanded {
+                                                self.filter_expanded_years.remove(&year);
+                                            } else {
+                                                self.filter_expanded_years.insert(year);
+                                            }
+                                        }
+                                        if ui.checkbox(&mut y_on, y_str).changed() {
+                                            for k in y_days {
+                                                if y_on {
+                                                    st.date_selected.insert(k);
+                                                } else {
+                                                    st.date_selected.remove(&k);
+                                                }
+                                            }
+                                        }
+                                    });
+                                    if expanded {
+                                        for (&month, days) in months {
+                                            let m_days: Vec<(i32, u32, u32)> =
+                                                days.iter().map(|&d| (year, month, d)).collect();
+                                            let mut m_on = m_days
+                                                .iter()
+                                                .all(|k| st.date_selected.contains(k));
+                                            let m_exp = self.filter_expanded_months.contains(&(year, month));
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(16.0);
+                                                if ui
+                                                    .small_button(if m_exp { "▼" } else { "▶" })
+                                                    .clicked()
+                                                {
+                                                    if m_exp {
+                                                        self.filter_expanded_months.remove(&(year, month));
+                                                    } else {
+                                                        self.filter_expanded_months.insert((year, month));
+                                                    }
+                                                }
+                                                if ui
+                                                    .checkbox(&mut m_on, format!("{month}月 ({}天)", days.len()))
+                                                    .changed()
+                                                {
+                                                    for k in m_days {
+                                                        if m_on {
+                                                            st.date_selected.insert(k);
+                                                        } else {
+                                                            st.date_selected.remove(&k);
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                            if m_exp {
+                                                for &day in days {
+                                                    let key = (year, month, day);
+                                                    let mut d_on = st.date_selected.contains(&key);
+                                                    ui.horizontal(|ui| {
+                                                        ui.add_space(40.0);
+                                                        if ui.checkbox(&mut d_on, format!("{day}日")).changed() {
+                                                            if d_on {
+                                                                st.date_selected.insert(key);
+                                                            } else {
+                                                                st.date_selected.remove(&key);
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        } else {
+                            st.list.draw(&mut child, list_h - 2.0, &st.search, &mut st.changed_choices);
+                        }
+                    }
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(6.0);
+                            if ui_kit::secondary_button(ui, "取消").clicked() { cancel = true; }
+                            if ui_kit::primary_button(ui, "确定").clicked() { apply = true; }
+                        });
+                    });
+                    ui.add_space(4.0);
+                });
+        });
+        // 「文本筛选 / 数字筛选」的二级面板
+        let mut ops_rect = egui::Rect::NOTHING;
+        if st.ops_open {
+            let ops: &[sheetcore::sort_filter::CmpOp] = if numeric {
+                &[
+                    sheetcore::sort_filter::CmpOp::Eq,
+                    sheetcore::sort_filter::CmpOp::Ne,
+                    sheetcore::sort_filter::CmpOp::Gt,
+                    sheetcore::sort_filter::CmpOp::Ge,
+                    sheetcore::sort_filter::CmpOp::Lt,
+                    sheetcore::sort_filter::CmpOp::Le,
+                    sheetcore::sort_filter::CmpOp::Between,
+                ]
+            } else {
+                &[
+                    sheetcore::sort_filter::CmpOp::Eq,
+                    sheetcore::sort_filter::CmpOp::Ne,
+                    sheetcore::sort_filter::CmpOp::Contains,
+                    sheetcore::sort_filter::CmpOp::NotContains,
+                    sheetcore::sort_filter::CmpOp::Begins,
+                    sheetcore::sort_filter::CmpOp::Ends,
+                ]
+            };
+            let parent = resp.response.rect;
+            let x = if opens_right {
+                parent.right() + 2.0
+            } else {
+                (parent.left() - 2.0 - sub_width).max(bounds.left())
+            };
+            let ar = egui::Area::new(egui::Id::new("filter_ops"))
+                .fixed_pos(egui::pos2(x, st.ops_anchor.y))
+                .constrain_to(bounds)
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    ui_kit::popup_frame(ui.style()).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
+                        ui.set_width((sub_width - 8.0).max(1.0));
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        egui::ScrollArea::vertical().id_salt("filter_conditions").min_scrolled_height(0.0)
+                            .max_height((bounds.height() - 8.0).max(1.0)).auto_shrink([false, true]).show(ui, |ui| {
+                            let action_row = |ui: &mut egui::Ui, label: &str| menu_row(ui, label, true, None, None, false).clicked();
+                            for op in ops {
+                                if action_row(ui, &format!("{}…", op.label())) { open_crit = Some(*op); }
+                            }
+                            if numeric {
+                                ui.separator();
+                                if action_row(ui, "前 10 项…") {
+                                    open_top = true;
+                                }
+                                if action_row(ui, "高于平均值") {
+                                    dyn_req = Some(sheetcore::sort_filter::DynamicFilter::AboveAverage);
+                                }
+                                if action_row(ui, "低于平均值") {
+                                    dyn_req = Some(sheetcore::sort_filter::DynamicFilter::BelowAverage);
+                                }
+                            }
+                            if has_dates {
+                                ui.separator();
+                                for df in [
+                                    sheetcore::sort_filter::DynamicFilter::Today,
+                                    sheetcore::sort_filter::DynamicFilter::Yesterday,
+                                    sheetcore::sort_filter::DynamicFilter::Tomorrow,
+                                    sheetcore::sort_filter::DynamicFilter::ThisWeek,
+                                    sheetcore::sort_filter::DynamicFilter::LastWeek,
+                                    sheetcore::sort_filter::DynamicFilter::NextWeek,
+                                    sheetcore::sort_filter::DynamicFilter::ThisMonth,
+                                    sheetcore::sort_filter::DynamicFilter::LastMonth,
+                                    sheetcore::sort_filter::DynamicFilter::NextMonth,
+                                    sheetcore::sort_filter::DynamicFilter::ThisYear,
+                                    sheetcore::sort_filter::DynamicFilter::LastYear,
+                                    sheetcore::sort_filter::DynamicFilter::NextYear,
+                                ] {
+                                    if action_row(ui, df.label()) {
+                                        dyn_req = Some(df);
+                                    }
+                                }
+                            }
+                        });
+                    });
+                });
+            ops_rect = ar.response.rect;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            if st.crit_dlg.is_some() {
+                st.crit_dlg = None;
+            } else if st.top_dlg.is_some() {
+                st.top_dlg = None;
+            } else if st.ops_open {
+                st.ops_open = false;
+            } else {
+                cancel = true;
+            }
+        }
+        // 点面板外面 = 取消
+        if ctx.input(|i| i.pointer.any_click()) {
+            if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                if !resp.response.rect.contains(p)
+                    && !ops_rect.contains(p)
+                    && st.crit_dlg.is_none()
+                    && st.top_dlg.is_none()
+                    && open_crit.is_none()
+                    && !open_top
+                {
+                    cancel = true;
+                }
+            }
+        }
+
+        if open_top {
+            st.ops_open = false;
+            let old = self
+                .wb
+                .sheet(self.sheet_idx)
+                .filter
+                .as_ref()
+                .and_then(|f| f.top_filters.get(&col))
+                .copied();
+            st.top_dlg = Some(match old {
+                Some(tf) => (tf.top, tf.percent, tf.count),
+                None => (true, false, 10),
+            });
+            st.ops_open = false;
+        }
+        if let Some((mut is_top, mut is_pct, mut count_v)) = st.top_dlg {
+            let mut top_open = true;
+            let mut top_ok = false;
+            let mut top_cancel = false;
+            ui_kit::window(ctx, "自动筛选前 10 个", 340.0)
+                .open(&mut top_open)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("top_dir")
+                            .width(80.0)
+                            .selected_text(if is_top { "最大" } else { "最小" })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut is_top, true, "最大");
+                                ui.selectable_value(&mut is_top, false, "最小");
+                            });
+                        let mut n = count_v as f64;
+                        if ui_kit::spin(ui, &mut n, 1.0, 500.0, 1.0, 64.0) {
+                            count_v = n as u32;
+                        }
+                        egui::ComboBox::from_id_salt("top_unit")
+                            .width(80.0)
+                            .selected_text(if is_pct { "百分比" } else { "项" })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut is_pct, false, "项");
+                                ui.selectable_value(&mut is_pct, true, "百分比");
+                            });
+                    });
+                    ui_kit::footer(ui, |ui| {
+                        if ui_kit::primary_button(ui, "确定").clicked() {
+                            top_ok = true;
+                        }
+                        if ui_kit::secondary_button(ui, "取消").clicked() {
+                            top_cancel = true;
+                        }
+                    });
+                });
+            if top_ok {
+                top_req = Some(sheetcore::sort_filter::TopFilter {
+                    top: is_top,
+                    percent: is_pct,
+                    count: count_v.max(1),
+                });
+                st.top_dlg = None;
+            } else if top_cancel || !top_open {
+                st.top_dlg = None;
+            } else {
+                st.top_dlg = Some((is_top, is_pct, count_v));
+            }
+        }
+
+        // 文本/数字筛选的输入框（支持复合 AND / OR 第二条件 + 通配符提示）
+        if let Some(op) = open_crit {
+            st.ops_open = false;
+            let old = self
+                .wb
+                .sheet(self.sheet_idx)
+                .filter
+                .as_ref()
+                .and_then(|f| f.criteria.get(&col))
+                .filter(|c| c.op == op)
+                .cloned();
+            if let Some(c) = old {
+                st.crit_dlg = Some((op, c.val, c.val2.unwrap_or_default()));
+                if let Some((is_and, op2, val2)) = c.second {
+                    st.crit_and = is_and;
+                    st.crit_op2 = Some(op2);
+                    st.crit_val2 = val2;
+                } else {
+                    st.crit_and = true;
+                    st.crit_op2 = None;
+                    st.crit_val2.clear();
+                }
+            } else {
+                st.crit_dlg = Some((op, String::new(), String::new()));
+                st.crit_and = true;
+                st.crit_op2 = None;
+                st.crit_val2.clear();
+            }
+        }
+        let mut crit_close = false;
+        let mut crit_open = true;
+        if let Some((op, v1, v2)) = st.crit_dlg.clone() {
+            let mut a = v1.clone();
+            let mut b = v2.clone();
+            let mut ok = false;
+            ui_kit::window(ctx, "自定义自动筛选方式", 400.0).open(&mut crit_open).show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(format!("显示行：{}", op.label()))
+                        .size(12.0),
+                );
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut a)
+                            .desired_width(160.0)
+                            .font(egui::FontId::proportional(12.0)),
+                    );
+                    if op == sheetcore::sort_filter::CmpOp::Between {
+                        ui.label("与");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut b)
+                                .desired_width(160.0)
+                                .font(egui::FontId::proportional(12.0)),
+                        );
+                    }
+                });
+                if op != sheetcore::sort_filter::CmpOp::Between {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut st.crit_and, true, "与 (AND)");
+                        ui.radio_value(&mut st.crit_and, false, "或 (OR)");
+                    });
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("crit_op2")
+                            .width(120.0)
+                            .selected_text(st.crit_op2.map(|o| o.label()).unwrap_or("（无第二条件）"))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut st.crit_op2, None, "（无第二条件）");
+                                for cand in [
+                                    sheetcore::sort_filter::CmpOp::Eq,
+                                    sheetcore::sort_filter::CmpOp::Ne,
+                                    sheetcore::sort_filter::CmpOp::Gt,
+                                    sheetcore::sort_filter::CmpOp::Ge,
+                                    sheetcore::sort_filter::CmpOp::Lt,
+                                    sheetcore::sort_filter::CmpOp::Le,
+                                    sheetcore::sort_filter::CmpOp::Contains,
+                                    sheetcore::sort_filter::CmpOp::NotContains,
+                                    sheetcore::sort_filter::CmpOp::Begins,
+                                    sheetcore::sort_filter::CmpOp::Ends,
+                                ] {
+                                    ui.selectable_value(&mut st.crit_op2, Some(cand), cand.label());
+                                }
+                            });
+                        if st.crit_op2.is_some() {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut st.crit_val2)
+                                    .desired_width(160.0)
+                                    .font(egui::FontId::proportional(12.0)),
+                            );
+                        }
+                    });
+                }
+                ui.label(
+                    egui::RichText::new("提示：使用 ? 代表单个字符，* 代表任意字符序列，~* 匹配字面星号。")
+                        .size(11.0)
+                        .weak(),
+                );
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::primary_button(ui, "确定").clicked() {
+                        ok = true;
+                    }
+                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                        crit_close = true;
+                    }
+                });
+            });
+            if ok {
+                let mut crit = if op == sheetcore::sort_filter::CmpOp::Between {
+                    sheetcore::sort_filter::Criterion::between(a.clone(), b.clone())
+                } else {
+                    sheetcore::sort_filter::Criterion::new(op, a.clone())
+                };
+                if let Some(op2) = st.crit_op2 {
+                    crit.second = Some((st.crit_and, op2, st.crit_val2.clone()));
+                }
+                crit_req = Some(Some(crit));
+            } else {
+                st.crit_dlg = Some((op, a, b));
+            }
+        }
+
+        // -------- 应用
+        if let Some(asc) = sort_req {
+            if let Some((r1, c1, r2, c2)) = filter_range {
+                self.sort_region((r1, c1, r2, c2), col, asc);
+            }
+            self.filter_popup = None;
+            return;
+        }
+        if clear_req {
+            let before_filter = self.wb.sheet(self.sheet_idx).filter.clone();
+            let before_hidden = self.wb.sheet(self.sheet_idx).hidden_rows.clone();
+            {
+                let sh = self.wb.sheet_mut(self.sheet_idx);
+                if let Some(f) = sh.filter.as_mut() {
+                    f.allows.remove(&col);
+                    f.criteria.remove(&col);
+                    f.date_groups.remove(&col);
+                    f.color_filters.remove(&col);
+                    f.top_filters.remove(&col);
+                    f.dynamic_filters.remove(&col);
+                }
+            }
+            self.recalc_filter_hidden();
+            self.record_filter_undo("清除列筛选", before_filter, before_hidden);
+            self.wb.dirty = true;
+            self.status = self
+                .filter_match_summary()
+                .unwrap_or_else(|| format!("已清除 {} 列的筛选", cell_name(0, col)));
+            self.filter_popup = None;
+            return;
+        }
+        if let Some(tf) = top_req {
+            let before_filter = self.wb.sheet(self.sheet_idx).filter.clone();
+            let before_hidden = self.wb.sheet(self.sheet_idx).hidden_rows.clone();
+            if let Some(f) = self.wb.sheet_mut(self.sheet_idx).filter.as_mut() {
+                f.top_filters.insert(col, tf);
+                f.allows.remove(&col);
+                f.criteria.remove(&col);
+                f.dynamic_filters.remove(&col);
+            }
+            self.recalc_filter_hidden();
+            self.record_filter_undo("前N项筛选", before_filter, before_hidden);
+            self.wb.dirty = true;
+            self.status = self
+                .filter_match_summary()
+                .unwrap_or_else(|| format!("{} 列已按前/后 {} 筛选", cell_name(0, col), tf.count));
+            self.filter_popup = None;
+            return;
+        }
+        if let Some(df) = dyn_req {
+            let before_filter = self.wb.sheet(self.sheet_idx).filter.clone();
+            let before_hidden = self.wb.sheet(self.sheet_idx).hidden_rows.clone();
+            if let Some(f) = self.wb.sheet_mut(self.sheet_idx).filter.as_mut() {
+                f.dynamic_filters.insert(col, df);
+                f.allows.remove(&col);
+                f.criteria.remove(&col);
+                f.top_filters.remove(&col);
+            }
+            self.recalc_filter_hidden();
+            self.record_filter_undo("动态筛选", before_filter, before_hidden);
+            self.wb.dirty = true;
+            self.status = self
+                .filter_match_summary()
+                .unwrap_or_else(|| format!("{} 列已按「{}」筛选", cell_name(0, col), df.label()));
+            self.filter_popup = None;
+            return;
+        }
+        if let Some(cf_opt) = color_req {
+            let before_filter = self.wb.sheet(self.sheet_idx).filter.clone();
+            let before_hidden = self.wb.sheet(self.sheet_idx).hidden_rows.clone();
+            {
+                let sh = self.wb.sheet_mut(self.sheet_idx);
+                if let Some(f) = sh.filter.as_mut() {
+                    match cf_opt {
+                        Some(cf) => {
+                            f.color_filters.insert(col, cf);
+                        }
+                        None => {
+                            f.color_filters.remove(&col);
+                        }
+                    }
+                }
+            }
+            self.recalc_filter_hidden();
+            self.record_filter_undo("按颜色筛选", before_filter, before_hidden);
+            self.wb.dirty = true;
+            self.status = self.filter_match_summary().unwrap_or_else(|| {
+                if cf_opt.is_some() {
+                    format!("{} 列已按颜色筛选", cell_name(0, col))
+                } else {
+                    format!("{} 列已清除颜色筛选", cell_name(0, col))
+                }
+            });
+            self.filter_popup = None;
+            return;
+        }
+        if let Some(c) = crit_req {
+            let before_filter = self.wb.sheet(self.sheet_idx).filter.clone();
+            let before_hidden = self.wb.sheet(self.sheet_idx).hidden_rows.clone();
+            {
+                let sh = self.wb.sheet_mut(self.sheet_idx);
+                if let Some(f) = sh.filter.as_mut() {
+                    match c {
+                        Some(crit) => {
+                            f.criteria.insert(col, crit);
+                            f.allows.remove(&col);
+                            f.top_filters.remove(&col);
+                            f.dynamic_filters.remove(&col);
+                        }
+                        None => {
+                            f.criteria.remove(&col);
+                        }
+                    }
+                }
+            }
+            self.recalc_filter_hidden();
+            self.record_filter_undo("自定义筛选", before_filter, before_hidden);
+            self.wb.dirty = true;
+            self.status = self
+                .filter_match_summary()
+                .unwrap_or_else(|| format!("{} 列已按条件筛选", cell_name(0, col)));
+            self.filter_popup = None;
+            return;
+        }
+        if apply {
+            let before_filter = self.wb.sheet(self.sheet_idx).filter.clone();
+            let before_hidden = self.wb.sheet(self.sheet_idx).hidden_rows.clone();
+            if st.date_mode && has_dates {
+                let total_days: usize = st
+                    .meta
+                    .as_ref()
+                    .map(|m| m.dates.values().flat_map(|ms| ms.values()).map(|ds| ds.len()).sum())
+                    .unwrap_or(0);
+                let all_on = st.date_selected.len() == total_days;
+                let mut changed = false;
+                if let Some(f) = self.wb.sheet_mut(self.sheet_idx).filter.as_mut() {
+                    changed |= f.criteria.remove(&col).is_some();
+                    changed |= f.allows.remove(&col).is_some();
+                    changed |= f.top_filters.remove(&col).is_some();
+                    changed |= f.dynamic_filters.remove(&col).is_some();
+                    if all_on {
+                        changed |= f.date_groups.remove(&col).is_some();
+                    } else {
+                        let mut items: Vec<sheetcore::sort_filter::DateGroupItem> = st
+                            .date_selected
+                            .iter()
+                            .map(|&(y, m, d)| sheetcore::sort_filter::DateGroupItem {
+                                year: y,
+                                month: Some(m),
+                                day: Some(d),
+                            })
+                            .collect();
+                        items.sort();
+                        if f.date_groups.get(&col) != Some(&items) {
+                            f.date_groups.insert(col, items);
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    self.recalc_filter_hidden();
+                    self.record_filter_undo("日期筛选", before_filter, before_hidden);
+                    self.wb.dirty = true;
+                }
+                self.status = self.filter_match_summary().unwrap_or_else(|| {
+                    if all_on {
+                        format!("{} 列已取消日期筛选", cell_name(0, col))
+                    } else {
+                        format!("{} 列已按日期筛选（保留 {} 个日期）", cell_name(0, col), st.date_selected.len())
+                    }
+                });
+                return;
+            }
+            let count = st.list.checked_total;
+            let all_on = count == st.list.items.len();
+            let mut changed = false;
+            if let Some(f) = self.wb.sheet_mut(self.sheet_idx).filter.as_mut() {
+                changed |= f.criteria.remove(&col).is_some();
+                changed |= f.date_groups.remove(&col).is_some();
+                changed |= f.top_filters.remove(&col).is_some();
+                changed |= f.dynamic_filters.remove(&col).is_some();
+                if all_on {
+                    changed |= f.allows.remove(&col).is_some();
+                } else {
+                    let allowed = std::mem::take(&mut st.list).into_allowed_set();
+                    if f.allows.get(&col) != Some(&allowed) {
+                        f.allows.insert(col, allowed);
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                self.recalc_filter_hidden();
+                self.record_filter_undo("自动筛选", before_filter, before_hidden);
+                self.wb.dirty = true;
+            }
+            self.status = self.filter_match_summary().unwrap_or_else(|| {
+                if all_on {
+                    format!("{} 列已取消筛选", cell_name(0, col))
+                } else {
+                    format!("{} 列已筛选（保留 {} 个值）", cell_name(0, col), count)
+                }
+            });
+            return;
+        }
+        if cancel {
+            self.filter_popup = None;
+            return;
+        }
+        if !crit_open {
+            crit_close = true;
+        }
+        if crit_close {
+            self.filter_popup = None;
+            return;
+        }
+        // 还开着：写回状态
+        self.filter_popup = Some(st);
+    }
+}

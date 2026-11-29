@@ -802,43 +802,60 @@ pub(super) fn crc32_combine(mut crc1: u32, crc2: u32, mut len2: u64) -> u32 {
 pub(super) fn deflate_raw_chunk(data: &[u8], level: u32, is_last: bool) -> Result<(Vec<u8>, u32)> {
     let mut crc = flate2::Crc::new();
     crc.update(data);
-    let mut comp = flate2::Compress::new(flate2::Compression::new(level), false);
-    let mut out = Vec::with_capacity((data.len() / 4).max(1024));
-    let mut consumed = 0usize;
-    while consumed < data.len() {
-        if out.len() == out.capacity() {
-            out.reserve((data.len() - consumed).clamp(16 * 1024, 512 * 1024));
-        }
-        let before_in = comp.total_in();
-        let status = comp.compress_vec(&data[consumed..], &mut out, flate2::FlushCompress::None)?;
-        consumed += (comp.total_in() - before_in) as usize;
-        if status == flate2::Status::BufError && out.len() == out.capacity() {
-            out.reserve(64 * 1024);
+    let mut block = RawDeflateBlock::new(level, (data.len() / 4).max(1024));
+    block.append(data)?;
+    Ok((block.finish(is_last)?, crc.sum()))
+}
+
+/// One independent RFC 1951 block group. Only the final group may set BFINAL.
+/// Sync flush explicitly emits a byte-aligned empty stored block before the
+/// next independently encoded group starts with an empty dictionary.
+struct RawDeflateBlock {
+    state: flate2::Compress,
+    output: Vec<u8>,
+}
+
+impl RawDeflateBlock {
+    fn new(level: u32, capacity: usize) -> Self {
+        Self {
+            state: flate2::Compress::new(flate2::Compression::new(level), false),
+            output: Vec::with_capacity(capacity),
         }
     }
-    let flush = if is_last {
-        flate2::FlushCompress::Finish
-    } else {
-        flate2::FlushCompress::Sync
-    };
-    loop {
-        if out.capacity() - out.len() < 16 * 1024 {
-            out.reserve(64 * 1024);
-        }
-        let before_out = out.len();
-        let status = comp.compress_vec(&[], &mut out, flush)?;
-        if is_last {
-            if status == flate2::Status::StreamEnd {
-                break;
+
+    fn append(&mut self, mut input: &[u8]) -> std::io::Result<()> {
+        while !input.is_empty() {
+            if self.output.len() == self.output.capacity() {
+                self.output.reserve(input.len().clamp(16 * 1024, 512 * 1024));
             }
-        } else if status == flate2::Status::Ok && out.len() < out.capacity() {
-            break;
+            let before_in = self.state.total_in();
+            let before_out = self.output.len();
+            self.state.compress_vec(input, &mut self.output, flate2::FlushCompress::None)?;
+            let consumed = (self.state.total_in() - before_in) as usize;
+            if consumed == 0 && self.output.len() == before_out {
+                return Err(std::io::Error::other("deflate made no progress"));
+            }
+            input = &input[consumed..];
         }
-        if status == flate2::Status::BufError && out.len() == before_out {
-            out.reserve(64 * 1024);
+        Ok(())
+    }
+
+    fn finish(mut self, last: bool) -> std::io::Result<Vec<u8>> {
+        let flush = if last { flate2::FlushCompress::Finish } else { flate2::FlushCompress::Sync };
+        loop {
+            self.output.reserve(64 * 1024);
+            let before_out = self.output.len();
+            let status = self.state.compress_vec(&[], &mut self.output, flush)?;
+            if (last && status == flate2::Status::StreamEnd)
+                || (!last && status == flate2::Status::Ok && self.output.len() < self.output.capacity())
+            {
+                return Ok(self.output);
+            }
+            if before_out == self.output.len() {
+                return Err(std::io::Error::other("incomplete deflate flush"));
+            }
         }
     }
-    Ok((out, crc.sum()))
 }
 
 /// Build an in-memory standard single-entry ZIP wrapping pre-compressed RFC 1951 deflate chunks
@@ -849,7 +866,17 @@ pub(super) fn build_single_entry_zip(
     uncompressed_size: u64,
     compressed_chunks: &[Vec<u8>],
 ) -> Result<Vec<u8>> {
-    let comp_total: u64 = compressed_chunks.iter().map(|c| c.len() as u64).sum();
+    let comp_total = compressed_chunks.iter().map(|c| c.len() as u64).sum();
+    let (mut header, directory) = deflate_zip_envelope(name, crc32, uncompressed_size, comp_total)?;
+    header.reserve(comp_total as usize + directory.len());
+    for chunk in compressed_chunks {
+        header.extend_from_slice(chunk);
+    }
+    header.extend_from_slice(&directory);
+    Ok(header)
+}
+
+fn deflate_zip_envelope(name: &str, crc32: u32, uncompressed_size: u64, comp_total: u64) -> Result<(Vec<u8>, Vec<u8>)> {
     let uncomp_u32 = u32::try_from(uncompressed_size).context("ZIP 条目未压缩大小超过 4GB")?;
     let comp_u32 = u32::try_from(comp_total).context("ZIP 条目压缩大小超过 4GB")?;
     let name_bytes = name.as_bytes();
@@ -859,7 +886,7 @@ pub(super) fn build_single_entry_zip(
         .context("ZIP 中央目录偏移超过 4GB")?;
     let cd_size = (46 + name_bytes.len()) as u32;
 
-    let mut buf = Vec::with_capacity(98 + name_bytes.len() * 2 + comp_u32 as usize);
+    let mut buf = Vec::with_capacity(30 + name_bytes.len());
     buf.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
     buf.extend_from_slice(&20u16.to_le_bytes());
     buf.extend_from_slice(&flags.to_le_bytes());
@@ -872,9 +899,7 @@ pub(super) fn build_single_entry_zip(
     buf.extend_from_slice(&name_len.to_le_bytes());
     buf.extend_from_slice(&0u16.to_le_bytes());
     buf.extend_from_slice(name_bytes);
-    for c in compressed_chunks {
-        buf.extend_from_slice(c);
-    }
+    let header = std::mem::take(&mut buf);
     buf.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
     buf.extend_from_slice(&20u16.to_le_bytes());
     buf.extend_from_slice(&20u16.to_le_bytes());
@@ -901,7 +926,7 @@ pub(super) fn build_single_entry_zip(
     buf.extend_from_slice(&cd_size.to_le_bytes());
     buf.extend_from_slice(&cd_offset.to_le_bytes());
     buf.extend_from_slice(&0u16.to_le_bytes());
-    Ok(buf)
+    Ok((header, buf))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1377,7 +1402,7 @@ pub(super) fn write_parallel_deflate_entry<W: Write + std::io::Seek>(
     producer: impl FnOnce(&mut dyn Write) -> Result<bool>,
 ) -> Result<Option<Option<(u32, u64)>>> {
     use std::collections::VecDeque;
-    use std::sync::{Condvar, Mutex};
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
 
     const CHUNK_BYTES: usize = 2 * 1024 * 1024;
     let workers = std::thread::available_parallelism()
@@ -1387,7 +1412,7 @@ pub(super) fn write_parallel_deflate_entry<W: Write + std::io::Seek>(
         .clamp(1, 7);
 
     struct QueueState {
-        items: VecDeque<(usize, Vec<u8>, bool)>,
+        items: VecDeque<(usize, Arc<Vec<u8>>, bool)>,
         closed: bool,
         aborted: bool,
     }
@@ -1398,7 +1423,7 @@ pub(super) fn write_parallel_deflate_entry<W: Write + std::io::Seek>(
         max_depth: usize,
     }
     impl Queue {
-        fn push(&self, seq: usize, data: Vec<u8>, is_last: bool) {
+        fn push(&self, seq: usize, data: Arc<Vec<u8>>, is_last: bool) {
             let mut g = self.state.lock().unwrap();
             while g.items.len() >= self.max_depth && !g.aborted {
                 g = self.not_full.wait(g).unwrap();
@@ -1408,7 +1433,7 @@ pub(super) fn write_parallel_deflate_entry<W: Write + std::io::Seek>(
                 self.not_empty.notify_one();
             }
         }
-        fn pop(&self) -> Option<(usize, Vec<u8>, bool)> {
+        fn pop(&self) -> Option<(usize, Arc<Vec<u8>>, bool)> {
             let mut g = self.state.lock().unwrap();
             loop {
                 if g.aborted {
@@ -1444,44 +1469,32 @@ pub(super) fn write_parallel_deflate_entry<W: Write + std::io::Seek>(
         pending: Option<Vec<u8>>,
         seq: usize,
         dispatched: bool,
-        check: XmlCheckState,
+        xml: mpsc::SyncSender<Arc<Vec<u8>>>,
     }
     impl PipeWriter<'_> {
-        fn dispatch_if_ready(&mut self) {
+        fn queue_chunk(&mut self, data: Vec<u8>, is_last: bool) -> std::io::Result<()> {
+            let data = Arc::new(data);
+            // A single ordered validator sees every original byte; it overlaps
+            // inflation and compression without copying chunk contents.
+            self.xml.send(Arc::clone(&data)).map_err(|_| {
+                self.queue.abort();
+                std::io::Error::other("XML validator stopped")
+            })?;
+            self.queue.push(self.seq, data, is_last);
+            self.seq += 1;
+            Ok(())
+        }
+
+        fn dispatch_if_ready(&mut self) -> std::io::Result<()> {
             if let Some(prev) = self.pending.take() {
-                let seq = self.seq;
-                self.seq += 1;
                 self.dispatched = true;
-                self.queue.push(seq, prev, false);
+                self.queue_chunk(prev, false)?;
             }
             let finished = std::mem::replace(&mut self.current, Vec::with_capacity(CHUNK_BYTES + 4096));
             self.pending = Some(finished);
-        }
-    }
-    impl Write for PipeWriter<'_> {
-        fn write(&mut self, mut buf: &[u8]) -> std::io::Result<usize> {
-            let total = buf.len();
-            self.check.feed(buf);
-            while !buf.is_empty() {
-                let space = CHUNK_BYTES.saturating_sub(self.current.len());
-                if space == 0 {
-                    self.dispatch_if_ready();
-                    continue;
-                }
-                let take = buf.len().min(space);
-                self.current.extend_from_slice(&buf[..take]);
-                buf = &buf[take..];
-                if self.current.len() >= CHUNK_BYTES {
-                    self.dispatch_if_ready();
-                }
-            }
-            Ok(total)
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
-
     let queue = Queue {
         state: Mutex::new(QueueState {
             items: VecDeque::new(),
@@ -1492,21 +1505,35 @@ pub(super) fn write_parallel_deflate_entry<W: Write + std::io::Seek>(
         not_full: Condvar::new(),
         max_depth: workers * 2,
     };
-    let compressed_out: Mutex<Vec<Result<(usize, Vec<u8>, u32, u64)>>> = Mutex::new(Vec::new());
+    // Compression may finish out of order. Workers retain at most one result
+    // each while the next block is written to an anonymous staging file.
+    struct StagedEntry {
+        file: Option<File>,
+        scratch: Option<tempfile::TempDir>,
+        sequence: usize,
+        crc: u32,
+        bytes: u64,
+        compressed: u64,
+        error: Option<anyhow::Error>,
+    }
+    let staged = (Mutex::new(StagedEntry {
+        file: None, scratch: None, sequence: 0, crc: 0, bytes: 0, compressed: 0, error: None,
+    }), Condvar::new());
 
     let mut single_buf: Option<Vec<u8>> = None;
-    let mut xml_ok = false;
+    let xml_ok = std::sync::atomic::AtomicBool::new(false);
     let mut produced_ok = false;
 
     std::thread::scope(|scope| -> Result<()> {
         // Workers are only spawned once input actually exceeds CHUNK_BYTES, keeping small sheets zero-overhead.
+        let (xml, xml_chunks) = mpsc::sync_channel(2);
         let pw = PipeWriter {
             queue: &queue,
             current: Vec::with_capacity(64 * 1024),
             pending: None,
             seq: 0,
             dispatched: false,
-            check: XmlCheckState::new_document(),
+            xml,
         };
 
         // Spawn workers eagerly only if we want streaming overlap; actually spawning up to `workers`
@@ -1515,27 +1542,58 @@ pub(super) fn write_parallel_deflate_entry<W: Write + std::io::Seek>(
         struct LazyPool<'s, 'a> {
             scope: &'s std::thread::Scope<'s, 'a>,
             queue: &'a Queue,
-            out: &'a Mutex<Vec<Result<(usize, Vec<u8>, u32, u64)>>>,
+            staged: &'a (Mutex<StagedEntry>, Condvar),
+            header_bytes: u64,
             workers: usize,
             level: u32,
-            spawned: bool,
+            xml_chunks: Option<mpsc::Receiver<Arc<Vec<u8>>>>,
+            xml_ok: &'a std::sync::atomic::AtomicBool,
+            expected_root: Option<&'a str>,
         }
         impl<'s, 'a> LazyPool<'s, 'a> {
             fn ensure(&mut self) {
-                if self.spawned {
-                    return;
-                }
-                self.spawned = true;
+                let Some(xml_chunks) = self.xml_chunks.take() else { return };
+                let xml_ok = self.xml_ok;
+                let root = self.expected_root;
+                self.scope.spawn(move || {
+                    let mut check = XmlCheckState::new_document();
+                    for bytes in xml_chunks { check.feed(&bytes); }
+                    xml_ok.store(check.finish_document(root), std::sync::atomic::Ordering::Relaxed);
+                });
                 for _ in 0..self.workers {
                     let q = self.queue;
-                    let o = self.out;
+                    let (staged, ready) = self.staged;
+                    let header_bytes = self.header_bytes;
                     let lvl = self.level;
                     self.scope.spawn(move || {
                         while let Some((seq, data, is_last)) = q.pop() {
                             let raw_len = data.len() as u64;
-                            let res = deflate_raw_chunk(&data, lvl, is_last)
-                                .map(|(comp, crc)| (seq, comp, crc, raw_len));
-                            o.lock().unwrap().push(res);
+                            let result = deflate_raw_chunk(&data, lvl, is_last);
+                            drop(data);
+                            let mut entry = staged.lock().unwrap();
+                            while entry.sequence != seq {
+                                entry = ready.wait(entry).unwrap();
+                            }
+                            if entry.error.is_none() {
+                                let written = (|| -> Result<()> {
+                                    let (compressed, crc) = result?;
+                                    if entry.file.is_none() {
+                                        let scratch = super::private_workbook_dir()?;
+                                        let mut file = tempfile::tempfile_in(scratch.path())?;
+                                        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(header_bytes))?;
+                                        entry.file = Some(file);
+                                        entry.scratch = Some(scratch);
+                                    }
+                                    entry.file.as_mut().unwrap().write_all(&compressed)?;
+                                    entry.crc = crc32_combine(entry.crc, crc, raw_len);
+                                    entry.bytes += raw_len;
+                                    entry.compressed += compressed.len() as u64;
+                                    Ok(())
+                                })();
+                                entry.error = written.err();
+                            }
+                            entry.sequence += 1;
+                            ready.notify_all();
                         }
                     });
                 }
@@ -1549,14 +1607,13 @@ pub(super) fn write_parallel_deflate_entry<W: Write + std::io::Seek>(
         impl Write for LazyPipeWriter<'_, '_> {
             fn write(&mut self, mut buf: &[u8]) -> std::io::Result<usize> {
                 let total = buf.len();
-                self.inner.check.feed(buf);
                 while !buf.is_empty() {
                     let space = CHUNK_BYTES.saturating_sub(self.inner.current.len());
                     if space == 0 {
                         if self.inner.pending.is_some() {
                             self.pool.ensure();
                         }
-                        self.inner.dispatch_if_ready();
+                        self.inner.dispatch_if_ready()?;
                         continue;
                     }
                     let take = buf.len().min(space);
@@ -1566,7 +1623,7 @@ pub(super) fn write_parallel_deflate_entry<W: Write + std::io::Seek>(
                         if self.inner.pending.is_some() {
                             self.pool.ensure();
                         }
-                        self.inner.dispatch_if_ready();
+                        self.inner.dispatch_if_ready()?;
                     }
                 }
                 Ok(total)
@@ -1581,17 +1638,19 @@ pub(super) fn write_parallel_deflate_entry<W: Write + std::io::Seek>(
             pool: LazyPool {
                 scope,
                 queue: &queue,
-                out: &compressed_out,
+                staged: &staged,
+                header_bytes: 30 + part.len() as u64,
                 workers,
                 level,
-                spawned: false,
+                xml_chunks: Some(xml_chunks),
+                xml_ok: &xml_ok,
+                expected_root,
             },
         };
         let res = producer(&mut lpw);
         match res {
             Ok(true) => {
                 produced_ok = true;
-                xml_ok = lpw.inner.check.finish_document(expected_root);
                 if !lpw.inner.dispatched && lpw.inner.pending.is_none() {
                     single_buf = Some(lpw.inner.current);
                     queue.close();
@@ -1602,13 +1661,11 @@ pub(super) fn write_parallel_deflate_entry<W: Write + std::io::Seek>(
                     lpw.pool.ensure();
                     if let Some(prev) = lpw.inner.pending.take() {
                         let is_last = lpw.inner.current.is_empty();
-                        let seq = lpw.inner.seq;
-                        lpw.inner.seq += 1;
-                        queue.push(seq, prev, is_last);
+                        lpw.inner.queue_chunk(prev, is_last)?;
                     }
                     if !lpw.inner.current.is_empty() {
-                        let seq = lpw.inner.seq;
-                        queue.push(seq, lpw.inner.current, true);
+                        let last = std::mem::take(&mut lpw.inner.current);
+                        lpw.inner.queue_chunk(last, true)?;
                     }
                     queue.close();
                 }
@@ -1639,30 +1696,22 @@ pub(super) fn write_parallel_deflate_entry<W: Write + std::io::Seek>(
                 .compression_level(Some(i64::from(level))),
         )?;
         out.write_all(&data)?;
-        return Ok(Some(xml_ok.then_some(sig)));
+        let mut check = XmlCheckState::new_document();
+        check.feed(&data);
+        return Ok(Some(check.finish_document(expected_root).then_some(sig)));
     }
 
-    let mut chunks: Vec<(usize, Vec<u8>, u32, u64)> = Vec::new();
-    for item in compressed_out.into_inner().unwrap() {
-        chunks.push(item?);
-    }
-    chunks.sort_unstable_by_key(|(seq, _, _, _)| *seq);
-    let mut total_crc = 0u32;
-    let mut total_len = 0u64;
-    let mut comp_slices = Vec::with_capacity(chunks.len());
-    for (_, comp, crc, raw_len) in chunks {
-        total_crc = if total_len == 0 {
-            crc
-        } else {
-            crc32_combine(total_crc, crc, raw_len)
-        };
-        total_len += raw_len;
-        comp_slices.push(comp);
-    }
-    let mini = build_single_entry_zip(part, total_crc, total_len, &comp_slices)?;
-    let mut mini_zip = ZipArchive::new(std::io::Cursor::new(mini))?;
+    let entry = staged.0.into_inner().unwrap();
+    if let Some(error) = entry.error { return Err(error); }
+    let mut file = entry.file.context("压缩工作表未生成 ZIP 条目")?;
+    let (header, directory) = deflate_zip_envelope(part, entry.crc, entry.bytes, entry.compressed)?;
+    file.write_all(&directory)?;
+    std::io::Seek::rewind(&mut file)?;
+    file.write_all(&header)?;
+    std::io::Seek::rewind(&mut file)?;
+    let mut mini_zip = ZipArchive::new(file)?;
     out.raw_copy_file(mini_zip.by_index_raw(0)?)?;
-    Ok(Some(xml_ok.then_some((total_crc, total_len))))
+    Ok(Some(xml_ok.load(std::sync::atomic::Ordering::Relaxed).then_some((entry.crc, entry.bytes))))
 }
 
 #[inline]
@@ -4531,6 +4580,45 @@ fn write_sheet(
     Ok(())
 }
 
+/// Each row band keeps a small row buffer and its compressed output. The XML
+/// fragment verifier sees only complete worksheet rows, while CRC covers the
+/// header and footer as well. A sync flush byte-aligns every non-final band.
+struct DeflatedSheetBand {
+    encoder: RawDeflateBlock,
+    crc: flate2::Crc,
+    length: u64,
+    rows: XmlCheckState,
+}
+
+impl DeflatedSheetBand {
+    fn new() -> Self {
+        Self { encoder: RawDeflateBlock::new(2, 64 * 1024),
+            crc: flate2::Crc::new(), length: 0, rows: XmlCheckState::new_fragment() }
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.encoder.append(bytes)?;
+        self.crc.update(bytes);
+        self.length += bytes.len() as u64;
+        Ok(())
+    }
+
+    fn finish(self, last: bool) -> std::io::Result<(Vec<u8>, u32, u64, bool)> {
+        let output = self.encoder.finish(last)?;
+        Ok((output, self.crc.sum(), self.length, self.rows.finish_fragment()))
+    }
+}
+
+impl Write for DeflatedSheetBand {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.append(bytes)?;
+        self.rows.feed(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
 /// Build a single-entry ZIP in memory for a large worksheet (including styled, row-height,
 /// hidden-row, and outline-level sheets!) by parallelizing BOTH XML serialization and raw
 /// RFC 1951 deflate across CPU cores. Returns `Ok(None)` if the sheet is small or has template rows.
@@ -4654,36 +4742,22 @@ pub(super) fn write_sheet_parallel_zip(
                 let one = (|| -> Result<(usize, Vec<u8>, u32, u64, bool)> {
                     let is_first = idx == 0;
                     let is_last = idx + 1 == num_bands;
-                    let est_items = (est_work / num_bands).max(1024);
-                    let mut buf = Vec::with_capacity(est_items * 36 + 4096);
+                    let mut band = DeflatedSheetBand::new();
                     if is_first {
-                        buf.extend_from_slice(header_ref.as_bytes());
-                        buf.extend_from_slice(b"<sheetData>");
+                        band.append(header_ref.as_bytes())?;
+                        band.append(b"<sheetData>")?;
                     }
-                    let body_start = buf.len();
+                    let mut buf = Vec::with_capacity(256 * 1024);
                     write_band_rows_streaming(
-                        &mut buf,
-                        None,
-                        sheet,
-                        arrays_ref,
-                        sst,
-                        direct_xf,
-                        row_xfs_ref,
-                        row_levels_ref,
-                        r1,
-                        r2,
-                        shared_ref,
+                        &mut buf, Some(&mut band), sheet, arrays_ref, sst, direct_xf,
+                        row_xfs_ref, row_levels_ref, r1, r2, shared_ref,
                     )?;
-                    let body_end = buf.len();
+                    band.write_all(&buf)?;
                     if is_last {
-                        buf.extend_from_slice(b"</sheetData>");
-                        buf.extend_from_slice(footer.as_bytes());
+                        band.append(b"</sheetData>")?;
+                        band.append(footer.as_bytes())?;
                     }
-                    let mut frag_check = XmlCheckState::new_fragment();
-                    frag_check.feed(&buf[body_start..body_end]);
-                    let frag_ok = frag_check.finish_fragment();
-                    let raw_len = buf.len() as u64;
-                    let (comp, crc) = deflate_raw_chunk(&buf, 2, is_last)?;
+                    let (comp, crc, raw_len, frag_ok) = band.finish(is_last)?;
                     Ok((idx, comp, crc, raw_len, frag_ok))
                 })();
                 res_ref.lock().unwrap().push(one);
@@ -6459,6 +6533,109 @@ mod tests {
         assert_eq!(reopened.sheets[0].value(0, 1), Value::Text("唯一字符串".into()));
         assert_eq!(reopened.sheets[1].value(1, 0), Value::Text("运营部".into()));
         assert_eq!(reopened.sheets[2].value(0, 0), Value::Text("DOM专属字符串".into()));
+    }
+
+    #[test]
+    fn physical_worksheet_corruption_rejects_buffered_and_streamed_open() {
+        use std::io::Cursor;
+        const PART: &str = "xl/worksheets/sheet1.xml";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("damaged.xlsx");
+        crate::xlsx::save_atomic(&path, &Workbook::new_blank()).unwrap();
+        let source = std::fs::read(&path).unwrap();
+        for rows in [25, 28_000] {
+            let mut xml = String::from(r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#);
+            for n in 1..=rows {
+                use std::fmt::Write;
+                write!(xml, r#"<row r="{n}"><c r="A{n}"><v>{n}</v></c></row>"#).unwrap();
+            }
+            xml.push_str("</sheetData></worksheet>");
+            let bytes = xml.as_bytes();
+            let mut original_crc = flate2::Crc::new();
+            original_crc.update(bytes);
+            for bad_crc in [false, true] {
+                let truncated = if bad_crc { bytes } else { &bytes[..bytes.len() * 3 / 4] };
+                let (mut deflated, _) = deflate_raw_chunk(truncated, 2, bad_crc).unwrap();
+                if !bad_crc { deflated.push(0b111); } // reserved block type after a long valid prefix
+                let crc = original_crc.sum() ^ u32::from(bad_crc);
+                let part = build_single_entry_zip(PART, crc, bytes.len() as u64, &[deflated]).unwrap();
+                let mut damaged_part = ZipArchive::new(Cursor::new(part)).unwrap();
+                let mut base = ZipArchive::new(Cursor::new(&source)).unwrap();
+                let mut output = ZipWriter::new(Cursor::new(Vec::new()));
+                for i in 0..base.len() {
+                    let item = base.by_index(i).unwrap();
+                    if item.name() == PART {
+                        output.raw_copy_file(damaged_part.by_index(0).unwrap()).unwrap();
+                    } else {
+                        output.raw_copy_file(item).unwrap();
+                    }
+                }
+                let image = output.finish().unwrap().into_inner();
+                std::fs::write(&path, &image).unwrap();
+                let error = crate::xlsx::load(&path).err().expect("a corrupt worksheet cannot be opened as a complete workbook");
+                assert!(format!("{error:#}").contains(PART), "{error:#}");
+                assert_eq!(std::fs::read(&path).unwrap(), image);
+            }
+        }
+    }
+
+    #[test]
+    fn large_sheet_row_bands_and_staged_entries_survive_independent_zip_reads() {
+        use std::io::{Cursor, Read};
+        let mut workbook = Workbook::new_blank();
+        let sheet = &mut workbook.sheets[0];
+        for row in 0..40_123 {
+            sheet.set(row, 0, Cell { value: Value::Number(f64::from(row)), formula: None });
+            sheet.set(row, 1, Cell {
+                value: Value::Number(f64::from(row + 1)),
+                formula: Some(format!("=A{}+1",row + 1).into()),
+            });
+        }
+        let shell = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#;
+        let (zip, signature) = write_sheet_parallel_zip("sheet.xml", shell, sheet, None, &[])
+            .unwrap().expect("parallel bands");
+        let mut xml = Vec::new();
+        let mut archive = ZipArchive::new(Cursor::new(zip)).unwrap();
+        archive.by_index(0).unwrap().read_to_end(&mut xml).unwrap();
+        let mut crc = flate2::Crc::new();
+        crc.update(&xml);
+        assert_eq!(signature, Some((crc.sum(), xml.len() as u64)));
+        let text = std::str::from_utf8(&xml).unwrap();
+        assert_eq!(text.matches("<row ").count(), 40_123);
+        assert!(text.contains("r=\"B40123\"") && text.ends_with("</sheetData></worksheet>"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("banded.xlsx");
+        crate::xlsx::save_atomic(&path, &workbook).unwrap();
+        let loaded = crate::xlsx::load(&path).unwrap();
+        for row in 0..40_123 {
+            assert_eq!(loaded.sheets[0].value(row, 1), Value::Number(f64::from(row + 1)));
+        }
+
+        let mut out = ZipWriter::new(Cursor::new(Vec::new()));
+        let signature = write_parallel_deflate_entry(&mut out, "sheet.xml", 2, Some("worksheet"), |w| {
+            w.write_all(b"<worksheet>")?;
+            for _ in 0..3 { w.write_all(&xml)?; }
+            w.write_all(b"</worksheet>")?;
+            Ok(true)
+        }).unwrap().flatten().unwrap();
+        let mut archive = ZipArchive::new(out.finish().unwrap()).unwrap();
+        let mut actual = Vec::new();
+        archive.by_index(0).unwrap().read_to_end(&mut actual).unwrap();
+        assert_eq!(actual.len() as u64, signature.1);
+        assert_eq!(actual.strip_prefix(b"<worksheet>").unwrap().strip_suffix(b"</worksheet>").unwrap(), xml.repeat(3));
+
+        let mut output = ZipWriter::new(Cursor::new(Vec::new()));
+        let invalid = write_parallel_deflate_entry(&mut output, "broken.xml", 2, Some("worksheet"), |w| {
+            for _ in 0..3 { w.write_all(&xml)?; }
+            Ok(true)
+        }).unwrap();
+        assert_eq!(invalid, Some(None), "multiple roots must never receive a trusted signature");
+        assert!(write_parallel_deflate_entry(&mut output, "declined.xml", 2, Some("worksheet"), |w| {
+            for _ in 0..3 { w.write_all(&xml)?; }
+            Ok(false)
+        }).unwrap().is_none());
+        assert_eq!(ZipArchive::new(output.finish().unwrap()).unwrap().len(), 1);
     }
 
     #[test]

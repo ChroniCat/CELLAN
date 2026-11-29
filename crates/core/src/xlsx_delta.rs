@@ -1871,8 +1871,19 @@ fn parse_sst_root_counts(prefix: &str) -> Result<Option<bool>> {
     }
 }
 
-/// Fast multi-core worksheet rewrite inside `xlsx_delta` when a large sheet has >= 16,384
-/// dirty cells covering >= 50% of the sheet (e.g., 1M-formula chain recalculation or bulk fill),
+/// Reserve the model-based parallel rewrite for large batches of changed cells
+/// (e.g. a formula chain or a bulk fill). A cached shell alone says nothing about
+/// how many rows actually changed. Sparse edits preserve the original row XML.
+fn use_parallel_rewrite(changes: &Changes, sheet: &Sheet) -> bool {
+    let dirty = changes.dirty_count();
+    if sheet.len() < 32_768 {
+        dirty > 4_096
+    } else {
+        dirty.saturating_mul(10) >= sheet.len()
+    }
+}
+
+/// Rewrite dense changes in parallel,
 /// preserving base `<worksheet>` header/footer verbatim while generating & deflating `<sheetData>`
 /// across CPU cores via `fresh::write_sheet_parallel_zip`.
 #[allow(clippy::too_many_arguments)]
@@ -1884,19 +1895,11 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
     changes: &Changes,
     sst_exists: bool,
 ) -> Result<Option<(Vec<u8>, Option<(u32, u64)>, bool)>> {
-    let dirty_n = changes.dirty_count();
-    let high_dirty = dirty_n > 4_096
-        || (sheet.len() >= 32_768 && dirty_n.saturating_mul(10) >= sheet.len());
-    let large_clean = sheet.len() >= 131_072
-        && sheet
-            .source_cells
-            .as_ref()
-            .is_some_and(|s| s.clean_shell.is_some());
     if wb.load_incomplete
         || sheet.source_needs_dom_repair
         || sheet.merges_dirty
         || sheet.rich_dirty
-        || (!high_dirty && !large_clean)
+        || !use_parallel_rewrite(changes, sheet)
         || !changes.styles.rows.is_empty()
         || !changes.styles.cols.is_empty()
         || !changes.styles.updates.is_empty()
@@ -2542,8 +2545,7 @@ pub(super) fn write_with_style_receipt(
                             )
                         }))
                     },
-                )?
-                else {
+                )? else {
                     return Ok(DeltaSummary::default());
                 };
                 if let Some(s) = sig_opt {
@@ -2684,6 +2686,28 @@ mod tests {
             value: Value::Number(v),
             formula: None,
         }
+    }
+
+    #[test]
+    fn sparse_edit_of_large_sheet_preserves_untouched_row_xml_verbatim() {
+        use std::fmt::Write;
+        let mut rows = String::new();
+        for row in 1..=131_073 {
+            write!(rows, "<row r='{row}'><c r='A{row}'><v>3.00</v></c></row>").unwrap();
+        }
+        let (_dir, path, part) = fixture(&rows, "");
+        drop(rows);
+        let (mut wb, _) = load_diag(&path).unwrap();
+        wb.sheets[0].set(65_536, 0, num(8.0));
+        assert!(save_atomic_with_receipt(&path, &wb).unwrap().used_cell_delta);
+        let mut archive = zip::ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        let mut xml = String::new();
+        std::io::Read::read_to_string(&mut archive.by_name(&part).unwrap(), &mut xml).unwrap();
+        for row in [1, 65_536, 65_538, 131_073] {
+            assert!(xml.contains(&format!("<row r='{row}'><c r='A{row}'><v>3.00</v></c></row>")));
+        }
+        let (loaded, _) = load_diag(&path).unwrap();
+        assert_eq!(loaded.sheets[0].value(65_536, 0), Value::Number(8.0));
     }
 
     #[test]

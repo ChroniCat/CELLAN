@@ -8830,71 +8830,97 @@ pub fn recalc_dirty_cancelable(
     recalc_dirty_impl(wb, deps, seeds, Some(cancel)).is_some()
 }
 
-/// Existing materialized spills and probed `#SPILL!` anchors tracked in `deps.spill_watches`
-/// are handled locally by `recalc_dirty` without whole-workbook fallback. Only legacy CSE
-/// `sheet.arrays` mismatches or stale/untracked spill footprints require full stabilization.
-fn edit_touches_spill(wb: &Workbook, deps: &deps::Deps, seeds: &[deps::CellKey], deps_ready: bool) -> bool {
-    wb.sheets.iter().enumerate().any(|(si, sheet)| {
-        sheet.arrays.iter().any(|&(anchor, (r1, c1, r2, c2))| {
-            // A legacy one-cell CSE formula may legitimately return a scalar; there
-            // are no spill tails to restore. An edit producing a new array is caught
-            // by the dirty evaluator before writeback.
-            if (anchor.row, anchor.col) == (r1, c1) && (r1, c1) == (r2, c2)
-                && !sheet.spill_shapes.contains_key(&anchor)
-                && sheet.get(r1, c1).is_some_and(|c| c.formula.is_some()) {
-                return false;
-            }
-            anchor.row != r1 || anchor.col != c1 || r2 < r1 || c2 < c1
-                || sheet.spill_shapes.get(&anchor) != Some(&(r2.saturating_sub(r1).saturating_add(1),
-                    c2.saturating_sub(c1).saturating_add(1)))
-        })
-            || (sheet.spill_shapes.is_empty() && !sheet.spilled.is_empty())
+/// Reuse the recorded footprint or seed its actual owner when a materialized
+/// spill has grown since this graph was built. Legacy CSE metadata mismatches
+/// and ownerless tails still need the full stabilizer.
+fn spill_edit_seeds<'a>(
+    wb: &Workbook,
+    deps: &deps::Deps,
+    seeds: &'a [deps::CellKey],
+    deps_ready: bool,
+) -> Option<std::borrow::Cow<'a, [deps::CellKey]>> {
+    if !deps_ready || (wb.calc_iterate && deps.has_uncertain_anchors()) {
+        return None;
+    }
+    let mut augmented = std::borrow::Cow::Borrowed(seeds);
+    let bounds = std::cell::OnceCell::new();
+    for (si, sheet) in wb.sheets.iter().enumerate() {
+        if (sheet.spill_shapes.is_empty() && !sheet.spilled.is_empty())
             || (!sheet.spill_shapes.is_empty() && wb.calc_iterate)
-            || {
-                let mut untracked_count = 0usize;
-                let mut sheet_seeds_count: Option<usize> = None;
-                let mut hit = false;
-                for (anchor, &(rows, cols)) in &sheet.spill_shapes {
-                    let tracked = deps_ready && deps.tracks_spill((si, anchor.row, anchor.col));
-                    if rows == 0 || cols == 0 {
-                        if tracked {
-                            continue;
+        {
+            return None;
+        }
+        for &(anchor, (r1, c1, r2, c2)) in &sheet.arrays {
+            let single_scalar = (anchor.row, anchor.col) == (r1, c1)
+                && (r1, c1) == (r2, c2)
+                && !sheet.spill_shapes.contains_key(&anchor)
+                && sheet.formula_of(r1, c1).is_some();
+            if single_scalar {
+                continue;
+            }
+            if (anchor.row, anchor.col) != (r1, c1)
+                || r2 < r1
+                || c2 < c1
+                || sheet.spill_shapes.get(&anchor) != Some(&(r2 - r1 + 1, c2 - c1 + 1))
+            {
+                return None;
+            }
+        }
+        for (&anchor, &(rows, cols)) in &sheet.spill_shapes {
+            let key = (si, anchor.row, anchor.col);
+            if sheet.formula_of(anchor.row, anchor.col).is_none() {
+                return None;
+            }
+            let hits = |height: u32, width: u32| {
+                let end_row = anchor.row.saturating_add(height.saturating_sub(1));
+                let end_col = anchor.col.saturating_add(width.saturating_sub(1));
+                if seeds.len().saturating_mul(sheet.spill_shapes.len()) > 100_000 {
+                    let boxes = bounds.get_or_init(|| {
+                        let mut boxes = HashMap::<usize, (u32, u32, u32, u32)>::new();
+                        for &(s, r, c) in seeds {
+                            let b = boxes.entry(s).or_insert((r, c, r, c));
+                            *b = (b.0.min(r), b.1.min(c), b.2.max(r), b.3.max(c));
                         }
-                        if deps_ready
-                            && matches!(
-                                probe_blocked_spill_shape(wb, (si, anchor.row, anchor.col)),
-                                SpillProbe::NotSpillAnchor
-                            )
-                        {
-                            continue;
-                        }
-                        hit = true;
-                        break;
-                    }
-                    if tracked {
+                        boxes
+                    });
+                    return boxes.get(&si).is_some_and(|&(r1, c1, r2, c2)| {
+                        r2 >= anchor.row && c2 >= anchor.col && r1 <= end_row && c1 <= end_col
+                    });
+                }
+                seeds.iter().any(|&(s, r, c)| {
+                    s == si
+                        && (anchor.row..=end_row).contains(&r)
+                        && (anchor.col..=end_col).contains(&c)
+                })
+            };
+            if rows == 0 || cols == 0 {
+                if deps.conservatively_tracks_spill(key) || !hits(u32::MAX, u32::MAX) {
+                    continue;
+                }
+                if seeds.len().saturating_mul(sheet.spill_shapes.len()) <= 100_000
+                    && seeds.iter().all(|&(s, r, c)| {
+                        s != si
+                            || r < anchor.row
+                            || c < anchor.col
+                            || deps.spill_watch_contains(key, r, c)
+                    })
+                {
+                    continue;
+                }
+                match probe_blocked_spill_shape(wb, key) {
+                    SpillProbe::NotSpillAnchor => continue,
+                    SpillProbe::Footprint(h, w) if !hits(h, w) || deps.covers_spill(key, h, w) => {
                         continue;
                     }
-                    untracked_count += 1;
-                    let s_cnt = *sheet_seeds_count
-                        .get_or_insert_with(|| seeds.iter().filter(|&&(s, _, _)| s == si).count());
-                    if untracked_count.saturating_mul(s_cnt) > 100_000 {
-                        hit = true;
-                        break;
-                    }
-                    if seeds.iter().any(|&(s, r, c)| {
-                        s == si
-                            && r >= anchor.row
-                            && r - anchor.row < rows
-                            && c >= anchor.col
-                            && c - anchor.col < cols
-                    }) {
-                        hit = true;
-                        break;
-                    }
+                    _ => {}
                 }
-                hit
+            } else if deps.covers_spill(key, rows, cols) || !hits(rows, cols) {
+                continue;
             }
-    })
+            augmented.to_mut().push(key);
+        }
+    }
+    Some(augmented)
 }
 
 /// Fast check: returns `true` and commits in-place if all results are scalars (with no
@@ -9067,15 +9093,12 @@ fn recalc_dirty_impl(
             sheet.spilled.remove(&CellRef::new(r, c));
         }
     }
-    let dirty_vec = if deps.requires_full_recalc() || edit_touches_spill(wb, deps, seeds, true) {
-        None
-    } else {
-        Some(deps.edit_closure_vec_for_wb(wb, seeds, cancel)?)
-    };
-    let Some(mut order) = dirty_vec else {
+    let Some(seeds) = (!deps.requires_full_recalc()).then(|| spill_edit_seeds(wb,deps,seeds,true)).flatten() else {
         let count = wb.sheets.iter().map(|s| s.formula_cells().count()).sum();
         return recalc_all_force_impl(wb, cancel, None).then_some(count);
     };
+    let seeds = seeds.as_ref();
+    let mut order = deps.edit_closure_vec_for_wb(wb, seeds, cancel)?;
     // 修改的公式也必须计算，不能只算它的下游。
     for &key in seeds {
         if wb
@@ -9119,9 +9142,7 @@ fn recalc_dirty_impl(
             return Some(total_evaluated);
         }
         // Rare spill-tail follow-up after a chain: continue from `changed_tails`
-        let mut dirty = deps.closure_excluding_watches(&order, &order.iter().copied().collect());
-        dirty.extend(deps.closure(&changed_tails));
-        dirty.extend(deps.dynamic_cells_touching(&changed_tails));
+        let dirty = deps.closure_excluding_watches(&changed_tails, &order.iter().copied().collect());
         if dirty.is_empty() {
             functions::set_now_snapshot(prev_now);
             wb.mark_recalc_synced();
@@ -9288,8 +9309,7 @@ fn recalc_dirty_impl(
         if changed_tails.is_empty() {
             break;
         }
-        let mut next_dirty = deps.closure_excluding_watches(&changed_tails, &dirty);
-        next_dirty.extend(deps.dynamic_cells_touching(&changed_tails));
+        let next_dirty = deps.closure_excluding_watches(&changed_tails, &dirty);
         if next_dirty.is_empty() {
             break;
         }
@@ -9456,14 +9476,15 @@ pub fn recalc_interactive_plan(
         return Complete;
     }
     let deadline = std::time::Instant::now() + INTERACTIVE_FRAME_BUDGET;
-    let touches_spill = edit_touches_spill(wb, deps, seeds, deps_ready);
+    let spill_seeds = spill_edit_seeds(wb, deps, seeds, deps_ready);
     for &(si, r, c) in seeds {
         if let Some(sheet) = wb.sheets.get_mut(si) {
             sheet.spilled.remove(&CellRef::new(r, c));
         }
     }
     let can_bg_dirty =
-        deps_ready && !deps.requires_full_recalc() && !touches_spill && !wb.calc_iterate;
+        deps_ready && !deps.requires_full_recalc() && spill_seeds.is_some() && !wb.calc_iterate;
+    if can_bg_dirty && matches!(spill_seeds, Some(std::borrow::Cow::Owned(_))) { return BackgroundDirty; }
     match eval_formula_seeds_until(
         wb,
         seeds,
@@ -9573,8 +9594,7 @@ pub fn recalc_interactive_plan(
         return BackgroundFull;
     };
     if !changed_tails.is_empty() {
-        let mut next_dirty = deps.closure_excluding_watches(&changed_tails, &dirty);
-        next_dirty.extend(deps.dynamic_cells_touching(&changed_tails));
+        let next_dirty = deps.closure_excluding_watches(&changed_tails, &dirty);
         if !next_dirty.is_empty() {
             if next_dirty.len() > 96 || std::time::Instant::now() >= deadline {
                 return BackgroundFull;

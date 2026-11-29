@@ -94,6 +94,12 @@ fn tool_definitions() -> Vec<JsonValue> {
             vec![],
         ),
         (
+            "profile_columns",
+            "按列统计数据类型、空值、数值合计、平均值和极值，最多 64 列。sample 使用前 4000 行，exact 扫描整个区域。header=true 排除表头。金额对账使用 exact，输出包含 next_columns_range 时按该范围续读。",
+            json!({"sheet":string,"range":string,"mode":{"type":"string","enum":["sample","exact"]},"header":boolean}),
+            vec!["range"],
+        ),
+        (
             "search_cells",
             "搜索单元格文本或公式",
             json!({"query":string,"sheet":string}),
@@ -136,7 +142,7 @@ fn tool_definitions() -> Vec<JsonValue> {
         (
             "data_operation",
             "在指定区域执行数据操作",
-            json!({"sheet":string,"range":string,"op":{"type":"string",
+            json!({"sheet":string,"range":string,"key_column":{"type":"string","description":"排序键所在工作表列字母，例如 B、AA；省略时使用范围首列"},"op":{"type":"string",
             "enum":["sort_asc","sort_desc","highlight_duplicates","deduplicate","merge_same","clear_contents"]}}),
             vec!["op", "range"],
         ),
@@ -181,6 +187,7 @@ fn tool_definitions() -> Vec<JsonValue> {
             json!({"type":"function","function":{"name":name,"description":description,
             "parameters":{"type":"object","properties":properties,"required":required}}})
         })
+        .chain(super::workbook_commands::definitions())
         .collect()
 }
 

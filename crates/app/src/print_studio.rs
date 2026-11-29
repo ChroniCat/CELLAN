@@ -39,6 +39,7 @@ pub(crate) struct HfDraft {
 
 /// 打印工作室持久 UI 状态
 pub(crate) struct PrintStudioState {
+    pub printers_requested: bool,
     /// 打印范围作用域：0 = 当前工作表，1 = 整个工作簿（所有可见表），2 = 仅当前选区
     pub scope: u8,
     /// 智能自定义页码范围串（如 `"1, 3-5, 8"`；空串表示全部）
@@ -58,7 +59,7 @@ pub(crate) struct PrintStudioState {
     /// 水印配置面板展开开关
     pub watermark_open: bool,
     /// 系统原厂打印机属性对话框返回的 DEVMODEW 缓冲
-    pub devmode_override: Option<Vec<u8>>,
+    pub devmode_override: Option<native_print::DriverSettings>,
     /// 预览中嵌入图片的 GPU 纹理缓存
     pub preview_textures: HashMap<String, egui::TextureHandle>,
     /// 可视化三区页眉页脚设计器草稿
@@ -68,6 +69,7 @@ pub(crate) struct PrintStudioState {
 impl Default for PrintStudioState {
     fn default() -> Self {
         Self {
+            printers_requested: false,
             scope: 0,
             page_range_text: String::new(),
             duplex: 0,
@@ -599,15 +601,50 @@ impl SheetApp {
         built
     }
 
+    fn printer_options(&self) -> native_print::NativePrintOptions {
+        native_print::NativePrintOptions {
+            printer: self.page_setup_printer.clone(),
+            copies: self.print_copies.clamp(1, 999) as u16,
+            duplex: self.print_studio.duplex,
+            collate: self.print_studio.collate,
+            // 整本作业由各表的页面渲染器分别处理黑白，保留彩色工作表。
+            color: self.print_studio.scope == 1 || !self.wb.sheet(self.sheet_idx).page.black_and_white,
+            devmode_override: self.print_studio.devmode_override.as_ref()
+                .filter(|d| d.printer == self.page_setup_printer).cloned(),
+        }
+    }
+
+    fn system_print(&mut self) {
+        let page = &self.wb.sheet(self.sheet_idx).page;
+        match native_print::system_print_dialog(&self.printer_options(), (page.paper,page.landscape)) {
+            Ok(Some(selection)) => {
+                match selection.settings.job_controls() {
+                    Ok((copies, duplex, collate)) => {
+                        self.print_copies = copies.into();
+                        self.print_studio.duplex = duplex;
+                        self.print_studio.collate = collate;
+                    }
+                    Err(err) => { self.status = err.to_string(); return; }
+                }
+                self.page_setup_printer = selection.settings.printer.clone();
+                self.print_studio.devmode_override = Some(selection.settings);
+                if selection.print {
+                    self.print_to_printer_native();
+                } else {
+                    self.status = "系统打印设置已应用".into();
+                }
+            }
+            Ok(None) => {}
+            Err(err) => self.status = format!("系统打印对话框：{err:#}"),
+        }
+    }
+
     /// 原生 Windows GDI 硬件矢量打印（支持当前工作表 / 整个工作簿 / 选区 + 非连续页码 + 双面/逐份/黑白）
     pub(crate) fn print_to_printer_native(&mut self) {
+        if self.bg_print_rx.is_some() { return; }
+        let opts = self.printer_options();
         let scope = self.print_studio.scope;
         let sel_rect = self.sel_rect();
-        let copies = self.print_copies.clamp(1, 999) as u16;
-        let printer = self.page_setup_printer.clone();
-        let duplex = self.print_studio.duplex;
-        let collate = self.print_studio.collate;
-        let devmode_override = self.print_studio.devmode_override.clone();
         let print_range = self.print_range;
         let preview_page = self.preview_page;
         let print_from = self.print_from;
@@ -616,11 +653,10 @@ impl SheetApp {
         let wb_snap = self.wb.clone();
         let si = self.sheet_idx;
         let doc_title = wb_snap.title();
-        let color = !wb_snap.sheet(si).page.black_and_white;
 
         let run_print = move || -> Result<String, String> {
             let source = wb_snap.path.as_deref();
-            let mut rendered: Vec<(f32, f32, u16, bool, Out)> = Vec::new();
+            let mut rendered = Vec::new();
             let sheet_indices: Vec<usize> = if scope == 1 {
                 wb_snap
                     .sheets
@@ -660,11 +696,11 @@ impl SheetApp {
                     sheetcore::print::SheetPageRenderer::new(&wb_snap, idx);
                 for pi in page_list {
                     let out = sheet_renderer.page_ops(&layout, pi, source);
-                    rendered.push((pw, ph, setup.paper, setup.landscape, out));
+                    rendered.push((pw, ph, setup.paper, setup.landscape, setup.black_and_white, out));
                 }
                 if scope == 1 || print_range == 0 {
                     for cp in comment_summary_pages(&wb_snap, idx, &layout) {
-                        rendered.push((pw, ph, setup.paper, setup.landscape, cp));
+                        rendered.push((pw, ph, setup.paper, setup.landscape, setup.black_and_white, cp));
                     }
                 }
             }
@@ -674,22 +710,15 @@ impl SheetApp {
             }
             let jobs: Vec<native_print::PrintPageJob<'_>> = rendered
                 .iter()
-                .map(|(pw, ph, paper, land, out)| native_print::PrintPageJob {
+                .map(|(pw, ph, paper, land, black_and_white, out)| native_print::PrintPageJob {
                     width_pt: *pw,
                     height_pt: *ph,
                     paper_code: *paper,
                     landscape: *land,
+                    black_and_white: *black_and_white,
                     out,
                 })
                 .collect();
-            let opts = native_print::NativePrintOptions {
-                printer,
-                copies,
-                duplex,
-                collate,
-                color,
-                devmode_override,
-            };
             native_print::print_pages_gdi(&doc_title, &jobs, &opts).map_err(|e| format!("{e:#}"))
         };
 
@@ -868,10 +897,10 @@ impl SheetApp {
         let mut do_export_png = false;
         let mut do_page_setup = false;
         let mut do_refresh_printers = false;
-        let mut do_printer_props = false;
+        let mut do_system_print = false;
         let mut goto_page: Option<usize> = None;
 
-        if self.page_setup_printers.is_empty() && self.bg_printers_rx.is_none() {
+        if !self.print_studio.printers_requested {
             self.refresh_printers();
         }
         let printing_now = self.bg_print_rx.is_some();
@@ -1021,11 +1050,11 @@ impl SheetApp {
                                         do_refresh_printers = true;
                                     }
                                     if ui
-                                        .small_button("属性…")
-                                        .on_hover_text("打开系统原厂打印机首选项对话框")
+                                        .add_enabled(!printing_now, egui::Button::new("系统打印…").small())
+                                        .on_hover_text("在 Windows 中选择打印机、纸盒、双面和颜色。打印范围、各页纸型及方向使用工作室设置。")
                                         .clicked()
                                     {
-                                        do_printer_props = true;
+                                        do_system_print = true;
                                     }
                                 });
                                 ui.horizontal(|ui| {
@@ -1722,15 +1751,8 @@ impl SheetApp {
             self.page_setup_printers.clear();
             self.refresh_printers();
         }
-        if do_printer_props {
-            let prn = self.page_setup_printer.clone();
-            if let Some(dm) = native_print::open_printer_properties_dialog(
-                &prn,
-                self.print_studio.devmode_override.as_deref(),
-            ) {
-                self.print_studio.devmode_override = Some(dm);
-                self.status = "已保存打印机原厂首选项".into();
-            }
+        if do_system_print {
+            self.system_print();
         }
         if do_print {
             self.print_to_printer_native();

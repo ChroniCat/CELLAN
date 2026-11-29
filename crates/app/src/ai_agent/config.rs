@@ -1,0 +1,402 @@
+use crate::update;
+use std::path::{Path, PathBuf};
+
+const DEFAULT_PROVIDER_ID: &str = "deepseek-local";
+const DEFAULT_DISPLAY_NAME: &str = "DeepSeek Local H200";
+const DEFAULT_BASE_URL: &str = "https://deepseek.hollantex.net/v1";
+const DEFAULT_MODEL: &str = "deepseek-v4.1-flash";
+
+const AI_KEY_DPAPI_ENTROPY: &[u8] = b"CELLAN-AI-CONFIG-V1";
+const AI_KEY_DPAPI_PREFIX: &str = "dpapi:";
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct AiConfig {
+    pub provider_id: String,
+    pub display_name: String,
+    pub base_url: String,
+    /// 用户为当前模型服务配置的个人密钥。
+    pub api_key: String,
+    pub model: String,
+    /// Exact private-network endpoint explicitly selected for keyless local inference.
+    pub trusted_lan_endpoint: String,
+    pub confirm_blank_writes: bool,
+    pub native_tools: bool,
+    pub allow_unframed_text: bool,
+}
+
+impl std::fmt::Debug for AiConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiConfig")
+            .field("provider_id", &self.provider_id)
+            .field("display_name", &self.display_name)
+            .field("base_url", &self.base_url)
+            .field(
+                "api_key",
+                if self.api_key.is_empty() {
+                    &""
+                } else {
+                    &"<redacted>"
+                },
+            )
+            .field("model", &self.model)
+            .field("native_tools", &self.native_tools)
+            .field("allow_unframed_text", &self.allow_unframed_text)
+            .finish()
+    }
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            provider_id: DEFAULT_PROVIDER_ID.into(),
+            display_name: DEFAULT_DISPLAY_NAME.into(),
+            base_url: DEFAULT_BASE_URL.into(),
+            api_key: String::new(),
+            model: DEFAULT_MODEL.into(),
+            trusted_lan_endpoint: String::new(),
+            confirm_blank_writes: true,
+            native_tools: true,
+            allow_unframed_text: false,
+        }
+    }
+}
+
+fn config_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+        if !base.starts_with(crate::test_env::run_root()) {
+            return None;
+        }
+    }
+    Some(update::app_dir_opt()?.join("ai.ini"))
+}
+
+impl AiConfig {
+    pub fn has_api_key(&self) -> bool {
+        !self.api_key.trim().is_empty()
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        Self::read_config(path).0
+    }
+
+    fn read_config(path: &Path) -> (Self, String) {
+        let mut cfg = Self::default();
+        let Ok(txt) = std::fs::read_to_string(path) else {
+            return (cfg, String::new());
+        };
+        let mut legacy_key = false;
+        for line in txt.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let v = v.trim();
+            match k.trim() {
+                "provider_id" if !v.is_empty() => cfg.provider_id = v.to_string(),
+                "display_name" if !v.is_empty() => cfg.display_name = v.to_string(),
+                "base_url" if !v.is_empty() => cfg.base_url = v.to_string(),
+                "trusted_lan_endpoint" => cfg.trusted_lan_endpoint = v.to_owned(),
+                "confirm_blank_writes" => cfg.confirm_blank_writes = v != "0",
+                // 旧版本用这个占位符指代随程序分发的密钥；新版使用 DPAPI 加密落盘。
+                "api_key" => {
+                    cfg.api_key = if v == "@builtin" || v.is_empty() {
+                        String::new()
+                    } else if let Some(hex_blob) = v.strip_prefix(AI_KEY_DPAPI_PREFIX) {
+                        hex::decode(hex_blob)
+                            .ok()
+                            .and_then(|blob| {
+                                sheetcore::audit::dpapi_unprotect(&blob, AI_KEY_DPAPI_ENTROPY).ok()
+                            })
+                            .and_then(|plain| String::from_utf8(plain).ok())
+                            .unwrap_or_default()
+                    } else {
+                        legacy_key = true;
+                        v.into()
+                    };
+                }
+                "model" if !v.is_empty() => cfg.model = v.to_string(),
+                "native_tools" => cfg.native_tools = v != "0",
+                "allow_unframed_text" => cfg.allow_unframed_text = v == "1",
+                _ => {}
+            }
+        }
+        if legacy_key && let Err(error) = cfg.save_if_current(path, Some(&txt)) {
+            // A failed migration leaves the original file readable for the next launch.
+            return (cfg, format!("旧配置的密钥尚未加密保存：{error}"));
+        }
+        (cfg, String::new())
+    }
+
+    pub fn load() -> Self {
+        Self::load_with_notice().0
+    }
+
+    pub(super) fn load_with_notice() -> (Self, String) {
+        match config_path() {
+            Some(p) => Self::read_config(&p),
+            None => (Self::default(), String::new()),
+        }
+    }
+
+    pub fn try_save_to(&self, path: &Path) -> Result<(), String> {
+        self.save_if_current(path, None)
+    }
+
+    fn save_if_current(&self, path: &Path, legacy: Option<&str>) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
+        }
+        let name = path
+            .file_name()
+            .ok_or("模型配置文件名无效")?
+            .to_string_lossy();
+        let lock = std::fs::File::options()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(path.with_file_name(format!(".{name}.lock")))
+            .map_err(|e| format!("打开模型配置文件锁失败：{e}"))?;
+        lock.lock().map_err(|e| format!("锁定模型配置失败：{e}"))?;
+        if let Some(original) = legacy
+            && std::fs::read_to_string(path).ok().as_deref() != Some(original)
+        {
+            // A newer writer already replaced this legacy configuration.
+            return Ok(());
+        }
+        let clean_line = |s: &str| s.replace(['\r', '\n'], " ").trim().to_string();
+        let raw_key = clean_line(&self.api_key);
+        let stored_key = if raw_key.is_empty() {
+            String::new()
+        } else {
+            let enc = sheetcore::audit::dpapi_protect(raw_key.as_bytes(), AI_KEY_DPAPI_ENTROPY)
+                .map_err(|e| format!("加密保存 API Key 失败：{e}"))?;
+            format!("{AI_KEY_DPAPI_PREFIX}{}", hex::encode(enc))
+        };
+        let body = if let Some(original) = legacy {
+            // Retain comments and settings from other client versions while migrating just the key.
+            original
+                .lines()
+                .map(|line| {
+                    if line
+                        .split_once('=')
+                        .is_some_and(|(k, _)| k.trim() == "api_key")
+                    {
+                        format!("api_key={stored_key}\n")
+                    } else {
+                        format!("{line}\n")
+                    }
+                })
+                .collect::<String>()
+        } else {
+            format!(
+                "provider_id={}\ndisplay_name={}\nbase_url={}\napi_key={}\nmodel={}\ntrusted_lan_endpoint={}\nconfirm_blank_writes={}\nnative_tools={}\nallow_unframed_text={}\n",
+                clean_line(&self.provider_id),
+                clean_line(&self.display_name),
+                clean_line(&self.base_url),
+                stored_key,
+                clean_line(&self.model),
+                clean_line(&self.trusted_lan_endpoint),
+                u8::from(self.confirm_blank_writes),
+                u8::from(self.native_tools),
+                u8::from(self.allow_unframed_text),
+            )
+        };
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "ai.ini".into());
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::options()
+                .create_new(true)
+                .write(true)
+                .open(&tmp)
+                .map_err(|e| format!("创建临时配置文件失败：{e}"))?;
+            f.write_all(body.as_bytes())
+                .and_then(|_| f.sync_all())
+                .map_err(|e| format!("写入配置文件失败：{e}"))?;
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("替换配置文件失败：{e}"));
+        }
+        Ok(())
+    }
+
+    pub fn save_to(&self, path: &Path) {
+        let _ = self.try_save_to(path);
+    }
+
+    pub fn try_save(&self) -> Result<(), String> {
+        let Some(p) = config_path() else {
+            return Err("无法定位配置目录".into());
+        };
+        self.try_save_to(&p)
+    }
+
+    pub fn save(&self) {
+        let _ = self.try_save();
+    }
+
+    pub(super) fn endpoint(&self) -> Result<ParsedUrl, String> {
+        if self.api_key.chars().any(char::is_control) {
+            return Err("API Key 包含无效控制字符".into());
+        }
+        if self.model.trim().is_empty() {
+            return Err("请填写模型服务已安装的模型 ID".into());
+        }
+        let mut ep = parse_endpoint(&self.base_url)?;
+        let local = is_loopback_host(&ep.host);
+        let trusted =
+            self.trusted_lan_endpoint.trim() == self.base_url.trim() && ep.allows_lan_consent();
+        if !ep.https && !local {
+            if !trusted {
+                return Err(
+                    "远程服务需使用 https；可在设置中单独允许此内网 IP 或内网 DNS 地址的无密钥服务"
+                        .into(),
+                );
+            }
+            if self.has_api_key() {
+                return Err("内网 HTTP 仅允许免密钥服务。传送 API Key 请使用 https".into());
+            }
+        }
+        if !self.has_api_key() && !local && !trusted {
+            return Err("请先在「设置」里填写模型服务的 API Key".into());
+        }
+        ep.pin_private_dns = trusted && !ep.https && !is_private_ip(&ep.host);
+        Ok(ep)
+    }
+}
+
+pub(super) struct ParsedUrl {
+    pub(super) https: bool,
+    pub(super) host: String,
+    pub(super) port: u16,
+    pub(super) base_path: String,
+    pub(super) pin_private_dns: bool,
+}
+
+impl ParsedUrl {
+    pub(super) fn allows_lan_consent(&self) -> bool {
+        if is_private_ip(&self.host) {
+            return true;
+        }
+        let host = self.host.trim_end_matches('.');
+        !self.https
+            && !is_loopback_host(host)
+            && host.len() <= 253
+            && host.bytes().any(|b| b.is_ascii_alphabetic())
+            && host.parse::<std::net::IpAddr>().is_err()
+            && host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+    }
+}
+
+pub(super) fn parse_endpoint(base_url: &str) -> Result<ParsedUrl, String> {
+    let trimmed = base_url.trim();
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return Err("接口地址包含无效字符".into());
+    }
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed).trim();
+    let (https, rest) = if let Some(r) = without_frag.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = without_frag.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err("接口地址需以 https:// 或 http:// 开头".into());
+    };
+    let (before_query, query_part) = match rest.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (rest, None),
+    };
+    let (host_port, raw_path) = match before_query.find('/') {
+        Some(idx) => (&before_query[..idx], &before_query[idx..]),
+        None => (before_query, ""),
+    };
+    let path_part = raw_path.trim_end_matches('/');
+    if host_port.is_empty() {
+        return Err("接口地址缺少主机名".into());
+    }
+    let default_port = if https { 443 } else { 80 };
+    let (host, port) = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let end = after_bracket
+            .find(']')
+            .ok_or_else(|| "IPv6 主机地址缺少右括号".to_string())?;
+        let h = &after_bracket[..end];
+        if h.is_empty() {
+            return Err("接口地址缺少主机名".into());
+        }
+        let tail = &after_bracket[end + 1..];
+        let p = if tail.is_empty() {
+            default_port
+        } else if let Some(ps) = tail.strip_prefix(':') {
+            ps.parse::<u16>()
+                .map_err(|_| format!("接口端口无效：{ps}"))?
+        } else {
+            return Err(format!("接口主机格式无效：{host_port}"));
+        };
+        (h.to_string(), p)
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
+        if h.contains(':') {
+            return Err("IPv6 地址请使用方括号包裹，例如 http://[::1]:8080/v1".into());
+        }
+        let parsed = p.parse::<u16>().map_err(|_| format!("接口端口无效：{p}"))?;
+        (h.to_string(), parsed)
+    } else {
+        (host_port.to_string(), default_port)
+    };
+    if host.is_empty() || host.contains('@') || port == 0 {
+        return Err("接口地址主机或端口无效".into());
+    }
+    let mut completions_path = if path_part.ends_with("/chat/completions") {
+        path_part.to_string()
+    } else if path_part.is_empty() {
+        "/v1/chat/completions".to_string()
+    } else {
+        format!("{path_part}/chat/completions")
+    };
+    if let Some(q) = query_part
+        && !q.is_empty()
+    {
+        completions_path.push('?');
+        completions_path.push_str(q);
+    }
+    Ok(ParsedUrl {
+        https,
+        host,
+        port,
+        base_path: completions_path,
+        pin_private_dns: false,
+    })
+}
+
+pub(super) fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if h.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    h.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+pub(super) fn is_private_ip(host: &str) -> bool {
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_private(),
+        Ok(std::net::IpAddr::V6(ip)) => ip.is_unique_local(),
+        Err(_) => false,
+    }
+}

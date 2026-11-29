@@ -1,0 +1,834 @@
+//! Pending local edits and coordinate reconciliation across disconnects.
+
+use crate::*;
+
+impl SheetApp {
+    pub(crate) fn structural_lease_conflict(
+        &self,
+        sheet: usize,
+        op: &sheetcore::structural::Structural,
+    ) -> Option<(String, u32, u32)> {
+        if let Some(net) = self.net.as_ref() {
+            if let Some((_, holder, r, c)) = net.host_lock_conflict_structural(sheet, op) {
+                return Some((holder, r, c));
+            }
+        }
+        let my_site = self.net.as_ref().map(|n| n.site).unwrap_or(0);
+        use sheetcore::structural::Structural as S;
+        for ((sh, r, c), h) in self.locks.iter() {
+            if sh != sheet || h.site == my_site {
+                continue;
+            }
+            let hit = match op {
+                S::InsertRows { at, .. } | S::DeleteRows { at, .. } => r >= *at,
+                S::InsertCols { at, .. } | S::DeleteCols { at, .. } => c >= *at,
+            };
+            if hit {
+                return Some((h.name.clone(), r, c));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn shift_rejoin_cell_ops(
+        &mut self,
+        sheet: usize,
+        op: &sheetcore::structural::Structural,
+    ) {
+        let uid = self.doc_uid;
+        if let Some((owner, ops)) = self.rejoin_outbox.as_mut() {
+            if *owner == uid && !ops.is_empty() {
+                let names: Vec<String> = self.wb.sheets.iter().map(|s| s.name.clone()).collect();
+                let shifts = sheetcore::sync::structural_reference_shifts(&names, sheet, op);
+                let mut shifted = Vec::with_capacity(ops.len());
+                for mut item in std::mem::take(ops) {
+                    if item.sheet == sheet {
+                        let Some((nr, nc)) =
+                            sheetcore::sync::shift_structural_coord(item.row, item.col, op)
+                        else {
+                            continue;
+                        };
+                        item.row = nr;
+                        item.col = nc;
+                    }
+                    if let Some(new_formula) = item.shifted_formula(&shifts) {
+                        item.formula = Some(std::sync::Arc::from(new_formula));
+                    }
+                    shifted.push(item);
+                }
+                *ops = shifted;
+                if ops.is_empty() {
+                    self.rejoin_outbox = None;
+                    self.rejoin_outbox_meta = None;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn shift_rejoin_outboxes(
+        &mut self,
+        sheet: usize,
+        op: &sheetcore::structural::Structural,
+    ) {
+        let uid = self.doc_uid;
+        let cur_room = self.current_outbox_coord().room_id;
+        let ops_match = self.rejoin_outbox_meta.as_ref().is_none_or(|meta| {
+            meta.doc_uid == uid && meta.coord.matches_room(&cur_room)
+        });
+        if ops_match {
+            self.shift_rejoin_cell_ops(sheet, op);
+            if let Some(meta) = self.rejoin_outbox_meta.as_mut() {
+                if meta.doc_uid == uid && meta.coord.matches_room(&cur_room) {
+                    meta.coord.epoch.struct_rev = meta.coord.epoch.struct_rev.saturating_add(1);
+                }
+            }
+        }
+        if !self.rejoin_style_outbox.is_empty() {
+            let mut next_styles = Vec::with_capacity(self.rejoin_style_outbox.len());
+            for mut entry in std::mem::take(&mut self.rejoin_style_outbox) {
+                if entry.doc_uid == uid && entry.coord.matches_room(&cur_room) {
+                    entry.coord.epoch.struct_rev = entry.coord.epoch.struct_rev.saturating_add(1);
+                    if entry.sheet == sheet {
+                        entry.items = entry
+                            .items
+                            .into_iter()
+                            .filter_map(|(r, c, st)| {
+                                sheetcore::sync::shift_structural_coord(r, c, op)
+                                    .map(|(nr, nc)| (nr, nc, st))
+                            })
+                            .collect();
+                        if !entry.items.is_empty() {
+                            next_styles.push(entry);
+                        }
+                    } else {
+                        next_styles.push(entry);
+                    }
+                } else {
+                    next_styles.push(entry);
+                }
+            }
+            self.rejoin_style_outbox = next_styles;
+        }
+        if !self.rejoin_merge_outbox.is_empty() {
+            let mut next_merges = Vec::with_capacity(self.rejoin_merge_outbox.len());
+            for mut entry in std::mem::take(&mut self.rejoin_merge_outbox) {
+                if entry.doc_uid == uid && entry.coord.matches_room(&cur_room) {
+                    entry.coord.epoch.struct_rev = entry.coord.epoch.struct_rev.saturating_add(1);
+                    if entry.sheet == sheet {
+                        if let Some(nrect) =
+                            sheetcore::sync::shift_structural_merge_rect(entry.rect, op)
+                        {
+                            entry.rect = nrect;
+                            next_merges.push(entry);
+                        }
+                    } else {
+                        next_merges.push(entry);
+                    }
+                } else {
+                    next_merges.push(entry);
+                }
+            }
+            self.rejoin_merge_outbox = next_merges;
+        }
+        self.advance_deferred_paste_struct_rev(&cur_room, None);
+    }
+
+    pub(crate) fn shift_rejoin_outboxes_from_history(
+        &mut self,
+        items: &[(usize, sheetcore::structural::Structural)],
+    ) {
+        let uid = self.doc_uid;
+        let cur_room = self
+            .net
+            .as_ref()
+            .map(|n| n.connected_room_id())
+            .unwrap_or_default();
+        if cur_room.is_empty() {
+            return;
+        }
+        if let Some(meta) = self.rejoin_outbox_meta.clone() {
+            if meta.doc_uid == uid
+                && meta.coord.room_id == cur_room
+                && meta.coord.epoch.struct_rev < items.len()
+            {
+                for (sh, op) in &items[meta.coord.epoch.struct_rev..] {
+                    self.shift_rejoin_cell_ops(*sh, op);
+                }
+                if let Some(meta_mut) = self.rejoin_outbox_meta.as_mut() {
+                    meta_mut.coord.epoch.struct_rev = items.len();
+                }
+            }
+        }
+        if !self.rejoin_style_outbox.is_empty() {
+            let mut next_styles = Vec::with_capacity(self.rejoin_style_outbox.len());
+            for mut entry in std::mem::take(&mut self.rejoin_style_outbox) {
+                if entry.doc_uid == uid
+                    && entry.coord.room_id == cur_room
+                    && entry.coord.epoch.struct_rev < items.len()
+                {
+                    let base = entry.coord.epoch.struct_rev;
+                    for (sh, op) in &items[base..] {
+                        if *sh == entry.sheet {
+                            entry.items = entry
+                                .items
+                                .into_iter()
+                                .filter_map(|(r, c, st)| {
+                                    sheetcore::sync::shift_structural_coord(r, c, op)
+                                        .map(|(nr, nc)| (nr, nc, st))
+                                })
+                                .collect();
+                        }
+                    }
+                    entry.coord.epoch.struct_rev = items.len();
+                    if !entry.items.is_empty() {
+                        next_styles.push(entry);
+                    }
+                } else {
+                    next_styles.push(entry);
+                }
+            }
+            self.rejoin_style_outbox = next_styles;
+        }
+        if !self.rejoin_merge_outbox.is_empty() {
+            let mut next_merges = Vec::with_capacity(self.rejoin_merge_outbox.len());
+            for mut entry in std::mem::take(&mut self.rejoin_merge_outbox) {
+                if entry.doc_uid == uid
+                    && entry.coord.room_id == cur_room
+                    && entry.coord.epoch.struct_rev < items.len()
+                {
+                    let base = entry.coord.epoch.struct_rev;
+                    let mut survived = true;
+                    for (sh, op) in &items[base..] {
+                        if *sh == entry.sheet {
+                            if let Some(nrect) =
+                                sheetcore::sync::shift_structural_merge_rect(entry.rect, op)
+                            {
+                                entry.rect = nrect;
+                            } else {
+                                survived = false;
+                                break;
+                            }
+                        }
+                    }
+                    if survived {
+                        entry.coord.epoch.struct_rev = items.len();
+                        next_merges.push(entry);
+                    }
+                } else {
+                    next_merges.push(entry);
+                }
+            }
+            self.rejoin_merge_outbox = next_merges;
+        }
+        self.advance_deferred_paste_struct_rev(&cur_room, Some(items.len()));
+    }
+
+    pub(crate) fn shift_collab_coordinates(
+        &mut self,
+        sheet: usize,
+        op: &sheetcore::structural::Structural,
+    ) {
+        self.locks.shift_structural(sheet, op);
+        if let Some(peer) = self.peer.as_mut() {
+            let names: Vec<_> = self.wb.sheets.iter().map(|sheet| sheet.name.clone()).collect();
+            peer.shift_structural_with_formulas(&names, sheet, op);
+        }
+        self.shift_rejoin_outboxes(sheet, op);
+        if let Some((ls, lr, lc)) = self.my_lock {
+            if ls == sheet {
+                match sheetcore::sync::shift_structural_coord(lr, lc, op) {
+                    Some((nr, nc)) => self.my_lock = Some((ls, nr, nc)),
+                    None => {
+                        self.my_lock = None;
+                        self.pending_edit = None;
+                        self.editing = None;
+                    }
+                }
+            }
+        }
+        if let Some((ls, lr, lc)) = self.requested_lock {
+            if ls == sheet {
+                self.requested_lock =
+                    sheetcore::sync::shift_structural_coord(lr, lc, op).map(|(nr, nc)| (ls, nr, nc));
+            }
+        }
+        if self.edit_sheet == Some(sheet) {
+            if let Some((er, ec)) = self.edit_sel {
+                self.edit_sel = sheetcore::sync::shift_structural_coord(er, ec, op);
+            }
+        }
+        let old_remote = std::mem::take(&mut self.remote);
+        for (site, (rsh, rname, rcol, rr, rc, er, ec)) in old_remote {
+            if rsh == sheet {
+                if let Some((nr, nc)) = sheetcore::sync::shift_structural_coord(rr, rc, op) {
+                    let (ner, nec) = sheetcore::sync::shift_structural_coord(er, ec, op)
+                        .unwrap_or((nr, nc));
+                    self.remote.insert(site, (rsh, rname, rcol, nr, nc, ner, nec));
+                }
+            } else {
+                self.remote.insert(site, (rsh, rname, rcol, rr, rc, er, ec));
+            }
+        }
+    }
+
+    /// 重连前暂存本副本里「尚未被宿主确认的」单元格操作（只在客户端侧；宿主侧的权威状态不需要补发）。
+    /// 已被宿主提交确认的操作（`ts <= acked_op_ts`）绝不再入队，避免断线期间结构性插删行列后被错位重放。
+    pub(crate) fn stash_own_ops_for_rejoin(&mut self) {
+        let coord = self.current_outbox_coord();
+        self.stash_own_ops_for_rejoin_at(coord);
+    }
+
+    pub(crate) fn stash_own_ops_for_rejoin_at(&mut self, coord: cell_shift::OutboxCoord) {
+        if self.net.as_ref().is_some_and(|n| n.hosting) {
+            return;
+        }
+        let uid = self.doc_uid;
+        let acked_ts = self.net.as_ref().map(|n| n.acked_op_ts()).unwrap_or(0);
+        let cur_net_room = self.net.as_ref().map(|n| n.connected_room_id()).unwrap_or_default();
+        if acked_ts > 0 {
+            let same_room_meta = self.rejoin_outbox_meta.as_ref().is_none_or(|meta| {
+                meta.doc_uid == uid && meta.coord.matches_room(&cur_net_room)
+            });
+            if same_room_meta {
+                if let Some((owner, ops)) = self.rejoin_outbox.as_mut() {
+                    if *owner == uid {
+                        ops.retain(|o| o.ts > acked_ts);
+                        if ops.is_empty() {
+                            self.rejoin_outbox = None;
+                            self.rejoin_outbox_meta = None;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(peer) = self.peer.as_ref() else { return };
+        // ts = 1 是宿主播种的磁盘基准格；ts <= acked_ts 已由宿主确认提交，均不属于待补发的断线编辑
+        let sorts = self.net.as_ref().map(|n| n.sort_clock_ranges()).unwrap_or_default();
+        let pre_shift_stale_ts = self.shift_intro.pre_shift_stale_ts;
+        let mut stale_pre_shift_ops: Vec<sheetcore::sync::Op> = Vec::new();
+        let mut mine: Vec<sheetcore::sync::Op> = Vec::new();
+        for op in peer.cells.values() {
+            if op.site != peer.site || op.ts <= 1 || op.ts <= acked_ts {
+                continue;
+            }
+            if self.shift_intro.is_committed_shift_ts(op.ts) {
+                continue;
+            }
+            let i = sorts.partition_point(|(first, _)| *first <= op.ts);
+            if i > 0 && op.ts < sorts[i - 1].1 {
+                continue;
+            }
+            if pre_shift_stale_ts > 0 && op.ts <= pre_shift_stale_ts {
+                stale_pre_shift_ops.push(op.as_ref().clone());
+                continue;
+            }
+            mine.push(op.as_ref().clone());
+        }
+        if !stale_pre_shift_ops.is_empty() {
+            let stale_room = if coord.room_id.is_empty() {
+                cur_net_room.clone()
+            } else {
+                coord.room_id.clone()
+            };
+            let stale_epoch = net::CoordEpoch {
+                struct_rev: coord.epoch.struct_rev,
+                shift_seq: self.shift_intro.pre_shift_seq,
+            };
+            self.shift_intro.pending_cancelled_edits = self
+                .shift_intro
+                .pending_cancelled_edits
+                .saturating_add(stale_pre_shift_ops.len());
+            self.shift_intro.needs_delta_resync_for_stale = true;
+            for op in &stale_pre_shift_ops {
+                self.archive_cancelled_offline_op(
+                    stale_room.clone(),
+                    stale_epoch,
+                    op,
+                    "工作表坐标已改变".into(),
+                );
+            }
+        }
+        if mine.is_empty() {
+            return;
+        }
+        let existing_compatible = self
+            .rejoin_outbox_meta
+            .as_ref()
+            .is_some_and(|meta| meta.doc_uid == uid && meta.coord == coord);
+        if !existing_compatible {
+            let old_room = self
+                .rejoin_outbox_meta
+                .as_ref()
+                .map(|m| m.coord.room_id.clone())
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| cur_net_room.clone());
+            let old_epoch = self
+                .rejoin_outbox_meta
+                .as_ref()
+                .map(|m| m.coord.epoch)
+                .unwrap_or_default();
+            let old_reason = if !old_room.is_empty()
+                && !coord.room_id.is_empty()
+                && old_room != coord.room_id
+            {
+                "协作房间已切换".to_string()
+            } else {
+                "工作表坐标已改变".to_string()
+            };
+            if let Some((owner, old_ops)) = self.rejoin_outbox.take() {
+                if owner == uid && !old_ops.is_empty() {
+                    self.shift_intro.pending_cancelled_edits = self
+                        .shift_intro
+                        .pending_cancelled_edits
+                        .saturating_add(old_ops.len());
+                    self.shift_intro.needs_delta_resync_for_stale = true;
+                    for op in &old_ops {
+                        self.archive_cancelled_offline_op(
+                            old_room.clone(),
+                            old_epoch,
+                            op,
+                            old_reason.clone(),
+                        );
+                    }
+                }
+            }
+            self.rejoin_outbox_meta = None;
+        }
+        match self.rejoin_outbox.as_mut() {
+            Some((owner, ops)) if *owner == uid => {
+                // O(M log M) BTreeMap 去重合并，消除断线期间数万格编辑触发的 O(M²) 线性查找卡死
+                let mut by_key: std::collections::BTreeMap<
+                    (usize, u32, u32),
+                    sheetcore::sync::Op,
+                > = std::mem::take(ops)
+                    .into_iter()
+                    .map(|o| ((o.sheet, o.row, o.col), o))
+                    .collect();
+                for op in mine {
+                    let key = (op.sheet, op.row, op.col);
+                    match by_key.get_mut(&key) {
+                        Some(cur) if (cur.ts, cur.site) >= (op.ts, op.site) => {}
+                        Some(cur) => *cur = op,
+                        None => {
+                            by_key.insert(key, op);
+                        }
+                    }
+                }
+                *ops = by_key.into_values().collect();
+            }
+            _ => {
+                let mut by_key: std::collections::BTreeMap<
+                    (usize, u32, u32),
+                    sheetcore::sync::Op,
+                > = std::collections::BTreeMap::new();
+                for op in mine {
+                    let key = (op.sheet, op.row, op.col);
+                    match by_key.get_mut(&key) {
+                        Some(cur) if (cur.ts, cur.site) >= (op.ts, op.site) => {}
+                        Some(cur) => *cur = op,
+                        None => {
+                            by_key.insert(key, op);
+                        }
+                    }
+                }
+                self.rejoin_outbox = Some((uid, by_key.into_values().collect()));
+            }
+        }
+        if self
+            .rejoin_outbox_meta
+            .as_ref()
+            .is_none_or(|meta| meta.doc_uid != uid || meta.coord != coord)
+        {
+            self.rejoin_outbox_meta = Some(cell_shift::RejoinOutboxMeta {
+                doc_uid: uid,
+                coord,
+            });
+        }
+    }
+
+    /// 应用远端同步的工作表高频元数据变更（列宽/行高/隐藏/冻结/批注/超链接/筛选/标签）
+    pub(crate) fn apply_remote_sheet_meta(
+        &mut self,
+        sheet: usize,
+        kind: sheetcore::sync::SheetMetaKind,
+        snapshot: bool,
+        hosting: bool,
+        shared_cells_only: bool,
+    ) {
+        use sheetcore::sync::{SheetMetaKind, SheetTabSync};
+        let layout_ok_before = self
+            .wb
+            .sheets
+            .get(sheet)
+            .is_some_and(|sh| !sh.layout_dirty || self.sheet_layout_is_synced(sh));
+        let mut layout_synced = false;
+        let mut changed = false;
+        match kind {
+            SheetMetaKind::ColWidths(items) => {
+                if let Some(sh) = self.wb.sheets.get_mut(sheet) {
+                    sh.cols.set_many(items);
+                    sh.layout_dirty = true;
+                    layout_synced = true;
+                    changed = true;
+                }
+            }
+            SheetMetaKind::RowHeights(items) => {
+                if let Some(sh) = self.wb.sheets.get_mut(sheet) {
+                    sh.rows.set_many(items);
+                    sh.layout_dirty = true;
+                    layout_synced = true;
+                    changed = true;
+                }
+            }
+            SheetMetaKind::HiddenRows(items) => {
+                if let Some(sh) = self.wb.sheets.get_mut(sheet) {
+                    for (r, hide) in items {
+                        if hide {
+                            sh.hidden_rows_user.insert(r);
+                        } else {
+                            sh.hidden_rows_user.remove(&r);
+                        }
+                    }
+                    sh.layout_dirty = true;
+                    layout_synced = true;
+                    changed = true;
+                }
+            }
+            SheetMetaKind::HiddenCols(items) => {
+                if let Some(sh) = self.wb.sheets.get_mut(sheet) {
+                    for (c, hide) in items {
+                        if hide {
+                            sh.hidden_cols.insert(c);
+                        } else {
+                            sh.hidden_cols.remove(&c);
+                        }
+                    }
+                    sh.layout_dirty = true;
+                    layout_synced = true;
+                    changed = true;
+                }
+            }
+            SheetMetaKind::Freeze(f) => {
+                if let Some(sh) = self.wb.sheets.get_mut(sheet) {
+                    sh.freeze = f;
+                    sh.freeze_dirty = true;
+                    changed = true;
+                }
+            }
+            SheetMetaKind::Note { row, col, text, author } => {
+                if let Some(sh) = self.wb.sheets.get_mut(sheet) {
+                    let k = sheetcore::CellRef::new(row, col);
+                    if let Some(t) = text {
+                        sh.notes.insert(
+                            k,
+                            sheetcore::notes::Note {
+                                r: row,
+                                c: col,
+                                author,
+                                text: t,
+                            },
+                        );
+                    } else {
+                        sh.notes.remove(&k);
+                        if sh.threads.remove(&k).is_some() {
+                            sh.threads_dirty = true;
+                        }
+                    }
+                    sh.notes_dirty = true;
+                    changed = true;
+                }
+            }
+            SheetMetaKind::Thread { row, col, thread } => {
+                if let Some(sh) = self.wb.sheets.get_mut(sheet) {
+                    let k = sheetcore::CellRef::new(row, col);
+                    match thread {
+                        Some(mut tc) => {
+                            tc.r = row;
+                            tc.c = col;
+                            let summary = sheetcore::notes::Note {
+                                r: row,
+                                c: col,
+                                text: tc.summary_text(),
+                                author: tc.root_author().to_string(),
+                            };
+                            sh.threads.insert(k, tc);
+                            sh.notes.insert(k, summary);
+                            sh.notes_dirty = true;
+                        }
+                        None => {
+                            sh.threads.remove(&k);
+                        }
+                    }
+                    sh.threads_dirty = true;
+                    changed = true;
+                }
+            }
+            SheetMetaKind::ThreadChange { row, col, after, legacy_note, .. } => {
+                // The host emits this form to restore a traditional note or remove a thread
+                // atomically. A live thread is broadcast as an authoritative Thread snapshot.
+                if let Some(sh) = self.wb.sheets.get_mut(sheet) {
+                    let key = sheetcore::CellRef::new(row, col);
+                    if let Some(tc) = after {
+                        sh.notes.insert(key, tc.summary_note());
+                        sh.threads.insert(key, tc);
+                    } else {
+                        sh.threads.remove(&key);
+                        if let Some(note) = legacy_note { sh.notes.insert(key, note); } else { sh.notes.remove(&key); }
+                    }
+                    sh.notes_dirty = true;
+                    sh.threads_dirty = true;
+                    changed = true;
+                }
+            }
+            SheetMetaKind::ThreadReply { row, col, seed_root, entry } => {
+                if let Some(sh) = self.wb.sheets.get_mut(sheet) {
+                    let k = sheetcore::CellRef::new(row, col);
+                    let tc = sh.threads.entry(k).or_insert_with(|| {
+                        let mut entries = Vec::new();
+                        if let Some(root) = seed_root {
+                            if root.id != entry.id {
+                                entries.push(root);
+                            }
+                        }
+                        sheetcore::notes::ThreadedComment {
+                            r: row,
+                            c: col,
+                            resolved: false,
+                            entries,
+                        }
+                    });
+                    if !tc.entries.iter().any(|e| e.id == entry.id)
+                        && tc.entries.len() < sheetcore::sync::MAX_THREAD_ENTRIES
+                    {
+                        tc.entries.push(entry);
+                    }
+                    let summary = sheetcore::notes::Note {
+                        r: row,
+                        c: col,
+                        text: tc.summary_text(),
+                        author: tc.root_author().to_string(),
+                    };
+                    sh.notes.insert(k, summary);
+                    sh.notes_dirty = true;
+                    sh.threads_dirty = true;
+                    changed = true;
+                }
+            }
+            SheetMetaKind::ThreadResolve { row, col, seed_root, resolved } => {
+                if let Some(sh) = self.wb.sheets.get_mut(sheet) {
+                    let k = sheetcore::CellRef::new(row, col);
+                    if let Some(tc) = sh.threads.get_mut(&k) {
+                        tc.resolved = resolved;
+                    } else if let Some(root) = seed_root {
+                        sh.threads.insert(
+                            k,
+                            sheetcore::notes::ThreadedComment {
+                                r: row,
+                                c: col,
+                                resolved,
+                                entries: vec![root],
+                            },
+                        );
+                    }
+                    if let Some(tc) = sh.threads.get(&k) {
+                        let summary = sheetcore::notes::Note {
+                            r: row,
+                            c: col,
+                            text: tc.summary_text(),
+                            author: tc.root_author().to_string(),
+                        };
+                        sh.notes.insert(k, summary);
+                        sh.notes_dirty = true;
+                        sh.threads_dirty = true;
+                        changed = true;
+                    }
+                }
+            }
+            SheetMetaKind::Hyperlink { row, col, target, tooltip } => {
+                if let Some(sh) = self.wb.sheets.get_mut(sheet) {
+                    if let Some(t) = target {
+                        let is_internal = t.starts_with('#');
+                        sh.hyperlinks.insert(
+                            (row, col),
+                            sheetcore::hyperlinks::Hyperlink {
+                                target: if is_internal { String::new() } else { t.clone() },
+                                location: if is_internal { t.trim_start_matches('#').to_string() } else { String::new() },
+                                tooltip,
+                                external: !is_internal,
+                                span: (0, 0),
+                                attributes: Vec::new(),
+                            },
+                        );
+                    } else {
+                        sh.hyperlinks.remove(&(row, col));
+                    }
+                    sh.hyperlinks_dirty = true;
+                    changed = true;
+                }
+            }
+            SheetMetaKind::AutoFilter { range } => {
+                if let Some(sh) = self.wb.sheets.get_mut(sheet) {
+                    sh.filter = range.map(|(r1, c1, r2, c2)| {
+                        sheetcore::sort_filter::Filter::new(r1, c1, r2, c2)
+                    });
+                    if sh.filter.is_none() {
+                        sh.hidden_rows.clear();
+                    }
+                    sh.filter_dirty = true;
+                    sh.layout_dirty = true;
+                    changed = true;
+                }
+            }
+            SheetMetaKind::SheetTab(tab) => match tab {
+                SheetTabSync::Add { name } => {
+                    let idx = self.wb.sheets.len();
+                    changed = sheetcore::sheet_ops::insert_sheet(
+                        &mut self.wb,
+                        idx,
+                        sheetcore::model::Sheet::new(&name),
+                    );
+                }
+                SheetTabSync::Rename { index, name } => {
+                    changed = sheetcore::sheet_ops::rename_sheet(&mut self.wb, index, &name);
+                }
+                SheetTabSync::Delete { index } => {
+                    changed = sheetcore::sheet_ops::delete_sheet(&mut self.wb, index);
+                    self.sheet_idx = self.sheet_idx.min(self.wb.sheets.len().saturating_sub(1));
+                }
+                SheetTabSync::Move { from, to } => {
+                    changed = sheetcore::sheet_ops::reorder_sheet(&mut self.wb, from, to);
+                }
+                SheetTabSync::Visibility { name, hidden, very_hidden } => {
+                    if let Some(sh) = self.wb.sheets.iter_mut().find(|s| s.name == name) {
+                        let vis = if very_hidden {
+                            sheetcore::model::SheetVisibility::VeryHidden
+                        } else if hidden {
+                            sheetcore::model::SheetVisibility::Hidden
+                        } else {
+                            sheetcore::model::SheetVisibility::Visible
+                        };
+                        sh.set_visibility(vis);
+                        changed = true;
+                    }
+                }
+            },
+        }
+        if changed {
+            if layout_synced {
+                self.mark_sheet_layout_synced(sheet, layout_ok_before);
+            }
+            if !snapshot {
+                self.wb.dirty = true;
+            }
+            self.doc_gen = self.doc_gen.wrapping_add(1);
+            if !hosting && shared_cells_only {
+                self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+            }
+        }
+    }
+
+    /// 重连快照落定后补发暂存的操作（单元格 + 样式 + 合并）：按「后写者胜」与宿主快照比较，
+    /// 本地更新的才写回表格并发给宿主；宿主上更新的（别人断线期间改过）则保留宿主版本。
+    pub(crate) fn replay_rejoin_outbox(&mut self) {
+        let uid = self.doc_uid;
+        if self.net.as_ref().is_none_or(|n| n.hosting) {
+            self.clear_doc_rejoin_outboxes();
+            return;
+        }
+        self.rejoin_outbox_meta = None;
+        let acked_ts = self.net.as_ref().map(|n| n.acked_op_ts()).unwrap_or(0);
+        let mut replayed_count = 0usize;
+        if let Some((owner, ops)) = self.rejoin_outbox.take() {
+            if owner == uid {
+                if let Some(my_site) = self.peer.as_ref().map(|p| p.site) {
+                    let mut keys = Vec::new();
+                    let mut to_send = Vec::new();
+                    if let Some(peer) = self.peer.as_mut() {
+                        for mut op in ops {
+                            if op.sheet >= self.wb.sheets.len() || op.ts <= acked_ts {
+                                continue;
+                            }
+                            op.site = my_site;
+                            if peer.apply(op.clone()) {
+                                keys.push((op.sheet, op.row, op.col));
+                                to_send.push(op);
+                            }
+                        }
+                    }
+                    if !keys.is_empty() {
+                        if let Some(peer) = self.peer.as_ref() {
+                            peer.apply_list_to_workbook(&mut self.wb, &keys);
+                        }
+                        if let Some(net) = self.net.as_ref() {
+                            for chunk in to_send.chunks(sheetcore::sync::LIVE_OP_BATCH) {
+                                net.broadcast_ops(chunk.to_vec());
+                            }
+                        }
+                        self.fast_recalc_cells(&keys);
+                        replayed_count += keys.len();
+                    }
+                }
+            }
+        }
+        let style_items: Vec<_> = {
+            let mut keep = Vec::new();
+            let mut take = Vec::new();
+            for entry in std::mem::take(&mut self.rejoin_style_outbox) {
+                if entry.doc_uid == uid {
+                    take.push((entry.sheet, entry.items));
+                } else {
+                    keep.push(entry);
+                }
+            }
+            self.rejoin_style_outbox = keep;
+            take
+        };
+        for (sh, items) in style_items {
+            if sh < self.wb.sheets.len() && !items.is_empty() {
+                for (r, c, st) in &items {
+                    let sid = self.wb.styles.intern(st.clone());
+                    self.wb.sheet_mut(sh).set_style(*r, *c, sid);
+                }
+                if let Some(net) = self.net.as_ref() {
+                    net.broadcast_style(sh, items.clone());
+                }
+                replayed_count += items.len();
+            }
+        }
+        let merge_items: Vec<_> = {
+            let mut keep = Vec::new();
+            let mut take = Vec::new();
+            for entry in std::mem::take(&mut self.rejoin_merge_outbox) {
+                if entry.doc_uid == uid {
+                    take.push((entry.sheet, entry.rect, entry.on));
+                } else {
+                    keep.push(entry);
+                }
+            }
+            self.rejoin_merge_outbox = keep;
+            take
+        };
+        for (sh, rect, on) in merge_items {
+            if sh < self.wb.sheets.len() {
+                let s = self.wb.sheet_mut(sh);
+                if on {
+                    if !s.merges.contains(&rect) {
+                        s.merges.push(rect);
+                    }
+                } else {
+                    s.merges.retain(|m| *m != rect);
+                }
+                s.merges_dirty = true;
+                if let Some(net) = self.net.as_ref() {
+                    net.broadcast_merge(sh, rect, on);
+                }
+                replayed_count += 1;
+            }
+        }
+        if replayed_count > 0 {
+            self.wb.dirty = true;
+            self.doc_gen = self.doc_gen.wrapping_add(1);
+            self.status = format!("已重新连上，补发了断线期间的 {} 处修改", replayed_count);
+        }
+    }
+}

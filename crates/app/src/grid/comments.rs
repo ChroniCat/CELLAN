@@ -1,0 +1,599 @@
+use super::*;
+
+impl SheetApp {
+    pub(super) fn draw_grid_comments(&mut self, ctx: &egui::Context, surface: &GridSurface, has_notes: bool) {
+        let view = surface.view;
+        let pg = surface.view.page;
+        let origin = surface.view.rect.min;
+        let head_w = surface.view.header.x;
+        let hh = surface.view.header.y;
+        let resp = surface.response;
+        let is_split = surface.view.split;
+        let fx = surface.view.x.frozen_index;
+        let fy = surface.view.y.frozen_index;
+        let cols = surface.view.x.axis;
+        let rows = surface.view.y.axis;
+        let body_x = surface.view.x.body_start;
+        let body_y = surface.view.y.body_start;
+        let readonly = surface.readonly;
+        // 计算任意（可能合并的）单元格在当前窗格中的精确屏幕矩形与所属窗格裁剪边界：
+        // 彻底修复冻结首行/首列末尾格调用 view.x.position(mc2+1)/view.y.position(mr2+1) 跌入滚动区导致浮签漂移或穿模的问题。
+        let cell_screen_bounds = |mr1: u32, mc1: u32, mr2: u32, mc2: u32| -> Option<(Rect, Rect)> {
+            let (left, right, clip_l, clip_r) = if pg.is_some() {
+                (view.x.position(mc1), view.x.position(mc2 + 1), origin.x + head_w, resp.rect.right())
+            } else if !is_split {
+                if mc2 < fx {
+                    (
+                        view.x.frozen(mc1),
+                        view.x.frozen(mc2) + cols.size(mc2),
+                        origin.x + head_w,
+                        body_x.min(resp.rect.right()),
+                    )
+                } else if mc1 >= fx {
+                    (view.x.body(mc1), view.x.body(mc2) + cols.size(mc2), body_x, resp.rect.right())
+                } else {
+                    (
+                        view.x.frozen(mc1),
+                        (view.x.body(mc2) + cols.size(mc2)).max(body_x),
+                        origin.x + head_w,
+                        resp.rect.right(),
+                    )
+                }
+            } else {
+                (
+                    view.x.position(mc1),
+                    view.x.position(mc2) + cols.size(mc2),
+                    origin.x + head_w,
+                    resp.rect.right(),
+                )
+            };
+            let (top, bottom, clip_t, clip_b) = if pg.is_some() {
+                (view.y.position(mr1), view.y.position(mr2 + 1), origin.y + hh, resp.rect.bottom())
+            } else if !is_split {
+                if mr2 < fy {
+                    (
+                        view.y.frozen(mr1),
+                        view.y.frozen(mr2) + rows.size(mr2),
+                        origin.y + hh,
+                        body_y.min(resp.rect.bottom()),
+                    )
+                } else if mr1 >= fy {
+                    (view.y.body(mr1), view.y.body(mr2) + rows.size(mr2), body_y, resp.rect.bottom())
+                } else {
+                    (
+                        view.y.frozen(mr1),
+                        (view.y.body(mr2) + rows.size(mr2)).max(body_y),
+                        origin.y + hh,
+                        resp.rect.bottom(),
+                    )
+                }
+            } else {
+                (
+                    view.y.position(mr1),
+                    view.y.position(mr2) + rows.size(mr2),
+                    origin.y + hh,
+                    resp.rect.bottom(),
+                )
+            };
+            if right > clip_l && left < clip_r && bottom > clip_t && top < clip_b {
+                Some((
+                    Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom)),
+                    Rect::from_min_max(egui::pos2(clip_l, clip_t), egui::pos2(clip_r, clip_b)),
+                ))
+            } else {
+                None
+            }
+        };
+
+        // 记录当前活动格（归一化合并锚点）的屏幕矩形，供就地便签式批注编辑器贴近单元格弹出
+        if !readonly {
+            let (sr1, sc1, sr2, sc2) = self
+                .wb
+                .sheet(self.sheet_idx)
+                .merge_at(self.sel.0, self.sel.1)
+                .unwrap_or((self.sel.0, self.sel.1, self.sel.0, self.sel.1));
+            self.last_sel_cell_rect = cell_screen_bounds(sr1, sc1, sr2, sc2).map(|(r, _)| r);
+        }
+
+        // 交互式批注浮签展示（支持：冻结窗格精准定位、单格固定常显、全部显示自动防重叠、
+        // 悬停 180ms 离开宽限、文本可选中/一键复制、点击直编、拖拽调位、长批注内部滚动条）
+        let has_any_comments = has_notes
+            || if readonly {
+                self.compare.as_ref().is_some_and(|(w, s, _)| !w.sheet(*s).threads.is_empty())
+            } else {
+                !self.wb.sheet(self.sheet_idx).threads.is_empty()
+            };
+        if has_any_comments && !self.dialog_modal && self.ctx_menu.is_none() && self.note_edit.is_none() {
+            struct CalloutCard {
+                mr1: u32,
+                mc1: u32,
+                mr2: u32,
+                mc2: u32,
+                author: String,
+                text: String,
+                resolved: bool,
+                reply_count: usize,
+                pinned: bool,
+                ephemeral: bool,
+            }
+            enum CalloutAction {
+                Copy(u32, u32, String),
+                Edit(u32, u32, egui::Pos2),
+                TogglePin(u32, u32),
+                Delete(u32, u32),
+                DragOffset(u64, sheetcore::model::CellRef, egui::Vec2),
+                ResetOffset(u64, sheetcore::model::CellRef),
+            }
+
+            let cur_sheet_id = if readonly {
+                self.compare.as_ref().map(|(w, s, _)| w.sheet(*s).identity).unwrap_or(0)
+            } else {
+                self.wb.sheet(self.sheet_idx).identity
+            };
+
+            let resolve_card = |hr: u32, hc: u32, ephemeral: bool| -> Option<CalloutCard> {
+                let sh_ref = if readonly {
+                    self.compare.as_ref().map(|(w, s, _)| w.sheet(*s))?
+                } else {
+                    self.wb.sheet(self.sheet_idx)
+                };
+                let (mr1, mc1, mr2, mc2) = sh_ref.merge_at(hr, hc).unwrap_or((hr, hc, hr, hc));
+                let key = sheetcore::model::CellRef::new(mr1, mc1);
+                let pinned = !readonly && self.pinned_comments.contains(&(sh_ref.identity, key));
+                if let Some(tc) = sh_ref.threads.get(&key) {
+                    return Some(CalloutCard {
+                        mr1,
+                        mc1,
+                        mr2,
+                        mc2,
+                        author: tc.root_author().to_string(),
+                        text: tc.summary_text(),
+                        resolved: tc.resolved,
+                        reply_count: tc.entries.len(),
+                        pinned,
+                        ephemeral,
+                    });
+                }
+                let n = sh_ref.notes.get(&key)?;
+                Some(CalloutCard {
+                    mr1,
+                    mc1,
+                    mr2,
+                    mc2,
+                    author: n.author.clone(),
+                    text: n.text.clone(),
+                    resolved: false,
+                    reply_count: 0,
+                    pinned,
+                    ephemeral,
+                })
+            };
+
+            let mut cards: Vec<CalloutCard> = Vec::new();
+            let mut seen_keys = std::collections::HashSet::new();
+            if self.show_all_comments && !readonly {
+                let keys = self.sheet_comment_keys(self.sheet_idx);
+                for (kr, kc) in keys.into_iter().take(64) {
+                    if let Some(card) = resolve_card(kr, kc, false) {
+                        if seen_keys.insert((card.mr1, card.mc1)) {
+                            cards.push(card);
+                        }
+                    }
+                }
+            } else {
+                // 1) 单格固定常显批注
+                if !readonly && !self.pinned_comments.is_empty() {
+                    let mut pin_keys: Vec<(u32, u32)> = self
+                        .pinned_comments
+                        .iter()
+                        .filter(|&&(sid, _)| sid == cur_sheet_id)
+                        .map(|&(_, k)| (k.row, k.col))
+                        .collect();
+                    pin_keys.sort_unstable();
+                    for (kr, kc) in pin_keys.into_iter().take(32) {
+                        if let Some(card) = resolve_card(kr, kc, false) {
+                            if seen_keys.insert((card.mr1, card.mc1)) {
+                                cards.push(card);
+                            }
+                        }
+                    }
+                }
+                // 2) 动态悬停（含 180ms 移出宽限，便于鼠标滑入卡片复制/点击编辑）
+                let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+                let hovered_cell_card = resp
+                    .hover_pos()
+                    .filter(|pos| pos.x > origin.x + head_w && pos.y > origin.y + hh)
+                    .and_then(|pos| resolve_card(view.y.index_at(pos.y), view.x.index_at(pos.x), true));
+                let now = std::time::Instant::now();
+                let mut dynamic_card: Option<CalloutCard> = None;
+                if let Some(hc) = hovered_cell_card {
+                    self.note_hover_hold = Some((
+                        cur_sheet_id,
+                        sheetcore::model::CellRef::new(hc.mr1, hc.mc1),
+                        now,
+                    ));
+                    dynamic_card = Some(hc);
+                } else if let Some((hold_sid, hold_key, last_at)) = self.note_hover_hold {
+                    if hold_sid == cur_sheet_id
+                        && pointer_pos.is_some()
+                        && now.saturating_duration_since(last_at)
+                            <= std::time::Duration::from_millis(180)
+                    {
+                        if let Some(hc) = resolve_card(hold_key.row, hold_key.col, true) {
+                            dynamic_card = Some(hc);
+                            ctx.request_repaint_after(std::time::Duration::from_millis(45));
+                        } else {
+                            self.note_hover_hold = None;
+                        }
+                    } else {
+                        self.note_hover_hold = None;
+                    }
+                }
+                // 3) 若无悬停批注，按偏好自动展开当前选中格批注
+                if dynamic_card.is_none()
+                    && !readonly
+                    && self.editing.is_none()
+                    && self.auto_show_selected_comment
+                {
+                    dynamic_card = resolve_card(self.sel.0, self.sel.1, true);
+                }
+                if let Some(dc) = dynamic_card {
+                    if seen_keys.insert((dc.mr1, dc.mc1)) {
+                        cards.push(dc);
+                    }
+                }
+            }
+
+            let multi_mode = cards.len() > 1;
+            let screen = ctx.screen_rect();
+            let mut occupied: Vec<Rect> = Vec::with_capacity(cards.len());
+            let mut actions: Vec<CalloutAction> = Vec::new();
+            let mut hovered_card_key: Option<sheetcore::model::CellRef> = None;
+            let edit_blocked_now = readonly || self.is_edit_blocked();
+
+            for card in cards {
+                let Some((cell_rect, clip_rect)) =
+                    cell_screen_bounds(card.mr1, card.mc1, card.mr2, card.mc2)
+                else {
+                    continue;
+                };
+                let key = sheetcore::model::CellRef::new(card.mr1, card.mc1);
+                let mut hdr = if card.author.trim().is_empty() {
+                    cell_name(card.mr1, card.mc1)
+                } else {
+                    format!("{} · {}", cell_name(card.mr1, card.mc1), card.author.trim())
+                };
+                if card.reply_count > 1 {
+                    hdr.push_str(&format!(" ({})", card.reply_count));
+                }
+                if card.resolved {
+                    hdr.push_str(" [已解决]");
+                }
+                let max_card_w = if multi_mode { 300.0f32 } else { 380.0f32 };
+                let min_card_w = if edit_blocked_now { 168.0f32 } else { 228.0f32 };
+                let measure_p = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::new("note_callout_leader_layer"),
+                ));
+                let body_g = measure_p.layout(
+                    card.text.clone(),
+                    FontId::proportional(12.0),
+                    Color32::from_rgb(31, 41, 55),
+                    max_card_w - 24.0,
+                );
+                let hdr_g = measure_p.layout_no_wrap(
+                    hdr.clone(),
+                    ui_kit::bold_in(ctx, 12.0),
+                    Color32::from_rgb(92, 64, 18),
+                );
+                let toolbar_extra = if edit_blocked_now { 46.0 } else { 116.0 };
+                let box_w = (hdr_g.size().x + toolbar_extra)
+                    .max(body_g.size().x + 26.0)
+                    .clamp(min_card_w, max_card_w);
+                let est_body_h = body_g.size().y.min(240.0);
+                let est_box_h = (est_body_h + 44.0).max(58.0);
+
+                let user_offset = self
+                    .comment_card_offsets
+                    .get(&(cur_sheet_id, key))
+                    .copied()
+                    .unwrap_or(Vec2::ZERO);
+                let mut bx = cell_rect.right() + 12.0;
+                if bx + box_w > screen.right() - 8.0 {
+                    bx = (cell_rect.left() - box_w - 12.0).max(screen.left() + 8.0);
+                }
+                let mut by = (cell_rect.top() - 4.0)
+                    .clamp(screen.top() + 8.0, (screen.bottom() - est_box_h - 8.0).max(screen.top() + 8.0));
+
+                if user_offset == Vec2::ZERO && !occupied.is_empty() {
+                    let mut cand = Rect::from_min_size(egui::pos2(bx, by), Vec2::new(box_w, est_box_h));
+                    for _ in 0..8 {
+                        if let Some(hit) = occupied.iter().find(|r| r.intersects(cand)) {
+                            let next_y = hit.bottom() + 8.0;
+                            if next_y + est_box_h <= screen.bottom() - 8.0 {
+                                by = next_y;
+                                cand = Rect::from_min_size(egui::pos2(bx, by), Vec2::new(box_w, est_box_h));
+                                continue;
+                            }
+                            let alt_x = (cell_rect.left() - box_w - 12.0).max(screen.left() + 8.0);
+                            if (alt_x - bx).abs() > 8.0 {
+                                bx = alt_x;
+                                cand = Rect::from_min_size(egui::pos2(bx, by), Vec2::new(box_w, est_box_h));
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                } else if user_offset != Vec2::ZERO {
+                    bx = (bx + user_offset.x).clamp(screen.left() + 8.0, (screen.right() - box_w - 8.0).max(screen.left() + 8.0));
+                    by = (by + user_offset.y).clamp(screen.top() + 8.0, (screen.bottom() - est_box_h - 8.0).max(screen.top() + 8.0));
+                }
+
+                let (bg_col, hdr_bg, border_col, hdr_color) = if card.resolved {
+                    (
+                        Color32::from_rgb(240, 250, 244),
+                        Color32::from_rgb(224, 244, 232),
+                        Color32::from_rgb(134, 198, 158),
+                        Color32::from_rgb(22, 128, 72),
+                    )
+                } else {
+                    (
+                        Color32::from_rgb(255, 252, 235),
+                        Color32::from_rgb(252, 243, 207),
+                        Color32::from_rgb(217, 191, 132),
+                        Color32::from_rgb(92, 64, 18),
+                    )
+                };
+
+                let area_id = egui::Id::new(("note_callout_card", cur_sheet_id, card.mr1, card.mc1));
+                let area_first_frame = egui::AreaState::load(ctx, area_id).is_none();
+                let area_resp = egui::Area::new(area_id)
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(egui::pos2(bx, by))
+                    .default_size(Vec2::new(box_w, est_box_h))
+                    .constrain(false)
+                    .fade_in(false)
+                    .interactable(true)
+                    .show(ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(bg_col)
+                            .stroke(Stroke::new(1.0, border_col))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .shadow(egui::Shadow {
+                                offset: [0, 2],
+                                blur: 6,
+                                spread: 0,
+                                color: Color32::from_black_alpha(26),
+                            })
+                            .inner_margin(egui::Margin::same(0))
+                            .show(ui, |ui| {
+                                ui.set_min_width(box_w);
+                                ui.set_max_width(box_w);
+                                // 顶部便签栏（可拖拽微调位置；双击重置位置）
+                                let hdr_frame = egui::Frame::new()
+                                    .fill(hdr_bg)
+                                    .corner_radius(egui::CornerRadius {
+                                        nw: 6,
+                                        ne: 6,
+                                        sw: 0,
+                                        se: 0,
+                                    })
+                                    .inner_margin(egui::Margin::symmetric(8, 4))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            let title_resp = ui
+                                                .add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&hdr)
+                                                            .font(ui_kit::bold_in(ctx, 12.0))
+                                                            .color(hdr_color),
+                                                    )
+                                                    .truncate()
+                                                    .sense(Sense::click_and_drag()),
+                                                )
+                                                .on_hover_text("拖动可调整便签位置；双击恢复默认位置");
+                                            if title_resp.dragged() {
+                                                actions.push(CalloutAction::DragOffset(
+                                                    cur_sheet_id,
+                                                    key,
+                                                    title_resp.drag_delta(),
+                                                ));
+                                            }
+                                            if title_resp.double_clicked() {
+                                                actions.push(CalloutAction::ResetOffset(cur_sheet_id, key));
+                                            }
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.spacing_mut().item_spacing.x = 2.0;
+                                                let mini_btn = |ui: &mut egui::Ui, lbl: &str, col: Color32, tip: &str| {
+                                                    ui.add(
+                                                        egui::Button::new(egui::RichText::new(lbl).size(11.0).color(col))
+                                                            .frame(false)
+                                                            .min_size(Vec2::new(22.0, 18.0)),
+                                                    )
+                                                    .on_hover_text(tip)
+                                                };
+                                                if !edit_blocked_now {
+                                                    if mini_btn(ui, "删", Color32::from_rgb(185, 28, 28), "删除批注").clicked() {
+                                                        actions.push(CalloutAction::Delete(card.mr1, card.mc1));
+                                                    }
+                                                    let pin_lbl = if card.pinned { "取消" } else { "固定" };
+                                                    let pin_col = if card.pinned {
+                                                        Color32::from_rgb(29, 78, 216)
+                                                    } else {
+                                                        hdr_color
+                                                    };
+                                                    if mini_btn(
+                                                        ui,
+                                                        pin_lbl,
+                                                        pin_col,
+                                                        if card.pinned { "取消固定显示" } else { "固定常显此批注" },
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        actions.push(CalloutAction::TogglePin(card.mr1, card.mc1));
+                                                    }
+                                                    if mini_btn(ui, "改", hdr_color, "编辑批注 (Shift+F2)").clicked() {
+                                                        actions.push(CalloutAction::Edit(
+                                                            card.mr1,
+                                                            card.mc1,
+                                                            cell_rect.right_top(),
+                                                        ));
+                                                    }
+                                                }
+                                                if mini_btn(ui, "复制", hdr_color, "复制批注全文").clicked() {
+                                                    actions.push(CalloutAction::Copy(
+                                                        card.mr1,
+                                                        card.mc1,
+                                                        card.text.clone(),
+                                                    ));
+                                                }
+                                            });
+                                        });
+                                    });
+                                let _ = hdr_frame;
+                                // 正文区：支持选中复制；超长内容启用 240px 上限的平滑滚动条
+                                egui::Frame::new()
+                                    .inner_margin(egui::Margin::symmetric(10, 7))
+                                    .show(ui, |ui| {
+                                        let mut show_body_label = |ui: &mut egui::Ui| {
+                                            let body_resp = ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&card.text)
+                                                        .size(12.0)
+                                                        .color(Color32::from_rgb(31, 41, 55)),
+                                                )
+                                                .selectable(true)
+                                                .wrap(),
+                                            );
+                                            if !edit_blocked_now && body_resp.double_clicked() {
+                                                actions.push(CalloutAction::Edit(
+                                                    card.mr1,
+                                                    card.mc1,
+                                                    cell_rect.right_top(),
+                                                ));
+                                            }
+                                        };
+                                        if body_g.size().y > 240.0 {
+                                            let body_scroll_id = egui::Id::new((
+                                                "note_callout_scroll",
+                                                cur_sheet_id,
+                                                card.mr1,
+                                                card.mc1,
+                                            ));
+                                            egui::ScrollArea::vertical()
+                                                .id_salt(body_scroll_id)
+                                                .min_scrolled_height(240.0)
+                                                .max_height(240.0)
+                                                .auto_shrink([false, false])
+                                                .show(ui, |ui| show_body_label(ui));
+                                        } else {
+                                            show_body_label(ui);
+                                        }
+                                    });
+                            });
+                    });
+
+                let actual_rect = area_resp.response.rect;
+                occupied.push(actual_rect);
+
+                // egui::Area 首帧会进入不可见的 sizing_pass 测量真实尺寸；
+                // 首帧直接用测得的 actual_rect 在同一前景层补绘卡片本体，彻底消除 1 帧闪烁并保证首帧即刻可见。
+                if area_first_frame {
+                    let card_p = measure_p.with_clip_rect(actual_rect.expand(2.0));
+                    card_p.rect_filled(actual_rect, 6.0, bg_col);
+                    let hdr_rect = Rect::from_min_max(
+                        actual_rect.min,
+                        egui::pos2(actual_rect.right(), (actual_rect.top() + 24.0).min(actual_rect.bottom())),
+                    );
+                    card_p.rect_filled(hdr_rect, 6.0, hdr_bg);
+                    card_p.rect_stroke(actual_rect, 6.0, Stroke::new(1.0, border_col), egui::StrokeKind::Inside);
+                    card_p.galley(
+                        egui::pos2(actual_rect.left() + 8.0, actual_rect.top() + 5.0),
+                        hdr_g,
+                        hdr_color,
+                    );
+                    let body_clip = Rect::from_min_max(
+                        egui::pos2(actual_rect.left() + 8.0, hdr_rect.bottom() + 2.0),
+                        egui::pos2(actual_rect.right() - 8.0, actual_rect.bottom() - 4.0),
+                    );
+                    if body_clip.is_positive() {
+                        measure_p.with_clip_rect(body_clip).galley(
+                            egui::pos2(actual_rect.left() + 10.0, hdr_rect.bottom() + 6.0),
+                            body_g,
+                            Color32::from_rgb(31, 41, 55),
+                        );
+                    }
+                }
+
+                if card.ephemeral {
+                    if let Some(p) = ctx.input(|i| i.pointer.hover_pos()) {
+                        if actual_rect.expand(4.0).contains(p) {
+                            hovered_card_key = Some(key);
+                        }
+                    }
+                }
+
+                // 绘制指向单元格右上角锚点的 1px 引导线
+                let anchor_pt = egui::pos2(
+                    cell_rect.right().clamp(clip_rect.left(), clip_rect.right()),
+                    cell_rect.top().clamp(clip_rect.top(), clip_rect.bottom()),
+                );
+                let target_pt = if actual_rect.left() >= anchor_pt.x {
+                    egui::pos2(
+                        actual_rect.left(),
+                        (actual_rect.top() + 12.0).min(actual_rect.bottom() - 4.0),
+                    )
+                } else if actual_rect.right() <= anchor_pt.x {
+                    egui::pos2(
+                        actual_rect.right(),
+                        (actual_rect.top() + 12.0).min(actual_rect.bottom() - 4.0),
+                    )
+                } else {
+                    egui::pos2(actual_rect.center().x, actual_rect.top())
+                };
+                measure_p.line_segment([anchor_pt, target_pt], Stroke::new(1.0, border_col));
+            }
+
+            if let Some(hk) = hovered_card_key {
+                self.note_hover_hold = Some((cur_sheet_id, hk, std::time::Instant::now()));
+            }
+            for act in actions {
+                match act {
+                    CalloutAction::Copy(cr, cc, txt) => {
+                        ctx.copy_text(txt);
+                        self.status = format!("已复制 {} 的批注", cell_name(cr, cc));
+                    }
+                    CalloutAction::Edit(cr, cc, anchor) => {
+                        self.sel = (cr, cc);
+                        self.sel_end = (cr, cc);
+                        self.extra_sel.clear();
+                        self.note_hover_hold = None;
+                        self.open_note_editor_at(Some(ctx), Some(anchor));
+                    }
+                    CalloutAction::TogglePin(cr, cc) => {
+                        self.toggle_pin_comment(self.sheet_idx, cr, cc);
+                        ctx.request_repaint();
+                    }
+                    CalloutAction::Delete(cr, cc) => {
+                        self.sel = (cr, cc);
+                        self.sel_end = (cr, cc);
+                        self.extra_sel.clear();
+                        self.note_hover_hold = None;
+                        self.delete_comments_in_selection("删除批注");
+                        ctx.request_repaint();
+                    }
+                    CalloutAction::DragOffset(sid, k, delta) => {
+                        let e = self.comment_card_offsets.entry((sid, k)).or_insert(Vec2::ZERO);
+                        *e += delta;
+                        ctx.request_repaint();
+                    }
+                    CalloutAction::ResetOffset(sid, k) => {
+                        self.comment_card_offsets.remove(&(sid, k));
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
+    }
+}

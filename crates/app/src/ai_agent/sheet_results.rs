@@ -58,6 +58,12 @@ pub(super) struct AiToolCalculation {
 }
 
 enum CalcKind {
+    ProfileWaiting { args: JsonValue, calculation: Box<AiToolCalculation> },
+    Profile {
+        rx: mpsc::Receiver<Result<JsonValue,String>>,
+        cancel: Arc<AtomicBool>,
+        revision: (u64,u64,u64),
+    },
     /// Automatic calculation: the app's background job (incremental where possible)
     /// writes its result into the live workbook, then the tool reads that.
     Live(Option<ToolRead>),
@@ -72,7 +78,7 @@ enum CalcKind {
 
 impl Drop for AiToolCalculation {
     fn drop(&mut self) {
-        if let CalcKind::Snapshot { cancel, .. } = &self.kind {
+        if let CalcKind::Snapshot { cancel, .. } | CalcKind::Profile { cancel, .. } = &self.kind {
             cancel.store(true, Ordering::Relaxed);
         }
     }
@@ -85,6 +91,61 @@ pub(super) enum CalcPoll {
 }
 
 impl SheetApp {
+    pub(super) fn start_ai_profile(
+        &mut self,
+        ctx: &egui::Context,
+        args: JsonValue,
+    ) -> AiToolOutput {
+        let Some(wb) = self.ai_calculated_workbook() else {
+            if let AiToolOutput::Calculating(job) =
+                self.with_calculated_ai_view(ctx, Box::new(|_| (String::new(), JsonValue::Null)))
+            {
+                return AiToolOutput::Calculating(AiToolCalculation {
+                    kind: CalcKind::ProfileWaiting {
+                        args,
+                        calculation: Box::new(job),
+                    },
+                });
+            }
+            return (
+                "列统计失败".into(),
+                json!({"ok":false,"error":"计算结果尚未就绪"}),
+            )
+                .into();
+        };
+        let view = WorkbookToolView {
+            wb,
+            sheet_idx: self.sheet_idx,
+        };
+        let Some(index) = view.resolve_sheet_index(args["sheet"].as_str()) else {
+            return (
+                "列统计失败".into(),
+                json!({"ok":false,"error":"未找到工作表"}),
+            )
+                .into();
+        };
+        let sheet = wb.sheet(index).search_snapshot();
+        let styles = wb.styles.clone();
+        let wake = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        if let Err(error) = std::thread::Builder::new().name("ai-column-profile".into()).spawn(move || {
+            let result = super::profile::compute(&sheet, &styles, &args, &worker_cancel);
+            let _ = tx.send(result);
+            wake.request_repaint();
+        }) {
+            return ("列统计失败".into(),json!({"ok":false,"error":format!("无法启动列统计：{error}")})).into();
+        }
+        AiToolOutput::Calculating(AiToolCalculation {
+            kind: CalcKind::Profile {
+                rx,
+                cancel,
+                revision: self.ai_calc_revision(),
+            },
+        })
+    }
+
     pub(super) fn ai_calc_revision(&self) -> (u64, u64, u64) {
         (self.doc_uid, self.doc_gen, self.wb_epoch)
     }
@@ -264,6 +325,27 @@ impl SheetApp {
         ctx: &egui::Context,
     ) -> CalcPoll {
         match &mut job.kind {
+            CalcKind::ProfileWaiting { args, calculation } => {
+                match self.poll_ai_calculation(calculation, ctx) {
+                    CalcPoll::Ready(_,_) => match self.start_ai_profile(ctx,args.clone()) {
+                        AiToolOutput::Calculating(next) => { *job=next; CalcPoll::Pending(None) }
+                        AiToolOutput::Ready(label,result) => CalcPoll::Ready(label,result),
+                        AiToolOutput::Reordering { .. } => unreachable!(),
+                    },
+                    state => state,
+                }
+            }
+            CalcKind::Profile { rx, revision, .. } => {
+                if *revision != self.ai_calc_revision() {
+                    return CalcPoll::Failed("列统计期间工作簿已变化，请重新读取".into());
+                }
+                match rx.try_recv() {
+                    Ok(Ok(result)) => CalcPoll::Ready("列画像与统计".into(),result),
+                    Ok(Err(error)) => CalcPoll::Ready("列统计失败".into(),json!({"ok":false,"error":error})),
+                    Err(mpsc::TryRecvError::Empty) => CalcPoll::Pending(None),
+                    Err(mpsc::TryRecvError::Disconnected) => CalcPoll::Failed("列统计任务中断".into()),
+                }
+            }
             CalcKind::Live(read) => {
                 if self.wb.calc_manual {
                     return CalcPoll::Failed("计算模式在核对期间已切换为手动".into());

@@ -1,15 +1,217 @@
 use super::*;
 
+type CellRect = (u32, u32, u32, u32);
+const DIFF_SAMPLE: usize = 512;
+
+pub(super) fn data_bounds(
+    sheet: &sheetcore::model::Sheet,
+    requested: CellRect,
+    op: &str,
+) -> CellRect {
+    let (r1, c1, r2, c2) = requested;
+    if u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1) <= 200_000 || op == "clear_contents" {
+        return requested;
+    }
+    let (_, _, last_row, last_col) = sheet.used_bounds().unwrap_or((r1, c1, r1, c1));
+    (r1, c1, r2.min(last_row.max(r1)), c2.min(last_col.max(c1)))
+}
+
+fn raw_value(value: &Value) -> String {
+    match value {
+        // The draft must distinguish a numeric text identifier from the same
+        // displayed number, and literal formula/error text from spreadsheet syntax.
+        Value::Text(s)
+            if s.is_empty()
+                || s.starts_with(['=', '#', '\''])
+                || matches!(s.as_ref(), "TRUE" | "FALSE")
+                || s.parse::<f64>().is_ok() =>
+        {
+            format!("'{s}")
+        }
+        Value::Number(n) => n.to_string(),
+        _ => value.display(),
+    }
+}
+
+fn raw_cell(cell: &Cell) -> String {
+    cell.formula
+        .as_deref()
+        .map(|f| format!("={}", f.trim_start_matches('=')))
+        .unwrap_or_else(|| raw_value(&cell.value))
+}
+
+fn describe_style_change(
+    initial: &sheetcore::style::CellStyle,
+    changed: &sheetcore::style::CellStyle,
+    old: &mut String,
+    new: &mut String,
+) {
+    let fields = |s: &sheetcore::style::CellStyle| {
+        let mut parts = Vec::new();
+        if initial.bold != changed.bold {
+            parts.push(format!("粗体 {}", s.bold));
+        }
+        if initial.italic != changed.italic {
+            parts.push(format!("斜体 {}", s.italic));
+        }
+        if initial.format != changed.format {
+            parts.push(format!("格式 {}", s.format));
+        }
+        if initial.fill != changed.fill {
+            parts.push(format!("填充 {:?}", s.fill));
+        }
+        if initial.color != changed.color {
+            parts.push(format!("字色 {:?}", s.color));
+        }
+        if initial.halign != changed.halign {
+            parts.push(format!("对齐 {}", s.halign));
+        }
+        if initial.border != changed.border {
+            parts.push(format!("边框 {:?}", s.border.map(|b| (b.style, b.color))));
+        }
+        parts.join(" · ")
+    };
+    if initial != changed {
+        old.push_str(&format!(" [{}]", fields(initial)));
+        new.push_str(&format!(" [{}]", fields(changed)));
+    }
+}
+
+fn reorder_preview(
+    sheet: &sheetcore::model::Sheet,
+    idx: usize,
+    rect: CellRect,
+    op: &str,
+    key: u32,
+) -> Result<AiPendingPreview, String> {
+    use sheetcore::{data_tools, sort_filter};
+    let (r1, c1, r2, c2) = rect;
+    sort_filter::validate_sort_region(sheet, rect)?;
+    let header = sort_filter::has_header(sheet, r1, c1, r2, c2);
+    let mut cells = Vec::new();
+    let mut append = |delta: &sheetcore::undo::CellDelta| {
+        let mut old = raw_cell(&delta.before);
+        let mut new = raw_cell(&delta.after);
+        if delta.before_style != delta.after_style {
+            old.push_str(&format!(" [样式 {}]", delta.before_style));
+            new.push_str(&format!(" [样式 {}]", delta.after_style));
+        }
+        cells.push((delta.row, delta.col, old, new));
+    };
+    if op == "deduplicate" {
+        let plan = data_tools::plan_remove_duplicates(sheet, idx, rect, &[], header);
+        plan.deltas.iter().take(DIFF_SAMPLE).for_each(&mut append);
+    } else {
+        let region = (r1 + u32::from(header), c1, r2, c2);
+        let asc = op == "sort_asc";
+        if let Some(sort) = data_tools::CompactSort::plan(sheet, idx, region, key, asc, false)? {
+            sort.deltas()
+                .take(DIFF_SAMPLE)
+                .for_each(|delta| append(&delta));
+        } else {
+            let plan = sort_filter::plan_sort_axis(sheet, idx, region, key, asc, false)?;
+            plan.deltas.iter().take(DIFF_SAMPLE).for_each(&mut append);
+        }
+    }
+    Ok(AiPendingPreview {
+        sheet_idx: idx,
+        rects: vec![rect],
+        cells,
+    })
+}
+
+pub(super) struct BackgroundDiff {
+    pub rx: mpsc::Receiver<Result<AiPendingPreview, String>>,
+    pub label: String,
+    pub revision: (u64, u64, u64),
+}
+
+pub(super) fn ai_sort_key(args: &JsonValue, c1: u32, c2: u32) -> Result<u32, String> {
+    let Some(value) = args.get("key_column") else {
+        return Ok(c1);
+    };
+    let label = value.as_str().unwrap_or("").trim();
+    if !label.is_empty()
+        && label.len() <= 3
+        && label.bytes().all(|b| b.is_ascii_alphabetic())
+        && let Some((_, col)) = checked_address(&format!("{label}1"))
+        && (c1..=c2).contains(&col)
+    {
+        return Ok(col);
+    }
+    Err("key_column 需要是排序范围内的工作表列字母".into())
+}
+
 /// Resolve implicit targets when this call reaches the front of the tool queue.
 /// The selection can move while the approval card is open.
 impl SheetApp {
+    pub(super) fn start_reorder_diff(
+        &self,
+        call: &ToolCallSpec,
+        label: &str,
+        ctx: &egui::Context,
+    ) -> Option<BackgroundDiff> {
+        let args = &call.arguments;
+        let op = args["op"].as_str()?;
+        if call.name != "data_operation" || !matches!(op, "sort_asc" | "sort_desc" | "deduplicate")
+        {
+            return None;
+        }
+        let idx = self.resolve_sheet_index(args["sheet"].as_str())?;
+        let sheet = self.wb.sheet(idx);
+        let rect = data_bounds(sheet, checked_ai_range(args["range"].as_str()?)?, op);
+        if u64::from(rect.2 - rect.0 + 1) * u64::from(rect.3 - rect.1 + 1) <= 20_000 {
+            return None;
+        }
+        let key = ai_sort_key(args, rect.1, rect.3).ok()?;
+        let snapshot = sheet.reorder_snapshot();
+        let op = op.to_owned();
+        let wake = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        let failed = tx.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("ai-reorder-preview".into())
+            .spawn(move || {
+                let _ = tx.send(reorder_preview(&snapshot, idx, rect, &op, key));
+                wake.request_repaint();
+            })
+        {
+            let _ = failed.send(Err(format!("无法启动排序预览：{error}")));
+        }
+        Some(BackgroundDiff {
+            rx,
+            label: label.to_owned(),
+            revision: self.ai_calc_revision(),
+        })
+    }
     pub(crate) fn stage_ai_confirmation(
         &self,
         call: &mut ToolCallSpec,
     ) -> Result<Option<String>, String> {
+        if workbook_commands::TOOLS.contains(&call.name.as_str()) {
+            return self
+                .stage_ai_workbook_command(call)
+                .map(|(label, _)| Some(label));
+        }
+        if call.name == "manage_sheet" {
+            let args = &call.arguments;
+            let name = args["name"].as_str().unwrap_or("").trim();
+            return match args["op"].as_str() {
+                Some("create") => Ok(Some(format!("新建工作表「{name}」"))),
+                Some("rename") => Ok(Some(format!(
+                    "重命名工作表「{name}」为「{}」",
+                    args["new_name"].as_str().unwrap_or("")
+                ))),
+                _ => Ok(None),
+            };
+        }
         if !matches!(
             call.name.as_str(),
-            "data_operation" | "set_cells" | "fill_formula_range" | "manage_comments"
+            "data_operation"
+                | "set_cells"
+                | "fill_formula_range"
+                | "manage_comments"
+                | "style_range"
         ) {
             return Ok(None);
         }
@@ -22,6 +224,7 @@ impl SheetApp {
             .resolve_sheet_index(requested_sheet)
             .ok_or("未找到指定工作表")?;
         let sheet = self.wb.sheet(index);
+        args["sheet"] = json!(sheet.name);
         let label = match call.name.as_str() {
             "set_cells" => {
                 let edits = args
@@ -33,20 +236,27 @@ impl SheetApp {
                 }
                 let mut overwritten = BTreeSet::new();
                 for edit in edits {
-                    let addr = edit
-                        .get("cell")
-                        .and_then(JsonValue::as_str)
-                        .ok_or("缺少单元格地址")?;
-                    let (r, c) = checked_address(addr).ok_or("单元格地址无效")?;
-                    if (edit.get("value").is_some()
-                        || edit.get("formula").and_then(JsonValue::as_str).is_some())
-                        && sheet.get(r, c).is_some_and(|cell| !cell.is_blank())
+                    let parsed = ParsedEdit::parse(edit)?;
+                    let (r, c) = (parsed.row, parsed.col);
+                    if parsed.cell.is_some() && sheet.get(r, c).is_some_and(|cell| !cell.is_blank())
                     {
                         overwritten.insert((r, c));
                     }
                 }
                 if overwritten.is_empty() {
-                    return Ok(None);
+                    let pure_entries = edits.iter().all(|e| {
+                        !["format", "fill_hex", "font_hex", "bold"]
+                            .iter()
+                            .any(|k| e.get(k).is_some())
+                    });
+                    if !self.ai.cfg.confirm_blank_writes && pure_entries {
+                        return Ok(None);
+                    }
+                    return Ok(Some(format!(
+                        "写入或设置样式 · {}（{} 条编辑）",
+                        sheet.name,
+                        edits.len()
+                    )));
                 }
                 let cells = overwritten
                     .iter()
@@ -87,7 +297,11 @@ impl SheetApp {
                     }
                 }
                 if deleting.is_empty() {
-                    return Ok(None);
+                    return Ok(Some(format!(
+                        "修改批注 · {}（{} 项）",
+                        sheet.name,
+                        ops.len()
+                    )));
                 }
                 let cells = deleting
                     .iter()
@@ -104,7 +318,9 @@ impl SheetApp {
                 )
             }
             name => {
-                let action = if name == "fill_formula_range" {
+                let action = if name == "style_range" {
+                    "设置样式"
+                } else if name == "fill_formula_range" {
                     "填充公式"
                 } else {
                     match args.get("op").and_then(JsonValue::as_str) {
@@ -113,6 +329,7 @@ impl SheetApp {
                         Some("merge_same") => "合并相同单元格",
                         Some("sort_asc") => "升序排序",
                         Some("sort_desc") => "降序排序",
+                        Some("highlight_duplicates") => "添加重复值条件格式",
                         _ => return Ok(None),
                     }
                 };
@@ -124,130 +341,252 @@ impl SheetApp {
                     None if name == "data_operation" => self.sel_rect(),
                     None => return Err("填充公式需要指定区域".into()),
                 };
+                let (r1, c1, r2, c2) = if name == "data_operation" {
+                    data_bounds(sheet, (r1, c1, r2, c2), args["op"].as_str().unwrap_or(""))
+                } else {
+                    (r1, c1, r2, c2)
+                };
                 let range = range_label((r1, c1), (r2, c2));
+                if matches!(args["op"].as_str(), Some("sort_asc" | "sort_desc")) {
+                    ai_sort_key(args, c1, c2)?;
+                }
                 if name == "fill_formula_range" {
                     if u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1) > 50_000 {
                         return Err("公式填充区域超过 50000 格".into());
                     }
-                    if !sheetcore::sync::iter_sheet_rect(sheet, (r1, c1, r2, c2))
-                        .any(|(_, v)| !v.is_blank())
+                    if !self.ai.cfg.confirm_blank_writes
+                        && args.get("format").is_none()
+                        && !sheetcore::sync::iter_sheet_rect(sheet, (r1, c1, r2, c2))
+                            .any(|(_, v)| !v.is_blank())
                     {
                         return Ok(None);
                     }
+                }
+                if name == "style_range" {
+                    let _ = ai_style_modifier(args, (r1, c1, r2, c2)).map_err(|(_, err)| {
+                        err["error"].as_str().unwrap_or("无效的样式").to_owned()
+                    })?;
                 }
                 args["range"] = json!(range);
                 format!("{action} · {}!{range}", sheet.name)
             }
         };
-        args["sheet"] = json!(sheet.name);
         Ok(Some(label))
     }
 
     /// 构建待确认 AI 工具调用的网格可视化预览（高亮受影响区域与修改前后值对比）。
-    pub(crate) fn build_ai_pending_preview(
-        &self,
-        call: &ToolCallSpec,
-    ) -> Option<AiPendingPreview> {
-        if !matches!(
-            call.name.as_str(),
-            "data_operation" | "set_cells" | "fill_formula_range"
-        ) {
-            return None;
+    pub(crate) fn build_ai_pending_preview(&self, call: &ToolCallSpec) -> Option<AiPendingPreview> {
+        if workbook_commands::TOOLS.contains(&call.name.as_str()) {
+            return self
+                .stage_ai_workbook_command(call)
+                .ok()
+                .map(|(_, preview)| preview);
         }
         let args = &call.arguments;
-        let requested_sheet = args.get("sheet").and_then(JsonValue::as_str);
-        let sheet_idx = self.resolve_sheet_index(requested_sheet)?;
-        let sheet = self.wb.sheet(sheet_idx);
-        match call.name.as_str() {
-            "set_cells" => {
-                let edits = args.get("edits").and_then(JsonValue::as_array)?;
-                let mut rects = Vec::new();
-                let mut cells = Vec::new();
-                for edit in edits {
-                    let Some(addr) = edit.get("cell").and_then(JsonValue::as_str) else {
-                        continue;
-                    };
-                    let Some((r, c)) = checked_address(addr) else {
-                        continue;
-                    };
-                    let old_disp = sheet
-                        .get(r, c)
-                        .map(|cell| {
-                            cell.formula
-                                .as_deref()
-                                .map(str::to_string)
-                                .unwrap_or_else(|| cell.value.display())
-                        })
-                        .unwrap_or_default();
-                    let new_disp = if let Some(f) = edit.get("formula").and_then(JsonValue::as_str) {
-                        if f.starts_with('=') {
-                            f.to_string()
-                        } else {
-                            format!("={f}")
-                        }
-                    } else if let Some(v) = edit.get("value") {
-                        match v {
-                            JsonValue::Null => "（清空）".to_string(),
-                            JsonValue::String(s) => s.clone(),
-                            JsonValue::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
-                            JsonValue::Number(n) => n.to_string(),
-                            other => other.to_string(),
-                        }
-                    } else {
-                        "（格式）".to_string()
-                    };
-                    if rects.len() < 256 {
-                        rects.push((r, c, r, c));
-                    }
-                    if cells.len() < 512 {
-                        cells.push((r, c, old_disp, new_disp));
-                    }
-                }
-                if rects.is_empty() {
-                    return None;
-                }
-                Some(AiPendingPreview {
-                    sheet_idx,
-                    rects,
-                    cells,
-                })
-            }
-            name => {
-                let (r1, c1, r2, c2) = match args.get("range").and_then(JsonValue::as_str) {
-                    Some(range) => checked_ai_range(range)?,
-                    None if name == "data_operation" => self.sel_rect(),
-                    None => return None,
-                };
-                let after_hint = if name == "fill_formula_range" {
-                    args.get("formula")
-                        .and_then(JsonValue::as_str)
-                        .map(|f| if f.starts_with('=') { f.to_string() } else { format!("={f}") })
-                        .unwrap_or_else(|| "（填充公式）".to_string())
-                } else {
-                    match args.get("op").and_then(JsonValue::as_str) {
-                        Some("clear_contents") => "（清空）".to_string(),
-                        Some("deduplicate") => "（去重）".to_string(),
-                        Some("merge_same") => "（合并相同项）".to_string(),
-                        Some("sort_asc") => "（升序重排）".to_string(),
-                        Some("sort_desc") => "（降序重排）".to_string(),
-                        _ => "（批量操作）".to_string(),
-                    }
-                };
-                let mut cells = Vec::new();
-                for (key, cell) in sheet.iter_rect((r1, c1, r2, c2)) {
-                    if !cell.is_blank() {
-                        cells.push((key.row, key.col, cell.value.display(), after_hint.clone()));
-                        if cells.len() >= 128 {
-                            break;
-                        }
-                    }
-                }
-                Some(AiPendingPreview {
-                    sheet_idx,
-                    rects: vec![(r1, c1, r2, c2)],
-                    cells,
-                })
-            }
+        if call.name == "manage_sheet" {
+            let name = args["name"].as_str()?;
+            let (before, after) = match args["op"].as_str()? {
+                "create" => (String::new(), name.to_owned()),
+                "rename" => (name.to_owned(), args["new_name"].as_str()?.to_owned()),
+                _ => return None,
+            };
+            return Some(AiPendingPreview {
+                sheet_idx: self.sheet_idx,
+                rects: vec![],
+                cells: vec![(0, 0, before, after)],
+            });
         }
+        let idx = self.resolve_sheet_index(args["sheet"].as_str())?;
+        let sheet = self.wb.sheet(idx);
+        let mut rects = Vec::new();
+        let mut cells = Vec::new();
+        let before = |r, c| {
+            sheet
+                .get(r, c)
+                .map(|cell| raw_cell(&cell))
+                .unwrap_or_default()
+        };
+        match call.name.as_str() {
+            "style_range" => {
+                let rect = checked_ai_range(args["range"].as_str()?)?;
+                let (r1, c1, r2, c2) = rect;
+                let modify = ai_style_modifier(args, rect).ok()?;
+                let mut sampled = 0;
+                for (lo, hi) in crate::visible_row_intervals_in_range(&sheet.hidden_rows, r1, r2) {
+                    rects.push((lo, c1, hi, c2));
+                    if sampled == DIFF_SAMPLE {
+                        continue;
+                    }
+                    'bands: for r in lo..=hi {
+                        for c in c1..=c2 {
+                            let old = self.wb.styles.get(sheet.style_of(r, c));
+                            let mut new = old.clone();
+                            modify(&mut new, r, c);
+                            if old != &new {
+                                let (mut initial, mut changed) = (String::new(), String::new());
+                                describe_style_change(old, &new, &mut initial, &mut changed);
+                                cells.push((r, c, initial, changed));
+                            }
+                            sampled += 1;
+                            if sampled == DIFF_SAMPLE {
+                                break 'bands;
+                            }
+                        }
+                    }
+                }
+            }
+            "set_cells" => {
+                let mut updates = std::collections::BTreeMap::new();
+                for edit in args["edits"].as_array()? {
+                    let edit = ParsedEdit::parse(edit).ok()?;
+                    let (r, c) = (edit.row, edit.col);
+                    let (cell, style) = updates.entry((r, c)).or_insert_with(|| {
+                        (
+                            before(r, c),
+                            self.wb.styles.get(sheet.style_of(r, c)).clone(),
+                        )
+                    });
+                    if let Some(value) = &edit.cell {
+                        *cell = raw_cell(value);
+                    }
+                    edit.apply_style(style);
+                }
+                for ((r, c), (mut new, style)) in updates {
+                    let mut old = before(r, c);
+                    let initial = self.wb.styles.get(sheet.style_of(r, c));
+                    describe_style_change(initial, &style, &mut old, &mut new);
+                    if old != new {
+                        rects.push((r, c, r, c));
+                        if cells.len() < DIFF_SAMPLE {
+                            cells.push((r, c, old, new));
+                        }
+                    }
+                }
+            }
+            "manage_comments" => return comment_plan::preview(self, idx, args),
+            "fill_formula_range" => {
+                let rect = checked_ai_range(args["range"].as_str()?)?;
+                let body = args["top_left_formula"].as_str()?.trim();
+                let body = body.strip_prefix('=').unwrap_or(body);
+                let mut formulas = refs::FillFormulas::default();
+                rects.push(rect);
+                'rows: for r in rect.0..=rect.2 {
+                    for c in rect.1..=rect.3 {
+                        let mut old = before(r, c);
+                        let mut after = format!(
+                            "={}",
+                            formulas.translate(body, i64::from(r - rect.0), i64::from(c - rect.1))
+                        );
+                        if let Some(fmt) = args["format"].as_str() {
+                            let prev = &self.wb.styles.get(sheet.style_of(r, c)).format;
+                            if fmt != prev {
+                                old.push_str(&format!(" [{prev}]"));
+                                after.push_str(&format!(" [{fmt}]"));
+                            }
+                        }
+                        if old != after {
+                            cells.push((r, c, old, after));
+                        }
+                        if cells.len() == DIFF_SAMPLE {
+                            break 'rows;
+                        }
+                    }
+                }
+            }
+            "data_operation" => {
+                let op = args["op"].as_str()?;
+                let rect = data_bounds(sheet, checked_ai_range(args["range"].as_str()?)?, op);
+                let (r1, c1, r2, c2) = rect;
+                match op {
+                    "highlight_duplicates" => {
+                        rects.push(rect);
+                        let count: usize = sheet.cf.blocks.iter().map(|b| b.rules.len()).sum();
+                        cells.push((
+                            r1,
+                            c1,
+                            format!("工作表有 {count} 条规则"),
+                            format!("共 {} 条规则；追加重复值规则（浅红底、深红字）", count + 1),
+                        ));
+                    }
+                    "sort_asc" | "sort_desc" | "deduplicate" => {
+                        return reorder_preview(
+                            sheet,
+                            idx,
+                            rect,
+                            op,
+                            ai_sort_key(args, c1, c2).ok()?,
+                        )
+                        .ok();
+                    }
+                    "clear_contents" => {
+                        for (lo, hi) in
+                            crate::visible_row_intervals_in_range(&sheet.hidden_rows, r1, r2)
+                        {
+                            rects.push((lo, c1, hi, c2));
+                            if cells.len() == DIFF_SAMPLE {
+                                continue;
+                            }
+                            for (k, cell) in sheet
+                                .iter_rect((lo, c1, hi, c2))
+                                .filter(|(_, c)| !c.is_blank())
+                                .take(DIFF_SAMPLE - cells.len())
+                            {
+                                cells.push((k.row, k.col, raw_cell(&cell), String::new()));
+                            }
+                        }
+                    }
+                    "merge_same" => {
+                        if r2 <= r1 || r2 - r1 > 10_000 || c2 - c1 > 200 {
+                            return None;
+                        }
+                        let display = |r, c| {
+                            sheet
+                                .get(r, c)
+                                .map(|cell| {
+                                    sheetcore::style::format_value_in(
+                                        self.wb.date_system,
+                                        &cell.value,
+                                        &self.wb.styles.get(sheet.style_of(r, c)).format,
+                                    )
+                                })
+                                .unwrap_or_default()
+                        };
+                        for c in c1..=c2 {
+                            let mut r = r1;
+                            while r < r2 {
+                                let val = display(r, c);
+                                let mut end = r;
+                                if !val.trim().is_empty() {
+                                    while end < r2 && display(end + 1, c) == val {
+                                        end += 1;
+                                    }
+                                }
+                                if end > r {
+                                    if rects.len() < DIFF_SAMPLE {
+                                        rects.push((r, c, end, c));
+                                    }
+                                    for row in (r + 1..=end).take(DIFF_SAMPLE - cells.len()) {
+                                        cells.push((
+                                            row,
+                                            c,
+                                            before(row, c),
+                                            format!("合并至 {}", cell_name(r, c)),
+                                        ));
+                                    }
+                                }
+                                r = end + 1;
+                            }
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+        Some(AiPendingPreview {
+            sheet_idx: idx,
+            rects,
+            cells,
+        })
     }
 }

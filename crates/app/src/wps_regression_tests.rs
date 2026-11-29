@@ -732,7 +732,9 @@ fn ai_config_defaults_and_roundtrip() {
         base_url: "http://127.0.0.1:8080/v1".into(),
         api_key: "secret-key".into(),
         model: "deepseek-v4".into(),
+        trusted_lan_endpoint: String::new(),
         native_tools: false,
+        confirm_blank_writes: true,
         allow_unframed_text: true,
     };
     custom.save_to(&file);
@@ -743,49 +745,39 @@ fn ai_config_defaults_and_roundtrip() {
 
 #[test]
 fn ai_micro_harness_executes_multi_turn_sse_tool_loop_and_supports_undo() {
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{Shutdown, TcpListener};
 
+    let _env = crate::test_env::TestEnv::new("ai-multiturn-sse-undo");
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let port = listener.local_addr().unwrap().port();
     let srv = std::thread::spawn(move || {
         for round_idx in 0..2 {
             let (mut stream, _) = listener.accept().expect("accept");
-            let mut raw = Vec::new();
-            let mut buf = [0u8; 1024];
-            let mut header_end = None;
+            let mut reader = BufReader::new(&mut stream);
+            let mut length = None;
+            let mut expect_continue = false;
+            let mut line = String::new();
             loop {
-                let n = stream.read(&mut buf).unwrap_or(0);
-                if n == 0 {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0, "请求头意外截断");
+                if line == "\r\n" {
                     break;
                 }
-                raw.extend_from_slice(&buf[..n]);
-                if header_end.is_none() {
-                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                        header_end = Some(pos + 4);
-                    }
-                }
-                if let Some(hend) = header_end {
-                    let hdrs = String::from_utf8_lossy(&raw[..hend]);
-                    let clen = hdrs
-                        .lines()
-                        .find_map(|l| {
-                            let (k, v) = l.split_once(':')?;
-                            if k.trim().eq_ignore_ascii_case("Content-Length") {
-                                v.trim().parse::<usize>().ok()
-                            } else {
-                                None
-                            }
-                        })
-                        .unwrap_or(0);
-                    if raw.len() >= hend + clen {
-                        break;
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("Content-Length") {
+                        length = Some(value.trim().parse::<usize>().unwrap());
+                    } else if name.eq_ignore_ascii_case("Expect") {
+                        expect_continue = value.trim().eq_ignore_ascii_case("100-continue");
                     }
                 }
             }
-            let body_txt = header_end
-                .map(|hend| String::from_utf8_lossy(&raw[hend..]).to_string())
-                .unwrap_or_default();
+            if expect_continue {
+                reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+            }
+            let mut body = vec![0; length.expect("工具请求应有 Content-Length")];
+            reader.read_exact(&mut body).unwrap();
+            let body_txt = String::from_utf8(body).unwrap();
             if round_idx == 1 {
                 let body: serde_json::Value = serde_json::from_str(&body_txt).unwrap();
                 let messages = body["messages"].as_array().unwrap();
@@ -826,12 +818,14 @@ fn ai_micro_harness_executes_multi_turn_sse_tool_loop_and_supports_undo() {
     app.ai.cfg.api_key = "test-key".into();
     app.start_ai_prompt("把 C1:C3 设为 A*B".into());
 
-    let start = std::time::Instant::now();
-    while app.ai.busy && start.elapsed() < std::time::Duration::from_secs(6) {
+    // Two real WinHTTP requests, a user confirmation and a recalculation run in this test.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while app.ai.busy && std::time::Instant::now() < deadline {
         app.poll_ai(&ctx);
+        if app.ai.pending_preview.is_some() { app.answer_ai_confirmation(true,&ctx); }
         std::thread::sleep(std::time::Duration::from_millis(15));
     }
-    assert!(!app.ai.busy, "AI 多轮闭环未在 6 秒内结束：status={}", app.ai.status_hint);
+    assert!(!app.ai.busy, "AI 多轮闭环未结束：status={}", app.ai.status_hint);
     let last = app.ai.messages.last().expect("assistant msg");
     assert_eq!(last.error, None, "不应有错误：{:?}", last.error);
     assert!(last.reasoning.contains("先计算C列乘积"), "应保留思考链：{}", last.reasoning);
@@ -847,7 +841,7 @@ fn ai_micro_harness_executes_multi_turn_sse_tool_loop_and_supports_undo() {
     assert_eq!(app.wb.sheet(0).value(0, 2), Value::Empty, "一键撤销应恢复 C1");
     assert_eq!(app.wb.sheet(0).value(2, 2), Value::Empty, "一键撤销应恢复 C3");
 
-    let _ = srv.join();
+    srv.join().expect("本地 SSE 服务应完整处理两轮工具请求");
 }
 
 #[test]
@@ -2421,11 +2415,10 @@ fn top_left_home_and_tab_close_preserve_edits_and_save_silently() {
     install_fonts(&ctx);
     let mut app = wps_app(&ctx);
     app.open_path(path.clone());
-    for _ in 0..80 {
+    let open_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while app.tasks.open_rx.is_some() || app.tasks.busy {
+        assert!(std::time::Instant::now() < open_deadline, "工作簿未能打开：{}", app.status);
         wps_frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
-        if app.tasks.open_rx.is_none() && !app.tasks.busy {
-            break;
-        }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 
@@ -2492,11 +2485,12 @@ fn top_left_home_and_tab_close_preserve_edits_and_save_silently() {
         egui::Modifiers::NONE,
     );
     assert!(app.tab_close_confirm.is_none(), "确认保存后应关闭确认框");
-    for _ in 0..80 {
+    // Drive frames until the worker confirms the file is durable and the UI closes its tab.
+    let close_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while app.has_open_workbook || app.tasks.saving.is_some() {
+        assert!(std::time::Instant::now() < close_deadline,
+            "关闭保存未完成：{}（仍在写入：{}）", app.status, app.tasks.saving.is_some());
         wps_frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
-        if !app.has_open_workbook && app.tasks.saving.is_none() {
-            break;
-        }
         std::thread::sleep(std::time::Duration::from_millis(15));
     }
     assert!(!app.has_open_workbook && app.show_start, "保存完成后应干净关闭标签页回到主页");
@@ -2506,7 +2500,6 @@ fn top_left_home_and_tab_close_preserve_edits_and_save_silently() {
         sheetcore::model::Value::Number(777.0),
         "确认保存关闭后再打开文件，修改内容必须已落盘保留"
     );
-    drop(env);
 }
 
 #[test]
@@ -2518,7 +2511,9 @@ fn audit_fixes_ai_config_dpapi_redaction_and_html_rowspan_paste() {
         display_name: "Test".into(),
         base_url: "http://[::1]:8080/v1?api-version=2024#frag".into(),
         api_key: "sk-super-secret-value-12345".into(),
+        trusted_lan_endpoint: String::new(),
         model: "m".into(),
+        confirm_blank_writes: true,
         native_tools: true,
         allow_unframed_text: false,
     };
@@ -3353,8 +3348,8 @@ fn comments_phase2_ai_agent_inspect_and_manage_comments_with_confirmation_and_un
         }),
     };
     assert!(
-        app.stage_ai_confirmation(&mut manage.clone()).unwrap().is_none(),
-        "非删除批注操作无需阻断式确认"
+        app.stage_ai_confirmation(&mut manage.clone()).unwrap().is_some(),
+        "同批新增、回复和解决批注也应先预览"
     );
     let crate::ai_agent::AiToolOutput::Ready(_, mres) = app.execute_ai_tool(&manage, &ctx) else {
         panic!("expected immediate manage_comments result");

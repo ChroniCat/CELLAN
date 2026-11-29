@@ -1621,6 +1621,7 @@ fn converged_entry_tx_meta_chart_pivot_and_from_structure_roundtrip() {
     wb.sheets.push(pivot_sh.clone());
     wb.pivots.push(pivot_model);
     let pivot_insert_edit = PivotUndoEdit {
+        linked_charts: Vec::new(),
         target_sheet: 1,
         inserted_sheet: Some((1, pivot_sh)),
         deltas: Vec::new(),
@@ -1654,7 +1655,20 @@ fn converged_entry_tx_meta_chart_pivot_and_from_structure_roundtrip() {
     let d_before = sheetcore::undo::capture(&wb.sheets[1], 1, &[(0, 0)]);
     wb.sheets[1].set(0, 0, num(123.0));
     let p_deltas = sheetcore::undo::finish(d_before, &wb.sheets[1]);
+    // This chart lives on a different sheet from the pivot. Refresh owns
+    // its series and source, while later title edits remain independent.
+    let chart_id = wb.sheets[0].charts[0].uid.raw();
+    let new_series = vec![Series { vals: vec![123.], ..Default::default() }];
+    wb.sheets[0].charts[0].series = new_series.clone();
+    wb.sheets[0].charts[0].source_range = "透视表1!B2:B3".into();
+    wb.sheets[0].charts[0].title = "Independent caption".into();
     let inplace_edit = PivotUndoEdit {
+        linked_charts: vec![sheetcore::undo::PivotChartData {
+            sheet_id: wb.sheets[0].identity,
+            chart_id,
+            before: ("透视表1!B2".into(), vec![Series { vals: vec![42.], ..Default::default() }]),
+            after: ("透视表1!B2:B3".into(), new_series),
+        }],
         target_sheet: 1,
         inserted_sheet: None,
         deltas: p_deltas,
@@ -1670,10 +1684,15 @@ fn converged_entry_tx_meta_chart_pivot_and_from_structure_roundtrip() {
     let u_inplace = undo.undo_workbook(&mut wb, allow_all).unwrap();
     assert!(!u_inplace.structural && !u_inplace.coord_changed);
     assert_eq!(wb.sheets[1].value(0, 0), Value::Text("汇总".into()));
+    assert_eq!(wb.sheets[0].charts[0].series[0].vals, vec![42.]);
+    assert_eq!(wb.sheets[0].charts[0].source_range, "透视表1!B2");
+    assert_eq!(wb.sheets[0].charts[0].title, "Independent caption");
     assert_eq!(wb.coord_epoch(), e_inplace);
     let r_inplace = undo.redo_workbook(&mut wb, allow_all).unwrap();
     assert!(!r_inplace.structural && !r_inplace.coord_changed);
     assert_eq!(wb.sheets[1].value(0, 0), Value::Number(123.0));
+    assert_eq!(wb.sheets[0].charts[0].series[0].vals, vec![123.]);
+    assert_eq!(wb.sheets[0].charts[0].source_range, "透视表1!B2:B3");
     assert_eq!(wb.coord_epoch(), e_inplace);
 
     // 5. TxCommit::from_structure + with_effects helper works cleanly via push_tx.

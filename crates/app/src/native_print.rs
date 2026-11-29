@@ -1,15 +1,30 @@
 //! Windows 原生 GDI 硬件矢量打印驱动 & 高清 PNG 离屏光栅化引擎。
 //!
-//! 彻底取代旧版 `scripts/print_pdf.ps1`（PowerShell + WinRT 200 DPI 光栅截图），
-//! 直接对接 `winspool.drv` 与 `gdi32.dll`：
-//! - 毫秒级枚举系统打印机与默认打印机；
-//! - 原生弹出系统打印机首选项对话框（`DocumentPropertiesW`），支持纸盒/双面/黑白/份数/逐份；
+//! 系统打印对话框（`PrintDlgExW`）与后台 GDI 作业共用驱动设置。
+//! - Winspool 枚举系统打印机与默认打印机；
+//! - 系统对话框提供设备和纸盒/双面/黑白/份数/逐份设置；
 //! - 直接按物理打印机原生 DPI（600–1200 DPI）发送矢量矩形、实虚边框、多边形、折线、高清图像、
 //!   旋转/粗体/斜体/下划线/删除线硬件字体与斜角/平铺水印；
 //! - 复用同一套 `render_out_to_hdc` 管线输出 150/300 DPI 高清 PNG 页面，实现“打印 = PNG = PDF = 预览”同源。
 
 use anyhow::{Context, Result};
 use sheetcore::print::Out;
+
+#[cfg(windows)]
+mod dialog;
+#[cfg(windows)]
+pub use dialog::system_print_dialog;
+
+#[derive(Clone, Debug)]
+pub struct DriverSettings {
+    pub printer: String,
+    pub bytes: Vec<u8>,
+}
+
+pub struct DialogSelection {
+    pub settings: DriverSettings,
+    pub print: bool,
+}
 
 /// 打印作业硬件配置（直接写入 Win32 `DEVMODEW`）
 #[derive(Clone, Debug)]
@@ -25,7 +40,7 @@ pub struct NativePrintOptions {
     /// 彩色/黑白硬件模式（false = 强制单色黑白）
     pub color: bool,
     /// 通过系统“打印机属性…”对话框获取的驱动私有 DEVMODE 字节缓冲
-    pub devmode_override: Option<Vec<u8>>,
+    pub devmode_override: Option<DriverSettings>,
 }
 
 impl Default for NativePrintOptions {
@@ -47,6 +62,7 @@ pub struct PrintPageJob<'a> {
     pub height_pt: f32,
     pub paper_code: u16,
     pub landscape: bool,
+    pub black_and_white: bool,
     pub out: &'a Out,
 }
 
@@ -75,12 +91,15 @@ mod win_gdi {
     pub type COLORREF = u32;
 
     pub const DM_OUT_BUFFER: u32 = 2;
-    pub const DM_IN_PROMPT: u32 = 4;
     pub const DM_IN_BUFFER: u32 = 8;
 
     pub const DM_ORIENTATION: u32 = 0x0000_0001;
     pub const DM_PAPERSIZE: u32 = 0x0000_0002;
+    pub const DM_PAPERLENGTH: u32 = 0x0000_0004;
+    pub const DM_PAPERWIDTH: u32 = 0x0000_0008;
+    pub const DM_FORMNAME: u32 = 0x0001_0000;
     pub const DM_COPIES: u32 = 0x0000_0100;
+    pub const DM_DEFAULTSOURCE: u32 = 0x0000_0200;
     pub const DM_COLOR: u32 = 0x0000_0800;
     pub const DM_DUPLEX: u32 = 0x0000_1000;
     pub const DM_COLLATE: u32 = 0x0000_8000;
@@ -88,7 +107,6 @@ mod win_gdi {
     pub const DMORIENT_PORTRAIT: i16 = 1;
     pub const DMORIENT_LANDSCAPE: i16 = 2;
     pub const DMCOLOR_MONOCHROME: i16 = 1;
-    pub const DMCOLOR_COLOR: i16 = 2;
     pub const DMDUP_SIMPLEX: i16 = 1;
     pub const DMDUP_VERTICAL: i16 = 2;
     pub const DMDUP_HORIZONTAL: i16 = 3;
@@ -99,6 +117,8 @@ mod win_gdi {
     pub const LOGPIXELSY: i32 = 90;
     pub const PHYSICALOFFSETX: i32 = 112;
     pub const PHYSICALOFFSETY: i32 = 113;
+    pub const PHYSICALWIDTH: i32 = 110;
+    pub const PHYSICALHEIGHT: i32 = 111;
 
     pub const TRANSPARENT: i32 = 1;
     pub const TA_LEFT: u32 = 0;
@@ -360,58 +380,76 @@ mod win_gdi {
         ]
     }
 
-    /// 构造并验证打印机的 `DEVMODEW`（保留驱动私有扩展区 `dmDriverExtra`）
+    pub fn mode_header(bytes: &[u8]) -> Result<DevModeW> {
+        const MIN_PUBLIC: usize = std::mem::offset_of!(DevModeW, dm_collate) + 2;
+        anyhow::ensure!(bytes.len() >= MIN_PUBLIC, "打印机设置不完整");
+        let public = usize::from(u16::from_le_bytes([bytes[68], bytes[69]]));
+        let extra = usize::from(u16::from_le_bytes([bytes[70], bytes[71]]));
+        anyhow::ensure!(public >= MIN_PUBLIC && public + extra <= bytes.len(), "打印驱动返回了无效的设置长度");
+        // Older drivers can put their private data before the end of today's public struct.
+        let mut dm: DevModeW = unsafe { std::mem::zeroed() };
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (&mut dm as *mut DevModeW).cast(), public.min(std::mem::size_of::<DevModeW>())); }
+        Ok(dm)
+    }
+
+    struct Printer(HANDLE);
+
+    impl Drop for Printer {
+        fn drop(&mut self) {
+            unsafe { ClosePrinter(self.0); }
+        }
+    }
+
+    /// 工作表决定每页的物理介质。系统对话框返回的纸盒、颜色与厂商私有数据沿用原值。
     pub fn build_devmode(
         printer_name: &str,
-        paper_code: u16,
-        landscape: bool,
+        media: Option<(u16, bool)>,
         opts: &NativePrintOptions,
-    ) -> Option<Vec<u8>> {
+    ) -> Result<Vec<u8>> {
         let wname = to_wide(printer_name);
         unsafe {
             let mut hprinter: HANDLE = null_mut();
             if OpenPrinterW(wname.as_ptr(), &mut hprinter, null()) == 0 || hprinter.is_null() {
-                return None;
+                anyhow::bail!("无法打开打印机 {printer_name}");
             }
-            let sz = DocumentPropertiesW(null_mut(), hprinter, wname.as_ptr(), null_mut(), null(), 0);
-            if sz < std::mem::size_of::<DevModeW>() as i32 {
-                ClosePrinter(hprinter);
-                return None;
-            }
+            let printer = Printer(hprinter);
+            let sz = DocumentPropertiesW(null_mut(), printer.0, wname.as_ptr(), null_mut(), null(), 0);
+            anyhow::ensure!(sz > 0, "无法读取 {printer_name} 的驱动设置");
             let mut buf = vec![0u8; sz as usize];
-            let ok = if let Some(ov) = opts.devmode_override.as_ref().filter(|b| b.len() == buf.len()) {
-                buf.copy_from_slice(ov);
-                1
+            if let Some(ov) = opts.devmode_override.as_ref().filter(|d| d.printer == printer_name) {
+                let hdr = mode_header(&ov.bytes)?;
+                let size = usize::from(hdr.dm_size) + usize::from(hdr.dm_driver_extra);
+                anyhow::ensure!(size <= buf.len(), "打印机驱动已更换，请重新选择打印属性");
+                buf[..size].copy_from_slice(&ov.bytes[..size]);
             } else {
-                DocumentPropertiesW(
+                let ok = DocumentPropertiesW(
                     null_mut(),
-                    hprinter,
+                    printer.0,
                     wname.as_ptr(),
                     buf.as_mut_ptr(),
                     null(),
                     DM_OUT_BUFFER,
-                )
-            };
-            if ok < 0 {
-                ClosePrinter(hprinter);
-                return None;
+                );
+                anyhow::ensure!(ok == 1, "无法取得打印机默认设置");
             }
-            let dm = &mut *(buf.as_mut_ptr() as *mut DevModeW);
-            dm.dm_fields |= DM_ORIENTATION | DM_PAPERSIZE | DM_COPIES | DM_COLOR | DM_COLLATE;
-            dm.dm_orientation = if landscape {
-                DMORIENT_LANDSCAPE
-            } else {
-                DMORIENT_PORTRAIT
-            };
-            if paper_code > 0 {
+            let mut dm = mode_header(&buf)?;
+            let driver_exposes_color = dm.dm_fields & DM_COLOR != 0;
+            if let Some((paper_code, landscape)) = media {
+                anyhow::ensure!((1..=i16::MAX as u16).contains(&paper_code), "无效的工作表纸型 {paper_code}");
+                dm.dm_fields &= !(DM_PAPERLENGTH | DM_PAPERWIDTH | DM_FORMNAME);
+                dm.dm_paper_length = 0;
+                dm.dm_paper_width = 0;
+                dm.dm_form_name.fill(0);
+                dm.dm_fields |= DM_ORIENTATION | DM_PAPERSIZE;
+                dm.dm_orientation = if landscape { DMORIENT_LANDSCAPE } else { DMORIENT_PORTRAIT };
                 dm.dm_paper_size = paper_code as i16;
             }
+            dm.dm_fields |= DM_COPIES | DM_COLLATE;
             dm.dm_copies = opts.copies.clamp(1, 999) as i16;
-            dm.dm_color = if opts.color {
-                DMCOLOR_COLOR
-            } else {
-                DMCOLOR_MONOCHROME
-            };
+            if !opts.color {
+                dm.dm_fields |= DM_COLOR;
+                dm.dm_color = DMCOLOR_MONOCHROME;
+            }
             dm.dm_collate = if opts.collate {
                 DMCOLLATE_TRUE
             } else {
@@ -426,61 +464,45 @@ mod win_gdi {
                     _ => DMDUP_SIMPLEX,
                 };
             }
+            std::ptr::copy_nonoverlapping((&dm as *const DevModeW).cast(), buf.as_mut_ptr(),
+                usize::from(dm.dm_size).min(std::mem::size_of::<DevModeW>()));
             let mut validated = vec![0u8; sz as usize];
             let v = DocumentPropertiesW(
                 null_mut(),
-                hprinter,
+                printer.0,
                 wname.as_ptr(),
                 validated.as_mut_ptr(),
                 buf.as_ptr(),
                 DM_IN_BUFFER | DM_OUT_BUFFER,
             );
-            ClosePrinter(hprinter);
-            if v >= 0 {
-                Some(validated)
-            } else {
-                Some(buf)
+            anyhow::ensure!(v == 1, "打印驱动拒绝了作业设置：{printer_name}");
+            let accepted = mode_header(&validated)?;
+            if let Some((paper, landscape)) = media {
+                anyhow::ensure!(accepted.dm_fields & DM_PAPERSIZE != 0 && accepted.dm_paper_size == paper as i16,
+                    "{printer_name} 未接受纸型 {paper}（驱动返回 {}），请更换纸型或打印机", accepted.dm_paper_size);
+                anyhow::ensure!(accepted.dm_orientation == if landscape { DMORIENT_LANDSCAPE } else { DMORIENT_PORTRAIT },
+                    "{printer_name} 未接受工作表的打印方向");
+                let copies = if accepted.dm_fields & DM_COPIES != 0 { accepted.dm_copies.max(1) } else { 1 };
+                anyhow::ensure!(copies == dm.dm_copies,
+                    "{printer_name} 未接受 {} 份，请调整打印份数", opts.copies);
+                let collate = accepted.dm_fields & DM_COLLATE != 0 && accepted.dm_collate == DMCOLLATE_TRUE;
+                anyhow::ensure!(opts.copies <= 1 || opts.collate == collate,
+                    "{printer_name} 不支持所选的逐份打印");
+                let duplex = if accepted.dm_fields & DM_DUPLEX != 0 { accepted.dm_duplex } else { DMDUP_SIMPLEX };
+                anyhow::ensure!(opts.duplex == 0 || duplex == dm.dm_duplex,
+                    "{printer_name} 未接受所选的双面打印方式");
+                if opts.devmode_override.as_ref().is_some_and(|d|d.printer == printer_name) {
+                    if dm.dm_fields & DM_DEFAULTSOURCE != 0 && dm.dm_default_source > 0 {
+                        anyhow::ensure!(accepted.dm_fields & DM_DEFAULTSOURCE != 0 && accepted.dm_default_source == dm.dm_default_source,
+                            "{printer_name} 未接受所选纸盒，请核对该纸盒支持的纸型");
+                    }
+                    if driver_exposes_color && dm.dm_color != DMCOLOR_MONOCHROME {
+                        anyhow::ensure!(accepted.dm_fields & DM_COLOR == 0 || accepted.dm_color == dm.dm_color,
+                            "{printer_name} 未接受彩色打印设置");
+                    }
+                }
             }
-        }
-    }
-
-    /// 弹出系统打印机原厂属性/首选项对话框（纸盒、双面、缩放、质量）
-    pub fn prompt_printer_properties(
-        printer_name: &str,
-        existing: Option<&[u8]>,
-    ) -> Option<Vec<u8>> {
-        let wname = to_wide(printer_name);
-        unsafe {
-            let mut hprinter: HANDLE = null_mut();
-            if OpenPrinterW(wname.as_ptr(), &mut hprinter, null()) == 0 || hprinter.is_null() {
-                return None;
-            }
-            let sz = DocumentPropertiesW(null_mut(), hprinter, wname.as_ptr(), null_mut(), null(), 0);
-            if sz < std::mem::size_of::<DevModeW>() as i32 {
-                ClosePrinter(hprinter);
-                return None;
-            }
-            let mut out_buf = vec![0u8; sz as usize];
-            let (in_ptr, flags) = if let Some(prev) = existing.filter(|b| b.len() == sz as usize) {
-                (prev.as_ptr(), DM_IN_PROMPT | DM_IN_BUFFER | DM_OUT_BUFFER)
-            } else {
-                (null(), DM_IN_PROMPT | DM_OUT_BUFFER)
-            };
-            let ret = DocumentPropertiesW(
-                null_mut(),
-                hprinter,
-                wname.as_ptr(),
-                out_buf.as_mut_ptr(),
-                in_ptr,
-                flags,
-            );
-            ClosePrinter(hprinter);
-            // IDOK == 1
-            if ret == 1 {
-                Some(out_buf)
-            } else {
-                None
-            }
+            Ok(validated)
         }
     }
 
@@ -526,11 +548,20 @@ mod win_gdi {
         off_y: i32,
         out: &Out,
         fill_white_bg: bool,
+        monochrome: bool,
     ) {
         let sx = dpi_x / 72.0;
         let sy = dpi_y / 72.0;
         let to_x = |x_pt: f32| -> i32 { (x_pt * sx).round() as i32 - off_x };
         let to_y = |y_pt: f32| -> i32 { ((ph_pt - y_pt) * sy).round() as i32 - off_y };
+        // Some drivers return COLOR from DocumentProperties even when monochrome
+        // is requested. Keep text/lines vector and convert only their colours.
+        let device_rgb = |rgb: [u8; 3]| -> [u8; 3] {
+            if !monochrome { return rgb; }
+            let [r, g, b] = rgb.map(u32::from);
+            [((299 * r + 587 * g + 114 * b + 500) / 1000) as u8; 3]
+        };
+        let colorref = |rgb| self::colorref(device_rgb(rgb));
 
         unsafe {
             if fill_white_bg {
@@ -648,10 +679,8 @@ mod win_gdi {
                         let r = (p[0] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8;
                         let g = (p[1] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8;
                         let b = (p[2] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8;
-                        bgra.push(b);
-                        bgra.push(g);
-                        bgra.push(r);
-                        bgra.push(255);
+                        let [r, g, b] = device_rgb([r, g, b]);
+                        bgra.extend_from_slice(&[b, g, r, 255]);
                     }
                     let bmi = BitmapInfo {
                         bmi_header: BitmapInfoHeader {
@@ -700,7 +729,7 @@ mod win_gdi {
 
             // 5. 实线（网格线、实线边框、双线边框、图表坐标轴、删除线/下划线）
             for &(x1, y1, x2, y2, lw, rgb) in &out.lines {
-                let pen = make_pen((lw * sx).round() as i32, rgb, &[], sx);
+                let pen = make_pen((lw * sx).round() as i32, device_rgb(rgb), &[], sx);
                 let old = SelectObject(hdc, pen);
                 MoveToEx(hdc, to_x(x1), to_y(y1), null_mut());
                 LineTo(hdc, to_x(x2), to_y(y2));
@@ -710,7 +739,7 @@ mod win_gdi {
 
             // 6. 虚线 / 点线 / 点划线边框与参考线
             for sl in &out.styled_lines {
-                let pen = make_pen((sl.width * sx).round() as i32, sl.color, &sl.dash, sx);
+                let pen = make_pen((sl.width * sx).round() as i32, device_rgb(sl.color), &sl.dash, sx);
                 let old = SelectObject(hdc, pen);
                 MoveToEx(hdc, to_x(sl.x1), to_y(sl.y1), null_mut());
                 LineTo(hdc, to_x(sl.x2), to_y(sl.y2));
@@ -731,7 +760,7 @@ mod win_gdi {
                         y: to_y(py),
                     })
                     .collect();
-                let pen = make_pen((sp.width * sx).round() as i32, sp.color, &sp.dash, sx);
+                let pen = make_pen((sp.width * sx).round() as i32, device_rgb(sp.color), &sp.dash, sx);
                 let old = SelectObject(hdc, pen);
                 Polyline(hdc, gpts.as_ptr(), gpts.len() as i32);
                 SelectObject(hdc, old);
@@ -785,7 +814,7 @@ mod win_gdi {
                 if t.double_underline && t.rotation.abs() < 0.5 {
                     let est_w = sheetcore::display::text_width(&t.text, t.size);
                     let lw = (t.size * 0.055 * sy).round().max(1.0) as i32;
-                    let pen = make_pen(lw, t.color, &[], sx);
+                    let pen = make_pen(lw, device_rgb(t.color), &[], sx);
                     let old_p = SelectObject(hdc, pen);
                     let y1 = to_y(t.baseline - t.size * 0.12);
                     let y2 = to_y(t.baseline - t.size * 0.24);
@@ -847,24 +876,22 @@ mod win_gdi {
     }
 }
 
-/// 弹出 Windows 系统原厂打印机首选项对话框，返回用户确认后的 `DEVMODEW` 字节
-pub fn open_printer_properties_dialog(
-    printer: &str,
-    existing: Option<&[u8]>,
-) -> Option<Vec<u8>> {
-    #[cfg(windows)]
-    {
-        let resolved = if printer.trim().is_empty() {
-            enumerate_printers().1?
-        } else {
-            printer.to_string()
-        };
-        win_gdi::prompt_printer_properties(&resolved, existing)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (printer, existing);
-        None
+#[cfg(not(windows))]
+pub fn system_print_dialog(_: &NativePrintOptions, _: (u16,bool)) -> Result<Option<DialogSelection>> {
+    anyhow::bail!("此平台不支持 Windows 系统打印对话框")
+}
+
+impl DriverSettings {
+    pub fn job_controls(&self) -> Result<(u16, u8, bool)> {
+        #[cfg(windows)] {
+            use win_gdi::*;
+            let dm = mode_header(&self.bytes)?;
+            let copies = if dm.dm_fields & DM_COPIES != 0 { dm.dm_copies.clamp(1, 999) as u16 } else { 1 };
+            let duplex = if dm.dm_fields & DM_DUPLEX != 0 { dm.dm_duplex.clamp(0, 3) as u8 } else { 0 };
+            Ok((copies, duplex, dm.dm_fields & DM_COLLATE != 0 && dm.dm_collate == DMCOLLATE_TRUE))
+        }
+        #[cfg(not(windows))]
+        anyhow::bail!("此平台不支持 Windows 驱动设置")
     }
 }
 
@@ -874,26 +901,45 @@ pub fn print_pages_gdi(
     pages: &[PrintPageJob<'_>],
     opts: &NativePrintOptions,
 ) -> Result<String> {
+    print_pages_to_device(doc_name, pages, opts, None)
+}
+
+fn print_pages_to_device(
+    doc_name: &str,
+    pages: &[PrintPageJob<'_>],
+    opts: &NativePrintOptions,
+    output: Option<&std::path::Path>,
+) -> Result<String> {
     if pages.is_empty() {
         anyhow::bail!("没有可打印的页面");
     }
     #[cfg(windows)]
     {
         use std::ptr::null;
+        use std::os::windows::ffi::OsStrExt;
         use win_gdi::*;
 
         let target_printer = if opts.printer.trim().is_empty() {
-            let (list, def) = enumerate_printers();
-            def.or_else(|| list.into_iter().next())
-                .context("本机未检测到可用打印机")?
+            enumerate_printers().1.context("未设置默认打印机，请选择打印机")?
         } else {
             opts.printer.clone()
         };
 
         let first = &pages[0];
-        let mut cur_paper = first.paper_code;
-        let mut cur_land = first.landscape;
-        let devmode = build_devmode(&target_printer, cur_paper, cur_land, opts);
+        let driver_mode = opts.devmode_override.as_ref().filter(|d| d.printer == target_printer)
+            .map(|d| mode_header(&d.bytes)).transpose()?;
+        let force_mono = !opts.color || driver_mode.is_some_and(|d|
+            d.dm_fields & DM_COLOR != 0 && d.dm_color == DMCOLOR_MONOCHROME);
+        let mut current_media = (first.paper_code, first.landscape, first.black_and_white);
+        let mut modes = std::collections::HashMap::new();
+        for page in pages {
+            let media = (page.paper_code, page.landscape, page.black_and_white);
+            if let std::collections::hash_map::Entry::Vacant(entry) = modes.entry(media) {
+                let mut page_options = opts.clone();
+                page_options.color &= !page.black_and_white;
+                entry.insert(build_devmode(&target_printer, Some((media.0, media.1)), &page_options)?);
+            }
+        }
 
         let driver_w = to_wide("WINSPOOL");
         let printer_w = to_wide(&target_printer);
@@ -902,89 +948,80 @@ pub fn print_pages_gdi(
                 driver_w.as_ptr(),
                 printer_w.as_ptr(),
                 null(),
-                devmode.as_ref().map_or(null(), |b| b.as_ptr()),
+                modes[&current_media].as_ptr(),
             )
         };
         if hdc.is_null() {
             anyhow::bail!("无法打开打印机设备上下文：{target_printer}");
         }
 
+        struct PrintDc { handle: HDC, in_job: bool }
+        impl Drop for PrintDc {
+            fn drop(&mut self) {
+                unsafe {
+                    if self.in_job { AbortDoc(self.handle); }
+                    DeleteDC(self.handle);
+                }
+            }
+        }
+        let mut dc = PrintDc { handle: hdc, in_job: false };
         let doc_w = to_wide(doc_name);
+        let output = output.map(|p| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>());
         let di = DocInfoW {
             cb_size: std::mem::size_of::<DocInfoW>() as i32,
             lpsz_doc_name: doc_w.as_ptr(),
-            lpsz_output: null(),
+            lpsz_output: output.as_ref().map_or(null(), |s| s.as_ptr()),
             lpsz_datatype: null(),
             fw_type: 0,
         };
         let job_id = unsafe { StartDocW(hdc, &di) };
-        if job_id <= 0 {
-            unsafe { DeleteDC(hdc) };
-            anyhow::bail!("打印机拒绝启动作业（可能未就绪或用户取消了输出对话框）");
-        }
-
-        // 驱动原生支持 dmCopies 的情况下单次发送即可；若 devmode 构建失败则软件循环份数兜底
-        let sw_copies = if devmode.is_some() {
-            1usize
-        } else {
-            opts.copies.clamp(1, 99) as usize
-        };
-
-        for _copy in 0..sw_copies {
-            for page in pages {
-                if page.paper_code != cur_paper || page.landscape != cur_land {
-                    cur_paper = page.paper_code;
-                    cur_land = page.landscape;
-                    if let Some(dm) = build_devmode(&target_printer, cur_paper, cur_land, opts) {
-                        unsafe {
-                            let _ = ResetDCW(hdc, dm.as_ptr());
-                        }
-                    }
-                }
-                let started = unsafe { StartPage(hdc) };
-                if started <= 0 {
-                    unsafe {
-                        AbortDoc(hdc);
-                        DeleteDC(hdc);
-                    }
-                    anyhow::bail!("打印中途失败（StartPage 返回 {started}）");
-                }
-                let (dpi_x, dpi_y, off_x, off_y) = unsafe {
-                    (
-                        (GetDeviceCaps(hdc, LOGPIXELSX).max(72)) as f32,
-                        (GetDeviceCaps(hdc, LOGPIXELSY).max(72)) as f32,
-                        GetDeviceCaps(hdc, PHYSICALOFFSETX).max(0),
-                        GetDeviceCaps(hdc, PHYSICALOFFSETY).max(0),
-                    )
-                };
-                unsafe {
-                    render_out_to_hdc(
-                        hdc,
-                        page.width_pt,
-                        page.height_pt,
-                        dpi_x,
-                        dpi_y,
-                        off_x,
-                        off_y,
-                        page.out,
-                        false,
-                    );
-                }
-                let ended = unsafe { EndPage(hdc) };
-                if ended <= 0 {
-                    unsafe {
-                        AbortDoc(hdc);
-                        DeleteDC(hdc);
-                    }
-                    anyhow::bail!("页面提交失败（EndPage 返回 {ended}）");
-                }
+        anyhow::ensure!(job_id > 0, "打印机拒绝启动作业（可能未就绪或用户取消了输出对话框）");
+        dc.in_job = true;
+        for (idx, page) in pages.iter().enumerate() {
+            let media = (page.paper_code, page.landscape, page.black_and_white);
+            if media != current_media {
+                let new_dc = unsafe { ResetDCW(dc.handle, modes[&media].as_ptr()) };
+                anyhow::ensure!(!new_dc.is_null(), "第 {} 页切换纸型或方向失败，已中止打印作业", idx + 1);
+                dc.handle = new_dc;
+                current_media = media;
             }
+            let hdc = dc.handle;
+            let (dpi_x, dpi_y, off_x, off_y) = unsafe {
+                (
+                    GetDeviceCaps(hdc, LOGPIXELSX) as f32,
+                    GetDeviceCaps(hdc, LOGPIXELSY) as f32,
+                    GetDeviceCaps(hdc, PHYSICALOFFSETX).max(0),
+                    GetDeviceCaps(hdc, PHYSICALOFFSETY).max(0),
+                )
+            };
+            anyhow::ensure!(dpi_x > 0.0 && dpi_y > 0.0, "无法确认打印机的物理分辨率");
+            let width = unsafe { GetDeviceCaps(hdc, PHYSICALWIDTH) } as f32 * 72.0 / dpi_x;
+            let height = unsafe { GetDeviceCaps(hdc, PHYSICALHEIGHT) } as f32 * 72.0 / dpi_y;
+            // Drivers round media dimensions to integer device units or tenths of a millimetre.
+            anyhow::ensure!((width - page.width_pt).abs() <= 4.0 && (height - page.height_pt).abs() <= 4.0,
+                "第 {} 页请求 {:.0}×{:.0} pt，但驱动实际使用 {width:.0}×{height:.0} pt，已中止打印",
+                idx + 1, page.width_pt, page.height_pt);
+            let started = unsafe { StartPage(hdc) };
+            anyhow::ensure!(started > 0, "打印中途失败（StartPage 返回 {started}）");
+            unsafe {
+                render_out_to_hdc(
+                    hdc,
+                    page.width_pt,
+                    page.height_pt,
+                    dpi_x,
+                    dpi_y,
+                    off_x,
+                    off_y,
+                    page.out,
+                    false,
+                    force_mono || page.black_and_white,
+                );
+            }
+            let ended = unsafe { EndPage(hdc) };
+            anyhow::ensure!(ended > 0, "页面提交失败（EndPage 返回 {ended}）");
         }
-
-        unsafe {
-            EndDoc(hdc);
-            DeleteDC(hdc);
-        }
+        anyhow::ensure!(unsafe { EndDoc(dc.handle) } > 0, "打印机未确认完成作业");
+        dc.in_job = false;
         Ok(format!(
             "已通过原生矢量驱动提交打印（{} 份，共 {} 页）→ {}",
             opts.copies.clamp(1, 999),
@@ -1039,7 +1076,7 @@ pub fn render_out_to_png_bytes(width_pt: f32, height_pt: f32, dpi: u32, out: &Ou
                 anyhow::bail!("无法分配离屏 DIB 位图（{px_w}×{px_h}）");
             }
             let old = SelectObject(hdc, hbmp);
-            render_out_to_hdc(hdc, width_pt, height_pt, dpi, dpi, 0, 0, out, true);
+            render_out_to_hdc(hdc, width_pt, height_pt, dpi, dpi, 0, 0, out, true, false);
             GdiFlush();
 
             let total_px = (px_w as usize) * (px_h as usize);
@@ -1087,6 +1124,104 @@ mod tests {
         assert_eq!(std::mem::size_of::<win_gdi::DevModeW>(), 220);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn rejected_driver_data_cannot_set_job_controls() {
+        let mut bytes = vec![0; std::mem::size_of::<win_gdi::DevModeW>()];
+        assert!(win_gdi::mode_header(&bytes).is_err());
+        bytes[68..70].copy_from_slice(&220u16.to_le_bytes());
+        bytes[70..72].copy_from_slice(&100u16.to_le_bytes());
+        assert!(win_gdi::mode_header(&bytes).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires local Microsoft Print To PDF, pdfinfo, and Python with pypdf"]
+    fn microsoft_pdf_job_preserves_mixed_paper_sizes() {
+        use std::ptr::{null, null_mut};
+        #[link(name = "winspool")]
+        unsafe extern "system" {
+            fn GetPrinterDriverW(printer: win_gdi::HANDLE, env: *const u16, level: u32,
+                buffer: *mut u8, length: u32, required: *mut u32) -> i32;
+        }
+        let env = crate::test_env::TestEnv::new("native-mixed-paper");
+        let mut opts = NativePrintOptions { printer: "Microsoft Print to PDF".into(), ..Default::default() };
+        // Check the installed driver as well as the queue name before any job is submitted.
+        unsafe {
+            let name = win_gdi::to_wide(&opts.printer);
+            let mut printer = null_mut();
+            assert_ne!(win_gdi::OpenPrinterW(name.as_ptr(), &mut printer, null()), 0);
+            let mut size = 0;
+            GetPrinterDriverW(printer, null(), 1, null_mut(), 0, &mut size);
+            let mut buffer = vec![0; size as usize];
+            let ok = GetPrinterDriverW(printer, null(), 1, buffer.as_mut_ptr(), size, &mut size);
+            win_gdi::ClosePrinter(printer);
+            assert_ne!(ok, 0);
+            let address = buffer.as_ptr().cast::<*const u16>().read_unaligned() as usize;
+            let end = buffer.as_ptr() as usize + buffer.len();
+            assert!(address >= buffer.as_ptr() as usize && address + 2 <= end);
+            let words = std::slice::from_raw_parts(address as *const u16, (end - address) / 2);
+            let nul = words.iter().position(|&w| w == 0).unwrap();
+            assert_eq!(String::from_utf16(&words[..nul]).unwrap(), "Microsoft Print To PDF");
+        }
+        // Reuse driver-private bytes just as PrintDlgEx would when its user
+        // confirms the queue and properties before a mixed-media job.
+        opts.devmode_override = Some(DriverSettings {
+            printer: opts.printer.clone(),
+            bytes: win_gdi::build_devmode(&opts.printer, Some((9, false)), &opts).unwrap(),
+        });
+        let mut drawing = Out::default();
+        drawing.texts.push(sheetcore::print::TextOp::simple(48., 48., 9., "营业收入 12,345.67".into(),
+            [0, 0, 192], false, false, 0.));
+        drawing.lines.push((46., 45., 160., 45., 0.35, [192, 0, 0]));
+        let (w4, h4) = sheetcore::page::paper_pt(9);
+        let (w3, h3) = sheetcore::page::paper_pt(8);
+        assert!(win_gdi::build_devmode(&opts.printer, Some((u16::MAX, false)), &opts).is_err());
+        let pages = [
+            PrintPageJob { width_pt: w4, height_pt: h4, paper_code: 9, landscape: false, black_and_white: false, out: &drawing },
+            PrintPageJob { width_pt: h3, height_pt: w3, paper_code: 8, landscape: true, black_and_white: true, out: &drawing },
+            PrintPageJob { width_pt: w4, height_pt: h4, paper_code: 9, landscape: false, black_and_white: false, out: &drawing },
+        ];
+        let path = env.root().join("mixed.pdf");
+        print_pages_to_device("CELLAN mixed media test", &pages, &opts, Some(&path)).unwrap();
+        let started = std::time::Instant::now();
+        loop {
+            let info = std::process::Command::new("pdfinfo")
+                .args(["-f", "1", "-l", "3"]).arg(&path).output().expect("pdfinfo");
+            if info.status.success() {
+                let text = String::from_utf8_lossy(&info.stdout);
+                eprintln!("{text}");
+                let sizes: Vec<_> = text.lines().filter(|l| l.starts_with("Page") && l.contains("size:"))
+                    .map(|l| l.split_once("size:").unwrap().1.trim()).collect();
+                assert_eq!(sizes.len(), 3);
+                for (line, page) in sizes.into_iter().zip(&pages) {
+                    let dims: Vec<_> = line.split_whitespace().take(3).collect();
+                    let w = dims[0].parse::<f32>().unwrap();
+                    let h = dims[2].parse::<f32>().unwrap();
+                    assert!((w - page.width_pt).abs() < 4. && (h - page.height_pt).abs() < 4., "{line}");
+                }
+                break;
+            }
+            assert!(started.elapsed().as_secs() < 20, "{}", String::from_utf8_lossy(&info.stderr));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        // Verify the emitted vector operations. Checking DEVMODE alone misses
+        // drivers that accept a grayscale request and emit coloured output.
+        let check = std::process::Command::new("python").arg("-c").arg(r#"
+import sys
+from pypdf import PdfReader
+book = PdfReader(sys.argv[1])
+for page, colour in zip(book.pages, [True, False, True], strict=True):
+    assert "营业收入12,345.67" in page.extract_text().replace(" ", "")
+    assert not page.images and page["/Resources"]["/Font"]
+    operations = page.get_contents().operations
+    assert any(op in (b"S", b"s", b"f", b"f*", b"B", b"B*") for _, op in operations)
+    colours = [args for args, op in operations if op in (b"rg", b"RG", b"sc", b"SC", b"scn", b"SCN")
+               and len(args) == 3 and all(isinstance(x, (int, float)) for x in args)]
+    assert any(max(rgb) - min(rgb) > 0.02 for rgb in colours) == colour
+"#).arg(&path).output().expect("python with pypdf");
+        assert!(check.status.success(), "{}", String::from_utf8_lossy(&check.stderr));
+    }
     #[test]
     fn render_out_to_png_produces_valid_high_dpi_image() {
         let mut out = Out::default();

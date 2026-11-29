@@ -1641,15 +1641,23 @@ pub fn compute_table(source_sheet: &Sheet, model: &PivotTableModel) -> ComputedP
     let mut matched_row_count = 0usize;
 
     if first_row <= r2 {
-        for r in first_row..=r2 {
-            // 1. 跳过全空行
-            let mut any_in_row = false;
-            for c in c1..=c2 {
-                if !matches!(source_sheet.value_ref(r, c).as_ref(), Value::Empty) {
-                    any_in_row = true;
-                    break;
+        // The selection can span whole rows and columns. For a sparse source, scanning the
+        // actual cells once avoids a rectangular walk to discover that most rows are empty.
+        let area = source_row_count as u64 * u64::from(c2.saturating_sub(c1).saturating_add(1));
+        let sparse_rows = (area >= 65_536 && area > (source_sheet.len() as u64).saturating_mul(8)).then(|| {
+            let mut populated = vec![false; source_row_count];
+            for (pos, cell) in source_sheet.iter_rect_views((first_row, c1, r2, c2)) {
+                if !matches!(cell.value().as_ref(), Value::Empty) {
+                    populated[(pos.row - first_row) as usize] = true;
                 }
             }
+            populated
+        });
+        for r in first_row..=r2 {
+            let any_in_row = sparse_rows.as_ref().map_or_else(
+                || (c1..=c2).any(|c| !matches!(source_sheet.value_ref(r, c).as_ref(), Value::Empty)),
+                |populated| populated[(r - first_row) as usize],
+            );
             if !any_in_row {
                 continue;
             }
@@ -3646,6 +3654,27 @@ pub fn drill_down_rows(
 mod tests {
     use super::*;
     use crate::model::{Cell, Sheet, Value};
+
+    #[test]
+    fn full_sheet_sparse_source_skips_blank_rows_but_preserves_order_and_totals() {
+        let mut source = Sheet::new("Sparse");
+        let last = crate::sync::MAX_ROWS - 1;
+        for (r, label, amount) in [(1, "north", 2.), (last, "south", 3.)] {
+            source.set(r, 0, Cell {value:Value::Text(label.into()), formula:None});
+            source.set(r, 1, Cell {value:Value::Number(amount), formula:None});
+        }
+        let spec = PivotSpec2 {
+            source:(0,0,last,crate::sync::MAX_COLS-1),
+            rows:vec![AxisField::plain(0)],cols:vec![],
+            values:vec![ValueField {col:1, agg:Agg::Sum,label:None,show_as:ShowAs::Normal,base:None}],
+            filters:vec![],layout:Default::default()
+        };
+        let model = PivotTableModel::new("Summary".into(),"Sparse".into(),Some(source.identity),1,(0,0),spec);
+        let computed = compute_table(&source,&model);
+        assert_eq!(computed.meta.source_row_count,last as usize);
+        assert_eq!(computed.meta.matched_row_count,2);
+        assert!(computed.grid.rows.iter().flatten().any(|v|*v==Value::Number(5.)));
+    }
 
     fn sample_sales_sheet() -> Sheet {
         let mut sh = Sheet::new("销售明细");

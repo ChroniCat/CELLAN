@@ -77,9 +77,8 @@ pub(crate) struct DocumentTasks {
     pub last_edit: Option<Instant>,
     pub autosave_dirty_since: Option<Instant>,
     pub autosave_retry_at: Option<Instant>,
-    /// Elapsed wall-clock milliseconds of the most recent completed save (drives adaptive autosave backoff).
+    /// Time preparing and writing the workbook, excluding history archival and UI polling.
     pub last_save_ms: Option<u64>,
-    pub save_started_at: Option<Instant>,
     /// Ctrl+S requested a second snapshot while the previous one was being written.
     pub manual_save_queued: bool,
     pub private_part_edit_consent: Option<u64>,
@@ -89,6 +88,10 @@ pub(crate) struct DocumentTasks {
     /// A former guest must not automatically overwrite a shared workbook.
     pub autosave_after_detach: Option<bool>,
     pub saving: Option<PendingSave>,
+    /// Set only by a user-document save, never for temporary exports or recovery snapshots.
+    pub history_root: Option<PathBuf>,
+    pub automatic_history_save: bool,
+    pub history_warning: Option<Receiver<String>>,
     pub pending_host: bool,
     pub pending_join: Option<String>,
     /// 后台全量重算的取消标志与进度（QA-07.3）：Esc 置位，状态栏读计数
@@ -117,7 +120,7 @@ pub(crate) struct DocumentTasks {
 
 pub(crate) struct PendingSave {
     pub target: PathBuf,
-    pub rx: Receiver<Result<(SaveReceipt, Option<CalculatedSnapshot>), String>>,
+    pub rx: Receiver<Result<(SaveReceipt, Option<CalculatedSnapshot>, Duration), String>>,
     pub quiet: bool,
     pub used_dirty_graph: bool,
     /// Host session, collaboration clock, and optional room watermark cursor `(wm_seq, struct_rev)`
@@ -472,9 +475,13 @@ impl DocumentTasks {
         }
         let total_cells: usize = wb.sheets.iter().map(|s| s.len()).sum();
         let last_ms = self.last_save_ms.unwrap_or(0);
-        let (quiet_ms, max_ms) = if last_ms > 250 || total_cells > 50_000 {
+        let (quiet_ms, max_ms) = if total_cells > 50_000 {
             let backoff_ms = last_ms.saturating_mul(8).clamp(5_000, 60_000);
             (backoff_ms, backoff_ms)
+        } else if last_ms > 250 {
+            // A slow first write (for example, audit initialization) should not
+            // leave subsequent edits to a small workbook unsaved for a minute.
+            (5_000, 5_000)
         } else {
             (400, 2_000)
         };
@@ -513,7 +520,7 @@ impl DocumentTasks {
         let mut snapshot = wb.clone();
         let (tx, rx) = mpsc::channel();
         let used_dirty_graph = deps.is_some() && !self.needs_full && !snapshot.calc_iterate;
-        self.save_started_at = Some(Instant::now());
+        let started = Instant::now();
         self.saving = Some(PendingSave {
             target: target.clone(),
             rx,
@@ -535,6 +542,10 @@ impl DocumentTasks {
         let incremental = deps.filter(|_| recalc && !self.needs_full && !snapshot.calc_iterate)
             .map(|graph| (graph, self.dirty_recalc_seeds.iter().copied().collect::<Vec<_>>()));
         let audit_ctx = self.next_audit_ctx.take();
+        let history_root = self.history_root.take();
+        let automatic_history_save = self.automatic_history_save;
+        let (history_tx, history_rx) = mpsc::channel();
+        self.history_warning = Some(history_rx);
         let audit_base_tx = if audit_ctx.is_some() {
             let (atx, arx) = mpsc::channel();
             self.audit_baseline_rx = Some(arx);
@@ -695,6 +706,24 @@ impl DocumentTasks {
                 let _ = tx.send(Err(error));
                 return;
             }
+            let preparation_time = started.elapsed();
+            let history_root = history_root.filter(|root| {
+                root.parent().is_some_and(|dir|
+                    crate::ui_prefs::UiPrefs::load_from(&dir.join("ui.ini")).local_history)
+                    && (!automatic_history_save || sheetcore::backup::timeline::autosave_due(root, &target).unwrap_or(true))
+            });
+            if let Some(root) = &history_root {
+                let initial = (|| -> anyhow::Result<()> {
+                    if target.try_exists()? {
+                        sheetcore::backup::timeline::capture_existing(root, &target)?;
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = initial {
+                    let _ = history_tx.send(format!("保存前的本地版本历史提示：{error:#}"));
+                }
+            }
+            let write_started = Instant::now();
             let result = match signing_certificate {
                 Some(cert) if snapshot.path.as_deref() == Some(target.as_path()) =>
                     sheetcore::document_sign::resign_snapshot_with_wps_mode(
@@ -703,12 +732,18 @@ impl DocumentTasks {
                 Some(_) => Err(anyhow::anyhow!("待签署的工作簿路径已变化")),
                 None => sheetcore::xlsx::save_snapshot_with_receipt(&target, snapshot),
             }.map(|(receipt, snapshot)| {
+                    let workbook_time = preparation_time + write_started.elapsed();
+                    if let Some(root) = &history_root
+                        && let Err(error) = sheetcore::backup::timeline::capture(root, &target)
+                    {
+                        let _ = history_tx.send(format!("工作簿已保存，本地版本历史提示：{error:#}"));
+                    }
                     if let (Some(atx), Some(audit_rcpt)) = (audit_base_tx, audit_saved_receipt) {
                         let _ = atx.send(audit_rcpt);
                     }
                     (receipt, revisions.map(|revisions| CalculatedSnapshot {
                         revisions, workbook: Box::new(snapshot),
-                    }))
+                    }), workbook_time)
                 })
                 .map_err(|e| format!("保存失败: {e:#}"));
             let _ = tx.send(result);
@@ -723,13 +758,10 @@ impl DocumentTasks {
             Err(TryRecvError::Disconnected) => Err("保存线程意外退出，改动尚未保存".into()),
         };
         let pending = self.saving.take().unwrap();
-        let started_at = self.save_started_at.take();
         let audit_rx = self.audit_baseline_rx.take();
         Some(match result {
-            Ok((receipt, calculated)) => {
-                if let Some(t) = started_at {
-                    self.last_save_ms = Some(t.elapsed().as_millis() as u64);
-                }
+            Ok((receipt, calculated, workbook_time)) => {
+                self.last_save_ms = Some(workbook_time.as_millis() as u64);
                 self.autosave_retry_at = None;
                 if wb.path.as_ref() != Some(&pending.target)
                     || (self.autosave_after_detach == Some(true) && !wb.dirty)

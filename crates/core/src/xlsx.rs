@@ -884,6 +884,9 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
                             sheet.rich = crate::richtext::inline_cells(&xml).into();
                         }
                     }
+                    Err(e) if e.downcast_ref::<std::io::Error>().is_some() => {
+                        return Err(e).with_context(|| format!("工作表「{name}」的文件数据损坏或无法完整读取（{part}）"));
+                    }
                     Err(e) => diag.push(Some(name), part, "工作表属性和样式", format!("{e:#}"), true),
                 }
                 if let Some((a, r, c)) = page_names.get(&(wb.sheets.len() as u32)) {
@@ -2581,6 +2584,7 @@ fn save_unsigned_copy(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
 }
 
 fn save_atomic_model(path: &Path, wb: &mut Cow<'_, Workbook>) -> Result<SaveReceipt> {
+    let profile = std::env::var_os("SC_SAVE_PROF").is_some().then(std::time::Instant::now);
     if wb.document_signature_source.is_some() {
         return save_unsigned_copy(path, wb);
     }
@@ -2640,6 +2644,9 @@ fn save_atomic_model(path: &Path, wb: &mut Cow<'_, Workbook>) -> Result<SaveRece
     } else {
         trusted_sigs.as_ref()
     };
+    if let Some(start) = profile {
+        eprintln!("  [save] package and receipt {:.3}s", start.elapsed().as_secs_f64());
+    }
     let verified_encrypted_len = (!corrupt_injected)
         .then(|| pending_decrypted_cache.as_ref().and_then(|(_, _, meta)| *meta).map(|(len, _)| len))
         .flatten();
@@ -2668,6 +2675,9 @@ fn save_atomic_model(path: &Path, wb: &mut Cow<'_, Workbook>) -> Result<SaveRece
         return Err(e.context(format!("保存产物完整性校验失败，未覆盖 {}", path.display())));
     }
 
+    if let Some(start) = profile {
+        eprintln!("  [save] including validation {:.3}s", start.elapsed().as_secs_f64());
+    }
     static NEXT_SAVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let sequence = NEXT_SAVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!(".~{name}.saving-{}-{sequence}", std::process::id()));

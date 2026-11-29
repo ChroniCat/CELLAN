@@ -1,0 +1,519 @@
+use super::*;
+
+pub(super) struct FrozenLayer<'a> {
+    pub(super) visible: VisibleCells<'a>,
+    pub(super) first_body: (u32,u32),
+    pub(super) first_split: (u32,u32),
+    pub(super) merges: &'a [(u32,u32,u32,u32)],
+    pub(super) conditional: &'a std::collections::HashMap<(u32,u32),sheetcore::cf::Overlay>,
+    pub(super) has_notes: bool,
+    pub(super) filter_range: Option<(u32,u32,u32,u32)>,
+    pub(super) font_zoom: f32,
+    pub(super) viewport_hit: bool,
+    pub(super) grid_line: Color32,
+    pub(super) grid_stroke: Stroke,
+}
+
+impl SheetApp {
+    pub(super) fn draw_frozen_cells(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, surface: &GridSurface,
+        lines: &GridLines, layer: FrozenLayer, dumping:bool, dump: &mut Vec<String>) {
+        let FrozenLayer { visible, first_body:(first_row,first_col), first_split:(first_split_row,first_split_col),
+            merges:vis_merges, conditional:cf_map, has_notes,filter_range,font_zoom,viewport_hit,grid_line,grid_stroke } = layer;
+        let VisibleCells {body_rows,body_cols,frozen_rows,frozen_cols} = visible;
+        let (view,painter,readonly) = (surface.view,surface.painter,surface.readonly);
+        let (avail,origin) = (view.rect.size(),view.rect.min);
+        let (head_w,hh) = (view.header.x,view.header.y);
+        let (cols,rows) = (view.x.axis,view.y.axis);
+        let (fx,fy) = (view.x.frozen_index,view.y.frozen_index);
+        let (body_x,body_y) = (view.x.body_start,view.y.body_start);
+        let (off_x,is_split) = (view.x.scroll,view.split);
+        let si = self.sheet_idx;
+        let grid_pal = theme::palette();
+        let net_site = self.net.as_ref().map(|n| n.site);
+        // 冻结区单元格（覆盖在主体之上）
+        if fx > 0 || fy > 0 {
+            if viewport_hit {
+                for (clip, shapes) in &self.cf_inputs.grid.viewport.frozen_batches {
+                    if !shapes.is_empty() {
+                        painter.with_clip_rect(*clip).extend(shapes.iter().cloned());
+                    }
+                }
+            } else if dumping {
+                let base_clip = painter.clip_rect();
+                let clip_left = Rect::from_min_max(egui::pos2(origin.x + head_w, body_y), egui::pos2(body_x, origin.y + avail.y)).intersect(base_clip);
+                let clip_top = Rect::from_min_max(egui::pos2(body_x, origin.y + hh), egui::pos2(origin.x + avail.x, body_y)).intersect(base_clip);
+                let clip_corner = Rect::from_min_max(egui::pos2(origin.x + head_w, origin.y + hh), egui::pos2(body_x, body_y)).intersect(base_clip);
+                let clip_corner_spill = if !is_split && off_x <= 0.5 {
+                    Rect::from_min_max(egui::pos2(origin.x + head_w, origin.y + hh), egui::pos2(origin.x + avail.x, body_y)).intersect(base_clip)
+                } else {
+                    clip_corner
+                };
+                let merge_in_left = |mc1: u32, mc2: u32| (!is_split && mc1 < fx) || (is_split && mc2 >= first_split_col && view.x.frozen(mc1) < body_x);
+                let merge_in_top = |mr1: u32, mr2: u32| (!is_split && mr1 < fy) || (is_split && mr2 >= first_split_row && view.y.frozen(mr1) < body_y);
+                if fx > 0 && clip_left.width() > 0.0 && clip_left.height() > 0.0 {
+                    let p2 = painter.with_clip_rect(clip_left);
+                    p2.rect_filled(clip_left, 0.0, grid_pal.grid_bg);
+                    for cc in frozen_cols.iter().copied().chain(std::iter::once(if is_split { frozen_cols.last().map_or(0, |&c| c + 1) } else { fx })) {
+                        let vx = view.x.frozen(cc);
+                        p2.line_segment([egui::pos2(vx, body_y), egui::pos2(vx, origin.y + avail.y)], grid_stroke);
+                    }
+                    for &gr in body_rows {
+                        let y = view.y.body(gr);
+                        let h = rows.size(gr);
+                        if h >= 1.0 && y + h > body_y {
+                            let ly = y.max(body_y);
+                            p2.line_segment([egui::pos2(origin.x + head_w, ly), egui::pos2(body_x, ly)], grid_stroke);
+                        }
+                    }
+                    for &(mr1, mc1, mr2, mc2) in vis_merges.iter() {
+                        if merge_in_left(mc1, mc2) && mr2 >= first_row {
+                            let mx = view.x.frozen(mc1);
+                            let my = view.y.body(mr1);
+                            let mw = cols.pos(mc2 + 1) - cols.pos(mc1);
+                            let mh = rows.pos(mr2 + 1) - rows.pos(mr1);
+                            if mw >= 1.0 && mh >= 1.0 {
+                                p2.rect_filled(Rect::from_min_size(egui::pos2(mx, my), Vec2::new(mw, mh)), 0.0, grid_pal.grid_bg);
+                            }
+                        }
+                    }
+                    for &(mr1, mc1, mr2, mc2) in vis_merges.iter() {
+                        if merge_in_left(mc1, mc2) && mr2 >= first_row && (mr1 < first_row || (is_split && mc1 < first_split_col) || rows.size(mr1) == 0.0 || cols.size(mc1) == 0.0) {
+                            let mx = view.x.frozen(mc1);
+                            let my = view.y.body(mr1);
+                            let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(cols.size(mc1));
+                            let mh = (rows.pos(mr2 + 1) - rows.pos(mr1)).max(rows.size(mr1));
+                            if mw >= 1.0 && mh >= 1.0 && my + mh > body_y {
+                                let rect = Rect::from_min_size(egui::pos2(mx, my), Vec2::new(mw, mh));
+                                let note = has_notes.then(|| self.wb.sheet(si).notes.get(&sheetcore::model::CellRef::new(mr1, mc1))).flatten();
+                                self.paint_cell(&p2, rect, mr1, mc1, note, cf_map.get(&(mr1, mc1)), true, dump);
+                            }
+                        }
+                    }
+                    for &rr in body_rows {
+                        let y = view.y.body(rr);
+                        let h = rows.size(rr);
+                        if h >= 1.0 && y + h > body_y {
+                            for &cc in frozen_cols {
+                                let mut rect = Rect::from_min_size(egui::pos2(view.x.frozen(cc), y), Vec2::new(cols.size(cc), h));
+                                if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(rr, cc) {
+                                    if (rr, cc) != (mr1, mc1) { continue; }
+                                    rect.set_width((cols.pos(mc2 + 1) - cols.pos(mc1)).max(rect.width()));
+                                    rect.set_height((rows.pos(mr2 + 1) - rows.pos(mr1)).max(rect.height()));
+                                }
+                                let note = has_notes.then(|| self.wb.sheet(si).notes.get(&sheetcore::model::CellRef::new(rr, cc))).flatten();
+                                self.paint_cell(&p2, rect, rr, cc, note, cf_map.get(&(rr, cc)), true, dump);
+                            }
+                        }
+                    }
+                }
+                if fy > 0 && clip_top.width() > 0.0 && clip_top.height() > 0.0 {
+                    let p2 = painter.with_clip_rect(clip_top);
+                    p2.rect_filled(clip_top, 0.0, grid_pal.grid_bg);
+                    for rr in frozen_rows.iter().copied().chain(std::iter::once(if is_split { frozen_rows.last().map_or(0, |&r| r + 1) } else { fy })) {
+                        let hy = view.y.frozen(rr);
+                        p2.line_segment([egui::pos2(body_x, hy), egui::pos2(origin.x + avail.x, hy)], grid_stroke);
+                    }
+                    for &gc in body_cols {
+                        let x = view.x.body(gc);
+                        let w = cols.size(gc);
+                        if w >= 1.0 && x + w > body_x {
+                            let lx = x.max(body_x);
+                            p2.line_segment([egui::pos2(lx, origin.y + hh), egui::pos2(lx, body_y)], grid_stroke);
+                        }
+                    }
+                    for &(mr1, mc1, mr2, mc2) in vis_merges.iter() {
+                        if merge_in_top(mr1, mr2) && mc2 >= first_col {
+                            let mx = view.x.body(mc1);
+                            let my = view.y.frozen(mr1);
+                            let mw = cols.pos(mc2 + 1) - cols.pos(mc1);
+                            let mh = rows.pos(mr2 + 1) - rows.pos(mr1);
+                            if mw >= 1.0 && mh >= 1.0 {
+                                p2.rect_filled(Rect::from_min_size(egui::pos2(mx, my), Vec2::new(mw, mh)), 0.0, grid_pal.grid_bg);
+                            }
+                        }
+                    }
+                    for &(mr1, mc1, mr2, mc2) in vis_merges.iter() {
+                        if merge_in_top(mr1, mr2) && mc2 >= first_col && (mc1 < first_col || (is_split && mr1 < first_split_row) || rows.size(mr1) == 0.0 || cols.size(mc1) == 0.0) {
+                            let mx = view.x.body(mc1);
+                            let my = view.y.frozen(mr1);
+                            let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(cols.size(mc1));
+                            let mh = (rows.pos(mr2 + 1) - rows.pos(mr1)).max(rows.size(mr1));
+                            if mw >= 1.0 && mh >= 1.0 && mx + mw > body_x {
+                                let rect = Rect::from_min_size(egui::pos2(mx, my), Vec2::new(mw, mh));
+                                let note = has_notes.then(|| self.wb.sheet(si).notes.get(&sheetcore::model::CellRef::new(mr1, mc1))).flatten();
+                                self.paint_cell(&p2, rect, mr1, mc1, note, cf_map.get(&(mr1, mc1)), true, dump);
+                            }
+                        }
+                    }
+                    for &cc in body_cols {
+                        let x = view.x.body(cc);
+                        let w = cols.size(cc);
+                        if w >= 1.0 && x + w > body_x {
+                            for &rr in frozen_rows {
+                                let mut rect = Rect::from_min_size(egui::pos2(x, view.y.frozen(rr)), Vec2::new(w, rows.size(rr)));
+                                if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(rr, cc) {
+                                    if (rr, cc) != (mr1, mc1) { continue; }
+                                    rect.set_width((cols.pos(mc2 + 1) - cols.pos(mc1)).max(w));
+                                    rect.set_height((rows.pos(mr2 + 1) - rows.pos(mr1)).max(rect.height()));
+                                }
+                                let note = has_notes.then(|| self.wb.sheet(si).notes.get(&sheetcore::model::CellRef::new(rr, cc))).flatten();
+                                self.paint_cell(&p2, rect, rr, cc, note, cf_map.get(&(rr, cc)), true, dump);
+                            }
+                        }
+                    }
+                }
+                if fx > 0 && fy > 0 && clip_corner.width() > 0.0 && clip_corner.height() > 0.0 {
+                    let p3 = painter.with_clip_rect(clip_corner);
+                    let p3_spill = painter.with_clip_rect(clip_corner_spill);
+                    p3.rect_filled(clip_corner, 0.0, grid_pal.grid_bg);
+                    for rr in frozen_rows.iter().copied().chain(std::iter::once(if is_split { frozen_rows.last().map_or(0, |&r| r + 1) } else { fy })) {
+                        let hy = view.y.frozen(rr);
+                        p3.line_segment([egui::pos2(origin.x + head_w, hy), egui::pos2(body_x, hy)], grid_stroke);
+                    }
+                    for cc in frozen_cols.iter().copied().chain(std::iter::once(if is_split { frozen_cols.last().map_or(0, |&c| c + 1) } else { fx })) {
+                        let vx = view.x.frozen(cc);
+                        p3.line_segment([egui::pos2(vx, origin.y + hh), egui::pos2(vx, body_y)], grid_stroke);
+                    }
+                    for &(mr1, mc1, mr2, mc2) in vis_merges.iter() {
+                        if merge_in_top(mr1, mr2) && merge_in_left(mc1, mc2) {
+                            let mx = view.x.frozen(mc1);
+                            let my = view.y.frozen(mr1);
+                            let mw = cols.pos(mc2 + 1) - cols.pos(mc1);
+                            let mh = rows.pos(mr2 + 1) - rows.pos(mr1);
+                            if mw >= 1.0 && mh >= 1.0 {
+                                let rect = Rect::from_min_size(egui::pos2(mx, my), Vec2::new(mw, mh));
+                                p3.rect_filled(rect, 0.0, grid_pal.grid_bg);
+                                if (is_split && (mr1 < first_split_row || mc1 < first_split_col)) || rows.size(mr1) == 0.0 || cols.size(mc1) == 0.0 {
+                                    let note = self.wb.sheet(si).notes.get(&sheetcore::model::CellRef::new(mr1, mc1));
+                                    let target = if is_split || mc2 >= fx { &p3 } else { &p3_spill };
+                                    self.paint_cell(target, rect, mr1, mc1, note, cf_map.get(&(mr1, mc1)), true, dump);
+                                }
+                            }
+                        }
+                    }
+                    for &rr in frozen_rows {
+                        for &cc in frozen_cols {
+                            let mut rect = Rect::from_min_size(egui::pos2(view.x.frozen(cc), view.y.frozen(rr)), Vec2::new(cols.size(cc), rows.size(rr)));
+                            let mut spans_right_freeze = is_split;
+                            if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(rr, cc) {
+                                if (rr, cc) != (mr1, mc1) { continue; }
+                                spans_right_freeze = is_split || mc2 >= fx;
+                                rect.set_width((cols.pos(mc2 + 1) - cols.pos(mc1)).max(rect.width()));
+                                rect.set_height((rows.pos(mr2 + 1) - rows.pos(mr1)).max(rect.height()));
+                            }
+                            let note = has_notes.then(|| self.wb.sheet(si).notes.get(&sheetcore::model::CellRef::new(rr, cc))).flatten();
+                            let target_painter = if spans_right_freeze { &p3 } else { &p3_spill };
+                            self.paint_cell(target_painter, rect, rr, cc, note, cf_map.get(&(rr, cc)), true, dump);
+                        }
+                    }
+                }
+            } else {
+                // 冻结区 / 独立滚动拆分窗格（左、上、左上角）使用同一个保留式缓存与象限边框去重网格构建
+                let base_clip = painter.clip_rect();
+                let clip_left = Rect::from_min_max(egui::pos2(origin.x + head_w, body_y), egui::pos2(body_x, origin.y + avail.y)).intersect(base_clip);
+                let clip_top = Rect::from_min_max(egui::pos2(body_x, origin.y + hh), egui::pos2(origin.x + avail.x, body_y)).intersect(base_clip);
+                let clip_corner = Rect::from_min_max(egui::pos2(origin.x + head_w, origin.y + hh), egui::pos2(body_x, body_y)).intersect(base_clip);
+                let clip_corner_spill = if !is_split && off_x <= 0.5 {
+                    Rect::from_min_max(egui::pos2(origin.x + head_w, origin.y + hh), egui::pos2(origin.x + avail.x, body_y)).intersect(base_clip)
+                } else {
+                    clip_corner
+                };
+                let merge_in_left = |mc1: u32, mc2: u32| (!is_split && mc1 < fx) || (is_split && mc2 >= first_split_col && view.x.frozen(mc1) < body_x);
+                let merge_in_top = |mr1: u32, mr2: u32| (!is_split && mr1 < fy) || (is_split && mr2 >= first_split_row && view.y.frozen(mr1) < body_y);
+                let mut frozen_rec = grid_render_cache::BatchRecorder::default();
+                let mut f_sparks = Vec::new();
+                let mut f_icons = Vec::new();
+                {
+                    let rc = CellRenderCtx {
+                        wb: &self.wb,
+                        sheet_idx: si,
+                        layout_zoom: self.zoom.clamp(0.1, 4.0),
+                        font_zoom,
+                        paint_scale: self.paint_scale,
+                        show_formulas: self.show_formulas,
+                        text_spill: self.text_spill,
+                        ec_bg: self.ec.background,
+                        ec_color: Color32::from_rgb(self.ec.color[0], self.ec.color[1], self.ec.color[2]),
+                        error_marks: &self.error_marks,
+                        net_site,
+                        locks: &self.locks,
+                        has_notes,
+                        cf_map: &cf_map,
+                        painter: &painter,
+                    };
+                    if fx > 0 && clip_left.width() > 0.0 && clip_left.height() > 0.0 {
+                        let mut bg_mesh = egui::Mesh::default();
+                        bg_mesh.add_colored_rect(clip_left, grid_pal.grid_bg);
+                        if self.show_gridlines {
+                            for cc in frozen_cols.iter().copied().chain(std::iter::once(if is_split { frozen_cols.last().map_or(0, |&c| c + 1) } else { fx })) {
+                                let vx = view.x.frozen(cc);
+                                lines.vertical(&mut bg_mesh, vx, body_y, origin.y + avail.y, grid_line);
+                            }
+                            for &gr in body_rows {
+                                let y = view.y.body(gr);
+                                let h = rows.size(gr);
+                                if h >= 1.0 && y + h > body_y {
+                                    let ly = y.max(body_y);
+                                    lines.horizontal(&mut bg_mesh, origin.x + head_w, body_x, ly, grid_line);
+                                }
+                            }
+                        }
+                        for &(mr1, mc1, mr2, mc2) in vis_merges.iter() {
+                            if merge_in_left(mc1, mc2) && mr2 >= first_row {
+                                let mx = view.x.frozen(mc1);
+                                let my = view.y.body(mr1);
+                                let mw = cols.pos(mc2 + 1) - cols.pos(mc1);
+                                let mh = rows.pos(mr2 + 1) - rows.pos(mr1);
+                                if mw >= 1.0 && mh >= 1.0 {
+                                    bg_mesh.add_colored_rect(Rect::from_min_size(egui::pos2(mx, my), Vec2::new(mw, mh)), grid_pal.grid_bg);
+                                }
+                            }
+                        }
+                        frozen_rec.push(clip_left, egui::Shape::mesh(bg_mesh));
+                        let mut fills = egui::Mesh::default();
+                        let mut texts = grid_render_cache::BatchRecorder::default();
+                        let mut bds = grid_render_cache::QuadrantBorderBuilder::default();
+                        for &(mr1, mc1, mr2, mc2) in vis_merges.iter() {
+                            if merge_in_left(mc1, mc2) && mr2 >= first_row && (mr1 < first_row || (is_split && mc1 < first_split_col) || rows.size(mr1) == 0.0 || cols.size(mc1) == 0.0) {
+                                let mx = view.x.frozen(mc1);
+                                let my = view.y.body(mr1);
+                                let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(cols.size(mc1));
+                                let mh = (rows.pos(mr2 + 1) - rows.pos(mr1)).max(rows.size(mr1));
+                                if mw >= 1.0 && mh >= 1.0 && my + mh > body_y {
+                                    let rect = Rect::from_min_size(egui::pos2(mx, my), Vec2::new(mw, mh));
+                                    Self::record_quadrant_cell(&rc, &mut self.cf_inputs, clip_left, clip_left, rect, mr1, mc1, &mut fills, &mut texts, &mut bds, &mut f_sparks, &mut f_icons);
+                                }
+                            }
+                        }
+                        for &rr in body_rows {
+                            let y = view.y.body(rr);
+                            let h = rows.size(rr);
+                            if h >= 1.0 && y + h > body_y {
+                                for &cc in frozen_cols {
+                                    let mut rect = Rect::from_min_size(egui::pos2(view.x.frozen(cc), y), Vec2::new(cols.size(cc), h));
+                                    if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(rr, cc) {
+                                        if (rr, cc) != (mr1, mc1) { continue; }
+                                        rect.set_width((cols.pos(mc2 + 1) - cols.pos(mc1)).max(rect.width()));
+                                        rect.set_height((rows.pos(mr2 + 1) - rows.pos(mr1)).max(rect.height()));
+                                    }
+                                    Self::record_quadrant_cell(&rc, &mut self.cf_inputs, clip_left, clip_left, rect, rr, cc, &mut fills, &mut texts, &mut bds, &mut f_sparks, &mut f_icons);
+                                }
+                            }
+                        }
+                        if !fills.is_empty() { frozen_rec.push(clip_left, egui::Shape::mesh(fills)); }
+                        texts.flush_into(&mut frozen_rec);
+                        if let Some(bm) = bds.finish() { frozen_rec.push(clip_left, egui::Shape::Mesh(bm)); }
+                    }
+                    if fy > 0 && clip_top.width() > 0.0 && clip_top.height() > 0.0 {
+                        let mut bg_mesh = egui::Mesh::default();
+                        bg_mesh.add_colored_rect(clip_top, grid_pal.grid_bg);
+                        if self.show_gridlines {
+                            for rr in frozen_rows.iter().copied().chain(std::iter::once(if is_split { frozen_rows.last().map_or(0, |&r| r + 1) } else { fy })) {
+                                let hy = view.y.frozen(rr);
+                                lines.horizontal(&mut bg_mesh, body_x, origin.x + avail.x, hy, grid_line);
+                            }
+                            for &gc in body_cols {
+                                let x = view.x.body(gc);
+                                let w = cols.size(gc);
+                                if w >= 1.0 && x + w > body_x {
+                                    let lx = x.max(body_x);
+                                    lines.vertical(&mut bg_mesh, lx, origin.y + hh, body_y, grid_line);
+                                }
+                            }
+                        }
+                        for &(mr1, mc1, mr2, mc2) in vis_merges.iter() {
+                            if merge_in_top(mr1, mr2) && mc2 >= first_col {
+                                let mx = view.x.body(mc1);
+                                let my = view.y.frozen(mr1);
+                                let mw = cols.pos(mc2 + 1) - cols.pos(mc1);
+                                let mh = rows.pos(mr2 + 1) - rows.pos(mr1);
+                                if mw >= 1.0 && mh >= 1.0 {
+                                    bg_mesh.add_colored_rect(Rect::from_min_size(egui::pos2(mx, my), Vec2::new(mw, mh)), grid_pal.grid_bg);
+                                }
+                            }
+                        }
+                        frozen_rec.push(clip_top, egui::Shape::mesh(bg_mesh));
+                        let mut fills = egui::Mesh::default();
+                        let mut texts = grid_render_cache::BatchRecorder::default();
+                        let mut bds = grid_render_cache::QuadrantBorderBuilder::default();
+                        for &(mr1, mc1, mr2, mc2) in vis_merges.iter() {
+                            if merge_in_top(mr1, mr2) && mc2 >= first_col && (mc1 < first_col || (is_split && mr1 < first_split_row) || rows.size(mr1) == 0.0 || cols.size(mc1) == 0.0) {
+                                let mx = view.x.body(mc1);
+                                let my = view.y.frozen(mr1);
+                                let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(cols.size(mc1));
+                                let mh = (rows.pos(mr2 + 1) - rows.pos(mr1)).max(rows.size(mr1));
+                                if mw >= 1.0 && mh >= 1.0 && mx + mw > body_x {
+                                    let rect = Rect::from_min_size(egui::pos2(mx, my), Vec2::new(mw, mh));
+                                    Self::record_quadrant_cell(&rc, &mut self.cf_inputs, clip_top, clip_top, rect, mr1, mc1, &mut fills, &mut texts, &mut bds, &mut f_sparks, &mut f_icons);
+                                }
+                            }
+                        }
+                        for &cc in body_cols {
+                            let x = view.x.body(cc);
+                            let w = cols.size(cc);
+                            if w >= 1.0 && x + w > body_x {
+                                for &rr in frozen_rows {
+                                    let mut rect = Rect::from_min_size(egui::pos2(x, view.y.frozen(rr)), Vec2::new(w, rows.size(rr)));
+                                    if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(rr, cc) {
+                                        if (rr, cc) != (mr1, mc1) { continue; }
+                                        rect.set_width((cols.pos(mc2 + 1) - cols.pos(mc1)).max(w));
+                                        rect.set_height((rows.pos(mr2 + 1) - rows.pos(mr1)).max(rect.height()));
+                                    }
+                                    Self::record_quadrant_cell(&rc, &mut self.cf_inputs, clip_top, clip_top, rect, rr, cc, &mut fills, &mut texts, &mut bds, &mut f_sparks, &mut f_icons);
+                                    if let Some((fr1, fc1, _, fc2)) = filter_range {
+                                        if rr == fr1 && cc >= fc1 && cc <= fc2 {
+                                            Self::record_filter_funnel(&mut texts, clip_top, rect);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !fills.is_empty() { frozen_rec.push(clip_top, egui::Shape::mesh(fills)); }
+                        texts.flush_into(&mut frozen_rec);
+                        if let Some(bm) = bds.finish() { frozen_rec.push(clip_top, egui::Shape::Mesh(bm)); }
+                    }
+                    if fx > 0 && fy > 0 && clip_corner.width() > 0.0 && clip_corner.height() > 0.0 {
+                        let mut bg_mesh = egui::Mesh::default();
+                        bg_mesh.add_colored_rect(clip_corner, grid_pal.grid_bg);
+                        if self.show_gridlines {
+                            for rr in frozen_rows.iter().copied().chain(std::iter::once(if is_split { frozen_rows.last().map_or(0, |&r| r + 1) } else { fy })) {
+                                let hy = view.y.frozen(rr);
+                                lines.horizontal(&mut bg_mesh, origin.x + head_w, body_x, hy, grid_line);
+                            }
+                            for cc in frozen_cols.iter().copied().chain(std::iter::once(if is_split { frozen_cols.last().map_or(0, |&c| c + 1) } else { fx })) {
+                                let vx = view.x.frozen(cc);
+                                lines.vertical(&mut bg_mesh, vx, origin.y + hh, body_y, grid_line);
+                            }
+                        }
+                        frozen_rec.push(clip_corner, egui::Shape::mesh(bg_mesh));
+                        let mut fills = egui::Mesh::default();
+                        let mut texts = grid_render_cache::BatchRecorder::default();
+                        let mut bds = grid_render_cache::QuadrantBorderBuilder::default();
+                        for &(mr1, mc1, mr2, mc2) in vis_merges.iter() {
+                            if merge_in_top(mr1, mr2) && merge_in_left(mc1, mc2) {
+                                let mx = view.x.frozen(mc1);
+                                let my = view.y.frozen(mr1);
+                                let mw = cols.pos(mc2 + 1) - cols.pos(mc1);
+                                let mh = rows.pos(mr2 + 1) - rows.pos(mr1);
+                                if mw >= 1.0 && mh >= 1.0 {
+                                    let rect = Rect::from_min_size(egui::pos2(mx, my), Vec2::new(mw, mh));
+                                    frozen_rec.push(clip_corner, egui::Shape::rect_filled(rect, 0.0, grid_pal.grid_bg));
+                                    if (is_split && (mr1 < first_split_row || mc1 < first_split_col)) || rows.size(mr1) == 0.0 || cols.size(mc1) == 0.0 {
+                                        let qclip = if is_split || mc2 >= fx { clip_corner } else { clip_corner_spill };
+                                        Self::record_quadrant_cell(&rc, &mut self.cf_inputs, qclip, qclip, rect, mr1, mc1, &mut fills, &mut texts, &mut bds, &mut f_sparks, &mut f_icons);
+                                    }
+                                }
+                            }
+                        }
+                        for &rr in frozen_rows {
+                            for &cc in frozen_cols {
+                                let mut rect = Rect::from_min_size(egui::pos2(view.x.frozen(cc), view.y.frozen(rr)), Vec2::new(cols.size(cc), rows.size(rr)));
+                                let mut spans_right_freeze = is_split;
+                                if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(rr, cc) {
+                                    if (rr, cc) != (mr1, mc1) { continue; }
+                                    spans_right_freeze = is_split || mc2 >= fx;
+                                    rect.set_width((cols.pos(mc2 + 1) - cols.pos(mc1)).max(rect.width()));
+                                    rect.set_height((rows.pos(mr2 + 1) - rows.pos(mr1)).max(rect.height()));
+                                }
+                                let qclip = if spans_right_freeze { clip_corner } else { clip_corner_spill };
+                                Self::record_quadrant_cell(&rc, &mut self.cf_inputs, qclip, qclip, rect, rr, cc, &mut fills, &mut texts, &mut bds, &mut f_sparks, &mut f_icons);
+                                if let Some((fr1, fc1, _, fc2)) = filter_range {
+                                    if rr == fr1 && cc >= fc1 && cc <= fc2 {
+                                        Self::record_filter_funnel(&mut texts, clip_corner, rect);
+                                    }
+                                }
+                            }
+                        }
+                        if !fills.is_empty() { frozen_rec.push(clip_corner, egui::Shape::mesh(fills)); }
+                        texts.flush_into(&mut frozen_rec);
+                        if let Some(bm) = bds.finish() { frozen_rec.push(clip_corner, egui::Shape::Mesh(bm)); }
+                    }
+                }
+                frozen_rec.replay_into(&painter);
+                self.cf_inputs.grid.viewport.frozen_batches = frozen_rec.batches;
+                self.cf_inputs.grid.viewport.extra_sparks.extend(f_sparks);
+                self.cf_inputs.grid.viewport.extra_icons.extend(f_icons);
+            }
+            // 冻结线 vs 拆分窗格双实线（拆分窗格可拖动 / 双击取消）
+            if is_split {
+                let bar_fill = grid_pal.header_bg;
+                let bar_edge = grid_pal.text_muted;
+                if fx > 0 {
+                    let bx = body_x - 2.5;
+                    let vbar = Rect::from_min_max(egui::pos2(bx, origin.y + hh), egui::pos2(bx + 5.0, origin.y + avail.y));
+                    painter.rect_filled(vbar, 0.0, bar_fill);
+                    painter.line_segment([vbar.left_top(), vbar.left_bottom()], Stroke::new(1.0, bar_edge));
+                    painter.line_segment([vbar.right_top(), vbar.right_bottom()], Stroke::new(1.0, bar_edge));
+                    if !readonly {
+                        let sr = ui.interact(vbar.expand2(Vec2::new(3.0, 0.0)), egui::Id::new("split_bar_v"), Sense::click_and_drag());
+                        if sr.hovered() || sr.dragged() {
+                            ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        }
+                        if sr.dragged() {
+                            if let Some(p) = sr.interact_pointer_pos() {
+                                let new_c = cols.index_at((p.x - (origin.x + head_w)).max(0.0)).clamp(1, 50);
+                                if let Some((r0, _)) = self.split_panes {
+                                    self.split_panes = Some((r0, new_c));
+                                }
+                            }
+                        }
+                        if sr.double_clicked() {
+                            if let Some((r0, _)) = self.split_panes {
+                                self.split_panes = if r0 == 0 { None } else { Some((r0, 0)) };
+                            }
+                        }
+                    }
+                }
+                if fy > 0 {
+                    let by = body_y - 2.5;
+                    let hbar = Rect::from_min_max(egui::pos2(origin.x + head_w, by), egui::pos2(origin.x + avail.x, by + 5.0));
+                    painter.rect_filled(hbar, 0.0, bar_fill);
+                    painter.line_segment([hbar.left_top(), hbar.right_top()], Stroke::new(1.0, bar_edge));
+                    painter.line_segment([hbar.left_bottom(), hbar.right_bottom()], Stroke::new(1.0, bar_edge));
+                    if !readonly {
+                        let sr = ui.interact(hbar.expand2(Vec2::new(0.0, 3.0)), egui::Id::new("split_bar_h"), Sense::click_and_drag());
+                        if sr.hovered() || sr.dragged() {
+                            ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                        }
+                        if sr.dragged() {
+                            if let Some(p) = sr.interact_pointer_pos() {
+                                let new_r = rows.index_at((p.y - (origin.y + hh)).max(0.0)).clamp(1, 200);
+                                if let Some((_, c0)) = self.split_panes {
+                                    self.split_panes = Some((new_r, c0));
+                                }
+                            }
+                        }
+                        if sr.double_clicked() {
+                            if let Some((_, c0)) = self.split_panes {
+                                self.split_panes = if c0 == 0 { None } else { Some((0, c0)) };
+                            }
+                        }
+                    }
+                }
+            } else {
+                let edge = grid_pal.text_muted;
+                if fx > 0 {
+                    painter.line_segment(
+                        [
+                            egui::pos2(body_x - 0.5, origin.y + hh),
+                            egui::pos2(body_x - 0.5, origin.y + avail.y),
+                        ],
+                        Stroke::new(1.6, edge),
+                    );
+                }
+                if fy > 0 {
+                    painter.line_segment(
+                        [
+                            egui::pos2(origin.x + head_w, body_y - 0.5),
+                            egui::pos2(origin.x + avail.x, body_y - 0.5),
+                        ],
+                        Stroke::new(1.6, edge),
+                    );
+                }
+            }
+            if dumping {
+                dump.push(format!("freeze rows={fy} cols={fx} body=({:.0},{:.0})", body_x, body_y));
+            }
+        }
+    }
+}

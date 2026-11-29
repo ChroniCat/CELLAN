@@ -5,192 +5,33 @@
 //! （内置死循环/连续报错熔断与轮内上下文自动折叠），
 //! 且所有写操作统一接入工作簿撤销栈、保护检查与协同编辑锁。
 
+mod cell_edits;
+use cell_edits::ParsedEdit;
+mod config;
+pub use config::AiConfig;
+use config::{is_loopback_host,parse_endpoint,ParsedUrl};
 mod confirmation;
+mod comment_plan;
+use confirmation::ai_sort_key;
 mod markdown;
+mod profile;
+mod style;
+use style::ai_style_modifier;
+mod workbook_commands;
 #[cfg(test)]
 mod workflow_tests;
 
 use crate::ui_icons::{self, Icon};
-use crate::{cell_name, parse_a1_ref, range_label, ui_kit, update, SheetApp};
+use crate::{cell_name, parse_a1_ref, range_label, ui_kit, SheetApp};
 use eframe::egui::{self, Align2, Color32, FontId, Key, Rect, Sense, Stroke, Vec2};
 use serde_json::{json, Value as JsonValue};
 use sheetcore::formula::{self, FValue};
 use sheetcore::model::{Cell, Value};
 use sheetcore::refs;
 use std::collections::{BTreeSet, VecDeque};
-use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 
-const DEFAULT_PROVIDER_ID: &str = "deepseek-local";
-const DEFAULT_DISPLAY_NAME: &str = "DeepSeek Local H200";
-const DEFAULT_BASE_URL: &str = "https://deepseek.hollantex.net/v1";
-const DEFAULT_MODEL: &str = "deepseek-v4.1-flash";
 const CONTEXT_OVERFLOW_PREFIX: &str = "上下文超出模型窗口上限";
-
-const AI_KEY_DPAPI_ENTROPY: &[u8] = b"CELLAN-AI-CONFIG-V1";
-const AI_KEY_DPAPI_PREFIX: &str = "dpapi:";
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct AiConfig {
-    pub provider_id: String,
-    pub display_name: String,
-    pub base_url: String,
-    /// 用户为当前模型服务配置的个人密钥。
-    pub api_key: String,
-    pub model: String,
-    pub native_tools: bool,
-    pub allow_unframed_text: bool,
-}
-
-impl std::fmt::Debug for AiConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AiConfig")
-            .field("provider_id", &self.provider_id)
-            .field("display_name", &self.display_name)
-            .field("base_url", &self.base_url)
-            .field(
-                "api_key",
-                if self.api_key.is_empty() {
-                    &""
-                } else {
-                    &"<redacted>"
-                },
-            )
-            .field("model", &self.model)
-            .field("native_tools", &self.native_tools)
-            .field("allow_unframed_text", &self.allow_unframed_text)
-            .finish()
-    }
-}
-
-impl Default for AiConfig {
-    fn default() -> Self {
-        Self {
-            provider_id: DEFAULT_PROVIDER_ID.into(),
-            display_name: DEFAULT_DISPLAY_NAME.into(),
-            base_url: DEFAULT_BASE_URL.into(),
-            api_key: String::new(),
-            model: DEFAULT_MODEL.into(),
-            native_tools: true,
-            allow_unframed_text: false,
-        }
-    }
-}
-
-fn config_path() -> Option<PathBuf> {
-    Some(update::app_dir_opt()?.join("ai.ini"))
-}
-
-impl AiConfig {
-    pub fn has_api_key(&self) -> bool {
-        !self.api_key.trim().is_empty()
-    }
-
-    pub fn load_from(path: &Path) -> Self {
-        let mut cfg = Self::default();
-        let Ok(txt) = std::fs::read_to_string(path) else {
-            return cfg;
-        };
-        for line in txt.lines() {
-            let Some((k, v)) = line.split_once('=') else {
-                continue;
-            };
-            let v = v.trim();
-            match k.trim() {
-                "provider_id" if !v.is_empty() => cfg.provider_id = v.to_string(),
-                "display_name" if !v.is_empty() => cfg.display_name = v.to_string(),
-                "base_url" if !v.is_empty() => cfg.base_url = v.to_string(),
-                // 旧版本用这个占位符指代随程序分发的密钥；新版使用 DPAPI 加密落盘。
-                "api_key" => {
-                    cfg.api_key = if v == "@builtin" || v.is_empty() {
-                        String::new()
-                    } else if let Some(hex_blob) = v.strip_prefix(AI_KEY_DPAPI_PREFIX) {
-                        hex::decode(hex_blob)
-                            .ok()
-                            .and_then(|blob| {
-                                sheetcore::audit::dpapi_unprotect(&blob, AI_KEY_DPAPI_ENTROPY).ok()
-                            })
-                            .and_then(|plain| String::from_utf8(plain).ok())
-                            .unwrap_or_default()
-                    } else {
-                        v.into()
-                    };
-                }
-                "model" if !v.is_empty() => cfg.model = v.to_string(),
-                "native_tools" => cfg.native_tools = v != "0",
-                "allow_unframed_text" => cfg.allow_unframed_text = v == "1",
-                _ => {}
-            }
-        }
-        cfg
-    }
-
-    pub fn load() -> Self {
-        match config_path() {
-            Some(p) => Self::load_from(&p),
-            None => Self::default(),
-        }
-    }
-
-    pub fn try_save_to(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("创建配置目录失败：{e}"))?;
-        }
-        let clean_line = |s: &str| s.replace(['\r', '\n'], " ").trim().to_string();
-        let raw_key = clean_line(&self.api_key);
-        let stored_key = if raw_key.is_empty() {
-            String::new()
-        } else {
-            let enc = sheetcore::audit::dpapi_protect(raw_key.as_bytes(), AI_KEY_DPAPI_ENTROPY)
-                .map_err(|e| format!("加密保存 API Key 失败：{e}"))?;
-            format!("{AI_KEY_DPAPI_PREFIX}{}", hex::encode(enc))
-        };
-        let body = format!(
-            "provider_id={}\ndisplay_name={}\nbase_url={}\napi_key={}\nmodel={}\nnative_tools={}\nallow_unframed_text={}\n",
-            clean_line(&self.provider_id),
-            clean_line(&self.display_name),
-            clean_line(&self.base_url),
-            stored_key,
-            clean_line(&self.model),
-            u8::from(self.native_tools),
-            u8::from(self.allow_unframed_text),
-        );
-        let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "ai.ini".into());
-        let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
-        {
-            use std::io::Write;
-            let mut f = std::fs::File::create(&tmp)
-                .map_err(|e| format!("创建临时配置文件失败：{e}"))?;
-            f.write_all(body.as_bytes())
-                .and_then(|_| f.sync_all())
-                .map_err(|e| format!("写入配置文件失败：{e}"))?;
-        }
-        if let Err(e) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("替换配置文件失败：{e}"));
-        }
-        Ok(())
-    }
-
-    pub fn save_to(&self, path: &Path) {
-        let _ = self.try_save_to(path);
-    }
-
-    pub fn try_save(&self) -> Result<(), String> {
-        let Some(p) = config_path() else {
-            return Err("无法定位配置目录".into());
-        };
-        self.try_save_to(&p)
-    }
-
-    pub fn save(&self) {
-        let _ = self.try_save();
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AiRole {
@@ -228,11 +69,16 @@ enum StreamMsg {
     Failed(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AiPendingPreview {
     pub sheet_idx: usize,
     pub rects: Vec<(u32, u32, u32, u32)>,
     pub cells: Vec<(u32, u32, String, String)>,
+}
+
+struct ObjectPreviewJob {
+    rx: mpsc::Receiver<Result<workbook_commands::PreparedObject, String>>,
+    revision: (u64, u64, u64),
 }
 
 pub struct AiState {
@@ -248,7 +94,13 @@ pub struct AiState {
     /// Manual calculation only: calculated copy reused by later reads in the same turn.
     calc_base: Option<AiCalcBase>,
     confirmation_label: Option<String>,
-    pub(crate) pending_preview: Option<AiPendingPreview>,
+    pending_command_revision: Option<(u64, u64, u64)>,
+    preview_revision: Option<(u64,u64,u64)>,
+    diff_job: Option<confirmation::BackgroundDiff>,
+    object_job: Option<ObjectPreviewJob>,
+    pending_object: Option<workbook_commands::PreparedObject>,
+    structure_receipt: Option<workbook_commands::StructureReceipt>,
+    pub(crate) pending_preview: Option<Arc<AiPendingPreview>>,
     pub busy: bool,
     pub round: usize,
     pub status_hint: String,
@@ -323,7 +175,7 @@ fn demo_ai_messages() -> Vec<AiMessage> {
 
 impl Default for AiState {
     fn default() -> Self {
-        let cfg = AiConfig::load();
+        let (cfg, status_hint) = AiConfig::load_with_notice();
         let demo = ai_demo_enabled();
         Self {
             open: demo,
@@ -337,10 +189,16 @@ impl Default for AiState {
             active_round: None,
             calc_base: None,
             confirmation_label: None,
+            pending_command_revision: None,
+            preview_revision: None,
+            diff_job: None,
+            object_job: None,
+            pending_object: None,
+            structure_receipt: None,
             pending_preview: None,
             busy: false,
             round: 0,
-            status_hint: String::new(),
+            status_hint,
             rx: None,
             cancel: None,
             scroll_bottom: false,
@@ -358,101 +216,6 @@ impl Default for AiState {
 // =========================================================================
 // 原生流式 HTTP(S) 客户端（Windows 使用 winhttp.dll，免额外 TLS 依赖）
 // =========================================================================
-
-struct ParsedUrl {
-    https: bool,
-    host: String,
-    port: u16,
-    base_path: String,
-}
-
-fn parse_endpoint(base_url: &str) -> Result<ParsedUrl, String> {
-    let trimmed = base_url.trim();
-    let without_frag = trimmed.split('#').next().unwrap_or(trimmed).trim();
-    let (https, rest) = if let Some(r) = without_frag.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = without_frag.strip_prefix("http://") {
-        (false, r)
-    } else {
-        return Err("接口地址需以 https:// 或 http:// 开头".into());
-    };
-    let (before_query, query_part) = match rest.split_once('?') {
-        Some((b, q)) => (b, Some(q)),
-        None => (rest, None),
-    };
-    let (host_port, raw_path) = match before_query.find('/') {
-        Some(idx) => (&before_query[..idx], &before_query[idx..]),
-        None => (before_query, ""),
-    };
-    let path_part = raw_path.trim_end_matches('/');
-    if host_port.is_empty() {
-        return Err("接口地址缺少主机名".into());
-    }
-    let default_port = if https { 443 } else { 80 };
-    let (host, port) = if let Some(after_bracket) = host_port.strip_prefix('[') {
-        let end = after_bracket
-            .find(']')
-            .ok_or_else(|| "IPv6 主机地址缺少右括号".to_string())?;
-        let h = &after_bracket[..end];
-        if h.is_empty() {
-            return Err("接口地址缺少主机名".into());
-        }
-        let tail = &after_bracket[end + 1..];
-        let p = if tail.is_empty() {
-            default_port
-        } else if let Some(ps) = tail.strip_prefix(':') {
-            ps.parse::<u16>()
-                .map_err(|_| format!("接口端口无效：{ps}"))?
-        } else {
-            return Err(format!("接口主机格式无效：{host_port}"));
-        };
-        (h.to_string(), p)
-    } else if let Some((h, p)) = host_port.rsplit_once(':') {
-        if h.contains(':') {
-            return Err("IPv6 地址请使用方括号包裹，例如 http://[::1]:8080/v1".into());
-        }
-        let parsed = p
-            .parse::<u16>()
-            .map_err(|_| format!("接口端口无效：{p}"))?;
-        (h.to_string(), parsed)
-    } else {
-        (host_port.to_string(), default_port)
-    };
-    if host.is_empty() || port == 0 {
-        return Err("接口地址主机或端口无效".into());
-    }
-    // 明文 http 会把 Bearer 密钥和表格内容裸奔在网络上：只允许本机回环
-    if !https && !is_loopback_host(&host) {
-        return Err("出于安全考虑，非本机地址必须使用 https://（http:// 仅限 localhost / 127.0.0.1）".into());
-    }
-    let mut completions_path = if path_part.ends_with("/chat/completions") {
-        path_part.to_string()
-    } else if path_part.is_empty() {
-        "/v1/chat/completions".to_string()
-    } else {
-        format!("{path_part}/chat/completions")
-    };
-    if let Some(q) = query_part
-        && !q.is_empty()
-    {
-        completions_path.push('?');
-        completions_path.push_str(q);
-    }
-    Ok(ParsedUrl {
-        https,
-        host,
-        port,
-        base_path: completions_path,
-    })
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
-    if h.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
-}
 
 fn is_context_length_http_error(status: u32, body: &str) -> bool {
     if !matches!(status, 400 | 413 | 422) {
@@ -539,7 +302,7 @@ fn spawn_completion_round(
 ) -> mpsc::Receiver<StreamMsg> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let ep = match parse_endpoint(&cfg.base_url) {
+        let ep = match cfg.endpoint() {
             Ok(ep) => ep,
             Err(e) => {
                 send_wake(&tx, StreamMsg::Failed(e), wake_ctx.as_ref());
@@ -900,6 +663,9 @@ impl SheetApp {
                 }
             }
             "style_range" => self.tool_style_range(&tc.arguments).into(),
+            "profile_columns" => self.start_ai_profile(ctx, tc.arguments.clone()),
+            name if workbook_commands::TOOLS.contains(&name) =>
+                self.ai_workbook_command(name, &tc.arguments).into(),
             "manage_sheet" => self.tool_manage_sheet(&tc.arguments).into(),
             "data_operation" => self.tool_data_operation(&tc.arguments, checkpoint, ctx),
             "inspect_comments" => self.tool_inspect_comments(&tc.arguments).into(),
@@ -984,73 +750,16 @@ impl SheetApp {
                 json!({"ok": false, "error": "单次 edits 数量需在 1..=2000 之间"}),
             ));
         }
-        struct ParsedEdit {
-            r: u32,
-            c: u32,
-            val: Option<Value>,
-            formula: Option<String>,
-            format: Option<String>,
-            fill: Option<Option<[u8; 3]>>,
-            font_rgb: Option<[u8; 3]>,
-            bold: Option<bool>,
-        }
         let mut parsed = Vec::with_capacity(edits.len());
         let mut keys = Vec::with_capacity(edits.len());
         let mut seen_keys = BTreeSet::new();
         for item in edits {
-            let Some((r, c)) = item.get("cell").and_then(JsonValue::as_str)
-                .and_then(checked_address) else {
-                return Err(("写入失败".into(), json!({"ok": false, "error": "单元格地址无效"})));
-            };
-            let formula = item
-                .get("formula")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().strip_prefix('=').unwrap_or(s.trim()).to_string())
-                .filter(|s| !s.is_empty());
-            let val = item.get("value").map(json_to_cell_value);
-            let format = item
-                .get("format")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let fill = match item.get("fill_hex") {
-                None => None,
-                Some(v) if v.is_null() => Some(None),
-                Some(v) => match v.as_str().and_then(parse_hex_rgb) {
-                    Some(rgb) => Some(Some(rgb)),
-                    None => {
-                        return Err((
-                            "写入失败".into(),
-                            json!({"ok": false, "error": "fill_hex 需为 #RRGGBB 十六进制颜色"}),
-                        ));
-                    }
-                },
-            };
-            let font_rgb = match item.get("font_hex") {
-                None | Some(JsonValue::Null) => None,
-                Some(v) => match v.as_str().and_then(parse_hex_rgb) {
-                    Some(rgb) => Some(rgb),
-                    None => {
-                        return Err((
-                            "写入失败".into(),
-                            json!({"ok": false, "error": "font_hex 需为 #RRGGBB 十六进制颜色"}),
-                        ));
-                    }
-                },
-            };
-            let bold = item.get("bold").and_then(JsonValue::as_bool);
-            if seen_keys.insert((r, c)) {
-                keys.push((r, c));
+            let edit = ParsedEdit::parse(item)
+                .map_err(|error| ("写入失败".into(), json!({"ok": false, "error": error})))?;
+            if seen_keys.insert((edit.row, edit.col)) {
+                keys.push((edit.row, edit.col));
             }
-            parsed.push(ParsedEdit {
-                r,
-                c,
-                val,
-                formula,
-                format,
-                fill,
-                font_rgb,
-                bold,
-            });
+            parsed.push(edit);
         }
         if keys.is_empty() {
             return Err(("写入失败".into(), json!({"ok": false, "error": "没有有效的单元格坐标"})));
@@ -1063,53 +772,25 @@ impl SheetApp {
         let mut pending_styles: std::collections::HashMap<(u32, u32), u16> =
             std::collections::HashMap::new();
         let mut wire_styles = Vec::new();
-        for ed in &parsed {
-            let cell = if let Some(f) = &ed.formula {
-                Some(Cell {
-                    value: Value::Empty,
-                    formula: Some(f.clone().into()),
-                })
-            } else if let Some(v) = &ed.val {
-                Some(Cell {
-                    value: v.clone(),
-                    formula: None,
-                })
-            } else {
-                None
-            };
-            let style = if ed.format.is_some()
-                || ed.fill.is_some()
-                || ed.font_rgb.is_some()
-                || ed.bold.is_some()
-            {
+        for edit in &parsed {
+            let style = if edit.has_style() {
                 let sid = *pending_styles
-                    .entry((ed.r, ed.c))
-                    .or_insert_with(|| self.wb.sheet(si).style_of(ed.r, ed.c));
+                    .entry((edit.row, edit.col))
+                    .or_insert_with(|| self.wb.sheet(si).style_of(edit.row, edit.col));
                 let mut st = self.wb.styles.get(sid).clone();
-                if let Some(fmt) = &ed.format {
-                    st.format = fmt.clone();
-                }
-                if let Some(fill) = ed.fill {
-                    st.fill = fill;
-                }
-                if let Some(rgb) = ed.font_rgb {
-                    st.color = rgb;
-                }
-                if let Some(b) = ed.bold {
-                    st.bold = b;
-                }
+                edit.apply_style(&mut st);
                 let nsid = self.wb.styles.intern(st.clone());
-                pending_styles.insert((ed.r, ed.c), nsid);
-                wire_styles.push((ed.r, ed.c, st));
+                pending_styles.insert((edit.row, edit.col), nsid);
+                wire_styles.push((edit.row, edit.col, st));
                 Some(nsid)
             } else {
                 None
             };
-            if cell.is_some() || style.is_some() {
+            if edit.cell.is_some() || style.is_some() {
                 writes.push(sheetcore::tx::CellWrite {
-                    row: ed.r,
-                    col: ed.c,
-                    cell,
+                    row: edit.row,
+                    col: edit.col,
+                    cell: edit.cell.clone(),
                     style,
                 });
             }
@@ -1270,112 +951,14 @@ impl SheetApp {
             return ("设置样式失败".into(), json!({"ok": false, "error": "range 格式无效"}));
         };
 
-        let bold = args.get("bold").and_then(|v| v.as_bool());
-        let italic = args.get("italic").and_then(|v| v.as_bool());
-        let (clear_fill, fill_rgb) = match args.get("fill_hex") {
-            None => (false, None),
-            Some(v) if v.is_null() => (true, None),
-            Some(v) => match v.as_str().and_then(parse_hex_rgb) {
-                Some(rgb) => (false, Some(rgb)),
-                None => {
-                    return (
-                        "设置样式失败".into(),
-                        json!({"ok": false, "error": "fill_hex 格式无效，应为 #RRGGBB 或 null"}),
-                    );
-                }
-            },
+        let change = match ai_style_modifier(args, (r1,c1,r2,c2)) {
+            Ok(change) => change,
+            Err(error) => return error,
         };
-        let font_rgb = match args.get("font_hex") {
-            None => None,
-            Some(v) if v.is_null() => None,
-            Some(v) => match v.as_str().and_then(parse_hex_rgb) {
-                Some(rgb) => Some(rgb),
-                None => {
-                    return (
-                        "设置样式失败".into(),
-                        json!({"ok": false, "error": "font_hex 格式无效，应为 #RRGGBB"}),
-                    );
-                }
-            },
-        };
-        let halign = match args.get("halign") {
-            None => None,
-            Some(v) if v.is_null() => None,
-            Some(v) => match v.as_str() {
-                Some("left") => Some(1u8),
-                Some("center") => Some(2),
-                Some("right") => Some(3),
-                _ => {
-                    return (
-                        "设置样式失败".into(),
-                        json!({"ok": false, "error": "halign 无效，应为 left / center / right"}),
-                    );
-                }
-            },
-        };
-        let format = args.get("format").and_then(|v| v.as_str()).map(str::to_string);
-        let borders = match args.get("borders") {
-            None => None,
-            Some(v) if v.is_null() => None,
-            Some(v) => match v.as_str() {
-                Some(m @ ("all" | "outer" | "none")) => Some(m.to_string()),
-                _ => {
-                    return (
-                        "设置样式失败".into(),
-                        json!({"ok": false, "error": "borders 无效，应为 all / outer / none"}),
-                    );
-                }
-            },
-        };
-        if borders.as_deref() == Some("outer")
-            && ((r1 == 0 && r2 >= 1_000_000) || (c1 == 0 && c2 >= 16_000))
-        {
-            return (
-                "设置样式失败".into(),
-                json!({"ok": false, "error": "整行或整列不支持 outer 边框，请指定具体单元格区域"}),
-            );
-        }
-
         let generation = self.doc_gen;
         {
             let scoped = AiSelectionScope::enter(self, si, r1, c1, r2, c2);
-            scoped.app.apply_style_xy(|st, r, c| {
-                if let Some(b) = bold {
-                    st.bold = b;
-                }
-                if let Some(it) = italic {
-                    st.italic = it;
-                }
-                if clear_fill {
-                    st.fill = None;
-                } else if let Some(rgb) = fill_rgb {
-                    st.fill = Some(rgb);
-                }
-                if let Some(rgb) = font_rgb {
-                    st.color = rgb;
-                }
-                if let Some(ha) = halign {
-                    st.halign = ha;
-                }
-                if let Some(ref fmt) = format {
-                    st.format = fmt.clone();
-                }
-                if let Some(ref bmode) = borders {
-                    let bd = sheetcore::style::Border { style: 1, color: [0, 0, 0] };
-                    let none = sheetcore::style::Border::default();
-                    match bmode.as_str() {
-                        "all" => st.border = [bd; 4],
-                        "none" => st.border = [none; 4],
-                        "outer" => {
-                            if c == c1 { st.border[0] = bd; }
-                            if c == c2 { st.border[1] = bd; }
-                            if r == r1 { st.border[2] = bd; }
-                            if r == r2 { st.border[3] = bd; }
-                        }
-                        _ => {}
-                    }
-                }
-            });
+            scoped.app.apply_style_xy(change);
         }
 
         let span = range_label((r1, c1), (r2, c2));
@@ -1526,43 +1109,11 @@ impl SheetApp {
         }
 
         // 先校验全部目标坐标并执行写前保护检查
-        let mut parsed_ops = Vec::with_capacity(ops.len());
-        let mut coords = Vec::with_capacity(ops.len());
-        for (idx, op) in ops.iter().enumerate() {
-            let Some(action) = op.get("action").and_then(JsonValue::as_str) else {
-                return (
-                    format!("管理批注失败：第 {} 项缺少 action", idx + 1),
-                    json!({"ok": false, "error": format!("第 {} 项缺少 action", idx + 1)}),
-                );
-            };
-            let Some(addr) = op.get("cell").and_then(JsonValue::as_str) else {
-                return (
-                    format!("管理批注失败：第 {} 项缺少 cell", idx + 1),
-                    json!({"ok": false, "error": format!("第 {} 项缺少 cell", idx + 1)}),
-                );
-            };
-            let Some((r, c)) = checked_address(addr) else {
-                return (
-                    format!("管理批注失败：无效单元格地址 {addr}"),
-                    json!({"ok": false, "error": format!("无效单元格地址: {addr}")}),
-                );
-            };
-            let (nr, nc) = self
-                .wb
-                .sheet(si)
-                .merge_at(r, c)
-                .map(|(mr1, mc1, _, _)| (mr1, mc1))
-                .unwrap_or((r, c));
-            coords.push((nr, nc));
-            parsed_ops.push((
-                action.to_string(),
-                nr,
-                nc,
-                op.get("text").and_then(JsonValue::as_str).map(str::to_string),
-                op.get("author").and_then(JsonValue::as_str).map(str::to_string),
-                op.get("threaded").and_then(JsonValue::as_bool).unwrap_or(false),
-            ));
-        }
+        let parsed_ops = match comment_plan::parse(self.wb.sheet(si), ops) {
+            Ok(parsed) => parsed,
+            Err(error) => return error,
+        };
+        let coords: Vec<_> = parsed_ops.iter().map(|(_,r,c,_,_,_)| (*r,*c)).collect();
         let touches_threads = parsed_ops.iter().any(|(action, r, c, _, _, threaded)| {
             let key = sheetcore::model::CellRef::new(*r, *c);
             match action.as_str() {
@@ -1618,180 +1169,10 @@ impl SheetApp {
         let default_author = self.comment_author_default();
         let ts = crate::comments_panel::iso_utc_now();
         let sheet_id = self.wb.sheet(si).identity;
-        let mut applied = 0usize;
-        let mut skipped = 0usize;
-        let mut errors: Vec<String> = Vec::new();
-
-        {
-            let sh = self.wb.sheet_mut(si);
-            for (action, r, c, text_opt, author_opt, threaded) in parsed_ops {
-                let key = sheetcore::model::CellRef::new(r, c);
-                let author = author_opt
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|a| !a.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| default_author.clone());
-                match action.as_str() {
-                    "set" => {
-                        let txt = text_opt
-                            .unwrap_or_default()
-                            .trim_end_matches(&['\r', '\n'][..])
-                            .to_string();
-                        if txt.trim().is_empty() {
-                            errors.push(format!("{}: set 操作缺少非空 text", cell_name(r, c)));
-                            skipped += 1;
-                            continue;
-                        }
-                        if let Some(tc) = sh.threads.get_mut(&key) {
-                            if let Some(first) = tc.entries.first_mut() {
-                                first.text = txt.clone();
-                            } else {
-                                tc.entries.push(sheetcore::notes::ThreadEntry {
-                                    id: sheetcore::notes::new_ooxml_guid(),
-                                    author: author.clone(),
-                                    timestamp: ts.clone(),
-                                    text: txt.clone(),
-                                });
-                            }
-                            let n = sheetcore::notes::Note {
-                                r,
-                                c,
-                                text: tc.summary_text(),
-                                author: tc.root_author().to_string(),
-                            };
-                            sh.notes.insert(key, n);
-                        } else if threaded {
-                            let tc = sheetcore::notes::ThreadedComment {
-                                r,
-                                c,
-                                resolved: false,
-                                entries: vec![sheetcore::notes::ThreadEntry {
-                                    id: sheetcore::notes::new_ooxml_guid(),
-                                    author: author.clone(),
-                                    timestamp: ts.clone(),
-                                    text: txt.clone(),
-                                }],
-                            };
-                            let n = sheetcore::notes::Note {
-                                r,
-                                c,
-                                text: tc.summary_text(),
-                                author: author.clone(),
-                            };
-                            sh.threads.insert(key, tc);
-                            sh.notes.insert(key, n);
-                        } else {
-                            sh.notes.insert(
-                                key,
-                                sheetcore::notes::Note {
-                                    r,
-                                    c,
-                                    text: txt,
-                                    author,
-                                },
-                            );
-                        }
-                        applied += 1;
-                    }
-                    "reply" => {
-                        let reply_txt = text_opt.unwrap_or_default().trim().to_string();
-                        if reply_txt.is_empty() {
-                            errors.push(format!("{}: reply 操作缺少非空 text", cell_name(r, c)));
-                            skipped += 1;
-                            continue;
-                        }
-                        let existing_note = sh.notes.get(&key).cloned();
-                        let tc = sh.threads.entry(key).or_insert_with(|| {
-                            let mut entries = Vec::new();
-                            if let Some(ref on) = existing_note
-                                && !on.text.trim().is_empty()
-                            {
-                                entries.push(sheetcore::notes::ThreadEntry {
-                                    id: sheetcore::notes::new_ooxml_guid(),
-                                    author: if on.author.trim().is_empty() {
-                                        author.clone()
-                                    } else {
-                                        on.author.trim().to_string()
-                                    },
-                                    timestamp: ts.clone(),
-                                    text: on.text.clone(),
-                                });
-                            }
-                            sheetcore::notes::ThreadedComment {
-                                r,
-                                c,
-                                resolved: false,
-                                entries,
-                            }
-                        });
-                        tc.entries.push(sheetcore::notes::ThreadEntry {
-                            id: sheetcore::notes::new_ooxml_guid(),
-                            author,
-                            timestamp: ts.clone(),
-                            text: reply_txt,
-                        });
-                        let n = sheetcore::notes::Note {
-                            r,
-                            c,
-                            text: tc.summary_text(),
-                            author: tc.root_author().to_string(),
-                        };
-                        sh.notes.insert(key, n);
-                        applied += 1;
-                    }
-                    "resolve" | "reopen" => {
-                        let want_resolved = action == "resolve";
-                        let existing_note = sh.notes.get(&key).cloned();
-                        if !sh.threads.contains_key(&key) && existing_note.is_none() {
-                            skipped += 1;
-                            continue;
-                        }
-                        let tc = sh.threads.entry(key).or_insert_with(|| {
-                            let on = existing_note.as_ref().unwrap();
-                            sheetcore::notes::ThreadedComment {
-                                r,
-                                c,
-                                resolved: want_resolved,
-                                entries: vec![sheetcore::notes::ThreadEntry {
-                                    id: sheetcore::notes::new_ooxml_guid(),
-                                    author: if on.author.trim().is_empty() {
-                                        author.clone()
-                                    } else {
-                                        on.author.trim().to_string()
-                                    },
-                                    timestamp: ts.clone(),
-                                    text: on.text.clone(),
-                                }],
-                            }
-                        });
-                        tc.resolved = want_resolved;
-                        let n = sheetcore::notes::Note {
-                            r,
-                            c,
-                            text: tc.summary_text(),
-                            author: tc.root_author().to_string(),
-                        };
-                        sh.notes.insert(key, n);
-                        applied += 1;
-                    }
-                    "delete" => {
-                        let rm_n = sh.notes.remove(&key).is_some();
-                        let rm_t = sh.threads.remove(&key).is_some();
-                        if rm_n || rm_t {
-                            self.pinned_comments.remove(&(sheet_id, key));
-                            self.comment_card_offsets.remove(&(sheet_id, key));
-                            applied += 1;
-                        } else {
-                            skipped += 1;
-                        }
-                    }
-                    other => {
-                        errors.push(format!("{}: 不支持的 action '{other}'", cell_name(r, c)));
-                        skipped += 1;
-                    }
-                }
-            }
+        let (applied,skipped,errors,removed) = comment_plan::apply(self.wb.sheet_mut(si),parsed_ops,&default_author,&ts);
+        for key in removed {
+            self.pinned_comments.remove(&(sheet_id,key));
+            self.comment_card_offsets.remove(&(sheet_id,key));
         }
 
         let mut note_diffs = Vec::new();
@@ -1918,22 +1299,14 @@ impl SheetApp {
             return ("数据操作失败".into(), json!({"ok": false, "error": "未找到工作表"})).into();
         };
         let op = args.get("op").and_then(|v| v.as_str()).unwrap_or("");
-        let (r1, c1, mut r2, mut c2) = match args.get("range") {
+        let requested = match args.get("range") {
             Some(range) => match range.as_str().and_then(checked_ai_range) {
                 Some(rect) => rect,
                 None => return ("数据操作失败".into(), json!({"ok": false, "error": "range 格式无效"})).into(),
             },
             None => self.sel_rect(),
         };
-        if (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64 > 200_000 && op != "clear_contents" {
-            if let Some((_, _, ur2, uc2)) = self.wb.sheet(si).used_bounds() {
-                r2 = r2.min(ur2.max(r1));
-                c2 = c2.min(uc2.max(c1));
-            } else {
-                r2 = r1;
-                c2 = c1;
-            }
-        }
+        let (r1,c1,r2,c2) = confirmation::data_bounds(self.wb.sheet(si), requested, op);
         if op == "merge_same" && self.wb.sheet(si).merges.iter().any(|&(top, left, bottom, right)| {
             top <= r2 && bottom >= r1 && left <= c2 && right >= c1
                 && (top < r1 || left < c1 || bottom > r2 || right > c2)
@@ -1941,15 +1314,21 @@ impl SheetApp {
             return ("合并失败".into(), json!({"ok": false, "error": "现有合并单元格跨出指定区域"})).into();
         }
         let generation = self.doc_gen;
+        let sort_col = if matches!(op, "sort_asc" | "sort_desc") {
+            match ai_sort_key(args, c1, c2) {
+                Ok(col) => col,
+                Err(err) => return (err.clone(), json!({"ok":false,"error":err})).into(),
+            }
+        } else { c1 };
         let label = {
             let scoped = AiSelectionScope::enter(self, si, r1, c1, r2, c2);
             match op {
                 "sort_asc" => {
-                    scoped.app.sort_region((r1, c1, r2, c2), c1, true);
+                    scoped.app.sort_region((r1, c1, r2, c2), sort_col, true);
                     "升序排序"
                 }
                 "sort_desc" => {
-                    scoped.app.sort_region((r1, c1, r2, c2), c1, false);
+                    scoped.app.sort_region((r1, c1, r2, c2), sort_col, false);
                     "降序排序"
                 }
                 "highlight_duplicates" => {
@@ -2216,11 +1595,44 @@ impl SheetApp {
                                             .size(11.0)
                                             .color(pal.text_weak),
                                     );
-                                    ui_kit::text_input(
+                                    ui.horizontal(|ui| {
+                                        for (name, endpoint) in [
+                                            ("本机 Ollama", "http://127.0.0.1:11434/v1"),
+                                            ("本机 vLLM", "http://127.0.0.1:8000/v1"),
+                                        ] {
+                                            if ui_kit::secondary_button(ui, name).clicked() {
+                                                self.ai.draft_cfg.display_name = name.into();
+                                                self.ai.draft_cfg.provider_id = name.into();
+                                                self.ai.draft_cfg.base_url = endpoint.into();
+                                                self.ai.draft_cfg.api_key.clear();
+                                                self.ai.draft_cfg.trusted_lan_endpoint.clear();
+                                                self.ai.draft_cfg.model.clear();
+                                            }
+                                        }
+                                    });
+                                    if ui_kit::text_input(
                                         ui,
                                         &mut self.ai.draft_cfg.base_url,
                                         "https://deepseek.hollantex.net/v1",
-                                    );
+                                    ).changed() {
+                                        self.ai.draft_cfg.trusted_lan_endpoint.clear();
+                                        self.ai.draft_cfg.api_key.clear();
+                                    }
+                                    let draft_url = self.ai.draft_cfg.base_url.trim().to_owned();
+                                    let endpoint = parse_endpoint(&draft_url).ok();
+                                    if endpoint.as_ref().is_some_and(ParsedUrl::allows_lan_consent) {
+                                        let mut trusted = self.ai.draft_cfg.trusted_lan_endpoint == draft_url;
+                                        if ui.checkbox(&mut trusted, "允许向此内网地址发送表格数据并免填 Key")
+                                            .on_hover_text("HTTP 会在内网明文传送表格内容。授权仅适用于当前地址。DNS 名的所有解析地址都必须是私有 IP。")
+                                            .changed()
+                                        {
+                                            self.ai.draft_cfg.trusted_lan_endpoint =
+                                                if trusted { draft_url.clone() } else { String::new() };
+                                            if trusted && endpoint.as_ref().is_some_and(|ep| !ep.https) {
+                                                self.ai.draft_cfg.api_key.clear();
+                                            }
+                                        }
+                                    }
                                     ui.label(
                                         egui::RichText::new("模型 ID")
                                             .size(11.0)
@@ -2229,12 +1641,15 @@ impl SheetApp {
                                     ui_kit::text_input(
                                         ui,
                                         &mut self.ai.draft_cfg.model,
-                                        "deepseek-v4.1-flash",
+                                        "填写模型服务中已安装的模型 ID",
                                     );
                                     ui.checkbox(&mut self.ai.draft_cfg.native_tools, "原生工具调用")
                                         .on_hover_text(
                                             "仅支持文本对话的接口可关闭此项，使用文本工具协议。",
                                         );
+                                    ui.checkbox(&mut self.ai.draft_cfg.confirm_blank_writes,
+                                        "填入空白单元格前也确认")
+                                        .on_hover_text("覆盖、格式和结构变更始终显示确认预览。");
                                     ui.checkbox(
                                         &mut self.ai.draft_cfg.allow_unframed_text,
                                         "兼容缺少 SSE 结束空行的旧网关",
@@ -2250,7 +1665,10 @@ impl SheetApp {
                                         );
                                         if !self.ai.draft_cfg.has_api_key() {
                                             ui.label(
-                                                egui::RichText::new("（请填写个人密钥）")
+                                                    egui::RichText::new(if endpoint.as_ref().is_some_and(|ep|
+                                                        is_loopback_host(&ep.host) || (ep.allows_lan_consent()
+                                                            && self.ai.draft_cfg.trusted_lan_endpoint == draft_url))
+                                                    { "（可留空）" } else { "（请填写个人密钥）" })
                                                     .size(11.0)
                                                     .color(pal.text_weak),
                                             );
@@ -2289,6 +1707,10 @@ impl SheetApp {
                                         ui.spacing_mut().item_spacing.x = 8.0;
                                         if ui_kit::primary_button(ui, "保存").clicked() {
                                             let next = self.ai.draft_cfg.clone();
+                                            if let Err(error) = next.endpoint() {
+                                                self.ai.status_hint = error;
+                                                return;
+                                            }
                                             if self.ai.cfg.base_url.trim() != next.base_url.trim() {
                                                 self.ai.wire_history.clear();
                                                 self.ai.active_round = None;
@@ -2372,12 +1794,56 @@ impl SheetApp {
                                                 .wrap(),
                                             );
                                         });
+                                    if let Some(diff) = self.ai.pending_preview.as_ref() {
+                                        ui.small(format!(
+                                            "预览明细 · {} 条示例{}",
+                                            diff.cells.len(),
+                                            if diff.cells.len() >= 512 {
+                                                "（已达示例上限）"
+                                            } else {
+                                                ""
+                                            }
+                                        ));
+                                        egui::ScrollArea::both()
+                                            .id_salt("ai_diff_table")
+                                            .max_height(156.0)
+                                            .show_rows(ui, 20.0, diff.cells.len() + 1, |ui, rows| {
+                                                egui::Grid::new("ai_diff_rows")
+                                                    .striped(true)
+                                                    .show(ui, |ui| {
+                                                        for i in rows {
+                                                            if i == 0 {
+                                                                for h in ["位置", "原值 / 公式", "新值 / 公式"] {
+                                                                    ui.strong(h);
+                                                                }
+                                                            } else {
+                                                                let (r, c, old, new) = &diff.cells[i - 1];
+                                                                ui.label(if diff.rects.is_empty() {
+                                                                    "工作表".into()
+                                                                } else {
+                                                                    cell_name(*r, *c)
+                                                                });
+                                                                for value in [old, new] {
+                                                                    let abbreviated: String = value.chars().take(54).collect();
+                                                                    ui.label(if value.is_empty() {
+                                                                        "（空）"
+                                                                    } else {
+                                                                        &abbreviated
+                                                                    })
+                                                                    .on_hover_text(value);
+                                                                }
+                                                            }
+                                                            ui.end_row();
+                                                        }
+                                                    });
+                                            });
+                                    }
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 8.0;
                                         if ui_kit::primary_button(ui, "执行此操作").clicked() {
                                             tool_approval = Some(true);
                                         }
-                                        if self.ai.pending_preview.is_some()
+                                        if self.ai.pending_preview.as_ref().is_some_and(|p| !p.rects.is_empty())
                                             && ui_kit::secondary_button(ui, "定位预览")
                                                 .on_hover_text("在表格中高亮并定位到即将修改的单元格区域")
                                                 .clicked()

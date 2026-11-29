@@ -1,0 +1,1508 @@
+//! Dispatch of incoming collaboration events to workbook and UI state.
+
+use crate::*;
+
+impl SheetApp {
+    pub(crate) fn poll_net(&mut self) {
+        let mut raw_events = Vec::new();
+        if let Some(n) = self.net.as_ref() {
+            if n.hosting { n.enable_cell_shift_authority(); }
+            while let Ok(e) = n.events.try_recv() {
+                raw_events.push(e);
+            }
+        }
+        if raw_events.is_empty() {
+            self.poll_queued_paste();
+            return;
+        }
+        // 合并同一轮通道中连续的实时 Ops / Styles / ConfirmedStyles 分片，
+        // 使 10 万格粘贴/刷格式一次性落表并触发单次后台批量重算，根治 196×12ms 主线程重算风暴！
+        let mut events: Vec<net::NetEvent> = Vec::with_capacity(raw_events.len());
+        for ev in raw_events {
+            match (events.last_mut(), ev) {
+                (Some(net::NetEvent::Ops(prev)), net::NetEvent::Ops(more)) => {
+                    prev.extend(more);
+                }
+                (
+                    Some(net::NetEvent::Styles {
+                        site: s1,
+                        items: prev,
+                        snapshot: snap1,
+                    }),
+                    net::NetEvent::Styles {
+                        site: s2,
+                        items: more,
+                        snapshot: snap2,
+                    },
+                ) if *snap1 == snap2 && (*snap1 || *s1 == s2) => {
+                    prev.extend(more);
+                }
+                (
+                    Some(net::NetEvent::ConfirmedStyles(prev)),
+                    net::NetEvent::ConfirmedStyles(more),
+                ) => {
+                    prev.extend(more);
+                }
+                (_, other) => events.push(other),
+            }
+        }
+        for e in events {
+            match e {
+                net::NetEvent::CaptureCellShiftOverlay(reply) => {
+                    self.wb.calc_manual |= self.manual_calc;
+                    let _ = reply.send(sheetcore::cell_shift_patch::CellShiftOverlay::capture(&self.wb));
+                }
+                net::NetEvent::CellShiftOverlay { overlay, seq } => {
+                    self.shift_intro.overlay = Some((seq, overlay));
+                }
+                net::NetEvent::CheckCellShift { site, id: _, phase, patch, reply } => {
+                    let _ = reply.send(self.validate_room_shift_request(site, phase, patch));
+                }
+                net::NetEvent::CellShiftCommitted { site, id, phase, patch, first_ts, snapshot, seq } => {
+                    if snapshot {
+                        let local_author = self
+                            .net
+                            .as_ref()
+                            .is_some_and(|n| !n.hosting && n.site == site);
+                        if local_author && !patch.cells.is_empty() {
+                            let last_ts =
+                                first_ts.saturating_add(patch.cells.len() as u64 - 1);
+                            self.shift_intro
+                                .committed_shift_ts_ranges
+                                .push((first_ts, last_ts));
+                        }
+                        self.shift_intro.receipt = Some((id, phase, patch));
+                    } else {
+                        let pre_clock = self.peer.as_ref().map(|p| p.clock).unwrap_or(0);
+                        let old_seq = self.shift_intro.applied_seq;
+                        let patch_ref = patch.clone();
+                        if self.commit_room_cell_shift(site, id, phase, patch, first_ts) {
+                            self.on_live_cell_shift_committed(
+                                site,
+                                phase,
+                                &patch_ref,
+                                first_ts,
+                                seq,
+                                old_seq,
+                                pre_clock,
+                            );
+                            if let Some(net) = &self.net { net.ack_cell_shift(seq); }
+                        }
+                    }
+                }
+                net::NetEvent::CheckRoomTx { site, phase, patch, reply } => {
+                    let _ = reply.send(self.validate_room_tx_request(site, phase, patch));
+                }
+                net::NetEvent::CheckStructural { sheet, op, reply } => {
+                    let res = if self.deps_pending {
+                        Err("大型工作簿正在后台构建依赖图，请稍候再操作".into())
+                    } else {
+                        sheetcore::tx::WorkbookTx::preflight(
+                            &self.wb,
+                            &sheetcore::tx::TxIntent::from_structural(sheet, &op),
+                        )
+                        .map_err(|err| err.message().into())
+                    };
+                    let _ = reply.send(res);
+                }
+                net::NetEvent::RoomTxCommitted { site, id, phase, patch, snapshot, seq, first_ts } => {
+                    if snapshot {
+                        self.shift_intro.room_tx_receipt = Some((id, phase, patch));
+                    } else {
+                        let pre_clock = self.peer.as_ref().map(|p| p.clock).unwrap_or(0);
+                        let old_seq = self.shift_intro.applied_seq;
+                        let needs_ack = matches!(
+                            *patch,
+                            sheetcore::tx::RoomTxPatch::AxisPermute(_)
+                                | sheetcore::tx::RoomTxPatch::CellShift(_)
+                        );
+                        if self.commit_room_tx(site, id, phase, patch, seq, old_seq, pre_clock,first_ts)
+                            && needs_ack
+                        {
+                            if let Some(net) = &self.net {
+                                net.ack_room_tx(seq);
+                            }
+                        }
+                    }
+                }
+                net::NetEvent::Sort(plan, reply) => {
+                    if !reply.pending() { continue; }
+                    if let (Some(net), Some(target)) = (
+                        &self.net,
+                        crate::net_sort::SortTarget::capture(self.doc_uid, &self.wb, plan.sheet),
+                    ) {
+                        let sheet = self.wb.sheet(plan.sheet);
+                        net.check_sort(target, plan, sheet.search_snapshot(), self.wb.styles.clone(), reply);
+                    } else { let _ = reply.send(false); }
+                }
+                net::NetEvent::SortReady(target, batch, reply) => {
+                    // A disconnected session drops the reply channel. A stale worker
+                    // must never apply its sort to a later authoritative snapshot.
+                    let accepted = batch.is_some() && target.valid(self.doc_uid,&self.wb);
+                    if reply.send(accepted).is_ok() && accepted && let Some(batch) = batch {
+                        self.apply_remote_sort(&batch);
+                    }
+                }
+                net::NetEvent::LocalSortRepair(correction) => {
+                    correction.chunks(|sheet,first,items| { self.repair_rejected_sort(sheet,first,items); true });
+                }
+                net::NetEvent::SortRepairs { sheet, first_ts, items } => {
+                    self.repair_rejected_sort(sheet,first_ts,items);
+                }
+                net::NetEvent::SortRepairDone(first_ts) => {
+                    if let Some(net) = &self.net { net.finish_sort(first_ts); }
+                }
+                net::NetEvent::Sorted(batch) => self.apply_remote_sort(&batch),
+                net::NetEvent::ConfirmedStyles(items) => {
+                    self.confirm_own_styles(items.iter().map(|(sh,r,c,s)| (*sh,*r,*c,s)));
+                }
+                net::NetEvent::CommittedSortStyles(batch) => {
+                    self.confirm_own_styles(batch.styles.iter().map(|(r,c,s)| (batch.plan.sheet,*r,*c,s)));
+                }
+                crate::net::NetEvent::LockOk { site, name, sheet, row, col } => {
+                    let my_site = self.net.as_ref().map(|n| n.site).unwrap_or(0);
+                    if site == my_site {
+                        let lock_probe =
+                            std::env::var("SC_LOCK").is_ok() || std::env::var("SC_LOCK_TRY").is_ok();
+                        let still_editing_target = self.pending_edit.is_some()
+                            || self.dv_alert.is_some()
+                            || lock_probe
+                            || (self.editing.is_some()
+                                && self.edit_sheet == Some(sheet)
+                                && self.edit_sel == Some((row, col)));
+                        if !still_editing_target {
+                            // 用户已在网络往返期间敲回车切走：立即退还迟到的租约，绝不残留锁定阻塞他人或下一格！
+                            if let Some(net) = self.net.as_ref() {
+                                net.release_lock(sheet, row, col);
+                            }
+                            self.locks.release(sheet, row, col, site);
+                            continue;
+                        }
+                        let _ = self.locks.release_all_except(site, (sheet, row, col));
+                        self.locks
+                            .request(sheet, row, col, site, &name, self.lock_now());
+                        self.my_lock = Some((sheet, row, col));
+                        if lock_probe {
+                            eprintln!("[lock] granted site={site} cell=({row},{col})");
+                            self.probe_done = true;
+                        }
+                        self.lock_renew = std::time::Instant::now();
+                        if let Some(initial) = self.pending_edit.take() {
+                            let (r, c) = (row, col);
+                            let buf = if initial.is_empty() {
+                                match self.wb.sheet(sheet).get(r, c) {
+                                    Some(cell) => cell
+                                        .formula
+                                        .as_deref()
+                                        .map(|f| f.to_string())
+                                        .unwrap_or_else(|| cell.value.display()),
+                                    None => String::new(),
+                                }
+                            } else {
+                                initial
+                            };
+                            let caret = buf.chars().count();
+                            self.editing = Some(EditState {
+                                buf,
+                                spot: self.pending_spot,
+                                complete_idx: 0,
+                                alt_frame: u64::MAX,
+                                caret,
+                                caret_override: Some(caret),
+                                focus_requested: true,
+                                ..Default::default()
+                            });
+                            self.status = format!("正在编辑 {}", cell_name(r, c));
+                        }
+                    } else {
+                        let _ = self.locks.release_all_except(site, (sheet, row, col));
+                        self.locks
+                            .request(sheet, row, col, site, &name, self.lock_now());
+                        self.status = format!("{} 开始编辑 {}", name, cell_name(row, col));
+                    }
+                }
+                crate::net::NetEvent::StructuralHistory(items) => {
+                    // 先存着：文件还在后台读/重算，这会儿改会被随后的整份替换冲掉
+                    if let Some(net) = &self.net {
+                        net.note_structure(items.len());
+                        self.shift_intro.sync_struct_rev(net.structure_seen());
+                    }
+                    // 全量重连到同一房间时，把重连暂存的未确认断线操作（单元格/样式/合并/粘贴）按断线期间新增的结构改动平移/过滤
+                    if self.in_snapshot && !self.snapshot_is_delta {
+                        self.shift_rejoin_outboxes_from_history(&items);
+                    }
+                    self.struct_history.extend(items);
+                }
+                crate::net::NetEvent::StructureRevision(revision) => {
+                    if let Some(net) = &self.net { net.set_structure_revision(revision); }
+                    self.shift_intro.sync_struct_rev(revision);
+                }
+                crate::net::NetEvent::StructuralRejected(reason) => {
+                    self.ai_structural_reply(None, Some(&reason));
+                    self.reject_queued_paste(&reason);
+                    if let Some(net) = &self.net { net.finish_structure(); }
+                    self.status = reason;
+                }
+                crate::net::NetEvent::Structural { site, sheet, op } => {
+                    if let Some(net) = &self.net {
+                        net.note_structure(1);
+                        self.shift_intro.sync_struct_rev(net.structure_seen());
+                        if !net.hosting && net.site == site {
+                            net.finish_structure();
+                            if sheet < self.wb.sheets.len() {
+                                let before = self.undo.checkpoint();
+                                self.apply_local_structural(sheet, op.clone());
+                                let ids = self.undo.ids_since(before);
+                                self.ai_structural_reply(Some((sheet, &op, ids.last().copied())), None);
+                                self.struct_history.push((sheet, op));
+                                self.retire_struct_history();
+                            } else {
+                                self.ai_structural_reply(None, Some("目标工作表已关闭"));
+                            }
+                            continue;
+                        }
+                    }
+                    if sheet < self.wb.sheets.len() {
+                        let updates = self.structural_updates(sheet, &op);
+                        let label = op.label();
+                        sheetcore::structural::apply_structural_wb(&mut self.wb, sheet, &op);
+                        self.shift_collab_coordinates(sheet, &op);
+                        self.struct_history.push((sheet, op.clone()));
+                        self.retire_struct_history();
+                        // 远端插删行/列已改变全表坐标基准，清空本地撤销栈避免旧坐标回放写错行/列
+                        self.undo.clear();
+                        self.tasks.last_edit = Some(std::time::Instant::now());
+                        self.wb.dirty = true;
+                        self.doc_gen = self.doc_gen.wrapping_add(1);
+                        if !self.sync_coord_epoch_side_effects() {
+                            self.cf_stats_gen = u64::MAX;
+                            self.invalid_gen = u64::MAX;
+                            self.cf_cache = None;
+                            self.cf_inputs.grid.invalidate_viewport();
+                        }
+                        self.recalc_after_structural(updates);
+                        self.audit_note_structural(Some(site), sheet, &op, None);
+                        self.record_remote_note_revision(site, "远端结构改动", sheet, label.clone());
+                        let who = self.peer_display_name(site);
+                        self.status = if site != 0 {
+                            format!("{who}：{label}")
+                        } else {
+                            format!("收到远端改动：{label}")
+                        };
+                    }
+                }
+                crate::net::NetEvent::Styles { site, items, snapshot } => {
+                    let hosting = self.net.as_ref().is_some_and(|n| n.hosting);
+                    let mut applied_count = 0usize;
+                    let mut first_sheet: Option<usize> = None;
+                    let mut revert_by_sheet: std::collections::BTreeMap<
+                        usize,
+                        Vec<(u32, u32, sheetcore::style::CellStyle)>,
+                    > = std::collections::BTreeMap::new();
+                    let mut intern_cache: std::collections::HashMap<
+                        u64,
+                        Vec<(sheetcore::style::CellStyle, u16)>,
+                    > = std::collections::HashMap::new();
+                    for (sheet, row, col, mut st) in items {
+                        if sheet >= self.wb.sheets.len() {
+                            continue;
+                        }
+                        if hosting && !snapshot {
+                            if let Some(p) = self.wb.sheets[sheet]
+                                .protection
+                                .as_ref()
+                                .filter(|p| p.sheet)
+                            {
+                                let cur_id = self.wb.sheets[sheet].style_of(row, col);
+                                let cur_st = self.wb.styles.get(cur_id).clone();
+                                if !p.can(sheetcore::protection::ProtOp::FormatCells) {
+                                    revert_by_sheet
+                                        .entry(sheet)
+                                        .or_default()
+                                        .push((row, col, cur_st));
+                                    continue;
+                                }
+                                // 即使允许设置单元格格式，也不允许访客篡改锁定/隐藏公式标志以绕过工作表保护
+                                if st.locked != cur_st.locked || st.hidden != cur_st.hidden {
+                                    st.locked = cur_st.locked;
+                                    st.hidden = cur_st.hidden;
+                                    revert_by_sheet
+                                        .entry(sheet)
+                                        .or_default()
+                                        .push((row, col, st.clone()));
+                                }
+                            }
+                        }
+                        let h = sheetcore::sync::cell_style_hash(&st);
+                        let bucket = intern_cache.entry(h).or_default();
+                        let id = if let Some(&(_, id)) = bucket.iter().find(|(s, _)| s == &st) {
+                            id
+                        } else {
+                            let id = self.wb.styles.intern(st.clone());
+                            bucket.push((st, id));
+                            id
+                        };
+                        self.wb.sheet_mut(sheet).set_style(row, col, id);
+                        if first_sheet.is_none() {
+                            first_sheet = Some(sheet);
+                        }
+                        applied_count += 1;
+                    }
+                    if !revert_by_sheet.is_empty() {
+                        if let Some(net) = self.net.as_ref() {
+                            for (sheet, rev) in revert_by_sheet {
+                                net.broadcast_style(sheet, rev);
+                            }
+                        }
+                    }
+                    if !snapshot && applied_count > 0 {
+                        self.tasks.last_edit = Some(std::time::Instant::now());
+                        self.wb.dirty = true;
+                        if let Some(sh) = first_sheet {
+                            let summary = format!("格式变更（{applied_count} 格）");
+                            self.audit_note_remote_bulk(site, sh, "格式变更", summary.clone());
+                            self.record_remote_note_revision(
+                                site,
+                                "远端格式变更",
+                                sh,
+                                summary,
+                            );
+                        }
+                    }
+                    if snapshot || applied_count > 0 {
+                        self.doc_gen = self.doc_gen.wrapping_add(1);
+                    }
+                }
+                crate::net::NetEvent::AxisStyles {
+                    site,
+                    sheet,
+                    patch,
+                    snapshot,
+                } => {
+                    if sheet < self.wb.sheets.len() {
+                        let hosting = self.net.as_ref().is_some_and(|n| n.hosting);
+                        let prot = if hosting && !snapshot {
+                            self.wb.sheets[sheet]
+                                .protection
+                                .as_ref()
+                                .filter(|p| p.sheet)
+                                .cloned()
+                        } else {
+                            None
+                        };
+                        let allow_rows = prot
+                            .as_ref()
+                            .is_none_or(|p| p.can(sheetcore::protection::ProtOp::FormatRows));
+                        let allow_cols = prot
+                            .as_ref()
+                            .is_none_or(|p| p.can(sheetcore::protection::ProtOp::FormatColumns));
+                        let mut revert_patch = sheetcore::sync::AxisStylePatch::default();
+                        let mut intersections = protected_axis::ProtectedRowIntersections::default();
+                        if prot.is_some() && allow_rows && !patch.rows.is_empty() {
+                            let sh = self.wb.sheet(sheet);
+                            let rows = patch.rows.iter().map(|(row, style)| {
+                                let old = self.wb.styles.get(sh.row_styles.get(row).copied().unwrap_or(0));
+                                (*row, protected_axis::has_sanitized_default(old, style.as_ref(), self.wb.styles.get(0)),
+                                    style.as_ref().map_or(0, |st| st.font.len() + st.format.len()))
+                            });
+                            if protected_axis::exceeds_budget(&self.wb, sheet, rows) {
+                                for (row, _) in patch.rows {
+                                    let style = sh.row_styles.get(&row).map(|&id| self.wb.styles.get(id).clone());
+                                    revert_patch.rows.push((row, style));
+                                }
+                                for (col, _) in patch.cols {
+                                    let style = sh.col_styles.get(&col).map(|&id| self.wb.styles.get(id).clone());
+                                    revert_patch.cols.push((col, style));
+                                }
+                                if let Some(net) = &self.net {
+                                    net.broadcast_protected_axis_corrections(sheet, revert_patch, std::iter::empty(), Some(site));
+                                }
+                                self.status = protected_axis::LIMIT_MESSAGE.into();
+                                continue;
+                            }
+                        }
+                        let mut applied = 0usize;
+                        for (r, st_opt) in patch.rows {
+                            if !allow_rows {
+                                let cur = self.wb.sheets[sheet].row_styles.get(&r).copied().unwrap_or(0);
+                                let auth = (cur != 0).then(|| self.wb.styles.get(cur).clone());
+                                revert_patch.rows.push((r, auth));
+                                continue;
+                            }
+                            let old_row_sid =
+                                self.wb.sheets[sheet].row_styles.get(&r).copied().unwrap_or(0);
+                            let sanitized_opt = if prot.is_some() {
+                                let cur_st = self.wb.styles.get(old_row_sid).clone();
+                                match st_opt {
+                                    Some(mut st) => {
+                                        if st.locked != cur_st.locked || st.hidden != cur_st.hidden {
+                                            st.locked = cur_st.locked;
+                                            st.hidden = cur_st.hidden;
+                                            revert_patch.rows.push((r, Some(st.clone())));
+                                        }
+                                        Some(st)
+                                    }
+                                    None => {
+                                        let def_st = sheetcore::style::CellStyle::default();
+                                        if def_st.locked != cur_st.locked
+                                            || def_st.hidden != cur_st.hidden
+                                        {
+                                            let mut fixed = def_st;
+                                            fixed.locked = cur_st.locked;
+                                            fixed.hidden = cur_st.hidden;
+                                            revert_patch.rows.push((r, Some(fixed.clone())));
+                                            Some(fixed)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                }
+                            } else {
+                                st_opt
+                            };
+                            let id = match sanitized_opt {
+                                Some(st) => self.wb.styles.intern(st),
+                                None => 0,
+                            };
+                            self.wb.sheet_mut(sheet).set_row_style(r, id);
+                            if prot.is_some() {
+                                intersections.preserve(&mut self.wb, sheet, r, old_row_sid, id);
+                            }
+                            applied += 1;
+                        }
+                        for (c, st_opt) in patch.cols {
+                            if !allow_cols {
+                                let cur = self.wb.sheets[sheet].col_styles.get(&c).copied().unwrap_or(0);
+                                let auth = (cur != 0).then(|| self.wb.styles.get(cur).clone());
+                                revert_patch.cols.push((c, auth));
+                                continue;
+                            }
+                            let sanitized_opt = if prot.is_some() {
+                                let cur = self.wb.sheets[sheet].col_styles.get(&c).copied().unwrap_or(0);
+                                let cur_st = self.wb.styles.get(cur).clone();
+                                match st_opt {
+                                    Some(mut st) => {
+                                        if st.locked != cur_st.locked || st.hidden != cur_st.hidden {
+                                            st.locked = cur_st.locked;
+                                            st.hidden = cur_st.hidden;
+                                            revert_patch.cols.push((c, Some(st.clone())));
+                                        }
+                                        Some(st)
+                                    }
+                                    None => {
+                                        let def_st = sheetcore::style::CellStyle::default();
+                                        if def_st.locked != cur_st.locked
+                                            || def_st.hidden != cur_st.hidden
+                                        {
+                                            let mut fixed = def_st;
+                                            fixed.locked = cur_st.locked;
+                                            fixed.hidden = cur_st.hidden;
+                                            revert_patch.cols.push((c, Some(fixed.clone())));
+                                            Some(fixed)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                }
+                            } else {
+                                st_opt
+                            };
+                            let id = match sanitized_opt {
+                                Some(st) => self.wb.styles.intern(st),
+                                None => 0,
+                            };
+                            self.wb.sheet_mut(sheet).set_col_style(c, id);
+                            applied += 1;
+                        }
+                        if let Some(net) = self.net.as_ref().filter(|_| prot.is_some()) {
+                            net.broadcast_protected_axis_corrections(
+                                sheet, revert_patch, intersections.into_wire_styles(&self.wb.styles), None,
+                            );
+                        }
+                        if !snapshot && applied > 0 {
+                            self.tasks.last_edit = Some(std::time::Instant::now());
+                            self.wb.dirty = true;
+                            let summary = format!("整行/整列格式变更（{applied} 项）");
+                            self.audit_note_remote_bulk(site, sheet, "格式变更", summary.clone());
+                            self.record_remote_note_revision(
+                                site,
+                                "远端格式变更",
+                                sheet,
+                                summary,
+                            );
+                        }
+                        if snapshot || applied > 0 {
+                            self.doc_gen = self.doc_gen.wrapping_add(1);
+                        }
+                    }
+                }
+                crate::net::NetEvent::Merge { site, sheet, rect, on } => {
+                    if sheet < self.wb.sheets.len() {
+                        let hosting = self.net.as_ref().is_some_and(|n| n.hosting);
+                        let blocked = hosting
+                            && self.wb.sheets[sheet]
+                                .protection
+                                .as_ref()
+                                .is_some_and(|p| {
+                                    p.sheet
+                                        && (!p.can(sheetcore::protection::ProtOp::FormatCells)
+                                            || Self::rect_has_protected_locked_cell(
+                                                &self.wb,
+                                                &self.wb.sheets[sheet],
+                                                rect,
+                                            ))
+                                });
+                        if blocked {
+                            if let Some(net) = self.net.as_ref() {
+                                let cur_merged = self.wb.sheets[sheet].merges.contains(&rect);
+                                if cur_merged != on {
+                                    net.broadcast_merge(sheet, rect, cur_merged);
+                                }
+                            }
+                        } else {
+                            let sh = self.wb.sheet_mut(sheet);
+                            if on {
+                                sh.merge_range(rect.0, rect.1, rect.2, rect.3);
+                            } else {
+                                sh.unmerge_range(rect.0, rect.1, rect.2, rect.3);
+                            }
+                            self.tasks.last_edit = Some(std::time::Instant::now());
+                            self.wb.dirty = true;
+                            self.audit_note_merge(Some(site), sheet, rect);
+                            let note = format!(
+                                "{} {}:{}{}",
+                                if on { "合并" } else { "取消合并" },
+                                cell_name(rect.0, rect.1),
+                                sheetcore::model::col_label(rect.3),
+                                rect.2 + 1
+                            );
+                            self.record_remote_note_revision(site, "远端合并变更", sheet, note);
+                            self.doc_gen = self.doc_gen.wrapping_add(1);
+                        }
+                    }
+                }
+                crate::net::NetEvent::LockDeny { holder, holder_name, sheet, row, col } => {
+                    if holder != 0 {
+                        let _ = self.locks.release_all_except(holder, (sheet, row, col));
+                        self.locks
+                            .request(sheet, row, col, holder, &holder_name, self.lock_now());
+                    }
+                    self.pending_edit = None;
+                    if self.requested_lock == Some((sheet, row, col)) {
+                        self.requested_lock = None;
+                    }
+                    if self.editing.is_some()
+                        && self.edit_sheet == Some(sheet)
+                        && self.edit_sel == Some((row, col))
+                    {
+                        self.editing = None;
+                    }
+                    if std::env::var("SC_LOCK").is_ok() || std::env::var("SC_LOCK_TRY").is_ok() {
+                        eprintln!("[lock] denied by {holder_name} cell=({row},{col})");
+                        if std::env::var("SC_LOCK_RETRY").is_err() {
+                            self.probe_done = true;
+                        } else {
+                            self.probe_at = std::time::Instant::now()
+                                - std::time::Duration::from_secs(2);
+                        }
+                    }
+                    self.status = format!(
+                        "{} 正在编辑 {}，同一格只能一个人改",
+                        holder_name,
+                        cell_name(row, col)
+                    );
+                }
+                crate::net::NetEvent::WriteRejected {
+                    holder,
+                    holder_name,
+                    sheet,
+                    row,
+                    col,
+                    revert_ops,
+                    revert_styles,
+                    revert_axis_styles,
+                    revert_merge,
+                } => {
+                    if holder != 0 {
+                        let _ = self.locks.release_all_except(holder, (sheet, row, col));
+                        self.locks
+                            .request(sheet, row, col, holder, &holder_name, self.lock_now());
+                    }
+                    // The legacy style repair carries the base CellStyle only. A stale
+                    // coordinate write may need the host's explicit/inherited style,
+                    // theme, pattern or quote prefix as well.
+                    let refresh_shift_styles = (holder == 0 && !revert_styles.is_empty())
+                        || ((revert_axis_styles.is_some() || holder_name == protected_axis::LIMIT_MESSAGE)
+                            && self.net.as_ref().is_some_and(|n| !n.hosting)
+                            && self.wb.sheets.get(sheet).is_some_and(|s| s.protection.as_ref().is_some_and(|p| p.sheet)));
+                    if sheet < self.wb.sheets.len() {
+                        let mut seeds = Vec::new();
+                        for (r, c, auth_op) in revert_ops {
+                            if let Some(peer) = self.peer.as_mut() {
+                                peer.force_cell(sheet, r, c, auth_op);
+                            }
+                            seeds.push((sheet, r, c));
+                        }
+                        if !seeds.is_empty() {
+                            if let Some(peer) = self.peer.as_ref() {
+                                peer.apply_list_to_workbook(&mut self.wb, &seeds);
+                            }
+                            for k in &seeds {
+                                self.update_dependency(*k);
+                            }
+                            sheetcore::formula::recalc_dirty(&mut self.wb, &self.deps, &seeds);
+                        }
+                        for (r, c, auth_style) in revert_styles {
+                            let sid = match auth_style {
+                                Some(st) => self.wb.styles.intern(st),
+                                None => 0,
+                            };
+                            self.wb.sheet_mut(sheet).set_style(r, c, sid);
+                        }
+                        if let Some(axis_patch) = revert_axis_styles {
+                            for (r, auth_style) in axis_patch.rows {
+                                let sid = match auth_style {
+                                    Some(st) => self.wb.styles.intern(st),
+                                    None => 0,
+                                };
+                                self.wb.sheet_mut(sheet).set_row_style(r, sid);
+                            }
+                            for (c, auth_style) in axis_patch.cols {
+                                let sid = match auth_style {
+                                    Some(st) => self.wb.styles.intern(st),
+                                    None => 0,
+                                };
+                                self.wb.sheet_mut(sheet).set_col_style(c, sid);
+                            }
+                        }
+                        if let Some((r1, c1, r2, c2, on)) = revert_merge {
+                            let sh = self.wb.sheet_mut(sheet);
+                            if on {
+                                sh.merge_range(r1, c1, r2, c2);
+                            } else {
+                                sh.unmerge_range(r1, c1, r2, c2);
+                            }
+                        }
+                        self.doc_gen = self.doc_gen.wrapping_add(1);
+                    }
+                    if refresh_shift_styles && let Some(net) = &self.net {
+                        net.request_snapshot_resync();
+                    }
+                    self.status = if holder == 0 && holder_name == protected_axis::LIMIT_MESSAGE {
+                        holder_name
+                    } else if holder == 0 {
+                        format!("工作表坐标已变更，对 {} 旧位置的修改已撤回", cell_name(row, col))
+                    } else {
+                        format!("{holder_name} 正在编辑 {}，冲突修改已被宿主驳回并回滚", cell_name(row, col))
+                    };
+                }
+                crate::net::NetEvent::LockRelease { site, sheet, row, col } => {
+                    self.locks.release(sheet, row, col, site);
+                    let my_site = self.net.as_ref().map(|n| n.site).unwrap_or(0);
+                    if site == my_site {
+                        self.my_lock = None;
+                    }
+                }
+                net::NetEvent::Connected => {
+                    eprintln!("[net] connected");
+                    self.room_lost = false;
+                    self.status = "已连接".into();
+                }
+                net::NetEvent::Welcome { peers, delta_sync, clock } => {
+                    // Changing sites clears the old history. Keep it until the host and room are verified.
+                    if let Some(peer) = self.peer.as_ref() {
+                        self.undo.set_site(peer.site);
+                    }
+                    if self
+                        .pending_home_join_doc
+                        .is_some_and(|(uid, _, _)| uid == self.doc_uid)
+                    {
+                        self.pending_home_join_doc = None;
+                        self.has_open_workbook = true;
+                        self.show_start = false;
+                        self.members_open = false;
+                    }
+                    self.members_join_error = None;
+                    let was_in_snapshot = self.in_snapshot;
+                    let prev_coord = self.current_outbox_coord();
+                    let new_room = self
+                        .net
+                        .as_ref()
+                        .map(|n| n.connected_room_id())
+                        .unwrap_or_default();
+                    // 握手完成前发出去的光标会被丢掉；清一下，下一帧重发。
+                    self.last_cursor = None;
+                    self.locks = sheetcore::sync::LockTable::default();
+                    self.remote.clear();
+                    self.my_lock = None;
+                    self.requested_lock = None;
+                    self.pending_edit = None;
+                    self.room_lost = false;
+                    self.joined_doc = false;
+                    self.in_snapshot = true;
+                    self.snapshot_is_delta = delta_sync;
+                    self.collab_ui_cache = None;
+                    // 重连：必须在重置 shift_intro.applied_seq 和 structure_seen 之前按旧坐标纪元暂存未确认编辑，
+                    // 快照落定后再按统一坐标纪元校验并决定补发或取消。
+                    if !was_in_snapshot {
+                        self.stash_own_ops_for_rejoin_at(prev_coord.clone());
+                    }
+                    let same_room = !new_room.is_empty() && prev_coord.room_id == new_room;
+                    let wb_matched_epoch = self.wb_epoch == self.history_last_epoch;
+                    self.shift_intro.begin_welcome(new_room);
+                    if !delta_sync {
+                        self.struct_history.clear();
+                        self.history_planted = 0;
+                        self.history_last_epoch = self.wb_epoch;
+                        if !was_in_snapshot && same_room && wb_matched_epoch {
+                            self.shift_intro.baseline_struct_rev = prev_coord.epoch.struct_rev;
+                        }
+                    }
+                    if let Some(net) = &self.net {
+                        net.finish_unconfirmed_axis_structure();
+                        net.reset_coord_epoch();
+                        for ts in net.discard_pending_sorts() { self.undo.reject_sort(ts); }
+                    }
+                    if !delta_sync {
+                        for sh in &mut self.wb.sheets {
+                            sh.clear();
+                        }
+                    }
+                    if let Some(peer) = self.peer.as_mut() {
+                        peer.cells.clear();
+                        peer.clock = peer.clock.max(clock);
+                    }
+                    let me = self.peer.as_ref().map(|p| p.site).unwrap_or(0);
+                    self.peers_list = peers
+                        .into_iter()
+                        .filter(|(s, _, _)| *s != me)
+                        .collect();
+                    let my_name = self.my_name.clone();
+                    self.peers_list.push((me, my_name.clone(), (me % 7) as u8));
+                    if let Ok(kp) = self.ensure_audit_keypair() {
+                        if let Some(net) = self.net.as_ref() {
+                            net.announce_audit_identity(&my_name, &kp);
+                        }
+                        self.audit_state.peer_identities.insert(
+                            me,
+                            audit_store::current_author(&my_name, &kp),
+                        );
+                    }
+                    self.status = format!("已加入，在线 {} 人", self.peers_list.len());
+                }
+                net::NetEvent::SnapshotDone => {
+                    let shared_cells_only = self.only_shared_cell_edits();
+                    self.in_snapshot = false;
+                    self.joined_doc = true;
+                    self.deps_pending = false;
+                    let pending_overlay = self.shift_intro.overlay.take();
+                    let has_full_overlay = pending_overlay
+                        .as_ref()
+                        .is_some_and(|(_, ov)| ov.is_full_state());
+                    // 权威快照落定单一边界：
+                    // 1) 若收到旧版 host 的空 overlay 或 format_version==0 部分 overlay，先在旧基线上
+                    //    以 structure-only 重放未套用的 StructuralHistory，再装入当前单元格和部分 overlay，
+                    //    避免 clear_orphan_spill_tails 伤及新单元格，并保留旧版 overlay 未覆盖的表格/布局偏移。
+                    // 2) 若收到新版 format_version>=1 权威 TxOverlay（已完整覆盖全部 16 类 CoordParticipant），
+                    //    直接装入当前单元格与完整 overlay，并将 StructuralHistory 整体退休，避免 sync_history 二次偏移。
+                    if !self.snapshot_is_delta && !has_full_overlay && !self.struct_history.is_empty() {
+                        if self.wb_epoch != self.history_last_epoch {
+                            self.history_planted = 0;
+                            self.history_last_epoch = self.wb_epoch;
+                        }
+                        let baseline_skip = self
+                            .shift_intro
+                            .baseline_struct_rev
+                            .min(self.struct_history.len());
+                        let start = self.history_planted.max(baseline_skip);
+                        if start < self.struct_history.len() {
+                            let items: Vec<(usize, sheetcore::structural::Structural)> =
+                                self.struct_history[start..].to_vec();
+                            for (sheet, op) in items.iter() {
+                                if *sheet < self.wb.sheets.len() {
+                                    self.wb
+                                        .sheet_mut(*sheet)
+                                        .apply_structural_structure_only(op);
+                                }
+                            }
+                        }
+                    }
+                    if !self.snapshot_is_delta {
+                        if let Some(snap) = self.net.as_ref().and_then(|n| n.take_prepared_snapshot()) {
+                            snap.install(&mut self.wb, self.peer.as_mut());
+                        } else if let Some(peer) = self.peer.as_ref() {
+                            peer.apply_all_to_workbook(&mut self.wb);
+                        }
+                    }
+                    let mut overlay_needs_full_recalc = false;
+                    let mut overlay_applied = false;
+                    let adopt_host_sheets = !self.snapshot_is_delta && self.wb.path.is_none();
+                    let was_clean_remote_book =
+                        adopt_host_sheets && !self.wb.dirty && self.rejoin_outbox.is_none();
+                    if let Some((seq, overlay)) = pending_overlay {
+                        let names_before = self.wb.names.clone();
+                        let tables_before: Vec<_> = self
+                            .wb
+                            .sheets
+                            .iter()
+                            .map(|s| (s.tables.clone(), s.arrays.clone(), s.spilled.clone()))
+                            .collect();
+                        let applied = if adopt_host_sheets {
+                            overlay.apply_to_adopting_sheets(&mut self.wb)
+                        } else {
+                            overlay.apply_to(&mut self.wb)
+                        };
+                        if applied {
+                            overlay_applied = true;
+                            self.manual_calc = self.wb.calc_manual;
+                            let skipped_pics = overlay.skipped_pictures();
+                            if adopt_host_sheets && skipped_pics > 0 {
+                                self.set_notice(NoticeBanner {
+                                    level: NoticeLevel::Warn,
+                                    title: "部分图片未随本次共享同步".into(),
+                                    detail: format!(
+                                        "有 {skipped_pics} 张图片因超出单图 8 MB / 总计 24 MB 同步上限或原图不可读而跳过；当前另存副本将不包含这些图片。"
+                                    ),
+                                    actions: Vec::new(),
+                                    tag: Some("collab_skipped_pictures"),
+                                    target_doc_uid: Some(self.doc_uid),
+                                });
+                            }
+                            if adopt_host_sheets {
+                                let target_idx = if self.sheet_idx < self.wb.sheets.len()
+                                    && !self.wb.sheets[self.sheet_idx].hidden
+                                {
+                                    self.sheet_idx
+                                } else {
+                                    self.wb
+                                        .sheets
+                                        .iter()
+                                        .position(|s| !s.hidden)
+                                        .unwrap_or(0)
+                                };
+                                self.sheet_views.clear();
+                                self.load_sheet_view(target_idx);
+                                if was_clean_remote_book {
+                                    self.wb.dirty = false;
+                                }
+                            }
+                            overlay_needs_full_recalc = self.wb.names != names_before
+                                || self.wb.sheets.len() != tables_before.len()
+                                || self.wb.sheets.iter().zip(&tables_before).any(
+                                    |(s, (tables, arrays, spilled))| {
+                                        s.tables != *tables
+                                            || s.arrays != *arrays
+                                            || s.spilled != *spilled
+                                    },
+                                );
+                            self.shift_intro.applied_seq = seq;
+                            if let Some(net) = &self.net {
+                                net.set_shift_seq(seq);
+                                net.ack_cell_shift(seq);
+                            }
+                        } else {
+                            eprintln!(
+                                "[net] CellShiftOverlay apply failed (adopt_sheets={adopt_host_sheets}, local_sheets={}), requesting resync",
+                                self.wb.sheets.len()
+                            );
+                            self.retire_struct_history();
+                            self.shift_intro.baseline_struct_rev = 0;
+                            self.resync_room_cell_shift();
+                            continue;
+                        }
+                    }
+                    self.retire_struct_history();
+                    self.shift_intro.baseline_struct_rev = 0;
+                    if !self.sync_coord_epoch_side_effects() && overlay_applied {
+                        self.invalidate_render_and_layout_caches();
+                        self.clear_transient_pivot_popups();
+                    }
+                    if self.snapshot_is_delta {
+                        let delta_keys: Vec<(usize, u32, u32)> = self
+                            .peer
+                            .as_ref()
+                            .map(|p| p.cells.keys().copied().collect())
+                            .unwrap_or_default();
+                        if !delta_keys.is_empty() {
+                            if let Some(peer) = self.peer.as_ref() {
+                                peer.apply_list_to_workbook(&mut self.wb, &delta_keys);
+                            }
+                            if overlay_needs_full_recalc {
+                                self.wb.calc_manual |= self.manual_calc;
+                                self.recalc_all_and_deps_adaptive();
+                            } else {
+                                self.fast_recalc_cells(&delta_keys);
+                            }
+                            self.wb.dirty = true;
+                        } else if overlay_needs_full_recalc {
+                            self.wb.calc_manual |= self.manual_calc;
+                            self.recalc_all_and_deps_adaptive();
+                        } else {
+                            self.ensure_deps_ready_or_bg();
+                        }
+                        self.doc_gen = self.doc_gen.wrapping_add(1);
+                    } else {
+                        self.doc_gen = self.doc_gen.wrapping_add(1);
+                        let total_cells: usize = self.wb.sheets.iter().map(|s| s.len()).sum();
+                        let total_formulas: usize = self
+                            .wb
+                            .sheets
+                            .iter()
+                            .map(|s| s.formula_count())
+                            .sum();
+                        if total_formulas == 0 {
+                            self.deps = sheetcore::formula::deps::Deps::empty().into();
+                            self.deps_built = true;
+                            self.bg_deps_rx = None;
+                        } else if self.manual_calc || self.wb.calc_manual {
+                            // 宿主处于手动计算模式：保留快照中宿主已缓存的公式结果，严禁入房私自重算导致房主与访客金额不一致
+                            if total_cells <= 1_200 && total_formulas <= 600 {
+                                self.deps = sheetcore::formula::deps::Deps::build(&self.wb).into();
+                                self.deps_built = true;
+                                self.bg_deps_rx = None;
+                            } else {
+                                self.deps_built = false;
+                                self.ensure_deps_ready_or_bg();
+                            }
+                        } else if total_cells <= 1_200 && total_formulas <= 600 {
+                            sheetcore::formula::recalc_all(&mut self.wb);
+                            self.deps = sheetcore::formula::deps::Deps::build_after_recalc(&self.wb).into();
+                            self.deps_built = true;
+                            self.bg_deps_rx = None;
+                        } else {
+                            self.deps_built = false;
+                            self.ensure_deps_ready_or_bg();
+                        }
+                    }
+                    if let Some((id, phase, patch)) = self.shift_intro.receipt.take() {
+                        if let Some(net) = &self.net {
+                            net.finish_structure();
+                        }
+                        self.finish_room_shift_history(id, phase, patch);
+                    }
+                    if let Some((id, phase, patch)) = self.shift_intro.room_tx_receipt.take() {
+                        if let Some(net) = &self.net {
+                            net.finish_structure();
+                        }
+                        self.finish_room_tx_history(
+                            id,
+                            phase,
+                            std::sync::Arc::new(patch.to_tx_patch()),
+                        );
+                    }
+                    let stale_discarded = self.discard_stale_rejoin_outboxes();
+                    if stale_discarded > 0 {
+                        self.shift_intro.pending_cancelled_edits = self
+                            .shift_intro
+                            .pending_cancelled_edits
+                            .saturating_add(stale_discarded);
+                    }
+                    let needs_delta_resync = self.snapshot_is_delta
+                        && (stale_discarded > 0 || self.shift_intro.needs_delta_resync_for_stale);
+                    if needs_delta_resync {
+                        // Delta snapshots do not overwrite optimistic local writes at untouched
+                        // coordinates. Force a full authoritative resync before replaying any
+                        // remaining valid outbox edits.
+                        self.shift_intro.needs_delta_resync_for_stale = false;
+                        self.resync_room_cell_shift();
+                        continue;
+                    }
+                    self.shift_intro.needs_delta_resync_for_stale = false;
+                    self.replay_rejoin_outbox();
+                    let cancelled = std::mem::take(&mut self.shift_intro.pending_cancelled_edits);
+                    if cancelled > 0 {
+                        self.status = self.format_cancelled_edits_status(cancelled);
+                        if self.cancelled_offline_drafts_dropped > 0 {
+                            let retained = self.cancelled_offline_drafts.len();
+                            let dropped = self.cancelled_offline_drafts_dropped;
+                            self.set_notice(NoticeBanner {
+                                level: NoticeLevel::Warn,
+                                title: "本地冲突草稿已达容量上限".into(),
+                                detail: format!(
+                                    "断线取消的编辑超出容量上限（{} 条），已保留 {retained} 条、已丢弃 {dropped} 条；请及时复制导出冲突草稿。",
+                                    cell_shift::MAX_CANCELLED_OFFLINE_DRAFTS,
+                                ),
+                                actions: Vec::new(),
+                                tag: Some("conflict_drafts_truncated"),
+                                target_doc_uid: Some(self.doc_uid),
+                            });
+                        }
+                    }
+                    if shared_cells_only {
+                        self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+                    }
+                    if let Some(net) = &self.net {
+                        if !net.hosting {
+                            net.announce_local_signed_update();
+                        }
+                    }
+                }
+                net::NetEvent::PeerJoined(site, name, color) => {
+                    eprintln!("[net] peer joined: {name}#{site}");
+                    self.fw_blocked_peer = None;
+                    if let Some(p) = self.wb.path.clone() {
+                        std::thread::spawn(move || {
+                            session_lock::clear_join_blocked_hint(&p);
+                        });
+                    }
+                    self.peers_list.retain(|(s, _, _)| *s != site);
+                    self.peers_list.push((site, name, color));
+                    self.status = format!("在线 {} 人", self.peers_list.len());
+                    if let Some(net) = &self.net {
+                        if net.hosting {
+                            net.announce_local_signed_update_to(site);
+                        }
+                    }
+                }
+                net::NetEvent::PeerRenamed(site, name) => {
+                    eprintln!("[net] peer renamed: {name}#{site}");
+                    if let Some(e) = self.peers_list.iter_mut().find(|e| e.0 == site) {
+                        e.1 = name.clone();
+                    } else {
+                        self.peers_list.push((site, name.clone(), (site % 7) as u8));
+                    }
+                    if let Some(r) = self.remote.get_mut(&site) {
+                        r.1 = name.clone();
+                    }
+                    self.locks.rename_site(site, &name);
+                    let my_site = self.peer.as_ref().map(|p| p.site).unwrap_or(0);
+                    if site == my_site {
+                        if self.my_name != name {
+                            self.my_name = name.clone();
+                            self.last_cursor = None;
+                        }
+                    } else {
+                        self.status = format!("{name} 更新了显示名称");
+                    }
+                }
+                net::NetEvent::PeerLeft(site) => {
+                    self.peers_list.retain(|(s, _, _)| *s != site);
+                    self.remote.remove(&site);
+                    let held: Vec<(usize, u32, u32)> = self
+                        .locks
+                        .iter()
+                        .filter(|(_, h)| h.site == site)
+                        .map(|(k, _)| k)
+                        .collect();
+                    for (sh, r, c) in held {
+                        self.locks.release(sh, r, c, site);
+                    }
+                    // 保留已收到的 `peer_attestations` 直到宿主完成本轮保存提交，
+                    // 避免访客提交有效独立联署后正常离线导致宿主把有效联署删掉。
+                    self.audit_state.peer_identities.remove(&site);
+                    self.status = format!("成员离开，当前在线 {} 人", self.peers_list.len());
+                }
+                net::NetEvent::Ops(ops) => {
+                    let shared_cells_only = self.only_shared_cell_edits();
+                    if debug_flags::is_set("SC_NET_LOG") {
+                        eprintln!("[net] ops: {}", ops.len());
+                    }
+                    let hosting = self.net.as_ref().map(|n| n.hosting).unwrap_or(false);
+                    let is_snapshot = !hosting && (self.in_snapshot || !self.joined_doc);
+                    if !hosting && !self.joined_doc && !self.in_snapshot {
+                        self.joined_doc = true;
+                        for sh in &mut self.wb.sheets {
+                            sh.clear();
+                        }
+                        if let Some(peer) = self.peer.as_mut() {
+                            peer.cells.clear();
+                        }
+                    }
+                    let mut touched: Vec<(usize, u32, u32)> = Vec::new();
+                    let mut applied_ops: Vec<sheetcore::sync::Op> = Vec::new();
+                    let mut before_ops: Vec<Option<sheetcore::model::Cell>> = Vec::new();
+                    let mut rejected_protected: std::collections::BTreeMap<(usize, u32, u32), u64> =
+                        std::collections::BTreeMap::new();
+                    let want_rev = !is_snapshot && self.wb.path.is_some();
+                    let mut group_key: Option<(u32, usize)> = None;
+                    let mut group_sampled = 0usize;
+                    let mut ops_iter = ops.into_iter();
+                    while let Some(op) = ops_iter.next() {
+                        let key = (op.sheet, op.row, op.col);
+                        if hosting
+                            && !is_snapshot
+                            && op.sheet < self.wb.sheets.len()
+                            && self.wb.sheets[op.sheet]
+                                .protection
+                                .as_ref()
+                                .is_some_and(|p| p.sheet)
+                            && self.cell_locked_on(op.sheet, op.row, op.col)
+                        {
+                            let entry = rejected_protected.entry(key).or_insert(0);
+                            *entry = (*entry).max(op.ts);
+                            continue;
+                        }
+                        if let Some(peer) = self.peer.as_mut() {
+                            if is_snapshot {
+                                if peer.apply(op) {
+                                    touched.push(key);
+                                }
+                            } else if peer.apply(op.clone()) {
+                                let new_cell = sheetcore::model::Cell {
+                                    value: sheetcore::model::Value::from(&op.value),
+                                    formula: op.formula.clone(),
+                                };
+                                if let Some(sheet) = self.wb.sheets.get_mut(op.sheet) {
+                                    if want_rev {
+                                        let cur = sheet.get(op.row, op.col);
+                                        let changed = match cur.as_deref() {
+                                            Some(b) => {
+                                                b.value != new_cell.value
+                                                    || b.formula != new_cell.formula
+                                            }
+                                            None => !new_cell.is_blank(),
+                                        };
+                                        if changed {
+                                            if group_key != Some((op.site, op.sheet)) {
+                                                group_key = Some((op.site, op.sheet));
+                                                group_sampled = 0;
+                                            }
+                                            let before =
+                                                if group_sampled < sheetcore::revision::MAX_CELLS {
+                                                    group_sampled += 1;
+                                                    cur.map(|c| c.into_owned())
+                                                } else {
+                                                    None
+                                                };
+                                            before_ops.push(before);
+                                            applied_ops.push(op);
+                                        }
+                                    }
+                                    sheet.set(key.1, key.2, new_cell);
+                                }
+                                touched.push(key);
+                            }
+                        }
+                    }
+                    if !rejected_protected.is_empty() {
+                        let mut revert_ops = Vec::with_capacity(rejected_protected.len());
+                        if let Some(peer) = self.peer.as_mut() {
+                            for ((sh, r, c), bad_ts) in rejected_protected {
+                                peer.clock = peer.clock.max(bad_ts);
+                                let auth_cell = self
+                                    .wb
+                                    .sheets
+                                    .get(sh)
+                                    .and_then(|s| s.get(r, c))
+                                    .map(|cell| cell.into_owned())
+                                    .unwrap_or_default();
+                                revert_ops.push(peer.local_set(sh, r, c, &auth_cell));
+                            }
+                        }
+                        if !revert_ops.is_empty() {
+                            if let Some(net) = self.net.as_ref() {
+                                net.broadcast_ops(revert_ops.clone());
+                            }
+                            self.status = format!(
+                                "已拦截访客对受保护锁定单元格的 {} 处修改并通知回滚",
+                                revert_ops.len()
+                            );
+                        }
+                    }
+                    if is_snapshot {
+                        // 分片接收期间只累计到副本表，等 SnapshotDone 一次性落盘重算；
+                        // 若单测直接注入无 Welcome 的单包快照（!in_snapshot），则立即套用。
+                        if !self.in_snapshot {
+                            if let Some(peer) = self.peer.as_ref() {
+                                peer.apply_all_to_workbook(&mut self.wb);
+                            }
+                            if self.manual_calc || self.wb.calc_manual {
+                                self.deps = sheetcore::formula::deps::Deps::build(&self.wb).into();
+                            } else {
+                                sheetcore::formula::recalc_all(&mut self.wb);
+                                self.deps = sheetcore::formula::deps::Deps::build_after_recalc(&self.wb).into();
+                            }
+                            self.doc_gen = self.doc_gen.wrapping_add(1);
+                        }
+                    } else if !touched.is_empty() {
+                        if !applied_ops.is_empty() {
+                            self.record_remote_ops(&applied_ops, before_ops);
+                        }
+                        self.tasks.last_edit = Some(std::time::Instant::now());
+                        self.fast_recalc_cells(&touched);
+                        self.wb.dirty = true;
+                        self.doc_gen = self.doc_gen.wrapping_add(1);
+                        if !hosting && shared_cells_only {
+                            self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+                        }
+                    }
+                }
+                net::NetEvent::Cursor(c) => {
+                    let me = self.peer.as_ref().map(|p| p.site).unwrap_or(0);
+                    if std::env::var("SC_C2").is_ok() {
+                        eprintln!("[C2] 收到光标 site={} sheet={} ({},{}) 我={} 当前表={}", c.site, c.sheet, c.row, c.col, me, self.sheet_idx);
+                    }
+                    if c.site != me {
+                        let er = c.end_row.unwrap_or(c.row);
+                        let ec = c.end_col.unwrap_or(c.col);
+                        self.remote.insert(c.site, (c.sheet, c.name, c.color, c.row, c.col, er, ec));
+                    }
+                }
+                net::NetEvent::SheetMeta { site: _, sheet, kind, snapshot } => {
+                    let hosting = self.net.as_ref().is_some_and(|n| n.hosting);
+                    let shared_cells_only = self.only_shared_cell_edits();
+                    self.apply_remote_sheet_meta(sheet, kind, snapshot, hosting, shared_cells_only);
+                }
+                net::NetEvent::Disconnected(msg) => {
+                    if let Some(net) = &self.net { net.finish_unconfirmed_axis_structure(); }
+                    eprintln!("[net] disconnected: {msg}");
+                    if let Some((uid, _)) = self.delegated_save_pending.take() {
+                        if uid == self.doc_uid { self.tasks.autosave_after_detach = Some(false); }
+                        if self.closing_document(uid) {
+                            self.pause_close(uid, Some("与协作宿主的连接中断，尚未确认保存。请重试或另存副本。".into()));
+                        }
+                    }
+                    if !self.joined_doc {
+                        // 首次握手即未连通（例如对端防火墙尚未放行）：立即恢复单机无感可编辑态，并向宿主投递防火墙提示
+                        if let Some(p) = self.wb.path.clone() {
+                            let me_hint = self.my_name.clone();
+                            std::thread::spawn(move || {
+                                session_lock::write_join_blocked_hint(&p, &me_hint);
+                            });
+                        }
+                        self.net = None;
+                        self.discard_room_peer();
+                        self.peers_list.clear();
+                        self.pending_edit = None;
+                        self.requested_lock = None;
+                        self.in_snapshot = false;
+                        self.snapshot_is_delta = false;
+                        self.room_lost = false;
+                        self.reset_struct_history();
+                        self.shift_intro.baseline_struct_rev = 0;
+                        self.shift_intro.overlay = None;
+                        if self
+                            .pending_home_join_doc
+                            .is_some_and(|(uid, _, _)| uid == self.doc_uid)
+                        {
+                            let err_msg = format!("连接失败：{msg}");
+                            self.status = err_msg.clone();
+                            self.revert_pending_home_join(Some(err_msg));
+                        } else {
+                            self.status = format!(
+                                "{msg}（对端防火墙可能拦截了连接；已通知对方一键放行，后台将自动重连）"
+                            );
+                            if self.members_open {
+                                self.members_join_error = Some(format!("连接失败：{msg}"));
+                            }
+                        }
+                    } else {
+                        self.room_lost = true;
+                        self.set_notice(NoticeBanner {
+                            level: NoticeLevel::Warn,
+                            title: "协作连接已断开".into(),
+                            detail: format!("{msg}，当前改动仅保留在本地，正在后台重连或可手动接任宿主。"),
+                            actions: vec![("打开协作面板".into(), NoticeAction::ReconnectCollab)],
+                            tag: Some("collab_lost"),
+                            target_doc_uid: Some(self.doc_uid),
+                        });
+                        if std::env::var("SC_PROMOTE").is_ok() {
+                            self.promote_to_host();
+                        }
+                    }
+                }
+                net::NetEvent::Denied(reason) => {
+                    eprintln!("[net] denied: {reason}");
+                    if let Some((uid, _)) = self.delegated_save_pending.take() {
+                        if uid == self.doc_uid { self.tasks.autosave_after_detach = Some(false); }
+                        if self.closing_document(uid) {
+                            self.pause_close(uid, Some("与协作宿主的连接中断，尚未确认保存。请重试或另存副本。".into()));
+                        }
+                    }
+                    self.status = format!("加入失败：{reason}");
+                    // 重连被拒（例如宿主还挂着旧连接的同一站点号）后，自动发现会换新站点重新加入；
+                    // 丢掉副本前先把自己的编辑暂存，新会话快照落定后补发
+                    if self.joined_doc {
+                        self.stash_own_ops_for_rejoin();
+                    }
+                    self.net = None;
+                    self.discard_room_peer();
+                    self.peers_list.clear();
+                    self.joined_doc = false;
+                    self.in_snapshot = false;
+                    self.snapshot_is_delta = false;
+                    self.reset_struct_history();
+                    self.shift_intro.baseline_struct_rev = 0;
+                    self.shift_intro.overlay = None;
+                    let err_msg = format!("加入失败：{reason}");
+                    self.status = err_msg.clone();
+                    self.revert_pending_home_join(Some(err_msg));
+                }
+                net::NetEvent::SaveRequested { .. } => {
+                    if self.net.as_ref().is_some_and(|n| n.hosting) && self.wb.path.is_some() {
+                        if self.wb.dirty
+                            && self.tasks.saving.is_none()
+                            && self.tasks.open_rx.is_none()
+                        {
+                            if self.wb.document_signature_source.is_some() {
+                                self.status = "协作成员请求保存，请选择签署此工作簿的证书".into();
+                                self.open_resign_dialog();
+                                continue;
+                            }
+                            let other_paths = self.other_document_paths(self.active_tab);
+                            let host = self.save_host();
+                            Self::prepare_audit_save_ctx_for(
+                                &self.wb,
+                                &self.audit_state,
+                                &mut self.tasks,
+                                self.net.as_ref(),
+                                &self.my_name,
+                                &mut self.audit_keypair,
+                                self.rev.len(),
+                            );
+                            match Self::start_document_save(
+                                &mut self.wb,
+                                &mut self.tasks,
+                                self.load_diag.as_ref(),
+                                false,
+                                &other_paths,
+                                host, self.doc_gen, self.deps_built.then(|| self.deps.clone()),
+                            ) {
+                                Ok(_) => {
+                                    if let Some(pending) = &mut self.tasks.saving {
+                                        pending.quiet = true;
+                                    }
+                                }
+                                Err(msg) => {
+                                    self.status = msg;
+                                }
+                            }
+                        } else if !self.wb.dirty && self.tasks.saving.is_none() {
+                            if let Some(net) = self.net.as_ref() {
+                                let clk = self.peer.as_ref().map(|p| p.clock).unwrap_or(0);
+                                let cur = net.current_watermark_cursor();
+                                if cur.is_some() {
+                                    net.broadcast_saved_with_cursor(clk, cur);
+                                } else {
+                                    net.broadcast_saved(clk);
+                                }
+                            }
+                        }
+                    }
+                }
+                net::NetEvent::Saved { clock, watermark_seq } => {
+                    self.receive_host_save_with_watermark(clock, watermark_seq)
+                }
+                net::NetEvent::PeerAuditIdentity { site, author } => {
+                    self.audit_state.peer_identities.insert(site, author);
+                }
+                net::NetEvent::PeerAuditAttest {
+                    site,
+                    doc_id,
+                    base_seq,
+                    changes_digest,
+                    pubkey_hex,
+                    sig_hex,
+                } => {
+                    if self
+                        .wb
+                        .audit
+                        .log
+                        .as_ref()
+                        .is_some_and(|l| l.doc_id == doc_id && l.head_seq() == base_seq)
+                    {
+                        let author = self
+                            .audit_state
+                            .peer_identities
+                            .get(&site)
+                            .cloned()
+                            .unwrap_or_else(|| sheetcore::audit::AuditAuthor {
+                                display_name: self.peer_display_name(site),
+                                os_user: String::new(),
+                                machine: String::new(),
+                                pubkey_hex: pubkey_hex.clone(),
+                            });
+                        self.audit_state.record_peer_attestation(
+                            site,
+                            sheetcore::audit::PeerAttestationInput {
+                                author,
+                                changes_digest,
+                                sig_hex,
+                                attested_by_peer: true,
+                            },
+                        );
+                    }
+                }
+                net::NetEvent::AuditSync {
+                    doc_id,
+                    head_seq,
+                    payload_b64,
+                } => {
+                    if !doc_id.is_empty() && head_seq > 0 {
+                        self.on_receive_audit_sync(&payload_b64);
+                    }
+                }
+                net::NetEvent::PeerUpdateOffer {
+                    peer_site,
+                    peer_name,
+                    manifest,
+                } => {
+                    if !self.update_ui.downloading
+                        && self.update_ui.installed_ready_version.is_none()
+                    {
+                        let should_adopt = self
+                            .update_ui
+                            .available
+                            .as_ref()
+                            .is_none_or(|cur| update::is_newer(&manifest.version, &cur.manifest.version));
+                        if should_adopt {
+                            let resolved_name = if !peer_name.is_empty() {
+                                peer_name
+                            } else {
+                                self.peers_list
+                                    .iter()
+                                    .find(|(s, _, _)| *s == peer_site)
+                                    .map(|(_, n, _)| n.clone())
+                                    .unwrap_or_else(|| format!("成员#{peer_site}"))
+                            };
+                            let dismissed = self.update_ui.dismissed_version.as_deref()
+                                == Some(manifest.version.as_str());
+                            self.status = format!(
+                                "协作成员「{resolved_name}」正在使用新版本 v{}，可一键同步升级",
+                                manifest.version
+                            );
+                            self.update_ui.available = Some(update::AvailableUpdate {
+                                manifest,
+                                source: update::UpdateSource::CollabPeer {
+                                    peer_site,
+                                    peer_name: resolved_name,
+                                },
+                            });
+                            if !dismissed && !is_headless_probe_env() {
+                                self.update_ui.dialog_open = true;
+                            }
+                        }
+                    }
+                }
+                net::NetEvent::PeerUpdateProgress { received, total } => {
+                    self.update_ui.progress = Some((received, total));
+                }
+                net::NetEvent::PeerUpdateReady {
+                    version,
+                    verified_exe,
+                } => {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.update_ui.rx = Some(rx);
+                    std::thread::spawn(move || {
+                        match update::install_in_place(&verified_exe) {
+                            Ok(_) => {
+                                let _ = tx.send(UpdateWorkerMsg::InstalledInPlace { version });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(UpdateWorkerMsg::Failed(e));
+                            }
+                        }
+                    });
+                }
+                net::NetEvent::PeerUpdateFailed(err) => {
+                    self.update_ui.downloading = false;
+                    self.update_ui.progress = None;
+                    self.status = format!("协作同步更新失败：{err}");
+                    self.update_ui.error = Some(err);
+                    self.update_ui.dialog_open = true;
+                }
+                net::NetEvent::Error(msg) => self.status = msg,
+            }
+        }
+    }
+}

@@ -538,6 +538,13 @@ use super::sheet_results::SheetBandSearchCache;
 
 enum ReadCache {
     None,
+    Profile {
+        version: sheetcore::store::CellVersion,
+        style_rev: u64,
+        date_1904: bool,
+        default_format: String,
+        token: u64,
+    },
     Search {
         prepared: super::sheet_results::PreparedSearchQuery,
         sheets: Vec<SheetBandSearchCache>,
@@ -567,6 +574,7 @@ struct ReadObservation {
 }
 
 enum PendingCalculation {
+    PrepareObject { job: AiToolCalculation },
     Tool {
         call: WireToolCall,
         sheet: Option<u64>,
@@ -579,6 +587,13 @@ enum PendingCalculation {
         job: AiToolCalculation,
     },
     Validate { action: TurnAction, job: AiToolCalculation },
+    Structure {
+        call: WireToolCall,
+        label: String,
+        result: JsonValue,
+        receipt: workbook_commands::StructureReceipt,
+        stop_after_receipt: bool,
+    },
     Reorder {
         call: WireToolCall,
         sheet_id: u64,
@@ -878,8 +893,8 @@ impl SheetApp {
             }
             return;
         }
-        if !self.ai.cfg.has_api_key() {
-            self.ai.status_hint = "请先在「设置」里填写模型服务的 API Key".into();
+        if !self.ai.cfg.has_api_key() && let Err(err) = self.ai.cfg.endpoint() {
+            self.ai.status_hint = err;
             self.ai.settings_open = true;
             self.ai.draft_cfg = self.ai.cfg.clone();
             if self.ai.draft.trim().is_empty() {
@@ -1119,6 +1134,21 @@ impl SheetApp {
     }
 
     pub(crate) fn stop_ai_generation(&mut self) {
+        if self.ai.bound_doc_uid == Some(self.doc_uid)
+            && let Some(PendingCalculation::Structure { stop_after_receipt, .. }) =
+                self.ai.active_round.as_mut().and_then(|turn| turn.calculation.as_mut())
+        {
+            // The request has already left this client. Keep its eventual undo ticket.
+            *stop_after_receipt = true;
+            self.ai.status_hint = "已停止后续生成，正在核对已提交的行列变更".into();
+            return;
+        }
+        self.ai.preview_revision = None;
+        self.ai.diff_job = None;
+        self.ai.pending_command_revision = None;
+        self.ai.object_job = None;
+        self.ai.pending_object = None;
+        self.ai.structure_receipt = None;
         if let Some(c) = self.ai.cancel.take() {
             c.cancel();
         }
@@ -1139,6 +1169,12 @@ impl SheetApp {
     }
 
     fn fail_ai_round(&mut self, error: String, retry: bool) {
+        self.ai.preview_revision = None;
+        self.ai.diff_job = None;
+        self.ai.pending_command_revision = None;
+        self.ai.object_job = None;
+        self.ai.pending_object = None;
+        self.ai.structure_receipt = None;
         self.ai.rx = None;
         self.ai.cancel = None;
         self.ai.busy = false;
@@ -1164,8 +1200,104 @@ impl SheetApp {
             self.fail_ai_round("活动工作簿已切换，本轮已终止。".into(), false);
             return;
         }
+        if let Some(job) = self.ai.object_job.take() {
+            if job.revision != self.ai_calc_revision() {
+                self.fail_ai_round("准备分析期间工作簿已变更，请重新生成预览".into(), false);
+                return;
+            }
+            match job.rx.try_recv() {
+                Ok(done) => {
+                    match done.and_then(|plan| plan.preview(self).map(|preview| (plan, preview))) {
+                        Ok((plan, (label, preview))) => {
+                            self.ai.pending_object = Some(plan);
+                            self.ai.pending_command_revision = Some(job.revision);
+                            self.ai.preview_revision = Some(job.revision);
+                            self.ai.pending_preview = Some(Arc::new(preview));
+                            self.ai.confirmation_label = Some(label);
+                            self.ai.status_hint = "正在等待你确认分析操作".into();
+                        }
+                        Err(error) => {
+                            if let Some(call) = self
+                                .ai
+                                .active_round
+                                .as_mut()
+                                .and_then(|t| t.pending_calls.pop_front())
+                            {
+                                self.record_ai_observation(
+                                    call.id,
+                                    error.clone(),
+                                    json!({"ok":false,"error":error}),
+                                );
+                                self.continue_ai_tools(ctx, false);
+                            }
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => self.ai.object_job = Some(job),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.fail_ai_round("分析预览任务中断".into(), false)
+                }
+            }
+            return;
+        }
+        if let Some(diff) = self.ai.diff_job.take() {
+            if diff.revision != self.ai_calc_revision() {
+                self.fail_ai_round("生成预览期间工作簿已修改，请重新生成预览".into(), false);
+                return;
+            }
+            match diff.rx.try_recv() {
+                Ok(Ok(preview)) => {
+                    self.ai.pending_preview = Some(Arc::new(preview));
+                    self.ai.confirmation_label = Some(diff.label);
+                    self.ai.status_hint = "正在等待你确认表格操作".into();
+                }
+                Ok(Err(e)) => self.fail_ai_round(e, false),
+                Err(std::sync::mpsc::TryRecvError::Empty) => self.ai.diff_job = Some(diff),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.fail_ai_round("生成预览失败".into(), false)
+                }
+            }
+            return;
+        }
         let calculation = self.ai.active_round.as_mut().and_then(|t| t.calculation.take());
         if let Some(mut calculation) = calculation {
+            if let PendingCalculation::Structure {
+                call,
+                label,
+                mut result,
+                mut receipt,
+                stop_after_receipt,
+            } = calculation
+            {
+                match receipt.poll(self) {
+                    None => {
+                        self.ai.active_round.as_mut().unwrap().calculation =
+                            Some(PendingCalculation::Structure {
+                                call,
+                                label,
+                                result,
+                                receipt,
+                                stop_after_receipt,
+                            })
+                    }
+                    Some(Err(error)) => self.fail_ai_round(error, false),
+                    Some(Ok(undo_id)) => {
+                        self.ai.structure_receipt = None;
+                        if let (Some(id), Some(message)) = (undo_id, self.ai.messages.last_mut()) {
+                            message.undo_ids.push(id);
+                        }
+                        result["pending_structure"] = json!(false);
+                        self.record_ai_tool_result(&call, label, result);
+                        if stop_after_receipt {
+                            self.stop_ai_generation();
+                            self.ai.status_hint = "已核对行列变更并停止生成，可以撤销本轮操作".into();
+                        } else {
+                            self.continue_ai_tools(ctx, false);
+                        }
+                    }
+                }
+                return;
+            }
             if let PendingCalculation::Reorder {
                 call,
                 sheet_id,
@@ -1269,8 +1401,8 @@ impl SheetApp {
                     }
                     job
                 }
-                PendingCalculation::Validate { job, .. } => job,
-                PendingCalculation::Reorder { .. } => unreachable!(),
+                PendingCalculation::Validate { job, .. } | PendingCalculation::PrepareObject { job } => job,
+                PendingCalculation::Reorder { .. } | PendingCalculation::Structure { .. } => unreachable!(),
             };
             match self.poll_ai_calculation(job, ctx) {
                 CalcPoll::Pending(progress) => {
@@ -1288,6 +1420,13 @@ impl SheetApp {
                 CalcPoll::Failed(error) => self.fail_ai_round(format!("{error}，本轮已终止。"), false),
                 CalcPoll::Ready(label, result) => match calculation {
                     PendingCalculation::Validate { action, .. } => self.validate_ai_action(action, ctx),
+                    PendingCalculation::PrepareObject { .. } => {
+                        if let Err(error)=self.ai_turn_still_valid() {
+                            self.fail_ai_round(error,false);
+                        } else {
+                            self.continue_ai_tools(ctx,false);
+                        }
+                    }
                     PendingCalculation::Tool { call, sheet_revs, .. } => {
                         // poll_ai_calculation only returns observations from a current calculated view.
                         self.ai_adopt_pure_tab_reorder_if_allowed(&sheet_revs);
@@ -1307,7 +1446,7 @@ impl SheetApp {
                             self.continue_ai_tools(ctx, false);
                         }
                     }
-                    PendingCalculation::Reorder { .. } => unreachable!(),
+                    PendingCalculation::Reorder { .. } | PendingCalculation::Structure { .. } => unreachable!(),
                 },
             }
             return;
@@ -1466,12 +1605,11 @@ impl SheetApp {
         }
     }
 
-    pub(super) fn answer_ai_confirmation(&mut self, approved: bool, ctx: &egui::Context) {
+    pub(crate) fn answer_ai_confirmation(&mut self, approved: bool, ctx: &egui::Context) {
         if self.ai.confirmation_label.is_none() {
             return;
         }
         self.ai.confirmation_label = None;
-        self.ai.pending_preview = None;
         if !approved {
             self.fail_ai_round("已取消待确认的操作，本轮剩余工具未执行。".into(), false);
             return;
@@ -1505,20 +1643,94 @@ impl SheetApp {
                 return;
             };
             if !std::mem::take(&mut approved) {
-                let staged = self
-                    .pin_ai_call(view, &mut call.spec)
-                    .and_then(|()| self.stage_ai_confirmation(&mut call.spec));
+                if let Err(error) = self.pin_ai_call(view, &mut call.spec) {
+                    self.record_ai_observation(call.id, error.clone(), json!({"ok":false,"error":error}));
+                    continue;
+                }
+                if matches!(call.spec.name.as_str(), "manage_pivot" | "manage_chart") {
+                    if self.ai_calculated_workbook().is_none()
+                        && let AiToolOutput::Calculating(job) =
+                            self.with_calculated_ai_view(ctx, Box::new(|_| (String::new(), JsonValue::Null)))
+                    {
+                        let turn = self.ai.active_round.as_mut().unwrap();
+                        turn.pending_calls.push_front(call);
+                        turn.calculation = Some(PendingCalculation::PrepareObject { job });
+                        self.ai.status_hint = "正在核对分析数据的公式结果".into();
+                        return;
+                    }
+                    match workbook_commands::prepare_ai_object(self, &call.spec, ctx) {
+                        Ok(rx) => {
+                            self.ai.object_job = Some(ObjectPreviewJob {
+                                rx,
+                                revision: self.ai_calc_revision(),
+                            });
+                            self.ai
+                                .active_round
+                                .as_mut()
+                                .unwrap()
+                                .pending_calls
+                                .push_front(call);
+                            self.ai.status_hint = "正在后台生成图表或数据透视表预览".into();
+                            return;
+                        }
+                        Err(error) => {
+                            self.record_ai_observation(
+                                call.id,
+                                error.clone(),
+                                json!({"ok":false,"error":error}),
+                            );
+                            continue;
+                        }
+                    }
+                }
+                let mut workbook_preview = None;
+                let staged = (|| {
+                    if workbook_commands::TOOLS.contains(&call.spec.name.as_str()) {
+                        let (label, preview) = self.stage_ai_workbook_command(&call.spec)?;
+                        workbook_preview = Some(preview);
+                        Ok(Some(label))
+                    } else {
+                        self.stage_ai_confirmation(&mut call.spec)
+                    }
+                })();
                 match staged {
                     Ok(Some(label)) => {
                         // Guard the cells shown on the card until the user answers.
-                        let preview = self.build_ai_pending_preview(&call.spec);
-                        self.note_ai_footprint(&call.spec, &JsonValue::Null);
+                        let background = self.start_reorder_diff(&call.spec, &label, ctx);
+                        let preview = if background.is_none() {
+                            workbook_preview.or_else(|| self.build_ai_pending_preview(&call.spec))
+                        } else {
+                            None
+                        };
+                        if background.is_none() && preview.is_none() {
+                            let error = "无法为该目标生成有效变更预览，请检查范围及参数";
+                            self.record_ai_observation(call.id,error.into(),json!({"ok":false,"error":error}));
+                            continue;
+                        }
+                        let strict = background.is_some()
+                            || workbook_commands::TOOLS.contains(&call.spec.name.as_str())
+                            || matches!(
+                                call.spec.name.as_str(),
+                                "manage_comments" | "manage_sheet" | "style_range"
+                            )
+                            || preview.as_ref().is_some_and(|p| p.cells.len() >= 512)
+                            || call.spec.arguments["op"].as_str() == Some("highlight_duplicates");
+                        if !strict {
+                            self.note_ai_footprint(&call.spec, &JsonValue::Null);
+                        }
                         self.refresh_ai_baseline();
                         if let Some(turn) = self.ai.active_round.as_mut() {
                             turn.pending_calls.push_front(call);
                         }
+                        self.ai.pending_command_revision = strict.then(|| self.ai_calc_revision());
+                        self.ai.preview_revision = Some(self.ai_calc_revision());
+                        if let Some(job) = background {
+                            self.ai.diff_job = Some(job);
+                            self.ai.status_hint = "正在生成排序或去重的前后值预览…".into();
+                            return;
+                        }
                         self.ai.confirmation_label = Some(label);
-                        self.ai.pending_preview = preview;
+                        self.ai.pending_preview = preview.map(Arc::new);
                         self.ai.status_hint = "正在等待你确认表格操作".into();
                         return;
                     }
@@ -1531,6 +1743,28 @@ impl SheetApp {
                         continue;
                     }
                     Ok(None) => {}
+                }
+            } else {
+                if self.ai.pending_command_revision.take().is_some_and(|rev|rev != self.ai_calc_revision()) {
+                    self.fail_ai_round("预览后工作簿已修改，请重新生成操作预览".into(), false);
+                    return;
+                }
+                let expected = self.ai.pending_preview.take();
+                if self.ai.preview_revision.take().is_some_and(|rev|rev != self.ai_calc_revision())
+                    && expected.as_deref() != self.build_ai_pending_preview(&call.spec).as_ref()
+                {
+                    self.fail_ai_round("预览内容已变化，请重新确认".into(),false);
+                    return;
+                }
+                if call.spec.name == "edit_structure" { self.approve_ai_native_structure(&call.spec); }
+                if let Some(plan) = self.ai.pending_object.take() {
+                    let checkpoint = self.undo.checkpoint();
+                    let (label,result) = plan.apply(self);
+                    if let Some(last) = self.ai.messages.last_mut() {
+                        last.undo_ids.extend(self.undo.ids_since(checkpoint));
+                    }
+                    self.record_ai_tool_result(&call,label,result);
+                    continue;
                 }
             }
             if matches!(call.spec.name.as_str(), "set_cells" | "fill_formula_range") {
@@ -1669,6 +1903,16 @@ impl SheetApp {
             let sheet = self.ai_read_sheet(&call.spec);
             match self.execute_ai_tool(&call.spec, ctx) {
                 AiToolOutput::Ready(label, result) => {
+                    if result["pending_structure"] == true && call.spec.name == "edit_structure" {
+                        let Some(receipt) = self.ai.structure_receipt.clone() else {
+                            self.fail_ai_round("无法核对本次结构操作的协作回执".into(), false);
+                            return;
+                        };
+                        self.ai.active_round.as_mut().unwrap().calculation =
+                            Some(PendingCalculation::Structure { call, label, result, receipt,stop_after_receipt:false });
+                        self.ai.status_hint = "正在等待协作主持人确认行列变更".into();
+                        return;
+                    }
                     self.record_ai_tool_result(&call, label, result)
                 }
                 AiToolOutput::Calculating(calculation) => {
@@ -1732,10 +1976,11 @@ impl SheetApp {
         // the active sheet; bind it to the view the model was given.
         let search_active = matches!(name, "search_cells" | "inspect_comments")
             && call.arguments["sheet"].as_str().is_some_and(|s| s.trim().is_empty());
-        let takes_sheet = matches!(
+        let takes_sheet = workbook_commands::TOOLS.contains(&name) || matches!(
             name,
             "inspect_workbook"
                 | "inspect_sheet"
+                | "profile_columns"
                 | "eval_preview"
                 | "set_cells"
                 | "fill_formula_range"
@@ -2159,6 +2404,25 @@ impl SheetApp {
         }
         let wb = self.ai_calculated_workbook()?;
         match read.call.name.as_str() {
+            "profile_columns" => {
+                let id = read.sheet?;
+                let sh = wb.sheets.iter().find(|sh| sh.identity == id)?;
+                let style_rev = sh.display_style_revision();
+                let date_1904 = wb.date_system.is_1904();
+                let default_format = &wb.styles.get(0).format;
+                let mut cache = read.cache.borrow_mut();
+                let token = match &*cache {
+                    ReadCache::Profile { version, style_rev: old_style, date_1904: old_date, default_format:old_format, token } => {
+                        if version == sh.cell_version() && *old_style == style_rev && *old_date == date_1904 && old_format==default_format {
+                            return Some(*token);
+                        }
+                        token.wrapping_add(1)
+                    }
+                    _ => 0,
+                };
+                *cache = ReadCache::Profile { version:sh.cell_version().clone(),style_rev,date_1904,default_format:default_format.clone(),token };
+                Some(token)
+            }
             "search_cells" => self.ai_search_hash_incremental(read, wb),
             "eval_preview" => {
                 let f = read
@@ -2295,6 +2559,7 @@ impl SheetApp {
                     "search_cells" => "搜索结果",
                     "inspect_workbook" => "工作簿概览",
                     "inspect_comments" => "批注列表",
+                    "profile_columns" => "列统计来源",
                     _ => "公式试算结果",
                 };
                 return Some(format!("{what}在 AI 处理期间发生了变化或有待重算"));
@@ -2347,7 +2612,20 @@ impl SheetApp {
         }
     }
 
-    fn record_ai_tool_result(&mut self, call: &WireToolCall, label: String, result: JsonValue) {
+    fn record_ai_tool_result(&mut self, call: &WireToolCall, label: String, mut result: JsonValue) {
+        let mut displaced_calls = VecDeque::new();
+        if call.spec.name == "edit_structure" && result["ok"] == true {
+            let current = self.ai_view_now();
+            if let Some(turn) = self.ai.active_round.as_mut() {
+                // Remaining calls were planned against the previous row/column coordinates.
+                displaced_calls = std::mem::take(&mut turn.pending_calls);
+                turn.reads.clear();
+                turn.footprint.clear();
+                turn.view = current;
+            }
+            result["coordinates_changed"] = json!(true);
+            result["next_step"] = json!("请按新的行列坐标重新读取后续操作区域");
+        }
         let initial_search_cache = (call.spec.name == "search_cells")
             .then(|| {
                 self.ai
@@ -2391,13 +2669,30 @@ impl SheetApp {
         }
         self.refresh_ai_baseline();
         let sheet = self.ai_read_sheet(&call.spec);
+        let profile_cache = if call.spec.name == "profile_columns" && result["ok"] == true {
+            self.ai_calculated_workbook().and_then(|wb| {
+                wb.sheets
+                    .iter()
+                    .find(|s| Some(s.identity) == sheet)
+                    .map(|s| ReadCache::Profile {
+                        version: s.cell_version().clone(),
+                        style_rev: s.display_style_revision(),
+                        date_1904: wb.date_system.is_1904(),
+                        default_format: wb.styles.get(0).format.clone(),
+                        token: 0,
+                    })
+            })
+        } else {
+            None
+        };
         if let Some(turn) = self.ai.active_round.as_mut() {
             turn.awaiting_write_results = false;
             if matches!(
                 call.spec.name.as_str(),
                 "search_cells" | "eval_preview" | "inspect_workbook" | "inspect_comments"
-            ) {
-                let hash = Some(read_hash(&result));
+            ) || profile_cache.is_some() {
+                let hash = Some(if profile_cache.is_some() { 0 } else { read_hash(&result) });
+                let initial_search_cache = profile_cache.or(initial_search_cache);
                 if let Some(read) = turn.reads.iter_mut().find(|r| {
                     r.call.name == call.spec.name && r.call.arguments == call.spec.arguments
                 }) {
@@ -2419,6 +2714,10 @@ impl SheetApp {
             }
         }
         self.record_ai_observation(call.id.clone(), label, result);
+        for skipped in displaced_calls {
+            self.record_ai_observation(skipped.id, "行列变更后需重新计划".into(),
+                json!({"ok":false,"error":"同批次坐标已失效，请核对新区域后重新调用"}));
+        }
     }
 
     fn record_ai_observation(&mut self, id: String, label: String, result: JsonValue) {
@@ -2453,6 +2752,8 @@ mod tests {
 
     fn pending_app(ctx: &egui::Context) -> SheetApp {
         let mut app = SheetApp::new_with_context(ctx, None);
+        // Exercise the user-selectable automatic blank-entry path in the low-level turn tests.
+        app.ai.cfg.confirm_blank_writes = false;
         // Follow-up rounds launched by these tests must stay on this machine.
         app.ai.cfg.base_url = "http://127.0.0.1:9/v1".into();
         app.ai.messages.push(AiMessage {

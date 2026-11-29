@@ -11,37 +11,63 @@ fn num(n: f64) -> Cell {
 }
 
 #[test]
-fn biff_macro_storage_blocks_lossy_save_on_every_output_format() {
+fn biff_macro_storage_preserves_existing_amounts_and_refuses_lossy_exports() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("macros.xls");
-    xlsx::save_atomic(&source, &Workbook::new_blank()).unwrap();
+    let mut ledger = Workbook::new_blank();
+    ledger.sheets[0].set(0, 0, num(89.25));
+    ledger.sheets[0].set(0, 1, num(475.50));
+    xlsx::save_atomic(&source, &ledger).unwrap();
+    const DIRECTORY: &str = "/_VBA_PROJECT_CUR/VBA/dir";
+    const MODULE: &str = "/_VBA_PROJECT_CUR/VBA/Module1";
+    let macro_parts: [(&str, &[u8]); 2] = [
+        (DIRECTORY, b"project directory\0\x91"),
+        (MODULE, b"opaque module\0\xf7\x12"),
+    ];
     {
-        let mut cfb = cfb::open_rw(&source).unwrap();
-        cfb.create_storage_all("/_VBA_PROJECT_CUR/VBA").unwrap();
-        cfb.create_stream("/_VBA_PROJECT_CUR/VBA/dir")
-            .unwrap()
-            .write_all(b"project")
-            .unwrap();
+        let mut container = cfb::open_rw(&source).unwrap();
+        container.create_storage_all("/_VBA_PROJECT_CUR/VBA").unwrap();
+        for (part, bytes) in macro_parts {
+            container.create_stream(part).unwrap().write_all(bytes).unwrap();
+        }
     }
     let original = std::fs::read(&source).unwrap();
     let (mut book, diag) = xlsx::load_diag(&source).unwrap();
-    assert!(book.has_vba);
+    assert!(book.has_vba && book.biff8_source.is_some());
     assert!(sheetcore::xls_read::load(&source).unwrap().has_vba);
-    assert!(!diag.has_fatal());
-    book.sheets[0].set(0, 0, num(123.));
+    assert!(diag.problems.iter().any(|p| p.fatal && p.what == "原生部件未完整建模"));
+    assert!(xlsx::can_save_compat_diagnostics(&book, &diag));
+    book.sheets[0].set(0, 0, num(123.75));
+    let receipt = xlsx::save_atomic_with_receipt(&source, &book).unwrap();
+    receipt.adopt_document(&mut book, &source, true);
+    let saved = std::fs::read(&source).unwrap();
+    assert_ne!(saved, original);
+    assert_eq!(saved.len(), original.len());
+    let reopened = xlsx::load(&source).unwrap();
+    assert_eq!(reopened.sheets[0].value(0, 0), Value::Number(123.75));
+    assert_eq!(reopened.sheets[0].value(0, 1), Value::Number(475.50));
+    let mut container = cfb::open(&source).unwrap();
+    for (part, expected) in macro_parts {
+        let mut actual = Vec::new();
+        container.open_stream(part).unwrap().read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, expected);
+    }
+    drop(container);
+    // Even a supported amount edit cannot migrate a binary macro project to a new file.
+    book.sheets[0].set(0, 0, num(10.25));
     for target in [
-        &source,
         &dir.path().join("new.xls"),
         &dir.path().join("new.xlsx"),
         &dir.path().join("new.xlsm"),
     ] {
         let err = xlsx::save_atomic(target, &book).unwrap_err();
         assert!(format!("{err:#}").contains("VBA"));
-        if target != &source {
-            assert!(!target.exists());
-        }
+        assert!(!target.exists());
     }
-    assert_eq!(std::fs::read(source).unwrap(), original);
+    // A new cell would require changing the record layout of the original.
+    book.sheets[0].set(2, 0, num(1.50));
+    assert!(xlsx::save_atomic(&source, &book).is_err());
+    assert_eq!(std::fs::read(source).unwrap(), saved);
 }
 
 #[test]
