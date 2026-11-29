@@ -4,10 +4,13 @@
   <p><strong>Concurrent Engine for Local-first, Lock-free Async Networks</strong></p>
   <p>纯 Rust 编写的 Windows 原生单文件电子表格 · 局域网零配置实时协同 · 内置 AI 表格助手</p>
   <p>
-    <a href="https://github.com/ChroniCat/CELLAN/releases/tag/v1.87"><img src="https://img.shields.io/badge/version-v1.87-107C41?style=flat-square" alt="Version v1.87" /></a>
+    <a href="https://github.com/ChroniCat/CELLAN/releases/latest"><img src="https://img.shields.io/badge/version-v1.91-107C41?style=flat-square" alt="Version v1.91" /></a>
     <img src="https://img.shields.io/badge/Rust-Edition%202024-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024" />
     <img src="https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=flat-square" alt="Windows x64" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563EB?style=flat-square" alt="MIT License" /></a>
+  </p>
+  <p>
+    <a href="https://github.com/ChroniCat/CELLAN/releases/latest"><strong>⬇ 下载最新 Windows 单文件版（GitHub Releases）</strong></a>
   </p>
 </div>
 
@@ -35,10 +38,19 @@
 
 ---
 
+## 下载与使用 | Download
+
+前往 [**GitHub Releases**](https://github.com/ChroniCat/CELLAN/releases/latest) 下载最新版 **`CELLAN.exe`**（或便携压缩包），**单文件免安装，双击即可运行**。
+
+- **系统要求**：Windows 10 / 11 x64（需支持 AVX2 指令集的 CPU，约 2013 年及以后主流处理器），无需安装 Office、WebView2、.NET 或 VC++ 运行库。
+- **首次运行提示**：独立开源构建未附带商业 EV 代码签名证书，首次启动时 Windows SmartScreen 可能弹出「Windows 已保护你的电脑」；核对 Release 页面附带的 SHA-256 校验值后，点击「更多信息」→「仍要运行」即可。
+
+---
+
 ## 核心特性 | Key Highlights
 
 ### 1. Local-First 零配置局域网协同与防篡改审计
-- **共享盘自动发现 & 实时协作**：参与者在协作中心输入房间口令即可建房/加入；开启「自动协作」后，打开共享目录内同一份工作簿自动发现会话，实时同步选区光标、单元格编辑、批注线程与结构变更。
+- **单文件一键共享 & 共享盘自动发现**：本地打开的任意表格均可一键发起局域网共享并复制邀请链接，同事在首页粘贴即可加入；也支持在共享目录内自动发现同文件协作会话，实时同步选区光标、单元格编辑、批注线程与结构变更。
 - **去中心化防篡改审计日志**：默认开启哈希链式操作审计，记录修改人、时间与前后值，支持在统一审计面板按成员动态筛选与完整溯源。
 - **内网签名自更新与 P2P 供种**：采用 ECDSA P-256 数字签名校验与尾部 `CLNUPD01` 自包含封装，支持局域网静默热更新与协同节点接力分发。
 
@@ -90,8 +102,11 @@ cargo test -p sheetcore
 # 桌面端单元测试与回归套件（TestEnv 隔离 TEMP / LOCALAPPDATA，不污染本机配置）
 cargo test -p app --no-default-features --features glow --bin app
 
-# 正式单文件静态签名发版（同步版本、+crt-static、ECDSA 签名与内网热更新）
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 1.87 "版本更新说明"
+# 生成公开发布单文件静态签名包（不嵌入本机内网 IP，不启动后台服务）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 1.91 "版本更新说明" -NoServe
+
+# 正式内网单文件静态签名发版（+crt-static、ECDSA 签名与本机内网热更新服务）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 1.91 "版本更新说明"
 ```
 
 更多打包细节见 [packaging/README.md](packaging/README.md)，开发与发版协作规范见 [AGENTS.md](AGENTS.md)。
