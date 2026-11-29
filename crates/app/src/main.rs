@@ -81,6 +81,7 @@ mod test_env;
 #[cfg(test)]
 mod perf_wave_bench;
 mod net;
+mod protected_axis;
 mod net_sort;
 mod office_clipboard;
 mod recent;
@@ -5330,7 +5331,6 @@ impl SheetApp {
     /// 防止访客在任意阶段创建会被宿主快照覆盖的孤立对象）
     fn is_collab_guest(&self) -> bool {
         self.net.as_ref().is_some_and(|n| !n.hosting)
-            && (self.joined_doc || self.in_snapshot || self.room_lost)
     }
 
     // The legacy room protocol acknowledges cell clocks. Other workbook edits can
@@ -7406,7 +7406,18 @@ impl SheetApp {
         false
     }
 
+    fn waiting_for_shared_snapshot(&mut self) -> bool {
+        if self.is_collab_guest() && !self.joined_doc && !self.room_lost {
+            self.status = "正在接收共享工作簿，完成同步后即可编辑".into();
+            return true;
+        }
+        false
+    }
+
     fn edit_blocked(&mut self) -> bool {
+        if self.waiting_for_shared_snapshot() {
+            return true;
+        }
         if self.net.as_ref().is_some_and(net::Net::pending_structure) {
             self.status = "正在等待宿主确认插删操作".into();
             return true;
@@ -7538,6 +7549,9 @@ impl SheetApp {
         what: &str,
         op: Option<sheetcore::protection::ProtOp>,
     ) -> bool {
+        if self.waiting_for_shared_snapshot() {
+            return false;
+        }
         if self.net.as_ref().is_some_and(net::Net::pending_structure) {
             self.status = "正在等待宿主确认插删操作".into();
             return false;
@@ -11026,30 +11040,7 @@ impl SheetApp {
                     (!a.is_empty()).then(|| a.to_string())
                 })
         };
-        let implicit_open_pw = self.workbook_open_password_secret();
-        let raw_secret = if net.hosting {
-            if !net.share_secret.is_empty() {
-                net.share_secret.clone()
-            } else if !net.lock_secret.is_empty() {
-                net.lock_secret.clone()
-            } else {
-                self.room_password.trim().to_string()
-            }
-        } else if !net.share_secret.is_empty() {
-            net.share_secret.clone()
-        } else {
-            self.room_password.trim().to_string()
-        };
-        // 绝不把按文件打开密码固定派生的隐式哈希放进可转发邀请链接
-        let secret = if !implicit_open_pw.is_empty()
-            && raw_secret == implicit_open_pw
-            && self.room_password.trim() != implicit_open_pw
-        {
-            String::new()
-        } else {
-            raw_secret
-        };
-        (addr, secret)
+        (addr, net.share_secret.clone())
     }
 
     /// 局域网实时协作中心：单文件一键局域网共享（不暴露同目录其他文件）、粘贴邀请码秒加、在线成员与锁定定位
@@ -11501,13 +11492,10 @@ impl SheetApp {
                             });
                             ui.add_space(4.0);
                             ui.label(egui::RichText::new(subtitle).size(11.0).color(pal.text_weak));
-                            if let Some(addr) = &host_addr {
-                                let share_link = session_lock::format_share_link(addr, &share_secret);
-                                let display_code = if share_secret.is_empty() {
-                                    addr.clone()
-                                } else {
-                                    share_link.clone()
-                                };
+                            if share_secret.is_empty() {
+                                ui.label("请打开并解锁共享目录中的原文件加入协作。");
+                            } else if let Some(addr) = &host_addr {
+                                let display_code = session_lock::format_share_link(addr, &share_secret);
                                 ui.add_space(8.0);
                                 egui::Frame::NONE
                                     .fill(pal.card_bg)
@@ -12922,7 +12910,12 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
 
     /// True when the complete entry was applied without a conflict.
     fn apply_undo(&mut self, redo: bool) -> bool {
-        if self.editing.is_some() {
+        if self.editing.is_some() || self.waiting_for_shared_snapshot() {
+            return false;
+        }
+        let next_label = if redo { self.undo.redo_label() } else { self.undo.undo_label() };
+        if (self.net.is_some() || self.room_lost) && next_label == Some(protected_axis::UNDO_LABEL) {
+            self.status = "协作期间无法同步撤销或重做受保护行生成的交点格式，请先退出共享".into();
             return false;
         }
         if let Some(net) = &self.net
@@ -19071,6 +19064,10 @@ fn clear_selection(&mut self) {
             (r1 == 0 && r2 >= 1_000_000) || (c1 == 0 && c2 >= 16_000)
         };
         if rects.iter().any(|&rc| is_axis_rect(rc)) {
+            if self.should_queue_rejoin_outbox() {
+                self.status = "与宿主的连接已中断，整行或整列格式需要在重连后设置".into();
+                return false;
+            }
             let mut sparse_keys: Vec<(u32, u32)> = Vec::new();
             let mut full_sheet = false;
             let mut full_cols: Vec<(u32, u32)> = Vec::new();
@@ -19146,67 +19143,99 @@ fn clear_selection(&mut self) {
             if !self.write_preflight_op(&sparse_keys, "设置格式", sheetcore::protection::ProtOp::FormatCells) {
                 return false;
             }
+            let sh = self.wb.sheet(self.sheet_idx);
+            let protected = sh.protection.as_ref().filter(|p| p.sheet);
+            if protected.is_some_and(|p|
+                ((full_sheet || !full_rows.is_empty()) && !p.can(sheetcore::protection::ProtOp::FormatRows))
+                || ((full_sheet || !full_cols.is_empty()) && !p.can(sheetcore::protection::ProtOp::FormatColumns)))
+            {
+                self.status = "工作表保护未允许设置所选行或列的格式".into();
+                return false;
+            }
+            let protect_rows = protected.is_some() && !sh.col_styles.is_empty() && (full_sheet || !full_rows.is_empty());
+            if protect_rows {
+                let whole = full_sheet.then(|| sh.row_styles.keys().copied()).into_iter().flatten();
+                let selected = full_rows.iter().filter(|_| !full_sheet).flat_map(|&(a, b)| a..=b);
+                let rows = whole.chain(selected).map(|row| {
+                    let old = self.wb.styles.get(sh.row_styles.get(&row).copied().unwrap_or(0));
+                    let mut requested = old.clone();
+                    f(&mut requested, row, 0);
+                    (row, protected_axis::has_sanitized_default(old, Some(&requested), self.wb.styles.get(0)),
+                        requested.font.len() + requested.format.len())
+                });
+                if protected_axis::exceeds_budget(&self.wb, self.sheet_idx, rows) {
+                    self.status = protected_axis::LIMIT_MESSAGE.into();
+                    return false;
+                }
+            }
+            let before_axis = protect_rows.then(|| self.wb.sheet(self.sheet_idx).clone());
+            let preserve_bits = protected.is_some();
+            let mut intersections = protected_axis::ProtectedRowIntersections::default();
             let txn = self.txn_begin(&sparse_keys);
             let mut axis_patch = sheetcore::sync::AxisStylePatch::default();
             let mut sparse_wire: Vec<(u32, u32, sheetcore::style::CellStyle)> =
                 Vec::with_capacity(sparse_keys.len());
             if full_sheet {
-                let row_keys: Vec<u32> = self.wb.sheet(self.sheet_idx).row_styles.keys().copied().collect();
-                for r in row_keys {
+                full_rows = self.wb.sheet(self.sheet_idx).row_styles.keys().map(|&r| (r, r)).collect();
+                full_cols = vec![(0, sheetcore::sync::MAX_COLS - 1)];
+            }
+            let format = |style: &mut sheetcore::style::CellStyle, r, c| {
+                let bits = (style.locked, style.hidden);
+                f(style, r, c);
+                if preserve_bits {
+                    (style.locked, style.hidden) = bits;
+                }
+            };
+            for (r1, r2) in full_rows {
+                for r in r1..=r2 {
                     let old = self.wb.sheet(self.sheet_idx).row_styles.get(&r).copied().unwrap_or(0);
                     let mut st = self.wb.styles.get(old).clone();
-                    f(&mut st, r, 0);
+                    format(&mut st, r, 0);
                     let id = self.wb.styles.intern_derived(old, st.clone());
                     self.wb.sheet_mut(self.sheet_idx).set_row_style(r, id);
+                    if protect_rows {
+                        intersections.preserve(&mut self.wb, self.sheet_idx, r, old, id);
+                    }
                     axis_patch.rows.push((r, (id != 0).then_some(st)));
                 }
-                for c in 0..16_384u32 {
+            }
+            for (c1, c2) in full_cols {
+                for c in c1..=c2 {
                     let old = self.wb.sheet(self.sheet_idx).col_styles.get(&c).copied().unwrap_or(0);
                     let mut st = self.wb.styles.get(old).clone();
-                    f(&mut st, 0, c);
+                    format(&mut st, 0, c);
                     let id = self.wb.styles.intern_derived(old, st.clone());
                     self.wb.sheet_mut(self.sheet_idx).set_col_style(c, id);
                     axis_patch.cols.push((c, (id != 0).then_some(st)));
-                }
-            } else {
-                for (c1, c2) in full_cols {
-                    for c in c1..=c2 {
-                        let old = self.wb.sheet(self.sheet_idx).col_styles.get(&c).copied().unwrap_or(0);
-                        let mut st = self.wb.styles.get(old).clone();
-                        f(&mut st, 0, c);
-                        let id = self.wb.styles.intern_derived(old, st.clone());
-                        self.wb.sheet_mut(self.sheet_idx).set_col_style(c, id);
-                        axis_patch.cols.push((c, (id != 0).then_some(st)));
-                    }
-                }
-                for (r1, r2) in full_rows {
-                    for r in r1..=r2 {
-                        let old = self.wb.sheet(self.sheet_idx).row_styles.get(&r).copied().unwrap_or(0);
-                        let mut st = self.wb.styles.get(old).clone();
-                        f(&mut st, r, 0);
-                        let id = self.wb.styles.intern_derived(old, st.clone());
-                        self.wb.sheet_mut(self.sheet_idx).set_row_style(r, id);
-                        axis_patch.rows.push((r, (id != 0).then_some(st)));
-                    }
                 }
             }
             for &(r, c) in &sparse_keys {
                 let old = self.wb.sheet(self.sheet_idx).style_of(r, c);
                 let mut st = self.wb.styles.get(old).clone();
-                f(&mut st, r, c);
+                format(&mut st, r, c);
                 let id = self.wb.styles.intern_derived(old, st.clone());
                 self.wb.sheet_mut(self.sheet_idx).set_style(r, c, id);
                 sparse_wire.push((r, c, st));
             }
+            let corrected = !intersections.is_empty();
             if let Some(net) = self.net.as_ref() {
-                if !axis_patch.is_empty() {
-                    net.broadcast_axis_styles(self.sheet_idx, axis_patch);
+                if !net.broadcast_local_axis_styles(self.sheet_idx, axis_patch, intersections.into_wire_styles(&self.wb.styles))
+                    && let Some(before) = before_axis
+                {
+                    self.wb.sheets[self.sheet_idx] = before;
+                    self.status = "所选行或列中有其他人正在编辑，格式修改已撤回".into();
+                    return false;
                 }
                 if !sparse_wire.is_empty() {
                     net.broadcast_style(self.sheet_idx, sparse_wire);
                 }
             }
-            self.txn_end("设置格式", txn);
+            if corrected && let Some(before) = before_axis {
+                self.commit_cow_batch_tx(protected_axis::UNDO_LABEL, self.sheet_idx, &before,
+                    (self.sheet_idx, self.sel.0, self.sel.1), sheetcore::tx::RecalcScope::None, false);
+            } else {
+                self.txn_end("设置格式", txn);
+            }
             if sparse_keys.is_empty() {
                 self.audit_note_style_rects("设置整行/整列格式", self.sheet_idx, &rects, self.undo.top_undo_id());
             }
@@ -26996,7 +27025,9 @@ fn clear_selection(&mut self) {
                                         .size(14.0)
                                         .color(bs_pal.accent),
                                     );
-                                    if let Some(addr) = addr {
+                                    if sec.is_empty() {
+                                        ui.label("请打开并解锁共享目录中的原文件加入协作。");
+                                    } else if let Some(addr) = addr {
                                         let link = session_lock::format_share_link(&addr, &sec);
                                         ui.add_space(4.0);
                                         ui.horizontal(|ui| {
@@ -44026,14 +44057,17 @@ impl SheetApp {
 
     /// 入房用的密钥：自己设了房间口令（或工作簿有打开密码）就用它；
     /// 否则用文件旁占用卡里宿主写下的随机房间密钥。
-    fn join_secret_for(&self, lock: Option<&session_lock::LockInfo>) -> String {
-        let typed = self.effective_collab_secret();
-        if !typed.is_empty() {
-            return typed;
+    fn join_secret_for(&self, lock: &session_lock::LockInfo) -> (String, bool) {
+        let password = self.room_password.trim();
+        if !password.is_empty() {
+            return (password.to_string(), true);
         }
-        lock.filter(|i| i.has_secret())
-            .map(|i| i.secret.trim().to_string())
-            .unwrap_or_default()
+        let file_secret = self.workbook_open_password_secret();
+        if !file_secret.is_empty() {
+            // 原文件的打开凭据只用于此次握手，不能进入可转发邀请。
+            return (file_secret, false);
+        }
+        (lock.secret.trim().to_string(), true)
     }
 
     fn workbook_open_password_secret(&self) -> String {
@@ -44045,13 +44079,6 @@ impl SheetApp {
             return hex::encode(h.finalize());
         }
         String::new()
-    }
-
-    fn effective_collab_secret(&self) -> String {
-        if !self.room_password.trim().is_empty() {
-            return self.room_password.trim().to_string();
-        }
-        self.workbook_open_password_secret()
     }
 
     /// 切换标签、关闭标签或打开新工作簿时静默释放当前活动会话，但不关闭后续自动协作开关
@@ -44205,6 +44232,10 @@ impl SheetApp {
 
     /// 宿主没了：通过原子选主以当前手里的数据接任，多人同时接任时只有一个升任宿主、其余自动转连赢家
     fn promote_to_host(&mut self) {
+        if self.editing.is_some() || self.pending_edit.is_some() || self.dv_alert.is_some() {
+            self.status = "请完成或取消当前输入后再接任协作宿主".into();
+            return;
+        }
         if self.join_addr.is_empty() && self.net.is_none() {
             return;
         }
@@ -44220,13 +44251,27 @@ impl SheetApp {
             self.status = format!("原宿主 {old_addr} 仍在线，无需接任宿主（正在重连或请重新加入）");
             return;
         }
-        let prev_session = self
-            .wb
-            .path
-            .as_ref()
-            .and_then(|p| session_lock::read(p))
-            .filter(|info| old_addr.is_empty() || info.host == old_addr)
-            .map(|info| info.session);
+        let prev_session = self.net.as_ref().map(|n| n.connected_room_id())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.wb.path.as_ref().and_then(|p| session_lock::read(p))
+                    .filter(|info| old_addr.is_empty() || info.host == old_addr)
+                    .map(|info| info.session)
+            });
+        // 选主可能转为跟随已接任的宿主。成功取得宿主身份前保留原连接和待确认编辑。
+        self.start_host_with_options(prev_session.as_deref(), true);
+        if self.net.as_ref().is_some_and(|n| n.hosting) {
+            let port = self.active_net_port();
+            self.status = format!(
+                "已接任宿主，其他用户可通过此地址重新加入：{}:{}",
+                local_ip_hint(),
+                port
+            );
+            eprintln!("[net] {}{}", "接任宿主 ", self.status);
+        }
+    }
+
+    fn finish_guest_promotion(&mut self) {
         self.clear_doc_rejoin_outboxes();
         self.shift_intro = Default::default();
         self.reset_struct_history();
@@ -44247,16 +44292,6 @@ impl SheetApp {
         self.fw_blocked_peer = None;
         self.bg_beat_rx = None;
         self.deps_pending = false;
-        self.start_host_with_options(prev_session.as_deref(), true);
-        if self.net.as_ref().is_some_and(|n| n.hosting) {
-            let port = self.active_net_port();
-            self.status = format!(
-                "已接任宿主，其他用户可通过此地址重新加入：{}:{}",
-                local_ip_hint(),
-                port
-            );
-            eprintln!("[net] {}{}", "接任宿主 ", self.status);
-        }
     }
 
     /// 放行协作端口：弹 UAC 让用户确认，成功后同事才连得进来。
@@ -44458,7 +44493,11 @@ impl SheetApp {
                 }
             }
         };
-        let share_secret_for_net = secret.clone();
+        let share_secret_for_net = if allow_auto_join && workbook_encrypted && self.room_password.trim().is_empty() {
+            String::new()
+        } else {
+            secret.clone()
+        };
         let mut peer = Peer::new(site);
         match net::host_auto_initialized(
             site,
@@ -44490,6 +44529,9 @@ impl SheetApp {
             },
         ) {
             Ok(mut n) => {
+                if self.net.is_some() || self.room_lost {
+                    self.finish_guest_promotion();
+                }
                 n.lock_secret = lock_secret.clone();
                 n.share_secret = share_secret_for_net;
                 let port = n.port;
@@ -44610,9 +44652,6 @@ impl SheetApp {
                 Some(info) if self.is_foreign_lock(&info) => {
                     let cur_addr = self.net.as_ref().map(|n| n.addr.clone()).unwrap_or_default();
                     if !info.matches_addr(&cur_addr) {
-                        if let Some(n) = self.net.take() {
-                            n.shutdown();
-                        }
                         self.join_lock(&info);
                     }
                     return;
@@ -44677,12 +44716,18 @@ impl SheetApp {
 
     /// 打开文件后自动发现同编人：读文件旁边的占用卡，新鲜就在后台异步连入（0ms 阻塞）
     fn join_lock(&mut self, info: &session_lock::LockInfo) {
+        // 自动发现不能用远端快照替换独立编辑或尚未提交的输入。断线访客的操作由重连队列保留。
+        if (self.net.is_none() && self.wb.dirty)
+            || self.editing.is_some() || self.pending_edit.is_some() || self.dv_alert.is_some()
+        {
+            return;
+        }
         let who = if info.user.is_empty() { info.machine.clone() } else { info.user.clone() };
         self.status = format!("发现 {} 正在查看/编辑此文件，正在自动同步…", who);
         eprintln!("[net] 发现占用卡：{} @ {}", who, info.host);
         let site = rand_site();
         let spec = info.join_spec();
-        let secret = self.join_secret_for(Some(info));
+        let (secret, forwardable) = self.join_secret_for(info);
         let base_hash = if !self.wb.dirty {
             self.wb_base_hash.clone()
         } else {
@@ -44699,7 +44744,10 @@ impl SheetApp {
             expected_session,
             self.wb.path.clone(),
         ) {
-            Ok(n) => {
+            Ok(mut n) => {
+                if !forwardable {
+                    n.share_secret.clear();
+                }
                 self.shared_client_source = self.wb.path.clone().map(|path| (self.doc_uid, path));
                 self.joined_doc = false;
                 self.in_snapshot = false;
@@ -44713,7 +44761,6 @@ impl SheetApp {
                 self.peers_list = vec![(site, self.my_name.clone(), (site % 7) as u8)];
                 n.enable_fast_snapshot_handoff_with_styles(&self.wb.styles);
                 self.net = Some(n);
-                self.undo.set_site(site);
                 self.join_addr = info.host.clone();
                 self.status = format!("正在与 {} 实时协同…", who);
                 eprintln!("[net] {}", self.status);
@@ -44941,6 +44988,7 @@ impl SheetApp {
                 return;
             }
             let cfg = SessionMonitorConfig {
+                doc_uid: self.doc_uid,
                 path: self.wb.path.clone(),
                 auto_share: self.auto_share,
                 auto_share_forced: debug_flags::auto_share_forced(),
@@ -44964,7 +45012,8 @@ impl SheetApp {
         let cur_addr = self.net.as_ref().map(|n| n.addr.as_str()).unwrap_or("");
         let mut events = Vec::new();
         if let Some(mon) = self.session_monitor.as_mut() {
-            let same_cfg = mon.last_cfg.path.as_deref() == self.wb.path.as_deref()
+            let same_cfg = mon.last_cfg.doc_uid == self.doc_uid
+                && mon.last_cfg.path.as_deref() == self.wb.path.as_deref()
                 && mon.last_cfg.auto_share == self.auto_share
                 && mon.last_cfg.auto_share_forced == forced
                 && mon.last_cfg.connected == connected
@@ -44975,6 +45024,7 @@ impl SheetApp {
                 && mon.last_cfg.my_name.as_str() == self.my_name.as_str();
             if !same_cfg {
                 let cfg = SessionMonitorConfig {
+                    doc_uid: self.doc_uid,
                     path: self.wb.path.clone(),
                     auto_share: self.auto_share,
                     auto_share_forced: forced,
@@ -44988,8 +45038,10 @@ impl SheetApp {
                 let _ = mon.cmd_tx.send(SessionMonitorCmd::Update(cfg.clone()));
                 mon.last_cfg = cfg;
             }
-            while let Ok(ev) = mon.evt_rx.try_recv() {
-                events.push(ev);
+            while let Ok((source, ev)) = mon.evt_rx.try_recv() {
+                if source == mon.last_cfg {
+                    events.push(ev);
+                }
             }
         }
         for ev in events {
@@ -45008,9 +45060,6 @@ impl SheetApp {
                     if self.room_lost && self.net.is_some() && self.auto_share {
                         let cur = self.net.as_ref().map(|n| n.addr.clone()).unwrap_or_default();
                         if !info.matches_addr(&cur) {
-                            if let Some(n) = self.net.take() {
-                                n.shutdown();
-                            }
                             self.join_lock(&info);
                         }
                     }
@@ -47590,16 +47639,19 @@ fn elide(s: &str, max_chars: usize) -> String {
         let started_from_home = self.show_start || !self.has_open_workbook;
         let is_invite_link =
             invite_secret.is_some() || raw_input.to_ascii_lowercase().contains("cellan://");
-        let current_lock = self.wb.path.as_ref().and_then(|p| session_lock::read(p));
+        let matching_lock = self.wb.path.as_ref()
+            .filter(|_| !is_invite_link)
+            .and_then(|p| session_lock::read(p))
+            .filter(|info| session_lock::is_fresh(info) && info.matches_addr(&addr));
+        // 切换到新的访客标签之前记录原文件对应的身份和凭据；其他邀请只能使用显式传入的房间口令。
+        let source = matching_lock.as_ref().map(|info| {
+            (self.wb.title(), self.wb.path.clone(), info.session.clone(), self.join_secret_for(info))
+        });
         // 仅当不是粘贴外部邀请链接、当前文件没有尚未同步的独立未保存改动，
         // 且文件旁存在匹配该地址的“新鲜”占用卡时才视为同文档就地接入；
         // 有未保存本地修改时保留原标签并在新标签接收快照，绝不覆盖用户编辑。
         let has_unsynced_local_edits = self.wb.dirty && self.net.is_none();
-        let same_shared_doc = !is_invite_link
-            && !has_unsynced_local_edits
-            && current_lock
-                .as_ref()
-                .is_some_and(|info| session_lock::is_fresh(info) && info.matches_addr(&addr));
+        let same_shared_doc = source.is_some() && !has_unsynced_local_edits;
         let reconnecting_guest =
             !is_invite_link && !self.show_start && self.net.as_ref().is_some_and(|n| !n.hosting);
         let current_is_empty_blank = !self.has_open_workbook
@@ -47641,27 +47693,23 @@ fn elide(s: &str, max_chars: usize) -> String {
             self.room_password = sec;
         }
         let site = rand_site();
-        let lock = self.wb.path.as_ref().and_then(|p| session_lock::read(p));
-        let secret = self.join_secret_for(lock.as_ref());
         let base_hash = if !self.wb.dirty {
             self.wb_base_hash.clone()
         } else {
             String::new()
         };
-        let join_res = if same_shared_doc {
-            let expected_session = lock
-                .as_ref()
-                .filter(|info| !info.session.is_empty())
-                .map(|info| info.session.clone());
+        let mut forwardable = true;
+        let join_res = if let Some((title, path, session, (secret, may_forward))) = source {
+            forwardable = may_forward;
             net::join_discovered_with_session(
                 site,
                 self.my_name.clone(),
-                self.wb.title(),
+                title,
                 &addr,
                 secret,
                 base_hash,
-                expected_session,
-                self.wb.path.clone(),
+                (!session.is_empty()).then_some(session),
+                path,
             )
         } else {
             net::join_with_base(
@@ -47669,17 +47717,19 @@ fn elide(s: &str, max_chars: usize) -> String {
                 self.my_name.clone(),
                 self.wb.title(),
                 &addr,
-                secret,
+                self.room_password.trim().to_owned(),
                 base_hash,
             )
         };
         match join_res {
-            Ok(n) => {
+            Ok(mut n) => {
                 self.members_join_error = None;
                 self.pending_home_join_doc = pending_home_join;
-                self.shared_client_source = self.wb.path.clone().filter(|_| {
-                    lock.as_ref().is_some_and(|info| info.matches_addr(&n.addr))
-                }).map(|path| (self.doc_uid, path));
+                if !forwardable {
+                    n.share_secret.clear();
+                }
+                self.shared_client_source = self.wb.path.clone().filter(|_| same_shared_doc)
+                    .map(|path| (self.doc_uid, path));
                 self.joined_doc = false;
                 self.in_snapshot = false;
                 self.snapshot_is_delta = false;
@@ -47692,7 +47742,6 @@ fn elide(s: &str, max_chars: usize) -> String {
                 self.peers_list = vec![(site, self.my_name.clone(), (site % 7) as u8)];
                 n.enable_fast_snapshot_handoff_with_styles(&self.wb.styles);
                 self.net = Some(n);
-                self.undo.set_site(site);
                 self.status = format!("正在后台连接 {addr} …");
             }
             Err(e) => {
@@ -48090,8 +48139,30 @@ fn elide(s: &str, max_chars: usize) -> String {
                             .as_ref()
                             .is_none_or(|p| p.can(sheetcore::protection::ProtOp::FormatColumns));
                         let mut revert_patch = sheetcore::sync::AxisStylePatch::default();
-                        let mut intersection_cell_reverts: Vec<(u32, u32, sheetcore::style::CellStyle)> =
-                            Vec::new();
+                        let mut intersections = protected_axis::ProtectedRowIntersections::default();
+                        if prot.is_some() && allow_rows && !patch.rows.is_empty() {
+                            let sh = self.wb.sheet(sheet);
+                            let rows = patch.rows.iter().map(|(row, style)| {
+                                let old = self.wb.styles.get(sh.row_styles.get(row).copied().unwrap_or(0));
+                                (*row, protected_axis::has_sanitized_default(old, style.as_ref(), self.wb.styles.get(0)),
+                                    style.as_ref().map_or(0, |st| st.font.len() + st.format.len()))
+                            });
+                            if protected_axis::exceeds_budget(&self.wb, sheet, rows) {
+                                for (row, _) in patch.rows {
+                                    let style = sh.row_styles.get(&row).map(|&id| self.wb.styles.get(id).clone());
+                                    revert_patch.rows.push((row, style));
+                                }
+                                for (col, _) in patch.cols {
+                                    let style = sh.col_styles.get(&col).map(|&id| self.wb.styles.get(id).clone());
+                                    revert_patch.cols.push((col, style));
+                                }
+                                if let Some(net) = &self.net {
+                                    net.broadcast_protected_axis_corrections(sheet, revert_patch, std::iter::empty(), Some(site));
+                                }
+                                self.status = protected_axis::LIMIT_MESSAGE.into();
+                                continue;
+                            }
+                        }
                         let mut applied = 0usize;
                         for (r, st_opt) in patch.rows {
                             if !allow_rows {
@@ -48131,62 +48202,13 @@ fn elide(s: &str, max_chars: usize) -> String {
                             } else {
                                 st_opt
                             };
-                            // 样式继承优先级：单元格 > 整行 > 整列 > 默认。
-                            // 受保护工作表改写/清除整行样式时，逐一核对与整列样式交叉且无显式格样式的单元格，
-                            // 若实际继承的 (locked, hidden) 将发生变化则固化交点格样式（超 256 个交点时回滚该行样式），
-                            // 杜绝“整列可填被整行锁死”或“清除整行导致锁定格意外解锁”。
-                            let mut row_intersections: Vec<(u32, sheetcore::style::CellStyle)> =
-                                Vec::new();
-                            let mut row_rejected = false;
-                            if prot.is_some() && !self.wb.sheets[sheet].col_styles.is_empty() {
-                                let mut cols: Vec<(u32, u16)> = self.wb.sheets[sheet]
-                                    .col_styles
-                                    .iter()
-                                    .map(|(&c, &sid)| (c, sid))
-                                    .collect();
-                                cols.sort_unstable_by_key(|(c, _)| *c);
-                                for (c, col_sid) in cols {
-                                    if self.wb.sheets[sheet].explicit_style_of(r, c).is_some() {
-                                        continue;
-                                    }
-                                    let before_sid = if old_row_sid != 0 { old_row_sid } else { col_sid };
-                                    let before_st = self.wb.styles.get(before_sid);
-                                    let (before_locked, before_hidden) =
-                                        (before_st.locked, before_st.hidden);
-                                    let after_st = match &sanitized_opt {
-                                        Some(st) => st,
-                                        None => self.wb.styles.get(col_sid),
-                                    };
-                                    if (after_st.locked, after_st.hidden)
-                                        != (before_locked, before_hidden)
-                                    {
-                                        if row_intersections.len() >= 256 {
-                                            row_rejected = true;
-                                            break;
-                                        }
-                                        let mut fixed = after_st.clone();
-                                        fixed.locked = before_locked;
-                                        fixed.hidden = before_hidden;
-                                        row_intersections.push((c, fixed));
-                                    }
-                                }
-                            }
-                            if row_rejected {
-                                let auth = (old_row_sid != 0)
-                                    .then(|| self.wb.styles.get(old_row_sid).clone());
-                                revert_patch.rows.retain(|(rr, _)| *rr != r);
-                                revert_patch.rows.push((r, auth));
-                                continue;
-                            }
                             let id = match sanitized_opt {
                                 Some(st) => self.wb.styles.intern(st),
                                 None => 0,
                             };
                             self.wb.sheet_mut(sheet).set_row_style(r, id);
-                            for (c, fixed_st) in row_intersections {
-                                let cid = self.wb.styles.intern(fixed_st.clone());
-                                self.wb.sheet_mut(sheet).set_style(r, c, cid);
-                                intersection_cell_reverts.push((r, c, fixed_st));
+                            if prot.is_some() {
+                                intersections.preserve(&mut self.wb, sheet, r, old_row_sid, id);
                             }
                             applied += 1;
                         }
@@ -48234,15 +48256,10 @@ fn elide(s: &str, max_chars: usize) -> String {
                             self.wb.sheet_mut(sheet).set_col_style(c, id);
                             applied += 1;
                         }
-                        if !revert_patch.rows.is_empty() || !revert_patch.cols.is_empty() {
-                            if let Some(net) = self.net.as_ref() {
-                                net.broadcast_axis_styles(sheet, revert_patch);
-                            }
-                        }
-                        if !intersection_cell_reverts.is_empty() {
-                            if let Some(net) = self.net.as_ref() {
-                                net.broadcast_style(sheet, intersection_cell_reverts);
-                            }
+                        if let Some(net) = self.net.as_ref().filter(|_| prot.is_some()) {
+                            net.broadcast_protected_axis_corrections(
+                                sheet, revert_patch, intersections.into_wire_styles(&self.wb.styles), None,
+                            );
                         }
                         if !snapshot && applied > 0 {
                             self.tasks.last_edit = Some(std::time::Instant::now());
@@ -48356,7 +48373,10 @@ fn elide(s: &str, max_chars: usize) -> String {
                     // The legacy style repair carries the base CellStyle only. A stale
                     // coordinate write may need the host's explicit/inherited style,
                     // theme, pattern or quote prefix as well.
-                    let refresh_shift_styles = holder == 0 && !revert_styles.is_empty();
+                    let refresh_shift_styles = (holder == 0 && !revert_styles.is_empty())
+                        || ((revert_axis_styles.is_some() || holder_name == protected_axis::LIMIT_MESSAGE)
+                            && self.net.as_ref().is_some_and(|n| !n.hosting)
+                            && self.wb.sheets.get(sheet).is_some_and(|s| s.protection.as_ref().is_some_and(|p| p.sheet)));
                     if sheet < self.wb.sheets.len() {
                         let mut seeds = Vec::new();
                         for (r, c, auth_op) in revert_ops {
@@ -48410,7 +48430,9 @@ fn elide(s: &str, max_chars: usize) -> String {
                     if refresh_shift_styles && let Some(net) = &self.net {
                         net.request_snapshot_resync();
                     }
-                    self.status = if holder == 0 {
+                    self.status = if holder == 0 && holder_name == protected_axis::LIMIT_MESSAGE {
+                        holder_name
+                    } else if holder == 0 {
                         format!("工作表坐标已变更，对 {} 旧位置的修改已撤回", cell_name(row, col))
                     } else {
                         format!("{holder_name} 正在编辑 {}，冲突修改已被宿主驳回并回滚", cell_name(row, col))
@@ -48429,6 +48451,10 @@ fn elide(s: &str, max_chars: usize) -> String {
                     self.status = "已连接".into();
                 }
                 net::NetEvent::Welcome { peers, delta_sync, clock } => {
+                    // Changing sites clears the old history. Keep it until the host and room are verified.
+                    if let Some(peer) = self.peer.as_ref() {
+                        self.undo.set_site(peer.site);
+                    }
                     if self
                         .pending_home_join_doc
                         .is_some_and(|(uid, _, _)| uid == self.doc_uid)
@@ -49294,6 +49320,7 @@ fn load_display_name() -> String {
 
 #[derive(Clone, PartialEq, Eq)]
 struct SessionMonitorConfig {
+    doc_uid: u64,
     path: Option<PathBuf>,
     auto_share: bool,
     auto_share_forced: bool,
@@ -49321,7 +49348,7 @@ enum SessionMonitorEvent {
 
 struct SessionMonitor {
     cmd_tx: std::sync::mpsc::Sender<SessionMonitorCmd>,
-    evt_rx: std::sync::mpsc::Receiver<SessionMonitorEvent>,
+    evt_rx: std::sync::mpsc::Receiver<(SessionMonitorConfig, SessionMonitorEvent)>,
     last_cfg: SessionMonitorConfig,
 }
 
@@ -49341,6 +49368,7 @@ impl SessionMonitor {
                     None
                 };
                 if let Some(ref path) = active_path {
+                    let send_event = |event| evt_tx.send((cfg.clone(), event));
                     let info = session_lock::read(path);
                     if !cfg.connected {
                         let ed = info.as_ref().and_then(|i| {
@@ -49356,7 +49384,7 @@ impl SessionMonitor {
                         });
                         if ed != last_editor {
                             last_editor = ed.clone();
-                            if evt_tx.send(SessionMonitorEvent::RemoteEditor(ed)).is_err() {
+                            if send_event(SessionMonitorEvent::RemoteEditor(ed)).is_err() {
                                 break;
                             }
                             wake.request_repaint();
@@ -49376,7 +49404,7 @@ impl SessionMonitor {
                             match info {
                                 None => {
                                     if can_auto {
-                                        if evt_tx.send(SessionMonitorEvent::FailoverPromote).is_err() {
+                                        if send_event(SessionMonitorEvent::FailoverPromote).is_err() {
                                             break;
                                         }
                                         wake.request_repaint();
@@ -49384,7 +49412,7 @@ impl SessionMonitor {
                                 }
                                 Some(ref i) if !session_lock::is_fresh(i) => {
                                     if can_auto {
-                                        if evt_tx.send(SessionMonitorEvent::FailoverPromote).is_err() {
+                                        if send_event(SessionMonitorEvent::FailoverPromote).is_err() {
                                             break;
                                         }
                                         wake.request_repaint();
@@ -49397,7 +49425,7 @@ impl SessionMonitor {
                                     ) =>
                                 {
                                     if !i.matches_addr(&cfg.cur_addr) {
-                                        if evt_tx.send(SessionMonitorEvent::FailoverJoin(i)).is_err() {
+                                        if send_event(SessionMonitorEvent::FailoverJoin(i)).is_err() {
                                             break;
                                         }
                                         wake.request_repaint();
@@ -49425,8 +49453,7 @@ impl SessionMonitor {
                                                 );
                                             if fresh2 && i2.join_spec() == spec {
                                                 eprintln!("[net] 探测通过，加入 {}", i2.host);
-                                                if evt_tx
-                                                    .send(SessionMonitorEvent::JoinDiscovered(i2))
+                                                if send_event(SessionMonitorEvent::JoinDiscovered(i2))
                                                     .is_err()
                                                 {
                                                     break;
@@ -49439,8 +49466,7 @@ impl SessionMonitor {
                                             spec.split(',').next().unwrap_or(&spec).to_string();
                                         session_lock::write_join_blocked_hint(path, &cfg.my_name);
                                         eprintln!("[net] 探测失败 {spec}");
-                                        if evt_tx
-                                            .send(SessionMonitorEvent::ProbeFailed { disp })
+                                        if send_event(SessionMonitorEvent::ProbeFailed { disp })
                                             .is_err()
                                         {
                                             break;
@@ -49450,8 +49476,7 @@ impl SessionMonitor {
                                 }
                             } else if can_auto {
                                 let prev_expired = info.map(|i| i.session);
-                                if evt_tx
-                                    .send(SessionMonitorEvent::AutoHost { prev_expired })
+                                if send_event(SessionMonitorEvent::AutoHost { prev_expired })
                                     .is_err()
                                 {
                                     break;

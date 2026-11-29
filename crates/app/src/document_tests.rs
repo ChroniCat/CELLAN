@@ -1,5 +1,8 @@
 //! Exercise the real tab and save handlers without creating a native window.
 
+#[path = "sharing_fixes_tests.rs"]
+mod sharing_fixes_tests;
+
 use super::*;
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
@@ -1325,6 +1328,17 @@ fn dual_host_guards_block_duplicate_manual_host_resolve_split_brain_and_converge
     }
     assert!(peer_b.joined_doc && peer_c.joined_doc, "乙和丙应完成入房同步");
 
+    // 接任请求不能打断当前单元格输入，也不能清掉访客的协作上下文。
+    peer_c.begin_edit(Some("尚未提交".into()));
+    assert!(peer_c.editing.is_some() || peer_c.pending_edit.is_some());
+    peer_c.promote_to_host();
+    assert_eq!(
+        peer_c.editing.as_ref().map(|ed| ed.buf.as_str()).or(peer_c.pending_edit.as_deref()),
+        Some("尚未提交"),
+    );
+    assert_eq!(peer_c.net.as_ref().unwrap().connected_room_id(), lock_a.session);
+    peer_c.cancel_edit();
+
     // 2. 模拟甲突然崩溃（监听端口立即关闭，但磁盘上的占用卡仍在 20s 新鲜期内）：
     //    乙和丙先后触发 promote_to_host，乙接任新宿主，丙探测到乙已接任后自动转连乙而非双开宿主！
     let dead_net = host_a.net.take().unwrap();
@@ -1343,6 +1357,9 @@ fn dual_host_guards_block_duplicate_manual_host_resolve_split_brain_and_converge
         "丙在乙已接任后调用 promote_to_host 应自动加入乙，不能形成双宿主"
     );
     assert_eq!(peer_c.join_addr, lock_b.host);
+    review_183_poll_until(&mut [&mut peer_b, &mut peer_c], 8000, "丙完成与接任房主乙的同步", |ps| {
+        ps[1].joined_doc && ps[1].net.as_ref().is_some_and(|n| n.connected_room_id() == lock_b.session)
+    });
 
     // 3. 模拟网络分区恢复后的双宿主脑裂：强制构造一个晚启动的冲突宿主丁，验证心跳裁决与覆盖保存拦截
     let listener_d = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -2076,6 +2093,13 @@ fn review_183_issue_01_rejoin_outbox_drops_acked_ops_and_shifts_offline_ops_acro
     review_183_poll_until(&mut [&mut host, &mut guest], 5000, "guest notices disconnect", |ps| {
         ps[1].room_lost
     });
+
+    guest.sel = (16, 0);
+    guest.sel_end = (16, sheetcore::sync::MAX_COLS - 1);
+    assert!(!guest.apply_style_xy(|style, _, _| style.bold = true));
+    assert!(guest.status.contains("重连后设置"));
+    assert!(guest.wb.sheet(0).row_styles.get(&16).is_none());
+    assert!(guest.wb.sheet(0).explicit_style_of(16, 1).is_none());
 
     let ins = sheetcore::structural::Structural::InsertRows { at: 1, n: 2 };
     sheetcore::structural::apply_structural_wb(&mut host.wb, 0, &ins);
@@ -4206,6 +4230,7 @@ fn auto_reconnect_rejects_different_session_on_reused_port_unless_verified_by_lo
 
 #[test]
 fn row_axis_style_on_protected_sheet_preserves_column_intersection_protection_both_ways() {
+    const INPUT_COLS: u32 = 300;
     let env = crate::test_env::TestEnv::new("row-col-intersection-protection");
     env.sc("SC_HOST_ADDR", "127.0.0.1");
 
@@ -4219,8 +4244,11 @@ fn row_axis_style_on_protected_sheet_preserves_column_intersection_protection_bo
     wb.sheets[0].set(6, 1, Cell { value: Value::Number(999.0), formula: Some("=999".into()) });
     let mut col_unlocked = sheetcore::style::CellStyle::default();
     col_unlocked.locked = false;
+    col_unlocked.hidden = true;
     let col_unlocked_id = wb.styles.intern(col_unlocked);
-    wb.sheets[0].set_col_style(1, col_unlocked_id);
+    for col in 1..=INPUT_COLS {
+        wb.sheets[0].set_col_style(col, col_unlocked_id);
+    }
 
     let mut row6_locked = sheetcore::style::CellStyle::default();
     row6_locked.locked = true;
@@ -4230,6 +4258,7 @@ fn row_axis_style_on_protected_sheet_preserves_column_intersection_protection_bo
 
     let mut prot = sheetcore::protection::SheetProtection::new_with_password("tpl-lock");
     prot.perms.format_rows = true;
+    prot.perms.format_cells = true;
     wb.sheets[0].protection = Some(prot);
     wb.sheets[0].protect_dirty = true;
 
@@ -4257,6 +4286,16 @@ fn row_axis_style_on_protected_sheet_preserves_column_intersection_protection_bo
     assert!(guest.joined_doc);
 
     // 1. 访客给第 5 行加粗 + 尝试清除第 6 行行样式（企图露出底层未锁定的第 1 列）
+    // 发起者可以修改自己持有编辑锁的行，合法的权威保护修正也必须送达。
+    guest.net.as_ref().unwrap().request_lock(0, 5, 1, &guest.my_name);
+    let lock_deadline = Instant::now() + Duration::from_secs(5);
+    let host_net = host.net.as_ref().unwrap();
+    while host_net.host_lock_conflict_cells(0, &[(5, 1)]).is_none()
+        && Instant::now() < lock_deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(host_net.host_lock_conflict_cells(0, &[(5, 1)]).is_some());
     let mut row5_bold = sheetcore::style::CellStyle::default();
     row5_bold.bold = true;
     guest.net.as_ref().unwrap().broadcast_axis_styles(
@@ -4273,7 +4312,6 @@ fn row_axis_style_on_protected_sheet_preserves_column_intersection_protection_bo
         && Instant::now() < d2
     {
         host.poll_net();
-        guest.poll_net();
         std::thread::sleep(Duration::from_millis(5));
     }
 
@@ -4288,21 +4326,136 @@ fn row_axis_style_on_protected_sheet_preserves_column_intersection_protection_bo
 
     // 访客也收到交点回滚样式，两端保护语义完全一致
     let d3 = Instant::now() + Duration::from_secs(5);
-    while (guest.cell_locked_on(0, 5, 1) || !guest.cell_locked_on(0, 6, 1)) && Instant::now() < d3 {
+    while (guest.wb.sheet(0).explicit_style_of(5, 1).is_none()
+        || guest.wb.sheet(0).explicit_style_of(6, 1).is_none()) && Instant::now() < d3 {
         host.poll_net();
         guest.poll_net();
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(!guest.cell_locked_on(0, 5, 1));
     assert!(guest.cell_locked_on(0, 6, 1));
+    assert!(guest.wb.styles.get(guest.wb.sheet(0).style_of(5, 1)).bold);
+
+    // 从普通格式入口修改多行。4800 个交点跨越一次调色板广播，空白格也须保留保护位。
+    guest.sel = (10, 0);
+    guest.sel_end = (25, sheetcore::sync::MAX_COLS - 1);
+    assert!(guest.apply_style_xy(|style, _, _| style.italic = true));
+    let all_received = |app: &SheetApp| {
+        (10..=25).all(|row| {
+            (1..=INPUT_COLS).all(|col| app.wb.sheet(0).explicit_style_of(row, col).is_some())
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while (!all_received(&host) || !all_received(&guest)) && Instant::now() < deadline {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for app in [&host, &guest] {
+        assert!(all_received(app));
+        let sheet = app.wb.sheet(0);
+        for row in 10..=25 {
+            for col in 1..=INPUT_COLS {
+                let style = app.wb.styles.get(sheet.style_of(row, col));
+                assert!(style.italic && !style.locked && style.hidden);
+            }
+            assert!(sheet.explicit_style_of(row, 0).is_none());
+            let outside = app.wb.styles.get(sheet.style_of(row, 0));
+            assert!(outside.italic && outside.locked && !outside.hidden);
+        }
+    }
+
+    let saved = env.path("交点样式.xlsx");
+    sheetcore::xlsx::save_atomic(&saved, &host.wb).unwrap();
+    let reopened = sheetcore::xlsx::load(&saved).unwrap();
+    assert!(reopened.sheet(0).protection.as_ref().is_some_and(|p| p.sheet));
+    for (r, c, locked, hidden) in [(5, 1, false, true), (6, 1, true, false),
+        (25, INPUT_COLS, false, true), (25, INPUT_COLS + 1, true, false)]
+    {
+        let style = reopened.styles.get(reopened.sheet(0).style_of(r, c));
+        assert_eq!((style.locked, style.hidden), (locked, hidden));
+    }
+    assert!(reopened.styles.get(reopened.sheet(0).style_of(25, INPUT_COLS)).italic);
+
+    host.sel = (50, 0);
+    host.sel_end = (50, sheetcore::sync::MAX_COLS - 1);
+    assert!(host.apply_style_xy(|s, _, _| s.bold = true));
+    let host_edit_deadline = Instant::now() + Duration::from_secs(5);
+    while guest.wb.sheet(0).explicit_style_of(50, INPUT_COLS).is_none() && Instant::now() < host_edit_deadline {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for app in [&host, &guest] {
+        let style = app.wb.styles.get(app.wb.sheet(0).style_of(50, INPUT_COLS));
+        assert!(style.bold && style.hidden && !style.locked);
+    }
+
+    assert_eq!(guest.undo.undo_label(), Some(protected_axis::UNDO_LABEL));
+    assert!(!guest.apply_undo(false));
+    let previous_rows = guest.wb.sheet(0).row_styles.len();
+    guest.sel = (100, 0);
+    guest.sel_end = (2099, sheetcore::sync::MAX_COLS - 1);
+    assert!(!guest.apply_style_xy(|style, _, _| style.bold = true));
+    assert_eq!(guest.status, protected_axis::LIMIT_MESSAGE);
+    assert_eq!(guest.wb.sheet(0).row_styles.len(), previous_rows);
+    assert!(guest.wb.sheet(0).explicit_style_of(2099, 1).is_none());
+
+    // The host must independently reject the entire patch from an older editor, including its column edit.
+    let mut bold = sheetcore::style::CellStyle::default();
+    bold.bold = true;
+    guest.net.as_ref().unwrap().broadcast_axis_styles(0, sheetcore::sync::AxisStylePatch {
+        rows: (100..2100).map(|r| (r, Some(bold.clone()))).collect(),
+        cols: vec![(INPUT_COLS + 2, Some(bold))],
+    });
+    let limit_deadline = Instant::now() + Duration::from_secs(6);
+    while host.status != protected_axis::LIMIT_MESSAGE && Instant::now() < limit_deadline {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(host.status, protected_axis::LIMIT_MESSAGE);
+    assert!(host.wb.sheet(0).row_styles.get(&100).is_none());
+    assert!(host.wb.sheet(0).col_styles.get(&(INPUT_COLS + 2)).is_none());
 
     guest.leave_session();
     host.leave_session();
 }
 
 #[test]
-fn legacy_v190_overlay_downgrade_and_picture_b64_quota_match_wire_valid() {
-    // 1. 90 汉字列名表格 + 短列名表格：新版保留全部，降级给 1.90 旧访客时过滤超 256 字节表格且通过旧版校验
+fn protected_axis_offline_undo_restores_sparse_inheritance_and_normal_style_history() {
+    let _env = crate::test_env::TestEnv::new("protected-axis-undo");
+    let mut app = app();
+    let mut unlocked = sheetcore::style::CellStyle::default();
+    unlocked.locked = false;
+    let unlocked = app.wb.styles.intern(unlocked);
+    app.wb.sheet_mut(0).set_col_style(1, unlocked);
+    let mut protection = sheetcore::protection::SheetProtection::new_with_password("tpl");
+    protection.perms.format_cells = true;
+    protection.perms.format_rows = true;
+    app.wb.sheet_mut(0).protection = Some(protection);
+    app.sel = (15, 0);
+    app.sel_end = (15, sheetcore::sync::MAX_COLS - 1);
+    assert!(app.apply_style_xy(|s, _, _| s.bold = true));
+    assert_eq!(app.undo.undo_label(), Some(protected_axis::UNDO_LABEL));
+    assert!(app.wb.sheet(0).explicit_style_of(15, 1).is_some());
+    assert!(!app.cell_locked_on(0, 15, 1));
+    assert!(app.apply_undo(false));
+    assert!(app.wb.sheet(0).row_styles.get(&15).is_none());
+    assert!(app.wb.sheet(0).explicit_style_of(15, 1).is_none());
+    assert!(!app.cell_locked_on(0, 15, 1));
+    assert!(app.apply_undo(true));
+    assert!(app.wb.styles.get(app.wb.sheet(0).style_of(15, 1)).bold);
+    assert!(!app.cell_locked_on(0, 15, 1));
+    // Reformatting the same existing row changes no inheritance boundaries.
+    assert!(app.apply_style_xy(|s, _, _| s.italic = true));
+    assert_eq!(app.undo.undo_label(), Some("设置格式"));
+}
+
+#[test]
+fn legacy_v190_overlay_checks_require_an_intact_snapshot() {
+    use sheetcore::cell_shift_patch::CellShiftOverlay;
+
     let mut wb = Workbook::new_blank();
     let long_col = "财".repeat(90);
     wb.sheets[0].tables.push(sheetcore::table::Table {
@@ -4321,19 +4474,34 @@ fn legacy_v190_overlay_downgrade_and_picture_b64_quota_match_wire_valid() {
         column_ids: vec![1],
         ..Default::default()
     });
-    let full_ov = sheetcore::cell_shift_patch::CellShiftOverlay::capture(&wb);
+    let full_ov = CellShiftOverlay::capture(&wb);
     assert!(full_ov.wire_valid());
     let mut dst_new = Workbook::new_blank();
     assert!(full_ov.apply_to_adopting_sheets(&mut dst_new));
     assert_eq!(dst_new.sheet(0).tables.len(), 2);
 
-    let legacy_ov = full_ov.to_legacy_v190_compatible();
-    assert!(legacy_ov.wire_valid());
-    let mut dst_old = Workbook::new_blank();
-    assert!(legacy_ov.apply_to_adopting_sheets(&mut dst_old));
-    assert_eq!(dst_old.sheet(0).tables.len(), 1);
-    assert_eq!(dst_old.sheet(0).tables[0].name, "ShortTbl");
-    assert!(dst_old.sheet(0).tables[0].columns.iter().all(|c| c.len() <= sheetcore::sync::MAX_SHORT_TEXT));
+    assert!(full_ov.check_legacy_v190_compatibility().unwrap_err().contains("升级"));
+    wb.sheets[0].tables.pop();
+    assert!(CellShiftOverlay::capture(&wb).check_legacy_v190_compatibility().is_ok());
+    wb.sheets[0].protected_ranges.push(sheetcore::protection::ProtectedRange::new(
+        long_col, vec![(0, 0, 2, 0)], "",
+    ));
+    assert!(CellShiftOverlay::capture(&wb).check_legacy_v190_compatibility()
+        .unwrap_err().contains("可编辑区域"));
+    wb.sheets[0].protected_ranges.clear();
+    wb.sheets[0].pictures.push(sheetcore::pic::Picture {
+        part: "xl/media/logo.png".into(),
+        data: Some(std::sync::Arc::new(vec![42])),
+        ..Default::default()
+    });
+    let pictures = CellShiftOverlay::capture(&wb);
+    assert_eq!(pictures.skipped_pictures(), 0);
+    assert!(pictures.check_legacy_v190_compatibility().unwrap_err().contains("图片"));
+    // An unreadable source still needs the missing-picture warning which older guests cannot show.
+    wb.sheets[0].pictures[0].data = None;
+    let unreadable = CellShiftOverlay::capture(&wb);
+    assert_eq!(unreadable.skipped_pictures(), 1);
+    assert!(unreadable.check_legacy_v190_compatibility().is_err());
 
     // 旧版 1.90 Msg::Hello JSON 不含 overlay_unicode_labels 字段时应默认反序列化为 false
     let old_hello: sheetcore::sync::Msg = serde_json::from_str(
@@ -4348,28 +4516,19 @@ fn legacy_v190_overlay_downgrade_and_picture_b64_quota_match_wire_valid() {
         }
     ));
 
-    // 2. 多张图片贴近 24 MiB 总限额（每张长度 ≡ 1 mod 3 触发最大 base64 填充膨胀）：
-    //    发送端 capture 与接收端 wire_valid 使用完全一致的 base64 总字节配额，绝不会产出被 wire_valid 拒绝的快照
+}
+
+#[test]
+fn overlay_picture_b64_quota_matches_wire_valid() {
+    // Raw bytes total exactly 24 MiB, but encoding each picture separately exceeds the wire budget.
     let mut pic_wb = Workbook::new_blank();
-    let chunk_size = 8 * 1024 * 1024 - 2; // 8 MiB - 2 bytes，3 张合计 ≈ 24 MiB - 6 bytes
-    for i in 0..3 {
+    let regular = std::sync::Arc::new(vec![0x42u8; 24_577]);
+    let last = std::sync::Arc::new(vec![0x42u8; 23_553]);
+    for i in 0..1024 {
         pic_wb.sheets[0].pictures.push(sheetcore::pic::Picture {
             rect: (i, 0, i + 1, 1),
-            off: [0; 4],
-            part: format!("xl/media/big{i}.png"),
-            data: Some(std::sync::Arc::new(vec![0x42u8; chunk_size])),
-            ext: "png".into(),
-            ..Default::default()
-        });
-    }
-    // 再加 400 张 1 字节图片（每张原始 1B、base64 占 4B，总填充膨胀 +1200B > 1024 缓冲）
-    for i in 0..400u32 {
-        pic_wb.sheets[0].pictures.push(sheetcore::pic::Picture {
-            rect: (10 + i, 0, 11 + i, 1),
-            off: [0; 4],
-            part: format!("xl/media/tiny{i}.png"),
-            data: Some(std::sync::Arc::new(vec![0x01u8])),
-            ext: "png".into(),
+            part: format!("xl/media/image{i}.png"),
+            data: Some(if i == 1023 { last.clone() } else { regular.clone() }),
             ..Default::default()
         });
     }
@@ -4378,8 +4537,5 @@ fn legacy_v190_overlay_downgrade_and_picture_b64_quota_match_wire_valid() {
         pic_ov.wire_valid(),
         "capture() must obey exact same total base64 picture quota as wire_valid()"
     );
-    assert!(
-        pic_ov.skipped_pictures() > 0,
-        "overflowing tiny pictures at the 24 MiB b64 boundary must be skipped and accounted for"
-    );
+    assert_eq!(pic_ov.skipped_pictures(), 1);
 }

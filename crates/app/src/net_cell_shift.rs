@@ -711,32 +711,26 @@ impl CellShiftHost {
             if used_room_tx && !room_tx_capable {
                 return Err("该房间已使用新版协作事务，请升级客户端后加入".into());
             }
-            if seq == 0 {
-                if !capable {
-                    return Ok((order, ShiftIntro::default()));
-                }
-                // Name-manager edits are local workbook changes and need not advance the room clock.
-                // A live host must snapshot its current metadata even before the first shift.
-                if !self.has_app.load(Ordering::Acquire) {
-                    let overlay = lock_unpoison(&self.seed)
-                        .as_ref()
-                        .filter(|(wm, _)| *wm == lock_unpoison(&self.wm).seq)
-                        .map(|(_, overlay)| {
-                            if overlay_unicode_labels {
-                                overlay.clone()
-                            } else {
-                                Arc::new(overlay.to_legacy_v190_compatible())
-                            }
-                        });
-                    return Ok((order, ShiftIntro { overlay, ..Default::default() }));
-                }
-            }
             if coord_ack_seq != 0 && !capable {
                 return Err("该房间已使用局部插删，请升级客户端后加入".into());
             }
-            if !capable {
-                return Ok((order, ShiftIntro::default()));
+            let supports_current_overlay = capable && overlay_unicode_labels;
+            if (seq == 0 || !capable) && !self.has_app.load(Ordering::Acquire) {
+                let wm = lock_unpoison(&self.wm).seq;
+                let seed = lock_unpoison(&self.seed);
+                let mut intro = ShiftIntro::default();
+                if let Some((seed_wm, overlay)) = seed.as_ref() {
+                    if !supports_current_overlay {
+                        overlay.check_legacy_v190_compatibility()?;
+                    }
+                    if capable && *seed_wm == wm {
+                        intro.overlay = Some(overlay.clone());
+                    }
+                }
+                return Ok((order, intro));
             }
+            // A live host can change workbook metadata without advancing the room clock.
+            // Check the current workbook even when the peer itself cannot consume overlays.
             let wm = lock_unpoison(&self.wm).seq;
             let (tx, rx) = channel();
             self.events
@@ -746,13 +740,14 @@ impl CellShiftHost {
             let overlay = rx
                 .recv_timeout(Duration::from_secs(12))
                 .map_err(|_| "无法取得宿主元数据快照，请重试".to_string())?;
-            let overlay = if overlay_unicode_labels {
-                overlay
-            } else {
-                overlay.to_legacy_v190_compatible()
-            };
             order = lock_unpoison(&self.order);
             if lock_unpoison(&self.wm).seq == wm {
+                if !supports_current_overlay {
+                    overlay.check_legacy_v190_compatibility()?;
+                }
+                if !capable {
+                    return Ok((order, ShiftIntro::default()));
+                }
                 return Ok((
                     order,
                     ShiftIntro {

@@ -2337,6 +2337,10 @@ impl CowBatchAction {
         }
 
         let blank = Cell::default();
+        // An offline snapshot that also changes row/column defaults must preserve
+        // the difference between inheriting a format and explicitly pinning its ID.
+        let restore_explicit = site == 0 && self.from_snapshots
+            && (!self.row_style_deltas.is_empty() || !self.col_style_deltas.is_empty());
         // 1) Validate per-cell changes before mutating inherited row/col styles or merges.
         let mut accepted: Vec<(CellRef, bool, bool)> =
             Vec::with_capacity(self.all_mask.len().saturating_sub(self.excluded.len()));
@@ -2358,6 +2362,7 @@ impl CowBatchAction {
                 let expected_st =
                     effective_snapshot_style(exp_styles, exp_row_styles, exp_col_styles, k.row, k.col);
                 sheet.style_of(k.row, k.col) == expected_st
+                    && (!restore_explicit || sheet.explicit_style_of(k.row, k.col) == exp_styles.get(&k).copied())
             };
             if !ok_cell || !ok_style || !guard(self.sheet, k.row, k.col, current) {
                 if self.merges.is_some() {
@@ -2524,7 +2529,22 @@ impl CowBatchAction {
                 }
             }
             if has_style {
-                if !can_fast_styles {
+                if !can_fast_styles && restore_explicit {
+                    let target = tgt_styles.get(&k).copied();
+                    if sheet.explicit_style_of(k.row, k.col) != target {
+                        if let Some(id) = target {
+                            sheet.styles.insert(k, id);
+                        } else {
+                            sheet.styles.remove(&k);
+                        }
+                        sheet.style_edits.insert(k);
+                        sheet.bump_display_style_revision();
+                        if !sheet.loading {
+                            sheet.edited = true;
+                            sheet.styles_dirty = true;
+                        }
+                    }
+                } else if !can_fast_styles {
                     let tgt_st = effective_snapshot_style(
                         tgt_styles,
                         tgt_row_styles,

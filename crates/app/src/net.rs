@@ -353,6 +353,7 @@ enum LiveFrame {
 struct LiveSender {
     tx: Sender<LiveFrame>,
     compact_v3: Arc<AtomicBool>,
+    palette_styles: Arc<AtomicBool>,
     low_prio_update: LowPrioUpdateQueue,
 }
 
@@ -366,6 +367,7 @@ impl LiveSender {
             Self {
                 tx,
                 compact_v3,
+                palette_styles: Arc::new(AtomicBool::new(false)),
                 low_prio_update: q.clone(),
             },
             q,
@@ -3253,7 +3255,7 @@ fn permute_state(
 }
 
 // Allow for the authentication tag, sequence number and Base64 expansion.
-const MAX_PLAIN_LINE: usize = MAX_LINE / 4 * 3 - 64;
+pub(super) const MAX_PLAIN_LINE: usize = MAX_LINE / 4 * 3 - 64;
 const SNAPSHOT_STYLE_CHUNK: usize = 1_024;
 const SNAPSHOT_PALETTE_STYLE_CHUNK: usize = SNAPSHOT_STYLE_CHUNK * 2;
 const SNAPSHOT_COMPACT_OP_CHUNK: usize = 8_192;
@@ -3641,6 +3643,41 @@ fn indexed_frames<T>(items: &[T], max_bytes: usize, encode: impl Fn(usize,&[T]) 
     true
 }
 
+fn send_plain_palette_styles(site: u32, sheet: usize, ts: u64, palette: &[sheetcore::style::CellStyle],
+    items: &[(u32, u32, u16)], limit: usize, mut send: impl FnMut(String) -> bool) -> bool {
+    #[derive(serde::Serialize)]
+    struct PlainFrame<'a> {
+        t: &'static str, site: u32, sheet: usize, ts: u64,
+        items: &'a [(u32, u32, &'a sheetcore::style::CellStyle)],
+    }
+    let mut from = 0;
+    let mut encoded_sizes = vec![None; palette.len()];
+    while from < items.len() {
+        let mut refs = Vec::new();
+        let mut bytes: usize = 128;
+        for &(row, col, id) in &items[from..] {
+            let Some(style) = palette.get(usize::from(id)) else { return false };
+            let cost = *encoded_sizes[usize::from(id)].get_or_insert_with(||
+                serde_json::to_vec(style).map_or(usize::MAX, |s| s.len().saturating_add(28)));
+            if !refs.is_empty() && bytes.saturating_add(cost) > limit {
+                break;
+            }
+            refs.push((row, col, style));
+            bytes = bytes.saturating_add(cost);
+            if refs.len() >= sheetcore::sync::STYLE_PALETTE_CHUNK_ITEMS {
+                break;
+            }
+        }
+        let frame = PlainFrame { t: "StyleOp", site, sheet, ts, items: &refs };
+        let Ok(line) = serde_json::to_string(&frame) else { return false };
+        if line.len() > limit || !send(line) {
+            return false;
+        }
+        from += refs.len();
+    }
+    true
+}
+
 // A live edit and its rollback each use one message whenever the protocol permits
 // it. This preserves the lock check and the receiver's single history entry.
 fn send_room_message(msg: Msg, limit: usize, mut send: impl FnMut(String) -> bool,
@@ -3660,6 +3697,7 @@ fn send_room_message(msg: Msg, limit: usize, mut send: impl FnMut(String) -> boo
     let count = match &msg {
         Msg::StyleOp { items, .. } => items.len(),
         Msg::StylePaletteOp { items, .. } => items.len(),
+        Msg::AxisStyleOp { patch, .. } => patch.rows.len() + patch.cols.len(),
         Msg::SortData { items, .. } => items.len(),
         Msg::SortRepairRequest { keys, .. } => keys.len(),
         Msg::SortRepairs { items, .. } => items.len(),
@@ -3697,22 +3735,15 @@ fn send_room_message(msg: Msg, limit: usize, mut send: impl FnMut(String) -> boo
         Msg::StyleOp { site, sheet, ts, items } => style_frames(&items, limit, |batch| {
             serde_json::to_string(&Msg::StyleOp { site, sheet, ts, items: batch.to_vec() })
         }, send),
+        Msg::AxisStyleOp { site, sheet, ts, patch } => {
+            style_frames(&patch.rows, limit, |rows| serde_json::to_string(&Msg::AxisStyleOp {
+                site, sheet, ts, patch: AxisStylePatch { rows: rows.to_vec(), cols: Vec::new() },
+            }), &mut send) && style_frames(&patch.cols, limit, |cols| serde_json::to_string(&Msg::AxisStyleOp {
+                site, sheet, ts, patch: AxisStylePatch { rows: Vec::new(), cols: cols.to_vec() },
+            }), send)
+        }
         Msg::StylePaletteOp { site, sheet, ts, palette, items } => {
-            for batch in items.chunks(sheetcore::sync::STYLE_PALETTE_CHUNK_ITEMS) {
-                let Ok(line) = serde_json::to_string(&Msg::StylePaletteOp {
-                    site,
-                    sheet,
-                    ts,
-                    palette: palette.clone(),
-                    items: batch.to_vec(),
-                }) else {
-                    return false;
-                };
-                if !send(line) {
-                    return false;
-                }
-            }
-            true
+            send_plain_palette_styles(site, sheet, ts, &palette, &items, limit, send)
         }
         Msg::WriteDeny {
             holder,
@@ -4972,6 +5003,10 @@ impl Net {
             });
             return;
         }
+        self.send_cell_styles_under_order(sheet, items);
+    }
+
+    fn send_cell_styles_under_order(&self, sheet: usize, items: Vec<(u32, u32, sheetcore::style::CellStyle)>) {
         if let (Some(state), Some(delta)) = (&self.host_styles, &self.delta_styles) {
             update_host_styles(state, delta, sheet, &items);
         }
@@ -5035,8 +5070,13 @@ impl Net {
 
     /// 广播整行 / 整列默认样式变更
     pub fn broadcast_axis_styles(&self, sheet: usize, patch: AxisStylePatch) {
+        self.broadcast_local_axis_styles(sheet, patch, std::iter::empty());
+    }
+
+    pub(super) fn broadcast_local_axis_styles(&self, sheet: usize, patch: AxisStylePatch,
+        cells: impl Iterator<Item = (u32, u32, sheetcore::style::CellStyle)>) -> bool {
         if patch.is_empty() {
-            return;
+            return true;
         }
         let _order = self.room_order.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         if let Some(locks) = &self.host_locks {
@@ -5069,9 +5109,57 @@ impl Net {
                     revert_axis_styles,
                     revert_merge: None,
                 });
-                return;
+                return false;
             }
         }
+        self.send_axis_styles_under_order(sheet, patch);
+        if self.hosting {
+            self.send_axis_intersections_under_order(sheet, cells);
+        }
+        true
+    }
+
+    fn send_axis_intersections_under_order(&self, sheet: usize,
+        mut cells: impl Iterator<Item = (u32, u32, sheetcore::style::CellStyle)>) {
+        loop {
+            let batch: Vec<_> = cells.by_ref().take(sheetcore::sync::STYLE_PALETTE_CHUNK_ITEMS).collect();
+            if batch.is_empty() {
+                break;
+            }
+            self.send_cell_styles_under_order(sheet, batch);
+        }
+    }
+
+    /// The host already checked leases for the incoming guest operation. Publish
+    /// its authoritative protection corrections together in that room's order.
+    pub(super) fn broadcast_protected_axis_corrections(
+        &self,
+        sheet: usize,
+        axes: AxisStylePatch,
+        cells: impl Iterator<Item = (u32, u32, sheetcore::style::CellStyle)>,
+        rejected_site: Option<u32>,
+    ) {
+        if !self.hosting {
+            return;
+        }
+        let _order = self.room_order.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        if !axes.is_empty() {
+            self.send_axis_styles_under_order(sheet, axes);
+        }
+        self.send_axis_intersections_under_order(sheet, cells);
+        if let Some(site) = rejected_site {
+            let msg = Msg::WriteDeny {
+                holder: 0, holder_name: crate::protected_axis::LIMIT_MESSAGE.into(),
+                sheet, row: 0, col: 0, revert_ops: Vec::new(), revert_styles: Vec::new(),
+                revert_axis_styles: None, revert_merge: None,
+            };
+            if let Ok(line) = serde_json::to_string(&msg) {
+                let _ = self.cmd.send(Cmd::SendTo(site, line));
+            }
+        }
+    }
+
+    fn send_axis_styles_under_order(&self, sheet: usize, patch: AxisStylePatch) {
         let msg = Msg::AxisStyleOp {
             site: self.site,
             sheet,
@@ -5765,11 +5853,19 @@ fn host_initialized(
                                 Msg::Watermark { .. } | Msg::CursorMsg(_) => {
                                     broadcast_msg_to(&peers, &msg);
                                 }
-                                Msg::StylePaletteOp { items, .. }
+                                Msg::StylePaletteOp { site, sheet, ts, palette, items }
                                     if items.len() <= sheetcore::sync::MAX_BATCH_ITEMS =>
                                 {
+                                    let (palette_peers, plain_peers): (Vec<_>, Vec<_>) =
+                                        peers.iter().cloned().partition(|p| p.palette_styles.load(Ordering::Acquire));
                                     let (compact_peers, legacy_peers): (Vec<_>, Vec<_>) =
-                                        peers.iter().cloned().partition(LiveSender::is_compact_v3);
+                                        palette_peers.into_iter().partition(LiveSender::is_compact_v3);
+                                    if !plain_peers.is_empty() && !send_plain_palette_styles(
+                                        *site, *sheet, *ts, palette, items, MAX_PLAIN_LINE,
+                                        |line| { broadcast_line_to(&plain_peers, line); true },
+                                    ) {
+                                        let _ = dispatch_events.send(NetEvent::Error("协作修改未能完整发送".into()));
+                                    }
                                     if !compact_peers.is_empty() {
                                         let raw = sheetcore::sync::encode_msg_compact(&msg);
                                         if raw.len() <= MAX_PLAIN_LINE {
@@ -6333,6 +6429,7 @@ fn host_initialized(
                                 can_sort.store(sort_permutation, Ordering::Release);
                                 let use_compact_v3 = binary_v3 && compact_v3;
                                 peer_compact_flag.store(use_compact_v3, Ordering::Release);
+                                tx.palette_styles.store(palette_styles, Ordering::Release);
                                 let live_tx = tx.clone();
                                 let tx = intro.take().expect("only one introduction");
                                 if !proof_matches(&got, &room_key.proof(nonce)) {
@@ -9007,10 +9104,20 @@ fn join_session(
                                 denied = true;
                                 break;
                             }
-                            if !synced_once
+                            let prev_room_id = connected_room_id_for_reader
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if room_id.is_empty() && (lock_path.is_some() || synced_once || !prev_room_id.is_empty()) {
+                                let _ = evt_tx.send(NetEvent::Denied(
+                                    "宿主未提供会话标识，无法确认原工作簿。请在新标签页使用邀请加入".into(),
+                                ));
+                                denied = true;
+                                break;
+                            }
+                            if prev_room_id.is_empty()
                                 && let Some(ref want_session) = expected_session
                                 && !want_session.is_empty()
-                                && !room_id.is_empty()
                                 && room_id != *want_session
                             {
                                 let _ = evt_tx.send(NetEvent::Denied(
@@ -9019,15 +9126,9 @@ fn join_session(
                                 denied = true;
                                 break;
                             }
-                            let prev_room_id = connected_room_id_for_reader
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .clone();
                             // 断线自动重连时同样核实会话身份：
                             // 同会话直接放行；若会话号已变，仅当共享原文件旁的新鲜占用卡确认了新宿主（合法房主接任）时才允许覆盖。
-                            if synced_once
-                                && !prev_room_id.is_empty()
-                                && !room_id.is_empty()
+                            if (synced_once || !prev_room_id.is_empty())
                                 && room_id != prev_room_id
                             {
                                 let verified_failover = lock_path.as_deref().is_some_and(|p| {
@@ -9782,6 +9883,31 @@ pub(crate) use tests::host_for_test;
 mod tests {
     use super::*;
     use sheetcore::sync::ValueWire;
+
+    #[test]
+    fn plain_palette_corrections_obey_the_encoded_frame_limit() {
+        let mut style = sheetcore::style::CellStyle::default();
+        style.format = "\"\n".repeat(100);
+        let palette = vec![style];
+        let items: Vec<_> = (0..12).map(|row| (row, 2, 0)).collect();
+        let mut rows = Vec::new();
+        let mut frames = 0;
+        assert!(send_plain_palette_styles(1, 0, 5, &palette, &items, 2400, |line| {
+            assert!(line.len() <= 2400);
+            let Msg::StyleOp { site: 1, sheet: 0, ts: 5, items } = serde_json::from_str(&line).unwrap() else {
+                panic!("legacy peer must receive ordinary styles");
+            };
+            for (row, col, style) in items {
+                assert_eq!(col, 2);
+                assert_eq!(style, palette[0]);
+                rows.push(row);
+            }
+            frames += 1;
+            true
+        }));
+        assert!(frames > 1);
+        assert_eq!(rows, (0..12).collect::<Vec<_>>());
+    }
 
     pub(super) fn op(row: u32, n: f64, ts: u64, site: u32) -> Op {
         Op { sheet: 0, row, col: 0, value: ValueWire::Number(n), formula: None, ts, site }

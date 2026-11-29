@@ -250,9 +250,10 @@ fn partial_cell_shift_room_reconnect_clears_a_request_that_never_reached_host() 
     assert!(!guest.pending_structure());
 }
 
-fn handshake_room_tx_without_full_overlay(
+fn handshake_legacy_room_tx(
     port: u16,
     site: u32,
+    full_tx_overlay: bool,
 ) -> (BufReader<TcpStream>, TcpStream, sheetcore::wire::Session, serde_json::Value) {
     use serde_json::{json, Value};
     let writer = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -270,9 +271,8 @@ fn handshake_room_tx_without_full_overlay(
         sheetcore::wire::b64_decode(challenge["room_salt"].as_str().unwrap()).unwrap();
     let room = sheetcore::wire::RoomKey::derive("test-pw", &room_salt);
     let mut session = sheetcore::wire::Session::client_side(&room, &salt);
-    // Simulates a 1c84f4f client: declares cell_shifts=true and room_tx=true,
-    // but omits full_tx_overlay (defaults to false).
-    let hello = json!({
+    // Neither the earlier room-tx protocol nor v1.90 advertises overlay_unicode_labels.
+    let mut hello = json!({
         "t": "Hello",
         "site": site,
         "name": format!("LegacyRoomTx {site}"),
@@ -290,12 +290,64 @@ fn handshake_room_tx_without_full_overlay(
         "binary_v3": false,
         "compact_v3": false
     });
+    if full_tx_overlay {
+        hello["full_tx_overlay"] = json!(true);
+    }
     let mut w = writer;
     write_line(&mut w, &session.seal(&hello.to_string())).unwrap();
     let line = read_line_bounded(&mut reader, MAX_LINE).unwrap().unwrap();
     let response: Value =
         serde_json::from_str(&session.open(&line).expect("valid encrypted response")).unwrap();
     (reader, w, session, response)
+}
+
+#[test]
+fn legacy_overlay_join_rechecks_the_workbook_before_welcome() {
+    let _env = crate::test_env::TestEnv::new("legacy-overlay-join");
+    let (host, port) = tests::host_for_test(1, "Host", "doc", "test-pw");
+    let mut workbook = Workbook::new_blank();
+    workbook.sheets[0].protected_ranges.push(sheetcore::protection::ProtectedRange::new(
+        "财".repeat(90), vec![(0, 0, 0, 0)], "",
+    ));
+    let mut peer = sheetcore::sync::Peer::new(host.site);
+    peer.seed_workbook(&workbook);
+    host.seed_snapshot(&peer, &workbook, Cursor {
+        site: host.site, name: "Host".into(), color: 0, sheet: 0,
+        row: 0, col: 0, end_row: None, end_col: None,
+    });
+    let (_, _, _, denied) = handshake_legacy_room_tx(port, 2, true);
+    assert_eq!(denied["t"], "Denied");
+    assert!(denied["reason"].as_str().unwrap().contains("升级"));
+
+    // Local metadata edits need not advance the room watermark. The same client can retry.
+    workbook.sheets[0].protected_ranges.clear();
+    host.enable_cell_shift_authority();
+    let reconnect = std::thread::spawn(move || handshake_legacy_room_tx(port, 2, true));
+    send_overlay(&host, &workbook);
+    let (reader, writer, _, welcome) = reconnect.join().unwrap();
+    assert_eq!(welcome["t"], "Welcome");
+    drop((reader, writer));
+    wait_event(&host, |ev| matches!(ev, NetEvent::PeerLeft(2)));
+
+    workbook.sheets[0].pictures.push(sheetcore::pic::Picture {
+        part: "xl/media/logo.png".into(),
+        data: Some(Arc::new(vec![42])),
+        ..Default::default()
+    });
+    let reconnect = std::thread::spawn(move || handshake_legacy_room_tx(port, 2, true));
+    send_overlay(&host, &workbook);
+    let (_, _, _, denied) = reconnect.join().unwrap();
+    assert_eq!(denied["t"], "Denied");
+    assert!(denied["reason"].as_str().unwrap().contains("图片"));
+
+    let guest = join(3, "Guest".into(), "doc".into(), &format!("127.0.0.1:{port}"), "test-pw".into()).unwrap();
+    send_overlay(&host, &workbook);
+    let NetEvent::CellShiftOverlay { overlay, .. } =
+        wait_event(&guest, |ev| matches!(ev, NetEvent::CellShiftOverlay { .. }))
+    else { unreachable!() };
+    let mut restored = Workbook::new_blank();
+    assert!(overlay.apply_to_adopting_sheets(&mut restored));
+    assert_eq!(restored.sheets[0].pictures, workbook.sheets[0].pictures);
 }
 
 #[test]
@@ -311,7 +363,7 @@ fn phase7_f2_new_host_gates_axis_permute_with_legacy_full_overlay_false_guest() 
 
     // 1) Legacy 1c84f4f peer (room_tx=true, full_tx_overlay omitted/false) is admitted before AxisPermute.
     let (mut legacy_reader, mut legacy_writer, mut legacy_sess, welcome) =
-        handshake_room_tx_without_full_overlay(port, 2);
+        handshake_legacy_room_tx(port, 2, false);
     assert_eq!(welcome["t"], "Welcome");
     assert_eq!(welcome["room_tx"], serde_json::json!(true));
     assert_eq!(welcome["full_tx_overlay"], serde_json::json!(true));
@@ -402,7 +454,7 @@ fn phase7_f2_new_host_gates_axis_permute_with_legacy_full_overlay_false_guest() 
     host.finish_structure();
 
     // 6) Legacy peer (room_tx=true, full_tx_overlay=false) trying to join/rejoin after AxisPermute must be DENIED.
-    let (_, _, _, refusal) = handshake_room_tx_without_full_overlay(port, 2);
+    let (_, _, _, refusal) = handshake_legacy_room_tx(port, 2, false);
     assert_eq!(refusal["t"], "Denied", "expected Denied, got {refusal}");
     let reason = refusal["reason"].as_str().unwrap_or("");
     assert!(

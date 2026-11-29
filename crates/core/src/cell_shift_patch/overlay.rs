@@ -1261,26 +1261,26 @@ impl CellShiftOverlay {
         self.skipped_pictures
     }
 
-    /// 供连接本宿主的 1.90 旧版访客使用的兼容降级视图：
-    /// 过滤超出旧版 `MAX_SHORT_TEXT` (256 字节) 校验的表格/保护区条目，并略去旧版不会消费的图片载荷，
-    /// 避免分批升级期间旧版访客因 `wire_valid` 拒绝整份快照而无法入房。
-    pub fn to_legacy_v190_compatible(&self) -> Self {
+    /// Legacy peers advertise neither their label limits nor support for importing picture assets.
+    /// Only admit them when the complete authoritative overlay can be sent without dropping data.
+    pub fn check_legacy_v190_compatibility(&self) -> Result<(), &'static str> {
         let max_short = crate::sync::MAX_SHORT_TEXT;
-        let mut out = self.clone();
-        for sh in &mut out.sheets {
-            sh.tables.retain(|t| {
-                t.name.len() <= max_short
-                    && t.display.len() <= max_short
-                    && t.style_name.len() <= max_short
-                    && t.columns.iter().all(|c| c.len() <= max_short)
-                    && t.totals_fns.iter().all(|f| f.len() <= max_short)
-            });
-            sh.protected_ranges
-                .retain(|pr| pr.title.len() <= max_short);
-            sh.picture_assets.clear();
+        for sheet in &self.sheets {
+            if sheet.tables.iter().any(|t| {
+                t.name.len() > max_short
+                    || t.display.len() > max_short
+                    || t.columns.iter().any(|c| c.len() > max_short)
+            }) {
+                return Err("工作簿含有较长的表格名或列名，请升级客户端后加入，以保留完整表格。");
+            }
+            if sheet.protected_ranges.iter().any(|pr| pr.title.len() > max_short) {
+                return Err("工作簿含有较长的可编辑区域名称，请升级客户端后加入，以保留工作表的编辑权限。");
+            }
         }
-        out.skipped_pictures = 0;
-        out
+        if self.skipped_pictures != 0 || self.sheets.iter().any(|s| !s.picture_assets.is_empty()) {
+            return Err("工作簿含有嵌入图片，当前客户端未声明图片同步能力，请升级客户端后加入。");
+        }
+        Ok(())
     }
 
     pub fn wire_valid(&self) -> bool {
