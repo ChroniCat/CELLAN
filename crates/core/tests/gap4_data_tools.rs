@@ -230,6 +230,7 @@ fn table_style_and_totals_fns_roundtrip_and_palette() {
             totals_row: true,
             style_name: "TableStyleMedium7".into(),
             totals_fns: vec!["none".into(), "average".into()],
+            calculated_columns: Default::default(),
         });
         sh.tables_dirty = true;
     }

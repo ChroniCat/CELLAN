@@ -25,6 +25,9 @@
 .~*
 
 # Checked-in synthetic test fixtures
+!/crates/core/tests/fixtures/wps-cell-image-resaved.xlsx
+!/crates/core/tests/fixtures/office-compat/*
+!/crates/core/tests/fixtures/pivot-review/*.xlsx
 !/crates/core/tests/fixtures/c15/protected.xlsx
 !/crates/core/tests/fixtures/c17/borders.xlsx
 !/crates/core/tests/fixtures/c17/priority.xlsx

@@ -1304,8 +1304,15 @@ impl Sheet {
                 continue;
             }
             for col in c1..=c2 {
-                let Some(src) = self.get(source, col) else { continue };
-                let Some(formula) = src.formula.as_deref() else { continue };
+                let template = self.get(source, col);
+                let declared = t.columns.get((col-c1) as usize).and_then(|name| t.calculated_columns.get(name));
+                let normalized;
+                let (formula_origin, formula) = if let Some(body) = declared {
+                    normalized = format!("={}", body.trim_start_matches('='));
+                    (data_start, normalized.as_str())
+                } else if let Some(f) = template.as_ref().and_then(|cell| cell.formula.as_deref()) {
+                    (source, f)
+                } else { continue };
                 // In descending insertion order, the source formula has already
                 // been rewritten for all group boundaries below this one.
                 let rewritten;
@@ -1321,7 +1328,7 @@ impl Sheet {
                 let style = self.styles.get(&CellRef::new(source, col)).copied();
                 for k in 0..n {
                     let row = at + k;
-                    let delta = row as i64 - source as i64;
+                    let delta = row as i64 - formula_origin as i64;
                     let shift = crate::refs::Shift {
                         axis: crate::refs::Axis::Row,
                         translate: Some((delta, 0)),
@@ -1720,6 +1727,7 @@ impl Sheet {
                 if (nc1, nc2) != (c1, c2) || new_cols.len() != t.columns.len() {
                     t.range.1 = nc1;
                     t.range.3 = nc2;
+                    t.calculated_columns.retain(|name, _| new_cols.contains(name));
                     t.columns = new_cols;
                     changed = true;
                 }

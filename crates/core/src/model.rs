@@ -2160,6 +2160,7 @@ impl Drop for BasePackage {
 
 #[derive(Clone, Debug, Default)]
 pub struct Workbook {
+    pub cell_images: crate::cell_images::Assets,
     /// 打开时有关键部件没读全（C14）。这类簿子不能用原文件当保存基准，
     /// 也不能就地覆盖——原文件里的东西我们根本没读到。
     pub load_incomplete: bool,
@@ -2171,6 +2172,8 @@ pub struct Workbook {
     pub sources: Vec<crate::external::Source>,
     /// 跨工作簿引用（xl/externalLinks）；`[N]` 里的 N 就是这里的 index - 1
     pub links: Vec<crate::xlinks::ExternalBook>,
+    /// A link was removed; even an empty list must be reconciled with the original package.
+    pub links_removed: bool,
     /// 名称被改过
     pub names_dirty: bool,
     /// 结构改动记录：保存时用来搬透视表缓存里的源区域
@@ -2227,8 +2230,11 @@ pub struct Workbook {
     pub encryption: Option<crate::crypto::EncryptionSettings>,
     /// Credentials for the package at `path`, independent of the next save's password.
     pub source_encryption: Option<crate::crypto::EncryptionSettings>,
+    /// Digest of the XLSB package this open document was imported from.
+    pub xlsb_source: Option<[u8;32]>,
     /// 工作簿结构/窗口保护（`<workbookProtection .../>`）
     pub protection: Option<crate::protection::WorkbookProtection>,
+    pub file_sharing: Option<crate::file_sharing::FileSharing>,
     /// 工作簿保护被改过
     pub protection_dirty: bool,
     pub dirty: bool,
@@ -2245,11 +2251,13 @@ pub struct Workbook {
 impl Workbook {
     pub fn new_blank() -> Self {
         Self {
+            cell_images: Default::default(),
             load_incomplete: false,
             has_vba: false,
             names: Vec::new(),
             sources: Vec::new(),
             links: Vec::new(),
+            links_removed: false,
             pivot_shifts: Vec::new(),
             pivot_cache_base: Default::default(),
             pivot_session: Default::default(),
@@ -2265,8 +2273,10 @@ impl Workbook {
             decrypted: None,
             encryption: None,
             source_encryption: None,
+            xlsb_source: None,
             protection: None,
             protection_dirty: false,
+            file_sharing: None,
             date_system: DateSystem::D1900,
             calc_manual: false,
             calc_iterate: false,

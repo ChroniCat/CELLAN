@@ -84,7 +84,7 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
     }
     let mut extra_removed: Vec<String> = wb.pivots_removed_parts.clone();
     for p in &wb.pivots {
-        if p.modified
+        if p.needs_rebuild(wb)
             && let Some(part) = &p.imported_part
         {
             extra_removed.push(part.clone());

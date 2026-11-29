@@ -554,14 +554,36 @@ pub fn attach_model_for_session_wb(
     } else {
         model.name.clone()
     };
-    let (def, records, def_table) = crate::pivot_parts2::build_model_wb(
+    let (mut def, records, def_table) = crate::pivot_parts2::build_model_wb(
         wb,
         model,
         cache_id,
         &table_name,
         &refreshed_by,
     )?;
-    write_parts(path, &plan, cache_id, table_idx, def, records, def_table)
+    if let Some(source_name)=&model.source_name {
+        let src=wb.sheets.iter().find(|s|s.name==model.source_sheet);
+        let table_exists=src.is_some_and(|s|s.tables.iter().any(|t|(t.name.eq_ignore_ascii_case(source_name)||t.display.eq_ignore_ascii_case(source_name))
+            && (t.range.0,t.range.1,t.range.2-u32::from(t.totals_row),t.range.3)==model.spec.source));
+        if table_exists {
+            let parsed = roxmltree::Document::parse(&def)?;
+            if let Some(node) = parsed
+                .descendants()
+                .find(|n| n.has_tag_name("worksheetSource"))
+            {
+                let range = node.range();
+                let tag = format!(
+                    r#"<worksheetSource name="{}" sheet="{}"/>"#,
+                    esc(source_name),
+                    esc(&model.source_sheet)
+                );
+                def.replace_range(range, &tag);
+            }
+        }
+    }
+    write_parts(path, &plan, cache_id, table_idx, def, records, def_table)?;
+    crate::pivot_parse::controls::save(path, wb, model, cache_id)?;
+    Ok(cache_id)
 }
 
 fn pivot_field_part(name: &str) -> bool {

@@ -27,6 +27,7 @@ pub enum SortMode {
     FillColor(Option<[u8; 3]>),
     /// 按字体颜色置顶/置底排序
     FontColor([u8; 3]),
+    Icon { set: String, level: u8 },
 }
 
 /// 一个排序键
@@ -1666,14 +1667,41 @@ pub fn plan_sort_multi_with_styles(
     header: bool,
     horizontal: bool,
 ) -> Result<RowChanges, String> {
+    plan_sort_multi_with_context(sheet,styles,None,index,region,keys,header,horizontal)
+}
+
+pub fn plan_sort_multi_with_context(
+    sheet: &Sheet,
+    styles: Option<&crate::style::StyleTable>,
+    workbook: Option<&crate::Workbook>,
+    index: usize,
+    region: (u32, u32, u32, u32),
+    keys: &[SortKey],
+    header: bool,
+    horizontal: bool,
+) -> Result<RowChanges, String> {
     let needs_color_or_horiz = horizontal
-        || keys.iter().any(|k| matches!(k.mode, SortMode::FillColor(_) | SortMode::FontColor(_)));
+        || keys.iter().any(|k| matches!(k.mode, SortMode::FillColor(_) | SortMode::FontColor(_) | SortMode::Icon { .. }));
     if !needs_color_or_horiz {
         return Ok(multi_sort_order(sheet, region, keys, header)?.map_or_else(
             RowChanges::default,
             |(rect, horiz, order)| reorder_lines(sheet, index, rect, order, horiz, false),
         ));
     }
+    let uses_cf = !sheet.cf.blocks.is_empty() && keys.iter().any(|k| matches!(k.mode,
+        SortMode::Icon{..} | SortMode::FillColor(_) | SortMode::FontColor(_)));
+    let local_book = (uses_cf && workbook.is_none()).then(|| {
+        let mut book=crate::Workbook::new_blank();
+        book.sheets=vec![sheet.clone()];
+        book
+    });
+    let mut conditional_format = uses_cf.then(||{
+        let mut stats=crate::cf::CfStats::default();
+        crate::cf::compute_stats(&sheet.cf,sheet,&mut stats);
+        SortFormatting{stats, formulas:Default::default(),
+            calc:crate::formula::Calc::new(workbook.or(local_book.as_ref()).unwrap()),
+            sheet_index:if workbook.is_some(){index}else{0}}
+    });
     let (mut r1, mut c1, r2, c2) = region;
     if horizontal {
         if header {
@@ -1695,7 +1723,7 @@ pub fn plan_sort_multi_with_styles(
             .map(|&col| {
                 active
                     .iter()
-                    .map(|k| eval_cell_sort_tuple(sheet, styles, k.col, col, k, &mut key_cache))
+                    .map(|k| eval_cell_sort_tuple(sheet, styles, conditional_format.as_mut(), k.col, col, k, &mut key_cache))
                     .collect()
             })
             .collect();
@@ -1731,7 +1759,7 @@ pub fn plan_sort_multi_with_styles(
         .map(|&row| {
             active
                 .iter()
-                .map(|k| eval_cell_sort_tuple(sheet, styles, row, k.col, k, &mut key_cache))
+                .map(|k| eval_cell_sort_tuple(sheet, styles, conditional_format.as_mut(), row, k.col, k, &mut key_cache))
                 .collect()
         })
         .collect();
@@ -1749,23 +1777,51 @@ pub fn plan_sort_multi_with_styles(
     Ok(reorder_lines(sheet, index, (r1, c1, r2, c2), order, false, false))
 }
 
+struct SortFormatting<'a> {
+    stats: crate::cf::CfStats,
+    formulas: crate::formula::RuleFormulas,
+    calc: crate::formula::Calc<'a>,
+    sheet_index: usize,
+}
+impl SortFormatting<'_> {
+    fn overlay(&mut self, sheet: &Sheet, r: u32, c: u32) -> crate::cf::Overlay {
+        crate::cf::overlay_at_with_eval(&sheet.cf, &self.stats, sheet, r, c, |f, dr, dc| {
+            self.formulas.shifted(f, dr, dc).ok().map(|node| {
+                crate::formula::from_fvalue(&self.calc.eval_node(&node, self.sheet_index))
+            })
+        })
+    }
+}
 /// 返回 `(kind: 0=color_match/num, 1=bool, 2=text, 3=empty/color_miss, custom_rank, num_bits, collate_hex)`
 fn eval_cell_sort_tuple(
     sheet: &Sheet,
     styles: Option<&crate::style::StyleTable>,
+    conditional_format: Option<&mut SortFormatting>,
     r: u32,
     c: u32,
     spec: &SortKey,
     key_cache: &mut crate::collate::SortKeyCache,
 ) -> (u8, u32, u64, String) {
     match &spec.mode {
+        SortMode::Icon { set, level } => {
+            let hit = conditional_format.and_then(|cf| cf.overlay(sheet,r,c).icon)
+                .is_some_and(|mark| mark.idx == *level && matches!(
+                    &sheet.cf.blocks[mark.rule.0].rules[mark.rule.1].kind,
+                    crate::cf::CfKind::IconSet { set: source, .. } if source == set
+                ));
+            return (0, u32::from(!hit), 0, String::new());
+        }
         SortMode::FillColor(target) => {
-            let hit = styles.is_some_and(|st| st.get(sheet.style_of(r, c)).fill == *target);
+            let fill=conditional_format.and_then(|cf|cf.overlay(sheet,r,c).fill)
+                .or_else(||styles.and_then(|s|s.get(sheet.style_of(r,c)).fill));
+            let hit=fill==*target;
             // 置顶(asc=true): 命中=0, 未命中=1；置底(asc=false): 反转时未命中在前
             return (0, if hit { 0 } else { 1 }, 0, String::new());
         }
         SortMode::FontColor(target) => {
-            let hit = styles.is_some_and(|st| st.get(sheet.style_of(r, c)).color == *target);
+            let color=conditional_format.and_then(|cf|cf.overlay(sheet,r,c).color)
+                .or_else(|| styles.map(|s|s.get(sheet.style_of(r,c)).color));
+            let hit=color==Some(*target);
             return (0, if hit { 0 } else { 1 }, 0, String::new());
         }
         _ => {}

@@ -4,6 +4,8 @@
 //! 文件是 CFB 容器，两个流：`EncryptionInfo`（版本头 + 二进制 Standard 头或 Agile XML）和
 //! `EncryptedPackage`（8 字节明文长度 + 分段密文）。
 
+#[path = "crypto_biff.rs"]
+mod biff;
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
 use sha2::{Digest, Sha256, Sha384, Sha512};
@@ -65,15 +67,16 @@ pub fn has_magic(path: &Path, magic: &[u8]) -> bool {
 
 /// 是否是 CFB 容器里的 Office 加密文件（按需读 CFB 头与目录扇区，不整包扫描）
 pub fn needs_password(path: &Path) -> bool {
-    crate::cfb::has_encrypted_package_file(path)
+    if !has_magic(path, &[0xD0, 0xCF, 0x11, 0xE0]) { return false; }
+    cfb::open(path).is_ok_and(|mut cf| cf.is_stream("EncryptedPackage") || biff::encrypted(&mut cf))
 }
 
 pub fn needs_password_bytes(bytes: &[u8]) -> bool {
     if !bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
         return false;
     }
-    if let Ok(cf) = cfb::CompoundFile::open(std::io::Cursor::new(bytes)) {
-        return cf.exists("EncryptedPackage");
+    if let Ok(mut cf) = cfb::CompoundFile::open(std::io::Cursor::new(bytes)) {
+        return cf.exists("EncryptedPackage") || biff::encrypted(&mut cf);
     }
     false
 }
@@ -338,7 +341,7 @@ fn segment_workers(payload_len: usize, num_segments: usize) -> usize {
 
 /// 哈希算法枚举（兼容 Agile SHA1/SHA256/SHA384/SHA512 及 Standard SHA1）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HashAlg {
+pub(crate) enum HashAlg {
     Sha1,
     Sha256,
     Sha384,
@@ -346,7 +349,7 @@ enum HashAlg {
 }
 
 impl HashAlg {
-    fn from_name(name: &str) -> Result<Self> {
+    pub(crate) fn from_name(name: &str) -> Result<Self> {
         match name.trim().to_ascii_uppercase().as_str() {
             "SHA1" | "SHA-1" => Ok(Self::Sha1),
             "SHA256" | "SHA-256" => Ok(Self::Sha256),
@@ -372,7 +375,7 @@ impl HashAlg {
         }
     }
 
-    fn hash_slices(self, parts: &[&[u8]]) -> Vec<u8> {
+    pub(crate) fn hash_slices(self, parts: &[&[u8]]) -> Vec<u8> {
         match self {
             Self::Sha1 => sha1_slices(parts).to_vec(),
             Self::Sha256 => {
@@ -970,7 +973,7 @@ fn verify_and_extract_key(info: &[u8], password: &str) -> Result<AgileKeyMateria
     }
     let key_bytes = (xml.key_bits / 8) as usize;
     let enc_key_bytes = (xml.enc_key_bits / 8) as usize;
-    let h = hash_final_alg(key_alg, password, &salt, xml.spin_count.max(1));
+    let h = hash_final_alg(key_alg, password, &salt, xml.spin_count);
     let k_verifier = derive_key_alg(key_alg, &h, &BLOCK_VERIFIER_INPUT, enc_key_bytes);
     let k_hash = derive_key_alg(key_alg, &h, &BLOCK_VERIFIER_HASH, enc_key_bytes);
     let k_value = derive_key_alg(key_alg, &h, &BLOCK_KEY_VALUE, enc_key_bytes);
@@ -1004,6 +1007,7 @@ pub fn verify_password(path: &Path, password: &str) -> Result<()> {
         .with_context(|| format!("读取 {} 失败", path.display()))?;
     let mut cf = cfb::CompoundFile::open(file)
         .map_err(|e| anyhow!("不是有效的 CFB 容器：{e}"))?;
+    if !cf.is_stream("EncryptionInfo") { return biff::verify(&mut cf,password); }
     let mut info = Vec::new();
     cf.open_stream("EncryptionInfo")
         .map_err(|e| anyhow!("缺少 EncryptionInfo：{e}"))?
@@ -1035,6 +1039,7 @@ pub fn decrypt_bytes(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
     use aes::cipher::KeyInit;
     let mut cf = cfb::CompoundFile::open(std::io::Cursor::new(bytes))
         .map_err(|e| anyhow!("不是有效的 CFB 容器：{e}"))?;
+    if !cf.is_stream("EncryptionInfo") { return biff::decrypt(bytes,password); }
     let mut info = Vec::new();
     {
         let mut s = cf

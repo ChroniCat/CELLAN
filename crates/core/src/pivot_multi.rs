@@ -21,6 +21,9 @@ impl AxisField {
     }
 }
 
+pub const PREVIOUS_ITEM: &str = "\0previous";
+pub const NEXT_ITEM: &str = "\0next";
+
 /// 显示值方式（Excel: showDataAs 属性）
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ShowAs {
@@ -45,6 +48,7 @@ pub enum ShowAs {
     DifferencePrev,
     /// 与上一项（或基准项）的百分比差
     PercentDifferencePrev,
+    PercentOfItem,
     /// Excel 的「索引」：(值 × 总计) ÷ (行合计 × 列合计)
     Index,
 }
@@ -63,6 +67,7 @@ impl ShowAs {
         ShowAs::RankAsc,
         ShowAs::DifferencePrev,
         ShowAs::PercentDifferencePrev,
+        ShowAs::PercentOfItem,
         ShowAs::Index,
     ];
 
@@ -80,7 +85,8 @@ impl ShowAs {
             ShowAs::RankDesc => Some("rankDescending"),
             ShowAs::RankAsc => Some("rankAscending"),
             ShowAs::DifferencePrev => Some("difference"),
-            ShowAs::PercentDifferencePrev => Some("percent"),
+            ShowAs::PercentDifferencePrev => Some("percentDiff"),
+            ShowAs::PercentOfItem => Some("percent"),
             ShowAs::Index => Some("index"),
         }
     }
@@ -97,7 +103,8 @@ impl ShowAs {
             Some("rankDescending") => ShowAs::RankDesc,
             Some("rankAscending") => ShowAs::RankAsc,
             Some("difference") => ShowAs::DifferencePrev,
-            Some("percent") | Some("percentDiff") => ShowAs::PercentDifferencePrev,
+            Some("percentDiff") => ShowAs::PercentDifferencePrev,
+            Some("percent") => ShowAs::PercentOfItem,
             Some("index") => ShowAs::Index,
             _ => ShowAs::Normal,
         }
@@ -114,6 +121,7 @@ impl ShowAs {
                 | ShowAs::PercentOfParentCol
                 | ShowAs::PercentRunningTotal
                 | ShowAs::PercentDifferencePrev
+                | ShowAs::PercentOfItem
         )
     }
 
@@ -132,6 +140,7 @@ impl ShowAs {
             ShowAs::RankAsc => "升序排名",
             ShowAs::DifferencePrev => "与上一项差",
             ShowAs::PercentDifferencePrev => "与上一项差%",
+            ShowAs::PercentOfItem => "占基准项百分比",
             ShowAs::Index => "索引",
         }
     }
@@ -1212,6 +1221,9 @@ pub fn compute(sheet: &Sheet, spec: &PivotSpec2) -> PivotGrid {
         }
     };
     let mut grand: Vec<Vec<Acc>> = vec![vec![Acc::default(); spec.values.len()]; slots.len()];
+    use crate::pivot_engine::PivotRowKind;
+    let mut row_paths = Vec::new();
+    let mut row_kinds = Vec::new();
     let mut i = 0;
     while i < keys.len() {
         let top = keys[i].first().cloned().unwrap_or_default();
@@ -1222,6 +1234,8 @@ pub fn compute(sheet: &Sheet, spec: &PivotSpec2) -> PivotGrid {
         let mut sub: Vec<Vec<Acc>> = vec![vec![Acc::default(); spec.values.len()]; slots.len()];
         for k in &keys[start..i] {
             let m = &data[k];
+            row_paths.push(Some(k.clone()));
+            row_kinds.push(PivotRowKind::Detail);
             emit_row(&mut grid, k, Some(m), &slots, spec, &mut prev, total_cols);
             if grand_block > 0 {
                 let last = grid.rows.len() - 1;
@@ -1267,6 +1281,8 @@ pub fn compute(sheet: &Sheet, spec: &PivotSpec2) -> PivotGrid {
                     srow[grand_base + vi] = acc.finish(spec.values[vi].agg);
                 }
             }
+            row_paths.push(Some(vec![top.clone()]));
+            row_kinds.push(PivotRowKind::Subtotal(0));
             grid.rows.push(srow);
             prev = vec![String::new(); spec.rows.len()];
         }
@@ -1295,9 +1311,11 @@ pub fn compute(sheet: &Sheet, spec: &PivotSpec2) -> PivotGrid {
             }
         }
         grid.grand_total_row = Some(grid.rows.len());
+        row_paths.push(None);
+        row_kinds.push(PivotRowKind::GrandTotal);
         grid.rows.push(grow);
     }
-    apply_show_as(&mut grid, spec);
+    apply_show_as(&mut grid, spec, &row_paths, &row_kinds, &slots);
     grid
 }
 
@@ -1319,16 +1337,61 @@ fn ratio(v: f64, denom: f64) -> Value {
 }
 
 /// 按 Excel 的 showDataAs 语义把聚合值换成比值（存 0.6 而不是 60，格式靠 numFmtId=10）
-fn apply_show_as(grid: &mut PivotGrid, spec: &PivotSpec2) {
+fn apply_show_as(
+    grid: &mut PivotGrid,
+    spec: &PivotSpec2,
+    rows: &[Option<Vec<String>>],
+    kinds: &[crate::pivot_engine::PivotRowKind],
+    slots: &[ColSlot],
+) {
     let rd = spec.rows.len();
     let vc = spec.values.len();
     if vc == 0 {
         return;
     }
     let ncols = grid.col_labels.len();
+    let mut col_paths = vec![None; rd];
+    let mut value_cols = vec![None; rd];
+    let mut grand = vec![false; rd];
+    for slot in slots {
+        let path = match slot {
+            ColSlot::Leaf(p) => p,
+            ColSlot::Subtotal { prefix, .. } => prefix,
+        };
+        for i in 0..vc {
+            col_paths.push(Some(path.clone()));
+            value_cols.push(Some(i));
+            grand.push(false);
+        }
+    }
+    let mut i = 0;
+    while col_paths.len() < grid.rows.first().map_or(0, Vec::len) {
+        col_paths.push(None);
+        value_cols.push(Some(i % vc));
+        grand.push(true);
+        i += 1;
+    }
+    if spec.values.iter().all(|f| f.show_as == ShowAs::Normal) {
+        return;
+    }
+    let raw = grid.rows.clone();
     for vi in 0..vc {
         let mode = spec.values[vi].show_as;
         if mode == ShowAs::Normal {
+            continue;
+        }
+        if crate::pivot_engine::apply_base_field(
+            grid,
+            spec,
+            vi,
+            mode,
+            kinds,
+            rows,
+            &col_paths,
+            &value_cols,
+            &grand,
+            &raw,
+        ) {
             continue;
         }
         let mut col_tot = vec![0.0f64; ncols];
@@ -1360,6 +1423,7 @@ fn apply_show_as(grid: &mut PivotGrid, spec: &PivotSpec2) {
                         Some(p) => ratio(v - p, p.abs()),
                         None => Value::Empty,
                     },
+                    ShowAs::PercentOfItem => prev.map_or(Value::Empty, |b| ratio(v, b)),
                     ShowAs::Index => ratio(v * total, row_sum * col_tot[c]),
                     ShowAs::Normal
                     | ShowAs::PercentOfParentRow

@@ -858,6 +858,9 @@ pub fn dv_xml(list: &[crate::dv::DataValidation]) -> String {
         if d.kind != DvKind::List && d.kind != DvKind::Custom {
             out.push_str(&format!(" operator=\"{}\"", d.op.to_xml()));
         }
+        if d.kind == DvKind::List && d.multi_select {
+            out.push_str(r#" xmlns:cln="urn:cellan:validation" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="cln" cln:multiSelect="1""#);
+        }
         if d.kind == DvKind::List && !d.show_dropdown {
             // Excel 语义：showDropDown=1 表示隐藏箭头
             out.push_str(" showDropDown=\"1\"");
@@ -3094,35 +3097,36 @@ pub fn set_sheet_protection_and_ranges(
     prot: Option<&crate::protection::SheetProtection>,
     ranges: Option<&[crate::protection::ProtectedRange]>,
 ) -> String {
-    let mut x = xml.to_string();
-    while let Some(i) = x.find("<sheetProtection") {
-        if let Some(gt) = x[i..].find('>') {
-            x.replace_range(i..i + gt + 1, "");
-        } else {
-            break;
+    let Ok(doc) = roxmltree::Document::parse(xml) else { return xml.to_owned() };
+    let root = doc.root_element();
+    let ns = root.tag_name().namespace();
+    let elements = || root.children().filter(|n| n.is_element() && n.tag_name().namespace() == ns);
+    let decorate = |name: &str, mut tag: String| {
+        if !tag.is_empty() && let Some(ns) = ns && root.default_namespace() != Some(ns) {
+            tag.insert_str(1 + name.len(), &format!(r#" xmlns="{}""#, crate::model::xml_escape(ns)));
+        }
+        tag
+    };
+    let prot_tag = decorate("sheetProtection", prot.map(|p|p.to_xml()).unwrap_or_default());
+    let ranges_tag = ranges.map(|rs|decorate("protectedRanges", crate::protection::protected_ranges_to_xml(rs)));
+    // sheetCalcPr, when present, precedes sheetProtection and protectedRanges.
+    let after_data = elements().filter(|n| matches!(n.tag_name().name(), "sheetData" | "sheetCalcPr"))
+        .map(|n|n.range().end).max();
+    let Some(at) = after_data else { return xml.to_owned() };
+    let mut edits=Vec::new();
+    for n in elements() {
+        match n.tag_name().name() {
+            "sheetProtection" => edits.push((n.range(), String::new())),
+            "protectedRanges" if ranges_tag.is_some() => edits.push((n.range(), String::new())),
+            _ => {}
         }
     }
-    if ranges.is_some() {
-        x = strip_tag(&x, "protectedRanges");
-    }
-    let mut insert_xml = String::new();
-    if let Some(p) = prot {
-        insert_xml.push_str(&p.to_xml());
-    }
-    if let Some(rs) = ranges {
-        insert_xml.push_str(&crate::protection::protected_ranges_to_xml(rs));
-    }
-    if insert_xml.is_empty() {
-        return x;
-    }
-    if let Some(i) = x.find("</sheetData>") {
-        let at = i + "</sheetData>".len();
-        x.insert_str(at, &insert_xml);
-    } else if let Some(i) = x.find("<sheetData/>") {
-        let at = i + "<sheetData/>".len();
-        x.insert_str(at, &insert_xml);
-    }
-    x
+    edits.sort_by_key(|(r,_)| std::cmp::Reverse(r.start));
+    let mut out=xml.to_owned();
+    let at=at-edits.iter().filter(|(r,_)|r.end<=at).map(|(r,_)|r.len()).sum::<usize>();
+    for (range,replacement) in edits { out.replace_range(range,&replacement); }
+    out.insert_str(at, &(prot_tag + ranges_tag.as_deref().unwrap_or("")));
+    out
 }
 
 /// 保存收尾：只给改过保护状态或允许编辑区域的表写 `<sheetProtection>` / `<protectedRanges>`
@@ -3268,26 +3272,24 @@ pub fn set_workbook_protection(
     xml: &str,
     prot: Option<&crate::protection::WorkbookProtection>,
 ) -> String {
-    let mut x = xml.to_string();
-    while let Some(i) = x.find("<workbookProtection") {
-        if let Some(gt) = x[i..].find('>') {
-            x.replace_range(i..i + gt + 1, "");
-        } else {
-            break;
-        }
+    let Ok(doc) = roxmltree::Document::parse(xml) else { return xml.to_owned() };
+    let root = doc.root_element();
+    let ns = root.tag_name().namespace();
+    let elements = || root.children().filter(|n| n.is_element() && n.tag_name().namespace() == ns);
+    let existing = elements().find(|n| n.tag_name().name()=="workbookProtection");
+    let mut tag = prot.map(|p| p.to_xml()).unwrap_or_default();
+    if let Some(ns) = ns && root.default_namespace() != Some(ns) && !tag.is_empty() {
+        tag.insert_str("<workbookProtection".len(), &format!(r#" xmlns="{}""#,crate::model::xml_escape(ns)));
     }
-    let Some(p) = prot else {
-        return x;
-    };
-    let tag = p.to_xml();
-    let markers = ["<bookViews", "<sheets", "<definedNames", "<calcPr", "</workbook>"];
-    let at = markers
-        .iter()
-        .filter_map(|m| x.find(m))
-        .min()
-        .unwrap_or(x.len());
-    x.insert_str(at, &tag);
-    x
+    let mut out = xml.to_owned();
+    if let Some(node) = existing {
+        out.replace_range(node.range(), &tag);
+    } else if !tag.is_empty() {
+        let at = elements().find(|n| !matches!(n.tag_name().name(), "fileVersion"|"fileSharing"|"workbookPr"))
+            .map(|n| n.range().start).or_else(|| xml.rfind("</")).unwrap_or(root.range().end);
+        out.insert_str(at, &tag);
+    }
+    out
 }
 
 /// 保存收尾：把工作簿结构/窗口保护写回 `xl/workbook.xml`
@@ -3485,30 +3487,19 @@ pub(crate) fn sheet_states_xml(xml: &str) -> std::collections::HashMap<String, b
 pub(crate) fn sheet_visibility_xml(
     xml: &str,
 ) -> std::collections::HashMap<String, crate::model::SheetVisibility> {
-    let mut out = std::collections::HashMap::new();
-    let mut from = 0usize;
-    while let Some(i) = xml[from..].find("<sheet ") {
-        let i = from + i;
-        let Some(gt) = xml[i..].find('>').map(|e| i + e) else { break };
-        let tag = &xml[i..=gt];
-        from = gt + 1;
-        let attr = |name: &str| -> Option<String> {
-            let pat = format!("{name}=\"");
-            let p = tag.find(&pat)? + pat.len();
-            let rest = &tag[p..];
-            let q = rest.find('"')?;
-            Some(crate::model::xml_unescape(&rest[..q]))
+    let Ok(doc) = roxmltree::Document::parse(xml) else { return Default::default() };
+    let root = doc.root_element();
+    let members = root.children().find(|n| n.is_element() && n.tag_name().name()=="sheets"
+        && n.tag_name().namespace()==root.tag_name().namespace());
+    members.into_iter().flat_map(|n| n.children()).filter_map(|sheet| {
+        if !sheet.is_element() || sheet.tag_name().name()!="sheet" || sheet.tag_name().namespace()!=root.tag_name().namespace() { return None; }
+        let vis = match sheet.attribute("state") {
+            Some("veryHidden") => crate::SheetVisibility::VeryHidden,
+            Some("hidden") => crate::SheetVisibility::Hidden,
+            _ => crate::SheetVisibility::Visible,
         };
-        if let Some(name) = attr("name") {
-            let vis = match attr("state").as_deref() {
-                Some("veryHidden") => crate::model::SheetVisibility::VeryHidden,
-                Some("hidden") => crate::model::SheetVisibility::Hidden,
-                _ => crate::model::SheetVisibility::Visible,
-            };
-            out.insert(name, vis);
-        }
-    }
-    out
+        Some((sheet.attribute("name")?.to_owned(),vis))
+    }).collect()
 }
 
 /// 保存收尾：把工作表可见性（visible / hidden / veryHidden）写回 workbook.xml（只处理 dirty 的表）
@@ -3529,62 +3520,25 @@ pub fn apply_sheet_states(path: &std::path::Path, wb: &crate::model::Workbook) -
     if !wb.sheets.iter().any(|s| !s.is_hidden()) {
         return Err(anyhow::anyhow!("不能把全部工作表都隐藏"));
     }
-    let mut out = String::with_capacity(xml.len() + 32);
-    let mut rest = xml.as_ref();
-    while let Some(i) = rest.find("<sheet ") {
-        out.push_str(&rest[..i]);
-        let tail = &rest[i..];
-        let Some(gt) = tail.find('>') else {
-            out.push_str(tail);
-            rest = "";
-            break;
+    let doc = roxmltree::Document::parse(&xml)?;
+    let root = doc.root_element();
+    let mut out = xml.to_string();
+    let sheets = root.children().find(|n| n.is_element() && n.tag_name().name()=="sheets" && n.tag_name().namespace()==root.tag_name().namespace())
+        .context("工作簿没有工作表列表")?;
+    for node in sheets.children().rev().filter(|n| n.is_element() && n.tag_name().name()=="sheet" && n.tag_name().namespace()==root.tag_name().namespace()) {
+        let Some(state) = node.attribute("name").and_then(|name| want.get(name)) else { continue };
+        let value = match state {
+            crate::SheetVisibility::Visible=>"visible",
+            crate::SheetVisibility::Hidden=>"hidden",
+            crate::SheetVisibility::VeryHidden=>"veryHidden",
         };
-        let tag = &tail[..=gt];
-        let attr = |name: &str| -> Option<String> {
-            let pat = format!("{name}=\"");
-            let p = tag.find(&pat)? + pat.len();
-            let r2 = &tag[p..];
-            let q = r2.find('"')?;
-            Some(r2[..q].to_string())
-        };
-        let name = attr("name").map(|n| crate::model::xml_unescape(&n));
-        match name.as_deref().and_then(|n| want.get(n).map(|h| (n, *h))) {
-            Some((_, vis)) => {
-                // 去掉旧的 state 属性再按需补
-                let mut clean = String::new();
-                let mut seg = tag;
-                loop {
-                    let Some(si) = seg.find(" state=\"") else {
-                        clean.push_str(seg);
-                        break;
-                    };
-                    clean.push_str(&seg[..si]);
-                    let after = &seg[si + " state=\"".len()..];
-                    let Some(q) = after.find('"') else {
-                        clean.push_str(&seg[si..]);
-                        break;
-                    };
-                    seg = &after[q + 1..];
-                }
-                let state_attr = match vis {
-                    crate::model::SheetVisibility::Visible => None,
-                    crate::model::SheetVisibility::Hidden => Some(" state=\"hidden\""),
-                    crate::model::SheetVisibility::VeryHidden => Some(" state=\"veryHidden\""),
-                };
-                if let Some(attr_str) = state_attr {
-                    if let Some(slash) = clean.rfind("/>") {
-                        clean.insert_str(slash, attr_str);
-                    } else if let Some(gt2) = clean.rfind('>') {
-                        clean.insert_str(gt2, attr_str);
-                    }
-                }
-                out.push_str(&clean);
-            }
-            None => out.push_str(tag),
+        if let Some(attr) = node.attribute_node("state") {
+            out.replace_range(attr.range_value(),value);
+        } else if *state != crate::SheetVisibility::Visible {
+            let at = node.range().start + 1 + xml[node.range().start+1..].find(|c:char| c.is_whitespace() || c=='/' || c=='>').unwrap_or(0);
+            out.insert_str(at,&format!(r#" state="{value}""#));
         }
-        rest = &tail[gt + 1..];
     }
-    out.push_str(rest);
     crate::patch::append_entry(path, "xl/workbook.xml", out.as_bytes())?;
     Ok(())
 }

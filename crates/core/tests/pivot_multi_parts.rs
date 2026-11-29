@@ -442,7 +442,7 @@ fn show_as_labels_and_xml_names_are_stable() {
     assert_eq!(ShowAs::PercentOfColumn.label(), "占列合计%");
     assert_eq!(ShowAs::PercentOfTotal.label(), "占总计%");
     assert_eq!(ShowAs::DifferencePrev.xml(), Some("difference"));
-    assert_eq!(ShowAs::PercentDifferencePrev.xml(), Some("percent"));
+    assert_eq!(ShowAs::PercentDifferencePrev.xml(), Some("percentDiff"));
     assert_eq!(ShowAs::Index.xml(), Some("index"));
     assert_eq!(ShowAs::DifferencePrev.label(), "与上一项差");
     assert_eq!(ShowAs::PercentDifferencePrev.label(), "与上一项差%");
@@ -1159,9 +1159,9 @@ fn custom_base_field_and_item_written_like_excel() {
         &src, "Data", &spec, &grid, rect, 1, "PT1", "test").unwrap();
     // baseField = 产品 在 pivotFields 的序号 1；baseItem = A 在 sharedItems 的 0
     assert!(pt.contains(r#"showDataAs="difference" baseField="1" baseItem="0""#), "pt={pt}");
-    // 未设基准时仍写 Excel 的默认 0/0
+    // 与上一项比较：默认最内层列字段，OOXML 的 previous 项为 1048828。
     spec.values[0].base = None;
     let (_c2, _r2, pt2) = sheetcore::pivot_parts2::build(
         &src, "Data", &spec, &grid, rect, 1, "PT1", "test").unwrap();
-    assert!(pt2.contains(r#"baseField="0" baseItem="0""#));
+    assert!(pt2.contains(r#"baseField="1" baseItem="1048828""#));
 }

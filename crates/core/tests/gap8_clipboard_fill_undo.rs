@@ -97,6 +97,7 @@ fn unified_meta_undo_covers_dv_hyperlinks_sparklines_names_and_emits_collab_sync
         f2: String::new(),
         allow_blank: true,
         show_dropdown: true,
+        multi_select: false,
         error_style: DvStyle::Stop,
         show_error: true,
         show_prompt: false,

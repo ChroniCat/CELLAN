@@ -293,6 +293,11 @@ pub struct PivotSlicerSpec {
     pub pos: [f32; 2],
     pub width: f32,
     pub columns: u8,
+    /// Excel object and cache names are independent of their display caption.
+    pub native_name: String,
+    pub cache_name: String,
+    pub timeline: bool,
+    pub display_sheet: Option<u64>,
 }
 
 /// 完整透视表选项集
@@ -520,12 +525,26 @@ pub struct PivotTableModel {
     pub last_source_rev: u64,
     /// 若来自打开的 `.xlsx` 部件（如 `xl/pivotTables/pivotTable1.xml`），记录路径
     pub imported_part: Option<String>,
+    /// Original worksheet pivot-cache relationship, used to retain shared report connections.
+    pub imported_cache: Option<String>,
+    pub source_name: Option<String>,
     /// 导入的透视表若从未被用户改动，保存时保留原 XML；改动后重写
     pub modified: bool,
     pub last_meta: PivotGridMeta,
 }
 
 impl PivotTableModel {
+    pub(crate) fn shares_cache(&self, other: &Self) -> bool {
+        self.imported_cache.is_some()
+            && self.imported_cache == other.imported_cache
+            && self.source_sheet == other.source_sheet
+            && self.spec.source == other.spec.source
+    }
+    pub(crate) fn needs_rebuild(&self, wb: &crate::model::Workbook) -> bool {
+        self.modified
+            || self.imported_part.is_none()
+            || wb.pivots.iter().any(|p| p.modified && p.shares_cache(self))
+    }
     pub fn new(
         name: String,
         source_sheet: String,
@@ -546,6 +565,8 @@ impl PivotTableModel {
             options: PivotTableOptions::default(),
             last_source_rev: 0,
             imported_part: None,
+            imported_cache: None,
+            source_name: None,
             modified: true,
             last_meta: PivotGridMeta::default(),
         };
@@ -2758,6 +2779,154 @@ pub fn compute_table(source_sheet: &Sheet, model: &PivotTableModel) -> ComputedP
     }
 }
 
+/// Group siblings by every axis field except the specified base field. This keeps
+/// a comparison within the same region/year and supports both horizontal and vertical axes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_base_field(
+    grid: &mut PivotGrid,
+    spec: &PivotSpec2,
+    vi: usize,
+    mode: ShowAs,
+    kinds: &[PivotRowKind],
+    rows: &[Option<Vec<String>>],
+    cols: &[Option<Vec<String>>],
+    values: &[Option<usize>],
+    grand: &[bool],
+    orig: &[Vec<Value>],
+) -> bool {
+    use crate::pivot_multi::{NEXT_ITEM, PREVIOUS_ITEM};
+    let difference = matches!(
+        mode,
+        ShowAs::DifferencePrev | ShowAs::PercentDifferencePrev | ShowAs::PercentOfItem
+    );
+    let ordered = matches!(
+        mode,
+        ShowAs::RunningTotal | ShowAs::PercentRunningTotal | ShowAs::RankAsc | ShowAs::RankDesc
+    );
+    if !difference && !ordered {
+        return false;
+    }
+    let default_axis = if difference {
+        spec.cols.last().or_else(|| spec.rows.last())
+    } else {
+        spec.rows.last().or_else(|| spec.cols.last())
+    };
+    let Some(base) = spec.values[vi]
+        .base
+        .as_ref()
+        .map(|x| x.0)
+        .or_else(|| default_axis.map(|f| f.col))
+    else {
+        return false;
+    };
+    let target = spec.values[vi]
+        .base
+        .as_ref()
+        .map_or(PREVIOUS_ITEM, |x| x.1.as_str());
+    let (across, axis, paths) = if let Some(n) = spec.cols.iter().position(|f| f.col == base) {
+        (true, n, cols)
+    } else if let Some(n) = spec.rows.iter().position(|f| f.col == base) {
+        (false, n, rows)
+    } else {
+        return false;
+    };
+    let mut groups: HashMap<Vec<&str>, Vec<(usize, &str)>> = HashMap::new();
+    for (pos, path) in paths.iter().enumerate() {
+        let Some(path) = path.as_ref().filter(|p| p.len() > axis) else {
+            continue;
+        };
+        if across && (values[pos] != Some(vi) || grand[pos])
+            || !across && !matches!(kinds[pos], PivotRowKind::Detail | PivotRowKind::Subtotal(_))
+        {
+            continue;
+        }
+        let key = path
+            .iter()
+            .enumerate()
+            .filter_map(|(i, x)| (i != axis).then_some(x.as_str()))
+            .collect();
+        groups.entry(key).or_default().push((pos, &path[axis]));
+    }
+    for (r, line) in grid.rows.iter_mut().enumerate() {
+        for (c, cell) in line
+            .iter_mut()
+            .enumerate()
+            .filter(|(c, _)| values.get(*c) == Some(&Some(vi)))
+        {
+            if across && (grand[c] || cols[c].as_ref().is_none_or(|p| p.len() <= axis))
+                || !across
+                    && (kinds[r] == PivotRowKind::GrandTotal
+                        || rows[r].as_ref().is_none_or(|p| p.len() <= axis))
+            {
+                *cell = Value::Empty;
+            }
+        }
+    }
+    let cross = if across {
+        (0..orig.len()).collect::<Vec<_>>()
+    } else {
+        values
+            .iter()
+            .enumerate()
+            .filter_map(|(i, x)| (*x == Some(vi)).then_some(i))
+            .collect()
+    };
+    for members in groups.values() {
+        let explicit = members
+            .iter()
+            .position(|(_, v)| v.eq_ignore_ascii_case(target));
+        for &fixed in &cross {
+            let coord = |i: usize| {
+                if across {
+                    (fixed, members[i].0)
+                } else {
+                    (members[i].0, fixed)
+                }
+            };
+            let nums: Vec<_> = (0..members.len())
+                .map(|i| {
+                    let (r, c) = coord(i);
+                    match orig[r][c] {
+                        Value::Number(n) => Some(n),
+                        _ => None,
+                    }
+                })
+                .collect();
+            let total: f64 = nums.iter().flatten().sum();
+            let mut ranked: Vec<_> = nums.iter().flatten().copied().collect();
+            if matches!(mode, ShowAs::RankAsc | ShowAs::RankDesc) {
+                ranked.sort_by(f64::total_cmp);
+            }
+            let mut running = 0.;
+            for (i, &value) in nums.iter().enumerate() {
+                let Some(n) = value else { continue };
+                running += n;
+                let j = match target {
+                    PREVIOUS_ITEM => i.checked_sub(1),
+                    NEXT_ITEM => (i + 1 < members.len()).then_some(i + 1),
+                    _ => explicit,
+                };
+                let b = j.and_then(|j| nums[j]);
+                let v = match mode {
+                    ShowAs::DifferencePrev => b.map(|b| n - b),
+                    ShowAs::PercentDifferencePrev => b.filter(|&b| b != 0.).map(|b| (n - b) / b),
+                    ShowAs::PercentOfItem => b.filter(|&b| b != 0.).map(|b| n / b),
+                    ShowAs::RunningTotal => Some(running),
+                    ShowAs::PercentRunningTotal => (total != 0.).then(|| running / total),
+                    ShowAs::RankAsc => Some((1 + ranked.partition_point(|x| *x < n)) as f64),
+                    ShowAs::RankDesc => {
+                        Some((1 + ranked.len() - ranked.partition_point(|x| *x <= n)) as f64)
+                    }
+                    _ => unreachable!(),
+                };
+                let (r, c) = coord(i);
+                grid.rows[r][c] = v.map_or(Value::Empty, Value::Number);
+            }
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_rich_show_as(
     grid: &mut PivotGrid,
@@ -2861,6 +3030,20 @@ fn apply_rich_show_as(
             }
         }
 
+        if apply_base_field(
+            grid,
+            spec,
+            vi,
+            mode,
+            row_kinds,
+            row_paths,
+            col_paths_by_grid_col,
+            col_value_idx,
+            col_is_grand,
+            &orig,
+        ) {
+            continue;
+        }
         // 每列 Detail 行排名表（用于 RankDesc / RankAsc）
         let mut rank_maps: HashMap<usize, HashMap<usize, usize>> = HashMap::new();
         if matches!(mode, ShowAs::RankDesc | ShowAs::RankAsc) {
@@ -2977,6 +3160,7 @@ fn apply_rich_show_as(
                             Value::Empty
                         }
                     }
+                    ShowAs::PercentOfItem => Value::Empty,
                     ShowAs::DifferencePrev => {
                         let base_v = if let Some(br) = base_row_idx {
                             num_at(br, c)

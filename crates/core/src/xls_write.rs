@@ -942,12 +942,28 @@ fn sheet_stream(
         end_rec(&mut out, s);
     }
 
+    if let Some((r,c))=sheet.freeze.filter(|&(r,c)|r!=0 || c!=0) {
+        anyhow::ensure!(r<=65535 && c<=255,"冻结窗格超出 XLS 范围");
+        let mut window=[0u8;18];
+        window[..2].copy_from_slice(&(0x01beu16 | if sheet_index==0 {0x600}else{0}).to_le_bytes());
+        window[6]=0x40;
+        rec(&mut out,0x023e,&window);
+        let pane=if r==0 {1} else if c==0 {2}else{0};
+        let mut data=Vec::new();
+        for v in [c as u16,r as u16,r as u16,c as u16,pane]{push_u16(&mut data,v);}
+        rec(&mut out,0x0041,&data);
+    }
+    for (&(r,c),link) in sheet.hyperlinks.iter() {
+        if let Some(data)=crate::xls_hyperlink::encode(r,c,link){rec(&mut out,0x01b8,&data);}
+    }
     // Excel 自己把 PROTECT/PASSWORD 放在工作表流末尾（EOF 之前）；放前面会被判损坏。
     if let Some(p) = sheet.protection.as_ref().filter(|p| p.sheet) {
         // BIFF8 与 Excel 实测都只写 fLocked=1；对象/方案保护是另外的记录，
         // 这里不冒充支持，避免给 Excel 一个自相矛盾的保护组合。
         let grbit = 0x0001u16;
         rec(&mut out, PROTECT, &w16(grbit));
+        rec(&mut out,0x0063,&w16(p.objects as u16));
+        rec(&mut out,0x00dd,&w16(p.scenarios as u16));
         if let Some(h) = p.legacy {
             rec(&mut out, PASSWORD, &w16(h));
         }
@@ -958,7 +974,7 @@ fn sheet_stream(
 }
 
 /// 检查工作簿另存为旧版 `.xls`（BIFF8）时的兼容性降级风险，返回面向用户的中文提醒列表。
-pub fn compatibility_warnings(wb: &Workbook) -> Vec<String> {
+pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
     let mut warns = Vec::new();
     let mut has_cf = false;
     let mut has_dv = false;
@@ -990,6 +1006,12 @@ pub fn compatibility_warnings(wb: &Workbook) -> Vec<String> {
     if over_bounds {
         warns.push("存在超出 .xls 上限（65536 行 / 256 列）的数据，将无法保存为 .xls".into());
     }
+    if wb.sheets.iter().any(|s|s.filter.is_some()) {
+        warns.push("筛选条件不会写入旧版 .xls，隐藏的行仍保留".into());
+    }
+    if wb.sheets.iter().any(|s|s.hyperlinks.iter().any(|(&(r,c),h)|crate::xls_hyperlink::encode(r,c,h).is_none())) {
+        warns.push("部分超链接及其提示文本无法写入旧版 .xls".into());
+    }
     if has_cf {
         warns.push("条件格式规则在旧版 .xls 中不会被保留".into());
     }
@@ -1014,6 +1036,11 @@ pub fn compatibility_warnings(wb: &Workbook) -> Vec<String> {
     if wb.audit.log.is_some() {
         warns.push("不可篡改审计记录无法写入旧版 .xls，另存后将丢失审计链（如需保留请另存为 .xlsx）".into());
     }
+    warns
+}
+
+pub fn compatibility_warnings(wb: &Workbook) -> Vec<String> {
+    let mut warns = lossy_features(wb);
     if wb.date_system.is_1904() {
         warns.push("工作簿采用 1904 日期体系，请确认目标环境兼容".into());
     }
@@ -1021,6 +1048,12 @@ pub fn compatibility_warnings(wb: &Workbook) -> Vec<String> {
 }
 
 pub fn write(path: &Path, wb: &Workbook) -> Result<()> {
+    if wb.protection.as_ref().is_some_and(|p| !p.hash.is_empty() || !p.algorithm.is_empty())
+        || wb.file_sharing.as_ref().is_some_and(|p| !p.verifier.algorithm.is_empty() || !p.verifier.hash.is_empty())
+        || wb.sheets.iter().any(|s| !s.protected_ranges.is_empty()
+            || s.protection.as_ref().is_some_and(|p| !p.hash.is_empty() || !p.algorithm.is_empty())) {
+        bail!("旧版 XLS 无法保留此工作簿的现代密码或允许编辑的区域，请另存为 XLSX");
+    }
     if wb.encryption.is_some() {
         bail!("当前 .xls 写入器无法保留打开密码，请另存为 .xlsx 或 .xlsm");
     }
@@ -1167,7 +1200,23 @@ pub fn write(path: &Path, wb: &Workbook) -> Result<()> {
     // 否则读端先撞上骨架里的 0。
     let mut prefix = TPL_PREFIX.to_vec();
     set_datemode(&mut prefix, wb.date_system.is_1904());
-    g.extend_from_slice(&prefix);
+    let mut globals = 0;
+    while globals+4<=prefix.len() {
+        let typ=u16::from_le_bytes([prefix[globals],prefix[globals+1]]);
+        let len=usize::from(u16::from_le_bytes([prefix[globals+2],prefix[globals+3]]));
+        if typ==0x0042 && let Some(f)=&wb.file_sharing {
+            let mut body=w16(f.read_only_recommended as u16).to_vec();
+            body.extend_from_slice(&w16(f.verifier.legacy.unwrap_or(0)));
+            body.extend_from_slice(&unicode_str(&f.user_name));
+            rec(&mut g,0x005b,&body);
+        }
+        if let Some(p)=&wb.protection {
+            let value=match typ {0x0012=>Some(p.lock_structure as u16), 0x0019=>Some(p.lock_windows as u16), 0x0013=>Some(p.legacy.unwrap_or(0)), _=>None};
+            if let Some(value)=value && len==2 {prefix[globals+4..globals+6].copy_from_slice(&w16(value));}
+        }
+        g.extend_from_slice(&prefix[globals..globals+4+len]);
+        globals+=4+len;
+    }
     if tables.palette.colors != crate::xls_style::DEFAULT_PALETTE {
         let mut colors = 56u16.to_le_bytes().to_vec();
         for rgb in &tables.palette.colors[8..] {

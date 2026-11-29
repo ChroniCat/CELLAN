@@ -14,8 +14,11 @@ use std::path::Path;
 pub struct SheetSizes {
     pub name: String,
     pub visibility: crate::model::SheetVisibility,
+    pub protection: Option<crate::protection::SheetProtection>,
     pub hidden_cols: Vec<(u32, u32)>,
     pub hidden_rows: Vec<u32>,
+    pub freeze: Option<(u32,u32)>,
+    pub links:Vec<((u32,u32),crate::hyperlinks::Hyperlink)>,
     /// (起列, 止列, 像素宽) —— 起止都含，0-based
     pub cols: Vec<(u32, u32, f32)>,
     /// (行, 像素高)
@@ -101,11 +104,13 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
 
     // 第二遍：按当前所在表分配 COLINFO / ROW
     let mut cur: Option<usize> = None;
+    let mut frozen=false;
     let mut next_bound = 0usize;
     let mut i = 0usize;
     while i + 4 <= stream.len() {
         while next_bound < bounds.len() && (i as u32) >= bounds[next_bound].0 {
             cur = Some(next_bound);
+            frozen=false;
             next_bound += 1;
         }
         let (typ, len) = (u16le(stream, i).unwrap(), u16le(stream, i + 2).unwrap() as usize);
@@ -113,6 +118,26 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
         let body = &stream[i + 4..body_end];
         if let Some(si) = cur {
             match typ {
+                0x0012 | 0x0013 | 0x0063 | 0x00dd if body.len()>=2 => {
+                    let n = u16le(body,0).unwrap();
+                    let p=out.sheets[si].protection.get_or_insert_with(||crate::protection::SheetProtection {
+                        sheet:false, objects:false, scenarios:false, ..Default::default()
+                    });
+                    match typ {
+                        0x0012 => p.sheet = n!=0,
+                        0x0013 => p.legacy = (n!=0).then_some(n),
+                        0x0063 => { p.objects=n!=0; p.perms.edit_objects=n==0; }
+                        _ => { p.scenarios=n!=0; p.perms.edit_scenarios=n==0; }
+                    }
+                }
+                0x023e if body.len()>=2 => frozen=u16le(body,0).unwrap()&8!=0,
+                0x0041 if frozen && body.len()>=10 => {
+                    let pos=(u32::from(u16le(body,2).unwrap()),u32::from(u16le(body,0).unwrap()));
+                    if pos!=(0,0){out.sheets[si].freeze=Some(pos);}
+                }
+                0x01b8 => {
+                    if let Some(link)=crate::xls_hyperlink::decode(body){out.sheets[si].links.push(link);}
+                }
                 COLINFO if body.len() >= 6 => {
                     if let Some(span) = physical_columns(body)
                         && u16le(body, 8).is_some_and(|bits| bits & 1 != 0)

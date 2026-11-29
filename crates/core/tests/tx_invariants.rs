@@ -1092,6 +1092,7 @@ fn build_rich_workbook(seed: u64) -> RichFixtures {
             f2: "10000".into(),
             allow_blank: true,
             show_dropdown: true,
+            multi_select: false,
             error_style: DvStyle::Stop,
             show_error: true,
             show_prompt: false,
@@ -1148,6 +1149,7 @@ fn build_rich_workbook(seed: u64) -> RichFixtures {
             totals_row: false,
             style_name: "TableStyleMedium2".into(),
             totals_fns: vec!["none".into(), "sum".into(), "none".into()],
+            calculated_columns: Default::default(),
         });
 
         // AutoFilter at rows 17..=20, cols 0..=2
@@ -1254,6 +1256,7 @@ fn build_rich_workbook(seed: u64) -> RichFixtures {
         f2: String::new(),
         allow_blank: true,
         show_dropdown: true,
+        multi_select: false,
         error_style: DvStyle::Warning,
         show_error: true,
         show_prompt: false,
@@ -1347,6 +1350,7 @@ fn build_rich_workbook(seed: u64) -> RichFixtures {
         pos: [24.0, 48.0],
         width: 140.0,
         columns: 1,
+        native_name: String::new(), cache_name: String::new(), timeline: false, display_sheet: None,
     });
     wb.pivots.push(piv);
 
@@ -2654,6 +2658,7 @@ fn invariant_4_physical_vs_reference_coordinate_boundary_consistency() {
             f2: String::new(),
             allow_blank: true,
             show_dropdown: true,
+            multi_select: false,
             error_style: DvStyle::Stop,
             show_error: true,
             show_prompt: false,
@@ -3127,6 +3132,7 @@ fn invariant_5_coord_participant_lifecycle_matrix_completeness() {
                     f2: String::new(),
                     allow_blank: true,
                     show_dropdown: true,
+                    multi_select: false,
                     error_style: DvStyle::Stop,
                     show_error: true,
                     show_prompt: false,

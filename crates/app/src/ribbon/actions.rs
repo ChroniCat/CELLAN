@@ -1166,6 +1166,11 @@ impl SheetApp {
             "NameManager" => self.name_mgr = true,
 
             // ---------------------------------------------------- 数据
+            "Solver" => {
+                if self.finish_pending_edit() {
+                    self.solver = Some(crate::solver::Dialog::new(cell_name(self.sel.0, self.sel.1)));
+                }
+            }
             "GoalSeek" => {
                 let (r, c) = self.sel;
                 self.goal_target = cell_name(r, c);
@@ -1665,6 +1670,12 @@ impl SheetApp {
             "RejectDuplicates" => self.reject_duplicates(),
             "MergeSameCells" => self.merge_same_cells(),
             "ToggleSpotlight" => self.toggle_spotlight(),
+            "InsertCellImage" => self.choose_cell_image(),
+            "LoadImageLinks" => self.enable_image_links(),
+            "MergeTables" | "SplitTable" | "ReconcileTables" => self.open_data_tool(action),
+            "SheetDirectory" | "ManageWorksheets" => self.open_data_tool(action),
+            "IdBirthday" | "IdSex" | "IdCheck" => self.open_data_tool(action),
+            "RmbText" | "MaskPhone" | "MaskCard" => self.open_data_tool(action),
             "WorkbookNewWindow" => self.open_workbook_window(self.doc_uid),
             "SplitPanes" => self.toggle_split_panes(),
             "TextRotateUp" => self.apply_style(|s| s.rotation = 45),

@@ -257,7 +257,9 @@ impl SheetApp {
                             // All viewport state, input, image caches and paint geometry belong to this canvas.
                             // Borrow the live model just for drawing; writes use the owning document's transaction pipeline.
                             std::mem::swap(book, &mut canvas.wb);
+                            std::mem::swap(&mut self.image_links, &mut canvas.image_links);
                             canvas.draw_grid_contents(ui, ctx, true);
+                            std::mem::swap(&mut self.image_links, &mut canvas.image_links);
                             std::mem::swap(book, &mut canvas.wb);
                             if let Some((pos, edit)) =
                                 canvas.detached_pick.take().filter(|_| w.draft.is_none())

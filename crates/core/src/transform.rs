@@ -268,6 +268,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
     let Workbook {
         // ---- CoordFree: package/path/calc/encryption/protection/audit ----
         load_incomplete,
+        cell_images,
         has_vba,
         links,
         pivot_cache_base,
@@ -284,11 +285,14 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
         calc_max_change,
         encryption,
         source_encryption,
+        xlsb_source,
+        file_sharing,
         protection,
         audit,
 
         // ---- DerivedOrDirty: dirty flags, recalc state & save journals ----
         names_dirty,
+        links_removed,
         pivots_removed_parts,
         calc_pending,
         calc_pending_sheets,
@@ -310,6 +314,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
 
     // CoordFree
     assert_field_policy(load_incomplete, FieldCoordPolicy::CoordFree);
+    assert_field_policy(cell_images, FieldCoordPolicy::CoordFree);
     assert_field_policy(has_vba, FieldCoordPolicy::CoordFree);
     assert_field_policy(links, FieldCoordPolicy::CoordFree);
     assert_field_policy(pivot_cache_base, FieldCoordPolicy::CoordFree);
@@ -326,11 +331,14 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
     assert_field_policy(calc_max_change, FieldCoordPolicy::CoordFree);
     assert_field_policy(encryption, FieldCoordPolicy::CoordFree);
     assert_field_policy(source_encryption, FieldCoordPolicy::CoordFree);
+    assert_field_policy(xlsb_source, FieldCoordPolicy::CoordFree);
+    assert_field_policy(file_sharing, FieldCoordPolicy::CoordFree);
     assert_field_policy(protection, FieldCoordPolicy::CoordFree);
     assert_field_policy(audit, FieldCoordPolicy::CoordFree);
 
     // DerivedOrDirty
     assert_field_policy(names_dirty, FieldCoordPolicy::DerivedOrDirty);
+    assert_field_policy(links_removed, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(pivots_removed_parts, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(calc_pending, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(calc_pending_sheets, FieldCoordPolicy::DerivedOrDirty);
@@ -1038,6 +1046,7 @@ impl CoordTransform {
             return;
         }
         let own_name = sheet.name.clone();
+        self.rewrite_calculated_columns(sheet, target_sheet, &own_name);
         for blk in sheet.cf.blocks.iter_mut() {
             for rule in blk.rules.iter_mut() {
                 if rule
@@ -1059,6 +1068,80 @@ impl CoordTransform {
         }
     }
 
+    fn rewrite_calculated_columns(&self, sheet: &mut Sheet, target_sheet: &str, own_name: &str) {
+        if sheet
+            .tables
+            .iter()
+            .all(|table| table.calculated_columns.is_empty())
+        {
+            return;
+        }
+        let inverse = self.inverse();
+        for table in &mut sheet.tables {
+            let (top, left, _, _) = table.range;
+            let first = top + u32::from(table.header_row);
+            for (offset, name) in table.columns.iter().enumerate() {
+                let Some(formula) = table.calculated_columns.get_mut(name) else {
+                    continue;
+                };
+                let col = left + offset as u32;
+                // A calculated column definition is relative to the first data row.
+                // Inserting or removing that row also changes its formula origin.
+                let mut pre_delta = 0;
+                let mut post_delta = 0;
+                if own_name.eq_ignore_ascii_case(target_sheet) && self.axis() == Axis::Row {
+                    let old_row = |new: u32| -> Option<u32> {
+                        if let Some(inv) = &inverse {
+                            return inv.map_cell(new, col).map(|p| p.0);
+                        }
+                        // Disjoint row insertions have a monotonic but partial inverse.
+                        let (mut lo, mut hi) = (0, new);
+                        while lo < hi {
+                            let mid = lo + (hi - lo) / 2;
+                            if self.map_cell(mid, col).is_some_and(|p| p.0 < new) {
+                                lo = mid + 1;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        self.map_cell(lo, col).filter(|p| p.0 == new).map(|_| lo)
+                    };
+                    if let Some(old_top) = old_row(top) {
+                        let old_first = old_top + u32::from(table.header_row);
+                        if let Some(prior) = old_row(first) {
+                            pre_delta = i64::from(prior) - i64::from(old_first);
+                        } else if let Some((mapped, _)) = self.map_cell(old_first, col) {
+                            post_delta = i64::from(first) - i64::from(mapped);
+                        }
+                    }
+                }
+                let translate = |text: &str, dr: i64| {
+                    crate::refs::rewrite(
+                        text,
+                        &crate::refs::Shift {
+                            translate: Some((dr, 0)),
+                            own_sheet: own_name.to_owned(),
+                            target_sheet: own_name.to_owned(),
+                            ..Default::default()
+                        },
+                    )
+                };
+                let source = if pre_delta == 0 {
+                    std::borrow::Cow::Borrowed(formula.as_str())
+                } else {
+                    std::borrow::Cow::Owned(translate(formula, pre_delta))
+                };
+                let mut next = self.rewrite_formula(&source, target_sheet, own_name);
+                if post_delta != 0 {
+                    next = translate(&next, post_delta);
+                }
+                if *formula != next {
+                    *formula = next;
+                    sheet.tables_dirty = true;
+                }
+            }
+        }
+    }
     /// Update sparkline data rects across ALL sheets for a partial-band `CellShift`.
     /// Target-sheet sparkline anchors were already moved/dropped by `cells::try_insert`/`delete`;
     /// here we remap every surviving sparkline's `rect` (both target-sheet `source_sheet == None`

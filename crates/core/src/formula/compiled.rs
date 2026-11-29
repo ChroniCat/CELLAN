@@ -851,7 +851,7 @@ pub(super) fn visit_projected_refs(
     }
 }
 
-pub(super) fn compile_at(src: &str, row: u32, col: u32) -> Parsed {
+pub(crate) fn compile_at(src: &str, row: u32, col: u32) -> Parsed {
     if src.len() > MAX_SOURCE {
         return parse_body(src);
     }

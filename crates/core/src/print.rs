@@ -1234,7 +1234,7 @@ fn draw_cell(
         (((px_w - 5.0) / 8.0).floor().max(1.0)) as usize
     };
     let spark = state.spark_anchors.get(&(r, c)).map(|&i| &sheet.sparklines[i]);
-    let Some(view) = display::view_with_merge(
+    let Some(mut view) = display::view_with_merge(
         wb,
         sheet,
         r,
@@ -1260,6 +1260,21 @@ fn draw_cell(
     // 修复 P0 合并格反向绘制 bug：PDF y 向上，y_bottom 是首行底边，首行顶边是 y_bottom + h，
     // 跨多行合并格必须向下延伸，底边 = (y_bottom + h) - ch = y_bottom + h - ch！
     let box_bottom = y_bottom + h - ch;
+    if !setup.draft && !wb.cell_images.is_empty()
+        && let Some(source) = sheet.formula_of(r, c)
+        && let Some(spec) = crate::cell_images::resolve(wb, si, r, c, source)
+        && !spec.remote
+        && let Some(asset) = wb.cell_images.get(&spec.source)
+    {
+        let fit = (cw / asset.width.max(1) as f32).min(ch / asset.height.max(1) as f32);
+        let (iw, ih) = (asset.width as f32 * fit, asset.height as f32 * fit);
+        let id = spec.source.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+        out.images.push((x + (cw - iw) / 2., box_bottom + (ch - ih) / 2., iw, ih,
+            format!("ImCell{id}"), asset.data.as_ref().clone(), asset.ext.clone()));
+        out.image_transforms.push(([0.; 4], 0.));
+        view.text.clear();
+    }
+
     draw_view(wb, sheet, si, setup, r, c, x, box_bottom, cw, ch, scale, &view, spark, out);
 }
 

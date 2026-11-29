@@ -204,7 +204,7 @@ pub fn apply_xml(xml: &str, arrays: &[ArrayFml]) -> String {
                     && let Some(fend_rel) = xml[f_at..cend].find('>')
                 {
                     let f_tag = &xml[f_at..f_at + fend_rel];
-                    if !f_tag.contains("t=\"array\"") {
+                    if !f_tag.contains("t=\"array\"") && !f_tag.contains("t=\"dataTable\"") {
                         out.push_str(&xml[written..f_at + 2]);
                         out.push_str(" t=\"array\" ref=\"");
                         out.push_str(range_ref);

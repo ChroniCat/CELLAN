@@ -581,7 +581,7 @@ fn dense_multi_sort_uses_the_stable_multi_key_permutation_for_undo() {
     let (_,_,order) = compact.permutation();
     assert_eq!(&order[..3], &[4,14,24]);
     drop(compact);
-    app.run_reorder(rect,Operation::Multi { keys,header:false,horizontal:false,styles:None });
+    app.run_reorder(rect,Operation::Multi { keys,header:false,horizontal:false,styles:None,cf_book:None });
     let start = std::time::Instant::now();
     while app.tasks.reorder.is_some() {
         app.poll_reorder();
@@ -723,6 +723,7 @@ pub(super) enum Operation {
         header: bool,
         horizontal: bool,
         styles: Option<std::sync::Arc<sheetcore::style::StyleTable>>,
+        cf_book: Option<std::sync::Arc<sheetcore::Workbook>>,
     },
     Dedup {
         cols: Vec<u32>,
@@ -772,11 +773,12 @@ impl Operation {
                     true,
                 )
             }
-            Self::Multi { keys, header, horizontal, styles } => {
+            Self::Multi { keys, header, horizontal, styles, cf_book } => {
                 sort_filter::validate_sort_region(sheet, rect)?;
-                data_tools::plan_sort_multi_with_styles(
+                data_tools::plan_sort_multi_with_context(
                     sheet,
                     styles.as_deref(),
+                    cf_book.as_deref(),
                     index,
                     rect,
                     keys,
@@ -1157,7 +1159,7 @@ impl SheetApp {
                         let header = sort_filter::has_header_col(&snapshot,r1,c1,r2,c2);
                         data_tools::CompactSort::plan(&snapshot,index,(r1,c1 + u32::from(header),r2,c2),*row,*asc,true)?
                     }
-                    Operation::Multi { keys, header, horizontal, styles } => {
+                    Operation::Multi { keys, header, horizontal, styles, cf_book } => {
                         sort_filter::validate_sort_region(&snapshot, rect)?;
                         let needs_rich = *horizontal
                             || styles.is_some()
@@ -1166,13 +1168,14 @@ impl SheetApp {
                                     || matches!(
                                         k.mode,
                                         data_tools::SortMode::FillColor(_)
-                                            | data_tools::SortMode::FontColor(_)
+                                            | data_tools::SortMode::FontColor(_) | data_tools::SortMode::Icon { .. }
                                     )
                             });
                         if needs_rich {
-                            let changes = data_tools::plan_sort_multi_with_styles(
+                            let changes = data_tools::plan_sort_multi_with_context(
                                 &snapshot,
                                 styles.as_deref(),
+                                cf_book.as_deref(),
                                 index,
                                 rect,
                                 keys,

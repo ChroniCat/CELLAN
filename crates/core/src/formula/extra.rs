@@ -2598,6 +2598,14 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
 
         // ============================ 中文数字转换（财务常用 NUMBERSTRING）
+        "DATESTRING" => r(|| {
+            if args.len() != 1 { return Err(ErrKind::Value); }
+            let serial = num(args, 0)?;
+            let (year, month, day) = serial_to_date_in(sys, serial).ok_or(ErrKind::Num)?;
+            if !(1..=9999).contains(&year) { return Err(ErrKind::Num); }
+            Ok(FValue::Text(format!("{}年{}月{}日", format_cn_digits(year as u64),
+                format_cn_number(month as u64, false), format_cn_number(day as u64, false)).into()))
+        }),
         "NUMBERSTRING" => r(|| {
             let n = num(args, 0)?;
             let kind = int_arg(args, 1)?;

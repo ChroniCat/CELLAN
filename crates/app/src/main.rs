@@ -13,6 +13,8 @@ mod document_tasks;
 mod column_clip;
 mod clipboard;
 mod rich_edit;
+mod table_growth;
+mod solver;
 use clipboard::{Clip, LastPasteState, current_os_clipboard_seq, read_system_clip};
 #[cfg(test)]
 use clipboard::{TEST_CLIP_GEN, clear_test_clipboard, set_test_clipboard};
@@ -57,6 +59,8 @@ mod wps_chrome;
 mod wps_dialogs;
 mod format_borders;
 mod wps_tools;
+mod wps_data_tools;
+mod cell_images;
 mod wps_menus;
 mod pivot_ui;
 mod chart_ui;
@@ -310,6 +314,7 @@ struct DataDlg {
     case_sensitive: bool,
     /// 按颜色排序时指定的 RGB（None = 无填充/自动色）
     sort_color_rgb: Option<[u8; 3]>,
+    sort_icon: Option<(String, u8)>,
     /// 分列：额外分隔符（支持同时启用多种分隔符，如 ";\t "）
     extra_delims: String,
     /// 分列：目标输出起点单元格（空 = 原位覆盖）
@@ -907,6 +912,9 @@ struct RichDlg {
 /// 工作表保护对话框
 #[derive(Clone)]
 struct ProtectDlg {
+    scope: (u64,u64),
+    ranges: Vec<sheetcore::protection::ProtectedRange>,
+    range_password: String,
     unprotect: bool,
     pw: String,
     confirm: String,
@@ -924,6 +932,9 @@ impl Default for ProtectDlg {
     fn default() -> Self {
         Self {
             unprotect: false,
+            scope: (0,0),
+            ranges: Vec::new(),
+            range_password: String::new(),
             pw: String::new(),
             confirm: String::new(),
             err: String::new(),
@@ -1186,6 +1197,7 @@ enum StructuralRecalc {
 }
 
 struct SheetApp {
+    wps_data_dialog: Option<wps_data_tools::ToolsDialog>,
     view_axes_cache: std::cell::RefCell<Option<ViewAxesCache>>,
     wb: Workbook,
     /// C14：本次打开的结构化诊断。带致命问题时禁止覆盖保存，只允许另存抢救副本。
@@ -1464,6 +1476,7 @@ struct SheetApp {
     error_list: Vec<sheetcore::errors::Issue>,
     /// 单变量求解对话框
     goal_dlg: bool,
+    solver: Option<solver::Dialog>,
     goal_target: String,
     goal_goal: String,
     goal_input: String,
@@ -1574,9 +1587,11 @@ struct SheetApp {
     pub(crate) csv_export_dlg: Option<CsvExportDlg>,
     /// 工作表保护对话框
     protect_dlg: Option<ProtectDlg>,
+    range_grants: Vec<(u64, u64, sheetcore::protection::ProtectedRange)>,
     charts_refresh_sig: (u64, u64, usize),
     /// 打开加密工作簿的口令框：(路径, 口令, 错误)
     pw_prompt: Option<(PathBuf, String, String)>,
+    modify_password_prompt: Option<(u64,String,bool)>,
     /// 设置打开密码：(口令, 确认, 错误)
     enc_dlg: Option<(String, String, String)>,
     rich_dlg: Option<RichDlg>,
@@ -1759,6 +1774,7 @@ struct SheetApp {
     print_studio: print_studio::PrintStudioState,
     /// 图片纹理缓存（有界 LRU，最多保留 64 张纹理 + 后台异步读 ZIP 与解码）
     img_cache: ImgCache,
+    image_links: cell_images::ImageLinks,
     /// 成员列表窗口
     members_open: bool,
     /// Ctrl+Shift+Enter 的下一次提交按数组公式处理
@@ -2518,6 +2534,7 @@ impl SheetApp {
         let initial_wb = Workbook::new_blank();
         let initial_audit_state = audit_ui::DocAuditState::new_for_blank(&initial_wb);
         let mut app = Self {
+            wps_data_dialog: None,
             wb: initial_wb,
             load_diag: None,
             show_load_diag: false,
@@ -2743,6 +2760,7 @@ impl SheetApp {
             error_dlg: false,
             error_list: Vec::new(),
             goal_dlg: false,
+            solver: None,
             goal_target: String::new(),
             goal_goal: String::new(),
             goal_input: String::new(),
@@ -2804,8 +2822,10 @@ impl SheetApp {
             note_reply_buf: String::new(),
             csv_export_dlg: None,
             protect_dlg: None,
+            range_grants: Vec::new(),
             charts_refresh_sig: (u64::MAX, u64::MAX, usize::MAX),
             pw_prompt: None,
+            modify_password_prompt: None,
             enc_dlg: None,
             rich_dlg: None,
             name_mgr: false,
@@ -2936,6 +2956,7 @@ impl SheetApp {
             print_preview: debug_flags::var_eq("SC_PREVIEW_OPEN", "1"),
             preview_page: 0,
             img_cache: ImgCache::default(),
+            image_links: Default::default(),
             members_open: false,
             cse_pending: false,
             circle_invalid: false,
@@ -3229,7 +3250,7 @@ impl SheetApp {
 
     fn open(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Excel", &["xlsx", "xlsm", "xls", "ods"])
+            .add_filter("Excel", &["xlsx", "xlsm", "xls", "xlsb", "et", "ett", "ods"])
             .pick_file()
         {
             self.open_any(path);
@@ -3266,7 +3287,7 @@ impl SheetApp {
                     .extension()
                     .and_then(|s| s.to_str())
                     .is_some_and(|ext| {
-                        ["xlsx", "xlsm", "xls", "ods", "csv", "tsv"]
+                        ["xlsx", "xlsm", "xls", "xlsb", "et", "ett", "ods", "csv", "tsv"]
                             .iter()
                             .any(|kind| ext.eq_ignore_ascii_case(kind))
                     });
@@ -3309,7 +3330,7 @@ impl SheetApp {
         let picked = match std::env::var("SC_OPEN_PATH") {
             Ok(p) if !p.trim().is_empty() => Some(PathBuf::from(p)),
             _ => rfd::FileDialog::new()
-                .add_filter("Excel 工作簿", &["xlsx", "xlsm", "xls", "csv", "tsv"])
+                .add_filter("电子表格", &["xlsx", "xlsm", "xls", "xlsb", "et", "ett", "ods", "csv", "tsv"])
                 .pick_file(),
         };
         if let Some(p) = picked {
@@ -3833,6 +3854,31 @@ impl SheetApp {
 
     /// 打开密码框：验证后走解密加载
     fn password_prompt_ui(&mut self, ctx: &egui::Context) {
+        if self.modify_password_prompt.as_ref().is_some_and(|p| p.0 != self.doc_uid) {
+            self.modify_password_prompt = None;
+        }
+        if let Some((_, password, wrong)) = &mut self.modify_password_prompt {
+            let mut submit = false;
+            let mut copy = false;
+            let mut open = true;
+            ui_kit::window(ctx, "输入工作簿修改密码", 360.).open(&mut open).show(ctx, |ui| {
+                ui.label("原文件设置了修改密码。也可以将改动另存为副本。");
+                let field = ui.add(egui::TextEdit::singleline(password).password(true));
+                if *wrong { ui.label("修改密码不正确"); }
+                submit = ui.button("验证并保存").clicked() || (field.lost_focus() && ui.input(|i|i.key_pressed(egui::Key::Enter)));
+                copy = ui.button("另存为副本").clicked();
+            });
+            if submit {
+                if self.wb.file_sharing.as_mut().is_some_and(|f| f.authorize(password)) {
+                    self.modify_password_prompt = None;
+                    self.save(false);
+                } else { *wrong = true; }
+            } else if !open || copy {
+                self.modify_password_prompt = None;
+                if copy { self.save(true); }
+            }
+            return;
+        }
         if self.pw_prompt.is_none() {
             return;
         }
@@ -4006,7 +4052,7 @@ impl SheetApp {
                     self.wb_epoch += 1;
                     self.doc_uid = next_doc_uid();
                     self.deps = sheetcore::formula::deps::Deps::empty().into();
-                    self.sheet_idx = 0;
+                    self.sheet_idx = self.wb.sheets.iter().position(|s|!s.hidden).unwrap_or(0);
                     // 调试：SC_SEL=r,c 时保留启动时的选区，便于无界面验证
                     if std::env::var("SC_SEL").is_err() && std::env::var("SC_SEL_STEP").is_err() {
                         self.sel = (0, 0);
@@ -4037,6 +4083,16 @@ impl SheetApp {
                     } else {
                         format!("已打开（{n} 个非空格），正在后台重算…")
                     };
+                    if let Some(sharing)=&self.wb.file_sharing {
+                        if sharing.requires_password() || sharing.read_only_recommended {
+                            self.set_notice(NoticeBanner {
+                                level: NoticeLevel::Warn,
+                                title: if sharing.requires_password() { "原文件设置了修改密码" } else { "作者建议以只读方式打开" }.into(),
+                                detail: if sharing.requires_password() { "保存到原路径时请输入修改密码，也可另存为副本。" } else { "可将改动另存为副本，保留原文件。" }.into(),
+                                actions:vec![("另存为".into(),NoticeAction::SaveAs)],tag:Some("file_sharing"),target_doc_uid:Some(self.doc_uid),
+                            });
+                        }
+                    }
                     // 不完整时必须压过普通提示：用户第一眼就要知道这份文件没读全，并挂上持久警告横幅
                     if let Some(summary) = self.load_diag.as_ref().filter(|d| d.has_fatal()).map(|d| d.summary()) {
                         self.set_notice(NoticeBanner {
@@ -5307,6 +5363,7 @@ impl SheetApp {
                         doc.tasks.open_label = None;
                         doc.load_diag = if diag.is_complete() { None } else { Some(*diag) };
                         doc.wb = *wb;
+                        doc.sheet_idx = doc.wb.sheets.iter().position(|s|!s.hidden).unwrap_or(0);
                         doc.wb.calc_pending = false;
                         doc.tasks.open_recalc_revs =
                             doc.wb.sheets.iter().map(|s| s.cell_revision()).collect();
@@ -5559,7 +5616,12 @@ impl SheetApp {
             return;
         }
         let force_dialog = force_dialog
-            || self.wb.path.as_deref().is_some_and(|p| !sheetcore::xlsx::can_save_to(p));
+            || self.wb.path.as_deref().is_some_and(|p| !sheetcore::xlsx::can_save_to(p) && self.wb.xlsb_source.is_none());
+        if !force_dialog && self.wb.file_sharing.as_ref().is_some_and(|f| f.requires_password())
+            && !self.is_delegated_collab_client() {
+            self.modify_password_prompt = Some((self.doc_uid, String::new(), false));
+            return;
+        }
         if !force_dialog {
             if self.is_delegated_collab_client() {
                 if !self.host_receipt_covers_workbook() {
@@ -5586,6 +5648,37 @@ impl SheetApp {
             }
             other_paths.extend(self.wb.path.clone());
         }
+        let chosen = if force_dialog || self.wb.path.is_none() {
+            let Some(path) = Self::pick_save_path(&self.wb, true) else {
+                self.status = "已取消保存".into();
+                return;
+            };
+            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+            if ext.eq_ignore_ascii_case("csv") || ext.eq_ignore_ascii_case("tsv") {
+                if other_paths.iter().any(|p| single_instance::same_file_path(p, &path)) {
+                    self.status = "目标文件正在另一个标签中使用，请选择其他路径".into();
+                    return;
+                }
+                if let Some(message) = Self::check_save_host(&path, self.net.as_ref().map(|n| n.session_id.as_str())) {
+                    self.status = message; return;
+                }
+                let mut pending_snapshot;
+                let snapshot = if self.tasks.recalc_pending() || self.deps_pending {
+                    pending_snapshot = self.wb.clone();
+                    sheetcore::formula::recalc_all(&mut pending_snapshot);
+                    &pending_snapshot
+                } else { &self.wb };
+                let sheet = snapshot.sheet(self.sheet_idx);
+                let delim = if ext.eq_ignore_ascii_case("tsv") { '\t' } else { ',' };
+                self.status = match sheetcore::csv::export_sheet_csv_encoded(sheet, &snapshot.styles, snapshot.date_system,
+                        &path, delim, sheetcore::csv::Encoding::Utf8, true) {
+                    Ok(()) => format!("已将工作表「{}」另存为 {}", sheet.name, path.display()),
+                    Err(e) => format!("另存为文本失败：{e}"),
+                };
+                return;
+            }
+            Some(path)
+        } else { None };
         let host = self.save_host();
         Self::prepare_audit_save_ctx_for(
             &self.wb,
@@ -5596,9 +5689,9 @@ impl SheetApp {
             &mut self.audit_keypair,
             self.rev.len(),
         );
-        self.status = Self::start_document_save(
+        self.status = Self::start_document_save_to(
             &mut self.wb, &mut self.tasks, self.load_diag.as_ref(), force_dialog, &other_paths,
-            host, self.doc_gen, self.deps_built.then(|| self.deps.clone()),
+            host, self.doc_gen, self.deps_built.then(|| self.deps.clone()), chosen,
         ).unwrap_or_else(|message| message);
     }
 
@@ -5646,6 +5739,22 @@ impl SheetApp {
         paths
     }
 
+    fn pick_save_path(wb: &Workbook, offer_text: bool) -> Option<PathBuf> {
+        if let Ok(path) = std::env::var("SC_SAVE_AS") && !path.trim().is_empty() {
+            return Some(PathBuf::from(path));
+        }
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("Excel 工作簿", &["xlsx"])
+            .add_filter("Excel 启用宏的工作簿", &["xlsm"])
+            .add_filter("Excel 97-2003 工作簿", &["xls"]);
+        if offer_text {
+            dialog = dialog.add_filter("CSV（当前工作表，UTF-8）", &["csv"])
+                .add_filter("TSV（当前工作表，UTF-8）", &["tsv"]);
+        }
+        let stem = wb.path.as_deref().and_then(|p| p.file_stem()).and_then(|s| s.to_str()).unwrap_or("未命名");
+        dialog.set_file_name(format!("{stem}.{}", if wb.has_vba { "xlsm" } else { "xlsx" })).save_file()
+    }
+
     fn start_document_save(
         wb: &mut Workbook,
         tasks: &mut DocumentTasks,
@@ -5656,8 +5765,22 @@ impl SheetApp {
         generation: u64,
         deps: Option<std::sync::Arc<sheetcore::formula::deps::Deps>>,
     ) -> Result<String, String> {
+        Self::start_document_save_to(wb, tasks, diagnostic, force_dialog, other_paths, host, generation, deps, None)
+    }
+
+    fn start_document_save_to(
+        wb: &mut Workbook,
+        tasks: &mut DocumentTasks,
+        diagnostic: Option<&sheetcore::xlsx::LoadDiag>,
+        force_dialog: bool,
+        other_paths: &[PathBuf],
+        host: Option<(String, u64, Option<(u64, usize)>)>,
+        generation: u64,
+        deps: Option<std::sync::Arc<sheetcore::formula::deps::Deps>>,
+        chosen: Option<PathBuf>,
+    ) -> Result<String, String> {
         if !force_dialog && wb.path.is_some() {
-            if let Some(d) = diagnostic.filter(|d| d.has_fatal()) {
+            if let Some(d) = diagnostic.filter(|d| d.has_fatal() && !(wb.xlsb_source.is_some() && d.problems.iter().all(|p|p.what=="XLSB 兼容导入"))) {
                 return Err(format!("打开不完整，已禁止覆盖保存：{}。请用「另存为」保存抢救副本", d.summary()));
             }
         }
@@ -5667,25 +5790,13 @@ impl SheetApp {
         if tasks.open_rx.is_some() {
             return Err("正在加载或重算，完成后再保存".into());
         }
-        let path = match (&wb.path, force_dialog) {
-            (Some(p), false) => Some(p.clone()),
-            // 无界面验收：SC_SAVE_AS=路径 时把「另存为」直接落在该路径（不弹系统对话框）。
-            // 只换对话框，保存本身仍走同一条 start_save 链路。
-            _ => match std::env::var("SC_SAVE_AS") {
-                Ok(p) if !p.trim().is_empty() => Some(PathBuf::from(p)),
-                _ => rfd::FileDialog::new()
-                .add_filter("Excel 工作簿", &["xlsx"])
-                .add_filter("Excel 启用宏的工作簿", &["xlsm"])
-                .add_filter("Excel 97-2003 工作簿", &["xls"])
-                    .set_file_name({
-                        let stem = wb.path.as_deref().and_then(|p| p.file_stem()).and_then(|s| s.to_str()).unwrap_or("未命名");
-                        format!("{stem}.{}", if wb.has_vba { "xlsm" } else { "xlsx" })
-                    })
-                    .save_file(),
-            },
+        let path = match (chosen, &wb.path, force_dialog) {
+            (Some(path), _, _) => Some(path),
+            (_, Some(path), false) => Some(path.clone()),
+            _ => Self::pick_save_path(wb, false),
         };
         let path = path.ok_or_else(|| "已取消保存".to_string())?;
-        if !sheetcore::xlsx::can_save_to(&path) {
+        if !sheetcore::xlsx::can_save_to(&path) && !(wb.xlsb_source.is_some() && wb.path.as_ref().is_some_and(|p|sheetcore::xlsx::same_file(p,&path))) {
             return Err("此格式仅支持导入，请另存为 .xlsx、.xlsm 或 .xls 工作簿".into());
         }
 
@@ -5763,8 +5874,10 @@ impl SheetApp {
                     // 另存成功后新文件是按当前已知内容完整写出的；诊断清掉，
                     // 后续对这份新文件的覆盖保存不再被旧文件的缺口挡住。
                     if self.wb.path.as_deref() == Some(path.as_path()) {
-                        self.load_diag = None;
-                        self.wb.load_incomplete = false;
+                        if self.wb.xlsb_source.is_none() {
+                            self.load_diag = None;
+                            self.wb.load_incomplete = false;
+                        }
                         if let (Some(net), Some((clock, cursor))) = (&self.net, saved_host) {
                             if cursor.is_some() {
                                 net.broadcast_saved_with_cursor(clock, cursor);
@@ -5846,8 +5959,10 @@ impl SheetApp {
                         // 挂起的文档保存成功同样要解除旧诊断：否则切回来还会拿
                         // 已经修好的旧缺口挡住保存。
                         if doc.wb.path.as_deref() == Some(path.as_path()) {
-                            doc.load_diag = None;
-                            doc.wb.load_incomplete = false;
+                            if doc.wb.xlsb_source.is_none() {
+                                doc.load_diag = None;
+                                doc.wb.load_incomplete = false;
+                            }
                         }
                         if !doc.wb.dirty {
                             recovery::remove_for_doc(doc.doc_uid);
@@ -7574,13 +7689,20 @@ impl SheetApp {
     /// 受保护表上某格是否锁定（没有样式的格子按 Excel 默认视为锁定；落入免密或已解锁的「允许编辑区域」则放行）
     fn cell_locked_on(&self, sheet: usize, r: u32, c: u32) -> bool {
         let sh = self.wb.sheet(sheet);
-        if let Some(pr) = sh.cell_in_protected_range(r, c) {
-            if !pr.has_password() {
-                return false;
-            }
+        if sh.protected_ranges.iter().any(|pr|pr.contains(r,c) && self.range_edit_allowed(sh.identity,pr)) {
+            return false;
         }
         let sid = sh.style_of(r, c);
         self.wb.styles.get(sid).locked
+    }
+
+    fn range_edit_allowed(&self, identity:u64, pr:&sheetcore::protection::ProtectedRange) -> bool {
+        !pr.has_password() || (self.net.is_none() && !self.room_lost &&
+            self.range_grants.iter().any(|(doc,sheet,grant)| *doc==self.doc_uid && *sheet==identity && grant==pr))
+    }
+
+    fn local_locked_count(&self, sh:&sheetcore::Sheet, rect:(u32,u32,u32,u32)) -> u64 {
+        column_clip::locked_count_with_ranges(&self.wb,sh,rect,|pr|self.range_edit_allowed(sh.identity,pr))
     }
 
     /// 受保护表的选择权限：Excel 的「选定锁定单元格 / 选定未锁定单元格」被关掉时点不进去。
@@ -7613,9 +7735,9 @@ impl SheetApp {
         }
         let rect = (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1));
         if !p.perms.select_locked {
-            column_clip::rect_has_any_locked(&self.wb, sh, rect)
+            self.local_locked_count(sh, rect)>0
         } else {
-            !column_clip::rect_all_locked(&self.wb, sh, rect)
+            self.local_locked_count(sh,rect) < u64::from(rect.2-rect.0+1)*u64::from(rect.3-rect.1+1)
         }
     }
 
@@ -7628,7 +7750,7 @@ impl SheetApp {
         let sh = self.wb.sheet(self.sheet_idx);
         rects
             .iter()
-            .any(|&r| column_clip::rect_has_any_locked(&self.wb, sh, r))
+            .any(|&r| self.local_locked_count(sh,r)>0)
     }
 
     /// 受保护表是否允许这项操作（未受保护一律允许）
@@ -7753,18 +7875,14 @@ impl SheetApp {
 
     pub(crate) fn open_protect_sheet_dialog(&mut self) {
         let lock_wb = self.wb.protection.as_ref().is_some_and(|p| p.lock_structure);
-        if self.wb.sheet(self.sheet_idx).protection.is_some() {
-            self.protect_dlg = Some(ProtectDlg {
-                unprotect: true,
-                lock_wb_structure: lock_wb,
-                ..Default::default()
-            });
-        } else {
-            self.protect_dlg = Some(ProtectDlg {
-                lock_wb_structure: lock_wb,
-                ..Default::default()
-            });
-        }
+        let sh=self.wb.sheet(self.sheet_idx);
+        self.protect_dlg = Some(ProtectDlg {
+            scope:(self.doc_uid,sh.identity),
+            ranges:sh.protected_ranges.clone(),
+            unprotect: sh.protection.is_some(),
+            lock_wb_structure: lock_wb,
+            ..Default::default()
+        });
     }
 
     fn merge_rect_at(&self, r: u32, c: u32) -> Option<(u32, u32, u32, u32)> {
@@ -9335,11 +9453,36 @@ impl SheetApp {
 
     /// 验证下拉选中一项后真正写入：和手输同一套门禁、撤销事务与广播。
     fn dv_pick_apply(&mut self, dr: u32, dc: u32, v: &str) -> bool {
+        self.dv_apply_choice(dr, dc, v, false)
+    }
+
+    fn dv_apply_choice(&mut self, dr: u32, dc: u32, v: &str, replace_stale: bool) -> bool {
         if !self.write_preflight(&[(dr, dc)], "选择验证下拉值") {
             self.dv_open = None;
             return false;
         }
-        let (value, style_update) = self.parse_input_for_cell(self.sheet_idx, dr, dc, v);
+        let sheet = self.wb.sheet(self.sheet_idx);
+        let rule = sheetcore::dv::find(&sheet.dv, dr, dc);
+        let (value, style_update) = if let Some(rule) = rule.filter(|r| r.multi_select && r.kind == sheetcore::dv::DvKind::List) {
+            let old = sheet.get(dr, dc).map(|c| c.value.display()).unwrap_or_default();
+            let Some(source) = sheetcore::dv::cached_list_set_wb(&self.wb,self.sheet_idx,rule,dr,dc) else {
+                self.status = "列表来源已失效，请检查数据验证规则".into(); return false;
+            };
+            if v.is_empty() || !source.contains(v) {self.status = "选项已从列表来源中移除".into(); return false;}
+            let mut items=sheetcore::dv::selected_items(&old);
+            let text = if !items.is_empty() && !sheetcore::dv::valid_selected_items(&items,|s|source.contains(s)) {
+                if !replace_stale { self.status = "列表来源已更改，请在下拉面板中确认替换失效项".into(); return false; }
+                let mut seen = std::collections::HashSet::new();
+                items.retain(|s| !s.is_empty() && source.contains(s) && seen.insert(s.clone()));
+                if !items.iter().any(|s|s==v){items.push(v.to_owned());}
+                sheetcore::dv::encode_selected(items)
+            } else { sheetcore::dv::toggle_selected(&old, v) };
+            if text.is_empty() && !rule.allow_blank {
+                self.status = "此列表至少需要选中一项".into();
+                return false;
+            }
+            (if text.is_empty() { Value::Empty } else { Value::Text(text.into()) }, None)
+        } else { self.parse_input_for_cell(self.sheet_idx, dr, dc, v) };
         let cell = Cell {
             value,
             formula: None,
@@ -9547,6 +9690,7 @@ impl SheetApp {
             custom: "高,中,低".into(),
             case_sensitive: false,
             sort_color_rgb: None,
+            sort_icon: None,
             extra_delims: String::new(),
             destination: String::new(),
             merge_consecutive: true,
@@ -9565,11 +9709,19 @@ impl SheetApp {
             return;
         };
         let rect = (r1, c1, r2, c2);
+        if dlg.sort_mode == 6 && dlg.sort_icon.is_none() {
+            self.status = "请选择要排序的条件格式图标".into();
+            return;
+        }
         let sort_mode_val = || -> sheetcore::data_tools::SortMode {
             match dlg.sort_mode {
                 1 => sheetcore::data_tools::SortMode::Pinyin,
                 3 => sheetcore::data_tools::SortMode::Stroke,
                 4 => sheetcore::data_tools::SortMode::FillColor(dlg.sort_color_rgb),
+                6 => {
+                    let (set, level) = dlg.sort_icon.clone().unwrap();
+                    sheetcore::data_tools::SortMode::Icon { set, level }
+                }
                 5 => sheetcore::data_tools::SortMode::FontColor(dlg.sort_color_rgb.unwrap_or([0, 0, 0])),
                 2 => sheetcore::data_tools::SortMode::Custom(
                     dlg.custom
@@ -9583,6 +9735,8 @@ impl SheetApp {
         };
         let needs_styles = matches!(dlg.sort_mode, 4 | 5);
         let styles_arc = needs_styles.then(|| std::sync::Arc::new(self.wb.styles.clone()));
+        let cf_book = (matches!(dlg.sort_mode,4..=6) && !self.wb.sheet(self.sheet_idx).cf.blocks.is_empty())
+            .then(||std::sync::Arc::new(self.wb.clone()));
         if dlg.sort_by_row {
             let row = self.sel.0.clamp(r1, r2);
             let asc = dlg.keys.first().map(|(_, a, _)| *a).unwrap_or(true);
@@ -9607,6 +9761,7 @@ impl SheetApp {
                     header: header_col,
                     horizontal: true,
                     styles: styles_arc,
+                    cf_book,
                 },
             );
             return;
@@ -9633,6 +9788,7 @@ impl SheetApp {
                 header: dlg.header,
                 horizontal: false,
                 styles: styles_arc,
+                cf_book,
             },
         );
     }
@@ -11133,6 +11289,7 @@ impl SheetApp {
             totals_row: false,
             style_name: "TableStyleMedium2".into(),
             totals_fns: Vec::new(),
+            calculated_columns: Default::default(),
         };
         let si = self.sheet_idx;
         let before_tables = self.wb.sheet(si).tables.clone();
@@ -12307,6 +12464,7 @@ impl SheetApp {
                                 3 => "中文笔画",
                                 4 => "按填充色",
                                 5 => "按字体色",
+                                6 => "按单元格图标",
                                 _ => "字典序",
                             })
                             .width(104.0)
@@ -12320,6 +12478,7 @@ impl SheetApp {
                                     );
                                 ui.selectable_value(&mut dlg.sort_mode, 4, "按填充色");
                                 ui.selectable_value(&mut dlg.sort_mode, 5, "按字体色");
+                                ui.selectable_value(&mut dlg.sort_mode, 6, "按单元格图标");
                             });
                         ui.checkbox(&mut dlg.case_sensitive, "区分大小写");
                     });
@@ -12333,6 +12492,34 @@ impl SheetApp {
                             );
                         });
                         ui.label(egui::RichText::new("序列里的项按书写顺序排，不在序列里的排在后面").weak());
+                    } else if dlg.sort_mode == 6 {
+                        let rect = self.sel_rect();
+                        let mut choices = std::collections::BTreeSet::new();
+                        let cf = &self.wb.sheet(self.sheet_idx).cf;
+                        for block in &cf.blocks {
+                            if !block.ranges.iter().any(|&(r1,c1,r2,c2)| r1 <= rect.2 && r2 >= rect.0 && c1 <= rect.3 && c2 >= rect.1) { continue }
+                            for rule in &block.rules {
+                                if let sheetcore::cf::CfKind::IconSet { set, .. } = &rule.kind
+                                    && let Some((_, levels)) = sheetcore::cf::IconMark::from_set(set) {
+                                    choices.extend((0..levels).map(|i| (set.clone(), i)));
+                                }
+                            }
+                        }
+                        if choices.is_empty() { ui.label("选区没有条件格式图标"); }
+                        else {
+                            if dlg.sort_icon.as_ref().is_none_or(|v| !choices.contains(v)) { dlg.sort_icon = choices.first().cloned(); }
+                            ui.horizontal_wrapped(|ui| {
+                                for (set, level) in choices {
+                                    let (style, levels) = sheetcore::cf::IconMark::from_set(&set).unwrap();
+                                    let mark = sheetcore::cf::IconMark { style, levels, idx: level, show_value: true, rule: (0,0) };
+                                    let active = dlg.sort_icon.as_ref() == Some(&(set.clone(), level));
+                                    let button = ui.add_sized([27., 25.], egui::Button::new("").selected(active))
+                                        .on_hover_text(format!("{set} · 第 {} 档", level + 1));
+                                    crate::icons::draw_icon(ui.painter(), button.rect, &mark);
+                                    if button.clicked() { dlg.sort_icon = Some((set,level)); }
+                                }
+                            });
+                        }
                     } else if matches!(dlg.sort_mode, 4 | 5) {
                         // 收集当前主排序列出现过的唯一填充色/字体色供点选置顶
                         let primary_col = dlg
@@ -12342,15 +12529,22 @@ impl SheetApp {
                             .map(|(c, _, _)| *c)
                             .unwrap_or(self.sel.1);
                         let (r1, _, r2, _) = self.sel_rect();
-                        let meta = sheetcore::sort_filter::collect_column_dates_and_colors(
+                        let mut meta = sheetcore::sort_filter::collect_column_dates_and_colors(
                             self.wb.sheet(self.sheet_idx),
                             &self.wb.styles,
                             self.wb.date_system,
                             (r1, primary_col, r2.min(r1 + 5_000), primary_col),
                             primary_col,
                         );
+                        let cf=&self.wb.sheet(self.sheet_idx).cf;
+                        for dxf in &cf.dxfs {
+                            if let Some(fill)=dxf.fill && !meta.fill_colors.contains(&Some(fill)){meta.fill_colors.push(Some(fill))}
+                            if let Some(color)=dxf.color && !meta.font_colors.contains(&color){meta.font_colors.push(color)}
+                        }
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(if dlg.sort_mode == 4 { "置顶填充色" } else { "置顶字体色" });
+                            ui.label(if dlg.sort_mode == 4 { "排序填充色" } else { "排序字体色" });
+                            let mut custom=dlg.sort_color_rgb.unwrap_or([255;3]);
+                            if ui.color_edit_button_srgb(&mut custom).on_hover_text("指定颜色").changed(){dlg.sort_color_rgb=Some(custom);}
                             if dlg.sort_mode == 4 {
                                 for &fill in &meta.fill_colors {
                                     let active = dlg.sort_color_rgb == fill;
@@ -14197,16 +14391,10 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         };
         let mut config_err: Option<String> = None;
         let ok = if dv.kind == sheetcore::dv::DvKind::List {
-            let items = sheetcore::dv::list_items_wb(wb, sheet_idx, dv, r, c);
-            if items.is_none() {
+            if sheetcore::dv::cached_list_set_wb(wb, sheet_idx, dv, r, c).is_none() {
                 config_err = Some(format!("列表来源无法解析：{}", dv.f1));
             }
-            if matches!(probe, Value::Empty) {
-                dv.allow_blank
-            } else {
-                let text = probe.display();
-                items.is_some_and(|items| items.contains(&text))
-            }
+            sheetcore::dv::validate_wb(wb, sheet_idx, dv, &probe, r, c, |_,_,_| unreachable!("list validation"))
         } else {
             let mut calc = sheetcore::formula::Calc::new(wb);
             sheetcore::dv::validate_wb(wb, sheet_idx, dv, &probe, r, c, |f, rr, cc| {
@@ -14404,7 +14592,19 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             };
             let cell_clone = cell.clone();
             // 统一事务：把主表、CSE 锚点与所有成组工作表的改动收进同一条撤销步骤
-            let main_keys: Vec<(u32, u32)> = if is_cse {
+            let growth = if !is_cse && !cell_clone.is_blank() && self.net.is_none() && !self.room_lost &&
+                self.wb.sheet(self.sheet_idx).protection.is_none() {
+                table_growth::TableGrowth::plan(self.wb.sheet(self.sheet_idx), r, c, &cell_clone)
+            } else { None };
+            let table_grew = growth.is_some();
+            let edit_outside_shared_table = !is_cse && !cell_clone.is_blank() && (self.net.is_some() || self.room_lost)
+                && table_growth::TableGrowth::adjacent_table(self.wb.sheet(self.sheet_idx),r,c).is_some();
+            let fill_keys: Vec<_> = growth.iter().flat_map(|g| g.additional_cells()).collect();
+            if !fill_keys.is_empty() && !self.write_preflight(&fill_keys, "延续表格计算列") {
+                self.editing = Some(ed);
+                return false;
+            }
+            let mut main_keys: Vec<(u32, u32)> = if is_cse {
                 let mut k = sheetcore::undo::rect_keys(cse_r1, cse_c1, cse_r2, cse_c2);
                 if !k.contains(&(r, c)) {
                     k.push((r, c));
@@ -14413,6 +14613,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             } else {
                 vec![(r, c)]
             };
+            main_keys.extend_from_slice(&fill_keys);
             let before_main = sheetcore::undo::capture(
                 self.wb.sheet(self.sheet_idx),
                 self.sheet_idx,
@@ -14443,6 +14644,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             }
 
             self.wb.sheet_mut(self.sheet_idx).set(r, c, cell);
+            if let Some(g) = &growth { g.apply(self.wb.sheet_mut(self.sheet_idx)); }
             if let Some((new_sid, _)) = &style_update {
                 self.wb.sheet_mut(self.sheet_idx).set_style(r, c, *new_sid);
             }
@@ -14516,6 +14718,8 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                     sheetcore::model::col_label(cse_c2),
                     cse_r2 + 1
                 );
+            } else if let Some(growth) = growth {
+                self.record_table_growth(growth, all_deltas, rich_changes);
             } else if !rich_changes.is_empty() {
                 self.record_rich_edit("编辑富文本", all_deltas, rich_changes);
             } else {
@@ -14568,6 +14772,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             self.wb.dirty = true;
             let key = (self.sheet_idx, r, c);
             let mut touched_keys = vec![key];
+            touched_keys.extend(fill_keys.iter().map(|&(row,col)| (self.sheet_idx,row,col)));
             if is_cse && (cse_r1, cse_c1) != (r, c) {
                 touched_keys.push((self.sheet_idx, cse_r1, cse_c1));
             }
@@ -14575,7 +14780,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                 touched_keys.push((si, r, c));
             }
             // 表格计算列自动填充：在表格数据区首次输入公式时，自动填满该列空白数据行（与 Excel 一致）
-            if self.wb.sheet(self.sheet_idx).formula_of(r, c).is_some() {
+            if !table_grew && self.wb.sheet(self.sheet_idx).formula_of(r, c).is_some() {
                 let target_tbl = self
                     .wb
                     .sheet(self.sheet_idx)
@@ -14667,7 +14872,11 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                 }
             }
             self.release_lock();
-            if !is_cse {
+            if edit_outside_shared_table {
+                self.status = "已录入单元格。协作中表格范围保持原边界，计算列未自动扩展。".into();
+            }
+            if table_grew { self.recalc_all_and_deps_adaptive(); }
+            else if !is_cse {
                 if seed_ok || self.wb.sheets.iter().map(|s| s.len()).sum::<usize>() <= 1_200 {
                     self.fast_recalc_cells(&touched_keys);
                 } else if self.deps_built {
@@ -14678,48 +14887,6 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                 if !seed_ok {
                     self.request_silent_bg_recalc();
                 }
-            }
-        }
-        // 表格对象：在表格正下方继续输入时自动扩一行（Excel 的行为）；
-        // 在右侧一列输入时扩一列。汇总行不自动越过。仅在本次确实写入单元格时触发。
-        if wrote {
-            let (rr, cc) = self.sel;
-            let mut grew: Option<(String, (u32, u32, u32, u32))> = None;
-            {
-                let sheet = self.wb.sheet(self.sheet_idx);
-                for t in sheet.tables.iter() {
-                    if t.totals_row || !t.header_row {
-                        continue;
-                    }
-                    let (r1, c1, r2, c2) = t.range;
-                    if cc >= c1 && cc <= c2 && rr == r2 + 1 {
-                        grew = Some((t.name.clone(), (r1, c1, r2 + 1, c2)));
-                        break;
-                    }
-                    if rr >= r1 && rr <= r2 && cc == c2 + 1 {
-                        grew = Some((t.name.clone(), (r1, c1, r2, c2 + 1)));
-                        break;
-                    }
-                }
-            }
-            if let Some((name, range)) = grew {
-                let sh = self.wb.sheet_mut(self.sheet_idx);
-                if let Some(t) = sh.tables.iter_mut().find(|t| t.name == name) {
-                    t.range = range;
-                    let width = (range.3 - range.1 + 1) as usize;
-                    while t.columns.len() < width {
-                        let n = t.columns.len() + 1;
-                        t.columns.push(format!("列{n}"));
-                    }
-                }
-                sh.tables_dirty = true;
-                // 表格带筛选时，筛选区域跟着扩大
-                if let Some(f) = sh.filter.as_mut() {
-                    if f.range.0 == range.0 && f.range.1 == range.1 {
-                        f.range = range;
-                    }
-                }
-                self.wb.dirty = true;
             }
         }
         if wrote {
@@ -15053,7 +15220,8 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
 
     /// UI-11.6：公式编辑中切工作表只换视图、不提交（Excel 里点另一张表页是接着取引用）。
     fn switch_sheet_for_ref(&mut self, idx: usize) -> bool {
-        if idx >= self.wb.sheets.len() || idx == self.sheet_idx {
+        if self.wb.sheets.get(idx).is_none_or(|sh| sh.hidden) { return false; }
+        if idx == self.sheet_idx {
             return true;
         }
         let formula_edit = self
@@ -15547,7 +15715,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
 
     /// UI-16：切到 idx 前先保存当前表视图；目标表没有记录时用新表默认视图。
     fn switch_sheet_view(&mut self, idx: usize) -> bool {
-        if idx >= self.wb.sheets.len() {
+        if self.wb.sheets.get(idx).is_none_or(|sh| sh.hidden) {
             return false;
         }
         if idx == self.sheet_idx {
@@ -16110,7 +16278,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                 }
                 if count > 0 && ctx.input(|i| i.key_pressed(Key::Enter)) {
                     let v = self.dv_item_at(self.dv_hilite.min(count - 1)).clone();
-                    self.dv_open = None;
+                    if !sheetcore::dv::find(&self.wb.sheet(self.sheet_idx).dv, dr, dc).is_some_and(|d| d.multi_select) { self.dv_open = None; }
                     self.dv_pick_apply(dr, dc, &v);
                     return;
                 }
@@ -17577,7 +17745,9 @@ fn clear_values(&mut self) {
             return;
         }
         let si = self.sheet_idx;
-        let before_tables = self.wb.sheet(si).tables.clone();
+        if !self.write_preflight_on(si, &[(r2,col)], "更改表格汇总函数") { return; }
+        if !sheetcore::table::TOTALS_FN_OPTIONS.iter().any(|(id,_)| *id == fn_name) {return;}
+        let before = t.clone();
         let txn = self.txn_begin(&[(r2, col)]);
         {
             let sh = self.wb.sheet_mut(si);
@@ -17604,26 +17774,10 @@ fn clear_values(&mut self) {
             }
             sh.tables_dirty = true;
         }
-        let after_tables = self.wb.sheet(si).tables.clone();
+        let after = self.wb.sheet(si).tables.iter().find(|tb| tb.name == before.name).cloned().unwrap();
+        let deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
+        self.record_table_edit("更改表格汇总函数", deltas, Vec::new(), before, after, false);
         self.recalc_all_and_deps_adaptive();
-        self.txn_end("更改表格汇总函数", txn);
-        if before_tables != after_tables {
-            self.commit_meta_tx(
-                "更改表格汇总函数",
-                (si, r2, col),
-                sheetcore::undo::MetaEdit {
-                    sheet: si,
-                    tables: Some((before_tables, after_tables)),
-                    ..Default::default()
-                },
-                sheetcore::tx::RecalcScope::None,
-                false,
-                Vec::new(),
-            );
-        } else {
-            self.wb.dirty = true;
-            self.doc_gen = self.doc_gen.wrapping_add(1);
-        }
         let lbl = sheetcore::table::TOTALS_FN_OPTIONS
             .iter()
             .find(|(k, _)| *k == fn_name)
@@ -23157,94 +23311,28 @@ fn clear_selection(&mut self) {
         col_in: Option<(u32, u32)>,
     ) -> Result<(String, usize), String> {
         let (r1, c1, r2, c2) = self.sel_rect();
-        let has_formula = |app: &Self, r: i64, c: i64| -> bool {
-            if r < 0 || c < 0 {
-                return false;
-            }
-            app.wb
-                .sheet(app.sheet_idx)
-                .get(r as u32, c as u32)
-                .and_then(|x| x.formula.clone())
-                .is_some()
+        let sh=self.wb.sheet(self.sheet_idx);
+        if c1==c2 || r1==r2 {return Err("请选中输入值、公式及结果区域".into());}
+        let (mode,out_rect)=match (row_in,col_in){
+            (Some(_),Some(_)) if sh.formula_of(r1,c1).is_some()=>("two",(r1+1,c1+1,r2,c2)),
+            (Some(_),None) if (r1+1..=r2).all(|r|sh.formula_of(r,c1).is_some())=>("row",(r1+1,c1+1,r2,c2)),
+            (None,Some(_)) if (c1+1..=c2).all(|c|sh.formula_of(r1,c).is_some())=>("col",(r1+1,c1+1,r2,c2)),
+            // Existing files and keyboard workflows also select the input column and
+            // result body, with the formula row immediately above the selection.
+            (None,Some(_)) if r1>0 && (c1+1..=c2).all(|c|sh.formula_of(r1-1,c).is_some())=>("col",(r1,c1+1,r2,c2)),
+            (None,None)=>return Err("请指定行输入或列输入单元格".into()),
+            _=>return Err("请检查公式位置：双变量公式位于左上角，单变量公式位于输入列右上方或输入行左下方".into()),
         };
-        // 判定版式
-        let mode = if has_formula(self, r1 as i64, c1 as i64) && c2 > c1 && r2 > r1 {
-            "two"
-        } else if has_formula(self, r1 as i64 - 1, c2 as i64) {
-            "col"
-        } else if has_formula(self, r1 as i64 + 1, c1 as i64) {
-            "row"
-        } else {
-            return Err(
-                "认不出版式：双变量要求公式在选区左上角；                  单变量（列）要求公式在结果列上方；                 单变量（行）要求公式在结果行左侧"
-                    .into(),
-            );
-        };
-        let need_row = mode == "row" || mode == "two";
-        let need_col = mode == "col" || mode == "two";
-        if need_row && row_in.is_none() {
-            return Err("这个版式需要「行输入引用单元格」".into());
-        }
-        if need_col && col_in.is_none() {
-            return Err("这个版式需要「列输入引用单元格」".into());
-        }
-        let est_cells: u64 = match mode {
-            "two" => (r2.saturating_sub(r1) as u64) * (c2.saturating_sub(c1) as u64),
-            "col" => (r2.saturating_sub(r1) + 1) as u64,
-            _ => c2.saturating_sub(c1) as u64,
-        };
-        if est_cells > 5_000 {
+        let (top,left,bottom,right)=out_rect;
+        if u64::from(bottom-top+1)*u64::from(right-left+1)>5000{
             return Err("模拟运算表输出区域超过 5000 个单元格上限，请缩小选区范围".into());
         }
-        let (fcell, results_src): ((u32, u32), Vec<(u32, u32, Option<f64>, Option<f64>)>) = match mode {
-            "two" => {
-                let mut cells = Vec::new();
-                for r in (r1 + 1)..=r2 {
-                    for c in (c1 + 1)..=c2 {
-                        // Excel 双变量模拟运算表：首行 (r1, c) 填行输入单元格，首列 (r, c1) 填列输入单元格
-                        let rv = self.cell_num(r1, c);
-                        let cv = self.cell_num(r, c1);
-                        cells.push((r, c, rv, cv));
-                    }
-                }
-                ((r1, c1), cells)
-            }
-            "col" => {
-                let mut cells = Vec::new();
-                for r in r1..=r2 {
-                    let cv = self.cell_num(r, c1);
-                    cells.push((r, c2, None, cv));
-                }
-                ((r1 - 1, c2), cells)
-            }
-            _ => {
-                let mut cells = Vec::new();
-                for c in (c1 + 1)..=c2 {
-                    let rv = self.cell_num(r1, c);
-                    cells.push((r1 + 1, c, rv, None));
-                }
-                ((r1 + 1, c1), cells)
-            }
-        };
-        if results_src.iter().all(|(_, _, rv, cv)| rv.is_none() && cv.is_none()) {
-            return Err("选区里没有可用的输入值".into());
+        if row_in.is_some() && row_in==col_in || [row_in,col_in].into_iter().flatten()
+            .any(|(r,c)|r>=r1&&r<=r2&&c>=c1&&c<=c2){
+            return Err("行、列输入应为选区外的不同单元格".into());
         }
-        // 写入动态 `{=TABLE(row_in, col_in)}` 公式并登记到 `sheet.arrays`，支持输入/源公式变更后自动重算！
-        let (out_rect, table_formula) = match mode {
-            "two" => {
-                let r_ref = row_in.map(|(r, c)| cell_name(r, c)).unwrap_or_default();
-                let c_ref = col_in.map(|(r, c)| cell_name(r, c)).unwrap_or_default();
-                ((r1 + 1, c1 + 1, r2, c2), format!("=TABLE({r_ref},{c_ref})"))
-            }
-            "col" => {
-                let c_ref = col_in.map(|(r, c)| cell_name(r, c)).unwrap_or_default();
-                ((r1, c1 + 1, r2, c2), format!("=TABLE(,{c_ref})"))
-            }
-            _ => {
-                let r_ref = row_in.map(|(r, c)| cell_name(r, c)).unwrap_or_default();
-                ((r1 + 1, c1 + 1, r2, c2), format!("=TABLE({r_ref},)"))
-            }
-        };
+        let a1=|pos:Option<(u32,u32)>|pos.map(|(r,c)|cell_name(r,c)).unwrap_or_default();
+        let table_formula=format!("=TABLE({},{})",a1(row_in),a1(col_in));
         let (or1, oc1, or2, oc2) = out_rect;
         let si = self.sheet_idx;
         let out_keys = sheetcore::undo::rect_keys(or1, oc1, or2, oc2);
@@ -23295,7 +23383,6 @@ fn clear_selection(&mut self) {
         );
         self.deps = sheetcore::formula::deps::Deps::build_after_recalc(&self.wb).into();
         self.deps_built = true;
-        let _ = (fcell, results_src);
         let label = match mode {
             "two" => "双变量动态模拟运算表",
             "col" => "单变量（列）动态模拟运算表",
@@ -24112,6 +24199,7 @@ fn clear_selection(&mut self) {
     /// 工作表保护：设置/撤销密码
     fn protect_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.protect_dlg.take() else { return };
+        if d.scope != (self.doc_uid,self.wb.sheet(self.sheet_idx).identity) { return; }
         let mut open = true;
         let mut apply = false;
         let title = if d.unprotect { "撤销工作表保护" } else { "保护工作表" };
@@ -24197,49 +24285,43 @@ fn clear_selection(&mut self) {
                         add_pr = true;
                     }
                 });
-                let existing_prs: Vec<(String, String)> = self
-                    .wb
-                    .sheet(self.sheet_idx)
-                    .protected_ranges
-                    .iter()
-                    .map(|pr| (pr.title.clone(), pr.sqref_string()))
-                    .collect();
-                for (i, (t, sq)) in existing_prs.iter().enumerate() {
+                ui.add(egui::TextEdit::singleline(&mut d.range_password).password(true).hint_text("区域密码（可选）"));
+                for (i, pr) in d.ranges.iter().enumerate() {
                     ui.horizontal(|ui| {
-                        ui.label(format!("{t}: {sq}"));
-                        if ui.small_button("删除").clicked() {
-                            del_pr = Some(i);
-                        }
+                        ui.label(format!("{}: {}", pr.title, pr.sqref_string()));
+                        if ui.small_button("删除").clicked() { del_pr = Some(i); }
                     });
                 }
                 if add_pr {
-                    let sh = self.wb.sheet_mut(self.sheet_idx);
-                    let title = if d.new_range_title.trim().is_empty() {
-                        format!("区域{}", sh.protected_ranges.len() + 1)
-                    } else {
-                        d.new_range_title.trim().to_string()
-                    };
-                    sh.protected_ranges.push(sheetcore::protection::ProtectedRange::new(
-                        title,
-                        vec![cur_rect],
-                        "",
-                    ));
-                    sh.protected_ranges_dirty = true;
+                    let title = if d.new_range_title.trim().is_empty() { format!("区域{}", d.ranges.len()+1) }
+                        else { d.new_range_title.trim().to_string() };
+                    d.ranges.push(sheetcore::protection::ProtectedRange::new(title,vec![cur_rect],&d.range_password));
                     d.new_range_title.clear();
-                    self.wb.dirty = true;
+                    d.range_password.clear();
                 }
-                if let Some(i) = del_pr {
-                    let sh = self.wb.sheet_mut(self.sheet_idx);
-                    if i < sh.protected_ranges.len() {
-                        sh.protected_ranges.remove(i);
-                        sh.protected_ranges_dirty = true;
-                        self.wb.dirty = true;
-                    }
+                if let Some(i)=del_pr { d.ranges.remove(i); }
+            } else if !d.ranges.is_empty() && self.net.is_none() && !self.room_lost {
+                ui.separator();
+                ui.label("允许编辑区域");
+                ui.add(egui::TextEdit::singleline(&mut d.range_password).password(true).hint_text("区域密码"));
+                for pr in &d.ranges {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{} ({})",pr.title,pr.sqref_string()));
+                        if self.range_edit_allowed(d.scope.1,pr) {ui.label("已允许编辑");}
+                        else if ui.small_button("解锁此区域").clicked() {
+                            if pr.verify(&d.range_password) {
+                                self.range_grants.push((d.scope.0,d.scope.1,pr.clone()));
+                                self.status=format!("已允许编辑区域「{}」",pr.title);
+                                d.err.clear();
+                                open=false;
+                            } else { d.err="区域密码不正确或需要 Windows 身份授权".into(); }
+                        }
+                    });
                 }
             }
             ui.separator();
             ui.checkbox(&mut d.lock_wb_structure, "保护工作簿结构（禁止增删/改名/移动/隐藏工作表）");
-            if d.lock_wb_structure {
+            if self.wb.protection.is_some() || d.lock_wb_structure {
                 ui.horizontal(|ui| {
                     ui.label("工作簿密码");
                     ui.add(
@@ -24268,37 +24350,36 @@ fn clear_selection(&mut self) {
                 self.protect_dlg = Some(d);
                 return;
             }
-            // 先校验工作簿结构保护解锁（若原先有密码保护）
-            if !d.lock_wb_structure {
-                if let Some(wp) = &self.wb.protection {
-                    if wp.has_password() && !wp.verify(&d.wb_pw) && !wp.verify(&d.pw) {
-                        d.err = "撤销工作簿结构保护密码不正确".into();
+            if d.unprotect && !self.wb.sheet(self.sheet_idx).protection.as_ref().is_some_and(|p|p.verify(&d.pw)) {
+                d.err = "工作表密码不正确".into();
+                self.protect_dlg = Some(d);
+                return;
+            }
+            let prior_lock = self.wb.protection.as_ref().is_some_and(|p|p.lock_structure);
+            if d.lock_wb_structure != prior_lock {
+                if let Some(wp)=self.wb.protection.as_mut() {
+                    if !wp.verify(&d.wb_pw) {
+                        d.err = "工作簿结构保护密码不正确".into();
                         self.protect_dlg = Some(d);
                         return;
                     }
-                    self.wb.protection = None;
-                    self.wb.protection_dirty = true;
-                    self.wb.dirty = true;
+                    wp.lock_structure=d.lock_wb_structure;
+                    if !wp.lock_structure && !wp.lock_windows { self.wb.protection=None; }
+                } else {
+                    self.wb.protection = Some(sheetcore::protection::WorkbookProtection::new_with_password(
+                        &d.wb_pw, true, false,
+                    ));
                 }
-            } else if self.wb.protection.is_none() || !d.wb_pw.is_empty() {
-                self.wb.protection = Some(sheetcore::protection::WorkbookProtection::new_with_password(
-                    &d.wb_pw, true, false,
-                ));
                 self.wb.protection_dirty = true;
                 self.wb.dirty = true;
             }
+            self.range_grants.retain(|(doc,sheet,_)|(*doc,*sheet)!=d.scope);
             let sh = self.wb.sheet_mut(self.sheet_idx);
+            if !d.unprotect && d.ranges != sh.protected_ranges {
+                sh.protected_ranges=std::mem::take(&mut d.ranges);
+                sh.protected_ranges_dirty=true;
+            }
             if d.unprotect {
-                let ok = sh
-                    .protection
-                    .as_ref()
-                    .map(|p| p.verify(&d.pw))
-                    .unwrap_or(false);
-                if !ok {
-                    d.err = "密码不正确".into();
-                    self.protect_dlg = Some(d);
-                    return;
-                }
                 sh.protection = None;
                 sh.protect_dirty = true;
                 self.wb.dirty = true;
@@ -28190,6 +28271,7 @@ fn clear_selection(&mut self) {
                                 DvKind::List => {
                                     dv_text(ui, "来源", &mut draft.f1, "甲,乙,丙 或 $A$1:$A$5");
                                     ui.checkbox(&mut draft.show_dropdown, "显示下拉箭头");
+                                    ui.checkbox(&mut draft.multi_select, "允许多选（CELLAN）");
                                 }
                                 DvKind::Custom => {
                                     dv_text(ui, "公式", &mut draft.f1, "例如 MOD(A1,2)=0");
@@ -33801,6 +33883,15 @@ impl SheetApp {
     }
 
     /// 收集可用于自动匹配外部链接源文件的候选路径（同窗口已打开标签页 + 最近打开记录）
+    fn xlink_file_targets(workbook: Option<&std::path::Path>, source: &std::path::Path) -> Option<(String,String)> {
+        let absolute = url::Url::from_file_path(source).ok()?;
+        let relative = workbook.and_then(std::path::Path::parent)
+            .filter(|parent| source.starts_with(parent))
+            .and_then(|parent| url::Url::from_directory_path(parent).ok())
+            .and_then(|base| base.make_relative(&absolute));
+        Some((relative.unwrap_or_else(||absolute.to_string()),absolute.to_string()))
+    }
+
     pub(crate) fn xlink_hint_paths(&self) -> Vec<PathBuf> {
         let mut out = Vec::new();
         for tab in &self.tabs {
@@ -34309,14 +34400,16 @@ impl SheetApp {
                 {
                     recent::touch(&p);
                     self.recent_cache = None;
-                    let newp = p.to_string_lossy().replace('\\', "/");
+                    let Some((target,absolute))=Self::xlink_file_targets(self.wb.path.as_deref(),&p) else {
+                        self.status="文件路径无法写入工作簿外部关系".into(); return;
+                    };
                     let link_idx = self.wb.links[i].index;
                     {
                         let l = &mut self.wb.links[i];
-                        l.target = newp.clone();
-                        l.abs = Some(newp);
+                        l.target = target;
+                        l.abs = Some(absolute);
                         l.cache.clear();
-                        l.refreshed = false;
+                        l.refreshed = true; // persist the cleared cache even when the new source cannot be read
                     }
                     self.xlinks_trusted_docs.insert(uid);
                     self.xlink_stamps.remove(&(uid, link_idx));
@@ -39568,6 +39661,28 @@ impl SheetApp {
 
         // 图片（在单元格之上、图表之下；后台异步读 ZIP + 解码 + 64 张有界 LRU 纹理缓存）
         self.img_cache.poll(ctx);
+        if self.wb.sheet(self.sheet_idx).has_formulas() {
+            let image_painter = painter.with_clip_rect(
+                Rect::from_min_max(egui::pos2(origin.x + head_w, origin.y + hh), resp.rect.max)
+                    .intersect(painter.clip_rect()),
+            );
+            for &r in frozen_rows.iter().chain(&body_rows) {
+                for &c in frozen_cols.iter().chain(&body_cols) {
+                    let sh = self.wb.sheet(self.sheet_idx);
+                    let Some(source) = sh.formula_of(r, c) else { continue };
+                    let Some(spec) = sheetcore::cell_images::resolve(&self.wb, self.sheet_idx, r, c, source) else { continue };
+                    let (r1, c1, r2, c2) = sh.merge_at(r, c).unwrap_or((r, c, r, c));
+                    if (r1, c1) != (r, c) { continue; }
+                    let cell = Rect::from_min_max(
+                        egui::pos2(px_of(c1), py_of(r1)), egui::pos2(px_of(c2 + 1), py_of(r2 + 1)),
+                    );
+                    let bg = self.wb.styles.get(sh.style_of(r, c)).fill
+                        .map(|[r, g, b]| Color32::from_rgb(r, g, b)).unwrap_or(grid_pal.grid_bg);
+                    self.paint_cell_image(spec, cell, &image_painter, ctx, bg, dumping);
+                }
+            }
+        }
+
         let mut pics = self.wb.sheet(self.sheet_idx).pictures.clone();
         if let Some(drag) = &self.pic_drag
             && let Some((rect, off)) = drag.preview
@@ -42041,6 +42156,29 @@ impl SheetApp {
             }
         }
 
+        if grid_input_enabled && !readonly && self.editing.is_none()
+            && let Some(table) = self.table_at_sel().filter(|t| t.totals_row && t.range.2 == self.sel.0)
+        {
+            let button = Rect::from_center_size(egui::pos2(sx + sw - 9., sy + sh * 0.5), Vec2::new(16., sh.min(18.)));
+            if ui.clip_rect().contains(button.center()) {
+                let id = ui.id().with(("table_total", table.name.as_str(), self.sel));
+                let response = ui.interact(button, id.with("button"), Sense::click());
+                painter.rect_filled(button, 2., Color32::from_rgb(236,239,244));
+                painter.text(button.center(), Align2::CENTER_CENTER, "▼", FontId::proportional(11.), Color32::DARK_GRAY);
+                if response.clicked() { ui.memory_mut(|m| m.toggle_popup(id)); }
+                if ui.memory(|m| m.is_popup_open(id)) {
+                    egui::popup_below_widget(ui, id, &response, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+                        let selected = table.totals_fns.get((self.sel.1 - table.range.1) as usize).map(String::as_str).unwrap_or("none");
+                        for &(name, label) in sheetcore::table::TOTALS_FN_OPTIONS {
+                            if ui.selectable_label(selected == name, label).clicked() {
+                                self.set_table_totals_fn(name);
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                }
+            }
+        }
         // 序列下拉：选中格有 list 验证时画箭头
         let sel_dv = {
             let sheet = self.wb.sheet(self.sheet_idx);
@@ -42088,7 +42226,13 @@ impl SheetApp {
                     let pos = egui::pos2(gx(dc), gy(dr) + rows.size(dr));
                     let mut picked: Option<(usize, String)> = None;
                     let mut close = false;
-                    egui::Area::new(egui::Id::new("dv_list"))
+                    let selection = if dv.multi_select {
+                        self.wb.sheet(self.sheet_idx).get(dr, dc).map(|c| sheetcore::dv::selected_items(&c.value.display())).unwrap_or_default()
+                    } else { Vec::new() };
+                    let stale = !selection.is_empty() && sheetcore::dv::cached_list_set_wb(&self.wb,self.sheet_idx,&dv,dr,dc)
+                        .is_some_and(|source| !sheetcore::dv::valid_selected_items(&selection,|s|source.contains(s)));
+                    let mut replace_stale = false;
+                    let popup = egui::Area::new(egui::Id::new("dv_list"))
                         .fixed_pos(pos)
                         .order(egui::Order::Foreground)
                         .show(ctx, |ui| {
@@ -42105,6 +42249,13 @@ impl SheetApp {
                                 self.refresh_dv_filter();
                                 let count = self.dv_item_count();
                                 ui.label(format!("{count}/{all_count} 项"));
+                                if stale && count > 0 {
+                                    let index=self.dv_hilite.min(count-1);
+                                    let choice=self.dv_item_at(index).clone();
+                                    if ui.button(format!("用「{choice}」替换失效项")).clicked() {
+                                        picked=Some((index,choice)); replace_stale=true;
+                                    }
+                                }
                                 if count == 0 {
                                     ui.weak("无匹配项（退格清除搜索）");
                                     return;
@@ -42118,7 +42269,7 @@ impl SheetApp {
                                             let it = self.dv_item_at(i);
                                             let resp = ui.selectable_label(
                                                 i == self.dv_hilite,
-                                                it.as_str(),
+                                                if dv.multi_select { format!("{} {it}", if selection.contains(it) { "☑" } else { "☐" }) } else { it.to_string() },
                                             );
                                             if i == self.dv_hilite {
                                                 resp.scroll_to_me(Some(egui::Align::Center));
@@ -42132,11 +42283,11 @@ impl SheetApp {
                         });
                     if let Some((i, v)) = picked {
                         self.dv_hilite = i;
-                        if self.dv_pick_apply(dr, dc, &v) {
-                            close = true;
+                        if self.dv_apply_choice(dr, dc, &v, replace_stale) {
+                            close = !dv.multi_select;
                         }
                     }
-                    if ctx.input(|i| i.pointer.any_click()) && !ctx.input(|i| i.pointer.hover_pos().map(|p| p.y < pos.y + 200.0).unwrap_or(false)) {
+                    if !open_list && popup.response.clicked_elsewhere() {
                         close = true;
                     }
                     if close {
@@ -47580,6 +47731,7 @@ fn elide(s: &str, max_chars: usize) -> String {
         }
         if let Some(uid) = self.tab_uid(idx) {
             self.split_grids.retain(|(doc, _), _| *doc != uid);
+            self.image_links.forget(uid);
         }
         if idx == self.active_tab {
             self.clear_cancelled_offline_drafts();
@@ -50684,6 +50836,7 @@ impl eframe::App for SheetApp {
             self.b4_probe();
         }
         self.chart_dialog(ctx);
+        self.show_wps_data_tools(ctx);
         self.draw_chart_create_wizard(ctx);
         self.draw_chart_inline_title_modal(ctx);
         self.show_compare_window(ctx);
@@ -50757,6 +50910,7 @@ impl eframe::App for SheetApp {
         self.zh_preview_window(ctx);
         self.ec_options_window(ctx);
         self.goal_window(ctx);
+        self.solver_window(ctx);
         self.dtable_window(ctx);
         self.adv_filter_dialog(ctx);
         self.scenario_window(ctx);

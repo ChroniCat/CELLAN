@@ -1206,6 +1206,7 @@ fn tx_overlay_axis_permute_restores_tables_layout_filter_arrays_scenarios_pivots
         pos: [0.0, 0.0],
         width: 100.0,
         columns: 1,
+        native_name: String::new(), cache_name: String::new(), timeline: false, display_sheet: None,
     });
     host.pivots.push(piv_intact);
 

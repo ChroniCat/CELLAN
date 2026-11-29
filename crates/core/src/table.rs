@@ -4,7 +4,7 @@
 //! 工作表 XML 里用 `<tableParts><tablePart r:id="rIdN"/></tableParts>` 引它。
 //! 结构化引用（`Table1[金额]`）在求值前展开成 A1 区域。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, BTreeMap};
 use std::io::Read;
 use std::path::Path;
 
@@ -28,6 +28,9 @@ pub struct Table {
     pub style_name: String,
     /// 汇总行逐列函数名（OOXML tableColumn/@totalsRowFunction："sum"/"average"/"count"/"countNums"/"max"/"min"/"stdDev"/"var"/"none"）
     pub totals_fns: Vec<String>,
+    /// Calculated column definitions, based at the first data row.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub calculated_columns: BTreeMap<String, String>,
 }
 
 impl Default for Table {
@@ -42,6 +45,7 @@ impl Default for Table {
             totals_row: false,
             style_name: "TableStyleMedium2".to_string(),
             totals_fns: Vec::new(),
+            calculated_columns: Default::default(),
         }
     }
 }
@@ -214,6 +218,7 @@ pub fn parse_table_xml(xml: &str) -> Option<Table> {
         totals_row: attr("totalsRowCount").map(|v| v != "0").unwrap_or(false),
         style_name,
         totals_fns: Vec::new(),
+        calculated_columns: Default::default(),
     };
     if t.display.is_empty() {
         t.display = t.name.clone();
@@ -253,6 +258,13 @@ pub fn parse_table_xml(xml: &str) -> Option<Table> {
     }
     if t.totals_fns.iter().all(|s| s == "none") && !t.totals_row {
         t.totals_fns.clear();
+    }
+    let document = roxmltree::Document::parse(xml).ok()?;
+    for col in document.descendants().filter(|n| n.has_tag_name("tableColumn")) {
+        if let (Some(name), Some(formula)) = (col.attribute("name"), col.children()
+                .find(|n| n.has_tag_name("calculatedColumnFormula")).and_then(|n| n.text())) {
+            t.calculated_columns.insert(name.into(), formula.trim_start_matches('=').to_owned());
+        }
     }
     Some(t)
 }
@@ -352,6 +364,12 @@ pub fn table_xml(t: &Table, id: u32) -> String {
             }
         } else {
             cols.push_str(&format!("<tableColumn id=\"{}\" name=\"{}\"/>", id, esc(name)));
+        }
+        if let Some(formula) = t.calculated_columns.get(name) {
+            cols.truncate(cols.len() - 2); // Replace the empty-element terminator with the column body.
+            cols.push_str("><calculatedColumnFormula>");
+            cols.push_str(&esc(formula.trim_start_matches('=')));
+            cols.push_str("</calculatedColumnFormula></tableColumn>");
         }
     }
     let count = t.columns.len();
@@ -833,6 +851,12 @@ pub fn rename_table_column(
         (idx, t.name.clone())
     };
     for sh in &mut wb.sheets {
+        for t in &mut sh.tables {
+            for definition in t.calculated_columns.values_mut() {
+                let renamed = rewrite_table_column_refs(definition, &actual_name, old, new, t.name.eq_ignore_ascii_case(&actual_name));
+                if *definition != renamed { *definition = renamed; sh.tables_dirty = true; }
+            }
+        }
         if sh.formula_cells().next().is_none() {
             continue;
         }
@@ -880,6 +904,9 @@ pub fn rename_table_column(
         }
     };
     let t = &mut wb.sheets[si].tables[ti];
+    if let Some(formula) = t.calculated_columns.remove(&t.columns[idx]) {
+        t.calculated_columns.insert(new.to_owned(), formula);
+    }
     t.columns[idx] = new.to_string();
     if t.column_ids.len() < t.columns.len() {
         t.column_ids.resize(t.columns.len(), 0);
@@ -1134,7 +1161,7 @@ pub fn fill_calculated_column(
     let row_invariant = crate::refs::rewrite(&src_formula, &shift) == src_formula;
     let mut filled = 0;
     for r in data_start..=data_end {
-        if r == src_row || sheet.formula_of(r, col).is_some() {
+        if r == src_row || sheet.get(r, col).is_some_and(|cell| !cell.is_blank()) {
             continue;
         }
         let formula_arc = if row_invariant {
@@ -1411,7 +1438,7 @@ fn expand_table_spec(
         r2
     };
     let col_count = (c2.saturating_sub(c1) + 1) as usize;
-    let mut area: Option<&str> = None;
+    let mut areas = Vec::new();
     let mut this_row = false;
     let mut col_start: Option<usize> = None;
     let mut col_end: Option<usize> = None;
@@ -1480,11 +1507,7 @@ fn expand_table_spec(
                     continue;
                 }
             };
-            if area.is_some() && area != Some(a) {
-                bad = true;
-            } else {
-                area = Some(a);
-            }
+            if !areas.contains(&a) { areas.push(a); }
             continue;
         }
         if tok.is_empty() {
@@ -1512,7 +1535,7 @@ fn expand_table_spec(
     if bad {
         return "#REF!".to_string();
     }
-    if this_row && area.is_some() && area != Some("data") {
+    if this_row && !areas.is_empty() {
         return "#REF!".to_string();
     }
 
@@ -1527,39 +1550,35 @@ fn expand_table_spec(
     let abs_c2 = c1 + ce as u32;
     let prefix = sheet_prefix(wb, on_si, si);
 
-    let (out_r1, out_r2) = if this_row {
-        let Some(row) = cur_row else {
-            return "#VALUE!".to_string();
+    if this_row {
+        return match cur_row {
+            Some(row) if row >= data_start && row <= data_end => format!("{prefix}{}", ref_text(row, abs_c1, row, abs_c2)),
+            _ => "#VALUE!".into(),
         };
-        if row < data_start || row > data_end {
-            return "#VALUE!".to_string();
-        }
-        (row, row)
-    } else {
-        match area.unwrap_or("data") {
+    }
+    if areas.is_empty() { areas.push("data"); }
+    let mut spans = Vec::new();
+    for area in areas {
+        spans.push(match area {
+            "headers" if tbl.header_row => (r1, r1),
+            "data" if data_start <= data_end => (data_start, data_end),
+            "totals" if tbl.totals_row && r2 > r1 => (r2, r2),
             "all" => (r1, r2),
-            "headers" => {
-                if !tbl.header_row {
-                    return "#REF!".to_string();
-                }
-                (r1, r1)
-            }
-            "totals" => {
-                if !tbl.totals_row || r2 <= r1 {
-                    return "#REF!".to_string();
-                }
-                (r2, r2)
-            }
-            "data" => {
-                if data_start > data_end {
-                    return "#REF!".to_string();
-                }
-                (data_start, data_end)
-            }
-            _ => return "#REF!".to_string(),
+            _ => return "#REF!".into(),
+        });
+    }
+    spans.sort_unstable();
+    let mut joined: Vec<(u32,u32)> = Vec::new();
+    for (lo, hi) in spans {
+        if let Some(last) = joined.last_mut() && lo <= last.1.saturating_add(1) {
+            last.1 = last.1.max(hi);
+        } else {
+            joined.push((lo, hi));
         }
-    };
-    format!("{prefix}{}", ref_text(out_r1, abs_c1, out_r2, abs_c2))
+    }
+    let mut refs = joined.into_iter().map(|(lo,hi)| format!("{prefix}{}", ref_text(lo, abs_c1, hi, abs_c2)));
+    let first = refs.next().unwrap();
+    if refs.len() == 0 { first } else { format!("({first},{})", refs.collect::<Vec<_>>().join(",")) }
 }
 
 fn find_table_at(

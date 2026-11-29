@@ -1,0 +1,88 @@
+use crate::protection::WorkbookProtection;
+
+/// Write reservation is distinct from package encryption and sheet protection.
+/// The authorization belongs to this open workbook and is never serialized.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileSharing {
+    pub read_only_recommended: bool,
+    pub user_name: String,
+    pub(crate) verifier: WorkbookProtection,
+    authorized: bool,
+}
+
+impl FileSharing {
+    pub fn new(read_only_recommended: bool, user_name: String, legacy: Option<u16>) -> Self {
+        Self {
+            read_only_recommended,
+            user_name,
+            verifier: WorkbookProtection {
+                legacy,
+                lock_structure: false,
+                ..Default::default()
+            },
+            authorized: false,
+        }
+    }
+
+    pub fn requires_password(&self) -> bool {
+        self.verifier.has_password() && !self.authorized
+    }
+
+    pub fn authorize(&mut self, password: &str) -> bool {
+        if !self.verifier.verify(password) {
+            return false;
+        }
+        self.authorized = true;
+        true
+    }
+
+    pub(crate) fn parse(xml: &str) -> Option<Self> {
+        if !xml.contains("fileSharing") {
+            return None;
+        }
+        let doc = roxmltree::Document::parse(xml).ok()?;
+        let root = doc.root_element();
+        let tag = root.children().find(|n| {
+            n.is_element()
+                && n.tag_name().name() == "fileSharing"
+                && n.tag_name().namespace() == root.tag_name().namespace()
+        })?;
+        let attr = |n: &str| tag.attribute(n).unwrap_or("");
+        let mut sharing = Self::new(
+            matches!(attr("readOnlyRecommended"), "1" | "true"),
+            attr("userName").to_owned(),
+            u16::from_str_radix(attr("reservationPassword"), 16).ok(),
+        );
+        sharing.verifier.algorithm = attr("algorithmName").to_owned();
+        sharing.verifier.hash = attr("hashValue").to_owned();
+        sharing.verifier.salt = attr("saltValue").to_owned();
+        sharing.verifier.spin = attr("spinCount").parse().unwrap_or(0);
+        Some(sharing)
+    }
+
+    pub(crate) fn to_xml(&self) -> String {
+        let esc = crate::model::xml_escape;
+        let mut s = format!(
+            r#"<fileSharing readOnlyRecommended="{}" userName="{}""#,
+            self.read_only_recommended as u8,
+            esc(&self.user_name)
+        );
+        if !self.verifier.algorithm.is_empty()
+            || !self.verifier.hash.is_empty()
+            || !self.verifier.salt.is_empty()
+        {
+            s.push_str(&format!(
+                r#" algorithmName="{}" hashValue="{}" saltValue="{}" spinCount="{}""#,
+                esc(&self.verifier.algorithm),
+                esc(&self.verifier.hash),
+                esc(&self.verifier.salt),
+                self.verifier.spin
+            ));
+        }
+        if let Some(legacy) = self.verifier.legacy {
+            s.push_str(&format!(r#" reservationPassword="{legacy:04X}""#));
+        }
+        s.push_str("/>");
+        s
+    }
+}

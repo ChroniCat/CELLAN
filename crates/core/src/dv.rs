@@ -162,6 +162,8 @@ pub struct DataValidation {
     pub allow_blank: bool,
     /// false 表示隐藏下拉箭头（Excel 的 showDropDown="1" 反而是「不显示」）
     pub show_dropdown: bool,
+    #[serde(default)]
+    pub multi_select: bool,
     pub error_style: DvStyle,
     /// showErrorMessage；关掉时 Excel 不拦输入
     pub show_error: bool,
@@ -171,6 +173,48 @@ pub struct DataValidation {
     pub error_msg: String,
     pub prompt_title: String,
     pub prompt_msg: String,
+}
+
+/// Semicolons separate selections. Escape literal semicolons and backslashes
+/// so source values (including whitespace and punctuation) round-trip exactly.
+pub fn selected_items(text: &str) -> Vec<String> {
+    if text.is_empty() { return Vec::new(); }
+    let mut items = Vec::new();
+    let mut part = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' if matches!(chars.peek(), Some('\\' | ';')) => part.push(chars.next().unwrap()),
+            ';' => {
+                items.push(std::mem::take(&mut part));
+                if chars.peek() == Some(&' ') { chars.next(); }
+            }
+            _ => part.push(ch),
+        }
+    }
+    items.push(part);
+    items
+}
+
+fn valid_selection(text: &str, allowed: impl Fn(&str) -> bool) -> bool {
+    valid_selected_items(&selected_items(text), allowed)
+}
+
+pub fn valid_selected_items(items: &[String], allowed: impl Fn(&str) -> bool) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    !items.is_empty() && items.iter().all(|s| !s.is_empty() && allowed(s) && seen.insert(s.as_str()))
+}
+
+pub fn toggle_selected(text: &str, selected: &str) -> String {
+    let mut items = selected_items(text);
+    if items.iter().any(|s| s == selected) {
+        items.retain(|s| s != selected);
+    } else { items.push(selected.to_owned()); }
+    encode_selected(items)
+}
+
+pub fn encode_selected(items: Vec<String>) -> String {
+    items.into_iter().map(|s| s.replace('\\', "\\\\").replace(';', "\\;")).collect::<Vec<_>>().join("; ")
 }
 
 impl DataValidation {
@@ -184,6 +228,7 @@ impl DataValidation {
             f2,
             allow_blank,
             show_dropdown,
+            multi_select,
             error_style,
             show_error,
             show_prompt,
@@ -197,6 +242,7 @@ impl DataValidation {
             && *f1 == other.f1
             && *f2 == other.f2
             && *allow_blank == other.allow_blank
+            && *multi_select == other.multi_select
             && *show_dropdown == other.show_dropdown
             && *error_style == other.error_style
             && *show_error == other.show_error
@@ -251,6 +297,7 @@ impl Default for DataValidation {
             f2: String::new(),
             allow_blank: true,
             show_dropdown: true,
+            multi_select: false,
             error_style: DvStyle::Stop,
             show_error: true,
             show_prompt: true,
@@ -1349,7 +1396,7 @@ fn cached_list_set_for_shifted(
         .map(|v| std::sync::Arc::new(v.into_iter().collect()))
 }
 
-fn cached_list_set_wb(
+pub fn cached_list_set_wb(
     wb: &crate::model::Workbook,
     si: usize,
     dv: &DataValidation,
@@ -1386,6 +1433,7 @@ where
             return false;
         }
         return match value {
+            Value::Text(s) if dv.multi_select => valid_selection(s, |item| set.contains(item)),
             Value::Text(s) => set.contains(s.as_ref()),
             _ => value.with_display_str(|s| set.contains(s)),
         };
@@ -1423,7 +1471,8 @@ where
                 return resolved_list.is_none();
             }
             let text = value.display();
-            items.iter().any(|i| i == &text)
+            if dv.multi_select { valid_selection(&text, |item| items.iter().any(|s| s == item)) }
+            else { items.iter().any(|i| i == &text) }
         }
         DvKind::Custom => {
             let f = dv.f1.trim();
@@ -1478,7 +1527,7 @@ pub fn error_text(dv: &DataValidation) -> String {
 // ---------------------------------------------------------------------------
 
 use quick_xml::events::Event;
-use quick_xml::Reader;
+use quick_xml::reader::NsReader;
 
 fn validation_attribute(key: &str, raw: &str) -> String {
     if matches!(key, "promptTitle" | "prompt" | "errorTitle" | "error") {
@@ -1491,7 +1540,7 @@ fn validation_attribute(key: &str, raw: &str) -> String {
 
 pub fn parse_validations(xml: &str) -> Vec<DataValidation> {
     let mut out: Vec<DataValidation> = Vec::new();
-    let mut r = Reader::from_str(xml);
+    let mut r = NsReader::from_str(xml);
     let mut cur: Option<DataValidation> = None;
     let mut has_range = false;
     let mut field: Option<String> = None;
@@ -1509,6 +1558,8 @@ pub fn parse_validations(xml: &str) -> Vec<DataValidation> {
                         "type" => dv.kind = DvKind::from_xml(&v),
                         "operator" => dv.op = DvOp::from_xml(&v),
                         "allowBlank" => dv.allow_blank = v == "1" || v == "true",
+                        _ if a.key.local_name().as_ref() == "multiSelect" && matches!(r.resolver().resolve_attribute(a.key).0,
+                            quick_xml::name::ResolveResult::Bound(ns) if ns.as_ref() == "urn:cellan:validation") => dv.multi_select = v == "1" || v == "true",
                         "showDropDown" => show_dropdown_attr = Some(v == "1" || v == "true"),
                         "showErrorMessage" => dv.show_error = v == "1" || v == "true",
                         "showInputMessage" => dv.show_prompt = v == "1" || v == "true",
@@ -1540,6 +1591,8 @@ pub fn parse_validations(xml: &str) -> Vec<DataValidation> {
                         "type" => dv.kind = DvKind::from_xml(&v),
                         "operator" => dv.op = DvOp::from_xml(&v),
                         "allowBlank" => dv.allow_blank = v == "1" || v == "true",
+                        _ if a.key.local_name().as_ref() == "multiSelect" && matches!(r.resolver().resolve_attribute(a.key).0,
+                            quick_xml::name::ResolveResult::Bound(ns) if ns.as_ref() == "urn:cellan:validation") => dv.multi_select = v == "1" || v == "true",
                         "showDropDown" => show_dropdown_attr = Some(v == "1" || v == "true"),
                         "showErrorMessage" => dv.show_error = v == "1" || v == "true",
                         "showInputMessage" => dv.show_prompt = v == "1" || v == "true",

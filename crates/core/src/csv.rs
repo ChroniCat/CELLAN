@@ -1017,6 +1017,17 @@ pub fn export_sheet_csv_encoded(
     encoding: Encoding,
     utf8_bom: bool,
 ) -> std::io::Result<()> {
-    let bytes = export_sheet_csv_bytes(sheet, styles, date_system, delim, encoding, utf8_bom)?;
-    std::fs::write(path, bytes)
+    use std::io::Write;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    if matches!(encoding, Encoding::Utf8) {
+        if utf8_bom { temp.write_all(b"\xef\xbb\xbf")?; }
+        export_sheet_csv_writer(sheet, styles, date_system, temp.as_file_mut(), delim)?;
+    } else {
+        let bytes = export_sheet_csv_bytes(sheet, styles, date_system, delim, encoding, utf8_bom)?;
+        temp.write_all(&bytes)?;
+    }
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|e| e.error)?;
+    Ok(())
 }

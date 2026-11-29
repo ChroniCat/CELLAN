@@ -139,7 +139,7 @@ struct XfRec {
 }
 
 /// BIFF 线型 → 我们的 0 无 / 1 细 / 2 中 / 3 粗 / 4 双线 / 5 虚线 / 6 点线
-fn map_border(code: u8) -> u8 {
+pub(crate) fn map_border(code: u8) -> u8 {
     match code {
         0 => 0,
         1 => 1,
@@ -224,6 +224,7 @@ fn parse_global_xf_styles(stream: &[u8]) -> (Vec<u32>, Vec<Option<CellStyle>>) {
     let mut fonts: Vec<FontRec> = Vec::new();
     let mut formats: HashMap<u16, String> = HashMap::new();
     let mut xfs: Vec<XfRec> = Vec::new();
+    let mut ext_colors = HashMap::<usize,Vec<(u16,[u8;3])>>::new();
     let mut i = 0usize;
     while i + 4 <= globals_end {
         let (typ, len) = (u16le(stream, i).unwrap(), u16le(stream, i + 2).unwrap() as usize);
@@ -250,6 +251,23 @@ fn parse_global_xf_styles(stream: &[u8]) -> (Vec<u32>, Vec<Option<CellStyle>>) {
                         String::from_utf16_lossy(&units)
                     };
                     formats.insert(id, s);
+                }
+            }
+            0x087d if body.len() >= 20 => {
+                // XFExt FullColorExt supplies exact colors beyond the BIFF8 palette.
+                let index = usize::from(u16le(body,14).unwrap());
+                let mut at=20;
+                for _ in 0..u16le(body,18).unwrap() {
+                    let (Some(kind),Some(size))=(u16le(body,at),u16le(body,at+2)) else {break};
+                    let end=at+usize::from(size);
+                    if size<4 || end>body.len(){break;}
+                    if size==20 && u16le(body,at+4)==Some(2) {
+                        let rgb=[body[at+8],body[at+9],body[at+10]];
+                        let tint=u16le(body,at+6).unwrap() as i16;
+                        let rgb=crate::style_theme::tint_rgb(rgb,tint as f32/if tint<0 {32768.}else{32767.});
+                        ext_colors.entry(index).or_default().push((kind,rgb));
+                    }
+                    at=end;
                 }
             }
             XF => {
@@ -291,7 +309,7 @@ fn parse_global_xf_styles(stream: &[u8]) -> (Vec<u32>, Vec<Option<CellStyle>>) {
     let norm_fonts: Vec<String> = fonts.iter().map(|f| crate::style::normalize_font(&f.name)).collect();
     let xf_styles: Vec<Option<CellStyle>> = xfs
         .iter()
-        .map(|xf| {
+        .enumerate().map(|(index,xf)| {
             let fi = xf.font as usize;
             let f = fonts.get(fi).cloned().unwrap_or_default();
             let font_name = norm_fonts.get(fi).cloned().unwrap_or_else(|| crate::style::normalize_font(&f.name));
@@ -330,6 +348,19 @@ fn parse_global_xf_styles(stream: &[u8]) -> (Vec<u32>, Vec<Option<CellStyle>>) {
                 .cloned()
                 .or_else(|| builtin_format(xf.format).map(|s| s.to_string()))
                 .unwrap_or_default();
+            if let Some(colors) = ext_colors.get(&index) {
+                for &(kind,rgb) in colors {
+                    match kind {
+                        4 => st.fill=Some(rgb),
+                        7 => st.border[2].color=rgb,
+                        8 => st.border[3].color=rgb,
+                        9 => st.border[0].color=rgb,
+                        10 => st.border[1].color=rgb,
+                        13 => st.color=rgb,
+                        _ => {}
+                    }
+                }
+            }
             if st == CellStyle::default() {
                 return None;
             }

@@ -2345,6 +2345,12 @@ pub fn is_date_format(fmt: &str) -> bool {
         || (f.contains('m') && !f.contains('0') && !f.contains('#'))
 }
 
+pub(crate) fn is_calendar_format(fmt: &str) -> bool {
+    let tokens = strip_literals(fmt).to_ascii_lowercase();
+    !has_elapsed_bracket(&tokens) && (tokens.contains(['y', 'd']) || tokens.contains("aaa")
+        || (tokens.contains('m') && !tokens.contains(['h', 's', ':', '0', '#'])))
+}
+
 pub fn is_percent_format(fmt: &str) -> bool {
     strip_literals(fmt).contains('%')
 }

@@ -1797,6 +1797,12 @@ fn collaborative_edits_save_promptly_to_original_file_with_zero_sidecar_pollutio
     host_a.tick_autosave(None);
     assert!(host_a.tasks.saving.is_none(), "joining peers must respect the host preference");
     host_a.tasks.shared_autosave = Some(true);
+    // Use measured-save inputs explicitly. A busy runner may legitimately select the
+    // slow-disk policy, whose minimum delay exceeds the four seconds simulated above.
+    host_a.tasks.last_save_ms = Some(1_000);
+    host_a.tick_autosave(None);
+    assert!(host_a.tasks.saving.is_none(), "慢盘应等待自适应退避期");
+    host_a.tasks.last_save_ms = Some(20);
     host_a.tick_autosave(None);
     assert!(host_a.tasks.saving.is_some(), "协作宿主停手后应自动启动后台保存");
 
@@ -2918,6 +2924,7 @@ fn single_file_guest_inherits_sheet_protection_and_host_rejects_remote_locked_ed
     wb.sheets[0].protect_dirty = true;
     wb.sheets[0].protected_ranges.push(sheetcore::protection::ProtectedRange {
         title: "可填区".into(),
+        security_descriptor: String::new(),
         sqref: vec![(0, 2, 0, 2)],
         algorithm: String::new(),
         hash: String::new(),
@@ -3148,6 +3155,7 @@ fn single_file_guest_save_as_preserves_long_chinese_table_columns_and_pictures()
         totals_row: false,
         style_name: "TableStyleMedium2".into(),
         totals_fns: Vec::new(),
+        calculated_columns: Default::default(),
     });
     wb.sheets[0].tables_dirty = true;
     wb.sheets[0].pictures.push(sheetcore::pic::Picture {
@@ -4538,4 +4546,255 @@ fn overlay_picture_b64_quota_matches_wire_valid() {
         "capture() must obey exact same total base64 picture quota as wire_valid()"
     );
     assert_eq!(pic_ov.skipped_pictures(), 1);
+}
+
+#[test]
+fn workbench_review_save_as_text_uses_selected_sheet_preserves_dirty_workbook() {
+    let env = crate::test_env::TestEnv::new("save-as-delimited");
+    let mut app = app();
+    app.wb.path = Some(env.path("本簿.xlsx"));
+    app.has_open_workbook = true;
+    app.wb.sheets.push(sheetcore::Sheet::new("单表"));
+    app.sheet_idx = 1;
+    app.wb.dirty = true;
+    app.wb.sheet_mut(1).set(
+        0,
+        0,
+        Cell {
+            formula: None,
+            value: Value::Text("税,\"额\"\n合计".into()),
+        },
+    );
+    app.wb.sheet_mut(1).set(
+        0,
+        1,
+        Cell {
+            formula: None,
+            value: Value::Number(35.),
+        },
+    );
+    for (ext, sep) in [("csv", ","), ("tsv", "\t")] {
+        let out = env.path(&format!("导出.{ext}"));
+        env.sc("SC_SAVE_AS", out.to_str().unwrap());
+        app.save(true);
+        let bytes = std::fs::read(out).unwrap_or_else(|e| panic!("{}: {e}", app.status));
+        assert!(bytes.starts_with(&[0xef, 0xbb, 0xbf]));
+        assert_eq!(
+            std::str::from_utf8(&bytes[3..]).unwrap().trim_end(),
+            "\"税,\"\"额\"\"\n合计\"".to_owned() + sep + "35"
+        );
+        assert!(app.wb.dirty);
+        assert_eq!(app.wb.path, Some(env.path("本簿.xlsx")));
+    }
+}
+#[test]
+fn workbench_review_table_growth_and_totals_use_single_undo() {
+    let _env = crate::test_env::TestEnv::new("table-tail-entry");
+    let mut app = app();
+    app.has_open_workbook = true;
+    let sh = app.wb.sheet_mut(0);
+    sh.tables.push(sheetcore::table::Table {
+        name: "Table1".into(),
+        display: "Table1".into(),
+        columns: vec!["数量".into(), "金额".into()],
+        range: (0, 0, 1, 1),
+        ..Default::default()
+    });
+    sh.set(
+        1,
+        1,
+        Cell {
+            formula: Some("=A2*3".into()),
+            value: Value::Number(0.),
+        },
+    );
+    app.sel = (2, 0);
+    app.begin_edit(Some("4".into()));
+    assert!(app.commit_edit(None));
+    assert_eq!(app.wb.sheet(0).tables[0].range, (0, 0, 2, 1));
+    assert_eq!(app.wb.sheet(0).formula_of(2, 1), Some("=A3*3"));
+    assert!(app.apply_undo(false));
+    assert_eq!(app.wb.sheet(0).tables[0].range, (0, 0, 1, 1));
+    assert!(app.wb.sheet(0).get(2, 0).is_none());
+    assert!(app.wb.sheet(0).get(2, 1).is_none());
+    assert!(app.apply_undo(true));
+    assert_eq!(app.wb.sheet(0).tables[0].range.2, 2);
+    app.toggle_totals_row("Table1");
+    app.sel = (3, 1);
+    let before = app.wb.sheet(0).tables[0].clone();
+    let formula = app.wb.sheet(0).formula_of(3, 1).map(str::to_owned);
+    app.set_table_totals_fn("average");
+    assert!(app.wb.sheet(0).formula_of(3, 1).unwrap().contains("101"));
+    assert!(app.apply_undo(false));
+    assert_eq!(&app.wb.sheet(0).tables[0], &before);
+    assert_eq!(app.wb.sheet(0).formula_of(3, 1), formula.as_deref());
+}
+#[test]
+fn workbench_review_dropdown_toggles_members_and_undo_restores_previous_selection() {
+    let _env = crate::test_env::TestEnv::new("multi-dv-pick");
+    let mut app = app();
+    app.wb.sheet_mut(0).dv.push(sheetcore::dv::DataValidation {
+        kind: sheetcore::dv::DvKind::List,
+        multi_select: true,
+        f1: "\"甲,乙\"".into(),
+        ranges: vec![(0, 0, 0, 0)],
+        ..Default::default()
+    });
+    for item in ["甲", "乙", "甲"] {
+        assert!(app.dv_pick_apply(0, 0, item));
+    }
+    assert_eq!(app.wb.sheet(0).value(0, 0).display(), "乙");
+    assert!(app.apply_undo(false));
+    assert_eq!(app.wb.sheet(0).value(0, 0).display(), "甲; 乙");
+    assert!(app.check_dv_for_cell(0, 0, "甲; 乙", false).is_ok());
+    app.wb.sheet_mut(0).dv[0].f1 = "\"乙,丙\"".into();
+    assert!(!app.dv_pick_apply(0, 0, "丙"));
+    assert!(app.dv_apply_choice(0, 0, "丙", true));
+    assert_eq!(app.wb.sheet(0).value(0, 0).display(), "乙; 丙");
+    app.wb.sheet_mut(0).set(
+        0,
+        0,
+        Cell {
+            value: Value::Text("乙; 乙".into()),
+            formula: None,
+        },
+    );
+    assert!(!app.dv_pick_apply(0, 0, "丙"));
+    assert!(app.dv_apply_choice(0, 0, "丙", true));
+    assert_eq!(app.wb.sheet(0).value(0, 0).display(), "乙; 丙");
+}
+
+#[test]
+fn workbench_review_extending_the_side_preserves_existing_headers_and_undoes_generated_headers() {
+    let _env = crate::test_env::TestEnv::new("table-new-column");
+    for existing in [None, Some("期末余额")] {
+        let mut app = app();
+        let sh = app.wb.sheet_mut(0);
+        sh.tables.push(sheetcore::table::Table {
+            name: "Assets".into(),
+            display: "Assets".into(),
+            columns: vec!["科目".into()],
+            range: (0, 0, 2, 0),
+            ..Default::default()
+        });
+        if let Some(name) = existing {
+            sh.set(
+                0,
+                1,
+                Cell {
+                    formula: None,
+                    value: Value::Text(name.into()),
+                },
+            );
+        }
+        app.sel = (1, 1);
+        app.begin_edit(Some("10".into()));
+        assert!(app.commit_edit(None));
+        let expected = existing.unwrap_or("列2");
+        assert_eq!(app.wb.sheet(0).tables[0].columns[1], expected);
+        assert_eq!(app.wb.sheet(0).value(0, 1).display(), expected);
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(0).tables[0].range.3, 0);
+        assert_eq!(
+            app.wb.sheet(0).value(0, 1).display(),
+            existing.unwrap_or("")
+        );
+    }
+}
+
+#[test]
+fn protected_range_grants_cover_only_the_authorized_open_sheet() {
+    let _env = crate::test_env::TestEnv::new("range-verifier");
+    let mut app = app();
+    let protected =
+        sheetcore::protection::ProtectedRange::new("Payroll", vec![(0, 0, 0, 2)], "pwd");
+    let public = sheetcore::protection::ProtectedRange::new("Entry", vec![(0, 1, 0, 1)], "");
+    let sh = app.wb.sheet_mut(0);
+    sh.protection = Some(Default::default());
+    sh.protected_ranges = vec![protected.clone(), public];
+    let identity = sh.identity;
+    assert!(!app.cell_locked_on(0, 0, 1));
+    assert!(!app.rects_have_locked(&[(0, 1, 0, 1)]));
+    assert!(app.rects_have_locked(&[(0, 0, 0, 2)]));
+    assert!(!protected.verify("wrong"));
+    assert!(protected.verify("pwd"));
+    app.range_grants.push((app.doc_uid, identity, protected));
+    assert!(!app.rects_have_locked(&[(0, 0, 0, 2)]));
+    assert!(app.rects_have_locked(&[(0, 0, 1, 2)]));
+    app.doc_uid = next_doc_uid();
+    assert!(app.rects_have_locked(&[(0, 0, 0, 2)]));
+}
+
+#[test]
+fn workbench_review_entering_calculated_column_undoes_formula_definition_and_all_values() {
+    let _env = crate::test_env::TestEnv::new("table-calc-definition");
+    let mut app = app();
+    app.wb.sheet_mut(0).tables.push(sheetcore::table::Table {
+        name: "Fees".into(),
+        display: "Fees".into(),
+        range: (0, 0, 3, 1),
+        columns: vec!["数量".into(), "金额".into()],
+        ..Default::default()
+    });
+    app.sel = (2, 1);
+    app.begin_edit(Some("=A3*2".into()));
+    assert!(app.commit_edit(None));
+    let sheet = app.wb.sheet(0);
+    assert_eq!(sheet.formula_of(1, 1), Some("=A2*2"));
+    assert_eq!(sheet.formula_of(3, 1), Some("=A4*2"));
+    assert_eq!(sheet.tables[0].calculated_columns["金额"], "A2*2");
+    assert!(app.apply_undo(false));
+    assert!(app.wb.sheet(0).tables[0].calculated_columns.is_empty());
+    assert!(app.wb.sheet(0).get(3, 1).is_none());
+}
+
+#[test]
+fn native_xlsb_ctrl_s_updates_its_original_and_keeps_conversion_diagnostic() {
+    let env = crate::test_env::TestEnv::new("xlsb-ctrl-s");
+    let path = env.path("source.xlsb");
+    std::fs::write(
+        &path,
+        include_bytes!("../../core/tests/fixtures/office-compat/real.xlsb"),
+    )
+    .unwrap();
+    let mut app = app();
+    app.open_path(path.clone());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while app.tasks.open_rx.is_some() && Instant::now() < deadline {
+        app.poll_open();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.wb.xlsb_source.is_some(), "{}", app.status);
+    for new in ["21.25", "30"] {
+        app.sel = (0, 0);
+        app.sel_end = app.sel;
+        app.begin_edit(Some(new.into()));
+        assert!(app.commit_edit(None));
+        app.save(false);
+        wait_for_background_saves(&mut app);
+        let check = sheetcore::xlsx::load(&path).unwrap();
+        assert_eq!(
+            check.sheet(0).value(0, 0),
+            Value::Number(new.parse().unwrap()),
+            "{}",
+            app.status
+        );
+        assert!(app.wb.load_incomplete && app.load_diag.is_some());
+    }
+}
+
+#[test]
+fn workbench_review_changed_source_with_uri_punctuation_resolves_after_reopen() {
+    let env = crate::test_env::TestEnv::new("xlink-escaped-source");
+    let book = env.path("索引.xlsx");
+    let file = env.path("预算 100%20#1.xlsx");
+    sheetcore::xlsx::save_atomic(&file,&Workbook::new_blank()).unwrap();
+    let (target,absolute) = SheetApp::xlink_file_targets(Some(&book),&file).unwrap();
+    assert!(target.contains("%2520%23"));
+    let mut wb = Workbook::new_blank();
+    wb.links.push(sheetcore::xlinks::ExternalBook{index:1,target,abs:Some(absolute),..Default::default()});
+    sheetcore::xlsx::save_atomic(&book,&wb).unwrap();
+    let saved=sheetcore::xlsx::load(&book).unwrap();
+    assert_eq!(saved.links[0].file_name(),"预算 100%20#1.xlsx");
+    assert_eq!(sheetcore::xlinks::resolve_link_path_with_hints(&saved,&saved.links[0],&[]),Some(file));
 }

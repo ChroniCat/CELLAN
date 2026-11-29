@@ -562,6 +562,7 @@
           </box>
         </group>
         <group id="GroupIllustrations" label="插图">
+          <button id="InsertPictureInCell" label="图片嵌入单元格" imageMso="Image" onAction="InsertCellImage"/>
           <button id="InsertPicture" label="图片" size="large" imageMso="Image" onAction="InsertPicture" keytip="P"/>
         </group>
         <group id="GroupTables" label="表格">
@@ -806,6 +807,7 @@
       <tab id="TabData" label="数据" keytip="A">
         <group id="GroupWhatIf" label="模拟分析">
           <box boxStyle="vertical" paddingTop="0" gap="2">
+            <button id="Solver" label="规划求解" imageMso="GoalSeek" screentip="在线性约束下求目标单元格的最优值" onAction="Solver" sizeString="98"/>
             <button id="GoalSeek" label="单变量求解" imageMso="GoalSeek" screentip="反推可变单元格的值" onAction="GoalSeek" sizeString="98"/>
             <button id="DataTable" label="模拟运算表" imageMso="WhatIf" screentip="单变量 / 双变量敏感性表" onAction="DataTable" sizeString="98"/>
             <button id="ScenarioManager" label="方案管理器" imageMso="Scenario" screentip="保存/切换多套输入值" onAction="ScenarioManager" sizeString="98"/>
@@ -854,6 +856,23 @@
             <button id="FilterReapply" label="重新应用" imageMso="FilterReapply" onAction="FilterReapply" sizeString="84" keytip="Y"/>
             <button id="FilterAdvanced" label="高级筛选" imageMso="Filter" screentip="按条件区域原地筛选或复制到其他位置（支持唯一记录）" onAction="FilterAdvanced" sizeString="84" keytip="Q"/>
           </box>
+        </group>
+        <group id="GroupWpsData" label="财务与行政">
+          <menu id="WpsDataMenu" label="表格工具" imageMso="Validation" size="large">
+            <button id="InsertCellImage" label="嵌入本地图片到单元格…" onAction="InsertCellImage"/>
+            <button id="LoadImageLinks" label="允许本工作簿加载 IMAGE 网络图片" onAction="LoadImageLinks"/>
+            <button id="MergeTables" label="合并多表…" onAction="MergeTables"/>
+            <button id="SplitTable" label="按列拆分…" onAction="SplitTable"/>
+            <button id="ReconcileTables" label="两表对账…" onAction="ReconcileTables"/>
+            <button id="SheetDirectory" label="生成超链接目录" onAction="SheetDirectory"/>
+            <button id="ManageWorksheets" label="批量管理工作表…" onAction="ManageWorksheets"/>
+            <button id="RmbText" label="金额转人民币大写文本" onAction="RmbText"/>
+            <button id="IdBirthday" label="身份证提取出生日期" onAction="IdBirthday"/>
+            <button id="IdSex" label="身份证提取性别" onAction="IdSex"/>
+            <button id="IdCheck" label="校验身份证" onAction="IdCheck"/>
+            <button id="MaskPhone" label="手机号脱敏" onAction="MaskPhone"/>
+            <button id="MaskCard" label="银行卡号脱敏" onAction="MaskCard"/>
+          </menu>
         </group>
         <group id="GroupDataTools" label="数据工具">
           <box boxStyle="vertical" paddingTop="0" gap="2">

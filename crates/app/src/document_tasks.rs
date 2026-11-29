@@ -568,7 +568,8 @@ impl DocumentTasks {
                         committed_rev_len: ctx.committed_rev_len,
                     });
                 }
-            } else if let Some(ctx) = audit_ctx {
+            } else if let Some(ctx) = audit_ctx
+                && !target.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("xlsb")) {
                 let now_ms = sheetcore::revision::now_ms();
                 // 默认开启防篡改审计：对新建工作簿或首次经 CELLAN 编辑保存的旧 .xlsx，
                 // 先以打开/新建基线生成创世提交 #1，再将本轮净变更追加为 #2。

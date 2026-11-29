@@ -490,6 +490,7 @@ fn build_fresh_package_xmls(
     } else {
         ""
     };
+    let sharing_xml = wb.file_sharing.as_ref().map(|s| s.to_xml()).unwrap_or_default();
     let wb_prot_xml = if include_direct_workbook_meta {
         wb.protection.as_ref().map(|p| p.to_xml()).unwrap_or_default()
     } else {
@@ -498,7 +499,7 @@ fn build_fresh_package_xmls(
     let mut wb_xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
 <workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
-<workbookPr{date_attr}/>{wb_prot_xml}\
+{sharing_xml}<workbookPr{date_attr}/>{wb_prot_xml}\
 <bookViews><workbookView xWindow=\"0\" yWindow=\"0\" windowWidth=\"24000\" windowHeight=\"12000\"/></bookViews>\
 <sheets>"
     );
@@ -3432,6 +3433,7 @@ fn write_value_buf(
     if prefix.is_empty()
         && let crate::store::CellView::Cell(cell_ref) = cell
         && let Some(f_raw) = cell_ref.formula.as_deref()
+        && !crate::formula::is_table_formula(f_raw)
         && (arrays.is_empty() || !arrays.contains_key(&key))
         && (sheet.spill_shapes.is_empty() || !sheet.spill_shapes.contains_key(&key))
     {
@@ -3573,7 +3575,23 @@ fn write_value_buf(
     let f_raw = cell.formula.as_deref().unwrap();
     let f_xml = encode_formula_xml(f_raw);
     let shape = sheet.spill_shapes.get(&key);
-    let f_tag = if let Some(&rect) = arrays.get(&key) {
+    let f_tag = if let Some((row,col)) = crate::formula::parse_table_formula(f_raw) {
+        if let Some(&rect) = arrays.get(&key) {
+            let range = super::dynamic::reference(rect);
+            let a1 = |(r,c)| crate::model::cell_name(r,c);
+            let attrs = match (row,col) {
+                (Some(r),Some(c)) => format!("dt2D=\"1\" dtr=\"1\" r1=\"{}\" r2=\"{}\"",a1(r),a1(c)),
+                (Some(r),None) => format!("dtr=\"1\" r1=\"{}\"",a1(r)),
+                (None,Some(c)) => format!("r1=\"{}\"",a1(c)),
+                _ => anyhow::bail!("模拟运算表缺少输入单元格"),
+            };
+            format!("<{prefix}f t=\"dataTable\" ref=\"{range}\" {attrs}/>")
+        } else if sheet.arrays.iter().any(|&(_, (r,c,r2,c2))| r<=key.row && key.row<=r2 && c<=key.col && key.col<=c2) {
+            String::new()
+        } else {
+            format!("<{prefix}f>{f_xml}</{prefix}f>")
+        }
+    } else if let Some(&rect) = arrays.get(&key) {
         let range = super::dynamic::reference(rect);
         format!("<{prefix}f t=\"array\" ref=\"{range}\">{f_xml}</{prefix}f>")
     } else if let Some(&(h, w)) = shape {

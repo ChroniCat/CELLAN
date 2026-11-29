@@ -269,6 +269,7 @@ impl SheetApp {
             f2: String::new(),
             allow_blank: true,
             show_dropdown: false,
+            multi_select: false,
             error_style: sheetcore::dv::DvStyle::Stop,
             show_error: true,
             show_prompt: false,

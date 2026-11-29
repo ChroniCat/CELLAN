@@ -1,6 +1,7 @@
 pub mod font_subset;
 pub mod formula;
 pub mod dbnum;
+pub mod wps_data;
 pub mod mem;
 pub mod errors;
 pub mod scenarios;
@@ -33,8 +34,10 @@ pub mod patch;
 pub mod pdf;
 pub mod display;
 pub mod image_embed;
+pub mod cell_images;
 pub mod print;
 pub mod protection;
+pub mod file_sharing;
 pub mod cells;
 pub mod cell_shift_patch;
 pub mod search;
@@ -77,6 +80,7 @@ pub mod revision;
 pub mod audit;
 pub mod xlinks;
 pub mod xls_layout;
+mod xls_hyperlink;
 pub mod xls_style;
 pub mod ole_write;
 pub mod xls_formula;
@@ -137,7 +141,7 @@ const XLFN_FUNCTIONS: &[&str] = &[
     "BITRSHIFT", "BITXOR", "BYCOL", "BYROW", "CEILING.MATH", "CEILING.PRECISE", "CHISQ.DIST",
     "CHISQ.DIST.RT", "CHISQ.INV", "CHISQ.INV.RT", "CHISQ.TEST", "CHOOSECOLS", "CHOOSEROWS",
     "COMBINA", "CONCAT", "CONFIDENCE.NORM", "CONFIDENCE.T", "COT", "COTH", "COVARIANCE.P",
-    "COVARIANCE.S", "CSC", "CSCH", "DAYS", "DECIMAL", "DROP", "ENCODEURL", "ERF.PRECISE",
+    "COVARIANCE.S", "CSC", "CSCH", "DAYS", "DECIMAL", "DISPIMG", "DROP", "ENCODEURL", "ERF.PRECISE",
     "ERFC.PRECISE", "EXPAND", "EXPON.DIST", "F.DIST", "F.DIST.RT", "F.INV", "F.INV.RT", "F.TEST",
     "FIELDVALUE", "FILTER", "FILTERXML", "FLOOR.MATH", "FLOOR.PRECISE", "FORECAST.ETS",
     "FORECAST.ETS.CONFINT", "FORECAST.ETS.SEASONALITY", "FORECAST.ETS.STAT", "FORECAST.LINEAR",

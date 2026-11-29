@@ -13,6 +13,8 @@
 //!
 //! 我们内部一律保留 `[N]` 原样，只有给人看的时候才换成文件名；写回绝不改序号。
 
+#[path = "xlinks_package.rs"]
+mod package;
 use crate::model::{Value, Workbook};
 use anyhow::{Context, Result};
 use quick_xml::events::Event;
@@ -93,7 +95,7 @@ pub struct ExternalBook {
 impl ExternalBook {
     pub fn file_name(&self) -> String {
         let t = self.target.replace('\\', "/");
-        t.rsplit('/').next().unwrap_or(&t).to_string()
+        percent_decode(t.rsplit('/').next().unwrap_or(&t))
     }
 }
 
@@ -182,7 +184,7 @@ fn parse_link_part(xml: &str) -> ParsedPart {
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) => {
-                let n = e.name().as_ref().to_string();
+                let n = e.name().as_ref().rsplit(':').next().unwrap_or("").to_string();
                 match n.as_str() {
                     "externalBook" => {
                         if let Some(v) = attr(&e, "id") {
@@ -223,7 +225,7 @@ fn parse_link_part(xml: &str) -> ParsedPart {
                 }
             }
             Ok(Event::Empty(e)) => {
-                let n = e.name().as_ref().to_string();
+                let n = e.name().as_ref().rsplit(':').next().unwrap_or("").to_string();
                 if n == "sheetName" {
                     if let Some(v) = attr(&e, "val") {
                         out.sheets.push(v);
@@ -255,7 +257,7 @@ fn parse_link_part(xml: &str) -> ParsedPart {
                 }
             }
             Ok(Event::End(e)) => {
-                let n = e.name().as_ref().to_string();
+                let n = e.name().as_ref().rsplit(':').next().unwrap_or("").to_string();
                 if n == "v" {
                     if let Some((row, col)) = cur {
                         let v = match cur_t.as_str() {
@@ -288,13 +290,20 @@ fn parse_link_part(xml: &str) -> ParsedPart {
 
 /// workbook.xml 里 `<externalReferences>` 的 r:id 列表（按出现顺序）
 fn parse_external_ids(xml: &str) -> Vec<String> {
+    if let Ok(doc)=roxmltree::Document::parse(xml) {
+        let root=doc.root_element();
+        return root.children().filter(|n|package::main_child(*n,root,"externalReferences"))
+            .flat_map(|parent| parent.children().filter(move |n| package::main_child(*n,parent,"externalReference")))
+            .filter_map(|n|n.attributes().find(|a|a.name()=="id" && a.namespace().is_some_and(|ns|ns.ends_with("/relationships"))).map(|a|a.value().to_owned()))
+            .collect();
+    }
     let mut r = Reader::from_str(xml);
     let mut out = Vec::new();
     let mut inside = false;
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) => {
-                let n = e.name().as_ref().to_string();
+                let n = e.name().as_ref().rsplit(':').next().unwrap_or("").to_string();
                 if n == "externalReferences" {
                     inside = true;
                 } else if inside && n == "externalReference" {
@@ -304,7 +313,7 @@ fn parse_external_ids(xml: &str) -> Vec<String> {
                 }
             }
             Ok(Event::Empty(e)) => {
-                let n = e.name().as_ref().to_string();
+                let n = e.name().as_ref().rsplit(':').next().unwrap_or("").to_string();
                 if inside && n == "externalReference" {
                     if let Some(v) = attr(&e, "id") {
                         out.push(v);
@@ -312,7 +321,7 @@ fn parse_external_ids(xml: &str) -> Vec<String> {
                 }
             }
             Ok(Event::End(e)) => {
-                if e.name().as_ref() == "externalReferences" {
+                if e.name().as_ref().rsplit(':').next() == Some("externalReferences") {
                     inside = false;
                 }
             }
@@ -325,12 +334,17 @@ fn parse_external_ids(xml: &str) -> Vec<String> {
 
 /// rels 的 id → (Target, Type)
 fn parse_rels(xml: &str) -> HashMap<String, (String, String)> {
+    if let Ok(doc)=roxmltree::Document::parse(xml) {
+        let root=doc.root_element();
+        return root.children().filter(|n|package::main_child(*n,root,"Relationship")).filter_map(|n|
+            Some((n.attribute("Id")?.to_owned(),(n.attribute("Target")?.to_owned(),n.attribute("Type")?.to_owned())))).collect();
+    }
     let mut r = Reader::from_str(xml);
     let mut out = HashMap::new();
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
-                if e.name().as_ref() == "Relationship" {
+                if e.name().as_ref().rsplit(':').next() == Some("Relationship") {
                     let id = attr(&e, "Id").unwrap_or_default();
                     let target = attr(&e, "Target").unwrap_or_default();
                     let ty = attr(&e, "Type").unwrap_or_default();
@@ -349,7 +363,7 @@ fn parse_rels(xml: &str) -> HashMap<String, (String, String)> {
 fn attr(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
     e.attributes()
         .flatten()
-        .find(|a| a.key.as_ref().ends_with(key))
+        .find(|a| a.key.as_ref().rsplit(':').next()==Some(key))
         .map(|a| crate::model::xml_unescape(&a.value.to_string()))
 }
 
@@ -932,6 +946,7 @@ fn replace_sheet_data_filtered(
     link: &ExternalBook,
     filter: Option<&ResolvedFilter>,
 ) -> String {
+    if let Some(updated)=package::update_cache(xml,link,filter){return updated;}
     let mut out_xml = xml.to_string();
     if !link.sheets.is_empty() && out_xml.contains("<sheetNames") {
         let names: String = link
@@ -1130,6 +1145,7 @@ fn xml_escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 // ---------------------------------------------------------------- 补部件
@@ -1153,14 +1169,11 @@ fn ensure_parts_inner(
     links: &[ExternalBook],
     filters: Option<&[BookFilter]>,
 ) -> Result<usize> {
-    if links.is_empty() {
-        return Ok(0);
-    }
     let Some(wb_bytes) = crate::fixups::read_part(path, "xl/workbook.xml") else {
         return Ok(0);
     };
     let wbxml = String::from_utf8_lossy(&wb_bytes).to_string();
-    let mut ids = parse_external_ids(&wbxml);
+    let mut ids = Vec::with_capacity(links.len());
     let rels_bytes = crate::fixups::read_part(path, "xl/_rels/workbook.xml.rels").unwrap_or_default();
     let mut rels = String::from_utf8_lossy(&rels_bytes).to_string();
     let mut rel_map = parse_rels(&rels);
@@ -1168,14 +1181,26 @@ fn ensure_parts_inner(
     let mut ct = String::from_utf8_lossy(&ct_bytes).to_string();
     let mut changed_parts = 0usize;
 
+    let previous = parse_external_ids(&wbxml);
+    if links.is_empty() && previous.is_empty() && !rel_map.values().any(|(_, ty)| ty.ends_with("/externalLink")) {
+        return Ok(0);
+    }
+    let mut reserved: std::collections::HashSet<_> = links.iter()
+        .filter(|l| !l.part.is_empty()).map(|l| l.part.clone()).collect();
     for (i, link) in links.iter().enumerate() {
         let part = if link.part.is_empty() {
-            format!("xl/externalLinks/externalLink{}.xml", i + 1)
+            // Reuse the part in this slot only when no retained link owns it.
+            let mut number = i + 1;
+            loop {
+                let candidate = format!("xl/externalLinks/externalLink{number}.xml");
+                if reserved.insert(candidate.clone()) { break candidate }
+                number += 1;
+            }
         } else {
             link.part.clone()
         };
         // 部件不存在就写一份（含当前被引用缓存）
-        if crate::fixups::read_part(path, &part).is_none() {
+        if link.part.is_empty() || crate::fixups::read_part(path, &part).is_none() {
             let resolved = filters
                 .and_then(|fs| fs.get(i))
                 .map(|bf| bf.resolve(&link.sheets, &link.defined_names));
@@ -1185,54 +1210,81 @@ fn ensure_parts_inner(
             crate::patch::append_entry(path, &rels_name, link_rels_xml(link).as_bytes())
                 .with_context(|| format!("写 {rels_name} 失败"))?;
             changed_parts += 1;
+        } else if let Some(bytes) = crate::fixups::read_part(path, &part) {
+            // Preserve the rIds and unrelated relationships of imported links.
+            let parsed = parse_link_part(&String::from_utf8_lossy(&bytes));
+            let rel_path = part_rels(&part);
+            if let Some(original) = crate::fixups::read_part(path, &rel_path) {
+                let xml = std::str::from_utf8(&original)?;
+                let doc = roxmltree::Document::parse(xml)?;
+                let mut result = xml.to_owned();
+                for node in doc.root_element().children().filter(|n| n.is_element()).collect::<Vec<_>>().into_iter().rev() {
+                    let id = node.attribute("Id");
+                    let target = if id.is_some() && id == parsed.book_rid.as_deref() {
+                        Some(link.target.as_str())
+                    } else if id.is_some() && id == parsed.abs_rid.as_deref() {
+                        link.abs.as_deref()
+                    } else { None };
+                    if let (Some(target), Some(old)) = (target, node.attribute_node("Target")) {
+                        if old.value() != target {
+                            result.replace_range(old.range_value(), &xml_escape(target));
+                        }
+                    }
+                }
+                if result != xml { crate::patch::append_entry(path, &rel_path, result.as_bytes())?; }
+            }
         }
         // workbook 级关系
         let rel_target = part.strip_prefix("xl/").unwrap_or(&part).to_string();
         let existing = rel_map
             .iter()
-            .find(|(_, (t, ty))| t.eq_ignore_ascii_case(&rel_target) && ty.ends_with("externalLink"))
+            .find(|(_, (t, ty))| join_part("xl", t) == part && ty.ends_with("/externalLink"))
             .map(|(id, _)| id.clone());
-        let had_existing = existing.is_some();
         let rid = match existing {
             Some(id) => id,
             None => {
-                let id = format!("rId{}", next_rid(&rels));
+                let id=(1usize..).map(|number|format!("rId{number}")).find(|id|!rel_map.contains_key(id)).unwrap();
+                let escaped_target=xml_escape(&rel_target);
                 let add = format!(
-                    "<Relationship Id=\"{id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLink\" Target=\"{rel_target}\"/>"
+                    "<Relationship Id=\"{id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLink\" Target=\"{escaped_target}\"/>"
                 );
-                insert_before_close(&mut rels, "</Relationships>", &add);
+                package::append_package_child(&mut rels,"Relationship",&add)?;
                 rel_map.insert(id.clone(), (rel_target.clone(), "externalLink".into()));
                 id
             }
         };
-        if i < ids.len() {
-            if ids[i] != rid && had_existing {
-                ids[i] = rid;
-            }
-        } else {
-            ids.push(rid);
-        }
+        ids.push(rid);
         // Content_Types
         let pn = format!("/{part}");
-        if !ct.contains(&format!("PartName=\"{pn}\"")) {
+        let types = roxmltree::Document::parse(&ct)?;
+        let root=types.root_element();
+        if !root.children().any(|n|package::main_child(n,root,"Override") && n.attribute("PartName")==Some(&pn)) {
+            let pn=xml_escape(&pn);
             let add = format!(
                 "<Override PartName=\"{pn}\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml\"/>"
             );
-            insert_before_close(&mut ct, "</Types>", &add);
+            package::append_package_child(&mut ct,"Override",&add)?;
         }
     }
 
     // workbook.xml 的 <externalReferences>：数量或顺序不对才重写
-    let want: Vec<String> = ids.iter().take(links.len()).cloned().collect();
-    let have = parse_external_ids(&wbxml);
-    if have != want {
-        let block = format!(
-            "<externalReferences>{}</externalReferences>",
-            want.iter()
-                .map(|id| format!("<externalReference r:id=\"{id}\"/>"))
-                .collect::<String>()
-        );
-        let new_wb = replace_or_insert_external_refs(&wbxml, &block);
+    let want = ids;
+    let removed: std::collections::HashSet<_> = rel_map.iter()
+        .filter(|(id, (_, ty))| ty.ends_with("/externalLink") && !want.contains(id))
+        .map(|(id, _)| id.as_str()).collect();
+    if !removed.is_empty() {
+        let dead_parts: std::collections::HashSet<_> = removed.iter()
+            .map(|id| join_part("xl", &rel_map[*id].0)).filter(|p| !reserved.contains(p)).collect();
+        strip_package_entries(&mut rels, "Relationship", |n| n.attribute("Id").is_some_and(|id| removed.contains(id)))?;
+        strip_package_entries(&mut ct, "Override", |n| n.attribute("PartName")
+            .is_some_and(|p| dead_parts.contains(p.trim_start_matches('/'))))?;
+        for part in dead_parts {
+            crate::patch::remove_entry(path, &part_rels(&part))?;
+            crate::patch::remove_entry(path, &part)?;
+        }
+    }
+    if previous != want {
+        let new_wb = package::replace_external_refs(&wbxml,&want)?;
         crate::patch::append_entry(path, "xl/workbook.xml", new_wb.as_bytes())?;
     }
     if !rels.is_empty() {
@@ -1270,45 +1322,13 @@ fn link_rels_xml(link: &ExternalBook) -> String {
     )
 }
 
-fn insert_before_close(xml: &mut String, close: &str, add: &str) {
-    if let Some(i) = xml.find(close) {
-        xml.insert_str(i, add);
-    }
-}
-
-fn replace_or_insert_external_refs(xml: &str, block: &str) -> String {
-    if let Some(start) = xml.find("<externalReferences") {
-        let after = &xml[start..];
-        if let Some(i) = after.find("</externalReferences>") {
-            let end = start + i + "</externalReferences>".len();
-            return format!("{}{}{}", &xml[..start], block, &xml[end..]);
-        }
-        if let Some(i) = after.find("/>") {
-            let end = start + i + 2;
-            return format!("{}{}{}", &xml[..start], block, &xml[end..]);
-        }
-    }
-    if let Some(i) = xml.find("<calcPr") {
-        return format!("{}{}{}", &xml[..i], block, &xml[i..]);
-    }
-    if let Some(i) = xml.find("</workbook>") {
-        return format!("{}{}{}", &xml[..i], block, &xml[i..]);
-    }
-    format!("{xml}{block}")
-}
-
-fn next_rid(rels: &str) -> u32 {
-    let mut max = 0u32;
-    let mut rest = rels;
-    while let Some(i) = rest.find("Id=\"rId") {
-        let after = &rest[i + 7..];
-        let end = after.find('"').unwrap_or(0);
-        if let Ok(n) = after[..end].parse::<u32>() {
-            max = max.max(n);
-        }
-        rest = &after[end..];
-    }
-    max + 1
+fn strip_package_entries(xml: &mut String, tag: &str, matches: impl Fn(roxmltree::Node<'_, '_>) -> bool) -> Result<()> {
+    let doc = roxmltree::Document::parse(xml)?;
+    let root=doc.root_element();
+    let ranges: Vec<_> = root.children().filter(|n| package::main_child(*n,root,tag) && matches(*n))
+        .map(|n| n.range()).collect();
+    for range in ranges.into_iter().rev() { xml.replace_range(range, ""); }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- 刷新
@@ -1814,11 +1834,11 @@ fn resolve_path(link: &ExternalBook, base: &Path) -> Option<PathBuf> {
 fn path_of(target: &str, base: &Path) -> PathBuf {
     let t = target.trim();
     // file:///F:\dir\a.xlsx 或 file:///F:/dir/a.xlsx
-    let stripped = t
-        .strip_prefix("file:///")
-        .or_else(|| t.strip_prefix("file://"))
-        .unwrap_or(t);
-    let decoded = percent_decode(stripped);
+    let decoded = if let Some(local) = t.strip_prefix("file:///") {
+        percent_decode(local)
+    } else if let Some(server) = t.strip_prefix("file://") {
+        format!("//{}", percent_decode(server))
+    } else { percent_decode(t) };
     let p = PathBuf::from(decoded.replace('/', "\\"));
     if p.is_absolute() {
         p
@@ -2139,18 +2159,17 @@ pub fn break_link(wb: &mut Workbook, link_idx: usize) -> usize {
                 i += ch.len_utf8();
             }
             if uses_broken {
-                if let Some(cell) = sheet.get_mut(cref.row, cref.col) {
-                    cell.formula = None;
-                    converted += 1;
-                }
+                let value = sheet.value(cref.row, cref.col);
+                sheet.set(cref.row, cref.col, crate::Cell { value, formula: None });
+                converted += 1;
             } else if changed {
-                if let Some(cell) = sheet.get_mut(cref.row, cref.col) {
-                    cell.formula = Some(out.into());
-                }
+                sheet.set_formula_in_place(cref.row, cref.col, out.into());
             }
         }
     }
     wb.links.remove(link_idx);
+    wb.links_removed = true;
+    wb.dirty = true;
     for (k, l) in wb.links.iter_mut().enumerate() {
         l.index = k + 1;
     }

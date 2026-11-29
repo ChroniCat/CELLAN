@@ -21,6 +21,41 @@ use sheetcore::pivot_multi::{AxisField, FilterField, PivotLayout, PivotSpec2, Sh
 use sheetcore::pivot_parse::parse_a1_range;
 use sheetcore::undo::{CellDelta, PivotUndoEdit};
 
+fn pivot_chart(
+    model: &PivotTableModel,
+    sheet: &sheetcore::model::Sheet,
+    kind: sheetcore::charts::ChartKind,
+) -> Option<sheetcore::charts::Chart> {
+    let meta = &model.last_meta;
+    let header = meta
+        .row_kinds
+        .iter()
+        .position(|k| {
+            matches!(
+                k,
+                PivotRowKind::Detail | PivotRowKind::Subtotal(_) | PivotRowKind::GrandTotal
+            )
+        })?
+        .checked_sub(1)?;
+    let rect = (
+        model.rect.0 + header as u32,
+        model.rect.1 + meta.row_label_cols.saturating_sub(1),
+        model.rect.2.checked_sub(u32::from(
+            meta.row_kinds.last() == Some(&PivotRowKind::GrandTotal),
+        ))?,
+        model.rect.3.checked_sub(
+            meta.col_is_grand_total
+                .iter()
+                .rev()
+                .take_while(|&&v| v)
+                .count() as u32,
+        )?,
+    );
+    (rect.2 > rect.0 && rect.3 > rect.1).then(|| {
+        sheetcore::chart_write::chart_from_selection(sheet, &sheet.name, rect, &model.name, kind)
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PivotZone {
     Filter,
@@ -75,6 +110,8 @@ pub(crate) enum FieldSettingsPopup {
         val_idx: usize,
         name_draft: String,
         fmt_draft: String,
+        field: ValueField,
+        extra: ValueFieldExt,
     },
     Axis {
         pivot_id: u64,
@@ -123,6 +160,7 @@ pub(crate) struct PivotUiState {
     pub source_range_edit: String,
     pub slicer_picker_pivot_id: Option<u64>,
     pub slicer_picker_checked: Vec<u32>,
+    pub timeline_picker: bool,
     pub profiles_cache: Option<(u64, u64, (u32, u32, u32, u32), Vec<FieldProfile>)>,
     pub bg_rx: Option<std::sync::mpsc::Receiver<BgModelPivotDone>>,
     pub last_auto_check_rev: std::collections::HashMap<u64, u64>,
@@ -679,6 +717,35 @@ impl SheetApp {
         model.last_meta = computed.meta;
         model.last_meta.rect = new_rect;
         let name = model.name.clone();
+        let linked: Vec<_> = self
+            .wb
+            .sheets
+            .iter()
+            .enumerate()
+            .flat_map(|(si, sh)| {
+                sh.charts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, ch)| {
+                        ch.pivot_source
+                            .rsplit_once('!')
+                            .is_some_and(|(_, p)| p.eq_ignore_ascii_case(&name))
+                    })
+                    .map(move |(i, ch)| (si, i, ch.kind))
+            })
+            .collect();
+        for (si, i, kind) in linked {
+            if let Some(updated) =
+                pivot_chart(&self.wb.pivots[pidx], self.wb.sheet(target_sheet), kind)
+            {
+                let target = &mut self.wb.sheets[si];
+                let ch = &mut target.charts[i];
+                ch.source_range = updated.source_range;
+                ch.series = updated.series;
+                ch.content_dirty = true;
+                target.charts_dirty = true;
+            }
+        }
 
         if record_undo {
             let full_r = union_rect(dirty_rect, new_rect);
@@ -1068,11 +1135,40 @@ impl SheetApp {
                 }
                 true
             }
-            "PivotInsertSlicer" => {
+            "PivotChart" => {
+                if let Some(pivot) = self.active_pivot().cloned() {
+                    let sheet = self.wb.sheet(pivot.target_sheet);
+                    let Some(mut chart) =
+                        pivot_chart(&pivot, sheet, sheetcore::charts::ChartKind::Column)
+                    else {
+                        self.status = "请先添加透视表字段".into();
+                        return true;
+                    };
+                    let book = self
+                        .wb
+                        .path
+                        .as_deref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|v| v.to_str())
+                        .unwrap_or("");
+                    chart.pivot_source = format!("[{book}]{}!{}", sheet.name, pivot.name);
+                    self.insert_chart_in_memory(chart);
+                } else {
+                    self.status = "请先选中数据透视表".into();
+                }
+                true
+            }
+            "PivotInsertSlicer" | "PivotTimeline" => {
+                self.pivot_ui.timeline_picker = action == "PivotTimeline";
                 if let Some(p) = self.active_pivot().cloned() {
                     self.pivot_ui.slicer_picker_pivot_id = Some(p.id);
-                    self.pivot_ui.slicer_picker_checked =
-                        p.options.slicers.iter().map(|s| s.col).collect();
+                    self.pivot_ui.slicer_picker_checked = p
+                        .options
+                        .slicers
+                        .iter()
+                        .filter(|s| s.timeline == self.pivot_ui.timeline_picker)
+                        .map(|s| s.col)
+                        .collect();
                 } else if self.pivot_last.is_some() {
                     self.slicer_open();
                 } else {
@@ -1514,6 +1610,8 @@ impl SheetApp {
         let mut manual_refresh = false;
         let mut open_options = false;
         let mut open_slicers = false;
+        let mut create_chart = false;
+        let mut open_timeline = false;
 
         // 拖拽落点收集：记录四宫格屏幕矩形
         let mut zone_rects: [(PivotZone, Rect); 4] = [
@@ -1992,6 +2090,8 @@ impl SheetApp {
                                                     val_idx: i,
                                                     name_draft: vf.label.clone().unwrap_or_default(),
                                                     fmt_draft: fmt,
+                                                    field: vf.clone(),
+                                                    extra: edit_model.options.val_ext.get(i).cloned().unwrap_or_default(),
                                                 });
                                             }
                                             ChipAct::Remove => {
@@ -2083,6 +2183,8 @@ impl SheetApp {
                                 }
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("日程表").clicked() {open_timeline=true;}
+                                if ui.small_button("透视图").clicked() {create_chart=true;}
                                 if ui.small_button("切片器…").clicked() {
                                     open_slicers = true;
                                 }
@@ -2143,6 +2245,12 @@ impl SheetApp {
         }
         if open_options {
             self.run_pivot_command("PivotOptionsDialog");
+        }
+        if open_timeline {
+            self.run_pivot_command("PivotTimeline");
+        }
+        if create_chart {
+            self.run_pivot_command("PivotChart");
         }
         if open_slicers {
             self.run_pivot_command("PivotInsertSlicer");
@@ -2236,6 +2344,8 @@ impl SheetApp {
                 val_idx,
                 name_draft,
                 fmt_draft,
+                field: vf,
+                extra: vext,
             } => {
                 let pid = *pivot_id;
                 let vi = *val_idx;
@@ -2246,8 +2356,8 @@ impl SheetApp {
                     return;
                 }
                 self.wb.pivots[pidx].ensure_ext_synced();
-                let mut vf = self.wb.pivots[pidx].spec.values[vi].clone();
-                let mut vext = self.wb.pivots[pidx].options.val_ext[vi].clone();
+                let model = self.wb.pivots[pidx].clone();
+                let model = &model;
                 let fname = self.field_header_name(&self.wb.pivots[pidx], vf.col);
 
                 ui_kit::window(ctx, &format!("值字段设置 · {fname}"), 420.0)
@@ -2293,6 +2403,97 @@ impl SheetApp {
                                     });
                                 ui.end_row();
 
+                                if matches!(
+                                    vf.show_as,
+                                    ShowAs::PercentOfItem
+                                        | ShowAs::DifferencePrev
+                                        | ShowAs::PercentDifferencePrev
+                                        | ShowAs::RunningTotal
+                                        | ShowAs::PercentRunningTotal
+                                        | ShowAs::RankAsc
+                                        | ShowAs::RankDesc
+                                ) {
+                                    use sheetcore::pivot_multi::{NEXT_ITEM, PREVIOUS_ITEM};
+                                    let axes = &model.spec;
+                                    let default = axes
+                                        .cols
+                                        .last()
+                                        .or_else(|| axes.rows.last())
+                                        .map(|f| f.col);
+                                    let selected = vf.base.as_ref().map(|(f, _)| *f).or(default);
+                                    ui.label("基准字段");
+                                    egui::ComboBox::from_id_salt("pivot_base_field")
+                                        .selected_text(
+                                            selected
+                                                .map(|f| self.field_header_name(model, f))
+                                                .unwrap_or_default(),
+                                        )
+                                        .show_ui(ui, |ui| {
+                                            for axis in axes.rows.iter().chain(&axes.cols) {
+                                                if ui
+                                                    .selectable_label(
+                                                        selected == Some(axis.col),
+                                                        self.field_header_name(model, axis.col),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    vf.base =
+                                                        Some((axis.col, PREVIOUS_ITEM.to_owned()));
+                                                }
+                                            }
+                                        });
+                                    ui.end_row();
+                                    if matches!(
+                                        vf.show_as,
+                                        ShowAs::DifferencePrev
+                                            | ShowAs::PercentDifferencePrev
+                                            | ShowAs::PercentOfItem
+                                    ) && let Some(col) = selected
+                                    {
+                                        ui.label("基准项");
+                                        let item = vf
+                                            .base
+                                            .as_ref()
+                                            .map(|(_, v)| v.as_str())
+                                            .unwrap_or(PREVIOUS_ITEM);
+                                        let display = |item: &str| match item {
+                                            PREVIOUS_ITEM => "（上一项）".to_owned(),
+                                            NEXT_ITEM => "（下一项）".to_owned(),
+                                            _ => item.to_owned(),
+                                        };
+                                        egui::ComboBox::from_id_salt("pivot_base_item")
+                                            .selected_text(display(item))
+                                            .show_ui(ui, |ui| {
+                                                let grp = axes
+                                                    .rows
+                                                    .iter()
+                                                    .chain(&axes.cols)
+                                                    .find(|f| f.col == col)
+                                                    .map(|f| f.group.clone())
+                                                    .unwrap_or(GroupBy::None);
+                                                for choice in
+                                                    [PREVIOUS_ITEM.to_owned(), NEXT_ITEM.to_owned()]
+                                                        .into_iter()
+                                                        .chain(
+                                                            self.distinct_for_col(model, col, &grp),
+                                                        )
+                                                {
+                                                    if ui
+                                                        .selectable_label(
+                                                            vf.base
+                                                                .as_ref()
+                                                                .is_some_and(|(_, v)| *v == choice),
+                                                            display(&choice),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        vf.base = Some((col, choice));
+                                                    }
+                                                }
+                                            });
+                                        ui.end_row();
+                                    }
+                                }
                                 ui.label("数字格式");
                                 egui::ComboBox::from_id_salt("pvs_fmt")
                                     .selected_text(if fmt_draft.is_empty() {
@@ -2335,8 +2536,8 @@ impl SheetApp {
                                         .then(|| name_draft.trim().to_string());
                                     vext.num_format = (!fmt_draft.trim().is_empty())
                                         .then(|| fmt_draft.trim().to_string());
-                                    self.wb.pivots[pidx].spec.values[vi] = vf;
-                                    self.wb.pivots[pidx].options.val_ext[vi] = vext;
+                                    self.wb.pivots[pidx].spec.values[vi] = vf.clone();
+                                    self.wb.pivots[pidx].options.val_ext[vi] = vext.clone();
                                     apply_id = Some((pid, format!("修改值字段「{fname}」设置")));
                                     keep_open = false;
                                 }
@@ -3534,7 +3735,10 @@ impl SheetApp {
                 egui::ScrollArea::vertical()
                     .max_height(220.0)
                     .show(ui, |ui| {
-                        for prof in &profiles {
+                        for prof in profiles
+                            .iter()
+                            .filter(|p| !self.pivot_ui.timeline_picker || p.kind == FieldKind::Date)
+                        {
                             let mut on = self.pivot_ui.slicer_picker_checked.contains(&prof.col);
                             if ui
                                 .checkbox(&mut on, format!("{} ({} 项)", prof.name, prof.unique_count))
@@ -3565,10 +3769,17 @@ impl SheetApp {
             let checked = std::mem::take(&mut self.pivot_ui.slicer_picker_checked);
             let model_mut = &mut self.wb.pivots[pidx];
             // 保留仍勾选的旧切片器位置，移除取消的，新增勾选的
-            model_mut.options.slicers.retain(|s| checked.contains(&s.col));
+            model_mut.options.slicers.retain(|s| {
+                s.timeline != self.pivot_ui.timeline_picker || checked.contains(&s.col)
+            });
             let mut offset = model_mut.options.slicers.len() as f32;
             for col in checked {
-                if !model_mut.options.slicers.iter().any(|s| s.col == col) {
+                if !model_mut
+                    .options
+                    .slicers
+                    .iter()
+                    .any(|s| s.col == col && s.timeline == self.pivot_ui.timeline_picker)
+                {
                     let title = profiles
                         .iter()
                         .find(|p| p.col == col)
@@ -3581,11 +3792,16 @@ impl SheetApp {
                         pos: [520.0 + offset * 28.0, 210.0 + offset * 24.0],
                         width: 224.0,
                         columns: 2,
+                        native_name: String::new(),
+                        cache_name: String::new(),
+                        timeline: self.pivot_ui.timeline_picker,
+                        display_sheet: None,
                     });
                     offset += 1.0;
                 }
             }
             self.wb.pivots[pidx].modified = true;
+            self.wb.dirty = true;
             self.pivot_ui.slicer_picker_pivot_id = None;
         } else if cancel || !open {
             self.pivot_ui.slicer_picker_pivot_id = None;
@@ -3595,19 +3811,31 @@ impl SheetApp {
     pub(crate) fn draw_modern_pivot_slicers(&mut self, ctx: &egui::Context) {
         let sheet_idx = self.sheet_idx;
         let pal = theme::palette();
-        let mut to_refresh: Option<(u64, String)> = None;
+        let mut to_refresh = Vec::new();
+        let mut drawn = std::collections::HashSet::new();
         let mut remove_slicer: Option<(u64, u64)> = None;
 
         for pidx in 0..self.wb.pivots.len() {
-            if self.wb.pivots[pidx].target_sheet != sheet_idx
-                || self.wb.pivots[pidx].options.slicers.is_empty()
-            {
+            if self.wb.pivots[pidx].options.slicers.is_empty() {
                 continue;
             }
             let pid = self.wb.pivots[pidx].id;
             let slicers_snap = self.wb.pivots[pidx].options.slicers.clone();
 
             for (si, mut sl) in slicers_snap.into_iter().enumerate() {
+                if !sl
+                    .display_sheet
+                    .map_or(self.wb.pivots[pidx].target_sheet == sheet_idx, |id| {
+                        id == self.wb.sheet(sheet_idx).identity
+                    })
+                {
+                    continue;
+                }
+                if !sl.cache_name.is_empty()
+                    && !drawn.insert((sl.native_name.clone(), sl.cache_name.clone()))
+                {
+                    continue;
+                }
                 let items = self.distinct_for_col(&self.wb.pivots[pidx], sl.col, &GroupBy::None);
                 // 读取当前筛选保留集（若已在 filters 里则联动 filters，否则自动挂入 filters）
                 let existing_keep: Vec<String> = self.wb.pivots[pidx]
@@ -3701,6 +3929,75 @@ impl SheetApp {
                                 egui::Frame::NONE
                                     .inner_margin(egui::Margin::same(8))
                                     .show(ui, |ui| {
+                                        if sl.timeline {
+                                            let mut dates: Vec<_> =
+                                                sheetcore::formula::with_date_system(
+                                                    self.wb.date_system,
+                                                    || {
+                                                        items
+                                                            .iter()
+                                                            .filter_map(|v| {
+                                                                let value = v
+                                                                    .parse::<f64>()
+                                                                    .ok()
+                                                                    .map(Value::Number)
+                                                                    .unwrap_or_else(|| {
+                                                                        Value::Text(
+                                                                            v.as_str().into(),
+                                                                        )
+                                                                    });
+                                                                sheetcore::pivot::parse_date_ymd(
+                                                                    &value,
+                                                                )
+                                                                .map(|date| (date, v))
+                                                            })
+                                                            .collect()
+                                                    },
+                                                );
+                                            dates.sort_by_key(|(d, _)| *d);
+                                            if !dates.is_empty() {
+                                                let first = dates
+                                                    .iter()
+                                                    .position(|(_, v)| existing_keep.contains(v))
+                                                    .unwrap_or(0);
+                                                let last = dates
+                                                    .iter()
+                                                    .rposition(|(_, v)| existing_keep.contains(v))
+                                                    .unwrap_or(dates.len() - 1);
+                                                let (mut lo, mut hi) = (first, last);
+                                                let date = |i: usize| {
+                                                    let (y, m, d) = dates[i].0;
+                                                    format!("{y:04}-{m:02}-{d:02}")
+                                                };
+                                                ui.label(format!("{} 至 {}", date(lo), date(hi)));
+                                                let a = ui
+                                                    .add(
+                                                        egui::Slider::new(&mut lo, 0..=hi)
+                                                            .text("起始日期")
+                                                            .show_value(false),
+                                                    )
+                                                    .changed();
+                                                let b = ui
+                                                    .add(
+                                                        egui::Slider::new(
+                                                            &mut hi,
+                                                            lo..=dates.len() - 1,
+                                                        )
+                                                        .text("结束日期")
+                                                        .show_value(false),
+                                                    )
+                                                    .changed();
+                                                if a || b {
+                                                    new_keep = Some(
+                                                        dates[lo..=hi]
+                                                            .iter()
+                                                            .map(|(_, v)| (*v).clone())
+                                                            .collect(),
+                                                    );
+                                                }
+                                            }
+                                            return;
+                                        }
                                         let cols_n = (sl.columns as usize).clamp(1, 3);
                                         let btn_w = ((sl.width - 16.0 - (cols_n as f32 - 1.0) * 5.0)
                                             / cols_n as f32)
@@ -3779,20 +4076,39 @@ impl SheetApp {
                     });
 
                 let sl_col = sl.col;
-                self.wb.pivots[pidx].options.slicers[si] = sl;
+                let cache_name = sl.cache_name.clone();
+                if self.wb.pivots[pidx].options.slicers[si] != sl {
+                    self.wb.pivots[pidx].modified = true;
+                    self.wb.dirty = true;
+                    self.wb.pivots[pidx].options.slicers[si] = sl;
+                }
                 if let Some(keep) = new_keep {
                     self.capture_pivot_undo_before();
-                    if let Some(ff) = self.wb.pivots[pidx]
-                        .spec
-                        .filters
-                        .iter_mut()
-                        .find(|f| f.col == sl_col)
-                    {
-                        ff.keep = keep;
-                    } else if !keep.is_empty() {
-                        self.wb.pivots[pidx].spec.filters.push(FilterField { col: sl_col, keep });
+                    for model in &mut self.wb.pivots {
+                        let col = if model.id == pid {
+                            Some(sl_col)
+                        } else if !cache_name.is_empty() {
+                            model
+                                .options
+                                .slicers
+                                .iter()
+                                .find(|s| s.cache_name == cache_name)
+                                .map(|s| s.col)
+                        } else {
+                            None
+                        };
+                        let Some(col) = col else { continue };
+                        if let Some(f) = model.spec.filters.iter_mut().find(|f| f.col == col) {
+                            f.keep = keep.clone();
+                        } else if !keep.is_empty() {
+                            model.spec.filters.push(FilterField {
+                                col,
+                                keep: keep.clone(),
+                            });
+                        }
+                        model.modified = true;
+                        to_refresh.push(model.id);
                     }
-                    to_refresh = Some((pid, "切片器筛选透视表".into()));
                 }
             }
         }
@@ -3801,9 +4117,11 @@ impl SheetApp {
             && let Some(p) = self.wb.pivots.iter_mut().find(|p| p.id == pid)
         {
             p.options.slicers.retain(|s| s.id != sid);
+            p.modified = true;
+            self.wb.dirty = true;
         }
-        if let Some((pid, lbl)) = to_refresh {
-            self.recompute_pivot_by_id(pid, &lbl, true);
+        for pid in to_refresh {
+            self.recompute_pivot_by_id(pid, "切片器筛选透视表", true);
         }
     }
 }
@@ -4213,6 +4531,10 @@ impl SheetApp {
                 pos: [760.0, 565.0],
                 width: 240.0,
                 columns: 3,
+                native_name: String::new(),
+                cache_name: String::new(),
+                timeline: false,
+                display_sheet: None,
             });
             let pid = p.id;
             self.recompute_pivot_by_id(pid, "初始化演示透视表", false);

@@ -9844,6 +9844,7 @@ const CLICK_MATRIX_SKIP: &[&str] = &[
     "ExportWorkbookPdf", // rfd 选整簿 PDF 路径
     "CompareBooks",   // rfd 选比较文件
     "MacroExport",    // rfd 选导出路径（有宏时）
+    "InsertCellImage", // 原生文件选择器，图片写入和重开由 wps 图片用例覆盖
     "InsertPicture",  // rfd 选图片
     "Share",          // 起局域网监听
     "AutoShare",      // 同上
@@ -14908,6 +14909,8 @@ fn phase6_p2b_apply_undo_shares_post_mutation_cache_and_epoch_effects() {
             val_idx: 0,
             name_draft: "Sum".into(),
             fmt_draft: String::new(),
+            field: sheetcore::pivot_multi::ValueField {col:0,agg:sheetcore::pivot::Agg::Sum,label:None,show_as:Default::default(),base:None},
+            extra: Default::default(),
         });
         app.pivot_ui.grid_filter = Some(crate::pivot_ui::PivotFilterPopupState {
             pivot_id: 1,

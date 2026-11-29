@@ -5,6 +5,7 @@ use crate::{charts::ChartFormula, model::Workbook};
 pub struct MoveReferences {
     names: Vec<(String, Option<usize>, String, String)>,
     cut_rich: Vec<(u64,crate::tx::CellRichDelta)>,
+    table: Option<(u64, crate::table::Table, crate::table::Table, bool)>,
     pasted_cf: Vec<(u64, crate::cf::CfSheet, crate::cf::CfSheet)>,
     charts: Vec<(u64, u64, ChartFormula, String, String)>,
 }
@@ -78,14 +79,19 @@ impl MoveReferences {
         sh.bump_display_style_revision();
     }
 
+    pub fn record_table(&mut self, sheet: u64, before: crate::table::Table, after: crate::table::Table, resize_filter: bool) {
+        self.table = Some((sheet, before, after, resize_filter));
+    }
+
     pub fn names_changed(&self) -> bool {
         !self.names.is_empty()
     }
     pub fn is_empty(&self) -> bool {
-        self.names.is_empty() && self.charts.is_empty() && self.pasted_cf.is_empty() && self.cut_rich.is_empty()
+        self.table.is_none() && self.names.is_empty() && self.charts.is_empty() && self.pasted_cf.is_empty() && self.cut_rich.is_empty()
     }
     pub(super) fn bytes(&self) -> usize {
         let mut cf_bytes = super::CountBytes(0);
+        if let Some(table) = &self.table { let _ = serde_json::to_writer(&mut cf_bytes, table); }
         if !self.pasted_cf.is_empty() {
             let _ = serde_json::to_writer(&mut cf_bytes, &self.pasted_cf);
         }
@@ -131,7 +137,12 @@ impl MoveReferences {
     }
 
     pub(super) fn matches(&self, wb: &Workbook, redo: bool) -> bool {
-        self.cut_rich.iter().all(|(id,d)| {
+        self.table.as_ref().is_none_or(|(id,before,after,filter)| {
+            let expected = if redo { before } else { after };
+            wb.sheets.iter().find(|sh| sh.identity == *id).is_some_and(|sh|
+                sh.tables.iter().any(|t| t == expected)
+                    && (!*filter || sh.filter.as_ref().is_some_and(|f| f.range == expected.range)))
+        }) && self.cut_rich.iter().all(|(id,d)| {
             let Some(sh)=wb.sheets.iter().find(|sh|sh.identity==*id) else { return false; };
             let cell=sh.get(d.row,d.col);
             let (value,runs)=if redo {(&d.before_cell,&d.before_runs)} else {(&d.after_cell,&d.after_runs)};
@@ -198,6 +209,16 @@ impl MoveReferences {
             }
         }
         self.apply_charts(wb, redo);
-        self.names_changed()
+        if let Some((id, before, after, filter)) = &self.table {
+            let wanted = if redo { after } else { before };
+            if let Some(sh) = wb.sheets.iter_mut().find(|s| s.identity == *id)
+                && let Some(t) = sh.tables.iter_mut().find(|t| t.name == wanted.name) {
+                t.clone_from(wanted);
+                sh.tables_dirty = true;
+                if *filter && let Some(f) = &mut sh.filter { f.range = wanted.range; sh.filter_dirty = true; }
+                sh.bump_display_style_revision();
+            }
+        }
+        self.names_changed() || self.table.is_some()
     }
 }

@@ -2112,6 +2112,7 @@ pub fn iter_sheet_rect(
 pub fn calc_snapshot_workbook(wb: &crate::model::Workbook) -> crate::model::Workbook {
     let mut out = crate::model::Workbook::new_blank();
     out.names = wb.names.clone();
+    out.cell_images = wb.cell_images.clone();
     out.links = wb.links.clone();
     out.styles = wb.styles.clone();
     out.path = wb.path.clone();
@@ -3526,6 +3527,7 @@ mod tests {
             f2: String::new(),
             allow_blank: true,
             show_dropdown: true,
+            multi_select: false,
             error_style: crate::dv::DvStyle::Stop,
             show_error: true,
             show_prompt: false,

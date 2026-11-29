@@ -15,7 +15,7 @@ mod fxhash;
 mod pool;
 #[cfg(test)]
 mod performance_tests;
-use compiled::compile_at;
+pub(crate) use compiled::compile_at;
 pub(crate) use compiled::with_node as with_compiled_node;
 pub use compiled::RuleFormulas;
 pub use func_id::FuncName;
@@ -25,6 +25,7 @@ pub mod deps;
 pub mod eval_steps;
 pub mod dist;
 pub mod extra;
+mod grouped;
 pub mod fncat;
 pub mod functions;
 pub mod value;
@@ -3329,7 +3330,28 @@ impl<'a> Calc<'a> {
     }
 
     fn eval_func(&mut self, name: &FuncName, nodes: &[Node], si: usize) -> FValue {
+        if matches!(name.as_str(), "IMAGE" | "DISPIMG") {
+            let args = nodes.iter().map(|n| self.eval_node(n, si)).collect::<Vec<_>>();
+            if let Some(FValue::Error(e)) = args.iter().find(|v| matches!(v, FValue::Error(_))) {
+                return FValue::Error(*e);
+            }
+            let Some(spec) = crate::cell_images::spec_from_args(name.as_str() == "IMAGE", &args) else {
+                return FValue::Error(ErrKind::Value);
+            };
+            let alt = if spec.remote { spec.alt } else {
+                let Some(asset) = self.wb.cell_images.get(&spec.source) else { return FValue::Error(ErrKind::Ref) };
+                asset.alt.clone()
+            };
+            return FValue::Text(if alt.is_empty() { "图片".into() } else { alt.into() });
+        }
+
         let id = name.id();
+        match name.as_str() {
+            "GETPIVOTDATA" => return self.get_pivot_data(nodes,si),
+            "GROUPBY" | "PIVOTBY" => return self.grouped_formula(nodes,si,name.as_str()=="PIVOTBY")
+                .unwrap_or_else(FValue::Error),
+            _ => {}
+        }
         match id {
             FuncId::If if nodes.len() >= 2 => {
                 let cond = self.eval_node(&nodes[0], si);
@@ -8349,6 +8371,7 @@ fn supports_extra_scalar_array_lift(name: &str) -> bool {
             | "MIDB"
             | "FINDB"
             | "SEARCHB"
+            | "DATESTRING"
             | "NUMBERSTRING"
             | "ACCRINT"
             | "ACCRINTM"

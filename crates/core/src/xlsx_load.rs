@@ -2061,18 +2061,23 @@ fn cell(
                                 }
                             }
                             Some("dataTable") => {
-                                if !dst.diag.problems.iter().any(|p| p.what == "模拟运算表公式")
+                                let rect = attr(e, "ref").and_then(|v| crate::arr::parse_a1_range(&v));
+                                let flag = |key| attr(e, key).is_some_and(|v| matches!(v.as_ref(), "1" | "true"));
+                                let input = |key| attr(e, key).and_then(|v| crate::sparse::parse_ref(&v))
+                                    .map(|(r,c)| crate::model::cell_name(r,c));
+                                if let Some(rect) = rect && (rect.0,rect.1) == pos && rect.0 > 0 && rect.1 > 0
+                                    && (rect.2 - rect.0 + 1) as u64 * (rect.3 - rect.1 + 1) as u64 <= 1_000_000
+                                    && !flag("del1") && !flag("del2") && let Some(first) = input("r1")
+                                    && (!flag("dt2D") || input("r2").is_some())
                                 {
-                                    dst.diag.push(
-                                        Some(&dst.sheet.name),
-                                        dst.sheet.source_part.as_deref().unwrap_or("xl/worksheets"),
-                                        "模拟运算表公式",
-                                        format!(
-                                            "{} 的模拟运算表参数无法完整重建，保留缓存值",
-                                            crate::model::cell_name(pos.0, pos.1)
-                                        ),
-                                        true,
-                                    );
+                                    let (row,col) = if flag("dt2D") { (first,input("r2").unwrap()) }
+                                        else if flag("dtr") { (first,String::new()) } else { (String::new(),first) };
+                                    formula = Some(format!("=TABLE({row},{col})").into());
+                                    dst.sheet.arrays.push((CellRef::new(pos.0,pos.1),rect));
+                                } else if !dst.diag.problems.iter().any(|p| p.what == "模拟运算表公式") {
+                                    dst.diag.push(Some(&dst.sheet.name),
+                                        dst.sheet.source_part.as_deref().unwrap_or("xl/worksheets"), "模拟运算表公式",
+                                        format!("{} 的模拟运算表参数无效，保留缓存值",crate::model::cell_name(pos.0,pos.1)), true);
                                 }
                             }
                             Some("normal") | None => {}
@@ -2527,6 +2532,15 @@ pub(super) fn worksheets<'a>(
             };
             match parsed {
                 Ok(shell) => {
+                    // OOXML stores the formula on the master only. All cells belong to its data table.
+                    for (anchor, rect) in loaded.sheet.arrays.clone() {
+                        let Some(f) = loaded.sheet.formula_arc_of(anchor.row,anchor.col)
+                            .filter(|f|crate::formula::is_table_formula(f)).cloned() else {continue};
+                        for row in rect.0..=rect.2 {for col in rect.1..=rect.3 {
+                            let value = loaded.sheet.value(row,col);
+                            loaded.sheet.set(row,col,Cell {value,formula:Some(f.clone())});
+                        }}
+                    }
                     for (anchor, (h, w)) in loaded.sheet.spill_shapes.clone() {
                         if loaded.sheet.value(anchor.row, anchor.col)
                             == Value::Error(crate::formula::ErrKind::Spill)

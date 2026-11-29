@@ -35,6 +35,30 @@ pub(crate) fn locked_count_in_rect(
     sheet: &Sheet,
     rect: (u32, u32, u32, u32),
 ) -> u64 {
+    locked_count_with_ranges(wb, sheet, rect, |pr| !pr.has_password())
+}
+
+/// Count only locked cells outside the union of edit ranges authorized for this caller.
+pub(super) fn locked_count_with_ranges(
+    wb: &Workbook,
+    sheet: &Sheet,
+    rect: (u32, u32, u32, u32),
+    allowed: impl Fn(&sheetcore::protection::ProtectedRange) -> bool,
+) -> u64 {
+    if sheet.protected_ranges.is_empty() {
+        return style_locked_count(wb, sheet, rect);
+    }
+    let mut remainder = vec![(rect.0.min(rect.2), rect.1.min(rect.3), rect.0.max(rect.2), rect.1.max(rect.3))];
+    for pr in sheet.protected_ranges.iter().filter(|p|allowed(p)) {
+        for &cut in &pr.sqref {
+            remainder = sheetcore::cf::subtract_rect(&remainder, cut);
+            if remainder.is_empty() { return 0; }
+        }
+    }
+    remainder.into_iter().map(|rect|style_locked_count(wb,sheet,rect)).sum()
+}
+
+fn style_locked_count(wb: &Workbook, sheet: &Sheet, rect: (u32,u32,u32,u32)) -> u64 {
     let (r1, c1) = (rect.0.min(rect.2).min(ROWS - 1), rect.1.min(rect.3).min(COLS - 1));
     let (r2, c2) = (rect.0.max(rect.2).min(ROWS - 1), rect.1.max(rect.3).min(COLS - 1));
     let total_rows = u64::from(r2 - r1 + 1);

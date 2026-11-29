@@ -213,28 +213,15 @@ impl SheetProtection {
     }
 
     pub fn verify(&self, pw: &str) -> bool {
-        if self.algorithm.eq_ignore_ascii_case("SHA-512") && !self.salt.is_empty() {
-            let Ok(salt) = base64::engine::general_purpose::STANDARD.decode(&self.salt) else {
-                return false;
-            };
-            let Ok(want) = base64::engine::general_purpose::STANDARD.decode(&self.hash) else {
-                return false;
-            };
-            let got = hash_password(pw, &salt, self.spin.max(1));
-            return got == want;
-        }
-        match self.legacy {
-            Some(h) => legacy_hash(pw) == h,
-            None => true,
-        }
+        verify_attributes(pw, &self.algorithm, &self.hash, &self.salt, self.spin, self.legacy)
     }
 
     pub fn to_xml(&self) -> String {
         let mut attrs = String::new();
-        if self.algorithm.eq_ignore_ascii_case("SHA-512") && !self.hash.is_empty() {
+        if !self.algorithm.is_empty() || !self.hash.is_empty() || !self.salt.is_empty() {
             attrs.push_str(&format!(
-                " algorithmName=\"SHA-512\" hashValue=\"{}\" saltValue=\"{}\" spinCount=\"{}\"",
-                self.hash, self.salt, self.spin.max(1)
+                " algorithmName=\"{}\" hashValue=\"{}\" saltValue=\"{}\" spinCount=\"{}\"",
+                crate::model::xml_escape(&self.algorithm), crate::model::xml_escape(&self.hash), crate::model::xml_escape(&self.salt), self.spin
             ));
         } else if let Some(h) = self.legacy {
             attrs.push_str(&format!(" password=\"{:04X}\"", h));
@@ -246,6 +233,22 @@ impl SheetProtection {
         attrs.push_str(&self.perms.to_attrs());
         format!("<sheetProtection{attrs}/>")
     }
+}
+
+fn verify_attributes(pw: &str, algorithm: &str, hash: &str, salt: &str, spin: u32, legacy: Option<u16>) -> bool {
+    if algorithm.is_empty() && hash.is_empty() && salt.is_empty() {
+        return legacy.is_none_or(|h| legacy_hash(pw) == h);
+    }
+    let Ok(alg) = crate::crypto::HashAlg::from_name(algorithm) else { return false };
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let (Ok(salt), Ok(expected)) = (b64.decode(salt), b64.decode(hash)) else { return false };
+    if salt.is_empty() || expected.is_empty() || spin > 10_000_000 { return false; }
+    let password: Vec<_> = pw.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut actual = alg.hash_slices(&[&salt, &password]);
+    for round in 0..spin {
+        actual = alg.hash_slices(&[&actual, &round.to_le_bytes()]);
+    }
+    actual == expected
 }
 
 pub fn hash_password(pw: &str, salt: &[u8], spin: u32) -> Vec<u8> {
@@ -402,23 +405,11 @@ impl WorkbookProtection {
     }
 
     pub fn has_password(&self) -> bool {
-        !self.hash.is_empty() || self.legacy.is_some()
+        !self.algorithm.is_empty() || !self.hash.is_empty() || !self.salt.is_empty() || self.legacy.is_some()
     }
 
     pub fn verify(&self, pw: &str) -> bool {
-        if self.algorithm.eq_ignore_ascii_case("SHA-512") && !self.salt.is_empty() {
-            let Ok(salt) = base64::engine::general_purpose::STANDARD.decode(&self.salt) else {
-                return false;
-            };
-            let Ok(want) = base64::engine::general_purpose::STANDARD.decode(&self.hash) else {
-                return false;
-            };
-            return hash_password(pw, &salt, self.spin.max(1)) == want;
-        }
-        match self.legacy {
-            Some(h) => legacy_hash(pw) == h,
-            None => true,
-        }
+        verify_attributes(pw, &self.algorithm, &self.hash, &self.salt, self.spin, self.legacy)
     }
 
     pub fn to_xml(&self) -> String {
@@ -429,10 +420,10 @@ impl WorkbookProtection {
         if self.lock_windows {
             attrs.push_str(" lockWindows=\"1\"");
         }
-        if self.algorithm.eq_ignore_ascii_case("SHA-512") && !self.hash.is_empty() {
+        if !self.algorithm.is_empty() || !self.hash.is_empty() || !self.salt.is_empty() {
             attrs.push_str(&format!(
-                " workbookAlgorithmName=\"SHA-512\" workbookHashValue=\"{}\" workbookSaltValue=\"{}\" workbookSpinCount=\"{}\"",
-                self.hash, self.salt, self.spin.max(1)
+                " workbookAlgorithmName=\"{}\" workbookHashValue=\"{}\" workbookSaltValue=\"{}\" workbookSpinCount=\"{}\"",
+                crate::model::xml_escape(&self.algorithm), crate::model::xml_escape(&self.hash), crate::model::xml_escape(&self.salt), self.spin
             ));
         } else if let Some(h) = self.legacy {
             attrs.push_str(&format!(" workbookPassword=\"{:04X}\"", h));
@@ -443,17 +434,14 @@ impl WorkbookProtection {
 
 /// 从 `workbook.xml` 解析 `<workbookProtection .../>`
 pub fn parse_workbook_tag(xml: &str) -> Option<WorkbookProtection> {
-    let i = xml.find("<workbookProtection")?;
-    let tail = &xml[i..];
-    let gt = tail.find('>')?;
-    let tag = &tail[..=gt];
-    let attr = |name: &str| -> Option<String> {
-        let pat = format!("{name}=\"");
-        let p = tag.find(&pat)? + pat.len();
-        let rest = &tag[p..];
-        let q = rest.find('"')?;
-        Some(rest[..q].to_string())
+    if !xml.contains("workbookProtection") { return None; }
+    let doc = roxmltree::Document::parse(xml).ok()?;
+    let root = doc.root_element();
+    let tag = if root.tag_name().name() == "workbookProtection" { root } else {
+        root.children().find(|n| n.is_element() && n.tag_name().name() == "workbookProtection"
+            && n.tag_name().namespace() == root.tag_name().namespace())?
     };
+    let attr = |name: &str| tag.attribute(name).map(str::to_owned);
     let lock_structure = matches!(attr("lockStructure").as_deref(), Some("1") | Some("true"));
     let lock_windows = matches!(attr("lockWindows").as_deref(), Some("1") | Some("true"));
     let algorithm = attr("workbookAlgorithmName").unwrap_or_default();
@@ -479,6 +467,9 @@ pub fn parse_workbook_tag(xml: &str) -> Option<WorkbookProtection> {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProtectedRange {
     pub title: String,
+    /// Windows access-control descriptor. Resolve identities only in a supporting client.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub security_descriptor: String,
     pub sqref: Vec<(u32, u32, u32, u32)>,
     pub algorithm: String,
     pub hash: String,
@@ -493,6 +484,7 @@ impl ProtectedRange {
         if password.is_empty() {
             return Self {
                 title,
+                security_descriptor: String::new(),
                 sqref,
                 algorithm: String::new(),
                 hash: String::new(),
@@ -506,6 +498,7 @@ impl ProtectedRange {
         let hash = hash_password(password, &salt, spin);
         Self {
             title,
+            security_descriptor: String::new(),
             sqref,
             algorithm: "SHA-512".into(),
             hash: base64::engine::general_purpose::STANDARD.encode(hash),
@@ -516,23 +509,12 @@ impl ProtectedRange {
     }
 
     pub fn has_password(&self) -> bool {
-        !self.hash.is_empty() || self.legacy.is_some()
+        !self.security_descriptor.is_empty() || !self.algorithm.is_empty() || !self.hash.is_empty() || !self.salt.is_empty() || self.legacy.is_some()
     }
 
     pub fn verify(&self, pw: &str) -> bool {
-        if self.algorithm.eq_ignore_ascii_case("SHA-512") && !self.salt.is_empty() {
-            let Ok(salt) = base64::engine::general_purpose::STANDARD.decode(&self.salt) else {
-                return false;
-            };
-            let Ok(want) = base64::engine::general_purpose::STANDARD.decode(&self.hash) else {
-                return false;
-            };
-            return hash_password(pw, &salt, self.spin.max(1)) == want;
-        }
-        match self.legacy {
-            Some(h) => legacy_hash(pw) == h,
-            None => true,
-        }
+        if !self.security_descriptor.is_empty() && self.hash.is_empty() && self.legacy.is_none() { return false; }
+        verify_attributes(pw, &self.algorithm, &self.hash, &self.salt, self.spin, self.legacy)
     }
 
     pub fn contains(&self, r: u32, c: u32) -> bool {
@@ -566,13 +548,16 @@ impl ProtectedRange {
             crate::model::xml_escape(&self.title),
             self.sqref_string()
         );
-        if self.algorithm.eq_ignore_ascii_case("SHA-512") && !self.hash.is_empty() {
+        if !self.algorithm.is_empty() || !self.hash.is_empty() || !self.salt.is_empty() {
             attrs.push_str(&format!(
-                " algorithmName=\"SHA-512\" hashValue=\"{}\" saltValue=\"{}\" spinCount=\"{}\"",
-                self.hash, self.salt, self.spin.max(1)
+                " algorithmName=\"{}\" hashValue=\"{}\" saltValue=\"{}\" spinCount=\"{}\"",
+                crate::model::xml_escape(&self.algorithm), crate::model::xml_escape(&self.hash), crate::model::xml_escape(&self.salt), self.spin
             ));
         } else if let Some(h) = self.legacy {
             attrs.push_str(&format!(" password=\"{:04X}\"", h));
+        }
+        if !self.security_descriptor.is_empty() {
+            attrs.push_str(&format!(r#" securityDescriptor="{}""#,crate::model::xml_escape(&self.security_descriptor)));
         }
         format!("<protectedRange{attrs}/>")
     }
@@ -606,6 +591,7 @@ pub fn parse_protected_range_tag(tag: &str) -> Option<ProtectedRange> {
     let legacy = attr("password").and_then(|v| u16::from_str_radix(v.trim(), 16).ok());
     Some(ProtectedRange {
         title,
+        security_descriptor: attr("securityDescriptor").unwrap_or_default(),
         sqref,
         algorithm,
         hash,
@@ -649,7 +635,7 @@ mod tests {
     #[test]
     fn permission_flags_round_trip() {
         // Excel 实测：允许的项写 "0"，禁止的项整条不写
-        let tag = "<sheetProtection algorithmName=\"SHA-512\" hashValue=\"h\" saltValue=\"s\" spinCount=\"100000\" sheet=\"1\" objects=\"0\" scenarios=\"1\" selectLockedCells=\"1\" formatCells=\"0\" insertRows=\"0\" deleteRows=\"0\" sort=\"0\" autoFilter=\"0\"/>";
+        let tag = "<sheetProtection algorithmName=\"{}\" hashValue=\"h\" saltValue=\"s\" spinCount=\"100000\" sheet=\"1\" objects=\"0\" scenarios=\"1\" selectLockedCells=\"1\" formatCells=\"0\" insertRows=\"0\" deleteRows=\"0\" sort=\"0\" autoFilter=\"0\"/>";
         let p = parse_tag(tag).expect("应解析出保护");
         assert!(!p.perms.select_locked, "selectLockedCells=1 表示禁止选择锁定格");
         assert!(p.perms.select_unlocked, "缺省允许选择未锁定格");

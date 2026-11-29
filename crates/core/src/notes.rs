@@ -1141,6 +1141,7 @@ pub fn parse_xls_notes_stream(stream: &[u8]) -> HashMap<String, Vec<Note>> {
     }
 
     let mut cur_sheet: Option<usize> = None;
+    let mut stream_depth=0u32;
     let mut next_bound = 0usize;
     let mut obj_texts: HashMap<u16, String> = HashMap::new();
     let mut raw_notes: Vec<(u32, u32, u16, String, String)> = Vec::new(); // (r, c, id_obj, author, inline_text)
@@ -1191,6 +1192,7 @@ pub fn parse_xls_notes_stream(stream: &[u8]) -> HashMap<String, Vec<Note>> {
                 flush_sheet(prev_si, &bounds, &mut obj_texts, &mut raw_notes, &mut out);
             }
             cur_sheet = Some(next_bound);
+            stream_depth=0;
             last_comment_obj = None;
             next_bound += 1;
         }
@@ -1205,6 +1207,9 @@ pub fn parse_xls_notes_stream(stream: &[u8]) -> HashMap<String, Vec<Note>> {
                 }
             }
             match typ {
+                0x0809 => stream_depth+=1,
+                EOF_REC if stream_depth>1 => stream_depth-=1,
+                _ if stream_depth>1 => {}
                 OBJ if body.len() >= 8 => {
                     let ft = u16le(body, 0).unwrap_or(0);
                     let ot = u16le(body, 4).unwrap_or(0);

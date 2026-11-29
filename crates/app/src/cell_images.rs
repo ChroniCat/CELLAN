@@ -1,0 +1,524 @@
+use crate::{ImgCache, ImgTexState, SheetApp};
+use anyhow::{Result, ensure};
+use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
+use sheetcore::cell_images::{CellImage, ImageSpec};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{Arc, mpsc},
+};
+
+const LIMIT: usize = 32 * 1024 * 1024;
+
+#[derive(Default)]
+pub(super) struct ImageLinks {
+    allowed: HashSet<u64>,
+    pending: HashMap<(u64, String), mpsc::Receiver<Result<CellImage, String>>>,
+    ready: HashMap<(u64, String), Result<CellImage, String>>,
+    order: VecDeque<(u64, String)>,
+    bytes: usize,
+}
+impl ImageLinks {
+    pub(super) fn forget(&mut self, uid: u64) {
+        self.allowed.remove(&uid);
+        self.pending.retain(|(doc, _), _| *doc != uid);
+        self.ready.retain(|(doc, _), _| *doc != uid);
+        self.order.retain(|(doc, _)| *doc != uid);
+        self.bytes = self
+            .ready
+            .values()
+            .filter_map(|v| v.as_ref().ok())
+            .map(|v| v.data.len())
+            .sum();
+    }
+
+    fn request(
+        &mut self,
+        uid: u64,
+        source: &str,
+        ctx: &egui::Context,
+    ) -> Result<Option<CellImage>, &'static str> {
+        if !self.allowed.contains(&uid) {
+            return Err("#BLOCKED!");
+        }
+        let key = (uid, source.to_owned());
+        if let Some(asset) = self.ready.get(&key) {
+            return asset.as_ref().cloned().map(Some).map_err(|_| "#CONNECT!");
+        }
+        if let Some(rx) = self.pending.get(&key) {
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("图片加载中断".into())),
+            };
+            if let Some(result) = result {
+                self.pending.remove(&key);
+                let img = result.as_ref().cloned().map(Some).map_err(|_| "#CONNECT!");
+                self.bytes += result.as_ref().map_or(0, |a| a.data.len());
+                self.order.push_back(key.clone());
+                self.ready.insert(key, result);
+                while self.bytes > 128 * 1024 * 1024 || self.order.len() > 256 {
+                    let Some(old) = self.order.pop_front() else {
+                        break;
+                    };
+                    if let Some(Ok(a)) = self.ready.remove(&old) {
+                        self.bytes -= a.data.len();
+                    }
+                }
+                return img;
+            }
+        } else if self.pending.len() < 4 {
+            let (send, recv) = mpsc::channel();
+            self.pending.insert(key.clone(), recv);
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let image = download_image(&key.1)
+                    .and_then(|data| make_asset(data, String::new()))
+                    .map_err(|e| e.to_string());
+                let _ = send.send(image);
+                ctx.request_repaint();
+            });
+        }
+        Ok(None)
+    }
+}
+
+fn make_asset(data: Vec<u8>, alt: String) -> Result<CellImage> {
+    ensure!(data.len() <= LIMIT, "图片大于 32 MiB");
+    let reader = image::ImageReader::new(std::io::Cursor::new(&data)).with_guessed_format()?;
+    let ext = match reader.format() {
+        Some(image::ImageFormat::Jpeg) => "jpeg",
+        Some(image::ImageFormat::Png) => "png",
+        Some(image::ImageFormat::Gif) => "gif",
+        Some(image::ImageFormat::Bmp) => "bmp",
+        Some(image::ImageFormat::Tiff) => "tiff",
+        Some(image::ImageFormat::Ico) => "ico",
+        Some(image::ImageFormat::WebP) => "webp",
+        _ => anyhow::bail!("不支持的图像格式"),
+    };
+    let (width, height) = reader.into_dimensions()?;
+    ensure!(
+        width > 0 && height > 0 && u64::from(width) * u64::from(height) <= 64 * 1024 * 1024,
+        "图片像素数过大"
+    );
+    Ok(CellImage {
+        data: Arc::new(data),
+        ext: ext.into(),
+        width,
+        height,
+        alt,
+    })
+}
+
+impl SheetApp {
+    pub(super) fn choose_cell_image(&mut self) {
+        if !self.write_preflight(&[self.sel], "插入单元格图片")
+            || !self.object_edit_allowed("插入单元格图片")
+        {
+            return;
+        }
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(
+                "图片",
+                &[
+                    "png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "ico", "webp",
+                ],
+            )
+            .pick_file()
+        {
+            let result = (|| -> Result<()> {
+                ensure!(
+                    std::fs::metadata(&path)?.len() <= LIMIT as u64,
+                    "图片大于 32 MiB"
+                );
+                self.insert_cell_image(make_asset(
+                    std::fs::read(&path)?,
+                    path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                )?)
+            })();
+            if let Err(e) = result {
+                self.status = e.to_string();
+            }
+        }
+    }
+    pub(super) fn insert_cell_image(&mut self, asset: CellImage) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        ensure!(
+            self.object_edit_allowed("插入单元格图片")
+                && self.write_preflight(&[self.sel], "插入单元格图片"),
+            "{}",
+            self.status
+        );
+        let mut hash = Sha256::new();
+        hash.update(asset.data.as_slice());
+        hash.update(asset.alt.as_bytes());
+        let id = format!("ID_{}", hex::encode_upper(&hash.finalize()[..16]));
+        let formula = format!("_xlfn.DISPIMG(\"{id}\",1)");
+        let existed = self.wb.cell_images.contains_key(&id);
+        let cell = sheetcore::model::Cell {
+            formula: Some(formula.into()),
+            value: sheetcore::model::Value::Text(asset.alt.clone().into()),
+        };
+        self.wb.cell_images.insert(id.clone(), asset);
+        let batch = sheetcore::tx::CellBatchIntent {
+            sheet: self.sheet_idx,
+            writes: vec![sheetcore::tx::CellWrite::cell(self.sel.0, self.sel.1, cell)],
+        };
+        if let Err(e) = self.execute_cell_batch_tx(
+            batch,
+            Some("插入单元格图片".into()),
+            (self.sheet_idx, self.sel.0, self.sel.1),
+        ) {
+            if !existed {
+                self.wb.cell_images.remove(&id);
+            }
+            anyhow::bail!("{e:?}");
+        }
+        self.status = if self.net.is_some() {
+            "已插入单元格图片。图片随工作簿保存，请协作成员打开新保存的文件查看".into()
+        } else {
+            "已插入单元格图片".into()
+        };
+        Ok(())
+    }
+    pub(super) fn enable_image_links(&mut self) {
+        self.image_links.allowed.insert(self.doc_uid);
+        self.image_links
+            .ready
+            .retain(|(doc, _), res| *doc != self.doc_uid || res.is_ok());
+        self.image_links
+            .order
+            .retain(|k| self.image_links.ready.contains_key(k));
+        self.status = "已允许此工作簿从 HTTPS 来源加载 IMAGE 图片".into();
+    }
+    pub(super) fn paint_cell_image(
+        &mut self,
+        spec: ImageSpec,
+        rect: Rect,
+        painter: &egui::Painter,
+        ctx: &egui::Context,
+        bg: Color32,
+        dump: bool,
+    ) {
+        let asset = if spec.remote {
+            match self.image_links.request(self.doc_uid, &spec.source, ctx) {
+                Ok(img) => img,
+                Err(status) => {
+                    let clip = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+                    clip.rect_filled(rect.shrink(1.), 0., bg);
+                    clip.text(
+                        rect.left_center() + Vec2::new(2., 0.),
+                        egui::Align2::LEFT_CENTER,
+                        status,
+                        egui::FontId::proportional(13. * self.zoom),
+                        Color32::from_rgb(145, 56, 43),
+                    );
+                    return;
+                }
+            }
+        } else {
+            self.wb.cell_images.get(&spec.source).cloned()
+        };
+        let Some(asset) = asset else {
+            return;
+        };
+        let size = Vec2::new(asset.width as f32, asset.height as f32);
+        let fit = rect.shrink(1.0);
+        if !fit.is_positive() {
+            return;
+        }
+        let draw_size = match spec.size {
+            1 => fit.size(),
+            2 => size * self.zoom,
+            3 => {
+                let w = spec
+                    .width
+                    .unwrap_or_else(|| spec.height.unwrap_or(size.y) * size.x / size.y);
+                let h = spec.height.unwrap_or(w * size.y / size.x);
+                Vec2::new(w, h) * self.zoom
+            }
+            _ => size * (fit.width() / size.x).min(fit.height() / size.y),
+        };
+        let target = if spec.size < 2 {
+            Rect::from_center_size(fit.center(), draw_size)
+        } else {
+            Rect::from_min_size(fit.min, draw_size)
+        };
+        let dim = ImgCache::bucket_dim(draw_size.x.max(draw_size.y) * ctx.pixels_per_point());
+        let key = format!(
+            "cellimage/{}/{}/{}@{dim}",
+            self.doc_uid,
+            spec.source,
+            Arc::as_ptr(&asset.data) as usize
+        );
+        if let ImgTexState::Ready(tex) = self.mem_texture_state(&key, &asset.data, dim, dump, ctx) {
+            painter.rect_filled(fit, 0., bg);
+            painter.image(
+                tex.id(),
+                target,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
+                Color32::WHITE,
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+fn download_image(url: &str) -> Result<Vec<u8>> {
+    use std::{
+        ffi::c_void,
+        ptr::{null, null_mut},
+    };
+    use windows_sys::Win32::Networking::WinHttp::*;
+    let url = url
+        .get(..8)
+        .filter(|s| s.eq_ignore_ascii_case("https://"))
+        .and_then(|_| url.get(8..))
+        .context("图片仅支持 HTTPS")?;
+    use anyhow::Context;
+    let (host, path) = url.split_once('/').map_or((url, ""), |(h, p)| (h, p));
+    ensure!(
+        !host.is_empty()
+            && !host.contains(['@', '#', '?', '\\'])
+            && !url.chars().any(char::is_control),
+        "无效的 HTTPS 图片地址"
+    );
+    let (host, port) = if let Some((h, p)) = host.rsplit_once(':') {
+        if !h.contains(':') {
+            (h, p.parse::<u16>()?)
+        } else {
+            (host, 443)
+        }
+    } else {
+        (host, 443)
+    };
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    struct Handle(*mut c_void);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe {
+                WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+    let handle = |h: *mut c_void| -> Result<Handle> {
+        ensure!(
+            !h.is_null(),
+            "HTTPS 连接失败：{}",
+            std::io::Error::last_os_error()
+        );
+        Ok(Handle(h))
+    };
+    unsafe {
+        let session = handle(WinHttpOpen(
+            wide("CELLAN").as_ptr(),
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            null(),
+            null(),
+            0,
+        ))?;
+        WinHttpSetTimeouts(session.0, 5000, 8000, 10000, 20000);
+        let conn = handle(WinHttpConnect(
+            session.0,
+            wide(host.trim_matches(['[', ']'])).as_ptr(),
+            port,
+            0,
+        ))?;
+        let path = wide(&format!("/{}", path.split('#').next().unwrap_or_default()));
+        let req = handle(WinHttpOpenRequest(
+            conn.0,
+            wide("GET").as_ptr(),
+            path.as_ptr(),
+            null(),
+            null(),
+            null_mut(),
+            WINHTTP_FLAG_SECURE,
+        ))?;
+        let mut flags =
+            WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+        ensure!(
+            WinHttpSetOption(
+                req.0,
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                (&raw mut flags).cast(),
+                4
+            ) != 0,
+            "无法设置图片访问策略"
+        );
+        ensure!(
+            WinHttpSendRequest(req.0, null(), 0, null(), 0, 0, 0) != 0
+                && WinHttpReceiveResponse(req.0, null_mut()) != 0,
+            "图片连接失败：{}",
+            std::io::Error::last_os_error()
+        );
+        let mut code = 0u32;
+        let mut length = 4;
+        ensure!(
+            WinHttpQueryHeaders(
+                req.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                null(),
+                (&raw mut code).cast(),
+                &mut length,
+                null_mut()
+            ) != 0
+                && code == 200,
+            "图片 HTTP 状态 {code}"
+        );
+        let mut data = Vec::new();
+        let mut buf = [0u8; 16384];
+        loop {
+            let mut count = 0;
+            ensure!(
+                WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut count) != 0,
+                "读取图片失败"
+            );
+            if count == 0 {
+                break;
+            }
+            ensure!(data.len() + count as usize <= LIMIT, "图片大于 32 MiB");
+            data.extend_from_slice(&buf[..count as usize]);
+        }
+        Ok(data)
+    }
+}
+#[cfg(not(windows))]
+fn download_image(_: &str) -> Result<Vec<u8>> {
+    anyhow::bail!("当前平台不支持 HTTPS 图片下载")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wps_image_formats_accept_office_picture_codecs() {
+        let image = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            16,
+            16,
+            image::Rgb([209, 0, 86]),
+        ));
+        for (format, ext) in [
+            (image::ImageFormat::Png, "png"),
+            (image::ImageFormat::Jpeg, "jpeg"),
+            (image::ImageFormat::Gif, "gif"),
+            (image::ImageFormat::Bmp, "bmp"),
+            (image::ImageFormat::Ico, "ico"),
+            (image::ImageFormat::Tiff, "tiff"),
+            (image::ImageFormat::WebP, "webp"),
+        ] {
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut cursor, format).unwrap();
+            let asset = make_asset(cursor.into_inner(), String::new()).unwrap();
+            assert_eq!(
+                (asset.ext.as_str(), asset.width, asset.height),
+                (ext, 16, 16)
+            );
+        }
+    }
+
+    #[test]
+    fn wps_image_link_permission_failure_and_cache_are_document_scoped() {
+        let _env = crate::test_env::TestEnv::new("wps-image-permissions");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let source = "https://example.invalid/product.png";
+        let doc = app.doc_uid;
+        assert_eq!(
+            app.image_links.request(doc, source, &ctx).unwrap_err(),
+            "#BLOCKED!"
+        );
+        assert!(app.image_links.pending.is_empty());
+        app.enable_image_links();
+        let k = (doc, source.to_string());
+        app.image_links
+            .ready
+            .insert(k.clone(), Err("offline".into()));
+        assert_eq!(
+            app.image_links.request(doc, source, &ctx).unwrap_err(),
+            "#CONNECT!"
+        );
+        let asset = CellImage {
+            data: Arc::new(vec![1]),
+            ext: "png".into(),
+            width: 1,
+            height: 1,
+            alt: "sample".into(),
+        };
+        app.image_links.ready.insert(k, Ok(asset.clone()));
+        assert_eq!(
+            app.image_links.request(doc, source, &ctx).unwrap(),
+            Some(asset)
+        );
+        assert_eq!(
+            app.image_links.request(doc + 1, source, &ctx).unwrap_err(),
+            "#BLOCKED!"
+        );
+        app.image_links.forget(doc);
+        assert!(app.image_links.ready.is_empty());
+        assert_eq!(
+            app.image_links.request(doc, source, &ctx).unwrap_err(),
+            "#BLOCKED!"
+        );
+    }
+
+    #[test]
+    fn wps_inserted_photo_undo_and_xlsx_reopen_render_cell_image() {
+        let env = crate::test_env::TestEnv::new("wps-cell-photo");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let img = image::RgbaImage::from_pixel(5, 3, image::Rgba([225, 4, 8, 255]));
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut cursor, image::ImageFormat::Png).unwrap();
+        let bytes = cursor.into_inner();
+        app.insert_cell_image(make_asset(bytes.clone(), "相片".into()).unwrap())
+            .unwrap();
+        assert!(
+            app.wb.sheets[0]
+                .get(0, 0)
+                .unwrap()
+                .formula
+                .as_deref()
+                .unwrap()
+                .contains("DISPIMG")
+        );
+        app.do_undo(false);
+        assert!(app.wb.sheets[0].get(0, 0).is_none());
+        let undone = env.path("撤销后的空白表.xlsx");
+        sheetcore::xlsx::save_atomic(&undone, &app.wb).unwrap();
+        assert!(
+            sheetcore::xlsx::load(&undone)
+                .unwrap()
+                .cell_images
+                .is_empty()
+        );
+        app.do_undo(true);
+        let file = env.path("图片.xlsx");
+        sheetcore::xlsx::save_atomic(&file, &app.wb).unwrap();
+        app.wb = sheetcore::xlsx::load(&file).unwrap();
+        let formula = app.wb.sheets[0].get(0, 0).unwrap().formula.clone().unwrap();
+        let spec = sheetcore::cell_images::resolve(&app.wb, 0, 0, 0, &formula).unwrap();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.debug_painter();
+            app.paint_cell_image(
+                spec.clone(),
+                Rect::from_min_size(Pos2::ZERO, Vec2::new(100., 80.)),
+                &painter,
+                ctx,
+                Color32::WHITE,
+                true,
+            );
+        });
+        assert!(output.shapes.iter().any(
+            |p| matches!(&p.shape,egui::Shape::Mesh(m) if m.texture_id!=egui::TextureId::default())
+        ));
+        let layout = sheetcore::print::paginate(&app.wb.sheets[0], &app.wb.sheets[0].page);
+        let page = sheetcore::print::page_ops(&app.wb, 0, &layout, 0);
+        assert!(
+            page.images
+                .iter()
+                .any(|(_, _, _, _, _, data, _)| data == &bytes)
+        );
+    }
+}

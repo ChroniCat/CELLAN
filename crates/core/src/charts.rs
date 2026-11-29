@@ -833,6 +833,8 @@ pub struct Chart {
     pub subtitle: String,
     /// 原始整块源数据区域（如 `'Sheet1'!$A$1:$D$10`，用于行列互换与快速重选数据源）
     pub source_range: String,
+    /// Native PivotChart source, formatted as [workbook]sheet!PivotTableName.
+    pub pivot_source: String,
     /// 视觉主题与高级样式配置
     pub style: ChartStyleOpts,
     /// 完整 X / 主 Y / 次 Y 坐标轴配置
@@ -874,6 +876,7 @@ impl Default for Chart {
             y_max: None,
             subtitle: String::new(),
             source_range: String::new(),
+            pivot_source: String::new(),
             style: ChartStyleOpts::default(),
             x_axis: AxisConfig {
                 show_major_grid: false,
@@ -1699,6 +1702,8 @@ fn parse_cellan_ext(ch: &mut Chart, xml: &str) {
 
 pub fn parse_chart(xml: &str) -> Option<Chart> {
     let mut kind: Option<ChartKind> = None;
+    let mut pivot_source=String::new();
+    let mut in_pivot_source=false;
     let mut grouping = String::new();
     let mut show_labels = false;
     let mut label_opts = LabelOpts::default();
@@ -1744,6 +1749,7 @@ pub fn parse_chart(xml: &str) -> Option<Chart> {
                 let nm = e.name();
                 let name = local(nm.as_ref()).to_string();
                 match name.as_str() {
+                    "pivotSource" => in_pivot_source=true,
                     "barChart" | "bar3DChart" => {
                         kind.get_or_insert(ChartKind::Column);
                         plot = Some((ChartKind::Column, Vec::new(), series.len()));
@@ -1970,6 +1976,8 @@ pub fn parse_chart(xml: &str) -> Option<Chart> {
                             series.push(s);
                         }
                     }
+                    "name" if in_pivot_source => pivot_source=text.clone(),
+                    "pivotSource" => in_pivot_source=false,
                     "tx" => in_tx = false,
                     "cat" => in_cat = false,
                     "val" | "yVal" => in_val = false,
@@ -2101,6 +2109,7 @@ pub fn parse_chart(xml: &str) -> Option<Chart> {
 
     let mut chart = Chart {
         kind: final_k,
+        pivot_source,
         title,
         series,
         legend,

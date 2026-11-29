@@ -1,0 +1,724 @@
+use crate::SheetApp;
+use anyhow::{Result, ensure};
+use eframe::egui;
+use sheetcore::model::{Sheet, Value, Workbook};
+use sheetcore::wps_data;
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
+
+#[derive(Default)]
+pub(super) struct ToolsDialog {
+    document: u64,
+    action: String,
+    sheets: Vec<u64>,
+    files: Vec<PathBuf>,
+    folder: Option<PathBuf>,
+    left: u64,
+    right: u64,
+    key: u32,
+    other_key: u32,
+    split_files: bool,
+    prefix: String,
+    management: u8,
+    error: String,
+}
+
+impl SheetApp {
+    pub(super) fn open_data_tool(&mut self, action: &str) {
+        if !self.finish_pending_edit() {
+            return;
+        }
+        if matches!(action, "IdBirthday" | "IdSex" | "IdCheck") {
+            let label = match action {
+                "IdBirthday" => "出生日期",
+                "IdSex" => "性别",
+                _ => "校验结果",
+            };
+            let mut report = Sheet::new(&format!("身份证{label}"));
+            report.set(0, 0, wps_data::text_cell("来源单元格"));
+            report.set(0, 1, wps_data::text_cell(label));
+            let rects = self.sel_rects();
+            let source = self.wb.sheet(self.sheet_idx);
+            let mut entries: Vec<_> = source
+                .iter()
+                .filter(|(p, _)| {
+                    !source.hidden_rows.contains(&p.row) && rects.iter().any(|&(r, c, rr, cc)| {
+                        r <= p.row && p.row <= rr && c <= p.col && p.col <= cc
+                    })
+                })
+                .collect();
+            if entries.len() >= 1_048_576 {
+                self.status = "结果超过单张工作表的行数，请缩小选区".into();
+                return;
+            }
+            entries.sort_by_key(|(p, _)| *p);
+            for (i, (p, cell)) in entries.iter().enumerate() {
+                let checked = match &cell.value {
+                    Value::Text(id) => wps_data::resident_id(id),
+                    _ => Err(anyhow::anyhow!("身份证号须以文本保存")),
+                };
+                let value = match (action, checked) {
+                    ("IdBirthday", Ok((day, _))) => day,
+                    ("IdSex", Ok((_, sex))) => sex.into(),
+                    (_, Ok(_)) => "有效".into(),
+                    (_, Err(e)) => e.to_string(),
+                };
+                report.set(
+                    i as u32 + 1,
+                    0,
+                    wps_data::text_cell(format!(
+                        "{}!{}",
+                        source.name,
+                        sheetcore::model::cell_name(p.row, p.col)
+                    )),
+                );
+                report.set(i as u32 + 1, 1, wps_data::text_cell(value));
+            }
+            if entries.is_empty() {
+                self.status = "请先选中身份证号".into();
+                return;
+            }
+            if let Err(e) = self.add_tool_sheets(vec![report], &format!("已生成身份证{label}"))
+            {
+                self.status = e.to_string();
+            }
+            return;
+        }
+        if matches!(action, "RmbText" | "MaskPhone" | "MaskCard") {
+            match self.transform_chinese_cells(action) {
+                Ok(n) => self.status = format!("已处理 {n} 个单元格"),
+                Err(e) => self.status = e.to_string(),
+            }
+            return;
+        }
+        if action == "SheetDirectory" {
+            let page = wps_data::directory(&self.wb.sheets);
+            if let Err(e) = self.add_tool_sheets(vec![page], "生成目录") {
+                self.status = e.to_string();
+            }
+            return;
+        }
+        let visible: Vec<_> = self
+            .wb
+            .sheets
+            .iter()
+            .filter(|s| !s.hidden)
+            .map(|s| s.identity)
+            .collect();
+        let left = self.wb.sheets[self.sheet_idx].identity;
+        self.wps_data_dialog = Some(ToolsDialog {
+            document: self.doc_uid,
+            action: action.into(),
+            left,
+            right: visible
+                .iter()
+                .copied()
+                .find(|&id| id != left)
+                .unwrap_or(left),
+            sheets: visible,
+            key: self.sel.1,
+            other_key: self.sel.1,
+            ..Default::default()
+        });
+    }
+
+    fn transform_chinese_cells(&mut self, action: &str) -> Result<usize> {
+        use sheetcore::tx::{CellBatchIntent, CellWrite};
+        let sheet = self.wb.sheet(self.sheet_idx);
+        let rects = self.sel_rects();
+        let mut writes = Vec::new();
+        for (p, cell) in sheet.iter() {
+            if sheet.hidden_rows.contains(&p.row) || !rects
+                .iter()
+                .any(|&(r, c, rr, cc)| r <= p.row && p.row <= rr && c <= p.col && p.col <= cc)
+            {
+                continue;
+            }
+            let raw = cell.value.display();
+            let result = match action {
+                "RmbText" => match cell.value {
+                    Value::Number(n) if n.is_finite() => {
+                        Some(sheetcore::dbnum::format_rmb_upper(n))
+                    }
+                    _ => None,
+                },
+                "MaskPhone" => wps_data::mask(&raw, true),
+                "MaskCard" => {
+                    if matches!(cell.value, Value::Text(_)) {
+                        wps_data::mask(&raw, false)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(result) = result {
+                writes.push(CellWrite::cell(p.row, p.col, wps_data::text_cell(result)));
+            }
+        }
+        let keys: Vec<_> = writes.iter().map(|w| (w.row, w.col)).collect();
+        ensure!(
+            !keys.is_empty(),
+            "选区内没有符合条件的值；银行卡号须以文本保存以保留完整精度"
+        );
+        ensure!(
+            self.write_preflight(&keys, "中文数据处理"),
+            "{}",
+            self.status
+        );
+        let count = writes.len();
+        self.execute_cell_batch_tx_opts(
+            CellBatchIntent {
+                sheet: self.sheet_idx,
+                writes,
+            },
+            Some("中文数据处理".into()),
+            (self.sheet_idx, self.sel.0, self.sel.1),
+            false,
+            true,
+        )
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        Ok(count)
+    }
+
+    fn add_tool_sheets(&mut self, sheets: Vec<Sheet>, label: &str) -> Result<()> {
+        ensure!(self.can_change_sheets(), "{}", self.status);
+        let mut taken: HashSet<_> = self
+            .wb
+            .sheets
+            .iter()
+            .map(|s| s.name.to_lowercase())
+            .collect();
+        for mut sheet in sheets {
+            sheet.name = wps_data::unique_sheet_name(&sheet.name, &mut taken);
+            let last = self.wb.sheets.len();
+            self.execute_local_tx(
+                sheetcore::tx::TxIntent::from_sheet_tab(sheetcore::tx::SheetTabIntent::Insert {
+                    index: last,
+                    sheet,
+                }),
+                Some(label.into()),
+                (self.sheet_idx, self.sel.0, self.sel.1),
+            )
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        }
+        self.status = label.into();
+        Ok(())
+    }
+
+    fn run_data_dialog(&mut self, d: &ToolsDialog) -> Result<()> {
+        ensure!(d.document == self.doc_uid, "操作所属工作簿已切换");
+        ensure!(self.finish_pending_edit(), "{}", self.status);
+        let sheet_index = |id| {
+            self.wb
+                .sheets
+                .iter()
+                .position(|s| s.identity == id && !s.hidden)
+                .ok_or_else(|| anyhow::anyhow!("所选工作表已被删除或隐藏"))
+        };
+        match d.action.as_str() {
+            "MergeTables" => {
+                ensure!(self.can_change_sheets(), "{}", self.status);
+                let mut extra = vec![];
+                for path in &d.files {
+                    extra.push((path.display().to_string(), sheetcore::xlsx::load(path)?));
+                }
+                let title = self.tab_title(self.active_tab);
+                let mut assets = self.wb.cell_images.clone();
+                let mut inputs = Vec::new();
+                for (si, sheet) in self.wb.sheets.iter().enumerate() {
+                    if d.sheets.contains(&sheet.identity) && !sheet.hidden {
+                        inputs.push((
+                            title.as_str(),
+                            wps_data::image_value_sheet(&self.wb, si, &mut assets),
+                            &self.wb.styles,
+                            self.wb.date_system,
+                        ));
+                    }
+                }
+                for (label, book) in &extra {
+                    let filename = Path::new(label)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(label);
+                    for (si, _) in book.sheets.iter().enumerate().filter(|(_, s)| !s.hidden) {
+                        inputs.push((
+                            filename,
+                            wps_data::image_value_sheet(book, si, &mut assets),
+                            &book.styles,
+                            book.date_system,
+                        ));
+                    }
+                }
+                let sources = inputs
+                    .iter()
+                    .map(|(title, sh, styles, epoch)| (*title, sh.as_ref(), *styles, *epoch))
+                    .collect::<Vec<_>>();
+                let mut styles = self.wb.styles.clone();
+                let sheet = wps_data::merge_tables(&sources, &mut styles, self.wb.date_system)?;
+                self.wb.styles = styles;
+                self.wb.cell_images = assets;
+                self.add_tool_sheets(vec![sheet], "已生成合并总表")
+            }
+            "SplitTable" => {
+                let idx = sheet_index(d.left)?;
+                let mut assets = self.wb.cell_images.clone();
+                let sh = wps_data::image_value_sheet(&self.wb, idx, &mut assets);
+                let mut styles = self.wb.styles.clone();
+                let mut names = HashSet::new();
+                let sheets =
+                    wps_data::split_table(&sh, d.key, &self.wb.styles, &mut styles, &mut names)?;
+                if d.split_files {
+                    let folder = d
+                        .folder
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("请选择输出目录"))?;
+                    let count = sheets.len();
+                    let loc = export_sheets(folder, sheets, &styles, self.wb.date_system, &assets)?;
+                    self.status = format!("已导出 {count} 个文件到 {}", loc.display());
+                    Ok(())
+                } else {
+                    ensure!(self.can_change_sheets(), "{}", self.status);
+                    self.wb.styles = styles;
+                    self.add_tool_sheets(sheets, "已按列拆分工作表")
+                }
+            }
+            "ReconcileTables" => {
+                let (a, b) = (sheet_index(d.left)?, sheet_index(d.right)?);
+                ensure!(a != b, "请选择两张不同的工作表");
+                ensure!(self.can_change_sheets(), "{}", self.status);
+                let mut styles = self.wb.styles.clone();
+                let report = wps_data::reconcile(
+                    &self.wb.sheets[a],
+                    d.key,
+                    &self.wb.sheets[b],
+                    d.other_key,
+                    &mut styles,
+                )?;
+                self.wb.styles = styles;
+                self.add_tool_sheets(vec![report], "已生成对账差异")
+            }
+            "ManageWorksheets" => {
+                ensure!(self.can_change_sheets(), "{}", self.status);
+                ensure!(!d.sheets.is_empty(), "请选择工作表");
+                if d.management == 3 {
+                    for &id in &d.sheets {
+                        let i = self
+                            .wb
+                            .sheets
+                            .iter()
+                            .position(|s| s.identity == id)
+                            .ok_or_else(|| anyhow::anyhow!("工作表已被删除"))?;
+                        ensure!(
+                            self.copy_sheet_to(i, self.wb.sheets.len()),
+                            "{}",
+                            self.status
+                        );
+                    }
+                    self.status = "已批量复制所选工作表".into();
+                    return Ok(());
+                }
+                ensure!(!d.prefix.trim().is_empty(), "请填写名称");
+                let ids: HashSet<_> = d.sheets.iter().copied().collect();
+                let mut used: HashSet<_> = self
+                    .wb
+                    .sheets
+                    .iter()
+                    .map(|s| s.name.to_lowercase())
+                    .collect();
+                let mut plan = vec![];
+                for (i, sh) in self
+                    .wb
+                    .sheets
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| ids.contains(&s.identity))
+                {
+                    let proposed = match d.management {
+                        1 => format!("{}{}", sh.name, d.prefix),
+                        2 => format!("{}{:02}", d.prefix, plan.len() + 1),
+                        _ => format!("{}{}", d.prefix, sh.name),
+                    };
+                    let new = wps_data::unique_sheet_name(&proposed, &mut used);
+                    plan.push((i, new));
+                }
+                for (index, name) in plan {
+                    self.execute_local_tx(
+                        sheetcore::tx::TxIntent::from_sheet_tab(
+                            sheetcore::tx::SheetTabIntent::Rename { index, name },
+                        ),
+                        Some("批量重命名".into()),
+                        (self.sheet_idx, self.sel.0, self.sel.1),
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                }
+                self.status = "已批量重命名工作表".into();
+                Ok(())
+            }
+            _ => anyhow::bail!("未知工作表工具"),
+        }
+    }
+
+    pub(super) fn show_wps_data_tools(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.wps_data_dialog.take() else {
+            return;
+        };
+        if d.document != self.doc_uid {
+            return;
+        }
+        let title = match d.action.as_str() {
+            "MergeTables" => "合并多表",
+            "SplitTable" => "按列拆分",
+            "ReconcileTables" => "两表对账",
+            _ => "批量工作表管理",
+        };
+        let visible: Vec<_> = self
+            .wb
+            .sheets
+            .iter()
+            .filter(|s| !s.hidden)
+            .map(|s| (s.identity, s.name.as_str()))
+            .collect();
+        let mut open = true;
+        let mut apply = false;
+        crate::ui_kit::window(ctx, title, 440.)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                if matches!(d.action.as_str(), "MergeTables" | "ManageWorksheets") {
+                    egui::ScrollArea::vertical()
+                        .max_height(170.)
+                        .show(ui, |ui| {
+                            for &(id, name) in &visible {
+                                let mut on = d.sheets.contains(&id);
+                                if ui.checkbox(&mut on, name).changed() {
+                                    if on {
+                                        d.sheets.push(id)
+                                    } else {
+                                        d.sheets.retain(|&old| old != id)
+                                    }
+                                }
+                            }
+                        });
+                }
+                if d.action == "MergeTables" {
+                    ui.label("按首行字段名合并数据值，附来源工作簿和表名。");
+                    if ui.button("添加其他工作簿…").clicked() {
+                        if let Some(paths) = rfd::FileDialog::new()
+                            .add_filter("Excel", &["xlsx", "xlsm", "xls"])
+                            .pick_files()
+                        {
+                            for p in paths {
+                                if !d.files.contains(&p) {
+                                    d.files.push(p);
+                                }
+                            }
+                        }
+                    }
+                    let mut remove = None;
+                    for (i, p) in d.files.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(p.file_name().unwrap_or_default().to_string_lossy());
+                            if ui.small_button("移除").clicked() {
+                                remove = Some(i)
+                            }
+                        });
+                    }
+                    if let Some(i) = remove {
+                        d.files.remove(i);
+                    }
+                } else if d.action == "ManageWorksheets" {
+                    ui.horizontal(|ui| {
+                        for (i, name) in ["加前缀", "加后缀", "编号命名", "复制工作表"]
+                            .iter()
+                            .enumerate()
+                        {
+                            ui.radio_value(&mut d.management, i as u8, *name);
+                        }
+                    });
+                    if d.management != 3 {
+                        ui.label("名称");
+                        ui.text_edit_singleline(&mut d.prefix);
+                    }
+                } else {
+                    let mut select =
+                        |ui: &mut egui::Ui, label: &str, id: &mut u64, col: &mut u32| {
+                            let current = visible.iter().find(|(i, _)| i == id).map_or("", |v| v.1);
+                            egui::ComboBox::from_label(label)
+                                .selected_text(current)
+                                .show_ui(ui, |ui| {
+                                    for &(i, n) in &visible {
+                                        ui.selectable_value(id, i, n);
+                                    }
+                                });
+                            if let Some(sh) = self.wb.sheets.iter().find(|s| s.identity == *id) {
+                                if let Some((row, first, _, last)) = sh.used_bounds() {
+                                    *col = (*col).clamp(first, last);
+                                    let caption = |c| {
+                                        format!(
+                                            "{} · {}",
+                                            sheetcore::model::col_label(c),
+                                            sh.value(row, c).display()
+                                        )
+                                    };
+                                    egui::ComboBox::from_label(format!("{label}列"))
+                                        .selected_text(caption(*col))
+                                        .show_ui(ui, |ui| {
+                                            for c in first..=last {
+                                                ui.selectable_value(col, c, caption(c));
+                                            }
+                                        });
+                                }
+                            }
+                        };
+                    select(
+                        ui,
+                        if d.action == "SplitTable" {
+                            "源表"
+                        } else {
+                            "左表"
+                        },
+                        &mut d.left,
+                        &mut d.key,
+                    );
+                    if d.action == "ReconcileTables" {
+                        select(ui, "右表", &mut d.right, &mut d.other_key);
+                    } else {
+                        ui.radio_value(&mut d.split_files, false, "拆分到本工作簿的多个工作表");
+                        ui.radio_value(&mut d.split_files, true, "拆分成多个 XLSX 文件");
+                        if d.split_files && ui.button("选择输出目录…").clicked() {
+                            d.folder = rfd::FileDialog::new().pick_folder();
+                        }
+                        if let Some(p) = &d.folder {
+                            ui.label(p.display().to_string());
+                        }
+                    }
+                }
+                if !d.error.is_empty() {
+                    ui.colored_label(ui.visuals().error_fg_color, &d.error);
+                }
+                apply = ui.button("执行").clicked();
+            });
+        if apply {
+            match self.run_data_dialog(&d) {
+                Ok(()) => return,
+                Err(e) => d.error = e.to_string(),
+            }
+        }
+        if open {
+            self.wps_data_dialog = Some(d);
+        }
+    }
+}
+
+/// All files are written into a fresh directory, so existing customer files are never replaced.
+fn export_sheets(
+    folder: &Path,
+    sheets: Vec<Sheet>,
+    styles: &sheetcore::style::StyleTable,
+    date: sheetcore::model::DateSystem,
+    assets: &sheetcore::cell_images::Assets,
+) -> Result<PathBuf> {
+    let mut suffix = 0;
+    let path = loop {
+        let candidate = folder.join(if suffix == 0 {
+            "拆分结果".into()
+        } else {
+            format!("拆分结果 ({suffix})")
+        });
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => break candidate,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => suffix += 1,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let mut written = Vec::new();
+    let result = (|| -> Result<()> {
+        for (i, sh) in sheets.into_iter().enumerate() {
+            let safe: String = sh
+                .name
+                .chars()
+                .map(|c| {
+                    if r#"<>:"/\|?*"#.contains(c) || c.is_control() {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let file = path.join(format!(
+                "{:03}-{}.xlsx",
+                i + 1,
+                safe.trim_end_matches([' ', '.'])
+            ));
+            let mut book = Workbook::new_blank();
+            book.cell_images = assets.clone();
+            book.styles = styles.clone();
+            book.date_system = date;
+            book.sheets = vec![sh];
+            sheetcore::xlsx::save_atomic(&file, &book)?;
+            written.push(file);
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        for p in written {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = std::fs::remove_dir(&path);
+        return Err(error);
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wps_entry_points_merge_split_export_reconcile_and_transform_restore_source() {
+        let env = crate::test_env::TestEnv::new("wps-chinese-tools");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets[0].name = "月初".into();
+        let mut sh = Sheet::new("月末");
+        for (row, id, dept, amount) in [
+            (0, "编号", "部门", "金额"),
+            (1, "001", "市场", "25"),
+            (2, "002", "研发", "12"),
+        ] {
+            for (col, text) in [id, dept, amount].iter().enumerate() {
+                app.wb.sheets[0].set(row, col as u32, wps_data::text_cell(*text));
+                sh.set(row, col as u32, wps_data::text_cell(*text));
+            }
+        }
+        sh.set(2, 2, wps_data::text_cell("13"));
+        app.wb.sheets.push(sh);
+        app.ribbon_action("ReconcileTables", &ctx);
+        let mut dlg = app.wps_data_dialog.take().unwrap();
+        dlg.key = 0;
+        dlg.other_key = 0;
+        app.run_data_dialog(&dlg).unwrap();
+        assert_eq!(app.wb.sheets.last().unwrap().value(1, 2).display(), "金额");
+        app.do_undo(false);
+        assert_eq!(app.wb.sheets.len(), 2);
+        app.wb.sheets[0].set(0, 3, wps_data::text_cell("照片"));
+        app.wb.sheets[0].set(
+            1,
+            3,
+            sheetcore::Cell {
+                value: Value::Text("采购照片".into()),
+                formula: Some("_xlfn.DISPIMG(A2,1)".into()),
+            },
+        );
+        let photo = sheetcore::cell_images::CellImage {
+            data: std::sync::Arc::new(vec![1, 2, 3, 4]),
+            alt: "采购照片".into(),
+            ext: "png".into(),
+            width: 2,
+            height: 2,
+        };
+        app.wb.cell_images.insert("001".into(), photo.clone());
+        app.ribbon_action("MergeTables", &ctx);
+        let mut dlg = app.wps_data_dialog.take().unwrap();
+        let mut external = Workbook::new_blank();
+        external.sheets[0].name = "外部采购".into();
+        external.sheets[0].set(0, 0, wps_data::text_cell("金额"));
+        external.sheets[0].set(1, 0, wps_data::text_cell("295"));
+        let extra = env.path("外部.xlsx");
+        sheetcore::xlsx::save_atomic(&extra, &external).unwrap();
+        dlg.files.push(extra);
+        app.run_data_dialog(&dlg).unwrap();
+        assert_eq!(app.wb.sheets.last().unwrap().value(4, 1).display(), "月末");
+        assert_eq!(
+            app.wb.sheets.last().unwrap().value(5, 0).display(),
+            "外部.xlsx"
+        );
+        assert_eq!(
+            app.wb
+                .sheets
+                .last()
+                .unwrap()
+                .get(1, 5)
+                .unwrap()
+                .formula
+                .as_deref(),
+            Some("_xlfn.DISPIMG(\"001\",1)")
+        );
+        app.switch_sheet_view(0);
+        app.ribbon_action("SplitTable", &ctx);
+        let mut dlg = app.wps_data_dialog.take().unwrap();
+        dlg.key = 1;
+        dlg.split_files = true;
+        dlg.folder = Some(env.root().to_owned());
+        app.run_data_dialog(&dlg).unwrap();
+        let files: Vec<_> = std::fs::read_dir(env.path("拆分结果"))
+            .unwrap()
+            .collect::<std::io::Result<_>>()
+            .unwrap();
+        assert_eq!(files.len(), 2);
+        for f in files {
+            let wb = sheetcore::xlsx::load(&f.path()).unwrap();
+            assert_eq!(wb.sheets[0].value(0, 1).display(), "部门");
+            if wb.sheets[0].name == "市场" {
+                assert_eq!(wb.cell_images.get("001"), Some(&photo));
+                assert_eq!(
+                    sheetcore::cell_images::resolve(
+                        &wb,
+                        0,
+                        1,
+                        3,
+                        wb.sheets[0].get(1, 3).unwrap().formula.as_deref().unwrap()
+                    )
+                    .unwrap()
+                    .source,
+                    "001"
+                );
+            } else {
+                assert!(wb.cell_images.is_empty());
+            }
+        }
+        app.ribbon_action("ManageWorksheets", &ctx);
+        let mut manage = app.wps_data_dialog.take().unwrap();
+        manage.sheets = vec![app.wb.sheets[0].identity, app.wb.sheets[1].identity];
+        manage.prefix = "台账".into();
+        manage.management = 2;
+        app.run_data_dialog(&manage).unwrap();
+        assert_eq!(
+            (&*app.wb.sheets[0].name, &*app.wb.sheets[1].name),
+            ("台账01", "台账02")
+        );
+        manage.management = 3;
+        app.run_data_dialog(&manage).unwrap();
+        assert_eq!(app.wb.sheets.len(), 5);
+        assert_eq!(app.wb.sheets[4].value(2, 2).display(), "13");
+        app.switch_sheet_view(0);
+        let original = sheetcore::model::Cell {
+            value: Value::Number(25.71),
+            formula: None,
+        };
+        app.wb.sheets[0].set(3, 0, original.clone());
+        app.wb.sheets[0].set(4, 0, original.clone());
+        app.wb.sheets[0].hidden_rows.insert(4);
+        app.sel = (3, 0);
+        app.sel_end = (4, 0);
+        app.ribbon_action("RmbText", &ctx);
+        assert_eq!(app.wb.sheets[0].value(4, 0), original.value);
+        app.sel_end = app.sel;
+        assert_eq!(
+            app.wb.sheet(0).value(3, 0).display(),
+            sheetcore::dbnum::format_rmb_upper(25.71)
+        );
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).value(3, 0), original.value);
+        app.wb.sheets[0].set(3, 0, wps_data::text_cell("11010519491231002X"));
+        app.ribbon_action("IdBirthday", &ctx);
+        assert_eq!(
+            app.wb.sheets.last().unwrap().value(1, 1).display(),
+            "1949-12-31"
+        );
+        assert_eq!(app.wb.sheets[0].value(3, 0).display(), "11010519491231002X");
+        app.ribbon_action("SheetDirectory", &ctx);
+        assert!(!app.wb.sheets.last().unwrap().hyperlinks.is_empty());
+    }
+}

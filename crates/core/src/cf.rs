@@ -647,6 +647,8 @@ pub enum IconStyle {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct IconMark {
+    /// Block and rule that supplied the visible icon in this sheet.
+    pub rule: (usize, usize),
     pub style: IconStyle,
     pub levels: u8,
     /// 0 = 最低档
@@ -2119,6 +2121,7 @@ impl<'a> RowRules<'a> {
                             }
                             let idx = if *reverse { levels.saturating_sub(1 + idx) } else { idx };
                             out.icon = Some(IconMark {
+                                rule: (bi, ri),
                                 style,
                                 levels,
                                 idx: idx.min(levels.saturating_sub(1)),

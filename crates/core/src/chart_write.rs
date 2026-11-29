@@ -696,6 +696,12 @@ fn chart_xml(ch: &Chart) -> String {
          xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
          <c:chart>",
     );
+    if !ch.pivot_source.is_empty() {
+        let source=ch.pivot_source.strip_prefix("[]").map(|s|format!("[0]{s}"));
+        let source=source.as_deref().unwrap_or(&ch.pivot_source);
+        out.truncate(out.len() - "<c:chart>".len());
+        out.push_str(&format!("<c:pivotSource><c:name>{}</c:name><c:fmtId val=\"0\"/></c:pivotSource><c:chart>",esc(source)));
+    }
     if !ch.title.is_empty() {
         out.push_str(&format!(
             "<c:title><c:tx><c:rich><a:bodyPr/><a:p><a:r><a:t>{}</a:t></a:r></a:p></c:rich></c:tx><c:overlay val=\"0\"/></c:title>",
