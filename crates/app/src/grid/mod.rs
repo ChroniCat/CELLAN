@@ -987,6 +987,7 @@ impl SheetApp {
                 fonts_gen,
                 font_atlas: grid_render_cache::FontAtlasId::current(ctx),
                 tables_fp: grid_render_cache::tables_fingerprint(&sh.tables),
+                pivots_fp: grid_render_cache::pivots_fingerprint(&self.wb.pivots, si),
                 sparklines_len: sh.sparklines.len(),
             }
         };

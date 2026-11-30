@@ -1731,15 +1731,16 @@ impl SheetApp {
             .collect();
 
         // 3. 统一筛选与导出工具栏（动态用户下拉框 + 关键词搜索 + 导出功能）
+        let all_users_label = format_all_users_filter_label(user_counts.len());
         let selected_user_text = if self.rev_filter_who.is_empty() {
-            format!("全部用户 ({})", all_rows.len())
+            all_users_label.clone()
         } else {
             let cnt = user_counts
                 .iter()
                 .find(|(u, _)| u == &self.rev_filter_who)
                 .map(|(_, c)| *c)
                 .unwrap_or(0);
-            format!("{} ({cnt})", self.rev_filter_who)
+            format_user_filter_option(&self.rev_filter_who, cnt)
         };
 
         ui.horizontal_wrapped(|ui| {
@@ -1758,7 +1759,7 @@ impl SheetApp {
                     ui.selectable_value(
                         &mut self.rev_filter_who,
                         String::new(),
-                        format!("全部用户 ({})", all_rows.len()),
+                        all_users_label.clone(),
                     );
                     if !user_counts.is_empty() {
                         ui.separator();
@@ -1766,7 +1767,7 @@ impl SheetApp {
                             ui.selectable_value(
                                 &mut self.rev_filter_who,
                                 uname.clone(),
-                                format!("{uname} ({cnt})"),
+                                format_user_filter_option(uname, *cnt),
                             );
                         }
                     }
@@ -2257,6 +2258,16 @@ pub(crate) fn collect_user_filter_counts(rows: &[UnifiedAuditRow]) -> Vec<(Strin
     let mut list: Vec<(String, usize)> = counts.into_iter().collect();
     list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     list
+}
+
+/// 格式化“全部用户”筛选下拉标签：明确标注实际参与修改的用户人数，避免误把修改条数当成用户数
+pub(crate) fn format_all_users_filter_label(user_count: usize) -> String {
+    format!("全部用户 ({user_count}人)")
+}
+
+/// 格式化单用户筛选下拉选项：明确标注该用户的修改记录条数
+pub(crate) fn format_user_filter_option(user_name: &str, record_count: usize) -> String {
+    format!("{user_name} ({record_count}条)")
 }
 
 fn csv_escape_field(s: &str) -> String {
@@ -3218,13 +3229,21 @@ mod tests {
         let rows_after = app.build_unified_audit_rows();
         assert_eq!(rows_after.len(), 9, "保存后待保存项应无缝转为已签名项且绝不重复");
         assert!(rows_after.iter().all(|r| !r.pending));
+        let counts_after = collect_user_filter_counts(&rows_after);
         assert_eq!(
-            collect_user_filter_counts(&rows_after),
+            counts_after,
             vec![
                 ("张三".to_string(), 4),
                 ("李四".to_string(), 3),
                 ("王五".to_string(), 2),
             ]
+        );
+        // 4. 下拉标签必须明确区分“人数”与“修改条数”
+        assert_eq!(format_all_users_filter_label(counts_after.len()), "全部用户 (3人)");
+        assert_eq!(format_all_users_filter_label(1), "全部用户 (1人)");
+        assert_eq!(
+            format_user_filter_option("Administrator@设计部-柳保华", 136),
+            "Administrator@设计部-柳保华 (136条)"
         );
     }
 }

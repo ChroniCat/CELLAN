@@ -1075,18 +1075,30 @@ pub fn build_model_wb(
     };
 
     let out_rect = model.rect;
-    let body_top = out_rect.0.saturating_add(meta.page_filter_rows).min(out_rect.2);
+    let body_r1 = if !page_fields.is_empty()
+        && meta.page_filter_rows > 0
+        && out_rect.0 + meta.page_filter_rows <= out_rect.2
+    {
+        out_rect.0 + meta.page_filter_rows
+    } else {
+        out_rect.0
+    };
+    let body_c2 = if meta.body_cols > 0 {
+        (out_rect.1 + meta.body_cols - 1).min(out_rect.3)
+    } else {
+        out_rect.3
+    };
     let loc = format!(
         "{}{}:{}{}",
         col_name(out_rect.1),
-        body_top + 1,
-        col_name(out_rect.3),
+        body_r1 + 1,
+        col_name(body_c2),
         out_rect.2 + 1
     );
-    let page_count_attrs = if !spec.filters.is_empty() && meta.page_filter_rows > 0 {
-        format!(" rowPageCount=\"{}\" colPageCount=\"1\"", spec.filters.len())
-    } else {
+    let page_count_attrs = if page_fields.is_empty() {
         String::new()
+    } else {
+        format!(" rowPageCount=\"{}\" colPageCount=\"1\"", page_fields.len())
     };
     let compact_flag = u8::from(opts.report_layout == crate::pivot_engine::ReportLayout::Compact);
     let outline_flag = u8::from(opts.report_layout != crate::pivot_engine::ReportLayout::Compact);
@@ -1099,12 +1111,23 @@ pub fn build_model_wb(
     };
     let first_data_row = meta.header_rows.max(1);
     let first_data_col = meta.row_label_cols.max(1);
-    let style_name = opts.style_theme.ooxml_name();
+    let raw_style = opts
+        .style_name
+        .as_deref()
+        .unwrap_or_else(|| opts.style_theme.ooxml_name());
+    let style_name_attr = if raw_style.is_empty() {
+        String::new()
+    } else {
+        format!(" name=\"{}\"", esc(raw_style))
+    };
+    let r_headers = u8::from(opts.show_row_headers);
+    let c_headers = u8::from(opts.show_col_headers);
     let r_stripes = u8::from(opts.banded_rows);
     let c_stripes = u8::from(opts.banded_cols);
+    let last_col = u8::from(opts.show_last_column);
 
     let table = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><pivotTableDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" name=\"{}\" cacheId=\"{cache_id}\" dataCaption=\"值\" updatedVersion=\"6\" minRefreshableVersion=\"3\" createdVersion=\"6\" applyWidthHeightFormats=\"1\" useAutoFormatting=\"1\" itemPrintTitles=\"1\" indent=\"0\" outline=\"{outline_flag}\" outlineData=\"{outline_flag}\" compact=\"{compact_flag}\" compactData=\"{compact_flag}\" multipleFieldFilters=\"1\"{rgrand_attr}{cgrand_attr}{missing_attr}><location ref=\"{loc}\" firstHeaderRow=\"1\" firstDataRow=\"{first_data_row}\" firstDataCol=\"{first_data_col}\"{page_count_attrs}/><pivotFields count=\"{total_cache_fields}\">{pfields}</pivotFields>{row_fields_xml}{col_fields_xml}{page_fields_xml}{data_fields_section}<pivotTableStyleInfo name=\"{style_name}\" showRowHeaders=\"1\" showColHeaders=\"1\" showRowStripes=\"{r_stripes}\" showColStripes=\"{c_stripes}\" showLastColumn=\"1\"/></pivotTableDefinition>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><pivotTableDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" name=\"{}\" cacheId=\"{cache_id}\" dataCaption=\"值\" updatedVersion=\"6\" minRefreshableVersion=\"3\" createdVersion=\"6\" applyWidthHeightFormats=\"1\" useAutoFormatting=\"1\" itemPrintTitles=\"1\" indent=\"0\" outline=\"{outline_flag}\" outlineData=\"{outline_flag}\" compact=\"{compact_flag}\" compactData=\"{compact_flag}\" multipleFieldFilters=\"1\"{rgrand_attr}{cgrand_attr}{missing_attr}><location ref=\"{loc}\" firstHeaderRow=\"1\" firstDataRow=\"{first_data_row}\" firstDataCol=\"{first_data_col}\"{page_count_attrs}/><pivotFields count=\"{total_cache_fields}\">{pfields}</pivotFields>{row_fields_xml}{col_fields_xml}{page_fields_xml}{data_fields_section}<pivotTableStyleInfo{style_name_attr} showRowHeaders=\"{r_headers}\" showColHeaders=\"{c_headers}\" showRowStripes=\"{r_stripes}\" showColStripes=\"{c_stripes}\" showLastColumn=\"{last_col}\"/></pivotTableDefinition>",
         esc(table_name)
     );
 

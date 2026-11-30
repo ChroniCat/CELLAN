@@ -391,3 +391,41 @@ fn excel_groupby_subtotals_leave_the_child_empty_and_hstack_names_its_reducers()
     assert_eq!(sheet.value(1, 10), Value::Number(30.));
     assert_eq!(sheet.value(1, 11), Value::Number(2.));
 }
+
+#[test]
+fn real_excel_pivot_fixtures_resolve_dynamic_style_and_aligned_filter_buttons() {
+    use sheetcore::pivot_engine::PivotFilterTarget;
+
+    // 1. native-pivot-controls.xlsx: B5:F9, firstDataRow=2, PivotStyleLight16
+    let wb = xlsx::load(&fixture("native-pivot-controls.xlsx")).unwrap();
+    assert_eq!(wb.pivots.len(), 1);
+    let p = &wb.pivots[0];
+    assert_eq!(p.options.style_name.as_deref(), Some("PivotStyleLight16"));
+    assert_eq!(p.last_meta.header_rows, 2);
+    // 表头行（Row 5 = r=4, Row 6 = r=5）和总计行（Row 9 = r=8）应解析出浅蓝底色与加粗
+    let h0 = p.render_cell_style(4, 1).expect("表头 B5 应有动态样式");
+    assert!(h0.fill.is_some() && h0.bold);
+    let h1 = p.render_cell_style(5, 1).expect("表头 B6 应有动态样式");
+    assert!(h1.fill.is_some() && h1.bold);
+    let gt = p.render_cell_style(8, 1).expect("总计行 B9 应有动态样式");
+    assert!(gt.fill.is_some() && gt.bold);
+    // 列字段筛选按钮应在首表头行 (r=4)，行字段筛选按钮应在末表头行 (r=5) — 不得漂移到数据行 r=6
+    for fb in &p.last_meta.filter_buttons {
+        match fb.target {
+            PivotFilterTarget::ColField(_) => assert_eq!(fb.row, 4, "列字段筛选按钮应在 Row 5: {fb:?}"),
+            PivotFilterTarget::RowField(_) => assert_eq!(fb.row, 5, "行字段筛选按钮应在 Row 6: {fb:?}"),
+            PivotFilterTarget::PageFilter(_) => {}
+        }
+    }
+
+    // 2. shared-native-pivots.xlsx: 两个透视表均带 PivotStyleLight16
+    let shared = xlsx::load(&fixture("shared-native-pivots.xlsx")).unwrap();
+    assert_eq!(shared.pivots.len(), 2);
+    for sp in &shared.pivots {
+        assert_eq!(sp.options.style_name.as_deref(), Some("PivotStyleLight16"));
+        let top_hdr = sp
+            .render_cell_style(sp.anchor.0 + sp.last_meta.page_filter_rows, sp.anchor.1)
+            .expect("导入透视表首表头应有动态样式");
+        assert!(top_hdr.fill.is_some() && top_hdr.bold);
+    }
+}

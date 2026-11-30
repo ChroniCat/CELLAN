@@ -1339,6 +1339,21 @@ fn draw_view(
     // 4. 全部 13 种边框线型 + 对角线边框 + 条件格式差异边框
     let st = wb.styles.get(sheet.style_of(r, c));
     let mut borders = st.border;
+    if !wb.pivots.is_empty()
+        && let Some(pv) = wb
+            .pivots
+            .iter()
+            .find(|p| p.target_sheet == si && p.last_meta.contains(r, c))
+            .and_then(|p| p.render_cell_style(r, c))
+    {
+        for (edge, pb) in borders.iter_mut().zip(pv.borders) {
+            if edge.style == 0
+                && let Some(b) = pb
+            {
+                *edge = b;
+            }
+        }
+    }
     if let Some(dxf_b) = &view.cf_border {
         for i in 0..4 {
             if let Some((ref name, col)) = dxf_b.sides[i] {

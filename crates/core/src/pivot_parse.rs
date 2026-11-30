@@ -6,8 +6,9 @@
 use crate::model::Workbook;
 use crate::pivot::Agg;
 use crate::pivot_engine::{
-    compute_table, AxisFieldExt, FieldSortMode, PivotStyleTheme, PivotTableModel, PivotTableOptions,
-    ReportLayout, SubtotalPos, ValueFieldExt,
+    compute_table, AxisFieldExt, FieldSortMode, PivotFilterButton, PivotFilterTarget,
+    PivotRowKind, PivotStyleTheme, PivotTableModel, PivotTableOptions, ReportLayout, SubtotalPos,
+    ValueFieldExt,
 };
 use crate::pivot_multi::{AxisField, AxisSort, FilterField, PivotLayout, PivotSpec2, ShowAs, ValueField};
 use quick_xml::events::{BytesStart, Event};
@@ -274,6 +275,55 @@ pub fn load_pivots_from_zip<R: Read + Seek>(
 #[path = "pivot_external.rs"]
 pub mod external;
 
+fn read_theme_palette_from_zip<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    wb_rels: &[(String, String, String)],
+) -> [[u8; 3]; 12] {
+    let theme_part = wb_rels
+        .iter()
+        .find(|(_, kind, _)| kind.ends_with("/theme"))
+        .map(|(_, _, target)| target.as_str())
+        .unwrap_or("xl/theme/theme1.xml");
+    let Some(bytes) = read_zip_part(zip, theme_part) else {
+        return crate::style_theme::DEFAULT_THEME_PALETTE;
+    };
+    let Ok(xml) = std::str::from_utf8(&bytes) else {
+        return crate::style_theme::DEFAULT_THEME_PALETTE;
+    };
+    let parsed = crate::style_theme::parse_palette(xml);
+    if parsed.len() >= 12 {
+        let mut out = crate::style_theme::DEFAULT_THEME_PALETTE;
+        out.copy_from_slice(&parsed[..12]);
+        out
+    } else {
+        crate::style_theme::DEFAULT_THEME_PALETTE
+    }
+}
+
+fn read_default_pivot_style_from_zip<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    wb_rels: &[(String, String, String)],
+) -> Option<String> {
+    let styles_part = wb_rels
+        .iter()
+        .find(|(_, kind, _)| kind.ends_with("/styles"))
+        .map(|(_, _, target)| target.as_str())
+        .unwrap_or("xl/styles.xml");
+    let bytes = read_zip_part(zip, styles_part)?;
+    let mut reader = Reader::from_reader(bytes.as_slice());
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e))
+                if e.local_name().as_ref() == "tableStyles" =>
+            {
+                return attr(&e, "defaultPivotStyle").filter(|s| !s.is_empty());
+            }
+            Ok(Event::Eof) | Err(_) => return None,
+            _ => {}
+        }
+    }
+}
+
 pub(crate) fn load_all_from_zip<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     wb: &Workbook,
@@ -287,6 +337,8 @@ pub(crate) fn load_all_from_zip<R: Read + Seek>(
         return (out, external_pivots);
     };
     let wb_rels = parse_rels(&wb_rels_xml, "xl/workbook.xml");
+    let theme_palette = read_theme_palette_from_zip(zip, &wb_rels);
+    let default_pivot_style = read_default_pivot_style_from_zip(zip, &wb_rels);
     let connections = wb_rels.iter().find(|(_, kind, _)| kind.ends_with("/connections"))
         .and_then(|(_, _, part)| read_zip_part(zip, part))
         .map(|bytes| external::connections(&bytes)).unwrap_or_default();
@@ -360,6 +412,8 @@ pub(crate) fn load_all_from_zip<R: Read + Seek>(
                 &pt_part,
                 target_sheet_idx,
                 wb,
+                theme_palette,
+                default_pivot_style.as_deref(),
                 |cid| {
                     let cp = cache_part_opt
                         .clone()
@@ -408,6 +462,8 @@ fn parse_pivot_table_xml(
     part_path: &str,
     target_sheet: usize,
     wb: &Workbook,
+    theme_palette: [[u8; 3]; 12],
+    default_pivot_style: Option<&str>,
     mut load_cache: impl FnMut(u32) -> Option<ParsedCache>,
 ) -> Option<PivotTableModel> {
     let mut reader = Reader::from_reader(xml);
@@ -418,10 +474,22 @@ fn parse_pivot_table_xml(
     let mut row_grand = true;
     let mut col_grand = true;
     let mut empty_caption = String::new();
+    let mut page_wrap: u32 = 0;
+    let mut page_over_then_down = false;
+    let mut show_drop_downs = true;
     let mut loc_rect: Option<(u32, u32, u32, u32)> = None;
-    let mut row_page_count: u32 = 0;
+    let mut loc_first_header_row: Option<u32> = None;
+    let mut loc_first_data_row: Option<u32> = None;
+    let mut loc_first_data_col: Option<u32> = None;
+    let mut loc_row_page_count: Option<u32> = None;
+    let mut loc_col_page_count: Option<u32> = None;
+    let mut has_style_info = false;
+    let mut raw_style_name: Option<String> = None;
     let mut style_theme = PivotStyleTheme::Blue;
-    let mut banded_rows = true;
+    let mut show_row_headers = true;
+    let mut show_col_headers = true;
+    let mut show_last_column = true;
+    let mut banded_rows = false;
     let mut banded_cols = false;
 
     let mut pivot_fields: Vec<RawPivotField> = Vec::new();
@@ -442,6 +510,52 @@ fn parse_pivot_table_xml(
     }
     let mut sec = Sec::None;
 
+    let parse_location = |e: &BytesStart<'_>,
+                          loc_rect: &mut Option<(u32, u32, u32, u32)>,
+                          fhr: &mut Option<u32>,
+                          fdr: &mut Option<u32>,
+                          fdc: &mut Option<u32>,
+                          rpc: &mut Option<u32>,
+                          cpc: &mut Option<u32>| {
+        if let Some(rf) = attr(e, "ref") {
+            *loc_rect = parse_a1_range(&rf);
+        }
+        if let Some(v) = attr(e, "firstHeaderRow").and_then(|s| s.parse().ok()) {
+            *fhr = Some(v);
+        }
+        if let Some(v) = attr(e, "firstDataRow").and_then(|s| s.parse().ok()) {
+            *fdr = Some(v);
+        }
+        if let Some(v) = attr(e, "firstDataCol").and_then(|s| s.parse().ok()) {
+            *fdc = Some(v);
+        }
+        if let Some(v) = attr(e, "rowPageCount").and_then(|s| s.parse().ok()) {
+            *rpc = Some(v);
+        }
+        if let Some(v) = attr(e, "colPageCount").and_then(|s| s.parse().ok()) {
+            *cpc = Some(v);
+        }
+    };
+
+    let parse_style_info = |e: &BytesStart<'_>,
+                            has_style_info: &mut bool,
+                            raw_style_name: &mut Option<String>,
+                            style_theme: &mut PivotStyleTheme,
+                            show_row_headers: &mut bool,
+                            show_col_headers: &mut bool,
+                            show_last_column: &mut bool,
+                            banded_rows: &mut bool,
+                            banded_cols: &mut bool| {
+        *has_style_info = true;
+        *raw_style_name = attr(e, "name");
+        *style_theme = PivotStyleTheme::from_ooxml_name(raw_style_name.as_deref());
+        *show_row_headers = attr(e, "showRowHeaders").as_deref() == Some("1");
+        *show_col_headers = attr(e, "showColHeaders").as_deref() == Some("1");
+        *show_last_column = attr(e, "showLastColumn").as_deref() == Some("1");
+        *banded_rows = attr(e, "showRowStripes").as_deref() == Some("1");
+        *banded_cols = attr(e, "showColStripes").as_deref() == Some("1");
+    };
+
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => match e.local_name().as_ref() {
@@ -460,14 +574,22 @@ fn parse_pivot_table_xml(
                     if let Some(mc) = attr(&e, "missingCaption") {
                         empty_caption = mc;
                     }
+                    if let Some(pw) = attr(&e, "pageWrap").and_then(|s| s.parse().ok()) {
+                        page_wrap = pw;
+                    }
+                    page_over_then_down = attr(&e, "pageOverThenDown").as_deref() == Some("1");
+                    show_drop_downs = attr(&e, "showDropDowns").as_deref() != Some("0");
                 }
                 "location" => {
-                    if let Some(rf) = attr(&e, "ref") {
-                        loc_rect = parse_a1_range(&rf);
-                    }
-                    if let Some(rpc) = attr(&e, "rowPageCount").and_then(|s| s.parse().ok()) {
-                        row_page_count = rpc;
-                    }
+                    parse_location(
+                        &e,
+                        &mut loc_rect,
+                        &mut loc_first_header_row,
+                        &mut loc_first_data_row,
+                        &mut loc_first_data_col,
+                        &mut loc_row_page_count,
+                        &mut loc_col_page_count,
+                    );
                 }
                 "pivotFields" => sec = Sec::PivotFields,
                 "rowFields" => sec = Sec::RowFields,
@@ -485,20 +607,31 @@ fn parse_pivot_table_xml(
                     });
                 }
                 "pivotTableStyleInfo" => {
-                    style_theme = PivotStyleTheme::from_ooxml_name(attr(&e, "name").as_deref());
-                    banded_rows = attr(&e, "showRowStripes").as_deref() == Some("1");
-                    banded_cols = attr(&e, "showColStripes").as_deref() == Some("1");
+                    parse_style_info(
+                        &e,
+                        &mut has_style_info,
+                        &mut raw_style_name,
+                        &mut style_theme,
+                        &mut show_row_headers,
+                        &mut show_col_headers,
+                        &mut show_last_column,
+                        &mut banded_rows,
+                        &mut banded_cols,
+                    );
                 }
                 _ => {}
             },
             Ok(Event::Empty(e)) => match e.local_name().as_ref() {
                 "location" => {
-                    if let Some(rf) = attr(&e, "ref") {
-                        loc_rect = parse_a1_range(&rf);
-                    }
-                    if let Some(rpc) = attr(&e, "rowPageCount").and_then(|s| s.parse().ok()) {
-                        row_page_count = rpc;
-                    }
+                    parse_location(
+                        &e,
+                        &mut loc_rect,
+                        &mut loc_first_header_row,
+                        &mut loc_first_data_row,
+                        &mut loc_first_data_col,
+                        &mut loc_row_page_count,
+                        &mut loc_col_page_count,
+                    );
                 }
                 "pivotField" if sec == Sec::PivotFields => {
                     let sort_desc = attr(&e, "sortType").as_deref() == Some("descending");
@@ -539,9 +672,17 @@ fn parse_pivot_table_xml(
                     }
                 }
                 "pivotTableStyleInfo" => {
-                    style_theme = PivotStyleTheme::from_ooxml_name(attr(&e, "name").as_deref());
-                    banded_rows = attr(&e, "showRowStripes").as_deref() == Some("1");
-                    banded_cols = attr(&e, "showColStripes").as_deref() == Some("1");
+                    parse_style_info(
+                        &e,
+                        &mut has_style_info,
+                        &mut raw_style_name,
+                        &mut style_theme,
+                        &mut show_row_headers,
+                        &mut show_col_headers,
+                        &mut show_last_column,
+                        &mut banded_rows,
+                        &mut banded_cols,
+                    );
                 }
                 _ => {}
             },
@@ -555,6 +696,22 @@ fn parse_pivot_table_xml(
             _ => {}
         }
     }
+    let _ = loc_first_header_row;
+    let style_name = if has_style_info {
+        // `<pivotTableStyleInfo .../>` 存在但无 name 属性在 Excel 中表示「无样式（None）」
+        match raw_style_name {
+            Some(s) if !s.is_empty() => Some(s),
+            _ => {
+                style_theme = PivotStyleTheme::Minimal;
+                Some(String::new())
+            }
+        }
+    } else if let Some(def) = default_pivot_style.filter(|s| !s.is_empty()) {
+        style_theme = PivotStyleTheme::from_ooxml_name(Some(def));
+        Some(def.to_string())
+    } else {
+        None
+    };
 
     let document = roxmltree::Document::parse(std::str::from_utf8(xml).ok()?).ok()?;
     if let Some(fields) = document
@@ -734,25 +891,104 @@ fn parse_pivot_table_xml(
             sort: AxisSort::Pinyin,
         },
     };
+    let field_name_for_col = |col: u32| -> String {
+        let fi = col.saturating_sub(c1) as usize;
+        cache
+            .fields
+            .get(fi)
+            .map(|(n, _, _)| n.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| format!("字段{}", fi + 1))
+    };
+
+    let target_sh = wb.sheets.get(target_sheet);
+    let target_cell_text = |r: u32, c: u32| -> String {
+        target_sh
+            .map(|sh| sh.value(r, c).display().trim().to_string())
+            .unwrap_or_default()
+    };
+
+    // 按 OOXML `<location>` 语义拆分主体区域 `body_rect` 与页筛选区：
+    // - Excel/WPS 标准：`<location ref>` 仅覆盖主体，页筛选位于其上方（`rowPageCount` 行 + 1 空行）。
+    // - 兼容旧版 CELLAN 存档：若未写 `rowPageCount` 且 `rect.0` 单元格本身就是首个页筛选字段名，则 `rect` 已含页筛选。
+    let n_pages = spec.filters.len() as u32;
+    let first_page_name = spec.filters.first().map(|f| field_name_for_col(f.col));
+    let build_page_offsets = |n_pages: u32, rpc: u32, cpc: u32| -> Vec<(u32, u32, u32)> {
+        let mut out = Vec::with_capacity(n_pages as usize);
+        let rows_per_col = if page_wrap > 0 && !page_over_then_down {
+            page_wrap
+        } else {
+            rpc.max(1)
+        };
+        let cols_per_row = if page_wrap > 0 && page_over_then_down {
+            page_wrap
+        } else {
+            cpc.max(1)
+        };
+        for fi in 0..n_pages {
+            let (r_off, c_group) = if cpc <= 1 && page_wrap == 0 {
+                (fi, 0)
+            } else if page_over_then_down {
+                (fi / cols_per_row.max(1), fi % cols_per_row.max(1))
+            } else {
+                (fi % rows_per_col.max(1), fi / rows_per_col.max(1))
+            };
+            let rel_c1 = c_group * 3;
+            out.push((r_off, rel_c1, rel_c1 + 1));
+        }
+        out
+    };
+
+    let (body_rect, full_rect, page_filter_offsets) = if n_pages == 0 {
+        (rect, rect, Vec::new())
+    } else if let Some(rpc) = loc_row_page_count.filter(|&v| v > 0) {
+        let cpc = loc_col_page_count.unwrap_or(1).max(1);
+        let offsets = build_page_offsets(n_pages, rpc, cpc);
+        let page_rows = offsets.iter().map(|&(r, _, _)| r + 1).max().unwrap_or(rpc).max(rpc);
+        let need = page_rows.saturating_add(1);
+        let page_offset = if rect.0 >= need {
+            need
+        } else if rect.0 >= page_rows {
+            page_rows
+        } else {
+            0
+        };
+        let page_start = rect.0.saturating_sub(page_offset);
+        let max_val_col = offsets
+            .iter()
+            .map(|&(_, _, c2)| rect.1 + c2)
+            .max()
+            .unwrap_or(rect.3);
+        let full = (page_start, rect.1, rect.2, rect.3.max(max_val_col));
+        let final_offsets = if page_offset > 0 { offsets } else { Vec::new() };
+        (rect, full, final_offsets)
+    } else {
+        // 无 rowPageCount：检查 rect 首格是否为首个页筛选字段（旧版 CELLAN 存档），否则按标准上方回溯
+        let starts_with_page = first_page_name.as_deref().is_some_and(|fname| {
+            !fname.is_empty() && target_cell_text(rect.0, rect.1).eq_ignore_ascii_case(fname)
+        });
+        let need = n_pages.saturating_add(1);
+        if starts_with_page && rect.2 >= rect.0 + need {
+            let body = (rect.0 + need, rect.1, rect.2, rect.3);
+            let offsets = build_page_offsets(n_pages, n_pages, 1);
+            (body, rect, offsets)
+        } else if rect.0 >= need {
+            let offsets = build_page_offsets(n_pages, n_pages, 1);
+            let full = (rect.0 - need, rect.1, rect.2, rect.3.max(rect.1 + 1));
+            (rect, full, offsets)
+        } else {
+            (rect, rect, Vec::new())
+        }
+    };
+    let page_offset = body_rect.0.saturating_sub(full_rect.0);
+    let body_h = (body_rect.2 - body_rect.0 + 1) as usize;
+    let body_w = (body_rect.3 - body_rect.1 + 1) as usize;
+
     let source_sheet_id = wb
         .sheets
         .iter()
         .find(|s| s.name == cache.source_sheet)
         .map(|s| s.identity);
-    let body_rect = rect;
-    let page_offset = if !spec.filters.is_empty() {
-        let pages = row_page_count.max(spec.filters.len() as u32);
-        let need = pages.saturating_add(1);
-        if body_rect.0 >= need { need } else { 0 }
-    } else {
-        0
-    };
-    let full_rect = (
-        body_rect.0.saturating_sub(page_offset),
-        body_rect.1,
-        body_rect.2,
-        body_rect.3,
-    );
     let mut model = PivotTableModel::new(
         name,
         cache.source_sheet,
@@ -776,6 +1012,10 @@ fn parse_pivot_table_xml(
         },
         empty_cell_text: empty_caption,
         style_theme,
+        style_name,
+        show_row_headers,
+        show_col_headers,
+        show_last_column,
         banded_rows,
         banded_cols,
         row_ext,
@@ -789,71 +1029,95 @@ fn parse_pivot_table_xml(
         model.source_sheet_id = Some(source.identity);
         model.last_source_rev = source.cell_revision();
         model.last_meta = compute_table(source, &model).meta;
-        model.last_meta.rect = model.rect;
-        {
-            if let Some(location) = document.descendants().find(|n| n.has_tag_name("location")) {
-                for (rows, ids, attr, items) in [
-                    (true, &row_field_ids, "firstDataRow", "rowItems"),
-                    (false, &col_field_ids, "firstDataCol", "colItems"),
-                ] {
-                    let Some(offset) = location
-                        .attribute(attr)
-                        .and_then(|s| s.parse::<usize>().ok())
-                    else {
-                        continue;
-                    };
-                    let Some(list) = document.descendants().find(|n| n.has_tag_name(items)) else {
-                        continue;
-                    };
-                    let entries: Vec<_> = list.children().filter(|n| n.has_tag_name("i")).collect();
-                    let len = if rows {
-                        (body_rect.2 - body_rect.0 + 1) as usize
-                    } else {
-                        (body_rect.3 - body_rect.1 + 1) as usize
-                    };
-                    if ids.is_empty() || offset + entries.len() != len {
-                        continue;
+    }
+
+    // 无论源表是否命中、缓存行数是否与现算一致，都以 OOXML `<location>` / `<rowItems>` / `<colItems>`
+    // 对齐导入透视表的渲染元数据与筛选按钮坐标，确保打开即与 Excel 一致。
+    {
+        let meta = &mut model.last_meta;
+        meta.anchor = model.anchor;
+        meta.rect = model.rect;
+        meta.body_cols = body_w as u32;
+        meta.page_filter_rows = page_offset;
+        meta.page_filter_offsets = page_filter_offsets.clone();
+        meta.theme_accent_palette = Some(theme_palette);
+
+        let p_off = page_offset as usize;
+        let location = document.descendants().find(|n| n.has_tag_name("location"));
+        let xml_first_data_row = loc_first_data_row.or_else(|| {
+            location
+                .and_then(|l| l.attribute("firstDataRow"))
+                .and_then(|s| s.parse::<u32>().ok())
+        });
+        let xml_first_data_col = loc_first_data_col.or_else(|| {
+            location
+                .and_then(|l| l.attribute("firstDataCol"))
+                .and_then(|s| s.parse::<u32>().ok())
+        });
+
+        let mut rows_populated_from_xml = false;
+        if let Some(location) = location {
+            for (is_rows, ids, attr_name, items_tag) in [
+                (true, &row_field_ids, "firstDataRow", "rowItems"),
+                (false, &col_field_ids, "firstDataCol", "colItems"),
+            ] {
+                let Some(offset) = location
+                    .attribute(attr_name)
+                    .and_then(|s| s.parse::<usize>().ok())
+                else {
+                    continue;
+                };
+                let Some(list) = document.descendants().find(|n| n.has_tag_name(items_tag)) else {
+                    continue;
+                };
+                let entries: Vec<_> = list.children().filter(|n| n.has_tag_name("i")).collect();
+                let len = if is_rows { body_h } else { body_w };
+                if offset + entries.len() != len {
+                    continue;
+                }
+                let mut path = Vec::<String>::new();
+                if is_rows {
+                    rows_populated_from_xml = true;
+                    meta.row_kinds.resize(p_off + len, PivotRowKind::Header);
+                    meta.row_paths_by_grid_row.resize(p_off + len, None);
+                    meta.row_indents.resize(p_off + len, 0);
+                    for i in 0..p_off {
+                        meta.row_kinds[i] = if page_filter_offsets
+                            .iter()
+                            .any(|&(pr, _, _)| pr == i as u32)
+                        {
+                            PivotRowKind::PageFilter
+                        } else {
+                            PivotRowKind::Blank
+                        };
+                        meta.row_paths_by_grid_row[i] = None;
+                        meta.row_indents[i] = 0;
                     }
-                    let mut path = Vec::<String>::new();
-                    let meta = &mut model.last_meta;
-                    let p_off = if rows { page_offset as usize } else { 0 };
-                    if rows {
-                        use crate::pivot_engine::PivotRowKind;
-                        meta.page_filter_rows = page_offset;
-                        meta.row_kinds.resize(p_off + len, PivotRowKind::Header);
-                        meta.row_paths_by_grid_row.resize(p_off + len, None);
-                        meta.row_indents.resize(p_off + len, 0);
-                        for i in 0..p_off {
-                            meta.row_kinds[i] = if i + 1 == p_off {
-                                PivotRowKind::Blank
-                            } else {
-                                PivotRowKind::PageFilter
-                            };
-                            meta.row_paths_by_grid_row[i] = None;
-                        }
-                        for i in 0..offset {
-                            meta.row_kinds[p_off + i] = PivotRowKind::Header;
-                            meta.row_paths_by_grid_row[p_off + i] = None;
-                        }
-                        meta.header_rows = offset as u32;
-                    } else {
-                        meta.col_paths_by_grid_col.resize(len, None);
-                        meta.col_value_idx.resize(len, None);
-                        meta.col_is_grand_total.resize(len, false);
-                        meta.col_is_subtotal.resize(len, false);
-                        meta.row_label_cols = offset as u32;
+                    for i in 0..offset {
+                        meta.row_kinds[p_off + i] = PivotRowKind::Header;
+                        meta.row_paths_by_grid_row[p_off + i] = None;
+                        meta.row_indents[p_off + i] = 0;
                     }
-                    for (i, node) in entries.into_iter().enumerate() {
-                        let ty = node.attribute("t").unwrap_or("data");
-                        let repeat = node
-                            .attribute("r")
-                            .and_then(|s| s.parse().ok())
-                            .unwrap_or(0);
-                        path.truncate(repeat);
-                        let mut measure = node
-                            .attribute("i")
-                            .and_then(|s| s.parse().ok())
-                            .unwrap_or(0);
+                    meta.header_rows = offset as u32;
+                } else {
+                    meta.col_paths_by_grid_col.resize(len, None);
+                    meta.col_value_idx.resize(len, None);
+                    meta.col_is_grand_total.resize(len, false);
+                    meta.col_is_subtotal.resize(len, false);
+                    meta.row_label_cols = offset as u32;
+                }
+                for (i, node) in entries.into_iter().enumerate() {
+                    let ty = node.attribute("t").unwrap_or("data");
+                    let repeat = node
+                        .attribute("r")
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    path.truncate(repeat);
+                    let mut measure = node
+                        .attribute("i")
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    if !ids.is_empty() {
                         for (fid, x) in ids
                             .iter()
                             .skip(repeat)
@@ -879,24 +1143,194 @@ fn parse_pivot_table_xml(
                             };
                             path.push(label.clone());
                         }
-                        let grand = ty == "grand";
-                        let subtotal = !matches!(ty, "data" | "grand" | "blank");
-                        let p = (!grand && !path.is_empty()).then(|| path.clone());
-                        if rows {
-                            use crate::pivot_engine::PivotRowKind::*;
-                            meta.row_kinds[p_off + offset + i] = if grand {
-                                GrandTotal
-                            } else if subtotal {
-                                Subtotal(path.len().saturating_sub(1))
-                            } else {
-                                Detail
-                            };
-                            meta.row_paths_by_grid_row[p_off + offset + i] = p;
+                    }
+                    let grand = ty == "grand";
+                    let blank = ty == "blank";
+                    let subtotal = !matches!(ty, "data" | "grand" | "blank");
+                    let p = (!grand && !blank && !path.is_empty()).then(|| path.clone());
+                    if is_rows {
+                        meta.row_kinds[p_off + offset + i] = if grand {
+                            PivotRowKind::GrandTotal
+                        } else if blank {
+                            PivotRowKind::Blank
+                        } else if subtotal {
+                            PivotRowKind::Subtotal(path.len().saturating_sub(1))
                         } else {
-                            meta.col_paths_by_grid_col[offset + i] = p;
-                            meta.col_value_idx[offset + i] = Some(measure);
-                            meta.col_is_grand_total[offset + i] = grand;
-                            meta.col_is_subtotal[offset + i] = subtotal;
+                            PivotRowKind::Detail
+                        };
+                        meta.row_paths_by_grid_row[p_off + offset + i] = p;
+                    } else {
+                        meta.col_paths_by_grid_col[offset + i] = p;
+                        meta.col_value_idx[offset + i] = Some(measure);
+                        meta.col_is_grand_total[offset + i] = grand;
+                        meta.col_is_subtotal[offset + i] = subtotal;
+                    }
+                }
+            }
+        }
+
+        // 若 XML 缺少 rowItems 或行数不匹配，按 location 几何兜底填充行语义，保证动态着色不失效
+        if !rows_populated_from_xml {
+            let hdr_rows = xml_first_data_row
+                .filter(|&v| v > 0)
+                .unwrap_or_else(|| meta.header_rows.max(1))
+                .min(body_h as u32);
+            meta.header_rows = hdr_rows;
+            if let Some(fdc) = xml_first_data_col {
+                meta.row_label_cols = fdc;
+            }
+            let total_len = p_off + body_h;
+            if meta.row_kinds.len() != total_len {
+                meta.row_kinds.resize(total_len, PivotRowKind::Detail);
+                meta.row_paths_by_grid_row.resize(total_len, None);
+                meta.row_indents.resize(total_len, 0);
+                for i in 0..p_off {
+                    meta.row_kinds[i] = if page_filter_offsets
+                        .iter()
+                        .any(|&(pr, _, _)| pr == i as u32)
+                    {
+                        PivotRowKind::PageFilter
+                    } else {
+                        PivotRowKind::Blank
+                    };
+                }
+                for i in 0..(hdr_rows as usize) {
+                    meta.row_kinds[p_off + i] = PivotRowKind::Header;
+                }
+                for i in (hdr_rows as usize)..body_h {
+                    meta.row_kinds[p_off + i] = if row_grand && i + 1 == body_h {
+                        PivotRowKind::GrandTotal
+                    } else {
+                        PivotRowKind::Detail
+                    };
+                }
+            }
+        } else if let Some(fdc) = xml_first_data_col
+            && meta.row_label_cols == 0
+        {
+            meta.row_label_cols = fdc;
+        }
+
+        // 依据 OOXML `<location>` 实际表头几何 + 工作表单元格文本精确重建筛选下拉按钮，
+        // 避免自算表头行数/页筛选偏移与 Excel 实际版面不一致导致按钮漂移。
+        meta.filter_buttons.clear();
+        if show_drop_downs {
+            let body_r0 = body_rect.0;
+            let body_c0 = body_rect.1;
+            let body_c2 = body_rect.3;
+            let hdr_rows = xml_first_data_row
+                .filter(|&v| v > 0)
+                .unwrap_or_else(|| meta.header_rows.max(1))
+                .min(body_h as u32)
+                .max(1);
+            let first_data_col = xml_first_data_col.unwrap_or(meta.row_label_cols);
+
+            // 1) 页筛选下拉按钮（严格对齐 page_filter_offsets）
+            for (fi, &(rel_r, _rel_c1, rel_c2)) in page_filter_offsets.iter().enumerate() {
+                let Some(ff) = model.spec.filters.get(fi) else {
+                    break;
+                };
+                meta.filter_buttons.push(PivotFilterButton {
+                    row: full_rect.0 + rel_r,
+                    col: full_rect.1 + rel_c2,
+                    target: PivotFilterTarget::PageFilter(fi),
+                    active: !ff.keep.is_empty(),
+                    label: field_name_for_col(ff.col),
+                });
+            }
+
+            // 2) 列字段下拉按钮
+            if !model.spec.cols.is_empty() {
+                let col_start = (body_c0 + first_data_col).min(body_c2);
+                if model.options.report_layout == ReportLayout::Compact {
+                    let active = model
+                        .options
+                        .col_ext
+                        .iter()
+                        .any(|e| !e.hidden_items.is_empty() || e.top_n.is_some());
+                    meta.filter_buttons.push(PivotFilterButton {
+                        row: body_r0,
+                        col: col_start,
+                        target: PivotFilterTarget::ColField(0),
+                        active,
+                        label: field_name_for_col(model.spec.cols[0].col),
+                    });
+                } else {
+                    let mut used_col_pos: Vec<(u32, u32)> = Vec::new();
+                    for (di, cf) in model.spec.cols.iter().enumerate() {
+                        let fname = field_name_for_col(cf.col);
+                        let matched = (body_r0..body_r0 + hdr_rows).find_map(|r| {
+                            (col_start..=body_c2).find_map(|c| {
+                                (!used_col_pos.contains(&(r, c))
+                                    && target_cell_text(r, c).eq_ignore_ascii_case(&fname))
+                                .then_some((r, c))
+                            })
+                        });
+                        let pos = matched
+                            .unwrap_or((body_r0, (col_start + di as u32).min(body_c2)));
+                        if !used_col_pos.contains(&pos) {
+                            used_col_pos.push(pos);
+                            let active = model
+                                .options
+                                .col_ext
+                                .get(di)
+                                .is_some_and(|e| !e.hidden_items.is_empty() || e.top_n.is_some());
+                            meta.filter_buttons.push(PivotFilterButton {
+                                row: pos.0,
+                                col: pos.1,
+                                target: PivotFilterTarget::ColField(di),
+                                active,
+                                label: fname,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 3) 行字段下拉按钮（位于主体最后一行表头，如 2 行表头时的 Row 6 = A6）
+            if !model.spec.rows.is_empty() {
+                let row_hdr_row = body_r0 + hdr_rows.saturating_sub(1);
+                let row_col_max = (body_c0 + first_data_col.max(1).saturating_sub(1)).min(body_c2);
+                if model.options.report_layout == ReportLayout::Compact {
+                    let active = model
+                        .options
+                        .row_ext
+                        .iter()
+                        .any(|e| !e.hidden_items.is_empty() || e.top_n.is_some());
+                    meta.filter_buttons.push(PivotFilterButton {
+                        row: row_hdr_row,
+                        col: body_c0,
+                        target: PivotFilterTarget::RowField(0),
+                        active,
+                        label: field_name_for_col(model.spec.rows[0].col),
+                    });
+                } else {
+                    let mut used_row_pos: Vec<(u32, u32)> = Vec::new();
+                    for (ri, rf) in model.spec.rows.iter().enumerate() {
+                        let fname = field_name_for_col(rf.col);
+                        let matched = (body_r0..body_r0 + hdr_rows).find_map(|r| {
+                            (body_c0..=row_col_max).find_map(|c| {
+                                (!used_row_pos.contains(&(r, c))
+                                    && target_cell_text(r, c).eq_ignore_ascii_case(&fname))
+                                .then_some((r, c))
+                            })
+                        });
+                        let pos = matched
+                            .unwrap_or((row_hdr_row, (body_c0 + ri as u32).min(row_col_max)));
+                        if !used_row_pos.contains(&pos) {
+                            used_row_pos.push(pos);
+                            let active = model
+                                .options
+                                .row_ext
+                                .get(ri)
+                                .is_some_and(|e| !e.hidden_items.is_empty() || e.top_n.is_some());
+                            meta.filter_buttons.push(PivotFilterButton {
+                                row: pos.0,
+                                col: pos.1,
+                                target: PivotFilterTarget::RowField(ri),
+                                active,
+                                label: fname,
+                            });
                         }
                     }
                 }
@@ -1000,5 +1434,397 @@ mod tests {
         assert_eq!(p.options.calc_fields.len(), 1);
         assert_eq!(p.options.calc_fields[0].0, "单价");
         assert!(!p.modified, "刚加载未修改的透视表 modified 应为 false");
+        // 验证回环加载后锚点、页筛选与两行表头筛选按钮位置精确保持一致
+        assert_eq!(p.anchor, (1, 0), "带页筛选的透视表锚点应回到页筛选首行 A2");
+        assert_eq!(p.last_meta.page_filter_rows, 2);
+        assert_eq!(p.last_meta.header_rows, 3, "1 列字段 + 2 值字段（含计算字段）应为 3 行表头");
+    }
+
+    fn write_minimal_excel_pivot_xlsx(
+        path: &std::path::Path,
+        style_info_xml: &str,
+        pt_extra_attrs: &str,
+        location_xml: &str,
+        page_fields_xml: &str,
+    ) {
+        use std::io::Write;
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+
+        let entries: &[(&str, String)] = &[
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+  <Override PartName="/xl/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+  <Override PartName="/xl/pivotTables/pivotTable1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml"/>
+  <Override PartName="/xl/pivotCache/pivotCacheDefinition1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml"/>
+  <Override PartName="/xl/pivotCache/pivotCacheRecords1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheRecords+xml"/>
+</Types>"#.into(),
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#.into(),
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="纯翻单查询表" sheetId="1" r:id="rId1"/>
+    <sheet name="源数据" sheetId="2" r:id="rId2"/>
+  </sheets>
+  <pivotCaches><pivotCache cacheId="0" r:id="rId5"/></pivotCaches>
+</workbook>"#.into(),
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>
+  <Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition" Target="pivotCache/pivotCacheDefinition1.xml"/>
+</Relationships>"#.into(),
+            ),
+            (
+                "xl/theme/theme1.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Office">
+  <a:themeElements>
+    <a:clrScheme name="Office">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="1F497D"/></a:dk2>
+      <a:lt2><a:srgbClr val="EEECE1"/></a:lt2>
+      <a:accent1><a:srgbClr val="4F81BD"/></a:accent1>
+      <a:accent2><a:srgbClr val="C0504D"/></a:accent2>
+      <a:accent3><a:srgbClr val="9BBB59"/></a:accent3>
+      <a:accent4><a:srgbClr val="8064A2"/></a:accent4>
+      <a:accent5><a:srgbClr val="4BACC6"/></a:accent5>
+      <a:accent6><a:srgbClr val="F79646"/></a:accent6>
+      <a:hlink><a:srgbClr val="0000FF"/></a:hlink>
+      <a:folHlink><a:srgbClr val="800080"/></a:folHlink>
+    </a:clrScheme>
+  </a:themeElements>
+</a:theme>"#.into(),
+            ),
+            (
+                "xl/styles.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="1"><font><sz val="11"/><name val="宋体"/></font></fonts>
+  <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
+  <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+  <cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>
+  <tableStyles count="0" defaultTableStyle="TableStyleMedium2" defaultPivotStyle="PivotStyleLight16"/>
+</styleSheet>"#.into(),
+            ),
+            (
+                "xl/worksheets/_rels/sheet1.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotTable" Target="../pivotTables/pivotTable1.xml"/>
+</Relationships>"#.into(),
+            ),
+            // 关键：模拟真实 Excel/WPS，sheet1.xml 所有单元格均无 s="..." 属性，且 C5 单元格缺省空白
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <dimension ref="A2:C8"/>
+  <sheetData>
+    <row r="2"><c r="A2" t="inlineStr"><is><t>日期</t></is></c><c r="B2" t="inlineStr"><is><t>(多项)</t></is></c></row>
+    <row r="3"><c r="A3" t="inlineStr"><is><t>设计师</t></is></c><c r="B3" t="inlineStr"><is><t>(全部)</t></is></c></row>
+    <row r="5"><c r="A5" t="inlineStr"><is><t>计数项:下单情况</t></is></c><c r="B5" t="inlineStr"><is><t>下单情况</t></is></c></row>
+    <row r="6"><c r="A6" t="inlineStr"><is><t>关联编号</t></is></c><c r="B6" t="inlineStr"><is><t>翻单</t></is></c><c r="C6" t="inlineStr"><is><t>总计</t></is></c></row>
+    <row r="7"><c r="A7" t="inlineStr"><is><t>YF16412</t></is></c><c r="B7"><v>2</v></c><c r="C7"><v>2</v></c></row>
+    <row r="8"><c r="A8" t="inlineStr"><is><t>总计</t></is></c><c r="B8"><v>2</v></c><c r="C8"><v>2</v></c></row>
+  </sheetData>
+</worksheet>"#.into(),
+            ),
+            (
+                "xl/worksheets/sheet2.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <dimension ref="A1:D4"/>
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>关联编号</t></is></c><c r="B1" t="inlineStr"><is><t>设计师</t></is></c><c r="C1" t="inlineStr"><is><t>下单情况</t></is></c><c r="D1" t="inlineStr"><is><t>日期</t></is></c></row>
+    <row r="2"><c r="A2" t="inlineStr"><is><t>YF16412</t></is></c><c r="B2" t="inlineStr"><is><t>张三</t></is></c><c r="C2" t="inlineStr"><is><t>翻单</t></is></c><c r="D2" t="inlineStr"><is><t>2025-05</t></is></c></row>
+    <row r="3"><c r="A3" t="inlineStr"><is><t>YF16412</t></is></c><c r="B3" t="inlineStr"><is><t>李四</t></is></c><c r="C3" t="inlineStr"><is><t>翻单</t></is></c><c r="D3" t="inlineStr"><is><t>2025-05</t></is></c></row>
+    <row r="4"><c r="A4" t="inlineStr"><is><t>OTHER01</t></is></c><c r="B4" t="inlineStr"><is><t>张三</t></is></c><c r="C4" t="inlineStr"><is><t>首单</t></is></c><c r="D4" t="inlineStr"><is><t>2025-04</t></is></c></row>
+  </sheetData>
+</worksheet>"#.into(),
+            ),
+            (
+                "xl/pivotTables/_rels/pivotTable1.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition" Target="../pivotCache/pivotCacheDefinition1.xml"/>
+</Relationships>"#.into(),
+            ),
+            (
+                "xl/pivotCache/_rels/pivotCacheDefinition1.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheRecords" Target="pivotCacheRecords1.xml"/>
+</Relationships>"#.into(),
+            ),
+            (
+                "xl/pivotCache/pivotCacheDefinition1.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rId1" createdVersion="5" refreshedVersion="5" minRefreshableVersion="3" recordCount="3">
+  <cacheSource type="worksheet"><worksheetSource ref="A1:D4" sheet="源数据"/></cacheSource>
+  <cacheFields count="4">
+    <cacheField name="关联编号" numFmtId="0"><sharedItems count="2"><s v="YF16412"/><s v="OTHER01"/></sharedItems></cacheField>
+    <cacheField name="设计师" numFmtId="0"><sharedItems count="2"><s v="张三"/><s v="李四"/></sharedItems></cacheField>
+    <cacheField name="下单情况" numFmtId="0"><sharedItems count="2"><s v="翻单"/><s v="首单"/></sharedItems></cacheField>
+    <cacheField name="日期" numFmtId="0"><sharedItems count="2"><s v="2025-05"/><s v="2025-04"/></sharedItems></cacheField>
+  </cacheFields>
+</pivotCacheDefinition>"#.into(),
+            ),
+            (
+                "xl/pivotCache/pivotCacheRecords1.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotCacheRecords xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="3">
+  <r><x v="0"/><x v="0"/><x v="0"/><x v="0"/></r>
+  <r><x v="0"/><x v="1"/><x v="0"/><x v="0"/></r>
+  <r><x v="1"/><x v="0"/><x v="1"/><x v="1"/></r>
+</pivotCacheRecords>"#.into(),
+            ),
+            (
+                "xl/pivotTables/pivotTable1.xml",
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotTableDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="数据透视表1" cacheId="0" compact="0" outline="1" compactData="0" outlineData="1"{pt_extra_attrs}>
+  {location_xml}
+  <pivotFields count="4">
+    <pivotField axis="axisRow" compact="0" showAll="0"><items count="3"><item x="0"/><item h="1" x="1"/><item t="default"/></items></pivotField>
+    <pivotField axis="axisPage" compact="0" showAll="0"><items count="3"><item x="0"/><item x="1"/><item t="default"/></items></pivotField>
+    <pivotField axis="axisCol" dataField="1" compact="0" showAll="0"><items count="3"><item x="0"/><item h="1" x="1"/><item t="default"/></items></pivotField>
+    <pivotField axis="axisPage" compact="0" showAll="0"><items count="3"><item x="0"/><item h="1" x="1"/><item t="default"/></items></pivotField>
+  </pivotFields>
+  <rowFields count="1"><field x="0"/></rowFields>
+  <rowItems count="2"><i><x v="0"/></i><i t="grand"><x/></i></rowItems>
+  <colFields count="1"><field x="2"/></colFields>
+  <colItems count="2"><i><x v="0"/></i><i t="grand"><x/></i></colItems>
+  {page_fields_xml}
+  <dataFields count="1"><dataField name="计数项:下单情况" fld="2" subtotal="count" baseField="0" baseItem="0"/></dataFields>
+  {style_info_xml}
+</pivotTableDefinition>"#
+                ),
+            ),
+        ];
+
+        for (name, body) in entries {
+            zip.start_file(*name, opts).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn excel_imported_pivot_page_filters_two_row_header_buttons_and_dynamic_style() {
+        use crate::pivot_engine::{PivotFilterTarget, PivotRowKind};
+        use crate::style::BorderSide;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("excel_pivot_light16.xlsx");
+        write_minimal_excel_pivot_xlsx(
+            &path,
+            r#"<pivotTableStyleInfo name="PivotStyleLight16" showRowHeaders="1" showColHeaders="1" showLastColumn="1"/>"#,
+            "",
+            r#"<location ref="A5:C8" firstHeaderRow="1" firstDataRow="2" firstDataCol="1" rowPageCount="2" colPageCount="1"/>"#,
+            r#"<pageFields count="2"><pageField fld="3"/><pageField fld="1"/></pageFields>"#,
+        );
+
+        let wb = crate::xlsx::load(&path).unwrap();
+        assert_eq!(wb.pivots.len(), 1);
+        let p = &wb.pivots[0];
+
+        // 1. 锚点与全区应回溯包含上方页筛选区 A2:B3 + 空行 Row 4
+        assert_eq!(p.anchor, (1, 0), "锚点应为 A2");
+        assert_eq!(p.rect, (1, 0, 7, 2), "全区应为 A2:C8");
+        assert_eq!(p.last_meta.page_filter_rows, 3);
+        assert_eq!(p.last_meta.header_rows, 2);
+        assert_eq!(p.last_meta.row_label_cols, 1);
+        assert_eq!(
+            p.last_meta.row_kinds,
+            vec![
+                PivotRowKind::PageFilter, // Row 2
+                PivotRowKind::PageFilter, // Row 3
+                PivotRowKind::Blank,      // Row 4
+                PivotRowKind::Header,     // Row 5
+                PivotRowKind::Header,     // Row 6
+                PivotRowKind::Detail,     // Row 7
+                PivotRowKind::GrandTotal, // Row 8
+            ]
+        );
+
+        // 2. 四个筛选下拉按钮必须与 Excel 完全逐格对齐（B2、B3、B5、A6）
+        let btns: Vec<(u32, u32, PivotFilterTarget, bool)> = p
+            .last_meta
+            .filter_buttons
+            .iter()
+            .map(|b| (b.row, b.col, b.target, b.active))
+            .collect();
+        assert_eq!(
+            btns,
+            vec![
+                (1, 1, PivotFilterTarget::PageFilter(0), true),  // B2: 日期（已筛选）
+                (2, 1, PivotFilterTarget::PageFilter(1), false), // B3: 设计师（全部）
+                (4, 1, PivotFilterTarget::ColField(0), true),    // B5: 下单情况（已筛选）
+                (5, 0, PivotFilterTarget::RowField(0), true),    // A6: 关联编号（已筛选）
+            ]
+        );
+
+        // 3. 动态样式必须精确还原 Office 主题 #4F81BD 的 PivotStyleLight16（#DCE6F2 底色 + #95B3D7 细边框 + 表头/总计加粗）
+        let expected_fill = crate::style_theme::tint_rgb([0x4F, 0x81, 0xBD], 0.8);
+        let expected_border = crate::style_theme::tint_rgb([0x4F, 0x81, 0xBD], 0.4);
+        assert_eq!(p.options.style_name.as_deref(), Some("PivotStyleLight16"));
+
+        // 页筛选区 A2:B3 有浅蓝底色、不加粗，仅末行 A3:B3 有底边框；右侧 C2/C3 无填充
+        for (r, c, has_bottom) in [(1, 0, false), (1, 1, false), (2, 0, true), (2, 1, true)] {
+            let v = p.render_cell_style(r, c).expect("页筛选格应有样式");
+            assert_eq!(v.fill, Some(expected_fill));
+            assert!(!v.bold);
+            assert_eq!(
+                v.borders[BorderSide::Bottom.idx()].map(|b| (b.style, b.color)),
+                has_bottom.then_some((1, expected_border))
+            );
+        }
+        assert_eq!(p.render_cell_style(1, 2), None, "C2 不属于页筛选区");
+        assert_eq!(p.render_cell_style(2, 2), None, "C3 不属于页筛选区");
+        assert_eq!(p.render_cell_style(3, 0), None, "第 4 行空行不应着色");
+
+        // 表头区 A5:C6（含空单元格 C5）有浅蓝底色 + 加粗，末行 A6:C6 有底边框
+        for r in [4u32, 5] {
+            for c in 0..=2u32 {
+                let v = p.render_cell_style(r, c).expect("表头格应有样式");
+                assert_eq!(v.fill, Some(expected_fill));
+                assert!(v.bold);
+                assert_eq!(
+                    v.borders[BorderSide::Bottom.idx()].map(|b| (b.style, b.color)),
+                    (r == 5).then_some((1, expected_border))
+                );
+            }
+        }
+        // 明细行 A7:C7（showRowStripes 关闭）保持白底常规体
+        for c in 0..=2u32 {
+            assert_eq!(p.render_cell_style(6, c), None);
+        }
+        // 总计行 A8:C8 有浅蓝底色 + 加粗 + 顶边框
+        for c in 0..=2u32 {
+            let v = p.render_cell_style(7, c).expect("总计行应有样式");
+            assert_eq!(v.fill, Some(expected_fill));
+            assert!(v.bold);
+            assert_eq!(
+                v.borders[BorderSide::Top.idx()].map(|b| (b.style, b.color)),
+                Some((1, expected_border))
+            );
+        }
+
+        // 4. 打印/显示统一视图（display::view_at）对空表头 C5 与总计行 A8 也应生效
+        let c5_view = crate::display::view_at(&wb, wb.sheet(0), 4, 2, None).expect("空表头 C5 也应有动态样式视图");
+        assert_eq!(c5_view.fill, Some(expected_fill));
+        let a8_view = crate::display::view_at(&wb, wb.sheet(0), 7, 0, None).unwrap();
+        assert_eq!(a8_view.fill, Some(expected_fill));
+        assert!(a8_view.bold);
+
+        // 5. 引擎自身重算（compute_table）也应保持单值 2 行表头，刷新后按钮不漂移
+        let recomputed = compute_table(wb.sheet(1), p);
+        assert_eq!(recomputed.grid.headers.len(), 2, "1 列字段 + 1 值字段重算后应为 2 行表头");
+        assert_eq!(recomputed.grid.headers[0][0], "计数项:下单情况");
+        assert_eq!(recomputed.grid.headers[0][1], "下单情况");
+        assert_eq!(recomputed.grid.headers[1][0], "关联编号");
+        assert_eq!(recomputed.grid.headers[1][1], "翻单");
+        assert_eq!(recomputed.grid.headers[1][2], "总计");
+        let recomputed_btns: Vec<(u32, u32, PivotFilterTarget, bool)> = recomputed
+            .meta
+            .filter_buttons
+            .iter()
+            .map(|b| (b.row, b.col, b.target, b.active))
+            .collect();
+        assert_eq!(recomputed_btns, btns, "刷新重算后的筛选按钮位置必须与打开导入态完全一致");
+
+        // 6. 标脏保存后应写出标准 OOXML location（含 rowPageCount 且 ref 仅指向主体 A5:C8）并无损重开
+        let mut wb2 = wb.clone();
+        wb2.pivots[0].modified = true;
+        let out_path = tmp.path().join("resaved_excel_pivot.xlsx");
+        crate::xlsx::save_atomic(&out_path, &wb2).unwrap();
+        let saved_xml = String::from_utf8(
+            crate::fixups::read_part(&out_path, "xl/pivotTables/pivotTable1.xml").unwrap(),
+        )
+        .unwrap();
+        assert!(saved_xml.contains(r#"ref="A5:C8""#), "保存的 location ref 应指向主体 A5:C8：{saved_xml}");
+        assert!(saved_xml.contains(r#"rowPageCount="2""#), "应写出 rowPageCount=2：{saved_xml}");
+        assert!(saved_xml.contains(r#"name="PivotStyleLight16""#), "应保留原样式名：{saved_xml}");
+        let reopened = crate::xlsx::load(&out_path).unwrap();
+        let rp = &reopened.pivots[0];
+        assert_eq!(rp.anchor, (1, 0));
+        assert_eq!(rp.rect, (1, 0, 7, 2));
+        let reopened_btns: Vec<(u32, u32, PivotFilterTarget, bool)> = rp
+            .last_meta
+            .filter_buttons
+            .iter()
+            .map(|b| (b.row, b.col, b.target, b.active))
+            .collect();
+        assert_eq!(reopened_btns, btns);
+    }
+
+    #[test]
+    fn excel_pivot_none_style_medium_dark_styles_and_hidden_dropdowns() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // A. Excel「无样式」（pivotTableStyleInfo 无 name 属性）+ showDropDowns="0"
+        let p_none = tmp.path().join("none_style.xlsx");
+        write_minimal_excel_pivot_xlsx(
+            &p_none,
+            r#"<pivotTableStyleInfo showRowHeaders="1" showColHeaders="1"/>"#,
+            r#" showDropDowns="0""#,
+            r#"<location ref="A5:C8" firstHeaderRow="1" firstDataRow="2" firstDataCol="1" rowPageCount="2" colPageCount="1"/>"#,
+            r#"<pageFields count="2"><pageField fld="3"/><pageField fld="1"/></pageFields>"#,
+        );
+        let wb_none = crate::xlsx::load(&p_none).unwrap();
+        assert_eq!(wb_none.pivots[0].render_cell_style(4, 0), None, "无样式透视表不应强加底色");
+        assert!(wb_none.pivots[0].last_meta.filter_buttons.is_empty(), "showDropDowns=0 时不应画筛选按钮");
+
+        // B. Medium 样式（深色表头配白字）+ 横向排布页筛选（rowPageCount=1, colPageCount=2）
+        let p_med = tmp.path().join("medium_style.xlsx");
+        write_minimal_excel_pivot_xlsx(
+            &p_med,
+            r#"<pivotTableStyleInfo name="PivotStyleMedium2" showRowHeaders="1" showColHeaders="1" showRowStripes="1" showLastColumn="1"/>"#,
+            r#" pageOverThenDown="1""#,
+            r#"<location ref="A4:C7" firstHeaderRow="1" firstDataRow="2" firstDataCol="1" rowPageCount="1" colPageCount="2"/>"#,
+            r#"<pageFields count="2"><pageField fld="3"/><pageField fld="1"/></pageFields>"#,
+        );
+        let wb_med = crate::xlsx::load(&p_med).unwrap();
+        let pm = &wb_med.pivots[0];
+        assert_eq!(pm.anchor, (1, 0), "rowPageCount=1 + 空行=2 -> 从 A4 回溯到 A2");
+        let hdr = pm.render_cell_style(3, 0).expect("Medium2 表头应有深蓝填充");
+        assert_eq!(hdr.fill, Some([0x4F, 0x81, 0xBD]));
+        assert_eq!(hdr.fg, Some([255, 255, 255]));
+        assert!(hdr.bold);
+        // 两个横向页筛选按钮分别落在 B2 (r=1,c=1) 与 E2 (r=1,c=4)
+        let page_btns: Vec<(u32, u32)> = pm
+            .last_meta
+            .filter_buttons
+            .iter()
+            .filter(|b| matches!(b.target, crate::pivot_engine::PivotFilterTarget::PageFilter(_)))
+            .map(|b| (b.row, b.col))
+            .collect();
+        assert_eq!(page_btns, vec![(1, 1), (1, 4)]);
     }
 }
