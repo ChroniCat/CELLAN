@@ -928,70 +928,6 @@ impl PivotGeometry {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct PendingPivotGeometry {
-    sheet: usize,
-    source: Rect,
-    output: Rect,
-    row_field: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    col_field: Option<u32>,
-    value_field: u32,
-    value_caption: String,
-}
-
-impl PendingPivotGeometry {
-    fn valid(&self, sheet_count: usize) -> bool {
-        let max_c = crate::sync::MAX_COLS;
-        self.sheet < sheet_count
-            && valid_rect(&self.source)
-            && valid_rect(&self.output)
-            && self.row_field < max_c
-            && self.col_field.is_none_or(|c| c < max_c)
-            && self.value_field < max_c
-            && self.value_caption.len() <= crate::sync::MAX_SHORT_TEXT
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct PendingPivot2Geometry {
-    sheet: usize,
-    source: Rect,
-    output: Rect,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    row_cols: Vec<u32>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    col_cols: Vec<u32>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    val_cols: Vec<(u32, Option<u32>)>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    filter_cols: Vec<u32>,
-}
-
-impl PendingPivot2Geometry {
-    fn item_count(&self) -> usize {
-        1usize
-            .saturating_add(self.row_cols.len())
-            .saturating_add(self.col_cols.len())
-            .saturating_add(self.val_cols.len())
-            .saturating_add(self.filter_cols.len())
-    }
-
-    fn valid(&self, sheet_count: usize) -> bool {
-        let max_c = crate::sync::MAX_COLS;
-        self.sheet < sheet_count
-            && valid_rect(&self.source)
-            && valid_rect(&self.output)
-            && self.row_cols.iter().all(|&c| c < max_c)
-            && self.col_cols.iter().all(|&c| c < max_c)
-            && self
-                .val_cols
-                .iter()
-                .all(|&(c, b)| c < max_c && b.is_none_or(|bc| bc < max_c))
-            && self.filter_cols.iter().all(|&c| c < max_c)
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct OverlayPictureAsset {
     part: String,
@@ -1111,10 +1047,6 @@ pub struct CellShiftOverlay {
     names: Vec<(String, Option<usize>, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pivots: Vec<PivotGeometry>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pivots_pending: Vec<PendingPivotGeometry>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pivots_pending2: Vec<PendingPivot2Geometry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pivot_shifts: Vec<(String, u8, u32, u32, bool)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1362,13 +1294,6 @@ impl CellShiftOverlay {
                     .map(PivotGeometry::item_count)
                     .fold(0usize, usize::saturating_add),
             )
-            .saturating_add(self.pivots_pending.len())
-            .saturating_add(
-                self.pivots_pending2
-                    .iter()
-                    .map(PendingPivot2Geometry::item_count)
-                    .fold(0usize, usize::saturating_add),
-            )
             .saturating_add(self.pivot_shifts.len());
 
         let sheet_count = self.sheets.len();
@@ -1447,8 +1372,6 @@ impl CellShiftOverlay {
                 .iter()
                 .all(|(n, g)| n.len() <= crate::sync::MAX_SHORT_TEXT && g.valid())
             && self.pivots.iter().all(|p| p.valid(sheet_count))
-            && self.pivots_pending.iter().all(|p| p.valid(sheet_count))
-            && self.pivots_pending2.iter().all(|p| p.valid(sheet_count))
             && self.pivot_shifts.iter().all(|(name, axis, at, n, _)| {
                 name.len() <= crate::sync::MAX_SHORT_TEXT
                     && *axis <= 1
@@ -1621,8 +1544,6 @@ impl CellShiftOverlay {
             sources: Vec::new(),
             names: Vec::new(),
             pivots: Vec::new(),
-            pivots_pending: Vec::new(),
-            pivots_pending2: Vec::new(),
             pivot_shifts: Vec::new(),
             date_system_1904: (wb.date_system == crate::model::DateSystem::D1904).then_some(true),
             // 始终显式携带布尔/数值（Some(false)/Some(true)），以便与省略这些字段的旧版 1.90 宿主（None）严格区分
@@ -1864,38 +1785,6 @@ impl CellShiftOverlay {
                     .pivots
                     .iter()
                     .map(PivotGeometry::read)
-                    .filter(|p| p.valid(sheet_count))
-                    .collect();
-                self.pivots_pending = wb
-                    .pivots_pending
-                    .iter()
-                    .map(|(idx, spec, _, out, caption)| PendingPivotGeometry {
-                        sheet: *idx,
-                        source: spec.source,
-                        output: *out,
-                        row_field: spec.row_field,
-                        col_field: spec.col_field,
-                        value_field: spec.value_field,
-                        value_caption: caption.clone(),
-                    })
-                    .filter(|p| p.valid(sheet_count))
-                    .collect();
-                self.pivots_pending2 = wb
-                    .pivots_pending2
-                    .iter()
-                    .map(|(idx, spec, _, out)| PendingPivot2Geometry {
-                        sheet: *idx,
-                        source: spec.source,
-                        output: *out,
-                        row_cols: spec.rows.iter().map(|f| f.col).collect(),
-                        col_cols: spec.cols.iter().map(|f| f.col).collect(),
-                        val_cols: spec
-                            .values
-                            .iter()
-                            .map(|f| (f.col, f.base.as_ref().map(|(c, _)| *c)))
-                            .collect(),
-                        filter_cols: spec.filters.iter().map(|f| f.col).collect(),
-                    })
                     .filter(|p| p.valid(sheet_count))
                     .collect();
                 self.pivot_shifts = wb
@@ -2307,108 +2196,6 @@ impl CellShiftOverlay {
                             true
                         }
                     });
-                }
-                if full || !self.pivots_pending.is_empty() {
-                    if self.pivots_pending.is_empty() && full {
-                        wb.pivots_pending.clear();
-                    } else if wb.pivots_pending.len() == self.pivots_pending.len() {
-                        for ((idx, spec, _, out, _), geo) in
-                            wb.pivots_pending.iter_mut().zip(&self.pivots_pending)
-                        {
-                            *idx = geo.sheet;
-                            spec.source = geo.source;
-                            spec.row_field = geo.row_field;
-                            spec.col_field = geo.col_field;
-                            spec.value_field = geo.value_field;
-                            *out = geo.output;
-                        }
-                    } else if full {
-                        let mut used = vec![false; self.pivots_pending.len()];
-                        wb.pivots_pending.retain_mut(|(idx, spec, _, out, cap)| {
-                            if let Some((gi, geo)) = self
-                                .pivots_pending
-                                .iter()
-                                .enumerate()
-                                .find(|(i, g)| !used[*i] && g.value_caption == *cap)
-                            {
-                                used[gi] = true;
-                                *idx = geo.sheet;
-                                spec.source = geo.source;
-                                spec.row_field = geo.row_field;
-                                spec.col_field = geo.col_field;
-                                spec.value_field = geo.value_field;
-                                *out = geo.output;
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                    }
-                }
-                if full || !self.pivots_pending2.is_empty() {
-                    let apply_p2 =
-                        |entry: &mut (usize, crate::pivot_multi::PivotSpec2, crate::pivot_multi::PivotGrid, Rect),
-                         geo: &PendingPivot2Geometry| {
-                            let (idx, spec, _, out) = entry;
-                            *idx = geo.sheet;
-                            spec.source = geo.source;
-                            *out = geo.output;
-                            if spec.rows.len() == geo.row_cols.len() {
-                                for (f, &nc) in spec.rows.iter_mut().zip(&geo.row_cols) {
-                                    f.col = nc;
-                                }
-                            }
-                            if spec.cols.len() == geo.col_cols.len() {
-                                for (f, &nc) in spec.cols.iter_mut().zip(&geo.col_cols) {
-                                    f.col = nc;
-                                }
-                            }
-                            if spec.values.len() == geo.val_cols.len() {
-                                for (f, &(nc, nb)) in spec.values.iter_mut().zip(&geo.val_cols) {
-                                    f.col = nc;
-                                    match (&mut f.base, nb) {
-                                        (Some((bc, _)), Some(nbc)) => *bc = nbc,
-                                        (Some(_), None) => f.base = None,
-                                        _ => {}
-                                    }
-                                }
-                            }
-                            if spec.filters.len() == geo.filter_cols.len() {
-                                for (f, &nc) in spec.filters.iter_mut().zip(&geo.filter_cols) {
-                                    f.col = nc;
-                                }
-                            }
-                        };
-                    if self.pivots_pending2.is_empty() && full {
-                        wb.pivots_pending2.clear();
-                    } else if wb.pivots_pending2.len() == self.pivots_pending2.len() {
-                        for (entry, geo) in
-                            wb.pivots_pending2.iter_mut().zip(&self.pivots_pending2)
-                        {
-                            apply_p2(entry, geo);
-                        }
-                    } else if full {
-                        let mut used = vec![false; self.pivots_pending2.len()];
-                        wb.pivots_pending2.retain_mut(|entry| {
-                            let (idx, spec, _, _) = entry;
-                            if let Some((gi, geo)) =
-                                self.pivots_pending2.iter().enumerate().find(|(i, g)| {
-                                    !used[*i]
-                                        && g.sheet == *idx
-                                        && g.row_cols.len() == spec.rows.len()
-                                        && g.col_cols.len() == spec.cols.len()
-                                        && g.val_cols.len() == spec.values.len()
-                                        && g.filter_cols.len() == spec.filters.len()
-                                })
-                            {
-                                used[gi] = true;
-                                apply_p2(entry, geo);
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                    }
                 }
                 if (full || !self.pivot_shifts.is_empty()) && wb.pivot_shifts != self.pivot_shifts {
                     wb.pivot_shifts.clone_from(&self.pivot_shifts);

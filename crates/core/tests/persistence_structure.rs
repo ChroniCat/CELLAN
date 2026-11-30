@@ -323,14 +323,32 @@ fn renamed_print_names_and_existing_pivot_source_follow_sheet_identity() {
     wb.sheets[0].page.print_area = Some((0, 0, 2, 2));
     wb.sheets[0].page_dirty = true;
     xlsx::save_atomic(&path, &wb).unwrap();
-    let spec = sheetcore::pivot::PivotSpec {
-        source: (0, 0, 3, 1), row_field: 0, col_field: None, value_field: 1,
-        agg: sheetcore::pivot::Agg::Sum,
-        group: sheetcore::pivot::GroupBy::None,
-        exclude: Vec::new(),
-};
-    let result = sheetcore::pivot::compute(&wb.sheets[0], &spec);
-    sheetcore::pivot_xml::attach(&path, "Original", &spec, &result, (6, 0, 9, 1), "Sum").unwrap();
+    let spec = sheetcore::pivot_multi::PivotSpec2 {
+        source: (0, 0, 3, 1),
+        rows: vec![sheetcore::pivot_multi::AxisField::plain(0)],
+        cols: Vec::new(),
+        values: vec![sheetcore::pivot_multi::ValueField {
+            col: 1,
+            agg: sheetcore::pivot::Agg::Sum,
+            label: None,
+            show_as: sheetcore::pivot_multi::ShowAs::Normal,
+            base: None,
+        }],
+        filters: Vec::new(),
+        layout: sheetcore::pivot_multi::PivotLayout::default(),
+    };
+    let mut model = sheetcore::pivot_engine::PivotTableModel::new(
+        "PT1".into(),
+        "Original".into(),
+        Some(wb.sheets[0].identity),
+        0,
+        (6, 0),
+        spec,
+    );
+    let computed = sheetcore::pivot_engine::compute_table(&wb.sheets[0], &model);
+    model.rect = (6, 0, 9, 1);
+    model.last_meta = computed.meta;
+    sheetcore::pivot_xml::attach_model_wb(&path, &wb, &model).unwrap();
     let mut wb = xlsx::load(&path).unwrap();
     assert!(sheetcore::sheet_ops::rename_sheet(&mut wb, 0, "Renamed"));
     for _ in 0..2 {

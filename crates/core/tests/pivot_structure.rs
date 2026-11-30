@@ -1,5 +1,7 @@
 use sheetcore::{Cell, Sheet, Value, Workbook};
-use sheetcore::pivot::{Agg, PivotSpec};
+use sheetcore::pivot::Agg;
+use sheetcore::pivot_engine::{compute_table, write_table_styled, PivotTableModel};
+use sheetcore::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
 use sheetcore::structural::{Structural, apply_structural_wb};
 use sheetcore::undo::{UndoStack, snapshot_structure};
 
@@ -12,22 +14,57 @@ fn apply(wb: &mut Workbook, undo: &mut UndoStack, op: Structural) {
     undo.push_structure(op.label(), before, after, (0, 0, 0));
 }
 
-fn coordinates(wb: &Workbook, idx: usize) -> ((u32, u32, u32, u32), u32, Option<u32>, u32, (u32, u32, u32, u32)) {
-    let (_, spec, _, rect, _) = &wb.pivots_pending[idx];
-    (spec.source, spec.row_field, spec.col_field, spec.value_field, *rect)
+fn coordinates(wb: &Workbook, idx: usize) -> ((u32, u32, u32, u32), Option<u32>, Option<u32>, Option<u32>, (u32, u32, u32, u32)) {
+    let p = &wb.pivots[idx];
+    (
+        p.spec.source,
+        p.spec.rows.first().map(|f| f.col),
+        p.spec.cols.first().map(|f| f.col),
+        p.spec.values.first().map(|f| f.col),
+        p.rect,
+    )
 }
 
 fn seed() -> Workbook {
     let mut wb = Workbook::new_blank();
-    let spec = PivotSpec {
-        source: (0, 1, 4, 4), row_field: 1, col_field: Some(2),
-        value_field: 4, agg: Agg::Sum,
-        group: sheetcore::pivot::GroupBy::None,
-        exclude: Vec::new(),
-};
-    wb.pivots_pending.push((0, spec.clone(), Default::default(), (8, 1, 11, 3), "Value".into()));
     wb.sheets.push(Sheet::new("Unchanged"));
-    wb.pivots_pending.push((1, spec, Default::default(), (8, 1, 11, 3), "Other".into()));
+    let spec = PivotSpec2 {
+        source: (0, 1, 4, 4),
+        rows: vec![AxisField::plain(1)],
+        cols: vec![AxisField::plain(2)],
+        values: vec![ValueField {
+            col: 4,
+            agg: Agg::Sum,
+            label: None,
+            show_as: ShowAs::Normal,
+            base: None,
+        }],
+        filters: Vec::new(),
+        layout: PivotLayout::default(),
+    };
+    let mut p0 = PivotTableModel::new(
+        "Value".into(),
+        wb.sheets[0].name.clone(),
+        Some(wb.sheets[0].identity),
+        0,
+        (8, 1),
+        spec.clone(),
+    );
+    p0.rect = (8, 1, 11, 3);
+    p0.last_meta.rect = p0.rect;
+    wb.pivots.push(p0);
+
+    let mut p1 = PivotTableModel::new(
+        "Other".into(),
+        wb.sheets[1].name.clone(),
+        Some(wb.sheets[1].identity),
+        1,
+        (8, 1),
+        spec,
+    );
+    p1.rect = (8, 1, 11, 3);
+    p1.last_meta.rect = p1.rect;
+    wb.pivots.push(p1);
     wb
 }
 
@@ -38,7 +75,7 @@ fn inserting_columns_moves_fields_and_output_and_undo_restores_them() {
     let other = coordinates(&wb, 1);
     let mut undo = UndoStack::new();
     apply(&mut wb, &mut undo, Structural::InsertCols { at: 0, n: 2 });
-    let moved = ((0, 3, 4, 6), 3, Some(4), 6, (8, 3, 11, 5));
+    let moved = ((0, 3, 4, 6), Some(3), Some(4), Some(6), (8, 3, 11, 5));
     assert_eq!(coordinates(&wb, 0), moved);
     assert_eq!(coordinates(&wb, 1), other);
     undo.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
@@ -53,7 +90,7 @@ fn deleting_an_unused_source_column_preserves_field_identity_and_output() {
     let original = coordinates(&wb, 0);
     let mut undo = UndoStack::new();
     apply(&mut wb, &mut undo, Structural::DeleteCols { at: 3, n: 1 });
-    assert_eq!(coordinates(&wb, 0), ((0, 1, 4, 3), 1, Some(2), 3, (8, 1, 11, 2)));
+    assert_eq!(coordinates(&wb, 0), ((0, 1, 4, 3), Some(1), Some(2), Some(3), (8, 1, 11, 2)));
     undo.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
     assert_eq!(coordinates(&wb, 0), original);
 }
@@ -64,20 +101,40 @@ fn row_edits_move_output_and_source_independently_with_undo() {
     let original = coordinates(&wb, 0);
     let mut undo = UndoStack::new();
     apply(&mut wb, &mut undo, Structural::InsertRows { at: 2, n: 2 });
-    assert_eq!(coordinates(&wb, 0), ((0, 1, 6, 4), 1, Some(2), 4, (10, 1, 13, 3)));
+    assert_eq!(coordinates(&wb, 0), ((0, 1, 6, 4), Some(1), Some(2), Some(4), (10, 1, 13, 3)));
     apply(&mut wb, &mut undo, Structural::DeleteRows { at: 7, n: 1 });
-    assert_eq!(coordinates(&wb, 0), ((0, 1, 6, 4), 1, Some(2), 4, (9, 1, 12, 3)));
+    assert_eq!(coordinates(&wb, 0), ((0, 1, 6, 4), Some(1), Some(2), Some(4), (9, 1, 12, 3)));
     undo.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
     undo.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
     assert_eq!(coordinates(&wb, 0), original);
 }
 
 #[test]
-fn deleting_an_essential_field_or_complete_region_removes_only_that_attachment_and_undo_restores_it() {
+fn deleting_a_field_or_complete_region_updates_only_that_pivot_and_undo_restores_it() {
+    // Deleting individual field columns drops only that field and keeps the model editable; undo restores it.
+    for (col, expected_after) in [
+        (1, ((0, 1, 4, 3), None, Some(1), Some(3), (8, 1, 11, 2))),
+        (2, ((0, 1, 4, 3), Some(1), None, Some(3), (8, 1, 11, 2))),
+        (4, ((0, 1, 4, 3), Some(1), Some(2), None, (8, 1, 11, 3))),
+    ] {
+        let mut wb = seed();
+        let original = coordinates(&wb, 0);
+        let other = coordinates(&wb, 1);
+        let mut undo = UndoStack::new();
+        apply(&mut wb, &mut undo, Structural::DeleteCols { at: col, n: 1 });
+        assert_eq!(wb.pivots.len(), 2);
+        assert_eq!(coordinates(&wb, 0), expected_after);
+        assert_eq!(coordinates(&wb, 1), other);
+        undo.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+        assert_eq!(coordinates(&wb, 0), original);
+        assert_eq!(coordinates(&wb, 1), other);
+        undo.redo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+        assert_eq!(coordinates(&wb, 0), expected_after);
+    }
+
+    // Deleting the complete source or complete output region removes ONLY that pivot; undo/redo restores/removes it.
     for op in [
-        Structural::DeleteCols { at: 1, n: 1 },
-        Structural::DeleteCols { at: 2, n: 1 },
-        Structural::DeleteCols { at: 4, n: 1 },
+        Structural::DeleteCols { at: 1, n: 4 },
         Structural::DeleteRows { at: 0, n: 5 },
         Structural::DeleteRows { at: 8, n: 4 },
     ] {
@@ -86,16 +143,16 @@ fn deleting_an_essential_field_or_complete_region_removes_only_that_attachment_a
         let other = coordinates(&wb, 1);
         let mut undo = UndoStack::new();
         apply(&mut wb, &mut undo, op);
-        assert_eq!(wb.pivots_pending.len(), 1);
-        assert_eq!(wb.pivots_pending[0].0, 1);
+        assert_eq!(wb.pivots.len(), 1);
+        assert_eq!(wb.pivots[0].target_sheet, 1);
         assert_eq!(coordinates(&wb, 0), other);
         undo.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
-        assert_eq!(wb.pivots_pending.len(), 2);
+        assert_eq!(wb.pivots.len(), 2);
         assert_eq!(coordinates(&wb, 0), original);
         assert_eq!(coordinates(&wb, 1), other);
         undo.redo_workbook(&mut wb, |_, _, _, _| true).unwrap();
-        assert_eq!(wb.pivots_pending.len(), 1);
-        assert_eq!(wb.pivots_pending[0].0, 1);
+        assert_eq!(wb.pivots.len(), 1);
+        assert_eq!(wb.pivots[0].target_sheet, 1);
     }
 }
 
@@ -109,15 +166,33 @@ fn saved_pending_pivot_moves_source_fields_and_output_then_undo_restores_both() 
         wb.sheets[0].set(row, 0, number(row as f64));
         wb.sheets[0].set(row, 1, number(10.0));
     }
-    let spec = PivotSpec {
-        source: (0, 0, 3, 1), row_field: 0, col_field: None,
-        value_field: 1, agg: Agg::Sum,
-        group: sheetcore::pivot::GroupBy::None,
-        exclude: Vec::new(),
-};
-    let result = sheetcore::pivot::compute(&wb.sheets[0], &spec);
-    let rect = sheetcore::pivot::write_to(&mut wb.sheets[0], (6, 3), &result);
-    wb.pivots_pending.push((0, spec, result, rect, "Value".into()));
+    let spec = PivotSpec2 {
+        source: (0, 0, 3, 1),
+        rows: vec![AxisField::plain(0)],
+        cols: Vec::new(),
+        values: vec![ValueField {
+            col: 1,
+            agg: Agg::Sum,
+            label: Some("Value".into()),
+            show_as: ShowAs::Normal,
+            base: None,
+        }],
+        filters: Vec::new(),
+        layout: PivotLayout::default(),
+    };
+    let mut model = PivotTableModel::new(
+        "PT1".into(),
+        wb.sheets[0].name.clone(),
+        Some(wb.sheets[0].identity),
+        0,
+        (6, 3),
+        spec,
+    );
+    let computed = compute_table(&wb.sheets[0], &model);
+    let rect = write_table_styled(&mut wb.sheets[0], &mut wb.styles, (6, 3), &computed, &model);
+    model.rect = rect;
+    model.last_meta = computed.meta;
+    wb.pivots.push(model);
     let save = |wb: &mut Workbook| {
         sheetcore::xlsx::save_atomic_with_receipt(&path, wb).unwrap().apply_to(wb);
         wb.path = Some(path.clone());
@@ -154,7 +229,7 @@ fn saved_pending_pivot_moves_source_fields_and_output_then_undo_restores_both() 
 }
 
 #[test]
-fn deleting_a_value_field_saves_without_attachment_and_undo_restores_it_on_disk() {
+fn deleting_source_region_saves_without_attachment_and_undo_restores_it_on_disk() {
     let dir = std::env::temp_dir().join(format!("pivot_structure_delete_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("pivot.xlsx");
@@ -163,15 +238,33 @@ fn deleting_a_value_field_saves_without_attachment_and_undo_restores_it_on_disk(
         wb.sheets[0].set(row, 0, number(row as f64));
         wb.sheets[0].set(row, 1, number(10.0));
     }
-    let spec = PivotSpec {
-        source: (0, 0, 3, 1), row_field: 0, col_field: None,
-        value_field: 1, agg: Agg::Sum,
-        group: sheetcore::pivot::GroupBy::None,
-        exclude: Vec::new(),
-};
-    let result = sheetcore::pivot::compute(&wb.sheets[0], &spec);
-    let rect = sheetcore::pivot::write_to(&mut wb.sheets[0], (6, 3), &result);
-    wb.pivots_pending.push((0, spec, result, rect, "Value".into()));
+    let spec = PivotSpec2 {
+        source: (0, 0, 3, 1),
+        rows: vec![AxisField::plain(0)],
+        cols: Vec::new(),
+        values: vec![ValueField {
+            col: 1,
+            agg: Agg::Sum,
+            label: Some("Value".into()),
+            show_as: ShowAs::Normal,
+            base: None,
+        }],
+        filters: Vec::new(),
+        layout: PivotLayout::default(),
+    };
+    let mut model = PivotTableModel::new(
+        "PTDel".into(),
+        wb.sheets[0].name.clone(),
+        Some(wb.sheets[0].identity),
+        0,
+        (6, 3),
+        spec,
+    );
+    let computed = compute_table(&wb.sheets[0], &model);
+    let rect = write_table_styled(&mut wb.sheets[0], &mut wb.styles, (6, 3), &computed, &model);
+    model.rect = rect;
+    model.last_meta = computed.meta;
+    wb.pivots.push(model);
     let save = |wb: &mut Workbook| {
         sheetcore::xlsx::save_atomic_with_receipt(&path, wb).unwrap().apply_to(wb);
         wb.path = Some(path.clone());
@@ -182,14 +275,14 @@ fn deleting_a_value_field_saves_without_attachment_and_undo_restores_it_on_disk(
     save(&mut wb);
     assert_eq!(tables(), 1);
     let mut undo = UndoStack::new();
-    apply(&mut wb, &mut undo, Structural::DeleteCols { at: 1, n: 1 });
-    assert!(wb.pivots_pending.is_empty());
-    assert_ne!(wb.sheets[0].value(7, 2), Value::Empty, "remaining ordinary summary values stay visible");
+    apply(&mut wb, &mut undo, Structural::DeleteCols { at: 0, n: 2 });
+    assert!(wb.pivots.is_empty());
+    assert_ne!(wb.sheets[0].value(7, 1), Value::Empty, "remaining ordinary summary values stay visible");
     save(&mut wb);
     assert_eq!(tables(), 0);
     undo.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
-    assert_eq!(wb.pivots_pending.len(), 1);
-    assert_eq!(wb.pivots_pending[0].3, rect);
+    assert_eq!(wb.pivots.len(), 1);
+    assert_eq!(wb.pivots[0].rect, rect);
     for _ in 0..2 { save(&mut wb); assert_eq!(tables(), 1); }
     let parts = sheetcore::fixups::parts(&path);
     let cache = parts.iter().find(|p| p.starts_with("xl/pivotCache/pivotCacheDefinition") && p.ends_with(".xml")).unwrap();

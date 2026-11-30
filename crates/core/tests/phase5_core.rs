@@ -8,7 +8,7 @@ use sheetcore::{
     charts::{Chart, ChartKind, Series},
     external::{Kind, Source},
     participant::{CellShiftMode, CoordParticipant},
-    pivot::{Agg, GroupBy, PivotResult, PivotSpec},
+    pivot::Agg,
     pivot_engine::PivotTableModel,
     pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField},
     refs::Axis,
@@ -738,21 +738,6 @@ fn axis_permute_patch_rows_and_cols_roundtrip_all_subsystems_and_undo_stack() {
     let mut piv = PivotTableModel::new("P1".into(), "Data".into(), Some(data_id), 1, (5, 0), spec2);
     piv.rect = (5, 0, 6, 1);
     wb.pivots.push(piv);
-    wb.pivots_pending.push((
-        0,
-        PivotSpec {
-            source: (1, 0, 2, 1),
-            row_field: 0,
-            col_field: None,
-            value_field: 1,
-            agg: Agg::Sum,
-            group: GroupBy::None,
-            exclude: Vec::new(),
-        },
-        PivotResult::default(),
-        (1, 8, 2, 9),
-        "Pend".into(),
-    ));
 
     // Move rows 1..=2 down to drop=6 (final at=4 -> rows 4..=5).
     let patch = AxisPermutePatch::from_drop(&wb, 0, Axis::Row, 1, 2, 6).unwrap();
@@ -791,7 +776,6 @@ fn axis_permute_patch_rows_and_cols_roundtrip_all_subsystems_and_undo_stack() {
     assert_eq!(wb.names[0].2, "Data!$B$5:$B$6");
     assert!(matches!(&wb.sources[0].kind, Kind::Internal { rect: (4, 0, 5, 1), .. }));
     assert_eq!(wb.pivots[0].spec.source, (4, 0, 5, 1));
-    assert_eq!(wb.pivots_pending[0].1.source, (4, 0, 5, 1));
 
     // UndoStack integration + inverse replay restores original workbook state!
     let mut undo = UndoStack::new();
@@ -1087,7 +1071,6 @@ fn tx_overlay_axis_permute_restores_tables_layout_filter_arrays_scenarios_pivots
     use sheetcore::model::CellRef;
     use sheetcore::pic::Picture;
     use sheetcore::pivot_engine::PivotSlicerSpec;
-    use sheetcore::pivot_multi::PivotGrid;
     use sheetcore::protection::ProtectedRange;
     use sheetcore::scenarios::Scenario;
     use sheetcore::sort_filter::Filter;
@@ -1229,24 +1212,6 @@ fn tx_overlay_axis_permute_restores_tables_layout_filter_arrays_scenarios_pivots
     piv_split.imported_part = Some("xl/pivotTables/pivotTable2.xml".into());
     host.pivots.push(piv_split);
 
-    host.pivots_pending.push((
-        0,
-        PivotSpec {
-            source: (0, 0, 1, 1),
-            row_field: 0,
-            col_field: None,
-            value_field: 1,
-            agg: Agg::Sum,
-            group: GroupBy::None,
-            exclude: Vec::new(),
-        },
-        PivotResult::default(),
-        (0, 10, 1, 11),
-        "Pend1".into(),
-    ));
-    host.pivots_pending2
-        .push((0, spec2, PivotGrid::default(), (0, 12, 1, 13)));
-
     // Simulate a late-joining guest opening the exact same disk baseline,
     // but with DIFFERENT process-local Sheet::identity and PivotTableModel::id!
     let mut guest = host.clone();
@@ -1339,12 +1304,6 @@ fn tx_overlay_axis_permute_restores_tables_layout_filter_arrays_scenarios_pivots
     assert_eq!(guest.pivots[0].options.slicers[0].col, host.pivots[0].options.slicers[0].col);
     assert_eq!(guest.pivots[0].rect, host.pivots[0].rect);
     assert!(guest.pivots_removed_parts.contains(&"xl/pivotTables/pivotTable2.xml".to_string()));
-    assert_eq!(guest.pivots_pending[0].1.source, host.pivots_pending[0].1.source);
-    assert_eq!(guest.pivots_pending[0].1.row_field, host.pivots_pending[0].1.row_field);
-    assert_eq!(guest.pivots_pending[0].3, host.pivots_pending[0].3);
-    assert_eq!(guest.pivots_pending2[0].1.source, host.pivots_pending2[0].1.source);
-    assert_eq!(guest.pivots_pending2[0].1.rows[0].col, host.pivots_pending2[0].1.rows[0].col);
-    assert_eq!(guest.pivots_pending2[0].3, host.pivots_pending2[0].3);
 
     // Dirty flags WERE set because values changed.
     assert!(gs.tables_dirty);

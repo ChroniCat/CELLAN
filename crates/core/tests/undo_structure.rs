@@ -112,13 +112,35 @@ fn structure_undo_restores_foreign_reference_metadata_and_pending_pivot_specific
     wb.sheets[1].charts.push(chart);
     let original_cf = format!("{:?}", wb.sheets[1].cf);
     let original_chart = wb.sheets[1].charts[0].series[0].val_ref.clone();
-    let spec = sheetcore::pivot::PivotSpec { source: (0, 0, 1, 1), row_field: 0, col_field: None, value_field: 1, agg: sheetcore::pivot::Agg::Sum, group: sheetcore::pivot::GroupBy::None, exclude: Vec::new() };
-    wb.pivots_pending.push((0, spec, Default::default(), (3, 0, 4, 1), "value".into()));
+    let spec = sheetcore::pivot_multi::PivotSpec2 {
+        source: (0, 0, 1, 1),
+        rows: vec![sheetcore::pivot_multi::AxisField::plain(0)],
+        cols: Vec::new(),
+        values: vec![sheetcore::pivot_multi::ValueField {
+            col: 1,
+            agg: sheetcore::pivot::Agg::Sum,
+            label: None,
+            show_as: sheetcore::pivot_multi::ShowAs::Normal,
+            base: None,
+        }],
+        filters: Vec::new(),
+        layout: sheetcore::pivot_multi::PivotLayout::default(),
+    };
+    let mut model = sheetcore::pivot_engine::PivotTableModel::new(
+        "value".into(),
+        wb.sheets[0].name.clone(),
+        Some(wb.sheets[0].identity),
+        0,
+        (3, 0),
+        spec,
+    );
+    model.rect = (3, 0, 4, 1);
+    wb.pivots.push(model);
     let mut undo = UndoStack::new();
     apply(&mut wb, &mut undo, Structural::InsertRows { at: 0, n: 2 });
     let changed_chart = wb.sheets[1].charts[0].series[0].val_ref.clone();
     assert_ne!(changed_chart, original_chart);
-    assert_eq!(wb.pivots_pending[0].1.source, (2, 0, 3, 1));
+    assert_eq!(wb.pivots[0].spec.source, (2, 0, 3, 1));
     wb.sheets[1].charts[0].title = "later chart title".into();
     wb.sheets[1].charts[0].series[0].vals = vec![f64::NAN];
     undo.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
@@ -128,7 +150,7 @@ fn structure_undo_restores_foreign_reference_metadata_and_pending_pivot_specific
     assert_eq!(wb.sheets[1].charts[0].title, "later chart title");
     assert!(wb.sheets[1].charts[0].series[0].vals[0].is_nan());
     assert!(wb.sheets[1].charts[0].ref_fixes.contains(&(changed_chart, original_chart)));
-    assert_eq!(wb.pivots_pending[0].1.source, (0, 0, 1, 1));
+    assert_eq!(wb.pivots[0].spec.source, (0, 0, 1, 1));
     assert!(wb.pivot_shifts.is_empty());
 }
 
@@ -308,17 +330,36 @@ fn changed_foreign_validation_and_pivot_payloads_are_protected() {
     wb.sheets[1].dv.push(sheetcore::dv::DataValidation {
         f1: "Sheet1!$A$1".into(), ..Default::default()
     });
-    let spec = sheetcore::pivot::PivotSpec {
-        source: (0, 0, 2, 1), row_field: 0, col_field: None, value_field: 1,
-        agg: sheetcore::pivot::Agg::Sum, group: sheetcore::pivot::GroupBy::None, exclude: vec![]
+    let spec = sheetcore::pivot_multi::PivotSpec2 {
+        source: (0, 0, 2, 1),
+        rows: vec![sheetcore::pivot_multi::AxisField::plain(0)],
+        cols: Vec::new(),
+        values: vec![sheetcore::pivot_multi::ValueField {
+            col: 1,
+            agg: sheetcore::pivot::Agg::Sum,
+            label: None,
+            show_as: sheetcore::pivot_multi::ShowAs::Normal,
+            base: None,
+        }],
+        filters: Vec::new(),
+        layout: sheetcore::pivot_multi::PivotLayout::default(),
     };
-    wb.pivots_pending.push((0, spec, Default::default(), (4, 0, 5, 1), "old".into()));
+    let mut model = sheetcore::pivot_engine::PivotTableModel::new(
+        "old".into(),
+        wb.sheets[0].name.clone(),
+        Some(wb.sheets[0].identity),
+        0,
+        (4, 0),
+        spec,
+    );
+    model.rect = (4, 0, 5, 1);
+    wb.pivots.push(model);
     let mut undo = UndoStack::new();
     apply(&mut wb, &mut undo, Structural::InsertRows { at: 0, n: 1 });
-    wb.pivots_pending[0].4 = "new".into();
+    wb.pivots[0].name = "new".into();
     assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_none());
-    assert_eq!(wb.pivots_pending[0].4, "new");
-    wb.pivots_pending[0].4 = "old".into();
+    assert_eq!(wb.pivots[0].name, "new");
+    wb.pivots[0].name = "old".into();
     wb.sheets[1].dv[0].error_title = "later edit".into();
     assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_none());
     assert_eq!(wb.sheets[1].dv[0].error_title, "later edit");
@@ -390,14 +431,32 @@ fn saved_pivot_delete_undo_and_redo_restore_exact_source_bounds() {
         wb.sheets[0].set(r, 1, number(10.0));
     }
     xlsx::save_atomic(&path, &wb).unwrap();
-    let spec = sheetcore::pivot::PivotSpec {
-        source: (0, 0, 3, 1), row_field: 0, col_field: None,
-        value_field: 1, agg: sheetcore::pivot::Agg::Sum,
-        group: sheetcore::pivot::GroupBy::None,
-        exclude: Vec::new(),
-};
-    let result = sheetcore::pivot::compute(&wb.sheets[0], &spec);
-    sheetcore::pivot_xml::attach(&path, "Sheet1", &spec, &result, (6, 0, 10, 1), "Sum").unwrap();
+    let spec = sheetcore::pivot_multi::PivotSpec2 {
+        source: (0, 0, 3, 1),
+        rows: vec![sheetcore::pivot_multi::AxisField::plain(0)],
+        cols: Vec::new(),
+        values: vec![sheetcore::pivot_multi::ValueField {
+            col: 1,
+            agg: sheetcore::pivot::Agg::Sum,
+            label: None,
+            show_as: sheetcore::pivot_multi::ShowAs::Normal,
+            base: None,
+        }],
+        filters: Vec::new(),
+        layout: sheetcore::pivot_multi::PivotLayout::default(),
+    };
+    let mut model = sheetcore::pivot_engine::PivotTableModel::new(
+        "PT1".into(),
+        "Sheet1".into(),
+        Some(wb.sheets[0].identity),
+        0,
+        (6, 0),
+        spec,
+    );
+    let computed = sheetcore::pivot_engine::compute_table(&wb.sheets[0], &model);
+    model.rect = (6, 0, 10, 1);
+    model.last_meta = computed.meta;
+    sheetcore::pivot_xml::attach_model_wb(&path, &wb, &model).unwrap();
     let mut wb = xlsx::load(&path).unwrap();
     let mut undo = UndoStack::new();
     apply(&mut wb, &mut undo, Structural::DeleteRows { at: 0, n: 2 });

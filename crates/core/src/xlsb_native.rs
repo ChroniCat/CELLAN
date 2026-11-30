@@ -233,8 +233,6 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
             && !wb.names_dirty
             && !wb.links_removed
             && wb.pivot_shifts.is_empty()
-            && wb.pivots_pending.is_empty()
-            && wb.pivots_pending2.is_empty()
             && wb.pivot_calc_fields.is_empty()
             && wb.pivots_removed_parts.is_empty()
             && wb.chart_edits.is_empty()

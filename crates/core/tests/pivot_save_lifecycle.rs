@@ -1,4 +1,10 @@
-use sheetcore::{Cell, Value, Workbook, xlsx, pivot::{Agg, PivotSpec}, structural::{apply_structural_wb, Structural}};
+use sheetcore::{
+    Cell, Value, Workbook, xlsx,
+    pivot::Agg,
+    pivot_engine::{compute_table, write_table_styled, PivotTableModel},
+    pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField},
+    structural::{apply_structural_wb, Structural},
+};
 use quick_xml::{Reader, events::Event};
 use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}};
 
@@ -112,18 +118,50 @@ fn seeded() -> Workbook {
     for r in 0..4 { wb.sheets[0].set(r, 0, number(r as f64)); wb.sheets[0].set(r, 1, number(10.)); }
     wb
 }
-fn spec() -> PivotSpec { PivotSpec { source: (0, 0, 3, 1), row_field: 0, col_field: None, value_field: 1, agg: Agg::Sum, group: sheetcore::pivot::GroupBy::None, exclude: Vec::new() } }
+fn spec() -> PivotSpec2 {
+    PivotSpec2 {
+        source: (0, 0, 3, 1),
+        rows: vec![AxisField::plain(0)],
+        cols: Vec::new(),
+        values: vec![ValueField {
+            col: 1,
+            agg: Agg::Sum,
+            label: Some("Sum".into()),
+            show_as: ShowAs::Normal,
+            base: None,
+        }],
+        filters: Vec::new(),
+        layout: PivotLayout::default(),
+    }
+}
+fn build_model(wb: &Workbook, sheet: usize, out_row: u32) -> PivotTableModel {
+    let mut model = PivotTableModel::new(
+        String::new(),
+        wb.sheets[sheet].name.clone(),
+        Some(wb.sheets[sheet].identity),
+        sheet,
+        (out_row, 0),
+        spec(),
+    );
+    let computed = compute_table(&wb.sheets[sheet], &model);
+    model.rect = (out_row, 0, out_row + 4, 1);
+    model.last_meta = computed.meta;
+    model
+}
 fn add(wb: &mut Workbook, sheet: usize, out_row: u32) {
-    let spec = spec();
-    let result = sheetcore::pivot::compute(&wb.sheets[sheet], &spec);
-    wb.pivots_pending.push((sheet, spec, result, (out_row, 0, out_row + 4, 1), "Sum".into()));
+    let mut model = build_model(wb, sheet, out_row);
+    let computed = compute_table(&wb.sheets[sheet], &model);
+    let rect = write_table_styled(&mut wb.sheets[sheet], &mut wb.styles, (out_row, 0), &computed, &model);
+    model.rect = rect;
+    model.last_meta = computed.meta;
+    wb.pivots.push(model);
     wb.dirty = true;
 }
 fn imported(path: &Path) -> Workbook {
     let mut wb = seeded();
     save(path, &mut wb);
-    let result = sheetcore::pivot::compute(&wb.sheets[0], &spec());
-    sheetcore::pivot_xml::attach(path, "Sheet1", &spec(), &result, (6, 0, 10, 1), "Imported").unwrap();
+    let model = build_model(&wb, 0, 6);
+    sheetcore::pivot_xml::attach_model_wb(path, &wb, &model).unwrap();
     xlsx::load(path).unwrap()
 }
 
@@ -141,7 +179,7 @@ fn first_and_later_pivots_remain_registered_after_repeated_save_and_save_as() {
             let caches = inventory(&path, 1);
             assert_eq!(caches[0].marker, format!("sheetcore:{token}"));
             assert_eq!(caches[0].range, "A1:B4");
-            assert_eq!(wb.pivots_pending.len(), 1, "logical model is not consumed by save");
+            assert_eq!(wb.pivots.len(), 1, "logical model is not consumed by save");
         }
         let copy = f.file("copy.xlsx");
         save(&copy, &mut wb);
@@ -149,7 +187,7 @@ fn first_and_later_pivots_remain_registered_after_repeated_save_and_save_as() {
         inventory(&copy, 1);
         let mut reopened = xlsx::load(&copy).unwrap();
         assert_ne!(reopened.pivot_session.token(), token);
-        assert!(reopened.pivots_pending.is_empty());
+        assert!(reopened.pivots.iter().all(|p| !p.needs_rebuild(&reopened)));
         save(&copy, &mut reopened);
         inventory(&copy, 1);
         let fresh = Workbook::default();
@@ -198,8 +236,8 @@ fn unmarked_cache_added_outside_pending_model_is_preserved() {
     let mut wb = seeded();
     add(&mut wb, 0, 6);
     save(&path, &mut wb);
-    let result = sheetcore::pivot::compute(&wb.sheets[0], &spec());
-    sheetcore::pivot_xml::attach(&path, "Sheet1", &spec(), &result, (12, 0, 16, 1), "External").unwrap();
+    let ext_model = build_model(&wb, 0, 12);
+    sheetcore::pivot_xml::attach_model_wb(&path, &wb, &ext_model).unwrap();
     let caches = inventory(&path, 2);
     let unmarked = caches.iter().find(|c| c.marker == "sheetcore").unwrap();
     let original = bytes(&path, &unmarked.part);
@@ -208,13 +246,13 @@ fn unmarked_cache_added_outside_pending_model_is_preserved() {
         assert!(result.unwrap_err().to_string().contains("其他进程"));
         assert_eq!(std::fs::read(&path).unwrap(), externally_updated);
     }
-    // Rebase the fixture's pending specs on the accepted disk version, then
+    // Rebase the fixture's owned pivot models on the accepted disk version, then
     // exercise cleanup/rebuild of the owned cache alongside the unmarked one.
     let session = wb.pivot_session;
-    let pending = wb.pivots_pending;
+    let owned = wb.pivots;
     wb = xlsx::load(&path).unwrap();
     wb.pivot_session = session;
-    wb.pivots_pending = pending;
+    wb.pivots = owned;
     for atomic in [false, true] {
         if atomic { save(&path, &mut wb); } else { xlsx::save(&path, &wb).unwrap(); }
         inventory(&path, 2);
@@ -241,7 +279,7 @@ fn rename_reorder_and_delete_remove_only_owned_pivot_attachments() {
         assert!(caches.iter().any(|c| c.sheet == "Sheet1"));
     }
     sheetcore::sheet_ops::delete_sheet(&mut wb, 0);
-    assert!(wb.pivots_pending.is_empty());
+    assert!(wb.pivots.iter().all(|p| !p.needs_rebuild(&wb)));
     for _ in 0..2 { save(&path, &mut wb); assert_eq!(inventory(&path, 1)[0].sheet, "Sheet1"); }
 }
 
@@ -271,7 +309,7 @@ fn older_save_snapshot_cannot_consume_newer_pending_specs() {
     apply_structural_wb(&mut live, 0, &Structural::InsertRows { at: 0, n: 1 });
     add(&mut live, 0, 15);
     xlsx::save_atomic_with_receipt(&path, &snapshot).unwrap().apply_to(&mut live);
-    assert_eq!(live.pivots_pending.len(), 2);
+    assert_eq!(live.pivots.len(), 2);
     save(&path, &mut live);
     let caches = inventory(&path, 2);
     assert!(caches.iter().any(|c| c.range == "A2:B5"));
@@ -288,13 +326,14 @@ fn failing_second_attachment_leaves_atomic_target_and_live_model_unchanged() {
     let original = std::fs::read(&path).unwrap();
     add(&mut wb, 0, 12);
     add(&mut wb, 0, 18);
-    wb.pivots_pending[1].0 = 99;
+    let last = wb.pivots.len() - 1;
+    wb.pivots[last].target_sheet = 99;
     assert!(xlsx::save_atomic_with_receipt(&path, &wb).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), original);
-    assert_eq!(wb.pivots_pending.len(), 2);
+    assert_eq!(wb.pivots.iter().filter(|p| p.needs_rebuild(&wb)).count(), 2);
     inventory(&path, 1);
-    wb.pivots_pending[1].0 = 0;
-    wb.pivots_pending[1].1.value_field = 99;
+    wb.pivots[last].target_sheet = 0;
+    wb.pivots[last].spec.values[0].col = 99;
     assert!(xlsx::save_atomic_with_receipt(&path, &wb).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), original);
 }
@@ -318,7 +357,7 @@ fn cleanup_preserves_record_parts_shared_with_imported_caches() {
         String::from_utf8(body).unwrap().replace(old_target.rsplit('/').next().unwrap(), shared.rsplit('/').next().unwrap()).into_bytes()
     }).unwrap();
     let externally_updated = std::fs::read(&path).unwrap();
-    wb.pivots_pending.clear();
+    wb.pivots.retain(|p| p.imported_part.is_some());
     assert!(xlsx::save_atomic(&path, &wb).unwrap_err().to_string().contains("其他进程"));
     assert_eq!(std::fs::read(&path).unwrap(), externally_updated);
     // The fixture's external XML edit creates the shared-record arrangement.
@@ -326,6 +365,7 @@ fn cleanup_preserves_record_parts_shared_with_imported_caches() {
     let session = wb.pivot_session.clone();
     wb = xlsx::load(&path).unwrap();
     wb.pivot_session = session;
+    wb.pivots.clear();
     save(&path, &mut wb);
     assert_eq!(inventory(&path, 1)[0].id, old.id);
     assert_eq!(bytes(&path, &shared), original_body);

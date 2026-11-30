@@ -6,7 +6,9 @@
 //! computed from the synthetic table; it is not a substitute for the
 //! three-party Office matrix.
 
-use sheetcore::pivot::{Agg, PivotSpec};
+use sheetcore::pivot::Agg;
+use sheetcore::pivot_engine::{compute_table, write_table_styled, PivotTableModel};
+use sheetcore::pivot_multi::{AxisField, AxisSort, PivotLayout, PivotSpec2, ShowAs, ValueField};
 use std::path::{Path, PathBuf};
 
 fn fixture(name: &str) -> PathBuf {
@@ -48,19 +50,35 @@ fn pivot_computes_and_writes_from_extended_table() {
     let mut wb = sheetcore::xlsx::load(&src).expect("load table fixture");
     let region = sheetcore::sort_filter::current_region(wb.sheet(0), 1, 1);
     assert_eq!(region, (0, 0, 5, 2));
-    let spec = PivotSpec {
+    let spec = PivotSpec2 {
         source: region,
-        row_field: 1,
-        col_field: None,
-        value_field: 2,
-        agg: Agg::Sum,
-        group: sheetcore::pivot::GroupBy::None,
-        exclude: Vec::new(),
+        rows: vec![AxisField::plain(1)],
+        cols: Vec::new(),
+        values: vec![ValueField {
+            col: 2,
+            agg: Agg::Sum,
+            label: Some("金额".into()),
+            show_as: ShowAs::Normal,
+            base: None,
+        }],
+        filters: Vec::new(),
+        layout: PivotLayout {
+            sort: AxisSort::Source,
+            ..PivotLayout::default()
+        },
     };
-    let result = sheetcore::pivot::compute(wb.sheet(0), &spec);
-    assert_eq!(result.headers, vec!["部门", "金额"]);
+    let model = PivotTableModel::new(
+        "PT".into(),
+        wb.sheets[0].name.clone(),
+        Some(wb.sheets[0].identity),
+        0,
+        (0, 6),
+        spec,
+    );
+    let computed = compute_table(wb.sheet(0), &model);
+    assert_eq!(computed.grid.headers[0], vec!["部门", "金额"]);
     let get = |name: &str| -> Option<f64> {
-        result.rows.iter().find(|r| r[0].display() == name).and_then(|r| {
+        computed.grid.rows.iter().find(|r| r[0].display() == name).and_then(|r| {
             match r[1] {
                 sheetcore::model::Value::Number(n) => Some(n),
                 _ => None,
@@ -70,7 +88,7 @@ fn pivot_computes_and_writes_from_extended_table() {
     assert_eq!(get("研发"), Some(500.0));
     assert_eq!(get("销售"), Some(500.0));
     assert_eq!(get("行政"), Some(50.0));
-    let rect = sheetcore::pivot::write_to(wb.sheet_mut(0), (0, 6), &result);
+    let rect = write_table_styled(&mut wb.sheets[0], &mut wb.styles, (0, 6), &computed, &model);
     assert_eq!(rect.1, 6);
     wb.dirty = true;
 
@@ -79,8 +97,8 @@ fn pivot_computes_and_writes_from_extended_table() {
     sheetcore::xlsx::save(&dst, &wb).expect("save pivot output");
     let back = sheetcore::xlsx::load(&dst).expect("reload pivot output");
     assert_eq!(back.sheet(0).get(0, 6).unwrap().value.display(), "部门");
-    assert_eq!(back.sheet(0).get(1, 6).unwrap().value.display(), "研发");
-    assert_eq!(back.sheet(0).get(1, 7).unwrap().value.display(), "500");
+    let rd_row = (1..=4).find(|&r| back.sheet(0).get(r, 6).map(|c| c.value.display()).as_deref() == Some("研发")).expect("应有研发行");
+    assert_eq!(back.sheet(0).get(rd_row, 7).unwrap().value.display(), "500");
     let _ = std::fs::remove_file(&dst);
 }
 

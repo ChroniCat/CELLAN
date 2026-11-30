@@ -1,9 +1,11 @@
-//! C12.4 探针：造一份带「真 pivotTable 部件」的工作簿，交给 Excel/WPS 验证能不能当可编辑透视表打开。
+//! 探针：造一份带「真 pivotTable 部件」的工作簿，交给 Excel/WPS 验证能不能当可编辑透视表打开。
 //!
 //! 用法：`cargo run -p sheetcore --example pivot_excel_probe -- <out.xlsx>`
 
-use sheetcore::pivot::{Agg, GroupBy, PivotSpec};
-use sheetcore::{Cell, Value, Workbook, pivot, pivot_xml, xlsx};
+use sheetcore::pivot::Agg;
+use sheetcore::pivot_engine::{compute_table, write_table_styled, PivotTableModel};
+use sheetcore::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
+use sheetcore::{Cell, Value, Workbook, pivot_xml, xlsx};
 
 fn text(s: &str) -> Cell {
     Cell { value: Value::Text(s.into()), formula: None }
@@ -43,24 +45,38 @@ fn main() {
         s.set(r, 2, num(*amount));
     }
 
+    let spec = PivotSpec2 {
+        source: (0, 0, 6, 2),
+        rows: vec![AxisField::plain(0)],
+        cols: vec![AxisField::plain(1)],
+        values: vec![ValueField {
+            col: 2,
+            agg: Agg::Sum,
+            label: None,
+            show_as: ShowAs::Normal,
+            base: None,
+        }],
+        filters: vec![],
+        layout: PivotLayout::default(),
+    };
+    let mut model = PivotTableModel::new(
+        "数据透视表1".into(),
+        "Data".into(),
+        Some(wb.sheets[0].identity),
+        0,
+        (8, 0),
+        spec,
+    );
+    let computed = compute_table(&wb.sheets[0], &model);
+    let rect = write_table_styled(&mut wb.sheets[0], &mut wb.styles, (8, 0), &computed, &model);
+    model.rect = rect;
+    model.last_meta = computed.meta;
+
     xlsx::save_atomic_with_receipt(&path, &wb)
         .expect("save base")
         .apply_to(&mut wb);
     wb.path = Some(path.clone());
 
-    let spec = PivotSpec {
-        source: (0, 0, 6, 2),
-        row_field: 0,
-        col_field: Some(1),
-        value_field: 2,
-        agg: Agg::Sum,
-        group: GroupBy::None,
-        exclude: Vec::new(),
-    };
-    let res = pivot::compute(&wb.sheets[0], &spec);
-    let height = res.rows.len() as u32 + 1;
-    // 透视表范围必须正好是「表头行 + 每个条目 + 总计」，多一行 Excel 会把整个透视表丢掉
-    let rect = (8u32, 0u32, 8 + height - 1, 3u32);
-    let id = pivot_xml::attach(&path, "Data", &spec, &res, rect, "求和项:金额").expect("attach pivot");
-    println!("saved {out} pivot_table_id={id} rows={}", res.rows.len());
+    let id = pivot_xml::attach_model_wb(&path, &wb, &model).expect("attach pivot");
+    println!("saved {out} pivot_table_id={id} rect={rect:?}");
 }

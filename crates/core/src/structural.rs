@@ -3121,34 +3121,6 @@ pub fn delete_row_intervals_wb(
         }
         del_map.map_range(r1, r2).map(|(a, b)| (a, c1, b, c2))
     };
-    wb.pivots_pending.retain_mut(|(idx, spec, _, rect, _)| {
-        if *idx != sheet_idx {
-            return true;
-        }
-        let Some(source) = map_rect(spec.source) else {
-            return false;
-        };
-        let Some(output) = map_rect(*rect) else {
-            return false;
-        };
-        spec.source = source;
-        *rect = output;
-        true
-    });
-    wb.pivots_pending2.retain_mut(|(idx, spec, _, rect)| {
-        if *idx != sheet_idx {
-            return true;
-        }
-        let Some(source) = map_rect(spec.source) else {
-            return false;
-        };
-        let Some(output) = map_rect(*rect) else {
-            return false;
-        };
-        spec.source = source;
-        *rect = output;
-        true
-    });
     let target_sid = wb.sheets[sheet_idx].identity;
     wb.pivots.retain_mut(|p| {
         let is_src = p.source_sheet_id == Some(target_sid)

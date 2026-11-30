@@ -8,7 +8,9 @@ use sheetcore::cf::{self, CfBlock, CfKind, CfOp, CfRule, CfSheet, Dxf};
 use sheetcore::dv::{self, DataValidation, DvKind, DvOp};
 use sheetcore::formula::{self, with_date_system};
 use sheetcore::model::{Cell, DateSystem, Sheet, Value, Workbook};
-use sheetcore::pivot::{self, Agg, GroupBy, PivotSpec};
+use sheetcore::pivot::{Agg, GroupBy};
+use sheetcore::pivot_engine::{compute_table, PivotTableModel};
+use sheetcore::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
 use sheetcore::style::{format_value_in, CellStyle};
 
 fn book(sys: DateSystem) -> Workbook {
@@ -162,18 +164,24 @@ fn pivot_year_grouping_uses_the_workbook_basis() {
         s.set(2, 0, Cell { value: Value::Number(400.0), formula: None }); // 1905-02-04
         s.set(2, 1, Cell { value: Value::Number(7.0), formula: None });
     }
-    let spec = PivotSpec {
+    let spec = PivotSpec2 {
         source: (0, 0, 2, 1),
-        row_field: 0,
-        col_field: None,
-        value_field: 1,
-        agg: Agg::Sum,
-        group: GroupBy::Year,
-        exclude: Vec::new(),
+        rows: vec![AxisField { col: 0, group: GroupBy::Year }],
+        cols: Vec::new(),
+        values: vec![ValueField {
+            col: 1,
+            agg: Agg::Sum,
+            label: None,
+            show_as: ShowAs::Normal,
+            base: None,
+        }],
+        filters: Vec::new(),
+        layout: PivotLayout::default(),
     };
-    let res = with_date_system(DateSystem::D1904, || pivot::compute(&wb.sheets[0], &spec));
+    let model = PivotTableModel::new("PT".into(), "S".into(), Some(wb.sheets[0].identity), 0, (4, 0), spec);
+    let res = with_date_system(DateSystem::D1904, || compute_table(&wb.sheets[0], &model));
     // 末行是"总计"，只看分组行
-    let labels: Vec<String> = res.rows.iter().map(|r| r[0].display()).collect();
+    let labels: Vec<String> = res.grid.rows.iter().map(|r| r[0].display()).collect();
     assert_eq!(&labels[..2], &["1904", "1905"], "1904 簿按年分组分错了：{labels:?}");
     assert_eq!(labels.last().map(String::as_str), Some("总计"));
 }

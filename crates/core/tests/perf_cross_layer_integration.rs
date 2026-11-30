@@ -5,7 +5,9 @@ use sheetcore::formula::{self, FValue, deps::Deps};
 use sheetcore::layout::{Axis, DEFAULT_ROW_H};
 use sheetcore::merges::MergeIndex;
 use sheetcore::model::{Cell, Sheet, Value, Workbook};
-use sheetcore::pivot::{self, Agg, GroupBy, PivotSpec};
+use sheetcore::pivot::Agg;
+use sheetcore::pivot_engine::{compute_table, write_table_styled, PivotTableModel};
+use sheetcore::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
 use sheetcore::sort_filter::{CmpOp, Criterion, Filter};
 use sheetcore::structural::Structural;
 use sheetcore::sync::ValueWire;
@@ -178,19 +180,33 @@ fn cross_layer_3_fresh_stream_styles_and_in_memory_pivot_save_roundtrip() {
         sh.set_style_rect(1, 0, 512, 0, bold_id);
     }
 
-    let spec = PivotSpec {
+    let spec = PivotSpec2 {
         source: (0, 0, 6_000, 2),
-        row_field: 0,
-        col_field: None,
-        value_field: 2,
-        agg: Agg::Sum,
-        group: GroupBy::None,
-        exclude: Vec::new(),
+        rows: vec![AxisField::plain(0)],
+        cols: Vec::new(),
+        values: vec![ValueField {
+            col: 2,
+            agg: Agg::Sum,
+            label: Some("Amount".into()),
+            show_as: ShowAs::Normal,
+            base: None,
+        }],
+        filters: Vec::new(),
+        layout: PivotLayout::default(),
     };
-    let res = pivot::compute(wb.sheet(0), &spec);
-    let out_rect = pivot::write_to(wb.sheet_mut(1), (0, 0), &res);
-    wb.pivots_pending
-        .push((1, spec, res, out_rect, "Amount".to_string()));
+    let mut model = PivotTableModel::new(
+        "PT1".into(),
+        wb.sheets[0].name.clone(),
+        Some(wb.sheets[0].identity),
+        1,
+        (0, 0),
+        spec,
+    );
+    let computed = compute_table(wb.sheet(0), &model);
+    let out_rect = write_table_styled(&mut wb.sheets[1], &mut wb.styles, (0, 0), &computed, &model);
+    model.rect = out_rect;
+    model.last_meta = computed.meta;
+    wb.pivots.push(model);
 
     sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
 

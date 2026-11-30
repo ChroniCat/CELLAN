@@ -68,19 +68,34 @@ fn pending_pivot_source_shifts() {
         wb.sheet_mut(0).set(r, 0, Cell { value: Value::Number(r as f64), formula: None });
         wb.sheet_mut(0).set(r, 1, Cell { value: Value::Number(1.0), formula: None });
     }
-    let spec = sheetcore::pivot::PivotSpec {
+    let spec = sheetcore::pivot_multi::PivotSpec2 {
         source: (0, 0, 4, 1),
-        row_field: 0,
-        col_field: None,
-        value_field: 1,
-        agg: sheetcore::pivot::Agg::Sum,
-        group: sheetcore::pivot::GroupBy::None,
-        exclude: Vec::new(),
-};
-    let res = sheetcore::pivot::compute(wb.sheet(0), &spec);
-    wb.pivots_pending.push((0, spec, res, (0, 4, 0, 5), "数值".into()));
+        rows: vec![sheetcore::pivot_multi::AxisField::plain(0)],
+        cols: Vec::new(),
+        values: vec![sheetcore::pivot_multi::ValueField {
+            col: 1,
+            agg: sheetcore::pivot::Agg::Sum,
+            label: None,
+            show_as: sheetcore::pivot_multi::ShowAs::Normal,
+            base: None,
+        }],
+        filters: Vec::new(),
+        layout: sheetcore::pivot_multi::PivotLayout::default(),
+    };
+    let mut model = sheetcore::pivot_engine::PivotTableModel::new(
+        "P1".into(),
+        "S".into(),
+        Some(wb.sheets[0].identity),
+        0,
+        (0, 4),
+        spec,
+    );
+    let computed = sheetcore::pivot_engine::compute_table(wb.sheet(0), &model);
+    model.rect = (0, 4, 0, 5);
+    model.last_meta = computed.meta;
+    wb.pivots.push(model);
     sheetcore::structural::apply_structural_wb(&mut wb, 0, &Structural::InsertRows { at: 0, n: 3 });
-    assert_eq!(wb.pivots_pending[0].1.source, (3, 0, 7, 1), "透视表源区域要跟着下移");
+    assert_eq!(wb.pivots[0].spec.source, (3, 0, 7, 1), "透视表源区域要跟着下移");
     assert_eq!(wb.pivot_shifts.len(), 1, "要给保存留一条记录");
 }
 

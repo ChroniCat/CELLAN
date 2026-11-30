@@ -75,11 +75,6 @@ pub(crate) struct PrintPreviewCache {
     pub page_ops: HashMap<usize, Arc<sheetcore::print::Out>>,
 }
 
-pub(crate) struct Pivot2BaseItemsCache {
-    pub key: (u64, u64, CellVersion, (u32, u32, u32, u32), u32),
-    pub items: Arc<Vec<String>>,
-}
-
 pub(super) struct PageBreaks {
     source: Option<(u64, Option<(u32, u32, u32, u32)>, u64, u64, PageSetup)>,
     lines: Arc<(Vec<f32>, Vec<f32>)>,
@@ -95,8 +90,6 @@ pub(super) struct PageBreaks {
     pub(crate) formula_bar: Option<(FormulaBarKey, Arc<str>)>,
     /// 打印预览分页与当前页绘制指令缓存（按表修订号与页面设置失效，避免每帧重算 `paginate` / `page_ops`）。
     pub(crate) print_preview: Option<PrintPreviewCache>,
-    /// 多维透视对话框基准项去重列表缓存（按源表版本与列号失效，避免每帧全列扫描）。
-    pub(crate) pivot2_base_items: Option<Pivot2BaseItemsCache>,
     /// 并排比较副窗格持久复用的 `Rules`（防止每帧 `std::mem::take` 重建与销毁副窗格缓存和后台统计线程）。
     pub(crate) compare_cf_inputs: Option<Box<Rules>>,
     /// 并排比较副窗格持久复用的条件格式统计与视口缓存（消除每帧重置 `cf_stats_gen = u64::MAX`）。
@@ -116,7 +109,6 @@ impl Default for PageBreaks {
             base_axes: std::cell::RefCell::new(None),
             formula_bar: None,
             print_preview: None,
-            pivot2_base_items: None,
             compare_cf_inputs: None,
             compare_cf_stats: cf::CfStats::default(),
             compare_cf_gen: u64::MAX,
@@ -129,7 +121,6 @@ impl PageBreaks {
     pub(crate) fn invalidate_layout_and_pivot_caches(&mut self) {
         self.source = None;
         *self.base_axes.borrow_mut() = None;
-        self.pivot2_base_items = None;
         self.print_preview = None;
         self.formula_bar = None;
     }

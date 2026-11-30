@@ -167,13 +167,40 @@ fn pivot_source(path: &Path) -> String {
     let part = sheetcore::fixups::parts(path).into_iter().find(|p| p.contains("pivotCacheDefinition") && p.ends_with(".xml")).unwrap();
     xml(path, &part).split("<worksheetSource").nth(1).unwrap().split("/>").next().unwrap().to_string()
 }
+fn make_simple_pivot(wb: &Workbook, anchor: (u32, u32)) -> sheetcore::pivot_engine::PivotTableModel {
+    let spec = sheetcore::pivot_multi::PivotSpec2 {
+        source: (0, 0, 3, 1),
+        rows: vec![sheetcore::pivot_multi::AxisField::plain(0)],
+        cols: Vec::new(),
+        values: vec![sheetcore::pivot_multi::ValueField {
+            col: 1,
+            agg: sheetcore::pivot::Agg::Sum,
+            label: None,
+            show_as: sheetcore::pivot_multi::ShowAs::Normal,
+            base: None,
+        }],
+        filters: Vec::new(),
+        layout: sheetcore::pivot_multi::PivotLayout::default(),
+    };
+    let mut model = sheetcore::pivot_engine::PivotTableModel::new(
+        "PT1".into(),
+        wb.sheets[0].name.clone(),
+        Some(wb.sheets[0].identity),
+        0,
+        anchor,
+        spec,
+    );
+    let computed = sheetcore::pivot_engine::compute_table(&wb.sheets[0], &model);
+    model.rect = (anchor.0, anchor.1, anchor.0 + 4, anchor.1 + 1);
+    model.last_meta = computed.meta;
+    model
+}
 fn pivot_book(path: &Path) -> Workbook {
     let mut wb = Workbook::new_blank();
     for r in 0..4 { wb.sheets[0].set(r, 0, number(r as f64)); wb.sheets[0].set(r, 1, number(10.)); }
     save(path, &mut wb);
-    let spec = sheetcore::pivot::PivotSpec { source: (0, 0, 3, 1), row_field: 0, col_field: None, value_field: 1, agg: sheetcore::pivot::Agg::Sum, group: sheetcore::pivot::GroupBy::None, exclude: Vec::new() };
-    let result = sheetcore::pivot::compute(&wb.sheets[0], &spec);
-    sheetcore::pivot_xml::attach(path, "Sheet1", &spec, &result, (6, 0, 10, 1), "Sum").unwrap();
+    let model = make_simple_pivot(&wb, (6, 0));
+    sheetcore::pivot_xml::attach_model_wb(path, &wb, &model).unwrap();
     xlsx::load(path).unwrap()
 }
 
@@ -217,9 +244,8 @@ fn newly_created_pivot_sources_do_not_drift_across_repeated_saves() {
         let mut wb = Workbook::new_blank();
         for r in 0..4 { wb.sheets[0].set(r, 0, number(r as f64)); wb.sheets[0].set(r, 1, number(10.)); }
         if save_empty_first { save(&path, &mut wb); wb = xlsx::load(&path).unwrap(); }
-        let spec = sheetcore::pivot::PivotSpec { source: (0, 0, 3, 1), row_field: 0, col_field: None, value_field: 1, agg: sheetcore::pivot::Agg::Sum, group: sheetcore::pivot::GroupBy::None, exclude: Vec::new() };
-        let result = sheetcore::pivot::compute(&wb.sheets[0], &spec);
-        wb.pivots_pending.push((0, spec, result, (6, 0, 10, 1), "Sum".into()));
+        let model = make_simple_pivot(&wb, (6, 0));
+        wb.pivots.push(model);
         save(&path, &mut wb);
         assert!(pivot_source(&path).contains("ref=\"A1:B4\""));
         apply_structural_wb(&mut wb, 0, &Structural::InsertRows { at: 0, n: 1 });

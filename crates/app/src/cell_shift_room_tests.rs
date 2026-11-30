@@ -875,21 +875,31 @@ fn cell_shift_preflight_rejects_conflicts_cleanly_in_solo_and_room_modes() {
     // Solo: Pivot
     {
         let mut app = make_solo();
-        app.wb.pivots_pending.push((
-            0,
-            sheetcore::pivot::PivotSpec {
-                source: (0, 0, 3, 1),
-                row_field: 0,
-                col_field: None,
-                value_field: 1,
-                agg: sheetcore::pivot::Agg::Sum,
-                group: sheetcore::pivot::GroupBy::None,
-                exclude: Vec::new(),
-            },
-            sheetcore::pivot::PivotResult::default(),
-            (5, 0, 7, 1),
+        let src_name = app.wb.sheets[0].name.clone();
+        let src_id = Some(app.wb.sheets[0].identity);
+        let mut model = sheetcore::pivot_engine::PivotTableModel::new(
             "P1".into(),
-        ));
+            src_name,
+            src_id,
+            0,
+            (5, 0),
+            sheetcore::pivot_multi::PivotSpec2 {
+                source: (0, 0, 3, 1),
+                rows: vec![sheetcore::pivot_multi::AxisField::plain(0)],
+                cols: Vec::new(),
+                values: vec![sheetcore::pivot_multi::ValueField {
+                    col: 1,
+                    agg: sheetcore::pivot::Agg::Sum,
+                    label: None,
+                    show_as: sheetcore::pivot_multi::ShowAs::Normal,
+                    base: None,
+                }],
+                filters: Vec::new(),
+                layout: sheetcore::pivot_multi::PivotLayout::default(),
+            },
+        );
+        model.rect = (5, 0, 7, 1);
+        app.wb.pivots.push(model);
         app.shift_cells(true, false);
         assert_eq!(app.status, CellShiftConflict::Pivot.message());
         assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(10.0));
@@ -1691,7 +1701,9 @@ fn phase5_tx_room_tx_reconnect_receipt_clears_pending_structure() {
 fn seed_phase6_a1_rich_metadata_baseline(wb: &mut sheetcore::Workbook) {
     use sheetcore::{
         charts::{Chart, ChartKind, Series},
-        pivot::{Agg, GroupBy, PivotResult, PivotSpec},
+        pivot::Agg,
+        pivot_engine::PivotTableModel,
+        pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField},
         protection::ProtectedRange,
         scenarios::Scenario,
         sort_filter::Filter,
@@ -1739,21 +1751,31 @@ fn seed_phase6_a1_rich_metadata_baseline(wb: &mut sheetcore::Workbook) {
         rect: (0, 1, 1, 1),
         ..Default::default()
     });
-    wb.pivots_pending.push((
-        0,
-        PivotSpec {
-            source: (0, 0, 1, 1),
-            row_field: 0,
-            col_field: None,
-            value_field: 1,
-            agg: Agg::Sum,
-            group: GroupBy::None,
-            exclude: Vec::new(),
-        },
-        PivotResult::default(),
-        (6, 0, 8, 1),
+    let src_name = wb.sheets[0].name.clone();
+    let src_id = Some(wb.sheets[0].identity);
+    let mut model = PivotTableModel::new(
         "PivotA1".into(),
-    ));
+        src_name,
+        src_id,
+        0,
+        (6, 0),
+        PivotSpec2 {
+            source: (0, 0, 1, 1),
+            rows: vec![AxisField::plain(0)],
+            cols: Vec::new(),
+            values: vec![ValueField {
+                col: 1,
+                agg: Agg::Sum,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            filters: Vec::new(),
+            layout: PivotLayout::default(),
+        },
+    );
+    model.rect = (6, 0, 8, 1);
+    wb.pivots.push(model);
 }
 
 fn seed_phase6_a1_live_cells(host: &mut SheetApp, guest: &mut SheetApp) {
@@ -1825,15 +1847,15 @@ fn assert_phase6_a1_metadata_matches_host(host: &SheetApp, peer: &SheetApp, labe
     }
     assert_eq!(p.sparklines, h.sparklines, "{label}: sparklines mismatch");
     assert_eq!(
-        peer.wb.pivots_pending.len(),
-        host.wb.pivots_pending.len(),
-        "{label}: pivots_pending len mismatch"
+        peer.wb.pivots.len(),
+        host.wb.pivots.len(),
+        "{label}: pivots len mismatch"
     );
-    for (pp, hp) in peer.wb.pivots_pending.iter().zip(host.wb.pivots_pending.iter()) {
-        assert_eq!(pp.0, hp.0, "{label}: pivot sheet mismatch");
-        assert_eq!(pp.1.source, hp.1.source, "{label}: pivot source mismatch");
-        assert_eq!(pp.3, hp.3, "{label}: pivot output mismatch");
-        assert_eq!(pp.4, hp.4, "{label}: pivot name mismatch");
+    for (pp, hp) in peer.wb.pivots.iter().zip(host.wb.pivots.iter()) {
+        assert_eq!(pp.target_sheet, hp.target_sheet, "{label}: pivot sheet mismatch");
+        assert_eq!(pp.spec.source, hp.spec.source, "{label}: pivot source mismatch");
+        assert_eq!(pp.rect, hp.rect, "{label}: pivot output mismatch");
+        assert_eq!(pp.name, hp.name, "{label}: pivot name mismatch");
     }
     // Verify live layout cache on peer reflects updated heights/widths & hidden axes.
     let (p_cols, p_rows) = peer.view_axes();

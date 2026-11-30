@@ -308,14 +308,6 @@ impl CoordParticipant {
                         || (p.target_sheet == sheet_idx
                             && (rects_intersect(norm_rect(p.rect), ray)
                                 || point_in_rect(p.anchor, ray)))
-                }) || wb.pivots_pending.iter().any(|(idx, spec, _, out, _)| {
-                    *idx == sheet_idx
-                        && (rects_intersect(norm_rect(spec.source), ray)
-                            || rects_intersect(norm_rect(*out), ray))
-                }) || wb.pivots_pending2.iter().any(|(idx, spec, _, out)| {
-                    *idx == sheet_idx
-                        && (rects_intersect(norm_rect(spec.source), ray)
-                            || rects_intersect(norm_rect(*out), ray))
                 });
                 if pivot_hit {
                     Err(CellShiftConflict::Pivot)
@@ -470,26 +462,6 @@ impl CoordParticipant {
                         && (rect_overflows(p.rect)
                             || overflows(if rows { p.anchor.0 } else { p.anchor.1 }));
                     src_hit || dst_hit
-                }) || wb.pivots_pending.iter().any(|(idx, spec, _, out, _)| {
-                    *idx == sheet_idx
-                        && (rect_overflows(spec.source)
-                            || rect_overflows(*out)
-                            || (!rows
-                                && (overflows(spec.row_field)
-                                    || spec.col_field.is_some_and(overflows)
-                                    || overflows(spec.value_field))))
-                }) || wb.pivots_pending2.iter().any(|(idx, spec, _, out)| {
-                    *idx == sheet_idx
-                        && (rect_overflows(spec.source)
-                            || rect_overflows(*out)
-                            || (!rows
-                                && (spec.rows.iter().any(|f| overflows(f.col))
-                                    || spec.cols.iter().any(|f| overflows(f.col))
-                                    || spec.values.iter().any(|f| {
-                                        overflows(f.col)
-                                            || f.base.as_ref().is_some_and(|(bc, _)| overflows(*bc))
-                                    })
-                                    || spec.filters.iter().any(|f| overflows(f.col)))))
                 })
             }
             Self::CellsAndStyles

@@ -7,8 +7,9 @@ use sheetcore::{
     data_tools::{self, SortKey, SortMode},
     dv::{self, DataValidation, DvIndex, DvKind},
     formula,
-    pivot::{self, Agg, GroupBy, PivotSpec},
-    pivot_multi::{self, AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField},
+    pivot::Agg,
+    pivot_engine::{compute_table, write_table_styled, PivotTableModel},
+    pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField},
     search::{self, SearchOpts, SearchOrder},
     sort_filter::{self, CmpOp, Criterion, Filter},
     structural::{Structural, apply_structural_wb},
@@ -119,31 +120,6 @@ fn pivot_wb_builders_handle_high_cardinality_in_memory_and_roundtrip() {
         wb.sheets[0].set(r, 2, num(r as f64));
     }
 
-    let spec1 = PivotSpec {
-        source: (0, 0, 4_000, 2),
-        row_field: 0,
-        col_field: Some(1),
-        value_field: 2,
-        agg: Agg::Sum,
-        group: GroupBy::None,
-        exclude: Vec::new(),
-    };
-    let res1 = pivot::compute(&wb.sheets[0], &spec1);
-    assert_eq!(res1.headers.len(), 4);
-    let built1 = sheetcore::pivot_parts::build_wb(
-        &wb,
-        "Sheet1",
-        &spec1,
-        &res1,
-        (0, 5, 4001, 8),
-        "求和",
-        1,
-        "PivotTable1",
-        "sheetcore",
-    )
-    .unwrap();
-    assert!(built1.0.contains("recordCount=\"4000\""));
-
     let spec2 = PivotSpec2 {
         source: (0, 0, 4_000, 2),
         rows: vec![AxisField::plain(0)],
@@ -163,22 +139,30 @@ fn pivot_wb_builders_handle_high_cardinality_in_memory_and_roundtrip() {
             ..Default::default()
         },
     };
-    let res2 = pivot_multi::compute(&wb.sheets[0], &spec2);
-    let built2 = sheetcore::pivot_parts2::build_wb(
+    let mut model = PivotTableModel::new(
+        "PivotTable1".into(),
+        "Sheet1".into(),
+        Some(wb.sheets[0].identity),
+        0,
+        (0, 5),
+        spec2,
+    );
+    let computed = compute_table(&wb.sheets[0], &model);
+    let rect = write_table_styled(&mut wb.sheets[0], &mut wb.styles, (0, 5), &computed, &model);
+    model.rect = rect;
+    model.last_meta = computed.meta;
+    let built = sheetcore::pivot_parts2::build_model_wb(
         &wb,
-        "Sheet1",
-        &spec2,
-        &res2,
-        (0, 10, 4002, 13),
-        2,
-        "PivotTable2",
+        &model,
+        1,
+        "PivotTable1",
         "sheetcore",
     )
     .unwrap();
-    assert!(built2.0.contains("recordCount=\"4000\""));
+    assert!(built.0.contains("recordCount=\"4000\""));
 
     // Verify full save pipeline uses in-memory workbook cleanly
-    wb.pivots_pending.push((0, spec1, res1, (0, 5, 4001, 8), "求和".into()));
+    wb.pivots.push(model);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pivot-fast.xlsx");
     xlsx::save_atomic(&path, &wb).unwrap();
