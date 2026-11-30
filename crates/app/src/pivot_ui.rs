@@ -1660,7 +1660,7 @@ impl SheetApp {
             .resizable(true)
             .show_separator_line(false)
             .default_width(326.0)
-            .width_range(280.0..=460.0)
+            .width_range(240.0..=520.0)
             .frame(
                 egui::Frame::NONE
                     .fill(pal.page_bg)
@@ -1672,23 +1672,27 @@ impl SheetApp {
                     }),
             )
             .show(ctx, |ui| {
+                // 严格限制面板内容最大宽度不超过当前拖拽宽度，防止子控件反推导致侧边栏自动回弹变宽
+                let panel_max_w = ui.available_width();
+                ui.set_max_width(panel_max_w);
                 egui::Frame::NONE
                     .fill(pal.card_bg)
                     .stroke(Stroke::new(1.0, pal.card_border))
                     .corner_radius(ui_kit::CARD_R)
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
+                        // Frame::begin 已扣除 inner_margin(20) + stroke(2)，直接取 ui.available_width()
+                        // 避免手工减 margin 漏算 stroke 导致每帧固定 +2px/+4px 向左漂移。
+                        let inner_w = ui.available_width().max(160.0);
+                        ui.set_min_width(inner_w);
+                        ui.set_max_width(inner_w);
                         let mut edit_model = model.clone();
                         let mut changed_label: Option<String> = None;
 
                         // ---- 顶部标题栏 ----
                         ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("数据透视表字段")
-                                    .strong()
-                                    .size(14.0)
-                                    .color(pal.text),
-                            );
+                            ui.set_width(inner_w);
+                            ui.spacing_mut().item_spacing.x = 4.0;
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui
                                     .small_button("×")
@@ -1722,32 +1726,53 @@ impl SheetApp {
                                 {
                                     manual_refresh = true;
                                 }
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new("数据透视表字段")
+                                                .strong()
+                                                .size(14.0)
+                                                .color(pal.text),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
                             });
                         });
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} · 源 {}!{}:{}（{} 条匹配）",
-                                edit_model.name,
-                                edit_model.source_sheet,
-                                cell_name(edit_model.spec.source.0, edit_model.spec.source.1),
-                                cell_name(edit_model.spec.source.2, edit_model.spec.source.3),
-                                edit_model.last_meta.matched_row_count
-                            ))
-                            .size(11.0)
-                            .color(pal.text_weak),
+                        let subtitle = format!(
+                            "{} · 源 {}!{}:{}（{} 条匹配）",
+                            edit_model.name,
+                            edit_model.source_sheet,
+                            cell_name(edit_model.spec.source.0, edit_model.spec.source.1),
+                            cell_name(edit_model.spec.source.2, edit_model.spec.source.3),
+                            edit_model.last_meta.matched_row_count
                         );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&subtitle)
+                                    .size(11.0)
+                                    .color(pal.text_weak),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(subtitle);
                         ui.add_space(6.0);
 
                         // ---- 字段搜索框 ----
                         ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.pivot_ui.field_search)
-                                    .hint_text("搜索字段（勾选或拖入下方区域）…")
-                                    .desired_width(ui.available_width() - 24.0),
-                            );
-                            if !self.pivot_ui.field_search.is_empty() && ui.small_button("×").clicked() {
-                                self.pivot_ui.field_search.clear();
-                            }
+                            ui.set_width(inner_w);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if !self.pivot_ui.field_search.is_empty() && ui.small_button("×").clicked() {
+                                    self.pivot_ui.field_search.clear();
+                                }
+                                let edit_w = ui.available_width().max(60.0);
+                                ui.add_sized(
+                                    [edit_w, 24.0],
+                                    egui::TextEdit::singleline(&mut self.pivot_ui.field_search)
+                                        .desired_width(edit_w)
+                                        .hint_text("搜索字段（勾选或拖入下方区域）…"),
+                                );
+                            });
                         });
                         ui.add_space(6.0);
 
@@ -1759,6 +1784,10 @@ impl SheetApp {
                             .corner_radius(5.0)
                             .inner_margin(egui::Margin::same(6))
                             .show(ui, |ui| {
+                                // 同样直接取 Frame::begin 扣除 margin(12)+stroke(2) 后的可用宽度
+                                let list_w = ui.available_width().max(80.0);
+                                ui.set_min_width(list_w);
+                                ui.set_max_width(list_w);
                                 egui::ScrollArea::vertical()
                                     .id_salt("pivot_field_list_scroll")
                                     .max_height(list_h)
@@ -1815,6 +1844,7 @@ impl SheetApp {
                                                         .color(if checked { pal.text } else { pal.text_weak })
                                                         .strong(),
                                                     )
+                                                    .truncate()
                                                     .sense(Sense::drag()),
                                                 );
                                                 if drag_lbl.hovered() {
@@ -1875,16 +1905,22 @@ impl SheetApp {
                             });
 
                         ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new("在以下区域间拖动字段（点击芯片可设汇总/排序/分组/筛选）：")
-                                .size(11.0)
-                                .color(pal.text_weak),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("在以下区域间拖动字段（点击芯片可设汇总/排序/分组/筛选）：")
+                                    .size(11.0)
+                                    .color(pal.text_weak),
+                            )
+                            .wrap(),
                         );
                         ui.add_space(4.0);
 
                         // ---- 中间：2×2 Excel 经典四宫格拖拽区（筛选 / 列 / 行 / 值）----
-                        let half_w = ((ui.available_width() - 8.0) * 0.5).max(115.0);
-                        let zone_h = ((ui.available_height() - 100.0) * 0.5).clamp(100.0, 180.0);
+                        // 必须按实际水平间距 `zone_gap` 平分且不再额外 add_space，避免总宽超过 inner_w
+                        // 触发 egui::SidePanel 每帧 +6px 自动向左回弹直至顶到最大宽度。
+                        let zone_gap = 6.0;
+                        let half_w = ((inner_w - zone_gap) * 0.5).floor().max(80.0);
+                        let zone_h = ((ui.available_height() - 124.0) * 0.5).clamp(84.0, 180.0);
                         let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
                         let is_dragging = self.pivot_ui.drag.is_some();
 
@@ -1892,6 +1928,7 @@ impl SheetApp {
 
                         // 第一排：筛选 | 列
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = zone_gap;
                             zone_rects[0].1 = Self::draw_drop_zone_card(
                                 ui,
                                 "筛选",
@@ -1940,7 +1977,6 @@ impl SheetApp {
                                     }
                                 },
                             );
-                            ui.add_space(6.0);
                             zone_rects[1].1 = Self::draw_drop_zone_card(
                                 ui,
                                 "列",
@@ -2009,6 +2045,7 @@ impl SheetApp {
                         ui.add_space(6.0);
                         // 第二排：行 | 值
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = zone_gap;
                             zone_rects[2].1 = Self::draw_drop_zone_card(
                                 ui,
                                 "行",
@@ -2073,7 +2110,6 @@ impl SheetApp {
                                     }
                                 },
                             );
-                            ui.add_space(6.0);
                             zone_rects[3].1 = Self::draw_drop_zone_card(
                                 ui,
                                 "值",
@@ -2194,8 +2230,10 @@ impl SheetApp {
                         ui.separator();
                         ui.add_space(4.0);
 
-                        // ---- 底部快捷栏：样式主题条 / 布局 / 数据条 / 切片器 / 延迟更新 ----
-                        ui.horizontal(|ui| {
+                        // ---- 底部快捷栏：样式主题条 / 关联控件 / 数据条 / 延迟更新 ----
+                        // 使用换行容器避免窄侧边栏下横向溢出顶宽面板
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
                             ui.label(egui::RichText::new("配色").size(11.0).color(pal.text_weak));
                             for th in PivotStyleTheme::ALL {
                                 let p = th.palette();
@@ -2218,17 +2256,23 @@ impl SheetApp {
                                     changed_label = Some(format!("切换主题：{}", th.label()));
                                 }
                             }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("日程表").clicked() {open_timeline=true;}
-                                if ui.small_button("透视图").clicked() {create_chart=true;}
-                                if ui.small_button("切片器…").clicked() {
-                                    open_slicers = true;
-                                }
-                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                            if ui.small_button("切片器…").clicked() {
+                                open_slicers = true;
+                            }
+                            if ui.small_button("透视图").clicked() {
+                                create_chart = true;
+                            }
+                            if ui.small_button("日程表").clicked() {
+                                open_timeline = true;
+                            }
                         });
 
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui
                                 .checkbox(&mut edit_model.options.show_data_bars, "数据条")
                                 .on_hover_text("在数值列中绘制直观占比条")
@@ -2250,7 +2294,7 @@ impl SheetApp {
                             }
                         });
 
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.checkbox(
                                 &mut edit_model.options.defer_layout_update,
                                 "延迟布局更新",
@@ -4202,40 +4246,40 @@ fn draw_zone_chip(
         .corner_radius(4.0)
         .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
-            ui.set_width((ui.available_width() - 2.0).max(60.0));
-            ui.horizontal(|ui| {
-                let lbl = ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(text)
-                            .size(11.0)
-                            .color(if accent_highlight { pal.accent } else { pal.text }),
-                    )
-                    .truncate()
-                    .sense(Sense::click_and_drag()),
-                );
-                if lbl.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                if lbl.drag_started() {
-                    *drag_slot = Some(PivotDragPayload {
-                        source,
-                        col,
-                        label: raw_name.to_string(),
-                    });
-                } else if lbl.clicked() {
-                    out = ChipAct::Click;
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("×").size(11.0).color(pal.text_weak),
-                            )
-                            .frame(false),
+            ui.set_width((ui.available_width() - 2.0).max(24.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("×").size(11.0).color(pal.text_weak),
                         )
-                        .clicked()
-                    {
-                        out = ChipAct::Remove;
+                        .frame(false),
+                    )
+                    .clicked()
+                {
+                    out = ChipAct::Remove;
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let lbl = ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(text)
+                                .size(11.0)
+                                .color(if accent_highlight { pal.accent } else { pal.text }),
+                        )
+                        .truncate()
+                        .sense(Sense::click_and_drag()),
+                    );
+                    if lbl.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if lbl.drag_started() {
+                        *drag_slot = Some(PivotDragPayload {
+                            source,
+                            col,
+                            label: raw_name.to_string(),
+                        });
+                    } else if lbl.clicked() {
+                        out = ChipAct::Click;
                     }
                 });
             });
@@ -5015,5 +5059,201 @@ mod tests {
             Some(Color32::from_rgb(255, 255, 0)),
             "用户显式单元格底色不应被透视表样式覆盖"
         );
+    }
+
+    #[test]
+    fn pivot_sidebar_resizes_narrower_without_drifting_or_snapping_back() {
+        let _env = TestEnv::new("pivot_sidebar_resize_no_snapback");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = new_test_app(&ctx);
+        app.seed_pivot_demo_workbook();
+        // 加入超长字段名，确保长文本被截断而非撑开侧边栏
+        app.wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Text(
+                    "这是一个非常非常非常非常长的中文业务字段名称用于测试窄侧边栏".into(),
+                ),
+                formula: None,
+            },
+        );
+        app.pivot_ui.sidebar_open = true;
+        app.pivot_ui.sidebar_pinned = true;
+
+        let panel_id = egui::Id::new("pivot_field_sidebar");
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+
+        let run_step = |app: &mut SheetApp, ppp: f32, events: Vec<egui::Event>| -> f32 {
+            ctx.set_pixels_per_point(ppp);
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                app.draw_pivot_sidebar(ctx);
+                egui::CentralPanel::default().show(ctx, |_| {});
+            });
+            egui::panel::PanelState::load(&ctx, panel_id)
+                .map(|s| s.rect.width())
+                .expect("pivot_field_sidebar PanelState 应存在")
+        };
+
+        // 1. 默认打开运行 15 帧：不得自行向左漂移变宽到 460/520
+        let w_init = run_step(&mut app, 1.0, vec![]);
+        let mut w_stable = w_init;
+        for _ in 0..15 {
+            w_stable = run_step(&mut app, 1.0, vec![]);
+        }
+        assert!(
+            (w_stable - w_init).abs() <= 1.0,
+            "默认打开后侧边栏不应自行漂移变宽：init={w_init:.1}, after15={w_stable:.1}"
+        );
+
+        // 2. 模拟用户按住侧边栏左边缘向右拖拽 +66px 缩小宽度（如 326 -> ~260）
+        let edge_x = screen.right() - w_stable;
+        let drag_y = 320.0;
+        let target_edge_x = edge_x + 66.0;
+        let _ = run_step(
+            &mut app,
+            1.0,
+            vec![egui::Event::PointerMoved(egui::pos2(edge_x, drag_y))],
+        );
+        let _ = run_step(
+            &mut app,
+            1.0,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(edge_x, drag_y),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        for step in 1..=6 {
+            let x = edge_x + (target_edge_x - edge_x) * (step as f32 / 6.0);
+            let _ = run_step(
+                &mut app,
+                1.0,
+                vec![egui::Event::PointerMoved(egui::pos2(x, drag_y))],
+            );
+        }
+        let w_after_drag = run_step(
+            &mut app,
+            1.0,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(target_edge_x, drag_y),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            w_after_drag < w_stable - 40.0,
+            "向右拖动左边界应明显缩小侧边栏：before={w_stable:.1}, after_drag={w_after_drag:.1}"
+        );
+
+        // 3. 松手后连续跑 30 帧（含搜索框输入非空文本触发清除按钮 + 开启延迟布局更新），宽度必须牢牢稳住不得自动左滑回弹
+        let mut w_hold = w_after_drag;
+        for i in 0..30 {
+            if i == 10 {
+                app.pivot_ui.field_search = "销售额".into();
+            } else if i == 20 {
+                app.wb.pivots[0].options.defer_layout_update = true;
+            }
+            w_hold = run_step(&mut app, 1.0, vec![]);
+        }
+        assert!(
+            (w_hold - w_after_drag).abs() <= 1.0,
+            "松手后侧边栏不得自动向左回弹：after_drag={w_after_drag:.1}, after30={w_hold:.1}"
+        );
+
+        // 4. 拖到最窄（240px 下限）后松手继续运行 15 帧，不得回弹
+        let drag_to = |app: &mut SheetApp, ppp: f32, cur_w: f32, target_w: f32| -> f32 {
+            let start_x = screen.right() - cur_w;
+            let end_x = screen.right() - target_w;
+            let _ = run_step(app, ppp, vec![egui::Event::PointerMoved(egui::pos2(start_x, drag_y))]);
+            let _ = run_step(
+                app,
+                ppp,
+                vec![egui::Event::PointerButton {
+                    pos: egui::pos2(start_x, drag_y),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            for step in 1..=6 {
+                let x = start_x + (end_x - start_x) * (step as f32 / 6.0);
+                let _ = run_step(app, ppp, vec![egui::Event::PointerMoved(egui::pos2(x, drag_y))]);
+            }
+            run_step(
+                app,
+                ppp,
+                vec![egui::Event::PointerButton {
+                    pos: egui::pos2(end_x, drag_y),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            )
+        };
+
+        let w_min = drag_to(&mut app, 1.0, w_hold, 230.0);
+        assert!(
+            (w_min - 240.0).abs() <= 2.0,
+            "向右拖过下限时应收敛在 240px 附近：w_min={w_min:.1}"
+        );
+        let mut w_min_hold = w_min;
+        for _ in 0..15 {
+            w_min_hold = run_step(&mut app, 1.0, vec![]);
+        }
+        assert!(
+            (w_min_hold - w_min).abs() <= 1.0,
+            "最窄宽度下松手后不得自动变宽：w_min={w_min:.1}, after15={w_min_hold:.1}"
+        );
+
+        // 5. 再向左拉宽到 440px，松手后应稳定在 440px 附近，再缩回 285px 也应稳定
+        let w_wide = drag_to(&mut app, 1.0, w_min_hold, 440.0);
+        assert!(
+            (w_wide - 440.0).abs() <= 4.0,
+            "向左拉宽到 440px 应生效：w_wide={w_wide:.1}"
+        );
+        let mut w_wide_hold = w_wide;
+        for _ in 0..10 {
+            w_wide_hold = run_step(&mut app, 1.0, vec![]);
+        }
+        assert!(
+            (w_wide_hold - w_wide).abs() <= 1.0,
+            "拉宽后松手应稳定：w_wide={w_wide:.1}, after10={w_wide_hold:.1}"
+        );
+
+        let w_mid = drag_to(&mut app, 1.0, w_wide_hold, 285.0);
+        assert!(
+            (w_mid - 285.0).abs() <= 4.0,
+            "再次向右缩小到 285px 应生效：w_mid={w_mid:.1}"
+        );
+        let mut w_mid_hold = w_mid;
+        for _ in 0..15 {
+            w_mid_hold = run_step(&mut app, 1.0, vec![]);
+        }
+        assert!(
+            (w_mid_hold - w_mid).abs() <= 1.0,
+            "再次缩小后松手不得回弹：w_mid={w_mid:.1}, after15={w_mid_hold:.1}"
+        );
+
+        // 6. 高 DPI 缩放（125% / 150%）下连续运行 20 帧也不得因亚像素取整累积漂移
+        for ppp in [1.25_f32, 1.5_f32] {
+            let w0 = run_step(&mut app, ppp, vec![]);
+            let mut wn = w0;
+            for _ in 0..20 {
+                wn = run_step(&mut app, ppp, vec![]);
+            }
+            assert!(
+                (wn - w0).abs() <= 1.0,
+                "DPI {ppp}x 下侧边栏不应累积漂移：w0={w0:.2}, after20={wn:.2}"
+            );
+        }
     }
 }
