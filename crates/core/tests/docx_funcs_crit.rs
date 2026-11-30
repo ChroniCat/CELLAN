@@ -203,7 +203,8 @@ fn p0_2_and_p1_5a_criteria_dates_formatted_nums_and_whitespace_small_and_large()
         "COUNTIF ￥1,000",
     );
 
-    // Cell-side formatted numeric/date text: matches `=` / `<>`, NOT `>` / `<`
+    // Cell-side formatted numeric/date text: ONLY `=` coerces numeric text; `<>`, `>`, `<` treat
+    // all text cells as non-numeric (Excel 16 COM verified: `<>num` matches numeric text cells).
     assert_num(eval_formula(&wb, 0, "=COUNTIF(R1:R3,1000)"), 1.0, "cell '1,000' == 1000");
     assert_num(eval_formula(&wb, 0, "=COUNTIF(R1:R3,0.125)"), 1.0, "cell '12.5%' == 0.125");
     assert_num(
@@ -218,8 +219,8 @@ fn p0_2_and_p1_5a_criteria_dates_formatted_nums_and_whitespace_small_and_large()
     );
     assert_num(
         eval_formula(&wb, 0, r#"=COUNTIF(R1:R3,"<>1000")"#),
-        2.0,
-        "cell '1,000' excluded from <>1000",
+        3.0,
+        "cell '1,000' is text so <>1000 matches all 3 text cells (Excel 16)",
     );
 
     // Large (>=256 rows) covering CondCrit, OrderedCriteria, MatchIndexes, GroupedCriteria!
@@ -297,10 +298,36 @@ fn p0_2_and_p1_5a_criteria_dates_formatted_nums_and_whitespace_small_and_large()
         100.0, // A8="2024-03-01"
         "SUMIFS >=256 cell-side date text",
     );
+    // Excel 16 `<>num` treats numeric text cells (" 1 ", "1,000", "2024-03-01") as non-numeric -> matched!
+    assert_num(
+        eval_formula(&wb_big, 0, r#"=COUNTIF(A1:A3,"<> 1")"#),
+        2.0, // A1=10 and A3=" 1 " (only numeric A2=1 excluded)
+        "COUNTIF <256 '<> 1' matches text ' 1 '",
+    );
+    assert_num(
+        eval_formula(&wb_big, 0, r#"=COUNTIF(A1:A270,"<> 1")"#),
+        269.0, // only numeric A2=1 excluded; text A3=" 1 " included
+        "COUNTIF >=256 '<> 1' matches text ' 1 '",
+    );
+    assert_num(
+        eval_formula(&wb_big, 0, r#"=SUMIF(A1:A270,"<> 1",B1:B270)"#),
+        26900.0,
+        "SUMIF >=256 '<> 1' includes text ' 1 '",
+    );
+    assert_num(
+        eval_formula(&wb_big, 0, r#"=COUNTIFS(A1:A270,"<> 1",C1:C270,"g1")"#),
+        269.0,
+        "COUNTIFS >=256 '<> 1' includes text ' 1 '",
+    );
+    assert_num(
+        eval_formula(&wb_big, 0, r#"=SUMIFS(B1:B270,A1:A270,"<> 1",C1:C270,"g1")"#),
+        26900.0,
+        "SUMIFS >=256 '<> 1' includes text ' 1 '",
+    );
     assert_num(
         eval_formula(&wb_big, 0, r#"=COUNTIFS(A1:A270,"<>1000",C1:C270,"g1")"#),
-        269.0, // A7="1,000" excluded
-        "COUNTIFS >=256 <>1000 excludes cell '1,000'",
+        270.0, // A7="1,000" is text so <>1000 matches all 270 rows
+        "COUNTIFS >=256 <>1000 includes text cell '1,000'",
     );
     assert_num(
         eval_formula(&wb_big, 0, r#"=COUNTIFS(A1:A270,">500",C1:C270,"g1")"#),
