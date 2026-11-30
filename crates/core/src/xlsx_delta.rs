@@ -628,6 +628,7 @@ fn coordinates(
     let editable_dynamic = dynamic_index.is_some();
     let base = &source.store;
     let can_bulk_fast = source.clean_shell.is_some()
+        && !editable_dynamic
         && sheet.len() >= 32_768
         && !sheet.source_needs_dom_repair
         && !sheet.styles_dirty
@@ -812,18 +813,40 @@ fn coordinates(
         }
     }
     if editable_dynamic {
-        let fixed: HashSet<_> = sheet.arrays.iter().map(|(k,_)| k).collect();
-        for &key in source.spill_shapes.keys().chain(sheet.spill_shapes.keys()) {
-            if fixed.contains(&key) { continue; }
-            let before = source.spill_shapes.get(&key);
-            let after = sheet.spill_shapes.get(&key);
+        let fixed: HashSet<_> = sheet.arrays.iter().map(|(k, _)| *k).collect();
+        let mut dyn_candidates: BTreeSet<CellRef> = source
+            .spill_shapes
+            .keys()
+            .chain(sheet.spill_shapes.keys())
+            .copied()
+            .collect();
+        for &k in &keys {
+            if !fixed.contains(&k)
+                && sheet
+                    .formula_of(k.row, k.col)
+                    .is_some_and(crate::formula_needs_dynamic_meta)
+            {
+                dyn_candidates.insert(k);
+            }
+        }
+        for key in dyn_candidates {
+            if fixed.contains(&key) {
+                continue;
+            }
+            let before = source.spill_shapes.get(&key).copied();
+            let after = sheet.spill_shapes.get(&key).copied().or_else(|| {
+                sheet
+                    .formula_of(key.row, key.col)
+                    .filter(|f| crate::formula_needs_dynamic_meta(f))
+                    .map(|_| (1, 1))
+            });
             if before != after || keys.contains(&key) {
                 keys.insert(key);
-                let rect = |shape: Option<&(u32,u32)>| match shape {
-                    Some(&s) => Some(Some(super::dynamic::area(key,s)?)),
+                let rect = |shape: Option<(u32, u32)>| match shape {
+                    Some(s) => Some(Some(super::dynamic::area(key, s)?)),
                     None => Some(None),
                 };
-                changed_styles.dynamic.insert(key, (rect(before)?,rect(after)?));
+                changed_styles.dynamic.insert(key, (rect(before)?, rect(after)?));
             }
         }
     }
@@ -1762,6 +1785,7 @@ fn plain_new_sheet_supported(sheet: &Sheet) -> bool {
         && sheet.rich.is_empty()
         && sheet.arrays.is_empty()
         && sheet.spill_shapes.is_empty()
+        && !super::fresh::has_dynamic(sheet)
         && sheet.hyperlinks.is_empty()
         && sheet.textboxes.is_empty()
         && sheet.sparklines.is_empty()
@@ -2171,7 +2195,8 @@ pub(super) fn write_with_style_receipt(
             return Ok(DeltaSummary::default());
         }
         let has_live_dynamic = super::fresh::has_dynamic(sheet);
-        let edit_dynamic = if source.spill_shapes.is_empty() && sheet.spill_shapes.is_empty() {
+        let mut sheet_wants_new_meta = false;
+        let edit_dynamic = if source.spill_shapes.is_empty() && !has_live_dynamic {
             None
         } else {
             match *dynamic.get_or_init(|| super::dynamic::editable(&mut zip)) {
@@ -2180,7 +2205,7 @@ pub(super) fn write_with_style_receipt(
                     && has_live_dynamic
                     && zip.index_for_name(super::dynamic::PART).is_none() =>
                 {
-                    need_new_metadata = true;
+                    sheet_wants_new_meta = true;
                     Some(1)
                 }
                 None => None,
@@ -2195,6 +2220,11 @@ pub(super) fn write_with_style_receipt(
         }) else {
             return Ok(DeltaSummary::default());
         };
+        if sheet_wants_new_meta
+            && changes.styles.dynamic.values().any(|(_, after)| after.is_some())
+        {
+            need_new_metadata = true;
+        }
         if sheet.layout_dirty || sheet.filter_dirty {
             let diff = crate::patch::layout_xml::Changes::diff_from_sheet(sheet, &source.layout);
             if !diff.rows.is_empty() || !diff.cols.is_empty() {

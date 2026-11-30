@@ -263,7 +263,10 @@ pub fn parse_table_xml(xml: &str) -> Option<Table> {
     for col in document.descendants().filter(|n| n.has_tag_name("tableColumn")) {
         if let (Some(name), Some(formula)) = (col.attribute("name"), col.children()
                 .find(|n| n.has_tag_name("calculatedColumnFormula")).and_then(|n| n.text())) {
-            t.calculated_columns.insert(name.into(), formula.trim_start_matches('=').to_owned());
+            t.calculated_columns.insert(
+                name.into(),
+                crate::strip_fn_prefixes(formula.trim_start_matches('=')),
+            );
         }
     }
     Some(t)
@@ -386,7 +389,8 @@ pub fn table_xml(t: &Table, id: u32) -> String {
         if let Some(formula) = t.calculated_columns.get(name) {
             cols.truncate(cols.len() - 2); // Replace the empty-element terminator with the column body.
             cols.push_str("><calculatedColumnFormula>");
-            cols.push_str(&esc(formula.trim_start_matches('=')));
+            let prefixed = crate::add_fn_prefixes(formula.trim_start_matches('='));
+            cols.push_str(&esc(&prefixed));
             cols.push_str("</calculatedColumnFormula></tableColumn>");
         }
     }
@@ -1264,7 +1268,7 @@ fn expand_segment_at(
                         continue;
                     };
                     if let Some((tbl, on_si)) = find_table_at(wb, si, row, col) {
-                        out.push_str(&expand_table_spec(wb, si, on_si, cur_row, tbl, inner));
+                        out.push_str(&expand_table_spec(wb, si, on_si, cur_row, tbl, inner, false));
                     } else {
                         out.push_str("#VALUE!");
                     }
@@ -1281,7 +1285,7 @@ fn expand_segment_at(
                     && let (Some(row), Some(col)) = (cur_row, cur_col)
                     && let Some((tbl, on_si)) = find_table_at(wb, si, row, col)
                 {
-                    let expanded = expand_table_spec(wb, si, on_si, cur_row, tbl, inner);
+                    let expanded = expand_table_spec(wb, si, on_si, cur_row, tbl, inner, false);
                     if expanded != "#REF!" {
                         out.push_str(&expanded);
                         changed = true;
@@ -1324,7 +1328,7 @@ fn expand_segment_at(
                 && let Some((inner, end_len)) = bracket_group(&body[i..])
                 && let Some((tbl, on_si)) = find_table(wb, si, name)
             {
-                out.push_str(&expand_table_spec(wb, si, on_si, cur_row, tbl, inner));
+                out.push_str(&expand_table_spec(wb, si, on_si, cur_row, tbl, inner, true));
                 changed = true;
                 i += end_len;
                 continue;
@@ -1440,6 +1444,7 @@ fn expand_table_spec(
     cur_row: Option<u32>,
     tbl: &Table,
     inner: &str,
+    allow_empty: bool,
 ) -> String {
     let (r1, c1, r2, c2) = tbl.range;
     let data_start = if tbl.header_row { r1 + 1 } else { r1 };
@@ -1456,7 +1461,7 @@ fn expand_table_spec(
     let mut bad = false;
 
     let specs = split_specs(inner);
-    if specs.is_empty() {
+    if specs.is_empty() && !allow_empty {
         return "#REF!".to_string();
     }
     for raw in specs {
@@ -1472,7 +1477,10 @@ fn expand_table_spec(
         }
         // 列区间 [Col1]:[Col2] 的冒号在方括号外，必须先切冒号，
         // 否则整串会被误当成一个 `[... ]` 说明符。
-        if let Some((a, b)) = split_colon(&tok) {
+        // 若整段直接命中含冒号的列名（如 `Table1[Ratio 1:2]` 或 `Table1[@Ratio 1:2]`），
+        // 则按单列直接匹配，不拆分。
+        let direct_col_match = tbl.columns.iter().any(|c| c.eq_ignore_ascii_case(&tok));
+        if !direct_col_match && let Some((a, b)) = split_colon(&tok) {
             let ca = unescape_ident(strip_outer_brackets(a).trim());
             let cb = unescape_ident(strip_outer_brackets(b).trim());
             if ca.is_empty() || cb.is_empty() {
@@ -1605,6 +1613,32 @@ fn find_table_at(
             None
         }
     })
+}
+
+/// 按表名（不区分大小写，匹配 `name` 或 `display`）定位表格的数据区 `(sheet_idx, (r1, c1, r2, c2))`。
+/// 供公式求值器解析裸表名引用（如 `=SUM(Table1)`）使用。
+pub fn find_table_data_range(
+    wb: &crate::model::Workbook,
+    name: &str,
+) -> Option<(usize, (u32, u32, u32, u32))> {
+    for (idx, sheet) in wb.sheets.iter().enumerate() {
+        for t in &sheet.tables {
+            if t.name.eq_ignore_ascii_case(name) || t.display.eq_ignore_ascii_case(name) {
+                let (r1, c1, r2, c2) = t.range;
+                let data_start = if t.header_row { r1 + 1 } else { r1 };
+                let data_end = if t.totals_row {
+                    r2.checked_sub(1)?
+                } else {
+                    r2
+                };
+                if data_start > data_end || c1 > c2 {
+                    return None;
+                }
+                return Some((idx, (data_start, c1, data_end, c2)));
+            }
+        }
+    }
+    None
 }
 
 fn find_table<'a>(
