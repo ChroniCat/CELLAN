@@ -27,7 +27,9 @@ impl SheetApp {
     pub(crate) fn clear_transient_pivot_popups(&mut self) {
         self.pivot_ui.field_settings = None;
         self.pivot_ui.grid_filter = None;
+        self.pivot_ui.change_source = None;
         self.pivot_ui.options_pivot_id = None;
+        self.pivot_ui.options_draft = None;
         self.sync_pivot_sidebar_selection();
     }
 

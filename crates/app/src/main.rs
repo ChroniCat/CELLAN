@@ -2152,6 +2152,7 @@ enum CtxAct {
     TabColor(Option<[u8; 3]>),
     // 数据透视表上下文动作
     PivotRefresh,
+    PivotChangeSource,
     PivotDrillDown,
     PivotSortValDesc,
     PivotSortValAsc,
@@ -28732,6 +28733,7 @@ impl SheetApp {
         if self.pivot_at_sel().is_some() || self.external_pivot_at(self.sel).is_some() {
             let mut pivot_rows = vec![
                 CtxRow::item("刷新透视表", Some(Icon::PivotRefresh), "", CtxAct::PivotRefresh),
+                CtxRow::item("更改数据源…", Some(Icon::Table), "", CtxAct::PivotChangeSource),
                 CtxRow::item("查看明细（下钻）", Some(Icon::Find), "双击", CtxAct::PivotDrillDown),
                 CtxRow::parent(
                     "透视排序",
@@ -29057,6 +29059,9 @@ impl SheetApp {
             }
             CtxAct::PivotRefresh => {
                 self.run_pivot_command("PivotRefresh");
+            }
+            CtxAct::PivotChangeSource => {
+                self.run_pivot_command("PivotChangeSource");
             }
             CtxAct::PivotDrillDown => {
                 self.run_pivot_command("PivotDrillDown");
@@ -32920,6 +32925,7 @@ impl eframe::App for SheetApp {
         self.tick_pivot_auto_refresh();
         self.draw_pivot_create_wizard(ctx);
         self.draw_pivot_field_settings_popup(ctx);
+        self.draw_pivot_change_source_dialog(ctx);
         self.draw_pivot_options_dialog(ctx);
         self.draw_pivot_grid_filter_popup(ctx);
         self.draw_pivot_slicer_picker(ctx);

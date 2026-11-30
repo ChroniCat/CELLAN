@@ -1161,7 +1161,7 @@
             <button id="PivotRefresh" label="刷新" size="large" imageMso="PivotRefresh" screentip="刷新当前数据透视表" onAction="PivotRefresh"/>
             <box boxStyle="vertical">
               <button id="PivotRefreshAll" label="全部刷新" imageMso="Refresh" screentip="刷新工作簿内所有数据透视表" onAction="PivotRefreshAll" sizeString="100"/>
-              <button id="PivotChangeSource" label="更改数据源…" imageMso="Table" screentip="修改透视表的源数据区域与选项" onAction="PivotChangeSource" sizeString="104"/>
+              <button id="PivotChangeSource" label="更改数据源…" imageMso="Table" screentip="修改当前数据透视表的源工作表或数据区域（支持表格拾取）" onAction="PivotChangeSource" sizeString="104"/>
               <toggleButton id="PivotToggleAutoRefresh" label="自动刷新" imageMso="AutoShare" screentip="源数据变化时自动刷新透视表" onAction="PivotToggleAutoRefresh" sizeString="100"/>
             </box>
           </group>
