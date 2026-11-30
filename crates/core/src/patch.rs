@@ -458,7 +458,10 @@ fn cfvo_xml(c: &crate::cf::Cfvo) -> String {
     match c.kind {
         CfvoKind::Min => "<cfvo type=\"min\"/>".to_string(),
         CfvoKind::Max => "<cfvo type=\"max\"/>".to_string(),
-        CfvoKind::Formula => format!("<cfvo type=\"formula\" val=\"{}\"/>", esc(&c.formula)),
+        CfvoKind::Formula => {
+            let f = crate::add_fn_prefixes(c.formula.trim_start_matches('='));
+            format!("<cfvo type=\"formula\" val=\"{}\"/>", esc(&f))
+        }
         _ => format!("<cfvo type=\"{}\" val=\"{}\"/>", c.type_name(), crate::model::format_number(c.val)),
     }
 }
@@ -522,9 +525,11 @@ pub fn cf_blocks_xml(blocks: &[crate::cf::CfBlock]) -> String {
                     out.push_str(&format!(
                         "<cfRule type=\"cellIs\" operator=\"{opname}\" dxfId=\"{dxf}\" priority=\"{prio}\"{stop}>"
                     ));
-                    out.push_str(&format!("<formula>{}</formula>", esc(a)));
+                    let fa = crate::add_fn_prefixes(a.trim_start_matches('='));
+                    out.push_str(&format!("<formula>{}</formula>", esc(&fa)));
                     if matches!(op, crate::cf::CfOp::Between | crate::cf::CfOp::NotBetween) {
-                        out.push_str(&format!("<formula>{}</formula>", esc(b2)));
+                        let fb = crate::add_fn_prefixes(b2.trim_start_matches('='));
+                        out.push_str(&format!("<formula>{}</formula>", esc(&fb)));
                     }
                     out.push_str("</cfRule>");
                 }
@@ -607,9 +612,10 @@ pub fn cf_blocks_xml(blocks: &[crate::cf::CfBlock]) -> String {
                     ));
                 }
                 CfKind::Expr { formula, dxf } => {
+                    let f = crate::add_fn_prefixes(formula.trim_start_matches('='));
                     out.push_str(&format!(
                         "<cfRule type=\"expression\" dxfId=\"{dxf}\" priority=\"{prio}\"{stop}><formula>{}</formula></cfRule>",
-                        esc(formula.trim_start_matches('='))
+                        esc(&f)
                     ));
                 }
                 CfKind::Scale { points } => {
@@ -935,9 +941,11 @@ pub fn dv_xml(list: &[crate::dv::DataValidation]) -> String {
             None
         };
         out.push('>');
-        out.push_str(&format!("<formula1>{}</formula1>", esc(&f1)));
+        let f1_xml = crate::add_fn_prefixes(f1.trim_start_matches('='));
+        out.push_str(&format!("<formula1>{}</formula1>", esc(&f1_xml)));
         if let Some(f2) = f2 {
-            out.push_str(&format!("<formula2>{}</formula2>", esc(&f2)));
+            let f2_xml = crate::add_fn_prefixes(f2.trim_start_matches('='));
+            out.push_str(&format!("<formula2>{}</formula2>", esc(&f2_xml)));
         }
         out.push_str("</dataValidation>");
     }
@@ -2560,17 +2568,17 @@ pub fn write_user_names(path: &Path, names: &[(String, Option<usize>, String)]) 
         let mut defs = String::new();
         for (name, local, text) in names {
             // OOXML 的 definedName 正文不带前导 '='；带了 Excel 会拒绝打开
-            let body = text.trim_start_matches('=');
+            let body = crate::add_fn_prefixes(text.trim_start_matches('='));
             match local {
                 Some(i) => defs.push_str(&format!(
                     "<{pfx}definedName name=\"{}\" localSheetId=\"{i}\">{}</{pfx}definedName>",
                     esc(name),
-                    esc(body)
+                    esc(&body)
                 )),
                 None => defs.push_str(&format!(
                     "<{pfx}definedName name=\"{}\">{}</{pfx}definedName>",
                     esc(name),
-                    esc(body)
+                    esc(&body)
                 )),
             }
         }

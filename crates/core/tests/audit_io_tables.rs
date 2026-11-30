@@ -1,0 +1,735 @@
+//! Wave 1 regression tests for Formula I/O, Structured Tables, Prefixes,
+//! Dynamic Array Metadata, and BIFF8 (.xls) Formula Serialization:
+//! - PIU-2: Scalar-returning dynamic-array / array-expression `cm="1"` + `t="array"` + `xl/metadata.xml`
+//! - PIU-3: `normalize_formula` preserves whole-column `A:A`, protects `Table1[Jan:Mar]` & `YTD:ZZZ`
+//! - PIU-4: Empty table brackets `Table1[]` and `find_table_data_range` helper
+//! - PIU-5: `_xlfn.`/`_xlpm.` prefixing in `<definedName>`, `<cfRule>`, `<dataValidation>`, `<calculatedColumnFormula>`
+//! - PIU-7: `_xleta.` / `_xleta._xlfn.` round-trip for GROUPBY/PIVOTBY reducers
+//! - PIU-11: `LET`/`LAMBDA` built-in call vs parameter shadowing & `Sheet1!x`
+//! - PIU-13: BIFF8 `.xls` missing Ftab functions, `_xlfn._xlws.` FILTER/SORT, UTF-16LE NAME records,
+//!           whole-col/row clamping, and Reference-class (`0x24`/`0x25`/`0x21`/`0x22`) tokens
+//! - PIU-18b: Table column names containing colons (`Table1[Ratio 1:2]`)
+
+use sheetcore::cf::{CfBlock, CfKind, CfOp, CfRule, Cfvo, CfvoKind};
+use sheetcore::dv::{DataValidation, DvKind, DvOp};
+use sheetcore::formula::{eval_formula, parse, FValue};
+use sheetcore::model::{Cell, Sheet, Value, Workbook};
+use sheetcore::table::{expand_structured, find_table_data_range, parse_table_xml, table_xml, Table};
+use sheetcore::xls_formula::{name_record, BookSheets, Compiler, Externs, NameSpace};
+use sheetcore::{add_fn_prefixes, normalize_formula, patch, xls_write, xlsx};
+use std::io::Read;
+
+fn read_zip_part(path: &std::path::Path, entry: &str) -> Option<String> {
+    let f = std::fs::File::open(path).ok()?;
+    let mut zip = zip::ZipArchive::new(f).ok()?;
+    let mut part = zip.by_name(entry).ok()?;
+    let mut s = String::new();
+    part.read_to_string(&mut s).ok()?;
+    Some(s)
+}
+
+fn cell_tag<'a>(sheet_xml: &'a str, addr: &str) -> &'a str {
+    let needle = format!("<c r=\"{addr}\"");
+    let start = sheet_xml
+        .find(&needle)
+        .unwrap_or_else(|| panic!("cell {addr} not found in sheet XML:\n{sheet_xml}"));
+    let end = sheet_xml[start..]
+        .find("</c>")
+        .map(|i| start + i + 4)
+        .unwrap_or_else(|| panic!("unterminated cell {addr}"));
+    &sheet_xml[start..end]
+}
+
+// ---------------------------------------------------------------------------
+// PIU-2: Dynamic array metadata (cm="1", t="array", metadata.xml) on fresh & delta saves
+// ---------------------------------------------------------------------------
+
+#[test]
+fn piu2_fresh_save_marks_scalar_dynamic_and_keeps_plain_scalar_clean() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("piu2_fresh.xlsx");
+
+    let mut wb = Workbook::new_blank();
+    {
+        let s = &mut wb.sheets[0];
+        s.set(0, 0, Cell { value: Value::Text("x".into()), formula: None });
+        s.set(1, 0, Cell { value: Value::Text("y".into()), formula: None });
+        s.set(2, 0, Cell { value: Value::Text("x".into()), formula: None });
+
+        s.set(0, 1, Cell { value: Value::Text("y".into()), formula: None });
+        s.set(1, 1, Cell { value: Value::Text("y".into()), formula: None });
+        s.set(2, 1, Cell { value: Value::Text("z".into()), formula: None });
+
+        s.set(0, 2, Cell { value: Value::Number(10.0), formula: None });
+        s.set(1, 2, Cell { value: Value::Number(20.0), formula: None });
+        s.set(2, 2, Cell { value: Value::Number(30.0), formula: None });
+
+        s.set(0, 3, Cell { value: Value::Number(2.0), formula: None });
+        s.set(1, 3, Cell { value: Value::Number(3.0), formula: None });
+        s.set(2, 3, Cell { value: Value::Number(4.0), formula: None });
+
+        s.set(0, 4, Cell { value: Value::Text("x".into()), formula: None });
+
+        // Dynamic / array-expression scalar formulas -> MUST get cm="1" and t="array" ref="<cell>"
+        s.set(0, 5, Cell { value: Value::Empty, formula: Some("=SUM(IF(A1:A3=\"x\",C1:C3))".into()) }); // F1
+        s.set(1, 5, Cell { value: Value::Empty, formula: Some("=SUM(D1:D3*C1:C3)".into()) }); // F2
+        s.set(2, 5, Cell { value: Value::Empty, formula: Some("=XLOOKUP(1,(A1:A3=\"x\")*(B1:B3=\"y\"),C1:C3)".into()) }); // F3
+        s.set(3, 5, Cell { value: Value::Empty, formula: Some("=FILTER(A1:A3,C1:C3>999,\"none\")".into()) }); // F4
+        s.set(4, 5, Cell { value: Value::Empty, formula: Some("=COUNTA(UNIQUE(A1:A3))".into()) }); // F5
+
+        // Plain scalar formulas -> MUST NOT get cm="1" or t="array"
+        s.set(0, 6, Cell { value: Value::Empty, formula: Some("=SUM(C1:C3)".into()) }); // G1
+        s.set(1, 6, Cell { value: Value::Empty, formula: Some("=VLOOKUP(E1,A1:C3,3,FALSE)".into()) }); // G2
+        s.set(2, 6, Cell { value: Value::Empty, formula: Some("=XLOOKUP(\"y\",A1:A3,C1:C3)".into()) }); // G3
+    }
+    sheetcore::formula::recalc_all(&mut wb);
+    xlsx::save(&path, &wb).expect("fresh save failed");
+
+    let meta = read_zip_part(&path, "xl/metadata.xml");
+    assert!(meta.is_some(), "xl/metadata.xml must be emitted for scalar dynamic formulas");
+    assert!(
+        meta.unwrap().contains("XLDAPR"),
+        "xl/metadata.xml must declare XLDAPR dynamic array metadata"
+    );
+
+    let sheet_xml = read_zip_part(&path, "xl/worksheets/sheet1.xml").unwrap();
+    for addr in ["F1", "F2", "F3", "F4", "F5"] {
+        let tag = cell_tag(&sheet_xml, addr);
+        assert!(tag.contains("cm=\"1\""), "{addr} missing cm=\"1\": {tag}");
+        let want_ref = format!("<f t=\"array\" ref=\"{addr}\">");
+        assert!(tag.contains(&want_ref), "{addr} missing {want_ref}: {tag}");
+    }
+    for addr in ["G1", "G2", "G3"] {
+        let tag = cell_tag(&sheet_xml, addr);
+        assert!(!tag.contains("cm=\""), "{addr} should NOT have cm attr: {tag}");
+        assert!(!tag.contains("t=\"array\""), "{addr} should NOT have t=\"array\": {tag}");
+    }
+
+    // Reload round-trip must preserve formulas and evaluated values cleanly
+    let mut back = xlsx::load(&path).expect("reload failed");
+    sheetcore::formula::recalc_all(&mut back);
+    assert_eq!(back.sheet(0).value(0, 5), Value::Number(40.0));
+    assert_eq!(back.sheet(0).value(1, 5), Value::Number(200.0));
+    assert_eq!(back.sheet(0).value(2, 5), Value::Number(10.0));
+    assert_eq!(back.sheet(0).value(3, 5), Value::Text("none".into()));
+    assert_eq!(back.sheet(0).value(4, 5), Value::Number(2.0));
+}
+
+#[test]
+fn piu2_delta_save_adds_and_removes_dynamic_meta_on_scalar_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("piu2_delta.xlsx");
+
+    // 1. Start with a plain workbook (no dynamic formulas, no xl/metadata.xml)
+    let mut wb = Workbook::new_blank();
+    {
+        let s = &mut wb.sheets[0];
+        s.set(0, 0, Cell { value: Value::Text("x".into()), formula: None });
+        s.set(1, 0, Cell { value: Value::Text("y".into()), formula: None });
+        s.set(2, 0, Cell { value: Value::Text("x".into()), formula: None });
+        s.set(0, 2, Cell { value: Value::Number(10.0), formula: None });
+        s.set(1, 2, Cell { value: Value::Number(20.0), formula: None });
+        s.set(2, 2, Cell { value: Value::Number(30.0), formula: None });
+        s.set(0, 4, Cell { value: Value::Number(1.0), formula: None });
+    }
+    xlsx::save(&path, &wb).expect("initial save failed");
+    assert!(read_zip_part(&path, "xl/metadata.xml").is_none());
+
+    // 2. Reload, edit E1 (existing cell) AND E2 (brand-new cell) to scalar dynamic formulas, delta-save
+    let mut wb2 = xlsx::load(&path).expect("reload failed");
+    wb2.sheets[0].set(
+        0,
+        4,
+        Cell {
+            value: Value::Empty,
+            formula: Some("=SUM(IF(A1:A3=\"x\",C1:C3))".into()),
+        },
+    );
+    wb2.sheets[0].set(
+        1,
+        4,
+        Cell {
+            value: Value::Empty,
+            formula: Some("=COUNTA(UNIQUE(A1:A3))".into()),
+        },
+    );
+    sheetcore::formula::recalc_all(&mut wb2);
+    xlsx::save(&path, &wb2).expect("delta save 1 failed");
+
+    assert!(
+        read_zip_part(&path, "xl/metadata.xml").is_some(),
+        "delta save must create xl/metadata.xml"
+    );
+    let sheet_xml = read_zip_part(&path, "xl/worksheets/sheet1.xml").unwrap();
+    for addr in ["E1", "E2"] {
+        let tag = cell_tag(&sheet_xml, addr);
+        assert!(tag.contains("cm=\"1\""), "delta {addr} missing cm=\"1\": {tag}");
+        assert!(
+            tag.contains(&format!("<f t=\"array\" ref=\"{addr}\">")),
+            "delta {addr} missing t=\"array\": {tag}"
+        );
+    }
+
+    // 3. Reload, convert E1 back to plain scalar formula =SUM(C1:C3), delta-save
+    let mut wb3 = xlsx::load(&path).expect("reload 2 failed");
+    wb3.sheets[0].set(
+        0,
+        4,
+        Cell {
+            value: Value::Empty,
+            formula: Some("=SUM(C1:C3)".into()),
+        },
+    );
+    sheetcore::formula::recalc_all(&mut wb3);
+    xlsx::save(&path, &wb3).expect("delta save 2 failed");
+
+    let sheet_xml2 = read_zip_part(&path, "xl/worksheets/sheet1.xml").unwrap();
+    let e1 = cell_tag(&sheet_xml2, "E1");
+    assert!(!e1.contains("cm=\""), "E1 reverted to plain scalar must drop cm: {e1}");
+    assert!(!e1.contains("t=\"array\""), "E1 reverted to plain scalar must drop t=\"array\": {e1}");
+    let e2 = cell_tag(&sheet_xml2, "E2");
+    assert!(e2.contains("cm=\"1\""), "E2 must retain cm=\"1\": {e2}");
+}
+
+// ---------------------------------------------------------------------------
+// PIU-3: Whole-column references preserved verbatim; brackets & >XFD untouched
+// ---------------------------------------------------------------------------
+
+#[test]
+fn piu3_normalize_preserves_whole_columns_and_protects_brackets_and_non_cols() {
+    assert_eq!(normalize_formula("=SUM(A:A)"), "=SUM(A:A)");
+    assert_eq!(normalize_formula("=SUM($A:$C)"), "=SUM($A:$C)");
+    assert_eq!(
+        normalize_formula("=_xlfn.XLOOKUP(A1,A:A,B:B)"),
+        "=XLOOKUP(A1,A:A,B:B)"
+    );
+    assert_eq!(normalize_formula("=SUM(Table1[Jan:Mar])"), "=SUM(Table1[Jan:Mar])");
+    assert_eq!(normalize_formula("=SUM(YTD:ZZZ)"), "=SUM(YTD:ZZZ)");
+    assert_eq!(normalize_formula("=SUM(XFE:XFF)"), "=SUM(XFE:XFF)");
+
+    // Parser expands valid whole-column XFD:XFD (col 16383), while >XFD (XFE:XFE, YTD:ZZZ) is not treated as a whole-col range
+    match parse("SUM(XFD:XFD)").unwrap() {
+        sheetcore::formula::Node::Func(_, args) => match &args[0] {
+            sheetcore::formula::Node::Range(a, b) => {
+                assert_eq!((a.row, a.col, b.row, b.col), (0, 16383, 1_048_575, 16383));
+            }
+            other => panic!("expected Range for XFD:XFD, got {other:?}"),
+        },
+        other => panic!("expected Func, got {other:?}"),
+    }
+    assert!(
+        !matches!(
+            parse("SUM(XFE:XFE)"),
+            Ok(sheetcore::formula::Node::Func(_, ref args))
+                if matches!(args.first(), Some(sheetcore::formula::Node::Range(..)))
+        ),
+        "XFE:XFE exceeds XFD and must not expand to a whole-column Range"
+    );
+    assert!(
+        !matches!(
+            parse("SUM(YTD:ZZZ)"),
+            Ok(sheetcore::formula::Node::Func(_, ref args))
+                if matches!(args.first(), Some(sheetcore::formula::Node::Range(..)))
+        ),
+        "YTD:ZZZ exceeds XFD and must not expand to a whole-column Range"
+    );
+
+    // Full .xlsx save + reload preserves `=SUM(A:A)` verbatim and evaluates properly
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("piu3_whole_col.xlsx");
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+    wb.sheets[0].set(1, 0, Cell { value: Value::Number(25.0), formula: None });
+    wb.sheets[0].set(0, 1, Cell { value: Value::Empty, formula: Some("=SUM(A:A)".into()) });
+    sheetcore::formula::recalc_all(&mut wb);
+    assert_eq!(wb.sheets[0].value(0, 1), Value::Number(35.0));
+
+    xlsx::save(&path, &wb).unwrap();
+    let sheet_xml = read_zip_part(&path, "xl/worksheets/sheet1.xml").unwrap();
+    assert!(
+        sheet_xml.contains("<f>SUM(A:A)</f>"),
+        "saved XML must keep SUM(A:A) verbatim:\n{sheet_xml}"
+    );
+    let mut back = xlsx::load(&path).unwrap();
+    assert_eq!(back.sheets[0].formula_of(0, 1), Some("=SUM(A:A)"));
+    sheetcore::formula::recalc_all(&mut back);
+    assert_eq!(back.sheets[0].value(0, 1), Value::Number(35.0));
+}
+
+// ---------------------------------------------------------------------------
+// PIU-4 & PIU-18b: Table1[], find_table_data_range, and colons in column names
+// ---------------------------------------------------------------------------
+
+#[test]
+fn piu4_empty_table_brackets_and_find_table_data_range() {
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].name = "Sheet1".into();
+    let mut s2 = Sheet::new("DataSheet");
+    s2.tables.push(Table {
+        name: "SalesTbl".into(),
+        display: "SalesDisplay".into(),
+        range: (1, 0, 5, 2), // A2:C6 (header row 2, data rows 3..5, totals row 6)
+        columns: vec!["Item".into(), "Qty".into(), "Amt".into()],
+        header_row: true,
+        totals_row: true,
+        ..Default::default()
+    });
+    // Populate data rows 2..=4 (0-based)
+    s2.set(2, 1, Cell { value: Value::Number(2.0), formula: None });
+    s2.set(2, 2, Cell { value: Value::Number(100.0), formula: None });
+    s2.set(3, 1, Cell { value: Value::Number(3.0), formula: None });
+    s2.set(3, 2, Cell { value: Value::Number(200.0), formula: None });
+    s2.set(4, 1, Cell { value: Value::Number(5.0), formula: None });
+    s2.set(4, 2, Cell { value: Value::Number(300.0), formula: None });
+    // Totals row 5 should NOT be included in #Data / Table[]
+    s2.set(5, 2, Cell { value: Value::Number(9999.0), formula: None });
+    wb.sheets.push(s2);
+
+    // Table1[] expands to #Data across all columns
+    assert_eq!(
+        expand_structured(&wb, 1, "SUM(SalesTbl[])").as_deref(),
+        Some("SUM(A3:C5)")
+    );
+    assert_eq!(
+        expand_structured(&wb, 0, "SUM(salestbl[])").as_deref(),
+        Some("SUM('DataSheet'!A3:C5)")
+    );
+    assert_eq!(eval_formula(&wb, 1, "=SUM(SalesTbl[])"), FValue::Number(610.0));
+    assert_eq!(eval_formula(&wb, 0, "=SUM(SalesTbl[])"), FValue::Number(610.0));
+
+    // Helper for Wave 2 bare Table1 resolution (case-insensitive on name and display)
+    assert_eq!(find_table_data_range(&wb, "salestbl"), Some((1, (2, 0, 4, 2))));
+    assert_eq!(find_table_data_range(&wb, "SALESDISPLAY"), Some((1, (2, 0, 4, 2))));
+    assert_eq!(find_table_data_range(&wb, "NoSuchTable"), None);
+
+    // Table with no data rows returns None
+    wb.sheets[0].tables.push(Table {
+        name: "EmptyTbl".into(),
+        display: "EmptyTbl".into(),
+        range: (0, 0, 0, 1),
+        columns: vec!["A".into(), "B".into()],
+        header_row: true,
+        totals_row: false,
+        ..Default::default()
+    });
+    assert_eq!(find_table_data_range(&wb, "EmptyTbl"), None);
+}
+
+#[test]
+fn piu18b_table_column_name_with_colon_resolves_directly() {
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].tables.push(Table {
+        name: "T1".into(),
+        display: "T1".into(),
+        range: (0, 0, 3, 2),
+        columns: vec!["Ratio 1:2".into(), "Note".into(), "Amt".into()],
+        header_row: true,
+        totals_row: false,
+        ..Default::default()
+    });
+    wb.sheets[0].set(1, 0, Cell { value: Value::Number(10.0), formula: None });
+    wb.sheets[0].set(2, 0, Cell { value: Value::Number(20.0), formula: None });
+    wb.sheets[0].set(3, 0, Cell { value: Value::Number(30.0), formula: None });
+    wb.sheets[0].set(1, 2, Cell { value: Value::Number(5.0), formula: None });
+    wb.sheets[0].set(2, 2, Cell { value: Value::Number(6.0), formula: None });
+    wb.sheets[0].set(3, 2, Cell { value: Value::Number(7.0), formula: None });
+
+    assert_eq!(
+        expand_structured(&wb, 0, "SUM(T1[Ratio 1:2])").as_deref(),
+        Some("SUM(A2:A4)")
+    );
+    assert_eq!(eval_formula(&wb, 0, "=SUM(T1[Ratio 1:2])"), FValue::Number(60.0));
+
+    // Bracketed column-range syntax still works when spanning from a colon-named column
+    assert_eq!(
+        expand_structured(&wb, 0, "SUM(T1[[Ratio 1:2]:[Amt]])").as_deref(),
+        Some("SUM(A2:C4)")
+    );
+    assert_eq!(
+        eval_formula(&wb, 0, "=SUM(T1[[Ratio 1:2]:[Amt]])"),
+        FValue::Number(78.0)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PIU-5: _xlfn./_xlpm. prefixes in definedName, cfRule, dataValidation, calculatedColumnFormula
+// ---------------------------------------------------------------------------
+
+#[test]
+fn piu5_metadata_formulas_emit_xlfn_and_xlpm_prefixes() {
+    // 1. Conditional Formatting XML
+    let cf_block = CfBlock {
+        ranges: vec![(0, 0, 5, 0)],
+        rules: vec![
+            CfRule {
+                kind: CfKind::Expr {
+                    formula: "=ISFORMULA(A1)".into(),
+                    dxf: 0,
+                },
+                stop: false,
+                priority: 1,
+            },
+            CfRule {
+                kind: CfKind::CellIs {
+                    op: CfOp::Between,
+                    a: "=XLOOKUP(A1,B1:B5,C1:C5)".into(),
+                    b: "=MAXIFS(C1:C5,B1:B5,\">0\")".into(),
+                    dxf: 1,
+                },
+                stop: false,
+                priority: 2,
+            },
+            CfRule {
+                kind: CfKind::Scale {
+                    points: vec![
+                        (
+                            Cfvo {
+                                kind: CfvoKind::Formula,
+                                val: 0.0,
+                                formula: "=MINIFS(A1:A5,B1:B5,\">0\")".into(),
+                            },
+                            [255, 0, 0],
+                        ),
+                        (Cfvo::max(), [0, 255, 0]),
+                    ],
+                },
+                stop: false,
+                priority: 3,
+            },
+        ],
+    };
+    let cf_xml = patch::cf_blocks_xml(&[cf_block]);
+    assert!(cf_xml.contains("<formula>_xlfn.ISFORMULA(A1)</formula>"), "{cf_xml}");
+    assert!(cf_xml.contains("<formula>_xlfn.XLOOKUP(A1,B1:B5,C1:C5)</formula>"), "{cf_xml}");
+    assert!(
+        cf_xml.contains("<formula>_xlfn.MAXIFS(C1:C5,B1:B5,&quot;&gt;0&quot;)</formula>"),
+        "{cf_xml}"
+    );
+    assert!(
+        cf_xml.contains("val=\"_xlfn.MINIFS(A1:A5,B1:B5,&quot;&gt;0&quot;)\""),
+        "{cf_xml}"
+    );
+
+    // 2. Data Validation XML
+    let dv_rule = DataValidation {
+        ranges: vec![(0, 3, 5, 3)],
+        kind: DvKind::Custom,
+        op: DvOp::Between,
+        f1: "=XOR(D1>0,D2>0)".into(),
+        f2: "=ISFORMULA(D1)".into(),
+        ..Default::default()
+    };
+    let dv_out = patch::dv_xml(&[dv_rule]);
+    assert!(
+        dv_out.contains("<formula1>_xlfn.XOR(D1&gt;0,D2&gt;0)</formula1>"),
+        "{dv_out}"
+    );
+    assert!(
+        dv_out.contains("<formula2>_xlfn.ISFORMULA(D1)</formula2>"),
+        "{dv_out}"
+    );
+
+    // 3. Table <calculatedColumnFormula> round-trip
+    let tbl = Table {
+        name: "Sales".into(),
+        display: "Sales".into(),
+        range: (0, 0, 3, 1),
+        columns: vec!["Key".into(), "LookedUp".into()],
+        calculated_columns: [(
+            "LookedUp".into(),
+            "=XLOOKUP([@Key],Sheet2!$A$1:$A$5,Sheet2!$B$1:$B$5)".into(),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let txml = table_xml(&tbl, 1);
+    assert!(
+        txml.contains("<calculatedColumnFormula>_xlfn.XLOOKUP([@Key],Sheet2!$A$1:$A$5,Sheet2!$B$1:$B$5)</calculatedColumnFormula>"),
+        "{txml}"
+    );
+    let parsed_tbl = parse_table_xml(&txml).expect("table roundtrip parse");
+    assert_eq!(
+        parsed_tbl.calculated_columns.get("LookedUp").map(String::as_str),
+        Some("XLOOKUP([@Key],Sheet2!$A$1:$A$5,Sheet2!$B$1:$B$5)")
+    );
+
+    // 4. <definedName> in fresh save AND patch::write_user_names
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("piu5_names.xlsx");
+    let mut wb = Workbook::new_blank();
+    wb.names.push(("DoubleFn".into(), None, "=LAMBDA(x,x*2)".into()));
+    wb.names.push(("LookFn".into(), Some(0), "=XLOOKUP(A1,B1:B5,C1:C5)".into()));
+    xlsx::save(&path, &wb).unwrap();
+
+    let wb_xml = read_zip_part(&path, "xl/workbook.xml").unwrap();
+    assert!(
+        wb_xml.contains("<definedName name=\"DoubleFn\">_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2)</definedName>"),
+        "{wb_xml}"
+    );
+    assert!(
+        wb_xml.contains("<definedName name=\"LookFn\" localSheetId=\"0\">_xlfn.XLOOKUP(A1,B1:B5,C1:C5)</definedName>"),
+        "{wb_xml}"
+    );
+
+    // Also verify patch::write_user_names on an existing workbook
+    let patched_names = vec![(
+        "TripleFn".to_string(),
+        None,
+        "=LAMBDA(v,LET(t,v*3,t))".to_string(),
+    )];
+    patch::write_user_names(&path, &patched_names).unwrap();
+    let wb_xml2 = read_zip_part(&path, "xl/workbook.xml").unwrap();
+    assert!(
+        wb_xml2.contains("<definedName name=\"TripleFn\">_xlfn.LAMBDA(_xlpm.v,_xlfn.LET(_xlpm.t,_xlpm.v*3,_xlpm.t))</definedName>"),
+        "{wb_xml2}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PIU-7: _xleta. / _xleta._xlfn. round-trip for GROUPBY/PIVOTBY reducers
+// ---------------------------------------------------------------------------
+
+#[test]
+fn piu7_xleta_and_xleta_xlfn_roundtrip() {
+    let cases = [
+        (
+            "GROUPBY(A1:A5,B1:B5,SUM)",
+            "_xlfn.GROUPBY(A1:A5,B1:B5,_xleta.SUM)",
+        ),
+        (
+            "GROUPBY(A1:A5,B1:B5,PERCENTOF)",
+            "_xlfn.GROUPBY(A1:A5,B1:B5,_xleta._xlfn.PERCENTOF)",
+        ),
+        (
+            "GROUPBY(A1:A5,B1:B5,STDEV.S)",
+            "_xlfn.GROUPBY(A1:A5,B1:B5,_xleta._xlfn.STDEV.S)",
+        ),
+        (
+            "PIVOTBY(A1:A5,B1:B5,C1:C5,CONCAT)",
+            "_xlfn.PIVOTBY(A1:A5,B1:B5,C1:C5,_xleta._xlfn.CONCAT)",
+        ),
+        (
+            "GROUPBY(A1:A5,B1:B5,HSTACK(SUM,PERCENTOF,MODE.SNGL))",
+            "_xlfn.GROUPBY(A1:A5,B1:B5,_xlfn.HSTACK(_xleta.SUM,_xleta._xlfn.PERCENTOF,_xleta._xlfn.MODE.SNGL))",
+        ),
+    ];
+    for (model, file) in cases {
+        assert_eq!(add_fn_prefixes(model), file, "save form for {model}");
+        assert_eq!(normalize_formula(file), model, "load form for {file}");
+        // Idempotency: re-prefixing already-prefixed file form must not double-prefix
+        assert_eq!(add_fn_prefixes(file), file, "idempotent save for {file}");
+    }
+    // Non-call `_xlfn.Rate` (not `_xleta.`) stays untouched
+    assert_eq!(normalize_formula("=_xlfn.Rate+1"), "=_xlfn.Rate+1");
+}
+
+// ---------------------------------------------------------------------------
+// PIU-11: LET/LAMBDA built-in function calls vs bound lambdas & Sheet1!x
+// ---------------------------------------------------------------------------
+
+#[test]
+fn piu11_let_lambda_preserves_builtin_calls_and_sheet_scoped_names() {
+    let cases = [
+        (
+            "LET(max,10,MAX(max,20))",
+            "_xlfn.LET(_xlpm.max,10,MAX(_xlpm.max,20))",
+        ),
+        (
+            "LET(date,A1,DATE(YEAR(date),MONTH(date),1))",
+            "_xlfn.LET(_xlpm.date,A1,DATE(YEAR(_xlpm.date),MONTH(_xlpm.date),1))",
+        ),
+        (
+            "LET(sort,SORT(A1:A5),SORT(sort,1,-1))",
+            "_xlfn.LET(_xlpm.sort,_xlfn._xlws.SORT(A1:A5),_xlfn._xlws.SORT(_xlpm.sort,1,-1))",
+        ),
+        (
+            "LET(x,1,Sheet1!x+x)",
+            "_xlfn.LET(_xlpm.x,1,Sheet1!x+_xlpm.x)",
+        ),
+        (
+            "LAMBDA(max,MAX(max,20))",
+            "_xlfn.LAMBDA(_xlpm.max,MAX(_xlpm.max,20))",
+        ),
+        (
+            "LAMBDA(fn,fn(3))",
+            "_xlfn.LAMBDA(_xlpm.fn,_xlpm.fn(3))",
+        ),
+        // Bound lambda parameter keeps _xlpm. prefix on invocation
+        (
+            "LET(f,LAMBDA(v,v*2),f(3))",
+            "_xlfn.LET(_xlpm.f,_xlfn.LAMBDA(_xlpm.v,_xlpm.v*2),_xlpm.f(3))",
+        ),
+    ];
+    for (model, file) in cases {
+        assert_eq!(add_fn_prefixes(model), file, "add_fn_prefixes({model})");
+        assert_eq!(normalize_formula(file), model, "normalize_formula({file})");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PIU-13: BIFF8 (.xls) Formula Serialization
+// ---------------------------------------------------------------------------
+
+fn compile_xls(src: &str, user_names: &[&str]) -> (Vec<u8>, NameSpace) {
+    let sheets = vec!["Sheet1".to_string(), "Sheet2".to_string()];
+    let mut externs = Externs::default();
+    let mut names = NameSpace::default();
+    for &n in user_names {
+        names.push_user(n.to_string(), None);
+    }
+    let books: Vec<BookSheets> = Vec::new();
+    let node = parse(src).unwrap_or_else(|e| panic!("parse failed for {src}: {e:?}"));
+    let mut comp = Compiler {
+        sheets: &sheets,
+        cur_sheet: 0,
+        externs: &mut externs,
+        names: &mut names,
+        books: &books,
+        extra: Vec::new(),
+    };
+    let tokens = comp
+        .compile(&node)
+        .unwrap_or_else(|e| panic!("xls compile failed for {src}: {e}"));
+    (tokens, names)
+}
+
+#[test]
+fn piu13_biff8_native_ftab_functions_avoid_xlfn() {
+    let formulas = [
+        "SLN(1000,100,5)",
+        "DAVERAGE(A1:C5,\"Amt\",E1:E2)",
+        "MMULT(A1:B2,C1:D2)",
+        "TREND(B1:B5,A1:A5)",
+        "NORMDIST(1,0,1,TRUE)",
+        "FREQUENCY(A1:A5,B1:B3)",
+        "GETPIVOTDATA(\"Sales\",A1)",
+        "DATEDIF(A1,B1,\"D\")",
+        "AREAS(A1:B2)",
+        "MDETERM(A1:B2)",
+        "MINVERSE(A1:B2)",
+        "ISPMT(0.1,1,10,1000)",
+        "LENB(\"abc\")",
+        "VDB(1000,100,5,0,1)",
+    ];
+    for f in formulas {
+        let (_tokens, names) = compile_xls(f, &[]);
+        assert!(
+            names.future.is_empty(),
+            "{f} is a native BIFF8 Ftab function and must NOT register _xlfn: {:?}",
+            names.future
+        );
+    }
+
+    // FILTER and SORT must use _xlfn._xlws.
+    let (_t, names) = compile_xls("FILTER(A1:A5,B1:B5>0)", &[]);
+    assert_eq!(names.future, vec!["_xlfn._xlws.FILTER"]);
+    let (_t, names) = compile_xls("SORT(A1:A5)", &[]);
+    assert_eq!(names.future, vec!["_xlfn._xlws.SORT"]);
+}
+
+#[test]
+fn piu13_biff8_ref_class_whole_refs_and_non_ascii_names() {
+    // 1. Reference-class ptgAreaR (0x25) / ptgRefR (0x24) / ptgFuncVarR (0x22)
+    let (t, _) = compile_xls("COUNTIF(A1:A5,\">0\")", &[]);
+    assert_eq!(t[0], 0x25, "COUNTIF arg0 must be ptgAreaR (0x25), got {t:02X?}");
+
+    let (t, _) = compile_xls("OFFSET(A1,1,0)", &[]);
+    assert_eq!(t[0], 0x24, "OFFSET arg0 must be ptgRefR (0x24), got {t:02X?}");
+
+    let (t, _) = compile_xls("SUM(A1:INDEX(A1:A5,3))", &[]);
+    assert_eq!(t[0], 0x24, "DynRange LHS A1 must be ptgRefR (0x24): {t:02X?}");
+    assert_eq!(t[5], 0x25, "INDEX arg0 must be ptgAreaR (0x25): {t:02X?}");
+    // INDEX(..., 3) ends with ptgFuncVarR (0x22), argc=2, iftab=29 (0x1D, 0x00)
+    assert!(
+        t.windows(4).any(|w| w == [0x22, 2, 29, 0]),
+        "INDEX inside DynRange must emit ptgFuncVarR (0x22): {t:02X?}"
+    );
+
+    // 2. Whole-column A:A clamps to 0..=65535; whole-row 1:3 clamps to 0..=255
+    let (t, _) = compile_xls("SUM(A:A)", &[]);
+    assert_eq!(t[0], 0x25, "SUM(A:A) uses ptgAreaR");
+    assert_eq!(u16::from_le_bytes([t[1], t[2]]), 0);
+    assert_eq!(u16::from_le_bytes([t[3], t[4]]), 65535);
+
+    let (t, _) = compile_xls("SUM(1:3)", &[]);
+    assert_eq!(t[0], 0x25, "SUM(1:3) uses ptgAreaR");
+    assert_eq!(u16::from_le_bytes([t[1], t[2]]), 0);
+    assert_eq!(u16::from_le_bytes([t[3], t[4]]), 2);
+    assert_eq!(u16::from_le_bytes([t[5], t[6]]) & 0x3FFF, 0);
+    assert_eq!(u16::from_le_bytes([t[7], t[8]]) & 0x3FFF, 255);
+
+    // Genuine out-of-range coordinates still error
+    let sheets = vec!["Sheet1".to_string()];
+    let mut externs = Externs::default();
+    let mut names = NameSpace::default();
+    let books = Vec::new();
+    let mut c = Compiler {
+        sheets: &sheets,
+        cur_sheet: 0,
+        externs: &mut externs,
+        names: &mut names,
+        books: &books,
+        extra: Vec::new(),
+    };
+    assert!(c.compile(&parse("A70000").unwrap()).is_err());
+    assert!(c.compile(&parse("ZZ1").unwrap()).is_err());
+
+    // 3. Non-ASCII defined name uses fHighByte=1 + UTF-16LE
+    let rec = name_record("税率", None, &[0x1E, 1, 0], false);
+    assert_eq!(rec[3], 2, "cch = 2 UTF-16 code units");
+    assert_eq!(rec[14], 1, "fHighByte must be 1 for UTF-16LE");
+    let expected_utf16: Vec<u8> = "税率"
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    assert_eq!(&rec[15..19], expected_utf16.as_slice());
+    assert_eq!(&rec[19..], &[0x1E, 1, 0]);
+
+    // 4. Full .xls write + reload round-trip with Chinese name, SLN, SUM(A:A), SUM(1:3), COUNTIF
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("piu13_roundtrip.xls");
+    let mut wb = Workbook::new_blank();
+    wb.names.push(("税率".into(), None, "=0.13".into()));
+    wb.sheets[0].set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+    wb.sheets[0].set(1, 0, Cell { value: Value::Number(20.0), formula: None });
+    wb.sheets[0].set(0, 1, Cell { value: Value::Empty, formula: Some("=SUM(A:A)".into()) });
+    wb.sheets[0].set(1, 1, Cell { value: Value::Empty, formula: Some("=SUM(1:2)".into()) });
+    wb.sheets[0].set(2, 1, Cell { value: Value::Empty, formula: Some("=SLN(1000,100,5)".into()) });
+    wb.sheets[0].set(3, 1, Cell { value: Value::Empty, formula: Some("=COUNTIF(A1:A2,\">15\")".into()) });
+    wb.sheets[0].set(4, 1, Cell { value: Value::Empty, formula: Some("=A1*税率".into()) });
+    sheetcore::formula::recalc_all(&mut wb);
+
+    xls_write::write(&path, &wb).expect("xls_write failed");
+    let back = xlsx::load(&path).expect("xls reload via calamine/xls_read failed");
+    assert_eq!(back.sheets[0].value(0, 1), Value::Number(30.0));
+    assert_eq!(back.sheets[0].value(2, 1), Value::Number(180.0));
+    assert_eq!(back.sheets[0].value(3, 1), Value::Number(1.0));
+    assert_eq!(back.sheets[0].value(4, 1), Value::Number(1.3));
+
+    // Independently verify BIFF8 NAME record & formula RPN decoding with calamine::Xls
+    use calamine::{open_workbook, Reader, Xls};
+    let mut xls: Xls<_> = open_workbook(&path).expect("calamine open .xls failed");
+    assert!(
+        xls.defined_names().iter().any(|(n, _)| n == "税率"),
+        "Chinese defined name must survive BIFF8 NAME record in calamine: {:?}",
+        xls.defined_names()
+    );
+    let formulas = xls
+        .worksheet_formula("Sheet1")
+        .expect("calamine read formulas failed");
+    let f_sln = formulas.get_value((2, 1)).cloned().unwrap_or_default();
+    assert!(
+        f_sln.eq_ignore_ascii_case("SLN(1000,100,5)"),
+        "SLN should decode as native BIFF8 function (no _xlfn.), got: {f_sln:?}"
+    );
+    let f_countif = formulas.get_value((3, 1)).cloned().unwrap_or_default();
+    assert!(
+        f_countif.contains("COUNTIF("),
+        "COUNTIF with ptgAreaR should decode cleanly, got: {f_countif:?}"
+    );
+    let f_name = formulas.get_value((4, 1)).cloned().unwrap_or_default();
+    assert!(
+        f_name.contains("税率"),
+        "formula referencing Chinese defined name should decode cleanly, got: {f_name:?}"
+    );
+}

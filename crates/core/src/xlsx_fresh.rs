@@ -584,14 +584,14 @@ fn build_fresh_package_xmls(
             if name == crate::patch::MANUAL_HIDDEN_NAME {
                 continue;
             }
-            let body = text.trim_start_matches('=');
+            let body = crate::add_fn_prefixes(text.trim_start_matches('='));
             match local {
                 Some(i) => {
                     let _ = write!(
                         defs,
                         "<definedName name=\"{}\" localSheetId=\"{i}\">{}</definedName>",
                         encode_xml_attr(name),
-                        encode_xml_attr(body)
+                        encode_xml_attr(&body)
                     );
                 }
                 None => {
@@ -599,7 +599,7 @@ fn build_fresh_package_xmls(
                         defs,
                         "<definedName name=\"{}\">{}</definedName>",
                         encode_xml_attr(name),
-                        encode_xml_attr(body)
+                        encode_xml_attr(&body)
                     );
                 }
             }
@@ -3222,7 +3222,7 @@ impl SharedFormulaPlan {
                 continue;
             }
             if let Some(f) = cell.formula.as_ref() {
-                if f.as_bytes().contains(&b'[') {
+                if f.as_bytes().contains(&b'[') || crate::formula_needs_dynamic_meta(f.as_ref()) {
                     continue;
                 }
                 by_col_cells
@@ -3508,13 +3508,14 @@ fn write_value_buf(
         }
     }
 
-    // Fast path for unprefixed ordinary scalar formula cells (no CSE array / spill shape).
+    // Fast path for unprefixed ordinary scalar formula cells (no CSE array / spill shape / dynamic meta).
     if prefix.is_empty()
         && let crate::store::CellView::Cell(cell_ref) = cell
         && let Some(f_raw) = cell_ref.formula.as_deref()
         && !crate::formula::is_table_formula(f_raw)
         && (arrays.is_empty() || !arrays.contains_key(&key))
         && (sheet.spill_shapes.is_empty() || !sheet.spill_shapes.contains_key(&key))
+        && !(cm_index.is_some() && crate::formula_needs_dynamic_meta(f_raw))
     {
         buf.extend_from_slice(b"<c r=\"");
         push_a1(buf, key.row, key.col);
@@ -3653,7 +3654,11 @@ fn write_value_buf(
     // Formula cell (scalar, fixed CSE array, or dynamic spill array).
     let f_raw = cell.formula.as_deref().unwrap();
     let f_xml = encode_formula_xml(f_raw);
-    let shape = sheet.spill_shapes.get(&key);
+    let shape = sheet
+        .spill_shapes
+        .get(&key)
+        .copied()
+        .or_else(|| crate::formula_needs_dynamic_meta(f_raw).then_some((1, 1)));
     let f_tag = if let Some((row,col)) = crate::formula::parse_table_formula(f_raw) {
         if let Some(&rect) = arrays.get(&key) {
             let range = super::dynamic::reference(rect);
@@ -3673,7 +3678,7 @@ fn write_value_buf(
     } else if let Some(&rect) = arrays.get(&key) {
         let range = super::dynamic::reference(rect);
         format!("<{prefix}f t=\"array\" ref=\"{range}\">{f_xml}</{prefix}f>")
-    } else if let Some(&(h, w)) = shape {
+    } else if let Some((h, w)) = shape {
         if let Some(cm) = cm_index {
             let rect = (
                 key.row,
@@ -4877,8 +4882,16 @@ pub(super) fn write_plain_new_sheet(sheet: &Sheet, out: &mut dyn Write) -> Resul
 
 pub(super) fn has_dynamic(sheet: &Sheet) -> bool {
     let fixed: std::collections::HashSet<_> = sheet.arrays.iter().map(|(k, _)| k).collect();
-    sheet.spill_shapes.keys().any(|k| {
+    if sheet.spill_shapes.keys().any(|k| {
         !fixed.contains(k) && sheet.get(k.row, k.col).is_some_and(|c| c.formula.is_some())
+    }) {
+        return true;
+    }
+    sheet.formula_cells().any(|(k, c)| {
+        !fixed.contains(&k)
+            && c.formula
+                .as_deref()
+                .is_some_and(crate::formula_needs_dynamic_meta)
     })
 }
 

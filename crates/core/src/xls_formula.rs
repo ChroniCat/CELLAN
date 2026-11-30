@@ -15,23 +15,32 @@ use anyhow::{bail, Result};
 use std::collections::HashMap;
 
 /// 名字 → (iftab, 固定参数个数)
-fn func_spec(name: &str) -> Option<(u16, u8)> {
-    const TABLE: &[(&str, u16, u8)] = &[
+const FUNC_SPEC_TABLE: &[(&str, u16, u8)] = &[
     ("ABS", 24, 1),
     ("ACOS", 99, 1),
     ("ACOSH", 233, 1),
     ("ADDRESS", 219, 0),
     ("AND", 36, 0),
+    ("AREAS", 75, 1),
+    ("ASC", 214, 1),
     ("ASIN", 98, 1),
     ("ASINH", 232, 1),
     ("ATAN", 18, 1),
     ("ATAN2", 97, 2),
     ("ATANH", 234, 1),
+    ("AVEDEV", 269, 0),
     ("AVERAGE", 5, 0),
     ("AVERAGEA", 361, 0),
+    ("BAHTTEXT", 368, 1),
+    ("BETADIST", 270, 0),
+    ("BETAINV", 272, 0),
+    ("BINOMDIST", 273, 4),
     ("CEILING", 288, 2),
     ("CELL", 125, 0),
     ("CHAR", 111, 1),
+    ("CHIDIST", 274, 2),
+    ("CHIINV", 275, 2),
+    ("CHITEST", 306, 2),
     ("CHOOSE", 100, 0),
     ("CLEAN", 162, 1),
     ("CODE", 121, 1),
@@ -39,6 +48,7 @@ fn func_spec(name: &str) -> Option<(u16, u8)> {
     ("COLUMNS", 77, 1),
     ("COMBIN", 276, 2),
     ("CONCATENATE", 336, 0),
+    ("CONFIDENCE", 277, 3),
     ("CORREL", 307, 2),
     ("COS", 16, 1),
     ("COSH", 230, 1),
@@ -47,12 +57,18 @@ fn func_spec(name: &str) -> Option<(u16, u8)> {
     ("COUNTBLANK", 347, 1),
     ("COUNTIF", 346, 2),
     ("COVAR", 308, 2),
+    ("CRITBINOM", 278, 3),
     ("DATE", 65, 3),
+    ("DATEDIF", 351, 3),
+    ("DATESTRING", 352, 1),
     ("DATEVALUE", 140, 1),
+    ("DAVERAGE", 42, 3),
     ("DAY", 67, 1),
     ("DAYS360", 220, 0),
     ("DB", 247, 0),
+    ("DBCS", 215, 1),
     ("DCOUNT", 40, 3),
+    ("DCOUNTA", 199, 3),
     ("DDB", 144, 0),
     ("DEGREES", 343, 1),
     ("DEVSQ", 318, 0),
@@ -62,8 +78,10 @@ fn func_spec(name: &str) -> Option<(u16, u8)> {
     ("DOLLAR", 13, 0),
     ("DPRODUCT", 189, 3),
     ("DSTDEV", 45, 3),
+    ("DSTDEVP", 195, 3),
     ("DSUM", 41, 3),
     ("DVAR", 47, 3),
+    ("DVARP", 196, 3),
     ("ERROR.TYPE", 261, 1),
     ("EVEN", 279, 1),
     ("EXACT", 117, 2),
@@ -71,17 +89,29 @@ fn func_spec(name: &str) -> Option<(u16, u8)> {
     ("EXPONDIST", 280, 3),
     ("FACT", 184, 1),
     ("FALSE", 35, 0),
+    ("FDIST", 281, 3),
     ("FIND", 124, 0),
+    ("FINDB", 205, 0),
+    ("FINV", 282, 3),
     ("FISHER", 283, 1),
+    ("FISHERINV", 284, 1),
+    ("FIXED", 14, 0),
     ("FLOOR", 285, 2),
     ("FORECAST", 309, 3),
+    ("FREQUENCY", 252, 2),
+    ("FTEST", 310, 2),
     ("FV", 57, 0),
+    ("GAMMADIST", 286, 4),
+    ("GAMMAINV", 287, 3),
+    ("GAMMALN", 271, 1),
     ("GEOMEAN", 319, 0),
+    ("GETPIVOTDATA", 358, 0),
     ("GROWTH", 52, 0),
     ("HARMEAN", 320, 0),
     ("HLOOKUP", 101, 0),
     ("HOUR", 71, 1),
     ("HYPERLINK", 359, 0),
+    ("HYPGEOMDIST", 289, 4),
     ("IF", 1, 0),
     ("INDEX", 29, 0),
     ("INDIRECT", 148, 0),
@@ -97,45 +127,68 @@ fn func_spec(name: &str) -> Option<(u16, u8)> {
     ("ISNA", 2, 1),
     ("ISNONTEXT", 190, 1),
     ("ISNUMBER", 128, 1),
+    ("ISPMT", 350, 4),
     ("ISREF", 105, 1),
     ("ISTEXT", 127, 1),
+    ("KURT", 322, 0),
     ("LARGE", 325, 2),
     ("LEFT", 115, 0),
+    ("LEFTB", 208, 0),
     ("LEN", 32, 1),
+    // LENB uses ptgFuncVar (fixed=0) so both Excel and calamine decode its 1 arg reliably.
+    ("LENB", 211, 0),
     ("LINEST", 49, 0),
     ("LN", 22, 1),
     ("LOG", 109, 0),
     ("LOG10", 23, 1),
+    ("LOGEST", 51, 0),
+    ("LOGINV", 291, 3),
+    ("LOGNORMDIST", 290, 3),
     ("LOOKUP", 28, 0),
     ("LOWER", 112, 1),
     ("MATCH", 64, 0),
     ("MAX", 7, 0),
     ("MAXA", 362, 0),
+    ("MDETERM", 163, 1),
     ("MEDIAN", 227, 0),
     ("MID", 31, 3),
+    ("MIDB", 210, 3),
     ("MIN", 6, 0),
     ("MINA", 363, 0),
     ("MINUTE", 72, 1),
+    ("MINVERSE", 164, 1),
     ("MIRR", 61, 3),
+    // MMULT uses ptgFuncVar (fixed=0) so both Excel and calamine decode its 2 args reliably.
+    ("MMULT", 165, 0),
     ("MOD", 39, 2),
     ("MODE", 330, 0),
     ("MONTH", 68, 1),
     ("N", 131, 1),
     ("NA", 10, 0),
+    ("NEGBINOMDIST", 292, 3),
+    ("NORMDIST", 293, 4),
+    ("NORMINV", 295, 3),
+    ("NORMSDIST", 294, 1),
+    ("NORMSINV", 296, 1),
     ("NOT", 38, 1),
     ("NOW", 74, 0),
     ("NPER", 58, 0),
     ("NPV", 11, 0),
+    ("NUMBERSTRING", 353, 2),
     ("ODD", 298, 1),
     ("OFFSET", 78, 0),
     ("OR", 37, 0),
     ("PEARSON", 312, 2),
     ("PERCENTILE", 328, 2),
     ("PERCENTRANK", 329, 0),
+    ("PERMUT", 299, 2),
+    ("PHONETIC", 360, 1),
     ("PI", 19, 0),
     ("PMT", 59, 0),
+    ("POISSON", 300, 3),
     ("POWER", 337, 2),
     ("PPMT", 168, 0),
+    ("PROB", 317, 0),
     ("PRODUCT", 183, 0),
     ("PROPER", 114, 1),
     ("PV", 56, 0),
@@ -145,19 +198,25 @@ fn func_spec(name: &str) -> Option<(u16, u8)> {
     ("RANK", 216, 0),
     ("RATE", 60, 0),
     ("REPLACE", 119, 4),
+    ("REPLACEB", 207, 4),
     ("REPT", 30, 2),
     ("RIGHT", 116, 0),
+    ("RIGHTB", 209, 0),
     ("ROMAN", 354, 0),
     ("ROUND", 27, 2),
     ("ROUNDDOWN", 213, 2),
     ("ROUNDUP", 212, 2),
     ("ROW", 8, 0),
     ("ROWS", 76, 1),
+    ("RSQ", 313, 2),
     ("SEARCH", 82, 0),
+    ("SEARCHB", 206, 0),
     ("SECOND", 73, 1),
     ("SIGN", 26, 1),
     ("SIN", 15, 1),
     ("SINH", 229, 1),
+    ("SKEW", 323, 0),
+    ("SLN", 142, 3),
     ("SLOPE", 315, 2),
     ("SMALL", 326, 2),
     ("SQRT", 20, 1),
@@ -165,38 +224,55 @@ fn func_spec(name: &str) -> Option<(u16, u8)> {
     ("STDEV", 12, 0),
     ("STDEVA", 366, 0),
     ("STDEVP", 193, 0),
+    ("STDEVPA", 364, 0),
+    ("STEYX", 314, 2),
     ("SUBSTITUTE", 120, 0),
     ("SUBTOTAL", 344, 0),
     ("SUM", 4, 0),
     ("SUMIF", 345, 0),
     ("SUMPRODUCT", 228, 0),
     ("SUMSQ", 321, 0),
+    ("SUMX2MY2", 304, 2),
+    ("SUMX2PY2", 305, 2),
+    ("SUMXMY2", 303, 2),
     ("SYD", 143, 4),
     ("T", 130, 1),
     ("TAN", 17, 1),
     ("TANH", 231, 1),
+    ("TDIST", 301, 3),
     ("TEXT", 48, 2),
     ("TIME", 66, 3),
+    ("TIMEVALUE", 141, 1),
+    ("TINV", 332, 2),
     ("TODAY", 221, 0),
     ("TRANSPOSE", 83, 1),
+    ("TREND", 50, 0),
     ("TRIM", 118, 1),
     ("TRIMMEAN", 331, 2),
     ("TRUE", 34, 0),
     ("TRUNC", 197, 0),
+    ("TTEST", 316, 4),
     ("TYPE", 86, 1),
     ("UPPER", 113, 1),
+    ("USDOLLAR", 204, 0),
     ("VALUE", 33, 1),
     ("VAR", 46, 0),
     ("VARA", 367, 0),
     ("VARP", 194, 0),
+    ("VARPA", 365, 0),
+    ("VDB", 222, 0),
     ("VLOOKUP", 102, 0),
     ("WEEKDAY", 70, 0),
+    ("WEIBULL", 302, 4),
     ("YEAR", 69, 1),
-    ];
-    TABLE
+    ("ZTEST", 324, 0),
+];
+
+fn func_spec(name: &str) -> Option<(u16, u8)> {
+    FUNC_SPEC_TABLE
         .binary_search_by(|(n, _, _)| (*n).cmp(name))
         .ok()
-        .map(|i| (TABLE[i].1, TABLE[i].2))
+        .map(|i| (FUNC_SPEC_TABLE[i].1, FUNC_SPEC_TABLE[i].2))
 }
 
 /// 外部工作簿的表清单（写进 SUPBOOK，Excel 靠它显示表名）
@@ -295,9 +371,16 @@ impl NameSpace {
         self.defined.get(&name.to_lowercase()).copied()
     }
 
-    /// 未来函数：没有就登记一个 `_xlfn.名字`
+    /// 未来函数：没有就登记一个 `_xlfn.名字`（FILTER/SORT 登记为 `_xlfn._xlws.名字`）
     pub fn future_index(&mut self, name: &str) -> u16 {
-        let tag = format!("_xlfn.{}", name.to_ascii_uppercase());
+        let upper = name.to_ascii_uppercase();
+        let tag = if upper.starts_with("_XLFN.") {
+            upper
+        } else if matches!(upper.as_str(), "FILTER" | "SORT") {
+            format!("_xlfn._xlws.{upper}")
+        } else {
+            format!("_xlfn.{upper}")
+        };
         let idx = match self
             .future
             .iter()
@@ -327,11 +410,18 @@ pub struct Compiler<'a> {
 impl Compiler<'_> {
     pub fn compile(&mut self, node: &Node) -> Result<Vec<u8>> {
         let mut out = Vec::new();
-        self.emit(node, &mut out)?;
+        self.emit_ctx(node, false, &mut out)?;
         Ok(out)
     }
 
-    fn emit(&mut self, node: &Node, out: &mut Vec<u8>) -> Result<()> {
+    /// 编译定义名称公式（顶层区域/单元格采用 Reference 类记号 `0x24`/`0x25`）。
+    pub fn compile_name(&mut self, node: &Node) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.emit_ctx(node, true, &mut out)?;
+        Ok(out)
+    }
+
+    fn emit_ctx(&mut self, node: &Node, ref_ctx: bool, out: &mut Vec<u8>) -> Result<()> {
         match node {
             Node::Number(n) => {
                 if *n >= 0.0 && *n <= 65535.0 && n.fract() == 0.0 {
@@ -363,10 +453,10 @@ impl Compiler<'_> {
                 out.push(err_code(*e));
             }
             Node::Empty => out.push(0x16),
-            Node::Ref(r) => self.emit_ref(r, out)?,
+            Node::Ref(r) => self.emit_ref(r, ref_ctx, out)?,
             Node::Spill(_) => bail!("动态数组溢出引用 A1# 不能写入 .xls"),
             Node::Implicit(_) => bail!("隐式交集 @ 不能写入 .xls"),
-            Node::Range(a, b) => self.emit_area(a, b, out)?,
+            Node::Range(a, b) => self.emit_area(a, b, ref_ctx, out)?,
             Node::Array(rows, cols, vals) => self.emit_array(*rows, *cols, vals, out)?,
             Node::ScopedName { .. } => bail!("作用域限定名称暂不支持写入 .xls"),
             Node::Name(n) => {
@@ -378,34 +468,36 @@ impl Compiler<'_> {
                 out.extend_from_slice(&[0, 0]);
             }
             Node::Unary(neg, inner) => {
-                self.emit(inner, out)?;
+                self.emit_ctx(inner, false, out)?;
                 out.push(if *neg { 0x13 } else { 0x12 });
             }
             Node::Percent(inner) => {
-                self.emit(inner, out)?;
+                self.emit_ctx(inner, false, out)?;
                 out.push(0x14);
             }
             Node::Binary(op, a, b) => {
-                self.emit(a, out)?;
-                self.emit(b, out)?;
+                self.emit_ctx(a, false, out)?;
+                self.emit_ctx(b, false, out)?;
                 out.push(binop_code(*op));
             }
             Node::Func(name, args) => {
                 let upper = name.to_ascii_uppercase();
+                let ret_ref = ref_ctx && func_returns_ref(&upper);
                 if let Some((idx, fixed)) = func_spec(&upper) {
-                    for a in args {
-                        self.emit(a, out)?;
+                    for (i, a) in args.iter().enumerate() {
+                        let child_ref = arg_expects_ref(&upper, i, ref_ctx);
+                        self.emit_ctx(a, child_ref, out)?;
                     }
                     if (fixed != 0 && args.len() as u8 == fixed)
                         || (fixed == 0 && args.is_empty() && is_const_func(&upper))
                     {
-                        out.push(0x41);
+                        out.push(if ret_ref { 0x21 } else { 0x41 });
                         out.extend_from_slice(&idx.to_le_bytes());
                     } else {
                         if args.len() > 250 {
                             bail!("函数 {name} 参数太多（{} 个），.xls 放不下", args.len());
                         }
-                        out.push(0x42);
+                        out.push(if ret_ref { 0x22 } else { 0x42 });
                         out.push(args.len() as u8);
                         out.extend_from_slice(&idx.to_le_bytes());
                     }
@@ -420,29 +512,30 @@ impl Compiler<'_> {
                     out.push(0x23);
                     out.extend_from_slice(&idx.to_le_bytes());
                     out.extend_from_slice(&[0, 0]);
-                    for a in args {
-                        self.emit(a, out)?;
+                    for (i, a) in args.iter().enumerate() {
+                        let child_ref = arg_expects_ref(&upper, i, ref_ctx);
+                        self.emit_ctx(a, child_ref, out)?;
                     }
-                    out.push(0x42);
+                    out.push(if ret_ref { 0x22 } else { 0x42 });
                     out.push(args.len() as u8 + 1);
                     out.extend_from_slice(&[0xFF, 0x00]);
                 }
             }
             Node::DynRange(a, b) => {
-                self.emit(a, out)?;
-                self.emit(b, out)?;
+                self.emit_ctx(a, true, out)?;
+                self.emit_ctx(b, true, out)?;
                 out.push(0x11); // tRange (:)
             }
             Node::Intersect(a, b) => {
-                self.emit(a, out)?;
-                self.emit(b, out)?;
+                self.emit_ctx(a, true, out)?;
+                self.emit_ctx(b, true, out)?;
                 out.push(0x0F); // tIsect ( )
             }
             Node::Union(items) => {
                 if let Some((first, rest)) = items.split_first() {
-                    self.emit(first, out)?;
+                    self.emit_ctx(first, true, out)?;
                     for item in rest {
-                        self.emit(item, out)?;
+                        self.emit_ctx(item, true, out)?;
                         out.push(0x10); // tUnion (,)
                     }
                     out.push(0x15); // tParen
@@ -497,7 +590,7 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    fn emit_ref(&mut self, r: &RefExpr, out: &mut Vec<u8>) -> Result<()> {
+    fn emit_ref(&mut self, r: &RefExpr, ref_ctx: bool, out: &mut Vec<u8>) -> Result<()> {
         let (row, col) = self.check_coords(r)?;
         if let (Some(first), Some(last)) = (r.sheet.as_deref(), r.sheet2.as_deref()) {
             let ixti = match r.book.as_deref() {
@@ -520,7 +613,7 @@ impl Compiler<'_> {
         }
         match &r.sheet {
             None => {
-                out.push(0x44);
+                out.push(if ref_ctx { 0x24 } else { 0x44 });
                 out.extend_from_slice(&row.to_le_bytes());
                 out.extend_from_slice(&self.col_word(col, r).to_le_bytes());
             }
@@ -535,9 +628,31 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    fn emit_area(&mut self, a: &RefExpr, b: &RefExpr, out: &mut Vec<u8>) -> Result<()> {
-        let (r1, c1) = self.check_coords(a)?;
-        let (r2, c2) = self.check_coords(b)?;
+    fn emit_area(
+        &mut self,
+        a: &RefExpr,
+        b: &RefExpr,
+        ref_ctx: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let mut a = a.clone();
+        let mut b = b.clone();
+        let max_row = (crate::sync::MAX_ROWS - 1) as i64;
+        let max_col = (crate::sync::MAX_COLS - 1) as i64;
+        // Whole-column reference (`A:A` -> `$A$1:$A$1048576`) clamps to BIFF8 65536 rows.
+        if a.row == 0 && b.row == max_row {
+            b.row = 65535;
+        } else if b.row == 0 && a.row == max_row {
+            a.row = 65535;
+        }
+        // Whole-row reference (`1:3` -> `$A1:$XFD3`) clamps to BIFF8 256 columns.
+        if a.col == 0 && b.col == max_col {
+            b.col = 255;
+        } else if b.col == 0 && a.col == max_col {
+            a.col = 255;
+        }
+        let (r1, c1) = self.check_coords(&a)?;
+        let (r2, c2) = self.check_coords(&b)?;
         let book = a.book.clone().or_else(|| b.book.clone());
         let sheet = a.sheet.clone().or_else(|| b.sheet.clone());
         let end_sheet = b.sheet2.as_deref().or(a.sheet2.as_deref());
@@ -557,12 +672,12 @@ impl Compiler<'_> {
             out.push(0x3B);
             out.extend_from_slice(&ixti.to_le_bytes());
         } else {
-            out.push(0x45);
+            out.push(if ref_ctx { 0x25 } else { 0x45 });
         }
         out.extend_from_slice(&r1.to_le_bytes());
         out.extend_from_slice(&r2.to_le_bytes());
-        out.extend_from_slice(&self.col_word(c1, a).to_le_bytes());
-        out.extend_from_slice(&self.col_word(c2, b).to_le_bytes());
+        out.extend_from_slice(&self.col_word(c1, &a).to_le_bytes());
+        out.extend_from_slice(&self.col_word(c2, &b).to_le_bytes());
         Ok(())
     }
 
@@ -674,6 +789,54 @@ fn is_const_func(name: &str) -> bool {
     matches!(name, "PI" | "NOW" | "TODAY" | "TRUE" | "FALSE" | "NA" | "RAND")
 }
 
+/// BIFF8 functions capable of returning a Reference-class token (`0x21`/`0x22`) when
+/// evaluated in a reference context (e.g. `SUM(A1:INDEX(A1:A5,3))` or `SUM(OFFSET(A1,1,0))`).
+fn func_returns_ref(upper: &str) -> bool {
+    matches!(
+        upper,
+        "INDEX" | "OFFSET" | "INDIRECT" | "CHOOSE" | "IF" | "IFERROR" | "IFNA"
+    )
+}
+
+/// Whether parameter `idx` (0-based) of BIFF8 function `upper` expects a Reference-class
+/// operand (`ptgRefR` `0x24` / `ptgAreaR` `0x25`) rather than Value-class (`0x44` / `0x45`).
+fn arg_expects_ref(upper: &str, idx: usize, parent_ref_ctx: bool) -> bool {
+    match upper {
+        "COUNTIF" | "OFFSET" | "INDEX" | "ROW" | "COLUMN" | "ROWS" | "COLUMNS"
+        | "AREAS" | "ISREF" | "ISFORMULA" | "FORMULATEXT" | "SHEET" | "SHEETS"
+        | "PHONETIC" | "COUNTBLANK" | "LARGE" | "SMALL" | "PERCENTILE"
+        | "PERCENTILE.INC" | "PERCENTILE.EXC" | "QUARTILE" | "QUARTILE.INC"
+        | "QUARTILE.EXC" | "PERCENTRANK" | "PERCENTRANK.INC" | "PERCENTRANK.EXC"
+        | "TRIMMEAN" | "IRR" | "MIRR" => idx == 0,
+        "CELL" | "VLOOKUP" | "HLOOKUP" | "MATCH" | "XMATCH" | "RANK" | "RANK.EQ"
+        | "RANK.AVG" | "GETPIVOTDATA" => idx == 1,
+        "SUMIF" | "AVERAGEIF" | "DSUM" | "DAVERAGE" | "DCOUNT" | "DCOUNTA"
+        | "DMAX" | "DMIN" | "DPRODUCT" | "DSTDEV" | "DSTDEVP" | "DVAR" | "DVARP"
+        | "DGET" => idx == 0 || idx == 2,
+        "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => idx == 0 || idx % 2 == 1,
+        "COUNTIFS" => idx % 2 == 0,
+        "LOOKUP" | "XLOOKUP" | "FORECAST" | "FORECAST.LINEAR" | "XNPV" => {
+            idx == 1 || idx == 2
+        }
+        "FREQUENCY" | "PROB" | "LINEST" | "LOGEST" | "TREND" | "GROWTH"
+        | "CORREL" | "COVAR" | "PEARSON" | "RSQ" | "SLOPE" | "INTERCEPT"
+        | "STEYX" | "FTEST" | "TTEST" | "CHITEST" | "SUMX2MY2" | "SUMX2PY2"
+        | "SUMXMY2" | "XIRR" => idx == 0 || idx == 1,
+        "NPV" | "SUBTOTAL" => idx >= 1,
+        "AGGREGATE" | "TEXTJOIN" => idx >= 2,
+        "SUM" | "AVERAGE" | "AVERAGEA" | "COUNT" | "COUNTA" | "MAX" | "MAXA"
+        | "MIN" | "MINA" | "PRODUCT" | "MEDIAN" | "MODE" | "MODE.SNGL"
+        | "STDEV" | "STDEVA" | "STDEVP" | "STDEVPA" | "STDEV.S" | "STDEV.P"
+        | "VAR" | "VARA" | "VARP" | "VARPA" | "VAR.S" | "VAR.P" | "AVEDEV"
+        | "DEVSQ" | "GEOMEAN" | "HARMEAN" | "KURT" | "SKEW" | "SUMSQ"
+        | "SUMPRODUCT" | "AND" | "OR" | "XOR" | "CONCAT" => true,
+        "IF" => parent_ref_ctx && (idx == 1 || idx == 2),
+        "CHOOSE" => parent_ref_ctx && idx >= 1,
+        "IFERROR" | "IFNA" => parent_ref_ctx && (idx == 0 || idx == 1),
+        _ => false,
+    }
+}
+
 fn binop_code(op: BinOp) -> u8 {
     match op {
         BinOp::Add => 0x03,
@@ -709,17 +872,30 @@ fn err_code(e: crate::formula::ErrKind) -> u8 {
 /// NAME 记录（0x0018）的 body
 pub fn name_record(name: &str, scope: Option<usize>, rgce: &[u8], future: bool) -> Vec<u8> {
     let mut b = Vec::new();
+    let is_ascii = name.bytes().all(|x| x < 0x80);
     // 未来函数名带隐藏+函数标记，Excel 自己写的是 0x000B
     b.extend_from_slice(&(if future { 0x000Bu16 } else { 0x0000 }).to_le_bytes());
     b.push(0); // chKey
-    b.push(name.chars().count().min(255) as u8);
-    b.extend_from_slice(&(rgce.len() as u16).to_le_bytes());
-    b.extend_from_slice(&0u16.to_le_bytes()); // ixals
-    b.extend_from_slice(&(scope.unwrap_or(0) as u16).to_le_bytes());
-    // 四个 cch* + 1 字节标志：Excel 自己写的 NAME 头部是 15 字节（实测）
-    b.extend_from_slice(&[0, 0, 0, 0, 0]);
-    for c in name.chars().take(255) {
-        b.push(c as u32 as u8); // 名称都是 ASCII
+    if is_ascii {
+        let len = name.len().min(255);
+        b.push(len as u8);
+        b.extend_from_slice(&(rgce.len() as u16).to_le_bytes());
+        b.extend_from_slice(&0u16.to_le_bytes()); // ixals
+        b.extend_from_slice(&(scope.unwrap_or(0) as u16).to_le_bytes());
+        // 四个 cch* + 1 字节标志（fHighByte = 0，8-bit ASCII）
+        b.extend_from_slice(&[0, 0, 0, 0, 0]);
+        b.extend_from_slice(&name.as_bytes()[..len]);
+    } else {
+        let units: Vec<u16> = name.encode_utf16().take(255).collect();
+        b.push(units.len() as u8);
+        b.extend_from_slice(&(rgce.len() as u16).to_le_bytes());
+        b.extend_from_slice(&0u16.to_le_bytes()); // ixals
+        b.extend_from_slice(&(scope.unwrap_or(0) as u16).to_le_bytes());
+        // 四个 cch* + 1 字节标志（fHighByte = 1，UTF-16LE）
+        b.extend_from_slice(&[0, 0, 0, 0, 1]);
+        for u in units {
+            b.extend_from_slice(&u.to_le_bytes());
+        }
     }
     b.extend_from_slice(rgce);
     b
@@ -896,5 +1072,17 @@ mod tests {
         assert_eq!(u16::from_le_bytes([b[4], b[5]]), 3, "cce");
         assert_eq!(&b[15..20], b"Total");
         assert_eq!(&b[20..], &[0x1E, 1, 0]);
+    }
+
+    #[test]
+    fn func_spec_table_is_strictly_sorted() {
+        for pair in FUNC_SPEC_TABLE.windows(2) {
+            assert!(
+                pair[0].0 < pair[1].0,
+                "FUNC_SPEC_TABLE out of order: {:?} >= {:?}",
+                pair[0].0,
+                pair[1].0
+            );
+        }
     }
 }

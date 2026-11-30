@@ -1199,7 +1199,7 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
                 books: &books,
                 extra: Vec::new(),
             };
-            c.compile(&node)?
+            c.compile_name(&node)?
         };
         names.set_rgce(idx, rgce);
     }
