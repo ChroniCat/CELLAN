@@ -67,7 +67,7 @@ fn space_intersection_comma_union_dynamic_colon_and_error_literals() {
     assert_eq!(num_at(&wb, 0, 5, 5), 110.0);
     assert_eq!(num_at(&wb, 0, 6, 0), 14.0);
     assert_eq!(num_at(&wb, 0, 6, 1), 9.0);
-    assert_eq!(num_at(&wb, 0, 6, 2), 11.0);
+    assert_eq!(num_at(&wb, 0, 6, 2), 13.0);
     assert_eq!(num_at(&wb, 0, 6, 3), 5.0);
     assert_eq!(wb.sheets[0].value(7, 0), Value::Bool(true));
     assert_eq!(num_at(&wb, 0, 7, 1), 0.0);
@@ -311,14 +311,19 @@ fn rectangular_wrap_scan_and_match_directions() {
 #[test]
 fn text_instance_outside_input_and_extreme_reverse_occurrence() {
     let wb = Workbook::new_blank();
-    for f in [r#"=TEXTBEFORE("金额:税",":",8,0,0,"无")"#, r#"=TEXTAFTER("abc","b",4)"#] {
+    for f in [
+        r#"=TEXTBEFORE("金额:税",":",8,0,0,"无")"#,
+        r#"=TEXTAFTER("abc","b",4)"#,
+        r#"=TEXTAFTER("abc","b",-1E25,0,0,"无")"#,
+    ] {
         assert_eq!(formula::eval_formula(&wb, 0, f), formula::FValue::Error(ErrKind::Value), "{f}");
     }
-    for (f, expected) in [
-        (r#"=TEXTBEFORE("","-")"#, ""),
-        (r#"=REGEXREPLACE("aba","a","X",-1E25)"#, "aba"),
-        (r#"=TEXTAFTER("abc","b",-1E25,0,0,"无")"#, "无"),
-    ] {
-        assert_eq!(formula::eval_formula(&wb, 0, f), formula::FValue::Text(expected.into()), "{f}");
-    }
+    assert_eq!(
+        formula::eval_formula(&wb, 0, r#"=TEXTBEFORE("","-")"#),
+        formula::FValue::Error(ErrKind::Na)
+    );
+    assert_eq!(
+        formula::eval_formula(&wb, 0, r#"=REGEXREPLACE("aba","a","X",-1E25)"#),
+        formula::FValue::Text("aba".into())
+    );
 }

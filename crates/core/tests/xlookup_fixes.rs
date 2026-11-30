@@ -183,9 +183,10 @@ fn xlookup_blank_key_and_whole_column_row_tails() {
     let s = wb.sheet(0);
 
     assert_eq!(s.value(0, 4), Value::Text("row6_hit".into()));
-    assert_eq!(s.value(1, 4), Value::Empty);
+    // DA-9 (Excel 16): formula cells returning blank target cells store 0 in the grid (NOT "nf"/"row6_hit").
+    assert_eq!(s.value(1, 4), Value::Number(0.0));
     assert_eq!(s.value(2, 4), Value::Text("row6_hit".into()));
-    assert_eq!(s.value(3, 4), Value::Empty);
+    assert_eq!(s.value(3, 4), Value::Number(0.0));
     assert_eq!(s.value(2, 5), Value::Number(6.0));
     assert_eq!(s.value(3, 5), Value::Number(1_048_576.0));
     assert_eq!(s.value(4, 5), Value::Number(2.0));
@@ -197,7 +198,7 @@ fn xlookup_blank_key_and_whole_column_row_tails() {
     assert_eq!(s.value(7, 4), Value::Text("nf".into()));
     assert_eq!(s.value(8, 4), Value::Text("row6_hit".into()));
     assert_eq!(s.value(9, 4), Value::Text("col3_hit".into()));
-    assert_eq!(s.value(10, 4), Value::Empty);
+    assert_eq!(s.value(10, 4), Value::Number(0.0));
 }
 
 #[test]
@@ -412,8 +413,9 @@ fn xlookup_params_short_circuit_and_nested_2d() {
     recalc_all(&mut wb);
     let s = wb.sheet(0);
 
-    assert_eq!(s.value(0, 5), Value::Empty);
-    assert_eq!(s.value(1, 5), Value::Empty);
+    // DA-9 (Excel 16): blank cell Z1 returned from a formula cell materializes as 0 (NOT #N/A).
+    assert_eq!(s.value(0, 5), Value::Number(0.0));
+    assert_eq!(s.value(1, 5), Value::Number(0.0));
     assert_eq!(s.value(2, 5), Value::Error(ErrKind::Na));
     assert_eq!(s.value(3, 5), Value::Error(ErrKind::Value));
     assert_eq!(s.value(4, 5), Value::Number(21.0));

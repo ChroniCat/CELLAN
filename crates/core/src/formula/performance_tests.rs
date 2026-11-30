@@ -280,7 +280,7 @@ fn grouped_conditional_aggregates_match_the_scan_across_distinct_keys() {
     }
     assert!(calc.grouped_criteria.iter().all(|g| g.built_ranges() == 1));
     drop(calc);
-    // Fractional numeric data within epsilon of 1 must retain scan equality semantics.
+    // Exact IEEE-754 numeric equality (`CA-10`): 1.0 + EPSILON != 1.0, so BuiltGroups builds safely and matches scan.
     number(&mut wb, 0, 0, 1.0 + f64::EPSILON);
     let mut calc = Calc::new(&wb);
     for k in [0, 1, 2] {
@@ -289,7 +289,7 @@ fn grouped_conditional_aggregates_match_the_scan_across_distinct_keys() {
         let slow = calc.call_generic(&name, &nodes, 0);
         assert_eq!(calc.eval_node(&parse(&src).unwrap(), 0), slow);
     }
-    assert_eq!(calc.grouped_criteria[1].built_ranges(), 0);
+    assert_eq!(calc.grouped_criteria[1].built_ranges(), 1);
 }
 
 #[test]
@@ -301,6 +301,7 @@ fn multi_criteria_errors_are_not_discarded_by_scans_or_indexes() {
     }
     formula(&mut wb, 0, 3, "=1/0");
     let mut calc = Calc::new(&wb);
+    // Excel 16 (`CA-2`): an error criterion searches for matching error cells (no match -> 0 / #DIV/0! for AVERAGEIFS).
     for n in [2, 255, 256] {
         let range = format!("A1:A{n}");
         for name in ["COUNTIFS", "SUMIFS", "AVERAGEIFS", "MINIFS", "MAXIFS"] {
@@ -309,19 +310,24 @@ fn multi_criteria_errors_are_not_discarded_by_scans_or_indexes() {
                 let src = format!("{name}({amounts}{range},{},{range},{},{range},{})", tests[0], tests[1], tests[2]);
                 let node = parse(&src).unwrap();
                 let Node::Func(_, args) = &node else { unreachable!() };
-                let expected = FValue::Error(ErrKind::Div0);
+                let expected = if name == "AVERAGEIFS" {
+                    FValue::Error(ErrKind::Div0)
+                } else {
+                    FValue::number(0.0)
+                };
                 assert_eq!(calc.eval_node(&node, 0), expected, "{src}");
                 assert_eq!(calc.call_generic(name, args, 0), expected, "scan: {src}");
             }
         }
     }
-    // A text criterion may legitimately search for an error in the range.
+    // Both typed error criterion (`D1` / `1/0`) and text `"#DIV/0!"` match only error cells in Excel 16 (`CA-2`).
     assert_eq!(eval_formula(&wb, 0, r##"COUNTIFS(D1:D1,"#DIV/0!")"##), FValue::number(1.0));
-    // Multiple independent defects must still produce the same error on each route.
+    assert_eq!(eval_formula(&wb, 0, "COUNTIFS(D1:D1,1/0)"), FValue::number(1.0));
+    // Mismatched range lengths must produce #VALUE! on both routes.
     let mixed = parse("SUMIFS(B1:B255,A1:A256,1,A1:A255,D1)").unwrap();
     let Node::Func(name, args) = &mixed else { unreachable!() };
-    assert_eq!(calc.eval_node(&mixed, 0), FValue::Error(ErrKind::Div0));
-    assert_eq!(calc.call_generic(name, args, 0), FValue::Error(ErrKind::Div0));
+    assert_eq!(calc.eval_node(&mixed, 0), FValue::Error(ErrKind::Value));
+    assert_eq!(calc.call_generic(name, args, 0), FValue::Error(ErrKind::Value));
 }
 
 #[test]
@@ -718,7 +724,10 @@ fn single_cell_legacy_scalar_keeps_unrelated_edits_incremental() {
     let mut oracle = wb.clone();
     recalc_all_force(&mut oracle);
     recalc_dirty(&mut wb, &deps, &[(0, 0, 0)]);
-    assert_eq!(wb.sheets[0].value(0, 4), Value::Number(3.0));
+    // Excel 16 (`DA-26`): 1×1 legacy CSE `(0,1,0,1)` clips SEQUENCE(2) to B1=1 and never spills into B2.
+    assert_eq!(wb.sheets[0].value(0, 1), Value::Number(1.0));
+    assert_eq!(wb.sheets[0].value(1, 1), Value::Empty);
+    assert_eq!(wb.sheets[0].value(0, 4), Value::Number(1.0));
     assert_eq!(wb.sheets[0].spill_shapes, oracle.sheets[0].spill_shapes);
     assert_eq!(wb.sheets[0].value(1, 1), oracle.sheets[0].value(1, 1));
 }
@@ -816,7 +825,10 @@ fn blank_tails_do_not_make_a_large_indirect_spill_an_interactive_small_sheet() {
     number(&mut wb, 9999, 0, 42.0);
     formula(&mut wb, 0, 3, r#"=INDIRECT("A1:A10000")"#);
     recalc_all_force(&mut wb);
-    assert!(wb.sheets[0].len() <= 1200);
+    // DA-9: Excel 16 materializes blank spilled cells as numeric 0 in the grid
+    // while spill_shapes still records the 10000x1 spill rect for interactive deferral.
+    assert_eq!(wb.sheets[0].value(1, 3), Value::Number(0.0));
+    assert_eq!(wb.sheets[0].value(9999, 3), Value::Number(42.0));
     assert_eq!(wb.sheets[0].spill_shapes.get(&CellRef::new(0,3)), Some(&(10000,1)));
     let deps = deps::Deps::build(&wb);
     assert_eq!(recalc_interactive_plan(&mut wb, &deps, &[(0,0,3)], true), InteractiveRecalc::BackgroundFull);
@@ -1420,11 +1432,13 @@ fn wave5_multi_arg_scalar_coercion_blank_key_lookup_and_xlinks_utf8_safety() {
         assert_eq!(got, want, "{src}");
     }
 
-    // Dense prefix A1:A300 with trailing blanks A301:A1000 -> Empty lookup finds first (301) and last (1000) blank!
-    assert_eq!(eval_formula(&wb, 0, "MATCH(Z99,A1:A1000,0)"), FValue::number(301.0));
+    // Dense prefix A1:A300 with trailing blanks A301:A1000:
+    // P0-LR2 (Excel 16): legacy MATCH/VLOOKUP exact-match coerces blank lookup_value to 0,
+    // which does NOT match empty cells (returns #N/A), while XMATCH matches empty cells!
+    assert_eq!(eval_formula(&wb, 0, "MATCH(Z99,A1:A1000,0)"), FValue::Error(ErrKind::Na));
     assert_eq!(eval_formula(&wb, 0, "XMATCH(Z99,A1:A1000,0,1)"), FValue::number(301.0));
     assert_eq!(eval_formula(&wb, 0, "XMATCH(Z99,A1:A1000,0,-1)"), FValue::number(1000.0));
-    assert_eq!(eval_formula(&wb, 0, "VLOOKUP(Z99,A1:B1000,2,FALSE)"), FValue::Empty);
+    assert_eq!(eval_formula(&wb, 0, "VLOOKUP(Z99,A1:B1000,2,FALSE)"), FValue::Error(ErrKind::Na));
 
     // Byte-scanned xlinks::books_in_formula handles UTF-8 sheet names, string literals, and structured table refs
     assert_eq!(
