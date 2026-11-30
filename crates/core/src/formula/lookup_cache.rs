@@ -50,6 +50,18 @@ impl LookupKey {
             Value::Error(e) => Self::Error(*e as u8),
         }
     }
+
+    /// Legacy exact lookup key (`VLOOKUP` / `HLOOKUP` / `MATCH`):
+    /// coerces `FValue::Empty` lookup values to `0.0` (`Number(0)`) so blank lookup keys match `0`
+    /// and never match blank (`LookupKey::Empty`) table entries (LR-2).
+    #[inline]
+    pub(crate) fn from_fvalue_legacy(v: &FValue) -> Self {
+        match v {
+            FValue::Empty => Self::Number(0),
+            FValue::Array(a) => Self::from_fvalue_legacy(&a.get(0, 0)),
+            other => Self::from_fvalue(other),
+        }
+    }
 }
 
 #[inline]
@@ -166,6 +178,24 @@ impl LookupMap {
         self.0.get(key).map(Positions::last)
     }
 
+    /// Legacy exact lookup (`VLOOKUP` / `HLOOKUP` / `MATCH`): coerces `FValue::Empty` key to `0.0`
+    /// and never matches blank (`LookupKey::Empty`) table cells (LR-2).
+    #[inline]
+    pub(crate) fn get_first_legacy(&self, v: &FValue) -> Option<usize> {
+        let key = LookupKey::from_fvalue_legacy(v);
+        debug_assert!(!matches!(key, LookupKey::Empty));
+        self.0.get(&key).map(Positions::first)
+    }
+
+    /// Legacy reverse exact lookup (`VLOOKUP` / `HLOOKUP` / `MATCH`): coerces `FValue::Empty` key
+    /// to `0.0` and never matches blank (`LookupKey::Empty`) table cells (LR-2).
+    #[inline]
+    pub(crate) fn get_last_legacy(&self, v: &FValue) -> Option<usize> {
+        let key = LookupKey::from_fvalue_legacy(v);
+        debug_assert!(!matches!(key, LookupKey::Empty));
+        self.0.get(&key).map(Positions::last)
+    }
+
     #[inline]
     pub(crate) fn insert_next(&mut self, key: LookupKey, pos: u32) {
         match self.0.get_mut(&key) {
@@ -204,6 +234,28 @@ impl LookupMap {
 
 pub(super) type Index = Arc<LookupMap>;
 pub(crate) type TextDict = FxHashMap<Arc<str>, Arc<Vec<u32>>>;
+
+/// Typed non-numeric cell key for conditional criteria indexing (`CA-2`):
+/// separates truly blank (`Empty`), empty/non-empty strings (`Text`), booleans (`Bool`),
+/// and errors (`Error`) so `"="`, `"<>"`, `""`, `TRUE`/`"TRUE"`, and `#N/A`/`"#N/A"`
+/// never collide in O(1) criteria indexes.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CondKey {
+    Empty,
+    Text(Arc<str>),
+    Bool(bool),
+    Error(ErrKind),
+}
+
+pub(crate) type TypedTextDict = FxHashMap<CondKey, Arc<Vec<u32>>>;
+
+#[inline]
+fn cond_key_extra_bytes(k: &CondKey) -> usize {
+    match k {
+        CondKey::Text(s) => s.len(),
+        _ => 0,
+    }
+}
 type Key = (RangeKey, bool);
 
 #[derive(Clone, Debug)]
@@ -643,6 +695,7 @@ pub(crate) struct CondPage {
     pub has_invalid_formula_cache: bool,
     pub has_non_num: bool,
     pub has_non_finite: bool,
+    pub has_bool: bool,
     pub has_error: bool,
     pub has_empty: bool,
     pub has_coerced_non_strict: bool,
@@ -665,14 +718,109 @@ pub(crate) struct CondPage {
     pub sorted_nums: Vec<(f64, u16)>,
     /// Optional pre-lowercased texts for transient dirty-overlay pages (`None` for numeric cells)
     pub overlay_texts: Option<Vec<Option<Arc<str>>>>,
+    /// Optional typed non-numeric keys for transient dirty-overlay pages (`None` for numeric cells)
+    overlay_keys: Option<Vec<Option<CondKey>>>,
     /// Lazily materialized per-page lowercased text dictionary (only built when a text query runs!)
     page_text_dict: OnceLock<FxHashMap<Arc<str>, Vec<u16>>>,
+    /// Lazily materialized per-page typed non-numeric dictionary (`Empty` / `Text` / `Bool` / `Error`)
+    page_typed_dict: OnceLock<FxHashMap<CondKey, Vec<u16>>>,
 }
 
 impl CondPage {
     #[inline]
     pub(crate) fn has_coerced_num(&self, local: usize) -> bool {
         (self.coerced_ok[local / 64] & (1u64 << (local % 64))) != 0
+    }
+
+    #[inline]
+    pub(crate) fn typed_key_at(&self, local: usize) -> Option<CondKey> {
+        if let Some(ref ov) = self.overlay_keys {
+            return ov.get(local).cloned().unwrap_or(Some(CondKey::Empty));
+        }
+        let ro = self.start_in_slab as usize + local;
+        match self.slab.as_deref() {
+            None => Some(CondKey::Empty),
+            Some(ColSlab::Numbers(ns)) => match ns.get(ro as u32) {
+                Some(_) => None,
+                None => Some(CondKey::Empty),
+            },
+            Some(ColSlab::Values(vs)) => match vs.get(ro).filter(|v| !v.is_empty()) {
+                None => Some(CondKey::Empty),
+                Some(v) => value_to_cond_key(v),
+            },
+            Some(ColSlab::Mixed(cs)) => match cs.get(ro).filter(|c| !c.is_blank()) {
+                None => Some(CondKey::Empty),
+                Some(cell) => value_to_cond_key(&cell.value),
+            },
+        }
+    }
+
+    /// Reconstructs an `FValue` suitable for case-insensitive criteria evaluation at `local`.
+    /// Note: on transient overlay pages, `FValue::Text` carries lowercased text.
+    #[inline]
+    pub(crate) fn cond_fvalue_at(&self, local: usize) -> FValue {
+        if (self.strict_num_ok[local >> 6] & (1u64 << (local & 63))) != 0 {
+            return FValue::Number(self.coerced_nums[local]);
+        }
+        match self.typed_key_at(local) {
+            None | Some(CondKey::Empty) => FValue::Empty,
+            Some(CondKey::Text(s)) => FValue::Text(s),
+            Some(CondKey::Bool(b)) => FValue::Bool(b),
+            Some(CondKey::Error(e)) => FValue::Error(e),
+        }
+    }
+
+    pub(crate) fn typed_dict(&self) -> &FxHashMap<CondKey, Vec<u16>> {
+        self.page_typed_dict.get_or_init(|| {
+            let mut dict: FxHashMap<CondKey, Vec<u16>> = FxHashMap::default();
+            if let Some(ref ov) = self.overlay_keys {
+                for (idx, key_opt) in ov.iter().enumerate() {
+                    if let Some(key) = key_opt {
+                        dict.entry(key.clone()).or_default().push(idx as u16);
+                    }
+                }
+                return dict;
+            }
+            let start = self.start_in_slab as usize;
+            match self.slab.as_deref() {
+                None => {
+                    dict.insert(CondKey::Empty, (0..self.rows_in_page).collect());
+                }
+                Some(ColSlab::Numbers(ns)) => {
+                    for idx in 0..self.rows_in_page as usize {
+                        let ro = start + idx;
+                        if ns.get(ro as u32).is_none() {
+                            dict.entry(CondKey::Empty).or_default().push(idx as u16);
+                        }
+                    }
+                }
+                Some(ColSlab::Values(vs)) => {
+                    for idx in 0..self.rows_in_page as usize {
+                        let ro = start + idx;
+                        let key_opt = match vs.get(ro).filter(|v| !v.is_empty()) {
+                            None => Some(CondKey::Empty),
+                            Some(v) => value_to_cond_key(v),
+                        };
+                        if let Some(key) = key_opt {
+                            dict.entry(key).or_default().push(idx as u16);
+                        }
+                    }
+                }
+                Some(ColSlab::Mixed(cs)) => {
+                    for idx in 0..self.rows_in_page as usize {
+                        let ro = start + idx;
+                        let key_opt = match cs.get(ro).filter(|c| !c.is_blank()) {
+                            None => Some(CondKey::Empty),
+                            Some(cell) => value_to_cond_key(&cell.value),
+                        };
+                        if let Some(key) = key_opt {
+                            dict.entry(key).or_default().push(idx as u16);
+                        }
+                    }
+                }
+            }
+            dict
+        })
     }
 
     #[inline]
@@ -762,11 +910,25 @@ fn value_to_coerced_number(v: &Value) -> Result<f64, ErrKind> {
             if t.is_empty() {
                 Err(ErrKind::Value)
             } else {
-                t.parse::<f64>().map_err(|_| ErrKind::Value)
+                t.parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .ok_or(ErrKind::Value)
             }
         }
         Value::Empty | Value::Bool(_) => Err(ErrKind::Value),
         Value::Error(e) => Err(*e),
+    }
+}
+
+#[inline]
+fn value_to_cond_key(v: &Value) -> Option<CondKey> {
+    match v {
+        Value::Empty => Some(CondKey::Empty),
+        Value::Text(s) => Some(CondKey::Text(lowercase_arc(s))),
+        Value::Bool(b) => Some(CondKey::Bool(*b)),
+        Value::Error(e) => Some(CondKey::Error(*e)),
+        Value::Number(_) => None,
     }
 }
 
@@ -797,6 +959,7 @@ static FULL_EMPTY_COND_PAGE: std::sync::LazyLock<Arc<CondPage>> = std::sync::Laz
         has_invalid_formula_cache: false,
         has_non_num: true,
         has_non_finite: false,
+        has_bool: false,
         has_error: false,
         has_empty: true,
         has_coerced_non_strict: false,
@@ -812,7 +975,9 @@ static FULL_EMPTY_COND_PAGE: std::sync::LazyLock<Arc<CondPage>> = std::sync::Laz
         coerced_nums,
         sorted_nums,
         overlay_texts: None,
+        overlay_keys: None,
         page_text_dict: OnceLock::new(),
+        page_typed_dict: OnceLock::new(),
     })
 });
 
@@ -839,6 +1004,7 @@ fn build_cond_page(
     let mut has_invalid_formula_cache = false;
     let mut has_non_num = false;
     let mut has_non_finite = false;
+    let mut has_bool = false;
     let mut has_error = false;
     let mut has_empty = false;
     let mut has_coerced_non_strict = false;
@@ -942,6 +1108,9 @@ fn build_cond_page(
                         if is_strict {
                             strict_num_ok[word] |= bit;
                         }
+                        if matches!(val, Value::Bool(_)) {
+                            has_bool = true;
+                        }
                         if matches!(val, Value::Error(_)) {
                             has_error = true;
                         }
@@ -1012,6 +1181,9 @@ fn build_cond_page(
                         if is_strict {
                             strict_num_ok[word] |= bit;
                         }
+                        if matches!(cell.value, Value::Bool(_)) {
+                            has_bool = true;
+                        }
                         if matches!(cell.value, Value::Error(_)) {
                             has_error = true;
                         }
@@ -1071,6 +1243,7 @@ fn build_cond_page(
         has_invalid_formula_cache,
         has_non_num,
         has_non_finite,
+        has_bool,
         has_error,
         has_empty,
         has_coerced_non_strict,
@@ -1086,7 +1259,9 @@ fn build_cond_page(
         nonempty_mask,
         sorted_nums,
         overlay_texts: None,
+        overlay_keys: None,
         page_text_dict: OnceLock::new(),
+        page_typed_dict: OnceLock::new(),
     })
 }
 
@@ -1112,9 +1287,11 @@ fn build_cond_page_overlay(
     let mut sorted_nums = Vec::with_capacity(rows_in_page as usize);
     let empty_arc: Arc<str> = "".into();
     let mut overlay_texts = Vec::with_capacity(rows_in_page as usize);
+    let mut overlay_keys = Vec::with_capacity(rows_in_page as usize);
     let mut has_formula = false;
     let mut has_non_num = false;
     let mut has_non_finite = false;
+    let mut has_bool = false;
     let mut has_error = false;
     let mut has_empty = false;
     let mut has_coerced_non_strict = false;
@@ -1161,12 +1338,17 @@ fn build_cond_page_overlay(
             has_empty = true;
             has_non_num = true;
             overlay_texts.push(Some(empty_arc.clone()));
+            overlay_keys.push(Some(CondKey::Empty));
         } else {
             nonempty_mask[word] |= bit;
             overlay_texts.push(value_to_non_num_lower_text(&resolved));
+            overlay_keys.push(value_to_cond_key(&resolved));
             let is_strict = matches!(resolved, Value::Number(_));
             if is_strict {
                 strict_num_ok[word] |= bit;
+            }
+            if matches!(resolved, Value::Bool(_)) {
+                has_bool = true;
             }
             if matches!(resolved, Value::Error(_)) {
                 has_error = true;
@@ -1223,6 +1405,7 @@ fn build_cond_page_overlay(
         has_invalid_formula_cache: false,
         has_non_num,
         has_non_finite,
+        has_bool,
         has_error,
         has_empty,
         has_coerced_non_strict,
@@ -1238,7 +1421,9 @@ fn build_cond_page_overlay(
         nonempty_mask,
         sorted_nums,
         overlay_texts: Some(overlay_texts),
+        overlay_keys: Some(overlay_keys),
         page_text_dict: OnceLock::new(),
+        page_typed_dict: OnceLock::new(),
     }))
 }
 
@@ -1252,6 +1437,7 @@ pub(crate) struct SharedCondColumn {
     pub has_formula: bool,
     pub has_non_finite: bool,
     pub has_non_num: bool,
+    pub has_bool: bool,
     pub has_error: bool,
     pub has_empty: bool,
     pub has_coerced_non_strict: bool,
@@ -1262,6 +1448,8 @@ pub(crate) struct SharedCondColumn {
     sorted_nums: OnceLock<Option<Arc<Vec<(f64, u32)>>>>,
     /// Lazily materialized or incrementally patched `lowercased_text -> Arc<Vec<u32>>`
     text_dict: OnceLock<Option<Arc<TextDict>>>,
+    /// Lazily materialized or incrementally patched typed non-numeric dictionary (`Empty`/`Text`/`Bool`/`Error`)
+    typed_dict: OnceLock<Option<Arc<TypedTextDict>>>,
 }
 
 impl SharedCondColumn {
@@ -1526,6 +1714,167 @@ impl SharedCondColumn {
             .clone()
     }
 
+    fn build_typed_dict_full(
+        pages: &[Arc<CondPage>],
+        page_offsets: &[u32],
+    ) -> Option<Arc<TypedTextDict>> {
+        let mut raw: FxHashMap<CondKey, Vec<u32>> = FxHashMap::default();
+        let mut dict_bytes = 0usize;
+        for (page, &row_base) in pages.iter().zip(page_offsets.iter()) {
+            let pdict = page.typed_dict();
+            for (key, locals) in pdict {
+                if let Some(list) = raw.get_mut(key) {
+                    list.extend(locals.iter().map(|&off| row_base + off as u32));
+                } else {
+                    dict_bytes += cond_key_extra_bytes(key);
+                    if raw.len() >= 131_072 || dict_bytes > 16 * 1024 * 1024 {
+                        return None;
+                    }
+                    let mut list = Vec::with_capacity(locals.len());
+                    list.extend(locals.iter().map(|&off| row_base + off as u32));
+                    raw.insert(key.clone(), list);
+                }
+            }
+        }
+        let mut dict: TypedTextDict = FxHashMap::with_capacity_and_hasher(raw.len(), FxBuildHasher);
+        for (k, mut v) in raw {
+            if !v.is_sorted() {
+                v.sort_unstable();
+            }
+            dict.insert(k, Arc::new(v));
+        }
+        Some(Arc::new(dict))
+    }
+
+    fn patch_typed_dict_incremental(
+        old_dict: &TypedTextDict,
+        old_pages: &[Arc<CondPage>],
+        old_offsets: &[u32],
+        new_pages: &[Arc<CondPage>],
+        page_offsets: &[u32],
+        changed_indices: &[usize],
+    ) -> Option<Arc<TypedTextDict>> {
+        let mut dict = old_dict.clone();
+        let mut dict_bytes: usize = dict.keys().map(cond_key_extra_bytes).sum();
+
+        if old_pages.len() > new_pages.len() {
+            let cut_lo = old_offsets[new_pages.len()];
+            for rem_idx in new_pages.len()..old_pages.len() {
+                for key in old_pages[rem_idx].typed_dict().keys() {
+                    if let Some(arc_list) = dict.get_mut(key) {
+                        let list = Arc::make_mut(arc_list);
+                        let keep = list.partition_point(|&r| r < cut_lo);
+                        if keep < list.len() {
+                            list.truncate(keep);
+                        }
+                        if list.is_empty() {
+                            dict_bytes = dict_bytes.saturating_sub(cond_key_extra_bytes(key));
+                            dict.remove(key);
+                        }
+                    }
+                }
+            }
+        }
+
+        for &idx in changed_indices {
+            let lo = page_offsets[idx];
+            let new_pd = new_pages[idx].typed_dict();
+
+            if let Some(old_page) = old_pages.get(idx) {
+                let hi = lo + (new_pages[idx].rows_in_page.max(old_page.rows_in_page)) as u32;
+                let old_pd = old_page.typed_dict();
+
+                for (key, old_locals) in old_pd {
+                    if new_pd.get(key) == Some(old_locals) {
+                        continue;
+                    }
+                    if let Some(arc_list) = dict.get_mut(key) {
+                        let list = Arc::make_mut(arc_list);
+                        let start = list.partition_point(|&r| r < lo);
+                        let end = list.partition_point(|&r| r < hi);
+                        if let Some(new_locals) = new_pd.get(key) {
+                            list.splice(
+                                start..end,
+                                new_locals.iter().map(|&off| lo + off as u32),
+                            );
+                        } else {
+                            list.drain(start..end);
+                            if list.is_empty() {
+                                dict_bytes = dict_bytes.saturating_sub(cond_key_extra_bytes(key));
+                                dict.remove(key);
+                            }
+                        }
+                    }
+                }
+
+                for (key, new_locals) in new_pd {
+                    if old_pd.contains_key(key) {
+                        continue;
+                    }
+                    if let Some(arc_list) = dict.get_mut(key) {
+                        let list = Arc::make_mut(arc_list);
+                        let pos = list.partition_point(|&r| r < lo);
+                        list.splice(
+                            pos..pos,
+                            new_locals.iter().map(|&off| lo + off as u32),
+                        );
+                    } else {
+                        dict_bytes += cond_key_extra_bytes(key);
+                        if dict.len() >= 131_072 || dict_bytes > 16 * 1024 * 1024 {
+                            return None;
+                        }
+                        let list: Vec<u32> = new_locals.iter().map(|&off| lo + off as u32).collect();
+                        dict.insert(key.clone(), Arc::new(list));
+                    }
+                }
+            } else {
+                for (key, new_locals) in new_pd {
+                    if let Some(arc_list) = dict.get_mut(key) {
+                        let list = Arc::make_mut(arc_list);
+                        list.extend(new_locals.iter().map(|&off| lo + off as u32));
+                    } else {
+                        dict_bytes += cond_key_extra_bytes(key);
+                        if dict.len() >= 131_072 || dict_bytes > 16 * 1024 * 1024 {
+                            return None;
+                        }
+                        let list: Vec<u32> = new_locals.iter().map(|&off| lo + off as u32).collect();
+                        dict.insert(key.clone(), Arc::new(list));
+                    }
+                }
+            }
+        }
+        Some(Arc::new(dict))
+    }
+
+    #[inline]
+    pub(crate) fn typed_dict(&self) -> Option<Arc<TypedTextDict>> {
+        self.typed_dict
+            .get_or_init(|| Self::build_typed_dict_full(&self.pages, &self.page_offsets))
+            .clone()
+    }
+
+    #[inline]
+    pub(crate) fn typed_key_at(&self, row_offset: usize) -> Option<CondKey> {
+        let abs_row = self.r1 + row_offset as u32;
+        let p_idx = ((abs_row >> 8) - (self.r1 >> 8)) as usize;
+        let Some(page) = self.pages.get(p_idx) else {
+            return Some(CondKey::Empty);
+        };
+        let local = (abs_row & 255) as usize - page.start_in_slab as usize;
+        page.typed_key_at(local)
+    }
+
+    #[inline]
+    pub(crate) fn cond_fvalue_at(&self, row_offset: usize) -> FValue {
+        let abs_row = self.r1 + row_offset as u32;
+        let p_idx = ((abs_row >> 8) - (self.r1 >> 8)) as usize;
+        let Some(page) = self.pages.get(p_idx) else {
+            return FValue::Empty;
+        };
+        let local = (abs_row & 255) as usize - page.start_in_slab as usize;
+        page.cond_fvalue_at(local)
+    }
+
     #[inline]
     pub(crate) fn lower_text_opt_at(&self, row_offset: usize, empty_arc: &Arc<str>) -> Option<Arc<str>> {
         let abs_row = self.r1 + row_offset as u32;
@@ -1607,6 +1956,11 @@ impl SharedCondColumn {
                 .get()
                 .and_then(|o| o.as_ref())
                 .map_or(0, |m| m.capacity() * 48 + self.len * 4)
+            + self
+                .typed_dict
+                .get()
+                .and_then(|o| o.as_ref())
+                .map_or(0, |m| m.capacity() * 56 + self.len * 4)
     }
 }
 
@@ -2325,6 +2679,7 @@ impl SharedLookup {
         let mut has_formula = false;
         let mut has_non_finite = false;
         let mut has_non_num = false;
+        let mut has_bool = false;
         let mut has_error = false;
         let mut has_empty = false;
         let mut has_coerced_non_strict = false;
@@ -2381,6 +2736,7 @@ impl SharedLookup {
             has_formula |= page.has_formula;
             has_non_finite |= page.has_non_finite;
             has_non_num |= page.has_non_num;
+            has_bool |= page.has_bool;
             has_error |= page.has_error;
             has_empty |= page.has_empty;
             has_coerced_non_strict |= page.has_coerced_non_strict;
@@ -2388,10 +2744,11 @@ impl SharedLookup {
             pages.push(page);
         }
 
-        // Incrementally merge `sorted_nums` and patch `text_dict` when only a small fraction
+        // Incrementally merge `sorted_nums` and patch `text_dict` / `typed_dict` when only a small fraction
         // of 256-row pages changed or grew/shrunk at the tail!
         let sorted_nums_cell = OnceLock::new();
         let text_dict_cell = OnceLock::new();
+        let typed_dict_cell = OnceLock::new();
 
         if let Some(prev) = &base {
             let shrunk_pages = prev.pages.len().saturating_sub(pages.len());
@@ -2422,6 +2779,17 @@ impl SharedLookup {
                     );
                     let _ = text_dict_cell.set(patched);
                 }
+                if let Some(Some(old_typed)) = prev.typed_dict.get() {
+                    let patched = SharedCondColumn::patch_typed_dict_incremental(
+                        old_typed,
+                        &prev.pages,
+                        &prev.page_offsets,
+                        &pages,
+                        &page_offsets,
+                        &changed_indices,
+                    );
+                    let _ = typed_dict_cell.set(patched);
+                }
             }
         }
 
@@ -2434,6 +2802,7 @@ impl SharedLookup {
             has_formula,
             has_non_finite,
             has_non_num,
+            has_bool,
             has_error,
             has_empty,
             has_coerced_non_strict,
@@ -2441,6 +2810,7 @@ impl SharedLookup {
             page_offsets,
             sorted_nums: sorted_nums_cell,
             text_dict: text_dict_cell,
+            typed_dict: typed_dict_cell,
         });
         if !has_dirty_in_range {
             let bytes = built.approx_bytes();
@@ -2634,5 +3004,101 @@ mod tests {
             .unwrap();
         assert_eq!(c2.sorted_nums().unwrap(), fresh.sorted_nums().unwrap());
         assert_eq!(c2.text_dict().unwrap(), fresh.text_dict().unwrap());
+    }
+
+    #[test]
+    fn lr2_legacy_lookup_coerces_empty_key_to_zero_and_never_matches_blank_cells() {
+        let mut sheet = Sheet::new("Data");
+        // Table A1:A5 = [1, (blank), 0, "", 2]
+        sheet.set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        // row 1 left blank
+        sheet.set(2, 0, Cell { value: Value::Number(0.0), formula: None });
+        sheet.set(3, 0, Cell { value: Value::Text("".into()), formula: None });
+        sheet.set(4, 0, Cell { value: Value::Number(2.0), formula: None });
+
+        let (idx, _) = sheet
+            .shared_lookup
+            .get_or_build_vertical(&sheet, (0, 0, 0, 4, 0), &LookupEvalScope::UNSCOPED)
+            .unwrap();
+
+        // XLOOKUP (LookupKey::from_fvalue): Empty matches blank row 1!
+        assert_eq!(idx.get_first(&LookupKey::from_fvalue(&FValue::Empty)), Some(1));
+        assert_eq!(idx.get_last(&LookupKey::from_fvalue(&FValue::Empty)), Some(1));
+
+        // Legacy VLOOKUP/HLOOKUP/MATCH (get_first_legacy): Empty coerces to 0.0 -> matches row 2!
+        assert_eq!(idx.get_first_legacy(&FValue::Empty), Some(2));
+        assert_eq!(idx.get_last_legacy(&FValue::Empty), Some(2));
+        assert_eq!(idx.get_first_legacy(&FValue::Number(0.0)), Some(2));
+        assert_eq!(idx.get_first_legacy(&FValue::Text("".into())), Some(3));
+
+        // Table without 0: A1:A3 = [1, (blank), 2] -> Empty legacy lookup must NOT match blank row 1!
+        let mut sheet_no_zero = Sheet::new("NoZero");
+        sheet_no_zero.set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        sheet_no_zero.set(2, 0, Cell { value: Value::Number(2.0), formula: None });
+        let (idx2, _) = sheet_no_zero
+            .shared_lookup
+            .get_or_build_vertical(&sheet_no_zero, (0, 0, 0, 2, 0), &LookupEvalScope::UNSCOPED)
+            .unwrap();
+        assert_eq!(idx2.get_first(&LookupKey::from_fvalue(&FValue::Empty)), Some(1));
+        assert_eq!(idx2.get_first_legacy(&FValue::Empty), None);
+        assert_eq!(idx2.get_first_legacy(&FValue::Number(0.0)), None);
+        assert_eq!(idx2.get_first_legacy(&FValue::Text("".into())), None);
+        assert_eq!(idx2.get_first_legacy(&FValue::Bool(false)), None);
+    }
+
+    #[test]
+    fn ca2_cond_column_treats_non_finite_text_as_text_and_typed_dict_separates_types() {
+        let mut sheet = Sheet::new("Mixed");
+        sheet.set(0, 0, Cell { value: Value::Text("INF".into()), formula: None });
+        sheet.set(1, 0, Cell { value: Value::Text("NaN".into()), formula: None });
+        sheet.set(2, 0, Cell { value: Value::Text("1e309".into()), formula: None });
+        sheet.set(3, 0, Cell { value: Value::Number(10.0), formula: None });
+        // row 4 blank (Value::Empty)
+        sheet.set(5, 0, Cell { value: Value::Text("".into()), formula: None });
+        sheet.set(6, 0, Cell { value: Value::Bool(true), formula: None });
+        sheet.set(7, 0, Cell { value: Value::Text("TRUE".into()), formula: None });
+        sheet.set(8, 0, Cell { value: Value::Error(ErrKind::Na), formula: None });
+        sheet.set(9, 0, Cell { value: Value::Text("#N/A".into()), formula: None });
+        for r in 10..512u32 {
+            sheet.set(r, 0, Cell { value: Value::Number(r as f64), formula: None });
+        }
+
+        let range = (0, 0, 0, 511, 0);
+        let (sc, _) = sheet
+            .shared_lookup
+            .get_or_build_cond_column(&sheet, range, &LookupEvalScope::UNSCOPED)
+            .unwrap();
+        // "INF"/"NaN"/"1e309" must NOT set has_non_finite or poison sorted_nums!
+        assert!(!sc.has_non_finite);
+        assert!(sc.has_bool);
+        assert!(sc.has_error);
+        assert!(sc.has_empty);
+        let nums = sc.sorted_nums().expect("sorted_nums must remain valid");
+        assert_eq!(nums.len(), 503); // row 3 + rows 10..512
+
+        let typed = sc.typed_dict().expect("typed_dict");
+        assert_eq!(typed.get(&CondKey::Text("inf".into())).map(|v| v.as_slice()), Some(&[0][..]));
+        assert_eq!(typed.get(&CondKey::Text("nan".into())).map(|v| v.as_slice()), Some(&[1][..]));
+        assert_eq!(typed.get(&CondKey::Text("1e309".into())).map(|v| v.as_slice()), Some(&[2][..]));
+        assert_eq!(typed.get(&CondKey::Empty).map(|v| v.as_slice()), Some(&[4][..]));
+        assert_eq!(typed.get(&CondKey::Text("".into())).map(|v| v.as_slice()), Some(&[5][..]));
+        assert_eq!(typed.get(&CondKey::Bool(true)).map(|v| v.as_slice()), Some(&[6][..]));
+        assert_eq!(typed.get(&CondKey::Text("true".into())).map(|v| v.as_slice()), Some(&[7][..]));
+        assert_eq!(typed.get(&CondKey::Error(ErrKind::Na)).map(|v| v.as_slice()), Some(&[8][..]));
+        assert_eq!(typed.get(&CondKey::Text("#n/a".into())).map(|v| v.as_slice()), Some(&[9][..]));
+
+        // Verify incremental typed_dict patching on a single-cell edit matches fresh build!
+        let mut edited = sheet.clone();
+        edited.set(300, 0, Cell { value: Value::Bool(false), formula: None });
+        let (sc2, reads2) = edited
+            .shared_lookup
+            .get_or_build_cond_column(&edited, range, &LookupEvalScope::UNSCOPED)
+            .unwrap();
+        assert_eq!(reads2, 256);
+        let fresh_lookup = SharedLookup::default();
+        let (fresh, _) = fresh_lookup
+            .get_or_build_cond_column(&edited, range, &LookupEvalScope::UNSCOPED)
+            .unwrap();
+        assert_eq!(sc2.typed_dict().unwrap(), fresh.typed_dict().unwrap());
     }
 }
