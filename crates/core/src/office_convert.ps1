@@ -10,7 +10,13 @@ $check = $null
 $blank = $null
 $owned = $false
 try {
-    $app = New-PrivateOfficeInstance $request.provider
+    $provider = [string]$request.provider
+    if ($request.fallbackProvider -and
+        $null -eq [Type]::GetTypeFromProgID($provider) -and
+        $null -ne [Type]::GetTypeFromProgID([string]$request.fallbackProvider)) {
+        $provider = [string]$request.fallbackProvider
+    }
+    $app = New-PrivateOfficeInstance $provider
     $owned = $true
     $app.Visible = $false
     $app.DisplayAlerts = $false
@@ -29,6 +35,11 @@ try {
         throw '需要纯工作表工作簿'
     }
     if ($book.Connections.Count -gt 0) { throw '工作簿含数据连接' }
+    function ColToNum([string]$s) {
+        $n = 0
+        foreach ($ch in $s.ToCharArray()) { $n = $n * 26 + ([int]$ch - [int][char]'A' + 1) }
+        $n
+    }
     function Inventory($w) {
         $items = foreach ($sh in $w.Worksheets) {
             $codeName = if ($request.project) { [string]$sh.CodeName } else { "" }
@@ -67,7 +78,39 @@ try {
             if ([int]$sh.Visible -eq -1) {
                 $sh.Activate()
                 $window = $w.Windows.Item(1)
-                if ($window.FreezePanes) { $pane=@([int]$window.SplitRow, [int]$window.SplitColumn) }
+                if ($window.FreezePanes) {
+                    $sr = [int]$window.SplitRow
+                    $sc = [int]$window.SplitColumn
+                    try {
+                        $pc = [int]$window.Panes.Count
+                        if ($pc -ge 2) {
+                            $vr = $window.Panes.Item(1).VisibleRange
+                            $addr = if ($null -ne $vr) { [string]$vr.Address() } else { '' }
+                            if ($addr -match '^\$([A-Z]+)\$(\d+)(?::\$([A-Z]+)\$(\d+))?$') {
+                                $c1 = ColToNum $Matches[1]; $r1 = [int]$Matches[2]
+                                $c2 = if ($Matches[3]) { ColToNum $Matches[3] } else { $c1 }
+                                $r2 = if ($Matches[4]) { [int]$Matches[4] } else { $r1 }
+                                $p1r = [int]$window.Panes.Item(1).ScrollRow
+                                $p1c = [int]$window.Panes.Item(1).ScrollColumn
+                                if ($pc -eq 4 -and $r2 -ge $p1r -and $c2 -ge $p1c) {
+                                    $sr = $r2 - $p1r + 1
+                                    $sc = $c2 - $p1c + 1
+                                } elseif ($pc -eq 2) {
+                                    $p2r = [int]$window.Panes.Item(2).ScrollRow
+                                    $p2c = [int]$window.Panes.Item(2).ScrollColumn
+                                    if ($p2r -gt $p1r -and $r2 -ge $p1r) {
+                                        $sr = $r2 - $p1r + 1
+                                        $sc = 0
+                                    } elseif ($p2c -gt $p1c -and $c2 -ge $p1c) {
+                                        $sr = 0
+                                        $sc = $c2 - $p1c + 1
+                                    }
+                                }
+                            }
+                        }
+                    } catch {}
+                    $pane = @($sr, $sc)
+                }
             }
             [pscustomobject]@{
                 codeName=$codeName; sheet=[string]$sh.Name; hidden=[int]$sh.Visible
@@ -112,7 +155,7 @@ try {
     $after = Inventory $check
     if ($after -ne $before) { throw '工作表或对象属性改变' }
     $actual = [int]$check.FileFormat
-    if ($actual -ne $format -and -not ($request.provider -eq 'Ket.Application' -and
+    if ($actual -ne $format -and -not ($provider -eq 'Ket.Application' -and
           $format -in @(65521,65522) -and $actual -in @(56,17))) {
         throw '文件格式不匹配'
     }

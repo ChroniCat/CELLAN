@@ -502,6 +502,18 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
     //（我们自己写出的容器就属于后一种）。
     let is_ooxml = crate::crypto::has_magic(path, b"PK");
     let is_cfb = !is_ooxml && crate::crypto::has_magic(path, &[0xD0, 0xCF, 0x11, 0xE0]);
+    if is_cfb && crate::crypto::biff::uses_default_password(path) {
+        let plain = crate::crypto::decrypt(path, crate::crypto::biff::DEFAULT_PASSWORD)?;
+        let scratch = private_workbook_dir()?;
+        let tmp = scratch
+            .path()
+            .join("default_plain")
+            .with_extension(path.extension().unwrap_or_default());
+        std::fs::write(&tmp, &plain)?;
+        let (mut wb, diag) = load_rust(&tmp, ctrl)?;
+        wb.path = Some(path.to_path_buf());
+        return Ok((wb, diag));
+    }
     let biff_vba = if is_cfb {
         crate::xls_read::has_vba_project(path).context("无法核验 .xls 宏工程目录")?
     } else {
