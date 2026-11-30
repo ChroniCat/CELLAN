@@ -4,7 +4,7 @@
   <p><strong>Concurrent Engine for Local-first, Lock-free Async Networks</strong></p>
   <p>纯 Rust 编写的 Windows 原生单文件电子表格 · 局域网零配置实时协同 · 内置 AI 表格助手</p>
   <p>
-    <a href="https://github.com/ChroniCat/CELLAN/releases/latest"><img src="https://img.shields.io/badge/version-v1.91-107C41?style=flat-square" alt="Version v1.91" /></a>
+    <a href="https://github.com/ChroniCat/CELLAN/releases/latest"><img src="https://img.shields.io/badge/version-v1.93-107C41?style=flat-square" alt="Version v1.93" /></a>
     <img src="https://img.shields.io/badge/Rust-Edition%202024-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024" />
     <img src="https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=flat-square" alt="Windows x64" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563EB?style=flat-square" alt="MIT License" /></a>
@@ -105,10 +105,10 @@ cargo test -p sheetcore
 cargo test -p app --no-default-features --features glow --bin app
 
 # 生成公开发布单文件静态签名包（不嵌入本机内网 IP，不启动后台服务）
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 1.91 "版本更新说明" -NoServe
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 1.93 "版本更新说明" -NoServe
 
 # 正式内网单文件静态签名发版（+crt-static、ECDSA 签名与本机内网热更新服务）
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 1.91 "版本更新说明"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 1.93 "版本更新说明"
 ```
 
 更多打包细节见 [packaging/README.md](packaging/README.md)，开发与发版协作规范见 [AGENTS.md](AGENTS.md)。

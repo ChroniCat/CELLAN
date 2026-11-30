@@ -219,6 +219,14 @@ if (Test-Path $manualPath) {
     $plannedUpdates[$manualPath] = $mTxt
 }
 
+$readmePath = Join-Path $repoRoot "README.md"
+if (Test-Path $readmePath) {
+    $rTxt = Read-Utf8Text $readmePath
+    $rTxt = [regex]::Replace($rTxt, 'img\.shields\.io/badge/version-v[0-9]+\.[0-9]+(?:\.[0-9]+)?-', "img.shields.io/badge/version-v$shortVer-")
+    $rTxt = [regex]::Replace($rTxt, 'alt="Version v[0-9]+\.[0-9]+(?:\.[0-9]+)?"', "alt=`"Version v$shortVer`"")
+    $plannedUpdates[$readmePath] = $rTxt
+}
+
 $lockPath = Join-Path $repoRoot "Cargo.lock"
 $lock = Read-Utf8Text $lockPath
 $lock = [regex]::Replace($lock, '(?m)^(name = "(?:app|sheetcore)"\r?\nversion = ")[^"]+(")', ('${1}' + $cargoVer + '$2'))
