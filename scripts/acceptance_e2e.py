@@ -282,6 +282,11 @@ def evaluate_workbook_verdict(probe: dict[str, Any], office_runs: list[dict[str,
         hard_issues.append(f"重开后工作表数量变化：{probe.get('sheets')} -> {probe.get('reload_sheets')}")
     if probe.get("pivots") != probe.get("reload_pivots"):
         hard_issues.append(f"重开后透视表数量变化：{probe.get('pivots')} -> {probe.get('reload_pivots')}")
+    cp = probe.get("checkpoints", {})
+    if cp.get("present") and cp.get("failed", 0) > 0:
+        hard_issues.append(
+            f"核心检查点未全部通过：{cp.get('passed', 0)}/{cp.get('total', 0)} PASS（{cp.get('failed', 0)} 项失败）"
+        )
     for m in probe.get("mutations", []):
         if not m.get("passed"):
             hard_issues.append(f"交互改动传播失败：{m.get('name')} ({m.get('detail')})")

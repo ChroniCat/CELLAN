@@ -1534,44 +1534,15 @@ fn write_manual_hidden_encoded(path: &Path, text: &str) -> Result<()> {
             if text.is_empty() && !xml.contains(MANUAL_HIDDEN_NAME) {
                 return xml.into_bytes();
             }
-            let mut out = String::with_capacity(xml.len() + text.len() + 80);
-            let mut rest = xml.as_str();
-            while let Some(i) = rest.find("<definedName ") {
-                out.push_str(&rest[..i]);
-                let Some(head_end) = rest[i..].find('>').map(|e| i + e) else {
-                    out.push_str(&rest[i..]);
-                    return out.into_bytes();
-                };
-                let Some(tail) = rest[head_end..]
-                    .find("</definedName>")
-                    .map(|e| head_end + e)
-                else {
-                    out.push_str(&rest[i..]);
-                    return out.into_bytes();
-                };
-                let end = tail + "</definedName>".len();
-                if !rest[i..head_end].contains(&format!("name=\"{MANUAL_HIDDEN_NAME}\"")) {
-                    out.push_str(&rest[i..end]);
-                }
-                rest = &rest[end..];
+            let out = strip_defined_names_where(&xml, |name, _, _| name == MANUAL_HIDDEN_NAME);
+            if text.is_empty() {
+                return out.into_bytes();
             }
-            out.push_str(rest);
-            if !text.is_empty() {
-                let def = format!(
-                    "<definedName name=\"{MANUAL_HIDDEN_NAME}\" hidden=\"1\">{text}</definedName>"
-                );
-                if let Some(i) = out.find("</definedNames>") {
-                    out.insert_str(i, &def);
-                } else if let Some((i, tag)) = ["<definedNames/>", "<definedNames />"]
-                    .iter()
-                    .find_map(|tag| out.find(tag).map(|i| (i, *tag)))
-                {
-                    out.replace_range(i..i + tag.len(), &format!("<definedNames>{def}</definedNames>"));
-                } else if let Some(i) = out.find("</sheets>") {
-                    out.insert_str(i + "</sheets>".len(), &format!("<definedNames>{def}</definedNames>"));
-                }
-            }
-            out.into_bytes()
+            let pfx = workbook_ns_prefix(&out);
+            let def = format!(
+                "<{pfx}definedName name=\"{MANUAL_HIDDEN_NAME}\" hidden=\"1\">{text}</{pfx}definedName>"
+            );
+            insert_defined_names_xml(&out, &def).into_bytes()
         },
     )
 }
@@ -1658,37 +1629,13 @@ pub fn remove_filter_database(path: &Path, sheet_name: &str) -> Result<()> {
             if !xml.contains("_xlnm._FilterDatabase") {
                 return xml.into_bytes();
             }
-            let mut out = String::with_capacity(xml.len());
-        let mut rest = xml.as_str();
-        while let Some(i) = rest.find("<definedName ") {
-            out.push_str(&rest[..i]);
-            let Some(head_end) = rest[i..].find('>').map(|e| i + e) else {
-                out.push_str(&rest[i..]);
-                return out.into_bytes();
-            };
-            let Some(tail) = rest[head_end..]
-                .find("</definedName>")
-                .map(|e| head_end + e)
-            else {
-                out.push_str(&rest[i..]);
-                return out.into_bytes();
-            };
-            let end = tail + "</definedName>".len();
-            let head = &rest[i..head_end];
-            let text = &rest[head_end + 1..tail];
-            let is_filter = head.contains("name=\"_xlnm._FilterDatabase\"");
-            // workbook.xml 里的工作表引用是 XML 转义后的（如 A&amp;B），
-            // 不能拿原始 sheet_name 直接 starts_with，否则含 & / < / > 的表名删不掉。
-            let decoded = crate::model::xml_unescape(text);
-            let is_sheet = decoded.starts_with(&quoted) || decoded.starts_with(&plain);
-            if !(is_filter && is_sheet) {
-                out.push_str(&rest[i..end]);
-            }
-            rest = &rest[end..];
-        }
-        out.push_str(rest);
-        out.into_bytes()
-    })
+            strip_defined_names_where(&xml, |name, _, body| {
+                name == "_xlnm._FilterDatabase"
+                    && (body.starts_with(&quoted) || body.starts_with(&plain))
+            })
+            .into_bytes()
+        },
+    )
 }
 
 /// 给 <row r="N"> 加/去 hidden 属性
@@ -1907,14 +1854,17 @@ pub fn set_page_xml(xml: &str, ps: &crate::page::PageSetup) -> String {
 
 /// 更新 workbook.xml 里某张表的 Print_Area / Print_Titles
 pub fn set_print_names(xml: &str, sheet_index: u32, sheet_name: &str, ps: &crate::page::PageSetup) -> String {
-    let mut x = strip_defined_name(xml, "_xlnm.Print_Area", sheet_index);
-    x = strip_defined_name(&x, "_xlnm.Print_Titles", sheet_index);
+    let x = strip_defined_names_where(xml, |name, local, _| {
+        (name == "_xlnm.Print_Area" || name == "_xlnm.Print_Titles")
+            && (local == Some(sheet_index as usize) || local.is_none())
+    });
     let quoted = format!("'{}'", sheet_name.replace('\'', "''"));
+    let pfx = workbook_ns_prefix(&x);
     let mut defs = String::new();
     if let Some((r1, c1, r2, c2)) = ps.print_area {
         defs.push_str(&format!(
-            "<definedName name=\"_xlnm.Print_Area\" localSheetId=\"{sheet_index}\">{}!${}${}:${}${}</definedName>",
-            quoted,
+            "<{pfx}definedName name=\"_xlnm.Print_Area\" localSheetId=\"{sheet_index}\">{}!${}${}:${}${}</{pfx}definedName>",
+            esc(&quoted),
             crate::model::col_label(c1),
             r1 + 1,
             crate::model::col_label(c2),
@@ -1935,57 +1885,14 @@ pub fn set_print_names(xml: &str, sheet_index: u32, sheet_name: &str, ps: &crate
     }
     if !titles.is_empty() {
         defs.push_str(&format!(
-            "<definedName name=\"_xlnm.Print_Titles\" localSheetId=\"{sheet_index}\">{}</definedName>",
-            titles.join(",")
+            "<{pfx}definedName name=\"_xlnm.Print_Titles\" localSheetId=\"{sheet_index}\">{}</{pfx}definedName>",
+            esc(&titles.join(","))
         ));
     }
     if defs.is_empty() {
         return x;
     }
-    // 已有 definedNames 就插进去，没有就建一个（位置在 sheet 定义之后、calcPr 之前都合法）
-    if let Some(i) = x.find("</definedNames>") {
-        let mut out = String::with_capacity(x.len() + defs.len());
-        out.push_str(&x[..i]);
-        out.push_str(&defs);
-        out.push_str(&x[i..]);
-        out
-    } else if let Some(i) = x.find("</sheets>") {
-        let mut out = String::with_capacity(x.len() + defs.len() + 40);
-        out.push_str(&x[..i + "</sheets>".len()]);
-        out.push_str("<definedNames>");
-        out.push_str(&defs);
-        out.push_str("</definedNames>");
-        out.push_str(&x[i + "</sheets>".len()..]);
-        out
-    } else {
-        x
-    }
-}
-
-fn strip_defined_name(xml: &str, name: &str, sheet_index: u32) -> String {
-    let key = format!("name=\"{name}\"");
-    let mut out = String::with_capacity(xml.len());
-    let mut rest = xml;
-    while let Some(i) = rest.find("<definedName") {
-        // 别把容器 <definedNames> 当成元素
-        let after = rest[i + "<definedName".len()..].chars().next();
-        if !matches!(after, Some(' ') | Some('>')) {
-            out.push_str(&rest[..i + "<definedName".len()]);
-            rest = &rest[i + "<definedName".len()..];
-            continue;
-        }
-        let Some(end) = rest[i..].find("</definedName>") else { break };
-        let whole = &rest[i..i + end + "</definedName>".len()];
-        let matches = whole.contains(&key)
-            && (whole.contains(&format!("localSheetId=\"{sheet_index}\"")) || !whole.contains("localSheetId"));
-        out.push_str(&rest[..i]);
-        if !matches {
-            out.push_str(whole);
-        }
-        rest = &rest[i + end + "</definedName>".len()..];
-    }
-    out.push_str(rest);
-    out
+    insert_defined_names_xml(&x, &defs)
 }
 
 #[cfg(test)]
@@ -2024,6 +1931,56 @@ mod page_tests {
         assert!(out.contains("'数据'!$A$1:$F$20"));
         assert!(out.contains("Print_Titles"));
         assert!(out.contains("$1:$2"));
+    }
+
+    #[test]
+    fn reads_and_rewrites_namespace_prefixed_defined_names() {
+        let xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<x:workbook xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+            r#"<x:sheets><x:sheet name="A&amp;B" sheetId="1"/></x:sheets>"#,
+            r#"<x:definedNames>"#,
+            r#"<x:definedName name="DiscountRate">'控制参数'!$B$6</x:definedName>"#,
+            r#"<x:definedName name="LocalRange" localSheetId="0">'A&amp;B'!$A$1:$B$5</x:definedName>"#,
+            r#"<x:definedName name="_xlnm.Print_Area" localSheetId="0">old</x:definedName>"#,
+            r#"</x:definedNames>"#,
+            r#"</x:workbook>"#
+        );
+
+        let names = defined_names_xml(xml);
+        assert_eq!(
+            names,
+            vec![
+                ("DiscountRate".to_string(), None, "'控制参数'!$B$6".to_string()),
+                ("LocalRange".to_string(), Some(0), "'A&B'!$A$1:$B$5".to_string()),
+            ]
+        );
+
+        let mut ps = PageSetup::default();
+        ps.print_area = Some((0, 0, 9, 3));
+        let updated = set_print_names(xml, 0, "A&B", &ps);
+        assert!(roxmltree::Document::parse(&updated).is_ok(), "重写后 XML 必须良构: {updated}");
+        assert_eq!(updated.matches("_xlnm.Print_Area").count(), 1);
+        assert!(updated.contains("<x:definedName name=\"_xlnm.Print_Area\""));
+        assert!(updated.contains("'A&amp;B'!$A$1:$D$10"));
+        // 原有自定义命名范围不受影响
+        assert_eq!(defined_names_xml(&updated), names);
+
+        // 无 definedNames 容器时应在 </x:sheets> 后创建 <x:definedNames>
+        let bare = concat!(
+            r#"<x:workbook xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+            r#"<x:sheets><x:sheet name="Sheet1" sheetId="1"/></x:sheets>"#,
+            r#"</x:workbook>"#
+        );
+        let with_dn = insert_defined_names_xml(
+            bare,
+            r#"<x:definedName name="TaxRate">0.13</x:definedName>"#,
+        );
+        assert!(roxmltree::Document::parse(&with_dn).is_ok(), "{with_dn}");
+        assert_eq!(
+            defined_names_xml(&with_dn),
+            vec![("TaxRate".to_string(), None, "0.13".to_string())]
+        );
     }
 }
 
@@ -2456,36 +2413,134 @@ pub fn read_defined_names(path: &Path) -> Vec<(String, Option<usize>, String)> {
     workbook_xml(path).map(|xml| defined_names_xml(&xml)).unwrap_or_default()
 }
 
-pub(crate) fn defined_names_xml(xml: &str) -> Vec<(String, Option<usize>, String)> {
-    let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some(i) = rest.find("<definedName ") {
-        let head_end = match rest[i..].find('>') {
-            Some(e) => i + e,
-            None => break,
-        };
-        let head = &rest[i..head_end];
-        let tail = match rest[head_end..].find("</definedName>") {
-            Some(e) => head_end + e,
-            None => break,
-        };
-        let text = crate::model::xml_unescape(&rest[head_end + 1..tail]);
-        let name = head
-            .split("name=\"")
-            .nth(1)
-            .and_then(|s| s.split('"').next())
-            .unwrap_or("")
-            .to_string();
-        let name = crate::model::xml_unescape(&name);
-        let local = head
-            .split("localSheetId=\"")
-            .nth(1)
-            .and_then(|s| s.split('"').next())
+/// 提取 `workbook.xml` 根元素的命名空间前缀（例如 `<x:workbook ...>` 返回 `"x:"`，无前缀返回 `""`）。
+fn workbook_ns_prefix(xml: &str) -> String {
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return String::new();
+    };
+    let root = doc.root_element();
+    let open = &xml[root.range()];
+    let Some(after_lt) = open.strip_prefix('<') else {
+        return String::new();
+    };
+    let qname = after_lt
+        .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+        .next()
+        .unwrap_or("");
+    match qname.split_once(':') {
+        Some((pfx, _)) if !pfx.is_empty() => format!("{pfx}:"),
+        _ => String::new(),
+    }
+}
+
+/// 按命名空间感知方式移除满足条件的 `<definedName>` / `<x:definedName>` 元素。
+fn strip_defined_names_where(
+    xml: &str,
+    pred: impl Fn(&str, Option<usize>, &str) -> bool,
+) -> String {
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return xml.to_string();
+    };
+    let main_ns = doc.root_element().tag_name().namespace();
+    let mut ranges = Vec::new();
+    for node in doc.descendants().filter(|n| {
+        n.is_element()
+            && n.tag_name().namespace() == main_ns
+            && n.tag_name().name() == "definedName"
+    }) {
+        let name = node.attribute("name").unwrap_or("");
+        let local = node
+            .attribute("localSheetId")
             .and_then(|s| s.parse::<usize>().ok());
-        if !name.is_empty() && !name.starts_with("_xlnm.") {
-            out.push((name, local, text));
+        let body: String = node.children().filter_map(|c| c.text()).collect();
+        if pred(name, local, &body) {
+            ranges.push(node.range());
         }
-        rest = &rest[tail + "</definedName>".len()..];
+    }
+    if ranges.is_empty() {
+        return xml.to_string();
+    }
+    let mut out = xml.to_string();
+    for range in ranges.into_iter().rev() {
+        out.replace_range(range, "");
+    }
+    out
+}
+
+/// 将已构造的 `<...definedName>` 片段插入 `workbook.xml`（兼容带命名空间前缀的 `<x:definedNames>` / `<x:sheets>`）。
+fn insert_defined_names_xml(xml: &str, defs: &str) -> String {
+    if defs.is_empty() {
+        return xml.to_string();
+    }
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return xml.to_string();
+    };
+    let root = doc.root_element();
+    let main_ns = root.tag_name().namespace();
+    let pfx = workbook_ns_prefix(xml);
+
+    if let Some(dn) = root.children().find(|n| {
+        n.is_element()
+            && n.tag_name().namespace() == main_ns
+            && n.tag_name().name() == "definedNames"
+    }) {
+        let range = dn.range();
+        let slice = &xml[range.clone()];
+        let mut out = String::with_capacity(xml.len() + defs.len() + 32);
+        if slice.ends_with("/>") {
+            // 自闭合 `<definedNames/>` 或 `<x:definedNames />` 展开为容器标签
+            out.push_str(&xml[..range.start]);
+            out.push_str(&format!("<{pfx}definedNames>{defs}</{pfx}definedNames>"));
+            out.push_str(&xml[range.end..]);
+        } else if let Some(close_rel) = slice.rfind("</") {
+            let insert_at = range.start + close_rel;
+            out.push_str(&xml[..insert_at]);
+            out.push_str(defs);
+            out.push_str(&xml[insert_at..]);
+        } else {
+            return xml.to_string();
+        }
+        return out;
+    }
+
+    if let Some(sheets) = root.children().find(|n| {
+        n.is_element()
+            && n.tag_name().namespace() == main_ns
+            && n.tag_name().name() == "sheets"
+    }) {
+        let insert_at = sheets.range().end;
+        let mut out = String::with_capacity(xml.len() + defs.len() + 40);
+        out.push_str(&xml[..insert_at]);
+        out.push_str(&format!("<{pfx}definedNames>{defs}</{pfx}definedNames>"));
+        out.push_str(&xml[insert_at..]);
+        return out;
+    }
+
+    xml.to_string()
+}
+
+pub(crate) fn defined_names_xml(xml: &str) -> Vec<(String, Option<usize>, String)> {
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return Vec::new();
+    };
+    let main_ns = doc.root_element().tag_name().namespace();
+    let mut out = Vec::new();
+    for node in doc.descendants().filter(|n| {
+        n.is_element()
+            && n.tag_name().namespace() == main_ns
+            && n.tag_name().name() == "definedName"
+    }) {
+        let Some(name) = node.attribute("name") else {
+            continue;
+        };
+        if name.is_empty() || name.starts_with("_xlnm.") {
+            continue;
+        }
+        let local = node
+            .attribute("localSheetId")
+            .and_then(|s| s.parse::<usize>().ok());
+        let text: String = node.children().filter_map(|c| c.text()).collect();
+        out.push((name.to_string(), local, text));
     }
     out
 }
@@ -2493,66 +2548,34 @@ pub(crate) fn defined_names_xml(xml: &str) -> Vec<(String, Option<usize>, String
 /// 覆盖写全部自定义名称，保留 _xlnm.* 内置打印/筛选名称。
 pub fn write_user_names(path: &Path, names: &[(String, Option<usize>, String)]) -> Result<()> {
     let previous = read_defined_names(path);
+    let prev_names: std::collections::HashSet<&str> =
+        previous.iter().map(|(name, _, _)| name.as_str()).collect();
     rewrite_zip_where(path, |n| n == "xl/workbook.xml", |n, buf| {
         if n != "xl/workbook.xml" {
             return buf;
         }
         let Ok(xml) = String::from_utf8(buf.clone()) else { return buf };
-        let mut x = xml;
-        for (name, _, _) in &previous {
-            x = strip_name_everywhere(&x, name);
-        }
+        let x = strip_defined_names_where(&xml, |name, _, _| prev_names.contains(name));
+        let pfx = workbook_ns_prefix(&x);
         let mut defs = String::new();
         for (name, local, text) in names {
             // OOXML 的 definedName 正文不带前导 '='；带了 Excel 会拒绝打开
             let body = text.trim_start_matches('=');
             match local {
                 Some(i) => defs.push_str(&format!(
-                    "<definedName name=\"{}\" localSheetId=\"{i}\">{}</definedName>",
+                    "<{pfx}definedName name=\"{}\" localSheetId=\"{i}\">{}</{pfx}definedName>",
                     esc(name),
                     esc(body)
                 )),
                 None => defs.push_str(&format!(
-                    "<definedName name=\"{}\">{}</definedName>",
+                    "<{pfx}definedName name=\"{}\">{}</{pfx}definedName>",
                     esc(name),
                     esc(body)
                 )),
             }
         }
-        if defs.is_empty() {
-            return x.into_bytes();
-        }
-        if let Some(i) = x.find("</definedNames>") {
-            x.insert_str(i, &defs);
-        } else if let Some(i) = x.find("</sheets>") {
-            x.insert_str(i + "</sheets>".len(), &format!("<definedNames>{defs}</definedNames>"));
-        }
-        x.into_bytes()
+        insert_defined_names_xml(&x, &defs).into_bytes()
     })
-}
-
-fn strip_name_everywhere(xml: &str, name: &str) -> String {
-    let key = format!("name=\"{}\"", esc(name));
-    let mut out = String::with_capacity(xml.len());
-    let mut rest = xml;
-    while let Some(i) = rest.find("<definedName ") {
-        let head_end = match rest[i..].find('>') {
-            Some(e) => i + e,
-            None => break,
-        };
-        let tail = match rest[head_end..].find("</definedName>") {
-            Some(e) => head_end + e + "</definedName>".len(),
-            None => break,
-        };
-        if rest[i..head_end].contains(&key) {
-            out.push_str(&rest[..i]);
-        } else {
-            out.push_str(&rest[..tail]);
-        }
-        rest = &rest[tail..];
-    }
-    out.push_str(rest);
-    out
 }
 
 /// 把透视表缓存里的 worksheetSource ref 按结构改动搬一下
