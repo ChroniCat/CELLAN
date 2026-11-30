@@ -1,0 +1,512 @@
+#!/usr/bin/env python3
+"""CELLAN 外置真实工作簿端到端验收脚本（默认样本目录：D:\\CELLAN-acceptance）。
+
+完整闭环：
+  1. 将外置目录的全部 .xlsx 以纯字节只读复制到独立演练区（默认 D:\\CELLAN-build\\acceptance-run\\stage），
+     保持原目录绝对只读，不携带 NTFS Zone.Identifier，且保留 01/02/03 跨工作簿外链关系；
+  2. 编译并调用 `sheetcore --example acceptance_probe`（编译缓存强制落在 D 盘或 CARGO_TARGET_DIR），
+     逐本执行：打开诊断 → 全量重算 → 检查点校验 → 交互改动传播 → 透视表日期筛选格式化与计算 →
+     自动筛选日期格式化 → 落盘保存 → 二次重开校验；
+  3. 驱动本机桌面 Office COM（`--host auto|excel|wps|both|none`，DispatchEx 独立进程，不碰用户当前打开窗口）：
+     - 打开原文件建立真值基线（工作表/可见性/透视表字段方向/图表/表格/批注/页面设置/名称/检查点）；
+     - 打开 CELLAN 保存后的副本，全量校验并输出逐项差异；
+     - `auto` 模式优先尝试 Microsoft Excel，若宿主因策略/受保护视图无法打开原文件，则自动降级到 WPS (`ket.Application`) 并如实记录原因；
+  4. 生成可读 Markdown 报告（report.md）与结构化 JSON（report.json）。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _safe(fn, default=None):
+    try:
+        return fn()
+    except Exception:
+        return default
+
+
+def cargo_bin() -> str:
+    found = shutil.which("cargo")
+    if found:
+        return found
+    cand = Path.home() / ".cargo" / "bin" / "cargo.exe"
+    if cand.exists():
+        return str(cand)
+    return "cargo"
+
+
+def build_probe(target_dir: Path, temp_dir: Path, release: bool) -> Path:
+    env = dict(os.environ)
+    cargo = cargo_bin()
+    env["PATH"] = str(Path(cargo).parent) + os.pathsep + env.get("PATH", "")
+    env["CARGO_TARGET_DIR"] = str(target_dir)
+    env["TEMP"] = str(temp_dir)
+    env["TMP"] = str(temp_dir)
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [cargo, "build", "--offline", "-p", "sheetcore", "--example", "acceptance_probe"]
+    if release:
+        cmd.append("--release")
+    print(f"[build] {' '.join(cmd)} (CARGO_TARGET_DIR={target_dir})")
+    proc = subprocess.run(cmd, cwd=ROOT, env=env)
+    if proc.returncode != 0:
+        raise RuntimeError(f"acceptance_probe 编译失败（exit={proc.returncode}）")
+    profile = "release" if release else "debug"
+    exe = target_dir / profile / "examples" / "acceptance_probe.exe"
+    if not exe.exists():
+        exe = target_dir / profile / "examples" / "acceptance_probe"
+    if not exe.exists():
+        raise FileNotFoundError(f"未找到编译产物：{exe}")
+    return exe
+
+
+def prog_id_for(host: str) -> str:
+    return "Excel.Application" if host == "excel" else "ket.Application"
+
+
+def office_snapshot(host: str, path: Path) -> dict[str, Any]:
+    import win32com.client  # type: ignore
+
+    app = None
+    book = None
+    t0 = time.perf_counter()
+    try:
+        app = win32com.client.DispatchEx(prog_id_for(host))
+        app.Visible = False
+        _safe(lambda: setattr(app, "DisplayAlerts", False))
+        _safe(lambda: setattr(app, "AskToUpdateLinks", False))
+        book = app.Workbooks.Open(str(path), 0, True)
+
+        sheets = []
+        checkpoints: list[dict[str, Any]] = []
+        for si in range(1, int(book.Worksheets.Count) + 1):
+            sh = book.Worksheets(si)
+            sname = str(sh.Name)
+            tables = []
+            for ti in range(1, int(_safe(lambda: sh.ListObjects.Count, 0)) + 1):
+                t = sh.ListObjects(ti)
+                tables.append({"name": str(t.Name), "range": str(_safe(lambda: t.Range.Address(0, 0), ""))})
+            charts = []
+            for ci in range(1, int(_safe(lambda: sh.ChartObjects().Count, 0)) + 1):
+                co = sh.ChartObjects(ci)
+                charts.append({
+                    "name": str(_safe(lambda: co.Name, "")),
+                    "series": int(_safe(lambda: co.Chart.SeriesCollection().Count, 0)),
+                })
+            pivots = []
+            for pi in range(1, int(_safe(lambda: sh.PivotTables().Count, 0)) + 1):
+                pt = sh.PivotTables(pi)
+                fields = []
+                for fi in range(1, int(_safe(lambda: pt.PivotFields().Count, 0)) + 1):
+                    f = pt.PivotFields(fi)
+                    ori = int(_safe(lambda: f.Orientation, 0))
+                    if ori != 0:
+                        fields.append({"name": str(f.Name), "orientation": ori})
+                pivots.append({"name": str(pt.Name), "active_fields": fields})
+
+            info = {
+                "name": sname,
+                "visible": int(_safe(lambda: sh.Visible, -1)),
+                "cf": int(_safe(lambda: sh.Cells.FormatConditions.Count, 0)),
+                "tables": len(tables),
+                "charts": len(charts),
+                "pivots": pivots,
+                "comments": int(_safe(lambda: sh.Comments.Count, 0)),
+                "page": {
+                    "orientation": int(_safe(lambda: sh.PageSetup.Orientation, 0)),
+                    "paper": int(_safe(lambda: sh.PageSetup.PaperSize, 0)),
+                },
+            }
+            sheets.append(info)
+
+            if sname == "检查点":
+                h5 = str(_safe(lambda: sh.Cells(5, 6).Text, "") or "")
+                schema_a = ("状态" in h5) or ("判定" in h5)
+                for r in range(6, 80):
+                    cid = str(_safe(lambda: sh.Cells(r, 1).Text, "") or "").strip()
+                    if not cid:
+                        continue
+                    if schema_a:
+                        st = str(_safe(lambda: sh.Cells(r, 6).Text, "") or "").strip()
+                        if st:
+                            checkpoints.append({
+                                "id": cid,
+                                "name": str(_safe(lambda: sh.Cells(r, 2).Text, "") or ""),
+                                "actual": str(_safe(lambda: sh.Cells(r, 3).Text, "") or ""),
+                                "status": st,
+                            })
+                    else:
+                        actual_txt = str(_safe(lambda: sh.Cells(r, 5).Text, "") or "").strip()
+                        if actual_txt:
+                            checkpoints.append({
+                                "id": cid,
+                                "name": str(_safe(lambda: sh.Cells(r, 3).Text, "") or ""),
+                                "actual": actual_txt,
+                                "expected": str(_safe(lambda: sh.Cells(r, 4).Text, "") or "").strip(),
+                            })
+
+        names_count = 0
+        for ni in range(1, int(_safe(lambda: book.Names.Count, 0)) + 1):
+            key = str(_safe(lambda: book.Names(ni).Name, ""))
+            if not key.startswith("_sc_"):
+                names_count += 1
+
+        return {
+            "host": host,
+            "ok": True,
+            "open_ms": int((time.perf_counter() - t0) * 1000),
+            "version": str(_safe(lambda: app.Version, "")),
+            "sheet_count": len(sheets),
+            "sheets": sheets,
+            "defined_names": names_count,
+            "checkpoints": checkpoints,
+        }
+    except Exception as exc:
+        return {
+            "host": host,
+            "ok": False,
+            "open_ms": int((time.perf_counter() - t0) * 1000),
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    finally:
+        if book is not None:
+            _safe(lambda: book.Close(False))
+        if app is not None:
+            _safe(lambda: app.Quit())
+
+
+def diff_office(base: dict[str, Any], saved: dict[str, Any]) -> list[str]:
+    host = base.get("host", "office").upper()
+    if not base.get("ok"):
+        return [f"原文件 {host} 打开失败：{base.get('error')}"]
+    if not saved.get("ok"):
+        return [f"保存副本 {host} 打开失败（疑似损坏或需修复）：{saved.get('error')}"]
+
+    diffs: list[str] = []
+    if base["sheet_count"] != saved["sheet_count"]:
+        diffs.append(f"工作表数量不一致：{base['sheet_count']} -> {saved['sheet_count']}")
+
+    base_map = {s["name"]: s for s in base["sheets"]}
+    saved_map = {s["name"]: s for s in saved["sheets"]}
+    for sname, bs in base_map.items():
+        if sname not in saved_map:
+            diffs.append(f"缺少工作表：{sname}")
+            continue
+        ss = saved_map[sname]
+        for key, label in [
+            ("visible", "可见性"),
+            ("tables", "表格数"),
+            ("charts", "图表数"),
+            ("comments", "批注数"),
+            ("cf", "条件格式数"),
+        ]:
+            if bs[key] != ss[key]:
+                diffs.append(f"[{sname}] {label}不一致：{bs[key]} -> {ss[key]}")
+        if bs["pivots"] != ss["pivots"]:
+            diffs.append(f"[{sname}] 透视表结构变化：{bs['pivots']} -> {ss['pivots']}")
+        if bs["page"] != ss["page"]:
+            diffs.append(f"[{sname}] 页面设置变化：{bs['page']} -> {ss['page']}")
+
+    if base["defined_names"] != saved["defined_names"]:
+        diffs.append(f"定义名称数量不一致：{base['defined_names']} -> {saved['defined_names']}")
+
+    base_cp = {c["id"]: c for c in base.get("checkpoints", [])}
+    saved_cp = {c["id"]: c for c in saved.get("checkpoints", [])}
+    for cid, bc in base_cp.items():
+        sc = saved_cp.get(cid)
+        if sc is None:
+            diffs.append(f"[检查点 {cid}] 副本缺失")
+        elif bc.get("status") != sc.get("status"):
+            diffs.append(f"[检查点 {cid}] 状态变化：{bc.get('status')} -> {sc.get('status')} (actual={sc.get('actual')})")
+        elif "status" not in bc and bc.get("actual") != sc.get("actual"):
+            diffs.append(f"[检查点 {cid}] 数值变化：{bc.get('actual')} -> {sc.get('actual')}")
+
+    return diffs
+
+
+def run_office_verification(mode: str, staged: Path, saved: Path) -> tuple[str, list[dict[str, Any]], list[str]]:
+    """按 host 模式运行本机 Office COM 比对。返回 (实际使用宿主摘要, 原始结果列表, 阻断/差异汇总)。"""
+    if mode == "none":
+        return "跳过", [], []
+
+    notes: list[str] = []
+    hosts_to_run = ["excel", "wps"] if mode == "both" else ([mode] if mode in ("excel", "wps") else ["excel"])
+    runs: list[dict[str, Any]] = []
+
+    if mode == "auto":
+        base = office_snapshot("excel", staged)
+        if base.get("ok"):
+            out = office_snapshot("excel", saved)
+            diffs = diff_office(base, out)
+            runs.append({"host": "excel", "base": base, "saved": out, "diffs": diffs})
+            return f"Excel {base.get('version', '')}".strip(), runs, diffs
+        # 若本机 Excel COM 受策略/受保护视图限制连原文件都打不开，自动降级 WPS 验证并如实标注
+        excel_err = base.get("error", "unknown")
+        notes.append(f"Excel COM 未能打开原文件（环境策略/受保护视图限制），已自动切换 WPS 复核：{excel_err}")
+        wbase = office_snapshot("wps", staged)
+        wout = office_snapshot("wps", saved)
+        wdiffs = diff_office(wbase, wout)
+        runs.append({"host": "wps", "base": wbase, "saved": wout, "diffs": wdiffs, "fallback_note": notes[0]})
+        return f"WPS {wbase.get('version', '')} (Excel降级)".strip(), runs, wdiffs
+
+    all_diffs: list[str] = []
+    labels: list[str] = []
+    for h in hosts_to_run:
+        base = office_snapshot(h, staged)
+        out = office_snapshot(h, saved) if base.get("ok") else {"host": h, "ok": False, "error": "skipped because base failed"}
+        diffs = diff_office(base, out)
+        runs.append({"host": h, "base": base, "saved": out, "diffs": diffs})
+        labels.append(f"{h.upper()} {base.get('version', '')}".strip())
+        all_diffs.extend(f"[{h.upper()}] {d}" for d in diffs)
+    return " + ".join(labels), runs, all_diffs
+
+
+def evaluate_workbook_verdict(probe: dict[str, Any], office_runs: list[dict[str, Any]]) -> tuple[bool, list[str]]:
+    hard_issues: list[str] = []
+    if probe.get("load_fatal"):
+        hard_issues.append("打开存在致命诊断错误")
+    if probe.get("reload_fatal"):
+        hard_issues.append("保存后二次重开存在致命诊断错误")
+    if probe.get("sheets") != probe.get("reload_sheets"):
+        hard_issues.append(f"重开后工作表数量变化：{probe.get('sheets')} -> {probe.get('reload_sheets')}")
+    if probe.get("pivots") != probe.get("reload_pivots"):
+        hard_issues.append(f"重开后透视表数量变化：{probe.get('pivots')} -> {probe.get('reload_pivots')}")
+    for m in probe.get("mutations", []):
+        if not m.get("passed"):
+            hard_issues.append(f"交互改动传播失败：{m.get('name')} ({m.get('detail')})")
+    for p in probe.get("pivot_checks", []):
+        if not p.get("compute_ok"):
+            hard_issues.append(f"透视表计算失败：{p.get('name')} ({p.get('error')})")
+        for df in p.get("date_fields", []):
+            if df.get("raw_serial_leaks", 0) > 0:
+                hard_issues.append(
+                    f"透视表日期筛选退化为序列号：{p.get('name')}.{df.get('field_name')} ({df.get('raw_serial_leaks')} 项)"
+                )
+    for fc in probe.get("filter_date_checks", []):
+        if not fc.get("ok"):
+            hard_issues.append(
+                f"自动筛选日期列格式化异常：{fc.get('sheet')}!{fc.get('header')} -> {fc.get('formatted_display')}"
+            )
+    for run in office_runs:
+        if not run["base"].get("ok"):
+            hard_issues.append(f"{run['host'].upper()} 打开原文件失败：{run['base'].get('error')}")
+        elif not run["saved"].get("ok"):
+            hard_issues.append(f"{run['host'].upper()} 打开保存副本失败：{run['saved'].get('error')}")
+        for d in run.get("diffs", []):
+            if "缺少工作表" in d or "工作表数量不一致" in d:
+                hard_issues.append(f"{run['host'].upper()} 结构阻断：{d}")
+    return len(hard_issues) == 0, hard_issues
+
+
+def write_markdown_report(out_path: Path, results: list[dict[str, Any]], meta: dict[str, Any]) -> None:
+    lines = [
+        "# CELLAN 端到端工作簿验收报告",
+        "",
+        f"- **运行时间**：{meta['timestamp']}",
+        f"- **只读样本源**：`{meta['acceptance_dir']}`",
+        f"- **演练输出目录**：`{meta['work_dir']}`",
+        f"- **Office COM 模式**：`{meta['host_mode']}`",
+        f"- **透视表原地刷新写回**：{'已开启 (--refresh-pivots)' if meta['refresh_pivots'] else '仅内存计算验证（保真原 XML 往返）'}",
+        "",
+        "## 汇总总览",
+        "",
+        "| 工作簿 | 表/公式/透视/图表 | 打开/重算/保存 (ms) | 核心检查点 | 透视日期筛选 | Office 重开 | 结论 |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for r in results:
+        p = r["probe"]
+        cp = p["checkpoints"]
+        cp_str = (
+            f"{cp['passed']}/{cp['total']} PASS"
+            if cp["present"] and cp["total"] > 0
+            else ("仅说明项" if cp["present"] else "—")
+        )
+        date_fields = [df for pc in p["pivot_checks"] for df in pc["date_fields"]]
+        if date_fields:
+            leaks = sum(df["raw_serial_leaks"] for df in date_fields)
+            sample = ", ".join(date_fields[0]["sample_labels"][:3])
+            dt_str = f"PASS ({sample})" if leaks == 0 else f"FAIL ({leaks} 处序列号)"
+        else:
+            dt_str = "—"
+        if meta["host_mode"] == "none":
+            xl_str = "跳过"
+        elif not r["office_diffs"]:
+            xl_str = f"{r['office_host']} · 0 差异"
+        else:
+            xl_str = f"{r['office_host']} · {len(r['office_diffs'])} 处差异"
+        verdict = "PASS" if r["passed"] else "FAIL"
+        lines.append(
+            f"| `{r['file']}` | {p['sheets']}/{p['formulas']}/{p['pivots']}/{p['charts']} | "
+            f"{p['load_ms']}/{p['recalc_ms']}/{p['save_ms']} | {cp_str} | {dt_str} | {xl_str} | **{verdict}** |"
+        )
+
+    lines.append("")
+    lines.append("## 逐本明细")
+    for r in results:
+        p = r["probe"]
+        lines.extend([
+            "",
+            f"### {r['file']}",
+            f"- 诊断：打开 fatal={p['load_fatal']}（问题 {p['load_problem_count']}），二次重开 fatal={p['reload_fatal']}（问题 {p['reload_problem_count']}）",
+        ])
+        if p["load_problems_sample"]:
+            for item in p["load_problems_sample"][:5]:
+                lines.append(f"  - 诊断项：`{item}`")
+        if p["mutations"]:
+            for m in p["mutations"]:
+                lines.append(f"- 交互改动探针 `{m['name']}`：**{'PASS' if m['passed'] else 'FAIL'}**（{m['detail']}）")
+        if p["checkpoints"]["failures"]:
+            lines.append(f"- 核心检查点未通过项（{len(p['checkpoints']['failures'])}）：")
+            for f in p["checkpoints"]["failures"][:10]:
+                lines.append(f"  - `{f['id']}` {f['name']}: actual=`{f['actual']}`, expected=`{f['expected']}`, status=`{f['status']}`")
+        if p["pivot_checks"]:
+            lines.append("- 透视表校验：")
+            for pc in p["pivot_checks"]:
+                lines.append(
+                    f"  - `{pc['name']}` ({pc['source_sheet']} -> {pc['target_sheet']}): "
+                    f"compute_ok={pc['compute_ok']}, {pc['rows']}×{pc['cols']}, {pc['compute_ms']}ms"
+                )
+                for df in pc["date_fields"]:
+                    lines.append(
+                        f"    - 日期筛选字段 `{df['field_name']}`: {df['item_count']} 项, 序列号泄露={df['raw_serial_leaks']}, 示例={df['sample_labels']}"
+                    )
+        if p["filter_date_checks"]:
+            ok_cnt = sum(1 for x in p["filter_date_checks"] if x["ok"])
+            lines.append(f"- 自动筛选日期列格式化：{ok_cnt}/{len(p['filter_date_checks'])} PASS")
+            for fc in p["filter_date_checks"][:6]:
+                lines.append(
+                    f"  - `{fc['sheet']}` 列 `{fc['header']}` (row {fc['sample_row']+1}): raw=`{fc['raw_value']}` -> display=`{fc['formatted_display']}`"
+                )
+        for run in r.get("office_runs", []):
+            if run.get("fallback_note"):
+                lines.append(f"- 宿主降级说明：{run['fallback_note']}")
+            if not run["diffs"]:
+                lines.append(f"- {run['host'].upper()} COM 重开比对：**完全一致（0 差异）**")
+            else:
+                lines.append(f"- {run['host'].upper()} COM 重开比对（{len(run['diffs'])} 处差异）：")
+                for d in run["diffs"][:15]:
+                    lines.append(f"  - {d}")
+        if r["hard_issues"]:
+            lines.append("- 阻断问题：")
+            for hi in r["hard_issues"]:
+                lines.append(f"  - {hi}")
+
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="CELLAN 真实工作簿端到端验收工具")
+    ap.add_argument("--acceptance-dir", default=r"D:\CELLAN-acceptance", help="只读样本目录（严禁入库）")
+    ap.add_argument("--work-dir", default=r"D:\CELLAN-build\acceptance-run", help="演练与报告输出目录（默认 D 盘）")
+    ap.add_argument(
+        "--target-dir",
+        default=os.environ.get("CARGO_TARGET_DIR", r"D:\CELLAN-build\target-acceptance"),
+        help="Cargo 编译产物目录（默认 D 盘）",
+    )
+    ap.add_argument("--only", default="", help="只跑指定文件名子串（逗号分隔）")
+    ap.add_argument(
+        "--host",
+        choices=["auto", "excel", "wps", "both", "none"],
+        default="auto",
+        help="本机 Office COM 复核宿主（默认 auto：优先 Excel，受环境策略拦截时自动降级 WPS）",
+    )
+    ap.add_argument("--skip-excel", action="store_true", help="等同于 --host none")
+    ap.add_argument("--release", action="store_true", help="使用 --release 编译验收探针（适合超大表快速重算）")
+    ap.add_argument("--refresh-pivots", action="store_true", help="将透视表刷新结果写回副本（同时测试透视重写链路）")
+    args = ap.parse_args()
+
+    host_mode = "none" if args.skip_excel else args.host
+    acc_dir = Path(args.acceptance_dir)
+    if not acc_dir.is_dir():
+        print(f"[error] 样本目录不存在：{acc_dir}", file=sys.stderr)
+        return 2
+
+    work_dir = Path(args.work_dir)
+    stage_dir = work_dir / "stage"
+    saved_dir = work_dir / "saved"
+    json_dir = work_dir / "json"
+    temp_dir = work_dir / "temp"
+    for d in (stage_dir, saved_dir, json_dir, temp_dir):
+        if d.exists():
+            shutil.rmtree(d)
+        d.mkdir(parents=True, exist_ok=True)
+
+    src_files = sorted(p for p in acc_dir.glob("*.xlsx") if not p.name.startswith("~$"))
+    if not src_files:
+        print(f"[error] 样本目录中没有 .xlsx 文件：{acc_dir}", file=sys.stderr)
+        return 2
+
+    # 以纯字节整组复制到演练区：不修改原文件、不携带 NTFS Zone.Identifier，且保留三表外链关系
+    for p in src_files:
+        (stage_dir / p.name).write_bytes(p.read_bytes())
+
+    selected = [stage_dir / p.name for p in src_files]
+    if args.only:
+        tokens = [t.strip() for t in args.only.split(",") if t.strip()]
+        selected = [p for p in selected if any(tok in p.name for tok in tokens)]
+
+    probe_exe = build_probe(Path(args.target_dir), temp_dir, args.release)
+
+    results = []
+    all_passed = True
+    for staged in selected:
+        out_xlsx = saved_dir / staged.name
+        out_json = json_dir / f"{staged.stem}.json"
+        cmd = [str(probe_exe), str(staged), str(out_xlsx), "--json", str(out_json)]
+        if args.refresh_pivots:
+            cmd.append("--refresh-pivots")
+        print(f"[probe] {staged.name} ...")
+        proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+        if proc.returncode != 0:
+            print(f"[fail] {staged.name} probe 失败：\n{proc.stderr or proc.stdout}", file=sys.stderr)
+            all_passed = False
+            continue
+        probe_data = json.loads(out_json.read_text(encoding="utf-8"))
+
+        office_host, office_runs, office_diffs = run_office_verification(host_mode, staged, out_xlsx)
+        passed, hard_issues = evaluate_workbook_verdict(probe_data, office_runs)
+        all_passed = all_passed and passed
+        results.append({
+            "file": staged.name,
+            "passed": passed,
+            "hard_issues": hard_issues,
+            "probe": probe_data,
+            "office_host": office_host,
+            "office_runs": office_runs,
+            "office_diffs": office_diffs,
+        })
+        print(
+            f"[done] {staged.name}: verdict={'PASS' if passed else 'FAIL'} "
+            f"(load={probe_data['load_ms']}ms, recalc={probe_data['recalc_ms']}ms, save={probe_data['save_ms']}ms, "
+            f"office={office_host}, diffs={len(office_diffs)})"
+        )
+
+    meta = {
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "acceptance_dir": str(acc_dir),
+        "work_dir": str(work_dir),
+        "host_mode": host_mode,
+        "refresh_pivots": args.refresh_pivots,
+    }
+    report_json = work_dir / "report.json"
+    report_md = work_dir / "report.md"
+    report_json.write_text(json.dumps({"meta": meta, "results": results}, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_markdown_report(report_md, results, meta)
+    print(f"\n[report] Markdown: {report_md}")
+    print(f"[report] JSON:     {report_json}")
+    return 0 if all_passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

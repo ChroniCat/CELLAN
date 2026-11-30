@@ -2053,7 +2053,8 @@ fn verify_saved_package_against(
     // workbook.xml 至少要有一个 <sheet> 且带 name/r:id —— 空 XML、多根、只有壳子都要拦。
     let types = &critical["[Content_Types].xml"];
     // 工作簿主部件的类型随格式不同：xlsx 是 sheet.main+xml，xlsm 是 macroEnabled.main+xml，
-    // xltx/xltm 又是 template.main+xml。统一按「/xl/workbook.xml 的 Override 以 main+xml 结尾」判断。
+    // xltx/xltm 又是 template.main+xml。按 ECMA-376 OPC §10.1.2.2：先看 `/xl/workbook.xml` 的
+    // Override，若未显式覆写则回落到 `<Default Extension="xml" ContentType="..."/>`。
     if !override_is_workbook_main(types) {
         anyhow::bail!("[Content_Types].xml 里没有工作簿主部件（/xl/workbook.xml）的类型声明");
     }
@@ -2245,6 +2246,39 @@ mod gate_tests {
             check_single_root("p", body).unwrap_or_else(|e| panic!("根内文本应通过 {body:?}: {e}"));
         }
     }
+
+    #[test]
+    fn workbook_main_content_type_accepts_default_xml_and_respects_override_precedence() {
+        use super::override_is_workbook_main;
+
+        // 标准 Override 声明
+        assert!(override_is_workbook_main(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+                <Default Extension="xml" ContentType="application/xml"/>
+                <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+            </Types>"#
+        ));
+        // 合法 OPC：由 Default Extension="xml" 声明 sheet.main+xml，未另写 Override
+        assert!(override_is_workbook_main(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+                <Default Extension="xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+                <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+            </Types>"#
+        ));
+        // 若存在显式 Override 覆盖为非 main+xml，Override 优先级高于 Default，仍应拒绝
+        assert!(!override_is_workbook_main(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+                <Default Extension="xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+                <Override PartName="/xl/workbook.xml" ContentType="application/xml"/>
+            </Types>"#
+        ));
+        // 无主部件声明则拒绝
+        assert!(!override_is_workbook_main(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+                <Default Extension="xml" ContentType="application/xml"/>
+            </Types>"#
+        ));
+    }
 }
 
 /// Borrow ordinary UTF-8 and transcode only worksheets which actually use UTF-16.
@@ -2265,31 +2299,57 @@ pub(crate) fn read_zip_text<R: std::io::Read + std::io::Seek>(
 
 fn override_is_workbook_main(xml: &str) -> bool {
     let mut reader = quick_xml::Reader::from_str(xml);
+    let mut override_ct: Option<String> = None;
+    let mut default_xml_ct: Option<String> = None;
     loop {
         match reader.read_event() {
             Ok(quick_xml::events::Event::Start(e)) | Ok(quick_xml::events::Event::Empty(e)) => {
-                if e.local_name().as_ref() == "Override" {
-                    let mut part = None;
-                    let mut ctype = None;
-                    for a in e.attributes().flatten() {
-                        match a.key.as_ref() {
-                            "PartName" => part = Some(a.value.to_string()),
-                            "ContentType" => ctype = Some(a.value.to_string()),
-                            _ => {}
+                match e.local_name().as_ref() {
+                    "Override" => {
+                        let mut part = None;
+                        let mut ctype = None;
+                        for a in e.attributes().flatten() {
+                            match a.key.as_ref() {
+                                "PartName" => part = Some(a.value.to_string()),
+                                "ContentType" => ctype = Some(a.value.to_string()),
+                                _ => {}
+                            }
+                        }
+                        if part
+                            .as_deref()
+                            .is_some_and(|p| p.eq_ignore_ascii_case("/xl/workbook.xml"))
+                        {
+                            override_ct = ctype;
                         }
                     }
-                    if part.as_deref() == Some("/xl/workbook.xml")
-                        && ctype.is_some_and(|c| c.ends_with("main+xml"))
-                    {
-                        return true;
+                    "Default" => {
+                        let mut ext = None;
+                        let mut ctype = None;
+                        for a in e.attributes().flatten() {
+                            match a.key.as_ref() {
+                                "Extension" => ext = Some(a.value.to_string()),
+                                "ContentType" => ctype = Some(a.value.to_string()),
+                                _ => {}
+                            }
+                        }
+                        if ext
+                            .as_deref()
+                            .is_some_and(|x| x.eq_ignore_ascii_case("xml"))
+                        {
+                            default_xml_ct = ctype;
+                        }
                     }
+                    _ => {}
                 }
             }
             Ok(quick_xml::events::Event::Eof) | Err(_) => break,
             Ok(_) => {}
         }
     }
-    false
+    override_ct
+        .as_deref()
+        .or(default_xml_ct.as_deref())
+        .is_some_and(|c| c.ends_with("main+xml"))
 }
 
 fn override_part_names(xml: &str) -> Vec<String> {

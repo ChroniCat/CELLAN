@@ -95,6 +95,8 @@ mod wps_regression_tests;
 #[cfg(test)]
 mod audit_fix_tests;
 #[cfg(test)]
+mod arch_guard_tests;
+#[cfg(test)]
 mod test_env;
 #[cfg(test)]
 mod perf_wave_bench;

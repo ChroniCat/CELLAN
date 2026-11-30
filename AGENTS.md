@@ -44,6 +44,16 @@
   ```
 - **测试隔离约束**：客户端测试必须使用 `crates/app/src/test_env.rs` 中的 `TestEnv` / `scratch` 隔离 `TEMP` 与 `LOCALAPPDATA`，严禁污染本机真实的 `%LOCALAPPDATA%\CELLAN`。
 
+### 防返潮架构护栏（必守）
+
+以下约束由 `crates/app/src/arch_guard_tests.rs` 自动门禁并已接入 `scripts/test-data-integrity.ps1`（每次发版自动强制执行）：
+
+1. **右侧侧边栏统一入口**：所有功能侧边栏必须使用 `ui_kit::side_panel_card`（内置防撑宽/防回弹宽度锁定与统一外框），禁止在业务模块散写 `egui::SidePanel::right(...)`。
+2. **滚动区与筛选列表统一交互**：所有 `egui::ScrollArea` 必须显式设置 `.auto_shrink(...)`（常规列表弹窗与侧栏统一 `[false, false]` 以保证全宽滚轮响应）；筛选下拉列表统一使用 `ui_kit::filter_list_box`。
+3. **面向用户的单元格展示格式**：弹窗、切片器、标签、预览、透视筛选项等展示入口统一使用 `Workbook::display_cell` 或 `sheetcore::style::format_cell_display`，禁止对可能含日期/数字格式的单元格裸调 `Value::display()`。
+4. **单一透视表架构**：透视表统一收敛在 `pivot_engine` + `pivot_parts2` + `pivot_xml` + `pivot_ui`，禁止重新引入已退场的旧 1 代/2 代结构（`pivots_pending*`、`pivot_parts.rs`、`pivot_dialog` / `pivot2_dialog` 等）。
+5. **典型 `.xlsx` 端到端验收**：大改或发版前，按 `docs/ACCEPTANCE_CHECKLIST.md` 使用 `python scripts/acceptance_e2e.py` 对本机外置样本目录（默认 `D:\CELLAN-acceptance`，**严禁将业务 `.xlsx` 提交进仓库**）跑一遍“打开 → 交互/重算/透视刷新 → 保存 → Excel 重开”验证，并过一遍 5 分钟人工 UI 冒烟清单。
+
 ---
 
 ## 2. 如何发版 / 打包更新（AI Agent 标准流程）

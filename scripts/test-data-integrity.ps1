@@ -1,7 +1,7 @@
 # This gate is also callable on its own. It does not sign or publish a build.
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
-$targetRoot = Join-Path $repo "target"
+$targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo "target" }
 $runDir = Join-Path $targetRoot ("data-integrity-" + [guid]::NewGuid().ToString("N"))
 $prior = @{}
 Push-Location $repo
@@ -74,7 +74,11 @@ try {
         "pivot_refresh_expansion_preserves_adjacent_formula_after_save",
         "pivot_refresh_updates_getpivotdata_and_downstream_through_save",
         "pivot_batch_refresh_all_large_reports_save_and_history",
-        "merge_external_invoice_uses_recalculated_amount_before_values_only_copy")
+        "merge_external_invoice_uses_recalculated_amount_before_values_only_copy",
+        "right_side_panels_must_use_ui_kit_side_panel_card",
+        "scroll_areas_must_set_auto_shrink",
+        "ui_modules_must_not_call_bare_value_display",
+        "legacy_pivot_v1_v2_must_not_reappear")
     Write-Host "[gate] All required data integrity regressions passed."
 } finally {
     foreach ($key in $prior.Keys) {
