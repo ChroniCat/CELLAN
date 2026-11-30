@@ -206,6 +206,21 @@ fn sort_cmp_fvalue(a: &FValue, b: &FValue) -> std::cmp::Ordering {
     }
 }
 
+/// Direction-aware comparison for GROUPBY/PIVOTBY sorting (`P1-8`):
+/// blank (`FValue::Empty`) always sorts LAST in both ascending and descending orders.
+fn sort_cmp_fvalue_dir(a: &FValue, b: &FValue, desc: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (FValue::Empty, FValue::Empty) => Ordering::Equal,
+        (FValue::Empty, _) => Ordering::Greater,
+        (_, FValue::Empty) => Ordering::Less,
+        _ => {
+            let ord = sort_cmp_fvalue(a, b);
+            if desc { ord.reverse() } else { ord }
+        }
+    }
+}
+
 struct Axis {
     levels: usize,
     labels: std::collections::HashMap<Key, Vec<FValue>>,
@@ -276,20 +291,21 @@ impl Axis {
         };
         leaves.sort_by(|a, b| {
             for &field in &fields {
+                let desc = field < 0;
                 let idx = field.unsigned_abs() as usize - 1;
                 let order = if idx < self.levels {
-                    cmp(a, b, idx)
+                    sort_cmp_fvalue_dir(&self.labels[a][idx], &self.labels[b][idx], desc)
                 } else {
                     let idx = idx - self.levels;
                     match (metric.get(&(a.clone(), idx)), metric.get(&(b.clone(), idx))) {
-                        (Some(va), Some(vb)) => sort_cmp_fvalue(va, vb),
+                        (Some(va), Some(vb)) => sort_cmp_fvalue_dir(va, vb, desc),
                         (Some(_), None) => std::cmp::Ordering::Less,
                         (None, Some(_)) => std::cmp::Ordering::Greater,
                         (None, None) => std::cmp::Ordering::Equal,
                     }
                 };
                 if !order.is_eq() {
-                    return if field < 0 { order.reverse() } else { order };
+                    return order;
                 }
             }
             (0..self.levels)
@@ -429,7 +445,7 @@ impl Calc<'_> {
         width: usize,
         col: usize,
         si: usize,
-    ) -> FValue {
+    ) -> Result<FValue, ErrKind> {
         let arg = |idx: &[usize]| {
             FValue::Array(std::sync::Arc::new(value::Array::new(
                 idx.len(),
@@ -439,7 +455,7 @@ impl Calc<'_> {
                     .collect(),
             )))
         };
-        match reducer {
+        let raw = match reducer {
             Reducer::Builtin(f) => {
                 let mut args = vec![Arg::Val(arg(rows))];
                 if f == "PERCENTOF" {
@@ -453,12 +469,95 @@ impl Calc<'_> {
                     args.push(arg(total));
                 }
                 if l.params.len() != args.len() {
-                    return FValue::Error(ErrKind::Value);
+                    return Ok(FValue::Error(ErrKind::Value));
                 }
                 self.apply_lambda_val(l, args, si)
             }
+        };
+        // P1-9: nested multi-cell array returned by a GROUPBY/PIVOTBY reducer -> #CALC! (unbox 1×1 only).
+        match raw {
+            FValue::Array(a) if a.rows > 1 || a.cols > 1 => Err(ErrKind::Calc),
+            FValue::Array(a) => Ok(a.data.first().cloned().unwrap_or(FValue::Empty)),
+            other => Ok(other),
         }
     }
+
+    /// 统计 GROUPBY/PIVOTBY 输入参数中的整列引用（`A:A` / `Sh2!A:A`），
+    /// 仅基于输入列自身的 `col_max_row` 返回稳定末行（排除公式自身溢出区，`P0-6`）。
+    fn grouped_whole_col_cap(
+        &mut self,
+        data_nodes: &[&Node],
+        si: usize,
+    ) -> Result<Option<u32>, ErrKind> {
+        fn visit(
+            this: &mut Calc<'_>,
+            node: &Node,
+            si: usize,
+            has_full_row: &mut bool,
+            max_r: &mut u32,
+        ) {
+            match node {
+                Node::Range(a, b)
+                    if a.book.is_none()
+                        && b.book.is_none()
+                        && a.sheet2.is_none()
+                        && b.sheet2.is_none() =>
+                {
+                    let (ar, ac) = (this.r_row(a), this.r_col(a));
+                    let (br, bc) = (this.r_row(b), this.r_col(b));
+                    let (r1, c1) = (ar.min(br).max(0), ac.min(bc).max(0));
+                    let (r2, c2) = (ar.max(br).max(0), ac.max(bc).max(0));
+                    if r1 == 0
+                        && r2 == 1_048_575
+                        && let Ok(sidx) =
+                            this.sheet_index(a.sheet.as_deref().or(b.sheet.as_deref()), si)
+                    {
+                        *has_full_row = true;
+                        for c in c1..=c2 {
+                            *max_r = (*max_r).max(this.col_max_row(sidx, c as u32));
+                        }
+                    }
+                }
+                Node::Name(_) | Node::ScopedName { .. } => {
+                    if let Some(rr) = this.resolve_range_node(node, si)
+                        && !rr.is_ext()
+                        && !rr.is_3d()
+                        && rr.r1() == 0
+                        && rr.r2() == 1_048_575
+                        && let Ok(sidx) = this.sheet_index(rr.sheet.as_deref(), si)
+                    {
+                        *has_full_row = true;
+                        for c in rr.c1().max(0)..=rr.c2().max(0) {
+                            *max_r = (*max_r).max(this.col_max_row(sidx, c as u32));
+                        }
+                    }
+                }
+                Node::Unary(_, inner) | Node::Percent(inner) | Node::Implicit(inner) => {
+                    visit(this, inner, si, has_full_row, max_r);
+                }
+                Node::Binary(_, l, r) | Node::DynRange(l, r) | Node::Intersect(l, r) => {
+                    visit(this, l, si, has_full_row, max_r);
+                    visit(this, r, si, has_full_row, max_r);
+                }
+                Node::Func(_, args) | Node::Union(args) => {
+                    for a in args {
+                        visit(this, a, si, has_full_row, max_r);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut has_full_row = false;
+        let mut max_r = 0u32;
+        for &n in data_nodes {
+            visit(self, n, si, &mut has_full_row, &mut max_r);
+        }
+        if !has_full_row {
+            return Ok(None);
+        }
+        Ok(Some(max_r))
+    }
+
     pub(super) fn grouped_formula(
         &mut self,
         nodes: &[Node],
@@ -469,9 +568,52 @@ impl Calc<'_> {
         if nodes.len() < 3 + offset || nodes.len() > if pivot { 11 } else { 8 } {
             return Err(ErrKind::Value);
         }
+        let mask_node = nodes
+            .get(if pivot { 9 } else { 6 })
+            .filter(|n| !matches!(n, Node::Empty));
+        let mut data_nodes: Vec<&Node> = Vec::with_capacity(4);
+        data_nodes.push(&nodes[0]);
+        if pivot {
+            data_nodes.push(&nodes[1]);
+        }
+        data_nodes.push(&nodes[1 + offset]);
+        if let Some(m) = mask_node {
+            data_nodes.push(m);
+        }
+        let exact_rows = self.grouped_whole_col_cap(&data_nodes, si)?;
+        let prev_exact = self.crop_exact_rows;
+        if let Some(er) = exact_rows {
+            self.crop_exact_rows = Some(er);
+        }
         let rows = self.operand_block(&nodes[0], si);
         let cols = pivot.then(|| self.operand_block(&nodes[1], si));
         let values = self.operand_block(&nodes[1 + offset], si);
+        self.crop_exact_rows = prev_exact;
+
+        // P1-7: propagate scalar error operands before dimension checks.
+        if let Arg::Val(FValue::Error(e)) = rows {
+            return Err(e);
+        }
+        if let Some(Arg::Val(FValue::Error(e))) = cols {
+            return Err(e);
+        }
+        if let Arg::Val(FValue::Error(e)) = values {
+            return Err(e);
+        }
+        if exact_rows.is_some() {
+            let mut raw_h: Option<usize> = None;
+            for &n in &data_nodes[..if pivot { 3 } else { 2 }] {
+                if let Some((h, _)) = self.node_uncropped_dims(n, si) {
+                    if let Some(prev) = raw_h {
+                        if prev != h {
+                            return Err(ErrKind::Value);
+                        }
+                    } else {
+                        raw_h = Some(h);
+                    }
+                }
+            }
+        }
         let (height, nr) = functions::range_dims(&rows);
         let nc = cols
             .as_ref()
@@ -503,10 +645,19 @@ impl Calc<'_> {
         if reducers.is_empty() {
             return Err(ErrKind::Value);
         }
-        let headers = self.grouped_integer(nodes, 3 + offset, si, -1)?;
-        if !(-1..=3).contains(&headers) {
-            return Err(ErrKind::Value);
-        }
+        // P1-9: explicit `field_headers = -1` must return #VALUE!; only omitted defaults to auto-detect (-1).
+        let headers_omitted = nodes
+            .get(3 + offset)
+            .is_none_or(|n| matches!(n, Node::Empty));
+        let headers = if headers_omitted {
+            -1
+        } else {
+            let h = self.grouped_integer(nodes, 3 + offset, si, -1)?;
+            if !(0..=3).contains(&h) {
+                return Err(ErrKind::Value);
+            }
+            h
+        };
         let input_header = matches!(headers, 1 | 3)
             || headers == -1
                 && height > 1
@@ -552,10 +703,25 @@ impl Calc<'_> {
         } else {
             vec![]
         };
-        let mask = nodes
-            .get(if pivot { 9 } else { 6 })
-            .filter(|n| !matches!(n, Node::Empty))
-            .map(|n| self.operand_block(n, si));
+        let mask = mask_node.map(|n| {
+            let prev = self.crop_exact_rows;
+            if let Some(er) = exact_rows {
+                self.crop_exact_rows = Some(er);
+            }
+            let out = self.operand_block(n, si);
+            self.crop_exact_rows = prev;
+            out
+        });
+        if let Some(Arg::Val(FValue::Error(e))) = mask {
+            return Err(e);
+        }
+        if let (Some(_), Some(mn)) = (exact_rows, mask_node)
+            && let Some((mh, _)) = self.node_uncropped_dims(mn, si)
+            && let Some((rh, _)) = self.node_uncropped_dims(&nodes[0], si)
+            && mh != rh
+        {
+            return Err(ErrKind::Value);
+        }
         if mask
             .as_ref()
             .is_some_and(|v| functions::range_dims(v) != (height, 1))
@@ -634,7 +800,7 @@ impl Calc<'_> {
                             nv,
                             val_col,
                             si,
-                        ),
+                        )?,
                     );
                 }
             }
@@ -751,7 +917,7 @@ impl Calc<'_> {
                                 nv,
                                 c,
                                 si,
-                            ));
+                            )?);
                         }
                     }
                     output.push(line);
@@ -783,7 +949,7 @@ impl Calc<'_> {
                                 nv,
                                 c,
                                 si,
-                            ));
+                            )?);
                         }
                     }
                 }

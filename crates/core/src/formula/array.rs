@@ -439,8 +439,15 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
         }),
         "FILTER" => r(|| {
             let first_arg = args.first().ok_or(ErrKind::Value)?;
+            if let Arg::Val(FValue::Error(e)) = first_arg {
+                return Err(*e);
+            }
+            let include_arg = args.get(1).ok_or(ErrKind::Value)?;
+            if let Arg::Val(FValue::Error(e)) = include_arg {
+                return Err(*e);
+            }
             let (rows, cols, data) = first_arg.grid_slice();
-            let (ir, ic, include) = args.get(1).ok_or(ErrKind::Value)?.grid_slice();
+            let (ir, ic, include) = include_arg.grid_slice();
             if rows == 0 || cols == 0 {
                 return Err(ErrKind::Value);
             }
