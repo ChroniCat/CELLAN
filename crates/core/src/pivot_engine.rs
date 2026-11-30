@@ -1810,9 +1810,9 @@ pub fn suggest_presets(
         });
     }
 
-    // 兜底：全是文本列时按首列计数
+    // 兜底：全是文本列且存在实际数据时按首个非空列计数
     if presets.is_empty()
-        && let Some(first) = profiles.first()
+        && let Some(first) = profiles.iter().find(|p| p.non_empty > 0)
     {
         let spec = PivotSpec2 {
             source,

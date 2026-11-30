@@ -1259,6 +1259,13 @@ impl PivotUndoEdit {
                     .map(|p| p.anchor)
                     .unwrap_or((0, 0));
                 (ins_idx, anchor.0, anchor.1)
+            } else if self.pivots_after.len() > self.pivots_before.len() {
+                wb.pivots
+                    .iter()
+                    .rev()
+                    .find(|p| !self.pivots_before.iter().any(|old| old.id == p.id))
+                    .map(|p| (p.target_sheet, p.anchor.0, p.anchor.1))
+                    .unwrap_or(focus)
             } else {
                 focus
             }

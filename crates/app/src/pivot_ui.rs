@@ -1,5 +1,5 @@
 //! 现代化数据透视表 UI 引擎：
-//! - 创建向导（智能推荐预设 + 自动框选 + 默认新建工作表 + 跨表支持）
+//! - 创建向导（智能推荐预设 + 无需预选自动探测数据源 + 默认当前工作表放置 + 表格拾取 + 跨表支持）
 //! - 右侧可停靠「数据透视表字段」侧边栏（字段搜索、类型徽标、悬停统计画像、真实鼠标拖拽四宫格、实时刷新）
 //! - 格内数据条（Sparkbar）、异常高亮、展开/折叠 `[+]/[-]`、格内 `▾` 筛选排序弹窗、源数据变动浮标提示
 //! - 双击任意数据/小计/总计格下钻明细生成新表
@@ -84,20 +84,39 @@ pub(crate) struct PivotDragPayload {
     pub label: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PivotWizardPickTarget {
+    Source,
+    Dest,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PivotCreateWizard {
     pub source_sheet_idx: usize,
     pub source_sheet_name: String,
     pub source_rect: (u32, u32, u32, u32),
     pub source_text: String,
+    pub has_source: bool,
     pub dest_new_sheet: bool,
+    pub dest_sheet_idx: usize,
     pub dest_cell_text: String,
+    pub dest_cell_manual: bool,
     pub profiles: Vec<FieldProfile>,
     pub presets: Vec<PivotPreset>,
     /// `None` = 空白透视表（手动拖字段）；`Some(i)` = 套用第 i 个智能推荐预设
     pub selected_preset: Option<usize>,
     pub auto_expand: bool,
     pub auto_refresh: bool,
+    pub error_msg: Option<String>,
+    pub pick_target: Option<PivotWizardPickTarget>,
+    pub pick_time: f64,
+    pub pick_saw_grid_press: bool,
+    pub pick_last_sheet: usize,
+    pub pick_last_sel: (u32, u32),
+    pub pick_last_sel_end: (u32, u32),
+    pub orig_sheet_idx: usize,
+    pub orig_sel: (u32, u32),
+    pub orig_sel_end: (u32, u32),
 }
 
 #[derive(Clone, Debug)]
@@ -277,53 +296,160 @@ impl SheetApp {
         sheetcore::model::col_label(col)
     }
 
-    /// 打开现代化「创建数据透视表」向导（含智能推荐布局、自动框选与默认新建工作表）。
+    /// 打开现代化「创建数据透视表」向导（无需预选自动识别数据源、默认放置在当前工作表、支持表格拾取与跨表）。
     pub(crate) fn open_pivot_create_wizard(&mut self, explicit_rect: Option<(u32, u32, u32, u32)>) {
         if self.edit_blocked() {
             return;
         }
-        let rect = explicit_rect.unwrap_or_else(|| {
-            let sr = self.sel_rect();
-            if sr.2 > sr.0 && sr.3 > sr.1 {
-                sr
+        let cur_sheet_idx = self.sheet_idx;
+        let sel_rect = self.sel_rect();
+        let detected = detect_pivot_source(&self.wb, cur_sheet_idx, explicit_rect, sel_rect, self.sel);
+
+        let (source_sheet_idx, source_rect, source_text, has_source, profiles, presets) =
+            if let Some((si, rect)) = detected {
+                let sh = self.wb.sheet(si);
+                let profiles = profile_source_fields(sh, &self.wb.styles, rect);
+                let presets = suggest_presets(rect, &profiles);
+                let source_text = format!(
+                    "{}:{}",
+                    cell_name(rect.0, rect.1),
+                    cell_name(rect.2, rect.3)
+                );
+                (si, rect, source_text, true, profiles, presets)
             } else {
-                sheetcore::sort_filter::current_region(
-                    self.wb.sheet(self.sheet_idx),
-                    self.sel.0,
-                    self.sel.1,
+                (
+                    cur_sheet_idx,
+                    (self.sel.0, self.sel.1, self.sel.0, self.sel.1),
+                    String::new(),
+                    false,
+                    Vec::new(),
+                    Vec::new(),
                 )
-            }
-        });
-        if rect.2 <= rect.0 || rect.3 < rect.1 {
-            self.status = "当前区域太小，请先选中包含表头和数据的表格区域".into();
-            return;
-        }
-        let sh = self.wb.sheet(self.sheet_idx);
-        let sheet_name = sh.name.clone();
-        let profiles = profile_source_fields(sh, &self.wb.styles, rect);
-        let presets = suggest_presets(rect, &profiles);
-        let source_text = format!(
-            "{}:{}",
-            cell_name(rect.0, rect.1),
-            cell_name(rect.2, rect.3)
+            };
+
+        let source_sheet_name = self.wb.sheet(source_sheet_idx).name.clone();
+        let default_preset = (has_source && !presets.is_empty()).then_some(0);
+        let (est_h, est_w) = if has_source {
+            estimate_pivot_footprint(
+                &self.wb,
+                source_sheet_idx,
+                source_rect,
+                default_preset.and_then(|i| presets.get(i)),
+            )
+        } else {
+            (4, 3)
+        };
+        let dest_anchor = pick_default_pivot_destination(
+            &self.wb,
+            cur_sheet_idx,
+            source_sheet_idx,
+            has_source.then_some(source_rect),
+            self.sel,
+            est_h,
+            est_w,
         );
-        // 现有工作表默认放到源表右侧空两列处，避免误覆写源表
-        let safe_col = rect.3.saturating_add(2);
-        let dest_cell_text = cell_name(rect.0, safe_col);
-        let default_preset = (!presets.is_empty()).then_some(0);
+        let dest_cell_text = cell_name(dest_anchor.0, dest_anchor.1);
         self.pivot_ui.create_wizard = Some(PivotCreateWizard {
-            source_sheet_idx: self.sheet_idx,
-            source_sheet_name: sheet_name,
-            source_rect: rect,
+            source_sheet_idx,
+            source_sheet_name,
+            source_rect,
             source_text,
-            dest_new_sheet: true,
+            has_source,
+            dest_new_sheet: false,
+            dest_sheet_idx: cur_sheet_idx,
             dest_cell_text,
+            dest_cell_manual: false,
             profiles,
             presets,
             selected_preset: default_preset,
             auto_expand: true,
             auto_refresh: false,
+            error_msg: None,
+            pick_target: None,
+            pick_time: 0.0,
+            pick_saw_grid_press: false,
+            pick_last_sheet: cur_sheet_idx,
+            pick_last_sel: self.sel,
+            pick_last_sel_end: self.sel_end,
+            orig_sheet_idx: cur_sheet_idx,
+            orig_sel: self.sel,
+            orig_sel_end: self.sel_end,
         });
+    }
+
+    fn sync_pivot_wizard_source(&self, wiz: &mut PivotCreateWizard, keep_blank_if_blank: bool) {
+        wiz.error_msg = None;
+        match parse_pivot_source_text(&self.wb, wiz.source_sheet_idx, &wiz.source_text) {
+            Ok((si, rect)) => {
+                let changed = !wiz.has_source || wiz.source_sheet_idx != si || wiz.source_rect != rect;
+                wiz.source_sheet_idx = si;
+                wiz.source_sheet_name = self.wb.sheet(si).name.clone();
+                wiz.source_rect = rect;
+                wiz.has_source = true;
+                if changed {
+                    let sh = self.wb.sheet(si);
+                    wiz.profiles = profile_source_fields(sh, &self.wb.styles, rect);
+                    wiz.presets = suggest_presets(rect, &wiz.profiles);
+                    wiz.selected_preset = if wiz.presets.is_empty() {
+                        None
+                    } else if keep_blank_if_blank && wiz.selected_preset.is_none() {
+                        None
+                    } else {
+                        Some(wiz.selected_preset.unwrap_or(0).min(wiz.presets.len() - 1))
+                    };
+                    self.refresh_wizard_dest_if_auto(wiz);
+                }
+            }
+            Err(_) => {
+                wiz.has_source = false;
+                wiz.profiles.clear();
+                wiz.presets.clear();
+                wiz.selected_preset = None;
+            }
+        }
+    }
+
+    fn refresh_wizard_dest_if_auto(&self, wiz: &mut PivotCreateWizard) {
+        if wiz.dest_cell_manual || wiz.dest_new_sheet {
+            return;
+        }
+        let dest_si = wiz.dest_sheet_idx.min(self.wb.sheets.len().saturating_sub(1));
+        let (est_h, est_w) = if wiz.has_source {
+            estimate_pivot_footprint(
+                &self.wb,
+                wiz.source_sheet_idx,
+                wiz.source_rect,
+                wiz.selected_preset.and_then(|i| wiz.presets.get(i)),
+            )
+        } else {
+            (4, 3)
+        };
+        let same_sheet_src =
+            (wiz.has_source && dest_si == wiz.source_sheet_idx).then_some(wiz.source_rect);
+        // 若当前默认放置格仍不冲突，保持稳定不跳动；仅在冲突或非法时重选空闲位
+        if let Ok((parsed_si, anc)) = parse_pivot_dest_cell(&self.wb, dest_si, &wiz.dest_cell_text)
+            && parsed_si == dest_si
+            && let Some(r2) = anc.0.checked_add(est_h.saturating_sub(1))
+            && let Some(c2) = anc.1.checked_add(est_w.saturating_sub(1))
+            && validate_output(&self.wb, dest_si, (anc.0, anc.1, r2, c2), same_sheet_src, None).is_ok()
+        {
+            return;
+        }
+        let pref_sel = if dest_si == wiz.orig_sheet_idx {
+            wiz.orig_sel
+        } else {
+            (0, 0)
+        };
+        let anchor = pick_default_pivot_destination(
+            &self.wb,
+            dest_si,
+            wiz.source_sheet_idx,
+            wiz.has_source.then_some(wiz.source_rect),
+            pref_sel,
+            est_h,
+            est_w,
+        );
+        wiz.dest_cell_text = cell_name(anchor.0, anchor.1);
     }
 
     /// 生成不重名的新透视表名与工作表名
@@ -350,18 +476,32 @@ impl SheetApp {
     }
 
     pub(crate) fn create_pivot_from_plan(&mut self, wiz: PivotCreateWizard, computed: Option<ComputedPivot>) {
-        let src_rect = parse_a1_range(&wiz.source_text).unwrap_or(wiz.source_rect);
-        if src_rect.2 <= src_rect.0 || src_rect.3 < src_rect.1 {
-            self.status = "透视表源区域无效，至少需要 1 行表头和 1 行数据".into();
-            return;
+        if let Err(reason) = self.try_create_pivot_from_plan(&wiz, computed) {
+            self.status = reason;
         }
-        let src_idx = wiz.source_sheet_idx.min(self.wb.sheets.len() - 1);
+    }
+
+    pub(crate) fn try_create_pivot_from_plan(
+        &mut self,
+        wiz: &PivotCreateWizard,
+        computed: Option<ComputedPivot>,
+    ) -> Result<(), String> {
+        let (src_idx, src_rect) =
+            parse_pivot_source_text(&self.wb, wiz.source_sheet_idx, &wiz.source_text)?;
         let src_sheet_name = self.wb.sheets[src_idx].name.clone();
         let src_sheet_id = self.wb.sheets[src_idx].identity;
         let src_rev = self.wb.sheets[src_idx].cell_revision();
 
+        let preset_fits_source = |preset: &PivotPreset| {
+            let in_cols = |col: u32| col >= src_rect.1 && col <= src_rect.3;
+            preset.spec.rows.iter().all(|f| in_cols(f.col))
+                && preset.spec.cols.iter().all(|f| in_cols(f.col))
+                && preset.spec.values.iter().all(|f| in_cols(f.col))
+                && preset.spec.filters.iter().all(|f| in_cols(f.col))
+        };
         let (mut spec, mut opts) = if let Some(pi) = wiz.selected_preset
             && let Some(preset) = wiz.presets.get(pi)
+            && preset_fits_source(preset)
         {
             let mut sp = preset.spec.clone();
             sp.source = src_rect;
@@ -388,17 +528,16 @@ impl SheetApp {
         let focus_before = (self.sheet_idx, self.sel.0, self.sel.1);
         let pivot_name = self.next_unique_pivot_name("数据透视表");
 
+        let dest_base_idx = wiz.dest_sheet_idx.min(self.wb.sheets.len().saturating_sub(1));
         let (target_sheet_idx, anchor, inserted_sheet_idx) = if wiz.dest_new_sheet {
-            let new_idx = src_idx + 1;
+            let new_idx = dest_base_idx + 1;
             let mut new_sh = Sheet::new(&pivot_name);
             new_sh.edited = true;
             sheetcore::sheet_ops::insert_sheet(&mut self.wb, new_idx, new_sh);
             (new_idx, (1u32, 0u32), Some(new_idx))
         } else {
-            let anc = parse_a1_range(&wiz.dest_cell_text)
-                .map(|r| (r.0, r.1))
-                .unwrap_or((src_rect.0, src_rect.3.saturating_add(2)));
-            (src_idx, anc, None)
+            let (target_si, anc) = parse_pivot_dest_cell(&self.wb, dest_base_idx, &wiz.dest_cell_text)?;
+            (target_si, anc, None)
         };
 
         let mut model = PivotTableModel::new(
@@ -414,8 +553,9 @@ impl SheetApp {
         model.last_source_rev = src_rev;
 
         // 计算并写入样式化网格
+        let resolved_src_idx = self.source_sheet_index_of(&model).unwrap_or(src_idx);
         let computed = computed.unwrap_or_else(|| {
-            let src = &self.wb.sheets[self.source_sheet_index_of(&model).unwrap_or(src_idx)];
+            let src = &self.wb.sheets[resolved_src_idx];
             sheetcore::formula::with_date_system(self.wb.date_system, || {
                 compute_table_with_styles(src, &self.wb.styles, &model)
             })
@@ -439,14 +579,17 @@ impl SheetApp {
                 && model.spec.cols.is_empty()
                 && model.spec.values.is_empty()
             {
-                (anchor.0, anchor.1, anchor.0 + 3, anchor.1 + 2)
+                (
+                    anchor.0,
+                    anchor.1,
+                    anchor.0.saturating_add(3),
+                    anchor.1.saturating_add(2),
+                )
             } else {
                 computed.meta.rect
             };
-            if let Err(reason) = validate_output(&self.wb, target_sheet_idx, est_rect, Some(src_rect), None) {
-                self.status = reason;
-                return;
-            }
+            let same_sheet_source = (target_sheet_idx == resolved_src_idx).then_some(src_rect);
+            validate_output(&self.wb, target_sheet_idx, est_rect, same_sheet_source, None)?;
             let before_cells = capture_rect_cells(&self.wb.sheets[target_sheet_idx], est_rect);
             let before_widths = capture_col_widths(&self.wb.sheets[target_sheet_idx], est_rect.1, est_rect.3);
             let out_r = if model.spec.rows.is_empty()
@@ -507,10 +650,13 @@ impl SheetApp {
             },
         );
 
-        self.sheet_idx = target_sheet_idx;
+        if self.sheet_idx != target_sheet_idx {
+            self.load_sheet_view(target_sheet_idx);
+        }
         self.sel = anchor;
         self.sel_end = anchor;
         self.extra_sel.clear();
+        self.ensure_visible();
         self.pivot_ui.active_pivot_id = Some(new_id);
         self.pivot_ui.sidebar_open = true;
         self.pivot_ui.sidebar_dismissed_id = None;
@@ -518,6 +664,7 @@ impl SheetApp {
         self.status = format!(
             "已创建数据透视表「{pivot_name}」（可在右侧拖拽字段实时调整，支持 Ctrl+Z 撤销）"
         );
+        Ok(())
     }
 
     fn write_empty_pivot_placeholder(
@@ -1515,10 +1662,175 @@ impl SheetApp {
         let Some(mut wiz) = self.pivot_ui.create_wizard.take() else {
             return;
         };
+        let pal = theme::palette();
+
+        // 拾取模式：收起为非模态悬浮条，放行工作表拖选与切换工作表标签
+        if let Some(target) = wiz.pick_target {
+            if self.grid_press.is_some() {
+                wiz.pick_saw_grid_press = true;
+            }
+            if self.sheet_idx != wiz.pick_last_sheet {
+                wiz.pick_last_sheet = self.sheet_idx;
+                wiz.pick_last_sel = self.sel;
+                wiz.pick_last_sel_end = self.sel_end;
+                wiz.pick_saw_grid_press = false;
+            }
+            let cur_sh_name = self.wb.sheet(self.sheet_idx).name.clone();
+            let preview_text = match target {
+                PivotWizardPickTarget::Source => {
+                    let sr = self.sel_rect();
+                    let preview_rect = if sr.0 == sr.2 && sr.1 == sr.3 {
+                        let reg = sheetcore::sort_filter::current_region(
+                            self.wb.sheet(self.sheet_idx),
+                            sr.0,
+                            sr.1,
+                        );
+                        if reg.2 > reg.0 { reg } else { sr }
+                    } else {
+                        normalize_source_rect(self.wb.sheet(self.sheet_idx), sr)
+                    };
+                    format!(
+                        "{}!{}:{}",
+                        cur_sh_name,
+                        cell_name(preview_rect.0, preview_rect.1),
+                        cell_name(preview_rect.2, preview_rect.3)
+                    )
+                }
+                PivotWizardPickTarget::Dest => {
+                    format!("{}!{}", cur_sh_name, cell_name(self.sel.0, self.sel.1))
+                }
+            };
+            let title = match target {
+                PivotWizardPickTarget::Source => "拾取透视表数据源",
+                PivotWizardPickTarget::Dest => "拾取透视表放置位置",
+            };
+            let mut bar_open = true;
+            let mut finish_btn = false;
+            let mut cancel_pick = false;
+            let bar_out = ui_kit::window(ctx, title, 450.0)
+                .collapsible(false)
+                .resizable(false)
+                .block_background(false)
+                .anchor(Align2::CENTER_TOP, [0.0, 96.0])
+                .open(&mut bar_open)
+                .show(ctx, |ui| {
+                    let tip = match target {
+                        PivotWizardPickTarget::Source => {
+                            "在表格中拖选数据源区域（支持切换工作表），松开鼠标自动填入"
+                        }
+                        PivotWizardPickTarget::Dest => {
+                            "在表格中点选透视表起始单元格（支持切换工作表），松开鼠标自动填入"
+                        }
+                    };
+                    ui.label(egui::RichText::new(tip).size(12.0).color(pal.text_weak));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(&preview_text)
+                                .monospace()
+                                .strong()
+                                .color(pal.accent),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui_kit::secondary_button(ui, "取消").clicked() {
+                                cancel_pick = true;
+                            }
+                            if ui_kit::primary_button(ui, "完成拾取").clicked() {
+                                finish_btn = true;
+                            }
+                        });
+                    });
+                });
+            let bar_rect = bar_out.map(|r| r.response.rect);
+            let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            if cancel_pick || !bar_open || esc {
+                wiz.pick_target = None;
+                wiz.pick_saw_grid_press = false;
+                if self.sheet_idx != wiz.orig_sheet_idx && wiz.orig_sheet_idx < self.wb.sheets.len() {
+                    self.load_sheet_view(wiz.orig_sheet_idx);
+                }
+                self.sel = wiz.orig_sel;
+                self.sel_end = wiz.orig_sel_end;
+                self.pivot_ui.create_wizard = Some(wiz);
+                return;
+            }
+            let released = ctx.input(|i| i.time) > wiz.pick_time
+                && ctx.input(|i| i.pointer.any_released());
+            let over_bar = ctx
+                .input(|i| i.pointer.latest_pos())
+                .is_some_and(|p| bar_rect.is_some_and(|r| r.contains(p)));
+            let sel_changed = self.sheet_idx == wiz.pick_last_sheet
+                && (self.sel != wiz.pick_last_sel || self.sel_end != wiz.pick_last_sel_end);
+            if finish_btn || (released && !over_bar && (wiz.pick_saw_grid_press || sel_changed)) {
+                match target {
+                    PivotWizardPickTarget::Source => {
+                        let picked_si = self.sheet_idx;
+                        let sh = self.wb.sheet(picked_si);
+                        let sr = self.sel_rect();
+                        let rect = if sr.0 == sr.2 && sr.1 == sr.3 {
+                            let reg = sheetcore::sort_filter::current_region(sh, sr.0, sr.1);
+                            if reg.2 > reg.0 { reg } else { sr }
+                        } else {
+                            normalize_source_rect(sh, sr)
+                        };
+                        wiz.source_sheet_idx = picked_si;
+                        wiz.source_sheet_name = sh.name.clone();
+                        wiz.source_text = format!(
+                            "{}:{}",
+                            cell_name(rect.0, rect.1),
+                            cell_name(rect.2, rect.3)
+                        );
+                        self.sync_pivot_wizard_source(&mut wiz, false);
+                        if self.sheet_idx != wiz.dest_sheet_idx
+                            && wiz.dest_sheet_idx < self.wb.sheets.len()
+                        {
+                            self.load_sheet_view(wiz.dest_sheet_idx);
+                        }
+                        if self.sheet_idx == wiz.orig_sheet_idx {
+                            self.sel = wiz.orig_sel;
+                            self.sel_end = wiz.orig_sel_end;
+                        }
+                        self.status = format!(
+                            "已拾取数据源 {}!{}",
+                            wiz.source_sheet_name, wiz.source_text
+                        );
+                    }
+                    PivotWizardPickTarget::Dest => {
+                        let picked_si = self.sheet_idx;
+                        let (r, c) = self.sel;
+                        wiz.dest_sheet_idx = picked_si;
+                        wiz.dest_new_sheet = false;
+                        wiz.dest_cell_text = cell_name(r, c);
+                        wiz.dest_cell_manual = true;
+                        wiz.error_msg = None;
+                        self.status = format!(
+                            "已拾取放置位置 {}!{}",
+                            self.wb.sheet(picked_si).name,
+                            wiz.dest_cell_text
+                        );
+                    }
+                }
+                wiz.pick_target = None;
+                wiz.pick_saw_grid_press = false;
+            }
+            self.pivot_ui.create_wizard = Some(wiz);
+            return;
+        }
+
         let mut open = true;
         let mut confirm = false;
         let mut cancel = false;
-        let pal = theme::palette();
+        let mut source_text_changed = false;
+        let mut source_sheet_switched: Option<usize> = None;
+        let mut preset_changed = false;
+        let mut start_pick: Option<PivotWizardPickTarget> = None;
+
+        let sheet_names: Vec<String> = self.wb.sheets.iter().map(|s| s.name.clone()).collect();
+        let dest_si_clamped = wiz.dest_sheet_idx.min(sheet_names.len().saturating_sub(1));
+        let dest_sheet_name = sheet_names
+            .get(dest_si_clamped)
+            .cloned()
+            .unwrap_or_else(|| "Sheet1".into());
 
         ui_kit::window(ctx, "创建数据透视表", 540.0)
             .collapsible(false)
@@ -1537,40 +1849,107 @@ impl SheetApp {
                     .spacing([10.0, 6.0])
                     .show(ui, |ui| {
                         ui.label("源工作表");
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "「{}」（共 {} 行 × {} 列）",
-                                wiz.source_sheet_name,
-                                wiz.source_rect.2.saturating_sub(wiz.source_rect.0),
-                                wiz.source_rect.3.saturating_sub(wiz.source_rect.1) + 1
-                            ))
-                            .color(pal.text_weak),
-                        );
+                        ui.horizontal(|ui| {
+                            let cur_src_name = sheet_names
+                                .get(wiz.source_sheet_idx)
+                                .cloned()
+                                .unwrap_or_else(|| wiz.source_sheet_name.clone());
+                            egui::ComboBox::from_id_salt("pivot_wiz_src_sheet")
+                                .selected_text(&cur_src_name)
+                                .width(136.0)
+                                .show_ui(ui, |ui| {
+                                    for (si, name) in sheet_names.iter().enumerate() {
+                                        if ui
+                                            .selectable_label(wiz.source_sheet_idx == si, name)
+                                            .clicked()
+                                            && wiz.source_sheet_idx != si
+                                        {
+                                            source_sheet_switched = Some(si);
+                                        }
+                                    }
+                                });
+                            if wiz.has_source {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "（共 {} 行 × {} 列）",
+                                        wiz.source_rect.2.saturating_sub(wiz.source_rect.0),
+                                        wiz.source_rect.3.saturating_sub(wiz.source_rect.1) + 1
+                                    ))
+                                    .color(pal.text_weak),
+                                );
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("（未检测到数据表，请输入或拾取区域）")
+                                        .size(11.5)
+                                        .color(pal.warn_fg),
+                                );
+                            }
+                        });
                         ui.end_row();
 
                         ui.label("数据区域");
                         ui.horizontal(|ui| {
-                            ui.add(
+                            let resp = ui.add(
                                 egui::TextEdit::singleline(&mut wiz.source_text)
-                                    .desired_width(170.0),
+                                    .desired_width(155.0)
+                                    .hint_text("如 A1:F20"),
                             );
+                            if resp.changed() {
+                                source_text_changed = true;
+                            }
+                            if ui
+                                .small_button("拾取")
+                                .on_hover_text("在工作表中拖选数据源区域（支持切换工作表）")
+                                .clicked()
+                            {
+                                start_pick = Some(PivotWizardPickTarget::Source);
+                            }
                             ui.checkbox(&mut wiz.auto_expand, "刷新时自动包含新增行");
                         });
                         ui.end_row();
 
                         ui.label("放置位置");
                         ui.horizontal(|ui| {
-                            ui.radio_value(&mut wiz.dest_new_sheet, true, "新工作表（推荐）");
-                            ui.radio_value(&mut wiz.dest_new_sheet, false, "现有工作表");
-                            if !wiz.dest_new_sheet {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut wiz.dest_cell_text)
-                                        .desired_width(72.0)
-                                        .hint_text("如 G1"),
-                                );
+                            let prev_new = wiz.dest_new_sheet;
+                            ui.radio_value(&mut wiz.dest_new_sheet, false, "当前工作表（推荐）");
+                            ui.radio_value(&mut wiz.dest_new_sheet, true, "新工作表");
+                            if wiz.dest_new_sheet != prev_new {
+                                wiz.error_msg = None;
+                                if !wiz.dest_new_sheet {
+                                    preset_changed = true;
+                                }
                             }
                         });
                         ui.end_row();
+
+                        if !wiz.dest_new_sheet {
+                            ui.label("起始位置");
+                            ui.horizontal(|ui| {
+                                if !wiz.dest_cell_text.contains('!') {
+                                    ui.label(
+                                        egui::RichText::new(format!("{dest_sheet_name}!"))
+                                            .color(pal.text_weak),
+                                    );
+                                }
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut wiz.dest_cell_text)
+                                        .desired_width(86.0)
+                                        .hint_text("如 G1"),
+                                );
+                                if resp.changed() {
+                                    wiz.dest_cell_manual = true;
+                                    wiz.error_msg = None;
+                                }
+                                if ui
+                                    .small_button("拾取")
+                                    .on_hover_text("在工作表中点选放置透视表的起始单元格")
+                                    .clicked()
+                                {
+                                    start_pick = Some(PivotWizardPickTarget::Dest);
+                                }
+                            });
+                            ui.end_row();
+                        }
 
                         ui.label("实时联动");
                         ui.checkbox(
@@ -1592,6 +1971,17 @@ impl SheetApp {
                     );
                 });
                 ui.add_space(6.0);
+
+                if !wiz.has_source {
+                    ui.label(
+                        egui::RichText::new(
+                            "提示：输入或点击「拾取」框选数据区域后，将自动生成推荐汇总视图。",
+                        )
+                        .size(11.5)
+                        .color(pal.text_weak),
+                    );
+                    ui.add_space(4.0);
+                }
 
                 // 推荐卡片列表 + 空白透视表卡片
                 let card_w = ui.available_width();
@@ -1649,9 +2039,12 @@ impl SheetApp {
                     }
                     if resp.clicked() {
                         wiz.selected_preset = Some(i);
+                        wiz.error_msg = None;
+                        preset_changed = true;
                     }
                     if resp.double_clicked() {
                         wiz.selected_preset = Some(i);
+                        wiz.error_msg = None;
                         confirm = true;
                     }
                     ui.add_space(4.0);
@@ -1680,10 +2073,39 @@ impl SheetApp {
                     .interact(Sense::click());
                 if resp.clicked() {
                     wiz.selected_preset = None;
+                    wiz.error_msg = None;
+                    preset_changed = true;
                 }
                 if resp.double_clicked() {
                     wiz.selected_preset = None;
+                    wiz.error_msg = None;
                     confirm = true;
+                }
+
+                if let Some(err) = &wiz.error_msg {
+                    ui.add_space(6.0);
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(
+                            pal.err_fg.r(),
+                            pal.err_fg.g(),
+                            pal.err_fg.b(),
+                            22,
+                        ))
+                        .stroke(Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(
+                                pal.err_fg.r(),
+                                pal.err_fg.g(),
+                                pal.err_fg.b(),
+                                110,
+                            ),
+                        ))
+                        .corner_radius(5.0)
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.set_width((card_w - 18.0).max(200.0));
+                            ui.label(egui::RichText::new(err).size(12.0).color(pal.err_fg));
+                        });
                 }
 
                 ui.add_space(8.0);
@@ -1701,8 +2123,62 @@ impl SheetApp {
                 });
             });
 
+        if let Some(new_si) = source_sheet_switched {
+            wiz.source_sheet_idx = new_si;
+            wiz.source_sheet_name = self.wb.sheet(new_si).name.clone();
+            let (multi, single) = find_best_data_region_on_sheet(&self.wb, new_si);
+            let picked = multi.or_else(|| {
+                single.and_then(|r| {
+                    let r2 = r.0.saturating_add(1).min(sheetcore::sync::MAX_ROWS - 1);
+                    (r2 > r.0).then_some((r.0, r.1, r2, r.3))
+                })
+            });
+            if let Some(r) = picked {
+                wiz.source_text = format!("{}:{}", cell_name(r.0, r.1), cell_name(r.2, r.3));
+                self.sync_pivot_wizard_source(&mut wiz, false);
+            } else {
+                wiz.source_text.clear();
+                wiz.has_source = false;
+                wiz.profiles.clear();
+                wiz.presets.clear();
+                wiz.selected_preset = None;
+                wiz.error_msg = None;
+                self.refresh_wizard_dest_if_auto(&mut wiz);
+            }
+        } else if source_text_changed {
+            self.sync_pivot_wizard_source(&mut wiz, true);
+        } else if preset_changed {
+            self.refresh_wizard_dest_if_auto(&mut wiz);
+        }
+
+        if let Some(target) = start_pick {
+            wiz.pick_target = Some(target);
+            wiz.pick_time = ctx.input(|i| i.time);
+            wiz.pick_saw_grid_press = false;
+            wiz.pick_last_sheet = self.sheet_idx;
+            wiz.pick_last_sel = self.sel;
+            wiz.pick_last_sel_end = self.sel_end;
+            self.status = match target {
+                PivotWizardPickTarget::Source => {
+                    "请在表格中拖选数据源区域（支持切换工作表），松开鼠标自动填入".into()
+                }
+                PivotWizardPickTarget::Dest => {
+                    "请在表格中点选放置透视表的起始单元格".into()
+                }
+            };
+            self.pivot_ui.create_wizard = Some(wiz);
+            return;
+        }
+
         if confirm {
-            self.create_pivot_from_wizard(wiz);
+            match self.try_create_pivot_from_plan(&wiz, None) {
+                Ok(()) => {}
+                Err(reason) => {
+                    self.status = reason.clone();
+                    wiz.error_msg = Some(reason);
+                    self.pivot_ui.create_wizard = Some(wiz);
+                }
+            }
         } else if !cancel && open {
             self.pivot_ui.create_wizard = Some(wiz);
         }
@@ -4684,6 +5160,476 @@ fn apply_field_drop(model: &mut PivotTableModel, payload: &PivotDragPayload, tar
     }
 }
 
+type Region = (u32, u32, u32, u32);
+
+fn rect_overlaps(a: Region, b: Region) -> bool {
+    a.0 <= b.2 && b.0 <= a.2 && a.1 <= b.3 && b.1 <= a.3
+}
+
+fn rect_contains(rect: Region, r: u32, c: u32) -> bool {
+    (rect.0..=rect.2).contains(&r) && (rect.1..=rect.3).contains(&c)
+}
+
+fn split_sheet_ref(raw: &str) -> (Option<String>, &str) {
+    let trimmed = raw.trim();
+    let mut in_quote = false;
+    let mut chars = trimmed.char_indices().peekable();
+    while let Some((byte_idx, ch)) = chars.next() {
+        match ch {
+            '\'' => {
+                if in_quote && chars.peek().is_some_and(|&(_, next)| next == '\'') {
+                    chars.next();
+                    continue;
+                }
+                in_quote = !in_quote;
+            }
+            '!' if !in_quote => {
+                let head = trimmed[..byte_idx].trim();
+                let tail = trimmed[byte_idx + 1..].trim();
+                let name = if head.len() >= 2 && head.starts_with('\'') && head.ends_with('\'') {
+                    head[1..head.len() - 1].replace("''", "'")
+                } else {
+                    head.to_string()
+                };
+                return (Some(name), tail);
+            }
+            _ => {}
+        }
+    }
+    (None, trimmed)
+}
+
+fn parse_col_letters(raw: &str) -> Option<u32> {
+    let clean = raw.trim().replace('$', "");
+    if clean.is_empty() || !clean.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut col: u32 = 0;
+    for b in clean.bytes() {
+        let v = (b.to_ascii_uppercase() - b'A') as u32 + 1;
+        col = col.checked_mul(26)?.checked_add(v)?;
+    }
+    let idx = col.checked_sub(1)?;
+    (idx < sheetcore::sync::MAX_COLS).then_some(idx)
+}
+
+fn normalize_source_rect(sh: &Sheet, rect: Region) -> Region {
+    let (mut r1, mut c1, mut r2, mut c2) = rect;
+    if r1 == 0 && r2 >= sheetcore::sync::MAX_ROWS - 1 {
+        let max_r = sh
+            .used_bounds()
+            .map(|b| b.2)
+            .unwrap_or(1)
+            .max(1)
+            .min(sheetcore::sync::MAX_ROWS - 1);
+        r2 = max_r;
+    }
+    if c1 == 0 && c2 >= sheetcore::sync::MAX_COLS - 1 {
+        let max_c = sh
+            .used_bounds()
+            .map(|b| b.3)
+            .unwrap_or(0)
+            .min(sheetcore::sync::MAX_COLS - 1);
+        c2 = max_c;
+    }
+    if r1 > r2 {
+        std::mem::swap(&mut r1, &mut r2);
+    }
+    if c1 > c2 {
+        std::mem::swap(&mut c1, &mut c2);
+    }
+    (r1, c1, r2, c2)
+}
+
+fn parse_pivot_source_text(
+    wb: &sheetcore::Workbook,
+    default_sheet_idx: usize,
+    raw: &str,
+) -> Result<(usize, Region), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请先输入或点击「拾取」选择数据源区域（例如 A1:D10）".into());
+    }
+    let (sheet_name_opt, range_part) = split_sheet_ref(trimmed);
+    let sheet_idx = if let Some(name) = sheet_name_opt {
+        wb.sheets
+            .iter()
+            .position(|s| s.name.eq_ignore_ascii_case(&name))
+            .ok_or_else(|| format!("找不到工作表「{name}」"))?
+    } else {
+        default_sheet_idx.min(wb.sheets.len().saturating_sub(1))
+    };
+    let sh = wb.sheet(sheet_idx);
+    let rect = if let Some(r) = parse_a1_range(range_part) {
+        normalize_source_rect(sh, r)
+    } else if let Some((a, b)) = range_part.split_once(':')
+        && let (Some(c1), Some(c2)) = (parse_col_letters(a), parse_col_letters(b))
+    {
+        let (lo_c, hi_c) = (c1.min(c2), c1.max(c2));
+        let (r1, r2) = if let Some((ur1, _, ur2, _)) = sh.used_bounds() {
+            (ur1, ur2.max(ur1.saturating_add(1)).min(sheetcore::sync::MAX_ROWS - 1))
+        } else {
+            (0, 1)
+        };
+        (r1, lo_c, r2, hi_c)
+    } else {
+        return Err("数据源区域格式无效，请填写如 A1:F20、A:F 或 Sheet1!A1:F20".into());
+    };
+    if rect.2 <= rect.0 || rect.3 < rect.1 {
+        return Err("数据源区域至少需要 2 行（1 行表头 + 1 行数据），例如 A1:D10".into());
+    }
+    Ok((sheet_idx, rect))
+}
+
+fn parse_pivot_dest_cell(
+    wb: &sheetcore::Workbook,
+    default_sheet_idx: usize,
+    raw: &str,
+) -> Result<(usize, (u32, u32)), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请填写放置透视表的起始单元格（例如 G1）".into());
+    }
+    let (sheet_name_opt, cell_part) = split_sheet_ref(trimmed);
+    let sheet_idx = if let Some(name) = sheet_name_opt {
+        wb.sheets
+            .iter()
+            .position(|s| s.name.eq_ignore_ascii_case(&name))
+            .ok_or_else(|| format!("找不到目标工作表「{name}」"))?
+    } else {
+        default_sheet_idx.min(wb.sheets.len().saturating_sub(1))
+    };
+    let parsed = parse_a1_range(cell_part)
+        .ok_or_else(|| "放置位置格式无效，请填写单元格地址（例如 G1 或 Sheet2!A1）".to_string())?;
+    Ok((sheet_idx, (parsed.0, parsed.1)))
+}
+
+fn existing_pivot_rects(wb: &sheetcore::Workbook, si: usize) -> Vec<Region> {
+    let sh_id = wb.sheet(si).identity;
+    wb.pivots
+        .iter()
+        .filter(|p| p.target_sheet == si)
+        .map(|p| p.rect)
+        .chain(
+            wb.external_pivots
+                .iter()
+                .filter(|p| p.sheet_id == sh_id)
+                .map(|p| p.rect),
+        )
+        .collect()
+}
+
+fn find_best_data_region_on_sheet(
+    wb: &sheetcore::Workbook,
+    si: usize,
+) -> (Option<Region>, Option<Region>) {
+    let sh = wb.sheet(si);
+    // 优先识别结构化「表格」对象
+    let mut best_table: Option<(u64, Region)> = None;
+    for t in &sh.tables {
+        let r2 = t.range.2.saturating_sub(u32::from(t.totals_row));
+        if r2 > t.range.0 && t.range.3 >= t.range.1 {
+            let rect = (t.range.0, t.range.1, r2, t.range.3);
+            let area = u64::from(rect.2 - rect.0 + 1) * u64::from(rect.3 - rect.1 + 1);
+            if best_table.is_none_or(|(best_a, _)| area > best_a) {
+                best_table = Some((area, rect));
+            }
+        }
+    }
+    if let Some((_, rect)) = best_table {
+        return (Some(rect), None);
+    }
+
+    let Some(bounds) = sh.used_bounds() else {
+        return (None, None);
+    };
+    let pivot_rects = existing_pivot_rects(wb, si);
+    let mut remaining = vec![bounds];
+    for &pr in &pivot_rects {
+        remaining = sheetcore::cf::subtract_rect(&remaining, pr);
+    }
+
+    let mut best_multi: Option<((u8, u64), Region)> = None;
+    let mut best_single: Option<(u32, Region)> = None;
+    let mut iters = 0usize;
+    while !remaining.is_empty() && iters < 32 {
+        iters += 1;
+        let rem = remaining.remove(0);
+        let Some((pos, _)) = sh.iter_rect_views(rem).next() else {
+            continue;
+        };
+        let raw_reg = sheetcore::sort_filter::current_region(sh, pos.row, pos.col);
+        remaining = sheetcore::cf::subtract_rect(&remaining, raw_reg);
+        remaining.extend(sheetcore::cf::subtract_rect(&[rem], raw_reg));
+
+        let mut clipped = vec![raw_reg];
+        for &pr in &pivot_rects {
+            if clipped.iter().any(|&c| rect_overlaps(c, pr)) {
+                clipped = sheetcore::cf::subtract_rect(&clipped, pr);
+            }
+        }
+        for cand in clipped {
+            let rows = u64::from(cand.2.saturating_sub(cand.0) + 1);
+            let cols = u64::from(cand.3.saturating_sub(cand.1) + 1);
+            if cand.2 > cand.0 {
+                let score = (u8::from(cols >= 2), rows.saturating_mul(cols));
+                if best_multi.is_none_or(|(s, _)| score > s) {
+                    best_multi = Some((score, cand));
+                }
+            } else if cand.2 == cand.0 {
+                let width = cand.3.saturating_sub(cand.1) + 1;
+                if best_single.is_none_or(|(w, _)| width > w) {
+                    best_single = Some((width, cand));
+                }
+            }
+        }
+    }
+
+    (best_multi.map(|(_, r)| r), best_single.map(|(_, r)| r))
+}
+
+fn detect_pivot_source(
+    wb: &sheetcore::Workbook,
+    cur_sheet_idx: usize,
+    explicit_rect: Option<Region>,
+    sel_rect: Region,
+    sel: (u32, u32),
+) -> Option<(usize, Region)> {
+    let cur_sh = wb.sheet(cur_sheet_idx);
+    if let Some(raw) = explicit_rect {
+        let r = normalize_source_rect(cur_sh, raw);
+        if r.2 > r.0 && r.3 >= r.1 {
+            return Some((cur_sheet_idx, r));
+        }
+    }
+
+    let pivot_rects = existing_pivot_rects(wb, cur_sheet_idx);
+    let overlaps_pivot = |r: Region| pivot_rects.iter().any(|&pr| rect_overlaps(pr, r));
+
+    // 1. 用户显式拖选了多格区域
+    if sel_rect.0 != sel_rect.2 || sel_rect.1 != sel_rect.3 {
+        let sr = normalize_source_rect(cur_sh, sel_rect);
+        if sr.2 > sr.0 && sr.3 >= sr.1 {
+            return Some((cur_sheet_idx, sr));
+        }
+        // 单行拖选（如仅选了表头行）：先尝试扩选连续表，否则补 1 行数据位
+        if sr.2 == sr.0 {
+            let reg = sheetcore::sort_filter::current_region(cur_sh, sr.0, sr.1);
+            if reg.2 > reg.0 && !overlaps_pivot(reg) {
+                return Some((cur_sheet_idx, reg));
+            }
+            if cur_sh.iter_rect_views(sr).next().is_some() {
+                let expanded = (
+                    sr.0,
+                    sr.1,
+                    sr.0.saturating_add(1).min(sheetcore::sync::MAX_ROWS - 1),
+                    sr.3,
+                );
+                if expanded.2 > expanded.0 {
+                    return Some((cur_sheet_idx, expanded));
+                }
+            }
+        }
+    }
+
+    // 2. 用户未框选（单格光标）：若光标在数据表内且不在已有透视表内，优先当前连续区域
+    if !pivot_rects.iter().any(|&pr| rect_contains(pr, sel.0, sel.1)) {
+        let reg = sheetcore::sort_filter::current_region(cur_sh, sel.0, sel.1);
+        if reg.2 > reg.0 && !overlaps_pivot(reg) {
+            return Some((cur_sheet_idx, reg));
+        }
+    }
+
+    // 3. 当前工作表内自动查找最大的数据表（支持空单元格起点、标题空行分隔、或光标在既有透视表内）
+    let (cur_multi, cur_single) = find_best_data_region_on_sheet(wb, cur_sheet_idx);
+    if let Some(r) = cur_multi {
+        return Some((cur_sheet_idx, r));
+    }
+
+    // 4. 当前工作表无多行数据（如在空白 Sheet2 中创建）：扫描其它工作表（优先前一张表）
+    let mut other_order = Vec::with_capacity(wb.sheets.len());
+    if let Some(prev) = cur_sheet_idx.checked_sub(1) {
+        other_order.push(prev);
+    }
+    for si in 0..wb.sheets.len() {
+        if si != cur_sheet_idx && !other_order.contains(&si) {
+            other_order.push(si);
+        }
+    }
+    let mut fallback_other_single: Option<(usize, Region)> = None;
+    for si in other_order {
+        let (multi, single) = find_best_data_region_on_sheet(wb, si);
+        if let Some(r) = multi {
+            return Some((si, r));
+        }
+        if fallback_other_single.is_none()
+            && let Some(r) = single
+        {
+            fallback_other_single = Some((si, r));
+        }
+    }
+
+    // 5. 若全簿只有表头单行数据，自动向下预留 1 行数据（配合自动扩展新增行，立即可建空白透视表）
+    if let Some(r) = cur_single {
+        let r2 = r.0.saturating_add(1).min(sheetcore::sync::MAX_ROWS - 1);
+        if r2 > r.0 {
+            return Some((cur_sheet_idx, (r.0, r.1, r2, r.3)));
+        }
+    }
+    if let Some((si, r)) = fallback_other_single {
+        let r2 = r.0.saturating_add(1).min(sheetcore::sync::MAX_ROWS - 1);
+        if r2 > r.0 {
+            return Some((si, (r.0, r.1, r2, r.3)));
+        }
+    }
+
+    None
+}
+
+fn estimate_pivot_footprint(
+    wb: &sheetcore::Workbook,
+    source_si: usize,
+    source_rect: Region,
+    preset: Option<&PivotPreset>,
+) -> (u32, u32) {
+    let Some(preset) = preset else {
+        return (4, 3);
+    };
+    if source_rect.2.saturating_sub(source_rect.0) > 2_000 {
+        return (24, 6);
+    }
+    let src_sh = wb.sheet(source_si);
+    let mut spec = preset.spec.clone();
+    spec.source = source_rect;
+    let mut model = PivotTableModel::new(
+        "预览".into(),
+        src_sh.name.clone(),
+        Some(src_sh.identity),
+        source_si,
+        (0, 0),
+        spec,
+    );
+    model.options = preset.options.clone();
+    model.ensure_ext_synced();
+    let computed = sheetcore::formula::with_date_system(wb.date_system, || {
+        compute_table_with_styles(src_sh, &wb.styles, &model)
+    });
+    let h = computed.meta.rect.2.saturating_sub(computed.meta.rect.0) + 1;
+    let w = computed.meta.rect.3.saturating_sub(computed.meta.rect.1) + 1;
+    (h.max(4), w.max(3))
+}
+
+fn pick_default_pivot_destination(
+    wb: &sheetcore::Workbook,
+    dest_si: usize,
+    source_si: usize,
+    source_rect: Option<Region>,
+    sel: (u32, u32),
+    est_h: u32,
+    est_w: u32,
+) -> (u32, u32) {
+    let same_sheet_source = (dest_si == source_si).then_some(source_rect).flatten();
+    let fits = |r: u32, c: u32| -> bool {
+        let Some(r2) = r.checked_add(est_h.saturating_sub(1)) else {
+            return false;
+        };
+        let Some(c2) = c.checked_add(est_w.saturating_sub(1)) else {
+            return false;
+        };
+        if r2 >= sheetcore::sync::MAX_ROWS || c2 >= sheetcore::sync::MAX_COLS {
+            return false;
+        }
+        validate_output(wb, dest_si, (r, c, r2, c2), same_sheet_source, None).is_ok()
+    };
+
+    // 1. 若用户光标本身在目标表的空白且无冲突区域（如点在空白处准备放透视表，或在空白 Sheet2 的 A1），直接放光标处
+    if fits(sel.0, sel.1) {
+        return sel;
+    }
+
+    let sh = wb.sheet(dest_si);
+    let mut max_col: u32 = same_sheet_source.map(|s| s.3).unwrap_or(0);
+    let mut max_row: u32 = same_sheet_source.map(|s| s.2).unwrap_or(0);
+    let mut has_any = same_sheet_source.is_some();
+
+    if let Some((_, _, ur2, uc2)) = sh.used_bounds() {
+        max_row = if has_any { max_row.max(ur2) } else { ur2 };
+        max_col = if has_any { max_col.max(uc2) } else { uc2 };
+        has_any = true;
+    }
+    if let Some((sr, sc)) = sh.styles.max_coords() {
+        if sc.saturating_add(est_w).saturating_add(2) < sheetcore::sync::MAX_COLS {
+            max_col = if has_any { max_col.max(sc) } else { sc };
+            has_any = true;
+        }
+        if sr.saturating_add(est_h).saturating_add(2) < sheetcore::sync::MAX_ROWS {
+            max_row = if has_any { max_row.max(sr) } else { sr };
+            has_any = true;
+        }
+    }
+    for pr in existing_pivot_rects(wb, dest_si) {
+        max_row = if has_any { max_row.max(pr.2) } else { pr.2 };
+        max_col = if has_any { max_col.max(pr.3) } else { pr.3 };
+        has_any = true;
+    }
+    for t in &sh.tables {
+        max_row = if has_any { max_row.max(t.range.2) } else { t.range.2 };
+        max_col = if has_any { max_col.max(t.range.3) } else { t.range.3 };
+        has_any = true;
+    }
+    for m in &sh.merges {
+        max_row = if has_any { max_row.max(m.2) } else { m.2 };
+        max_col = if has_any { max_col.max(m.3) } else { m.3 };
+        has_any = true;
+    }
+
+    // 2. 源表同页时，优先放到源表右侧空一列的位置，并避开既有内容/透视表/样式
+    if let Some(src) = same_sheet_source {
+        let start_col = src.3.saturating_add(2);
+        if fits(src.0, start_col) {
+            return (src.0, start_col);
+        }
+        let right_of_all = max_col.saturating_add(2);
+        if right_of_all != start_col && fits(src.0, right_of_all) {
+            return (src.0, right_of_all);
+        }
+        let step = est_w.max(3).saturating_add(1);
+        let mut c = start_col;
+        for _ in 0..16 {
+            c = c.saturating_add(step);
+            if c >= sheetcore::sync::MAX_COLS {
+                break;
+            }
+            if fits(src.0, c) {
+                return (src.0, c);
+            }
+        }
+    } else if has_any {
+        let right_of_all = max_col.saturating_add(2);
+        if fits(0, right_of_all) {
+            return (0, right_of_all);
+        }
+    }
+
+    // 3. 右侧空间受限时，尝试放到现有数据下方空一行处
+    let below_row = if has_any {
+        max_row.saturating_add(2)
+    } else {
+        0
+    };
+    let base_col = same_sheet_source.map(|s| s.1).unwrap_or(0);
+    if fits(below_row, base_col) {
+        return (below_row, base_col);
+    }
+    if base_col != 0 && fits(below_row, 0) {
+        return (below_row, 0);
+    }
+
+    same_sheet_source
+        .map(|s| (s.0, s.3.saturating_add(2).min(sheetcore::sync::MAX_COLS - 1)))
+        .unwrap_or(sel)
+}
+
 fn union_rect(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) -> (u32, u32, u32, u32) {
     (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
 }
@@ -4892,17 +5838,21 @@ mod tests {
             .create_wizard
             .take()
             .expect("InsertPivot 应打开创建数据透视表向导");
-        assert!(wiz.dest_new_sheet, "默认应放到新工作表");
+        assert!(!wiz.dest_new_sheet, "默认应在当前工作表创建");
+        assert_eq!(wiz.dest_sheet_idx, 0);
+        assert_eq!(wiz.dest_cell_text, "J1");
         assert_eq!(wiz.source_rect, (0, 0, 18, 7));
         assert!(!wiz.presets.is_empty(), "应自动生成智能推荐预设");
         assert_eq!(wiz.profiles[0].kind, FieldKind::Text);
         assert_eq!(wiz.profiles[3].kind, FieldKind::Date);
         assert_eq!(wiz.profiles[5].kind, FieldKind::Numeric);
 
-        // 确认创建
+        // 确认创建（默认落在当前工作表，不新建工作表）
         app.create_pivot_from_wizard(wiz);
-        assert_eq!(app.wb.sheets.len(), 2, "应新建透视表工作表");
+        assert_eq!(app.wb.sheets.len(), 1, "默认在当前工作表创建不应新建工作表");
         assert_eq!(app.wb.pivots.len(), 1);
+        assert_eq!(app.wb.pivots[0].target_sheet, 0);
+        assert_eq!(app.wb.pivots[0].anchor, (0, 9));
         assert_eq!(app.ribbon_tab, 103, "创建后应自动激活「透视表分析」上下文页签");
         assert!(app.pivot_ui.sidebar_open, "右侧字段面板应自动展开");
         assert!(app.active_pivot().is_some());
@@ -4924,16 +5874,18 @@ mod tests {
         assert_ne!(psh.style_of(p.rect.0, p.rect.1), 0, "表头应套用透视表主题样式");
         assert!(psh.cols.size(p.rect.1) > 70.0, "应自动调整列宽");
 
-        // 撤销创建透视表：应删除新建工作表并保留此前普通编辑的撤销历史
+        // 撤销创建透视表：应清除当前工作表中的透视表单元格并保留此前普通编辑的撤销历史
         assert!(app.apply_undo(false), "应支持撤销创建数据透视表");
-        assert_eq!(app.wb.sheets.len(), 1, "撤销后新建透视表页应被移除");
+        assert_eq!(app.wb.sheets.len(), 1);
         assert!(app.wb.pivots.is_empty(), "撤销后透视表列表应恢复为空");
+        assert_eq!(app.wb.sheet(0).value(p.rect.0, p.rect.1), Value::Empty, "撤销后透视表单元格应被清除");
         assert!(app.undo.can_undo(), "此前普通编辑的撤销历史不应被清空");
 
-        // 重做创建透视表：应完整恢复工作表和透视表模型
+        // 重做创建透视表：应完整恢复透视表模型与输出单元格
         assert!(app.apply_undo(true), "应支持重做创建数据透视表");
-        assert_eq!(app.wb.sheets.len(), 2);
+        assert_eq!(app.wb.sheets.len(), 1);
         assert_eq!(app.wb.pivots.len(), 1);
+        assert_ne!(app.wb.sheet(0).value(p.rect.0, p.rect.1), Value::Empty);
 
         // 通过设计上下文命令切换为压缩形式 + 翡翠绿主题 + 极值高亮，并验证可撤销
         app.ribbon_action("PivotLayoutCompact", &ctx);
@@ -5627,5 +6579,295 @@ mod tests {
             "页筛选单选日期时单元格应显示 2021/9/1 而非序列号 44440"
         );
         assert_eq!(app.wb.pivots[0].last_meta.matched_row_count, 1);
+    }
+
+    #[test]
+    fn pivot_wizard_defaults_to_current_sheet_and_avoids_existing_pivots() {
+        let _env = TestEnv::new("pivot-current-sheet-collision-free");
+        let ctx = egui::Context::default();
+        let mut app = new_test_app(&ctx);
+        app.seed_pivot_demo_data();
+
+        // 1) 光标在源表内，直接创建第 1 个透视表 -> 默认落在当前工作表 J1
+        app.sel = (2, 1);
+        app.sel_end = (2, 1);
+        app.ribbon_action("InsertPivot", &ctx);
+        let wiz1 = app.pivot_ui.create_wizard.take().expect("应打开向导");
+        assert!(!wiz1.dest_new_sheet);
+        assert_eq!(wiz1.dest_sheet_idx, 0);
+        assert_eq!(wiz1.dest_cell_text, "J1");
+        app.create_pivot_from_wizard(wiz1);
+        assert_eq!(app.wb.sheets.len(), 1);
+        assert_eq!(app.wb.pivots.len(), 1);
+        let first_rect = app.wb.pivots[0].rect;
+
+        // 2) 光标留在第 1 个透视表内部，未框选数据再次点击 InsertPivot -> 自动跳过透视表找到原数据表，并避开既有透视表放置第 2 个
+        app.ribbon_action("InsertPivot", &ctx);
+        let wiz2 = app.pivot_ui.create_wizard.take().expect("应再次打开向导");
+        assert!(!wiz2.dest_new_sheet);
+        assert_eq!(wiz2.source_rect, (0, 0, 18, 7));
+        let (_, anc2) = parse_pivot_dest_cell(&app.wb, 0, &wiz2.dest_cell_text).unwrap();
+        assert!(
+            anc2.1 > first_rect.3,
+            "第二个透视表默认位置应自动避开第一个透视表：{anc2:?} vs {first_rect:?}"
+        );
+        app.create_pivot_from_wizard(wiz2);
+        assert_eq!(app.wb.sheets.len(), 1);
+        assert_eq!(app.wb.pivots.len(), 2);
+        assert!(!rect_overlaps(app.wb.pivots[0].rect, app.wb.pivots[1].rect));
+
+        // 3) 显式切换为「新工作表」仍可新建工作表
+        app.open_pivot_create_wizard(None);
+        let mut wiz3 = app.pivot_ui.create_wizard.take().unwrap();
+        wiz3.dest_new_sheet = true;
+        app.create_pivot_from_wizard(wiz3);
+        assert_eq!(app.wb.sheets.len(), 2);
+        assert_eq!(app.wb.pivots.len(), 3);
+    }
+
+    #[test]
+    fn pivot_wizard_works_without_selecting_data_across_layouts_and_sheets() {
+        let env = TestEnv::new("pivot-no-selection-ux");
+        let ctx = egui::Context::default();
+
+        // 场景 A：光标停在源表外的空白单元格 K5（未框选数据）-> 自动识别数据表，且默认直接放在光标 K5
+        {
+            let mut app = new_test_app(&ctx);
+            app.seed_pivot_demo_data();
+            app.sel = (4, 10); // K5
+            app.sel_end = (4, 10);
+            app.ribbon_action("InsertPivot", &ctx);
+            let wiz = app.pivot_ui.create_wizard.take().expect("空单元格也应能打开向导");
+            assert!(wiz.has_source);
+            assert_eq!(wiz.source_rect, (0, 0, 18, 7));
+            assert!(!wiz.dest_new_sheet);
+            assert_eq!(wiz.dest_cell_text, "K5");
+            app.create_pivot_from_wizard(wiz);
+            assert_eq!(app.wb.sheets.len(), 1);
+            assert_eq!(app.wb.pivots.len(), 1);
+            assert_eq!(app.wb.pivots[0].anchor, (4, 10));
+        }
+
+        // 场景 B：首行有报表标题 + 第 2 行为空行 + 第 3 行起才是数据表，光标默认在 A1（打开文件默认态）
+        {
+            let mut app = new_test_app(&ctx);
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("2026年财务汇总".into()), formula: None });
+            sh.set(2, 0, Cell { value: Value::Text("部门".into()), formula: None });
+            sh.set(2, 1, Cell { value: Value::Text("金额".into()), formula: None });
+            sh.set(3, 0, Cell { value: Value::Text("研发".into()), formula: None });
+            sh.set(3, 1, Cell { value: Value::Number(1200.0), formula: None });
+            sh.set(4, 0, Cell { value: Value::Text("销售".into()), formula: None });
+            sh.set(4, 1, Cell { value: Value::Number(2400.0), formula: None });
+            app.sel = (0, 0);
+            app.sel_end = (0, 0);
+            app.ribbon_action("InsertPivot", &ctx);
+            let wiz = app.pivot_ui.create_wizard.take().expect("标题行光标也应打开向导");
+            assert!(wiz.has_source);
+            assert_eq!(wiz.source_rect, (2, 0, 4, 1));
+            assert!(!wiz.dest_new_sheet);
+            assert_eq!(wiz.dest_cell_text, "D3");
+            app.create_pivot_from_wizard(wiz);
+            assert_eq!(app.wb.sheets.len(), 1);
+            assert_eq!(app.wb.pivots.len(), 1);
+            assert_eq!(app.wb.pivots[0].anchor, (2, 3));
+        }
+
+        // 场景 C：当前在空白 Sheet2（B2），数据在 Sheet1 -> 未框选直接点插入，自动识别 Sheet1 数据并在当前 Sheet2 的 B2 创建
+        {
+            let mut app = new_test_app(&ctx);
+            app.seed_pivot_demo_data();
+            app.wb.sheets.push(Sheet::new("汇总页"));
+            app.sheet_idx = 1;
+            app.sel = (1, 1); // B2
+            app.sel_end = (1, 1);
+            app.ribbon_action("InsertPivot", &ctx);
+            let wiz = app.pivot_ui.create_wizard.take().expect("空白页应自动探测其他表数据源");
+            assert!(wiz.has_source);
+            assert_eq!(wiz.source_sheet_idx, 0);
+            assert_eq!(wiz.source_rect, (0, 0, 18, 7));
+            assert!(!wiz.dest_new_sheet);
+            assert_eq!(wiz.dest_sheet_idx, 1);
+            assert_eq!(wiz.dest_cell_text, "B2");
+            app.create_pivot_from_wizard(wiz);
+            assert_eq!(app.wb.sheets.len(), 2, "不应新建第 3 个工作表");
+            assert_eq!(app.wb.pivots.len(), 1);
+            assert_eq!(app.wb.pivots[0].target_sheet, 1);
+            assert_eq!(app.wb.pivots[0].anchor, (1, 1));
+            assert_eq!(app.wb.pivots[0].source_sheet, "销售明细");
+
+            let out = env.path("cross_sheet_current_pivot.xlsx");
+            sheetcore::xlsx::save(&out, &app.wb).expect("跨表透视表保存应成功");
+            let loaded = sheetcore::xlsx::load(&out).expect("跨表透视表重开应成功");
+            assert_eq!(loaded.pivots.len(), 1);
+            assert_eq!(loaded.pivots[0].target_sheet, 1);
+        }
+
+        // 场景 D：仅录入 1 行表头、尚未填数据行，光标在 A1 -> 自动预留 1 行数据并立即在当前表创建空白透视表
+        {
+            let mut app = new_test_app(&ctx);
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("科目".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("借方".into()), formula: None });
+            sh.set(0, 2, Cell { value: Value::Text("贷方".into()), formula: None });
+            app.sel = (0, 0);
+            app.sel_end = (0, 0);
+            app.ribbon_action("InsertPivot", &ctx);
+            let wiz = app.pivot_ui.create_wizard.take().expect("仅表头行也应打开向导");
+            assert!(wiz.has_source);
+            assert_eq!(wiz.source_rect, (0, 0, 1, 2));
+            assert!(wiz.auto_expand);
+            assert!(wiz.selected_preset.is_none());
+            assert_eq!(wiz.dest_cell_text, "E1");
+            app.create_pivot_from_wizard(wiz);
+            assert_eq!(app.wb.sheets.len(), 1);
+            assert_eq!(app.wb.pivots.len(), 1);
+            assert_eq!(app.wb.pivots[0].anchor, (0, 4));
+        }
+
+        // 场景 E：完全空白的工作簿，啥都没选也必须能打开向导；空数据源提交报错但不丢弃，输入区域后自动避让并成功创建
+        {
+            let mut app = new_test_app(&ctx);
+            app.sel = (0, 0);
+            app.sel_end = (0, 0);
+            app.ribbon_action("InsertPivot", &ctx);
+            let mut wiz = app.pivot_ui.create_wizard.take().expect("完全空白表也应打开向导");
+            assert!(!wiz.has_source);
+            assert!(wiz.source_text.is_empty());
+            assert!(!wiz.dest_new_sheet);
+            assert_eq!(wiz.dest_cell_text, "A1");
+            assert!(
+                app.try_create_pivot_from_plan(&wiz, None).is_err(),
+                "未填数据源时应返回清晰提示"
+            );
+
+            // 在向导中手填数据区域 A1:C5 -> 自动同步并把起始位置从 A1 移到 E1 避免重叠，随即成功创建
+            wiz.source_text = "A1:C5".into();
+            app.sync_pivot_wizard_source(&mut wiz, true);
+            assert!(wiz.has_source);
+            assert_eq!(wiz.source_rect, (0, 0, 4, 2));
+            assert_eq!(wiz.dest_cell_text, "E1");
+            app.try_create_pivot_from_plan(&wiz, None).expect("输入区域后应创建成功");
+            assert_eq!(app.wb.sheets.len(), 1);
+            assert_eq!(app.wb.pivots.len(), 1);
+            assert_eq!(app.wb.pivots[0].anchor, (0, 4));
+        }
+    }
+
+    #[test]
+    fn pivot_source_parser_supports_sheet_prefix_and_whole_columns() {
+        let _env = TestEnv::new("pivot-source-parser");
+        let ctx = egui::Context::default();
+        let mut app = new_test_app(&ctx);
+        app.seed_pivot_demo_data();
+        app.wb.sheets.push(Sheet::new("销售 明细'26"));
+        {
+            let s1 = app.wb.sheet_mut(1);
+            s1.set(0, 0, Cell { value: Value::Text("项".into()), formula: None });
+            s1.set(1, 0, Cell { value: Value::Text("A".into()), formula: None });
+            s1.set(5, 2, Cell { value: Value::Number(99.0), formula: None });
+        }
+
+        assert_eq!(
+            parse_pivot_source_text(&app.wb, 0, "A1:H19").unwrap(),
+            (0, (0, 0, 18, 7))
+        );
+        assert_eq!(
+            parse_pivot_source_text(&app.wb, 1, "销售明细!$A$1:$H$19").unwrap(),
+            (0, (0, 0, 18, 7))
+        );
+        assert_eq!(
+            parse_pivot_source_text(&app.wb, 0, "'销售 明细''26'!A:C").unwrap(),
+            (1, (0, 0, 5, 2))
+        );
+        assert_eq!(
+            parse_pivot_source_text(&app.wb, 0, "A:H").unwrap(),
+            (0, (0, 0, 18, 7))
+        );
+        // 整列选中（A1:D1048576）应归一化到已用最大行，避免写出百万空记录
+        app.sheet_idx = 0;
+        app.sel = (0, 0);
+        app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 3);
+        app.open_pivot_create_wizard(None);
+        let wiz = app.pivot_ui.create_wizard.take().unwrap();
+        assert_eq!(wiz.source_rect, (0, 0, 18, 3));
+    }
+
+    #[test]
+    fn pivot_wizard_ui_blank_sheet_and_non_modal_pick_mode() {
+        let _env = TestEnv::new("pivot-wizard-ui-pick");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = new_test_app(&ctx);
+        app.seed_pivot_demo_data();
+        app.wb.sheets.push(Sheet::new("汇总页"));
+        app.sheet_idx = 1;
+        app.sel = (2, 2);
+        app.sel_end = (2, 2);
+        app.open_pivot_create_wizard(None);
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let run_wizard = |app: &mut SheetApp, time: f64, events: Vec<egui::Event>| -> bool {
+            let mut blocking = false;
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                crate::ui_kit::reset_dialog_blocking(ctx);
+                app.draw_pivot_create_wizard(ctx);
+                blocking = crate::ui_kit::is_dialog_blocking(ctx);
+            });
+            blocking
+        };
+
+        // 常规向导模式：模态阻塞背景点击
+        assert!(run_wizard(&mut app, 1.0, vec![]), "常规向导打开时应阻塞底层网格");
+
+        // 切换到拾取模式：应放行背景点击，切工作表不提前结束，松开鼠标自动回填区域
+        {
+            let wiz = app.pivot_ui.create_wizard.as_mut().unwrap();
+            wiz.pick_target = Some(PivotWizardPickTarget::Source);
+            wiz.pick_time = 1.0;
+            wiz.pick_last_sheet = 1;
+            wiz.pick_last_sel = (2, 2);
+            wiz.pick_last_sel_end = (2, 2);
+        }
+        assert!(!run_wizard(&mut app, 1.1, vec![]), "拾取模式下应放行底层网格交互");
+
+        // 模拟用户切换到 Sheet 0（数据表）
+        app.sheet_idx = 0;
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        let _ = run_wizard(&mut app, 1.2, vec![]);
+        assert!(
+            app.pivot_ui
+                .create_wizard
+                .as_ref()
+                .unwrap()
+                .pick_target
+                .is_some(),
+            "切换工作表标签不应提前结束拾取"
+        );
+
+        // 模拟在 Sheet 0 拖选 A1:F10 并松开鼠标
+        app.grid_press = Some((0, 0));
+        app.sel = (0, 0);
+        app.sel_end = (9, 5);
+        let release = egui::Event::PointerButton {
+            pos: Pos2::new(200.0, 400.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = run_wizard(&mut app, 1.3, vec![release]);
+        let wiz = app.pivot_ui.create_wizard.as_ref().expect("拾取后向导应保持打开");
+        assert!(wiz.pick_target.is_none(), "松手后应退出拾取并回到向导");
+        assert_eq!(wiz.source_sheet_idx, 0);
+        assert_eq!(wiz.source_rect, (0, 0, 9, 5));
+        assert_eq!(wiz.source_text, "A1:F10");
+        assert_eq!(app.sheet_idx, 1, "拾取跨表数据源后应自动切回目标当前工作表");
     }
 }

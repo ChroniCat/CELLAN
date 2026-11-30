@@ -485,8 +485,11 @@ fn pivot_plan(
             source_sheet_name: sh.name.clone(),
             source_rect: rect,
             source_text: describe(rect),
+            has_source: true,
             dest_new_sheet: false,
+            dest_sheet_idx: si,
             dest_cell_text: cell_name(dest.0, dest.1),
+            dest_cell_manual: true,
             profiles: vec![],
             presets: vec![PivotPreset {
                 title: "自定义汇总".into(),
@@ -497,6 +500,16 @@ fn pivot_plan(
             selected_preset: Some(0),
             auto_expand: false,
             auto_refresh: false,
+            error_msg: None,
+            pick_target: None,
+            pick_time: 0.0,
+            pick_saw_grid_press: false,
+            pick_last_sheet: si,
+            pick_last_sel: (dest.0, dest.1),
+            pick_last_sel_end: (dest.0, dest.1),
+            orig_sheet_idx: si,
+            orig_sel: (dest.0, dest.1),
+            orig_sel_end: (dest.0, dest.1),
         };
         return Ok(ObjectPlan {
             before: format!("空白区域 {}", describe(area)),

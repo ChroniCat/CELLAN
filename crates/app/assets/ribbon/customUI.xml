@@ -558,7 +558,7 @@
           </splitButton>
           <box boxStyle="vertical">
             <button id="ChartManagerBtn" label="图表管理" imageMso="ChartList" onAction="ChartManager" sizeString="92"/>
-            <button id="InsertPivotTable" label="数据透视表" imageMso="Pivot" screentip="把选区做成数据透视表" onAction="InsertPivot" sizeString="92" keytip="V"/>
+            <button id="InsertPivotTable" label="数据透视表" imageMso="Pivot" screentip="在当前工作表创建数据透视表（无需先框选，自动识别数据区域）" onAction="InsertPivot" sizeString="92" keytip="V"/>
           </box>
         </group>
         <group id="GroupIllustrations" label="插图">
