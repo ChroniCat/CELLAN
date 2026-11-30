@@ -469,3 +469,63 @@ fn meta_undo_restores_filter_tables_and_outline() {
     assert_eq!(wb.sheets[0].tables.len(), 1);
     assert_eq!(wb.sheets[0].row_levels.get(&1), Some(&1));
 }
+
+
+#[test]
+fn native_data_table_10001_recalculates_all_scenarios_and_persists_formulas() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("whatif.xlsx");
+    std::fs::write(&path, include_bytes!("fixtures/release-192/whatif-10001.xlsx")).unwrap();
+    let mut wb = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(wb.sheets[0].value(10_002, 2), Value::Number(20_002.0));
+    wb.sheets[0].set(0, 5, cell_num(3.0));
+    wb.sheets[0].set(0, 3, cell_fml("=C10003"));
+    let deps = Deps::build(&wb);
+    recalc_dirty(&mut wb, &deps, &[(0, 0, 5), (0, 0, 3)]);
+    let verify = |wb: &Workbook| {
+        let sheet = &wb.sheets[0];
+        assert_eq!(sheet.value(0, 0), Value::Number(1.0));
+        assert_eq!(sheet.value(0, 3), Value::Number(30_003.0));
+        assert_eq!(sheet.formula_of(0, 3).unwrap().trim_start_matches('='), "C10003");
+        assert_eq!(sheet.formula_of(1, 2).unwrap().trim_start_matches('='), "A1*$F$1");
+        for i in 1..=10_001 {
+            let row = i + 1;
+            assert_eq!(sheet.value(row, 2), Value::Number(f64::from(i) * 3.0));
+            assert_eq!(sheet.formula_of(row, 2).unwrap().trim_start_matches('='), "TABLE(,A1)");
+        }
+        assert!(sheet.arrays.contains(&(CellRef::new(2, 2), (2, 2, 10_002, 2))));
+    };
+    verify(&wb);
+    sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+    verify(&sheetcore::xlsx::load(&path).unwrap());
+}
+
+
+#[test]
+fn dependent_data_tables_update_in_reverse_registration_order_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dependent-tables.xlsx");
+    let mut wb = Workbook::new_blank();
+    let sh = &mut wb.sheets[0];
+    sh.set(0, 0, cell_num(1.0));
+    sh.set(0, 1, cell_num(2.0));
+    sh.set(0, 10, cell_num(3.0));
+    sh.set(1, 2, cell_fml("=B1+F3"));
+    sh.set(2, 1, cell_num(4.0));
+    sh.set(2, 2, cell_fml("=TABLE(,B1)"));
+    sh.set(1, 5, cell_fml("=A1*K1"));
+    sh.set(2, 4, cell_num(10.0));
+    sh.set(2, 5, cell_fml("=TABLE(,A1)"));
+    for c in [2, 5] {
+        sh.arrays.push((CellRef::new(2, c), (2, c, 2, c)));
+    }
+    recalc_all(&mut wb);
+    assert_eq!(wb.sheets[0].value(2, 2), Value::Number(34.0));
+    wb.sheets[0].set(0, 10, cell_num(5.0));
+    let deps = Deps::build(&wb);
+    recalc_dirty(&mut wb, &deps, &[(0, 0, 10)]);
+    sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+    let saved = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(saved.sheets[0].value(2, 5), Value::Number(50.0));
+    assert_eq!(saved.sheets[0].value(2, 2), Value::Number(54.0));
+}

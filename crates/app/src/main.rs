@@ -3582,7 +3582,7 @@ impl SheetApp {
                         });
                         String::new()
                     };
-                    if big {
+                    if big && !wb.calc_pending {
                         // 大文件：缓存值是 Excel 上次算好的，立即解锁首屏可编辑；
                         // 直接复用 `wb` 的 O(页数) `Arc` CoW 快照构建依赖图并校验 `<v>` 缓存基线（`[跨层-2]`），
                         // 使开表后首次插删行列命中局部结构重算而非全簿重算。
@@ -3689,7 +3689,7 @@ impl SheetApp {
                     } else {
                         String::new()
                     };
-                    if big {
+                    if big && !wb.calc_pending {
                         let trust_cached =
                             diag.is_complete() && !wb.load_incomplete && wb.links.is_empty();
                         let wb_for_deps = wb.clone();
@@ -4089,7 +4089,7 @@ impl SheetApp {
                     self.tasks.open_recalc_revs = self.wb.sheets.iter().map(|s| s.cell_revision()).collect();
                     self.sheet_views.clear();
                     self.manual_calc = self.wb.calc_manual;
-                    self.wb.calc_pending = false;
+                    self.tasks.needs_full = self.wb.calc_pending;
                     self.wb_epoch += 1;
                     self.doc_uid = next_doc_uid();
                     self.deps = sheetcore::formula::deps::Deps::empty().into();
@@ -5405,7 +5405,7 @@ impl SheetApp {
                         doc.load_diag = if diag.is_complete() { None } else { Some(*diag) };
                         doc.wb = *wb;
                         doc.sheet_idx = doc.wb.sheets.iter().position(|s|!s.hidden).unwrap_or(0);
-                        doc.wb.calc_pending = false;
+                        doc.tasks.needs_full = doc.wb.calc_pending;
                         doc.tasks.open_recalc_revs =
                             doc.wb.sheets.iter().map(|s| s.cell_revision()).collect();
                         doc.title = doc
@@ -27143,27 +27143,26 @@ impl SheetApp {
             self.status = format!("图表引用无效：{e}");
             return;
         }
-        match sheetcore::xlsx::save_atomic_with_receipt(&path, &self.wb) {
-            Ok(receipt) => receipt.adopt_document(&mut self.wb, &path, true),
-            Err(e) => {
-                self.status = format!("保存失败：{e}");
-                return;
-            }
-        }
-        // 已有部件就替换，否则新建（改图表不能变成又插一个）
-        let res = if ch.part.is_empty() {
-            sheetcore::chart_write::insert_chart(&path, &name, &ch)
+        // Commit the chart and pending cell edits in one verified package replacement.
+        let mut snapshot = self.wb.clone();
+        let sheet = snapshot.sheet_mut(self.sheet_idx);
+        let inserted = ch.part.is_empty();
+        let description = format!("{}（{} 个系列）", ch.kind.label(), ch.series.len());
+        if inserted {
+            sheet.charts.push(ch);
+        } else if let Some(existing) = sheet.charts.iter_mut().find(|old| old.part == ch.part) {
+            ch.content_dirty = true;
+            *existing = ch;
         } else {
-            sheetcore::chart_write::replace_chart(&path, &ch.part, &ch)
-        };
-        match res {
-            Ok(()) => {
-                self.reload_charts();
-                self.status = if ch.part.is_empty() {
-                    format!("已插入{}（{} 个系列）", ch.kind.label(), ch.series.len())
-                } else {
-                    format!("已更新{}（{} 个系列）", ch.kind.label(), ch.series.len())
-                };
+            self.status = "图表不存在，请重新选择图表".into();
+            return;
+        }
+        sheet.charts_dirty = true;
+        match sheetcore::xlsx::save_atomic_with_receipt(&path, &snapshot) {
+            Ok(receipt) => {
+                receipt.adopt_document(&mut snapshot, &path, true);
+                self.wb = snapshot;
+                self.status = format!("已{}{description}", if inserted { "插入" } else { "更新" });
             }
             Err(e) => self.status = format!("写图表失败：{e}"),
         }

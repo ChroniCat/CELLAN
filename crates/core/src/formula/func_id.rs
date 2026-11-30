@@ -68,6 +68,7 @@ define_func_ids! {
     Columns => "COLUMNS",
     Indirect => "INDIRECT",
     Offset => "OFFSET",
+    GetPivotData => "GETPIVOTDATA",
     Address => "ADDRESS",
     Index => "INDEX",
     VLookup => "VLOOKUP",
@@ -276,7 +277,7 @@ impl FuncId {
 
     #[inline]
     pub(crate) fn is_volatile_ref(self) -> bool {
-        matches!(self, Self::Indirect | Self::Offset)
+        matches!(self, Self::Indirect | Self::Offset | Self::GetPivotData)
     }
 
     #[inline]
@@ -297,6 +298,7 @@ impl FuncId {
                 | Self::Cell
                 | Self::Info
                 | Self::Offset
+                | Self::GetPivotData
                 | Self::Indirect
                 | Self::FormulaText
                 | Self::IsFormula

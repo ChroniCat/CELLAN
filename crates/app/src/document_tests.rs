@@ -979,6 +979,35 @@ fn duplicate_insertion_keeps_existing_local_name_scopes() {
 }
 
 #[test]
+fn ctrl_s_preserves_external_changes_and_save_as_keeps_local_work() {
+    let env = crate::test_env::TestEnv::new("ctrl-s-save-conflict");
+    let original = env.path("original.xlsx");
+    let local = env.path("local.xlsx");
+    sheetcore::xlsx::save_atomic(&original, &book(1.0)).unwrap();
+    let mut app = app();
+    app.wb = sheetcore::xlsx::load(&original).unwrap();
+    let mut external = sheetcore::xlsx::load(&original).unwrap();
+    external.sheets[0].set(0, 1, Cell { value: Value::Number(22.0), formula: None });
+    external.sheets.push(sheetcore::Sheet::new("Receipts"));
+    sheetcore::xlsx::save_atomic(&original, &external).unwrap();
+    let expected = std::fs::read(&original).unwrap();
+
+    put(&mut app.wb, 11.0);
+    app.save(false);
+    wait_for_background_saves(&mut app);
+    assert!(app.wb.dirty, "conflicted local edits must remain available");
+    assert!(app.status.contains("其他进程"), "{}", app.status);
+    assert_eq!(std::fs::read(&original).unwrap(), expected);
+
+    env.sc("SC_SAVE_AS", local.to_str().unwrap());
+    app.save(true);
+    wait_for_background_saves(&mut app);
+    assert_eq!(app.wb.path.as_ref(), Some(&local), "{}", app.status);
+    assert_eq!(sheetcore::xlsx::load(&local).unwrap().sheets[0].value(0,0), Value::Number(11.0));
+    assert_eq!(std::fs::read(original).unwrap(), expected);
+}
+
+#[test]
 fn ordinary_app_save_keeps_real_file_history_and_later_edits() {
     let env = crate::test_env::TestEnv::new("sheetflow-app-save");
     let dir = env.root().to_path_buf();
@@ -4956,4 +4985,41 @@ fn excel_multiselect_export_reports_the_result_without_switching_the_active_file
     assert!(app.status.contains("已导出含 1"), "{}", app.status);
     assert!(app.wb.path.is_none() && app.wb.dirty && app.wb.sheets.len() == 1);
     assert!(sheetcore::xlsx::load(&out).unwrap().sheets.iter().any(|s| s.very_hidden));
+}
+
+
+#[test]
+fn large_invoice_recalculates_requested_caches_and_saves_every_formula() {
+    let env = crate::test_env::TestEnv::new("large-invoice-recalc");
+    let path = env.path("large.xlsx");
+    std::fs::write(&path, include_bytes!("../../core/tests/fixtures/release-192/large-cache.xlsx")).unwrap();
+    let mut app = app();
+    app.auto_share = false;
+    app.open_path(path.clone());
+    let until = Instant::now() + Duration::from_secs(90);
+    while app.tasks.open_rx.is_some() && Instant::now() < until {
+        app.poll_open();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(app.tasks.open_rx.is_none());
+    assert!(!app.tasks.recalc_pending());
+    let check = |wb: &Workbook| {
+        let sheet = &wb.sheets[0];
+        assert_eq!(sheet.formula_count(), 30_001);
+        for r in 1..=30_001 {
+            let row = r + 1;
+            assert_eq!(sheet.value(r, 2), Value::Number(360.0), "C{row}");
+            assert_eq!(sheet.formula_of(r, 2).unwrap().trim_start_matches('='),
+                format!("A{row}*B{row}"));
+        }
+    };
+    check(&app.wb);
+    app.save(false);
+    let until = Instant::now() + Duration::from_secs(90);
+    while app.has_pending_save() && Instant::now() < until {
+        app.poll_save();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!app.has_pending_save());
+    check(&sheetcore::xlsx::load(&path).unwrap());
 }

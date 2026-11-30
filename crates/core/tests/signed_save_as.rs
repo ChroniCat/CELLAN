@@ -57,6 +57,12 @@ fn a_separately_named_copy_keeps_edits_and_only_the_original_keeps_its_signature
     assert_eq!(reopened.file_sharing, wb.file_sharing);
     assert!(reopened.file_sharing.as_ref().unwrap().requires_password());
     assert!(xlsx::save_atomic(&copy, &wb).is_err());
-    receipt.apply_to(&mut wb);
+    receipt.adopt_document(&mut wb, &copy, true);
     assert!(wb.document_signature_source.is_none());
+    wb.file_sharing = None;
+    let mut changed = std::fs::read(&copy).unwrap();
+    changed.extend_from_slice(b"external version");
+    std::fs::write(&copy, &changed).unwrap();
+    assert!(xlsx::save_atomic(&copy, &wb).unwrap_err().to_string().contains("其他进程"));
+    assert_eq!(std::fs::read(&copy).unwrap(), changed);
 }

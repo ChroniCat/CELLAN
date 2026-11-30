@@ -2047,204 +2047,89 @@ pub fn break_link(wb: &mut Workbook, link_idx: usize) -> usize {
     if link_idx >= wb.links.len() {
         return 0;
     }
-    let broken_num = link_idx + 1;
-    let broken_target = wb.links[link_idx].target.clone();
-    let broken_fname = wb.links[link_idx].file_name();
-    let broken_abs = wb.links[link_idx].abs.clone();
-    let matches_broken = |tok: &str| -> bool {
-        let t = tok.trim();
-        if let Ok(i) = t.parse::<usize>() {
-            return i == broken_num;
-        }
-        let want = file_part(t);
-        broken_target.eq_ignore_ascii_case(t)
-            || (!broken_fname.is_empty()
-                && (broken_fname.eq_ignore_ascii_case(&want)
-                    || broken_fname.eq_ignore_ascii_case(t)))
-            || broken_abs
-                .as_deref()
-                .is_some_and(|a| a.eq_ignore_ascii_case(t))
-    };
-
-    let mut converted = 0usize;
-    for sheet in wb.sheets.iter_mut() {
-        let coords: Vec<crate::model::CellRef> = sheet
-            .formula_cells()
-            .map(|(c, _)| c)
-            .collect();
-        for cref in coords {
-            let Some(orig) = sheet.formula_arc_of(cref.row, cref.col).cloned() else {
+    // Read every frozen operand against the original link ordering, before changing
+    // any formula or name that another expression might reference.
+    let base = wb.clone();
+    let rewrite = |f: &str, si: usize, freeze_cell: bool| -> Option<String> {
+        let mut edits = Vec::new();
+        for token in book_tokens(f) {
+            let book = token.decoded(f);
+            if !token.bracketed && wb_has_sheet(&base, &book) {
+                continue;
+            }
+            let Some(index) = resolve_book(&base, &book) else {
                 continue;
             };
-            let bytes = orig.as_bytes();
-            if !bytes.contains(&b'[') && !bytes.contains(&b'\'') {
-                continue;
-            }
-            let mut out = String::with_capacity(orig.len());
-            let mut uses_broken = false;
-            let mut changed = false;
-            let mut i = 0usize;
-            while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    let s0 = i;
-                    i += 1;
-                    while i < bytes.len() {
-                        if bytes[i] == b'"' {
-                            if bytes.get(i + 1) == Some(&b'"') {
-                                i += 2;
-                                continue;
-                            }
-                            i += 1;
-                            break;
-                        }
-                        i += 1;
-                    }
-                    out.push_str(&orig[s0..i]);
-                    continue;
+            if index == link_idx {
+                if freeze_cell {
+                    return None;
                 }
-                if bytes[i] == b'[' {
-                    if let Some(close) = bytes[i + 1..].iter().position(|&c| c == b']') {
-                        let inner = &orig[i + 1..i + 1 + close];
-                        let starts_in_sq = i > 0 && bytes[i - 1] == b'\'';
-                        let looks_like_book = inner.bytes().all(|c| c.is_ascii_digit())
-                            || has_bang_after_bytes(&orig, i + close + 2, starts_in_sq);
-                        if looks_like_book {
-                            if matches_broken(inner) {
-                                uses_broken = true;
-                                break;
-                            }
-                            if let Ok(n) = inner.trim().parse::<usize>() {
-                                if n > broken_num {
-                                    out.push('[');
-                                    out.push_str(&(n - 1).to_string());
-                                    out.push(']');
-                                    changed = true;
-                                    i += close + 2;
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                }
-                if bytes[i] == b'\'' {
-                    let start_q = i;
-                    let mut j = i + 1;
-                    let mut qname = String::new();
-                    while j < bytes.len() {
-                        if bytes[j] == b'\'' {
-                            if bytes.get(j + 1) == Some(&b'\'') {
-                                qname.push('\'');
-                                j += 2;
-                                continue;
-                            }
-                            j += 1;
-                            break;
-                        }
-                        let ch = orig[j..].chars().next().unwrap();
-                        qname.push(ch);
-                        j += ch.len_utf8();
-                    }
-                    if bytes.get(j) == Some(&b'!') && !qname.contains('[') && matches_broken(&qname) {
-                        uses_broken = true;
-                        break;
-                    }
-                    if bytes.get(j) == Some(&b'!') && !qname.contains('[') {
-                        out.push_str(&orig[start_q..=j]);
-                        i = j + 1;
-                        continue;
-                    }
-                }
-                let ch = orig[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-            if uses_broken {
-                let value = sheet.value(cref.row, cref.col);
-                sheet.set(cref.row, cref.col, crate::Cell { value, formula: None });
-                converted += 1;
-            } else if changed {
-                sheet.set_formula_in_place(cref.row, cref.col, out.into());
+                let end = reference_end(f, token.after_bang);
+                let operand = &f[token.start..end];
+                let value = crate::formula::eval_formula(&base, si, operand);
+                edits.push((token.start..end, formula_constant(&value)));
+            } else if index > link_idx && book.parse::<usize>().is_ok() {
+                edits.push((token.book, index.to_string()));
             }
         }
-    }
-    let shift_aux_formula = |orig: &str| -> Option<String> {
-        if !orig.contains('[') {
-            return None;
+        let mut out = f.to_owned();
+        for (range, replacement) in edits.into_iter().rev() {
+            out.replace_range(range, &replacement);
         }
-        let bytes = orig.as_bytes();
-        let mut out = String::with_capacity(orig.len());
-        let mut changed = false;
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if bytes[i] == b'"' {
-                let s0 = i;
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'"' {
-                        if bytes.get(i + 1) == Some(&b'"') {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-                out.push_str(&orig[s0..i]);
-                continue;
-            }
-            if bytes[i] == b'[' {
-                if let Some(close) = bytes[i + 1..].iter().position(|&c| c == b']') {
-                    let inner = &orig[i + 1..i + 1 + close];
-                    let starts_in_sq = i > 0 && bytes[i - 1] == b'\'';
-                    let looks_like_book = inner.bytes().all(|c| c.is_ascii_digit())
-                        || has_bang_after_bytes(orig, i + close + 2, starts_in_sq);
-                    if looks_like_book {
-                        if let Ok(n) = inner.trim().parse::<usize>() {
-                            if n > broken_num {
-                                out.push('[');
-                                out.push_str(&(n - 1).to_string());
-                                out.push(']');
-                                changed = true;
-                                i += close + 2;
-                                continue;
-                            }
-                        }
-                    }
-                }
-            }
-            let ch = orig[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-        changed.then_some(out)
+        Some(out)
     };
-    for dn in &mut wb.names {
-        if let Some(next) = shift_aux_formula(&dn.2) {
-            dn.2 = next;
-            wb.names_dirty = true;
+
+    let mut converted = 0;
+    for (si, sheet) in wb.sheets.iter_mut().enumerate() {
+        let formulas: Vec<_> = sheet
+            .formula_cells()
+            .filter_map(|(pos, cell)| {
+                let f = cell.formula.as_ref()?;
+                (f.contains('[') || f.contains('!')).then(|| (pos, f.clone()))
+            })
+            .collect();
+        for (pos, f) in formulas {
+            match rewrite(&f, si, true) {
+                None => {
+                    let value = sheet.value(pos.row, pos.col);
+                    sheet.set(
+                        pos.row,
+                        pos.col,
+                        crate::Cell {
+                            value,
+                            formula: None,
+                        },
+                    );
+                    converted += 1;
+                }
+                Some(next) if next != f.as_ref() => {
+                    sheet.set_formula_in_place(pos.row, pos.col, next.into());
+                }
+                _ => {}
+            }
         }
-    }
-    for sheet in &mut wb.sheets {
         for block in &mut sheet.cf.blocks {
             for rule in &mut block.rules {
-                if let crate::cf::CfKind::Expr { formula: expr, .. } = &mut rule.kind {
-                    if let Some(next) = shift_aux_formula(expr) {
-                        *expr = next;
-                        sheet.cf_dirty = true;
-                    }
-                }
+                sheet.cf_dirty |= rule
+                    .kind
+                    .rewrite_formulas(|f| rewrite(f, si, false).unwrap());
             }
         }
         for dv in &mut sheet.dv {
-            if let Some(next) = shift_aux_formula(&dv.f1) {
-                dv.f1 = next;
-                sheet.dv_dirty = true;
+            for f in [&mut dv.f1, &mut dv.f2] {
+                let next = rewrite(f, si, false).unwrap();
+                if next != *f {
+                    *f = next;
+                    sheet.dv_dirty = true;
+                }
             }
-            if let Some(next) = shift_aux_formula(&dv.f2) {
-                dv.f2 = next;
-                sheet.dv_dirty = true;
-            }
+        }
+    }
+    for (_, scope, formula) in &mut wb.names {
+        let next = rewrite(formula, scope.unwrap_or(0), false).unwrap();
+        if next != *formula {
+            *formula = next;
+            wb.names_dirty = true;
         }
     }
     wb.links.remove(link_idx);
@@ -2256,45 +2141,144 @@ pub fn break_link(wb: &mut Workbook, link_idx: usize) -> usize {
     converted
 }
 
-fn map_books<F: Fn(&str) -> String>(f: &str, map: F) -> String {
-    let bytes = f.as_bytes();
-    if !bytes.contains(&b'[') {
-        return f.to_string();
+struct BookToken {
+    start: usize,
+    book: std::ops::Range<usize>,
+    after_bang: usize,
+    bracketed: bool,
+}
+
+impl BookToken {
+    fn decoded<'a>(&self, f: &'a str) -> std::borrow::Cow<'a, str> {
+        let name = &f[self.book.clone()];
+        if f.as_bytes()[self.start] == b'\'' && name.contains("''") {
+            name.replace("''", "'").into()
+        } else {
+            name.into()
+        }
     }
-    let mut out = String::with_capacity(f.len());
+}
+
+/// Recognize workbook qualifiers with a terminating bang. Brackets alone are
+/// also used by structured references, including numeric year column headers.
+fn book_tokens(formula: &str) -> Vec<BookToken> {
+    let bytes = formula.as_bytes();
+    let mut tokens = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        // 双引号字符串字面量里的 `[1]` 只是普通文本，不能被重写。
-        if bytes[i] == b'"' {
-            let s0 = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    if bytes.get(i + 1) == Some(&b'"') {
-                        i += 2;
-                        continue;
+        let start = i;
+        match bytes[i] {
+            b'"' => i = crate::refs::quoted_end(bytes, i, b'"'),
+            b'\'' => {
+                let end = crate::refs::quoted_end(bytes, i, b'\'');
+                if let Some(after_bang) =
+                    crate::refs::consume_quoted_ext_qualifier(bytes, formula, i)
+                {
+                    if let Some(open) = formula[i..end].find('[')
+                        && let Some(close) = formula[i + open + 1..end].find(']')
+                    {
+                        let at = i + open + 1;
+                        tokens.push(BookToken {
+                            start,
+                            book: at..at + close,
+                            after_bang,
+                            bracketed: true,
+                        });
                     }
-                    i += 1;
-                    break;
+                    i = after_bang;
+                } else if bytes.get(end) == Some(&b'!') {
+                    tokens.push(BookToken {
+                        start,
+                        book: i + 1..end - 1,
+                        after_bang: end + 1,
+                        bracketed: false,
+                    });
+                    i = end + 1;
+                } else {
+                    i = end;
                 }
-                i += 1;
             }
-            out.push_str(&f[s0..i]);
-            continue;
-        }
-        if bytes[i] == b'[' {
-            if let Some(close) = bytes[i + 1..].iter().position(|&c| c == b']') {
-                let inner = &f[i + 1..i + 1 + close];
-                out.push('[');
-                out.push_str(&map(inner));
-                out.push(']');
-                i += close + 2;
-                continue;
+            b'[' => {
+                if let Some(after_bang) = crate::refs::consume_ext_qualifier(bytes, i)
+                    && let Some(close) = formula[i + 1..after_bang].find(']')
+                {
+                    tokens.push(BookToken {
+                        start,
+                        book: i + 1..i + 1 + close,
+                        after_bang,
+                        bracketed: true,
+                    });
+                    i = after_bang;
+                } else {
+                    // Skip a complete (possibly nested) structured selector.
+                    let mut depth = 1usize;
+                    i += 1;
+                    while i < bytes.len() && depth != 0 {
+                        match bytes[i] {
+                            b'\'' if i + 1 < bytes.len() => i += 1,
+                            b'[' => depth += 1,
+                            b']' => depth -= 1,
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                }
             }
+            _ => i += 1,
         }
-        let ch = f[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+    }
+    tokens
+}
+
+fn wb_has_sheet(wb: &Workbook, name: &str) -> bool {
+    wb.sheets
+        .iter()
+        .any(|s| s.name.eq_ignore_ascii_case(name))
+}
+
+fn reference_end(f: &str, start: usize) -> usize {
+    let chars = f[start..].char_indices();
+    for (i, ch) in chars {
+        if !(ch.is_alphanumeric()
+            || matches!(ch, '$' | '_' | '.' | ':' | '\\' | '#')
+            || !ch.is_ascii() && !ch.is_whitespace())
+        {
+            return start + i;
+        }
+    }
+    f.len()
+}
+
+fn formula_constant(value: &crate::formula::FValue) -> String {
+    use crate::formula::FValue;
+    match value {
+        FValue::Empty => "0".into(),
+        FValue::Number(n) => n.to_string(),
+        FValue::Text(s) => format!("\"{}\"", s.replace('"', "\"\"")),
+        FValue::Bool(v) => if *v { "TRUE" } else { "FALSE" }.into(),
+        FValue::Error(e) => e.text().into(),
+        FValue::Array(a) if a.rows > 0 && a.cols > 0 => format!(
+            "{{{}}}",
+            a.data
+                .chunks(a.cols)
+                .map(|row| row
+                    .iter()
+                    .map(formula_constant)
+                    .collect::<Vec<_>>()
+                    .join(","))
+                .collect::<Vec<_>>()
+                .join(";")
+        ),
+        _ => "#REF!".into(),
+    }
+}
+
+fn map_books<F: Fn(&str) -> String>(f: &str, map: F) -> String {
+    let mut out = f.to_owned();
+    for token in book_tokens(f).into_iter().rev().filter(|t| t.bracketed) {
+        let replacement = map(&token.decoded(f));
+        let replacement = if f.as_bytes()[token.start] == b'\'' { replacement.replace('\'', "''") } else { replacement };
+        out.replace_range(token.book, &replacement);
     }
     out
 }
@@ -2335,96 +2319,14 @@ pub fn is_external_formula(f: &str) -> bool {
 
 /// 公式里引用了哪些外部工作簿（用于"用户手输公式后自动建链接"）
 pub fn books_in_formula(f: &str) -> Vec<String> {
-    let bytes = f.as_bytes();
-    if !bytes.contains(&b'[') {
-        return Vec::new();
-    }
-    let mut out: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    if bytes.get(i + 1) == Some(&b'"') {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i] == b'[' {
-            if let Some(close) = bytes[i + 1..].iter().position(|&c| c == b']') {
-                let inner = &f[i + 1..i + 1 + close];
-                let after_idx = i + close + 2;
-                let starts_in_sq = i > 0 && bytes[i - 1] == b'\'';
-                if !inner.is_empty()
-                    && after_idx < bytes.len()
-                    && (inner.bytes().all(|c| c.is_ascii_digit())
-                        || has_bang_after_bytes(f, after_idx, starts_in_sq))
-                {
-                    if !out.iter().any(|x| x.eq_ignore_ascii_case(inner)) {
-                        out.push(inner.to_string());
-                    }
-                }
-                i = after_idx;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    out
-}
-
-fn has_bang_after_bytes(s: &str, from: usize, starts_in_sq: bool) -> bool {
-    let bytes = s.as_bytes();
-    let mut i = from;
-    let mut in_sq = starts_in_sq;
-    let mut scanned = 0usize;
-    while i < bytes.len() && scanned < 160 {
-        scanned += 1;
-        let b = bytes[i];
-        if in_sq {
-            if b == b'\'' {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    i += 2;
-                    continue;
-                }
-                in_sq = false;
-            }
-            let step = if b < 0x80 {
-                1
-            } else {
-                s[i..].chars().next().map_or(1, char::len_utf8)
-            };
-            i += step;
-            continue;
-        }
-        match b {
-            b'!' => return true,
-            b'\'' => {
-                in_sq = true;
-                i += 1;
-            }
-            b'[' | b']' | b',' | b'(' | b')' | b'+' | b'-' | b'*' | b'/' | b'&' | b'=' => {
-                return false;
-            }
-            c if c < 0x80 && c.is_ascii_whitespace() => return false,
-            c if c >= 0x80 => {
-                let ch = s[i..].chars().next().unwrap();
-                if ch.is_whitespace() {
-                    return false;
-                }
-                i += ch.len_utf8();
-            }
-            _ => i += 1,
+    let mut books: Vec<String> = Vec::new();
+    for token in book_tokens(f).into_iter().filter(|t| t.bracketed) {
+        let name = token.decoded(f);
+        if !books.iter().any(|old| old.eq_ignore_ascii_case(&name)) {
+            books.push(name.into_owned());
         }
     }
-    false
+    books
 }
 
 #[cfg(test)]

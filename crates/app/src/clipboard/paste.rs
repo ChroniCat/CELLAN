@@ -594,9 +594,7 @@ impl SheetApp {
             }
         };
         let cut_rich = cut_move.as_ref().map_or_else(Vec::new,|m|m.rich_changes(&self.wb,si,values_only));
-        let room_original = self.room_paste_original(
-            carry_cf || !cut_rich.is_empty() || !move_refs.is_empty() || cut_move.as_ref().is_some_and(|cut| cut.filtered()),
-        );
+        let room_original = self.room_paste_original(cut_src.is_some() || carry_cf);
         let merge_changes = if let Some(edit) = &merge_edit {
             let Some(changes) = edit.apply(&mut self.wb.sheets, true) else {
                 self.status = "粘贴区域中的合并单元格相互冲突".into();
@@ -696,7 +694,7 @@ impl SheetApp {
             })
         } else { None };
         if let Some(original) = room_original {
-            self.submit_room_paste_with_badge(original, cut_src.is_some(), false, badge);
+            self.submit_room_paste_to_cells(original, cut_src.is_some(), false, badge, target_keys);
             return;
         }
         let label = if cut_src.is_some() { "剪切粘贴" } else if values_only { "粘贴数值" } else { "粘贴" };

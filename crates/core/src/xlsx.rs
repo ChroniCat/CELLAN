@@ -669,6 +669,7 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
         decrypted: None,
         encryption: None,
         source_encryption: None,
+        package_revision: Default::default(),
         xlsb_source: None,
         biff8_source: None,
         document_signature_source: None,
@@ -773,6 +774,7 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
         }
     }
     let states = crate::patch::sheet_visibility_xml(&workbook_xml);
+    let recalc_on_load = requires_open_recalc(&workbook_xml);
     drop(workbook_xml);
     let mut clean_fast_meta_outer: std::collections::HashMap<
         String,
@@ -1284,6 +1286,12 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
             }
         }
     }
+    if let Some(bytes) = archive_bytes.as_ref()
+        && shared_zip.as_ref().is_some_and(|zip| zip.index_for_name("xl/workbook.xml").is_some())
+    {
+        wb.package_revision.set(Some(retain_package(path, bytes.as_slice())?));
+    }
+    mark_uncalculated_import(&mut wb, recalc_on_load);
     drop(shared_zip);
     drop(archive_bytes);
     if let Some(stamp) = package_stamp {
@@ -1307,6 +1315,33 @@ fn clip_intervals(a: &[(u32, u32)], lo: u32, hi: u32) -> Vec<(u32, u32)> {
         out.push((s.max(lo), e.min(hi)));
     }
     out
+}
+
+/// Cached numbers can be placeholders even when every formula has a <v> element.
+fn requires_open_recalc(workbook_xml: &str) -> bool {
+    roxmltree::Document::parse(workbook_xml).ok().is_some_and(|doc| {
+        let root = doc.root_element();
+        root.children().find(|n| n.is_element() && n.tag_name().name() == "calcPr"
+            && n.tag_name().namespace() == root.tag_name().namespace())
+            .is_some_and(|p| {
+                ["fullCalcOnLoad", "forceFullCalc"].iter()
+                    .any(|attr| matches!(p.attribute(*attr), Some("1" | "true")))
+                    || matches!(p.attribute("calcCompleted"), Some("0" | "false"))
+                    || p.attribute("calcId") == Some("0")
+            })
+    })
+}
+
+fn mark_uncalculated_import(wb: &mut Workbook, full: bool) {
+    if wb.calc_manual || !wb.sheets.iter().any(Sheet::has_formulas) {
+        return;
+    }
+    if full || wb.sheets.iter().any(|s| s.formula_cells().any(|(_, c)| c.value.is_empty())) {
+        // A dependent formula on another sheet may also carry an obsolete value.
+        wb.calc_pending_sheets.extend(wb.sheets.iter().enumerate()
+            .filter(|(_, s)| s.has_formulas()).map(|(si, _)| si));
+        wb.calc_pending = true;
+    }
 }
 
 fn subtract_intervals(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
@@ -1435,6 +1470,7 @@ pub struct SaveReceipt {
     pub used_cell_delta: bool,
     sheets: std::collections::HashMap<u64, SavedSheet>,
     source_encryption: Option<crate::crypto::EncryptionSettings>,
+    package_revision: Option<crate::model::PackageSource>,
     xlsb_source: Option<[u8;32]>,
     biff8_source: Option<[u8;32]>,
     document_signature_source: Option<[u8;32]>,
@@ -1491,6 +1527,7 @@ impl SaveReceipt {
     }
 
     pub(crate) fn set_document_signature_source(&mut self, digest: [u8;32]) {
+        self.package_revision = None;
         self.document_signature_source = Some(digest);
         if self.xlsb_source.is_some() { self.xlsb_source = Some(digest); }
         if self.biff8_source.is_some() { self.biff8_source = Some(digest); }
@@ -1501,6 +1538,7 @@ impl SaveReceipt {
 
     pub fn apply_to(&self, wb: &mut Workbook) {
         wb.source_encryption.clone_from(&self.source_encryption);
+        wb.package_revision.set(self.package_revision.clone());
         wb.xlsb_source=self.xlsb_source;
         wb.biff8_source=self.biff8_source;
         wb.document_signature_source=self.document_signature_source;
@@ -1765,6 +1803,7 @@ fn package_receipt(path: &Path, wb: &Workbook, write: CellWrite) -> Result<SaveR
         used_cell_delta: write.used_delta,
         sheets,
         source_encryption: wb.encryption.clone(),
+        package_revision:None,
         xlsb_source:None,
         biff8_source:None,
         document_signature_source:None,
@@ -2539,7 +2578,11 @@ fn staging_workbook_dir(target_dir: &Path) -> Result<StagingDir> {
 
 /// Build the receipt from the staged OOXML before committing the replacement.
 pub fn save_atomic_with_receipt(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
-    save_atomic_model(path, &mut Cow::Borrowed(wb))
+    let receipt = save_atomic_model(path, &mut Cow::Borrowed(wb))?;
+    if wb.path.as_deref().is_none_or(|source| same_file(source, path)) {
+        wb.package_revision.advance(receipt.package_revision.clone());
+    }
+    Ok(receipt)
 }
 
 /// Save a background worker's private copy and return its calculated cells.
@@ -2564,7 +2607,7 @@ fn save_unsigned_copy(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
         .suffix(&format!(".{extension}"))
         .tempfile_in(parent)?
         .into_temp_path();
-    let receipt = crate::document_sign::with_unsigned_snapshot(wb, |copy| {
+    let mut receipt = crate::document_sign::with_unsigned_snapshot(wb, |copy| {
         let source = copy.path.clone().context("缺少独立保存基准")?;
         // The offline binary patcher requires its original path and digest.
         // This source is the unsigned working copy in a private directory.
@@ -2579,6 +2622,9 @@ fn save_unsigned_copy(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
             save_atomic_model(&pending, &mut model)
         }
     })?;
+    if let Some(source) = receipt.package_revision.as_mut() {
+        source.path = path.to_owned();
+    }
     pending.persist_noclobber(path).context("目标已存在或无法写入，未替换原文件")?;
     Ok(receipt)
 }
@@ -2589,6 +2635,11 @@ fn save_atomic_model(path: &Path, wb: &mut Cow<'_, Workbook>) -> Result<SaveRece
         return save_unsigned_copy(path, wb);
     }
     refuse_overwrite_of_source(wb, path)?;
+    let original_ooxml = wb.package_revision.snapshot(Some(path));
+    if let Some(expected) = original_ooxml.as_ref().map(|source| source.digest) {
+        anyhow::ensure!(binary::native::digest(path).ok() == Some(expected),
+            "原文件已被其他进程修改或移走，请重新打开或另存副本");
+    }
     if std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
         anyhow::bail!("替换 {} 失败：目标文件为只读属性，原文件未被修改", path.display());
     }
@@ -2617,7 +2668,7 @@ fn save_atomic_model(path: &Path, wb: &mut Cow<'_, Workbook>) -> Result<SaveRece
     let mut pending_decrypted_cache: Option<(String, Vec<u8>, Option<(u64, [u8; 32])>)> = None;
     let provider = office::uses_provider(wb,path);
     let patch_biff = biff8::is_original(wb, path);
-    let receipt = if patch_biff {
+    let mut receipt = if patch_biff {
         let digest = biff8::stage(path, &staged, wb)?;
         SaveReceipt { biff8_source: Some(digest), ..Default::default() }
     } else if provider {
@@ -2678,6 +2729,10 @@ fn save_atomic_model(path: &Path, wb: &mut Cow<'_, Workbook>) -> Result<SaveRece
     if let Some(start) = profile {
         eprintln!("  [save] including validation {:.3}s", start.elapsed().as_secs_f64());
     }
+    let ooxml = !is_xls && !is_xlsb && !patch_biff && !provider;
+    if ooxml {
+        receipt.package_revision = Some(retain_package(path, std::fs::File::open(&staged)?)?);
+    }
     static NEXT_SAVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let sequence = NEXT_SAVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!(".~{name}.saving-{}-{sequence}", std::process::id()));
@@ -2716,7 +2771,9 @@ fn save_atomic_model(path: &Path, wb: &mut Cow<'_, Workbook>) -> Result<SaveRece
     #[cfg(windows)]
     set_win_file_attrs(&tmp, orig_attrs & !0x01); // rename 前恢复目标文件原有可见属性（去掉只读位）
 
-    let guarded_digest = if patch_biff {
+    let guarded_digest = if ooxml {
+        original_ooxml.as_ref().map(|source| source.digest)
+    } else if patch_biff {
         wb.biff8_source
     } else if is_xlsb && !provider {
         wb.xlsb_source
@@ -2729,7 +2786,8 @@ fn save_atomic_model(path: &Path, wb: &mut Cow<'_, Workbook>) -> Result<SaveRece
         if let Some(expected) = guarded_digest {
             #[cfg(windows)]
             {
-                let saved = receipt.biff8_source.or(receipt.xlsb_source)
+                let saved = receipt.package_revision.as_ref().map(|source| source.digest)
+                    .or(receipt.biff8_source).or(receipt.xlsb_source)
                     .or_else(|| receipt.office_source.as_ref().map(|s| s.original_digest))
                     .ok_or_else(|| std::io::Error::other("缺少已校验的原生文件摘要"))?;
                 return crate::document_sign::replace_verified(path, &tmp, expected, saved)
@@ -2790,6 +2848,15 @@ fn save_atomic_model(path: &Path, wb: &mut Cow<'_, Workbook>) -> Result<SaveRece
             }
             if last_err.kind() == std::io::ErrorKind::Other && last_err.to_string().is_empty() {
                 Ok(())
+            } else if let (Some(source), Some(saved)) = (&original_ooxml, &receipt.package_revision)
+                && !target_readonly
+                && (last_err.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(last_err.raw_os_error(), Some(5 | 32 | 33)))
+            {
+                #[cfg(windows)]
+                { replace_locked_ooxml(path, &tmp, source, saved.digest) }
+                #[cfg(not(windows))]
+                { let _ = (source, saved); Err(last_err) }
             } else if guarded_digest.is_none() && !target_readonly
                 && path.exists()
                 && (last_err.kind() == std::io::ErrorKind::PermissionDenied
@@ -2908,6 +2975,45 @@ enum OriginalState {
     Damaged(Option<std::path::PathBuf>),
 }
 
+/// Some shared drives permit writes but deny rename. Hold one write handle
+/// excluding every competing writer and rename across the comparison, write,
+/// verification and (if needed) rollback.
+#[cfg(windows)]
+fn replace_locked_ooxml(
+    path: &Path, pending: &Path, source: &crate::model::PackageSource, saved: [u8; 32],
+) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut dst = std::fs::File::options().read(true).write(true).share_mode(1).open(path)?;
+    if binary::native::digest(path).map_err(std::io::Error::other)? != source.digest {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists,
+            "原文件已被其他进程修改，请重新打开或另存副本"));
+    }
+    let mut copy_checked = |input: &Path, expected| -> std::io::Result<()> {
+        let mut input = std::fs::File::open(input)?;
+        dst.seek(SeekFrom::Start(0))?;
+        let size = std::io::copy(&mut input, &mut dst)?;
+        dst.set_len(size)?;
+        dst.sync_all()?;
+        if binary::native::digest(path).map_err(std::io::Error::other)? != expected {
+            return Err(std::io::Error::other("共享磁盘写入校验失败"));
+        }
+        Ok(())
+    };
+    if let Err(write_err) = copy_checked(pending, saved) {
+        if let Err(restore_err) = copy_checked(&source.preserved.path, source.digest) {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if let Some(copy) = keep_rescue_copy(&source.preserved.path, &name) {
+                return Err(std::io::Error::other(format!(
+                    "写入及恢复失败（{write_err}，{restore_err}），原件副本位于 {}", copy.display())));
+            }
+            return Err(std::io::Error::other(format!("写入及恢复失败（{write_err}，{restore_err}）")));
+        }
+        return Err(write_err);
+    }
+    Ok(())
+}
+
 /// 原地覆写（不改目录项，只改文件内容）：给拦截 DELETE/重命名的共享盘用
 fn overwrite_in_place(src: &Path, dst: &Path) -> std::io::Result<()> {
     let mut src_f = std::fs::File::open(src)?;
@@ -2932,12 +3038,36 @@ fn keep_rescue_copy(rollback: &Path, name: &str) -> Option<std::path::PathBuf> {
 
 /// 保存：原文件带打开密码时，先写明文到临时文件，再加密回目标路径。
 pub fn save(path: &Path, wb: &Workbook) -> Result<()> {
-    if wb.document_signature_source.is_some() { return save_atomic(path, wb); }
+    if wb.document_signature_source.is_some() || wb.package_revision.expected(path).is_some() { return save_atomic(path, wb); }
     refuse_overwrite_of_source(wb, path)?;
     if crate::office_compat::format(path).is_some() {
         return save_atomic(path, wb);
     }
     write_ooxml(path, &mut Cow::Borrowed(wb)).map(|_| ())
+}
+
+/// Keep an exact read-only template even if Excel or a sync client later
+/// overwrites the public path. Encrypted workbooks are retained as ciphertext.
+fn retain_package(path: &Path, mut input: impl std::io::Read) -> Result<crate::model::PackageSource> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    let scratch = private_workbook_dir()?;
+    let file = scratch.path().join("base").with_extension(path.extension().unwrap_or_default());
+    let mut output = std::fs::File::create(&file)?;
+    let mut hash = Sha256::new();
+    let mut block = vec![0; 256 * 1024];
+    loop {
+        let n = input.read(&mut block)?;
+        if n == 0 { break; }
+        output.write_all(&block[..n])?;
+        hash.update(&block[..n]);
+    }
+    drop(output);
+    let _kept = scratch.keep();
+    Ok(crate::model::PackageSource {
+        path: path.to_owned(), digest: hash.finalize().into(),
+        preserved: crate::model::BasePackage::retained_temp(file),
+    })
 }
 
 pub(crate) fn private_workbook_dir() -> Result<tempfile::TempDir> {
@@ -3177,6 +3307,7 @@ pub fn detach_as_base_package(wb: &mut Workbook, source_path: &Path) -> Result<(
         }
     }
     let _kept_dir = scratch.keep();
+    wb.package_revision = Default::default();
     wb.base_package = Some(crate::model::BasePackage::retained_temp(copy_path));
     wb.path = None;
     Ok(())
@@ -3200,9 +3331,9 @@ fn write_ooxml_with_cache(
     }
     let scratch = private_workbook_dir()?;
     let base = scratch.path().join("source.xlsx");
-    let encrypted_source = wb
-        .path
-        .as_ref()
+    let revision = wb.package_revision.template(wb.path.as_deref());
+    let encrypted_source = revision.map(|s| &s.preserved.path)
+        .or_else(|| wb.path.as_ref().filter(|p| wb.package_revision.expected(p).is_none()))
         .or_else(|| wb.base_package.as_ref().map(|b| &b.path))
         .filter(|src| {
             wb.office_source.is_none() && !wb.load_incomplete && src.is_file() && crate::crypto::needs_password(src)
@@ -3363,6 +3494,7 @@ fn try_load_ooxml_from_memory(
         decrypted: None,
         encryption: None,
         source_encryption: None,
+        package_revision: Default::default(),
         xlsb_source: None,
         biff8_source: None,
         document_signature_source: None,
@@ -3387,6 +3519,7 @@ fn try_load_ooxml_from_memory(
         }
     }
     let states = crate::patch::sheet_visibility_xml(&workbook_xml);
+    let recalc_on_load = requires_open_recalc(&workbook_xml);
     drop(workbook_xml);
 
     let style_lookup = sheets::StyleLookup::new(
@@ -3639,6 +3772,7 @@ fn try_load_ooxml_from_memory(
             }
         }
     }
+    mark_uncalculated_import(&mut wb, recalc_on_load);
     Some(Ok((wb, diag)))
 }
 
@@ -3667,6 +3801,9 @@ pub fn load_with_password_diag_with_control(
         decrypted_cache_put_with_meta(path, password, plain, Some((len, fp)));
         let (mut wb, diag) = res?;
         wb.path = Some(path.to_path_buf());
+        let source = retain_package(path, std::fs::File::open(path)?)?;
+        anyhow::ensure!(source.digest == encrypted_digest, "打开期间加密原件发生变化，请重新打开");
+        wb.package_revision.set(Some(source));
         wb.decrypted = None;
         wb.encryption = Some(crate::crypto::EncryptionSettings::new(password));
         wb.source_encryption.clone_from(&wb.encryption);
@@ -3698,6 +3835,11 @@ pub fn load_with_password_diag_with_control(
         }
     }
     wb.path = Some(path.to_path_buf());
+    if crate::office_compat::format(path).is_none() {
+        let source = retain_package(path, std::fs::File::open(path)?)?;
+        anyhow::ensure!(source.digest == encrypted_digest, "打开期间加密原件发生变化，请重新打开");
+        wb.package_revision.set(Some(source));
+    }
     wb.decrypted = None;
     wb.encryption = Some(crate::crypto::EncryptionSettings::new(password));
     wb.source_encryption.clone_from(&wb.encryption);
@@ -4094,7 +4236,9 @@ fn save_plain_at(
         .map(|p| p.to_path_buf())
         .or_else(|| wb.office_source.as_ref().map(|s|s.normalized.clone()).filter(|p|p.exists() && usable_base))
         .or_else(|| wb.decrypted.as_ref().filter(|p| p.exists() && usable_base).cloned())
-        .or_else(|| wb.path.as_ref().filter(|p| p.exists() && !wb.load_incomplete).cloned())
+        .or_else(|| wb.package_revision.template(wb.path.as_deref()).filter(|_| usable_base)
+            .map(|s| s.preserved.path.clone()))
+        .or_else(|| wb.path.as_ref().filter(|p| p.exists() && usable_base && wb.package_revision.expected(p).is_none()).cloned())
         .or_else(|| {
             wb.base_package
                 .as_ref()
@@ -4298,6 +4442,11 @@ fn save_plain_at(
             .collect();
         let mut defs_changed = false;
         for (name, body) in &wb.pivot_cache_base.definitions {
+            // The package builder already removed these caches and their relationships.
+            // Restoring an old definition here would leave an unregistered duplicate.
+            if prepared_base.removed_pivot_parts.contains(name) {
+                continue;
+            }
             let body = structure::rewrite_pivot_source(body, &changes)?;
             if let Some((_, old)) = definitions.iter_mut().find(|(part, _)| part == name) {
                 if *old != body {
@@ -5130,23 +5279,53 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert_eq!(wb.sheets[0].notes[&CellRef::new(1, 1)].text, "本地修改 B2");
 
-        // A value-only autosave can copy the external A3 note into its output.
-        // Its receipt must not then allow our stale in-memory A3 to overwrite it.
-        std::fs::copy(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qa02/notes.xlsx"),
-            &path,
-        ).unwrap();
-        let mut wb = load(&path).unwrap();
+        // Even a value-only edit must preserve an external save to an unrelated part.
+        let mut wb = {
+            std::fs::copy(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qa02/notes.xlsx"),
+                &path,
+            ).unwrap();
+            load(&path).unwrap()
+        };
         crate::patch::append_entry(&path, part, external.as_bytes()).unwrap();
+        let committed = std::fs::read(&path).unwrap();
         wb.sheets[0].set(0, 0, Cell { value: Value::Number(99.0), formula: None });
-        let receipt = save_atomic_with_receipt(&path, &wb).unwrap();
-        receipt.adopt_document(&mut wb, &path, true);
-        let saved = std::fs::read(&path).unwrap();
-        assert_eq!(read_part(&path, part).unwrap(), external.as_bytes());
+        assert!(save_atomic_with_receipt(&path, &wb).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), committed);
+        let copy = dir.path().join("local.xlsx");
+        let receipt = save_atomic_with_receipt(&copy, &wb).unwrap();
+        receipt.adopt_document(&mut wb, &copy, true);
+        assert_eq!(read_part(&copy, part).unwrap(), original.as_bytes());
+        assert_eq!(load(&copy).unwrap().sheets[0].value(0, 0), Value::Number(99.0));
         wb.sheets[0].notes.get_mut(&CellRef::new(1, 1)).unwrap().text = "本地再次修改".into();
         wb.sheets[0].notes_dirty = true;
-        assert!(save_atomic(&path, &wb).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        save_atomic(&copy, &wb).unwrap();
+        assert_eq!(load(&copy).unwrap().sheets[0].notes[&CellRef::new(1, 1)].text, "本地再次修改");
+        assert_eq!(std::fs::read(&path).unwrap(), committed);
+    }
+
+    #[test]
+    fn import_respects_manual_mode_and_explicit_cache_validity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("invoice.xlsx");
+        let sample = include_bytes!("../tests/fixtures/release-192/uncalculated.xlsx");
+        std::fs::write(&path, sample).unwrap();
+        let workbook = String::from_utf8(read_part(&path, "xl/workbook.xml").unwrap()).unwrap();
+        let doc = roxmltree::Document::parse(&workbook).unwrap();
+        let calc_pr = doc.root_element().children()
+            .find(|n| n.is_element() && n.tag_name().name() == "calcPr").unwrap().range();
+        for (attrs, pending) in [
+            ("calcId='191029' fullCalcOnLoad='0'", false),
+            ("calcId='191029' calcMode='manual' fullCalcOnLoad='1'", false),
+            ("calcId='191029' forceFullCalc='true'", true),
+            ("calcId='191029' calcCompleted='false'", true),
+            ("calcId='0'", true),
+        ] {
+            let mut xml = workbook.clone();
+            xml.replace_range(calc_pr.clone(), &format!("<calcPr {attrs}/>"));
+            crate::patch::append_entry(&path, "xl/workbook.xml", xml.as_bytes()).unwrap();
+            assert_eq!(load(&path).unwrap().calc_pending, pending, "{attrs}");
+        }
     }
 
     #[test]

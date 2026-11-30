@@ -8,6 +8,10 @@
 
 #[path = "pivot_desktop.rs"]
 mod desktop;
+mod output;
+#[cfg(test)]
+mod refresh_tests;
+pub(crate) use output::validate_output;
 use crate::{cell_name, theme, ui_kit, SheetApp};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use sheetcore::model::{Cell, Sheet, Value};
@@ -134,6 +138,9 @@ pub(crate) enum FieldSettingsPopup {
 
 pub(crate) struct BgModelPivotDone {
     pub doc_uid: u64,
+    pub coord_epoch: u64,
+    pub source_id: u64,
+    pub target_id: u64,
     pub pivot_id: u64,
     pub source_rev: u64,
     pub source_rect: (u32, u32, u32, u32),
@@ -420,10 +427,14 @@ impl SheetApp {
                 && model.spec.cols.is_empty()
                 && model.spec.values.is_empty()
             {
-                (anchor.0, anchor.1, anchor.0 + 4, anchor.1 + 3)
+                (anchor.0, anchor.1, anchor.0 + 3, anchor.1 + 2)
             } else {
                 computed.meta.rect
             };
+            if let Err(reason) = validate_output(&self.wb, target_sheet_idx, est_rect, Some(src_rect), None) {
+                self.status = reason;
+                return;
+            }
             let before_cells = capture_rect_cells(&self.wb.sheets[target_sheet_idx], est_rect);
             let before_widths = capture_col_widths(&self.wb.sheets[target_sheet_idx], est_rect.1, est_rect.3);
             let out_r = if model.spec.rows.is_empty()
@@ -565,27 +576,29 @@ impl SheetApp {
             self.status = format!("找不到透视表源工作表「{}」", self.wb.pivots[pidx].source_sheet);
             return;
         };
-        // P2：自动探测源区域下方新增数据行
-        if self.wb.pivots[pidx].options.auto_expand_source
+        let pivots_before = self
+            .pivot_ui
+            .pending_undo_pivots_before
+            .take()
+            .unwrap_or_else(|| self.wb.pivots.clone());
+        let mut model_snap = self.wb.pivots[pidx].clone();
+        if model_snap.options.auto_expand_source
             && let Some(expanded) =
-                detect_expanded_source(&self.wb.sheets[src_idx], self.wb.pivots[pidx].spec.source)
+                detect_expanded_source(&self.wb.sheets[src_idx], model_snap.spec.source)
         {
-            self.wb.pivots[pidx].spec.source = expanded;
+            model_snap.spec.source = expanded;
         }
         let src_rev = self.wb.sheets[src_idx].cell_revision();
-        let src_rect = self.wb.pivots[pidx].spec.source;
+        let src_rect = model_snap.spec.source;
         let row_span = src_rect.2.saturating_sub(src_rect.0);
 
         if !cfg!(test) && row_span > 8_000 {
             let doc_uid = self.doc_uid;
+            let coord_epoch = self.wb.coord_epoch();
+            let source_id = self.wb.sheets[src_idx].identity;
+            let target_id = self.wb.sheets[model_snap.target_sheet].identity;
             let ds = self.wb.date_system;
             let src_snap = self.wb.sheets[src_idx].clone();
-            let model_snap = self.wb.pivots[pidx].clone();
-            let pivots_before = self
-                .pivot_ui
-                .pending_undo_pivots_before
-                .take()
-                .unwrap_or_else(|| self.wb.pivots.clone());
             let lbl = label.to_string();
             let (tx, rx) = std::sync::mpsc::channel();
             self.pivot_ui.bg_rx = Some(rx);
@@ -596,6 +609,9 @@ impl SheetApp {
                 });
                 let _ = tx.send(BgModelPivotDone {
                     doc_uid,
+                    coord_epoch,
+                    source_id,
+                    target_id,
                     pivot_id,
                     source_rev: src_rev,
                     source_rect: src_rect,
@@ -609,13 +625,8 @@ impl SheetApp {
         }
 
         let computed = sheetcore::formula::with_date_system(self.wb.date_system, || {
-            compute_table(&self.wb.sheets[src_idx], &self.wb.pivots[pidx])
+            compute_table(&self.wb.sheets[src_idx], &model_snap)
         });
-        let pivots_before = self
-            .pivot_ui
-            .pending_undo_pivots_before
-            .take()
-            .unwrap_or_else(|| self.wb.pivots.clone());
         self.commit_computed_pivot(
             pivot_id,
             src_rev,
@@ -634,17 +645,37 @@ impl SheetApp {
         match rx.try_recv() {
             Ok(done) => {
                 self.pivot_ui.bg_rx = None;
-                if done.doc_uid == self.doc_uid {
-                    self.commit_computed_pivot(
-                        done.pivot_id,
-                        done.source_rev,
-                        done.source_rect,
-                        done.computed,
-                        &done.label,
-                        done.record_undo,
-                        done.pivots_before,
-                    );
+                if done.doc_uid != self.doc_uid {
+                    return;
                 }
+                let Some(p) = self.wb.pivots.iter().find(|p| p.id == done.pivot_id) else {
+                    return;
+                };
+                let same_location = self.wb.coord_epoch() == done.coord_epoch
+                    && p.anchor == done.computed.meta.anchor
+                    && self.wb.sheets.get(p.target_sheet).is_some_and(|s| s.identity == done.target_id);
+                let same_source = self.source_sheet_index_of(p).is_some_and(|si| {
+                    let sh = &self.wb.sheets[si];
+                    sh.identity == done.source_id && sh.cell_revision() == done.source_rev
+                });
+                if !same_location || !same_source {
+                    // Recompute against today's sheet coordinates and contents. An old
+                    // snapshot's undo coordinates must not outlive a structural change.
+                    if same_location {
+                        self.pivot_ui.pending_undo_pivots_before = Some(done.pivots_before);
+                    }
+                    self.recompute_pivot_by_id(done.pivot_id, &done.label, done.record_undo);
+                    return;
+                }
+                self.commit_computed_pivot(
+                    done.pivot_id,
+                    done.source_rev,
+                    done.source_rect,
+                    done.computed,
+                    &done.label,
+                    done.record_undo,
+                    done.pivots_before,
+                );
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -683,6 +714,17 @@ impl SheetApp {
         } else {
             computed.meta.rect
         };
+        let model = &self.wb.pivots[pidx];
+        let same_sheet_source = (self.source_sheet_index_of(model) == Some(target_sheet)).then_some(src_rect);
+        for added in sheetcore::cf::subtract_rect(&[est_new], old_rect) {
+            if let Err(reason) = validate_output(&self.wb, target_sheet, added, same_sheet_source, Some(model)) {
+                self.status = format!("透视表「{}」刷新已停止：{reason}", model.name);
+                if let Some(previous) = pivots_before.into_iter().find(|p| p.id == pivot_id) {
+                    self.wb.pivots[pidx] = previous;
+                }
+                return;
+            }
+        }
         let dirty_rect = union_rect(old_rect, est_new);
         let before_cells = capture_rect_cells(&self.wb.sheets[target_sheet], dirty_rect);
         let before_widths =
@@ -773,14 +815,14 @@ impl SheetApp {
             target.charts_dirty = true;
         }
 
+        let full_r = union_rect(dirty_rect, new_rect);
+        let deltas = build_rect_deltas(
+            target_sheet,
+            &before_cells,
+            &self.wb.sheets[target_sheet],
+            full_r,
+        );
         if record_undo {
-            let full_r = union_rect(dirty_rect, new_rect);
-            let deltas = build_rect_deltas(
-                target_sheet,
-                &before_cells,
-                &self.wb.sheets[target_sheet],
-                full_r,
-            );
             let col_widths = build_col_width_deltas(
                 &before_widths,
                 &self.wb.sheets[target_sheet],
@@ -803,7 +845,10 @@ impl SheetApp {
                 },
             );
         } else {
+            let mut changed: Vec<_> = deltas.iter().map(|d| (d.sheet, d.row, d.col)).collect();
+            changed.push((target_sheet, anchor.0, anchor.1));
             let effects = sheetcore::tx::TxEffects {
+                recalc: sheetcore::tx::RecalcScope::Cells(changed),
                 invalidate_render_caches: true,
                 touched_sheets: vec![target_sheet],
                 ..Default::default()
@@ -4687,6 +4732,7 @@ mod tests {
 
     #[test]
     fn pivot_overhaul_wizard_preset_styling_ribbon_and_undo_redo() {
+        let _env = TestEnv::new("pivot-wizard-preset-undo");
         let ctx = egui::Context::default();
         let mut app = new_test_app(&ctx);
         app.seed_pivot_demo_data();
@@ -4767,6 +4813,7 @@ mod tests {
 
     #[test]
     fn pivot_overhaul_drilldown_collapse_sort_topn_calc_and_show_as() {
+        let _env = TestEnv::new("pivot-drilldown-calc");
         let ctx = egui::Context::default();
         let mut app = new_test_app(&ctx);
         app.seed_pivot_demo_workbook();

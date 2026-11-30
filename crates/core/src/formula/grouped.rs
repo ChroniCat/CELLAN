@@ -19,6 +19,16 @@ impl Calc<'_> {
                 )
             })
             .collect();
+        // Refresh can relocate a result or make a formerly hidden item visible.
+        // Watch the report footprint even when this particular field/item is absent.
+        let watch_rect = |sheet, (r1, c1, r2, c2): (u32, u32, u32, u32)| {
+            if let Some(deps) = self.deps_watch {
+                deps.record_dynamic_watch(
+                    (self.cur_sheet, self.cur.0, self.cur.1), sheet,
+                    r1.into(), c1.into(), r2.into(), c2.into(),
+                );
+            }
+        };
         let Some(p) = self
             .wb
             .pivots
@@ -26,9 +36,12 @@ impl Calc<'_> {
             .find(|p| p.contains_cell(sheet, r as u32, c as u32))
         else {
             let host = self.wb.sheet(sheet);
-            let Some((row,col,heading)) = self.wb.external_pivots.iter()
-                .find(|p|p.contains(host.identity(), (r as u32,c as u32)))
-                .and_then(|p|p.cached_data_cell(&name,&fields)) else {
+            let Some(pivot) = self.wb.external_pivots.iter()
+                .find(|p| p.contains(host.identity(), (r as u32, c as u32))) else {
+                return FValue::Error(ErrKind::Ref);
+            };
+            watch_rect(sheet, pivot.rect);
+            let Some((row, col, heading)) = pivot.cached_data_cell(&name, &fields) else {
                 return FValue::Error(ErrKind::Ref);
             };
             let value = host.value(row,col);
@@ -37,14 +50,17 @@ impl Calc<'_> {
             }
             return to_fvalue(&value);
         };
-        let Some(src) = self
+        watch_rect(sheet, p.rect);
+        let Some((src_idx, src)) = self
             .wb
             .sheets
-            .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(&p.source_sheet))
+            .iter().enumerate()
+            .find(|(_, s)| s.name.eq_ignore_ascii_case(&p.source_sheet))
         else {
             return FValue::Error(ErrKind::Ref);
         };
+        let (r1, c1, _, c2) = p.spec.source;
+        watch_rect(src_idx, (r1, c1, r1, c2));
         let header = |col| src.value(p.spec.source.0, col).display();
         let value = p
             .spec

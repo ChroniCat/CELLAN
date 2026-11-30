@@ -57,6 +57,81 @@ fn until(h: &mut SheetApp,g: &mut SheetApp,mut done: impl FnMut(&SheetApp,&Sheet
 }
 
 #[test]
+fn plain_room_cut_rejects_new_destination_lease_without_saving_partial_move() {
+    use sheetcore::{Cell, Value};
+    let env = crate::test_env::TestEnv::new("plain-cut-destination-lease");
+    for (height, destination) in [(1, Value::Empty), (1, Value::Number(1.)), (4097, Value::Number(1.))] {
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |book| {
+            book.sheet_mut(0).set(1, 1, Cell { value: destination.clone(), formula: None });
+        });
+        assert_eq!(guest.wb.sheet(0).value(1, 1), destination);
+        crate::clear_test_clipboard();
+        guest.sel = (1, 0);
+        guest.sel_end = (height, 0);
+        guest.clip_copy(true, &eframe::egui::Context::default());
+        let history = guest.undo.depth();
+        let clipboard = guest.clip_stamp.clone();
+        // The host presses F2 on B2 just before the guest pastes. The guest
+        // hasn't yet processed the lease notification during this UI frame.
+        host.sel = (1, 1);
+        host.sel_end = host.sel;
+        host.begin_edit(None);
+        host.poll_net();
+        assert_eq!(host.my_lock, Some((0, 1, 1)));
+        assert!(guest.locks.is_empty());
+        guest.sel = (1, 1);
+        guest.sel_end = guest.sel;
+        guest.clip_paste(false, clipboard);
+        assert!(guest.net.as_ref().unwrap().pending_structure());
+        assert_eq!(guest.wb.sheet(0).value(1, 0), Value::Number(1.));
+        until(&mut host, &mut guest, |_, g| !g.net.as_ref().unwrap().pending_structure());
+        assert!(guest.status.contains("其他成员编辑"), "{}", guest.status);
+        for app in [&host, &guest] {
+            assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(1.));
+            assert_eq!(app.wb.sheet(0).value(1, 1), destination);
+        }
+        assert_eq!(guest.undo.depth(), history);
+        assert!(guest.clip.as_ref().is_some_and(|clip| clip.cut));
+        let path = env.path("saved.xlsx");
+        sheetcore::xlsx::save_atomic(&path, &host.wb).unwrap();
+        let saved = sheetcore::xlsx::load(&path).unwrap();
+        assert_eq!(saved.sheet(0).value(1, 0), Value::Number(1.));
+        assert_eq!(saved.sheet(0).value(1, 1), destination);
+    }
+}
+
+#[test]
+fn plain_room_cut_commits_then_undo_and_redo_restore_both_cells() {
+    use sheetcore::Value;
+    let env = crate::test_env::TestEnv::new("plain-cut-history");
+    let (mut host, mut guest) = sort_apps(&env);
+    crate::clear_test_clipboard();
+    guest.sel = (1, 0);
+    guest.sel_end = guest.sel;
+    guest.clip_copy(true, &eframe::egui::Context::default());
+    let clipboard = guest.clip_stamp.clone();
+    guest.sel = (1, 1);
+    guest.sel_end = guest.sel;
+    guest.clip_paste(false, clipboard);
+    let matches = |app: &SheetApp, moved| {
+        let sh = app.wb.sheet(0);
+        let (source, dest) = if moved {
+            (Value::Empty, Value::Number(1.))
+        } else {
+            (Value::Number(1.), Value::Empty)
+        };
+        sh.value(1, 0) == source && sh.value(1, 1) == dest
+    };
+    until(&mut host, &mut guest, |h, g| matches(h, true) && matches(g, true));
+    assert!(guest.clip.is_none());
+    assert_eq!(guest.undo.depth().0, 1);
+    guest.do_undo(false);
+    until(&mut host, &mut guest, |h, g| matches(h, false) && matches(g, false));
+    guest.do_undo(true);
+    until(&mut host, &mut guest, |h, g| matches(h, true) && matches(g, true));
+}
+
+#[test]
 fn filtered_cut_syncs_visible_targets_formulas_and_split_merges_with_undo() {
     use sheetcore::{Cell, Value};
     let env = crate::test_env::TestEnv::new("peer-filtered-cut");

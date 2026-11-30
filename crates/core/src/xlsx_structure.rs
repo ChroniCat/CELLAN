@@ -9,6 +9,7 @@ use std::{collections::{HashMap, HashSet}, io::{Read, Write}, path::{Path, PathB
 
 pub(super) struct PreparedBase {
     pub path: PathBuf,
+    pub removed_pivot_parts: HashSet<String>,
     temporary: bool,
 }
 
@@ -78,7 +79,7 @@ pub(super) fn rewrite_pivot_source(xml: &[u8], changes: &[(String, Option<String
 /// private raw-copy package with only workbook metadata and deleted sheet parts
 /// changed. No source file is ever modified here.
 pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<PreparedBase> {
-    let original = || PreparedBase { path: base.into(), temporary: false };
+    let original = || PreparedBase { path: base.into(), removed_pivot_parts: HashSet::new(), temporary: false };
     if !base.exists() {
         return Ok(original());
     }
@@ -289,7 +290,7 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
     let path = std::env::temp_dir().join(format!(
         "cellan-base-{}-{seq}.xlsx", std::process::id()));
     let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
-    let prepared = PreparedBase { path, temporary: true };
+    let prepared = PreparedBase { path, removed_pivot_parts: owned.removed, temporary: true };
     let mut zip = zip::ZipArchive::new(std::fs::File::open(base)?)?;
     let mut out = zip::ZipWriter::new(std::io::BufWriter::with_capacity(256 * 1024, file));
     for i in 0..zip.len() {

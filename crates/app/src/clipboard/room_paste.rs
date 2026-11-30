@@ -68,6 +68,17 @@ impl SheetApp {
         rich_edit: bool,
         badge: Option<LastPasteState>,
     ) -> bool {
+        self.submit_room_paste_to_cells(original, cut, rich_edit, badge, [])
+    }
+
+    pub(super) fn submit_room_paste_to_cells(
+        &mut self,
+        original: Workbook,
+        cut: bool,
+        rich_edit: bool,
+        badge: Option<LastPasteState>,
+        cut_targets: impl IntoIterator<Item = (u32, u32)>,
+    ) -> bool {
         let draft = std::mem::replace(&mut self.wb, original);
         let Some(net) = &self.net else {
             self.status = "协作房间已关闭，已保留输入".into();
@@ -77,9 +88,9 @@ impl SheetApp {
             self.status = "协作宿主版本较旧，请升级后再执行此编辑".into();
             return false;
         }
-        let Some(p) =
-            ConditionalPastePatch::between(&self.wb, &draft, self.sheet_idx, cut, rich_edit)
-        else {
+        let Some(p) = ConditionalPastePatch::between_with_cut_targets(
+            &self.wb, &draft, self.sheet_idx, cut, rich_edit, cut_targets,
+        ) else {
             self.status = "编辑超出协作事务范围，未写入".into();
             return false;
         };

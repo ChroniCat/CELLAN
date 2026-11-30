@@ -2158,6 +2158,59 @@ impl Drop for BasePackage {
     }
 }
 
+/// Both the compare-and-replace digest and the exact package used as the template
+/// for Save As belong to this generation. Do not read a different editor's
+/// workbook as a template after a conflict.
+#[derive(Debug, Clone)]
+pub(crate) struct PackageSource {
+    pub path: PathBuf,
+    pub digest: [u8; 32],
+    pub preserved: std::sync::Arc<BasePackage>,
+}
+
+/// A borrowed save advances the expected disk version. Only adopting its receipt
+/// advances the template as the live model may still carry the old sheet IDs and journals.
+#[derive(Debug, Default)]
+pub(crate) struct PackageRevision {
+    current: std::sync::Mutex<Option<PackageSource>>,
+    template: Option<PackageSource>,
+}
+
+impl Clone for PackageRevision {
+    fn clone(&self) -> Self {
+        Self {
+            current: std::sync::Mutex::new(self.snapshot(None)),
+            template: self.template.clone(),
+        }
+    }
+}
+
+impl PackageRevision {
+    pub(crate) fn set(&mut self, source: Option<PackageSource>) {
+        self.template = source.clone();
+        self.advance(source);
+    }
+
+    pub(crate) fn advance(&self, source: Option<PackageSource>) {
+        *self.current.lock().unwrap_or_else(|e| e.into_inner()) = source;
+    }
+
+    pub(crate) fn template(&self, path: Option<&std::path::Path>) -> Option<&PackageSource> {
+        self.template.as_ref().filter(|source| {
+            path.is_none_or(|path| crate::xlsx::same_file(path, &source.path))
+        })
+    }
+
+    pub(crate) fn snapshot(&self, path: Option<&std::path::Path>) -> Option<PackageSource> {
+        self.current.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            .filter(|source| path.is_none_or(|p| crate::xlsx::same_file(p, &source.path))).cloned()
+    }
+
+    pub(crate) fn expected(&self, path: &std::path::Path) -> Option<[u8; 32]> {
+        self.snapshot(Some(path)).map(|source| source.digest)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Workbook {
     pub cell_images: crate::cell_images::Assets,
@@ -2235,6 +2288,7 @@ pub struct Workbook {
     pub encryption: Option<crate::crypto::EncryptionSettings>,
     /// Credentials for the package at `path`, independent of the next save's password.
     pub source_encryption: Option<crate::crypto::EncryptionSettings>,
+    pub(crate) package_revision: PackageRevision,
     /// Digest of the XLSB package this open document was imported from.
     pub xlsb_source: Option<[u8;32]>,
     /// Exact source accepted for lossless, fixed-size BIFF8 cell edits.
@@ -2287,6 +2341,7 @@ impl Workbook {
             encryption: None,
             source_encryption: None,
             xlsb_source: None,
+            package_revision: Default::default(),
             biff8_source: None,
             document_signature_source: None,
             office_source:None,

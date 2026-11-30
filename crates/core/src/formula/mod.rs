@@ -9134,7 +9134,9 @@ fn recalc_dirty_impl(
             sheet.spilled.remove(&CellRef::new(r, c));
         }
     }
-    let Some(seeds) = (!deps.requires_full_recalc()).then(|| spill_edit_seeds(wb,deps,seeds,true)).flatten() else {
+    // TABLE reads scenario headers and the master formula implicitly.
+    let use_dirty = !deps.requires_full_recalc() && !has_registered_data_tables(wb);
+    let Some(seeds) = use_dirty.then(|| spill_edit_seeds(wb,deps,seeds,true)).flatten() else {
         let count = wb.sheets.iter().map(|s| s.formula_cells().count()).sum();
         return recalc_all_force_impl(wb, cancel, None).then_some(count);
     };
@@ -9369,29 +9371,6 @@ fn recalc_dirty_impl(
             eprintln!("  [edit] {n:<12} {c:>7} 次  {t:>7.3}s");
         }
     }
-    if wb.sheets.iter().any(|sh| {
-        sh.arrays.iter().any(|&(anchor, _)| {
-            sh.formula_of(anchor.row, anchor.col).is_some_and(is_table_formula)
-        })
-    }) {
-        let dt_changed = eval_data_tables_in_workbook(wb, None);
-        if !dt_changed.is_empty() {
-            let downstream = deps.closure(&dt_changed);
-            if !downstream.is_empty() {
-                let mut down_order: Vec<deps::CellKey> = downstream.iter().copied().collect();
-                down_order.sort_unstable();
-                let mut calc = Calc::new(wb);
-                calc.scope = Some(&downstream);
-                let mut down_res = Vec::with_capacity(down_order.len());
-                for &(si, r, c) in &down_order {
-                    let v = calc.cell_value(si, r, c);
-                    down_res.push((si, r, c, v));
-                }
-                drop(calc);
-                let _ = apply_dirty_results_local(wb, deps, down_res);
-            }
-        }
-    }
     functions::set_now_snapshot(prev_now);
     wb.mark_recalc_synced();
     Some(total_evaluated)
@@ -9516,6 +9495,9 @@ pub fn recalc_interactive_plan(
     {
         recalc_dirty(wb, deps, seeds);
         return Complete;
+    }
+    if has_registered_data_tables(wb) {
+        return BackgroundFull;
     }
     let deadline = std::time::Instant::now() + INTERACTIVE_FRAME_BUDGET;
     let spill_seeds = spill_edit_seeds(wb, deps, seeds, deps_ready);
@@ -10137,24 +10119,8 @@ fn recalc_selected(
         }
     }
     // 动态模拟运算表 `{=TABLE(row_in, col_in)}` 原生实时求值：修改输入或源公式后自动重算结果表！
-    let dt_changed = eval_data_tables_in_workbook(wb, selected);
-    if !dt_changed.is_empty() {
-        // 若有下游公式依赖模拟运算表结果格，顺手再算一遍这些下游格
-        let g = deps::Deps::build_filtered(wb, selected);
-        let downstream = g.closure(&dt_changed);
-        if !downstream.is_empty() {
-            let mut down_order: Vec<deps::CellKey> = downstream.iter().copied().collect();
-            down_order.sort_unstable();
-            let mut calc = Calc::new(wb);
-            calc.scope = Some(&downstream);
-            let mut down_res = Vec::with_capacity(down_order.len());
-            for &(si, r, c) in &down_order {
-                let v = calc.cell_value(si, r, c);
-                down_res.push((si, r, c, v));
-            }
-            drop(calc);
-            write_back(wb, down_res);
-        }
+    if eval_data_tables_cancellable(wb, selected, cancel).is_none() {
+        return mark_cancelled(wb);
     }
     mark!("结束");
     let _ = t_phase;
@@ -10230,12 +10196,67 @@ pub fn parse_table_formula(f: &str) -> Option<(Option<(u32, u32)>, Option<(u32, 
     Some((row_in, col_in))
 }
 
+fn has_registered_data_tables(wb: &Workbook) -> bool {
+    wb.sheets.iter().any(|sh| sh.arrays.iter().any(|(anchor, _)| {
+        sh.formula_of(anchor.row, anchor.col).is_some_and(is_table_formula)
+    }))
+}
+
 /// 扫描并动态重算工作簿内所有 `{=TABLE(row_in, col_in)}` 模拟运算表区域。
 /// 返回值发生变化的单元格列表，便于调用方刷新下游依赖。
 pub fn eval_data_tables_in_workbook(
     wb: &mut Workbook,
     selected: Option<&[bool]>,
 ) -> Vec<deps::CellKey> {
+    eval_data_tables_cancellable(wb, selected, None).unwrap_or_default()
+}
+
+fn eval_data_tables_cancellable(
+    wb: &mut Workbook,
+    selected: Option<&[bool]>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<Vec<deps::CellKey>> {
+    let mut all_changed = Vec::new();
+    let mut graph = None;
+    let mut pass = 0;
+    loop {
+        let (changed, table_count) = eval_data_table_pass(wb, selected, cancel)?;
+        if changed.is_empty() {
+            break;
+        }
+        let g = graph.get_or_insert_with(|| deps::Deps::build_filtered(wb, selected));
+        let downstream = g.closure(&changed);
+        if !downstream.is_empty() {
+            let mut down_order: Vec<deps::CellKey> = downstream.iter().copied().collect();
+            down_order.sort_unstable();
+            let mut calc = Calc::new(wb);
+            calc.scope = Some(&downstream);
+            let mut down_res = Vec::with_capacity(down_order.len());
+            for &(si, r, c) in &down_order {
+                let v = calc.cell_value(si, r, c);
+                down_res.push((si, r, c, v));
+            }
+            drop(calc);
+            write_back(wb, down_res);
+        }
+        all_changed.extend(changed);
+        pass += 1;
+        // The master or scenario headers can depend on other TABLE results.
+        // An acyclic chain settles within one pass per table in any storage order.
+        if pass >= table_count { break; }
+    }
+    all_changed.sort_unstable();
+    all_changed.dedup();
+    Some(all_changed)
+}
+
+fn eval_data_table_pass(
+    wb: &mut Workbook,
+    selected: Option<&[bool]>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<(Vec<deps::CellKey>, usize)> {
+    let mut table_count = 0;
+    let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
     type TableSpec = (Option<(u32, u32)>, Option<(u32, u32)>);
     let mut changed: Vec<deps::CellKey> = Vec::new();
     let n_sheets = wb.sheets.len();
@@ -10246,7 +10267,7 @@ pub fn eval_data_tables_in_workbook(
             continue;
         }
         // 1) 优先收集 `sheet.arrays` 中登记的 TABLE 区域，再补扫未登记的相邻 `=TABLE(...)` 单元格。
-        let mut blocks: Vec<((u32, u32, u32, u32), TableSpec)> = Vec::new();
+        let mut blocks: Vec<((u32, u32), TableSpec, Vec<(u32, u32)>)> = Vec::new();
         let mut covered: HashSet<(u32, u32)> = HashSet::new();
         {
             let sh = &wb.sheets[si];
@@ -10254,12 +10275,12 @@ pub fn eval_data_tables_in_workbook(
                 if let Some(f) = sh.formula_of(anchor.row, anchor.col)
                     && let Some(spec) = parse_table_formula(f)
                 {
-                    blocks.push(((r1, c1, r2, c2), spec));
-                    for r in r1..=r2 {
-                        for c in c1..=c2 {
-                            covered.insert((r, c));
-                        }
-                    }
+                    let points: Vec<_> = sh.iter_rect_views((r1, c1, r2, c2))
+                        .filter(|(_, cell)| cell.formula().is_some_and(is_table_formula))
+                        .map(|(p, _)| (p.row, p.col))
+                        .collect();
+                    covered.extend(points.iter().copied());
+                    blocks.push(((r1, c1), spec, points));
                 }
             }
             // 扫描散落未在 sheet.arrays 登记的 `=TABLE(...)` 单元格并按签名聚合矩形
@@ -10284,12 +10305,12 @@ pub fn eval_data_tables_in_workbook(
                         continue;
                     }
                     let mut stack = vec![start];
-                    let (mut r1, mut c1, mut r2, mut c2) = (start.0, start.1, start.0, start.1);
+                    let (mut r1, mut c1) = start;
+                    let mut points = Vec::new();
                     while let Some((cr, cc)) = stack.pop() {
                         r1 = r1.min(cr);
                         c1 = c1.min(cc);
-                        r2 = r2.max(cr);
-                        c2 = c2.max(cc);
+                        points.push((cr, cc));
                         for (nr, nc) in [
                             (cr.wrapping_sub(1), cc),
                             (cr + 1, cc),
@@ -10301,137 +10322,65 @@ pub fn eval_data_tables_in_workbook(
                             }
                         }
                     }
-                    blocks.push(((r1, c1, r2, c2), spec));
+                    blocks.push(((r1, c1), spec, points));
                 }
             }
         }
-        if blocks.is_empty() {
-            continue;
-        }
-        for ((r1, c1, r2, c2), (row_in, col_in)) in blocks {
-            let cells_count =
-                (r2.saturating_sub(r1) as u64 + 1) * (c2.saturating_sub(c1) as u64 + 1);
-            if cells_count > 10_000 {
+        table_count += blocks.len();
+        for ((r1, c1), (row_in, col_in), mut points) in blocks {
+            if r1 == 0 || c1 == 0 {
                 continue;
             }
-            // 读取输入值表头与原始输入单元格（用于求值后无损恢复）
-            let orig_row = row_in.map(|(r, c)| wb.sheets[si].get(r, c).map(|x| x.into_owned()));
-            let orig_col = col_in.map(|(r, c)| wb.sheets[si].get(r, c).map(|x| x.into_owned()));
-            let mut computed: Vec<(u32, u32, crate::model::Value)> =
-                Vec::with_capacity(cells_count as usize);
-
+            // Set scenario inputs on a snapshot so cancellation or normal evaluation
+            // preserves the original formulas and metadata on the input cells.
+            let mut scenario = wb.clone();
+            let mut computed = Vec::new();
             match (row_in, col_in) {
-                (Some((rr_in, rc_in)), Some((cr_in, cc_in))) => {
-                    // 双变量模拟运算表：主公式在 (r1-1, c1-1)，行输入值在 (r1-1, c)，列输入值在 (r, c1-1)
-                    if r1 == 0 || c1 == 0 {
-                        continue;
+                (Some((rr, rc)), Some((cr, cc))) => {
+                    for (r, c) in points {
+                        if cancelled() { return None; }
+                        scenario.sheets[si].set(rr, rc, Cell {
+                            value: wb.sheets[si].value(r1 - 1, c), formula: None,
+                        });
+                        scenario.sheets[si].set(cr, cc, Cell {
+                            value: wb.sheets[si].value(r, c1 - 1), formula: None,
+                        });
+                        let mut calc = Calc::new(&scenario);
+                        computed.push((r, c, from_fvalue(&calc.cell_value(si, r1 - 1, c1 - 1))));
                     }
-                    let master = (r1 - 1, c1 - 1);
-                    let row_vals: Vec<crate::model::Value> =
-                        (c1..=c2).map(|c| wb.sheets[si].value(r1 - 1, c)).collect();
-                    let col_vals: Vec<crate::model::Value> =
-                        (r1..=r2).map(|r| wb.sheets[si].value(r, c1 - 1)).collect();
-                    for (ri, r) in (r1..=r2).enumerate() {
-                        for (ci, c) in (c1..=c2).enumerate() {
-                            if !wb.sheets[si].formula_of(r, c).is_some_and(is_table_formula) {
-                                continue;
-                            }
-                            wb.sheets[si].set(
-                                rr_in,
-                                rc_in,
-                                Cell { value: row_vals[ci].clone(), formula: None },
-                            );
-                            wb.sheets[si].set(
-                                cr_in,
-                                cc_in,
-                                Cell { value: col_vals[ri].clone(), formula: None },
-                            );
-                            let mut calc = Calc::new(wb);
-                            let v = from_fvalue(&calc.cell_value(si, master.0, master.1));
-                            computed.push((r, c, v));
+                }
+                (None, Some(input)) | (Some(input), None) => {
+                    // Each row (column) shares an input in a column (row) data table.
+                    let column_table = col_in.is_some();
+                    let axis = |&(r, c): &(u32, u32)| if column_table { r } else { c };
+                    points.sort_unstable_by_key(axis);
+                    for group in points.chunk_by(|a, b| axis(a) == axis(b)) {
+                        if cancelled() { return None; }
+                        let (row, col) = group[0];
+                        let value = if column_table {
+                            wb.sheets[si].value(row, c1 - 1)
+                        } else {
+                            wb.sheets[si].value(r1 - 1, col)
+                        };
+                        scenario.sheets[si].set(input.0, input.1, Cell { value, formula: None });
+                        let mut calc = Calc::new(&scenario);
+                        for &(r, c) in group {
+                            let (mr, mc) = if column_table { (r1 - 1, c) } else { (r, c1 - 1) };
+                            computed.push((r, c, from_fvalue(&calc.cell_value(si, mr, mc))));
                         }
                     }
                 }
-                (None, Some((cr_in, cc_in))) => {
-                    // 列式单变量：列输入值在 (r, c1-1)，各输出列主公式在 (r1-1, c)
-                    if r1 == 0 || c1 == 0 {
-                        continue;
-                    }
-                    let col_vals: Vec<crate::model::Value> =
-                        (r1..=r2).map(|r| wb.sheets[si].value(r, c1 - 1)).collect();
-                    for (ri, r) in (r1..=r2).enumerate() {
-                        wb.sheets[si].set(
-                            cr_in,
-                            cc_in,
-                            Cell { value: col_vals[ri].clone(), formula: None },
-                        );
-                        let mut calc = Calc::new(wb);
-                        for c in c1..=c2 {
-                            if !wb.sheets[si].formula_of(r, c).is_some_and(is_table_formula) {
-                                continue;
-                            }
-                            let v = from_fvalue(&calc.cell_value(si, r1 - 1, c));
-                            computed.push((r, c, v));
-                        }
-                    }
-                }
-                (Some((rr_in, rc_in)), None) => {
-                    // 行式单变量：行输入值在 (r1-1, c)，各输出行主公式在 (r, c1-1)
-                    if r1 == 0 || c1 == 0 {
-                        continue;
-                    }
-                    let row_vals: Vec<crate::model::Value> =
-                        (c1..=c2).map(|c| wb.sheets[si].value(r1 - 1, c)).collect();
-                    for (ci, c) in (c1..=c2).enumerate() {
-                        wb.sheets[si].set(
-                            rr_in,
-                            rc_in,
-                            Cell { value: row_vals[ci].clone(), formula: None },
-                        );
-                        let mut calc = Calc::new(wb);
-                        for r in r1..=r2 {
-                            if !wb.sheets[si].formula_of(r, c).is_some_and(is_table_formula) {
-                                continue;
-                            }
-                            let v = from_fvalue(&calc.cell_value(si, r, c1 - 1));
-                            computed.push((r, c, v));
-                        }
-                    }
-                }
-                (None, None) => {}
+                (None, None) => continue,
             }
-
-            // 无损恢复输入单元格（含公式/空单元格）
-            if let (Some((r, c)), Some(orig)) = (row_in, orig_row) {
-                match orig {
-                    Some(cell) => wb.sheets[si].set(r, c, cell),
-                    None => {
-                        wb.sheets[si].remove(r, c);
-                    }
-                }
-            }
-            if let (Some((r, c)), Some(orig)) = (col_in, orig_col) {
-                match orig {
-                    Some(cell) => wb.sheets[si].set(r, c, cell),
-                    None => {
-                        wb.sheets[si].remove(r, c);
-                    }
-                }
-            }
-
-            // 写回结果值，同时保留 `=TABLE(...)` 公式
-            for (r, c, v) in computed {
-                let prev = wb.sheets[si].value(r, c);
-                if prev != v {
+            for (r, c, value) in computed {
+                if wb.sheets[si].value(r, c) != value {
+                    wb.sheets[si].set_formula_cache(r, c, value);
                     changed.push((si, r, c));
-                }
-                if let Some(f) = wb.sheets[si].formula_arc_of(r, c).cloned() {
-                    wb.sheets[si].set(r, c, Cell { value: v, formula: Some(f) });
                 }
             }
         }
     }
-    changed
+    Some((changed, table_count))
 }
 
 /// 求单个单元格的值（测试与 UI 用）

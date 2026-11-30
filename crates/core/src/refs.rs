@@ -720,7 +720,7 @@ impl FillFormulas {
 
 /// 跳过 `[Book]...` 外部限定符（含 `[1]!`、`[1]Sheet!`、`[1]First:Third!`、`[1]'First':'Third'!`），
 /// 只有结尾确实跟 `!` 才返回 bang 后的位置；否则可能是结构化表列引用（`Table1[Col]`），返回 `None`。
-fn consume_ext_qualifier(b: &[u8], i: usize) -> Option<usize> {
+pub(crate) fn consume_ext_qualifier(b: &[u8], i: usize) -> Option<usize> {
     if b.get(i) != Some(&b'[') {
         return None;
     }
@@ -762,7 +762,7 @@ fn consume_ext_qualifier(b: &[u8], i: usize) -> Option<usize> {
 }
 
 /// 跳过单引号包住书名/表名的外部限定符（如 `'[1]First:Third'!` 或 `'[1]First 1':'Third 3'!`）。
-fn consume_quoted_ext_qualifier(b: &[u8], formula: &str, i: usize) -> Option<usize> {
+pub(crate) fn consume_quoted_ext_qualifier(b: &[u8], formula: &str, i: usize) -> Option<usize> {
     if b.get(i) != Some(&b'\'') {
         return None;
     }
@@ -1676,7 +1676,7 @@ fn consume_ref_after(b: &[u8], mut j: usize, identity: &Shift) -> usize {
     j
 }
 
-fn quoted_end(b: &[u8], start: usize, quote: u8) -> usize {
+pub(crate) fn quoted_end(b: &[u8], start: usize, quote: u8) -> usize {
     let mut i = start + 1;
     while i < b.len() {
         if b[i] == quote {

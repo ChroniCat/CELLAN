@@ -287,6 +287,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
         calc_max_change,
         encryption,
         source_encryption,
+        package_revision,
         xlsb_source,
         biff8_source,
         document_signature_source,
@@ -339,6 +340,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
     assert_field_policy(calc_max_change, FieldCoordPolicy::CoordFree);
     assert_field_policy(encryption, FieldCoordPolicy::CoordFree);
     assert_field_policy(source_encryption, FieldCoordPolicy::CoordFree);
+    assert_field_policy(package_revision, FieldCoordPolicy::CoordFree);
     assert_field_policy(xlsb_source, FieldCoordPolicy::CoordFree);
     assert_field_policy(biff8_source, FieldCoordPolicy::CoordFree);
     assert_field_policy(document_signature_source, FieldCoordPolicy::CoordFree);

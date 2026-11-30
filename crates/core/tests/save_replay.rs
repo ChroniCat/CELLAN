@@ -20,10 +20,7 @@ fn save(path: &Path, wb: &mut Workbook) {
 fn xml(path: &Path, part: &str) -> String {
     String::from_utf8(sheetcore::fixups::read_part_file(path, part).unwrap()).unwrap()
 }
-fn add_picture(path: &Path, sheet: &str) {
-    let png = [0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0,0,0,0x0d,0x49,0x48,0x44,0x52,0,0,0,1,0,0,0,1,8,4,0,0,0,0xb5,0x1c,0x0c,2,0,0,0,0x0b,0x49,0x44,0x41,0x54,0x78,0xda,0x63,0xfc,0xff,0x1f,0,3,3,2,0,0xef,0xb2,0x47,0x9b,0,0,0,0,0x49,0x45,0x4e,0x44,0xae,0x42,0x60,0x82];
-    sheetcore::pic_write::insert_picture(path, sheet, &png, "png", 0, 1).unwrap();
-}
+const PNG: &[u8] = &[0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0,0,0,0x0d,0x49,0x48,0x44,0x52,0,0,0,1,0,0,0,1,8,4,0,0,0,0xb5,0x1c,0x0c,2,0,0,0,0x0b,0x49,0x44,0x41,0x54,0x78,0xda,0x63,0xfc,0xff,0x1f,0,3,3,2,0,0xef,0xb2,0x47,0x9b,0,0,0,0,0x49,0x45,0x4e,0x44,0xae,0x42,0x60,0x82];
 
 #[test]
 fn first_save_receipt_preserves_a_picture_inserted_before_later_saves() {
@@ -33,17 +30,59 @@ fn first_save_receipt_preserves_a_picture_inserted_before_later_saves() {
     wb.sheets[0].set(0, 0, number(1.));
     save(&path, &mut wb);
     assert!(wb.sheets[0].source_part.is_some());
-    add_picture(&path, "Sheet1");
-    // Match the native app: inserting a picture refreshes only its metadata.
-    wb.sheets[0].pictures = sheetcore::pic::load(&path).remove("Sheet1").unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let anchor = (0, 1, 2, 3);
+    wb.sheets[0].pictures.push(sheetcore::pic::Picture {
+        rect: anchor,
+        part: sheetcore::pic_write::memory_part(PNG, "png"),
+        data: Some(std::sync::Arc::new(PNG.to_vec())),
+        ext: "png".into(),
+        name: "图片 1".into(),
+        ..Default::default()
+    });
+    wb.sheets[0].pictures_dirty = true;
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let assert_picture = |path: &Path| {
+        let saved = xlsx::load(path).unwrap();
+        let pictures = &saved.sheets[0].pictures;
+        assert_eq!(pictures.len(), 1);
+        assert_eq!(pictures[0].rect, anchor);
+        assert_eq!(sheetcore::fixups::read_part_file(path, &pictures[0].part).unwrap(), PNG);
+    };
     for _ in 0..3 {
         save(&path, &mut wb);
-        assert_eq!(xlsx::load(&path).unwrap().sheets[0].pictures.len(), 1);
+        assert_picture(&path);
     }
     let copy = f.file("save-as.xlsx");
     save(&copy, &mut wb);
     save(&copy, &mut wb);
-    assert_eq!(xlsx::load(&copy).unwrap().sheets[0].pictures.len(), 1);
+    assert_picture(&copy);
+}
+
+#[test]
+fn picture_added_to_disk_after_first_receipt_survives_a_conflicting_save() {
+    let f = Fixture::new();
+    let path = f.file("shared-picture.xlsx");
+    let mut wb = Workbook::new_blank();
+    save(&path, &mut wb);
+    sheetcore::pic_write::insert_picture(&path, "Sheet1", PNG, "png", 0, 1).unwrap();
+    let external = std::fs::read(&path).unwrap();
+
+    wb.sheets[0].set(0, 0, number(42.));
+    let error = xlsx::save_atomic_with_receipt(&path, &wb).unwrap_err();
+    assert!(error.to_string().contains("其他进程"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), external);
+    let disk = xlsx::load(&path).unwrap();
+    assert_eq!(disk.sheets[0].pictures.len(), 1);
+    assert_eq!(sheetcore::fixups::read_part_file(&path, &disk.sheets[0].pictures[0].part).unwrap(), PNG);
+    assert_eq!(disk.sheets[0].value(0, 0), Value::Empty);
+
+    let copy = f.file("local-copy.xlsx");
+    save(&copy, &mut wb);
+    let local = xlsx::load(&copy).unwrap();
+    assert_eq!(local.sheets[0].value(0, 0), Value::Number(42.));
+    assert!(local.sheets[0].pictures.is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), external);
 }
 
 #[test]

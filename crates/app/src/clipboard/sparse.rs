@@ -449,9 +449,7 @@ impl SheetApp {
         for &(sheet, row, col, _) in &rewrites { ref_keys.entry(sheet).or_default().push((row,col)); }
         if ref_keys.iter().any(|(&sheet, keys)| !self.write_preflight_on(sheet, keys, "剪切")) { return; }
         let cut_rich = movement.as_ref().map_or_else(Vec::new,|m|m.rich_changes(&self.wb,si,values_only));
-        let room_original = self.room_paste_original(
-            carry_cf || !cut_rich.is_empty() || !move_refs.is_empty() || movement.as_ref().is_some_and(|cut| cut.filtered()),
-        );
+        let room_original = self.room_paste_original(clip_cut || carry_cf);
         let merge_changes = if let Some(edit) = &merge_edit {
             let Some(changes) = edit.apply(&mut self.wb.sheets, true) else {
                 self.status = "粘贴区域中的合并单元格相互冲突".into();
@@ -566,7 +564,7 @@ impl SheetApp {
             sheetcore::undo::NoteUndoEdit::default()
         };
         if let Some(original) = room_original {
-            self.submit_room_paste(original, clip_cut, false);
+            self.submit_room_paste_to_cells(original, clip_cut, false, None, target_coord_set);
             return;
         }
         let label = if cut_keys.is_some() {

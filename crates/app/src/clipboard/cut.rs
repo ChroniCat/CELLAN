@@ -31,10 +31,6 @@ impl CutRange {
         }
     }
 
-    pub(super) fn filtered(&self) -> bool {
-        self.rows.is_some() || self.dest_rows.is_some()
-    }
-
     fn rewrite(&self, f: &str, own: &str, formula_moves: bool, qualify: bool) -> String {
         sheetcore::refs::relocate_mapped_rows(
             f,

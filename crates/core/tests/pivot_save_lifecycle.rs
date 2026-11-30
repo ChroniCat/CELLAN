@@ -203,6 +203,18 @@ fn unmarked_cache_added_outside_pending_model_is_preserved() {
     let caches = inventory(&path, 2);
     let unmarked = caches.iter().find(|c| c.marker == "sheetcore").unwrap();
     let original = bytes(&path, &unmarked.part);
+    let externally_updated = std::fs::read(&path).unwrap();
+    for result in [xlsx::save(&path, &wb), xlsx::save_atomic(&path, &wb)] {
+        assert!(result.unwrap_err().to_string().contains("其他进程"));
+        assert_eq!(std::fs::read(&path).unwrap(), externally_updated);
+    }
+    // Rebase the fixture's pending specs on the accepted disk version, then
+    // exercise cleanup/rebuild of the owned cache alongside the unmarked one.
+    let session = wb.pivot_session;
+    let pending = wb.pivots_pending;
+    wb = xlsx::load(&path).unwrap();
+    wb.pivot_session = session;
+    wb.pivots_pending = pending;
     for atomic in [false, true] {
         if atomic { save(&path, &mut wb); } else { xlsx::save(&path, &wb).unwrap(); }
         inventory(&path, 2);
@@ -305,7 +317,15 @@ fn cleanup_preserves_record_parts_shared_with_imported_caches() {
         if name != old_rels { return body; }
         String::from_utf8(body).unwrap().replace(old_target.rsplit('/').next().unwrap(), shared.rsplit('/').next().unwrap()).into_bytes()
     }).unwrap();
+    let externally_updated = std::fs::read(&path).unwrap();
     wb.pivots_pending.clear();
+    assert!(xlsx::save_atomic(&path, &wb).unwrap_err().to_string().contains("其他进程"));
+    assert_eq!(std::fs::read(&path).unwrap(), externally_updated);
+    // The fixture's external XML edit creates the shared-record arrangement.
+    // Exercise actual cleanup on that accepted baseline with the fixture owner's token.
+    let session = wb.pivot_session.clone();
+    wb = xlsx::load(&path).unwrap();
+    wb.pivot_session = session;
     save(&path, &mut wb);
     assert_eq!(inventory(&path, 1)[0].id, old.id);
     assert_eq!(bytes(&path, &shared), original_body);

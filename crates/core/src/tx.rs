@@ -768,11 +768,22 @@ impl TxCommit {
         edit: PivotUndoEdit,
     ) -> Self {
         let has_inserted_sheet = edit.inserted_sheet.is_some();
-        let touched_cells: Vec<(usize, u32, u32)> = edit
+        let mut touched_cells: Vec<(usize, u32, u32)> = edit
             .deltas
             .iter()
             .map(|d| (d.sheet, d.row, d.col))
             .collect();
+        if !has_inserted_sheet {
+            // GETPIVOTDATA watches the previous output. New items may add cells
+            // exclusively outside that footprint, or leave every displayed value unchanged.
+            touched_cells.extend(
+                edit.pivots_before.iter().chain(&edit.pivots_after)
+                    .filter(|p| p.target_sheet == edit.target_sheet)
+                    .map(|p| (p.target_sheet, p.anchor.0, p.anchor.1)),
+            );
+            touched_cells.sort_unstable();
+            touched_cells.dedup();
+        }
         let recalc = if has_inserted_sheet {
             RecalcScope::Full
         } else if !touched_cells.is_empty() {

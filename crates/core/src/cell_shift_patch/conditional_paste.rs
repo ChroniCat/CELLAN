@@ -289,6 +289,25 @@ impl ConditionalPastePatch {
         cut: bool,
         rich_edit: bool,
     ) -> Option<Self> {
+        Self::between_with_cut_targets(before, after, destination, cut, rich_edit, [])
+    }
+
+    pub fn between_with_cut_targets(
+        before: &Workbook,
+        after: &Workbook,
+        destination: usize,
+        cut: bool,
+        rich_edit: bool,
+        cut_targets: impl IntoIterator<Item = (u32, u32)>,
+    ) -> Option<Self> {
+        // The destination may already contain the value being moved. Its lease and
+        // input still have to match before the host is allowed to clear the source.
+        let mut target_cells = CellJournal::default();
+        if cut {
+            for (row, col) in cut_targets {
+                target_cells.insert(CellRef::new(row, col));
+            }
+        }
         let references = PasteReferences::between(before, after);
         let reference_sheets: BTreeSet<_> = references.affected_sheets().collect();
         let mut cells = Vec::new();
@@ -318,7 +337,11 @@ impl ConditionalPastePatch {
                 })
             };
             let rich = changes(&a.rich, &b.rich);
-            let mut touched = CellJournal::default();
+            let mut touched = if sheet == destination {
+                std::mem::take(&mut target_cells)
+            } else {
+                CellJournal::default()
+            };
             a.cells().diff_into_journal(b.cells(), &mut touched);
             a.styles.diff_into_journal(&b.styles, &mut touched);
             for p in &rich {

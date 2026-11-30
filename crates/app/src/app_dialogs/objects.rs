@@ -344,29 +344,13 @@ impl SheetApp {
             if let Some(ch) = charts.get(i) {
                 let mut nc = ch.clone();
                 nc.kind = k;
-                if let Some(path) = self.wb.path.clone() {
-                    match sheetcore::chart_write::replace_chart(&path, &ch.part, &nc) {
-                        Ok(()) => {
-                            self.wb.chart_edits.push(ch.part.clone());
-                            self.reload_charts();
-                            self.status = format!("已改成{}", k.label());
-                        }
-                        Err(e) => self.status = format!("改类型失败：{e}"),
-                    }
-                }
+                self.commit_chart(nc);
             }
         }
         if let Some(i) = del {
-            if let Some(ch) = charts.get(i) {
-                if let Some(path) = self.wb.path.clone() {
-                    match sheetcore::chart_write::delete_chart(&path, &ch.drawing, &ch.part) {
-                        Ok(()) => {
-                            self.reload_charts();
-                            self.status = "已删除图表".into();
-                        }
-                        Err(e) => self.status = format!("删除失败：{e}"),
-                    }
-                }
+            self.delete_chart_at(i);
+            if self.wb.dirty {
+                self.save(false);
             }
         }
         if !open {

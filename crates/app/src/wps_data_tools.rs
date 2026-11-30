@@ -223,18 +223,27 @@ impl SheetApp {
                 ensure!(self.can_change_sheets(), "{}", self.status);
                 let mut extra = vec![];
                 for path in &d.files {
-                    extra.push((path.display().to_string(), sheetcore::xlsx::load(path)?));
+                    let (mut book, diag) = sheetcore::xlsx::load_diag(path)?;
+                    ensure!(!diag.has_fatal(), "无法完整读取 {}：{}", path.display(), diag.summary());
+                    if book.calc_pending {
+                        sheetcore::formula::recalc_all(&mut book);
+                    }
+                    extra.push((path.display().to_string(), book));
                 }
                 let title = self.tab_title(self.active_tab);
                 let mut assets = self.wb.cell_images.clone();
                 let mut inputs = Vec::new();
-                for (si, sheet) in self.wb.sheets.iter().enumerate() {
+                let mut current = std::borrow::Cow::Borrowed(&self.wb);
+                if !current.calc_manual && (current.calc_pending || self.tasks.recalc_pending()) {
+                    sheetcore::formula::recalc_all(current.to_mut());
+                }
+                for (si, sheet) in current.sheets.iter().enumerate() {
                     if d.sheets.contains(&sheet.identity) && !sheet.hidden {
                         inputs.push((
                             title.as_str(),
-                            wps_data::image_value_sheet(&self.wb, si, &mut assets),
-                            &self.wb.styles,
-                            self.wb.date_system,
+                            wps_data::image_value_sheet(&current, si, &mut assets),
+                            &current.styles,
+                            current.date_system,
                         ));
                     }
                 }
@@ -579,6 +588,34 @@ fn export_sheets(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn merge_external_invoice_uses_recalculated_amount_before_values_only_copy() {
+        let env = crate::test_env::TestEnv::new("merge-external-invoice");
+        let ctx = egui::Context::default();
+        let source = env.path("incoming.xlsx");
+        let original = include_bytes!("../../core/tests/fixtures/release-192/uncalculated.xlsx");
+        std::fs::write(&source, original).unwrap();
+        let input = sheetcore::xlsx::load(&source).unwrap();
+        assert!(input.calc_pending);
+        assert_eq!(input.sheets[0].value(1, 3), Value::Number(0.0));
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.ribbon_action("MergeTables", &ctx);
+        let mut dialog = app.wps_data_dialog.take().unwrap();
+        dialog.sheets.clear();
+        dialog.files.push(source.clone());
+        app.run_data_dialog(&dialog).unwrap();
+        let saved = env.path("merged.xlsx");
+        sheetcore::xlsx::save_atomic(&saved, &app.wb).unwrap();
+        let result = sheetcore::xlsx::load(&saved).unwrap();
+        let sheet = result.sheets.last().unwrap();
+        assert_eq!(sheet.value(1, 2).display(), "INV-001");
+        assert_eq!(sheet.value(1, 3), Value::Number(3.0));
+        assert_eq!(sheet.value(1, 4), Value::Number(120.0));
+        assert_eq!(sheet.value(1, 5), Value::Number(360.0));
+        assert!(sheet.formula_of(1, 5).is_none());
+        assert_eq!(std::fs::read(source).unwrap(), original.as_slice());
+    }
+
     #[test]
     fn wps_entry_points_merge_split_export_reconcile_and_transform_restore_source() {
         let env = crate::test_env::TestEnv::new("wps-chinese-tools");
