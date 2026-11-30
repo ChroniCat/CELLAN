@@ -3464,7 +3464,10 @@ impl<'a> Calc<'a> {
             if crop_cols {
                 c2 = c2.min(max_c);
             }
-            if r1 > r2 || c1 > c2 {
+            let outside_other_axis = self.crop_floor.is_none()
+                && self.crop_exact_rows.is_none()
+                && ((crop_rows && c1 > max_c) || (crop_cols && r1 > max_r));
+            if r1 > r2 || c1 > c2 || outside_other_axis {
                 return Ok(Arg::Range {
                     values: std::sync::Arc::new(Vec::new()),
                     rows: 0,
@@ -10478,7 +10481,10 @@ impl<'a> Calc<'a> {
         if crop_cols {
             c2 = c2.min(max_c as i64);
         }
-        (r2 >= r1 && c2 >= c1).then_some((si, r1, c1, r2, c2))
+        let outside_other_axis = self.crop_floor.is_none()
+            && self.crop_exact_rows.is_none()
+            && ((crop_rows && c1 > max_c as i64) || (crop_cols && r1 > max_r as i64));
+        (r2 >= r1 && c2 >= c1 && !outside_other_axis).then_some((si, r1, c1, r2, c2))
     }
 
     fn summary_argument(
