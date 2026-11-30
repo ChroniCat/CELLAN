@@ -35,9 +35,10 @@ fn lift_unary(
     args: &[Arg],
     f: impl Fn(&FValue) -> Result<FValue, ErrKind>,
 ) -> Result<FValue, ErrKind> {
-    let Some(a) = args.first() else {
-        return f(&FValue::Empty);
-    };
+    if args.len() != 1 {
+        return Err(ErrKind::Value);
+    }
+    let a = &args[0];
     let (rows, cols) = range_dims(a);
     if rows <= 1 && cols <= 1 {
         let v = a.slice().first().unwrap_or(&FValue::Empty);
@@ -720,7 +721,17 @@ impl BuiltGroups {
             key.clear();
             for (col, &is_num) in cond_cols.iter().zip(numeric) {
                 key.push(if is_num {
-                    let Some(n) = col.coerced_number_at(row) else {
+                    let Some(n) = col.coerced_number_at(row).or_else(|| {
+                        if col.has_non_num && col.is_non_empty_at(row) {
+                            if let FValue::Text(s) = col.cond_fvalue_at(row) {
+                                super::value::parse_excel_criteria_number(&s)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }) else {
                         continue 'row;
                     };
                     if !n.is_finite() {
@@ -978,7 +989,7 @@ impl GroupedRange {
         let eq_num = |v: &FValue| -> Option<f64> {
             match v {
                 FValue::Number(n) if n.is_finite() => Some(*n),
-                FValue::Text(s) => s.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
+                FValue::Text(s) => super::value::parse_excel_criteria_number(s),
                 _ => None,
             }
         };
@@ -1095,9 +1106,7 @@ impl CountIndex {
             match value {
                 FValue::Number(n) if n.is_finite() => self.numbers.push((*n, row)),
                 FValue::Text(s) => {
-                    if let Ok(n) = s.trim().parse::<f64>()
-                        && n.is_finite()
-                    {
+                    if let Some(n) = super::value::parse_excel_criteria_number(s) {
                         self.numbers.push((n, row));
                     }
                 }
@@ -1366,7 +1375,7 @@ impl Crit {
                 kind,
             };
         }
-        if let Some(n) = rest.trim().parse::<f64>().ok().filter(|n| n.is_finite()) {
+        if let Some(n) = super::value::parse_excel_criteria_number(rest) {
             let n = if n == 0.0 { 0.0 } else { n };
             return Crit {
                 op,
@@ -1410,7 +1419,7 @@ impl Crit {
             op,
             num: None,
             text: rest.to_lowercase(),
-            wild: is_wildcard(rest),
+            wild: crit_is_wildcard(rest),
             kind: CritKind::Standard,
         }
     }
@@ -1474,7 +1483,7 @@ impl Crit {
             let n = match v {
                 FValue::Number(n) => *n,
                 FValue::Text(s) if self.op == "=" || self.op == "<>" => {
-                    match s.trim().parse::<f64>().ok().filter(|n| n.is_finite()) {
+                    match super::value::parse_excel_criteria_number(s) {
                         Some(n) => n,
                         None => return self.op == "<>",
                     }
@@ -1556,7 +1565,7 @@ impl Crit {
             let n = match v {
                 crate::Value::Number(n) => *n,
                 crate::Value::Text(s) if self.op == "=" || self.op == "<>" => {
-                    match s.trim().parse::<f64>().ok().filter(|n| n.is_finite()) {
+                    match super::value::parse_excel_criteria_number(s) {
                         Some(n) => n,
                         None => return self.op == "<>",
                     }
@@ -1665,17 +1674,14 @@ fn wildcard_ascii_ci(text: &[u8], pat: &[u8]) -> bool {
                     continue;
                 }
                 b'~' => {
-                    // Excel 规则：~ 仅转义 *、?、~；其他字符前的 ~ 按字面 ~ 匹配
-                    let lit = if pi + 1 < pat.len() && matches!(pat[pi + 1], b'*' | b'?' | b'~') {
-                        pi += 2;
-                        pat[pi - 1]
-                    } else {
-                        pi += 1;
-                        b'~'
-                    };
-                    if text[ti].eq_ignore_ascii_case(&lit) {
-                        ti += 1;
-                        continue;
+                    // Excel 16 规则：通配符模式下 ~ 转义其后任意字符，尾部孤立 ~ 忽略
+                    if pi + 1 < pat.len() {
+                        let lit = pat[pi + 1];
+                        if text[ti].eq_ignore_ascii_case(&lit) {
+                            ti += 1;
+                            pi += 2;
+                            continue;
+                        }
                     }
                 }
                 c if text[ti].eq_ignore_ascii_case(&c) => {
@@ -1695,6 +1701,9 @@ fn wildcard_ascii_ci(text: &[u8], pat: &[u8]) -> bool {
         }
     }
     while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    if pi + 1 == pat.len() && pat[pi] == b'~' {
         pi += 1;
     }
     pi == pat.len()
@@ -1735,15 +1744,20 @@ fn wildcard_unicode_ci(text: &str, pat: &str) -> bool {
             }
             Some('~') => {
                 let mut after_tilde = p_peek.clone();
-                let (lit, next_p) = match after_tilde.next() {
-                    Some(c @ ('*' | '?' | '~')) => (c, after_tilde),
-                    _ => ('~', p_peek),
-                };
-                let mut t_peek = t_it.clone();
-                if t_peek.next() == Some(lit) {
-                    t_it = t_peek;
-                    p_it = next_p;
-                    continue;
+                match after_tilde.next() {
+                    Some(lit) => {
+                        let mut t_peek = t_it.clone();
+                        if t_peek.next() == Some(lit) {
+                            t_it = t_peek;
+                            p_it = after_tilde;
+                            continue;
+                        }
+                    }
+                    None => {
+                        if t_it.clone().next().is_none() {
+                            return true;
+                        }
+                    }
                 }
             }
             Some(pc) => {
@@ -2491,7 +2505,12 @@ pub(super) fn call_by_id_in(
         }),
         FuncId::SumSq => r(|| Ok(FValue::number(numbers(args, 0)?.iter().map(|x| x * x).sum()))),
         FuncId::SumProduct => r(|| {
-            // 各参数必须同形（标量 1×1 可参与），只比元素个数会把 2×2 与 1×4 当成一样
+            // 先传播直接标量错误（如 SUMPRODUCT(1/0, A1:A3) -> #DIV/0!），再严格要求各参数同形（1×1 不广播）
+            for a in args {
+                if let Arg::Val(FValue::Error(e)) = a {
+                    return Err(*e);
+                }
+            }
             let grids: Vec<_> = args
                 .iter()
                 .map(|a| {
@@ -2499,16 +2518,11 @@ pub(super) fn call_by_id_in(
                     (rows, cols, a.slice())
                 })
                 .collect();
-            let shape = grids
-                .iter()
-                .map(|(r, c, _)| (*r, *c))
-                .find(|(r, c)| *r != 1 || *c != 1);
-            let (rows, cols) = shape.unwrap_or((1, 1));
-            for (r, c, _) in &grids {
-                let ok = (*r == 1 && *c == 1) || (*r == rows && *c == cols);
-                if !ok {
-                    return Err(ErrKind::Value);
-                }
+            let Some(&(rows, cols, _)) = grids.first() else {
+                return Err(ErrKind::Value);
+            };
+            if grids.iter().any(|&(r, c, _)| r != rows || c != cols) {
+                return Err(ErrKind::Value);
             }
             let total = rows * cols;
             let cell_num = |v: &FValue| -> Result<f64, ErrKind> {
@@ -3509,11 +3523,23 @@ pub(super) fn call_by_id_in(
             Ok(FValue::Bool(a == b))
         })),
         FuncId::Char => r(|| {
+            const WIN1252_80_9F: [char; 32] = [
+                '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
+                '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}',
+                '\u{017D}', '\u{008F}', '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
+                '\u{2022}', '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}',
+                '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+            ];
             let n = int_arg(args, 0)?;
             if !(1..=255).contains(&n) {
                 return Err(ErrKind::Value);
             }
-            Ok(FValue::Text(((n as u8) as char).to_string().into()))
+            let ch = if (128..=159).contains(&n) {
+                WIN1252_80_9F[(n - 128) as usize]
+            } else {
+                (n as u8) as char
+            };
+            Ok(FValue::Text(ch.to_string().into()))
         }),
         FuncId::Code => r(|| {
             let s = text(args, 0)?;
@@ -3525,33 +3551,11 @@ pub(super) fn call_by_id_in(
             FValue::Empty => Ok(FValue::number(0.0)),
             FValue::Number(n) => Ok(FValue::number(*n)),
             FValue::Text(s) => {
+                if let Some(n) = super::value::parse_excel_formatted_number(s) {
+                    return Ok(FValue::number(n));
+                }
                 let raw = s.trim();
-                if raw.is_empty() {
-                    return Err(ErrKind::Value);
-                }
-                let (neg_parens, inner) =
-                    if raw.starts_with('(') && raw.ends_with(')') && raw.len() >= 2 {
-                        (true, raw[1..raw.len() - 1].trim())
-                    } else {
-                        (false, raw)
-                    };
-                let cleaned = inner.replace(',', "").replace('¥', "").replace('$', "");
-                let t = cleaned.trim();
-                if !(neg_parens && (t.starts_with('+') || t.starts_with('-'))) {
-                    if let Ok(n) = t.parse::<f64>()
-                        && n.is_finite()
-                    {
-                        return Ok(FValue::number(if neg_parens { -n } else { n }));
-                    }
-                    if let Some(p) = t.strip_suffix('%')
-                        && let Ok(n) = p.trim().parse::<f64>()
-                        && n.is_finite()
-                    {
-                        let v = n / 100.0;
-                        return Ok(FValue::number(if neg_parens { -v } else { v }));
-                    }
-                }
-                if !neg_parens
+                if !raw.is_empty()
                     && let Some(serial) =
                         super::extra::parse_excel_datetime_str(raw, ctx.date_system.is_1904())
                 {
@@ -3626,10 +3630,9 @@ pub(super) fn call_by_id_in(
                         FValue::Number(n) => feed(*n != 0.0),
                         FValue::Empty => feed(false),
                         FValue::Text(s) => {
-                            let t = s.trim();
-                            if t.eq_ignore_ascii_case("TRUE") {
+                            if s.eq_ignore_ascii_case("TRUE") {
                                 feed(true);
-                            } else if t.eq_ignore_ascii_case("FALSE") {
+                            } else if s.eq_ignore_ascii_case("FALSE") {
                                 feed(false);
                             }
                         }
@@ -4872,22 +4875,17 @@ pub(super) fn legacy_exact_eq(cell: &FValue, needle: &FValue) -> bool {
     }
 }
 
+/// Wildcard check for `VLOOKUP`/`HLOOKUP`/`MATCH`: in Excel 16 any `*`, `?`, or `~`
+/// activates wildcard/escape matching (`~` escapes any following char; trailing `~` is dropped).
 pub(crate) fn is_wildcard(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'*' | b'?' => return true,
-            b'~' => {
-                if i + 1 < bytes.len() && matches!(bytes[i + 1], b'*' | b'?' | b'~') {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    false
+    s.bytes().any(|b| matches!(b, b'*' | b'?' | b'~'))
+}
+
+/// Wildcard check for `COUNTIF`/`SUMIF`/`*IFS`: in Excel 16 wildcard mode activates ONLY
+/// when `*` or `?` is present (`"A~B"` is literal, `"A~B*"` escapes `B` and matches `"AB*"`).
+#[inline]
+pub(crate) fn crit_is_wildcard(s: &str) -> bool {
+    s.bytes().any(|b| matches!(b, b'*' | b'?'))
 }
 
 /// 按顶层 `;` 切分 TEXT 格式（引号内的分号不算分隔符）。Excel 最多 4 段：
@@ -4963,15 +4961,10 @@ fn search_wildcard_char_pos(hay: &str, pat: &str) -> Option<usize> {
             }
             '?' => toks.push(Tok::Any),
             '~' => {
-                let lit = match chars.peek().copied() {
-                    Some(esc @ ('*' | '?' | '~')) => {
-                        chars.next();
-                        esc
+                if let Some(esc) = chars.next() {
+                    for lc in esc.to_lowercase() {
+                        toks.push(Tok::Lit(lc));
                     }
-                    _ => '~',
-                };
-                for lc in lit.to_lowercase() {
-                    toks.push(Tok::Lit(lc));
                 }
             }
             other => {
@@ -5059,9 +5052,7 @@ fn format_value_in(sys: DateSystem, v: &FValue, fmt: &str) -> Result<String, Err
         FValue::Bool(b) => crate::model::Value::Bool(*b),
         FValue::Error(e) => return Err(*e),
         FValue::Text(t) => {
-            let is_pure_text_fmt = fmt.trim() == "@";
-            if !is_pure_text_fmt
-                && t.trim().parse::<f64>().is_err()
+            if super::value::parse_excel_formatted_number(t).is_none()
                 && let Some(serial) = super::extra::parse_excel_datetime_str(t, sys.is_1904())
             {
                 crate::model::Value::Number(serial)

@@ -278,25 +278,7 @@ impl FValue {
             FValue::Empty => Ok(0.0),
             FValue::Number(n) => Ok(*n),
             FValue::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
-            FValue::Text(s) => {
-                let t = s.trim();
-                if t.is_empty() {
-                    return Err(ErrKind::Value);
-                }
-                if let Ok(n) = t.parse::<f64>() {
-                    return if n.is_finite() { Ok(n) } else { Err(ErrKind::Value) };
-                }
-                if t.bytes()
-                    .any(|b| matches!(b, b'-' | b'/' | b':' | b' ' | b'\t') || b >= 0x80)
-                    && let Some(serial) = super::extra::parse_excel_datetime_str(
-                        t,
-                        super::functions::current_date_system().is_1904(),
-                    )
-                {
-                    return Ok(serial);
-                }
-                Err(ErrKind::Value)
-            }
+            FValue::Text(s) => parse_excel_criteria_number(s).ok_or(ErrKind::Value),
             FValue::Error(e) => Err(*e),
             FValue::Lambda(_) => Err(ErrKind::Value),
         }
@@ -311,7 +293,7 @@ impl FValue {
         }
     }
 
-    /// 逻辑判断（数字 0=false，非 0=true；文本 TRUE/FALSE）
+    /// 逻辑判断（数字 0=false，非 0=true；文本精确 TRUE/FALSE，不 trim 空格）
     pub fn to_bool(&self) -> Result<bool, ErrKind> {
         match self {
             FValue::Array(a) => a.get(0, 0).to_bool(),
@@ -319,10 +301,9 @@ impl FValue {
             FValue::Bool(b) => Ok(*b),
             FValue::Number(n) => Ok(*n != 0.0),
             FValue::Text(s) => {
-                let t = s.trim();
-                if t.eq_ignore_ascii_case("TRUE") {
+                if s.eq_ignore_ascii_case("TRUE") {
                     Ok(true)
-                } else if t.eq_ignore_ascii_case("FALSE") {
+                } else if s.eq_ignore_ascii_case("FALSE") {
                     Ok(false)
                 } else {
                     Err(ErrKind::Value)
@@ -386,6 +367,216 @@ pub(super) fn compare_text(a: &str, b: &str) -> std::cmp::Ordering {
     } else {
         a.chars().flat_map(char::to_lowercase).cmp(b.chars().flat_map(char::to_lowercase))
     }
+}
+
+/// Strict Excel formatted-number parser shared by `FValue::to_number()` (`--`/arithmetic),
+/// `VALUE()`, and conditional criteria (`Crit::parse` / `CondCrit::parse_str`).
+///
+/// Accepts:
+/// - Optional leading/trailing whitespace
+/// - Optional outer accounting parentheses `(...)` for negative (no inner `+`/`-`)
+/// - Optional leading `+`/`-` and optional single properly-placed currency symbol
+///   (`$`, `¥` U+00A5, `￥` U+FFE5) before or right after sign/paren
+/// - Strict 3-digit comma grouping in the integer part (`1,234.56` OK; rejects
+///   `"1,23,456"`, `"12,34"`, `",123"`, `"1.23,45"`, `"1000,000"`)
+/// - Optional trailing `%` (mutually exclusive with currency; divides by 100)
+/// - Scientific notation (`1.5E3`, without commas)
+/// - Finite `f64` results only (rejects `"INF"`, `"NaN"`, `"1e309"`)
+pub(crate) fn parse_excel_formatted_number(s: &str) -> Option<f64> {
+    let raw = s.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    // Fast zero-allocation path for plain ASCII numbers (no commas, parens, currency, or %).
+    if raw
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'-' | b'e' | b'E'))
+    {
+        return raw
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map(|n| if n == 0.0 { 0.0 } else { n });
+    }
+
+    #[inline]
+    fn strip_currency(s: &str) -> Option<&str> {
+        s.strip_prefix('$')
+            .or_else(|| s.strip_prefix('¥'))
+            .or_else(|| s.strip_prefix('￥'))
+    }
+
+    let (neg_parens, mut rest) = if raw.starts_with('(') && raw.ends_with(')') && raw.len() >= 2 {
+        (true, raw[1..raw.len() - 1].trim())
+    } else {
+        (false, raw)
+    };
+    if rest.is_empty() {
+        return None;
+    }
+
+    let mut neg = false;
+    let mut has_sign = false;
+    let mut has_currency = false;
+
+    if !neg_parens {
+        if let Some(after) = rest.strip_prefix('-') {
+            neg = true;
+            has_sign = true;
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix('+') {
+            has_sign = true;
+            rest = after;
+        }
+    }
+
+    let maybe_curr = if has_sign { rest.trim_start() } else { rest };
+    if let Some(after_curr) = strip_currency(maybe_curr) {
+        has_currency = true;
+        rest = after_curr.trim_start();
+    }
+
+    if !neg_parens && !has_sign && has_currency {
+        if let Some(after) = rest.strip_prefix('-') {
+            neg = true;
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix('+') {
+            rest = after;
+        }
+    }
+
+    if rest.is_empty()
+        || rest.starts_with(char::is_whitespace)
+        || rest.starts_with('+')
+        || rest.starts_with('-')
+        || strip_currency(rest).is_some()
+    {
+        return None;
+    }
+
+    let is_percent = if let Some(before_pct) = rest.strip_suffix('%') {
+        if has_currency {
+            return None;
+        }
+        rest = before_pct.trim_end();
+        true
+    } else {
+        false
+    };
+    if rest.is_empty() || !rest.is_ascii() {
+        return None;
+    }
+
+    // Optional scientific notation exponent (e.g. 1.5E3, 1e-4)
+    let (mantissa, exp_part) = if let Some(idx) = rest.find(['e', 'E']) {
+        let m = &rest[..idx];
+        let e = &rest[idx + 1..];
+        let e_digits = e
+            .strip_prefix('+')
+            .or_else(|| e.strip_prefix('-'))
+            .unwrap_or(e);
+        if e_digits.is_empty() || !e_digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        (m, Some(e))
+    } else {
+        (rest, None)
+    };
+
+    // Split mantissa into integer + optional fractional part
+    let (int_part, frac_part) = if let Some(dot) = mantissa.find('.') {
+        let i = &mantissa[..dot];
+        let f = &mantissa[dot + 1..];
+        if !f.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        (i, Some(f))
+    } else {
+        (mantissa, None)
+    };
+
+    let has_comma = int_part.contains(',');
+    let int_has_digits = if has_comma {
+        if exp_part.is_some() {
+            return None;
+        }
+        let mut groups = int_part.split(',');
+        let first = groups.next()?;
+        if !(1..=3).contains(&first.len()) || !first.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        for grp in groups {
+            if grp.len() != 3 || !grp.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        true
+    } else {
+        if !int_part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        !int_part.is_empty()
+    };
+
+    let frac_has_digits = frac_part.is_some_and(|f| !f.is_empty());
+    if !int_has_digits && !frac_has_digits {
+        return None;
+    }
+
+    let mut n: f64 = if has_comma {
+        let mut cleaned = String::with_capacity(rest.len());
+        for b in int_part.bytes() {
+            if b != b',' {
+                cleaned.push(b as char);
+            }
+        }
+        if let Some(f) = frac_part {
+            cleaned.push('.');
+            cleaned.push_str(f);
+        }
+        if let Some(e) = exp_part {
+            cleaned.push('e');
+            cleaned.push_str(e);
+        }
+        cleaned.parse::<f64>().ok()?
+    } else {
+        rest.parse::<f64>().ok()?
+    };
+
+    if !n.is_finite() {
+        return None;
+    }
+    if is_percent {
+        n /= 100.0;
+        if !n.is_finite() {
+            return None;
+        }
+    }
+    if neg || neg_parens {
+        n = -n;
+    }
+    Some(if n == 0.0 { 0.0 } else { n })
+}
+
+/// Parse either a strict Excel formatted number or an Excel date/time string
+/// using the currently active workbook date system (`1900` / `1904`).
+#[inline]
+pub(crate) fn parse_excel_criteria_number(s: &str) -> Option<f64> {
+    if let Some(n) = parse_excel_formatted_number(s) {
+        return Some(n);
+    }
+    let t = s.trim();
+    if !t.is_empty()
+        && t.bytes()
+            .any(|b| matches!(b, b'-' | b'/' | b':' | b' ' | b'\t') || b >= 0x80)
+        && let Some(serial) = super::extra::parse_excel_datetime_str(
+            t,
+            super::functions::current_date_system().is_1904(),
+        )
+    {
+        return Some(if serial == 0.0 { 0.0 } else { serial });
+    }
+    None
 }
 
 /// 字符数→显示宽度无关的截断（供 UI 用）

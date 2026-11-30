@@ -12,14 +12,18 @@ use std::sync::Arc;
 /// Excel 16-accurate typed criterion for conditional aggregates (`CA-1`, `CA-2`, `CA-10`, `CA-25`).
 ///
 /// Key semantics:
-/// - Does NOT trim criterion strings (`" "` matches `" "`, not blank; `" >5"` is literal text).
+/// - Trims whitespace AFTER stripping comparison operators (`"> 5"`, `"= 1"`, `" 1 "`), while
+///   keeping leading whitespace before an operator (`" >5"`, `" =1"`) or `" "` as literal text.
+/// - Parses formatted numeric strings (`"1,000"`, `"12.5%"`, `"(100)"`, `"$1,000"`, `"¥1,000"`,
+///   `"￥1,000"`) and Excel date/time strings (`"2024-01-15"`) as numbers.
 /// - Requires `n.is_finite()` when parsing numeric criteria (`"INF"`, `"NaN"`, `"1e309"` are text).
 /// - Exact IEEE-754 numeric equality (no absolute `f64::EPSILON`, so `1E-17 != 0` and `1+EPS != 1`;
 ///   `-0.0` normalizes to `0.0`).
 /// - Distinguishes `"="` (`EmptyOnly`), `"<>"` (`NonEmpty`, including `""`), and `""` (`BlankOrEmptyStr`).
 /// - Blank cell criterion (`FValue::Empty`) coerces to numeric `= 0.0`.
 /// - Typed `Bool` and `Error` criteria match ONLY `Bool`/`Error` cells, never text `"TRUE"`/`"#N/A"`.
-/// - Wildcard `~` escapes ONLY `*`, `?`, `~` (`"a~b"` matches literal `"a~b"`).
+/// - Wildcard mode activates ONLY when `*` or `?` is present; when active, `~` escapes any following
+///   char and a trailing `~` is dropped (`"a~b"` is literal `"a~b"`, `"a~b*"` matches `"ab*"`).
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct CondCrit {
     pub(super) kind: CondCritKind,
@@ -44,155 +48,17 @@ fn parse_error_kind(s: &str) -> Option<ErrKind> {
     ErrKind::from_text(s)
 }
 
-/// Returns true iff `pat` contains an unescaped `*`/`?` or an active escape `~*`/`~?`/`~~` (`CA-25`).
+/// Returns true iff `pat` activates Excel `COUNTIF`/`SUMIF`/`*IFS` wildcard mode (`*` or `?` present).
+/// Per Excel 16 (`P1-15`), `COUNTIF("A~B")` is literal `"A~B"`, whereas `COUNTIF("A~B*")` enters
+/// wildcard mode where `~` escapes any following char (`"AB*"`).
 pub(super) fn cond_is_wildcard(pat: &str) -> bool {
-    let bytes = pat.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'*' | b'?' => return true,
-            b'~' => {
-                if i + 1 < bytes.len() && matches!(bytes[i + 1], b'*' | b'?' | b'~') {
-                    return true;
-                }
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    false
+    super::functions::crit_is_wildcard(pat)
 }
 
-/// Case-insensitive wildcard matcher where `~` escapes ONLY `*`, `?`, `~` (`CA-25`),
-/// preserving Greek final sigma (`Σ -> ς`) semantics.
+/// Case-insensitive wildcard matcher delegating to the unified Excel 16 `wildcard_match_ci`
+/// (`~` escapes any following char, trailing `~` dropped, Greek final sigma preserved).
 pub(super) fn cond_wildcard_match_ci(pat: &str, text: &str) -> bool {
-    if text.is_ascii() && pat.is_ascii() {
-        return cond_wildcard_ascii_ci(text.as_bytes(), pat.as_bytes());
-    }
-    if text.contains('Σ') || pat.contains('Σ') {
-        let t_low = text.to_lowercase();
-        let p_low = pat.to_lowercase();
-        return cond_wildcard_unicode_ci(&t_low, &p_low);
-    }
-    cond_wildcard_unicode_ci(text, pat)
-}
-
-fn cond_wildcard_ascii_ci(text: &[u8], pat: &[u8]) -> bool {
-    let (mut ti, mut pi) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti: usize = 0;
-    while ti < text.len() {
-        if pi < pat.len() {
-            match pat[pi] {
-                b'*' => {
-                    while pi < pat.len() && pat[pi] == b'*' {
-                        pi += 1;
-                    }
-                    if pi == pat.len() {
-                        return true;
-                    }
-                    star_pi = Some(pi);
-                    star_ti = ti;
-                    continue;
-                }
-                b'?' => {
-                    ti += 1;
-                    pi += 1;
-                    continue;
-                }
-                b'~' => {
-                    let (lit, step) =
-                        if pi + 1 < pat.len() && matches!(pat[pi + 1], b'*' | b'?' | b'~') {
-                            (pat[pi + 1], 2)
-                        } else {
-                            (b'~', 1)
-                        };
-                    if text[ti].eq_ignore_ascii_case(&lit) {
-                        ti += 1;
-                        pi += step;
-                        continue;
-                    }
-                }
-                c if text[ti].eq_ignore_ascii_case(&c) => {
-                    ti += 1;
-                    pi += 1;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        if let Some(sp) = star_pi {
-            star_ti += 1;
-            ti = star_ti;
-            pi = sp;
-        } else {
-            return false;
-        }
-    }
-    while pi < pat.len() && pat[pi] == b'*' {
-        pi += 1;
-    }
-    pi == pat.len()
-}
-
-fn cond_wildcard_unicode_ci(text: &str, pat: &str) -> bool {
-    let t: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
-    let p: Vec<char> = pat.chars().flat_map(char::to_lowercase).collect();
-    let (mut ti, mut pi) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti: usize = 0;
-    while ti < t.len() {
-        if pi < p.len() {
-            match p[pi] {
-                '*' => {
-                    while pi < p.len() && p[pi] == '*' {
-                        pi += 1;
-                    }
-                    if pi == p.len() {
-                        return true;
-                    }
-                    star_pi = Some(pi);
-                    star_ti = ti;
-                    continue;
-                }
-                '?' => {
-                    ti += 1;
-                    pi += 1;
-                    continue;
-                }
-                '~' => {
-                    let (lit, step) =
-                        if pi + 1 < p.len() && matches!(p[pi + 1], '*' | '?' | '~') {
-                            (p[pi + 1], 2)
-                        } else {
-                            ('~', 1)
-                        };
-                    if t[ti] == lit {
-                        ti += 1;
-                        pi += step;
-                        continue;
-                    }
-                }
-                c if t[ti] == c => {
-                    ti += 1;
-                    pi += 1;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        if let Some(sp) = star_pi {
-            star_ti += 1;
-            ti = star_ti;
-            pi = sp;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+    super::functions::wildcard_match_ci(pat, text)
 }
 
 impl CondCrit {
@@ -277,9 +143,7 @@ impl CondCrit {
                 kind: CondCritKind::ExactError { op, err },
             };
         }
-        if let Ok(n) = rest.parse::<f64>()
-            && n.is_finite()
-        {
+        if let Some(n) = super::value::parse_excel_criteria_number(rest) {
             return Self {
                 kind: CondCritKind::Number {
                     op,
@@ -349,9 +213,9 @@ impl CondCrit {
                 let n = match v {
                     FValue::Number(x) => *x,
                     FValue::Text(s) if *op == "=" || *op == "<>" => {
-                        match s.trim().parse::<f64>() {
-                            Ok(x) if x.is_finite() => x,
-                            _ => return *op == "<>",
+                        match super::value::parse_excel_criteria_number(s) {
+                            Some(x) => x,
+                            None => return *op == "<>",
                         }
                     }
                     _ => return *op == "<>",
@@ -567,8 +431,8 @@ impl Sorted {
                     }
                     rows.push((*value, amount, has_num));
                 }
-                FValue::Text(s) if s.trim().parse::<f64>().is_ok_and(f64::is_finite) => {
-                    // Numeric strings match `<>` differently from `<`/`<=`/`>`/`>=` in Excel.
+                FValue::Text(s) if super::value::parse_excel_criteria_number(s).is_some() => {
+                    // Numeric/date text strings match `=`/`<>` differently from `<`/`<=`/`>`/`>=` in Excel.
                     return None;
                 }
                 _ => {}
@@ -618,12 +482,36 @@ impl Sorted {
         })
     }
 
+    /// Returns true if `cond` contains non-empty text cells not already in `coerced_ok`
+    /// that parse as formatted numbers or Excel date/time strings.
+    fn cond_has_extra_coerced_text(cond: &SharedCondColumn) -> bool {
+        if !cond.has_non_num {
+            return false;
+        }
+        if cond
+            .pages
+            .iter()
+            .all(|p| !p.has_non_num || p.nonempty_mask == p.coerced_ok)
+        {
+            return false;
+        }
+        let Some(dict) = cond.typed_dict() else {
+            return true;
+        };
+        dict.keys().any(|k| {
+            matches!(k, CondKey::Text(s) if super::value::parse_excel_criteria_number(s).is_some())
+        })
+    }
+
     /// Zero-sort, zero-`Vec<FValue>` build directly from incrementally maintained `SharedCondColumn`s.
     fn build_from_cond(
         cond: &SharedCondColumn,
         vals: Option<&SharedCondColumn>,
     ) -> Option<Self> {
-        if cond.has_coerced_non_strict || vals.is_some_and(|v| v.has_error) {
+        if cond.has_coerced_non_strict
+            || vals.is_some_and(|v| v.has_error)
+            || Self::cond_has_extra_coerced_text(cond)
+        {
             return None;
         }
         let sorted = cond.sorted_nums()?;
@@ -976,7 +864,7 @@ impl MinMaxOrdered {
                     }
                     rows.push((*k, val));
                 }
-                FValue::Text(s) if s.trim().parse::<f64>().is_ok_and(f64::is_finite) => {
+                FValue::Text(s) if super::value::parse_excel_criteria_number(s).is_some() => {
                     return None
                 }
                 _ => {
@@ -992,7 +880,11 @@ impl MinMaxOrdered {
     }
 
     fn build_from_cond(cond: &SharedCondColumn, vals: &SharedCondColumn) -> Option<Self> {
-        if vals.has_non_finite || vals.has_error || cond.has_coerced_non_strict {
+        if vals.has_non_finite
+            || vals.has_error
+            || cond.has_coerced_non_strict
+            || Sorted::cond_has_extra_coerced_text(cond)
+        {
             return None;
         }
         let sorted = cond.sorted_nums()?;
@@ -1145,7 +1037,7 @@ impl PagedOrdered {
                         any_num_key = true;
                         key_nums.push(*k);
                     }
-                    FValue::Text(s) if s.trim().parse::<f64>().is_ok_and(f64::is_finite) => {
+                    FValue::Text(s) if super::value::parse_excel_criteria_number(s).is_some() => {
                     return None
                 }
                     _ => {
@@ -1179,7 +1071,12 @@ impl PagedOrdered {
     }
 
     fn build_from_cond(cond: &SharedCondColumn, vals: &SharedCondColumn) -> Option<Self> {
-        if cond.has_non_finite || vals.has_non_finite || vals.has_error || cond.has_coerced_non_strict {
+        if cond.has_non_finite
+            || vals.has_non_finite
+            || vals.has_error
+            || cond.has_coerced_non_strict
+            || Sorted::cond_has_extra_coerced_text(cond)
+        {
             return None;
         }
         let n = cond.len.min(vals.len);
@@ -1741,8 +1638,47 @@ impl ColumnIndex {
             return self.numbers.is_some();
         }
         if let Some(sc) = &self.shared_col {
+            if !sc.has_non_num
+                || sc
+                    .pages
+                    .iter()
+                    .all(|p| !p.has_non_num || p.nonempty_mask == p.coerced_ok)
+            {
+                self.tried_numbers = true;
+                self.numbers = sc.sorted_nums();
+                return self.numbers.is_some();
+            }
+            let Some(dict) = sc.typed_dict() else {
+                // High-cardinality text column: fall back to full `ensure_numbers(&col_data)`.
+                return false;
+            };
+            let mut extra: Vec<(f64, u32)> = Vec::new();
+            for (k, rows) in dict.iter() {
+                if let CondKey::Text(s) = k
+                    && let Some(val) = super::value::parse_excel_criteria_number(s)
+                {
+                    for &row in rows.iter() {
+                        if sc.coerced_number_at(row as usize).is_none() {
+                            extra.push((val, row));
+                        }
+                    }
+                }
+            }
             self.tried_numbers = true;
-            self.numbers = sc.sorted_nums();
+            let Some(base) = sc.sorted_nums() else {
+                self.numbers = None;
+                return false;
+            };
+            if extra.is_empty() {
+                self.numbers = Some(base);
+            } else {
+                self.has_numeric_text = true;
+                let mut merged = Vec::with_capacity(base.len() + extra.len());
+                merged.extend_from_slice(&base);
+                merged.extend_from_slice(&extra);
+                merged.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                self.numbers = Some(Arc::new(merged));
+            }
             return self.numbers.is_some();
         }
         false
@@ -1793,9 +1729,7 @@ impl ColumnIndex {
                     sorted.push((*v, i as u32));
                 }
                 FValue::Text(s) => {
-                    if let Ok(v) = s.trim().parse::<f64>()
-                        && v.is_finite()
-                    {
+                    if let Some(v) = super::value::parse_excel_criteria_number(s) {
                         self.has_numeric_text = true;
                         sorted.push((v, i as u32));
                     }
@@ -3313,15 +3247,24 @@ mod tests {
         assert!(CondCrit::parse_str("<>1").matches(&FValue::Number(1.0 + f64::EPSILON)));
         assert!(CondCrit::parse_str("0").matches(&FValue::Number(-0.0)));
 
-        // CA-25: `~` only escapes `*`, `?`, `~`
+        // P1-15: in COUNTIF/SUMIF/*IFS, wildcard mode activates ONLY when `*` or `?` is present;
+        // when active, `~` escapes ANY following char and trailing `~` is dropped.
         let tilde_b = CondCrit::parse_str("a~b");
         assert!(tilde_b.matches(&FValue::Text("a~b".into())));
         assert!(!tilde_b.matches(&FValue::Text("ab".into())));
+        let tilde_b_star = CondCrit::parse_str("a~b*");
+        assert!(tilde_b_star.matches(&FValue::Text("ab".into())));
+        assert!(tilde_b_star.matches(&FValue::Text("abxyz".into())));
+        assert!(!tilde_b_star.matches(&FValue::Text("a~b".into())));
         let tilde_star = CondCrit::parse_str("a~*b");
         assert!(tilde_star.matches(&FValue::Text("a*b".into())));
         assert!(!tilde_star.matches(&FValue::Text("axxxb".into())));
-        let tilde_tilde = CondCrit::parse_str("a~~b");
-        assert!(tilde_tilde.matches(&FValue::Text("a~b".into())));
+        let tilde_tilde_lit = CondCrit::parse_str("a~~b");
+        assert!(tilde_tilde_lit.matches(&FValue::Text("a~~b".into())));
+        assert!(!tilde_tilde_lit.matches(&FValue::Text("a~b".into())));
+        let tilde_tilde_star = CondCrit::parse_str("a~~b*");
+        assert!(tilde_tilde_star.matches(&FValue::Text("a~b".into())));
+        assert!(tilde_tilde_star.matches(&FValue::Text("a~bxyz".into())));
     }
 
     #[test]
