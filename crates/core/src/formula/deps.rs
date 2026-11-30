@@ -1411,6 +1411,24 @@ impl Walker<'_> {
 
     fn name(&mut self, si: usize, name: &str, scoped: bool) {
         let Some(index) = self.resolve_name(name, si, scoped) else {
+            // Bare table name (e.g. `=SUM(Table1)` or `=ROWS(Table1)`): resolve its data range
+            // statically so incremental recalculation tracks edits inside the table (PIU-4).
+            if !scoped
+                && self.has_tables
+                && let Some((t_si, (r1, c1, r2, c2))) =
+                    crate::table::find_table_data_range(self.wb, name)
+            {
+                self.result.indirect_definition = true;
+                self.result.structural_sensitive = true;
+                self.result.rects.push(Rect {
+                    sheet: t_si,
+                    r1: i64::from(r1),
+                    c1: i64::from(c1),
+                    r2: i64::from(r2),
+                    c2: i64::from(c2),
+                });
+                return;
+            }
             // Undefined name (e.g. `=UndefinedName+1`): treat as dynamic/volatile_ref so it
             // recalculates with edits without degrading the entire workbook to full recalc.
             self.result.volatile_ref = true;
@@ -1432,7 +1450,11 @@ impl Walker<'_> {
         self.result.indirect_definition = true;
         self.name_expansions += 1;
         self.names.push((si, index));
+        // Defined names are lexically scoped to the workbook/sheet and must not be shadowed by
+        // caller LET/LAMBDA local variables (DA-10).
+        let saved_bound = std::mem::take(&mut self.bound);
         self.formula(si, &wb.names[index].2);
+        self.bound = saved_bound;
         self.names.pop();
     }
 
@@ -1635,7 +1657,7 @@ impl Walker<'_> {
                 }
             }
             Node::Name(n) => {
-                if !self.bound.iter().rev().any(|v| v == n) {
+                if !self.bound.iter().rev().any(|v| v.eq_ignore_ascii_case(n)) {
                     self.name(si, n, false);
                 }
             }
@@ -1689,7 +1711,7 @@ impl Walker<'_> {
                 if !wb.names.is_empty()
                     && !id.is_known_builtin()
                     && !super::functions::listed_builtin(name.as_str())
-                    && !self.bound.iter().any(|local| local == name.as_str())
+                    && !self.bound.iter().any(|local| local.eq_ignore_ascii_case(name.as_str()))
                     && let Some(index) = self.resolve_name(name.as_str(), si, false)
                 {
                     let caller = std::mem::take(&mut self.bound);
