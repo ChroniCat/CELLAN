@@ -131,6 +131,19 @@ pub(crate) fn view_with_merge(
     let sid = sheet.style_of(r, c);
     let st: &CellStyle = wb.styles.get(sid);
     let pattern = wb.styles.pattern_of(sid).cloned();
+    let pivot_vis = if wb.pivots.is_empty() {
+        None
+    } else {
+        wb.sheets
+            .iter()
+            .position(|s| s.identity == sheet.identity)
+            .and_then(|si| {
+                wb.pivots
+                    .iter()
+                    .find(|p| p.target_sheet == si && p.last_meta.contains(r, c))
+                    .and_then(|p| p.render_cell_style(r, c))
+            })
+    };
     let has_style = st.fill.is_some()
         || pattern.is_some()
         || st.border.iter().any(|b| b.style != 0)
@@ -140,7 +153,8 @@ pub(crate) fn view_with_merge(
         || st.italic
         || st.underline
         || st.double_underline
-        || st.strikethrough;
+        || st.strikethrough
+        || pivot_vis.is_some();
     if cell.is_none() && !has_style && overlay.is_none() {
         return None;
     }
@@ -178,10 +192,24 @@ pub(crate) fn view_with_merge(
         3 => 2,
         _ => 2, // Excel 默认靠下
     };
-    let mut color = crate::style::format_color(&value, &st.format).unwrap_or(st.color);
+    let fmt_color = crate::style::format_color(&value, &st.format);
+    let mut color = fmt_color.unwrap_or(st.color);
     let mut bold = st.bold;
     let mut italic = st.italic;
     let mut fill = st.fill;
+    if let Some(pv) = pivot_vis {
+        if fill.is_none() {
+            fill = pv.fill;
+        }
+        bold |= pv.bold;
+        if fmt_color.is_none()
+            && st.fill.is_none()
+            && st.color == [0, 0, 0]
+            && let Some(pfg) = pv.fg
+        {
+            color = pfg;
+        }
+    }
     let mut bar = None;
     let mut bar_ext = None;
     let mut icon = None;

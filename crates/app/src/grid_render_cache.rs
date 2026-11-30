@@ -393,6 +393,7 @@ pub(crate) struct CellCacheEpoch {
     pub fonts_gen: u64,
     pub font_atlas: FontAtlasId,
     pub tables_fp: u64,
+    pub pivots_fp: u64,
     pub sparklines_len: usize,
 }
 
@@ -415,6 +416,7 @@ impl CellCacheEpoch {
             && self.fonts_gen == other.fonts_gen
             && self.font_atlas == other.font_atlas
             && self.tables_fp == other.tables_fp
+            && self.pivots_fp == other.pivots_fp
             && self.sparklines_len == other.sparklines_len
     }
 }
@@ -1300,6 +1302,51 @@ pub(crate) fn tables_fingerprint(tables: &[sheetcore::table::Table]) -> u64 {
         t.totals_row.hash(&mut h);
         t.style_name.hash(&mut h);
         t.totals_fns.hash(&mut h);
+    }
+    h.finish()
+}
+
+pub(crate) fn pivots_fingerprint(
+    pivots: &[sheetcore::pivot_engine::PivotTableModel],
+    sheet_idx: usize,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    if pivots.is_empty() {
+        return 0;
+    }
+    let mut any = false;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for p in pivots {
+        if p.target_sheet != sheet_idx {
+            continue;
+        }
+        any = true;
+        p.id.hash(&mut h);
+        p.anchor.hash(&mut h);
+        p.rect.hash(&mut h);
+        p.last_meta.anchor.hash(&mut h);
+        p.last_meta.rect.hash(&mut h);
+        p.last_meta.body_cols.hash(&mut h);
+        p.last_meta.page_filter_rows.hash(&mut h);
+        p.last_meta.page_filter_offsets.hash(&mut h);
+        p.last_meta.header_rows.hash(&mut h);
+        p.last_meta.row_label_cols.hash(&mut h);
+        p.last_meta.row_kinds.len().hash(&mut h);
+        for rk in &p.last_meta.row_kinds {
+            std::mem::discriminant(rk).hash(&mut h);
+        }
+        p.last_meta.col_is_grand_total.hash(&mut h);
+        p.last_meta.theme_accent_palette.hash(&mut h);
+        (p.options.style_theme as u8).hash(&mut h);
+        p.options.style_name.hash(&mut h);
+        p.options.show_row_headers.hash(&mut h);
+        p.options.show_col_headers.hash(&mut h);
+        p.options.show_last_column.hash(&mut h);
+        p.options.banded_rows.hash(&mut h);
+        p.options.banded_cols.hash(&mut h);
+    }
+    if !any {
+        return 0;
     }
     h.finish()
 }
@@ -2384,6 +2431,7 @@ mod tests {
             fonts_gen: 0,
             font_atlas: FontAtlasId::default(),
             tables_fp: 0,
+            pivots_fp: 0,
             sparklines_len: 0,
         };
         cache.ensure_epoch(&epoch1);

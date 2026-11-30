@@ -717,6 +717,7 @@ impl SheetApp {
             )
         };
 
+        let prev_theme_palette = self.wb.pivots[pidx].last_meta.theme_accent_palette;
         let model = &mut self.wb.pivots[pidx];
         model.spec.source = src_rect;
         model.rect = new_rect;
@@ -724,6 +725,9 @@ impl SheetApp {
         model.modified = true;
         model.last_meta = computed.meta;
         model.last_meta.rect = new_rect;
+        if model.last_meta.theme_accent_palette.is_none() {
+            model.last_meta.theme_accent_palette = prev_theme_palette;
+        }
         let name = model.name.clone();
         let linked: Vec<_> = self
             .wb
@@ -1337,6 +1341,7 @@ impl SheetApp {
                         "PivotStyleMinimal" => PivotStyleTheme::Minimal,
                         _ => PivotStyleTheme::Blue,
                     };
+                    self.wb.pivots[idx].options.style_name = None;
                     self.recompute_pivot_by_id(pid, "切换透视表样式主题", true);
                 }
                 true
@@ -2209,6 +2214,7 @@ impl SheetApp {
                                 );
                                 if resp.on_hover_text(th.label()).clicked() {
                                     edit_model.options.style_theme = *th;
+                                    edit_model.options.style_name = None;
                                     changed_label = Some(format!("切换主题：{}", th.label()));
                                 }
                             }
@@ -4802,5 +4808,212 @@ mod tests {
         assert_eq!(loaded.pivots[0].spec.rows.len(), 2);
         assert_eq!(loaded.pivots[0].spec.values.len(), 2);
         assert!(!loaded.pivots[0].modified, "刚加载未修改的透视表 modified 应为 false");
+    }
+
+    #[test]
+    fn imported_excel_pivot_renders_dynamic_style_and_aligned_filter_buttons() {
+        use sheetcore::pivot_engine::{PivotFilterTarget, PivotRowKind};
+        use sheetcore::style::BorderSide;
+
+        let _env = TestEnv::new("imported_excel_pivot_dynamic_render");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = new_test_app(&ctx);
+
+        // 构造一个与真实 Excel/WPS 一致的「无单元格内联样式」导入透视表：
+        // A2:B3 页筛选，Row 4 空行，A5:C6 两行表头（C5 为空单元格），A7:C7 数据，A8:C8 总计，样式 PivotStyleLight16
+        let sh = app.wb.sheet_mut(0);
+        sh.name = "纯翻单查询表".into();
+        for (r, c, txt) in [
+            (1, 0, "日期"),
+            (1, 1, "(多项)"),
+            (2, 0, "设计师"),
+            (2, 1, "(全部)"),
+            (4, 0, "计数项:下单情况"),
+            (4, 1, "下单情况"),
+            (5, 0, "关联编号"),
+            (5, 1, "翻单"),
+            (5, 2, "总计"),
+            (6, 0, "YF16412"),
+            (7, 0, "总计"),
+        ] {
+            sh.set(r, c, Cell { value: Value::Text(txt.into()), formula: None });
+            assert_eq!(sh.style_of(r, c), 0, "导入原表单元格本身无内联样式");
+        }
+        for (r, c, n) in [(6, 1, 47.0), (6, 2, 47.0), (7, 1, 47.0), (7, 2, 47.0)] {
+            sh.set(r, c, Cell { value: Value::Number(n), formula: None });
+        }
+
+        let mut model = PivotTableModel::new(
+            "数据透视表1".into(),
+            "源数据".into(),
+            None,
+            0,
+            (1, 0),
+            PivotSpec2 {
+                source: (0, 0, 1, 1),
+                rows: Vec::new(),
+                cols: Vec::new(),
+                values: Vec::new(),
+                filters: Vec::new(),
+                layout: PivotLayout::default(),
+            },
+        );
+        model.rect = (1, 0, 7, 2);
+        model.modified = false;
+        model.options.style_name = Some("PivotStyleLight16".into());
+        model.options.style_theme = PivotStyleTheme::Blue;
+        model.options.banded_rows = false;
+        model.options.banded_cols = false;
+        model.options.show_row_headers = true;
+        model.options.show_col_headers = true;
+        model.options.show_last_column = true;
+        let theme_pal = [
+            [0x00, 0x00, 0x00],
+            [0xFF, 0xFF, 0xFF],
+            [0x1F, 0x49, 0x7D],
+            [0xEE, 0xEC, 0xE1],
+            [0x4F, 0x81, 0xBD],
+            [0xC0, 0x50, 0x4D],
+            [0x9B, 0xBB, 0x59],
+            [0x80, 0x64, 0xA2],
+            [0x4B, 0xAC, 0xC6],
+            [0xF7, 0x96, 0x46],
+            [0x00, 0x00, 0xFF],
+            [0x80, 0x00, 0x80],
+        ];
+        model.last_meta.anchor = (1, 0);
+        model.last_meta.rect = (1, 0, 7, 2);
+        model.last_meta.body_cols = 3;
+        model.last_meta.page_filter_rows = 3;
+        model.last_meta.page_filter_offsets = vec![(0, 0, 1), (1, 0, 1)];
+        model.last_meta.header_rows = 2;
+        model.last_meta.row_label_cols = 1;
+        model.last_meta.theme_accent_palette = Some(theme_pal);
+        model.last_meta.row_kinds = vec![
+            PivotRowKind::PageFilter,
+            PivotRowKind::PageFilter,
+            PivotRowKind::Blank,
+            PivotRowKind::Header,
+            PivotRowKind::Header,
+            PivotRowKind::Detail,
+            PivotRowKind::GrandTotal,
+        ];
+        model.last_meta.filter_buttons = vec![
+            sheetcore::pivot_engine::PivotFilterButton {
+                row: 1,
+                col: 1,
+                target: PivotFilterTarget::PageFilter(0),
+                active: true,
+                label: "日期".into(),
+            },
+            sheetcore::pivot_engine::PivotFilterButton {
+                row: 2,
+                col: 1,
+                target: PivotFilterTarget::PageFilter(1),
+                active: false,
+                label: "设计师".into(),
+            },
+            sheetcore::pivot_engine::PivotFilterButton {
+                row: 4,
+                col: 1,
+                target: PivotFilterTarget::ColField(0),
+                active: true,
+                label: "下单情况".into(),
+            },
+            sheetcore::pivot_engine::PivotFilterButton {
+                row: 5,
+                col: 0,
+                target: PivotFilterTarget::RowField(0),
+                active: true,
+                label: "关联编号".into(),
+            },
+        ];
+        app.wb.pivots.push(model);
+
+        let run_frame = |app: &mut SheetApp| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 700.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+            });
+        };
+
+        run_frame(&mut app);
+        let expected_fill_rgb = sheetcore::style_theme::tint_rgb([0x4F, 0x81, 0xBD], 0.8);
+        let expected_fill = Color32::from_rgb(
+            expected_fill_rgb[0],
+            expected_fill_rgb[1],
+            expected_fill_rgb[2],
+        );
+        let expected_border_rgb = sheetcore::style_theme::tint_rgb([0x4F, 0x81, 0xBD], 0.4);
+
+        // 1. 页筛选 A2:B3、表头 A5:C6（含空单元格 C5）、总计 A8:C8 必须在 GPU 保留缓存中带淡蓝底色
+        for (r, c) in [
+            (1, 0),
+            (1, 1),
+            (2, 0),
+            (2, 1),
+            (4, 0),
+            (4, 1),
+            (4, 2),
+            (5, 0),
+            (5, 1),
+            (5, 2),
+            (7, 0),
+            (7, 1),
+            (7, 2),
+        ] {
+            let cell = app
+                .cf_inputs
+                .grid
+                .cells
+                .get(&(r, c))
+                .unwrap_or_else(|| panic!("单元格 ({r},{c}) 应在保留缓存中"));
+            assert_eq!(cell.bg_fill, Some(expected_fill), "单元格 ({r},{c}) 应有 PivotStyleLight16 底色");
+        }
+        // 2. C2/C3、空行 Row 4、明细行 Row 7 必须保持无底色
+        for (r, c) in [(1, 2), (2, 2), (3, 0), (3, 1), (3, 2), (6, 0), (6, 1), (6, 2)] {
+            let cell = app.cf_inputs.grid.cells.get(&(r, c)).unwrap();
+            assert_eq!(cell.bg_fill, None, "单元格 ({r},{c}) 不应被错误着色");
+        }
+        // 3. 关键分隔边框：A3/B3 底边、A6/B6/C6 底边、A8/B8/C8 顶边
+        for (r, c) in [(2, 0), (2, 1), (5, 0), (5, 1), (5, 2)] {
+            let b = app.cf_inputs.grid.cells.get(&(r, c)).unwrap().borders[BorderSide::Bottom.idx()];
+            assert_eq!((b.style, b.color), (1, expected_border_rgb), "({r},{c}) 应有底边框");
+        }
+        for (r, c) in [(7, 0), (7, 1), (7, 2)] {
+            let b = app.cf_inputs.grid.cells.get(&(r, c)).unwrap().borders[BorderSide::Top.idx()];
+            assert_eq!((b.style, b.color), (1, expected_border_rgb), "({r},{c}) 应有顶边框");
+        }
+
+        // 4. 修改透视表样式后必须立即使视口缓存键失效并刷新底色
+        let key_before = app.cf_inputs.grid.viewport.key.clone().unwrap();
+        app.wb.pivots[0].options.style_name = Some("PivotStyleMedium7".into());
+        run_frame(&mut app);
+        let key_after = app.cf_inputs.grid.viewport.key.clone().unwrap();
+        assert!(key_before != key_after, "切换透视表样式名必须触发视口缓存失效");
+        let med_fill = app.cf_inputs.grid.cells.get(&(4, 0)).unwrap().bg_fill;
+        assert_ne!(med_fill, Some(expected_fill), "切换为 Medium7 后表头底色应立即更新");
+        assert!(med_fill.is_some());
+
+        // 5. 单元格显式底色优先级高于透视表动态样式
+        let yellow_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            fill: Some([255, 255, 0]),
+            ..Default::default()
+        });
+        app.wb.sheet_mut(0).set_style(4, 0, yellow_sid);
+        run_frame(&mut app);
+        assert_eq!(
+            app.cf_inputs.grid.cells.get(&(4, 0)).unwrap().bg_fill,
+            Some(Color32::from_rgb(255, 255, 0)),
+            "用户显式单元格底色不应被透视表样式覆盖"
+        );
     }
 }

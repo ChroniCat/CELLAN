@@ -311,6 +311,11 @@ pub struct PivotTableOptions {
     pub empty_cell_text: String,
     pub error_cell_text: Option<String>,
     pub style_theme: PivotStyleTheme,
+    /// 原始 OOXML 透视表样式名（如 `"PivotStyleLight16"`；`Some("")` / `Some("None")` 表示无样式；`None` 时按 `style_theme` 映射）
+    pub style_name: Option<String>,
+    pub show_row_headers: bool,
+    pub show_col_headers: bool,
+    pub show_last_column: bool,
     pub banded_rows: bool,
     pub banded_cols: bool,
     pub autofit_cols: bool,
@@ -340,6 +345,10 @@ impl Default for PivotTableOptions {
             empty_cell_text: String::new(),
             error_cell_text: None,
             style_theme: PivotStyleTheme::Blue,
+            style_name: None,
+            show_row_headers: true,
+            show_col_headers: true,
+            show_last_column: true,
             banded_rows: true,
             banded_cols: false,
             autofit_cols: true,
@@ -419,12 +428,26 @@ pub struct ValueColStats {
     pub highlight_outliers: bool,
 }
 
+/// 透视表渲染期动态单元格视觉覆盖（用于外部 Excel/WPS 导入、未把 `PivotStyle*` 烘焙进单元格 `s=` 的透视表）
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PivotCellVisual {
+    pub fill: Option<[u8; 3]>,
+    pub fg: Option<[u8; 3]>,
+    pub bold: bool,
+    /// 四边回退边框 `[Left, Right, Top, Bottom]`
+    pub borders: [Option<Border>; 4],
+}
+
 /// 透视表渲染与交互元数据（不落盘，每次计算/加载后生成）
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PivotGridMeta {
     pub anchor: (u32, u32),
     pub rect: (u32, u32, u32, u32),
+    /// 透视表主体宽度（列数，不含页筛选可能更宽的延伸；0 时回退到 `rect` 宽度）
+    pub body_cols: u32,
     pub page_filter_rows: u32,
+    /// 每个页筛选条目的相对坐标 `(rel_row, rel_label_col, rel_val_col)`（相对 `anchor`）
+    pub page_filter_offsets: Vec<(u32, u32, u32)>,
     pub header_rows: u32,
     pub row_label_cols: u32,
     pub row_kinds: Vec<PivotRowKind>,
@@ -437,6 +460,8 @@ pub struct PivotGridMeta {
     pub filter_buttons: Vec<PivotFilterButton>,
     pub collapse_buttons: Vec<PivotCollapseButton>,
     pub value_col_stats: Vec<ValueColStats>,
+    /// 工作簿 `xl/theme/theme1.xml` 的 12 色调色板（用于精确还原 Excel `PivotStyle*` 主题配色）
+    pub theme_accent_palette: Option<[[u8; 3]; 12]>,
     pub source_row_count: usize,
     pub matched_row_count: usize,
 }
@@ -602,6 +627,375 @@ impl PivotTableModel {
             && c >= self.rect.1
             && c <= self.rect.3
     }
+
+    /// 根据 OOXML `<pivotTableStyleInfo>` 与工作簿主题色，实时解析指定单元格的透视表回退样式。
+    /// 供网格渲染层在单元格未显式设置底色/边框/加粗时动态应用（对齐 Excel/WPS 行为）。
+    pub fn render_cell_style(&self, r: u32, c: u32) -> Option<PivotCellVisual> {
+        let meta = &self.last_meta;
+        if !meta.contains(r, c) {
+            return None;
+        }
+        let style_name = self
+            .options
+            .style_name
+            .as_deref()
+            .unwrap_or_else(|| self.options.style_theme.ooxml_name());
+        if style_name.is_empty() || style_name.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        let rel_r = r.checked_sub(meta.anchor.0)?;
+        let rel_c = c.checked_sub(meta.anchor.1)?;
+        let rk = meta.row_kinds.get(rel_r as usize).copied()?;
+        if rk == PivotRowKind::Blank {
+            return None;
+        }
+        let theme_pal = meta
+            .theme_accent_palette
+            .unwrap_or(crate::style_theme::DEFAULT_THEME_PALETTE);
+        let vis = resolve_pivot_style_visual(style_name, self.options.style_theme, &theme_pal)?;
+
+        if rk == PivotRowKind::PageFilter {
+            let in_page_cell = if meta.page_filter_offsets.is_empty() {
+                rel_c <= 1
+            } else {
+                meta.page_filter_offsets
+                    .iter()
+                    .any(|&(pr, pc1, pc2)| pr == rel_r && rel_c >= pc1 && rel_c <= pc2)
+            };
+            if !in_page_cell {
+                return None;
+            }
+            let is_bottom_page_row = if meta.page_filter_offsets.is_empty() {
+                meta.row_kinds.get(rel_r as usize + 1) != Some(&PivotRowKind::PageFilter)
+            } else {
+                !meta
+                    .page_filter_offsets
+                    .iter()
+                    .any(|&(pr, pc1, pc2)| pr > rel_r && rel_c >= pc1 && rel_c <= pc2)
+            };
+            let mut borders = [None; 4];
+            if is_bottom_page_row
+                && let Some(bc) = vis.page_border
+            {
+                borders[BorderSide::Bottom.idx()] = Some(Border { style: 1, color: bc });
+            }
+            if vis.page_bg.is_none() && borders.iter().all(Option::is_none) {
+                return None;
+            }
+            return Some(PivotCellVisual {
+                fill: vis.page_bg,
+                fg: None,
+                bold: false,
+                borders,
+            });
+        }
+
+        let body_w = if meta.body_cols > 0 {
+            meta.body_cols
+        } else {
+            meta.rect.3.saturating_sub(meta.anchor.1) + 1
+        };
+        if rel_c >= body_w {
+            return None;
+        }
+
+        match rk {
+            PivotRowKind::Header => {
+                let mut borders = [None; 4];
+                let is_last_header =
+                    meta.row_kinds.get(rel_r as usize + 1) != Some(&PivotRowKind::Header);
+                if is_last_header
+                    && let Some(bc) = vis.header_bottom
+                {
+                    borders[BorderSide::Bottom.idx()] = Some(Border { style: 1, color: bc });
+                }
+                if !self.options.show_col_headers {
+                    if borders.iter().all(Option::is_none) {
+                        return None;
+                    }
+                    return Some(PivotCellVisual {
+                        fill: None,
+                        fg: None,
+                        bold: false,
+                        borders,
+                    });
+                }
+                Some(PivotCellVisual {
+                    fill: vis.header_bg,
+                    fg: vis.header_fg,
+                    bold: vis.header_bold,
+                    borders,
+                })
+            }
+            PivotRowKind::GrandTotal => {
+                let mut borders = [None; 4];
+                if let Some(bc) = vis.grand_top {
+                    borders[BorderSide::Top.idx()] = Some(Border { style: 1, color: bc });
+                }
+                Some(PivotCellVisual {
+                    fill: vis.grand_bg,
+                    fg: vis.grand_fg,
+                    bold: vis.grand_bold,
+                    borders,
+                })
+            }
+            PivotRowKind::Subtotal(_) | PivotRowKind::CalcItem => {
+                let mut borders = [None; 4];
+                if let Some(bc) = vis.subtotal_top {
+                    borders[BorderSide::Top.idx()] = Some(Border { style: 1, color: bc });
+                }
+                Some(PivotCellVisual {
+                    fill: vis.subtotal_bg,
+                    fg: None,
+                    bold: vis.subtotal_bold,
+                    borders,
+                })
+            }
+            PivotRowKind::Detail => {
+                let data_base = meta.page_filter_rows + meta.header_rows;
+                let row_stripe = self.options.banded_rows
+                    && (rel_r.saturating_sub(data_base) % 2 == 1);
+                let col_stripe = self.options.banded_cols
+                    && rel_c >= meta.row_label_cols
+                    && ((rel_c - meta.row_label_cols) % 2 == 1);
+                let fill = (row_stripe || col_stripe).then_some(vis.banded_bg);
+                let is_grand_col = meta
+                    .col_is_grand_total
+                    .get(rel_c as usize)
+                    .copied()
+                    .unwrap_or(false);
+                let bold = vis.last_col_bold && self.options.show_last_column && is_grand_col;
+                let borders = if let Some(bc) = vis.grid_border {
+                    let b = Some(Border { style: 1, color: bc });
+                    [b, b, b, b]
+                } else {
+                    [None; 4]
+                };
+                if fill.is_none() && !bold && borders.iter().all(Option::is_none) {
+                    return None;
+                }
+                Some(PivotCellVisual {
+                    fill,
+                    fg: None,
+                    bold,
+                    borders,
+                })
+            }
+            PivotRowKind::PageFilter | PivotRowKind::Blank => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ResolvedPivotVisual {
+    page_bg: Option<[u8; 3]>,
+    page_border: Option<[u8; 3]>,
+    header_bg: Option<[u8; 3]>,
+    header_fg: Option<[u8; 3]>,
+    header_bold: bool,
+    header_bottom: Option<[u8; 3]>,
+    subtotal_bg: Option<[u8; 3]>,
+    subtotal_bold: bool,
+    subtotal_top: Option<[u8; 3]>,
+    grand_bg: Option<[u8; 3]>,
+    grand_fg: Option<[u8; 3]>,
+    grand_bold: bool,
+    grand_top: Option<[u8; 3]>,
+    banded_bg: [u8; 3],
+    grid_border: Option<[u8; 3]>,
+    last_col_bold: bool,
+}
+
+fn parse_builtin_pivot_style(name: &str) -> Option<(u8, u8)> {
+    let lower = name.to_ascii_lowercase();
+    let (tier, rest) = if let Some(r) = lower.strip_prefix("pivotstylelight") {
+        (0u8, r)
+    } else if let Some(r) = lower.strip_prefix("pivotstylemedium") {
+        (1u8, r)
+    } else if let Some(r) = lower.strip_prefix("pivotstyledark") {
+        (2u8, r)
+    } else {
+        return None;
+    };
+    let num: u8 = rest.parse().ok()?;
+    (1..=28).contains(&num).then_some((tier, num))
+}
+
+fn resolve_pivot_style_visual(
+    name: &str,
+    fallback_theme: PivotStyleTheme,
+    theme_palette: &[[u8; 3]; 12],
+) -> Option<ResolvedPivotVisual> {
+    if name.is_empty() || name.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let Some((tier, num)) = parse_builtin_pivot_style(name) else {
+        let pal = fallback_theme.palette();
+        return Some(ResolvedPivotVisual {
+            page_bg: Some(pal.filter_bg),
+            page_border: Some(pal.border),
+            header_bg: Some(pal.header_bg),
+            header_fg: Some(pal.header_fg),
+            header_bold: true,
+            header_bottom: Some(pal.border),
+            subtotal_bg: Some(pal.subtotal_bg),
+            subtotal_bold: true,
+            subtotal_top: Some(pal.border),
+            grand_bg: Some(pal.grand_bg),
+            grand_fg: Some(pal.grand_fg),
+            grand_bold: true,
+            grand_top: Some(pal.border),
+            banded_bg: pal.banded_bg,
+            grid_border: None,
+            last_col_bold: false,
+        });
+    };
+
+    let slot = ((num - 1) % 7) as usize;
+    let subgroup = (num - 1) / 7; // 0: 1..7, 1: 8..14, 2: 15..21, 3: 22..28
+    let (accent, tint_80, tint_88, tint_60, border_col, shade_25) = if slot == 0 {
+        (
+            [89, 89, 89],
+            [217, 217, 217],
+            [242, 242, 242],
+            [191, 191, 191],
+            [166, 166, 166],
+            [38, 38, 38],
+        )
+    } else {
+        let base = theme_palette[3 + slot];
+        (
+            base,
+            crate::style_theme::tint_rgb(base, 0.8),
+            crate::style_theme::tint_rgb(base, 0.88),
+            crate::style_theme::tint_rgb(base, 0.6),
+            crate::style_theme::tint_rgb(base, 0.4),
+            crate::style_theme::tint_rgb(base, -0.25),
+        )
+    };
+
+    Some(match tier {
+        // Light 1..28（含 Excel 默认样式 PivotStyleLight16 = tier 0, slot 1, subgroup 2）
+        0 => match subgroup {
+            0 => ResolvedPivotVisual {
+                page_bg: None,
+                page_border: Some(border_col),
+                header_bg: None,
+                header_fg: None,
+                header_bold: true,
+                header_bottom: Some(border_col),
+                subtotal_bg: None,
+                subtotal_bold: true,
+                subtotal_top: Some(border_col),
+                grand_bg: None,
+                grand_fg: None,
+                grand_bold: true,
+                grand_top: Some(border_col),
+                banded_bg: tint_88,
+                grid_border: None,
+                last_col_bold: false,
+            },
+            1 => ResolvedPivotVisual {
+                page_bg: Some(tint_80),
+                page_border: Some(border_col),
+                header_bg: Some(tint_80),
+                header_fg: None,
+                header_bold: true,
+                header_bottom: Some(border_col),
+                subtotal_bg: None,
+                subtotal_bold: true,
+                subtotal_top: Some(border_col),
+                grand_bg: Some(tint_80),
+                grand_fg: None,
+                grand_bold: true,
+                grand_top: Some(border_col),
+                banded_bg: tint_88,
+                grid_border: Some(border_col),
+                last_col_bold: false,
+            },
+            2 => ResolvedPivotVisual {
+                page_bg: Some(tint_80),
+                page_border: Some(border_col),
+                header_bg: Some(tint_80),
+                header_fg: None,
+                header_bold: true,
+                header_bottom: Some(border_col),
+                subtotal_bg: Some(tint_88),
+                subtotal_bold: true,
+                subtotal_top: Some(border_col),
+                grand_bg: Some(tint_80),
+                grand_fg: None,
+                grand_bold: true,
+                grand_top: Some(border_col),
+                banded_bg: tint_88,
+                grid_border: None,
+                last_col_bold: false,
+            },
+            _ => ResolvedPivotVisual {
+                page_bg: Some(tint_80),
+                page_border: Some(border_col),
+                header_bg: Some(tint_80),
+                header_fg: None,
+                header_bold: true,
+                header_bottom: Some(border_col),
+                subtotal_bg: Some(tint_88),
+                subtotal_bold: true,
+                subtotal_top: Some(border_col),
+                grand_bg: Some(tint_80),
+                grand_fg: None,
+                grand_bold: true,
+                grand_top: Some(border_col),
+                banded_bg: tint_88,
+                grid_border: Some(border_col),
+                last_col_bold: false,
+            },
+        },
+        // Medium 1..28
+        1 => {
+            let hdr_fill = if subgroup >= 2 && slot != 0 {
+                crate::style_theme::tint_rgb(accent, -0.15)
+            } else {
+                accent
+            };
+            ResolvedPivotVisual {
+                page_bg: Some(tint_80),
+                page_border: Some(border_col),
+                header_bg: Some(hdr_fill),
+                header_fg: Some([255, 255, 255]),
+                header_bold: true,
+                header_bottom: Some(hdr_fill),
+                subtotal_bg: Some(tint_80),
+                subtotal_bold: true,
+                subtotal_top: Some(border_col),
+                grand_bg: Some(hdr_fill),
+                grand_fg: Some([255, 255, 255]),
+                grand_bold: true,
+                grand_top: Some(hdr_fill),
+                banded_bg: tint_80,
+                grid_border: (subgroup % 2 == 1).then_some(border_col),
+                last_col_bold: true,
+            }
+        }
+        // Dark 1..28
+        _ => ResolvedPivotVisual {
+            page_bg: Some(tint_60),
+            page_border: Some(shade_25),
+            header_bg: Some(shade_25),
+            header_fg: Some([255, 255, 255]),
+            header_bold: true,
+            header_bottom: Some(shade_25),
+            subtotal_bg: Some(tint_60),
+            subtotal_bold: true,
+            subtotal_top: Some(shade_25),
+            grand_bg: Some(shade_25),
+            grand_fg: Some([255, 255, 255]),
+            grand_bold: true,
+            grand_top: Some(shade_25),
+            banded_bg: tint_80,
+            grid_border: (subgroup % 2 == 1).then_some(border_col),
+            last_col_bold: true,
+        },
+    })
 }
 
 /// 透视计算完整产出（可直接写入网格，也可交给 OOXML 写入器）
@@ -2013,12 +2407,14 @@ pub fn compute_table(source_sheet: &Sheet, model: &PivotTableModel) -> ComputedP
     let mut headers: Vec<Vec<String>> = Vec::new();
     let mut meta = PivotGridMeta {
         anchor: model.anchor,
+        body_cols: total_cols.max(1) as u32,
         page_filter_rows: if page_filters.is_empty() {
             0
         } else {
             page_filters.len() as u32 + 1
         },
         row_label_cols: row_label_cols as u32,
+        theme_accent_palette: model.last_meta.theme_accent_palette,
         source_row_count,
         matched_row_count,
         ..Default::default()
@@ -2031,6 +2427,7 @@ pub fn compute_table(source_sheet: &Sheet, model: &PivotTableModel) -> ComputedP
         meta.row_kinds.push(PivotRowKind::PageFilter);
         meta.row_indents.push(0);
         meta.row_paths_by_grid_row.push(None);
+        meta.page_filter_offsets.push((fi as u32, 0, 1));
         meta.filter_buttons.push(PivotFilterButton {
             row: r0 + fi as u32,
             col: c0 + 1,
@@ -2117,8 +2514,47 @@ pub fn compute_table(source_sheet: &Sheet, model: &PivotTableModel) -> ComputedP
         }
         headers.push(h);
     } else {
-        // 第 0 行：列字段标签行（带列筛选下拉按钮）
+        // 对齐 Excel 布局：
+        // - 单值字段（或无值字段）：`col_depth + 1` 行表头；第 0 行左上角放值字段名、列区放列字段名，
+        //   最后一层列项行（第 `col_depth` 行）左侧同行放行字段名与行筛选按钮。
+        // - 多值字段（>= 2 个）：`col_depth + 2` 行表头；追加底行放行字段名与各列值字段名。
+        let has_multi_vals = total_val_count > 1;
+        let fill_row_headers = |row_vec: &mut [String], target_row: u32, buttons: &mut Vec<PivotFilterButton>| {
+            if spec.rows.is_empty() {
+                row_vec[0] = "汇总".into();
+            } else if opts.report_layout == ReportLayout::Compact {
+                row_vec[0] = "行标签".into();
+                let active = opts.row_ext.iter().any(|e| !e.hidden_items.is_empty() || e.top_n.is_some());
+                buttons.push(PivotFilterButton {
+                    row: target_row,
+                    col: c0,
+                    target: PivotFilterTarget::RowField(0),
+                    active,
+                    label: hdr(spec.rows[0].col),
+                });
+            } else {
+                for (i, rf) in spec.rows.iter().enumerate() {
+                    row_vec[i] = hdr(rf.col);
+                    let active = opts
+                        .row_ext
+                        .get(i)
+                        .is_some_and(|e| !e.hidden_items.is_empty() || e.top_n.is_some());
+                    buttons.push(PivotFilterButton {
+                        row: target_row,
+                        col: c0 + i as u32,
+                        target: PivotFilterTarget::RowField(i),
+                        active,
+                        label: row_vec[i].clone(),
+                    });
+                }
+            }
+        };
+
+        // 第 0 行：列字段标签行（单值字段时左上角放值字段标题，右侧放列字段名与列筛选下拉按钮）
         let mut top_h = vec![String::new(); total_cols];
+        if !has_multi_vals && total_val_count == 1 {
+            top_h[0] = val_caption(0);
+        }
         for (di, cf) in spec.cols.iter().enumerate() {
             let gc = (row_label_cols + di).min(total_cols - 1);
             top_h[gc] = hdr(cf.col);
@@ -2196,41 +2632,17 @@ pub fn compute_table(source_sheet: &Sheet, model: &PivotTableModel) -> ComputedP
                     }
                 }
             }
+            if !has_multi_vals && lvl + 1 == col_depth {
+                fill_row_headers(&mut h, hr, &mut meta.filter_buttons);
+            }
             headers.push(h);
         }
 
-        // 最后一行表头：行字段标题 + (多值字段时的值字段名)
-        let last_head_row = head_start_row + headers.len() as u32;
-        let mut bottom_h = vec![String::new(); total_cols];
-        if spec.rows.is_empty() {
-            bottom_h[0] = "汇总".into();
-        } else if opts.report_layout == ReportLayout::Compact {
-            bottom_h[0] = "行标签".into();
-            let active = opts.row_ext.iter().any(|e| !e.hidden_items.is_empty() || e.top_n.is_some());
-            meta.filter_buttons.push(PivotFilterButton {
-                row: last_head_row,
-                col: c0,
-                target: PivotFilterTarget::RowField(0),
-                active,
-                label: hdr(spec.rows[0].col),
-            });
-        } else {
-            for (i, rf) in spec.rows.iter().enumerate() {
-                bottom_h[i] = hdr(rf.col);
-                let active = opts
-                    .row_ext
-                    .get(i)
-                    .is_some_and(|e| !e.hidden_items.is_empty() || e.top_n.is_some());
-                meta.filter_buttons.push(PivotFilterButton {
-                    row: last_head_row,
-                    col: c0 + i as u32,
-                    target: PivotFilterTarget::RowField(i),
-                    active,
-                    label: bottom_h[i].clone(),
-                });
-            }
-        }
-        if total_val_count >= 1 {
+        // 多值字段时追加底行表头：行字段标题 + 各列值字段名
+        if has_multi_vals {
+            let last_head_row = head_start_row + headers.len() as u32;
+            let mut bottom_h = vec![String::new(); total_cols];
+            fill_row_headers(&mut bottom_h, last_head_row, &mut meta.filter_buttons);
             for (si, _) in col_slots.iter().enumerate() {
                 let base_c = row_label_cols + si * total_val_count;
                 for vi in 0..total_val_count {
@@ -2246,8 +2658,8 @@ pub fn compute_table(source_sheet: &Sheet, model: &PivotTableModel) -> ComputedP
                     }
                 }
             }
+            headers.push(bottom_h);
         }
-        headers.push(bottom_h);
     }
 
     meta.header_rows = headers.len() as u32;
@@ -2742,11 +3154,17 @@ pub fn compute_table(source_sheet: &Sheet, model: &PivotTableModel) -> ComputedP
     meta.col_value_idx = col_value_idx;
     meta.value_col_stats = value_col_stats;
     let total_rows_u32 = meta.row_kinds.len().max(1) as u32;
+    let max_page_rel_col = meta
+        .page_filter_offsets
+        .iter()
+        .map(|&(_, _, c2)| c2)
+        .max()
+        .unwrap_or(0);
     meta.rect = (
         r0,
         c0,
         r0 + total_rows_u32.saturating_sub(1),
-        c0 + (total_cols.max(1) as u32).saturating_sub(1),
+        c0 + (total_cols.max(1) as u32).saturating_sub(1).max(max_page_rel_col),
     );
 
     // 确定每个值槽的默认数字格式

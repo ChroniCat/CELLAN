@@ -65,11 +65,32 @@ impl SheetApp {
                 !table_header && t.header_row && (r - t.range.0 - 1) % 2 == 1
             })
             .unwrap_or(false);
+        let pivot_vis = if self.wb.pivots.is_empty() {
+            None
+        } else {
+            self.wb
+                .pivots
+                .iter()
+                .find(|p| p.target_sheet == self.sheet_idx && p.last_meta.contains(r, c))
+                .and_then(|p| p.render_cell_style(r, c))
+        };
+        let mut has_bg_fill = st.fill.is_some() || ov.and_then(|o| o.fill).is_some();
         // 选中不再用整格浅蓝填充（会和真实底色混淆），改成外描边，见选区绘制
         if table_header && st.fill.is_none() {
             painter.rect_filled(rect, 0.0, Color32::from_rgb(33, 122, 76));
+            has_bg_fill = true;
         } else if table_band && st.fill.is_none() {
             painter.rect_filled(rect, 0.0, Color32::from_rgb(226, 240, 231));
+            has_bg_fill = true;
+        } else if st.fill.is_none()
+            && ov.and_then(|o| o.fill).is_none()
+            && let Some(pfill) = pivot_vis.and_then(|pv| pv.fill)
+        {
+            painter.rect_filled(rect, 0.0, Color32::from_rgb(pfill[0], pfill[1], pfill[2]));
+            has_bg_fill = true;
+            if dumping {
+                dump.push(format!("pivot-fill ({},{}) rect=({:.0},{:.0},{:.0},{:.0}) rgb={:?}", r, c, rect.min.x, rect.min.y, rect.max.x, rect.max.y, pfill));
+            }
         }
         if let Some(fill) = st.fill {
             painter.rect_filled(rect, 0.0, Color32::from_rgb(fill[0], fill[1], fill[2]));
@@ -178,10 +199,20 @@ impl SheetApp {
                 let mut base_color = ov.and_then(|o| o.color).or(fmt_color).unwrap_or(st.color);
                 if table_header && ov.is_none() {
                     base_color = [255, 255, 255];
+                } else if ov.and_then(|o| o.color).is_none()
+                    && fmt_color.is_none()
+                    && st.fill.is_none()
+                    && st.color == [0, 0, 0]
+                    && let Some(pfg) = pivot_vis.and_then(|pv| pv.fg)
+                {
+                    base_color = pfg;
                 }
                 // 条件格式里指定的字体优先，其次单元格样式；未知字体回退默认
                 let font_name = ov.and_then(|o| o.font.as_deref()).unwrap_or(st.font.as_str());
-                let bold = st.bold || cf_bold || table_header;
+                let bold = st.bold
+                    || cf_bold
+                    || table_header
+                    || pivot_vis.is_some_and(|pv| pv.bold);
                 let italic = st.italic || ov.is_some_and(|o| o.italic);
                 // 样式里的 size 是磅值（Excel 的 11 磅 ≈ 14.7px），画到屏幕上要换算
                 let fs = (st.size * 4.0 / 3.0 * self.paint_scale * self.zoom).max(5.0);
@@ -201,8 +232,7 @@ impl SheetApp {
                 }
                 let color = if !is_link
                     && base_color == [0, 0, 0]
-                    && st.fill.is_none()
-                    && ov.and_then(|o| o.fill).is_none()
+                    && !has_bg_fill
                     && theme::current_theme().is_dark()
                 {
                     theme::palette().default_cell_text
@@ -659,7 +689,17 @@ impl SheetApp {
                 dump.push(format!("note ({},{}) 作者={} 文字={:?}", r, c, n.author, n.text));
             }
         }
-        let bd = effective_borders(st.border, ov);
+        let mut base_bd = st.border;
+        if let Some(pv) = pivot_vis {
+            for (edge, pb) in base_bd.iter_mut().zip(pv.borders) {
+                if edge.style == 0
+                    && let Some(b) = pb
+                {
+                    *edge = b;
+                }
+            }
+        }
+        let bd = effective_borders(base_bd, ov);
         if bd[0].style != 0 || bd[1].style != 0 || bd[2].style != 0 || bd[3].style != 0 {
             let (l, t, rr, bb) = (rect.left(), rect.top(), rect.right(), rect.bottom());
             if dumping {

@@ -295,11 +295,25 @@ impl SheetApp {
         } else {
             (false, None)
         };
+        let pivot_vis = if rc.wb.pivots.is_empty() {
+            None
+        } else {
+            rc.wb
+                .pivots
+                .iter()
+                .find(|p| p.target_sheet == rc.sheet_idx && p.last_meta.contains(r, c))
+                .and_then(|p| p.render_cell_style(r, c))
+        };
         let bg_fill = ov
             .and_then(|o| o.fill)
             .or(st.fill)
             .map(|rgb| Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
-            .or(table_fill);
+            .or(table_fill)
+            .or_else(|| {
+                pivot_vis
+                    .and_then(|pv| pv.fill)
+                    .map(|rgb| Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+            });
         let cf_bar = ov.and_then(|o| o.bar_ext);
         let diagonal = st.diagonal.as_ref().map(|d| {
             (
@@ -368,9 +382,19 @@ impl SheetApp {
                 let mut base_color = ov.and_then(|o| o.color).or(fmt_color).unwrap_or(st.color);
                 if table_header && ov.is_none() {
                     base_color = [255, 255, 255];
+                } else if ov.and_then(|o| o.color).is_none()
+                    && fmt_color.is_none()
+                    && st.fill.is_none()
+                    && st.color == [0, 0, 0]
+                    && let Some(pfg) = pivot_vis.and_then(|pv| pv.fg)
+                {
+                    base_color = pfg;
                 }
                 let font_name = ov.and_then(|o| o.font.as_deref()).unwrap_or(st.font.as_str());
-                let bold = st.bold || cf_bold || table_header;
+                let bold = st.bold
+                    || cf_bold
+                    || table_header
+                    || pivot_vis.is_some_and(|pv| pv.bold);
                 let italic = st.italic || cf_italic;
                 let fs = (st.size * 4.0 / 3.0 * rc.paint_scale * rc.font_zoom).max(5.0);
                 let (family, fs_bold, _) = if bold {
@@ -385,8 +409,7 @@ impl SheetApp {
                 }
                 let color = if !is_link
                     && base_color == [0, 0, 0]
-                    && st.fill.is_none()
-                    && ov.and_then(|o| o.fill).is_none()
+                    && bg_fill.is_none()
                     && theme::current_theme().is_dark()
                 {
                     theme::palette().default_cell_text
@@ -812,6 +835,17 @@ impl SheetApp {
 
         let cf_icon = ov.and_then(|o| o.icon.clone());
 
+        let mut base_borders = st.border;
+        if let Some(pv) = pivot_vis {
+            for (edge, pb) in base_borders.iter_mut().zip(pv.borders) {
+                if edge.style == 0
+                    && let Some(b) = pb
+                {
+                    *edge = b;
+                }
+            }
+        }
+
         grid_render_cache::PreparedCell {
             width_bits: w_rect.to_bits(),
             height_bits: h_rect.to_bits(),
@@ -824,7 +858,7 @@ impl SheetApp {
             pattern,
             cf_bar,
             diagonal,
-            borders: super::effective_borders(st.border, ov),
+            borders: super::effective_borders(base_borders, ov),
             cf_icon,
             accounting_line,
             spark_idx,
