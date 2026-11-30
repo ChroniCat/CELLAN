@@ -212,10 +212,10 @@ impl CondCrit {
             CondCritKind::Number { op, val } => {
                 let n = match v {
                     FValue::Number(x) => *x,
-                    FValue::Text(s) if *op == "=" || *op == "<>" => {
+                    FValue::Text(s) if *op == "=" => {
                         match super::value::parse_excel_criteria_number(s) {
                             Some(x) => x,
-                            None => return *op == "<>",
+                            None => return false,
                         }
                     }
                     _ => return *op == "<>",
@@ -2013,8 +2013,10 @@ impl ColumnIndex {
         let mut set = |row: u32| bits[row as usize / 64] |= 1 << (row % 64);
         if let Some((op, n)) = criterion.numeric_query() {
             self.ensure_numbers_from_shared();
-            let is_relational = matches!(op, ">" | ">=" | "<" | "<=");
-            if is_relational && self.has_numeric_text && self.shared_col.is_none() {
+            // Excel 16: only `=` coerces numeric text cells; `<`, `<=`, `>`, `>=`, AND `<>`
+            // treat all text cells as non-numeric (strict numbers only).
+            let strict_only = op != "=";
+            if strict_only && self.has_numeric_text && self.shared_col.is_none() {
                 return false;
             }
             if n.is_finite()
@@ -2030,19 +2032,19 @@ impl ColumnIndex {
                     "<=" => 0..sorted.partition_point(|x| x.0 <= n),
                     _ => eq(),
                 };
-                if is_relational && self.has_numeric_text {
-                    if let Some(sc) = &self.shared_col {
-                        for &(_, row) in &sorted[hits] {
-                            if sc.is_strict_num_at(row as usize) {
-                                set(row);
-                            }
+                if strict_only && self.has_numeric_text {
+                    let Some(sc) = &self.shared_col else {
+                        return false;
+                    };
+                    for &(_, row) in &sorted[hits] {
+                        if sc.is_strict_num_at(row as usize) {
+                            set(row);
                         }
-                        return true;
                     }
-                    return false;
-                }
-                for &(_, row) in &sorted[hits] {
-                    set(row);
+                } else {
+                    for &(_, row) in &sorted[hits] {
+                        set(row);
+                    }
                 }
                 if op == "<>" {
                     for word in bits {
@@ -2103,8 +2105,10 @@ impl ColumnIndex {
             CondCritKind::Number { op, val } => {
                 let n = *val;
                 self.ensure_numbers_from_shared();
-                let is_relational = matches!(*op, ">" | ">=" | "<" | "<=");
-                if is_relational && self.has_numeric_text && self.shared_col.is_none() {
+                // Excel 16: only `=` coerces numeric text cells; `<`, `<=`, `>`, `>=`, AND `<>`
+                // treat all text cells as non-numeric (strict numbers only).
+                let strict_only = *op != "=";
+                if strict_only && self.has_numeric_text && self.shared_col.is_none() {
                     return false;
                 }
                 if let Some(sorted) = &self.numbers {
@@ -2116,19 +2120,19 @@ impl ColumnIndex {
                         _ => sorted.partition_point(|x| x.0 < n)
                             ..sorted.partition_point(|x| x.0 <= n),
                     };
-                    if is_relational && self.has_numeric_text {
-                        if let Some(sc) = &self.shared_col {
-                            for &(_, row) in &sorted[hits] {
-                                if sc.is_strict_num_at(row as usize) {
-                                    set(row);
-                                }
+                    if strict_only && self.has_numeric_text {
+                        let Some(sc) = &self.shared_col else {
+                            return false;
+                        };
+                        for &(_, row) in &sorted[hits] {
+                            if sc.is_strict_num_at(row as usize) {
+                                set(row);
                             }
-                            return true;
                         }
-                        return false;
-                    }
-                    for &(_, row) in &sorted[hits] {
-                        set(row);
+                    } else {
+                        for &(_, row) in &sorted[hits] {
+                            set(row);
+                        }
                     }
                     if *op == "<>" {
                         for word in bits {

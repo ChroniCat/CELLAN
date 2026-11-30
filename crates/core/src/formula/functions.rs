@@ -1482,10 +1482,10 @@ impl Crit {
         if let Some(t) = self.num {
             let n = match v {
                 FValue::Number(n) => *n,
-                FValue::Text(s) if self.op == "=" || self.op == "<>" => {
+                FValue::Text(s) if self.op == "=" => {
                     match super::value::parse_excel_criteria_number(s) {
                         Some(n) => n,
-                        None => return self.op == "<>",
+                        None => return false,
                     }
                 }
                 _ => return self.op == "<>",
@@ -1564,10 +1564,10 @@ impl Crit {
         if let Some(t) = self.num {
             let n = match v {
                 crate::Value::Number(n) => *n,
-                crate::Value::Text(s) if self.op == "=" || self.op == "<>" => {
+                crate::Value::Text(s) if self.op == "=" => {
                     match super::value::parse_excel_criteria_number(s) {
                         Some(n) => n,
-                        None => return self.op == "<>",
+                        None => return false,
                     }
                 }
                 _ => return self.op == "<>",
