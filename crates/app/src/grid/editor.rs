@@ -9,7 +9,10 @@ impl SheetApp {
         // 编辑框（只读面板不画）。缓冲的唯一所有者是 self.editing：这里借用它画
         // TextEdit，不再 take 出去；提交/取消统一走 commit_edit / cancel_edit。
         // 在编辑栏里编辑时不画格内编辑框（Excel 同款，也避免两个 TextEdit 抢焦点）。
-        if !readonly && self.editing.as_ref().is_some_and(|ed| ed.spot == EditSpot::Grid) {
+        if !readonly
+            && (self.edit_sheet.is_none_or(|es| es == self.sheet_idx) || !self.show_formula_bar)
+            && self.editing.as_ref().is_some_and(|ed| ed.spot == EditSpot::Grid)
+        {
             let ime_active = self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx));
             let (alt_enter, shift, ctrl, f2_pressed) = ctx.input(|i| (
                 i.modifiers.alt && i.key_pressed(Key::Enter), i.modifiers.shift, i.modifiers.command, i.key_pressed(Key::F2),
@@ -314,6 +317,7 @@ impl SheetApp {
             if clear_pick {
                 self.pick_span = None;
                 self.pick_anchor = None;
+                self.pick_header_axis = None;
                 self.pick_rect = None;
             }
             if clear_ac {

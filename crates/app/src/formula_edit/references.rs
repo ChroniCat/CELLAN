@@ -20,6 +20,20 @@ pub(crate) fn pick_range_label(sheet: Option<&str>, a: (u32, u32), b: (u32, u32)
     }
 }
 
+/// 拖动/Shift 点选列标或行号时的引用文本：同表 `B:D` / `2:5`，跨表 `Sheet2!B:D` / `'Sheet 2'!2:5`。
+pub(crate) fn pick_header_label(sheet: Option<&str>, is_col: bool, a: u32, b: u32) -> String {
+    let (lo, hi) = (a.min(b), a.max(b));
+    let core = if is_col {
+        format!("{}:{}", col_label(lo), col_label(hi))
+    } else {
+        format!("{}:{}", lo + 1, hi + 1)
+    };
+    match sheet {
+        Some(n) => format!("{}!{}", sheet_ref_name(n), core),
+        None => core,
+    }
+}
+
 /// 选区 → 「A1」或「A1:B2」（向导拾取用）
 pub(crate) fn wiz_range_label(a: (u32, u32), b: (u32, u32)) -> String {
     let (r1, c1) = (a.0.min(b.0), a.1.min(b.1));
@@ -60,12 +74,15 @@ fn is_a1_ref(s: &str) -> bool {
     i > ds && i == b.len() && b[ds] != '0'
 }
 
-/// 引用或 `A1:B2` 范围，可带 `Sheet!` / `'My Sheet'!` 前缀。
+/// 引用或 `A1:B2` / `A:C` / `1:5` 范围，可带 `Sheet!` / `'My Sheet'!` 前缀。
 fn looks_like_ref(tok: &str) -> bool {
     let tail = match tok.rfind('!') {
         Some(i) => &tok[i + 1..],
         None => tok,
     };
+    if axis_pair(tail).is_some() {
+        return true;
+    }
     let parts: Vec<&str> = tail.split(':').collect();
     !parts.is_empty() && parts.len() <= 2 && parts.iter().all(|p| is_a1_ref(p))
 }
@@ -243,21 +260,68 @@ pub(crate) fn sheet_ref_name(name: &str) -> String {
 pub(crate) fn insert_reference(buf: &str, caret: usize, label: &str) -> (String, usize) {
     let chars: Vec<char> = buf.chars().collect();
     let caret = caret.min(chars.len());
-    let mut start = caret;
-    while start > 0 {
-        let ch = chars[start - 1];
-        if ch.is_alphanumeric() || matches!(ch, '$' | '_' | '.' | '!' | ':' | '\'') {
-            start -= 1;
+    // 1) 先向左扫描尾部引用本体（A1 / $A$1:$B$2 / A:A / $A:$C / 1:5）
+    let mut ref_start = caret;
+    while ref_start > 0 {
+        let ch = chars[ref_start - 1];
+        if ch.is_ascii_alphanumeric() || matches!(ch, '$' | ':') {
+            ref_start -= 1;
         } else {
             break;
         }
     }
-    let left: String = chars[start..caret].iter().collect();
-    let start = if looks_like_ref(&left) { start } else { caret };
-    let mut out: String = chars[..start].iter().collect();
+    let tail: String = chars[ref_start..caret].iter().collect();
+    let replace_start = if looks_like_ref(&tail) {
+        if ref_start > 0 && chars[ref_start - 1] == '!' {
+            let bang = ref_start - 1;
+            if bang > 0 && chars[bang - 1] == '\'' {
+                // 带单引号工作表名（允许空格、标点与 `''` 转义），向前回溯到开引号
+                let mut p = bang - 1;
+                let mut opened = None;
+                while p > 0 {
+                    p -= 1;
+                    if chars[p] == '\'' {
+                        if p > 0 && chars[p - 1] == '\'' {
+                            p -= 1;
+                        } else {
+                            opened = Some(p);
+                            break;
+                        }
+                    }
+                }
+                opened.unwrap_or(caret)
+            } else {
+                // 无引号工作表名
+                let mut p = bang;
+                while p > 0
+                    && (chars[p - 1].is_alphanumeric() || matches!(chars[p - 1], '_' | '.'))
+                {
+                    p -= 1;
+                }
+                if p < bang
+                    && (p == 0 || !matches!(chars[p - 1], '\'' | ']'))
+                {
+                    p
+                } else {
+                    caret
+                }
+            }
+        } else if ref_start > 0
+            && (chars[ref_start - 1].is_alphanumeric()
+                || matches!(chars[ref_start - 1], '_' | '.' | '\'' | ']'))
+        {
+            // 紧贴在更长标识符或非本表语法末尾的片段不当作独立引用替换
+            caret
+        } else {
+            ref_start
+        }
+    } else {
+        caret
+    };
+    let mut out: String = chars[..replace_start].iter().collect();
     out.push_str(label);
     out.extend(chars[caret..].iter());
-    (out, start + label.chars().count())
+    (out, replace_start + label.chars().count())
 }
 
 /// UI-11.5：把缓冲里的 [s,e) 换成 text，返回新缓冲与新光标。
@@ -571,8 +635,70 @@ pub(crate) fn formula_layout_job(
     job
 }
 
-/// F4 按光标位置循环所在 A1 引用的绝对/相对形式（跳过字符串字面量）：
-/// `A1 → $A$1 → A$1 → $A1 → A1`。返回更新后的光标字符下标。
+/// F4 整列/整行引用循环：`A:A ↔ $A:$A`、`B:D ↔ $B:$D`、`1:1 ↔ $1:$1`、`2:5 ↔ $2:$5`。
+fn try_cycle_axis_ref_at(buf: &mut String, caret: usize) -> Option<usize> {
+    let bytes = buf.as_bytes();
+    let is_axis_b = |b: u8| b.is_ascii_alphanumeric() || b == b'$' || b == b':';
+    let (start, end) = if caret < bytes.len() && is_axis_b(bytes[caret])
+        || (caret > 0 && is_axis_b(bytes[caret - 1]))
+    {
+        let mut s = caret;
+        while s > 0 && is_axis_b(bytes[s - 1]) {
+            s -= 1;
+        }
+        let mut e = caret;
+        while e < bytes.len() && is_axis_b(bytes[e]) {
+            e += 1;
+        }
+        (s, e)
+    } else {
+        let mut e = caret;
+        while e > 0 && !is_axis_b(bytes[e - 1]) {
+            e -= 1;
+        }
+        if e == 0 || is_inside_string_literal(buf, e) {
+            return None;
+        }
+        let mut s = e;
+        while s > 0 && is_axis_b(bytes[s - 1]) {
+            s -= 1;
+        }
+        (s, e)
+    };
+    if start >= end || is_inside_string_literal(buf, start) {
+        return None;
+    }
+    if start > 0 {
+        let prev = buf[..start].chars().next_back().unwrap_or(' ');
+        if prev.is_alphanumeric() || prev == '_' || prev == '.' {
+            return None;
+        }
+    }
+    if end < buf.len() {
+        let next = buf[end..].chars().next().unwrap_or(' ');
+        if next.is_alphanumeric() || next == '_' || next == '(' {
+            return None;
+        }
+    }
+    let token = &buf[start..end];
+    let _ = axis_pair(token)?;
+    let (a, b) = token.split_once(':')?;
+    let both_abs = a.starts_with('$') && b.starts_with('$');
+    let a_raw = a.trim_start_matches('$');
+    let b_raw = b.trim_start_matches('$');
+    let out = if both_abs {
+        format!("{a_raw}:{b_raw}")
+    } else {
+        format!("${a_raw}:${b_raw}")
+    };
+    let prefix_chars = buf[..start].chars().count();
+    let new_caret = prefix_chars + out.chars().count();
+    buf.replace_range(start..end, &out);
+    Some(new_caret)
+}
+
+/// F4 按光标位置循环所在 A1 引用或整列/整行引用的绝对/相对形式（跳过字符串字面量）：
+/// `A1 → $A$1 → A$1 → $A1 → A1`、`A:A ↔ $A:$A`、`1:5 ↔ $1:$5`。返回更新后的光标字符下标。
 pub(crate) fn cycle_formula_ref_at(buf: &mut String, caret_chars: usize) -> Option<usize> {
     let caret = byte_index_of_char(buf, caret_chars);
     if is_inside_string_literal(buf, caret) {
@@ -609,7 +735,7 @@ pub(crate) fn cycle_formula_ref_at(buf: &mut String, caret_chars: usize) -> Opti
         (s, e)
     };
     if start >= end || is_inside_string_literal(buf, start) {
-        return None;
+        return try_cycle_axis_ref_at(buf, caret);
     }
     // 排除函数名/数字，只接受 [A-Za-z$]{1,3}[0-9]+ 且前后不是标识符
     let token = &buf[start..end];
@@ -629,18 +755,18 @@ pub(crate) fn cycle_formula_ref_at(buf: &mut String, caret_chars: usize) -> Opti
         || rest.starts_with('0')
         || !rest.chars().all(|c| c.is_ascii_digit())
     {
-        return None;
+        return try_cycle_axis_ref_at(buf, caret);
     }
     if start > 0 {
         let prev = buf[..start].chars().next_back().unwrap_or(' ');
-        if prev.is_ascii_alphanumeric() || prev == '_' || prev == '.' {
-            return None;
+        if prev.is_alphanumeric() || prev == '_' || prev == '.' {
+            return try_cycle_axis_ref_at(buf, caret);
         }
     }
     if end < buf.len() {
         let next = buf[end..].chars().next().unwrap_or(' ');
-        if next.is_ascii_alphanumeric() || next == '_' || next == '(' {
-            return None;
+        if next.is_alphanumeric() || next == '_' || next == '(' {
+            return try_cycle_axis_ref_at(buf, caret);
         }
     }
     let _ = (&mut start, &mut end);
@@ -718,4 +844,57 @@ fn whole_row_and_column_frames_keep_axis_and_omit_foreign_workbooks() {
     assert_eq!(parse_local_ref_token(&text[start..end],"Sheet1"),Some((0,0,1_048_575,2)));
     ReferenceResize::new(&text,start..end,(0,0),egui::Pos2::ZERO).update(&mut text,(8,5));
     assert!(text.starts_with("=SUM($A:$F,2:9,"));
+}
+
+#[test]
+fn insert_reference_replaces_whole_axis_and_quoted_sheet_refs_cleanly() {
+    // 整列/整行连续点选应整段替换，不能拼成 A:AB:B
+    assert_eq!(insert_reference("=XLOOKUP(E2,A:A", 15, "B:B"), ("=XLOOKUP(E2,B:B".into(), 15));
+    assert_eq!(insert_reference("=XLOOKUP(E2,$A:$C", 17, "D:D"), ("=XLOOKUP(E2,D:D".into(), 15));
+    assert_eq!(insert_reference("=XLOOKUP(E2,1:1", 15, "2:2"), ("=XLOOKUP(E2,2:2".into(), 15));
+    // 带空格与转义单引号的表名必须整段替换，不残留 `'Sheet ` 碎片
+    let s1 = "=XLOOKUP(E2,'Sheet 2'!A1";
+    assert_eq!(
+        insert_reference(s1, s1.chars().count(), "'Sheet 2'!B2"),
+        ("=XLOOKUP(E2,'Sheet 2'!B2".into(), 24)
+    );
+    let s2 = "=XLOOKUP(E2,'Q''1 表'!$A:$C";
+    assert_eq!(
+        insert_reference(s2, s2.chars().count(), "'Q''1 表'!D:D"),
+        ("=XLOOKUP(E2,'Q''1 表'!D:D".into(), 24)
+    );
+    // 非引用标识符末尾不能误替换
+    assert_eq!(insert_reference("=表A1", 4, "B2"), ("=表A1B2".into(), 6));
+    assert_eq!(pick_header_label(None, true, 3, 1), "B:D");
+    assert_eq!(pick_header_label(Some("Sheet 2"), true, 1, 3), "'Sheet 2'!B:D");
+    assert_eq!(pick_header_label(Some("Sheet2"), false, 4, 1), "Sheet2!2:5");
+}
+
+#[test]
+fn f4_cycles_whole_column_and_row_refs_while_preserving_a1_range_tail() {
+    let mut c = "=XLOOKUP(E2,A:A".to_string();
+    let len = c.chars().count();
+    let caret = cycle_formula_ref_at(&mut c, len).unwrap();
+    assert_eq!(c, "=XLOOKUP(E2,$A:$A");
+    assert_eq!(caret, c.chars().count());
+    let caret = cycle_formula_ref_at(&mut c, caret).unwrap();
+    assert_eq!(c, "=XLOOKUP(E2,A:A");
+    assert_eq!(caret, c.chars().count());
+
+    let mut q = "=XLOOKUP(E2,'Sheet 2'!B:D,C:C)".to_string();
+    let pos_in_bd = "=XLOOKUP(E2,'Sheet 2'!B:".chars().count();
+    let new_pos = cycle_formula_ref_at(&mut q, pos_in_bd).unwrap();
+    assert_eq!(q, "=XLOOKUP(E2,'Sheet 2'!$B:$D,C:C)");
+    assert_eq!(new_pos, "=XLOOKUP(E2,'Sheet 2'!$B:$D".chars().count());
+
+    let mut r = "=SUM(2:5)".to_string();
+    assert!(cycle_formula_ref(&mut r));
+    assert_eq!(r, "=SUM($2:$5)");
+    assert!(cycle_formula_ref(&mut r));
+    assert_eq!(r, "=SUM(2:5)");
+
+    // 原有行为不变：=SUM(B2:C3) 在末尾按 F4 只循环 C3
+    let mut a1 = "=SUM(B2:C3)".to_string();
+    assert!(cycle_formula_ref(&mut a1));
+    assert_eq!(a1, "=SUM(B2:$C$3)");
 }

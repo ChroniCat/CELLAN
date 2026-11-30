@@ -370,6 +370,7 @@ impl SheetApp {
         // 编辑结束（或退回重试）都清掉点选引用的细框
         self.pick_rect = None;
         self.pick_anchor = None;
+        self.pick_header_axis = None;
         self.pick_span = None;
         // 用户在警告框里点了“是”：这一笔跳过验证（一次性）
         let force = std::mem::replace(&mut self.dv_force_once, false);
@@ -804,6 +805,7 @@ impl SheetApp {
         self.return_to_edit_origin();
         self.pick_rect = None;
         self.pick_anchor = None;
+        self.pick_header_axis = None;
         self.pick_span = None;
         self.cse_pending = false;
         let force = std::mem::replace(&mut self.dv_force_once, false);
@@ -1098,6 +1100,7 @@ impl SheetApp {
         self.cse_pending = false;
         self.pick_rect = None;
         self.pick_anchor = None;
+        self.pick_header_axis = None;
         self.pick_span = None;
         self.release_lock();
     }

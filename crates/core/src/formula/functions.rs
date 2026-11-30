@@ -31,6 +31,95 @@ pub(crate) fn opt_num(args: &[Arg], i: usize, d: f64) -> Result<f64, ErrKind> {
     }
 }
 
+#[inline]
+fn val_opt_num(v: Option<&&FValue>, d: f64) -> Result<f64, ErrKind> {
+    match v {
+        None | Some(FValue::Empty) => Ok(d),
+        Some(x) => x.to_number(),
+    }
+}
+
+fn lift_unary(
+    args: &[Arg],
+    f: impl Fn(&FValue) -> Result<FValue, ErrKind>,
+) -> Result<FValue, ErrKind> {
+    let Some(a) = args.first() else {
+        return f(&FValue::Empty);
+    };
+    let (rows, cols) = range_dims(a);
+    if rows <= 1 && cols <= 1 {
+        let v = a.slice().first().unwrap_or(&FValue::Empty);
+        return f(v);
+    }
+    let total = super::checked_array_len(rows, cols, super::MAX_ARRAY_CELLS)?;
+    let slice = a.slice();
+    let mut out = Vec::with_capacity(total);
+    for idx in 0..total {
+        let v = slice.get(idx).unwrap_or(&FValue::Empty);
+        out.push(f(v).unwrap_or_else(FValue::Error));
+    }
+    Ok(FValue::Array(std::sync::Arc::new(super::value::Array::new(rows, cols, out))))
+}
+
+fn lift_args(
+    args: &[Arg],
+    used: usize,
+    f: impl Fn(&[&FValue]) -> Result<FValue, ErrKind>,
+) -> Result<FValue, ErrKind> {
+    let n = used.min(args.len()).min(4);
+    let mut rows = 1usize;
+    let mut cols = 1usize;
+    let mut is_array = false;
+    for a in &args[..n] {
+        let (r, c) = range_dims(a);
+        if r > 1 || c > 1 {
+            is_array = true;
+            if r != 1 {
+                if rows == 1 {
+                    rows = r;
+                } else if rows != r {
+                    return Err(ErrKind::Value);
+                }
+            }
+            if c != 1 {
+                if cols == 1 {
+                    cols = c;
+                } else if cols != c {
+                    return Err(ErrKind::Value);
+                }
+            }
+        }
+    }
+    if !is_array {
+        let mut refs: [&FValue; 4] = [&FValue::Empty; 4];
+        for i in 0..n {
+            refs[i] = args[i].slice().first().unwrap_or(&FValue::Empty);
+        }
+        return f(&refs[..n]);
+    }
+    let total = super::checked_array_len(rows, cols, super::MAX_ARRAY_CELLS)?;
+    let mut dims = [(1usize, 1usize); 4];
+    let mut slices: [&[FValue]; 4] = [&[]; 4];
+    for i in 0..n {
+        dims[i] = range_dims(&args[i]);
+        slices[i] = args[i].slice();
+    }
+    let mut out = Vec::with_capacity(total);
+    let mut refs: [&FValue; 4] = [&FValue::Empty; 4];
+    for r in 0..rows {
+        for c in 0..cols {
+            for i in 0..n {
+                let (ar, ac) = dims[i];
+                let ri = if ar <= 1 { 0 } else { r };
+                let ci = if ac <= 1 { 0 } else { c };
+                refs[i] = slices[i].get(ri * ac.max(1) + ci).unwrap_or(&FValue::Empty);
+            }
+            out.push(f(&refs[..n]).unwrap_or_else(FValue::Error));
+        }
+    }
+    Ok(FValue::Array(std::sync::Arc::new(super::value::Array::new(rows, cols, out))))
+}
+
 pub(crate) fn text(args: &[Arg], i: usize) -> Result<String, ErrKind> {
     arg(args, i).to_text()
 }
@@ -1575,6 +1664,9 @@ pub(super) enum LookupKind {
     Number,
     Text,
     Bool,
+    /// XLOOKUP/XMATCH binary search operates on all non-error values in total order
+    /// (`Number < Text < Bool < Empty`).
+    AnyNonError,
 }
 
 impl LookupKind {
@@ -1587,13 +1679,18 @@ impl LookupKind {
         }
     }
 
-    /// Empty table cells, errors and other types have no position in this
-    /// ordered sequence. A blank lookup key itself is numeric zero.
+    /// Empty table cells, errors and other types have no position in legacy MATCH/VLOOKUP
+    /// ordered sequences; `AnyNonError` includes all non-error values (including Empty)
+    /// for XLOOKUP/XMATCH binary search.
     pub(super) fn positions(self, data: &[FValue], len: usize, stride: usize) -> Option<Vec<usize>> {
         let mut positions = None;
         for i in 0..len {
-            let eligible = data.get(i * stride)
-                .is_some_and(|v| !matches!(v, FValue::Empty) && Self::of(v) == Some(self));
+            let eligible = data.get(i * stride).is_some_and(|v| match self {
+                Self::AnyNonError => {
+                    !matches!(v, FValue::Error(_) | FValue::Array(_) | FValue::Lambda(_))
+                }
+                _ => !matches!(v, FValue::Empty) && Self::of(v) == Some(self),
+            });
             match &mut positions {
                 Some(indices) if eligible => Vec::push(indices, i),
                 None if !eligible => positions = Some((0..i).collect()),
@@ -1628,9 +1725,23 @@ pub(super) fn search_sorted(
     lo.checked_sub(1).map(index)
 }
 
-fn approximate_match(data: &[FValue], len: usize, stride: usize, needle: &FValue, ascending: bool) -> Option<usize> {
+pub(super) fn approximate_match(data: &[FValue], len: usize, stride: usize, needle: &FValue, ascending: bool) -> Option<usize> {
     let positions = LookupKind::of(needle)?.positions(data, len, stride);
     search_sorted(data, len, stride, positions.as_deref(), needle, ascending)
+}
+
+/// Excel XLOOKUP / XMATCH total ordering: `Number < Text < Bool < Empty`.
+/// Errors cannot be ordered and return `Err`.
+#[inline]
+pub(super) fn xlookup_cmp(a: &FValue, b: &FValue) -> Result<std::cmp::Ordering, ErrKind> {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (FValue::Error(e), _) | (_, FValue::Error(e)) => Err(*e),
+        (FValue::Empty, FValue::Empty) => Ok(Ordering::Equal),
+        (FValue::Empty, _) => Ok(Ordering::Greater),
+        (_, FValue::Empty) => Ok(Ordering::Less),
+        _ => a.compare(b),
+    }
 }
 
 pub(super) fn xlookup_search(
@@ -1651,41 +1762,45 @@ pub(super) fn xlookup_search(
     }
     if search_mode.abs() == 2 {
         let ascending = search_mode == 2;
-        let Some(kind) = LookupKind::of(needle) else {
-            return Ok(None);
-        };
         let owned_pos;
         let pos = match positions {
             Some(p) => Some(p),
             None => {
-                owned_pos = kind.positions(data, len, stride);
+                owned_pos = LookupKind::AnyNonError.positions(data, len, stride);
                 owned_pos.as_deref()
             }
-        };
-        let needle_cmp = if matches!(needle, FValue::Empty) {
-            &FValue::Number(0.0)
-        } else {
-            needle
         };
         let index = |i: usize| pos.map_or(i, |p| p[i]);
         let count = pos.map_or(len, |p| p.len());
         if count == 0 {
             return Ok(None);
         }
+        let desc_exact = !ascending && match_mode == 0;
         let (mut lo, mut hi) = (0usize, count);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let Ok(ord) = data[index(mid) * stride].compare(needle_cmp) else {
+            let Ok(ord) = xlookup_cmp(&data[index(mid) * stride], needle) else {
                 return Ok(None);
             };
-            let go_right = if ascending { ord.is_lt() } else { ord.is_gt() };
+            let go_right = if ascending {
+                ord.is_lt()
+            } else if desc_exact {
+                !ord.is_lt()
+            } else {
+                ord.is_gt()
+            };
             if go_right {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
-        if lo < count && matches!(data[index(lo) * stride].compare(needle_cmp), Ok(Ordering::Equal)) {
+        if desc_exact {
+            return Ok(lo.checked_sub(1).filter(|&i| {
+                matches!(xlookup_cmp(&data[index(i) * stride], needle), Ok(Ordering::Equal))
+            }).map(index));
+        }
+        if lo < count && matches!(xlookup_cmp(&data[index(lo) * stride], needle), Ok(Ordering::Equal)) {
             return Ok(Some(index(lo)));
         }
         return Ok(match (match_mode, ascending) {
@@ -1699,7 +1814,6 @@ pub(super) fn xlookup_search(
     }
 
     let forward = search_mode >= 0;
-    let needle_kind = LookupKind::of(needle);
     let mut best: Option<(usize, &FValue)> = None;
     for step in 0..len {
         let i = if forward { step } else { len - 1 - step };
@@ -1707,34 +1821,26 @@ pub(super) fn xlookup_search(
         if match_mode == 2 {
             let hit = match (cell, needle) {
                 (FValue::Text(a), FValue::Text(b)) => wildcard_match_ci(b, a),
-                (FValue::Empty, FValue::Empty) => true,
-                (FValue::Empty, _) | (_, FValue::Empty) => false,
-                _ => matches!(cell.compare(needle), Ok(Ordering::Equal)),
+                _ => matches!(xlookup_cmp(cell, needle), Ok(Ordering::Equal)),
             };
             if hit {
                 return Ok(Some(i));
             }
             continue;
         }
-        if matches!(cell, FValue::Empty) != matches!(needle, FValue::Empty) {
-            continue;
-        }
         if match_mode == 0 {
-            if matches!(cell.compare(needle), Ok(Ordering::Equal)) {
+            if matches!(xlookup_cmp(cell, needle), Ok(Ordering::Equal)) {
                 return Ok(Some(i));
             }
             continue;
         }
-        if !matches!(needle, FValue::Empty) && LookupKind::of(cell) != needle_kind {
-            continue;
-        }
-        let Ok(ord) = cell.compare(needle) else { continue };
+        let Ok(ord) = xlookup_cmp(cell, needle) else { continue };
         match ord {
             Ordering::Equal => return Ok(Some(i)),
             Ordering::Less if match_mode == -1 => {
                 let replace = match best {
                     None => true,
-                    Some((_, prev)) => matches!(cell.compare(prev), Ok(Ordering::Greater)),
+                    Some((_, prev)) => matches!(xlookup_cmp(cell, prev), Ok(Ordering::Greater)),
                 };
                 if replace {
                     best = Some((i, cell));
@@ -1743,7 +1849,7 @@ pub(super) fn xlookup_search(
             Ordering::Greater if match_mode == 1 => {
                 let replace = match best {
                     None => true,
-                    Some((_, prev)) => matches!(cell.compare(prev), Ok(Ordering::Less)),
+                    Some((_, prev)) => matches!(xlookup_cmp(cell, prev), Ok(Ordering::Less)),
                 };
                 if replace {
                     best = Some((i, cell));
@@ -2688,29 +2794,29 @@ pub(super) fn call_by_id_in(
         }),
 
         // ---------------- 文本
-        FuncId::Len => r(|| Ok(FValue::number(text(args, 0)?.chars().count() as f64))),
-        FuncId::Left => r(|| {
-            let s = text(args, 0)?;
-            let n = opt_num(args, 1, 1.0)?.max(0.0) as usize;
+        FuncId::Len => r(|| lift_unary(args, |v| Ok(FValue::number(v.to_text()?.chars().count() as f64)))),
+        FuncId::Left => r(|| lift_args(args, 2, |v| {
+            let s = v.first().copied().unwrap_or(&FValue::Empty).to_text()?;
+            let n = val_opt_num(v.get(1), 1.0)?.max(0.0) as usize;
             Ok(FValue::Text(s.chars().take(n).collect::<String>().into()))
-        }),
-        FuncId::Right => r(|| {
-            let s = text(args, 0)?;
-            let n = opt_num(args, 1, 1.0)?.max(0.0) as usize;
+        })),
+        FuncId::Right => r(|| lift_args(args, 2, |v| {
+            let s = v.first().copied().unwrap_or(&FValue::Empty).to_text()?;
+            let n = val_opt_num(v.get(1), 1.0)?.max(0.0) as usize;
             let len = s.chars().count();
             let skip = len.saturating_sub(n);
             Ok(FValue::Text(s.chars().skip(skip).collect::<String>().into()))
-        }),
-        FuncId::Mid => r(|| {
-            let s = text(args, 0)?;
-            let start = num(args, 1)?.max(1.0) as usize;
-            let n = num(args, 2)?.max(0.0) as usize;
+        })),
+        FuncId::Mid => r(|| lift_args(args, 3, |v| {
+            let s = v.first().copied().unwrap_or(&FValue::Empty).to_text()?;
+            let start = v.get(1).copied().unwrap_or(&FValue::Empty).to_number()?.max(1.0) as usize;
+            let n = v.get(2).copied().unwrap_or(&FValue::Empty).to_number()?.max(0.0) as usize;
             Ok(FValue::Text(s.chars().skip(start - 1).take(n).collect::<String>().into()))
-        }),
-        FuncId::Lower => r(|| Ok(FValue::Text(text(args, 0)?.to_lowercase().into()))),
-        FuncId::Upper => r(|| Ok(FValue::Text(text(args, 0)?.to_uppercase().into()))),
-        FuncId::Proper => r(|| {
-            let s = text(args, 0)?;
+        })),
+        FuncId::Lower => r(|| lift_unary(args, |v| Ok(FValue::Text(v.to_text()?.to_lowercase().into())))),
+        FuncId::Upper => r(|| lift_unary(args, |v| Ok(FValue::Text(v.to_text()?.to_uppercase().into())))),
+        FuncId::Proper => r(|| lift_unary(args, |v| {
+            let s = v.to_text()?;
             let mut out = String::new();
             let mut cap = true;
             for ch in s.chars() {
@@ -2727,12 +2833,12 @@ pub(super) fn call_by_id_in(
                 }
             }
             Ok(FValue::Text(out.into()))
-        }),
-        FuncId::Trim => r(|| {
-            let s = text(args, 0)?;
+        })),
+        FuncId::Trim => r(|| lift_unary(args, |v| {
+            let s = v.to_text()?;
             let parts: Vec<&str> = s.split_whitespace().collect();
             Ok(FValue::Text(parts.join(" ").into()))
-        }),
+        })),
         FuncId::Concat | FuncId::Concatenate => r(|| {
             let mut out = String::new();
             for a in args {
@@ -2779,17 +2885,17 @@ pub(super) fn call_by_id_in(
             }
             Ok(FValue::Text(s.repeat(n).into()))
         }),
-        FuncId::Substitute => r(|| {
-            let s = text(args, 0)?;
-            let old = text(args, 1)?;
-            let new = text(args, 2)?;
+        FuncId::Substitute => r(|| lift_args(args, 4, |v| {
+            let s = v.first().copied().unwrap_or(&FValue::Empty).to_text()?;
+            let old = v.get(1).copied().unwrap_or(&FValue::Empty).to_text()?;
+            let new = v.get(2).copied().unwrap_or(&FValue::Empty).to_text()?;
             if old.is_empty() {
                 return Ok(FValue::Text(s.into()));
             }
-            match args.get(3) {
+            match v.get(3) {
                 None => Ok(FValue::Text(s.replace(&old, &new).into())),
-                Some(_) => {
-                    let nth = num(args, 3)?.max(1.0) as usize;
+                Some(nth_v) => {
+                    let nth = nth_v.to_number()?.max(1.0) as usize;
                     let mut count = 0;
                     let mut out = String::new();
                     let mut rest = s.as_str();
@@ -2809,22 +2915,22 @@ pub(super) fn call_by_id_in(
                     Ok(FValue::Text(out.into()))
                 }
             }
-        }),
-        FuncId::Replace => r(|| {
-            let s = text(args, 0)?;
-            let start = num(args, 1)?.max(1.0) as usize;
-            let count = num(args, 2)?.max(0.0) as usize;
-            let new = text(args, 3)?;
+        })),
+        FuncId::Replace => r(|| lift_args(args, 4, |v| {
+            let s = v.first().copied().unwrap_or(&FValue::Empty).to_text()?;
+            let start = v.get(1).copied().unwrap_or(&FValue::Empty).to_number()?.max(1.0) as usize;
+            let count = v.get(2).copied().unwrap_or(&FValue::Empty).to_number()?.max(0.0) as usize;
+            let new = v.get(3).copied().unwrap_or(&FValue::Empty).to_text()?;
             let chars: Vec<char> = s.chars().collect();
             let mut out: String = chars.iter().take(start - 1).collect();
             out.push_str(&new);
             out.extend(chars.iter().skip((start - 1 + count).min(chars.len())));
             Ok(FValue::Text(out.into()))
-        }),
-        FuncId::Find | FuncId::Search => r(|| {
-            let needle = text(args, 0)?;
-            let hay = text(args, 1)?;
-            let start_f = opt_num(args, 2, 1.0)?;
+        })),
+        FuncId::Find | FuncId::Search => r(|| lift_args(args, 3, |v| {
+            let needle = v.first().copied().unwrap_or(&FValue::Empty).to_text()?;
+            let hay = v.get(1).copied().unwrap_or(&FValue::Empty).to_text()?;
+            let start_f = val_opt_num(v.get(2), 1.0)?;
             if start_f < 1.0 {
                 return Err(ErrKind::Value);
             }
@@ -2849,8 +2955,12 @@ pub(super) fn call_by_id_in(
                 Some(prefix_chars) => Ok(FValue::number((start + prefix_chars) as f64)),
                 None => Err(ErrKind::Value),
             }
-        }),
-        FuncId::Exact => r(|| Ok(FValue::Bool(text(args, 0)? == text(args, 1)?))),
+        })),
+        FuncId::Exact => r(|| lift_args(args, 2, |v| {
+            let a = v.first().copied().unwrap_or(&FValue::Empty).to_text()?;
+            let b = v.get(1).copied().unwrap_or(&FValue::Empty).to_text()?;
+            Ok(FValue::Bool(a == b))
+        })),
         FuncId::Char => r(|| {
             let n = int_arg(args, 0)?;
             if !(1..=255).contains(&n) {
@@ -2863,8 +2973,8 @@ pub(super) fn call_by_id_in(
             let c = s.chars().next().ok_or(ErrKind::Value)?;
             Ok(FValue::number(c as u32 as f64))
         }),
-        FuncId::Value => r(|| {
-            let s = text(args, 0)?;
+        FuncId::Value => r(|| lift_unary(args, |v| {
+            let s = v.to_text()?;
             let t = s.replace(',', "").replace('¥', "").replace('$', "");
             let t = t.trim();
             if let Ok(n) = t.parse::<f64>() {
@@ -2876,24 +2986,24 @@ pub(super) fn call_by_id_in(
                 }
             }
             Err(ErrKind::Value)
-        }),
-        FuncId::Text => r(|| {
-            let v = arg(args, 0);
-            if let FValue::Error(e) = v {
-                return Err(e);
+        })),
+        FuncId::Text => r(|| lift_args(args, 2, |v| {
+            let val = v.first().copied().unwrap_or(&FValue::Empty);
+            if let FValue::Error(e) = val {
+                return Err(*e);
             }
-            let fmt = text(args, 1)?;
-            Ok(FValue::Text(format_value_in(ctx.date_system, &v, &fmt).into()))
-        }),
-        FuncId::T => r(|| match arg(args, 0) {
-            FValue::Text(s) => Ok(FValue::Text(s)),
+            let fmt = v.get(1).copied().unwrap_or(&FValue::Empty).to_text()?;
+            Ok(FValue::Text(format_value_in(ctx.date_system, val, &fmt).into()))
+        })),
+        FuncId::T => r(|| lift_unary(args, |v| match v {
+            FValue::Text(s) => Ok(FValue::Text(s.clone())),
             _ => Ok(FValue::Text("".into())),
-        }),
+        })),
 
         // ---------------- 逻辑
         FuncId::True => FValue::Bool(true),
         FuncId::False => FValue::Bool(false),
-        FuncId::Not => r(|| Ok(FValue::Bool(!arg(args, 0).to_bool()?))),
+        FuncId::Not => r(|| lift_unary(args, |v| Ok(FValue::Bool(!v.to_bool()?)))),
         FuncId::And => r(|| {
             let mut any = false;
             for a in args {
@@ -3060,14 +3170,15 @@ pub(super) fn call_by_id_in(
             }
         }),
         FuncId::Match | FuncId::XMatch => r(|| {
-            let needle = arg(args, 0);
-            if let FValue::Error(e) = needle {
-                return Err(e);
-            }
+            let key_arg = args.first().ok_or(ErrKind::Value)?;
             let lookup = args.get(1).ok_or(ErrKind::Value)?;
             let match_type = opt_num(args, 2, if name == "MATCH" { 1.0 } else { 0.0 })?;
             let vals = lookup.slice();
             if name == "MATCH" {
+                let needle = arg(args, 0);
+                if let FValue::Error(e) = needle {
+                    return Err(e);
+                }
                 if match_type == 0.0 {
                     for (i, v) in vals.iter().enumerate() {
                         let hit = match (v, &needle) {
@@ -3086,15 +3197,48 @@ pub(super) fn call_by_id_in(
                     .map(|i| FValue::number((i + 1) as f64))
                     .ok_or(ErrKind::Na);
             }
+            let (l_rows, l_cols) = range_dims(lookup);
+            if l_rows > 1 && l_cols > 1 {
+                return Err(ErrKind::Value);
+            }
+            let mm = match_type.trunc() as i64;
             let search_mode = opt_num(args, 3, 1.0)?.trunc() as i64;
-            let hit = xlookup_search(vals, vals.len(), 1, None, &needle, match_type.trunc() as i64, search_mode)?;
-            hit.map(|i| FValue::number((i + 1) as f64)).ok_or(ErrKind::Na)
-        }),
-        FuncId::XLookup => r(|| {
+            if !matches!(mm, -1..=2)
+                || !matches!(search_mode, -2 | -1 | 1 | 2)
+                || (mm == 2 && search_mode.abs() == 2)
+            {
+                return Err(ErrKind::Value);
+            }
+            let (kr, kc) = range_dims(key_arg);
+            if kr > 1 || kc > 1 {
+                let total = super::checked_array_len(kr, kc, super::MAX_ARRAY_CELLS)?;
+                let pos = if search_mode.abs() == 2 {
+                    LookupKind::AnyNonError.positions(vals, vals.len(), 1)
+                } else {
+                    None
+                };
+                let mut out = Vec::with_capacity(total);
+                for needle in key_arg.slice().iter().take(total) {
+                    if let FValue::Error(e) = needle {
+                        out.push(FValue::Error(*e));
+                        continue;
+                    }
+                    match xlookup_search(vals, vals.len(), 1, pos.as_deref(), needle, mm, search_mode)? {
+                        Some(i) => out.push(FValue::number((i + 1) as f64)),
+                        None => out.push(FValue::Error(ErrKind::Na)),
+                    }
+                }
+                return Ok(FValue::Array(std::sync::Arc::new(super::value::Array::new(kr, kc, out))));
+            }
             let needle = arg(args, 0);
             if let FValue::Error(e) = needle {
                 return Err(e);
             }
+            let hit = xlookup_search(vals, vals.len(), 1, None, &needle, mm, search_mode)?;
+            hit.map(|i| FValue::number((i + 1) as f64)).ok_or(ErrKind::Na)
+        }),
+        FuncId::XLookup => r(|| {
+            let key_arg = args.first().ok_or(ErrKind::Value)?;
             let lookup = args.get(1).ok_or(ErrKind::Value)?;
             let ret = args.get(2).ok_or(ErrKind::Value)?;
             let vals = lookup.slice();
@@ -3116,12 +3260,61 @@ pub(super) fn call_by_id_in(
             }
             let match_mode = opt_num(args, 4, 0.0)?.trunc() as i64;
             let search_mode = opt_num(args, 5, 1.0)?.trunc() as i64;
-            if let Some(i) = xlookup_search(vals, vals.len(), 1, None, &needle, match_mode, search_mode)? {
-                let vertical_ret = if l_rows == 1 && l_cols == 1 {
-                    rows == 1
+            if !matches!(match_mode, -1..=2)
+                || !matches!(search_mode, -2 | -1 | 1 | 2)
+                || (match_mode == 2 && search_mode.abs() == 2)
+            {
+                return Err(ErrKind::Value);
+            }
+            let vertical_ret = if l_rows == 1 && l_cols == 1 {
+                rows == 1
+            } else {
+                vertical
+            };
+            let (kr, kc) = range_dims(key_arg);
+            if kr > 1 || kc > 1 {
+                let total = super::checked_array_len(kr, kc, super::MAX_ARRAY_CELLS)?;
+                let pos = if search_mode.abs() == 2 {
+                    LookupKind::AnyNonError.positions(vals, vals.len(), 1)
                 } else {
-                    vertical
+                    None
                 };
+                let miss_val = match args.get(3) {
+                    None | Some(Arg::Val(FValue::Empty)) => FValue::Error(ErrKind::Na),
+                    Some(Arg::Val(FValue::Array(a))) if a.rows > 1 || a.cols > 1 => {
+                        FValue::Error(ErrKind::Value)
+                    }
+                    Some(Arg::Val(v)) => v.scalar(),
+                    Some(Arg::Range { values, rows, cols }) => {
+                        if *rows > 1 || *cols > 1 {
+                            FValue::Error(ErrKind::Value)
+                        } else {
+                            values.first().cloned().unwrap_or(FValue::Empty)
+                        }
+                    }
+                };
+                let mut out = Vec::with_capacity(total);
+                for needle in key_arg.slice().iter().take(total) {
+                    if let FValue::Error(e) = needle {
+                        out.push(FValue::Error(*e));
+                        continue;
+                    }
+                    match xlookup_search(vals, vals.len(), 1, pos.as_deref(), needle, match_mode, search_mode)? {
+                        Some(i) => out.push(if vertical_ret {
+                            range_get(ret, i, 0)
+                        } else {
+                            range_get(ret, 0, i)
+                        }),
+                        None => out.push(miss_val.clone()),
+                    }
+                }
+                return Ok(FValue::Array(std::sync::Arc::new(super::value::Array::new(kr, kc, out))));
+            }
+            let needle = arg(args, 0);
+            if let FValue::Error(e) = needle {
+                return Err(e);
+            }
+            if let Some(i) = xlookup_search(vals, vals.len(), 1, None, &needle, match_mode, search_mode)? {
                 return Ok(if vertical_ret {
                     if cols <= 1 {
                         range_get(ret, i, 0)
@@ -3532,16 +3725,16 @@ pub(super) fn call_by_id_in(
         }),
 
         // ---------------- 信息
-        FuncId::IsBlank => FValue::Bool(matches!(arg(args, 0), FValue::Empty)),
-        FuncId::IsNumber => FValue::Bool(matches!(arg(args, 0), FValue::Number(_))),
-        FuncId::IsText => FValue::Bool(matches!(arg(args, 0), FValue::Text(_))),
-        FuncId::IsNonText => FValue::Bool(!matches!(arg(args, 0), FValue::Text(_))),
-        FuncId::IsLogical => FValue::Bool(matches!(arg(args, 0), FValue::Bool(_))),
-        FuncId::IsEven => FValue::Bool(matches!(arg(args, 0).to_number(), Ok(n) if (n.trunc() as i64) % 2 == 0)),
-        FuncId::IsOdd => FValue::Bool(matches!(arg(args, 0).to_number(), Ok(n) if (n.trunc() as i64) % 2 != 0)),
-        FuncId::IsError => FValue::Bool(arg(args, 0).is_error()),
-        FuncId::IsErr => FValue::Bool(matches!(arg(args, 0), FValue::Error(e) if e != ErrKind::Na)),
-        FuncId::IsNa => FValue::Bool(matches!(arg(args, 0), FValue::Error(ErrKind::Na))),
+        FuncId::IsBlank => r(|| lift_unary(args, |v| Ok(FValue::Bool(matches!(v, FValue::Empty))))),
+        FuncId::IsNumber => r(|| lift_unary(args, |v| Ok(FValue::Bool(matches!(v, FValue::Number(_)))))),
+        FuncId::IsText => r(|| lift_unary(args, |v| Ok(FValue::Bool(matches!(v, FValue::Text(_)))))),
+        FuncId::IsNonText => r(|| lift_unary(args, |v| Ok(FValue::Bool(!matches!(v, FValue::Text(_)))))),
+        FuncId::IsLogical => r(|| lift_unary(args, |v| Ok(FValue::Bool(matches!(v, FValue::Bool(_)))))),
+        FuncId::IsEven => r(|| lift_unary(args, |v| Ok(FValue::Bool(matches!(v.to_number(), Ok(n) if (n.trunc() as i64) % 2 == 0))))),
+        FuncId::IsOdd => r(|| lift_unary(args, |v| Ok(FValue::Bool(matches!(v.to_number(), Ok(n) if (n.trunc() as i64) % 2 != 0))))),
+        FuncId::IsError => r(|| lift_unary(args, |v| Ok(FValue::Bool(v.is_error())))),
+        FuncId::IsErr => r(|| lift_unary(args, |v| Ok(FValue::Bool(matches!(v, FValue::Error(e) if *e != ErrKind::Na))))),
+        FuncId::IsNa => r(|| lift_unary(args, |v| Ok(FValue::Bool(matches!(v, FValue::Error(ErrKind::Na)))))),
         FuncId::IsRef => FValue::Bool(false),
         FuncId::Na => FValue::Error(ErrKind::Na),
         FuncId::N => r(|| match arg(args, 0) {

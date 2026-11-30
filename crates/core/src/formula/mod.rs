@@ -1069,6 +1069,57 @@ impl<'n> ResolvedRange<'n> {
     fn is_3d(&self) -> bool { self.sheet2.is_some() }
 }
 
+struct XLookupRangeSource<'n> {
+    idx: usize,
+    ext_target: Option<(usize, usize)>,
+    book: Option<Cow<'n, str>>,
+    sheet: Option<Cow<'n, str>>,
+    lr1: i64,
+    lc1: i64,
+    eff_lr2: i64,
+    eff_lc2: i64,
+    raw_rows: usize,
+    raw_cols: usize,
+    vertical: bool,
+    orig_len: usize,
+    eff_len: usize,
+    hash: Option<lookup_cache::Index>,
+    grid: Option<(usize, usize, std::sync::Arc<Vec<FValue>>)>,
+    approx_pos: Option<Option<std::sync::Arc<Vec<usize>>>>,
+}
+
+struct XLookupBlockSource {
+    data: std::sync::Arc<Vec<FValue>>,
+    rows: usize,
+    cols: usize,
+    vertical: bool,
+    hash: Option<lookup_cache::Index>,
+    approx_pos: Option<Option<Vec<usize>>>,
+}
+
+enum XLookupSource<'n> {
+    Range(XLookupRangeSource<'n>),
+    Block(XLookupBlockSource),
+}
+
+impl XLookupSource<'_> {
+    #[inline]
+    fn dims(&self) -> (usize, usize) {
+        match self {
+            Self::Range(r) => (r.raw_rows, r.raw_cols),
+            Self::Block(b) => (b.rows, b.cols),
+        }
+    }
+
+    #[inline]
+    fn vertical(&self) -> bool {
+        match self {
+            Self::Range(r) => r.vertical,
+            Self::Block(b) => b.vertical,
+        }
+    }
+}
+
 /// Lowercase lookup index for `wb.names`, replacing O(N) linear scans on workbooks with many names.
 pub(super) struct NameIndex {
     by_lower: FxHashMap<Box<str>, Vec<(Option<usize>, usize)>>,
@@ -3571,13 +3622,19 @@ impl<'a> Calc<'a> {
                             false
                         }
                     }
+                    Some(Node::Func(f, fargs)) if f.id() == FuncId::XLookup => {
+                        self.resolve_xlookup_rect(fargs, si).is_ok()
+                    }
                     Some(n @ Node::Func(f, _))
                         if matches!(
                             f.id(),
-                            FuncId::Indirect | FuncId::Offset | FuncId::Index | FuncId::XLookup
+                            FuncId::Indirect | FuncId::Offset | FuncId::Index
                         ) =>
                     {
                         !self.eval_node(n, si).is_error()
+                    }
+                    Some(n @ (Node::DynRange(..) | Node::Intersect(..))) => {
+                        self.resolve_node_rect(n, si).is_ok()
                     }
                     _ => false,
                 };
@@ -3972,15 +4029,75 @@ impl<'a> Calc<'a> {
                 }
             }
             FuncId::Row | FuncId::Column => {
-                let (r, c) = match nodes.first() {
-                    Some(Node::Ref(re)) => (self.r_row(re).max(0) as u32, self.r_col(re).max(0) as u32),
-                    Some(Node::Range(a, _)) => (self.r_row(a).max(0) as u32, self.r_col(a).max(0) as u32),
-                    _ => self.cur,
-                };
-                if id == FuncId::Row {
-                    FValue::number((r + 1) as f64)
-                } else {
-                    FValue::number((c + 1) as f64)
+                match nodes.first() {
+                    None | Some(Node::Empty) => {
+                        let v = if id == FuncId::Row { self.cur.0 + 1 } else { self.cur.1 + 1 };
+                        FValue::number(v as f64)
+                    }
+                    Some(Node::Ref(re)) => {
+                        let v = if id == FuncId::Row {
+                            self.r_row(re).max(0) + 1
+                        } else {
+                            self.r_col(re).max(0) + 1
+                        };
+                        FValue::number(v as f64)
+                    }
+                    Some(Node::Range(a, _)) => {
+                        let v = if id == FuncId::Row {
+                            self.r_row(a).max(0) + 1
+                        } else {
+                            self.r_col(a).max(0) + 1
+                        };
+                        FValue::number(v as f64)
+                    }
+                    Some(n) => match self.resolve_node_rect(n, si) {
+                        Ok((idx, r1, c1, r2, c2)) => {
+                            if let Some(dw) = self.deps_watch {
+                                dw.record_dynamic_watch(
+                                    (self.cur_sheet, self.cur.0, self.cur.1),
+                                    idx,
+                                    r1,
+                                    c1,
+                                    r2,
+                                    c2,
+                                );
+                            }
+                            if id == FuncId::Row {
+                                if r1 == r2 {
+                                    FValue::number((r1 + 1) as f64)
+                                } else {
+                                    let count = (r2 - r1 + 1).max(0) as usize;
+                                    match checked_array_len(count, 1, MAX_ARRAY_CELLS) {
+                                        Ok(total) => {
+                                            let data = (0..total)
+                                                .map(|off| FValue::number((r1 + off as i64 + 1) as f64))
+                                                .collect();
+                                            FValue::Array(std::sync::Arc::new(value::Array::new(
+                                                total, 1, data,
+                                            )))
+                                        }
+                                        Err(e) => FValue::Error(e),
+                                    }
+                                }
+                            } else if c1 == c2 {
+                                FValue::number((c1 + 1) as f64)
+                            } else {
+                                let count = (c2 - c1 + 1).max(0) as usize;
+                                match checked_array_len(1, count, MAX_ARRAY_CELLS) {
+                                    Ok(total) => {
+                                        let data = (0..total)
+                                            .map(|off| FValue::number((c1 + off as i64 + 1) as f64))
+                                            .collect();
+                                        FValue::Array(std::sync::Arc::new(value::Array::new(
+                                            1, total, data,
+                                        )))
+                                    }
+                                    Err(e) => FValue::Error(e),
+                                }
+                            }
+                        }
+                        Err(e) => FValue::Error(e),
+                    },
                 }
             }
             FuncId::Indirect => {
@@ -4217,8 +4334,21 @@ impl<'a> Calc<'a> {
                 }
                 self.call_generic_id(id, name.as_str(), nodes, si)
             }
+            // ============ XLOOKUP / XMATCH 统一引擎（支持标量/数组键、全序近似、整列空尾、惰性 if_not_found 与 O(1) 缓存）
+            FuncId::XLookup
+                if self.env_stack.is_empty()
+                    || !self.env_stack.iter().rev().any(|m| m.contains_key(name.as_str())) =>
+            {
+                self.eval_xlookup(nodes, si)
+            }
+            FuncId::XMatch
+                if self.env_stack.is_empty()
+                    || !self.env_stack.iter().rev().any(|m| m.contains_key(name.as_str())) =>
+            {
+                self.eval_xmatch(nodes, si)
+            }
             // ============ 查找函数快速路径：零 `RefExpr`/`String` 克隆
-            FuncId::VLookup | FuncId::HLookup | FuncId::Match | FuncId::XMatch | FuncId::XLookup
+            FuncId::VLookup | FuncId::HLookup | FuncId::Match
                 if nodes.len() >= 2
                     && (self.env_stack.is_empty()
                         || !self.env_stack.iter().rev().any(|m| m.contains_key(name.as_str()))) =>
@@ -4866,7 +4996,7 @@ impl<'a> Calc<'a> {
                     if n == 0 {
                         return FValue::Error(ErrKind::Na);
                     }
-                    functions::xlookup_search(&values, n, 1, None, &key, -1, 2).ok().flatten()
+                    functions::approximate_match(&values, n, 1, &key, true)
                 } else {
                     let (s_rows, s_cols, data) = self.cached_grid_coords(idx, sr1, sc1, sr2, sc2);
                     let n = if vertical { s_rows } else { s_cols };
@@ -4915,174 +5045,20 @@ impl<'a> Calc<'a> {
             };
         }
 
-        if id == FuncId::Match || id == FuncId::XMatch {
-            let mode = match nodes.get(2) {
-                Some(n) if !matches!(n, Node::Empty) => match self.eval_node(n, si).to_number() {
-                    Ok(v) => v,
-                    Err(e) => return FValue::Error(e),
-                },
-                None | Some(Node::Empty) if id == FuncId::Match => 1.0,
-                _ => 0.0,
-            };
-            let search_mode = if id == FuncId::XMatch {
-                match nodes.get(3) {
-                    Some(n) if !matches!(n, Node::Empty) => match self.eval_node(n, si).to_number() {
-                        Ok(v) => v.trunc() as i64,
-                        Err(e) => return FValue::Error(e),
-                    },
-                    _ => 1,
-                }
-            } else {
-                1
-            };
-            let raw_rows = (lr2 - lr1 + 1).max(0) as usize;
-            let raw_cols = (lc2 - lc1 + 1).max(0) as usize;
-            if raw_rows == 0 || raw_cols == 0 {
-                return FValue::Error(ErrKind::Ref);
-            }
-            let vertical = !(raw_rows == 1 && raw_cols > 1);
-            let mut eff_lr2 = lr2;
-            if ext_target.is_none() {
-                if (lr1 == 0 && eff_lr2 == 1_048_575)
-                    || (eff_lr2 - lr1 + 1).saturating_mul(lc2 - lc1 + 1) > 200_000
-                {
-                    let (max_r, _) = self.sheet_bounds(idx);
-                    eff_lr2 = eff_lr2.min(max_r as i64).max(lr1);
-                }
-                if vertical
-                    && lc1 == lc2
-                    && lc1 >= 0
-                    && !matches!(key, FValue::Empty)
-                    && (eff_lr2 - lr1) >= 256
-                {
-                    let cm = self.col_max_row(idx, lc1 as u32);
-                    eff_lr2 = aligned_col_end_row(lr1, cm, eff_lr2);
-                }
-            }
-            if mode == 0.0 && (search_mode == 1 || search_mode == -1) && !(id == FuncId::Match && has_wildcard) {
-                let lk = lookup_cache::LookupKey::from_fvalue(&key);
-                let hit = if let Some((li, slot)) = ext_target {
-                    let ix = self.ext_lookup_hash_coords(li, slot, lr1, lc1, lr2, lc2, vertical);
-                    if search_mode == -1 { ix.get_last(&lk) } else { ix.get_first(&lk) }
-                } else {
-                    if self.grid_key_coords(idx, lr1, lc1, eff_lr2, lc2).is_none() {
-                        return FValue::Error(ErrKind::Ref);
-                    }
-                    let ix = self.lookup_hash_coords(idx, lr1, lc1, eff_lr2, lc2, vertical);
-                    if search_mode == -1 { ix.get_last(&lk) } else { ix.get_first(&lk) }
-                };
-                return hit
-                    .map(|i| FValue::number((i + 1) as f64))
-                    .unwrap_or(FValue::Error(ErrKind::Na));
-            }
-            let (rows, cols, data) = if ext_target.is_some() {
-                match self.link_range_coords(lr.book.as_deref(), lr.sheet.as_deref(), lr1, lc1, lr2, lc2) {
-                    Ok(Arg::Range { values, rows, cols }) => (rows, cols, values),
-                    _ => return FValue::Error(ErrKind::Ref),
-                }
-            } else {
-                self.cached_grid_coords(idx, lr1, lc1, eff_lr2, lc2)
-            };
-            if rows == 0 || cols == 0 {
-                return FValue::Error(ErrKind::Ref);
-            }
-            let n = if vertical { rows } else { cols };
-            let stride = if vertical { cols } else { 1 };
-            if id == FuncId::Match {
-                if mode == 0.0 {
-                    return functions::xlookup_search(&data, n, stride, None, &key, 2, 1)
-                        .ok()
-                        .flatten()
-                        .map(|i| FValue::number((i + 1) as f64))
-                        .unwrap_or(FValue::Error(ErrKind::Na));
-                }
-                let hit = if ext_target.is_none() {
-                    self.approximate_match((idx, lr1, lc1, eff_lr2, lc2), &data, n, stride, &key, mode > 0.0)
-                } else {
-                    functions::xlookup_search(
-                        &data,
-                        n,
-                        stride,
-                        None,
-                        &key,
-                        if mode > 0.0 { -1 } else { 1 },
-                        if mode > 0.0 { 2 } else { -2 },
-                    )
-                    .ok()
-                    .flatten()
-                };
-                return hit
-                    .map(|i| FValue::number((i + 1) as f64))
-                    .unwrap_or(FValue::Error(ErrKind::Na));
-            }
-            let mm = mode.trunc() as i64;
-            let pos = if search_mode.abs() == 2 && ext_target.is_none() {
-                self.get_or_build_approx_positions((idx, lr1, lc1, eff_lr2, lc2), &data, n, stride, &key)
-            } else {
-                None
-            };
-            return match functions::xlookup_search(&data, n, stride, pos.as_deref().map(Vec::as_slice), &key, mm, search_mode) {
-                Ok(Some(i)) => FValue::number((i + 1) as f64),
-                Ok(None) => FValue::Error(ErrKind::Na),
-                Err(e) => FValue::Error(e),
-            };
-        }
-
-        // ============ XLOOKUP(lookup_value, lookup_array, return_array, [if_not_found], [match_mode], [search_mode])
-        if nodes.len() < 3 {
-            return FValue::Error(ErrKind::Value);
-        }
-        let match_mode = match nodes.get(4) {
+        // FuncId::Match
+        let mode = match nodes.get(2) {
             Some(n) if !matches!(n, Node::Empty) => match self.eval_node(n, si).to_number() {
-                Ok(v) => v.trunc() as i64,
+                Ok(v) => v,
                 Err(e) => return FValue::Error(e),
             },
-            _ => 0,
+            _ => 1.0,
         };
-        let search_mode = match nodes.get(5) {
-            Some(n) if !matches!(n, Node::Empty) => match self.eval_node(n, si).to_number() {
-                Ok(v) => v.trunc() as i64,
-                Err(e) => return FValue::Error(e),
-            },
-            _ => 1,
-        };
-        if !matches!(match_mode, -1..=2)
-            || !matches!(search_mode, -2 | -1 | 1 | 2)
-            || (match_mode == 2 && search_mode.abs() == 2)
-        {
-            return FValue::Error(ErrKind::Value);
-        }
         let raw_rows = (lr2 - lr1 + 1).max(0) as usize;
         let raw_cols = (lc2 - lc1 + 1).max(0) as usize;
         if raw_rows == 0 || raw_cols == 0 {
             return FValue::Error(ErrKind::Ref);
         }
-        if raw_rows > 1 && raw_cols > 1 {
-            return FValue::Error(ErrKind::Value);
-        }
         let vertical = !(raw_rows == 1 && raw_cols > 1);
-        let ret_resolved = self.resolve_range_node(&nodes[2], si);
-        if let Some(ref ret_r) = ret_resolved {
-            let rr1 = ret_r.r1();
-            let rc1 = ret_r.c1();
-            let rr2 = ret_r.r2();
-            let rc2 = ret_r.c2();
-            if rr1 < 0 || rc1 < 0 || rr2 < rr1 || rc2 < rc1 {
-                return FValue::Error(ErrKind::Ref);
-            }
-            let ret_rows = (rr2 - rr1 + 1) as usize;
-            let ret_cols = (rc2 - rc1 + 1) as usize;
-            let dims_ok = if raw_rows == 1 && raw_cols == 1 {
-                ret_rows == 1 || ret_cols == 1
-            } else if vertical {
-                ret_rows == raw_rows
-            } else {
-                ret_cols == raw_cols
-            };
-            if !dims_ok {
-                return FValue::Error(ErrKind::Value);
-            }
-        }
         let mut eff_lr2 = lr2;
         if ext_target.is_none() {
             if (lr1 == 0 && eff_lr2 == 1_048_575)
@@ -5101,52 +5077,643 @@ impl<'a> Calc<'a> {
                 eff_lr2 = aligned_col_end_row(lr1, cm, eff_lr2);
             }
         }
-
-        let hit = if match_mode == 0 && (search_mode == 1 || search_mode == -1) {
+        if mode == 0.0 && !has_wildcard {
             let lk = lookup_cache::LookupKey::from_fvalue(&key);
-            if let Some((li, slot)) = ext_target {
-                let ix = self.ext_lookup_hash_coords(li, slot, lr1, lc1, lr2, lc2, vertical);
-                if search_mode == -1 { ix.get_last(&lk) } else { ix.get_first(&lk) }
-            } else if self.grid_key_coords(idx, lr1, lc1, eff_lr2, lc2).is_none() {
-                None
+            let hit = if let Some((li, slot)) = ext_target {
+                self.ext_lookup_hash_coords(li, slot, lr1, lc1, lr2, lc2, vertical).get_first(&lk)
             } else {
-                let ix = self.lookup_hash_coords(idx, lr1, lc1, eff_lr2, lc2, vertical);
-                if search_mode == -1 { ix.get_last(&lk) } else { ix.get_first(&lk) }
+                if self.grid_key_coords(idx, lr1, lc1, eff_lr2, lc2).is_none() {
+                    return FValue::Error(ErrKind::Ref);
+                }
+                self.lookup_hash_coords(idx, lr1, lc1, eff_lr2, lc2, vertical).get_first(&lk)
+            };
+            return hit
+                .map(|i| FValue::number((i + 1) as f64))
+                .unwrap_or(FValue::Error(ErrKind::Na));
+        }
+        let (rows, cols, data) = if ext_target.is_some() {
+            match self.link_range_coords(lr.book.as_deref(), lr.sheet.as_deref(), lr1, lc1, lr2, lc2) {
+                Ok(Arg::Range { values, rows, cols }) => (rows, cols, values),
+                _ => return FValue::Error(ErrKind::Ref),
             }
         } else {
-            let (rows, cols, data) = if ext_target.is_some() {
-                match self.link_range_coords(lr.book.as_deref(), lr.sheet.as_deref(), lr1, lc1, lr2, lc2) {
-                    Ok(Arg::Range { values, rows, cols }) => (rows, cols, values),
-                    _ => return FValue::Error(ErrKind::Ref),
+            self.cached_grid_coords(idx, lr1, lc1, eff_lr2, lc2)
+        };
+        if rows == 0 || cols == 0 {
+            return FValue::Error(ErrKind::Ref);
+        }
+        let n = if vertical { rows } else { cols };
+        let stride = if vertical { cols } else { 1 };
+        if mode == 0.0 {
+            return functions::xlookup_search(&data, n, stride, None, &key, 2, 1)
+                .ok()
+                .flatten()
+                .map(|i| FValue::number((i + 1) as f64))
+                .unwrap_or(FValue::Error(ErrKind::Na));
+        }
+        let hit = if ext_target.is_none() {
+            self.approximate_match((idx, lr1, lc1, eff_lr2, lc2), &data, n, stride, &key, mode > 0.0)
+        } else {
+            functions::approximate_match(&data, n, stride, &key, mode > 0.0)
+        };
+        hit.map(|i| FValue::number((i + 1) as f64))
+            .unwrap_or(FValue::Error(ErrKind::Na))
+    }
+
+    fn parse_xlookup_modes(
+        &mut self,
+        match_node: Option<&Node>,
+        search_node: Option<&Node>,
+        si: usize,
+    ) -> Result<(i64, i64), ErrKind> {
+        let match_mode = match match_node {
+            Some(n) if !matches!(n, Node::Empty) => self.eval_node(n, si).to_number()?.trunc() as i64,
+            _ => 0,
+        };
+        let search_mode = match search_node {
+            Some(n) if !matches!(n, Node::Empty) => self.eval_node(n, si).to_number()?.trunc() as i64,
+            _ => 1,
+        };
+        if !matches!(match_mode, -1..=2)
+            || !matches!(search_mode, -2 | -1 | 1 | 2)
+            || (match_mode == 2 && search_mode.abs() == 2)
+        {
+            return Err(ErrKind::Value);
+        }
+        Ok((match_mode, search_mode))
+    }
+
+    fn prepare_xlookup_source<'n>(
+        &mut self,
+        node: &'n Node,
+        si: usize,
+        has_empty_key: bool,
+        match_mode: i64,
+        search_mode: i64,
+    ) -> Result<XLookupSource<'n>, ErrKind> {
+        if let Some(lr) = self.resolve_range_node(node, si) {
+            let is_ext = lr.is_ext();
+            let ext_target = if is_ext {
+                let book = lr.book.as_deref().unwrap_or("");
+                let Some(li) = crate::xlinks::resolve_book(self.wb, book) else {
+                    return Err(ErrKind::Ref);
+                };
+                if self.wb.links[li].cache.is_empty() {
+                    return Err(ErrKind::Ref);
+                }
+                let Some(slot) = crate::xlinks::sheet_slot(&self.wb.links[li], lr.sheet.as_deref()) else {
+                    return Err(ErrKind::Ref);
+                };
+                Some((li, slot))
+            } else {
+                None
+            };
+            let idx = if !is_ext {
+                self.sheet_index(lr.sheet.as_deref(), si)?
+            } else {
+                0
+            };
+            let (lr1, lc1, lr2, lc2) = (lr.r1(), lr.c1(), lr.r2(), lr.c2());
+            if lr1 < 0 || lc1 < 0 || lr2 < lr1 || lc2 < lc1 {
+                return Err(ErrKind::Ref);
+            }
+            let raw_rows = (lr2 - lr1 + 1) as usize;
+            let raw_cols = (lc2 - lc1 + 1) as usize;
+            if raw_rows == 0 || raw_cols == 0 {
+                return Err(ErrKind::Ref);
+            }
+            if raw_rows > 1 && raw_cols > 1 {
+                return Err(ErrKind::Value);
+            }
+            let vertical = !(raw_rows == 1 && raw_cols > 1);
+            let orig_len = if vertical { raw_rows } else { raw_cols };
+            let mut eff_lr2 = lr2;
+            let mut eff_lc2 = lc2;
+            let full_rows = lr1 == 0 && lr2 == 1_048_575;
+            let full_cols = lc1 == 0 && lc2 == 16_383;
+            let huge = (lr2 - lr1 + 1).saturating_mul(lc2 - lc1 + 1) > 200_000;
+            if let Some((li, slot)) = ext_target {
+                if full_rows || full_cols || huge {
+                    let (max_r, max_c) = self.ext_sheet_bounds(li, slot);
+                    if full_rows || huge {
+                        eff_lr2 = eff_lr2.min(max_r as i64).max(lr1);
+                    }
+                    if full_cols || huge {
+                        eff_lc2 = eff_lc2.min(max_c as i64).max(lc1);
+                    }
                 }
             } else {
-                self.cached_grid_coords(idx, lr1, lc1, eff_lr2, lc2)
-            };
-            if rows == 0 || cols == 0 {
-                None
+                if full_rows || full_cols || huge {
+                    let (max_r, max_c) = self.sheet_bounds(idx);
+                    if full_rows || huge {
+                        eff_lr2 = eff_lr2.min(max_r as i64).max(lr1);
+                    }
+                    if full_cols || huge {
+                        eff_lc2 = eff_lc2.min(max_c as i64).max(lc1);
+                    }
+                }
+                if vertical
+                    && lc1 == lc2
+                    && lc1 >= 0
+                    && !has_empty_key
+                    && !(match_mode == 1 && search_mode == -1)
+                    && (eff_lr2 - lr1) >= 256
+                {
+                    let cm = self.col_max_row(idx, lc1 as u32);
+                    eff_lr2 = aligned_col_end_row(lr1, cm, eff_lr2);
+                }
+            }
+            let eff_len = if vertical {
+                (eff_lr2 - lr1 + 1).max(0) as usize
             } else {
-                let n = if vertical { rows } else { cols };
-                let stride = if vertical { cols } else { 1 };
-                let pos = if search_mode.abs() == 2 && ext_target.is_none() {
-                    self.get_or_build_approx_positions((idx, lr1, lc1, eff_lr2, lc2), &data, n, stride, &key)
+                (eff_lc2 - lc1 + 1).max(0) as usize
+            };
+            return Ok(XLookupSource::Range(XLookupRangeSource {
+                idx,
+                ext_target,
+                book: lr.book,
+                sheet: lr.sheet,
+                lr1,
+                lc1,
+                eff_lr2,
+                eff_lc2,
+                raw_rows,
+                raw_cols,
+                vertical,
+                orig_len,
+                eff_len,
+                hash: None,
+                grid: None,
+                approx_pos: None,
+            }));
+        }
+
+        let blk = self.operand_block(node, si);
+        if let Arg::Val(FValue::Error(e)) = blk {
+            return Err(e);
+        }
+        let (rows, cols) = functions::range_dims(&blk);
+        if rows == 0 || cols == 0 {
+            return Err(ErrKind::Ref);
+        }
+        if rows > 1 && cols > 1 {
+            return Err(ErrKind::Value);
+        }
+        let data = match blk {
+            Arg::Range { values, .. } => values,
+            Arg::Val(FValue::Array(a)) => a.data.clone(),
+            Arg::Val(v) => std::sync::Arc::new(vec![v]),
+        };
+        let vertical = !(rows == 1 && cols > 1);
+        Ok(XLookupSource::Block(XLookupBlockSource {
+            data,
+            rows,
+            cols,
+            vertical,
+            hash: None,
+            approx_pos: None,
+        }))
+    }
+
+    fn xlookup_find_one(
+        &mut self,
+        src: &mut XLookupSource<'_>,
+        key: &FValue,
+        match_mode: i64,
+        search_mode: i64,
+        multi_key: bool,
+    ) -> Result<Option<usize>, ErrKind> {
+        match src {
+            XLookupSource::Range(r) => {
+                let cropped = r.eff_len < r.orig_len;
+                if cropped && matches!(key, FValue::Empty) {
+                    if search_mode == -1 || search_mode == -2 {
+                        return Ok(Some(r.orig_len - 1));
+                    }
+                    if search_mode == 1 {
+                        let ix = if let Some(ref ix) = r.hash {
+                            ix.clone()
+                        } else {
+                            let built = if let Some((li, slot)) = r.ext_target {
+                                self.ext_lookup_hash_coords(
+                                    li, slot, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2, r.vertical,
+                                )
+                            } else if self.grid_key_coords(r.idx, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2).is_none() {
+                                return Ok(Some(0));
+                            } else {
+                                self.lookup_hash_coords(
+                                    r.idx, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2, r.vertical,
+                                )
+                            };
+                            r.hash = Some(built.clone());
+                            built
+                        };
+                        return Ok(ix.get_first(&lookup_cache::LookupKey::Empty).or(Some(r.eff_len)));
+                    }
+                }
+
+                if match_mode == 0 && (search_mode == 1 || search_mode == -1) {
+                    let lk = lookup_cache::LookupKey::from_fvalue(key);
+                    let ix = if let Some(ref ix) = r.hash {
+                        ix.clone()
+                    } else {
+                        let built = if let Some((li, slot)) = r.ext_target {
+                            self.ext_lookup_hash_coords(
+                                li, slot, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2, r.vertical,
+                            )
+                        } else if self.grid_key_coords(r.idx, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2).is_none() {
+                            return Ok(None);
+                        } else {
+                            self.lookup_hash_coords(
+                                r.idx, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2, r.vertical,
+                            )
+                        };
+                        r.hash = Some(built.clone());
+                        built
+                    };
+                    return Ok(if search_mode == -1 {
+                        ix.get_last(&lk)
+                    } else {
+                        ix.get_first(&lk)
+                    });
+                }
+
+                let (rows, cols, data) = if let Some(ref g) = r.grid {
+                    g.clone()
+                } else {
+                    let built = if r.ext_target.is_some() {
+                        match self.link_range_coords(
+                            r.book.as_deref(),
+                            r.sheet.as_deref(),
+                            r.lr1,
+                            r.lc1,
+                            r.eff_lr2,
+                            r.eff_lc2,
+                        ) {
+                            Ok(Arg::Range { values, rows, cols }) => (rows, cols, values),
+                            _ => return Err(ErrKind::Ref),
+                        }
+                    } else {
+                        self.cached_grid_coords(r.idx, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2)
+                    };
+                    r.grid = Some(built.clone());
+                    built
+                };
+                if rows == 0 || cols == 0 {
+                    if cropped && (matches!(key, FValue::Empty) || match_mode == 1) {
+                        return Ok(Some(if search_mode == -1 { r.orig_len - 1 } else { 0 }));
+                    }
+                    return Ok(None);
+                }
+                let n = if r.vertical { rows } else { cols };
+                let stride = if r.vertical { cols } else { 1 };
+                let pos = if search_mode.abs() == 2 {
+                    if let Some(ref cached) = r.approx_pos {
+                        cached.clone()
+                    } else {
+                        let built = if r.ext_target.is_none() {
+                            self.get_or_build_approx_positions_kind(
+                                (r.idx, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2),
+                                &data,
+                                n,
+                                stride,
+                                functions::LookupKind::AnyNonError,
+                            )
+                        } else {
+                            functions::LookupKind::AnyNonError
+                                .positions(&data, n, stride)
+                                .map(std::sync::Arc::new)
+                        };
+                        r.approx_pos = Some(built.clone());
+                        built
+                    }
                 } else {
                     None
                 };
-                match functions::xlookup_search(
+
+                if cropped && matches!(key, FValue::Empty) && search_mode == 2 {
+                    let exact = functions::xlookup_search(
+                        &data,
+                        n,
+                        stride,
+                        pos.as_deref().map(Vec::as_slice),
+                        key,
+                        0,
+                        2,
+                    )?;
+                    return Ok(exact.or(Some(r.eff_len)));
+                }
+
+                let mut hit = functions::xlookup_search(
                     &data,
                     n,
                     stride,
                     pos.as_deref().map(Vec::as_slice),
-                    &key,
+                    key,
                     match_mode,
                     search_mode,
-                ) {
-                    Ok(h) => h,
+                )?;
+                if cropped && match_mode == 1 && !matches!(key, FValue::Empty) {
+                    if search_mode == -1 {
+                        let hit_is_empty = hit.is_none()
+                            || hit.is_some_and(|i| matches!(data.get(i * stride), Some(FValue::Empty)));
+                        if hit_is_empty {
+                            hit = Some(r.orig_len - 1);
+                        }
+                    } else if hit.is_none() {
+                        hit = match search_mode {
+                            1 | 2 => Some(r.eff_len),
+                            _ => None,
+                        };
+                    }
+                }
+                Ok(hit)
+            }
+            XLookupSource::Block(b) => {
+                let n = if b.vertical { b.rows } else { b.cols };
+                if n == 0 {
+                    return Ok(None);
+                }
+                if multi_key && match_mode == 0 && (search_mode == 1 || search_mode == -1) && n >= 32 {
+                    let ix = if let Some(ref ix) = b.hash {
+                        ix.clone()
+                    } else {
+                        let mut map = lookup_cache::LookupMap::with_capacity(n);
+                        for (i, v) in b.data.iter().take(n).enumerate() {
+                            map.insert_next(lookup_cache::LookupKey::from_fvalue(v), i as u32);
+                        }
+                        let arc = std::sync::Arc::new(map);
+                        b.hash = Some(arc.clone());
+                        arc
+                    };
+                    let lk = lookup_cache::LookupKey::from_fvalue(key);
+                    return Ok(if search_mode == -1 {
+                        ix.get_last(&lk)
+                    } else {
+                        ix.get_first(&lk)
+                    });
+                }
+                let pos = if search_mode.abs() == 2 {
+                    if b.approx_pos.is_none() {
+                        b.approx_pos = Some(functions::LookupKind::AnyNonError.positions(&b.data, n, 1));
+                    }
+                    b.approx_pos.as_ref().and_then(|p| p.as_deref())
+                } else {
+                    None
+                };
+                functions::xlookup_search(&b.data, n, 1, pos, key, match_mode, search_mode)
+            }
+        }
+    }
+
+    fn eval_xmatch(&mut self, nodes: &[Node], si: usize) -> FValue {
+        if !(2..=4).contains(&nodes.len()) {
+            return FValue::Error(ErrKind::Value);
+        }
+        let (match_mode, search_mode) = match self.parse_xlookup_modes(nodes.get(2), nodes.get(3), si) {
+            Ok(v) => v,
+            Err(e) => return FValue::Error(e),
+        };
+        let key_val = self.eval_node(&nodes[0], si);
+        let key_arr = match &key_val {
+            FValue::Array(a) if a.rows > 1 || a.cols > 1 => Some(a.clone()),
+            _ => None,
+        };
+        let scalar_key = if key_arr.is_none() {
+            let k = key_val.scalar();
+            if let FValue::Error(e) = k {
+                return FValue::Error(e);
+            }
+            Some(k)
+        } else {
+            None
+        };
+        let has_empty_key = match &key_arr {
+            Some(a) => a.data.iter().any(|v| matches!(v, FValue::Empty)),
+            None => matches!(scalar_key, Some(FValue::Empty)),
+        };
+        let mut src = match self.prepare_xlookup_source(&nodes[1], si, has_empty_key, match_mode, search_mode) {
+            Ok(s) => s,
+            Err(e) => return FValue::Error(e),
+        };
+
+        if let Some(arr) = key_arr {
+            let Ok(total) = checked_array_len(arr.rows, arr.cols, MAX_ARRAY_CELLS) else {
+                return FValue::Error(ErrKind::Num);
+            };
+            let mut out = Vec::with_capacity(total);
+            for k in arr.data.iter().take(total) {
+                if let FValue::Error(e) = k {
+                    out.push(FValue::Error(*e));
+                    continue;
+                }
+                match self.xlookup_find_one(&mut src, k, match_mode, search_mode, true) {
+                    Ok(Some(i)) => out.push(FValue::number((i + 1) as f64)),
+                    Ok(None) => out.push(FValue::Error(ErrKind::Na)),
+                    Err(e) => out.push(FValue::Error(e)),
+                }
+            }
+            return FValue::Array(std::sync::Arc::new(value::Array::new(arr.rows, arr.cols, out)));
+        }
+
+        let key = scalar_key.unwrap();
+        match self.xlookup_find_one(&mut src, &key, match_mode, search_mode, false) {
+            Ok(Some(i)) => FValue::number((i + 1) as f64),
+            Ok(None) => FValue::Error(ErrKind::Na),
+            Err(e) => FValue::Error(e),
+        }
+    }
+
+    fn eval_xlookup(&mut self, nodes: &[Node], si: usize) -> FValue {
+        if !(3..=6).contains(&nodes.len()) {
+            return FValue::Error(ErrKind::Value);
+        }
+        let (match_mode, search_mode) = match self.parse_xlookup_modes(nodes.get(4), nodes.get(5), si) {
+            Ok(v) => v,
+            Err(e) => return FValue::Error(e),
+        };
+        let key_val = self.eval_node(&nodes[0], si);
+        let key_arr = match &key_val {
+            FValue::Array(a) if a.rows > 1 || a.cols > 1 => Some(a.clone()),
+            _ => None,
+        };
+        let scalar_key = if key_arr.is_none() {
+            let k = key_val.scalar();
+            if let FValue::Error(e) = k {
+                return FValue::Error(e);
+            }
+            Some(k)
+        } else {
+            None
+        };
+        let has_empty_key = match &key_arr {
+            Some(a) => a.data.iter().any(|v| matches!(v, FValue::Empty)),
+            None => matches!(scalar_key, Some(FValue::Empty)),
+        };
+
+        let mut src = match self.prepare_xlookup_source(&nodes[1], si, has_empty_key, match_mode, search_mode) {
+            Ok(s) => s,
+            Err(e) => return FValue::Error(e),
+        };
+        let (l_rows, l_cols) = src.dims();
+        let vertical = src.vertical();
+        let lookup_full_col = (l_rows == 1_048_576 && l_cols == 1)
+            || (l_cols == 1
+                && matches!(src, XLookupSource::Block(_))
+                && self.node_has_full_axis(&nodes[1], true));
+        let lookup_full_row = (l_rows == 1 && l_cols == 16_384)
+            || (l_rows == 1
+                && matches!(src, XLookupSource::Block(_))
+                && self.node_has_full_axis(&nodes[1], false));
+
+        let check_ret_dims = |ret_rows: usize, ret_cols: usize| -> Result<bool, ErrKind> {
+            let dims_ok = if l_rows == 1 && l_cols == 1 {
+                ret_rows == 1 || ret_cols == 1
+            } else if vertical {
+                ret_rows == l_rows
+            } else {
+                ret_cols == l_cols
+            };
+            if !dims_ok {
+                return Err(ErrKind::Value);
+            }
+            Ok(if l_rows == 1 && l_cols == 1 {
+                ret_rows == 1
+            } else {
+                vertical
+            })
+        };
+
+        let ret_resolved = self.resolve_range_node(&nodes[2], si);
+        let mut ret_dyn: Option<Arg> = None;
+        let mut ret_dyn_full_axis = false;
+        let vertical_ret = if let Some(ref ret_r) = ret_resolved {
+            let (rr1, rc1, rr2, rc2) = (ret_r.r1(), ret_r.c1(), ret_r.r2(), ret_r.c2());
+            if rr1 < 0 || rc1 < 0 || rr2 < rr1 || rc2 < rc1 {
+                return FValue::Error(ErrKind::Ref);
+            }
+            let ret_rows = (rr2 - rr1 + 1) as usize;
+            let ret_cols = (rc2 - rc1 + 1) as usize;
+            if lookup_full_col && rr1 == 0 && rr2 == 1_048_575 {
+                true
+            } else if lookup_full_row && rc1 == 0 && rc2 == 16_383 {
+                false
+            } else {
+                match check_ret_dims(ret_rows, ret_cols) {
+                    Ok(v) => v,
                     Err(e) => return FValue::Error(e),
                 }
             }
+        } else {
+            let blk = self.operand_block(&nodes[2], si);
+            if let Arg::Val(FValue::Error(e)) = blk {
+                return FValue::Error(e);
+            }
+            let (ret_rows, ret_cols) = functions::range_dims(&blk);
+            let v = if lookup_full_col && self.node_has_full_axis(&nodes[2], true) {
+                ret_dyn_full_axis = true;
+                true
+            } else if lookup_full_row && self.node_has_full_axis(&nodes[2], false) {
+                ret_dyn_full_axis = true;
+                false
+            } else {
+                match check_ret_dims(ret_rows, ret_cols) {
+                    Ok(v) => v,
+                    Err(e) => return FValue::Error(e),
+                }
+            };
+            ret_dyn = Some(blk);
+            v
         };
 
+        if let Some(arr) = key_arr {
+            let Ok(total) = checked_array_len(arr.rows, arr.cols, MAX_ARRAY_CELLS) else {
+                return FValue::Error(ErrKind::Num);
+            };
+            let ret_sheet_idx = if let Some(ref ret_r) = ret_resolved {
+                if ret_r.is_ext() {
+                    None
+                } else {
+                    match self.sheet_index(ret_r.sheet.as_deref(), si) {
+                        Ok(s) => Some(s),
+                        Err(e) => return FValue::Error(e),
+                    }
+                }
+            } else {
+                None
+            };
+            let mut cached_miss: Option<FValue> = None;
+            let mut out = Vec::with_capacity(total);
+            for k in arr.data.iter().take(total) {
+                if let FValue::Error(e) = k {
+                    out.push(FValue::Error(*e));
+                    continue;
+                }
+                let hit = match self.xlookup_find_one(&mut src, k, match_mode, search_mode, true) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        out.push(FValue::Error(e));
+                        continue;
+                    }
+                };
+                match hit {
+                    Some(i) => {
+                        let cell_v = if let Some(ref ret_r) = ret_resolved {
+                            let (rr1, rc1, rr2, rc2) = (ret_r.r1(), ret_r.c1(), ret_r.r2(), ret_r.c2());
+                            let (tr, tc) = if vertical_ret {
+                                (rr1 + i as i64, rc1)
+                            } else {
+                                (rr1, rc1 + i as i64)
+                            };
+                            if tr > rr2 || tc > rc2 {
+                                FValue::Error(ErrKind::Ref)
+                            } else if ret_r.is_ext() {
+                                self.link_cell_at(ret_r.book.as_deref(), ret_r.sheet.as_deref(), tr, tc)
+                            } else {
+                                self.cell_value(ret_sheet_idx.unwrap(), tr as u32, tc as u32).scalar()
+                            }
+                        } else {
+                            let ret = ret_dyn.as_ref().unwrap();
+                            let (r_rows, r_cols) = functions::range_dims(ret);
+                            if vertical_ret {
+                                if ret_dyn_full_axis && i >= r_rows {
+                                    FValue::Empty
+                                } else {
+                                    functions::range_get(ret, i, 0)
+                                }
+                            } else if ret_dyn_full_axis && i >= r_cols {
+                                FValue::Empty
+                            } else {
+                                functions::range_get(ret, 0, i)
+                            }
+                        };
+                        out.push(cell_v);
+                    }
+                    None => {
+                        let miss = cached_miss.get_or_insert_with(|| match nodes.get(3) {
+                            Some(n) if !matches!(n, Node::Empty) => {
+                                let v = self.eval_node(n, si);
+                                match &v {
+                                    FValue::Array(a) if a.rows > 1 || a.cols > 1 => {
+                                        FValue::Error(ErrKind::Value)
+                                    }
+                                    _ => v.scalar(),
+                                }
+                            }
+                            _ => FValue::Error(ErrKind::Na),
+                        });
+                        out.push(miss.clone());
+                    }
+                }
+            }
+            return FValue::Array(std::sync::Arc::new(value::Array::new(arr.rows, arr.cols, out)));
+        }
+
+        let key = scalar_key.unwrap();
+        let hit = match self.xlookup_find_one(&mut src, &key, match_mode, search_mode, false) {
+            Ok(h) => h,
+            Err(e) => return FValue::Error(e),
+        };
         let Some(i) = hit else {
             return match nodes.get(3) {
                 Some(n) if !matches!(n, Node::Empty) => self.eval_node(n, si),
@@ -5155,19 +5722,8 @@ impl<'a> Calc<'a> {
         };
 
         if let Some(ret_r) = ret_resolved {
-            let rr1 = ret_r.r1();
-            let rc1 = ret_r.c1();
-            let rr2 = ret_r.r2();
-            let rc2 = ret_r.c2();
-            if rr1 < 0 || rc1 < 0 || rr2 < rr1 || rc2 < rc1 {
-                return FValue::Error(ErrKind::Ref);
-            }
+            let (rr1, rc1, rr2, rc2) = (ret_r.r1(), ret_r.c1(), ret_r.r2(), ret_r.c2());
             let ret_ext = ret_r.is_ext();
-            let vertical_ret = if raw_rows == 1 && raw_cols == 1 {
-                rr1 == rr2
-            } else {
-                vertical
-            };
             if vertical_ret {
                 let tr = rr1 + i as i64;
                 if tr > rr2 {
@@ -5243,21 +5799,139 @@ impl<'a> Calc<'a> {
             }
         }
 
-        // Dynamic/calculated return_array expression
-        let ret = self.operand_block(&nodes[2], si);
+        let ret = ret_dyn.unwrap();
         let (rows, cols) = functions::range_dims(&ret);
-        if vertical {
-            if cols <= 1 {
+        if vertical_ret {
+            if ret_dyn_full_axis && i >= rows {
+                if cols <= 1 {
+                    FValue::Empty
+                } else {
+                    FValue::Array(std::sync::Arc::new(value::Array::new(
+                        1,
+                        cols,
+                        vec![FValue::Empty; cols],
+                    )))
+                }
+            } else if cols <= 1 {
                 functions::range_get(&ret, i, 0)
             } else {
                 let row_data = (0..cols).map(|c| functions::range_get(&ret, i, c)).collect();
                 FValue::Array(std::sync::Arc::new(value::Array::new(1, cols, row_data)))
+            }
+        } else if ret_dyn_full_axis && i >= cols {
+            if rows <= 1 {
+                FValue::Empty
+            } else {
+                FValue::Array(std::sync::Arc::new(value::Array::new(
+                    rows,
+                    1,
+                    vec![FValue::Empty; rows],
+                )))
             }
         } else if rows <= 1 {
             functions::range_get(&ret, 0, i)
         } else {
             let col_data = (0..rows).map(|r| functions::range_get(&ret, r, i)).collect();
             FValue::Array(std::sync::Arc::new(value::Array::new(rows, 1, col_data)))
+        }
+    }
+
+    fn node_has_full_axis(&self, node: &Node, check_col: bool) -> bool {
+        match node {
+            Node::Range(a, b) if a.sheet2.is_none() && b.sheet2.is_none() => {
+                let (ar, ac) = (self.r_row(a), self.r_col(a));
+                let (br, bc) = (self.r_row(b), self.r_col(b));
+                if check_col {
+                    ar.min(br) == 0 && ar.max(br) == 1_048_575
+                } else {
+                    ac.min(bc) == 0 && ac.max(bc) == 16_383
+                }
+            }
+            Node::Unary(_, inner) | Node::Percent(inner) | Node::Implicit(inner) => {
+                self.node_has_full_axis(inner, check_col)
+            }
+            Node::Binary(_, l, r) => {
+                self.node_has_full_axis(l, check_col) || self.node_has_full_axis(r, check_col)
+            }
+            Node::Func(_, args) => args.iter().any(|a| self.node_has_full_axis(a, check_col)),
+            _ => false,
+        }
+    }
+
+    fn resolve_xlookup_rect(
+        &mut self,
+        fargs: &[Node],
+        si: usize,
+    ) -> Result<(usize, i64, i64, i64, i64), ErrKind> {
+        if !(3..=6).contains(&fargs.len()) {
+            return Err(ErrKind::Value);
+        }
+        let (match_mode, search_mode) =
+            self.parse_xlookup_modes(fargs.get(4), fargs.get(5), si)?;
+        let key_val = self.eval_node(&fargs[0], si);
+        if matches!(&key_val, FValue::Array(a) if a.rows > 1 || a.cols > 1) {
+            return Err(ErrKind::Ref);
+        }
+        let key = key_val.scalar();
+        if let FValue::Error(e) = key {
+            return Err(e);
+        }
+        let has_empty_key = matches!(key, FValue::Empty);
+        let mut src =
+            self.prepare_xlookup_source(&fargs[1], si, has_empty_key, match_mode, search_mode)?;
+        let (l_rows, l_cols) = src.dims();
+        let vertical = src.vertical();
+        let lookup_full_col = (l_rows == 1_048_576 && l_cols == 1)
+            || (l_cols == 1
+                && matches!(src, XLookupSource::Block(_))
+                && self.node_has_full_axis(&fargs[1], true));
+        let lookup_full_row = (l_rows == 1 && l_cols == 16_384)
+            || (l_rows == 1
+                && matches!(src, XLookupSource::Block(_))
+                && self.node_has_full_axis(&fargs[1], false));
+        let hit = self.xlookup_find_one(&mut src, &key, match_mode, search_mode, false)?;
+        let Some(i) = hit else {
+            return match fargs.get(3) {
+                Some(n) if !matches!(n, Node::Empty) => self.resolve_node_rect(n, si),
+                _ => Err(ErrKind::Na),
+            };
+        };
+        let (ridx, rr1, rc1, rr2, rc2) = self.resolve_node_rect(&fargs[2], si)?;
+        let ret_rows = (rr2 - rr1 + 1).max(0) as usize;
+        let ret_cols = (rc2 - rc1 + 1).max(0) as usize;
+        let vertical_ret = if lookup_full_col && rr1 == 0 && rr2 == 1_048_575 {
+            true
+        } else if lookup_full_row && rc1 == 0 && rc2 == 16_383 {
+            false
+        } else {
+            let dims_ok = if l_rows == 1 && l_cols == 1 {
+                ret_rows == 1 || ret_cols == 1
+            } else if vertical {
+                ret_rows == l_rows
+            } else {
+                ret_cols == l_cols
+            };
+            if !dims_ok {
+                return Err(ErrKind::Value);
+            }
+            if l_rows == 1 && l_cols == 1 {
+                ret_rows == 1
+            } else {
+                vertical
+            }
+        };
+        if vertical_ret {
+            let tr = rr1 + i as i64;
+            if tr > rr2 {
+                return Err(ErrKind::Ref);
+            }
+            Ok((ridx, tr, rc1, tr, rc2))
+        } else {
+            let tc = rc1 + i as i64;
+            if tc > rc2 {
+                return Err(ErrKind::Ref);
+            }
+            Ok((ridx, rr1, tc, rr2, tc))
         }
     }
 
@@ -7038,8 +7712,19 @@ impl<'a> Calc<'a> {
         stride: usize,
         key: &FValue,
     ) -> Option<std::sync::Arc<Vec<usize>>> {
-        const MAX_POSITIONS: usize = 1_048_576;
         let kind = functions::LookupKind::of(key)?;
+        self.get_or_build_approx_positions_kind(range, data, n, stride, kind)
+    }
+
+    fn get_or_build_approx_positions_kind(
+        &mut self,
+        range: RangeKey,
+        data: &[FValue],
+        n: usize,
+        stride: usize,
+        kind: functions::LookupKind,
+    ) -> Option<std::sync::Arc<Vec<usize>>> {
+        const MAX_POSITIONS: usize = 1_048_576;
         let index = (range, stride, kind);
         if let Some(pos) = self.approx_positions.get(&index) {
             return pos.clone();
@@ -7889,6 +8574,7 @@ impl<'a> Calc<'a> {
                     let chosen = fargs.get(k).ok_or(ErrKind::Value)?;
                     self.resolve_node_rect(chosen, si)
                 }
+                FuncId::XLookup => self.resolve_xlookup_rect(fargs, si),
                 _ => Err(ErrKind::Ref),
             },
             _ => Err(ErrKind::Ref),

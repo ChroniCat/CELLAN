@@ -9665,6 +9665,175 @@ fn ui115_header_click_inserts_whole_column_and_row_reference() {
     click_grid(&mut app, &ctx, row_3);
     assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(3:3", "行号 = 整行引用");
     assert_eq!(app.pick_rect, Some((2, 0, 2, 16_383)));
+    assert_eq!(app.sel, (0, 2), "点表头取引用绝不能劫持当前编辑格 sel");
+}
+
+#[test]
+fn xlookup_header_click_and_drag_keep_origin_cell_and_replace_cleanly() {
+    let _env = crate::test_env::TestEnv::new("xlookup-header-pick");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheets[0].set(0, 0, text("名称"));
+    app.wb.sheets[0].set(0, 1, text("金额"));
+    app.wb.sheets[0].set(1, 0, text("苹果"));
+    app.wb.sheets[0].set(1, 1, number(88.0));
+    app.wb.sheets[0].set(1, 3, text("苹果"));
+    // 用户在 E2 (1, 4) 输入 =XLOOKUP(D2,
+    app.sel = (1, 4);
+    app.sel_end = (1, 4);
+    app.begin_edit(Some("=XLOOKUP(D2,".into()));
+
+    let col_a = egui::pos2(HEAD_W + app.wb.sheets[0].cols.pos(0) + 12.0, HEAD_H / 2.0);
+    let col_b = egui::pos2(HEAD_W + app.wb.sheets[0].cols.pos(1) + 12.0, HEAD_H / 2.0);
+    let col_c = egui::pos2(HEAD_W + app.wb.sheets[0].cols.pos(2) + 12.0, HEAD_H / 2.0);
+    let col_d = egui::pos2(HEAD_W + app.wb.sheets[0].cols.pos(3) + 12.0, HEAD_H / 2.0);
+
+    // 1) 点列标 A -> 插入 A:A，且 sel / sel_end 仍锁定在 E2
+    click_grid(&mut app, &ctx, col_a);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=XLOOKUP(D2,A:A");
+    assert_eq!(app.sel, (1, 4), "点列标不能把 sel 改成 A1");
+    assert_eq!(app.sel_end, (1, 4), "点列标不能把 sel_end 改成整列");
+
+    // 2) 未输入逗号继续点列标 B -> 整段替换 A:A 为 B:B，不能拼出 A:AB:B
+    click_grid(&mut app, &ctx, col_b);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=XLOOKUP(D2,B:B");
+    assert_eq!(app.sel, (1, 4));
+
+    // 3) 改回点列标 A，输入 `,`，再拖动列标 B 到 C，再用 Shift+点列标 D 扩到 B:D
+    click_grid(&mut app, &ctx, col_a);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=XLOOKUP(D2,A:A");
+    {
+        let ed = app.editing.as_mut().unwrap();
+        ed.buf.push(',');
+        ed.caret = ed.buf.chars().count();
+        app.pick_span = None;
+        app.pick_anchor = None;
+        app.pick_header_axis = None;
+        app.pick_rect = None;
+    }
+    drag_grid(&mut app, &ctx, col_b, col_c);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=XLOOKUP(D2,A:A,B:C");
+    assert_eq!(app.sel, (1, 4));
+    assert_eq!(app.sel_end, (1, 4));
+
+    click_grid_mods(&mut app, &ctx, col_d, egui::Modifiers::SHIFT);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=XLOOKUP(D2,A:A,B:D");
+    assert_eq!(app.sel, (1, 4));
+
+    // 改点单列 B 并收尾提交，确认写回 E2 且 A1/B1 表头完全未受损
+    click_grid(&mut app, &ctx, col_b);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=XLOOKUP(D2,A:A,B:B");
+    app.editing.as_mut().unwrap().buf.push(')');
+    assert!(app.commit_edit(None));
+    assert_eq!(app.wb.sheets[0].value(0, 0), Value::Text("名称".into()), "A1 表头不能被覆写");
+    assert_eq!(app.wb.sheets[0].value(0, 1), Value::Text("金额".into()), "B1 表头不能被覆写");
+    assert_eq!(app.wb.sheets[0].formula_of(1, 4), Some("=XLOOKUP(D2,A:A,B:B)"));
+    assert_eq!(app.wb.sheets[0].value(1, 4), Value::Number(88.0));
+}
+
+#[test]
+fn xlookup_cross_sheet_clicking_target_a1_and_headers_picks_without_committing() {
+    let _env = crate::test_env::TestEnv::new("xlookup-cross-sheet-pick");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheets.push(sheetcore::Sheet::new("Sheet 2"));
+    app.wb.sheets[1].set(0, 0, text("K1"));
+    app.wb.sheets[1].set(0, 1, number(666.0));
+    app.wb.sheets[0].set(1, 0, text("K1"));
+
+    // 在 Sheet1!C2 开始输入 =XLOOKUP(A2,
+    app.sheet_idx = 0;
+    app.sel = (1, 2);
+    app.sel_end = (1, 2);
+    app.begin_edit(Some("=XLOOKUP(A2,".into()));
+
+    // 切到带空格名字的目标表 "Sheet 2"（该表默认光标在 A1）
+    assert!(app.switch_sheet_for_ref(1));
+    assert_eq!(app.sheet_idx, 1);
+    assert_eq!(app.sel, (0, 0));
+    assert_eq!(
+        app.editing.as_ref().unwrap().spot,
+        EditSpot::FormulaBar,
+        "切表取引用时应切到顶部编辑栏，不能在目标表 A1 上浮出格内编辑框"
+    );
+
+    // 直接点目标表的 A1（不能被 on_editor / on_border 吞掉，也不能提前提交！）
+    let a1 = egui::pos2(
+        HEAD_W + app.wb.sheets[1].cols.pos(0) + 12.0,
+        HEAD_H + app.wb.sheets[1].rows.pos(0) + 8.0,
+    );
+    click_grid(&mut app, &ctx, a1);
+    assert!(app.editing.is_some(), "点目标表 A1 不能提前提交公式");
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=XLOOKUP(A2,'Sheet 2'!A1");
+
+    // 改点 B1，验证带空格表名整段替换无碎片
+    let b1 = egui::pos2(
+        HEAD_W + app.wb.sheets[1].cols.pos(1) + 12.0,
+        HEAD_H + app.wb.sheets[1].rows.pos(0) + 8.0,
+    );
+    click_grid(&mut app, &ctx, b1);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=XLOOKUP(A2,'Sheet 2'!B1");
+
+    // 拖动目标表列标 A 到 B -> 'Sheet 2'!A:B
+    let col_a = egui::pos2(HEAD_W + app.wb.sheets[1].cols.pos(0) + 12.0, HEAD_H / 2.0);
+    let col_b = egui::pos2(HEAD_W + app.wb.sheets[1].cols.pos(1) + 12.0, HEAD_H / 2.0);
+    drag_grid(&mut app, &ctx, col_a, col_b);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=XLOOKUP(A2,'Sheet 2'!A:B");
+
+    // 点回列标 A，输入 `,`，再点列标 B，收尾并提交回 Sheet1!C2
+    click_grid(&mut app, &ctx, col_a);
+    {
+        let ed = app.editing.as_mut().unwrap();
+        ed.buf.push(',');
+        ed.caret = ed.buf.chars().count();
+        app.pick_span = None;
+        app.pick_anchor = None;
+        app.pick_header_axis = None;
+        app.pick_rect = None;
+    }
+    click_grid(&mut app, &ctx, col_b);
+    app.editing.as_mut().unwrap().buf.push(')');
+    assert!(app.commit_edit(None));
+    assert_eq!(app.sheet_idx, 0);
+    assert_eq!(app.sel, (1, 2));
+    assert_eq!(
+        app.wb.sheets[0].formula_of(1, 2),
+        Some("=XLOOKUP(A2,'Sheet 2'!A:A,'Sheet 2'!B:B)")
+    );
+    assert_eq!(app.wb.sheets[0].value(1, 2), Value::Number(666.0));
+    assert_eq!(app.wb.sheets[1].value(0, 0), Value::Text("K1".into()));
+}
+
+#[test]
+fn xlookup_cell_pick_preserves_sel_end_and_editor_focus() {
+    let _env = crate::test_env::TestEnv::new("xlookup-focus-sel");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.sel = (1, 4);
+    app.sel_end = (1, 4);
+    app.begin_edit(Some("=XLOOKUP(".into()));
+    let a1 = egui::pos2(
+        HEAD_W + app.wb.sheets[0].cols.pos(0) + 12.0,
+        HEAD_H + app.wb.sheets[0].rows.pos(0) + 8.0,
+    );
+    let c4 = egui::pos2(
+        HEAD_W + app.wb.sheets[0].cols.pos(2) + 12.0,
+        HEAD_H + app.wb.sheets[0].rows.pos(3) + 8.0,
+    );
+    // 先点击 A1，确认编辑器焦点未被释放
+    click_grid(&mut app, &ctx, a1);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=XLOOKUP(A1");
+    assert_eq!(app.sel, (1, 4));
+    assert_eq!(app.sel_end, (1, 4));
+    assert!(
+        ctx.memory(|m| m.has_focus(egui::Id::new("grid_edit"))),
+        "点选引用松开后编辑框不能丢焦点"
+    );
+    // 再拖拽 A1:C4，确认 sel_end 不会被 body_drag 拉伸成 C4
+    drag_grid(&mut app, &ctx, a1, c4);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=XLOOKUP(A1:C4");
+    assert_eq!(app.sel, (1, 4));
+    assert_eq!(app.sel_end, (1, 4), "拖选引用不能篡改原选区终点 sel_end");
 }
 
 #[test]

@@ -35,8 +35,8 @@ use formula_edit::{
 };
 use formula_edit::references::{
     cycle_formula_ref_at, formula_layout_job, insert_reference, parse_local_ref_token,
-    pick_range_label, range_label, ref_byte_spans, ref_color, ref_spans, replace_char_span,
-    sheet_ref_name, whole_col_label, whole_row_label, wiz_range_label,
+    pick_header_label, pick_range_label, range_label, ref_byte_spans, ref_color, ref_spans,
+    replace_char_span, sheet_ref_name, whole_col_label, whole_row_label, wiz_range_label,
 };
 #[cfg(test)]
 use formula_edit::{formula_help, references::cycle_formula_ref};
@@ -1589,6 +1589,8 @@ struct SheetApp {
     pick_rect: Option<(u32, u32, u32, u32)>,
     /// UI-11.5：拖动拾取引用时的锚点，以及已插入那串文本在缓冲里的字符区间
     pick_anchor: Option<(u32, u32)>,
+    /// UI-11.5：点选/拖动列标或行号建立整列/整行引用时的锚点 `(是否列, 索引)`
+    pick_header_axis: Option<(bool, u32)>,
     pick_span: Option<(usize, usize)>,
     /// UI-11：向导里点「拾取」后，下一帧起在表格里松手就把区域填进该参数
     wiz_pick: Option<usize>,
@@ -2815,6 +2817,7 @@ impl SheetApp {
             grid_press: None,
             pick_rect: None,
             pick_anchor: None,
+            pick_header_axis: None,
             pick_span: None,
             wiz_pick: None,
             wiz_pick_time: 0.0,
@@ -13429,7 +13432,19 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         // 跨表后原锚点在别的表上，引用区间不能横跨两张表：
         // 清掉锚点，让这张表上的第一次点选/拖动重新立锚（Excel 同样把新表当起点）
         self.pick_anchor = None;
+        self.pick_header_axis = None;
+        self.pick_span = None;
         self.pick_rect = None;
+        // 切离源表时将焦点平滑切到顶部编辑栏（Excel 同款），防止格内编辑框悬浮遮挡目标表 A1 等格子
+        if self.show_formula_bar && self.edit_sheet.is_some_and(|es| es != self.sheet_idx) {
+            if let Some(ed) = self.editing.as_mut() {
+                if ed.spot == EditSpot::Grid {
+                    ed.spot = EditSpot::FormulaBar;
+                    ed.focus_requested = true;
+                    ed.caret_override = Some(ed.caret);
+                }
+            }
+        }
         self.status = format!("点选引用（回车写回 {back}）");
         true
     }
@@ -13463,6 +13478,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             span = Some((caret - label.chars().count(), caret));
         }
         self.pick_anchor = Some((r, c));
+        self.pick_header_axis = None;
         self.pick_span = span;
         self.pick_rect = Some((r, c, r, c));
         self.status = format!("已插入引用 {label}");
@@ -13474,6 +13490,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         let base_anchor = self.pick_anchor.unwrap_or(self.sel);
         let cur_end = self
             .pick_rect
+            .filter(|_| self.pick_anchor.is_some())
             .map(|(r1, c1, r2, c2)| {
                 let er = if base_anchor.0 == r1 { r2 } else { r1 };
                 let ec = if base_anchor.1 == c1 { c2 } else { c1 };
@@ -13544,6 +13561,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             ed.focus_requested = true;
         }
         self.pick_anchor = Some(anchor);
+        self.pick_header_axis = None;
         self.pick_rect = Some(rect);
     }
 
@@ -33832,6 +33850,7 @@ impl eframe::App for SheetApp {
                     if clear_pick {
                         self.pick_span = None;
                         self.pick_anchor = None;
+                        self.pick_header_axis = None;
                         self.pick_rect = None;
                     }
                     if self.editing.as_ref().is_some_and(|ed| ed.spot == EditSpot::FormulaBar) {
