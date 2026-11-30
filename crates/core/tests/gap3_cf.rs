@@ -271,7 +271,7 @@ fn cf_theme_and_indexed_dxf_parsing_and_cross_sheet_save_roundtrip() {
     match &loaded.sheet(1).cf.blocks[0].rules[1].kind {
         CfKind::Bar { min, show_value, .. } => {
             assert_eq!(min.kind, CfvoKind::Formula);
-            assert_eq!(min.formula, "=$B$1");
+            assert_eq!(min.formula, "$B$1");
             assert!(!*show_value);
         }
         other => panic!("expected Bar, got {other:?}"),

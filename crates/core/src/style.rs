@@ -574,13 +574,37 @@ pub fn format_cell_value_display(
     format_value_in(sys, v, fmt)
 }
 
+/// Format a value for the Excel `TEXT(value, format_text)` worksheet function.
+///
+/// Contract (distinct from cell-display `format_value_in`):
+/// - Empty `fmt` (`""`) yields `Ok("")` for numbers, blanks, and text (never `General`).
+/// - Built-in short-date patterns (e.g. `mm-dd-yy`) are kept literal without OS locale rewriting.
+/// - `Value::Empty` formats as `0.0`; `Value::Bool` ignores `fmt` and yields `"TRUE"` / `"FALSE"`.
+/// - Numeric `Value::Text` (including Excel-formatted numbers like `"1,234.56"`, `"12.5%"`,
+///   `"(123.45)"`, `"$1,234.56"`) is coerced to `f64`. Numbers formatted against a `@`-only
+///   text section render as `General` rather than substituting into `@`.
+/// - Negative date serials in the 1900 date system (or unrenderable date serials) return `Err(())`
+///   so `TEXT()` returns `#VALUE!` instead of cell-display `"###"`.
+pub fn format_for_text_fn(
+    val: &crate::model::Value,
+    fmt: &str,
+    date1904: bool,
+) -> Result<String, ()> {
+    let sys = if date1904 {
+        crate::model::DateSystem::D1904
+    } else {
+        crate::model::DateSystem::D1900
+    };
+    crate::formula::with_date_system(sys, || format_value_core(val, fmt, false, true))
+}
+
 /// 按字面格式串格式化（供 `TEXT()` 使用，不把 `mm-dd-yy` 改写成本机区域短日期）。
 pub fn format_value_literal_in(
     sys: crate::model::DateSystem,
     v: &crate::model::Value,
     fmt: &str,
 ) -> String {
-    crate::formula::with_date_system(sys, || format_value_core(v, fmt, false))
+    format_for_text_fn(v, fmt, sys.is_1904()).unwrap_or_else(|()| "###".to_string())
 }
 
 /// Fast stack-allocated ASCII integer formatter into `[u8; 24]`.
@@ -802,9 +826,14 @@ struct FormatSection {
 }
 
 enum SectionKind {
+    Hidden,
     General,
     Date(DateSection),
-    DbNum(crate::dbnum::DbNumKind),
+    DbNum {
+        kind: crate::dbnum::DbNumKind,
+        prefix: String,
+        suffix: String,
+    },
     Scientific {
         prefix: String,
         suffix: String,
@@ -822,9 +851,10 @@ enum SectionKind {
 impl FormatSection {
     fn renders_number(&self) -> bool {
         match &self.kind {
+            SectionKind::Hidden => false,
             SectionKind::General
             | SectionKind::Date(_)
-            | SectionKind::DbNum(_)
+            | SectionKind::DbNum { .. }
             | SectionKind::Scientific { .. }
             | SectionKind::Mask(_)
             | SectionKind::Number(_) => true,
@@ -842,12 +872,28 @@ impl FormatSection {
         let dbnum = crate::dbnum::detect_dbnum(trimmed);
         let cleaned_for_neg = strip_brackets(trimmed);
         let has_neg_marker = cleaned_for_neg.contains('-') || cleaned_for_neg.contains('(');
-        let kind = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("general") {
-            SectionKind::General
+        let kind = if raw.is_empty() {
+            SectionKind::Hidden
         } else if is_date_format(trimmed) {
             SectionKind::Date(DateSection::compile(trimmed))
-        } else if let Some(kind) = dbnum {
-            SectionKind::DbNum(kind)
+        } else if let Some(kind) = dbnum
+            && matches!(kind, crate::dbnum::DbNumKind::Upper { rmb: true })
+        {
+            SectionKind::DbNum {
+                kind,
+                prefix: String::new(),
+                suffix: String::new(),
+            }
+        } else if let Some(kind) = dbnum
+            && let Some((prefix, suffix)) = dbnum_general_affixes(cleaned_for_neg.trim())
+        {
+            SectionKind::DbNum {
+                kind,
+                prefix,
+                suffix,
+            }
+        } else if cleaned_for_neg.trim().eq_ignore_ascii_case("general") {
+            SectionKind::General
         } else {
             let sec = cleaned_for_neg.trim();
             let pct = count_unquoted(sec, '%') as i32;
@@ -934,6 +980,69 @@ impl FormatSection {
     }
 }
 
+/// If a `[DBNumN]` section (after bracket stripping) uses General / `G/通用格式` (or is bare `[DBNumN]`)
+/// with optional literal prefix/suffix and no numeric placeholders (`0`/`#`/`?`/`%`/`‰`),
+/// returns `Some((prefix, suffix))` so it renders with Chinese place-value General numerals.
+/// Otherwise returns `None` so explicit numeric patterns (`0.00`, `0元`, `000000`, `#,##0.00`, ...)
+/// compile normally and apply Excel's digit-by-digit `[DBNumN]` mapping.
+fn dbnum_general_affixes(sec: &str) -> Option<(String, String)> {
+    if sec.is_empty() {
+        return Some((String::new(), String::new()));
+    }
+    if sec.eq_ignore_ascii_case("general") || sec.eq_ignore_ascii_case("g/通用格式") {
+        return Some((String::new(), String::new()));
+    }
+    let mut it = sec.char_indices().peekable();
+    let mut found: Option<(usize, usize)> = None;
+    while let Some((idx, c)) = it.next() {
+        match c {
+            '"' => {
+                for (_, c2) in it.by_ref() {
+                    if c2 == '"' {
+                        break;
+                    }
+                }
+            }
+            '\\' | '_' | '*' => {
+                let _ = it.next();
+            }
+            '0' | '#' | '?' | '%' | '‰' => return None,
+            _ if found.is_none() => {
+                let rem = &sec[idx..];
+                let kw_len = if rem
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.eq_ignore_ascii_case(&b'g'))
+                    && rem[1..].starts_with("/通用格式")
+                {
+                    Some(1 + "/通用格式".len())
+                } else if rem.len() >= 7
+                    && rem.as_bytes()[..7].eq_ignore_ascii_case(b"general")
+                    && !rem.as_bytes().get(7).is_some_and(u8::is_ascii_alphanumeric)
+                {
+                    Some(7)
+                } else {
+                    None
+                };
+                if let Some(len) = kw_len {
+                    found = Some((idx, idx + len));
+                    let end = idx + len;
+                    while let Some(&(next_i, _)) = it.peek() {
+                        if next_i < end {
+                            it.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let (start, end) = found?;
+    Some((render_literals(&sec[..start]), render_literals(&sec[end..])))
+}
+
 fn find_numeric_pattern_span(sec: &str) -> Option<(usize, usize)> {
     let mut it = sec.char_indices().peekable();
     let mut start = None;
@@ -948,6 +1057,10 @@ fn find_numeric_pattern_span(sec: &str) -> Option<(usize, usize)> {
             }
             '\\' | '_' | '*' => {
                 let _ = it.next();
+            }
+            '.' if matches!(it.peek(), Some(&(_, '0' | '#' | '?'))) => {
+                start = Some(idx);
+                break;
             }
             '0' | '#' | '?' => {
                 start = Some(idx);
@@ -1253,7 +1366,6 @@ struct NumberSection {
     min_int: usize,
     q_int: usize,
     thousands: bool,
-    zero_spaces: Option<usize>,
 }
 
 impl NumberSection {
@@ -1279,8 +1391,6 @@ impl NumberSection {
             .filter(|c| matches!(c, '0' | '?'))
             .count();
         let thousands = int_trimmed.contains(',');
-        let zero_spaces = (!pattern_trimmed.contains('0'))
-            .then(|| pattern_trimmed.chars().filter(|c| matches!(c, '0' | '#' | '?')).count());
         let percent = count_unquoted(sec, '%') as i32;
         let permille = count_unquoted(sec, '‰') as i32;
         let scale = 100f64.powi(percent) * 1000f64.powi(permille) / 1000f64.powi(scale_commas);
@@ -1293,24 +1403,25 @@ impl NumberSection {
             min_int,
             q_int,
             thousands,
-            zero_spaces,
         })
     }
 
     fn render(&self, val: f64) -> String {
         use std::fmt::Write;
-        let a = (val * self.scale).abs();
+        let raw_a = (val * self.scale).abs();
+        let a = if self.dec <= 15 {
+            let p = 10f64.powi(self.dec as i32);
+            let scaled = raw_a * p;
+            if scaled.is_finite() && scaled < 1e15 {
+                crate::formula::functions::round_sig15(scaled).round() / p
+            } else {
+                raw_a
+            }
+        } else {
+            raw_a
+        };
         let mut out = String::with_capacity(self.prefix.len() + self.suffix.len() + 24);
         out.push_str(&self.prefix);
-        if a == 0.0
-            && let Some(spaces) = self.zero_spaces
-        {
-            for _ in 0..spaces {
-                out.push(' ');
-            }
-            out.push_str(&self.suffix);
-            return out;
-        }
         let mut stack = StackFmt::<64>::new();
         let owned;
         let raw = if write!(stack, "{:.*}", self.dec, a).is_ok() {
@@ -1323,28 +1434,34 @@ impl NumberSection {
             Some((i, f)) => (i, Some(f)),
             None => (raw, None),
         };
-        // 整数部分：先补强制 '0'（min_int），再按需补 '?' 前导空格（q_int）
-        let zero_pad = self.min_int.saturating_sub(int_part.len());
-        let int_with_zeros_len = int_part.len() + zero_pad;
-        let space_pad = self.q_int.saturating_sub(int_with_zeros_len);
-        for _ in 0..space_pad {
-            out.push(' ');
-        }
-        if zero_pad > 0 {
-            let mut padded = String::with_capacity(int_with_zeros_len);
-            for _ in 0..zero_pad {
-                padded.push('0');
+        // 整数部分：若整数为 0 且无强制 '0' 槽（仅 '#'/'?' 或纯小数格式），隐藏 "0" 仅保留 '?' 空格
+        if int_part == "0" && self.min_int == 0 {
+            for _ in 0..self.q_int {
+                out.push(' ');
             }
-            padded.push_str(int_part);
-            if self.thousands {
-                push_grouped_ascii(&mut out, &padded);
-            } else {
-                out.push_str(&padded);
-            }
-        } else if self.thousands {
-            push_grouped_ascii(&mut out, int_part);
         } else {
-            out.push_str(int_part);
+            let zero_pad = self.min_int.saturating_sub(int_part.len());
+            let int_with_zeros_len = int_part.len() + zero_pad;
+            let space_pad = self.q_int.saturating_sub(int_with_zeros_len);
+            for _ in 0..space_pad {
+                out.push(' ');
+            }
+            if zero_pad > 0 {
+                let mut padded = String::with_capacity(int_with_zeros_len);
+                for _ in 0..zero_pad {
+                    padded.push('0');
+                }
+                padded.push_str(int_part);
+                if self.thousands {
+                    push_grouped_ascii(&mut out, &padded);
+                } else {
+                    out.push_str(&padded);
+                }
+            } else if self.thousands {
+                push_grouped_ascii(&mut out, int_part);
+            } else {
+                out.push_str(int_part);
+            }
         }
         // 小数部分：精确按每个槽位类型处理 '0'（保留） / '#'（尾零省略） / '?'（尾零转空格对齐）
         if let Some(f) = frac_part {
@@ -1559,17 +1676,211 @@ pub(crate) fn displayed_precision(n: f64, fmt: &str) -> f64 {
     if rounded.is_finite() { rounded } else { n }
 }
 
-pub fn format_value(v: &crate::model::Value, fmt: &str) -> String {
-    format_value_core(v, fmt, true)
+fn has_unquoted_at(sec: &str) -> bool {
+    let mut chars = sec.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                for c2 in chars.by_ref() {
+                    if c2 == '"' {
+                        break;
+                    }
+                }
+            }
+            '\\' | '_' | '*' => {
+                let _ = chars.next();
+            }
+            '[' => {
+                for c2 in chars.by_ref() {
+                    if c2 == ']' {
+                        break;
+                    }
+                }
+            }
+            '@' => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
-fn format_value_core(v: &crate::model::Value, fmt: &str, localize_short_date: bool) -> String {
+/// Strictly parses an Excel-formatted numeric string for `TEXT()` coercion:
+/// optional outer accounting parens `(...)`, optional sign `+`/`-`, optional single properly-placed
+/// currency symbol (`$`, `¥`, `￥`), strict 3-digit comma grouping (`1,234.56`), optional trailing `%`,
+/// or scientific notation (`1.5E3`). Rejects invalid comma grouping (`1,23,456`, `,123`, `1.23,45`),
+/// duplicate/embedded currency (`$$100`, `1$2`), signs inside parens (`(-123)`), and non-finite values.
+fn parse_excel_formatted_number_for_text(s: &str) -> Option<f64> {
+    let raw = s.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (neg_parens, inner) =
+        if raw.starts_with('(') && raw.ends_with(')') && raw.len() >= 2 {
+            (true, raw[1..raw.len() - 1].trim())
+        } else {
+            (false, raw)
+        };
+    if inner.is_empty() {
+        return None;
+    }
+    let (rest, is_pct) = if let Some(b) = inner.strip_suffix('%') {
+        (b.trim_end(), true)
+    } else {
+        (inner, false)
+    };
+    let mut rest = rest;
+    let mut sign: Option<i8> = None;
+    let mut has_currency = false;
+    for _ in 0..2 {
+        let Some(first) = rest.chars().next() else {
+            return None;
+        };
+        if sign.is_none() && (first == '+' || first == '-') {
+            if neg_parens {
+                return None;
+            }
+            sign = Some(if first == '-' { -1 } else { 1 });
+            rest = &rest[1..];
+        } else if !has_currency && matches!(first, '$' | '¥' | '￥') {
+            has_currency = true;
+            rest = rest[first.len_utf8()..].trim_start();
+        } else {
+            break;
+        }
+    }
+    if rest.is_empty() || (has_currency && is_pct) {
+        return None;
+    }
+    // Split optional scientific exponent (`e`/`E`).
+    let (mant, exp_opt) = match rest.find(['e', 'E']) {
+        Some(pos) => (&rest[..pos], Some(&rest[pos + 1..])),
+        None => (rest, None),
+    };
+    if let Some(exp) = exp_opt {
+        if mant.contains(',') {
+            return None;
+        }
+        let exp_digits = exp
+            .strip_prefix('+')
+            .or_else(|| exp.strip_prefix('-'))
+            .unwrap_or(exp);
+        if exp_digits.is_empty() || !exp_digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    if mant.is_empty() {
+        return None;
+    }
+    let (int_part, frac_opt) = match mant.split_once('.') {
+        Some((i, f)) => {
+            if f.contains('.') {
+                return None;
+            }
+            (i, Some(f))
+        }
+        None => (mant, None),
+    };
+    let has_int_digits = int_part.bytes().any(|b| b.is_ascii_digit());
+    let has_frac_digits = frac_opt.is_some_and(|f| !f.is_empty());
+    if !has_int_digits && !has_frac_digits {
+        return None;
+    }
+    if let Some(frac) = frac_opt
+        && !frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let clean_int: std::borrow::Cow<'_, str> = if int_part.contains(',') {
+        let mut groups = int_part.split(',');
+        let first_g = groups.next()?;
+        if first_g.is_empty()
+            || first_g.len() > 3
+            || !first_g.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let mut buf = String::with_capacity(int_part.len());
+        buf.push_str(first_g);
+        for g in groups {
+            if g.len() != 3 || !g.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            buf.push_str(g);
+        }
+        std::borrow::Cow::Owned(buf)
+    } else {
+        if !int_part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        std::borrow::Cow::Borrowed(int_part)
+    };
+    let n: f64 = if matches!(clean_int, std::borrow::Cow::Borrowed(_)) {
+        rest.parse::<f64>().ok()?
+    } else {
+        let mut buf = String::with_capacity(rest.len());
+        buf.push_str(&clean_int);
+        if let Some(frac) = frac_opt {
+            buf.push('.');
+            buf.push_str(frac);
+        }
+        if let Some(exp) = exp_opt {
+            buf.push('e');
+            buf.push_str(exp);
+        }
+        buf.parse::<f64>().ok()?
+    };
+    if !n.is_finite() {
+        return None;
+    }
+    let mut val = if is_pct { n / 100.0 } else { n };
+    if neg_parens || sign == Some(-1) {
+        val = -val;
+    }
+    if !val.is_finite() {
+        return None;
+    }
+    Some(if val == 0.0 { 0.0 } else { val })
+}
+
+pub fn format_value(v: &crate::model::Value, fmt: &str) -> String {
+    format_value_core(v, fmt, true, false).unwrap_or_else(|()| "###".to_string())
+}
+
+fn format_value_core(
+    v: &crate::model::Value,
+    fmt: &str,
+    localize_short_date: bool,
+    text_fn_mode: bool,
+) -> Result<String, ()> {
     use crate::model::Value;
-    if fmt.trim().is_empty() || fmt.eq_ignore_ascii_case("general") {
-        return match v {
+    if text_fn_mode {
+        match v {
+            Value::Error(_) => return Err(()),
+            Value::Bool(b) => return Ok(if *b { "TRUE" } else { "FALSE" }.to_string()),
+            _ => {}
+        }
+        if fmt.is_empty() {
+            return Ok(String::new());
+        }
+        if fmt.eq_ignore_ascii_case("general") {
+            return Ok(match v {
+                Value::Number(n) => general_number(*n),
+                Value::Empty => "0".to_string(),
+                Value::Text(t) => {
+                    if let Some(n) = parse_excel_formatted_number_for_text(t) {
+                        general_number(n)
+                    } else {
+                        t.to_string()
+                    }
+                }
+                other => other.display(),
+            });
+        }
+    } else if fmt.trim().is_empty() || fmt.eq_ignore_ascii_case("general") {
+        return Ok(match v {
             Value::Number(n) => general_display(*n, 11),
             other => other.display(),
-        };
+        });
     }
     // Excel 的内建 14 号格式是「系统区域短日期」，不同机器显示不同；
     // 读盘时它被还原成 mm-dd-yy，这里按系统设置换成本机的写法（和 Excel 一致）。
@@ -1580,32 +1891,75 @@ fn format_value_core(v: &crate::model::Value, fmt: &str, localize_short_date: bo
     };
     let fmt: &str = localized.as_deref().unwrap_or(fmt);
     let sections = format_sections(fmt);
-    match v {
+    let coerced: Option<Value> = if text_fn_mode {
+        match v {
+            Value::Empty => Some(Value::Number(0.0)),
+            Value::Text(t) => parse_excel_formatted_number_for_text(t).map(Value::Number),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let eff_v = coerced.as_ref().unwrap_or(v);
+    match eff_v {
         Value::Number(n) => {
             let Some((sec, val, need_minus)) = select_numeric_section(&sections, *n) else {
-                return general_number(*n);
+                return Ok(general_number(*n));
             };
+            if matches!(sec.kind, SectionKind::Fallback)
+                && has_unquoted_at(&sec.raw)
+                && !sec.renders_number()
+            {
+                return Ok(if text_fn_mode {
+                    general_number(*n)
+                } else {
+                    general_display(*n, 11)
+                });
+            }
             let mut out = match &sec.kind {
+                SectionKind::Hidden => String::new(),
                 SectionKind::General => general_number(val),
                 SectionKind::Date(date) => {
                     let sys = crate::formula::current_date_system();
                     if !sys.is_1904() && *n < 0.0 {
-                        return "###".to_string();
+                        return if text_fn_mode {
+                            Err(())
+                        } else {
+                            Ok("###".to_string())
+                        };
                     }
                     if let Some(s) = date.render(sys, val) {
                         if s == "###" {
-                            return s;
+                            return if text_fn_mode { Err(()) } else { Ok(s) };
                         }
                         match sec.dbnum {
                             Some(kind) => crate::dbnum::map_digits_for_date(&s, kind),
                             None => s,
                         }
+                    } else if text_fn_mode {
+                        return Err(());
                     } else {
                         render_section_non_date(val, &sec.raw, sec.dbnum)
                     }
                 }
-                SectionKind::DbNum(kind) => crate::dbnum::format_dbnum(val, *kind, &sec.raw)
-                    .unwrap_or_else(|| render_section_numeric(val, &sec.raw)),
+                SectionKind::DbNum {
+                    kind,
+                    prefix,
+                    suffix,
+                } => {
+                    let body = crate::dbnum::format_dbnum(val, *kind, &sec.raw)
+                        .unwrap_or_else(|| render_section_numeric(val, &sec.raw));
+                    if prefix.is_empty() && suffix.is_empty() {
+                        body
+                    } else {
+                        let mut s =
+                            String::with_capacity(prefix.len() + body.len() + suffix.len());
+                        s.push_str(prefix);
+                        s.push_str(&body);
+                        s.push_str(suffix);
+                        s
+                    }
+                }
                 SectionKind::Scientific {
                     prefix,
                     suffix,
@@ -1614,23 +1968,47 @@ fn format_value_core(v: &crate::model::Value, fmt: &str, localize_short_date: bo
                     exp_digits,
                     plus,
                     scale,
-                } => render_scientific_full(
-                    val * *scale,
-                    prefix,
-                    suffix,
-                    *int_slots,
-                    dec_slots,
-                    *exp_digits,
-                    *plus,
-                ),
-                SectionKind::Mask(mask) => mask.render(val),
-                SectionKind::Number(pattern) => pattern.render(val),
-                SectionKind::Fallback => render_section_numeric(val, &sec.raw),
+                } => {
+                    let s = render_scientific_full(
+                        val * *scale,
+                        prefix,
+                        suffix,
+                        *int_slots,
+                        dec_slots,
+                        *exp_digits,
+                        *plus,
+                    );
+                    match sec.dbnum {
+                        Some(kind) => crate::dbnum::map_digits_for_number(&s, kind),
+                        None => s,
+                    }
+                }
+                SectionKind::Mask(mask) => {
+                    let s = mask.render(val);
+                    match sec.dbnum {
+                        Some(kind) => crate::dbnum::map_digits_for_number(&s, kind),
+                        None => s,
+                    }
+                }
+                SectionKind::Number(pattern) => {
+                    let s = pattern.render(val);
+                    match sec.dbnum {
+                        Some(kind) => crate::dbnum::map_digits_for_number(&s, kind),
+                        None => s,
+                    }
+                }
+                SectionKind::Fallback => {
+                    let s = render_section_numeric(val, &sec.raw);
+                    match sec.dbnum {
+                        Some(kind) => crate::dbnum::map_digits_for_number(&s, kind),
+                        None => s,
+                    }
+                }
             };
             // Excel 单段格式对负数：先取绝对值套格式，再在最前面补一个负号
             // （`(#,##0.00)` → `-(1,234.50)`；`[Red]-#,##0.00` → `--987.65`）
-            if need_minus {
-                if sec.dbnum.is_some() {
+            if need_minus && !out.is_empty() {
+                if matches!(sec.dbnum, Some(crate::dbnum::DbNumKind::Upper { rmb: true })) {
                     if !out.starts_with('负') {
                         out.insert(0, '负');
                     }
@@ -1638,19 +2016,19 @@ fn format_value_core(v: &crate::model::Value, fmt: &str, localize_short_date: bo
                     out.insert(0, '-');
                 }
             }
-            out
+            Ok(out)
         }
         Value::Text(t) => {
             // 文本优先用第 4 段；没有第 4 段时，第 1 段里有 @ 也照样套
             if sections.len() >= 4 {
-                render_text_section(t, &sections[3].raw)
-            } else if sections[0].raw.contains('@') {
-                render_text_section(t, &sections[0].raw)
+                Ok(render_text_section(t, &sections[3].raw))
+            } else if has_unquoted_at(&sections[0].raw) {
+                Ok(render_text_section(t, &sections[0].raw))
             } else {
-                t.to_string()
+                Ok(t.to_string())
             }
         }
-        _ => v.display(),
+        _ => Ok(eff_v.display()),
     }
 }
 
@@ -1772,12 +2150,29 @@ pub fn format_accounting_split(
             marked.push_str(&sec.raw[after..]);
             let compiled = FormatSection::compile(marked);
             let mut rendered = match &compiled.kind {
+                SectionKind::Hidden => String::new(),
                 SectionKind::General => general_number(val),
                 SectionKind::Date(date) => date
                     .render(sys, val)
                     .unwrap_or_else(|| render_section_non_date(val, &compiled.raw, compiled.dbnum)),
-                SectionKind::DbNum(kind) => crate::dbnum::format_dbnum(val, *kind, &compiled.raw)
-                    .unwrap_or_else(|| render_section_numeric(val, &compiled.raw)),
+                SectionKind::DbNum {
+                    kind,
+                    prefix,
+                    suffix,
+                } => {
+                    let body = crate::dbnum::format_dbnum(val, *kind, &compiled.raw)
+                        .unwrap_or_else(|| render_section_numeric(val, &compiled.raw));
+                    if prefix.is_empty() && suffix.is_empty() {
+                        body
+                    } else {
+                        let mut s =
+                            String::with_capacity(prefix.len() + body.len() + suffix.len());
+                        s.push_str(prefix);
+                        s.push_str(&body);
+                        s.push_str(suffix);
+                        s
+                    }
+                }
                 SectionKind::Scientific {
                     prefix,
                     suffix,
@@ -1786,24 +2181,48 @@ pub fn format_accounting_split(
                     exp_digits,
                     plus,
                     scale,
-                } => render_scientific_full(
-                    val * *scale,
-                    prefix,
-                    suffix,
-                    *int_slots,
-                    dec_slots,
-                    *exp_digits,
-                    *plus,
-                ),
-                SectionKind::Mask(mask) => mask.render(val),
-                SectionKind::Number(pattern) => pattern.render(val),
-                SectionKind::Fallback => render_section_numeric(val, &compiled.raw),
+                } => {
+                    let s = render_scientific_full(
+                        val * *scale,
+                        prefix,
+                        suffix,
+                        *int_slots,
+                        dec_slots,
+                        *exp_digits,
+                        *plus,
+                    );
+                    match compiled.dbnum {
+                        Some(kind) => crate::dbnum::map_digits_for_number(&s, kind),
+                        None => s,
+                    }
+                }
+                SectionKind::Mask(mask) => {
+                    let s = mask.render(val);
+                    match compiled.dbnum {
+                        Some(kind) => crate::dbnum::map_digits_for_number(&s, kind),
+                        None => s,
+                    }
+                }
+                SectionKind::Number(pattern) => {
+                    let s = pattern.render(val);
+                    match compiled.dbnum {
+                        Some(kind) => crate::dbnum::map_digits_for_number(&s, kind),
+                        None => s,
+                    }
+                }
+                SectionKind::Fallback => {
+                    let s = render_section_numeric(val, &compiled.raw);
+                    match compiled.dbnum {
+                        Some(kind) => crate::dbnum::map_digits_for_number(&s, kind),
+                        None => s,
+                    }
+                }
             };
             if rendered == "###" {
                 return None;
             }
             if need_minus {
-                if compiled.dbnum.is_some() {
+                if matches!(compiled.dbnum, Some(crate::dbnum::DbNumKind::Upper { rmb: true })) {
                     if !rendered.starts_with('负') {
                         rendered.insert(0, '负');
                     }
@@ -2019,12 +2438,18 @@ fn render_section_non_date(
 }
 
 fn render_section_numeric(val: f64, raw: &str) -> String {
-    let raw = raw.trim();
-    if raw.is_empty() || raw.eq_ignore_ascii_case("general") {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("general") {
         return general_number(val);
     }
     let cleaned = strip_brackets(raw);
     let sec = cleaned.trim();
+    if sec.eq_ignore_ascii_case("general") {
+        return general_number(val);
+    }
     // 百分比 / 千分比：值先放大，% 号作为字面量保留在原位
     let mut v = val;
     let pct = sec.matches('%').count() as i32;
@@ -2095,8 +2520,7 @@ fn render_section_numeric(val: f64, raw: &str) -> String {
     } else if let Some(pattern) = NumberSection::from_numeric_pattern(sec) {
         pattern.render(val)
     } else {
-        let literal = render_literals(sec);
-        if literal.is_empty() { general_number(val) } else { literal }
+        render_literals(&cleaned)
     }
 }
 
@@ -2403,16 +2827,18 @@ fn has_elapsed_bracket(lower: &str) -> bool {
 
 pub fn is_date_format(fmt: &str) -> bool {
     let f = strip_literals(fmt).to_lowercase();
+    let has_num_placeholder = f.contains('0') || f.contains('#');
     f.contains('y')
         || f.contains('d')
         || f.contains("h:")
         || f.contains(":s")
+        || f.contains("s.0")
         || has_elapsed_bracket(&f)
         || f.contains("am/pm")
         || f.contains("a/p")
         || f.contains("上午/下午")
         || f.contains("aaa")
-        || (f.contains('m') && !f.contains('0') && !f.contains('#'))
+        || (!has_num_placeholder && (f.contains('m') || f.contains('h') || f.contains('s')))
 }
 
 pub(crate) fn is_calendar_format(fmt: &str) -> bool {
@@ -2438,7 +2864,7 @@ fn strip_literals(fmt: &str) -> String {
                     }
                 }
             }
-            '\\' => {
+            '\\' | '_' | '*' => {
                 let _ = chars.next();
             }
             '[' => {
@@ -2472,7 +2898,7 @@ enum DateTok {
     Lit(usize, usize),
     Year4,
     Year2,
-    Year1,
+    MonthInitial,
     MonthFull,
     MonthShort,
     Month2,
@@ -2661,7 +3087,6 @@ impl DateSection {
         let mut needs_weekday = false;
         let mut needs_elapsed = false;
         let mut frac_digits = 0u8;
-        let mut after_hour = false;
         let mut after_sec = false;
         let mut i = 0usize;
 
@@ -2680,7 +3105,6 @@ impl DateSection {
                     push_lit_str(&mut lits, &mut tokens, &fmt[start..]);
                     i = fmt.len();
                 }
-                after_hour = false;
                 after_sec = false;
                 continue;
             }
@@ -2690,7 +3114,6 @@ impl DateSection {
                     push_lit_char(&mut lits, &mut tokens, esc);
                     i += esc.len_utf8();
                 }
-                after_hour = false;
                 after_sec = false;
                 continue;
             }
@@ -2700,7 +3123,6 @@ impl DateSection {
                 if let Some(skip) = fmt[i..].chars().next() {
                     i += skip.len_utf8();
                 }
-                after_hour = false;
                 after_sec = false;
                 continue;
             }
@@ -2726,20 +3148,16 @@ impl DateSection {
                 if !inner.is_empty() && inner.bytes().all(|b| b.eq_ignore_ascii_case(&b'h')) {
                     tokens.push(DateTok::ElapsedHour(inner.len().min(8) as u8));
                     needs_elapsed = true;
-                    after_hour = true;
                     after_sec = false;
                 } else if !inner.is_empty() && inner.bytes().all(|b| b.eq_ignore_ascii_case(&b'm')) {
                     tokens.push(DateTok::ElapsedMin(inner.len().min(8) as u8));
                     needs_elapsed = true;
-                    after_hour = false;
                     after_sec = false;
                 } else if !inner.is_empty() && inner.bytes().all(|b| b.eq_ignore_ascii_case(&b's')) {
                     tokens.push(DateTok::ElapsedSec(inner.len().min(8) as u8));
                     needs_elapsed = true;
-                    after_hour = false;
                     after_sec = true;
                 } else {
-                    after_hour = false;
                     after_sec = false;
                 }
                 continue;
@@ -2760,20 +3178,38 @@ impl DateSection {
                         }
                     }
                     i += 1 + zeros;
-                    after_hour = false;
                     after_sec = false;
                     continue;
                 }
             }
 
-            let (tok, advance): (DateTok, usize) = if starts_with_ascii_ci(rem, b"yyyy") {
-                (DateTok::Year4, 4)
-            } else if starts_with_ascii_ci(rem, b"yy") {
-                (DateTok::Year2, 2)
-            } else if starts_with_ascii_ci(rem, b"mmmm") {
-                (DateTok::MonthFull, 4)
-            } else if starts_with_ascii_ci(rem, b"mmm") {
-                (DateTok::MonthShort, 3)
+            let (tok, advance): (DateTok, usize) = if matches!(c, 'y' | 'Y') {
+                let run = rem
+                    .as_bytes()
+                    .iter()
+                    .take_while(|b| b.eq_ignore_ascii_case(&b'y'))
+                    .count();
+                let tok = if run <= 2 {
+                    DateTok::Year2
+                } else {
+                    DateTok::Year4
+                };
+                (tok, run)
+            } else if matches!(c, 'm' | 'M') {
+                let run = rem
+                    .as_bytes()
+                    .iter()
+                    .take_while(|b| b.eq_ignore_ascii_case(&b'm'))
+                    .count();
+                let tok = match run {
+                    1 => DateTok::Month1,
+                    2 => DateTok::Month2,
+                    3 => DateTok::MonthShort,
+                    4 => DateTok::MonthFull,
+                    5 => DateTok::MonthInitial,
+                    _ => DateTok::MonthFull,
+                };
+                (tok, run)
             } else if starts_with_ascii_ci(rem, b"dddd") {
                 needs_weekday = true;
                 (DateTok::DayFull, 4)
@@ -2806,24 +3242,6 @@ impl DateSection {
                 has_ampm = true;
                 needs_time = true;
                 (DateTok::CnAmPm, "上午/下午".len())
-            } else if starts_with_ascii_ci(rem, b"mm") {
-                let next = &rem[2..];
-                if after_hour || starts_with_ascii_ci(next, b":s") {
-                    needs_time = true;
-                    (DateTok::Min2, 2)
-                } else {
-                    (DateTok::Month2, 2)
-                }
-            } else if starts_with_ascii_ci(rem, b"m") {
-                let next = &rem[1..];
-                if after_hour || starts_with_ascii_ci(next, b":s") {
-                    needs_time = true;
-                    (DateTok::Min1, 1)
-                } else {
-                    (DateTok::Month1, 1)
-                }
-            } else if starts_with_ascii_ci(rem, b"y") {
-                (DateTok::Year1, 1)
             } else if starts_with_ascii_ci(rem, b"d") {
                 (DateTok::Day1, 1)
             } else if starts_with_ascii_ci(rem, b"h") {
@@ -2835,24 +3253,52 @@ impl DateSection {
             } else {
                 push_lit_char(&mut lits, &mut tokens, c);
                 i += c.len_utf8();
-                if c != ':' {
-                    after_hour = false;
-                }
                 after_sec = false;
                 continue;
             };
 
             i += advance;
-            after_hour = matches!(tok, DateTok::Hour2 | DateTok::Hour1);
             after_sec = matches!(tok, DateTok::Sec2 | DateTok::Sec1);
             tokens.push(tok);
+        }
+
+        // Excel minute vs month disambiguation: an `m`/`mm` token is minutes iff the
+        // immediately preceding non-literal token is an hour (`h`/`hh`/`[h]`) OR the
+        // immediately following non-literal token is a second (`s`/`ss`/`[s]`),
+        // regardless of intervening literals (e.g. `h时mm分ss秒`, `[h]小时mm分`, `mm分ss秒`).
+        for idx in 0..tokens.len() {
+            if !matches!(tokens[idx], DateTok::Month1 | DateTok::Month2) {
+                continue;
+            }
+            let prev_is_hour = tokens[..idx]
+                .iter()
+                .rev()
+                .find(|t| !matches!(t, DateTok::Lit(..)))
+                .is_some_and(|t| {
+                    matches!(t, DateTok::Hour1 | DateTok::Hour2 | DateTok::ElapsedHour(_))
+                });
+            let next_is_sec = tokens[idx + 1..]
+                .iter()
+                .find(|t| !matches!(t, DateTok::Lit(..)))
+                .is_some_and(|t| {
+                    matches!(t, DateTok::Sec1 | DateTok::Sec2 | DateTok::ElapsedSec(_))
+                });
+            if prev_is_hour || next_is_sec {
+                tokens[idx] = match tokens[idx] {
+                    DateTok::Month1 => DateTok::Min1,
+                    DateTok::Month2 => DateTok::Min2,
+                    other => other,
+                };
+                needs_time = true;
+            }
         }
 
         let est_len = tokens
             .iter()
             .map(|t| match *t {
                 DateTok::Lit(s, e) => e - s,
-                DateTok::Year4 | DateTok::Year1 => 4,
+                DateTok::Year4 => 4,
+                DateTok::MonthInitial => 1,
                 DateTok::MonthFull | DateTok::DayFull | DateTok::CnDayFull => 9,
                 DateTok::CnDayShort | DateTok::CnAmPm => 6,
                 DateTok::MonthShort | DateTok::DayShort => 3,
@@ -2956,7 +3402,10 @@ impl DateSection {
                 DateTok::Lit(s, e) => out.push_str(&self.lits[s..e]),
                 DateTok::Year4 => push_4digits(&mut out, y),
                 DateTok::Year2 => push_2digits_signed(&mut out, y % 100),
-                DateTok::Year1 => push_i64_decimal(&mut out, y as i64),
+                DateTok::MonthInitial => {
+                    let initial = MONTH_NAMES[(mo as usize).saturating_sub(1).min(11)].as_bytes()[0];
+                    out.push(initial as char);
+                }
                 DateTok::MonthFull => out.push_str(MONTH_NAMES[(mo as usize).saturating_sub(1).min(11)]),
                 DateTok::MonthShort => out.push_str(&MONTH_NAMES[(mo as usize).saturating_sub(1).min(11)][..3]),
                 DateTok::Month2 => push_2digits(&mut out, mo),

@@ -70,10 +70,16 @@ fn matching_shapes_multiply_elementwise() {
 }
 
 #[test]
-fn incompatible_shapes_are_a_value_error() {
+fn incompatible_shapes_broadcast_with_na_padding() {
     let wb = Workbook::new_blank();
-    assert_eq!(eval(&wb, "=SEQUENCE(2,2)+SEQUENCE(2,3)"), FValue::Error(ErrKind::Value));
-    assert_eq!(eval(&wb, "=SEQUENCE(2,2)+SEQUENCE(3,2)"), FValue::Error(ErrKind::Value));
+    assert_eq!(
+        grid(&eval(&wb, "=SEQUENCE(2,2)+SEQUENCE(2,3)")),
+        (2, 3, "2,4,Error(Na)/7,9,Error(Na)".to_string())
+    );
+    assert_eq!(
+        grid(&eval(&wb, "=SEQUENCE(2,2)+SEQUENCE(3,2)")),
+        (3, 2, "2,4/6,8/Error(Na),Error(Na)".to_string())
+    );
 }
 
 #[test]
@@ -241,15 +247,15 @@ fn filter_rejects_conditions_that_match_neither_axis() {
         FValue::Error(ErrKind::Value),
         "长度 3 的条件既不是 2×1 也不是 1×2"
     );
-    // 全 FALSE 且没有 if_empty → #VALUE!
-    assert_eq!(eval(&wb, "=FILTER({1,2;3,4},{FALSE,FALSE})"), FValue::Error(ErrKind::Value));
+    // 全 FALSE 且没有 if_empty → Excel 16 返回 #CALC!（`DA-2`）
+    assert_eq!(eval(&wb, "=FILTER({1,2;3,4},{FALSE,FALSE})"), FValue::Error(ErrKind::Calc));
     // 全 FALSE 有 if_empty → 返回 if_empty
     assert_eq!(
         eval(&wb, "=FILTER({1,2;3,4},{FALSE,FALSE},\"空\")"),
         FValue::Text("空".into())
     );
-    // 标量 TRUE → 整块原样返回
-    assert_eq!(grid(&eval(&wb, "=FILTER({1,2;3,4},TRUE)")), (2, 2, "1,2/3,4".to_string()));
+    // 1×1 标量 TRUE 配 2×2 数据 → Excel 16 返回 #VALUE!（`DA-17`）
+    assert_eq!(eval(&wb, "=FILTER({1,2;3,4},TRUE)"), FValue::Error(ErrKind::Value));
 }
 
 // ------------------------------- 一元负号 / 百分号：错误逐元素保留，不坍成单错误

@@ -361,7 +361,16 @@ fn lex(src: &str) -> Result<Vec<Tok>, ErrKind> {
                 i += 1;
                 while i < bytes.len() {
                     let b = bytes[i];
-                    if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'!' | b'_' | b'?') {
+                    if b == b'/' {
+                        // Only `#DIV/0!` and `#N/A` contain `/`; otherwise `#` is the spill operator (e.g. `=A1#/2`).
+                        let prefix = &src[start..i];
+                        if prefix.eq_ignore_ascii_case("#DIV") || prefix.eq_ignore_ascii_case("#N") {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    if b.is_ascii_alphanumeric() || matches!(b, b'!' | b'_' | b'?') {
                         i += 1;
                         if matches!(b, b'!' | b'?') {
                             break;
@@ -484,23 +493,29 @@ impl Parser {
         self.pos += 1;
         t
     }
-    /// 判断下一个 token 是否开始空格交集运算符右侧引用（如 `A1:C5 B2:D6`、`Sheet1!A1:C5 Sheet1!B2:D6`、`Sales Q1`）
+    /// 判断下一个 token 是否开始空格交集运算符右侧引用（如 `A1:C5 B2:D6`、`A1:C3 INDEX(...)`、`(D1:D3) (D2:D3)`）
     fn starts_intersection_rhs(&self) -> bool {
         match self.peek() {
             Some(Tok::Ident(name)) => {
-                if decode_err_ident(name).is_some()
-                    || name.eq_ignore_ascii_case("TRUE")
-                    || name.eq_ignore_ascii_case("FALSE")
+                if decode_err_ident(name).is_some() {
+                    return false;
+                }
+                if (name.eq_ignore_ascii_case("TRUE") || name.eq_ignore_ascii_case("FALSE"))
+                    && !matches!(self.toks.get(self.pos + 1), Some(Tok::Bang | Tok::Colon))
                 {
                     return false;
                 }
-                parse_a1(name).is_some()
-                    || matches!(self.toks.get(self.pos + 1), Some(Tok::Bang | Tok::Colon))
-                    || !matches!(self.toks.get(self.pos + 1), Some(Tok::LParen))
+                true
             }
-            Some(Tok::Book(_)) => true,
+            Some(Tok::Book(_)) | Some(Tok::LParen) => true,
             _ => false,
         }
+    }
+
+    fn is_3d_sheet_colon(&self) -> bool {
+        matches!(self.peek(), Some(Tok::Colon))
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::Ident(_)))
+            && matches!(self.toks.get(self.pos + 2), Some(Tok::Bang))
     }
 
     fn eat(&mut self, t: &Tok) -> bool {
@@ -613,13 +628,93 @@ impl Parser {
         Ok(left)
     }
 
+    fn parse_postfix(&mut self) -> Result<Node, ErrKind> {
+        let mut node = self.parse_primary()?;
+        let mut postfix_chain = 0usize;
+        // A LAMBDA returned by an expression or a sheet-qualified name can be called directly.
+        // Exclude ref-returning built-ins (INDEX/OFFSET/INDIRECT/XLOOKUP) so `INDEX(...) (B1:B3)` parses as intersection.
+        let can_direct_call = match &node {
+            Node::Func(fname, _) => !matches!(
+                fname.id(),
+                FuncId::Index | FuncId::Offset | FuncId::Indirect | FuncId::XLookup
+            ),
+            Node::ScopedName { book: None, .. } => true,
+            _ => false,
+        };
+        if can_direct_call {
+            while self.eat(&Tok::LParen) {
+                postfix_chain += 1;
+                if self.depth + postfix_chain > MAX_AST_HEIGHT {
+                    return Err(ErrKind::Value);
+                }
+                let mut call = vec![node];
+                if !self.eat(&Tok::RParen) {
+                    loop {
+                        if matches!(self.peek(), Some(Tok::Comma)) {
+                            call.push(Node::Empty);
+                        } else if matches!(self.peek(), Some(Tok::RParen)) {
+                            call.push(Node::Empty);
+                            self.pos += 1;
+                            break;
+                        } else {
+                            call.push(self.parse_expr()?);
+                        }
+                        if self.eat(&Tok::Comma) {
+                            continue;
+                        }
+                        if self.eat(&Tok::RParen) {
+                            break;
+                        }
+                        return Err(ErrKind::Value);
+                    }
+                }
+                node = Node::Func(FuncName::from_id(FuncId::InternalCall), call);
+            }
+        }
+        // 动态冒号运算符：`INDEX(A1:A10,2):C5` / `OFFSET(A1,1,0):B5` / `A1:INDEX(...)` / `A1#:B5`
+        while self.eat(&Tok::Colon) {
+            postfix_chain += 1;
+            if self.depth + postfix_chain > MAX_AST_HEIGHT {
+                return Err(ErrKind::Value);
+            }
+            let rhs = self.parse_primary()?;
+            node = Node::DynRange(Box::new(node), Box::new(rhs));
+        }
+        // 空格交集运算符：`A1:C5 B2:D6` / `RowName ColName` / `E1# E2:E5` / `A1:C3 INDEX(...)` / `(D1:D3) (D2:D3)`
+        if matches!(
+            node,
+            Node::Ref(_)
+                | Node::Range(..)
+                | Node::DynRange(..)
+                | Node::Spill(_)
+                | Node::Name(_)
+                | Node::ScopedName { .. }
+                | Node::Func(..)
+                | Node::Union(_)
+        ) {
+            while self.starts_intersection_rhs() {
+                postfix_chain += 1;
+                if self.depth + postfix_chain > MAX_AST_HEIGHT {
+                    return Err(ErrKind::Value);
+                }
+                let mut rhs = self.parse_primary()?;
+                while self.eat(&Tok::Colon) {
+                    postfix_chain += 1;
+                    if self.depth + postfix_chain > MAX_AST_HEIGHT {
+                        return Err(ErrKind::Value);
+                    }
+                    let tail = self.parse_primary()?;
+                    rhs = Node::DynRange(Box::new(rhs), Box::new(tail));
+                }
+                node = Node::Intersect(Box::new(node), Box::new(rhs));
+            }
+        }
+        Ok(node)
+    }
+
     fn parse_unary(&mut self) -> Result<Node, ErrKind> {
         self.enter()?;
         let res = (|| -> Result<Node, ErrKind> {
-            if self.eat(&Tok::At) {
-                let e = self.parse_unary()?;
-                return Ok(Node::Implicit(Box::new(e)));
-            }
             if matches!(self.peek(), Some(Tok::Op("-"))) {
                 self.pos += 1;
                 let e = self.parse_unary()?;
@@ -629,66 +724,21 @@ impl Parser {
                 self.pos += 1;
                 return self.parse_unary();
             }
-            let mut node = self.parse_primary()?;
-            let mut postfix_chain = 0usize;
-            // A LAMBDA returned by an expression or a sheet-qualified name can be called directly.
-            if matches!(node, Node::Func(..) | Node::ScopedName { book: None, .. }) {
-                while self.eat(&Tok::LParen) {
-                    postfix_chain += 1;
-                    if self.depth + postfix_chain > MAX_AST_HEIGHT {
-                        return Err(ErrKind::Value);
-                    }
-                    let mut call = vec![node];
-                    if !self.eat(&Tok::RParen) {
-                        loop {
-                            call.push(self.parse_expr()?);
-                            if self.eat(&Tok::RParen) { break; }
-                            if !self.eat(&Tok::Comma) { return Err(ErrKind::Value); }
-                        }
-                    }
-                    node = Node::Func(FuncName::from_id(FuncId::InternalCall), call);
-                }
-            }
-            // 动态冒号运算符：`INDEX(A1:A10,2):C5` / `OFFSET(A1,1,0):B5` / `A1:INDEX(...)`
-            while self.eat(&Tok::Colon) {
-                postfix_chain += 1;
-                if self.depth + postfix_chain > MAX_AST_HEIGHT {
-                    return Err(ErrKind::Value);
-                }
-                let rhs = self.parse_primary()?;
-                node = Node::DynRange(Box::new(node), Box::new(rhs));
-            }
-            // 空格交集运算符：`A1:C5 B2:D6` / `RowName ColName`
-            if matches!(
-                node,
-                Node::Ref(_)
-                    | Node::Range(..)
-                    | Node::DynRange(..)
-                    | Node::Name(_)
-                    | Node::ScopedName { .. }
-                    | Node::Func(..)
-                    | Node::Union(_)
-            ) {
-                while self.starts_intersection_rhs() {
-                    postfix_chain += 1;
-                    if self.depth + postfix_chain > MAX_AST_HEIGHT {
-                        return Err(ErrKind::Value);
-                    }
-                    let mut rhs = self.parse_primary()?;
-                    while self.eat(&Tok::Colon) {
-                        postfix_chain += 1;
-                        if self.depth + postfix_chain > MAX_AST_HEIGHT {
-                            return Err(ErrKind::Value);
-                        }
-                        let tail = self.parse_primary()?;
-                        rhs = Node::DynRange(Box::new(rhs), Box::new(tail));
-                    }
-                    node = Node::Intersect(Box::new(node), Box::new(rhs));
-                }
-            }
+            let mut node = if self.eat(&Tok::At) {
+                // `@` binds tighter than trailing `%` so `@A1:A5%` intersects before `/100`.
+                let inner = if matches!(self.peek(), Some(Tok::Op("-") | Tok::Op("+") | Tok::At)) {
+                    self.parse_unary()?
+                } else {
+                    self.parse_postfix()?
+                };
+                Node::Implicit(Box::new(inner))
+            } else {
+                self.parse_postfix()?
+            };
+            let mut pct_chain = 0usize;
             while matches!(self.peek(), Some(Tok::Percent)) {
-                postfix_chain += 1;
-                if self.depth + postfix_chain > MAX_AST_HEIGHT {
+                pct_chain += 1;
+                if self.depth + pct_chain > MAX_AST_HEIGHT {
                     return Err(ErrKind::Value);
                 }
                 self.pos += 1;
@@ -735,6 +785,10 @@ impl Parser {
                             Some(Tok::Num(n)) => FValue::number(-n),
                             _ => return Err(ErrKind::Value),
                         },
+                        Some(Tok::Op("+")) => match self.next() {
+                            Some(Tok::Num(n)) => FValue::number(n),
+                            _ => return Err(ErrKind::Value),
+                        },
                         Some(Tok::Ident(id)) if id.eq_ignore_ascii_case("TRUE") => FValue::Bool(true),
                         Some(Tok::Ident(id)) if id.eq_ignore_ascii_case("FALSE") => FValue::Bool(false),
                         // 数组常量里的错误字面量：`{1;#N/A}` / `{#CALC!;#SPILL!}`
@@ -755,13 +809,14 @@ impl Parser {
                         _ => return Err(ErrKind::Value),
                     }
                 }
-                let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+                let cols = rows.first().map(|r| r.len()).unwrap_or(0);
+                if cols == 0 || rows.iter().any(|r| r.len() != cols) {
+                    return Err(ErrKind::Value);
+                }
                 let nrows = rows.len();
                 let mut data = Vec::with_capacity(nrows * cols);
                 for row in rows {
-                    let end = data.len() + cols;
                     data.extend(row);
-                    data.resize(end,crate::Value::Empty);
                 }
                 Ok(Node::Array(nrows, cols, data))
             }
@@ -831,13 +886,15 @@ impl Parser {
                     }
                     return Ok(Node::Func(FuncName::from_raw(&name), args));
                 }
-                // TRUE / FALSE
-                let up = name.to_ascii_uppercase();
-                if up == "TRUE" {
-                    return Ok(Node::Bool(true));
-                }
-                if up == "FALSE" {
-                    return Ok(Node::Bool(false));
+                // TRUE / FALSE（若后接 `!` 或 `:Sheet!` 则为工作表名 `'TRUE'!A1` / `'FALSE'!A1`）
+                if !matches!(self.peek(), Some(Tok::Bang)) && !self.is_3d_sheet_colon() {
+                    let up = name.to_ascii_uppercase();
+                    if up == "TRUE" {
+                        return Ok(Node::Bool(true));
+                    }
+                    if up == "FALSE" {
+                        return Ok(Node::Bool(false));
+                    }
                 }
                 // 区域引用
                 self.parse_ref_from(name)
@@ -886,6 +943,35 @@ impl Parser {
         start.sheet = Some(sheet);
         start.sheet2 = sheet2;
         if self.eat(&Tok::Colon) {
+            let is_dyn_or_qualified_rhs = match self.peek() {
+                Some(Tok::Ident(id)) => {
+                    matches!(self.toks.get(self.pos + 1), Some(Tok::LParen | Tok::Bang))
+                        || (decode_err_ident(id).is_none() && parse_a1(id).is_none())
+                }
+                Some(Tok::LParen | Tok::Book(_)) => true,
+                _ => false,
+            };
+            if is_dyn_or_qualified_rhs {
+                let rhs = self.parse_primary()?;
+                if let Node::Err(e) = rhs {
+                    return Ok(Node::Err(e));
+                }
+                if let Node::Ref(end) = rhs {
+                    let same_ci = |a: &Option<String>, b: &Option<String>| match (a, b) {
+                        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if same_ci(&start.book, &end.book)
+                        && same_ci(&start.sheet, &end.sheet)
+                        && same_ci(&start.sheet2, &end.sheet2)
+                    {
+                        return Ok(Node::Range(start, end));
+                    }
+                    return Err(ErrKind::Ref);
+                }
+                return Ok(Node::DynRange(Box::new(Node::Ref(start)), Box::new(rhs)));
+            }
             let Some(Tok::Ident(cell2)) = self.next() else {
                 return Err(ErrKind::Ref);
             };
@@ -909,7 +995,7 @@ impl Parser {
         // 三维引用：Sheet1:Sheet3!A1 / Sheet1:Sheet3!A1:B2 / '[1]First 1':'Third 3'!A1。
         // 必须在普通 A1 区域的冒号分支之前识别，否则 Sheet3! 会被当成
         // 普通单元格区域的一部分。
-        if self.peek() == Some(&Tok::Colon) {
+        if self.peek() == Some(&Tok::Colon) && parse_a1(&name).is_none() {
             if let (Some(Tok::Ident(end_sheet)), Some(Tok::Bang)) =
                 (self.toks.get(self.pos + 1).cloned(), self.toks.get(self.pos + 2))
             {
@@ -937,13 +1023,13 @@ impl Parser {
             None => return Ok(Node::Name(name.to_ascii_uppercase())),
         };
         if self.eat(&Tok::Colon) {
-            // 动态冒号：`A1:INDEX(A1:A10,5)` / `A1:OFFSET(...)` / `A1:INDIRECT(...)`
+            // 动态冒号：`A1:INDEX(A1:A10,5)` / `A1:OFFSET(...)` / `A1:INDIRECT(...)` / `A1:Sheet1!B5`
             let is_dyn_rhs = match self.peek() {
                 Some(Tok::Ident(id)) => {
-                    matches!(self.toks.get(self.pos + 1), Some(Tok::LParen))
+                    matches!(self.toks.get(self.pos + 1), Some(Tok::LParen | Tok::Bang))
                         || (decode_err_ident(id).is_none() && parse_a1(id).is_none())
                 }
-                Some(Tok::LParen) => true,
+                Some(Tok::LParen | Tok::Book(_)) => true,
                 _ => false,
             };
             if is_dyn_rhs {
@@ -1067,6 +1153,57 @@ impl<'n> ResolvedRange<'n> {
     fn is_ext(&self) -> bool { self.book.is_some() }
     #[inline]
     fn is_3d(&self) -> bool { self.sheet2.is_some() }
+}
+
+struct XLookupRangeSource<'n> {
+    idx: usize,
+    ext_target: Option<(usize, usize)>,
+    book: Option<Cow<'n, str>>,
+    sheet: Option<Cow<'n, str>>,
+    lr1: i64,
+    lc1: i64,
+    eff_lr2: i64,
+    eff_lc2: i64,
+    raw_rows: usize,
+    raw_cols: usize,
+    vertical: bool,
+    orig_len: usize,
+    eff_len: usize,
+    hash: Option<lookup_cache::Index>,
+    grid: Option<(usize, usize, std::sync::Arc<Vec<FValue>>)>,
+    approx_pos: Option<Option<std::sync::Arc<Vec<usize>>>>,
+}
+
+struct XLookupBlockSource {
+    data: std::sync::Arc<Vec<FValue>>,
+    rows: usize,
+    cols: usize,
+    vertical: bool,
+    hash: Option<lookup_cache::Index>,
+    approx_pos: Option<Option<Vec<usize>>>,
+}
+
+enum XLookupSource<'n> {
+    Range(XLookupRangeSource<'n>),
+    Block(XLookupBlockSource),
+}
+
+impl XLookupSource<'_> {
+    #[inline]
+    fn dims(&self) -> (usize, usize) {
+        match self {
+            Self::Range(r) => (r.raw_rows, r.raw_cols),
+            Self::Block(b) => (b.rows, b.cols),
+        }
+    }
+
+    #[inline]
+    fn vertical(&self) -> bool {
+        match self {
+            Self::Range(r) => r.vertical,
+            Self::Block(b) => b.vertical,
+        }
+    }
 }
 
 /// Lowercase lookup index for `wb.names`, replacing O(N) linear scans on workbooks with many names.
@@ -1619,6 +1756,33 @@ impl<'a> BatchResults<'a> {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct EnvExtra {
+    refs: Vec<(String, (usize, i64, i64, i64, i64))>,
+    omitted: Vec<String>,
+}
+
+impl EnvExtra {
+    fn get_ref(&self, name: &str) -> Option<(usize, i64, i64, i64, i64)> {
+        self.refs
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, rect)| *rect)
+    }
+
+    fn set_ref(&mut self, name: &str, rect: Option<(usize, i64, i64, i64, i64)>) {
+        self.refs.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+        if let Some(r) = rect {
+            self.refs.push((name.to_ascii_uppercase(), r));
+        }
+    }
+
+    fn is_omitted(&self, name: &str) -> bool {
+        self.omitted.iter().any(|k| k.eq_ignore_ascii_case(name))
+    }
+}
+
 pub struct Calc<'a> {
     wb: &'a Workbook,
     ctx: functions::EvalCtx,
@@ -1632,6 +1796,12 @@ pub struct Calc<'a> {
     visiting_overflow: FxHashSet<deps::CellKey>,
     /// LET / LAMBDA 词法环境帧栈（`<= 4` 绑定内联零堆分配）
     env_stack: EvalEnvironment,
+    /// 与 `env_stack` 对齐的轻量元数据栈（记录 LET 引用绑定身份与 LAMBDA 省略参数，无数据时零分配）
+    env_extra: Vec<EnvExtra>,
+    /// 跨表整列/大区域对齐裁剪下界（`CA-12`：如 `FILTER(Sheet1!A:A, Sheet2!A:A>0)`）
+    crop_floor: Option<(u32, u32)>,
+    /// 整列 GROUPBY/PIVOTBY 精确末行裁剪（仅按输入列 `col_max_row` 裁剪，排除公式自身溢出区，`P0-6`）
+    crop_exact_rows: Option<u32>,
     traced_image_ids: Option<HashSet<String>>,
     /// 当前活跃 LAMBDA 调用栈槽位计数（与 Excel 1024 槽上限对齐，防自调用爆栈）
     lambda_slots: usize,
@@ -1843,6 +2013,9 @@ impl<'a> Calc<'a> {
             visiting: FxHashSet::default(),
             visiting_overflow: FxHashSet::default(),
             env_stack: Vec::new(),
+            env_extra: Vec::new(),
+            crop_floor: None,
+            crop_exact_rows: None,
             traced_image_ids: None,
             lambda_slots: 0,
             cur: (0, 0),
@@ -2043,6 +2216,9 @@ impl<'a> Calc<'a> {
         self.named_calls.clear();
         self.lambda_slots = 0;
         self.env_stack.clear();
+        self.env_extra.clear();
+        self.crop_floor = None;
+        self.crop_exact_rows = None;
         self.remove_memo(key);
     }
 
@@ -2115,7 +2291,7 @@ impl<'a> Calc<'a> {
             return FValue::Error(ErrKind::Ref);
         };
         let link = &self.wb.links[li];
-        if link.cache.is_empty() {
+        if link.cache.is_empty() && !link.refreshed {
             return FValue::Error(ErrKind::Ref);
         }
         let Some(slot) = crate::xlinks::sheet_slot(link, sheet) else {
@@ -2145,14 +2321,14 @@ impl<'a> Calc<'a> {
         let Some(li) = crate::xlinks::resolve_book(self.wb, book.unwrap_or("")) else {
             return Err(ErrKind::Ref);
         };
-        if self.wb.links[li].cache.is_empty() {
+        if self.wb.links[li].cache.is_empty() && !self.wb.links[li].refreshed {
             return Err(ErrKind::Ref);
         }
         let Some(slot) = crate::xlinks::sheet_slot(&self.wb.links[li], sheet) else {
             return Err(ErrKind::Ref);
         };
-        let mut r1 = ar.min(br).max(0) as u32;
-        let mut c1 = ac.min(bc).max(0) as u32;
+        let r1 = ar.min(br).max(0) as u32;
+        let c1 = ac.min(bc).max(0) as u32;
         let mut r2 = ar.max(br).max(0) as u32;
         let mut c2 = ac.max(bc).max(0) as u32;
         let full_cols = c1 == 0 && c2 == 16_383;
@@ -2167,10 +2343,11 @@ impl<'a> Calc<'a> {
                 c2 = c2.min(max_c);
             }
             if r1 > r2 || c1 > c2 {
-                r1 = 0;
-                c1 = 0;
-                r2 = 0;
-                c2 = 0;
+                return Ok(Arg::Range {
+                    values: std::sync::Arc::new(Vec::new()),
+                    rows: 0,
+                    cols: 0,
+                });
             }
         }
         let rows = (r2 - r1 + 1) as usize;
@@ -2350,8 +2527,28 @@ impl<'a> Calc<'a> {
     }
 
     fn eval_defined_name(&mut self, name: &str, si: usize, scoped: bool) -> FValue {
-        let Some(index) = self.defined_name_index(name, si, scoped) else { return FValue::Error(ErrKind::Name); };
-        self.eval_definition(index, si)
+        if let Some(index) = self.defined_name_index(name, si, scoped) {
+            return self.eval_definition(index, si);
+        }
+        if !scoped
+            && self.has_tables
+            && let Some((t_si, (r1, c1, r2, c2))) = crate::table::find_table_data_range(self.wb, name)
+        {
+            return match self.range_values_coords(t_si, r1 as i64, c1 as i64, r2 as i64, c2 as i64) {
+                Ok(Arg::Range { values, rows, cols }) => {
+                    if rows == 1 && cols == 1 {
+                        values.first().cloned().unwrap_or(FValue::Empty)
+                    } else if rows == 0 || cols == 0 {
+                        FValue::Error(ErrKind::Ref)
+                    } else {
+                        FValue::Array(std::sync::Arc::new(value::Array::from_shared(rows, cols, values)))
+                    }
+                }
+                Ok(Arg::Val(v)) => v,
+                Err(e) => FValue::Error(e),
+            };
+        }
+        FValue::Error(ErrKind::Name)
     }
 
     fn eval_definition(&mut self, index: usize, si: usize) -> FValue {
@@ -2363,17 +2560,33 @@ impl<'a> Calc<'a> {
         } else {
             None
         };
+        // DA-10: Lexical scoping — LET/LAMBDA locals must never leak into workbook Defined Names.
+        let saved_env = std::mem::take(&mut self.env_stack);
+        let saved_extra = std::mem::take(&mut self.env_extra);
         let prev_off = self.ref_offset;
         self.ref_offset = (0, 0);
         let value = compiled::with_shifted(expanded.as_deref().unwrap_or(body), self.cur.0, self.cur.1, |node, dr, dc| {
             self.eval_node_shifted(node, si, dr, dc)
         }).unwrap_or(FValue::Error(ErrKind::Name));
         self.ref_offset = prev_off;
+        self.env_stack = saved_env;
+        self.env_extra = saved_extra;
         self.active_names.remove(&key);
         value
     }
 
     fn call_named_lambda(&mut self, name: &str, si: usize, scoped: bool, args: &[Arg]) -> FValue {
+        self.call_named_lambda_omitted(name, si, scoped, args, &[])
+    }
+
+    fn call_named_lambda_omitted(
+        &mut self,
+        name: &str,
+        si: usize,
+        scoped: bool,
+        args: &[Arg],
+        omitted: &[bool],
+    ) -> FValue {
         let Some(index) = self.defined_name_index(name, si, scoped) else {
             return FValue::Error(ErrKind::Name);
         };
@@ -2393,14 +2606,18 @@ impl<'a> Calc<'a> {
         }
         self.named_calls.push((index, cell, si, values.clone()));
         let caller = std::mem::take(&mut self.env_stack);
+        let caller_extra = std::mem::take(&mut self.env_extra);
         let result = stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || {
             match self.eval_definition(index, si) {
-                FValue::Lambda(lambda) => self.apply_lambda_val(&lambda, values, si),
+                FValue::Lambda(lambda) => {
+                    self.apply_lambda_val_extra(&lambda, values, omitted, &[], si)
+                }
                 FValue::Error(e) => FValue::Error(e),
                 _ => FValue::Error(ErrKind::Value),
             }
         });
         self.env_stack = caller;
+        self.env_extra = caller_extra;
         self.named_calls.pop();
         result
     }
@@ -2485,6 +2702,7 @@ impl<'a> Calc<'a> {
             return ready;
         };
         let outer = std::mem::take(&mut self.env_stack);
+        let outer_extra = std::mem::take(&mut self.env_extra);
         let mut stack = vec![(frame, None::<(RangeRemainder, EvalEnvironment)>)];
         let result = loop {
             let ((key, env), remainder) = stack.last_mut().unwrap();
@@ -2508,9 +2726,11 @@ impl<'a> Calc<'a> {
             }
             self.remove_visiting(*key);
             self.env_stack = std::mem::take(env);
+            self.env_extra = vec![EnvExtra::default(); self.env_stack.len()];
             let (si, r, c) = *key;
             let value = self.cell_value_inner(si, r, c, true);
             *env = std::mem::take(&mut self.env_stack);
+            self.env_extra.clear();
             if let Some(dependency) = self.requested.take() {
                 self.insert_visiting(*key);
                 *remainder = self.range_remainder.take().map(|cells| (cells, dependency.1.clone()));
@@ -2521,6 +2741,7 @@ impl<'a> Calc<'a> {
             if stack.is_empty() { break value; }
         };
         self.env_stack = outer;
+        self.env_extra = outer_extra;
         self.scheduling = false;
         result
     }
@@ -2629,9 +2850,30 @@ impl<'a> Calc<'a> {
         if outside_scope && !matches!(v, FValue::Lambda(_)) {
             v = to_fvalue(&cell.value);
         }
-        if let FValue::Array(a) = &v {
-            if array_blocked(self.wb, si, r, c, a, true) {
-                v = FValue::Error(ErrKind::Spill);
+        let anchor = CellRef::new(r, c);
+        let is_legacy_cse = self.array_anchor_rect(si, anchor).is_some();
+        if !is_legacy_cse
+            && let FValue::Array(a) = &v
+            && array_blocked(self.wb, si, r, c, a, true)
+        {
+            v = FValue::Error(ErrKind::Spill);
+        }
+        // Excel 公式单元格结果边界：顶层公式单元格或溢出数组中的 Empty 物化为 0（表达式内部保留 Empty，`DA-9`）
+        if !outside_scope {
+            match &mut v {
+                FValue::Empty => v = FValue::Number(0.0),
+                FValue::Array(a) if a.data.iter().any(|x| matches!(x, FValue::Empty)) => {
+                    let data = a
+                        .data
+                        .iter()
+                        .map(|x| match x {
+                            FValue::Empty => FValue::Number(0.0),
+                            other => other.clone(),
+                        })
+                        .collect();
+                    v = FValue::Array(std::sync::Arc::new(value::Array::new(a.rows, a.cols, data)));
+                }
+                _ => {}
             }
         }
         if self.wb.precision_as_displayed {
@@ -2721,6 +2963,14 @@ impl<'a> Calc<'a> {
         None
     }
 
+    fn is_dynamic_spill_formula(&self, si: usize, r: u32, c: u32) -> bool {
+        self.wb
+            .sheets
+            .get(si)
+            .and_then(|sh| sh.formula_of(r, c))
+            .is_some_and(crate::formula_needs_dynamic_meta)
+    }
+
     fn spill_value(&mut self, si: usize, r: u32, c: u32) -> FValue {
         if self.wb.sheets.get(si).is_none() {
             return FValue::Error(ErrKind::Ref);
@@ -2730,67 +2980,86 @@ impl<'a> Calc<'a> {
             if let Some(a) = self.materialized_spill(si, r, c) {
                 return FValue::Array(std::sync::Arc::new(a));
             }
-            if let crate::Value::Error(error) = self.wb.sheets[si].value(r, c) {
-                return FValue::Error(error);
+            if is_cached_spill_error(&self.wb.sheets[si].value(r, c)) {
+                return FValue::Error(ErrKind::Spill);
+            }
+            if self.is_dynamic_spill_formula(si, r, c) {
+                return to_fvalue(&self.wb.sheets[si].value(r, c));
             }
             return FValue::Error(ErrKind::Ref);
         }
         match self.cell_value(si, r, c) {
-            FValue::Array(a) => FValue::Array(a),
+            FValue::Array(a) => {
+                let anchor = CellRef::new(r, c);
+                if self.array_anchor_rect(si, anchor).is_none()
+                    && array_blocked(self.wb, si, r, c, &a, true)
+                {
+                    FValue::Error(ErrKind::Spill)
+                } else {
+                    FValue::Array(a)
+                }
+            }
             FValue::Error(e) => FValue::Error(e),
+            other if self.is_dynamic_spill_formula(si, r, c) => other,
             _ => FValue::Error(ErrKind::Ref),
         }
     }
 
     fn implicit_value(&mut self, n: &Node, si: usize) -> FValue {
-        match n {
-            Node::Range(a, b) => self.implicit_range(a, b, si),
-            _ => self.eval_node(n, si).scalar(),
-        }
-    }
-
-    fn implicit_range(&mut self, a: &RefExpr, b: &RefExpr, si: usize) -> FValue {
-        if a.book.is_some() || b.book.is_some() {
+        if let Node::Range(a, b) = n
+            && (a.book.is_some() || b.book.is_some())
+        {
             return match self.range_values(a, b, si) {
                 Ok(Arg::Range { values, .. }) => values.first().cloned().unwrap_or(FValue::Empty),
                 Ok(Arg::Val(v)) => v.scalar(),
                 Err(e) => FValue::Error(e),
             };
         }
-        let idx = match self.sheet_index(a.sheet.as_deref().or(b.sheet.as_deref()), si) {
-            Ok(i) => i,
-            Err(e) => return FValue::Error(e),
-        };
-        let (ar, ac) = (self.r_row(a), self.r_col(a));
-        let (br, bc) = (self.r_row(b), self.r_col(b));
-        let (r1, c1) = (ar.min(br).max(0) as u32, ac.min(bc).max(0) as u32);
-        let (mut r2, mut c2) = (ar.max(br).max(0) as u32, ac.max(bc).max(0) as u32);
-        let (max_r, max_c) = self.sheet_bounds(idx);
-        if r1 == 0 && r2 == 1_048_575 {
-            r2 = r2.min(max_r);
+        match self.resolve_node_rect(n, si) {
+            Ok((idx, r1, c1, r2, c2)) => {
+                if !matches!(n, Node::Ref(_) | Node::Range(..))
+                    && let Some(dw) = self.deps_watch
+                {
+                    dw.record_dynamic_watch((self.cur_sheet, self.cur.0, self.cur.1), idx, r1, c1, r2, c2);
+                }
+                self.implicit_rect(idx, r1, c1, r2, c2)
+            }
+            Err(e)
+                if matches!(
+                    n,
+                    Node::Ref(_)
+                        | Node::Range(..)
+                        | Node::Spill(_)
+                        | Node::DynRange(..)
+                        | Node::Intersect(..)
+                ) =>
+            {
+                FValue::Error(e)
+            }
+            Err(_) => self.eval_node(n, si).scalar(),
         }
-        if c1 == 0 && c2 == 16_383 {
-            c2 = c2.min(max_c);
-        }
-        if r1 > r2 || c1 > c2 {
+    }
+
+    fn implicit_rect(&mut self, idx: usize, r1: i64, c1: i64, r2: i64, c2: i64) -> FValue {
+        if r1 < 0 || c1 < 0 || r1 > r2 || c1 > c2 || r2 > 1_048_575 || c2 > 16_383 {
             return FValue::Error(ErrKind::Value);
         }
         let (fr, fc) = (self.cur.0 as i64, self.cur.1 as i64);
         let target = if r1 == r2 && c1 == c2 {
-            Some((r1, c1))
+            Some((r1 as u32, c1 as u32))
         } else if r1 == r2 {
-            if fc >= c1 as i64 && fc <= c2 as i64 {
-                Some((r1, fc as u32))
+            if fc >= c1 && fc <= c2 {
+                Some((r1 as u32, fc as u32))
             } else {
                 None
             }
         } else if c1 == c2 {
-            if fr >= r1 as i64 && fr <= r2 as i64 {
-                Some((fr as u32, c1))
+            if fr >= r1 && fr <= r2 {
+                Some((fr as u32, c1 as u32))
             } else {
                 None
             }
-        } else if fr >= r1 as i64 && fr <= r2 as i64 && fc >= c1 as i64 && fc <= c2 as i64 {
+        } else if fr >= r1 && fr <= r2 && fc >= c1 && fc <= c2 {
             Some((fr as u32, fc as u32))
         } else {
             None
@@ -2946,17 +3215,233 @@ impl<'a> Calc<'a> {
         Ok(arc)
     }
 
+    fn collect_full_axis_bounds(&mut self, nodes: &[Node], si: usize) -> Option<(u32, u32)> {
+        fn visit(
+            this: &mut Calc<'_>,
+            node: &Node,
+            si: usize,
+            first_sheet: &mut Option<usize>,
+            multi_sheet: &mut bool,
+            max_r: &mut u32,
+            max_c: &mut u32,
+        ) {
+            match node {
+                Node::Range(a, b)
+                    if a.book.is_none()
+                        && b.book.is_none()
+                        && a.sheet2.is_none()
+                        && b.sheet2.is_none() =>
+                {
+                    let (ar, ac) = (this.r_row(a), this.r_col(a));
+                    let (br, bc) = (this.r_row(b), this.r_col(b));
+                    let (r1, c1) = (ar.min(br).max(0), ac.min(bc).max(0));
+                    let (r2, c2) = (ar.max(br).max(0), ac.max(bc).max(0));
+                    let full_rows = r1 == 0 && r2 == 1_048_575;
+                    let full_cols = c1 == 0 && c2 == 16_383;
+                    let span_r = r2 - r1 + 1;
+                    let span_c = c2 - c1 + 1;
+                    let area = span_r.saturating_mul(span_c);
+                    let huge = span_r > 200_000
+                        || (span_c > 256 && area > 200_000)
+                        || (span_r > 256 && area > 4_000_000);
+                    if (full_rows || full_cols || huge)
+                        && let Ok(sidx) = this.sheet_index(a.sheet.as_deref().or(b.sheet.as_deref()), si)
+                    {
+                        if let Some(prev) = *first_sheet {
+                            if prev != sidx {
+                                *multi_sheet = true;
+                            }
+                        } else {
+                            *first_sheet = Some(sidx);
+                        }
+                        let (sr, sc) = this.sheet_bounds(sidx);
+                        *max_r = (*max_r).max(sr);
+                        *max_c = (*max_c).max(sc);
+                    }
+                }
+                Node::Unary(_, inner) | Node::Percent(inner) | Node::Implicit(inner) => {
+                    visit(this, inner, si, first_sheet, multi_sheet, max_r, max_c);
+                }
+                Node::Binary(_, l, r) | Node::DynRange(l, r) | Node::Intersect(l, r) => {
+                    visit(this, l, si, first_sheet, multi_sheet, max_r, max_c);
+                    visit(this, r, si, first_sheet, multi_sheet, max_r, max_c);
+                }
+                Node::Func(_, args) | Node::Union(args) => {
+                    for a in args {
+                        visit(this, a, si, first_sheet, multi_sheet, max_r, max_c);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut first_sheet = None;
+        let mut multi_sheet = false;
+        let mut max_r = 0u32;
+        let mut max_c = 0u32;
+        for n in nodes {
+            visit(self, n, si, &mut first_sheet, &mut multi_sheet, &mut max_r, &mut max_c);
+        }
+        multi_sheet.then_some((max_r, max_c))
+    }
+
+    /// 统计节点树中所有会触发整列/整行/超大区裁剪的区域在各工作表上的最大使用行列边界（用于 `SUMPRODUCT` 空白尾行补算）。
+    fn collect_cropped_axis_bounds(&mut self, nodes: &[Node], si: usize) -> (bool, bool, u32, u32) {
+        fn visit(
+            this: &mut Calc<'_>,
+            node: &Node,
+            si: usize,
+            has_row_crop: &mut bool,
+            has_col_crop: &mut bool,
+            max_r: &mut u32,
+            max_c: &mut u32,
+        ) {
+            match node {
+                Node::Range(a, b)
+                    if a.book.is_none()
+                        && b.book.is_none()
+                        && a.sheet2.is_none()
+                        && b.sheet2.is_none() =>
+                {
+                    let (ar, ac) = (this.r_row(a), this.r_col(a));
+                    let (br, bc) = (this.r_row(b), this.r_col(b));
+                    let (r1, c1) = (ar.min(br).max(0), ac.min(bc).max(0));
+                    let (r2, c2) = (ar.max(br).max(0), ac.max(bc).max(0));
+                    let full_rows = r1 == 0 && r2 == 1_048_575;
+                    let full_cols = c1 == 0 && c2 == 16_383;
+                    let span_r = r2 - r1 + 1;
+                    let span_c = c2 - c1 + 1;
+                    let area = span_r.saturating_mul(span_c);
+                    let row_crop = full_rows || span_r > 200_000 || (span_r > 256 && area > 4_000_000);
+                    let col_crop = full_cols || (span_c > 256 && area > 200_000);
+                    if (row_crop || col_crop)
+                        && let Ok(sidx) = this.sheet_index(a.sheet.as_deref().or(b.sheet.as_deref()), si)
+                    {
+                        *has_row_crop |= row_crop;
+                        *has_col_crop |= col_crop;
+                        let (sr, sc) = this.sheet_bounds(sidx);
+                        *max_r = (*max_r).max(sr);
+                        *max_c = (*max_c).max(sc);
+                    }
+                }
+                Node::Name(_) | Node::ScopedName { .. } => {
+                    if let Some(rr) = this.resolve_range_node(node, si)
+                        && !rr.is_ext()
+                        && !rr.is_3d()
+                        && let Ok(sidx) = this.sheet_index(rr.sheet.as_deref(), si)
+                    {
+                        let (r1, c1, r2, c2) = (rr.r1().max(0), rr.c1().max(0), rr.r2().max(0), rr.c2().max(0));
+                        let full_rows = r1 == 0 && r2 == 1_048_575;
+                        let full_cols = c1 == 0 && c2 == 16_383;
+                        let span_r = r2 - r1 + 1;
+                        let span_c = c2 - c1 + 1;
+                        let area = span_r.saturating_mul(span_c);
+                        let row_crop = full_rows || span_r > 200_000 || (span_r > 256 && area > 4_000_000);
+                        let col_crop = full_cols || (span_c > 256 && area > 200_000);
+                        if row_crop || col_crop {
+                            *has_row_crop |= row_crop;
+                            *has_col_crop |= col_crop;
+                            let (sr, sc) = this.sheet_bounds(sidx);
+                            *max_r = (*max_r).max(sr);
+                            *max_c = (*max_c).max(sc);
+                        }
+                    }
+                }
+                Node::Unary(_, inner) | Node::Percent(inner) | Node::Implicit(inner) => {
+                    visit(this, inner, si, has_row_crop, has_col_crop, max_r, max_c);
+                }
+                Node::Binary(_, l, r) | Node::DynRange(l, r) | Node::Intersect(l, r) => {
+                    visit(this, l, si, has_row_crop, has_col_crop, max_r, max_c);
+                    visit(this, r, si, has_row_crop, has_col_crop, max_r, max_c);
+                }
+                Node::Func(_, args) | Node::Union(args) => {
+                    for a in args {
+                        visit(this, a, si, has_row_crop, has_col_crop, max_r, max_c);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (mut hr, mut hc, mut mr, mut mc) = (false, false, 0u32, 0u32);
+        for n in nodes {
+            visit(self, n, si, &mut hr, &mut hc, &mut mr, &mut mc);
+        }
+        (hr, hc, mr, mc)
+    }
+
+    /// 推导表达式未裁剪的原始行列维度（用于 `SUMPRODUCT` / `GROUPBY` 形状预校验，防止整列裁剪掩盖维度失配，`P0-3`/`P0-6`）。
+    fn node_uncropped_dims(&self, node: &Node, si: usize) -> Option<(usize, usize)> {
+        match node {
+            Node::Number(_) | Node::Text(_) | Node::Bool(_) | Node::Empty => Some((1, 1)),
+            Node::Err(_) => None,
+            Node::Array(r, c, _) => Some((*r, *c)),
+            Node::Range(..) | Node::Ref(_) | Node::Name(_) | Node::ScopedName { .. } => {
+                let rr = self.resolve_range_node(node, si)?;
+                if rr.is_3d() {
+                    return None;
+                }
+                let (r1, c1, r2, c2) = (rr.r1(), rr.c1(), rr.r2(), rr.c2());
+                if r1 < 0 || c1 < 0 || r2 < r1 || c2 < c1 {
+                    return None;
+                }
+                Some(((r2 - r1 + 1) as usize, (c2 - c1 + 1) as usize))
+            }
+            Node::Unary(_, inner) | Node::Percent(inner) => self.node_uncropped_dims(inner, si),
+            Node::Binary(_, l, r) => {
+                let ld = self.node_uncropped_dims(l, si)?;
+                let rd = self.node_uncropped_dims(r, si)?;
+                broadcast_dims(ld, rd)
+            }
+            Node::Func(f, args)
+                if supports_scalar_array_lift(f.id())
+                    || supports_extra_scalar_array_lift(f.as_str()) =>
+            {
+                let mut shape = (1usize, 1usize);
+                for a in args {
+                    let d = self.node_uncropped_dims(a, si)?;
+                    shape = broadcast_dims(shape, d)?;
+                }
+                Some(shape)
+            }
+            _ => None,
+        }
+    }
+
+    fn node_has_position_or_nondet(node: &Node) -> bool {
+        match node {
+            Node::Func(f, args) => {
+                let id = f.id();
+                id.is_position_or_layout()
+                    || id.is_nondeterministic_volatile()
+                    || id.is_volatile_ref()
+                    || args.iter().any(Self::node_has_position_or_nondet)
+            }
+            Node::Unary(_, inner) | Node::Percent(inner) | Node::Implicit(inner) => {
+                Self::node_has_position_or_nondet(inner)
+            }
+            Node::Binary(_, l, r) | Node::DynRange(l, r) | Node::Intersect(l, r) => {
+                Self::node_has_position_or_nondet(l) || Self::node_has_position_or_nondet(r)
+            }
+            Node::Union(items) => items.iter().any(Self::node_has_position_or_nondet),
+            _ => false,
+        }
+    }
+
     fn range_values_coords(&mut self, si: usize, ar: i64, ac: i64, br: i64, bc: i64) -> Result<Arg, ErrKind> {
         let (r1, c1) = (ar.min(br).max(0) as u32, ac.min(bc).max(0) as u32);
         let (mut r2, mut c2) = (ar.max(br).max(0) as u32, ac.max(bc).max(0) as u32);
-        let (max_r, max_c) = self.sheet_bounds(si);
+        let (raw_max_r, raw_max_c) = self.sheet_bounds(si);
+        let (max_r, max_c) = match self.crop_floor {
+            Some((fr, fc)) => (raw_max_r.max(fr).min(1_048_575), raw_max_c.max(fc).min(16_383)),
+            None => (raw_max_r, raw_max_c),
+        };
         let full_cols = c1 == 0 && c2 == 16_383;
         let full_rows = r1 == 0 && r2 == 1_048_575;
         if full_cols {
             c2 = c2.min(max_c);
         }
         if full_rows {
-            r2 = r2.min(max_r);
+            let row_cap = self.crop_exact_rows.unwrap_or(max_r);
+            r2 = r2.min(row_cap);
         }
         if r1 > r2 || c1 > c2 {
             return Ok(Arg::Range {
@@ -2965,11 +3450,24 @@ impl<'a> Calc<'a> {
                 cols: 0,
             });
         }
-        let huge = (r2 as u64 - r1 as u64 + 1) * (c2 as u64 - c1 as u64 + 1) > 200_000;
-        if huge {
-            r2 = r2.min(max_r);
-            c2 = c2.min(max_c);
-            if r1 > r2 || c1 > c2 {
+        let span_r = r2 as u64 - r1 as u64 + 1;
+        let span_c = c2 as u64 - c1 as u64 + 1;
+        let area = span_r.saturating_mul(span_c);
+        // P0-5: 按轴独立裁剪——避免多列有限区（如 V2:Z50000）与单列条件（V2:V50000）不对称裁剪，
+        // 且绝不裁掉有限显式多列区域（如 V2:Z1048576）的空白尾列。
+        let crop_rows = span_r > 200_000 || (span_r > 256 && area > 4_000_000);
+        let crop_cols = span_c > 256 && area > 200_000;
+        if crop_rows || crop_cols {
+            if crop_rows {
+                r2 = r2.min(self.crop_exact_rows.unwrap_or(max_r));
+            }
+            if crop_cols {
+                c2 = c2.min(max_c);
+            }
+            let outside_other_axis = self.crop_floor.is_none()
+                && self.crop_exact_rows.is_none()
+                && ((crop_rows && c1 > max_c) || (crop_cols && r1 > max_r));
+            if r1 > r2 || c1 > c2 || outside_other_axis {
                 return Ok(Arg::Range {
                     values: std::sync::Arc::new(Vec::new()),
                     rows: 0,
@@ -3041,11 +3539,11 @@ impl<'a> Calc<'a> {
                 })
             }
             Node::Name(n) if !self.env_stack.iter().rev().any(|env| env.contains_key(n)) => {
-                self.defined_name_index(n, si, false).and_then(|idx| {
+                if let Some(idx) = self.defined_name_index(n, si, false) {
                     let src = self.wb.names[idx].2.trim_start_matches('=');
                     let parsed = compile_at(src, self.cur.0, self.cur.1).ok()?;
                     let (a, b) = single_sheet_range(&parsed)?;
-                    Some(ResolvedRange {
+                    return Some(ResolvedRange {
                         book: a.book.or(b.book).map(Cow::Owned),
                         sheet: a.sheet.or(b.sheet).map(Cow::Owned),
                         sheet2: None,
@@ -3057,8 +3555,28 @@ impl<'a> Calc<'a> {
                         a_col_abs: a.col_abs,
                         b_row_abs: b.row_abs,
                         b_col_abs: b.col_abs,
-                    })
-                })
+                    });
+                }
+                if self.has_tables
+                    && let Some((t_si, (r1, c1, r2, c2))) =
+                        crate::table::find_table_data_range(self.wb, n)
+                {
+                    let sheet = self.wb.sheets.get(t_si)?.name.clone();
+                    return Some(ResolvedRange {
+                        book: None,
+                        sheet: Some(Cow::Owned(sheet)),
+                        sheet2: None,
+                        a_row: r1 as i64,
+                        a_col: c1 as i64,
+                        b_row: r2 as i64,
+                        b_col: c2 as i64,
+                        a_row_abs: true,
+                        a_col_abs: true,
+                        b_row_abs: true,
+                        b_col_abs: true,
+                    });
+                }
+                None
             }
             Node::ScopedName {
                 book: None,
@@ -3257,28 +3775,47 @@ impl<'a> Calc<'a> {
                     };
                     let (ar, ac) = (self.r_row(a), self.r_col(a));
                     let (br, bc) = (self.r_row(b), self.r_col(b));
-                    let mut vals = Vec::new();
-                    let mut rows = 0usize;
-                    let mut cols = 0usize;
+                    let mut slices: Vec<(usize, usize, Vec<FValue>)> = Vec::with_capacity(idxs.len());
+                    let mut total_rows = 0usize;
+                    let mut max_cols = 0usize;
                     for idx in idxs {
                         match self.range_values_coords(idx, ar, ac, br, bc) {
                             Ok(Arg::Range { values, rows: rr, cols: cc }) => {
-                                rows += rr;
-                                cols = cols.max(cc);
-                                vals.extend((*values).iter().cloned());
+                                if rr > 0 && cc > 0 {
+                                    total_rows += rr;
+                                    max_cols = max_cols.max(cc);
+                                    slices.push((rr, cc, (*values).clone()));
+                                }
                             }
                             Ok(Arg::Val(v)) => {
-                                rows += 1;
-                                cols = cols.max(1);
-                                vals.push(v.scalar());
+                                total_rows += 1;
+                                max_cols = max_cols.max(1);
+                                slices.push((1, 1, vec![v.scalar()]));
                             }
                             Err(e) => return FValue::Error(e),
                         }
                     }
-                    if vals.is_empty() {
-                        return FValue::Error(ErrKind::Ref);
+                    if total_rows == 0 || max_cols == 0 {
+                        return FValue::Array(std::sync::Arc::new(value::Array::new(
+                            1,
+                            1,
+                            vec![FValue::Empty],
+                        )));
                     }
-                    FValue::Array(std::sync::Arc::new(value::Array::new(rows.max(1), cols.max(1), vals)))
+                    let Ok(total_len) = checked_array_len(total_rows, max_cols, MAX_ARRAY_CELLS) else {
+                        return FValue::Error(ErrKind::Num);
+                    };
+                    let mut vals = Vec::with_capacity(total_len);
+                    for (rr, cc, slice) in slices {
+                        for r in 0..rr {
+                            let row_start = r * cc;
+                            vals.extend_from_slice(&slice[row_start..row_start + cc]);
+                            if cc < max_cols {
+                                vals.resize(vals.len() + (max_cols - cc), FValue::Empty);
+                            }
+                        }
+                    }
+                    FValue::Array(std::sync::Arc::new(value::Array::new(total_rows, max_cols, vals)))
                 } else {
                     match self.range_values(a, b, si) {
                         Ok(Arg::Range { values, rows, cols }) => {
@@ -3339,20 +3876,7 @@ impl<'a> Calc<'a> {
                     Err(e) => FValue::Error(e),
                 }
             }
-            Node::Union(items) => {
-                let mut vals = Vec::new();
-                for item in items {
-                    let b = self.operand_block(item, si);
-                    vals.extend_from_slice(b.slice());
-                }
-                if vals.is_empty() {
-                    FValue::Error(ErrKind::Value)
-                } else if vals.len() == 1 {
-                    vals.into_iter().next().unwrap()
-                } else {
-                    FValue::Array(std::sync::Arc::new(value::Array::new(vals.len(), 1, vals)))
-                }
-            }
+            Node::Union(_) => FValue::Error(ErrKind::Value),
             Node::Unary(neg, e) => {
                 self.eval_numeric_unary(e, si, |n| if *neg { -n } else { n })
             }
@@ -3368,6 +3892,36 @@ impl<'a> Calc<'a> {
     }
 
     fn eval_func(&mut self, name: &FuncName, nodes: &[Node], si: usize) -> FValue {
+        // LET / LAMBDA 局部绑定为 LAMBDA 时，优先遮蔽所有内置函数（含 special forms，`DA-30`）
+        if !self.env_stack.is_empty()
+            && let Some(FValue::Lambda(lam)) = self
+                .env_stack
+                .iter()
+                .rev()
+                .find_map(|m| m.get(name.as_str()).cloned())
+        {
+            if nodes.len() > lam.params.len() {
+                return FValue::Error(ErrKind::Value);
+            }
+            let mut vals = Vec::with_capacity(lam.params.len());
+            let mut omitted = Vec::with_capacity(lam.params.len());
+            let mut refs = Vec::with_capacity(lam.params.len());
+            for i in 0..lam.params.len() {
+                match nodes.get(i) {
+                    None | Some(Node::Empty) => {
+                        vals.push(FValue::Empty);
+                        omitted.push(true);
+                        refs.push(None);
+                    }
+                    Some(n) => {
+                        refs.push(self.resolve_node_rect(n, si).ok());
+                        vals.push(self.eval_node(n, si));
+                        omitted.push(false);
+                    }
+                }
+            }
+            return self.apply_lambda_val_extra(&lam, vals, &omitted, &refs, si);
+        }
         if matches!(name.as_str(), "IMAGE" | "DISPIMG") {
             let args = nodes.iter().map(|n| self.eval_node(n, si)).collect::<Vec<_>>();
             if let Some(FValue::Error(e)) = args.iter().find(|v| matches!(v, FValue::Error(_))) {
@@ -3391,75 +3945,136 @@ impl<'a> Calc<'a> {
             "GETPIVOTDATA" => return self.get_pivot_data(nodes,si),
             "GROUPBY" | "PIVOTBY" => return self.grouped_formula(nodes,si,name.as_str()=="PIVOTBY")
                 .unwrap_or_else(FValue::Error),
+            "UNIQUE" if !nodes.is_empty() => {
+                // 整列/整行 UNIQUE(A:A) 不受公式所在行影响，稳定保留空尾（至少 2 行空尾以区分 exactly_once，`CA-12`）
+                if let Some(rr) = self.resolve_range_node(&nodes[0], si)
+                    && !rr.is_ext()
+                    && !rr.is_3d()
+                    && let Ok(sidx) = self.sheet_index(rr.sheet.as_deref(), si)
+                {
+                    let (r1, c1, r2, c2) = (rr.r1(), rr.c1(), rr.r2(), rr.c2());
+                    let full_col = r1 == 0 && r2 == 1_048_575 && c1 >= 0 && c2 >= c1;
+                    let full_row = c1 == 0 && c2 == 16_383 && r1 >= 0 && r2 >= r1;
+                    if full_col || full_row {
+                        let (eff_r2, eff_c2) = if full_col {
+                            let mut max_col_r = 0u32;
+                            for c in c1..=c2 {
+                                max_col_r = max_col_r.max(self.col_max_row(sidx, c as u32));
+                            }
+                            ((max_col_r as i64 + 2).min(1_048_575), c2)
+                        } else {
+                            let (_, max_c) = self.sheet_bounds(sidx);
+                            (r2, (max_c as i64 + 2).min(16_383))
+                        };
+                        let rows = (eff_r2 - r1 + 1) as usize;
+                        let cols = (eff_c2 - c1 + 1) as usize;
+                        if let Ok(total) = checked_array_len(rows, cols, MAX_ARRAY_CELLS)
+                            && let Ok(values) =
+                                self.materialize_range((sidx, r1, c1, eff_r2, eff_c2), total)
+                        {
+                            let mut args = Vec::with_capacity(nodes.len());
+                            args.push(Arg::Range { values, rows, cols });
+                            if nodes.len() > 1 {
+                                args.extend(self.function_args(id, &nodes[1..], si));
+                            }
+                            if self.requested.is_some() {
+                                return FValue::Error(ErrKind::Ref);
+                            }
+                            return functions::call_id_in(self.ctx, id, "UNIQUE", &args);
+                        }
+                    }
+                }
+            }
+            "FILTER" | "SORTBY" if nodes.len() >= 2 => {
+                if let Some((fr, fc)) = self.collect_full_axis_bounds(nodes, si) {
+                    let prev = self.crop_floor;
+                    self.crop_floor = Some(match prev {
+                        Some((pr, pc)) => (pr.max(fr), pc.max(fc)),
+                        None => (fr, fc),
+                    });
+                    let out = self.eval_func_generic(name, nodes, si);
+                    self.crop_floor = prev;
+                    return out;
+                }
+            }
             _ => {}
         }
         match id {
-            FuncId::If if nodes.len() >= 2 => {
-                let cond = self.eval_node(&nodes[0], si);
-                if let FValue::Array(ca) = cond {
-                    let any_true = ca.data.iter().any(|v| matches!(v.to_bool(), Ok(true)));
-                    let any_false = ca.data.iter().any(|v| matches!(v.to_bool(), Ok(false)));
-                    let tv = if any_true {
-                        self.operand_block(&nodes[1], si)
-                    } else {
-                        Arg::Val(FValue::Bool(false))
-                    };
-                    let fv = if any_false {
-                        if nodes.len() >= 3 {
-                            self.operand_block(&nodes[2], si)
+            FuncId::If => {
+                if !(2..=3).contains(&nodes.len()) {
+                    return FValue::Error(ErrKind::Value);
+                }
+                let prev_floor = self.crop_floor;
+                if let Some((fr, fc)) = self.collect_full_axis_bounds(nodes, si) {
+                    self.crop_floor = Some(match prev_floor {
+                        Some((pr, pc)) => (pr.max(fr), pc.max(fc)),
+                        None => (fr, fc),
+                    });
+                }
+                let out = (|| {
+                    let cond = self.eval_node(&nodes[0], si);
+                    if let FValue::Array(ref ca) = cond
+                        && (ca.rows > 1 || ca.cols > 1)
+                    {
+                        // P2-4: array IF materializes omitted branch (`Node::Empty`) as 0,
+                        // while scalar IF keeps omitted branch `Empty` inside expressions.
+                        let tv = if matches!(nodes[1], Node::Empty) {
+                            Arg::Val(FValue::Number(0.0))
+                        } else {
+                            self.operand_block(&nodes[1], si)
+                        };
+                        let fv = if nodes.len() >= 3 {
+                            if matches!(nodes[2], Node::Empty) {
+                                Arg::Val(FValue::Number(0.0))
+                            } else {
+                                self.operand_block(&nodes[2], si)
+                            }
                         } else {
                             Arg::Val(FValue::Bool(false))
+                        };
+                        let (tr, tc) = functions::range_dims(&tv);
+                        let (fr, fc) = functions::range_dims(&fv);
+                        let Some((r1, c1)) = broadcast_dims((ca.rows, ca.cols), (tr, tc)) else {
+                            return FValue::Error(ErrKind::Value);
+                        };
+                        let Some((rows, cols)) = broadcast_dims((r1, c1), (fr, fc)) else {
+                            return FValue::Error(ErrKind::Value);
+                        };
+                        if rows.saturating_mul(cols) > 1_000_000 {
+                            return FValue::Error(ErrKind::Value);
                         }
-                    } else {
-                        Arg::Val(FValue::Bool(false))
-                    };
-                    let (tr, tc) = functions::range_dims(&tv);
-                    let (fr, fc) = functions::range_dims(&fv);
-                    let Some((r1, c1)) = broadcast_dims((ca.rows, ca.cols), (tr, tc)) else {
-                        return FValue::Error(ErrKind::Value);
-                    };
-                    let Some((rows, cols)) = broadcast_dims((r1, c1), (fr, fc)) else {
-                        return FValue::Error(ErrKind::Value);
-                    };
-                    if rows.saturating_mul(cols) > 1_000_000 {
-                        return FValue::Error(ErrKind::Value);
-                    }
-                    let ts = tv.slice();
-                    let fs = fv.slice();
-                    let mut out = Vec::with_capacity(rows * cols);
-                    for i in 0..rows {
-                        for j in 0..cols {
-                            let ci = (if ca.rows == 1 { 0 } else { i }) * ca.cols
-                                + (if ca.cols == 1 { 0 } else { j });
-                            let val = match ca.data[ci].to_bool() {
-                                Ok(true) => {
-                                    let ti = (if tr == 1 { 0 } else { i }) * tc
-                                        + (if tc == 1 { 0 } else { j });
-                                    ts.get(ti).cloned().unwrap_or(FValue::Empty)
-                                }
-                                Ok(false) => {
-                                    let fi = (if fr == 1 { 0 } else { i }) * fc
-                                        + (if fc == 1 { 0 } else { j });
-                                    fs.get(fi).cloned().unwrap_or(FValue::Empty)
-                                }
-                                Err(e) => FValue::Error(e),
-                            };
-                            out.push(val);
+                        let ts = tv.slice();
+                        let fs = fv.slice();
+                        let mut out = Vec::with_capacity(rows * cols);
+                        for i in 0..rows {
+                            for j in 0..cols {
+                                let cv = broadcast_get(&ca.data, ca.rows, ca.cols, i, j);
+                                let val = match cv.to_bool() {
+                                    Ok(true) => broadcast_get(ts, tr, tc, i, j),
+                                    Ok(false) => broadcast_get(fs, fr, fc, i, j),
+                                    Err(e) => FValue::Error(e),
+                                };
+                                out.push(val);
+                            }
                         }
+                        return FValue::Array(std::sync::Arc::new(value::Array::new(
+                            rows, cols, out,
+                        )));
                     }
-                    return FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, out)));
-                }
-                match cond.to_bool() {
-                    Ok(true) => self.eval_node(&nodes[1], si),
-                    Ok(false) => {
-                        if nodes.len() >= 3 {
-                            self.eval_node(&nodes[2], si)
-                        } else {
-                            FValue::Bool(false)
+                    match cond.scalar().to_bool() {
+                        Ok(true) => self.eval_node(&nodes[1], si),
+                        Ok(false) => {
+                            if nodes.len() >= 3 {
+                                self.eval_node(&nodes[2], si)
+                            } else {
+                                FValue::Bool(false)
+                            }
                         }
+                        Err(e) => FValue::Error(e),
                     }
-                    Err(e) => FValue::Error(e),
-                }
+                })();
+                self.crop_floor = prev_floor;
+                out
             }
             FuncId::IfError | FuncId::IfNa if nodes.len() >= 2 => {
                 let na_only = id == FuncId::IfNa;
@@ -3480,14 +4095,8 @@ impl<'a> Calc<'a> {
                         sv
                     };
                 }
+                // 数组形态始终与 fallback 联合广播输出形状（修复 IFERROR({1;2},{10,20}) -> 2×2，`TDF-27`）
                 let vs = v.slice();
-                if !vs.iter().any(matches_err) {
-                    return FValue::Array(std::sync::Arc::new(value::Array::new(
-                        vr,
-                        vc,
-                        vs.to_vec(),
-                    )));
-                }
                 let fb = self.operand_block(&nodes[1], si);
                 let (fr, fc) = functions::range_dims(&fb);
                 let Some((rows, cols)) = broadcast_dims((vr, vc), (fr, fc)) else {
@@ -3500,13 +4109,9 @@ impl<'a> Calc<'a> {
                 let mut out = Vec::with_capacity(rows * cols);
                 for i in 0..rows {
                     for j in 0..cols {
-                        let vi = (if vr == 1 { 0 } else { i }) * vc
-                            + (if vc == 1 { 0 } else { j });
-                        let elem = vs.get(vi).cloned().unwrap_or(FValue::Empty);
+                        let elem = broadcast_get(vs, vr, vc, i, j);
                         if matches_err(&elem) {
-                            let fi = (if fr == 1 { 0 } else { i }) * fc
-                                + (if fc == 1 { 0 } else { j });
-                            out.push(fbs.get(fi).cloned().unwrap_or(FValue::Empty));
+                            out.push(broadcast_get(fbs, fr, fc, i, j));
                         } else {
                             out.push(elem);
                         }
@@ -3514,12 +4119,18 @@ impl<'a> Calc<'a> {
                 }
                 FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, out)))
             }
-            // LET(x, 1, y, x+1, y*2)：使用内联小帧（<= 4 绑定零堆分配）
-            FuncId::Let if nodes.len() >= 3 => {
+            // LET(x, 1, y, x+1, y*2)：使用内联小帧（<= 4 绑定零堆分配），校验奇数参数与合法名，保留引用身份（`DA-21`）
+            FuncId::Let => {
+                if nodes.len() < 3 || nodes.len().is_multiple_of(2) {
+                    return FValue::Error(ErrKind::Value);
+                }
                 self.env_stack.push(std::sync::Arc::new(value::EnvFrame::new_small()));
+                self.env_extra.push(EnvExtra::default());
                 let mut i = 0;
+                let mut valid = true;
                 while i + 2 < nodes.len() {
                     if let Node::Name(nm) = &nodes[i] {
+                        let rect = self.resolve_node_rect(&nodes[i + 1], si).ok();
                         let v = match &nodes[i + 1] {
                             Node::Range(a, b) => match self.range_values(a, b, si) {
                                 Ok(Arg::Range { values, rows, cols }) => FValue::Array(
@@ -3532,82 +4143,140 @@ impl<'a> Calc<'a> {
                         };
                         std::sync::Arc::make_mut(self.env_stack.last_mut().unwrap())
                             .insert(nm.as_str(), v);
+                        self.env_extra.last_mut().unwrap().set_ref(nm.as_str(), rect);
+                    } else {
+                        valid = false;
+                        break;
                     }
                     i += 2;
                 }
-                let out = self.eval_node(nodes.last().unwrap(), si);
+                let out = if valid {
+                    self.eval_node(nodes.last().unwrap(), si)
+                } else {
+                    FValue::Error(ErrKind::Value)
+                };
                 self.env_stack.pop();
+                self.env_extra.pop();
                 out
             }
-            FuncId::IsRef => {
-                let is_ref = match nodes.first() {
-                    Some(Node::Ref(re)) => {
-                        let ok_sheet = re.book.is_some()
-                            || self.sheet_index(re.sheet.as_deref(), si).is_ok();
-                        ok_sheet && self.r_row(re) >= 0 && self.r_col(re) >= 0
-                    }
-                    Some(Node::Range(a, b)) => {
-                        let ok_sheet = a.book.is_some()
-                            || self.sheet_index(a.sheet.as_deref(), si).is_ok();
-                        ok_sheet
-                            && self.r_row(a) >= 0
-                            && self.r_col(a) >= 0
-                            && self.r_row(b) >= 0
-                            && self.r_col(b) >= 0
-                    }
-                    Some(Node::Spill(re)) => {
-                        self.sheet_index(re.sheet.as_deref(), si).is_ok()
-                            && self.r_row(re) >= 0
-                            && self.r_col(re) >= 0
-                    }
-                    Some(Node::Name(nm)) => {
-                        let in_env = self.env_stack.iter().rev().any(|m| m.contains_key(nm));
-                        if in_env {
-                            false
-                        } else if let Some(idx) = named_definition(self.wb, nm, si, false) {
-                            let body = self.wb.names[idx].2.trim_start_matches('=');
-                            matches!(parse(body), Ok(Node::Ref(_) | Node::Range(..) | Node::Spill(_)))
-                        } else {
-                            false
-                        }
-                    }
-                    Some(n @ Node::Func(f, _))
-                        if matches!(
-                            f.id(),
-                            FuncId::Indirect | FuncId::Offset | FuncId::Index | FuncId::XLookup
-                        ) =>
-                    {
-                        !self.eval_node(n, si).is_error()
-                    }
-                    _ => false,
-                };
-                FValue::Bool(is_ref)
-            }
+            FuncId::IsRef => match nodes.first() {
+                Some(n) => FValue::Bool(self.node_is_valid_ref(n, si)),
+                None => FValue::Error(ErrKind::Value),
+            },
             FuncId::IsFormula | FuncId::FormulaText => {
-                let Some(Node::Ref(re)) = nodes.first() else {
+                let Some(arg) = nodes.first() else {
                     return FValue::Error(ErrKind::Value);
                 };
-                match self.sheet_index(re.sheet.as_deref(), si) {
-                    Ok(idx) => {
-                        let r = self.r_row(re).max(0) as u32;
-                        let c = self.r_col(re).max(0) as u32;
-                        let formula = self.wb.sheets[idx].formula_of(r, c);
-                        match formula {
-                            Some(f) if id == FuncId::FormulaText => {
-                                FValue::Text(format!("={}", f.trim_start_matches('=')).into())
-                            }
-                            Some(_) => FValue::Bool(true),
-                            None if id == FuncId::FormulaText => FValue::Error(ErrKind::Na),
-                            None => FValue::Bool(false),
+                if nodes.len() != 1 || is_3d_ref_node(arg) {
+                    return FValue::Error(ErrKind::Value);
+                }
+                if let Node::Err(e) = arg {
+                    return FValue::Error(*e);
+                }
+                if matches!(
+                    arg,
+                    Node::Number(_)
+                        | Node::Text(_)
+                        | Node::Bool(_)
+                        | Node::Array(..)
+                        | Node::Unary(..)
+                        | Node::Percent(_)
+                        | Node::Binary(..)
+                        | Node::Empty
+                        | Node::Union(_)
+                ) {
+                    return FValue::Error(ErrKind::Value);
+                }
+                // 外部工作簿引用验证有效性（无效表/簿 -> #REF!，有效则无公式文本 -> #N/A / FALSE）
+                if let Node::Ref(re) = arg
+                    && let Some(book) = re.book.as_deref()
+                {
+                    let Some(li) = crate::xlinks::resolve_book(self.wb, book) else {
+                        return FValue::Error(ErrKind::Ref);
+                    };
+                    if crate::xlinks::sheet_slot(&self.wb.links[li], re.sheet.as_deref()).is_none()
+                        || self.r_row(re) < 0
+                        || self.r_col(re) < 0
+                    {
+                        return FValue::Error(ErrKind::Ref);
+                    }
+                    return if id == FuncId::FormulaText {
+                        FValue::Error(ErrKind::Na)
+                    } else {
+                        FValue::Bool(false)
+                    };
+                }
+                let (idx, r1, c1, r2, c2) = match self.resolve_node_rect(arg, si) {
+                    Ok(rect) => rect,
+                    Err(ErrKind::Ref)
+                        if matches!(arg, Node::Func(f, _) if !matches!(
+                            f.id(),
+                            FuncId::Indirect
+                                | FuncId::Offset
+                                | FuncId::Index
+                                | FuncId::Choose
+                                | FuncId::XLookup
+                                | FuncId::If
+                                | FuncId::Ifs
+                                | FuncId::Switch
+                                | FuncId::Let
+                        )) || matches!(arg, Node::Name(n) if self.env_stack.iter().rev().any(|m| m.contains_key(n))) =>
+                    {
+                        return FValue::Error(ErrKind::Value);
+                    }
+                    Err(e) => return FValue::Error(e),
+                };
+                if !matches!(arg, Node::Ref(_) | Node::Range(..))
+                    && let Some(dw) = self.deps_watch
+                {
+                    dw.record_dynamic_watch((self.cur_sheet, self.cur.0, self.cur.1), idx, r1, c1, r2, c2);
+                }
+                if r1 == r2 && c1 == c2 {
+                    let formula = self.wb.sheets[idx].formula_of(r1 as u32, c1 as u32);
+                    match formula {
+                        Some(f) if id == FuncId::FormulaText => {
+                            FValue::Text(format!("={}", f.trim_start_matches('=')).into())
+                        }
+                        Some(_) => FValue::Bool(true),
+                        None if id == FuncId::FormulaText => FValue::Error(ErrKind::Na),
+                        None => FValue::Bool(false),
+                    }
+                } else {
+                    let rows = (r2 - r1 + 1).max(0) as usize;
+                    let cols = (c2 - c1 + 1).max(0) as usize;
+                    let Ok(total) = checked_array_len(rows, cols, 1_000_000) else {
+                        return FValue::Error(ErrKind::Value);
+                    };
+                    let mut out = Vec::with_capacity(total);
+                    for r in r1..=r2 {
+                        for c in c1..=c2 {
+                            let formula = self.wb.sheets[idx].formula_of(r as u32, c as u32);
+                            out.push(match formula {
+                                Some(f) if id == FuncId::FormulaText => {
+                                    FValue::Text(format!("={}", f.trim_start_matches('=')).into())
+                                }
+                                Some(_) => FValue::Bool(true),
+                                None if id == FuncId::FormulaText => FValue::Error(ErrKind::Na),
+                                None => FValue::Bool(false),
+                            });
                         }
                     }
-                    Err(e) => FValue::Error(e),
+                    FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, out)))
                 }
             }
             FuncId::Sheet => {
                 match nodes.first() {
-                    Some(Node::Ref(re)) | Some(Node::Range(re, _)) => {
-                        if let Some(book) = re.book.as_deref() {
+                    None | Some(Node::Empty) => FValue::number((si + 1) as f64),
+                    Some(arg) => {
+                        if nodes.len() > 1 {
+                            return FValue::Error(ErrKind::Value);
+                        }
+                        if is_3d_ref_node(arg) {
+                            return FValue::Error(ErrKind::Value);
+                        }
+                        if let Node::Ref(re) | Node::Range(re, _) = arg
+                            && let Some(book) = re.book.as_deref()
+                        {
                             let Some(li) = crate::xlinks::resolve_book(self.wb, book) else {
                                 return FValue::Error(ErrKind::Ref);
                             };
@@ -3617,17 +4286,61 @@ impl<'a> Calc<'a> {
                             };
                             return FValue::number((slot + 1) as f64);
                         }
-                        match self.sheet_index(re.sheet.as_deref(), si) {
-                            Ok(idx) => FValue::number((idx + 1) as f64),
-                            Err(e) => FValue::Error(e),
+                        match self.resolve_node_rect(arg, si) {
+                            Ok((idx, r1, c1, r2, c2)) => {
+                                if !matches!(arg, Node::Ref(_) | Node::Range(..))
+                                    && let Some(dw) = self.deps_watch
+                                {
+                                    dw.record_dynamic_watch(
+                                        (self.cur_sheet, self.cur.0, self.cur.1),
+                                        idx,
+                                        r1,
+                                        c1,
+                                        r2,
+                                        c2,
+                                    );
+                                }
+                                FValue::number((idx + 1) as f64)
+                            }
+                            Err(e)
+                                if matches!(
+                                    arg,
+                                    Node::Ref(_)
+                                        | Node::Range(..)
+                                        | Node::Spill(_)
+                                        | Node::DynRange(..)
+                                        | Node::Intersect(..)
+                                ) =>
+                            {
+                                FValue::Error(e)
+                            }
+                            Err(_) => {
+                                let v = self.eval_node(arg, si).scalar();
+                                match v {
+                                    FValue::Error(e) => FValue::Error(e),
+                                    FValue::Empty => FValue::Error(ErrKind::Na),
+                                    other => match other.to_text() {
+                                        Ok(s) => self
+                                            .wb
+                                            .sheets
+                                            .iter()
+                                            .position(|sh| sh.name.eq_ignore_ascii_case(&s))
+                                            .map(|idx| FValue::number((idx + 1) as f64))
+                                            .unwrap_or(FValue::Error(ErrKind::Na)),
+                                        Err(e) => FValue::Error(e),
+                                    },
+                                }
+                            }
                         }
                     }
-                    None | Some(_) => FValue::number((si + 1) as f64),
                 }
             }
             FuncId::Sheets => {
                 if nodes.is_empty() {
                     return FValue::number(self.wb.sheets.len() as f64);
+                }
+                if nodes.len() > 1 {
+                    return FValue::Error(ErrKind::Value);
                 }
                 match nodes.first() {
                     Some(Node::Ref(re)) => {
@@ -3692,18 +4405,116 @@ impl<'a> Calc<'a> {
                             Err(e) => FValue::Error(e),
                         }
                     }
-                    _ => FValue::Error(ErrKind::Value),
+                    Some(arg) => {
+                        if let Node::Err(e) = arg {
+                            return FValue::Error(*e);
+                        }
+                        match self.resolve_node_rect(arg, si) {
+                            Ok((idx, r1, c1, r2, c2)) => {
+                                if let Some(dw) = self.deps_watch {
+                                    dw.record_dynamic_watch(
+                                        (self.cur_sheet, self.cur.0, self.cur.1),
+                                        idx,
+                                        r1,
+                                        c1,
+                                        r2,
+                                        c2,
+                                    );
+                                }
+                                FValue::number(1.0)
+                            }
+                            Err(e)
+                                if matches!(
+                                    arg,
+                                    Node::Spill(_)
+                                        | Node::DynRange(..)
+                                        | Node::Intersect(..)
+                                        | Node::Name(_)
+                                        | Node::ScopedName { .. }
+                                        | Node::Func(..)
+                                ) =>
+                            {
+                                if matches!(arg, Node::Func(f, _) if !matches!(
+                                    f.id(),
+                                    FuncId::Indirect
+                                        | FuncId::Offset
+                                        | FuncId::Index
+                                        | FuncId::Choose
+                                        | FuncId::XLookup
+                                        | FuncId::If
+                                        | FuncId::Ifs
+                                        | FuncId::Switch
+                                        | FuncId::Let
+                                )) {
+                                    FValue::Error(ErrKind::Value)
+                                } else {
+                                    FValue::Error(e)
+                                }
+                            }
+                            Err(_) => FValue::Error(ErrKind::Value),
+                        }
+                    }
+                    None => FValue::Error(ErrKind::Value),
                 }
             }
-            // ============ LAMBDA 家族（支持内联 LAMBDA、LET 绑定及命名公式 LAMBDA；保留完整二维形状）
-            FuncId::Map | FuncId::Reduce | FuncId::Scan | FuncId::ByRow | FuncId::ByCol | FuncId::MakeArray
-                if nodes.len() >= 2 =>
-            {
+            // ============ LAMBDA 家族（支持内联 LAMBDA、LET 绑定、命名 LAMBDA 及 eta-reduced 内置函数；保留完整二维形状，校验嵌套数组 `#CALC!` 与参数个数）
+            FuncId::Map | FuncId::Reduce | FuncId::Scan | FuncId::ByRow | FuncId::ByCol | FuncId::MakeArray => {
+                let expected_params = match id {
+                    FuncId::Map => {
+                        if nodes.len() < 2 {
+                            return FValue::Error(ErrKind::Value);
+                        }
+                        nodes.len() - 1
+                    }
+                    FuncId::Reduce | FuncId::Scan | FuncId::MakeArray => {
+                        if nodes.len() != 3 {
+                            return FValue::Error(ErrKind::Value);
+                        }
+                        2
+                    }
+                    FuncId::ByRow | FuncId::ByCol => {
+                        if nodes.len() != 2 {
+                            return FValue::Error(ErrKind::Value);
+                        }
+                        1
+                    }
+                    _ => unreachable!(),
+                };
                 let lam = nodes.last().unwrap();
                 let lam_val = match self.eval_node(lam, si) {
                     FValue::Lambda(l) => Some(l),
                     _ => None,
                 };
+                if let Some(ref l) = lam_val {
+                    if l.params.len() != expected_params {
+                        return FValue::Error(ErrKind::Value);
+                    }
+                } else if let Node::Func(n, parts) = lam
+                    && n.id() == FuncId::Lambda
+                {
+                    if parts.len() != expected_params + 1
+                        || parts[..expected_params]
+                            .iter()
+                            .any(|p| !matches!(p, Node::Name(_)))
+                    {
+                        return FValue::Error(ErrKind::Value);
+                    }
+                } else if !matches!(lam, Node::Name(_)) {
+                    return FValue::Error(ErrKind::Value);
+                }
+
+                let unbox_nested = |v: FValue| -> Result<FValue, ErrKind> {
+                    let mut cur = v;
+                    while let FValue::Array(a) = cur {
+                        if a.rows == 1 && a.cols == 1 {
+                            cur = a.get(0, 0);
+                        } else {
+                            return Err(ErrKind::Calc);
+                        }
+                    }
+                    Ok(cur)
+                };
+
                 match id {
                     FuncId::Map => {
                         let input_nodes = &nodes[..nodes.len() - 1];
@@ -3729,15 +4540,16 @@ impl<'a> Calc<'a> {
                             for c in 0..cols {
                                 let mut call_vals = Vec::with_capacity(blocks.len());
                                 for (blk, &(br, bc)) in blocks.iter().zip(&dims) {
-                                    let idx = (if br == 1 { 0 } else { r }) * bc
-                                        + (if bc == 1 { 0 } else { c });
-                                    call_vals.push(blk.slice().get(idx).cloned().unwrap_or(FValue::Empty));
+                                    call_vals.push(broadcast_get(blk.slice(), br, bc, r, c));
                                 }
                                 let v = match &lam_val {
                                     Some(l) => self.apply_lambda_val(l, call_vals, si),
                                     None => self.apply_lambda(lam, call_vals, si),
                                 };
-                                out.push(v);
+                                match unbox_nested(v) {
+                                    Ok(cell) => out.push(cell),
+                                    Err(e) => return FValue::Error(e),
+                                }
                             }
                         }
                         FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, out)))
@@ -3762,11 +4574,17 @@ impl<'a> Calc<'a> {
                         let mut acc = init;
                         let mut out = Vec::with_capacity(vals.len());
                         for v in vals {
-                            acc = match &lam_val {
+                            let step = match &lam_val {
                                 Some(l) => self.apply_lambda_val(l, vec![acc, v.clone()], si),
                                 None => self.apply_lambda(lam, vec![acc, v.clone()], si),
                             };
-                            out.push(acc.clone());
+                            match unbox_nested(step) {
+                                Ok(cell) => {
+                                    acc = cell.clone();
+                                    out.push(cell);
+                                }
+                                Err(e) => return FValue::Error(e),
+                            }
                         }
                         FValue::Array(std::sync::Arc::new(value::Array::new(
                             rows.max(1),
@@ -3804,20 +4622,24 @@ impl<'a> Calc<'a> {
                                     FValue::number((r + 1) as f64),
                                     FValue::number((c + 1) as f64),
                                 ];
-                                data.push(match &lam_val {
+                                let step = match &lam_val {
                                     Some(l) => self.apply_lambda_val(l, cv, si),
                                     None => self.apply_lambda(lam, cv, si),
-                                });
+                                };
+                                match unbox_nested(step) {
+                                    Ok(cell) => data.push(cell),
+                                    Err(e) => return FValue::Error(e),
+                                }
                             }
                         }
                         FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, data)))
                     }
                     FuncId::ByRow => {
-                        let (rows, cols, data) = match nodes.first() {
-                            Some(n) => self.grid_of(n, si),
-                            None => (0, 0, Default::default()),
-                        };
-                        if data.len() == 1 {
+                        let (rows, cols, data) = self.grid_of(&nodes[0], si);
+                        if rows == 0 || cols == 0 {
+                            return data.first().cloned().unwrap_or(FValue::Error(ErrKind::Value));
+                        }
+                        if matches!(&nodes[0], Node::Spill(_)) && data.len() == 1 {
                             if let FValue::Error(e) = data[0] {
                                 return FValue::Error(e);
                             }
@@ -3826,19 +4648,23 @@ impl<'a> Calc<'a> {
                         for r in 0..rows {
                             let row: Vec<FValue> = (0..cols).map(|c| data[r * cols + c].clone()).collect();
                             let arg = FValue::Array(std::sync::Arc::new(value::Array::new(1, cols, row)));
-                            out.push(match &lam_val {
+                            let step = match &lam_val {
                                 Some(l) => self.apply_lambda_val(l, vec![arg], si),
                                 None => self.apply_lambda(lam, vec![arg], si),
-                            });
+                            };
+                            match unbox_nested(step) {
+                                Ok(cell) => out.push(cell),
+                                Err(e) => return FValue::Error(e),
+                            }
                         }
                         FValue::Array(std::sync::Arc::new(value::Array::new(rows.max(1), 1, out)))
                     }
                     _ => {
-                        let (rows, cols, data) = match nodes.first() {
-                            Some(n) => self.grid_of(n, si),
-                            None => (0, 0, Default::default()),
-                        };
-                        if data.len() == 1 {
+                        let (rows, cols, data) = self.grid_of(&nodes[0], si);
+                        if rows == 0 || cols == 0 {
+                            return data.first().cloned().unwrap_or(FValue::Error(ErrKind::Value));
+                        }
+                        if matches!(&nodes[0], Node::Spill(_)) && data.len() == 1 {
                             if let FValue::Error(e) = data[0] {
                                 return FValue::Error(e);
                             }
@@ -3847,23 +4673,33 @@ impl<'a> Calc<'a> {
                         for c in 0..cols {
                             let col: Vec<FValue> = (0..rows).map(|r| data[r * cols + c].clone()).collect();
                             let arg = FValue::Array(std::sync::Arc::new(value::Array::new(rows, 1, col)));
-                            out.push(match &lam_val {
+                            let step = match &lam_val {
                                 Some(l) => self.apply_lambda_val(l, vec![arg], si),
                                 None => self.apply_lambda(lam, vec![arg], si),
-                            });
+                            };
+                            match unbox_nested(step) {
+                                Ok(cell) => out.push(cell),
+                                Err(e) => return FValue::Error(e),
+                            }
                         }
                         FValue::Array(std::sync::Arc::new(value::Array::new(1, cols.max(1), out)))
                     }
                 }
             }
-            FuncId::Lambda if !nodes.is_empty() => {
-                let params = nodes[..nodes.len() - 1]
-                    .iter()
-                    .filter_map(|p| match p {
-                        Node::Name(n) => Some(n.as_str().into()),
-                        _ => None,
-                    })
-                    .collect();
+            FuncId::Lambda => {
+                if nodes.is_empty() {
+                    return FValue::Error(ErrKind::Value);
+                }
+                let mut params: Vec<std::sync::Arc<str>> = Vec::with_capacity(nodes.len() - 1);
+                for p in &nodes[..nodes.len() - 1] {
+                    let Node::Name(n) = p else {
+                        return FValue::Error(ErrKind::Value);
+                    };
+                    if params.iter().any(|prev| prev.eq_ignore_ascii_case(n)) {
+                        return FValue::Error(ErrKind::Value);
+                    }
+                    params.push(n.as_str().into());
+                }
                 let mut body = nodes[nodes.len() - 1].clone();
                 if self.ref_offset != (0, 0) {
                     compiled::relocate(&mut body, self.ref_offset.0, self.ref_offset.1);
@@ -3877,61 +4713,120 @@ impl<'a> Calc<'a> {
             FuncId::InternalCall if !nodes.is_empty() => {
                 if let Node::ScopedName { book: None, sheet: Some(sheet), name: scoped_name } = &nodes[0] {
                     let Ok(target) = self.sheet_index(Some(sheet), si) else { return FValue::Error(ErrKind::Ref); };
+                    let omitted: Vec<bool> = nodes[1..].iter().map(|n| matches!(n, Node::Empty)).collect();
                     let args = self.function_args(FuncId::Other, &nodes[1..], si);
                     if self.requested.is_some() { return FValue::Error(ErrKind::Ref); }
-                    return self.call_named_lambda(scoped_name, target, true, &args);
+                    return self.call_named_lambda_omitted(scoped_name, target, true, &args, &omitted);
                 }
                 let target = self.eval_node(&nodes[0], si);
                 match target {
                     FValue::Lambda(l) => {
-                        let mut vals = Vec::with_capacity(l.params.len());
-                        for i in 0..l.params.len() {
-                            let v = match nodes.get(i + 1) {
-                                Some(n) => self.eval_node(n, si),
-                                None => FValue::Empty,
-                            };
-                            vals.push(v);
+                        let call_args = &nodes[1..];
+                        if call_args.len() > l.params.len() {
+                            return FValue::Error(ErrKind::Value);
                         }
-                        self.apply_lambda_val(&l, vals, si)
+                        let mut vals = Vec::with_capacity(l.params.len());
+                        let mut omitted = Vec::with_capacity(l.params.len());
+                        let mut refs = Vec::with_capacity(l.params.len());
+                        for i in 0..l.params.len() {
+                            match call_args.get(i) {
+                                None | Some(Node::Empty) => {
+                                    vals.push(FValue::Empty);
+                                    omitted.push(true);
+                                    refs.push(None);
+                                }
+                                Some(n) => {
+                                    refs.push(self.resolve_node_rect(n, si).ok());
+                                    vals.push(self.eval_node(n, si));
+                                    omitted.push(false);
+                                }
+                            }
+                        }
+                        self.apply_lambda_val_extra(&l, vals, &omitted, &refs, si)
                     }
                     _ => FValue::Error(ErrKind::Value),
                 }
             }
-            FuncId::IsOmitted => match nodes.first() {
-                Some(Node::Name(n)) => FValue::Bool(
-                    self.env_stack
-                        .iter()
-                        .rev()
-                        .find_map(|m| m.get(n))
-                        .map(|v| matches!(v, FValue::Empty))
-                        .unwrap_or(false),
-                ),
-                _ => FValue::Bool(false),
-            },
+            FuncId::IsOmitted => {
+                if nodes.len() != 1 {
+                    return FValue::Error(ErrKind::Value);
+                }
+                match nodes.first() {
+                    Some(Node::Name(n)) => {
+                        let is_om = self
+                            .env_stack
+                            .iter()
+                            .rposition(|m| m.contains_key(n))
+                            .and_then(|fi| self.env_extra.get(fi))
+                            .is_some_and(|ex| ex.is_omitted(n));
+                        FValue::Bool(is_om)
+                    }
+                    _ => FValue::Bool(false),
+                }
+            }
             FuncId::Cell => {
                 let info = match nodes.first() {
-                    Some(n) => self.eval_node(n, si).to_text().unwrap_or_default().to_lowercase(),
+                    Some(n) => match self.eval_node(n, si).scalar().to_text() {
+                        Ok(s) => s.to_lowercase(),
+                        Err(e) => return FValue::Error(e),
+                    },
                     None => return FValue::Error(ErrKind::Value),
                 };
-                let (r, c, sheet) = match nodes.get(1) {
-                    Some(Node::Ref(re)) => (
-                        self.r_row(re).max(0) as u32,
-                        self.r_col(re).max(0) as u32,
-                        re.sheet.as_deref(),
-                    ),
-                    Some(Node::Range(a, _)) => (
-                        self.r_row(a).max(0) as u32,
-                        self.r_col(a).max(0) as u32,
-                        a.sheet.as_deref(),
-                    ),
-                    _ => (self.cur.0, self.cur.1, None),
-                };
-                let idx = match self.sheet_index(sheet, si) {
-                    Ok(i) => i,
-                    Err(e) => return FValue::Error(e),
+                let (idx, r, c) = match nodes.get(1) {
+                    None | Some(Node::Empty) => (si, self.cur.0, self.cur.1),
+                    Some(arg) => {
+                        if is_3d_ref_node(arg) {
+                            return FValue::Error(ErrKind::Value);
+                        }
+                        match self.resolve_node_rect(arg, si) {
+                            Ok((sidx, r1, c1, r2, c2)) => {
+                                if !matches!(arg, Node::Ref(_) | Node::Range(..))
+                                    && let Some(dw) = self.deps_watch
+                                {
+                                    dw.record_dynamic_watch(
+                                        (self.cur_sheet, self.cur.0, self.cur.1),
+                                        sidx,
+                                        r1,
+                                        c1,
+                                        r2,
+                                        c2,
+                                    );
+                                }
+                                (sidx, r1 as u32, c1 as u32)
+                            }
+                            Err(e)
+                                if matches!(
+                                    arg,
+                                    Node::Ref(_)
+                                        | Node::Range(..)
+                                        | Node::Spill(_)
+                                        | Node::DynRange(..)
+                                        | Node::Intersect(..)
+                                        | Node::Name(_)
+                                        | Node::ScopedName { .. }
+                                        | Node::Func(..)
+                                ) =>
+                            {
+                                return FValue::Error(e);
+                            }
+                            Err(_) => return FValue::Error(ErrKind::Value),
+                        }
+                    }
                 };
                 match info.as_str() {
-                    "address" => FValue::Text(format!("${}${}", crate::model::col_label(c), r + 1).into()),
+                    "address" => {
+                        let base = format!("${}${}", crate::model::col_label(c), r + 1);
+                        let full = if idx != si {
+                            format!(
+                                "{}!{}",
+                                format_sheet_name_for_ref(&self.wb.sheets[idx].name),
+                                base
+                            )
+                        } else {
+                            base
+                        };
+                        FValue::Text(full.into())
+                    }
                     "row" => FValue::number((r + 1) as f64),
                     "col" => FValue::number((c + 1) as f64),
                     "contents" => self.cell_value(idx, r, c).scalar(),
@@ -3941,24 +4836,41 @@ impl<'a> Calc<'a> {
                         _ => FValue::Text("v".into()),
                     },
                     "width" => FValue::number(8.0),
-                    "prefix" | "format" => FValue::Text("".into()),
-                    "protect" => FValue::number(0.0),
+                    "prefix" => FValue::Text("".into()),
+                    "format" => {
+                        let fmt = &self.wb.styles.get(self.wb.sheets[idx].style_of(r, c)).format;
+                        let code = if fmt.is_empty() || fmt.eq_ignore_ascii_case("General") {
+                            "G"
+                        } else {
+                            fmt.as_str()
+                        };
+                        FValue::Text(code.into())
+                    }
+                    "protect" => {
+                        let locked = self.wb.styles.get(self.wb.sheets[idx].style_of(r, c)).locked;
+                        FValue::number(if locked { 1.0 } else { 0.0 })
+                    }
                     "parentheses" => FValue::number(0.0),
-                    "filename" | "color" => FValue::Text("".into()),
+                    "color" => FValue::number(0.0),
+                    "filename" => FValue::Text("".into()),
                     _ => FValue::Error(ErrKind::Value),
                 }
             }
-            FuncId::Areas => match nodes.first() {
-                Some(Node::Union(items)) => FValue::number(items.len() as f64),
-                Some(Node::Range(..))
-                | Some(Node::Ref(_))
-                | Some(Node::DynRange(..))
-                | Some(Node::Intersect(..)) => FValue::number(1.0),
-                _ => FValue::Error(ErrKind::Value),
-            },
+            FuncId::Areas => {
+                if nodes.len() != 1 {
+                    return FValue::Error(ErrKind::Value);
+                }
+                match self.count_areas(&nodes[0], si) {
+                    Ok(n) => FValue::number(n as f64),
+                    Err(e) => FValue::Error(e),
+                }
+            }
             FuncId::Info => {
                 let kind = match nodes.first() {
-                    Some(n) => self.eval_node(n, si).to_text().unwrap_or_default().to_lowercase(),
+                    Some(n) => match self.eval_node(n, si).scalar().to_text() {
+                        Ok(s) => s.to_lowercase(),
+                        Err(e) => return FValue::Error(e),
+                    },
                     None => return FValue::Error(ErrKind::Value),
                 };
                 match kind.as_str() {
@@ -3972,15 +4884,171 @@ impl<'a> Calc<'a> {
                 }
             }
             FuncId::Row | FuncId::Column => {
-                let (r, c) = match nodes.first() {
-                    Some(Node::Ref(re)) => (self.r_row(re).max(0) as u32, self.r_col(re).max(0) as u32),
-                    Some(Node::Range(a, _)) => (self.r_row(a).max(0) as u32, self.r_col(a).max(0) as u32),
-                    _ => self.cur,
+                match nodes.first() {
+                    None | Some(Node::Empty) => {
+                        let v = if id == FuncId::Row { self.cur.0 + 1 } else { self.cur.1 + 1 };
+                        FValue::number(v as f64)
+                    }
+                    Some(n) => {
+                        if is_3d_ref_node(n) {
+                            return FValue::Error(ErrKind::Value);
+                        }
+                        let emit_axis = |r1: i64, c1: i64, r2: i64, c2: i64| -> FValue {
+                            if id == FuncId::Row {
+                                if r1 == r2 {
+                                    FValue::number((r1 + 1) as f64)
+                                } else {
+                                    let count = (r2 - r1 + 1).max(0) as usize;
+                                    match checked_array_len(count, 1, MAX_ARRAY_CELLS) {
+                                        Ok(total) => {
+                                            let data = (0..total)
+                                                .map(|off| FValue::number((r1 + off as i64 + 1) as f64))
+                                                .collect();
+                                            FValue::Array(std::sync::Arc::new(value::Array::new(
+                                                total, 1, data,
+                                            )))
+                                        }
+                                        Err(e) => FValue::Error(e),
+                                    }
+                                }
+                            } else if c1 == c2 {
+                                FValue::number((c1 + 1) as f64)
+                            } else {
+                                let count = (c2 - c1 + 1).max(0) as usize;
+                                match checked_array_len(1, count, MAX_ARRAY_CELLS) {
+                                    Ok(total) => {
+                                        let data = (0..total)
+                                            .map(|off| FValue::number((c1 + off as i64 + 1) as f64))
+                                            .collect();
+                                        FValue::Array(std::sync::Arc::new(value::Array::new(
+                                            1, total, data,
+                                        )))
+                                    }
+                                    Err(e) => FValue::Error(e),
+                                }
+                            }
+                        };
+                        if let Some(rr) = self.resolve_range_node(n, si)
+                            && rr.is_ext()
+                        {
+                            let book = rr.book.as_deref().unwrap_or("");
+                            let Some(li) = crate::xlinks::resolve_book(self.wb, book) else {
+                                return FValue::Error(ErrKind::Ref);
+                            };
+                            if crate::xlinks::sheet_slot(&self.wb.links[li], rr.sheet.as_deref()).is_none()
+                                || rr.r1() < 0
+                                || rr.c1() < 0
+                                || rr.r2() < rr.r1()
+                                || rr.c2() < rr.c1()
+                            {
+                                return FValue::Error(ErrKind::Ref);
+                            }
+                            return emit_axis(rr.r1(), rr.c1(), rr.r2(), rr.c2());
+                        }
+                        if matches!(
+                            n,
+                            Node::Number(_)
+                                | Node::Text(_)
+                                | Node::Bool(_)
+                                | Node::Array(..)
+                                | Node::Unary(..)
+                                | Node::Percent(_)
+                                | Node::Binary(..)
+                        ) {
+                            return FValue::Error(ErrKind::Value);
+                        }
+                        match self.resolve_node_rect(n, si) {
+                            Ok((idx, r1, c1, r2, c2)) => {
+                                if !matches!(n, Node::Ref(_) | Node::Range(..))
+                                    && let Some(dw) = self.deps_watch
+                                {
+                                    dw.record_dynamic_watch(
+                                        (self.cur_sheet, self.cur.0, self.cur.1),
+                                        idx,
+                                        r1,
+                                        c1,
+                                        r2,
+                                        c2,
+                                    );
+                                }
+                                emit_axis(r1, c1, r2, c2)
+                            }
+                            Err(e) => FValue::Error(e),
+                        }
+                    }
+                }
+            }
+            FuncId::Rows | FuncId::Columns => {
+                let Some(arg) = nodes.first() else {
+                    return FValue::Error(ErrKind::Value);
                 };
-                if id == FuncId::Row {
-                    FValue::number((r + 1) as f64)
-                } else {
-                    FValue::number((c + 1) as f64)
+                if nodes.len() != 1 || is_3d_ref_node(arg) {
+                    return FValue::Error(ErrKind::Value);
+                }
+                if let Some(rr) = self.resolve_range_node(arg, si)
+                    && rr.is_ext()
+                {
+                    let book = rr.book.as_deref().unwrap_or("");
+                    let Some(li) = crate::xlinks::resolve_book(self.wb, book) else {
+                        return FValue::Error(ErrKind::Ref);
+                    };
+                    if crate::xlinks::sheet_slot(&self.wb.links[li], rr.sheet.as_deref()).is_none()
+                        || rr.r1() < 0
+                        || rr.c1() < 0
+                        || rr.r2() < rr.r1()
+                        || rr.c2() < rr.c1()
+                    {
+                        return FValue::Error(ErrKind::Ref);
+                    }
+                    let count = if id == FuncId::Rows {
+                        rr.r2() - rr.r1() + 1
+                    } else {
+                        rr.c2() - rr.c1() + 1
+                    };
+                    return FValue::number(count as f64);
+                }
+                match self.resolve_node_rect(arg, si) {
+                    Ok((idx, r1, c1, r2, c2)) => {
+                        if !matches!(arg, Node::Ref(_) | Node::Range(..))
+                            && let Some(dw) = self.deps_watch
+                        {
+                            dw.record_dynamic_watch(
+                                (self.cur_sheet, self.cur.0, self.cur.1),
+                                idx,
+                                r1,
+                                c1,
+                                r2,
+                                c2,
+                            );
+                        }
+                        let count = if id == FuncId::Rows {
+                            (r2 - r1 + 1).max(0)
+                        } else {
+                            (c2 - c1 + 1).max(0)
+                        };
+                        FValue::number(count as f64)
+                    }
+                    Err(e)
+                        if matches!(
+                            arg,
+                            Node::Ref(_)
+                                | Node::Range(..)
+                                | Node::Spill(_)
+                                | Node::DynRange(..)
+                                | Node::Intersect(..)
+                        ) =>
+                    {
+                        FValue::Error(e)
+                    }
+                    Err(_) => match self.eval_node(arg, si) {
+                        FValue::Error(err) => FValue::Error(err),
+                        FValue::Array(a) => FValue::number(if id == FuncId::Rows {
+                            a.rows as f64
+                        } else {
+                            a.cols as f64
+                        }),
+                        _ => FValue::number(1.0),
+                    },
                 }
             }
             FuncId::Indirect => {
@@ -4104,83 +5172,234 @@ impl<'a> Calc<'a> {
                 }
             }
             FuncId::Address if nodes.len() >= 2 => {
-                let row_f = match self.eval_node(&nodes[0], si).to_number() {
-                    Ok(v) => v.trunc(),
-                    Err(e) => return FValue::Error(e),
-                };
-                let col_f = match self.eval_node(&nodes[1], si).to_number() {
-                    Ok(v) => v.trunc(),
-                    Err(e) => return FValue::Error(e),
-                };
-                if !row_f.is_finite()
-                    || !col_f.is_finite()
-                    || row_f < 1.0
-                    || row_f > 1_048_576.0
-                    || col_f < 1.0
-                    || col_f > 16_384.0
-                {
-                    return FValue::Error(ErrKind::Value);
-                }
-                let row = row_f as u32;
-                let col = col_f as u32;
-                let abs = match nodes.get(2) {
-                    Some(n) if !matches!(n, Node::Empty) => match self.eval_node(n, si).to_number() {
-                        Ok(v) if v.is_finite() => v.trunc() as i32,
-                        Ok(_) => return FValue::Error(ErrKind::Value),
+                let eval_one_addr = |row_v: &FValue,
+                                     col_v: &FValue,
+                                     abs_v: Option<&FValue>,
+                                     a1_v: Option<&FValue>,
+                                     sheet_v: Option<&FValue>|
+                 -> FValue {
+                    let row_f = match row_v.to_number() {
+                        Ok(v) => v.trunc(),
                         Err(e) => return FValue::Error(e),
-                    },
-                    _ => 1,
-                };
-                if !(1..=4).contains(&abs) {
-                    return FValue::Error(ErrKind::Value);
-                }
-                let a1_style = match nodes.get(3) {
-                    Some(n) if !matches!(n, Node::Empty) => match self.eval_node(n, si).to_bool() {
-                        Ok(b) => b,
-                        Err(e) => return FValue::Error(e),
-                    },
-                    _ => true,
-                };
-                let sheet = match nodes.get(4) {
-                    Some(n) if !matches!(n, Node::Empty) => match self.eval_node(n, si).to_text() {
-                        Ok(s) => s,
-                        Err(e) => return FValue::Error(e),
-                    },
-                    _ => String::new(),
-                };
-                let body = if a1_style {
-                    let col_part = crate::model::col_label(col - 1);
-                    let (c_abs, r_abs) = match abs {
-                        1 => (true, true),
-                        2 => (false, true),
-                        3 => (true, false),
-                        _ => (false, false),
                     };
-                    format!(
-                        "{}{}{}{}",
-                        if c_abs { "$" } else { "" },
-                        col_part,
-                        if r_abs { "$" } else { "" },
-                        row
+                    let col_f = match col_v.to_number() {
+                        Ok(v) => v.trunc(),
+                        Err(e) => return FValue::Error(e),
+                    };
+                    if !row_f.is_finite()
+                        || !col_f.is_finite()
+                        || row_f < 1.0
+                        || row_f > 1_048_576.0
+                        || col_f < 1.0
+                        || col_f > 16_384.0
+                    {
+                        return FValue::Error(ErrKind::Value);
+                    }
+                    let row = row_f as u32;
+                    let col = col_f as u32;
+                    let abs = match abs_v {
+                        Some(v) => match v.to_number() {
+                            Ok(n) if n.is_finite() => n.trunc() as i32,
+                            Ok(_) => return FValue::Error(ErrKind::Value),
+                            Err(e) => return FValue::Error(e),
+                        },
+                        None => 1,
+                    };
+                    if !(1..=4).contains(&abs) {
+                        return FValue::Error(ErrKind::Value);
+                    }
+                    let a1_style = match a1_v {
+                        Some(v) => match v.to_bool() {
+                            Ok(b) => b,
+                            Err(e) => return FValue::Error(e),
+                        },
+                        None => true,
+                    };
+                    let sheet = match sheet_v {
+                        Some(v) => match v.to_text() {
+                            Ok(s) => s,
+                            Err(e) => return FValue::Error(e),
+                        },
+                        None => String::new(),
+                    };
+                    let body = if a1_style {
+                        let col_part = crate::model::col_label(col - 1);
+                        let (c_abs, r_abs) = match abs {
+                            1 => (true, true),
+                            2 => (false, true),
+                            3 => (true, false),
+                            _ => (false, false),
+                        };
+                        format!(
+                            "{}{}{}{}",
+                            if c_abs { "$" } else { "" },
+                            col_part,
+                            if r_abs { "$" } else { "" },
+                            row
+                        )
+                    } else {
+                        match abs {
+                            1 => format!("R{row}C{col}"),
+                            2 => format!("R{row}C[{col}]"),
+                            3 => format!("R[{row}]C{col}"),
+                            _ => format!("R[{row}]C[{col}]"),
+                        }
+                    };
+                    FValue::Text(if sheet.is_empty() {
+                        body.into()
+                    } else {
+                        format!("{}!{}", format_sheet_name_for_ref(&sheet), body).into()
+                    })
+                };
+
+                let row_blk = self.operand_block(&nodes[0], si);
+                let col_blk = self.operand_block(&nodes[1], si);
+                let abs_blk = nodes
+                    .get(2)
+                    .filter(|n| !matches!(n, Node::Empty))
+                    .map(|n| self.operand_block(n, si));
+                let a1_blk = nodes
+                    .get(3)
+                    .filter(|n| !matches!(n, Node::Empty))
+                    .map(|n| self.operand_block(n, si));
+                let sh_blk = nodes
+                    .get(4)
+                    .filter(|n| !matches!(n, Node::Empty))
+                    .map(|n| self.operand_block(n, si));
+                let d_row = functions::range_dims(&row_blk);
+                let d_col = functions::range_dims(&col_blk);
+                let d_abs = abs_blk.as_ref().map_or((1, 1), functions::range_dims);
+                let d_a1 = a1_blk.as_ref().map_or((1, 1), functions::range_dims);
+                let d_sh = sh_blk.as_ref().map_or((1, 1), functions::range_dims);
+                let is_lifted = d_row.0 > 1
+                    || d_row.1 > 1
+                    || d_col.0 > 1
+                    || d_col.1 > 1
+                    || d_abs.0 > 1
+                    || d_abs.1 > 1
+                    || d_a1.0 > 1
+                    || d_a1.1 > 1
+                    || d_sh.0 > 1
+                    || d_sh.1 > 1;
+                if !is_lifted {
+                    eval_one_addr(
+                        &row_blk.first(),
+                        &col_blk.first(),
+                        abs_blk.as_ref().map(Arg::first).as_ref(),
+                        a1_blk.as_ref().map(Arg::first).as_ref(),
+                        sh_blk.as_ref().map(Arg::first).as_ref(),
                     )
                 } else {
-                    match abs {
-                        1 => format!("R{row}C{col}"),
-                        2 => format!("R{row}C[{col}]"),
-                        3 => format!("R[{row}]C{col}"),
-                        _ => format!("R[{row}]C[{col}]"),
+                    let mut shape = (1usize, 1usize);
+                    for d in [d_row, d_col, d_abs, d_a1, d_sh] {
+                        let Some(next) = broadcast_dims(shape, d) else {
+                            return FValue::Error(ErrKind::Value);
+                        };
+                        shape = next;
                     }
-                };
-                FValue::Text(if sheet.is_empty() {
-                    body.into()
-                } else {
-                    format!("{}!{}", sheet, body).into()
-                })
+                    let (rows, cols) = shape;
+                    if rows.saturating_mul(cols) > 1_000_000 {
+                        return FValue::Error(ErrKind::Value);
+                    }
+                    let mut out = Vec::with_capacity(rows * cols);
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            let rv = broadcast_get(row_blk.slice(), d_row.0, d_row.1, r, c);
+                            let cv = broadcast_get(col_blk.slice(), d_col.0, d_col.1, r, c);
+                            let abv = abs_blk
+                                .as_ref()
+                                .map(|b| broadcast_get(b.slice(), d_abs.0, d_abs.1, r, c));
+                            let a1v = a1_blk
+                                .as_ref()
+                                .map(|b| broadcast_get(b.slice(), d_a1.0, d_a1.1, r, c));
+                            let shv = sh_blk
+                                .as_ref()
+                                .map(|b| broadcast_get(b.slice(), d_sh.0, d_sh.1, r, c));
+                            out.push(eval_one_addr(
+                                &rv,
+                                &cv,
+                                abv.as_ref(),
+                                a1v.as_ref(),
+                                shv.as_ref(),
+                            ));
+                        }
+                    }
+                    FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, out)))
+                }
             }
             FuncId::Ifs => {
+                if nodes.len() < 2 || !nodes.len().is_multiple_of(2) {
+                    return FValue::Error(ErrKind::Value);
+                }
                 let mut i = 0;
                 while i + 1 < nodes.len() {
-                    match self.eval_node(&nodes[i], si).to_bool() {
+                    let cv = self.eval_node(&nodes[i], si);
+                    if let FValue::Array(ref ca) = cv
+                        && (ca.rows > 1 || ca.cols > 1)
+                    {
+                        let pair_count = (nodes.len() - i) / 2;
+                        let mut cond_blks = Vec::with_capacity(pair_count);
+                        let mut val_blks = Vec::with_capacity(pair_count);
+                        let mut shape = (ca.rows, ca.cols);
+                        for p in 0..pair_count {
+                            let cblk = if p == 0 {
+                                Arg::Val(FValue::Array(ca.clone()))
+                            } else {
+                                self.operand_block(&nodes[i + p * 2], si)
+                            };
+                            let vblk = self.operand_block(&nodes[i + p * 2 + 1], si);
+                            let Some(s1) = broadcast_dims(shape, functions::range_dims(&cblk)) else {
+                                return FValue::Error(ErrKind::Value);
+                            };
+                            let Some(s2) = broadcast_dims(s1, functions::range_dims(&vblk)) else {
+                                return FValue::Error(ErrKind::Value);
+                            };
+                            shape = s2;
+                            cond_blks.push(cblk);
+                            val_blks.push(vblk);
+                        }
+                        let (rows, cols) = shape;
+                        if rows.saturating_mul(cols) > 1_000_000 {
+                            return FValue::Error(ErrKind::Value);
+                        }
+                        let cdims: Vec<_> = cond_blks.iter().map(functions::range_dims).collect();
+                        let vdims: Vec<_> = val_blks.iter().map(functions::range_dims).collect();
+                        let mut out = Vec::with_capacity(rows * cols);
+                        for r in 0..rows {
+                            for c in 0..cols {
+                                let mut picked = FValue::Error(ErrKind::Na);
+                                for p in 0..pair_count {
+                                    let cell_c = broadcast_get(
+                                        cond_blks[p].slice(),
+                                        cdims[p].0,
+                                        cdims[p].1,
+                                        r,
+                                        c,
+                                    );
+                                    match cell_c.to_bool() {
+                                        Ok(true) => {
+                                            picked = broadcast_get(
+                                                val_blks[p].slice(),
+                                                vdims[p].0,
+                                                vdims[p].1,
+                                                r,
+                                                c,
+                                            );
+                                            break;
+                                        }
+                                        Ok(false) => {}
+                                        Err(e) => {
+                                            picked = FValue::Error(e);
+                                            break;
+                                        }
+                                    }
+                                }
+                                out.push(picked);
+                            }
+                        }
+                        return FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, out)));
+                    }
+                    match cv.scalar().to_bool() {
                         Ok(true) => return self.eval_node(&nodes[i + 1], si),
                         Ok(false) => i += 2,
                         Err(e) => return FValue::Error(e),
@@ -4188,60 +5407,541 @@ impl<'a> Calc<'a> {
                 }
                 FValue::Error(ErrKind::Na)
             }
-            // ============ INDEX O(1) / 单行单列 / 多区联合 area_num 快速路径
-            FuncId::Index
-                if (2..=4).contains(&nodes.len())
-                    && (self.env_stack.is_empty()
-                        || !self.env_stack.iter().rev().any(|m| m.contains_key("INDEX"))) =>
-            {
-                if nodes.len() == 4
-                    && let Node::Union(areas) = &nodes[0]
-                {
-                    let area_num = match self.eval_node(&nodes[3], si).to_number() {
-                        Ok(n) if n >= 1.0 => n.trunc() as usize,
-                        Ok(_) => return FValue::Error(ErrKind::Ref),
-                        Err(e) => return FValue::Error(e),
-                    };
-                    if let Some(chosen) = areas.get(area_num - 1) {
-                        if let Some(rr) = self.resolve_range_node(chosen, si) {
-                            return self.eval_index_fast(&rr, &nodes[..3], si);
-                        }
-                        let mut sub_nodes = vec![chosen.clone()];
-                        sub_nodes.extend_from_slice(&nodes[1..3]);
-                        return self.call_generic_id(id, name.as_str(), &sub_nodes, si);
+            FuncId::Switch => {
+                if nodes.len() < 3 {
+                    return FValue::Error(ErrKind::Value);
+                }
+                let expr_val = self.eval_node(&nodes[0], si);
+                let has_default = nodes.len().is_multiple_of(2);
+                let pair_end = if has_default { nodes.len() - 1 } else { nodes.len() };
+                let expr_arr = match &expr_val {
+                    FValue::Array(a) if a.rows > 1 || a.cols > 1 => Some(a.clone()),
+                    _ => None,
+                };
+                if expr_arr.is_none() {
+                    let target = expr_val.scalar();
+                    if let FValue::Error(e) = target {
+                        return FValue::Error(e);
                     }
+                    let mut i = 1;
+                    let mut lifted_at: Option<(usize, Arg)> = None;
+                    while i + 1 < nodes.len() {
+                        let case_v = self.eval_node(&nodes[i], si);
+                        if matches!(&case_v, FValue::Array(a) if a.rows > 1 || a.cols > 1) {
+                            lifted_at = Some((i, Arg::Val(case_v)));
+                            break;
+                        }
+                        if let Ok(std::cmp::Ordering::Equal) = target.compare(&case_v.scalar()) {
+                            return self.eval_node(&nodes[i + 1], si);
+                        }
+                        i += 2;
+                    }
+                    if let Some((start_i, first_case)) = lifted_at {
+                        let pair_count = (pair_end - start_i) / 2;
+                        let mut case_blks = Vec::with_capacity(pair_count);
+                        let mut res_blks = Vec::with_capacity(pair_count);
+                        let mut shape = (1usize, 1usize);
+                        for p in 0..pair_count {
+                            let cblk = if p == 0 {
+                                first_case.clone()
+                            } else {
+                                self.operand_block(&nodes[start_i + p * 2], si)
+                            };
+                            let rblk = self.operand_block(&nodes[start_i + p * 2 + 1], si);
+                            let Some(s1) = broadcast_dims(shape, functions::range_dims(&cblk)) else {
+                                return FValue::Error(ErrKind::Value);
+                            };
+                            let Some(s2) = broadcast_dims(s1, functions::range_dims(&rblk)) else {
+                                return FValue::Error(ErrKind::Value);
+                            };
+                            shape = s2;
+                            case_blks.push(cblk);
+                            res_blks.push(rblk);
+                        }
+                        let def_blk = if has_default {
+                            let d = self.operand_block(nodes.last().unwrap(), si);
+                            let Some(s) = broadcast_dims(shape, functions::range_dims(&d)) else {
+                                return FValue::Error(ErrKind::Value);
+                            };
+                            shape = s;
+                            Some(d)
+                        } else {
+                            None
+                        };
+                        let (rows, cols) = shape;
+                        if rows.saturating_mul(cols) > 1_000_000 {
+                            return FValue::Error(ErrKind::Value);
+                        }
+                        let cdims: Vec<_> = case_blks.iter().map(functions::range_dims).collect();
+                        let rdims: Vec<_> = res_blks.iter().map(functions::range_dims).collect();
+                        let ddims = def_blk.as_ref().map(functions::range_dims);
+                        let mut out = Vec::with_capacity(rows * cols);
+                        for r in 0..rows {
+                            for c in 0..cols {
+                                let mut picked: Option<FValue> = None;
+                                for p in 0..pair_count {
+                                    let cv = broadcast_get(
+                                        case_blks[p].slice(),
+                                        cdims[p].0,
+                                        cdims[p].1,
+                                        r,
+                                        c,
+                                    );
+                                    if let Ok(std::cmp::Ordering::Equal) = target.compare(&cv) {
+                                        picked = Some(broadcast_get(
+                                            res_blks[p].slice(),
+                                            rdims[p].0,
+                                            rdims[p].1,
+                                            r,
+                                            c,
+                                        ));
+                                        break;
+                                    }
+                                }
+                                out.push(picked.unwrap_or_else(|| match (&def_blk, ddims) {
+                                    (Some(db), Some((dr, dc))) => {
+                                        broadcast_get(db.slice(), dr, dc, r, c)
+                                    }
+                                    _ => FValue::Error(ErrKind::Na),
+                                }));
+                            }
+                        }
+                        return FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, out)));
+                    }
+                    return if has_default {
+                        self.eval_node(nodes.last().unwrap(), si)
+                    } else {
+                        FValue::Error(ErrKind::Na)
+                    };
+                }
+                let ea = expr_arr.unwrap();
+                let pair_count = (pair_end - 1) / 2;
+                let mut case_blks = Vec::with_capacity(pair_count);
+                let mut res_blks = Vec::with_capacity(pair_count);
+                let mut shape = (ea.rows, ea.cols);
+                for p in 0..pair_count {
+                    let cblk = self.operand_block(&nodes[1 + p * 2], si);
+                    let rblk = self.operand_block(&nodes[2 + p * 2], si);
+                    let Some(s1) = broadcast_dims(shape, functions::range_dims(&cblk)) else {
+                        return FValue::Error(ErrKind::Value);
+                    };
+                    let Some(s2) = broadcast_dims(s1, functions::range_dims(&rblk)) else {
+                        return FValue::Error(ErrKind::Value);
+                    };
+                    shape = s2;
+                    case_blks.push(cblk);
+                    res_blks.push(rblk);
+                }
+                let def_blk = if has_default {
+                    let d = self.operand_block(nodes.last().unwrap(), si);
+                    let Some(s) = broadcast_dims(shape, functions::range_dims(&d)) else {
+                        return FValue::Error(ErrKind::Value);
+                    };
+                    shape = s;
+                    Some(d)
+                } else {
+                    None
+                };
+                let (rows, cols) = shape;
+                if rows.saturating_mul(cols) > 1_000_000 {
+                    return FValue::Error(ErrKind::Value);
+                }
+                let cdims: Vec<_> = case_blks.iter().map(functions::range_dims).collect();
+                let rdims: Vec<_> = res_blks.iter().map(functions::range_dims).collect();
+                let ddims = def_blk.as_ref().map(functions::range_dims);
+                let mut out = Vec::with_capacity(rows * cols);
+                for r in 0..rows {
+                    for c in 0..cols {
+                        let ev = broadcast_get(&ea.data, ea.rows, ea.cols, r, c);
+                        if let FValue::Error(e) = ev {
+                            out.push(FValue::Error(e));
+                            continue;
+                        }
+                        let mut picked: Option<FValue> = None;
+                        for p in 0..pair_count {
+                            let cv = broadcast_get(
+                                case_blks[p].slice(),
+                                cdims[p].0,
+                                cdims[p].1,
+                                r,
+                                c,
+                            );
+                            if let Ok(std::cmp::Ordering::Equal) = ev.compare(&cv) {
+                                picked = Some(broadcast_get(
+                                    res_blks[p].slice(),
+                                    rdims[p].0,
+                                    rdims[p].1,
+                                    r,
+                                    c,
+                                ));
+                                break;
+                            }
+                        }
+                        out.push(picked.unwrap_or_else(|| match (&def_blk, ddims) {
+                            (Some(db), Some((dr, dc))) => broadcast_get(db.slice(), dr, dc, r, c),
+                            _ => FValue::Error(ErrKind::Na),
+                        }));
+                    }
+                }
+                FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, out)))
+            }
+            FuncId::Choose => {
+                if nodes.len() < 2 {
+                    return FValue::Error(ErrKind::Value);
+                }
+                let n_choices = nodes.len() - 1;
+                let parse_idx = |v: &FValue| -> Result<usize, ErrKind> {
+                    let n = v.to_number()?;
+                    if !n.is_finite() {
+                        return Err(ErrKind::Value);
+                    }
+                    let k = n.trunc();
+                    if k < 1.0 || k > n_choices as f64 {
+                        return Err(ErrKind::Value);
+                    }
+                    Ok(k as usize)
+                };
+                let idx_val = self.eval_node(&nodes[0], si);
+                if let FValue::Array(ref ia) = idx_val
+                    && (ia.rows > 1 || ia.cols > 1)
+                {
+                    // 仅惰性求值被索引数组实际引用的分支，再广播所有参与维度（LR-4 / LR-29）
+                    let mut cache: Vec<Option<Arg>> = vec![None; nodes.len()];
+                    let mut shape = (ia.rows, ia.cols);
+                    for v in ia.data.iter() {
+                        if let Ok(k) = parse_idx(v)
+                            && cache[k].is_none()
+                        {
+                            let blk = self.operand_block(&nodes[k], si);
+                            let Some(next) = broadcast_dims(shape, functions::range_dims(&blk))
+                            else {
+                                return FValue::Error(ErrKind::Value);
+                            };
+                            shape = next;
+                            cache[k] = Some(blk);
+                        }
+                    }
+                    let (rows, cols) = shape;
+                    if rows.saturating_mul(cols) > 1_000_000 {
+                        return FValue::Error(ErrKind::Value);
+                    }
+                    let mut out = Vec::with_capacity(rows * cols);
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            let iv = broadcast_get(&ia.data, ia.rows, ia.cols, r, c);
+                            match parse_idx(&iv) {
+                                Ok(k) => {
+                                    let blk = cache[k].as_ref().unwrap();
+                                    let (br, bc) = functions::range_dims(blk);
+                                    out.push(broadcast_get(blk.slice(), br, bc, r, c));
+                                }
+                                Err(e) => out.push(FValue::Error(e)),
+                            }
+                        }
+                    }
+                    return FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, out)));
+                }
+                let k = match parse_idx(&idx_val.scalar()) {
+                    Ok(k) => k,
+                    Err(e) => return FValue::Error(e),
+                };
+                self.eval_node(&nodes[k], si)
+            }
+            // ============ INDEX O(1) / 单行单列 / 多区联合 area_num 快速路径
+            FuncId::Index => {
+                if !(2..=4).contains(&nodes.len()) {
+                    return FValue::Error(ErrKind::Value);
+                }
+                if is_3d_ref_node(&nodes[0]) {
+                    return FValue::Error(ErrKind::Value);
+                }
+                let mut areas = Vec::new();
+                collect_union_areas(&nodes[0], &mut areas);
+                if areas.is_empty() {
                     return FValue::Error(ErrKind::Ref);
                 }
-                if let Some(rr) = self.resolve_range_node(&nodes[0], si) {
+                let area_idx = if nodes.len() == 4 {
+                    if matches!(nodes[3], Node::Empty) {
+                        return FValue::Error(ErrKind::Value);
+                    }
+                    let n = match self.eval_node(&nodes[3], si).scalar().to_number() {
+                        Ok(n) => n,
+                        Err(e) => return FValue::Error(e),
+                    };
+                    if !n.is_finite() || n.trunc() < 1.0 {
+                        return FValue::Error(ErrKind::Value);
+                    }
+                    let k = n.trunc() as usize;
+                    if k > areas.len() {
+                        return FValue::Error(ErrKind::Ref);
+                    }
+                    k - 1
+                } else {
+                    0
+                };
+                let chosen = areas[area_idx];
+                if is_3d_ref_node(chosen) {
+                    return FValue::Error(ErrKind::Value);
+                }
+                if let Some(rr) = self.resolve_range_node(chosen, si) {
                     return self.eval_index_fast(&rr, &nodes[..nodes.len().min(3)], si);
                 }
-                self.call_generic_id(id, name.as_str(), nodes, si)
+                if let Ok((idx, r1, c1, r2, c2)) = self.resolve_node_rect(chosen, si) {
+                    if !matches!(chosen, Node::Ref(_) | Node::Range(..))
+                        && let Some(dw) = self.deps_watch
+                    {
+                        dw.record_dynamic_watch(
+                            (self.cur_sheet, self.cur.0, self.cur.1),
+                            idx,
+                            r1,
+                            c1,
+                            r2,
+                            c2,
+                        );
+                    }
+                    let sh_name = self.wb.sheets.get(idx).map(|s| Cow::Owned(s.name.clone()));
+                    let rr = ResolvedRange {
+                        book: None,
+                        sheet: sh_name,
+                        sheet2: None,
+                        a_row: r1,
+                        a_col: c1,
+                        b_row: r2,
+                        b_col: c2,
+                        a_row_abs: true,
+                        a_col_abs: true,
+                        b_row_abs: true,
+                        b_col_abs: true,
+                    };
+                    return self.eval_index_fast(&rr, &nodes[..nodes.len().min(3)], si);
+                }
+                let mut sub_nodes = Vec::with_capacity(nodes.len().min(3));
+                sub_nodes.push(chosen.clone());
+                sub_nodes.extend_from_slice(&nodes[1..nodes.len().min(3)]);
+                self.call_generic_id(id, name.as_str(), &sub_nodes, si)
             }
-            // ============ 查找函数快速路径：零 `RefExpr`/`String` 克隆
-            FuncId::VLookup | FuncId::HLookup | FuncId::Match | FuncId::XMatch | FuncId::XLookup
-                if nodes.len() >= 2
-                    && (self.env_stack.is_empty()
-                        || !self.env_stack.iter().rev().any(|m| m.contains_key(name.as_str()))) =>
-            {
-                let key = self.eval_node(&nodes[0], si).scalar();
-                if let FValue::Error(e) = key {
+            // ============ XLOOKUP / XMATCH 统一引擎（支持标量/数组键、全序近似、整列空尾、惰性 if_not_found 与 O(1) 缓存）
+            FuncId::XLookup => self.eval_xlookup(nodes, si),
+            FuncId::XMatch => self.eval_xmatch(nodes, si),
+            // ============ 查找函数快速路径：零 `RefExpr`/`String` 克隆（支持数组提升与精确空白语义）
+            FuncId::VLookup | FuncId::HLookup | FuncId::Match if nodes.len() >= 2 => {
+                if is_3d_ref_node(&nodes[1]) {
+                    return FValue::Error(ErrKind::Value);
+                }
+                let key_val = self.eval_node(&nodes[0], si);
+                if let FValue::Error(e) = key_val {
                     return FValue::Error(e);
                 }
-                let Some(lr) = self.resolve_range_node(&nodes[1], si) else {
+                // P2-7a: 与 INDEX/XLOOKUP 对齐，支持 INDIRECT("1:2") / OFFSET / IF 等动态引用返回走快速未裁剪路径
+                let resolved = self.resolve_range_node(&nodes[1], si).or_else(|| {
+                    let (idx, r1, c1, r2, c2) = self.resolve_node_rect(&nodes[1], si).ok()?;
+                    if !matches!(&nodes[1], Node::Ref(_) | Node::Range(..))
+                        && let Some(dw) = self.deps_watch
+                    {
+                        dw.record_dynamic_watch(
+                            (self.cur_sheet, self.cur.0, self.cur.1),
+                            idx,
+                            r1,
+                            c1,
+                            r2,
+                            c2,
+                        );
+                    }
+                    let sh = self.wb.sheets.get(idx).map(|s| Cow::Owned(s.name.clone()));
+                    Some(ResolvedRange {
+                        book: None,
+                        sheet: sh,
+                        sheet2: None,
+                        a_row: r1,
+                        a_col: c1,
+                        b_row: r2,
+                        b_col: c2,
+                        a_row_abs: true,
+                        a_col_abs: true,
+                        b_row_abs: true,
+                        b_col_abs: true,
+                    })
+                });
+                let Some(lr) = resolved else {
                     return self.call_generic_id(id, name.as_str(), nodes, si);
                 };
-                self.eval_lookup_fast(id, key, lr, nodes, si)
+                self.eval_lookup_fast(id, key_val, lr, nodes, si)
             }
-            // ============ SUMPRODUCT 列式零拷贝切片点积快路径
-            FuncId::SumProduct
-                if (2..=4).contains(&nodes.len())
-                    && (self.env_stack.is_empty()
-                        || !self.env_stack.iter().rev().any(|m| m.contains_key("SUMPRODUCT"))) =>
-            {
-                if let Some(v) = self.try_stream_sumproduct(nodes, si) {
-                    return v;
-                }
-                self.call_generic_id(id, name.as_str(), nodes, si)
+            // ============ SUMPRODUCT 列式零拷贝切片点积快路径（含未裁剪形状校验、空白尾行补算与标量错误优先，`CA-12`/`P0-3`/`P2-6a`）
+            FuncId::SumProduct if !nodes.is_empty() => {
+                let prev_floor = self.crop_floor;
+                let (has_row_crop, has_col_crop, crop_mr, crop_mc) =
+                    self.collect_cropped_axis_bounds(nodes, si);
+                let multi_floor = self.collect_full_axis_bounds(nodes, si);
+                let out = if (2..=4).contains(&nodes.len())
+                    && {
+                        if let Some((fr, fc)) = multi_floor {
+                            self.crop_floor = Some(match prev_floor {
+                                Some((pr, pc)) => (pr.max(fr), pc.max(fc)),
+                                None => (fr, fc),
+                            });
+                        }
+                        true
+                    }
+                    && let Some(v) = self.try_stream_sumproduct(nodes, si)
+                {
+                    v
+                } else {
+                    // 非流式路径：若存在整列/整行/超大区裁剪，将裁剪下界推至 max_used + 1，
+                    // 确保最后一行/列是所有引用表上 100% 空白的原型行/列，以 O(used) 精确补算被裁掉的空白尾。
+                    let mut floor = multi_floor;
+                    if has_row_crop || has_col_crop {
+                        let fr = if has_row_crop {
+                            crop_mr.saturating_add(1).min(1_048_575)
+                        } else {
+                            0
+                        };
+                        let fc = if has_col_crop {
+                            crop_mc.saturating_add(1).min(16_383)
+                        } else {
+                            0
+                        };
+                        floor = Some(match floor {
+                            Some((er, ec)) => (er.max(fr), ec.max(fc)),
+                            None => (fr, fc),
+                        });
+                    }
+                    if let Some((fr, fc)) = floor {
+                        self.crop_floor = Some(match prev_floor {
+                            Some((pr, pc)) => (pr.max(fr), pc.max(fc)),
+                            None => (fr, fc),
+                        });
+                    }
+                    let args = self.function_args(id, nodes, si);
+                    if self.requested.is_some() {
+                        FValue::Error(ErrKind::Ref)
+                    } else if let Some(err) = args.iter().find_map(|a| match a {
+                        Arg::Val(FValue::Error(e)) => Some(*e),
+                        _ => None,
+                    }) {
+                        FValue::Error(err)
+                    } else {
+                        let mut dims_ok = true;
+                        let mut first_eff: Option<(usize, usize)> = None;
+                        let mut first_mat: Option<(usize, usize)> = None;
+                        for (node, a) in nodes.iter().zip(&args) {
+                            let md = functions::range_dims(a);
+                            let ed = self.node_uncropped_dims(node, si).unwrap_or(md);
+                            if let Some(prev) = first_eff {
+                                if ed != prev {
+                                    dims_ok = false;
+                                    break;
+                                }
+                            } else {
+                                first_eff = Some(ed);
+                            }
+                            if let Some(prev) = first_mat {
+                                if md != prev {
+                                    dims_ok = false;
+                                    break;
+                                }
+                            } else {
+                                first_mat = Some(md);
+                            }
+                        }
+                        if !dims_ok {
+                            FValue::Error(ErrKind::Value)
+                        } else {
+                            let base = functions::call_id_in(self.ctx, id, name.as_str(), &args);
+                            if let (&FValue::Number(mut sum), Some((er, ec)), Some((mr, mc))) =
+                                (&base, first_eff, first_mat)
+                                && (er > mr || ec > mc)
+                                && mr >= 1
+                                && mc >= 1
+                                && !nodes.iter().any(Self::node_has_position_or_nondet)
+                            {
+                                let prod_at = |r: usize, c: usize| -> Result<f64, ErrKind> {
+                                    let mut p = 1.0f64;
+                                    for a in &args {
+                                        match functions::range_get(a, r, c) {
+                                            FValue::Number(n) => p *= n,
+                                            FValue::Error(e) => return Err(e),
+                                            _ => p = 0.0,
+                                        }
+                                    }
+                                    Ok(p)
+                                };
+                                let mut tail_err = None;
+                                if er > mr && ec == mc {
+                                    let tail_rows = (er - mr) as f64;
+                                    let mut row_sum = 0.0f64;
+                                    for c in 0..mc {
+                                        match prod_at(mr - 1, c) {
+                                            Ok(p) => row_sum += p,
+                                            Err(e) => {
+                                                tail_err = Some(e);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    sum += row_sum * tail_rows;
+                                } else if ec > mc && er == mr {
+                                    let tail_cols = (ec - mc) as f64;
+                                    let mut col_sum = 0.0f64;
+                                    for r in 0..mr {
+                                        match prod_at(r, mc - 1) {
+                                            Ok(p) => col_sum += p,
+                                            Err(e) => {
+                                                tail_err = Some(e);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    sum += col_sum * tail_cols;
+                                } else if er > mr && ec > mc {
+                                    let tail_rows = (er - mr) as f64;
+                                    let tail_cols = (ec - mc) as f64;
+                                    let mut row_sum = 0.0f64;
+                                    let mut col_sum = 0.0f64;
+                                    for c in 0..mc {
+                                        match prod_at(mr - 1, c) {
+                                            Ok(p) => row_sum += p,
+                                            Err(e) => {
+                                                tail_err = Some(e);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if tail_err.is_none() {
+                                        for r in 0..mr {
+                                            match prod_at(r, mc - 1) {
+                                                Ok(p) => col_sum += p,
+                                                Err(e) => {
+                                                    tail_err = Some(e);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if tail_err.is_none() {
+                                        match prod_at(mr - 1, mc - 1) {
+                                            Ok(corner) => {
+                                                sum += row_sum * tail_rows
+                                                    + col_sum * tail_cols
+                                                    + corner * tail_rows * tail_cols;
+                                            }
+                                            Err(e) => tail_err = Some(e),
+                                        }
+                                    }
+                                }
+                                if let Some(e) = tail_err {
+                                    FValue::Error(e)
+                                } else {
+                                    FValue::number(sum)
+                                }
+                            } else {
+                                base
+                            }
+                        }
+                    }
+                };
+                self.crop_floor = prev_floor;
+                out
             }
             // ============ 区域聚合缓存 + 零物化流式 COUNTIF / 单列及二维/多参聚合
             FuncId::Sum
@@ -4253,9 +5953,7 @@ impl<'a> Calc<'a> {
             | FuncId::Average
             | FuncId::Max
             | FuncId::Min
-                if !nodes.is_empty()
-                    && (self.env_stack.is_empty()
-                        || !self.env_stack.iter().rev().any(|m| m.contains_key(name.as_str()))) =>
+                if !nodes.is_empty() =>
             {
                 let simple = matches!(
                     id,
@@ -4274,8 +5972,20 @@ impl<'a> Calc<'a> {
                 }
                 let ok_arity = if simple || id == FuncId::CountBlank { nodes.len() == 1 } else { nodes.len() >= 2 };
                 if ok_arity {
+                    if matches!(id, FuncId::SumIf | FuncId::CountIf | FuncId::CountBlank)
+                        && (is_3d_ref_node(&nodes[0])
+                            || nodes.get(2).is_some_and(is_3d_ref_node))
+                    {
+                        return FValue::Error(ErrKind::Value);
+                    }
                     if let Some(rr) = self.resolve_range_node(&nodes[0], si) {
-                        if rr.is_3d() || rr.is_ext() {
+                        if rr.is_3d() {
+                            if matches!(id, FuncId::SumIf | FuncId::CountIf | FuncId::CountBlank) {
+                                return FValue::Error(ErrKind::Value);
+                            }
+                            return self.call_generic_id(id, name.as_str(), nodes, si);
+                        }
+                        if rr.is_ext() {
                             return self.call_generic_id(id, name.as_str(), nodes, si);
                         }
                         let si2 = match self.sheet_index(rr.sheet.as_deref(), si) {
@@ -4293,7 +6003,8 @@ impl<'a> Calc<'a> {
                         }
                         let sum_spec = if id == FuncId::SumIf && nodes.len() >= 3 {
                             match self.resolve_sumif_amount(nodes, si) {
-                                Some(sr) if !sr.is_3d() && !sr.is_ext() => {
+                                Some(sr) if sr.is_3d() => return FValue::Error(ErrKind::Value),
+                                Some(sr) if !sr.is_ext() => {
                                     match self.sheet_index(sr.sheet.as_deref(), si) {
                                         Ok(sidx) => {
                                             if let Some(watch) = self.deps_watch {
@@ -4311,29 +6022,96 @@ impl<'a> Calc<'a> {
                         } else {
                             None
                         };
-                        let crit = if simple || id == FuncId::CountBlank {
-                            String::new()
-                        } else {
-                            match self.eval_node(&nodes[1], si).to_text() {
-                                Ok(value) => value,
-                                Err(error) => return FValue::Error(error),
+                        if matches!(id, FuncId::SumIf | FuncId::CountIf) {
+                            let crit_val = self.eval_node(&nodes[1], si);
+                            if self.requested.is_some() {
+                                return FValue::Error(ErrKind::Ref);
                             }
-                        };
+                            if let FValue::Array(ref arr) = crit_val
+                                && (arr.rows > 1 || arr.cols > 1)
+                            {
+                                let Ok(total) = checked_array_len(arr.rows, arr.cols, 1_000_000) else {
+                                    return FValue::Error(ErrKind::Value);
+                                };
+                                let range_tuple = (si2, rr.r1(), rr.c1(), rr.r2(), rr.c2());
+                                let area_i64 = (rr.r2() - rr.r1() + 1)
+                                    .saturating_mul(rr.c2() - rr.c1() + 1);
+                                if (area_i64 > 200_000 || (rr.c1() == 0 && rr.c2() == 16_383))
+                                    && let Ok(area) = usize::try_from(area_i64)
+                                {
+                                    let tuples: Vec<Option<Vec<conditional_index::CondCrit>>> = arr
+                                        .data
+                                        .iter()
+                                        .take(total)
+                                        .map(|v| Some(vec![conditional_index::CondCrit::from_fvalue(v)]))
+                                        .collect();
+                                    let (func_code, amt) = if id == FuncId::CountIf {
+                                        (1u8, None)
+                                    } else {
+                                        (0u8, Some(sum_spec.unwrap_or(range_tuple)))
+                                    };
+                                    if let Some(res) = self.scan_sparse_ifs_many_typed(
+                                        func_code,
+                                        amt,
+                                        &[range_tuple],
+                                        &tuples,
+                                        area,
+                                    ) {
+                                        return FValue::Array(std::sync::Arc::new(
+                                            value::Array::new(arr.rows, arr.cols, res),
+                                        ));
+                                    }
+                                }
+                                let mut out = Vec::with_capacity(total);
+                                for elem in arr.data.iter().take(total) {
+                                    out.push(self.eval_single_if_scalar(
+                                        id,
+                                        name.as_str(),
+                                        si2,
+                                        &rr,
+                                        sum_spec,
+                                        elem,
+                                    ));
+                                    if self.requested.is_some() {
+                                        return FValue::Error(ErrKind::Ref);
+                                    }
+                                }
+                                return FValue::Array(std::sync::Arc::new(value::Array::new(
+                                    arr.rows, arr.cols, out,
+                                )));
+                            }
+                            return self.eval_single_if_scalar(
+                                id,
+                                name.as_str(),
+                                si2,
+                                &rr,
+                                sum_spec,
+                                &crit_val.scalar(),
+                            );
+                        }
+                        if id == FuncId::CountBlank {
+                            return self.eval_single_if_scalar(
+                                id,
+                                name.as_str(),
+                                si2,
+                                &rr,
+                                None,
+                                &FValue::Text("".into()),
+                            );
+                        }
                         let range_tuple = (si2, rr.r1(), rr.c1(), rr.r2(), rr.c2());
                         let key = AggCacheKey {
                             range: range_tuple,
-                            sum_range: sum_spec,
+                            sum_range: None,
                             func: match id {
                                 FuncId::Sum => 1u8,
-                                FuncId::SumIf => 2,
-                                FuncId::CountIf | FuncId::CountBlank => 3,
                                 FuncId::CountA => 4,
                                 FuncId::Average => 5,
                                 FuncId::Max => 6,
                                 FuncId::Min => 7,
                                 _ => 8,
                             },
-                            crit,
+                            crit: String::new(),
                         };
                         if let Some(v) = self.agg_cache.get(&key) {
                             self.agg_hits += 1;
@@ -4341,9 +6119,14 @@ impl<'a> Calc<'a> {
                         }
                         self.agg_miss += 1;
                         let t0 = profile_enabled().then(std::time::Instant::now);
-                        if simple
-                            && let Some(streamed) = self.try_stream_single_col_agg(id, si2, rr.r1(), rr.c1(), rr.r2(), rr.c2())
-                        {
+                        if let Some(streamed) = self.try_stream_single_col_agg(
+                            id,
+                            si2,
+                            rr.r1(),
+                            rr.c1(),
+                            rr.r2(),
+                            rr.c2(),
+                        ) {
                             if let Some(start) = t0 {
                                 prof_record(&format!("{name}#agg"), start.elapsed().as_secs_f64());
                             }
@@ -4352,133 +6135,16 @@ impl<'a> Calc<'a> {
                             }
                             return streamed;
                         }
-                        // Clipping a range to its used cells loses matching blanks. Read
-                        // occupied criteria (COUNT) or occupied amounts (SUM) sparsely at
-                        // their original offsets and account for the implicit blank tail.
-                        if matches!(id, FuncId::CountIf | FuncId::CountBlank | FuncId::SumIf)
-                            && let Some(value) = self.sparse_single_if(id, range_tuple, sum_spec, &key.crit)
-                        {
-                            if self.requested.is_none() && !self.aborted {
-                                self.agg_cache.insert(key, value.clone());
-                            }
-                            return value;
+                        let (rows, cols, data) =
+                            self.cached_grid_coords(si2, rr.r1(), rr.c1(), rr.r2(), rr.c2());
+                        let range = Arg::Range { values: data, rows, cols };
+                        let out = functions::call_id_in(self.ctx, id, name.as_str(), &[range]);
+                        if let Some(start) = t0 {
+                            prof_record(&format!("{name}#agg"), start.elapsed().as_secs_f64());
                         }
-                        let out = match id {
-                            FuncId::Sum
-                            | FuncId::Count
-                            | FuncId::CountA
-                            | FuncId::Average
-                            | FuncId::Max
-                            | FuncId::Min => {
-                                let (rows, cols, data) = self.cached_grid_coords(si2, rr.r1(), rr.c1(), rr.r2(), rr.c2());
-                                let range = Arg::Range { values: data, rows, cols };
-                                functions::call_id_in(self.ctx, id, name.as_str(), &[range])
-                            }
-                            FuncId::CountIf | FuncId::CountBlank => {
-                                let c = functions::Crit::parse(&key.crit);
-                                let gk = self.grid_key_coords(si2, rr.r1(), rr.c1(), rr.r2(), rr.c2()).map(|mut g| {
-                                    if g.2 == g.4 && (g.3 - g.1) >= 255 && !c.matches(&FValue::Empty) {
-                                        let cm = self.col_max_row(si2, g.2 as u32);
-                                        g.3 = aligned_col_end_row(g.1, cm, g.3);
-                                    }
-                                    g
-                                });
-                                if self.requested.is_none()
-                                    && let Some(gk) = gk
-                                    && let Some(ix) = self.count_indexes.lookup_ready(gk, &c)
-                                {
-                                    FValue::number(ix.count(&c) as f64)
-                                } else if (c.num.is_none() || !c.indexable())
-                                    && let Some(gk) = gk
-                                    && let Some(streamed) = self.try_stream_single_col_countif(si2, gk, &c)
-                                {
-                                    streamed
-                                } else {
-                                    let (_, _, data) = self.cached_grid_coords(si2, rr.r1(), rr.c1(), rr.r2(), rr.c2());
-                                    let idx_key = gk.unwrap_or(key.range);
-                                    let index = self
-                                        .requested
-                                        .is_none()
-                                        .then(|| self.count_indexes.get(idx_key, &data, &c))
-                                        .flatten();
-                                    let n = index.map_or_else(
-                                        || data.iter().filter(|v| c.matches(v)).count(),
-                                        |index| index.count(&c),
-                                    );
-                                    FValue::number(n as f64)
-                                }
-                            }
-                            _ => {
-                                // SUMIF: route through persistent SharedCondColumn + OrderedCriteria / sorted_nums / text_dict first!
-                                if let Some(fast_sumif) =
-                                    self.try_eval_sumif_cond_col(range_tuple, sum_spec, &key.crit)
-                                {
-                                    if let Some(start) = t0 {
-                                        prof_record(&format!("{name}#agg"), start.elapsed().as_secs_f64());
-                                    }
-                                    if self.requested.is_none() {
-                                        self.agg_cache.insert(key, fast_sumif.clone());
-                                    }
-                                    return fast_sumif;
-                                }
-                                let c = functions::Crit::parse(&key.crit);
-                                let gk = self.grid_key_coords(si2, rr.r1(), rr.c1(), rr.r2(), rr.c2());
-                                // Fast zero-materialization path for text criteria on pure-numeric columns:
-                                if self.requested.is_none()
-                                    && c.num.is_none()
-                                    && c.indexable()
-                                    && let Some(gk_val) = gk
-                                {
-                                    if self.count_indexes.lookup_ready(gk_val, &c).is_none() {
-                                        let _ = self.try_stream_single_col_countif(si2, gk_val, &c);
-                                    }
-                                    if let Some(ix) = self.count_indexes.lookup_ready(gk_val, &c)
-                                        && ix.count(&c) == 0
-                                    {
-                                        if let Some(start) = t0 {
-                                            prof_record(&format!("{name}#agg"), start.elapsed().as_secs_f64());
-                                        }
-                                        self.agg_cache.insert(key, FValue::number(0.0));
-                                        return FValue::number(0.0);
-                                    }
-                                }
-                                let (_, cols, data) = self.cached_grid_coords(si2, rr.r1(), rr.c1(), rr.r2(), rr.c2());
-                                let amounts = sum_spec.map(|(sidx, sr1, sc1, sr2, sc2)| {
-                                    self.cached_grid_coords(sidx, sr1, sc1, sr2, sc2)
-                                });
-                                let mut t = 0.0;
-                                let mut add = |i: usize| {
-                                    let amount = match &amounts {
-                                        Some((amount_rows, amount_cols, values)) => {
-                                            let (row, col) = (i / cols, i % cols);
-                                            if row >= *amount_rows || col >= *amount_cols { return Ok(()); }
-                                            &values[row * amount_cols + col]
-                                        }
-                                        None => &data[i],
-                                    };
-                                    match amount {
-                                        FValue::Number(n) => t += n,
-                                        FValue::Error(e) => return Err(*e),
-                                        _ => {}
-                                    }
-                                    Ok(())
-                                };
-                                let idx_key = gk.unwrap_or(key.range);
-                                let index = self
-                                    .requested
-                                    .is_none()
-                                    .then(|| self.count_indexes.get(idx_key, &data, &c))
-                                    .flatten();
-                                let sum = if let Some(mut rows) = index.and_then(|ix| ix.rows(&c)) {
-                                    rows.try_for_each(&mut add)
-                                } else {
-                                    (0..data.len()).filter(|&i| c.matches(&data[i])).try_for_each(add)
-                                };
-                                sum.map(|()| FValue::number(t)).unwrap_or_else(FValue::Error)
-                            }
-                        };
-                        if let Some(start) = t0 { prof_record(&format!("{name}#agg"), start.elapsed().as_secs_f64()); }
-                        if self.requested.is_none() { self.agg_cache.insert(key, out.clone()); }
+                        if self.requested.is_none() {
+                            self.agg_cache.insert(key, out.clone());
+                        }
                         return out;
                     } else if matches!(id, FuncId::CountBlank | FuncId::CountIf | FuncId::SumIf)
                         && let Some(value) = self.sparse_computed_if(id, nodes, si)
@@ -4490,6 +6156,174 @@ impl<'a> Calc<'a> {
             }
             _ => self.eval_func_generic(name, nodes, si),
         }
+    }
+
+    fn eval_single_if_scalar(
+        &mut self,
+        id: FuncId,
+        name: &str,
+        si2: usize,
+        rr: &ResolvedRange<'_>,
+        sum_spec: Option<RangeKey>,
+        crit_val: &FValue,
+    ) -> FValue {
+        let range_tuple = (si2, rr.r1(), rr.c1(), rr.r2(), rr.c2());
+        let crit_key = if id == FuncId::CountBlank {
+            "\x00T:".to_string()
+        } else {
+            crit_cache_key(crit_val)
+        };
+        let key = AggCacheKey {
+            range: range_tuple,
+            sum_range: sum_spec,
+            func: match id {
+                FuncId::SumIf => 2,
+                _ => 3,
+            },
+            crit: crit_key,
+        };
+        if let Some(v) = self.agg_cache.get(&key) {
+            self.agg_hits += 1;
+            return v.clone();
+        }
+        self.agg_miss += 1;
+        let t0 = profile_enabled().then(std::time::Instant::now);
+        let cond_crit = if id == FuncId::CountBlank {
+            conditional_index::CondCrit::parse_str("")
+        } else {
+            conditional_index::CondCrit::from_fvalue(crit_val)
+        };
+        if let Some(value) = self.sparse_single_if_typed(id, range_tuple, sum_spec, &cond_crit) {
+            if self.requested.is_none() && !self.aborted {
+                self.agg_cache.insert(key, value.clone());
+            }
+            return value;
+        }
+        let c = if id == FuncId::CountBlank {
+            functions::Crit::parse("")
+        } else {
+            functions::Crit::from_fvalue(crit_val)
+        };
+        let out = match id {
+            FuncId::CountIf | FuncId::CountBlank => {
+                let full_gk = self.grid_key_coords(si2, rr.r1(), rr.c1(), rr.r2(), rr.c2());
+                let gk = full_gk.map(|mut g| {
+                    if g.2 == g.4 && (g.3 - g.1) >= 255 && !cond_crit.matches_empty() {
+                        let cm = self.col_max_row(si2, g.2 as u32);
+                        g.3 = aligned_col_end_row(g.1, cm, g.3);
+                    }
+                    g
+                });
+                if self.requested.is_none()
+                    && let Some(ix) = gk
+                        .and_then(|g| self.count_indexes.lookup_ready(g, &c))
+                        .or_else(|| {
+                            full_gk
+                                .filter(|fg| Some(*fg) != gk)
+                                .and_then(|fg| self.count_indexes.lookup_ready(fg, &c))
+                        })
+                {
+                    FValue::number(ix.count(&c) as f64)
+                } else if (c.num.is_none() || !c.indexable())
+                    && let Some(gk) = gk
+                    && let Some(streamed) = self.try_stream_single_col_countif(si2, gk, &c)
+                {
+                    streamed
+                } else {
+                    let (_, _, data) =
+                        self.cached_grid_coords(si2, rr.r1(), rr.c1(), rr.r2(), rr.c2());
+                    // P0-4: 缓存键必须与实际加载的 `data` 行区间 (`full_gk`) 严格一致，严禁写入缩小的 `gk`。
+                    let idx_key = full_gk.unwrap_or(key.range);
+                    let index = self
+                        .requested
+                        .is_none()
+                        .then(|| self.count_indexes.get(idx_key, &data, &c))
+                        .flatten();
+                    let n = index.map_or_else(
+                        || data.iter().filter(|v| c.matches(v)).count(),
+                        |index| index.count(&c),
+                    );
+                    FValue::number(n as f64)
+                }
+            }
+            _ => {
+                // SUMIF: route through persistent SharedCondColumn + OrderedCriteria / sorted_nums / typed_dict first!
+                if let Some(fast_sumif) =
+                    self.try_eval_sumif_cond_col(range_tuple, sum_spec, &cond_crit)
+                {
+                    if let Some(start) = t0 {
+                        prof_record(&format!("{name}#agg"), start.elapsed().as_secs_f64());
+                    }
+                    if self.requested.is_none() {
+                        self.agg_cache.insert(key, fast_sumif.clone());
+                    }
+                    return fast_sumif;
+                }
+                let gk = self.grid_key_coords(si2, rr.r1(), rr.c1(), rr.r2(), rr.c2());
+                // Fast zero-materialization path for text criteria on pure-numeric columns:
+                if self.requested.is_none()
+                    && c.num.is_none()
+                    && c.indexable()
+                    && let Some(gk_val) = gk
+                {
+                    if self.count_indexes.lookup_ready(gk_val, &c).is_none() {
+                        let _ = self.try_stream_single_col_countif(si2, gk_val, &c);
+                    }
+                    if let Some(ix) = self.count_indexes.lookup_ready(gk_val, &c)
+                        && ix.count(&c) == 0
+                    {
+                        if let Some(start) = t0 {
+                            prof_record(&format!("{name}#agg"), start.elapsed().as_secs_f64());
+                        }
+                        self.agg_cache.insert(key, FValue::number(0.0));
+                        return FValue::number(0.0);
+                    }
+                }
+                let (_, cols, data) =
+                    self.cached_grid_coords(si2, rr.r1(), rr.c1(), rr.r2(), rr.c2());
+                let amounts = sum_spec.map(|(sidx, sr1, sc1, sr2, sc2)| {
+                    self.cached_grid_coords(sidx, sr1, sc1, sr2, sc2)
+                });
+                let mut t = 0.0;
+                let mut add = |i: usize| {
+                    let amount = match &amounts {
+                        Some((amount_rows, amount_cols, values)) => {
+                            let (row, col) = (i / cols, i % cols);
+                            if row >= *amount_rows || col >= *amount_cols {
+                                return Ok(());
+                            }
+                            &values[row * amount_cols + col]
+                        }
+                        None => &data[i],
+                    };
+                    match amount {
+                        FValue::Number(n) => t += n,
+                        FValue::Error(e) => return Err(*e),
+                        _ => {}
+                    }
+                    Ok(())
+                };
+                let idx_key = gk.unwrap_or(key.range);
+                let index = self
+                    .requested
+                    .is_none()
+                    .then(|| self.count_indexes.get(idx_key, &data, &c))
+                    .flatten();
+                let sum = if let Some(mut rows) = index.and_then(|ix| ix.rows(&c)) {
+                    rows.try_for_each(&mut add)
+                } else {
+                    (0..data.len()).filter(|&i| c.matches(&data[i])).try_for_each(add)
+                };
+                sum.map(|()| FValue::number(t)).unwrap_or_else(FValue::Error)
+            }
+        };
+        if let Some(start) = t0 {
+            prof_record(&format!("{name}#agg"), start.elapsed().as_secs_f64());
+        }
+        if self.requested.is_none() {
+            self.agg_cache.insert(key, out.clone());
+        }
+        out
     }
 
     fn eval_func_generic(&mut self, name: &FuncName, nodes: &[Node], si: usize) -> FValue {
@@ -4556,6 +6390,17 @@ impl<'a> Calc<'a> {
         let args = self.function_args(id, nodes, si);
         if self.requested.is_some() { return FValue::Error(ErrKind::Ref); }
         let t0 = profile_enabled().then(std::time::Instant::now);
+        let should_lift = if matches!(id, FuncId::N | FuncId::T) {
+            // Excel: N(A1:A3) / T(A1:A2) 对区域引用返回标量，仅对内存数组常量 `{1;2;3}` 提升（`TDF-27`）
+            args.iter()
+                .any(|a| matches!(a, Arg::Val(FValue::Array(arr)) if arr.rows > 1 || arr.cols > 1))
+        } else {
+            (supports_scalar_array_lift(id) || supports_extra_scalar_array_lift(name.as_str()))
+                && args.iter().any(|a| {
+                    let (r, c) = functions::range_dims(a);
+                    r > 1 || c > 1
+                })
+        };
         let out = if id.is_nondeterministic_volatile() {
             let cell = (self.cur_sheet, self.cur.0, self.cur.1);
             let count = self.volatile_counts.entry(cell).or_default();
@@ -4574,12 +6419,7 @@ impl<'a> Calc<'a> {
                 self.volatile_values.insert(key, value.clone());
                 value
             }
-        } else if (supports_scalar_array_lift(id) || supports_extra_scalar_array_lift(name.as_str()))
-            && args.iter().any(|a| {
-                let (r, c) = functions::range_dims(a);
-                r > 1 || c > 1
-            })
-        {
+        } else if should_lift {
             let mut shape = (1usize, 1usize);
             let mut valid = true;
             for a in &args {
@@ -4602,17 +6442,22 @@ impl<'a> Calc<'a> {
                     for j in 0..cols {
                         cell_args.clear();
                         for (a, &(ar, ac)) in args.iter().zip(&dims) {
-                            let idx = (if ar == 1 { 0 } else { i }) * ac
-                                + (if ac == 1 { 0 } else { j });
-                            let v = a.slice().get(idx).cloned().unwrap_or(FValue::Empty);
+                            let v = broadcast_get(a.slice(), ar, ac, i, j);
                             cell_args.push(Arg::Val(v));
                         }
-                        out_data.push(functions::call_id_in(
+                        let res = functions::call_id_in(
                             self.ctx,
                             id,
                             name.as_str(),
                             &cell_args,
-                        ));
+                        );
+                        out_data.push(match res {
+                            FValue::Array(sub) if sub.rows > 1 || sub.cols > 1 => {
+                                FValue::Error(ErrKind::Calc)
+                            }
+                            FValue::Array(sub) => sub.data.first().cloned().unwrap_or(FValue::Empty),
+                            other => other,
+                        });
                     }
                 }
                 FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, out_data)))
@@ -4627,8 +6472,13 @@ impl<'a> Calc<'a> {
                 .unwrap_or(FValue::Empty)
         } else {
             functions::call_by_id_in(self.ctx, id, name.as_str(), &args, &mut || {
-                if bound.is_some() { FValue::Error(ErrKind::Value) }
-                else { self.call_named_lambda(name.as_str(), si, false, &args) }
+                if bound.is_some() {
+                    FValue::Error(ErrKind::Value)
+                } else {
+                    let omitted: Vec<bool> =
+                        nodes.iter().map(|n| matches!(n, Node::Empty)).collect();
+                    self.call_named_lambda_omitted(name.as_str(), si, false, &args, &omitted)
+                }
             })
         };
         if let Some(start) = t0 { prof_record(name.as_str(), start.elapsed().as_secs_f64()); }
@@ -4636,24 +6486,6 @@ impl<'a> Calc<'a> {
     }
 
     fn eval_index_fast(&mut self, rr: &ResolvedRange<'_>, nodes: &[Node], si: usize) -> FValue {
-        let row_raw = match self.eval_node(&nodes[1], si).to_number() {
-            Ok(v) => v,
-            Err(e) => return FValue::Error(e),
-        };
-        if row_raw < 0.0 || !row_raw.is_finite() {
-            return FValue::Error(ErrKind::Value);
-        }
-        let row = row_raw.trunc() as usize;
-        let has_col = nodes.len() > 2;
-        let col = if has_col {
-            match self.eval_node(&nodes[2], si).to_number() {
-                Ok(v) if v >= 0.0 && v.is_finite() => v.trunc() as usize,
-                Ok(_) => return FValue::Error(ErrKind::Value),
-                Err(e) => return FValue::Error(e),
-            }
-        } else {
-            0
-        };
         let r1 = rr.r1();
         let c1 = rr.c1();
         let r2 = rr.r2();
@@ -4665,6 +6497,14 @@ impl<'a> Calc<'a> {
         let raw_cols = (c2 - c1 + 1) as usize;
         let book = rr.book.as_deref();
         let sheet = rr.sheet.as_deref();
+        let has_col = nodes.len() > 2;
+        let row_val = self.eval_node(&nodes[1], si);
+        let col_val = if has_col {
+            Some(self.eval_node(&nodes[2], si))
+        } else {
+            None
+        };
+
         let read_single = |this: &mut Self, tr: i64, tc: i64| -> FValue {
             if book.is_some() {
                 this.link_cell_at(book, sheet, tr, tc)
@@ -4675,6 +6515,138 @@ impl<'a> Calc<'a> {
                 }
             }
         };
+
+        let row_arr = match &row_val {
+            FValue::Array(a) if a.rows > 1 || a.cols > 1 => Some(a.clone()),
+            _ => None,
+        };
+        let col_arr = match &col_val {
+            Some(FValue::Array(a)) if a.rows > 1 || a.cols > 1 => Some(a.clone()),
+            _ => None,
+        };
+        if row_arr.is_some() || col_arr.is_some() {
+            let rd = row_arr.as_ref().map_or((1, 1), |a| (a.rows, a.cols));
+            let cd = col_arr.as_ref().map_or((1, 1), |a| (a.rows, a.cols));
+            let Some((out_r, out_c)) = broadcast_dims(rd, cd) else {
+                return FValue::Error(ErrKind::Value);
+            };
+            if out_r.saturating_mul(out_c) > 1_000_000 {
+                return FValue::Error(ErrKind::Value);
+            }
+            let r_scalar = row_val.scalar();
+            let c_scalar = col_val.as_ref().map(FValue::scalar);
+            let mut out = Vec::with_capacity(out_r * out_c);
+            for i in 0..out_r {
+                for j in 0..out_c {
+                    let rv = match &row_arr {
+                        Some(a) => broadcast_get(&a.data, a.rows, a.cols, i, j),
+                        None => r_scalar.clone(),
+                    };
+                    let cv_opt = match (&col_arr, &c_scalar) {
+                        (Some(a), _) => Some(broadcast_get(&a.data, a.rows, a.cols, i, j)),
+                        (None, Some(s)) => Some(s.clone()),
+                        (None, None) => None,
+                    };
+                    let row_raw = match rv.to_number() {
+                        Ok(v) if v >= 0.0 && v.is_finite() => v,
+                        Ok(_) => {
+                            out.push(FValue::Error(ErrKind::Value));
+                            continue;
+                        }
+                        Err(e) => {
+                            out.push(FValue::Error(e));
+                            continue;
+                        }
+                    };
+                    let row = row_raw.trunc() as usize;
+                    let col = if let Some(cv) = cv_opt {
+                        match cv.to_number() {
+                            Ok(v) if v >= 0.0 && v.is_finite() => v.trunc() as usize,
+                            Ok(_) => {
+                                out.push(FValue::Error(ErrKind::Value));
+                                continue;
+                            }
+                            Err(e) => {
+                                out.push(FValue::Error(e));
+                                continue;
+                            }
+                        }
+                    } else {
+                        0
+                    };
+                    if !has_col && raw_rows > 1 && raw_cols > 1 {
+                        out.push(FValue::Error(ErrKind::Ref));
+                        continue;
+                    }
+                    if !has_col && raw_rows == 1 && raw_cols > 1 {
+                        if row == 0 {
+                            out.push(read_single(self, r1, c1));
+                        } else if row > raw_cols {
+                            out.push(FValue::Error(ErrKind::Ref));
+                        } else {
+                            out.push(read_single(self, r1, c1 + (row - 1) as i64));
+                        }
+                        continue;
+                    }
+                    if row == 0 {
+                        let target_c = if has_col {
+                            if col == 0 {
+                                0
+                            } else if col > raw_cols {
+                                out.push(FValue::Error(ErrKind::Ref));
+                                continue;
+                            } else {
+                                col - 1
+                            }
+                        } else {
+                            0
+                        };
+                        out.push(read_single(self, r1, c1 + target_c as i64));
+                        continue;
+                    }
+                    if has_col && col == 0 {
+                        if row > raw_rows {
+                            out.push(FValue::Error(ErrKind::Ref));
+                        } else {
+                            out.push(read_single(self, r1 + (row - 1) as i64, c1));
+                        }
+                        continue;
+                    }
+                    let target_c = if has_col { col - 1 } else { 0 };
+                    if row > raw_rows || target_c >= raw_cols {
+                        out.push(FValue::Error(ErrKind::Ref));
+                    } else {
+                        out.push(read_single(
+                            self,
+                            r1 + (row - 1) as i64,
+                            c1 + target_c as i64,
+                        ));
+                    }
+                }
+            }
+            return FValue::Array(std::sync::Arc::new(value::Array::new(out_r, out_c, out)));
+        }
+
+        let row_raw = match row_val.scalar().to_number() {
+            Ok(v) => v,
+            Err(e) => return FValue::Error(e),
+        };
+        if row_raw < 0.0 || !row_raw.is_finite() {
+            return FValue::Error(ErrKind::Value);
+        }
+        let row = row_raw.trunc() as usize;
+        let col = if let Some(cv) = col_val {
+            match cv.scalar().to_number() {
+                Ok(v) if v >= 0.0 && v.is_finite() => v.trunc() as usize,
+                Ok(_) => return FValue::Error(ErrKind::Value),
+                Err(e) => return FValue::Error(e),
+            }
+        } else {
+            0
+        };
+        if !has_col && raw_rows > 1 && raw_cols > 1 {
+            return FValue::Error(ErrKind::Ref);
+        }
         let read_slice = |this: &mut Self, sr1: i64, sc1: i64, sr2: i64, sc2: i64| -> FValue {
             let res = if book.is_some() {
                 this.link_range_coords(book, sheet, sr1, sc1, sr2, sc2)
@@ -4759,19 +6731,18 @@ impl<'a> Calc<'a> {
     fn eval_lookup_fast(
         &mut self,
         id: FuncId,
-        key: FValue,
+        key_val: FValue,
         lr: ResolvedRange<'_>,
         nodes: &[Node],
         si: usize,
     ) -> FValue {
         let is_ext = lr.is_ext();
-        let has_wildcard = matches!(&key, FValue::Text(t) if functions::is_wildcard(t));
         let ext_target = if is_ext {
             let book = lr.book.as_deref().unwrap_or("");
             let Some(li) = crate::xlinks::resolve_book(self.wb, book) else {
                 return FValue::Error(ErrKind::Ref);
             };
-            if self.wb.links[li].cache.is_empty() {
+            if self.wb.links[li].cache.is_empty() && !self.wb.links[li].refreshed {
                 return FValue::Error(ErrKind::Ref);
             }
             let Some(slot) = crate::xlinks::sheet_slot(&self.wb.links[li], lr.sheet.as_deref()) else {
@@ -4790,52 +6761,33 @@ impl<'a> Calc<'a> {
             0
         };
         let (lr1, lc1, lr2, lc2) = (lr.r1(), lr.c1(), lr.r2(), lr.c2());
+        if lr1 < 0 || lc1 < 0 || lr2 < lr1 || lc2 < lc1 {
+            return FValue::Error(ErrKind::Ref);
+        }
 
         if id == FuncId::VLookup || id == FuncId::HLookup {
+            if nodes.len() < 3 || nodes.len() > 4 {
+                return FValue::Error(ErrKind::Value);
+            }
             let vertical = id == FuncId::VLookup;
-            let col_idx = match nodes.get(2) {
-                Some(n) => match self.eval_node(n, si) {
-                    FValue::Error(e) => return FValue::Error(e),
-                    v => v.to_number().unwrap_or(0.0) as usize,
-                },
-                None => return FValue::Error(ErrKind::Value),
+            let col_idx_val = self.eval_node(&nodes[2], si);
+            let approx_val = match nodes.get(3) {
+                Some(n) => self.eval_node(n, si),
+                None => FValue::Bool(true),
             };
-            let approx = match nodes.get(3) {
-                Some(n) => match self.eval_node(n, si) {
-                    FValue::Error(e) => return FValue::Error(e),
-                    v => v.to_bool().unwrap_or(true),
-                },
-                None => true,
+            let (r1, c1) = (lr1, lc1);
+            // 先按未裁剪矩形计算列/行上限（修复 VLOOKUP(k, 1:2, 5, FALSE) / HLOOKUP(k, A:B, 5, FALSE) `LR-10`）
+            let limit = if vertical {
+                (lc2 - c1 + 1) as usize
+            } else {
+                (lr2 - r1 + 1) as usize
             };
             let (max_r, max_c) = if let Some((li, slot)) = ext_target {
                 self.ext_sheet_bounds(li, slot)
             } else {
                 self.sheet_bounds(idx)
             };
-            let (r1, c1) = (lr1, lc1);
-            let mut br = lr2;
-            let mut bc = lc2;
-            if r1 < 0 || c1 < 0 {
-                return FValue::Error(ErrKind::Ref);
-            }
-            if c1 == 0 && bc == 16_383 {
-                bc = bc.min(max_c as i64);
-            }
-            if r1 == 0 && br == 1_048_575 {
-                br = br.min(max_r as i64);
-            }
-            if br < r1 || bc < c1 {
-                return FValue::Error(ErrKind::Ref);
-            }
-            let limit = if vertical {
-                (bc - c1 + 1) as usize
-            } else {
-                (br - r1 + 1) as usize
-            };
-            if col_idx == 0 || col_idx > limit {
-                return FValue::Error(ErrKind::Ref);
-            }
-            let (sr1, sc1, mut sr2, sc2) = if vertical {
+            let (sr1, sc1, mut sr2, mut sc2) = if vertical {
                 let mut eff_sr2 = lr2;
                 if (r1 == 0 && eff_sr2 == 1_048_575)
                     || (eff_sr2 - r1 + 1).saturating_mul(lc2 - c1 + 1) > 200_000
@@ -4844,309 +6796,1094 @@ impl<'a> Calc<'a> {
                 }
                 (r1, c1, eff_sr2, c1)
             } else {
-                (r1, c1, r1, lc2)
+                let mut eff_sc2 = lc2;
+                if (c1 == 0 && eff_sc2 == 16_383)
+                    || (lr2 - r1 + 1).saturating_mul(eff_sc2 - c1 + 1) > 200_000
+                {
+                    eff_sc2 = eff_sc2.min(max_c as i64).max(c1);
+                }
+                (r1, c1, r1, eff_sc2)
             };
-            if vertical
-                && ext_target.is_none()
-                && !matches!(key, FValue::Empty)
-                && (sr2 - sr1) >= 256
-                && c1 >= 0
-            {
+            if vertical && ext_target.is_none() && (sr2 - sr1) >= 256 && c1 >= 0 {
                 let cm = self.col_max_row(idx, c1 as u32);
                 sr2 = aligned_col_end_row(sr1, cm, sr2);
             }
-            let best = if approx {
-                if ext_target.is_some() {
-                    let Ok(Arg::Range { values, rows: s_rows, cols: s_cols }) =
-                        self.link_range_coords(lr.book.as_deref(), lr.sheet.as_deref(), sr1, sc1, sr2, sc2)
-                    else {
-                        return FValue::Error(ErrKind::Ref);
-                    };
-                    let n = if vertical { s_rows } else { s_cols };
-                    if n == 0 {
-                        return FValue::Error(ErrKind::Na);
-                    }
-                    functions::xlookup_search(&values, n, 1, None, &key, -1, 2).ok().flatten()
-                } else {
-                    let (s_rows, s_cols, data) = self.cached_grid_coords(idx, sr1, sc1, sr2, sc2);
-                    let n = if vertical { s_rows } else { s_cols };
-                    if n == 0 {
-                        return FValue::Error(ErrKind::Na);
-                    }
-                    self.approximate_match((idx, sr1, sc1, sr2, sc2), &data, n, 1, &key, true)
-                }
-            } else if has_wildcard {
-                let data_arc = if ext_target.is_some() {
-                    match self.link_range_coords(lr.book.as_deref(), lr.sheet.as_deref(), sr1, sc1, sr2, sc2) {
-                        Ok(Arg::Range { values, .. }) => values,
-                        _ => return FValue::Error(ErrKind::Ref),
-                    }
-                } else {
-                    self.cached_grid_coords(idx, sr1, sc1, sr2, sc2).2
-                };
-                functions::xlookup_search(&data_arc, data_arc.len(), 1, None, &key, 2, 1)
-                    .ok()
-                    .flatten()
-            } else {
-                let lk = lookup_cache::LookupKey::from_fvalue(&key);
-                if let Some((li, slot)) = ext_target {
-                    self.ext_lookup_hash_coords(li, slot, sr1, sc1, sr2, sc2, vertical).get_first(&lk)
-                } else {
-                    self.lookup_hash_coords(idx, sr1, sc1, sr2, sc2, vertical).get_first(&lk)
-                }
-            };
-            return match best {
-                Some(i) => {
-                    let (tr, tc) = if vertical {
-                        (r1 + i as i64, c1 + col_idx as i64 - 1)
-                    } else {
-                        (r1 + col_idx as i64 - 1, c1 + i as i64)
-                    };
-                    if let Some((li, slot)) = ext_target {
-                        match self.wb.links[li].cache.get(&(slot, tr as u32, tc as u32)) {
-                            Some(v) => to_fvalue(v),
-                            None => FValue::Empty,
-                        }
-                    } else {
-                        self.cell_value(idx, tr as u32, tc as u32).scalar()
-                    }
-                }
-                None => FValue::Error(ErrKind::Na),
-            };
-        }
+            if !vertical && ext_target.is_none() && (sc2 - sc1) >= 256 && r1 >= 0 {
+                sc2 = sc2.min(max_c as i64).max(sc1);
+            }
 
-        if id == FuncId::Match || id == FuncId::XMatch {
-            let mode = match nodes.get(2) {
-                Some(n) if !matches!(n, Node::Empty) => match self.eval_node(n, si).to_number() {
+            let mut exact_hash: Option<std::sync::Arc<lookup_cache::LookupMap>> = None;
+            let mut search_grid: Option<(usize, usize, std::sync::Arc<Vec<FValue>>)> = None;
+
+            let mut run_one = |this: &mut Self, k: &FValue, ci_v: &FValue, ap_v: &FValue| -> FValue {
+                if let FValue::Error(e) = k {
+                    return FValue::Error(*e);
+                }
+                let col_idx_f = match ci_v.to_number() {
                     Ok(v) => v,
                     Err(e) => return FValue::Error(e),
-                },
-                None | Some(Node::Empty) if id == FuncId::Match => 1.0,
-                _ => 0.0,
-            };
-            let search_mode = if id == FuncId::XMatch {
-                match nodes.get(3) {
-                    Some(n) if !matches!(n, Node::Empty) => match self.eval_node(n, si).to_number() {
-                        Ok(v) => v.trunc() as i64,
-                        Err(e) => return FValue::Error(e),
-                    },
-                    _ => 1,
+                };
+                if !col_idx_f.is_finite() || col_idx_f.trunc() < 1.0 {
+                    return FValue::Error(ErrKind::Value);
                 }
-            } else {
-                1
+                let col_idx = col_idx_f.trunc() as usize;
+                if col_idx > limit {
+                    return FValue::Error(ErrKind::Ref);
+                }
+                let approx = match ap_v.to_bool() {
+                    Ok(b) => b,
+                    Err(e) => return FValue::Error(e),
+                };
+                let eff_key = if matches!(k, FValue::Empty) {
+                    Cow::Owned(FValue::number(0.0))
+                } else {
+                    Cow::Borrowed(k)
+                };
+                let has_wildcard =
+                    matches!(eff_key.as_ref(), FValue::Text(t) if functions::is_wildcard(t));
+                let best = if approx {
+                    let (s_rows, s_cols, data) = if let Some(ref g) = search_grid {
+                        g.clone()
+                    } else {
+                        let built = if ext_target.is_some() {
+                            match this.link_range_coords(
+                                lr.book.as_deref(),
+                                lr.sheet.as_deref(),
+                                sr1,
+                                sc1,
+                                sr2,
+                                sc2,
+                            ) {
+                                Ok(Arg::Range { values, rows, cols }) => (rows, cols, values),
+                                _ => return FValue::Error(ErrKind::Ref),
+                            }
+                        } else {
+                            this.cached_grid_coords(idx, sr1, sc1, sr2, sc2)
+                        };
+                        search_grid = Some(built.clone());
+                        built
+                    };
+                    let n = if vertical { s_rows } else { s_cols };
+                    if n == 0 {
+                        return FValue::Error(ErrKind::Na);
+                    }
+                    if ext_target.is_some() {
+                        functions::approximate_match(&data, n, 1, eff_key.as_ref(), true)
+                    } else {
+                        this.approximate_match(
+                            (idx, sr1, sc1, sr2, sc2),
+                            &data,
+                            n,
+                            1,
+                            eff_key.as_ref(),
+                            true,
+                        )
+                    }
+                } else if has_wildcard {
+                    let (s_rows, s_cols, data) = if let Some(ref g) = search_grid {
+                        g.clone()
+                    } else {
+                        let built = if ext_target.is_some() {
+                            match this.link_range_coords(
+                                lr.book.as_deref(),
+                                lr.sheet.as_deref(),
+                                sr1,
+                                sc1,
+                                sr2,
+                                sc2,
+                            ) {
+                                Ok(Arg::Range { values, rows, cols }) => (rows, cols, values),
+                                _ => return FValue::Error(ErrKind::Ref),
+                            }
+                        } else {
+                            this.cached_grid_coords(idx, sr1, sc1, sr2, sc2)
+                        };
+                        search_grid = Some(built.clone());
+                        built
+                    };
+                    let n = if vertical { s_rows } else { s_cols };
+                    (0..n).find(|&i| {
+                        functions::legacy_exact_eq(
+                            data.get(i).unwrap_or(&FValue::Empty),
+                            eff_key.as_ref(),
+                        )
+                    })
+                } else {
+                    let ix = if let Some(ref ix) = exact_hash {
+                        ix.clone()
+                    } else {
+                        let built = if let Some((li, slot)) = ext_target {
+                            this.ext_lookup_hash_coords(li, slot, sr1, sc1, sr2, sc2, vertical)
+                        } else {
+                            this.lookup_hash_coords(idx, sr1, sc1, sr2, sc2, vertical)
+                        };
+                        exact_hash = Some(built.clone());
+                        built
+                    };
+                    ix.get_first_legacy(eff_key.as_ref())
+                };
+                match best {
+                    Some(i) => {
+                        let (tr, tc) = if vertical {
+                            (r1 + i as i64, c1 + col_idx as i64 - 1)
+                        } else {
+                            (r1 + col_idx as i64 - 1, c1 + i as i64)
+                        };
+                        if let Some((li, slot)) = ext_target {
+                            match this.wb.links[li].cache.get(&(slot, tr as u32, tc as u32)) {
+                                Some(v) => to_fvalue(v),
+                                None => FValue::Empty,
+                            }
+                        } else {
+                            this.cell_value(idx, tr as u32, tc as u32).scalar()
+                        }
+                    }
+                    None => FValue::Error(ErrKind::Na),
+                }
             };
-            let raw_rows = (lr2 - lr1 + 1).max(0) as usize;
-            let raw_cols = (lc2 - lc1 + 1).max(0) as usize;
-            if raw_rows == 0 || raw_cols == 0 {
-                return FValue::Error(ErrKind::Ref);
+
+            let key_arr = match &key_val {
+                FValue::Array(a) if a.rows > 1 || a.cols > 1 => Some(a.clone()),
+                _ => None,
+            };
+            let ci_arr = match &col_idx_val {
+                FValue::Array(a) if a.rows > 1 || a.cols > 1 => Some(a.clone()),
+                _ => None,
+            };
+            let ap_arr = match &approx_val {
+                FValue::Array(a) if a.rows > 1 || a.cols > 1 => Some(a.clone()),
+                _ => None,
+            };
+            if key_arr.is_none() && ci_arr.is_none() && ap_arr.is_none() {
+                return run_one(self, &key_val.scalar(), &col_idx_val.scalar(), &approx_val.scalar());
             }
-            let vertical = !(raw_rows == 1 && raw_cols > 1);
-            let mut eff_lr2 = lr2;
-            if ext_target.is_none() {
+            let kd = key_arr.as_ref().map_or((1, 1), |a| (a.rows, a.cols));
+            let cd = ci_arr.as_ref().map_or((1, 1), |a| (a.rows, a.cols));
+            let ad = ap_arr.as_ref().map_or((1, 1), |a| (a.rows, a.cols));
+            let Some(s1) = broadcast_dims(kd, cd) else {
+                return FValue::Error(ErrKind::Value);
+            };
+            let Some((out_r, out_c)) = broadcast_dims(s1, ad) else {
+                return FValue::Error(ErrKind::Value);
+            };
+            if out_r.saturating_mul(out_c) > 1_000_000 {
+                return FValue::Error(ErrKind::Value);
+            }
+            let ks = key_val.scalar();
+            let cs = col_idx_val.scalar();
+            let aps = approx_val.scalar();
+            let mut out = Vec::with_capacity(out_r * out_c);
+            for r in 0..out_r {
+                for c in 0..out_c {
+                    let kv = match &key_arr {
+                        Some(a) => broadcast_get(&a.data, a.rows, a.cols, r, c),
+                        None => ks.clone(),
+                    };
+                    let civ = match &ci_arr {
+                        Some(a) => broadcast_get(&a.data, a.rows, a.cols, r, c),
+                        None => cs.clone(),
+                    };
+                    let apv = match &ap_arr {
+                        Some(a) => broadcast_get(&a.data, a.rows, a.cols, r, c),
+                        None => aps.clone(),
+                    };
+                    out.push(run_one(self, &kv, &civ, &apv));
+                }
+            }
+            return FValue::Array(std::sync::Arc::new(value::Array::new(out_r, out_c, out)));
+        }
+
+        // FuncId::Match
+        if nodes.len() > 3 {
+            return FValue::Error(ErrKind::Value);
+        }
+        let mode_val = match nodes.get(2) {
+            Some(n) => self.eval_node(n, si),
+            None => FValue::number(1.0),
+        };
+        let raw_rows = (lr2 - lr1 + 1).max(0) as usize;
+        let raw_cols = (lc2 - lc1 + 1).max(0) as usize;
+        if raw_rows == 0 || raw_cols == 0 {
+            return FValue::Error(ErrKind::Ref);
+        }
+        let is_2d = raw_rows > 1 && raw_cols > 1;
+        let vertical = !(raw_rows == 1 && raw_cols > 1);
+        let mut eff_lr2 = lr2;
+        let mut eff_lc2 = lc2;
+        if !is_2d && ext_target.is_none() {
+            let (max_r, max_c) = self.sheet_bounds(idx);
+            if vertical {
                 if (lr1 == 0 && eff_lr2 == 1_048_575)
                     || (eff_lr2 - lr1 + 1).saturating_mul(lc2 - lc1 + 1) > 200_000
                 {
-                    let (max_r, _) = self.sheet_bounds(idx);
                     eff_lr2 = eff_lr2.min(max_r as i64).max(lr1);
                 }
-                if vertical
-                    && lc1 == lc2
-                    && lc1 >= 0
-                    && !matches!(key, FValue::Empty)
-                    && (eff_lr2 - lr1) >= 256
-                {
+                if lc1 == lc2 && lc1 >= 0 && (eff_lr2 - lr1) >= 256 {
                     let cm = self.col_max_row(idx, lc1 as u32);
                     eff_lr2 = aligned_col_end_row(lr1, cm, eff_lr2);
                 }
+            } else if lc1 == 0 && eff_lc2 == 16_383 {
+                eff_lc2 = eff_lc2.min(max_c as i64).max(lc1);
             }
-            if mode == 0.0 && (search_mode == 1 || search_mode == -1) && !(id == FuncId::Match && has_wildcard) {
-                let lk = lookup_cache::LookupKey::from_fvalue(&key);
-                let hit = if let Some((li, slot)) = ext_target {
-                    let ix = self.ext_lookup_hash_coords(li, slot, lr1, lc1, lr2, lc2, vertical);
-                    if search_mode == -1 { ix.get_last(&lk) } else { ix.get_first(&lk) }
+        }
+
+        let mut exact_hash: Option<std::sync::Arc<lookup_cache::LookupMap>> = None;
+        let mut search_grid: Option<(usize, usize, std::sync::Arc<Vec<FValue>>)> = None;
+
+        let mut run_match = |this: &mut Self, k: &FValue, mv: &FValue| -> FValue {
+            if let FValue::Error(e) = k {
+                return FValue::Error(*e);
+            }
+            let mode = match mv.to_number() {
+                Ok(v) if v.is_finite() => v,
+                Ok(_) => return FValue::Error(ErrKind::Value),
+                Err(e) => return FValue::Error(e),
+            };
+            if is_2d {
+                return FValue::Error(ErrKind::Na);
+            }
+            let eff_key = if matches!(k, FValue::Empty) {
+                Cow::Owned(FValue::number(0.0))
+            } else {
+                Cow::Borrowed(k)
+            };
+            let has_wildcard =
+                matches!(eff_key.as_ref(), FValue::Text(t) if functions::is_wildcard(t));
+            if mode == 0.0 && !has_wildcard {
+                let ix = if let Some(ref ix) = exact_hash {
+                    ix.clone()
                 } else {
-                    if self.grid_key_coords(idx, lr1, lc1, eff_lr2, lc2).is_none() {
-                        return FValue::Error(ErrKind::Ref);
-                    }
-                    let ix = self.lookup_hash_coords(idx, lr1, lc1, eff_lr2, lc2, vertical);
-                    if search_mode == -1 { ix.get_last(&lk) } else { ix.get_first(&lk) }
+                    let built = if let Some((li, slot)) = ext_target {
+                        this.ext_lookup_hash_coords(li, slot, lr1, lc1, lr2, lc2, vertical)
+                    } else {
+                        if this.grid_key_coords(idx, lr1, lc1, eff_lr2, eff_lc2).is_none() {
+                            return FValue::Error(ErrKind::Ref);
+                        }
+                        this.lookup_hash_coords(idx, lr1, lc1, eff_lr2, eff_lc2, vertical)
+                    };
+                    exact_hash = Some(built.clone());
+                    built
                 };
-                return hit
+                return ix
+                    .get_first_legacy(eff_key.as_ref())
                     .map(|i| FValue::number((i + 1) as f64))
                     .unwrap_or(FValue::Error(ErrKind::Na));
             }
-            let (rows, cols, data) = if ext_target.is_some() {
-                match self.link_range_coords(lr.book.as_deref(), lr.sheet.as_deref(), lr1, lc1, lr2, lc2) {
-                    Ok(Arg::Range { values, rows, cols }) => (rows, cols, values),
-                    _ => return FValue::Error(ErrKind::Ref),
-                }
+            let (rows, cols, data) = if let Some(ref g) = search_grid {
+                g.clone()
             } else {
-                self.cached_grid_coords(idx, lr1, lc1, eff_lr2, lc2)
+                let built = if ext_target.is_some() {
+                    match this.link_range_coords(
+                        lr.book.as_deref(),
+                        lr.sheet.as_deref(),
+                        lr1,
+                        lc1,
+                        lr2,
+                        lc2,
+                    ) {
+                        Ok(Arg::Range { values, rows, cols }) => (rows, cols, values),
+                        _ => return FValue::Error(ErrKind::Ref),
+                    }
+                } else {
+                    this.cached_grid_coords(idx, lr1, lc1, eff_lr2, eff_lc2)
+                };
+                search_grid = Some(built.clone());
+                built
             };
             if rows == 0 || cols == 0 {
-                return FValue::Error(ErrKind::Ref);
+                return FValue::Error(ErrKind::Na);
             }
             let n = if vertical { rows } else { cols };
             let stride = if vertical { cols } else { 1 };
-            if id == FuncId::Match {
-                if mode == 0.0 {
-                    return functions::xlookup_search(&data, n, stride, None, &key, 2, 1)
-                        .ok()
-                        .flatten()
-                        .map(|i| FValue::number((i + 1) as f64))
-                        .unwrap_or(FValue::Error(ErrKind::Na));
-                }
-                let hit = if ext_target.is_none() {
-                    self.approximate_match((idx, lr1, lc1, eff_lr2, lc2), &data, n, stride, &key, mode > 0.0)
-                } else {
-                    functions::xlookup_search(
-                        &data,
-                        n,
-                        stride,
-                        None,
-                        &key,
-                        if mode > 0.0 { -1 } else { 1 },
-                        if mode > 0.0 { 2 } else { -2 },
-                    )
-                    .ok()
-                    .flatten()
-                };
-                return hit
+            if mode == 0.0 {
+                return (0..n)
+                    .find(|&i| {
+                        functions::legacy_exact_eq(
+                            data.get(i * stride).unwrap_or(&FValue::Empty),
+                            eff_key.as_ref(),
+                        )
+                    })
                     .map(|i| FValue::number((i + 1) as f64))
                     .unwrap_or(FValue::Error(ErrKind::Na));
             }
-            let mm = mode.trunc() as i64;
-            let pos = if search_mode.abs() == 2 && ext_target.is_none() {
-                self.get_or_build_approx_positions((idx, lr1, lc1, eff_lr2, lc2), &data, n, stride, &key)
+            let hit = if ext_target.is_none() {
+                this.approximate_match(
+                    (idx, lr1, lc1, eff_lr2, eff_lc2),
+                    &data,
+                    n,
+                    stride,
+                    eff_key.as_ref(),
+                    mode > 0.0,
+                )
             } else {
-                None
+                functions::approximate_match(&data, n, stride, eff_key.as_ref(), mode > 0.0)
             };
-            return match functions::xlookup_search(&data, n, stride, pos.as_deref().map(Vec::as_slice), &key, mm, search_mode) {
-                Ok(Some(i)) => FValue::number((i + 1) as f64),
-                Ok(None) => FValue::Error(ErrKind::Na),
-                Err(e) => FValue::Error(e),
-            };
-        }
+            hit.map(|i| FValue::number((i + 1) as f64))
+                .unwrap_or(FValue::Error(ErrKind::Na))
+        };
 
-        // ============ XLOOKUP(lookup_value, lookup_array, return_array, [if_not_found], [match_mode], [search_mode])
-        if nodes.len() < 3 {
+        let key_arr = match &key_val {
+            FValue::Array(a) if a.rows > 1 || a.cols > 1 => Some(a.clone()),
+            _ => None,
+        };
+        let mode_arr = match &mode_val {
+            FValue::Array(a) if a.rows > 1 || a.cols > 1 => Some(a.clone()),
+            _ => None,
+        };
+        if key_arr.is_none() && mode_arr.is_none() {
+            return run_match(self, &key_val.scalar(), &mode_val.scalar());
+        }
+        let kd = key_arr.as_ref().map_or((1, 1), |a| (a.rows, a.cols));
+        let md = mode_arr.as_ref().map_or((1, 1), |a| (a.rows, a.cols));
+        let Some((out_r, out_c)) = broadcast_dims(kd, md) else {
+            return FValue::Error(ErrKind::Value);
+        };
+        if out_r.saturating_mul(out_c) > 1_000_000 {
             return FValue::Error(ErrKind::Value);
         }
-        let match_mode = match nodes.get(4) {
-            Some(n) if !matches!(n, Node::Empty) => match self.eval_node(n, si).to_number() {
-                Ok(v) => v.trunc() as i64,
-                Err(e) => return FValue::Error(e),
-            },
+        let ks = key_val.scalar();
+        let ms = mode_val.scalar();
+        let mut out = Vec::with_capacity(out_r * out_c);
+        for r in 0..out_r {
+            for c in 0..out_c {
+                let kv = match &key_arr {
+                    Some(a) => broadcast_get(&a.data, a.rows, a.cols, r, c),
+                    None => ks.clone(),
+                };
+                let mv = match &mode_arr {
+                    Some(a) => broadcast_get(&a.data, a.rows, a.cols, r, c),
+                    None => ms.clone(),
+                };
+                out.push(run_match(self, &kv, &mv));
+            }
+        }
+        FValue::Array(std::sync::Arc::new(value::Array::new(out_r, out_c, out)))
+    }
+
+    fn parse_xlookup_modes(
+        &mut self,
+        match_node: Option<&Node>,
+        search_node: Option<&Node>,
+        si: usize,
+    ) -> Result<(i64, i64), ErrKind> {
+        let match_mode = match match_node {
+            Some(n) if !matches!(n, Node::Empty) => self.eval_node(n, si).to_number()?.trunc() as i64,
             _ => 0,
         };
-        let search_mode = match nodes.get(5) {
-            Some(n) if !matches!(n, Node::Empty) => match self.eval_node(n, si).to_number() {
-                Ok(v) => v.trunc() as i64,
-                Err(e) => return FValue::Error(e),
-            },
+        let search_mode = match search_node {
+            Some(n) if !matches!(n, Node::Empty) => self.eval_node(n, si).to_number()?.trunc() as i64,
             _ => 1,
         };
         if !matches!(match_mode, -1..=2)
             || !matches!(search_mode, -2 | -1 | 1 | 2)
             || (match_mode == 2 && search_mode.abs() == 2)
         {
+            return Err(ErrKind::Value);
+        }
+        Ok((match_mode, search_mode))
+    }
+
+    fn prepare_xlookup_source<'n>(
+        &mut self,
+        node: &'n Node,
+        si: usize,
+        has_empty_key: bool,
+        match_mode: i64,
+        search_mode: i64,
+    ) -> Result<XLookupSource<'n>, ErrKind> {
+        if is_3d_ref_node(node) {
+            return Err(ErrKind::Value);
+        }
+        let resolved_opt = self.resolve_range_node(node, si).or_else(|| {
+            let (idx, r1, c1, r2, c2) = self.resolve_node_rect(node, si).ok()?;
+            if !matches!(node, Node::Ref(_) | Node::Range(..))
+                && let Some(dw) = self.deps_watch
+            {
+                dw.record_dynamic_watch((self.cur_sheet, self.cur.0, self.cur.1), idx, r1, c1, r2, c2);
+            }
+            let sh = self.wb.sheets.get(idx).map(|s| Cow::Owned(s.name.clone()));
+            Some(ResolvedRange {
+                book: None,
+                sheet: sh,
+                sheet2: None,
+                a_row: r1,
+                a_col: c1,
+                b_row: r2,
+                b_col: c2,
+                a_row_abs: true,
+                a_col_abs: true,
+                b_row_abs: true,
+                b_col_abs: true,
+            })
+        });
+        if let Some(lr) = resolved_opt {
+            let is_ext = lr.is_ext();
+            let ext_target = if is_ext {
+                let book = lr.book.as_deref().unwrap_or("");
+                let Some(li) = crate::xlinks::resolve_book(self.wb, book) else {
+                    return Err(ErrKind::Ref);
+                };
+                if self.wb.links[li].cache.is_empty() && !self.wb.links[li].refreshed {
+                    return Err(ErrKind::Ref);
+                }
+                let Some(slot) = crate::xlinks::sheet_slot(&self.wb.links[li], lr.sheet.as_deref()) else {
+                    return Err(ErrKind::Ref);
+                };
+                Some((li, slot))
+            } else {
+                None
+            };
+            let idx = if !is_ext {
+                self.sheet_index(lr.sheet.as_deref(), si)?
+            } else {
+                0
+            };
+            let (lr1, lc1, lr2, lc2) = (lr.r1(), lr.c1(), lr.r2(), lr.c2());
+            if lr1 < 0 || lc1 < 0 || lr2 < lr1 || lc2 < lc1 {
+                return Err(ErrKind::Ref);
+            }
+            let raw_rows = (lr2 - lr1 + 1) as usize;
+            let raw_cols = (lc2 - lc1 + 1) as usize;
+            if raw_rows == 0 || raw_cols == 0 {
+                return Err(ErrKind::Ref);
+            }
+            if raw_rows > 1 && raw_cols > 1 {
+                return Err(ErrKind::Value);
+            }
+            let vertical = !(raw_rows == 1 && raw_cols > 1);
+            let orig_len = if vertical { raw_rows } else { raw_cols };
+            let mut eff_lr2 = lr2;
+            let mut eff_lc2 = lc2;
+            let full_rows = lr1 == 0 && lr2 == 1_048_575;
+            let full_cols = lc1 == 0 && lc2 == 16_383;
+            let huge = (lr2 - lr1 + 1).saturating_mul(lc2 - lc1 + 1) > 200_000;
+            if let Some((li, slot)) = ext_target {
+                if full_rows || full_cols || huge {
+                    let (max_r, max_c) = self.ext_sheet_bounds(li, slot);
+                    if full_rows || huge {
+                        eff_lr2 = eff_lr2.min(max_r as i64).max(lr1);
+                    }
+                    if full_cols || huge {
+                        eff_lc2 = eff_lc2.min(max_c as i64).max(lc1);
+                    }
+                }
+            } else {
+                if full_rows || full_cols || huge {
+                    let (max_r, max_c) = self.sheet_bounds(idx);
+                    if full_rows || huge {
+                        eff_lr2 = eff_lr2.min(max_r as i64).max(lr1);
+                    }
+                    if full_cols || huge {
+                        eff_lc2 = eff_lc2.min(max_c as i64).max(lc1);
+                    }
+                }
+                if vertical
+                    && lc1 == lc2
+                    && lc1 >= 0
+                    && !has_empty_key
+                    && !(match_mode == 1 && search_mode == -1)
+                    && (eff_lr2 - lr1) >= 256
+                {
+                    let cm = self.col_max_row(idx, lc1 as u32);
+                    eff_lr2 = aligned_col_end_row(lr1, cm, eff_lr2);
+                }
+            }
+            let eff_len = if vertical {
+                (eff_lr2 - lr1 + 1).max(0) as usize
+            } else {
+                (eff_lc2 - lc1 + 1).max(0) as usize
+            };
+            return Ok(XLookupSource::Range(XLookupRangeSource {
+                idx,
+                ext_target,
+                book: lr.book,
+                sheet: lr.sheet,
+                lr1,
+                lc1,
+                eff_lr2,
+                eff_lc2,
+                raw_rows,
+                raw_cols,
+                vertical,
+                orig_len,
+                eff_len,
+                hash: None,
+                grid: None,
+                approx_pos: None,
+            }));
+        }
+
+        let blk = self.operand_block(node, si);
+        if let Arg::Val(FValue::Error(e)) = blk {
+            return Err(e);
+        }
+        let (rows, cols) = functions::range_dims(&blk);
+        if rows == 0 || cols == 0 {
+            return Err(ErrKind::Ref);
+        }
+        if rows > 1 && cols > 1 {
+            return Err(ErrKind::Value);
+        }
+        let data = match blk {
+            Arg::Range { values, .. } => values,
+            Arg::Val(FValue::Array(a)) => a.data.clone(),
+            Arg::Val(v) => std::sync::Arc::new(vec![v]),
+        };
+        let vertical = !(rows == 1 && cols > 1);
+        Ok(XLookupSource::Block(XLookupBlockSource {
+            data,
+            rows,
+            cols,
+            vertical,
+            hash: None,
+            approx_pos: None,
+        }))
+    }
+
+    fn xlookup_find_one(
+        &mut self,
+        src: &mut XLookupSource<'_>,
+        key: &FValue,
+        match_mode: i64,
+        search_mode: i64,
+        multi_key: bool,
+    ) -> Result<Option<usize>, ErrKind> {
+        match src {
+            XLookupSource::Range(r) => {
+                let cropped = r.eff_len < r.orig_len;
+                if cropped && matches!(key, FValue::Empty) {
+                    if search_mode == -1 || search_mode == -2 {
+                        return Ok(Some(r.orig_len - 1));
+                    }
+                    if search_mode == 1 {
+                        let ix = if let Some(ref ix) = r.hash {
+                            ix.clone()
+                        } else {
+                            let built = if let Some((li, slot)) = r.ext_target {
+                                self.ext_lookup_hash_coords(
+                                    li, slot, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2, r.vertical,
+                                )
+                            } else if self.grid_key_coords(r.idx, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2).is_none() {
+                                return Ok(Some(0));
+                            } else {
+                                self.lookup_hash_coords(
+                                    r.idx, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2, r.vertical,
+                                )
+                            };
+                            r.hash = Some(built.clone());
+                            built
+                        };
+                        return Ok(ix.get_first(&lookup_cache::LookupKey::Empty).or(Some(r.eff_len)));
+                    }
+                }
+
+                if match_mode == 0 && (search_mode == 1 || search_mode == -1) {
+                    let lk = lookup_cache::LookupKey::from_fvalue(key);
+                    let ix = if let Some(ref ix) = r.hash {
+                        ix.clone()
+                    } else {
+                        let built = if let Some((li, slot)) = r.ext_target {
+                            self.ext_lookup_hash_coords(
+                                li, slot, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2, r.vertical,
+                            )
+                        } else if self.grid_key_coords(r.idx, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2).is_none() {
+                            return Ok(None);
+                        } else {
+                            self.lookup_hash_coords(
+                                r.idx, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2, r.vertical,
+                            )
+                        };
+                        r.hash = Some(built.clone());
+                        built
+                    };
+                    return Ok(if search_mode == -1 {
+                        ix.get_last(&lk)
+                    } else {
+                        ix.get_first(&lk)
+                    });
+                }
+
+                let (rows, cols, data) = if let Some(ref g) = r.grid {
+                    g.clone()
+                } else {
+                    let built = if r.ext_target.is_some() {
+                        match self.link_range_coords(
+                            r.book.as_deref(),
+                            r.sheet.as_deref(),
+                            r.lr1,
+                            r.lc1,
+                            r.eff_lr2,
+                            r.eff_lc2,
+                        ) {
+                            Ok(Arg::Range { values, rows, cols }) => (rows, cols, values),
+                            _ => return Err(ErrKind::Ref),
+                        }
+                    } else {
+                        self.cached_grid_coords(r.idx, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2)
+                    };
+                    r.grid = Some(built.clone());
+                    built
+                };
+                if rows == 0 || cols == 0 {
+                    if cropped && (matches!(key, FValue::Empty) || match_mode == 1) {
+                        return Ok(Some(if search_mode == -1 { r.orig_len - 1 } else { 0 }));
+                    }
+                    return Ok(None);
+                }
+                let n = if r.vertical { rows } else { cols };
+                let stride = if r.vertical { cols } else { 1 };
+                let pos = if search_mode.abs() == 2 {
+                    if let Some(ref cached) = r.approx_pos {
+                        cached.clone()
+                    } else {
+                        let built = if r.ext_target.is_none() {
+                            self.get_or_build_approx_positions_kind(
+                                (r.idx, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2),
+                                &data,
+                                n,
+                                stride,
+                                functions::LookupKind::AnyNonError,
+                            )
+                        } else {
+                            functions::LookupKind::AnyNonError
+                                .positions(&data, n, stride)
+                                .map(std::sync::Arc::new)
+                        };
+                        r.approx_pos = Some(built.clone());
+                        built
+                    }
+                } else {
+                    None
+                };
+
+                if cropped && matches!(key, FValue::Empty) && search_mode == 2 {
+                    let exact = functions::xlookup_search(
+                        &data,
+                        n,
+                        stride,
+                        pos.as_deref().map(Vec::as_slice),
+                        key,
+                        0,
+                        2,
+                    )?;
+                    return Ok(exact.or(Some(r.eff_len)));
+                }
+
+                let mut hit = functions::xlookup_search(
+                    &data,
+                    n,
+                    stride,
+                    pos.as_deref().map(Vec::as_slice),
+                    key,
+                    match_mode,
+                    search_mode,
+                )?;
+                if cropped && match_mode == 1 && !matches!(key, FValue::Empty) {
+                    if search_mode == -1 {
+                        let hit_is_empty = hit.is_none()
+                            || hit.is_some_and(|i| matches!(data.get(i * stride), Some(FValue::Empty)));
+                        if hit_is_empty {
+                            hit = Some(r.orig_len - 1);
+                        }
+                    } else if hit.is_none() {
+                        hit = match search_mode {
+                            1 | 2 => Some(r.eff_len),
+                            _ => None,
+                        };
+                    }
+                }
+                Ok(hit)
+            }
+            XLookupSource::Block(b) => {
+                let n = if b.vertical { b.rows } else { b.cols };
+                if n == 0 {
+                    return Ok(None);
+                }
+                if multi_key && match_mode == 0 && (search_mode == 1 || search_mode == -1) && n >= 32 {
+                    let ix = if let Some(ref ix) = b.hash {
+                        ix.clone()
+                    } else {
+                        let mut map = lookup_cache::LookupMap::with_capacity(n);
+                        for (i, v) in b.data.iter().take(n).enumerate() {
+                            map.insert_next(lookup_cache::LookupKey::from_fvalue(v), i as u32);
+                        }
+                        let arc = std::sync::Arc::new(map);
+                        b.hash = Some(arc.clone());
+                        arc
+                    };
+                    let lk = lookup_cache::LookupKey::from_fvalue(key);
+                    return Ok(if search_mode == -1 {
+                        ix.get_last(&lk)
+                    } else {
+                        ix.get_first(&lk)
+                    });
+                }
+                let pos = if search_mode.abs() == 2 {
+                    if b.approx_pos.is_none() {
+                        b.approx_pos = Some(functions::LookupKind::AnyNonError.positions(&b.data, n, 1));
+                    }
+                    b.approx_pos.as_ref().and_then(|p| p.as_deref())
+                } else {
+                    None
+                };
+                functions::xlookup_search(&b.data, n, 1, pos, key, match_mode, search_mode)
+            }
+        }
+    }
+
+    fn eval_xmatch(&mut self, nodes: &[Node], si: usize) -> FValue {
+        if !(2..=4).contains(&nodes.len()) {
             return FValue::Error(ErrKind::Value);
         }
-        let raw_rows = (lr2 - lr1 + 1).max(0) as usize;
-        let raw_cols = (lc2 - lc1 + 1).max(0) as usize;
-        if raw_rows == 0 || raw_cols == 0 {
-            return FValue::Error(ErrKind::Ref);
-        }
-        if raw_rows > 1 && raw_cols > 1 {
+        if is_3d_ref_node(&nodes[1]) {
             return FValue::Error(ErrKind::Value);
         }
-        let vertical = !(raw_rows == 1 && raw_cols > 1);
-        let ret_resolved = self.resolve_range_node(&nodes[2], si);
-        if let Some(ref ret_r) = ret_resolved {
-            let rr1 = ret_r.r1();
-            let rc1 = ret_r.c1();
-            let rr2 = ret_r.r2();
-            let rc2 = ret_r.c2();
+        let mm_val = match nodes.get(2) {
+            Some(n) if !matches!(n, Node::Empty) => self.eval_node(n, si),
+            _ => FValue::number(0.0),
+        };
+        let sm_val = match nodes.get(3) {
+            Some(n) if !matches!(n, Node::Empty) => self.eval_node(n, si),
+            _ => FValue::number(1.0),
+        };
+        let parse_modes = |mv: &FValue, sv: &FValue| -> Result<(i64, i64), ErrKind> {
+            let mm_f = mv.to_number()?;
+            let sm_f = sv.to_number()?;
+            if !mm_f.is_finite() || !sm_f.is_finite() {
+                return Err(ErrKind::Value);
+            }
+            let mm = mm_f.trunc() as i64;
+            let sm = sm_f.trunc() as i64;
+            if !matches!(mm, -1..=2) || !matches!(sm, -2 | -1 | 1 | 2) || (mm == 2 && sm.abs() == 2)
+            {
+                return Err(ErrKind::Value);
+            }
+            Ok((mm, sm))
+        };
+        let key_val = self.eval_node(&nodes[0], si);
+        let key_arr = match &key_val {
+            FValue::Array(a) if a.rows > 1 || a.cols > 1 => Some(a.clone()),
+            _ => None,
+        };
+        let mm_arr = match &mm_val {
+            FValue::Array(a) if a.rows > 1 || a.cols > 1 => Some(a.clone()),
+            _ => None,
+        };
+        let sm_arr = match &sm_val {
+            FValue::Array(a) if a.rows > 1 || a.cols > 1 => Some(a.clone()),
+            _ => None,
+        };
+
+        if key_arr.is_some() || mm_arr.is_some() || sm_arr.is_some() {
+            let kd = key_arr.as_ref().map_or((1, 1), |a| (a.rows, a.cols));
+            let md = mm_arr.as_ref().map_or((1, 1), |a| (a.rows, a.cols));
+            let sd = sm_arr.as_ref().map_or((1, 1), |a| (a.rows, a.cols));
+            let Some(s1) = broadcast_dims(kd, md) else {
+                return FValue::Error(ErrKind::Value);
+            };
+            let Some((rows, cols)) = broadcast_dims(s1, sd) else {
+                return FValue::Error(ErrKind::Value);
+            };
+            let Ok(total) = checked_array_len(rows, cols, MAX_ARRAY_CELLS) else {
+                return FValue::Error(ErrKind::Num);
+            };
+            let has_empty_key = match &key_arr {
+                Some(a) => a.data.iter().any(|v| matches!(v, FValue::Empty)),
+                None => matches!(key_val.scalar(), FValue::Empty),
+            };
+            let maybe_rev_next = mm_arr.is_some()
+                || sm_arr.is_some()
+                || matches!(parse_modes(&mm_val.scalar(), &sm_val.scalar()), Ok((1, -1)));
+            let (prep_mm, prep_sm) = if maybe_rev_next { (1, -1) } else { (0, 1) };
+            let mut src = match self.prepare_xlookup_source(
+                &nodes[1],
+                si,
+                has_empty_key,
+                prep_mm,
+                prep_sm,
+            ) {
+                Ok(s) => s,
+                Err(e) => return FValue::Error(e),
+            };
+            let ks = key_val.scalar();
+            let ms = mm_val.scalar();
+            let ss = sm_val.scalar();
+            let mut out = Vec::with_capacity(total);
+            for r in 0..rows {
+                for c in 0..cols {
+                    let k = match &key_arr {
+                        Some(a) => broadcast_get(&a.data, a.rows, a.cols, r, c),
+                        None => ks.clone(),
+                    };
+                    if let FValue::Error(e) = k {
+                        out.push(FValue::Error(e));
+                        continue;
+                    }
+                    let mv = match &mm_arr {
+                        Some(a) => broadcast_get(&a.data, a.rows, a.cols, r, c),
+                        None => ms.clone(),
+                    };
+                    let sv = match &sm_arr {
+                        Some(a) => broadcast_get(&a.data, a.rows, a.cols, r, c),
+                        None => ss.clone(),
+                    };
+                    let (mm, sm) = match parse_modes(&mv, &sv) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            out.push(FValue::Error(e));
+                            continue;
+                        }
+                    };
+                    match self.xlookup_find_one(&mut src, &k, mm, sm, true) {
+                        Ok(Some(i)) => out.push(FValue::number((i + 1) as f64)),
+                        Ok(None) => out.push(FValue::Error(ErrKind::Na)),
+                        Err(e) => out.push(FValue::Error(e)),
+                    }
+                }
+            }
+            return FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, out)));
+        }
+
+        let (match_mode, search_mode) = match parse_modes(&mm_val.scalar(), &sm_val.scalar()) {
+            Ok(v) => v,
+            Err(e) => return FValue::Error(e),
+        };
+        let key = key_val.scalar();
+        if let FValue::Error(e) = key {
+            return FValue::Error(e);
+        }
+        let has_empty_key = matches!(key, FValue::Empty);
+        let mut src = match self.prepare_xlookup_source(
+            &nodes[1],
+            si,
+            has_empty_key,
+            match_mode,
+            search_mode,
+        ) {
+            Ok(s) => s,
+            Err(e) => return FValue::Error(e),
+        };
+        match self.xlookup_find_one(&mut src, &key, match_mode, search_mode, false) {
+            Ok(Some(i)) => FValue::number((i + 1) as f64),
+            Ok(None) => FValue::Error(ErrKind::Na),
+            Err(e) => FValue::Error(e),
+        }
+    }
+
+    fn eval_xlookup(&mut self, nodes: &[Node], si: usize) -> FValue {
+        if !(3..=6).contains(&nodes.len()) {
+            return FValue::Error(ErrKind::Value);
+        }
+        if is_3d_ref_node(&nodes[1]) || is_3d_ref_node(&nodes[2]) {
+            return FValue::Error(ErrKind::Value);
+        }
+        let (match_mode, search_mode) = match self.parse_xlookup_modes(nodes.get(4), nodes.get(5), si) {
+            Ok(v) => v,
+            Err(e) => return FValue::Error(e),
+        };
+        let key_val = self.eval_node(&nodes[0], si);
+        let key_arr = match &key_val {
+            FValue::Array(a) if a.rows > 1 || a.cols > 1 => Some(a.clone()),
+            _ => None,
+        };
+        let scalar_key = if key_arr.is_none() {
+            let k = key_val.scalar();
+            if let FValue::Error(e) = k {
+                return FValue::Error(e);
+            }
+            Some(k)
+        } else {
+            None
+        };
+        let has_empty_key = match &key_arr {
+            Some(a) => a.data.iter().any(|v| matches!(v, FValue::Empty)),
+            None => matches!(scalar_key, Some(FValue::Empty)),
+        };
+
+        let mut src = match self.prepare_xlookup_source(&nodes[1], si, has_empty_key, match_mode, search_mode) {
+            Ok(s) => s,
+            Err(e) => return FValue::Error(e),
+        };
+        let (l_rows, l_cols) = src.dims();
+        let vertical = src.vertical();
+        let lookup_full_col = (l_rows == 1_048_576 && l_cols == 1)
+            || (l_cols == 1
+                && matches!(src, XLookupSource::Block(_))
+                && self.node_has_full_axis(&nodes[1], true));
+        let lookup_full_row = (l_rows == 1 && l_cols == 16_384)
+            || (l_rows == 1
+                && matches!(src, XLookupSource::Block(_))
+                && self.node_has_full_axis(&nodes[1], false));
+
+        let check_ret_dims = |ret_rows: usize, ret_cols: usize| -> Result<bool, ErrKind> {
+            let dims_ok = if l_rows == 1 && l_cols == 1 {
+                ret_rows == 1 || ret_cols == 1
+            } else if vertical {
+                ret_rows == l_rows
+            } else {
+                ret_cols == l_cols
+            };
+            if !dims_ok {
+                return Err(ErrKind::Value);
+            }
+            Ok(if l_rows == 1 && l_cols == 1 {
+                ret_rows == 1
+            } else {
+                vertical
+            })
+        };
+
+        let ret_resolved = self.resolve_range_node(&nodes[2], si).or_else(|| {
+            let (idx, r1, c1, r2, c2) = self.resolve_node_rect(&nodes[2], si).ok()?;
+            if !matches!(&nodes[2], Node::Ref(_) | Node::Range(..))
+                && let Some(dw) = self.deps_watch
+            {
+                dw.record_dynamic_watch((self.cur_sheet, self.cur.0, self.cur.1), idx, r1, c1, r2, c2);
+            }
+            let sh = self.wb.sheets.get(idx).map(|s| Cow::Owned(s.name.clone()));
+            Some(ResolvedRange {
+                book: None,
+                sheet: sh,
+                sheet2: None,
+                a_row: r1,
+                a_col: c1,
+                b_row: r2,
+                b_col: c2,
+                a_row_abs: true,
+                a_col_abs: true,
+                b_row_abs: true,
+                b_col_abs: true,
+            })
+        });
+        let mut ret_dyn: Option<Arg> = None;
+        let mut ret_dyn_full_axis = false;
+        let vertical_ret = if let Some(ref ret_r) = ret_resolved {
+            let (rr1, rc1, rr2, rc2) = (ret_r.r1(), ret_r.c1(), ret_r.r2(), ret_r.c2());
             if rr1 < 0 || rc1 < 0 || rr2 < rr1 || rc2 < rc1 {
                 return FValue::Error(ErrKind::Ref);
             }
             let ret_rows = (rr2 - rr1 + 1) as usize;
             let ret_cols = (rc2 - rc1 + 1) as usize;
-            let dims_ok = if raw_rows == 1 && raw_cols == 1 {
-                ret_rows == 1 || ret_cols == 1
-            } else if vertical {
-                ret_rows == raw_rows
+            if lookup_full_col && rr1 == 0 && rr2 == 1_048_575 {
+                true
+            } else if lookup_full_row && rc1 == 0 && rc2 == 16_383 {
+                false
             } else {
-                ret_cols == raw_cols
-            };
-            if !dims_ok {
-                return FValue::Error(ErrKind::Value);
-            }
-        }
-        let mut eff_lr2 = lr2;
-        if ext_target.is_none() {
-            if (lr1 == 0 && eff_lr2 == 1_048_575)
-                || (eff_lr2 - lr1 + 1).saturating_mul(lc2 - lc1 + 1) > 200_000
-            {
-                let (max_r, _) = self.sheet_bounds(idx);
-                eff_lr2 = eff_lr2.min(max_r as i64).max(lr1);
-            }
-            if vertical
-                && lc1 == lc2
-                && lc1 >= 0
-                && !matches!(key, FValue::Empty)
-                && (eff_lr2 - lr1) >= 256
-            {
-                let cm = self.col_max_row(idx, lc1 as u32);
-                eff_lr2 = aligned_col_end_row(lr1, cm, eff_lr2);
-            }
-        }
-
-        let hit = if match_mode == 0 && (search_mode == 1 || search_mode == -1) {
-            let lk = lookup_cache::LookupKey::from_fvalue(&key);
-            if let Some((li, slot)) = ext_target {
-                let ix = self.ext_lookup_hash_coords(li, slot, lr1, lc1, lr2, lc2, vertical);
-                if search_mode == -1 { ix.get_last(&lk) } else { ix.get_first(&lk) }
-            } else if self.grid_key_coords(idx, lr1, lc1, eff_lr2, lc2).is_none() {
-                None
-            } else {
-                let ix = self.lookup_hash_coords(idx, lr1, lc1, eff_lr2, lc2, vertical);
-                if search_mode == -1 { ix.get_last(&lk) } else { ix.get_first(&lk) }
-            }
-        } else {
-            let (rows, cols, data) = if ext_target.is_some() {
-                match self.link_range_coords(lr.book.as_deref(), lr.sheet.as_deref(), lr1, lc1, lr2, lc2) {
-                    Ok(Arg::Range { values, rows, cols }) => (rows, cols, values),
-                    _ => return FValue::Error(ErrKind::Ref),
-                }
-            } else {
-                self.cached_grid_coords(idx, lr1, lc1, eff_lr2, lc2)
-            };
-            if rows == 0 || cols == 0 {
-                None
-            } else {
-                let n = if vertical { rows } else { cols };
-                let stride = if vertical { cols } else { 1 };
-                let pos = if search_mode.abs() == 2 && ext_target.is_none() {
-                    self.get_or_build_approx_positions((idx, lr1, lc1, eff_lr2, lc2), &data, n, stride, &key)
-                } else {
-                    None
-                };
-                match functions::xlookup_search(
-                    &data,
-                    n,
-                    stride,
-                    pos.as_deref().map(Vec::as_slice),
-                    &key,
-                    match_mode,
-                    search_mode,
-                ) {
-                    Ok(h) => h,
+                match check_ret_dims(ret_rows, ret_cols) {
+                    Ok(v) => v,
                     Err(e) => return FValue::Error(e),
                 }
             }
+        } else {
+            let blk = self.operand_block(&nodes[2], si);
+            if let Arg::Val(FValue::Error(e)) = blk {
+                return FValue::Error(e);
+            }
+            let (ret_rows, ret_cols) = functions::range_dims(&blk);
+            let v = if lookup_full_col && self.node_has_full_axis(&nodes[2], true) {
+                ret_dyn_full_axis = true;
+                true
+            } else if lookup_full_row && self.node_has_full_axis(&nodes[2], false) {
+                ret_dyn_full_axis = true;
+                false
+            } else {
+                match check_ret_dims(ret_rows, ret_cols) {
+                    Ok(v) => v,
+                    Err(e) => return FValue::Error(e),
+                }
+            };
+            ret_dyn = Some(blk);
+            v
         };
 
+        if let Some(arr) = key_arr {
+            let Ok(total) = checked_array_len(arr.rows, arr.cols, MAX_ARRAY_CELLS) else {
+                return FValue::Error(ErrKind::Num);
+            };
+            let ret_sheet_idx = if let Some(ref ret_r) = ret_resolved {
+                if ret_r.is_ext() {
+                    None
+                } else {
+                    match self.sheet_index(ret_r.sheet.as_deref(), si) {
+                        Ok(s) => Some(s),
+                        Err(e) => return FValue::Error(e),
+                    }
+                }
+            } else {
+                None
+            };
+            let mut cached_miss: Option<FValue> = None;
+            let mut out = Vec::with_capacity(total);
+            for k in arr.data.iter().take(total) {
+                if let FValue::Error(e) = k {
+                    out.push(FValue::Error(*e));
+                    continue;
+                }
+                let hit = match self.xlookup_find_one(&mut src, k, match_mode, search_mode, true) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        out.push(FValue::Error(e));
+                        continue;
+                    }
+                };
+                match hit {
+                    Some(i) => {
+                        let cell_v = if let Some(ref ret_r) = ret_resolved {
+                            let (rr1, rc1, rr2, rc2) = (ret_r.r1(), ret_r.c1(), ret_r.r2(), ret_r.c2());
+                            let (tr, tc) = if vertical_ret {
+                                (rr1 + i as i64, rc1)
+                            } else {
+                                (rr1, rc1 + i as i64)
+                            };
+                            if tr > rr2 || tc > rc2 {
+                                FValue::Error(ErrKind::Ref)
+                            } else if ret_r.is_ext() {
+                                self.link_cell_at(ret_r.book.as_deref(), ret_r.sheet.as_deref(), tr, tc)
+                            } else {
+                                self.cell_value(ret_sheet_idx.unwrap(), tr as u32, tc as u32).scalar()
+                            }
+                        } else {
+                            let ret = ret_dyn.as_ref().unwrap();
+                            let (r_rows, r_cols) = functions::range_dims(ret);
+                            if vertical_ret {
+                                if ret_dyn_full_axis && i >= r_rows {
+                                    FValue::Empty
+                                } else {
+                                    functions::range_get(ret, i, 0)
+                                }
+                            } else if ret_dyn_full_axis && i >= r_cols {
+                                FValue::Empty
+                            } else {
+                                functions::range_get(ret, 0, i)
+                            }
+                        };
+                        out.push(cell_v);
+                    }
+                    None => {
+                        let miss = cached_miss.get_or_insert_with(|| match nodes.get(3) {
+                            Some(n) if !matches!(n, Node::Empty) => {
+                                let v = self.eval_node(n, si);
+                                match &v {
+                                    FValue::Array(a) if a.rows > 1 || a.cols > 1 => {
+                                        FValue::Error(ErrKind::Value)
+                                    }
+                                    _ => v.scalar(),
+                                }
+                            }
+                            _ => FValue::Error(ErrKind::Na),
+                        });
+                        out.push(miss.clone());
+                    }
+                }
+            }
+            return FValue::Array(std::sync::Arc::new(value::Array::new(arr.rows, arr.cols, out)));
+        }
+
+        let key = scalar_key.unwrap();
+        let hit = match self.xlookup_find_one(&mut src, &key, match_mode, search_mode, false) {
+            Ok(h) => h,
+            Err(e) => return FValue::Error(e),
+        };
         let Some(i) = hit else {
             return match nodes.get(3) {
                 Some(n) if !matches!(n, Node::Empty) => self.eval_node(n, si),
@@ -5155,19 +7892,8 @@ impl<'a> Calc<'a> {
         };
 
         if let Some(ret_r) = ret_resolved {
-            let rr1 = ret_r.r1();
-            let rc1 = ret_r.c1();
-            let rr2 = ret_r.r2();
-            let rc2 = ret_r.c2();
-            if rr1 < 0 || rc1 < 0 || rr2 < rr1 || rc2 < rc1 {
-                return FValue::Error(ErrKind::Ref);
-            }
+            let (rr1, rc1, rr2, rc2) = (ret_r.r1(), ret_r.c1(), ret_r.r2(), ret_r.c2());
             let ret_ext = ret_r.is_ext();
-            let vertical_ret = if raw_rows == 1 && raw_cols == 1 {
-                rr1 == rr2
-            } else {
-                vertical
-            };
             if vertical_ret {
                 let tr = rr1 + i as i64;
                 if tr > rr2 {
@@ -5243,21 +7969,152 @@ impl<'a> Calc<'a> {
             }
         }
 
-        // Dynamic/calculated return_array expression
-        let ret = self.operand_block(&nodes[2], si);
+        let ret = ret_dyn.unwrap();
         let (rows, cols) = functions::range_dims(&ret);
-        if vertical {
-            if cols <= 1 {
+        if vertical_ret {
+            if ret_dyn_full_axis && i >= rows {
+                if cols <= 1 {
+                    FValue::Empty
+                } else {
+                    FValue::Array(std::sync::Arc::new(value::Array::new(
+                        1,
+                        cols,
+                        vec![FValue::Empty; cols],
+                    )))
+                }
+            } else if cols <= 1 {
                 functions::range_get(&ret, i, 0)
             } else {
                 let row_data = (0..cols).map(|c| functions::range_get(&ret, i, c)).collect();
                 FValue::Array(std::sync::Arc::new(value::Array::new(1, cols, row_data)))
+            }
+        } else if ret_dyn_full_axis && i >= cols {
+            if rows <= 1 {
+                FValue::Empty
+            } else {
+                FValue::Array(std::sync::Arc::new(value::Array::new(
+                    rows,
+                    1,
+                    vec![FValue::Empty; rows],
+                )))
             }
         } else if rows <= 1 {
             functions::range_get(&ret, 0, i)
         } else {
             let col_data = (0..rows).map(|r| functions::range_get(&ret, r, i)).collect();
             FValue::Array(std::sync::Arc::new(value::Array::new(rows, 1, col_data)))
+        }
+    }
+
+    fn node_has_full_axis(&self, node: &Node, check_col: bool) -> bool {
+        match node {
+            Node::Range(a, b) if a.sheet2.is_none() && b.sheet2.is_none() => {
+                let (ar, ac) = (self.r_row(a), self.r_col(a));
+                let (br, bc) = (self.r_row(b), self.r_col(b));
+                if check_col {
+                    ar.min(br) == 0 && ar.max(br) == 1_048_575
+                } else {
+                    ac.min(bc) == 0 && ac.max(bc) == 16_383
+                }
+            }
+            Node::Unary(_, inner) | Node::Percent(inner) | Node::Implicit(inner) => {
+                self.node_has_full_axis(inner, check_col)
+            }
+            Node::Binary(_, l, r) => {
+                self.node_has_full_axis(l, check_col) || self.node_has_full_axis(r, check_col)
+            }
+            Node::Func(f, args)
+                if supports_scalar_array_lift(f.id())
+                    || supports_extra_scalar_array_lift(f.as_str())
+                    || matches!(
+                        f.id(),
+                        FuncId::If | FuncId::IfError | FuncId::IfNa | FuncId::Ifs | FuncId::Switch
+                    ) =>
+            {
+                args.iter().any(|a| self.node_has_full_axis(a, check_col))
+            }
+            _ => false,
+        }
+    }
+
+    fn resolve_xlookup_rect(
+        &mut self,
+        fargs: &[Node],
+        si: usize,
+    ) -> Result<(usize, i64, i64, i64, i64), ErrKind> {
+        if !(3..=6).contains(&fargs.len()) {
+            return Err(ErrKind::Value);
+        }
+        if is_3d_ref_node(&fargs[1]) || is_3d_ref_node(&fargs[2]) {
+            return Err(ErrKind::Value);
+        }
+        let (match_mode, search_mode) =
+            self.parse_xlookup_modes(fargs.get(4), fargs.get(5), si)?;
+        let key_val = self.eval_node(&fargs[0], si);
+        if matches!(&key_val, FValue::Array(a) if a.rows > 1 || a.cols > 1) {
+            return Err(ErrKind::Ref);
+        }
+        let key = key_val.scalar();
+        if let FValue::Error(e) = key {
+            return Err(e);
+        }
+        let has_empty_key = matches!(key, FValue::Empty);
+        let mut src =
+            self.prepare_xlookup_source(&fargs[1], si, has_empty_key, match_mode, search_mode)?;
+        let (l_rows, l_cols) = src.dims();
+        let vertical = src.vertical();
+        let lookup_full_col = (l_rows == 1_048_576 && l_cols == 1)
+            || (l_cols == 1
+                && matches!(src, XLookupSource::Block(_))
+                && self.node_has_full_axis(&fargs[1], true));
+        let lookup_full_row = (l_rows == 1 && l_cols == 16_384)
+            || (l_rows == 1
+                && matches!(src, XLookupSource::Block(_))
+                && self.node_has_full_axis(&fargs[1], false));
+        // 先校验 return_array 维度与引用合法性，再查找（修复未命中时漏报 #VALUE! `LR-29`）
+        let (ridx, rr1, rc1, rr2, rc2) = self.resolve_node_rect(&fargs[2], si)?;
+        let ret_rows = (rr2 - rr1 + 1).max(0) as usize;
+        let ret_cols = (rc2 - rc1 + 1).max(0) as usize;
+        let vertical_ret = if lookup_full_col && rr1 == 0 && rr2 == 1_048_575 {
+            true
+        } else if lookup_full_row && rc1 == 0 && rc2 == 16_383 {
+            false
+        } else {
+            let dims_ok = if l_rows == 1 && l_cols == 1 {
+                ret_rows == 1 || ret_cols == 1
+            } else if vertical {
+                ret_rows == l_rows
+            } else {
+                ret_cols == l_cols
+            };
+            if !dims_ok {
+                return Err(ErrKind::Value);
+            }
+            if l_rows == 1 && l_cols == 1 {
+                ret_rows == 1
+            } else {
+                vertical
+            }
+        };
+        let hit = self.xlookup_find_one(&mut src, &key, match_mode, search_mode, false)?;
+        let Some(i) = hit else {
+            return match fargs.get(3) {
+                Some(n) if !matches!(n, Node::Empty) => self.resolve_node_rect(n, si),
+                _ => Err(ErrKind::Na),
+            };
+        };
+        if vertical_ret {
+            let tr = rr1 + i as i64;
+            if tr > rr2 {
+                return Err(ErrKind::Ref);
+            }
+            Ok((ridx, tr, rc1, tr, rc2))
+        } else {
+            let tc = rc1 + i as i64;
+            if tc > rc2 {
+                return Err(ErrKind::Ref);
+            }
+            Ok((ridx, rr1, tc, rr2, tc))
         }
     }
 
@@ -5602,6 +8459,9 @@ impl<'a> Calc<'a> {
                 // Only accept scalar literal/expression arguments when at least one range arg exists;
                 // bail to generic on arrays/lambdas so semantics stay 100% identical.
                 if matches!(node, Node::Empty) {
+                    if id == FuncId::CountA {
+                        non_empty += 1;
+                    }
                     continue;
                 }
                 let v = self.eval_node(node, si);
@@ -5612,7 +8472,11 @@ impl<'a> Calc<'a> {
                     return None;
                 }
                 match v {
-                    FValue::Empty => {}
+                    FValue::Empty => {
+                        if id == FuncId::CountA {
+                            non_empty += 1;
+                        }
+                    }
                     FValue::Number(n) => {
                         non_empty += 1;
                         num_count += 1;
@@ -5624,7 +8488,10 @@ impl<'a> Calc<'a> {
                         non_empty += 1;
                         if id == FuncId::Count {
                             num_count += 1;
-                        } else if id == FuncId::Sum {
+                        } else if matches!(
+                            id,
+                            FuncId::Sum | FuncId::Average | FuncId::Max | FuncId::Min
+                        ) {
                             let n = if b { 1.0 } else { 0.0 };
                             num_count += 1;
                             sum += n;
@@ -5634,7 +8501,14 @@ impl<'a> Calc<'a> {
                     }
                     FValue::Text(_) => {
                         non_empty += 1;
-                        if id == FuncId::Sum {
+                        if id == FuncId::Count {
+                            if v.to_number().is_ok() {
+                                num_count += 1;
+                            }
+                        } else if matches!(
+                            id,
+                            FuncId::Sum | FuncId::Average | FuncId::Max | FuncId::Min
+                        ) {
                             match v.to_number() {
                                 Ok(n) => {
                                     num_count += 1;
@@ -5675,14 +8549,27 @@ impl<'a> Calc<'a> {
             return None;
         }
         let mut cols_spec: Vec<(usize, u32, u32, u32)> = Vec::with_capacity(nodes.len());
+        let mut raw_dims: Option<(usize, usize)> = None;
         let mut rows_len: Option<usize> = None;
         for node in nodes {
             let rr = self.resolve_range_node(node, si)?;
             if rr.is_3d() || rr.is_ext() {
                 return None;
             }
+            let (rr1, rc1, rr2, rc2) = (rr.r1(), rr.c1(), rr.r2(), rr.c2());
+            if rr1 < 0 || rc1 < 0 || rr2 < rr1 || rc2 < rc1 {
+                return None;
+            }
+            let raw = ((rr2 - rr1 + 1) as usize, (rc2 - rc1 + 1) as usize);
+            if let Some(prev) = raw_dims {
+                if prev != raw {
+                    return Some(FValue::Error(ErrKind::Value));
+                }
+            } else {
+                raw_dims = Some(raw);
+            }
             let si2 = self.sheet_index(rr.sheet.as_deref(), si).ok()?;
-            let gk = self.grid_key_coords(si2, rr.r1(), rr.c1(), rr.r2(), rr.c2())?;
+            let gk = self.grid_key_coords(si2, rr1, rc1, rr2, rc2)?;
             let (_, r1_i, c1_i, r2_i, c2_i) = gk;
             if c1_i != c2_i || r1_i < 0 || c1_i < 0 || r2_i < r1_i {
                 return None;
@@ -5742,6 +8629,46 @@ impl<'a> Calc<'a> {
                 let sl0 = self.wb.sheets[s0].cf_pages((page_base + s_off as u32, c0, page_base + e_off as u32 - 1, c0));
                 let sl1 = self.wb.sheets[s1].cf_pages((page_base + s_off as u32, c1, page_base + e_off as u32 - 1, c1));
                 let (Some(p0), Some(p1)) = (sl0.first(), sl1.first()) else {
+                    // 即使另一列该页未分配（全 0），仍须检查非空页中的错误值并传播（`CA-5`）
+                    for &(present_si, present_col, page_opt) in
+                        &[(s0, c0, sl0.first()), (s1, c1, sl1.first())]
+                    {
+                        if let Some(p) = page_opt {
+                            match p.cells.as_ref() {
+                                crate::store::ColSlab::Numbers(_) => {}
+                                crate::store::ColSlab::Values(vs) => {
+                                    for ro in p.start..p.end {
+                                        if let crate::Value::Error(e) = &vs[ro] {
+                                            return Some(FValue::Error(*e));
+                                        }
+                                    }
+                                }
+                                crate::store::ColSlab::Mixed(cs) => {
+                                    for ro in p.start..p.end {
+                                        let cell = &cs[ro];
+                                        if cell.formula.is_some() {
+                                            let abs_r = page_base + ro as u32;
+                                            let k = (present_si, abs_r, present_col);
+                                            let fv = if let Some(m) = self.get_memo(k) {
+                                                m.scalar()
+                                            } else if let Some(pv) = self.parallel_values
+                                                && let Some(val) = pv.get(k)
+                                            {
+                                                val.scalar()
+                                            } else {
+                                                to_fvalue(&cell.value)
+                                            };
+                                            if let FValue::Error(e) = fv {
+                                                return Some(FValue::Error(e));
+                                            }
+                                        } else if let crate::Value::Error(e) = &cell.value {
+                                            return Some(FValue::Error(*e));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     continue;
                 };
                 if let (
@@ -5810,12 +8737,11 @@ impl<'a> Calc<'a> {
         &mut self,
         range_tuple: RangeKey,
         sum_spec: Option<RangeKey>,
-        crit_str: &str,
+        crit: &conditional_index::CondCrit,
     ) -> Option<FValue> {
         if self.requested.is_some() {
             return None;
         }
-        let c = functions::Crit::parse(crit_str);
         let mut cond_gk = self.grid_key_coords(
             range_tuple.0,
             range_tuple.1,
@@ -5833,7 +8759,7 @@ impl<'a> Calc<'a> {
         if val_gk.2 != val_gk.4 || (val_gk.3 - val_gk.1) != (cond_gk.3 - cond_gk.1) {
             return None;
         }
-        if !c.matches(&FValue::Empty) {
+        if !crit.matches_empty() {
             let cm = self.col_max_row(cond_gk.0, cond_gk.2 as u32);
             let new_cond_r2 = aligned_col_end_row(cond_gk.1, cm, cond_gk.3);
             if new_cond_r2 < cond_gk.3 && (new_cond_r2 - cond_gk.1) >= 255 {
@@ -5853,21 +8779,20 @@ impl<'a> Calc<'a> {
         }
 
         // 1. Numeric inequality (<, <=, >, >=, <>) via O(log N) OrderedCriteria prefix sum!
-        if c.numeric_bounds().is_some()
+        if crit.numeric_bounds().is_some()
             && !cond_sc.has_coerced_non_strict
             && !val_sc.has_coerced_non_strict
         {
-            let ckey = CriteriaKey {
-                function: 0,
-                ranges: vec![val_gk, cond_gk],
-                criteria: vec![crit_str.to_string()],
-            };
             let mut ordered = std::mem::take(&mut self.ordered_criteria);
             let shared_ref = self.shared;
             let cond_clone = cond_sc.clone();
             let val_clone = val_sc.clone();
-            let res = ordered.lookup_lazy(
-                &ckey,
+            let res = ordered.query_typed_lazy(
+                0,
+                Some(val_gk),
+                cond_gk,
+                crit,
+                false,
                 &mut |vr, cr| shared_ref.and_then(|s| s.get_ordered(vr, cr, false)),
                 &mut |vr, cr, built| {
                     if let Some(s) = shared_ref {
@@ -5908,42 +8833,55 @@ impl<'a> Calc<'a> {
             }
         }
 
-        // 2. Exact numeric equality (`c.op == "="`, `c.num == Some(target)`) via O(log N + K) sorted_nums!
-        if c.indexable()
-            && let Some(target) = c.num
+        // 2. Exact numeric equality via O(log N + K) sorted_nums (exact IEEE-754 equality, `CA-10`)
+        // Cross-bucket #99 (`P0-2`): bail to CountIndex when non-numeric text cells exist so formatted
+        // numeric/date text (`"1,000"`, `"12.5%"`, `"2024-01-15"`) still matches numeric `=` criteria.
+        if let conditional_index::CondCritKind::Number { op: "=", val: target } = crit.kind
             && target.is_finite()
-            && (!cond_sc.has_coerced_non_strict
-                || target.fract() != 0.0
-                || (target != 0.0 && target != 1.0))
+            && !cond_sc.has_coerced_non_strict
+            && (!cond_sc.has_non_num
+                || !cond_sc
+                    .pages
+                    .iter()
+                    .any(|p| p.nonempty_mask != p.coerced_ok))
+            && let Some(sorted) = cond_sc.sorted_nums()
         {
-            // Note: if cond_sc has coerced booleans TRUE(1)/FALSE(0), SUMIF does NOT match Bool as 1/0,
-            // so when `cond_sc.has_coerced_non_strict` is true we only take sorted_nums if we verify non-bool,
-            // or simply require `!cond_sc.has_coerced_non_strict` for 100% strict safety!
-            if !cond_sc.has_coerced_non_strict
-                && let Some(sorted) = cond_sc.sorted_nums()
-            {
-                let lo = sorted.partition_point(|&(v, _)| v - target < -f64::EPSILON);
-                let hi = sorted.partition_point(|&(v, _)| v - target <= f64::EPSILON);
-                let check_non_empty = target.abs() <= f64::EPSILON && cond_sc.has_empty;
-                let mut sum = 0.0f64;
-                for &(_, row_off) in &sorted[lo..hi] {
-                    let ro = row_off as usize;
-                    if check_non_empty && !cond_sc.is_non_empty_at(ro) {
-                        continue;
-                    }
-                    sum += val_sc.strict_number_at(ro);
+            let target = if target == 0.0 { 0.0 } else { target };
+            let lo = sorted.partition_point(|&(v, _)| v < target);
+            let hi = sorted.partition_point(|&(v, _)| v <= target);
+            let check_non_empty = target == 0.0 && cond_sc.has_empty;
+            let mut sum = 0.0f64;
+            for &(_, row_off) in &sorted[lo..hi] {
+                let ro = row_off as usize;
+                if check_non_empty && !cond_sc.is_non_empty_at(ro) {
+                    continue;
                 }
-                return Some(FValue::number(sum));
+                sum += val_sc.strict_number_at(ro);
             }
+            return Some(FValue::number(sum));
         }
 
-        // 3. Exact non-empty text equality via O(1 + K) persistent text_dict!
-        if c.indexable() && c.num.is_none() && !c.text.is_empty() {
-            if !cond_sc.has_non_num && !cond_sc.has_coerced_non_strict {
+        // 3. Exact non-empty text / typed Bool / typed Error equality via O(1 + K) persistent typed_dict!
+        let typed_key = match &crit.kind {
+            conditional_index::CondCritKind::Text {
+                op: "=",
+                lower,
+                wild: false,
+            } if !lower.is_empty() => Some(lookup_cache::CondKey::Text(lower.clone())),
+            conditional_index::CondCritKind::ExactBool { op: "=", val } => {
+                Some(lookup_cache::CondKey::Bool(*val))
+            }
+            conditional_index::CondCritKind::ExactError { op: "=", err } => {
+                Some(lookup_cache::CondKey::Error(*err))
+            }
+            _ => None,
+        };
+        if let Some(ck) = typed_key {
+            if !cond_sc.has_non_num && !cond_sc.has_coerced_non_strict && !cond_sc.has_error {
                 return Some(FValue::number(0.0));
             }
-            if let Some(dict) = cond_sc.text_dict() {
-                let Some(rows) = dict.get(c.text.as_str()) else {
+            if let Some(dict) = cond_sc.typed_dict() {
+                let Some(rows) = dict.get(&ck) else {
                     return Some(FValue::number(0.0));
                 };
                 let mut sum = 0.0f64;
@@ -6125,15 +9063,9 @@ impl<'a> Calc<'a> {
                                         }
                                         if build_text_index && !text_overflow {
                                             match val {
-                                                crate::Value::Number(_) => {}
-                                                crate::Value::Error(e) => {
-                                                    let row_off = (page_base + ro as u32 - r1) as usize;
-                                                    text_map
-                                                        .entry(e.text().to_ascii_lowercase())
-                                                        .or_default()
-                                                        .push(row_off);
-                                                    text_entries += 1;
-                                                }
+                                                crate::Value::Number(_)
+                                                | crate::Value::Error(_)
+                                                | crate::Value::Bool(_) => {}
                                                 crate::Value::Empty => empty_value_seen += 1,
                                                 crate::Value::Text(s) => {
                                                     let row_off = (page_base + ro as u32 - r1) as usize;
@@ -6147,14 +9079,6 @@ impl<'a> Calc<'a> {
                                                     if text_entries > 2_097_152 {
                                                         text_overflow = true;
                                                     }
-                                                }
-                                                crate::Value::Bool(b) => {
-                                                    let row_off = (page_base + ro as u32 - r1) as usize;
-                                                    text_map
-                                                        .entry(if *b { "true".to_string() } else { "false".to_string() })
-                                                        .or_default()
-                                                        .push(row_off);
-                                                    text_entries += 1;
                                                 }
                                             }
                                         }
@@ -6178,15 +9102,9 @@ impl<'a> Calc<'a> {
                                             }
                                             if build_text_index && !text_overflow {
                                                 match &cell.value {
-                                                    crate::Value::Number(_) => {}
-                                                    crate::Value::Error(e) => {
-                                                        let row_off = (page_base + ro as u32 - r1) as usize;
-                                                        text_map
-                                                            .entry(e.text().to_ascii_lowercase())
-                                                            .or_default()
-                                                            .push(row_off);
-                                                        text_entries += 1;
-                                                    }
+                                                    crate::Value::Number(_)
+                                                    | crate::Value::Error(_)
+                                                    | crate::Value::Bool(_) => {}
                                                     crate::Value::Empty => empty_value_seen += 1,
                                                     crate::Value::Text(s) => {
                                                         let row_off = (page_base + ro as u32 - r1) as usize;
@@ -6200,14 +9118,6 @@ impl<'a> Calc<'a> {
                                                         if text_entries > 2_097_152 {
                                                             text_overflow = true;
                                                         }
-                                                    }
-                                                    crate::Value::Bool(b) => {
-                                                        let row_off = (page_base + ro as u32 - r1) as usize;
-                                                        text_map
-                                                            .entry(if *b { "true".to_string() } else { "false".to_string() })
-                                                            .or_default()
-                                                            .push(row_off);
-                                                        text_entries += 1;
                                                     }
                                                 }
                                             }
@@ -6339,15 +9249,9 @@ impl<'a> Calc<'a> {
                         }
                         if build_text_index && !text_overflow {
                             match val {
-                                crate::Value::Number(_) => {}
-                                crate::Value::Error(e) => {
-                                    let row_off = (page_base + ro as u32 - r1) as usize;
-                                    text_map
-                                        .entry(e.text().to_ascii_lowercase())
-                                        .or_default()
-                                        .push(row_off);
-                                    text_entries += 1;
-                                }
+                                crate::Value::Number(_)
+                                | crate::Value::Error(_)
+                                | crate::Value::Bool(_) => {}
                                 crate::Value::Empty => empty_value_seen += 1,
                                 crate::Value::Text(s) => {
                                     let row_off = (page_base + ro as u32 - r1) as usize;
@@ -6361,14 +9265,6 @@ impl<'a> Calc<'a> {
                                     if text_entries > 2_097_152 {
                                         text_overflow = true;
                                     }
-                                }
-                                crate::Value::Bool(b) => {
-                                    let row_off = (page_base + ro as u32 - r1) as usize;
-                                    text_map
-                                        .entry(if *b { "true".to_string() } else { "false".to_string() })
-                                        .or_default()
-                                        .push(row_off);
-                                    text_entries += 1;
                                 }
                             }
                         }
@@ -6390,15 +9286,9 @@ impl<'a> Calc<'a> {
                             }
                             if build_text_index && !text_overflow {
                                 match &cell.value {
-                                    crate::Value::Number(_) => {}
-                                    crate::Value::Error(e) => {
-                                        let row_off = (page_base + ro as u32 - r1) as usize;
-                                        text_map
-                                            .entry(e.text().to_ascii_lowercase())
-                                            .or_default()
-                                            .push(row_off);
-                                        text_entries += 1;
-                                    }
+                                    crate::Value::Number(_)
+                                    | crate::Value::Error(_)
+                                    | crate::Value::Bool(_) => {}
                                     crate::Value::Empty => empty_value_seen += 1,
                                     crate::Value::Text(s) => {
                                         let row_off = (page_base + ro as u32 - r1) as usize;
@@ -6412,14 +9302,6 @@ impl<'a> Calc<'a> {
                                         if text_entries > 2_097_152 {
                                             text_overflow = true;
                                         }
-                                    }
-                                    crate::Value::Bool(b) => {
-                                        let row_off = (page_base + ro as u32 - r1) as usize;
-                                        text_map
-                                            .entry(if *b { "true".to_string() } else { "false".to_string() })
-                                            .or_default()
-                                            .push(row_off);
-                                        text_entries += 1;
                                     }
                                 }
                             }
@@ -6442,15 +9324,11 @@ impl<'a> Calc<'a> {
                             }
                             if build_text_index && !text_overflow {
                                 match fv {
-                                    FValue::Number(_) | FValue::Array(_) | FValue::Lambda(_) => {}
-                                    FValue::Error(e) => {
-                                        let row_off = (abs_row - r1) as usize;
-                                        text_map
-                                            .entry(e.text().to_ascii_lowercase())
-                                            .or_default()
-                                            .push(row_off);
-                                        text_entries += 1;
-                                    }
+                                    FValue::Number(_)
+                                    | FValue::Array(_)
+                                    | FValue::Lambda(_)
+                                    | FValue::Error(_)
+                                    | FValue::Bool(_) => {}
                                     FValue::Empty => empty_value_seen += 1,
                                     FValue::Text(s) => {
                                         let row_off = (abs_row - r1) as usize;
@@ -6464,14 +9342,6 @@ impl<'a> Calc<'a> {
                                         if text_entries > 2_097_152 {
                                             text_overflow = true;
                                         }
-                                    }
-                                    FValue::Bool(b) => {
-                                        let row_off = (abs_row - r1) as usize;
-                                        text_map
-                                            .entry(if b { "true".to_string() } else { "false".to_string() })
-                                            .or_default()
-                                            .push(row_off);
-                                        text_entries += 1;
                                     }
                                 }
                             }
@@ -6544,11 +9414,8 @@ impl<'a> Calc<'a> {
         if !valid_arity {
             return None;
         }
-        let mut key = CriteriaKey {
-            function,
-            ranges: Vec::with_capacity(nodes.len() / 2 + 1),
-            criteria: Vec::with_capacity(nodes.len() / 2),
-        };
+        let mut raw_ranges: Vec<RangeKey> = Vec::with_capacity(nodes.len() / 2 + 1);
+        let mut raw_criteria: Vec<FValue> = Vec::with_capacity(nodes.len() / 2);
         for (i, node) in nodes.iter().enumerate() {
             let is_crit = match function {
                 1 => i % 2 == 1,
@@ -6556,32 +9423,236 @@ impl<'a> Calc<'a> {
                 _ => i > 0 && i.is_multiple_of(2),
             };
             if is_crit {
-                let cv = self.eval_node(node, si).scalar();
+                let cv = self.eval_node(node, si);
                 if self.requested.is_some() {
                     return Some(FValue::Error(ErrKind::Ref));
                 }
                 if self.aborted {
                     return Some(FValue::Error(ErrKind::Value));
                 }
-                match cv.to_text() {
-                    Ok(text) => key.criteria.push(text),
-                    Err(e) => return Some(FValue::Error(e)),
-                }
+                raw_criteria.push(cv);
             } else {
-                key.ranges.push(self.ifs_range_key(node, si)?);
+                if is_3d_ref_node(node) {
+                    return Some(FValue::Error(ErrKind::Value));
+                }
+                raw_ranges.push(self.ifs_range_key(node, si)?);
             }
         }
-        if id == FuncId::AverageIf && let [criteria, amounts] = key.ranges.as_mut_slice() {
+        if id == FuncId::AverageIf && let [criteria, amounts] = raw_ranges.as_mut_slice() {
             self.align_amount_anchor(criteria, amounts);
         }
-        let skipped = match self.align_ifs_ranges(&mut key.ranges) {
+        let skipped = match self.align_ifs_ranges(&mut raw_ranges) {
             Ok(n) => n,
             Err(e) => return Some(FValue::Error(e)),
         };
+
+        fn split_ranges(function: u8, ranges: &[RangeKey]) -> Option<(Option<RangeKey>, &[RangeKey])> {
+            match function {
+                1 => Some((None, ranges)),
+                2 => Some((ranges.get(1).copied().or_else(|| ranges.first().copied()), ranges.get(..1)?)),
+                _ => Some((Some(*ranges.first()?), ranges.get(1..)?)),
+            }
+        }
+
+        // 0. Array criteria lifting (`CA-1`): broadcast all criteria arrays and reuse one ColumnIndex batch!
+        match conditional_index::broadcast_criteria_tuples(&raw_criteria) {
+            Err(e) => return Some(FValue::Error(e)),
+            Ok(Some((out_r, out_c, tuples))) => {
+                // Safe per-column trimming only when NO tuple's criterion for that column matches Empty.
+                if raw_ranges.iter().all(|r| r.2 == r.4 && r.2 >= 0) {
+                    let first_len = raw_ranges.first().map(|r| r.3 - r.1).unwrap_or(0);
+                    if first_len >= 511 && raw_ranges.iter().all(|r| r.3 - r.1 == first_len) {
+                        let cond_slice: &[RangeKey] = match function {
+                            1 => &raw_ranges,
+                            2 => raw_ranges.get(..1).unwrap_or(&[]),
+                            _ => raw_ranges.get(1..).unwrap_or(&[]),
+                        };
+                        let mut min_cap_off: Option<i64> = None;
+                        for (ci, crk) in cond_slice.iter().enumerate() {
+                            let any_matches_empty = tuples
+                                .iter()
+                                .flatten()
+                                .any(|cs| cs.get(ci).is_some_and(conditional_index::CondCrit::matches_empty));
+                            if !any_matches_empty {
+                                let cm = self.col_max_row(crk.0, crk.2 as u32);
+                                let cap_off = aligned_col_end_row(crk.1, cm, crk.3) - crk.1;
+                                min_cap_off = Some(match min_cap_off {
+                                    Some(prev) => prev.min(cap_off),
+                                    None => cap_off,
+                                });
+                            }
+                        }
+                        if let Some(cap_off) = min_cap_off
+                            && cap_off >= 255
+                            && cap_off < first_len
+                        {
+                            for rk in &mut raw_ranges {
+                                rk.3 = rk.1 + cap_off;
+                            }
+                        }
+                    }
+                }
+                let (amounts, conditions) = split_ranges(function, &raw_ranges)?;
+                let &(_, r1, c1, r2, c2) = raw_ranges.first()?;
+                let area = ((r2 - r1 + 1) * (c2 - c1 + 1)) as usize;
+                let batch = if (c2 > c1 && area > 200_000)
+                    || (id == FuncId::AverageIf && (area > 200_000 || (c1 == 0 && c2 == 16_383)))
+                {
+                    self.scan_sparse_ifs_many_typed(function, amounts, conditions, &tuples, area)
+                } else {
+                    let all_single_cols_256 = raw_ranges
+                        .iter()
+                        .all(|r| r.2 == r.4 && (r.3 - r.1 + 1) >= 256);
+                    let mut resolved_cond_cols: Vec<(
+                        RangeKey,
+                        std::sync::Arc<lookup_cache::SharedCondColumn>,
+                    )> = Vec::new();
+                    if all_single_cols_256 {
+                        let mut ok = true;
+                        for &rk in &raw_ranges {
+                            if let Some((_, sc)) = resolved_cond_cols.iter().find(|(k, _)| *k == rk) {
+                                let sc_clone = sc.clone();
+                                resolved_cond_cols.push((rk, sc_clone));
+                            } else if let Some(sc) = self.shared_cond_col_internal(rk) {
+                                if let Some(s) = self.shared
+                                    && s.get_cond_col(rk).is_none()
+                                {
+                                    s.put_cond_col(&conditional_index::ColumnIndex::from_shared(
+                                        rk,
+                                        sc.clone(),
+                                    ));
+                                }
+                                resolved_cond_cols.push((rk, sc));
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            resolved_cond_cols.clear();
+                        }
+                    }
+                    if self.aborted {
+                        return Some(FValue::Error(ErrKind::Value));
+                    }
+                    if all_single_cols_256 {
+                        let mut match_ix = std::mem::take(&mut self.match_indexes);
+                        let shared_ref = self.shared;
+                        let pre_cols = &resolved_cond_cols;
+                        let res = match_ix.lookup_many_typed_lazy(
+                            function,
+                            amounts,
+                            conditions,
+                            &tuples,
+                            &mut |rk| {
+                                if let Some(s) = shared_ref
+                                    && let Some(col) = s.get_cond_col(rk)
+                                {
+                                    return Some(col);
+                                }
+                                if let Some((_, sc)) = pre_cols.iter().find(|(k, _)| *k == rk) {
+                                    let ci = conditional_index::ColumnIndex::from_shared(
+                                        rk,
+                                        sc.clone(),
+                                    );
+                                    if let Some(s) = shared_ref {
+                                        s.put_cond_col(&ci);
+                                    }
+                                    return Some(ci);
+                                }
+                                None
+                            },
+                            &mut |col| {
+                                if let Some(s) = shared_ref {
+                                    s.put_cond_col(col);
+                                }
+                            },
+                            self,
+                        );
+                        self.match_indexes = match_ix;
+                        res
+                    } else {
+                        None
+                    }
+                };
+                if self.requested.is_some() {
+                    return Some(FValue::Error(ErrKind::Ref));
+                }
+                if self.aborted {
+                    return Some(FValue::Error(ErrKind::Value));
+                }
+                if let Some(mut vals) = batch {
+                    if skipped > 0 && id == FuncId::CountIfs {
+                        for (v, t_opt) in vals.iter_mut().zip(tuples.iter()) {
+                            if let (FValue::Number(n), Some(cs)) = (v, t_opt)
+                                && cs.iter().all(conditional_index::CondCrit::matches_empty)
+                            {
+                                *n += skipped as f64;
+                            }
+                        }
+                    }
+                    return Some(FValue::Array(std::sync::Arc::new(value::Array::new(
+                        out_r, out_c, vals,
+                    ))));
+                }
+                // Fallback (< 256 rows): materialize ranges once, delegate array lifting to functions.rs
+                let mat_amounts = if function == 2 {
+                    raw_ranges.get(1).copied()
+                } else {
+                    amounts
+                };
+                let args = match self.materialize_ifs_args_typed(
+                    function,
+                    mat_amounts,
+                    conditions,
+                    &raw_criteria,
+                ) {
+                    Ok(a) => a,
+                    Err(e) => return Some(FValue::Error(e)),
+                };
+                if self.requested.is_some() {
+                    return Some(FValue::Error(ErrKind::Ref));
+                }
+                if self.aborted {
+                    return Some(FValue::Error(ErrKind::Value));
+                }
+                let mut res = functions::call_id_in(self.ctx, id, name, &args);
+                if skipped > 0 && id == FuncId::CountIfs {
+                    if let FValue::Array(arr) = res {
+                        let mut data = arr.data.as_ref().clone();
+                        for (v, t_opt) in data.iter_mut().zip(tuples.iter()) {
+                            if let (FValue::Number(n), Some(cs)) = (v, t_opt)
+                                && cs.iter().all(conditional_index::CondCrit::matches_empty)
+                            {
+                                *n += skipped as f64;
+                            }
+                        }
+                        res = FValue::Array(std::sync::Arc::new(value::Array::new(
+                            arr.rows, arr.cols, data,
+                        )));
+                    }
+                }
+                return Some(res);
+            }
+            Ok(None) => {}
+        }
+
+        let scalar_criteria: Vec<FValue> = raw_criteria.into_iter().map(|v| v.scalar()).collect();
+        let crits: Vec<conditional_index::CondCrit> = scalar_criteria
+            .iter()
+            .map(conditional_index::CondCrit::from_fvalue)
+            .collect();
+        let mut key = CriteriaKey {
+            function,
+            ranges: raw_ranges,
+            criteria: scalar_criteria.iter().map(crit_cache_key).collect(),
+        };
+
         // Cached answers describe the materialized rectangle. Different logical
         // ranges can share it, but COUNTIFS must also count matching blank tails.
-        let count_blanks = skipped > 0 && id == FuncId::CountIfs
-            && key.criteria.iter().all(|c| functions::Crit::parse(c).matches(&FValue::Empty));
+        let count_blanks = skipped > 0
+            && id == FuncId::CountIfs
+            && crits.iter().all(conditional_index::CondCrit::matches_empty);
         let with_blank_tail = |value: FValue| match value {
             FValue::Number(n) if count_blanks => FValue::number(n + skipped as f64),
             value => value,
@@ -6596,11 +9667,10 @@ impl<'a> Calc<'a> {
                     2 => key.ranges.get(..1).unwrap_or(&[]),
                     _ => key.ranges.get(1..).unwrap_or(&[]),
                 };
-                if cond_slice.len() == key.criteria.len() {
+                if cond_slice.len() == crits.len() {
                     let mut min_cap_off: Option<i64> = None;
-                    for (crk, ctext) in cond_slice.iter().zip(key.criteria.iter()) {
-                        let parsed_c = functions::Crit::parse(ctext);
-                        if !parsed_c.matches(&FValue::Empty) {
+                    for (crk, crit) in cond_slice.iter().zip(crits.iter()) {
+                        if !crit.matches_empty() {
                             let cm = self.col_max_row(crk.0, crk.2 as u32);
                             let cap_off = aligned_col_end_row(crk.1, cm, crk.3) - crk.1;
                             min_cap_off = Some(match min_cap_off {
@@ -6636,7 +9706,12 @@ impl<'a> Calc<'a> {
         }
 
         let sparse_average = if id == FuncId::AverageIf {
-            self.sparse_single_if(id, key.ranges[0], key.ranges.get(1).copied(), &key.criteria[0])
+            self.sparse_single_if_typed(
+                id,
+                key.ranges[0],
+                key.ranges.get(1).copied(),
+                &crits[0],
+            )
         } else {
             None
         };
@@ -6674,21 +9749,27 @@ impl<'a> Calc<'a> {
             return Some(FValue::Error(ErrKind::Value));
         }
 
-        // 1. OrderedCriteria (<, <=, >, >=, <>)
+        let (amounts, conditions) = split_ranges(function, &key.ranges)?;
         let &(_, r1, c1, r2, c2) = key.ranges.first()?;
         let area = ((r2 - r1 + 1) * (c2 - c1 + 1)) as usize;
+
+        // 1. OrderedCriteria (<, <=, >, >=, <>) via typed `query_typed_lazy`
         let mut ans = if sparse_average.is_some() {
             sparse_average
         } else if c2 > c1 && area > 200_000 {
-            self.scan_sparse_ifs(&key, area)
-        } else {
+            self.scan_sparse_ifs_typed(function, amounts, conditions, &crits, area)
+        } else if conditions.len() == 1 && crits[0].numeric_bounds().is_some() {
             let mut ordered = std::mem::take(&mut self.ordered_criteria);
             let shared_ref = self.shared;
             let wb_ref = self.wb;
             let need_mm = matches!(key.function, 4 | 5);
             let pre_cols = &resolved_cond_cols;
-            let res = ordered.lookup_lazy(
-                &key,
+            let res = ordered.query_typed_lazy(
+                function,
+                amounts,
+                conditions[0],
+                &crits[0],
+                false,
                 &mut |vr, cr| shared_ref.and_then(|s| s.get_ordered(vr, cr, need_mm)),
                 &mut |vr, cr, built| {
                     if let Some(s) = shared_ref {
@@ -6744,6 +9825,8 @@ impl<'a> Calc<'a> {
             );
             self.ordered_criteria = ordered;
             res
+        } else {
+            None
         };
         if self.requested.is_some() {
             return Some(FValue::Error(ErrKind::Ref));
@@ -6752,8 +9835,63 @@ impl<'a> Calc<'a> {
             return Some(FValue::Error(ErrKind::Value));
         }
 
-        // 2. GroupedCriteria (multi-column exact equality group-by hash table, persisted across recalcs!)
-        if ans.is_none() {
+        // 2. GroupedCriteria (multi-column exact equality group-by hash table, only for plain exact standard criteria!)
+        // P1-4 & P1-5b: format numeric criteria via exact IEEE-754 round-trip (`to_string`, not 15-digit
+        // `format_number`), guard text criteria against re-parsing as numbers/ops/bools/errors, and bail
+        // on numeric criteria whose condition column contains non-coerced text (formatted numbers/dates, #99).
+        let grouped_safe_for_formatted_text = !crits.iter().enumerate().any(|(ci, cc)| {
+            matches!(cc.kind, conditional_index::CondCritKind::Number { op: "=", .. })
+                && conditions.get(ci).is_some_and(|rk| {
+                    resolved_cond_cols
+                        .iter()
+                        .find(|(k, _)| *k == *rk)
+                        .is_some_and(|(_, sc)| {
+                            sc.has_non_num
+                                && sc.pages.iter().any(|p| p.nonempty_mask != p.coerced_ok)
+                        })
+                })
+        });
+        if ans.is_none()
+            && grouped_safe_for_formatted_text
+            && let Some(grouped_criteria) = scalar_criteria
+                .iter()
+                .zip(crits.iter())
+                .map(|(rv, cc)| match (rv, &cc.kind) {
+                    (
+                        FValue::Number(_) | FValue::Text(_),
+                        conditional_index::CondCritKind::Number { op: "=", val },
+                    ) if val.is_finite() => {
+                        let v = if *val == 0.0 { 0.0 } else { *val };
+                        Some(v.to_string())
+                    }
+                    (
+                        FValue::Text(s),
+                        conditional_index::CondCritKind::Text {
+                            op: "=",
+                            wild: false,
+                            ..
+                        },
+                    ) if !s.is_empty() && !matches!(s.as_bytes()[0], b'=' | b'<' | b'>') => {
+                        let trimmed = s.trim();
+                        if trimmed.parse::<f64>().is_err()
+                            && !trimmed.eq_ignore_ascii_case("TRUE")
+                            && !trimmed.eq_ignore_ascii_case("FALSE")
+                            && !trimmed.starts_with('#')
+                        {
+                            Some(s.to_string())
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                })
+                .collect::<Option<Vec<String>>>()
+        {
+            let grouped_key = CriteriaKey {
+                function: key.function,
+                ranges: key.ranges.clone(),
+                criteria: grouped_criteria,
+            };
             let group_slot = usize::from(key.function == 1);
             let mut grouped = std::mem::take(&mut self.grouped_criteria[group_slot]);
             let shared_ref = self.shared;
@@ -6762,7 +9900,7 @@ impl<'a> Calc<'a> {
             let deadline_ref = self.deadline;
             let pre_cols = &resolved_cond_cols;
             let res = grouped.lookup_lazy(
-                &key,
+                &grouped_key,
                 &mut |vr, cr, nm| {
                     if let Some(hit) = shared_ref.and_then(|s| s.get_grouped(vr, cr, nm)) {
                         return Some(hit);
@@ -6843,13 +9981,16 @@ impl<'a> Calc<'a> {
             return Some(FValue::Error(ErrKind::Value));
         }
 
-        // 3. MatchIndexes (column index + persistent 256-row page cache + high-selectivity sparse row probe)
+        // 3. MatchIndexes (typed `lookup_typed_lazy` with persistent 256-row page cache)
         if ans.is_none() {
             let mut match_ix = std::mem::take(&mut self.match_indexes);
             let shared_ref = self.shared;
             let pre_cols = &resolved_cond_cols;
-            let res = match_ix.lookup_lazy(
-                &key,
+            let res = match_ix.lookup_typed_lazy(
+                function,
+                amounts,
+                conditions,
+                &crits,
                 &mut |rk| {
                     if let Some(s) = shared_ref
                         && let Some(col) = s.get_cond_col(rk)
@@ -6882,11 +10023,21 @@ impl<'a> Calc<'a> {
             return Some(FValue::Error(ErrKind::Value));
         }
 
-        // 4. Fallback for < 256-row ranges: materialize only this query's columns and cache in criteria_cache
+        // 4. Fallback for < 256-row ranges: materialize only this query's columns with raw typed criteria
         let out = match ans {
             Some(v) => v,
             None => {
-                let args = match self.materialize_ifs_args(&key) {
+                let mat_amounts = if function == 2 {
+                    key.ranges.get(1).copied()
+                } else {
+                    amounts
+                };
+                let args = match self.materialize_ifs_args_typed(
+                    function,
+                    mat_amounts,
+                    conditions,
+                    &scalar_criteria,
+                ) {
                     Ok(args) => args,
                     Err(e) => return Some(FValue::Error(e)),
                 };
@@ -7038,8 +10189,19 @@ impl<'a> Calc<'a> {
         stride: usize,
         key: &FValue,
     ) -> Option<std::sync::Arc<Vec<usize>>> {
-        const MAX_POSITIONS: usize = 1_048_576;
         let kind = functions::LookupKind::of(key)?;
+        self.get_or_build_approx_positions_kind(range, data, n, stride, kind)
+    }
+
+    fn get_or_build_approx_positions_kind(
+        &mut self,
+        range: RangeKey,
+        data: &[FValue],
+        n: usize,
+        stride: usize,
+        kind: functions::LookupKind,
+    ) -> Option<std::sync::Arc<Vec<usize>>> {
+        const MAX_POSITIONS: usize = 1_048_576;
         let index = (range, stride, kind);
         if let Some(pos) = self.approx_positions.get(&index) {
             return pos.clone();
@@ -7178,8 +10340,8 @@ impl<'a> Calc<'a> {
         bc: i64,
         vertical: bool,
     ) -> lookup_cache::Index {
-        let mut r1 = ar.min(br).max(0) as u32;
-        let mut c1 = ac.min(bc).max(0) as u32;
+        let r1 = ar.min(br).max(0) as u32;
+        let c1 = ac.min(bc).max(0) as u32;
         let mut r2 = ar.max(br).max(0) as u32;
         let mut c2 = ac.max(bc).max(0) as u32;
         let full_cols = c1 == 0 && c2 == 16_383;
@@ -7194,10 +10356,7 @@ impl<'a> Calc<'a> {
                 c2 = c2.min(max_c);
             }
             if r1 > r2 || c1 > c2 {
-                r1 = 0;
-                c1 = 0;
-                r2 = 0;
-                c2 = 0;
+                return std::sync::Arc::new(lookup_cache::LookupMap::default());
             }
         }
         let ekey = (li, slot, r1 as i64, c1 as i64, r2 as i64, c2 as i64, vertical);
@@ -7290,7 +10449,11 @@ impl<'a> Calc<'a> {
     }
 
     fn grid_key_coords(&mut self, si: usize, ar: i64, ac: i64, br: i64, bc: i64) -> Option<RangeKey> {
-        let (max_r, max_c) = self.sheet_bounds(si);
+        let (raw_max_r, raw_max_c) = self.sheet_bounds(si);
+        let (max_r, max_c) = match self.crop_floor {
+            Some((fr, fc)) => (raw_max_r.max(fr).min(1_048_575), raw_max_c.max(fc).min(16_383)),
+            None => (raw_max_r, raw_max_c),
+        };
         let r1 = ar.min(br);
         let c1 = ac.min(bc);
         let mut r2 = ar.max(br);
@@ -7301,18 +10464,37 @@ impl<'a> Calc<'a> {
             c2 = c2.min(max_c as i64);
         }
         if full_rows {
-            r2 = r2.min(max_r as i64);
+            let row_cap = self.crop_exact_rows.unwrap_or(max_r) as i64;
+            r2 = r2.min(row_cap);
         }
-        let area = (r2 - r1 + 1).saturating_mul(c2 - c1 + 1);
-        if area > 200_000 {
-            r2 = r2.min(max_r as i64);
+        if r2 < r1 || c2 < c1 {
+            return None;
+        }
+        let span_r = r2 - r1 + 1;
+        let span_c = c2 - c1 + 1;
+        let area = span_r.saturating_mul(span_c);
+        let crop_rows = span_r > 200_000 || (span_r > 256 && area > 4_000_000);
+        let crop_cols = span_c > 256 && area > 200_000;
+        if crop_rows {
+            r2 = r2.min(self.crop_exact_rows.unwrap_or(max_r) as i64);
+        }
+        if crop_cols {
             c2 = c2.min(max_c as i64);
         }
-        (r2 >= r1 && c2 >= c1).then_some((si, r1, c1, r2, c2))
+        let outside_other_axis = self.crop_floor.is_none()
+            && self.crop_exact_rows.is_none()
+            && ((crop_rows && c1 > max_c as i64) || (crop_cols && r1 > max_r as i64));
+        (r2 >= r1 && c2 >= c1 && !outside_other_axis).then_some((si, r1, c1, r2, c2))
     }
 
     fn summary_argument(
-        &mut self, part: &Node, si: usize, skip_filtered: bool, skip_manual: bool, skip_nested: bool,
+        &mut self,
+        part: &Node,
+        si: usize,
+        skip_filtered: bool,
+        skip_manual: bool,
+        skip_nested: bool,
+        require_ref: bool,
     ) -> Result<Arg, ErrKind> {
         if matches!(part, Node::Ref(r) if r.sheet2.is_some())
             || matches!(part, Node::Range(a,b) if a.sheet2.is_some() || b.sheet2.is_some())
@@ -7322,6 +10504,7 @@ impl<'a> Calc<'a> {
         let Ok((source, r1, c1, r2, c2)) = self.resolve_node_rect(part, si) else {
             return match self.resolve_range_node(part, si) {
                 Some(range) => self.range_values_resolved(&range, si),
+                None if require_ref => Err(ErrKind::Value),
                 None => Ok(Arg::Val(self.eval_node(part, si))),
             };
         };
@@ -7367,22 +10550,42 @@ impl<'a> Calc<'a> {
             let visibility = match id {
                 FuncId::Subtotal if i > 0 => {
                     let skip_manual = args[0].first().to_number().unwrap_or_default() >= 100.0;
-                    Some((true, skip_manual, true))
+                    Some((true, skip_manual, true, true))
                 }
                 FuncId::Aggregate if i == 2 || (i > 2 && args[0].first().to_number().is_ok_and(|f| f < 14.0)) => {
                     let option = args[1].first().to_number().unwrap_or_default() as i64;
                     let skip_hidden = matches!(option, 1 | 3 | 5 | 7);
-                    Some((skip_hidden, skip_hidden, option < 4))
+                    Some((skip_hidden, skip_hidden, option < 4, false))
                 }
                 _ => None,
             };
-            if let Some((filtered, manual, nested)) = visibility {
-                let parts = match n {
-                    Node::Union(parts) => parts.as_slice(),
-                    _ => std::slice::from_ref(n),
-                };
-                for part in parts {
-                    let arg = self.summary_argument(part, si, filtered, manual, nested)
+            if let Some((filtered, manual, nested, require_ref)) = visibility {
+                if matches!(n, Node::Union(_)) {
+                    let mut parts = Vec::new();
+                    collect_union_areas(n, &mut parts);
+                    let mut combined = Vec::new();
+                    let mut union_err = None;
+                    for part in parts {
+                        match self.summary_argument(part, si, filtered, manual, nested, require_ref) {
+                            Ok(arg) => combined.extend_from_slice(arg.slice()),
+                            Err(e) => {
+                                union_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(e) = union_err {
+                        args.push(Arg::Val(FValue::Error(e)));
+                    } else {
+                        let rows = combined.len();
+                        args.push(Arg::Range {
+                            values: std::sync::Arc::new(combined),
+                            rows,
+                            cols: usize::from(rows > 0),
+                        });
+                    }
+                } else {
+                    let arg = self.summary_argument(n, si, filtered, manual, nested, require_ref)
                         .unwrap_or_else(|e| Arg::Val(FValue::Error(e)));
                     args.push(arg);
                 }
@@ -7395,35 +10598,56 @@ impl<'a> Calc<'a> {
             }
             let preserve_cell_ref = matches!(
                 id,
-                FuncId::Sum | FuncId::Average | FuncId::AverageA | FuncId::Max | FuncId::MaxA
-                    | FuncId::Min | FuncId::MinA | FuncId::Count
+                FuncId::Sum
+                    | FuncId::Average
+                    | FuncId::AverageA
+                    | FuncId::Max
+                    | FuncId::MaxA
+                    | FuncId::Min
+                    | FuncId::MinA
+                    | FuncId::Count
+                    | FuncId::CountA
+                    | FuncId::And
+                    | FuncId::Or
+                    | FuncId::Xor
             );
-            if let Node::Union(parts) = n
+            if matches!(n, Node::Union(_))
                 && id != FuncId::Areas
                 && id != FuncId::Index
             {
+                let mut parts = Vec::new();
+                collect_union_areas(n, &mut parts);
+                let mut combined = Vec::new();
+                let mut union_err = None;
                 for part in parts {
                     match part {
                         Node::Range(a, b) if a.sheet2.is_none() && b.sheet2.is_none() => {
                             match self.range_values(a, b, si) {
-                                Ok(arg) => args.push(arg),
-                                Err(e) => args.push(Arg::Val(FValue::Error(e))),
+                                Ok(arg) => combined.extend_from_slice(arg.slice()),
+                                Err(e) => {
+                                    union_err = Some(e);
+                                    break;
+                                }
                             }
                         }
-                        Node::Ref(_) if preserve_cell_ref => {
+                        _ => {
                             let v = self.eval_node(part, si);
-                            if matches!(v, FValue::Array(_)) {
-                                args.push(Arg::Val(v));
-                            } else {
-                                args.push(Arg::Range {
-                                    values: std::sync::Arc::new(vec![v]),
-                                    rows: 1,
-                                    cols: 1,
-                                });
+                            match v {
+                                FValue::Array(a) => combined.extend_from_slice(&a.data),
+                                other => combined.push(other),
                             }
                         }
-                        _ => args.push(Arg::Val(self.eval_node(part, si))),
                     }
+                }
+                if let Some(e) = union_err {
+                    args.push(Arg::Val(FValue::Error(e)));
+                } else {
+                    let rows = combined.len();
+                    args.push(Arg::Range {
+                        values: std::sync::Arc::new(combined),
+                        rows,
+                        cols: usize::from(rows > 0),
+                    });
                 }
                 continue;
             }
@@ -7532,20 +10756,45 @@ impl<'a> Calc<'a> {
         vals: Vec<FValue>,
         si: usize,
     ) -> FValue {
+        self.apply_lambda_val_extra(lam, vals, &[], &[], si)
+    }
+
+    fn apply_lambda_val_extra(
+        &mut self,
+        lam: &crate::formula::value::LambdaVal,
+        vals: Vec<FValue>,
+        omitted_flags: &[bool],
+        ref_rects: &[Option<(usize, i64, i64, i64, i64)>],
+        si: usize,
+    ) -> FValue {
+        if vals.len() > lam.params.len() {
+            return FValue::Error(ErrKind::Value);
+        }
         let needed = lam.params.len().saturating_add(2);
         if self.lambda_slots.saturating_add(needed) > MAX_LAMBDA_SLOTS {
             return FValue::Error(ErrKind::Num);
         }
         let mut frame = value::EnvFrame::with_capacity(lam.params.len());
+        let mut extra = EnvExtra::default();
+        let passed = vals.len();
         let mut vals_it = vals.into_iter();
-        for p in lam.params.iter() {
+        for (i, p) in lam.params.iter().enumerate() {
+            let is_omitted = i >= passed || omitted_flags.get(i).copied().unwrap_or(false);
             let v = vals_it.next().unwrap_or(FValue::Empty);
             frame.insert_arc(p.clone(), v);
+            if is_omitted {
+                extra.omitted.push(p.to_ascii_uppercase());
+            } else if let Some(Some(rect)) = ref_rects.get(i) {
+                extra.set_ref(p, Some(*rect));
+            }
         }
         let mut next_env = Vec::with_capacity(lam.env.len() + 1);
         next_env.extend(lam.env.iter().cloned());
         next_env.push(std::sync::Arc::new(frame));
+        let mut next_extra = vec![EnvExtra::default(); lam.env.len()];
+        next_extra.push(extra);
         let saved_env = std::mem::replace(&mut self.env_stack, next_env);
+        let saved_extra = std::mem::replace(&mut self.env_extra, next_extra);
         let prev_off = self.ref_offset;
         self.ref_offset = (0, 0);
         self.lambda_slots += needed;
@@ -7555,36 +10804,67 @@ impl<'a> Calc<'a> {
         self.lambda_slots -= needed;
         self.ref_offset = prev_off;
         self.env_stack = saved_env;
+        self.env_extra = saved_extra;
         out
     }
 
-    /// 应用 LAMBDA：把实参绑定到形参后求值函数体
+    /// 应用 LAMBDA：把实参绑定到形参后求值函数体（也支持 eta-reduced 内置函数名，如 `BYROW(A1:B2, SUM)`）
     fn apply_lambda(&mut self, lam: &Node, vals: Vec<FValue>, si: usize) -> FValue {
         if let Node::Func(n, parts) = lam {
             if n.id() == FuncId::Lambda && !parts.is_empty() {
                 let params = &parts[..parts.len() - 1];
+                if vals.len() > params.len()
+                    || params.iter().any(|p| !matches!(p, Node::Name(_)))
+                {
+                    return FValue::Error(ErrKind::Value);
+                }
                 let needed = params.len().saturating_add(2);
                 if self.lambda_slots.saturating_add(needed) > MAX_LAMBDA_SLOTS {
                     return FValue::Error(ErrKind::Num);
                 }
                 let body = &parts[parts.len() - 1];
                 let mut frame = value::EnvFrame::with_capacity(params.len());
+                let mut extra = EnvExtra::default();
+                let passed = vals.len();
                 let mut vals_it = vals.into_iter();
-                for p in params {
+                for (i, p) in params.iter().enumerate() {
                     let v = vals_it.next().unwrap_or(FValue::Empty);
                     if let Node::Name(pn) = p {
                         frame.insert(pn.as_str(), v);
+                        if i >= passed {
+                            extra.omitted.push(pn.to_ascii_uppercase());
+                        }
                     }
                 }
                 self.env_stack.push(std::sync::Arc::new(frame));
+                self.env_extra.push(extra);
                 self.lambda_slots += needed;
                 let out = stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || {
                     self.eval_node(body, si)
                 });
                 self.lambda_slots -= needed;
                 self.env_stack.pop();
+                self.env_extra.pop();
                 return out;
             }
+        }
+        // Eta-reduced 内置函数支持（如 `BYROW(A1:B2, SUM)`、`SCAN(0, A1:A3, SUM)`，`DA-28`）
+        if let Node::Name(fn_raw) = lam {
+            let fname = FuncName::from_raw(fn_raw);
+            let args: Vec<Arg> = vals
+                .into_iter()
+                .map(|v| match v {
+                    FValue::Array(a) => Arg::Range {
+                        rows: a.rows,
+                        cols: a.cols,
+                        values: a.data.clone(),
+                    },
+                    other => Arg::Val(other),
+                })
+                .collect();
+            return functions::call_by_id_in(self.ctx, fname.id(), fname.as_str(), &args, &mut || {
+                self.call_named_lambda(fname.as_str(), si, false, &args)
+            });
         }
         FValue::Error(ErrKind::Value)
     }
@@ -7615,8 +10895,25 @@ impl<'a> Calc<'a> {
     }
 
     fn eval_binary(&mut self, op: BinOp, l: &Node, r: &Node, si: usize) -> FValue {
+        let prev_floor = self.crop_floor;
+        if matches!(
+            l,
+            Node::Range(..) | Node::Binary(..) | Node::Unary(..) | Node::Percent(..) | Node::Func(..)
+        ) && matches!(
+            r,
+            Node::Range(..) | Node::Binary(..) | Node::Unary(..) | Node::Percent(..) | Node::Func(..)
+        ) {
+            let pair = [l.clone(), r.clone()];
+            if let Some((fr, fc)) = self.collect_full_axis_bounds(&pair, si) {
+                self.crop_floor = Some(match prev_floor {
+                    Some((pr, pc)) => (pr.max(fr), pc.max(fc)),
+                    None => (fr, fc),
+                });
+            }
+        }
         let left = self.operand_block(l, si);
         let right = self.operand_block(r, si);
+        self.crop_floor = prev_floor;
         let (lr, lc) = functions::range_dims(&left);
         let (rr, rc) = functions::range_dims(&right);
         let (lv, rv) = (left.slice(), right.slice());
@@ -7629,24 +10926,8 @@ impl<'a> Calc<'a> {
         if lr == 1 && lc == 1 && rr == 1 && rc == 1 {
             return bin_scalar(op, &lv[0], &rv[0]);
         }
-        // Excel 的广播按两个维度分别判：相等就逐格算，一边是 1 就复制，其余为 #VALUE!。
-        // 不能只比元素总数——2×2 与 1×4 元素个数一样，但 Excel 报 #VALUE!。
-        let rows = if lr == rr {
-            lr
-        } else if lr == 1 {
-            rr
-        } else if rr == 1 {
-            lr
-        } else {
-            return FValue::Error(ErrKind::Value);
-        };
-        let cols = if lc == rc {
-            lc
-        } else if lc == 1 {
-            rc
-        } else if rc == 1 {
-            lc
-        } else {
+        // Excel 动态数组广播：输出为 `(max(lr, rr), max(lc, rc))`，长度 1 的轴重复，其余越界槽位填 `#N/A`（`DA-4`）
+        let Some((rows, cols)) = broadcast_dims((lr, lc), (rr, rc)) else {
             return FValue::Error(ErrKind::Value);
         };
         let total = match checked_array_len(rows, cols, MAX_ARRAY_CELLS) {
@@ -7656,15 +10937,231 @@ impl<'a> Calc<'a> {
         let mut out = Vec::with_capacity(total);
         for i in 0..rows {
             for j in 0..cols {
-                let li = (if lr == 1 { 0 } else { i }) * lc + (if lc == 1 { 0 } else { j });
-                let ri = (if rr == 1 { 0 } else { i }) * rc + (if rc == 1 { 0 } else { j });
-                out.push(bin_scalar(op, &lv[li], &rv[ri]));
+                let le = broadcast_get(lv, lr, lc, i, j);
+                let re = broadcast_get(rv, rr, rc, i, j);
+                out.push(bin_scalar(op, &le, &re));
             }
         }
         FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, out)))
     }
 
-    /// 把任意产生引用的表达式节点解析成 `(sheet_idx, r1, c1, r2, c2)`（支持 `Ref`/`Range`/`Spill`/`Name`/`DynRange`/`Intersect`/`INDEX`/`OFFSET`/`INDIRECT`/`CHOOSE`）
+    fn validate_ext_or_3d_ref(&self, re: &RefExpr) -> Result<(), ErrKind> {
+        if self.r_row(re) < 0 || self.r_col(re) < 0 {
+            return Err(ErrKind::Ref);
+        }
+        if let Some(book) = re.book.as_deref() {
+            let li = crate::xlinks::resolve_book(self.wb, book).ok_or(ErrKind::Ref)?;
+            if re.sheet2.is_some() {
+                self.link_three_d_slots(&self.wb.links[li], re)?;
+            } else if crate::xlinks::sheet_slot(&self.wb.links[li], re.sheet.as_deref()).is_none() {
+                return Err(ErrKind::Ref);
+            }
+            return Ok(());
+        }
+        if re.sheet2.is_some() {
+            self.three_d_indices(re)?;
+        }
+        Ok(())
+    }
+
+    fn node_is_valid_ref(&mut self, node: &Node, si: usize) -> bool {
+        match node {
+            Node::Union(items) => {
+                !items.is_empty() && items.iter().all(|item| self.node_is_valid_ref(item, si))
+            }
+            Node::Ref(re) if re.book.is_some() || re.sheet2.is_some() => {
+                self.validate_ext_or_3d_ref(re).is_ok()
+            }
+            Node::Range(a, b)
+                if a.book.is_some()
+                    || b.book.is_some()
+                    || a.sheet2.is_some()
+                    || b.sheet2.is_some() =>
+            {
+                let rep = if a.book.is_some() || a.sheet2.is_some() { a } else { b };
+                self.r_row(a) >= 0
+                    && self.r_col(a) >= 0
+                    && self.r_row(b) >= 0
+                    && self.r_col(b) >= 0
+                    && self.validate_ext_or_3d_ref(rep).is_ok()
+            }
+            Node::Name(n) if !self.env_stack.iter().rev().any(|e| e.contains_key(n)) => {
+                if let Some(idx) = self.defined_name_index(n, si, false) {
+                    let key = (idx, (self.cur_sheet, self.cur.0, self.cur.1), si);
+                    if self.active_names.len() >= 32 || !self.active_names.insert(key) {
+                        return false;
+                    }
+                    let src = self.wb.names[idx].2.trim_start_matches('=').to_string();
+                    let ok = compile_at(&src, self.cur.0, self.cur.1).is_ok_and(|parsed| {
+                        let prev_off = self.ref_offset;
+                        let saved_env = std::mem::take(&mut self.env_stack);
+                        let saved_extra = std::mem::take(&mut self.env_extra);
+                        self.ref_offset = (0, 0);
+                        let r = self.node_is_valid_ref(&parsed, si);
+                        self.ref_offset = prev_off;
+                        self.env_stack = saved_env;
+                        self.env_extra = saved_extra;
+                        r
+                    });
+                    self.active_names.remove(&key);
+                    ok
+                } else {
+                    self.has_tables && crate::table::find_table_data_range(self.wb, n).is_some()
+                }
+            }
+            Node::ScopedName {
+                book: None,
+                sheet: Some(sh),
+                name,
+            } => {
+                let Ok(target) = self.sheet_index(Some(sh), si) else {
+                    return false;
+                };
+                let Some(idx) = self.defined_name_index(name, target, true) else {
+                    return false;
+                };
+                let key = (idx, (self.cur_sheet, self.cur.0, self.cur.1), target);
+                if self.active_names.len() >= 32 || !self.active_names.insert(key) {
+                    return false;
+                }
+                let src = self.wb.names[idx].2.trim_start_matches('=').to_string();
+                let ok = compile_at(&src, self.cur.0, self.cur.1).is_ok_and(|parsed| {
+                    let prev_off = self.ref_offset;
+                    let saved_env = std::mem::take(&mut self.env_stack);
+                    let saved_extra = std::mem::take(&mut self.env_extra);
+                    self.ref_offset = (0, 0);
+                    let r = self.node_is_valid_ref(&parsed, target);
+                    self.ref_offset = prev_off;
+                    self.env_stack = saved_env;
+                    self.env_extra = saved_extra;
+                    r
+                });
+                self.active_names.remove(&key);
+                ok
+            }
+            _ => self.resolve_node_rect(node, si).is_ok(),
+        }
+    }
+
+    fn count_areas(&mut self, node: &Node, si: usize) -> Result<usize, ErrKind> {
+        match node {
+            Node::Union(items) => {
+                if items.is_empty() {
+                    return Err(ErrKind::Value);
+                }
+                let mut total = 0usize;
+                for item in items {
+                    total += self.count_areas(item, si)?;
+                }
+                Ok(total)
+            }
+            Node::Err(e) => Err(*e),
+            Node::Number(_)
+            | Node::Text(_)
+            | Node::Bool(_)
+            | Node::Array(..)
+            | Node::Unary(..)
+            | Node::Percent(_)
+            | Node::Binary(..)
+            | Node::Empty => Err(ErrKind::Value),
+            Node::Ref(re) if re.book.is_some() || re.sheet2.is_some() => {
+                self.validate_ext_or_3d_ref(re)?;
+                Ok(1)
+            }
+            Node::Range(a, b)
+                if a.book.is_some()
+                    || b.book.is_some()
+                    || a.sheet2.is_some()
+                    || b.sheet2.is_some() =>
+            {
+                if self.r_row(a) < 0 || self.r_col(a) < 0 || self.r_row(b) < 0 || self.r_col(b) < 0
+                {
+                    return Err(ErrKind::Ref);
+                }
+                let rep = if a.book.is_some() || a.sheet2.is_some() { a } else { b };
+                self.validate_ext_or_3d_ref(rep)?;
+                Ok(1)
+            }
+            Node::Name(n) if !self.env_stack.iter().rev().any(|e| e.contains_key(n)) => {
+                if let Some(idx) = self.defined_name_index(n, si, false) {
+                    let key = (idx, (self.cur_sheet, self.cur.0, self.cur.1), si);
+                    if self.active_names.len() >= 32 || !self.active_names.insert(key) {
+                        return Err(ErrKind::Name);
+                    }
+                    let src = self.wb.names[idx].2.trim_start_matches('=').to_string();
+                    let res = compile_at(&src, self.cur.0, self.cur.1).and_then(|parsed| {
+                        let prev_off = self.ref_offset;
+                        let saved_env = std::mem::take(&mut self.env_stack);
+                        let saved_extra = std::mem::take(&mut self.env_extra);
+                        self.ref_offset = (0, 0);
+                        let r = self.count_areas(&parsed, si);
+                        self.ref_offset = prev_off;
+                        self.env_stack = saved_env;
+                        self.env_extra = saved_extra;
+                        r
+                    });
+                    self.active_names.remove(&key);
+                    res
+                } else if self.has_tables
+                    && crate::table::find_table_data_range(self.wb, n).is_some()
+                {
+                    Ok(1)
+                } else {
+                    Err(ErrKind::Name)
+                }
+            }
+            Node::ScopedName {
+                book: None,
+                sheet: Some(sh),
+                name,
+            } => {
+                let target = self.sheet_index(Some(sh), si)?;
+                let Some(idx) = self.defined_name_index(name, target, true) else {
+                    return Err(ErrKind::Name);
+                };
+                let key = (idx, (self.cur_sheet, self.cur.0, self.cur.1), target);
+                if self.active_names.len() >= 32 || !self.active_names.insert(key) {
+                    return Err(ErrKind::Name);
+                }
+                let src = self.wb.names[idx].2.trim_start_matches('=').to_string();
+                let res = compile_at(&src, self.cur.0, self.cur.1).and_then(|parsed| {
+                    let prev_off = self.ref_offset;
+                    let saved_env = std::mem::take(&mut self.env_stack);
+                    let saved_extra = std::mem::take(&mut self.env_extra);
+                    self.ref_offset = (0, 0);
+                    let r = self.count_areas(&parsed, target);
+                    self.ref_offset = prev_off;
+                    self.env_stack = saved_env;
+                    self.env_extra = saved_extra;
+                    r
+                });
+                self.active_names.remove(&key);
+                res
+            }
+            _ => match self.resolve_node_rect(node, si) {
+                Ok(_) => Ok(1),
+                Err(ErrKind::Ref)
+                    if matches!(node, Node::Func(f, _) if !matches!(
+                        f.id(),
+                        FuncId::Indirect
+                            | FuncId::Offset
+                            | FuncId::Index
+                            | FuncId::Choose
+                            | FuncId::XLookup
+                            | FuncId::If
+                            | FuncId::Ifs
+                            | FuncId::Switch
+                            | FuncId::Let
+                    )) || matches!(node, Node::Name(n) if self.env_stack.iter().rev().any(|m| m.contains_key(n))) =>
+                {
+                    Err(ErrKind::Value)
+                }
+                Err(e) => Err(e),
+            },
+        }
+    }
+
+    /// 把任意产生引用的表达式节点解析成 `(sheet_idx, r1, c1, r2, c2)`（支持 `Ref`/`Range`/`Spill`/`Name`/`DynRange`/`Intersect`/`INDEX`/`OFFSET`/`INDIRECT`/`CHOOSE`/`IF`/`IFS`/`SWITCH`/`LET`/`XLOOKUP`）
     fn resolve_node_rect(
         &mut self,
         node: &Node,
@@ -7699,33 +11196,77 @@ impl<'a> Calc<'a> {
                     return Err(ErrKind::Ref);
                 }
                 let anchor = crate::CellRef::new(r as u32, c as u32);
-                if let Some(&(rows, cols)) = self.wb.sheets[idx].spill_shapes.get(&anchor)
-                    && rows > 0
-                    && cols > 0
-                {
-                    Ok((idx, r, c, r + rows as i64 - 1, c + cols as i64 - 1))
-                } else {
-                    Ok((idx, r, c, r, c))
+                let key = (idx, r as u32, c as u32);
+                if self.outside_scope(key) {
+                    if let Some(&(rows, cols)) = self.wb.sheets[idx].spill_shapes.get(&anchor) {
+                        if rows > 0 && cols > 0 {
+                            return Ok((idx, r, c, r + rows as i64 - 1, c + cols as i64 - 1));
+                        }
+                        return Err(ErrKind::Spill);
+                    }
+                    if let Some((r1, c1, r2, c2)) = self.array_anchor_rect(idx, anchor) {
+                        return Ok((idx, r1 as i64, c1 as i64, r2 as i64, c2 as i64));
+                    }
+                    if is_cached_spill_error(&self.wb.sheets[idx].value(r as u32, c as u32)) {
+                        return Err(ErrKind::Spill);
+                    }
+                    if self.is_dynamic_spill_formula(idx, r as u32, c as u32) {
+                        return Ok((idx, r, c, r, c));
+                    }
+                    return Err(ErrKind::Ref);
+                }
+                match self.cell_value(idx, r as u32, c as u32) {
+                    FValue::Array(a) if a.rows > 0 && a.cols > 0 => {
+                        if let Some((r1, c1, r2, c2)) = self.array_anchor_rect(idx, anchor) {
+                            Ok((idx, r1 as i64, c1 as i64, r2 as i64, c2 as i64))
+                        } else if array_blocked(self.wb, idx, r as u32, c as u32, &a, true) {
+                            Err(ErrKind::Spill)
+                        } else {
+                            Ok((idx, r, c, r + a.rows as i64 - 1, c + a.cols as i64 - 1))
+                        }
+                    }
+                    FValue::Error(e) => Err(e),
+                    _ if self.is_dynamic_spill_formula(idx, r as u32, c as u32) => {
+                        Ok((idx, r, c, r, c))
+                    }
+                    _ => Err(ErrKind::Ref),
                 }
             }
-            Node::Name(n) if !self.env_stack.iter().rev().any(|e| e.contains_key(n)) => {
-                let Some(idx) = self.defined_name_index(n, si, false) else {
-                    return Err(ErrKind::Name);
-                };
-                let key = (idx, (self.cur_sheet, self.cur.0, self.cur.1), si);
-                if self.active_names.len() >= 32 || !self.active_names.insert(key) {
-                    return Err(ErrKind::Name);
+            Node::Name(n) => {
+                if let Some(fi) = self.env_stack.iter().rposition(|e| e.contains_key(n)) {
+                    return self
+                        .env_extra
+                        .get(fi)
+                        .and_then(|ex| ex.get_ref(n))
+                        .ok_or(ErrKind::Ref);
                 }
-                let src = self.wb.names[idx].2.trim_start_matches('=').to_string();
-                let res = compile_at(&src, self.cur.0, self.cur.1).and_then(|parsed| {
-                    let prev_off = self.ref_offset;
-                    self.ref_offset = (0, 0);
-                    let r = self.resolve_node_rect(&parsed, si);
-                    self.ref_offset = prev_off;
-                    r
-                });
-                self.active_names.remove(&key);
-                res
+                if let Some(idx) = self.defined_name_index(n, si, false) {
+                    let key = (idx, (self.cur_sheet, self.cur.0, self.cur.1), si);
+                    if self.active_names.len() >= 32 || !self.active_names.insert(key) {
+                        return Err(ErrKind::Name);
+                    }
+                    let src = self.wb.names[idx].2.trim_start_matches('=').to_string();
+                    let res = compile_at(&src, self.cur.0, self.cur.1).and_then(|parsed| {
+                        let prev_off = self.ref_offset;
+                        let saved_env = std::mem::take(&mut self.env_stack);
+                        let saved_extra = std::mem::take(&mut self.env_extra);
+                        self.ref_offset = (0, 0);
+                        let r = self.resolve_node_rect(&parsed, si);
+                        self.ref_offset = prev_off;
+                        self.env_stack = saved_env;
+                        self.env_extra = saved_extra;
+                        r
+                    });
+                    self.active_names.remove(&key);
+                    return res;
+                }
+                if self.has_tables
+                    && let Some((ti, (r1, c1, r2, c2))) =
+                        crate::table::find_table_data_range(self.wb, n)
+                {
+                    return Ok((ti, r1 as i64, c1 as i64, r2 as i64, c2 as i64));
+                }
+                Err(ErrKind::Name)
             }
             Node::ScopedName {
                 book: None,
@@ -7743,9 +11284,13 @@ impl<'a> Calc<'a> {
                 let src = self.wb.names[idx].2.trim_start_matches('=').to_string();
                 let res = compile_at(&src, self.cur.0, self.cur.1).and_then(|parsed| {
                     let prev_off = self.ref_offset;
+                    let saved_env = std::mem::take(&mut self.env_stack);
+                    let saved_extra = std::mem::take(&mut self.env_extra);
                     self.ref_offset = (0, 0);
                     let r = self.resolve_node_rect(&parsed, target);
                     self.ref_offset = prev_off;
+                    self.env_stack = saved_env;
+                    self.env_extra = saved_extra;
                     r
                 });
                 self.active_names.remove(&key);
@@ -7775,32 +11320,58 @@ impl<'a> Calc<'a> {
                 Ok((s1, r1, c1, r2, c2))
             }
             Node::Func(fname, fargs) => match fname.id() {
-                FuncId::Index if fargs.len() >= 2 => {
-                    let base_node = if fargs.len() >= 4
-                        && let Node::Union(areas) = &fargs[0]
-                    {
-                        let k = self.eval_node(&fargs[3], si).to_number()?.trunc() as usize;
-                        areas.get(k.checked_sub(1).ok_or(ErrKind::Ref)?).ok_or(ErrKind::Ref)?
-                    } else {
-                        &fargs[0]
-                    };
-                    let (idx, br1, bc1, br2, bc2) = self.resolve_node_rect(base_node, si)?;
-                    let nrows = br2 - br1 + 1;
-                    let ncols = bc2 - bc1 + 1;
-                    let row_i = self.eval_node(&fargs[1], si).to_number()?.trunc() as i64;
-                    if row_i < 0 {
-                        return Err(ErrKind::Value);
+                FuncId::Index if (2..=4).contains(&fargs.len()) => {
+                    let mut areas = Vec::new();
+                    collect_union_areas(&fargs[0], &mut areas);
+                    if areas.is_empty() {
+                        return Err(ErrKind::Ref);
                     }
-                    let has_col = fargs.len() >= 3 && !matches!(fargs[2], Node::Empty);
-                    let col_i = if has_col {
-                        let v = self.eval_node(&fargs[2], si).to_number()?.trunc() as i64;
-                        if v < 0 {
+                    let area_idx = if fargs.len() >= 4 {
+                        if matches!(fargs[3], Node::Empty) {
                             return Err(ErrKind::Value);
                         }
-                        v
+                        let n = self.eval_node(&fargs[3], si).scalar().to_number()?;
+                        if !n.is_finite() || n.trunc() < 1.0 {
+                            return Err(ErrKind::Value);
+                        }
+                        let k = n.trunc() as usize;
+                        if k > areas.len() {
+                            return Err(ErrKind::Ref);
+                        }
+                        k - 1
                     } else {
                         0
                     };
+                    let base_node = areas[area_idx];
+                    let (idx, br1, bc1, br2, bc2) = self.resolve_node_rect(base_node, si)?;
+                    let nrows = br2 - br1 + 1;
+                    let ncols = bc2 - bc1 + 1;
+                    let row_v = self.eval_node(&fargs[1], si);
+                    if matches!(&row_v, FValue::Array(a) if a.rows > 1 || a.cols > 1) {
+                        return Err(ErrKind::Ref);
+                    }
+                    let row_f = row_v.scalar().to_number()?;
+                    if !row_f.is_finite() || row_f < 0.0 {
+                        return Err(ErrKind::Value);
+                    }
+                    let row_i = row_f.trunc() as i64;
+                    let has_col = fargs.len() >= 3;
+                    let col_i = if has_col {
+                        let col_v = self.eval_node(&fargs[2], si);
+                        if matches!(&col_v, FValue::Array(a) if a.rows > 1 || a.cols > 1) {
+                            return Err(ErrKind::Ref);
+                        }
+                        let col_f = col_v.scalar().to_number()?;
+                        if !col_f.is_finite() || col_f < 0.0 {
+                            return Err(ErrKind::Value);
+                        }
+                        col_f.trunc() as i64
+                    } else {
+                        0
+                    };
+                    if !has_col && nrows > 1 && ncols > 1 {
+                        return Err(ErrKind::Ref);
+                    }
                     if !has_col && nrows == 1 && ncols > 1 {
                         if row_i == 0 {
                             return Ok((idx, br1, bc1, br2, bc2));
@@ -7885,17 +11456,117 @@ impl<'a> Calc<'a> {
                     self.resolve_indirect_rect(&txt, a1_style, si)
                 }
                 FuncId::Choose if fargs.len() >= 2 => {
-                    let k = self.eval_node(&fargs[0], si).to_number()?.trunc() as usize;
-                    let chosen = fargs.get(k).ok_or(ErrKind::Value)?;
-                    self.resolve_node_rect(chosen, si)
+                    let k_v = self.eval_node(&fargs[0], si);
+                    if matches!(&k_v, FValue::Array(a) if a.rows > 1 || a.cols > 1) {
+                        return Err(ErrKind::Ref);
+                    }
+                    let k_f = k_v.scalar().to_number()?;
+                    if !k_f.is_finite() {
+                        return Err(ErrKind::Value);
+                    }
+                    let k_t = k_f.trunc();
+                    if k_t < 1.0 || k_t > (fargs.len() - 1) as f64 {
+                        return Err(ErrKind::Value);
+                    }
+                    self.resolve_node_rect(&fargs[k_t as usize], si)
                 }
+                FuncId::If if fargs.len() >= 2 => {
+                    let cond = self.eval_node(&fargs[0], si);
+                    if matches!(&cond, FValue::Array(a) if a.rows > 1 || a.cols > 1) {
+                        return Err(ErrKind::Ref);
+                    }
+                    if cond.scalar().to_bool()? {
+                        self.resolve_node_rect(&fargs[1], si)
+                    } else if let Some(fb) = fargs.get(2) {
+                        self.resolve_node_rect(fb, si)
+                    } else {
+                        Err(ErrKind::Ref)
+                    }
+                }
+                FuncId::Ifs if fargs.len() >= 2 && fargs.len().is_multiple_of(2) => {
+                    let mut i = 0;
+                    while i + 1 < fargs.len() {
+                        let cond = self.eval_node(&fargs[i], si);
+                        if matches!(&cond, FValue::Array(a) if a.rows > 1 || a.cols > 1) {
+                            return Err(ErrKind::Ref);
+                        }
+                        if cond.scalar().to_bool()? {
+                            return self.resolve_node_rect(&fargs[i + 1], si);
+                        }
+                        i += 2;
+                    }
+                    Err(ErrKind::Na)
+                }
+                FuncId::Switch if fargs.len() >= 3 => {
+                    let expr = self.eval_node(&fargs[0], si);
+                    if matches!(&expr, FValue::Array(a) if a.rows > 1 || a.cols > 1) {
+                        return Err(ErrKind::Ref);
+                    }
+                    let target = expr.scalar();
+                    if let FValue::Error(e) = target {
+                        return Err(e);
+                    }
+                    let mut i = 1;
+                    while i + 1 < fargs.len() {
+                        let cv = self.eval_node(&fargs[i], si);
+                        if matches!(&cv, FValue::Array(a) if a.rows > 1 || a.cols > 1) {
+                            return Err(ErrKind::Ref);
+                        }
+                        if let Ok(std::cmp::Ordering::Equal) = target.compare(&cv.scalar()) {
+                            return self.resolve_node_rect(&fargs[i + 1], si);
+                        }
+                        i += 2;
+                    }
+                    if fargs.len().is_multiple_of(2) {
+                        self.resolve_node_rect(fargs.last().unwrap(), si)
+                    } else {
+                        Err(ErrKind::Na)
+                    }
+                }
+                FuncId::Let if fargs.len() >= 3 && fargs.len() % 2 == 1 => {
+                    self.env_stack.push(std::sync::Arc::new(value::EnvFrame::new_small()));
+                    self.env_extra.push(EnvExtra::default());
+                    let mut i = 0;
+                    let mut ok = true;
+                    while i + 2 < fargs.len() {
+                        if let Node::Name(nm) = &fargs[i] {
+                            let rect = self.resolve_node_rect(&fargs[i + 1], si).ok();
+                            let v = match &fargs[i + 1] {
+                                Node::Range(a, b) => match self.range_values(a, b, si) {
+                                    Ok(Arg::Range { values, rows, cols }) => FValue::Array(
+                                        std::sync::Arc::new(value::Array::from_shared(rows, cols, values)),
+                                    ),
+                                    Ok(Arg::Val(v)) => v,
+                                    Err(e) => FValue::Error(e),
+                                },
+                                other => self.eval_node(other, si),
+                            };
+                            std::sync::Arc::make_mut(self.env_stack.last_mut().unwrap())
+                                .insert(nm.as_str(), v);
+                            self.env_extra.last_mut().unwrap().set_ref(nm.as_str(), rect);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                        i += 2;
+                    }
+                    let out = if ok {
+                        self.resolve_node_rect(fargs.last().unwrap(), si)
+                    } else {
+                        Err(ErrKind::Value)
+                    };
+                    self.env_stack.pop();
+                    self.env_extra.pop();
+                    out
+                }
+                FuncId::XLookup => self.resolve_xlookup_rect(fargs, si),
                 _ => Err(ErrKind::Ref),
             },
             _ => Err(ErrKind::Ref),
         }
     }
 
-    /// 解析 `INDIRECT(ref_text, [a1])`：支持 A1、R1C1、整列/整行、命名区域与结构化表格引用
+    /// 解析 `INDIRECT(ref_text, [a1])`：支持 A1、R1C1、溢出引用 (`A1#`)、含 `!`/`'` 的引号表名、整列/整行、命名区域与结构化表格引用
     fn resolve_indirect_rect(
         &mut self,
         txt: &str,
@@ -7916,30 +11587,74 @@ impl<'a> Calc<'a> {
         {
             return self.resolve_indirect_rect(&expanded, true, si);
         }
-        // 2. 尝试工作簿/工作表命名区域（仅当不含 `!` 与 `:` 或为 `Sheet!Name`）
-        if a1_style && !trimmed.contains(':') {
-            if let Some((sh, nm)) = trimmed.split_once('!') {
-                let sh_clean = sh.trim().trim_matches('\'').replace("''", "'");
-                if parse_a1(nm.trim()).is_none()
+        let cur_r = self.cur.0 as i64;
+        let cur_c = self.cur.1 as i64;
+        // 2. 尝试工作簿/工作表命名区域与裸表名（同时支持 A1 与 R1C1 模式，`LR-18`）
+        if !trimmed.contains(':') {
+            if let Some((sh_clean, nm_raw)) = split_indirect_sheet_bang(trimmed) {
+                let nm = nm_raw.trim();
+                let looks_cell = if a1_style {
+                    parse_a1(nm).is_some() || nm.ends_with('#')
+                } else {
+                    parse_r1c1_atom(nm, cur_r, cur_c).is_ok()
+                };
+                if !looks_cell
                     && let Ok(target) = self.sheet_index(Some(&sh_clean), si)
-                    && self.defined_name_index(nm.trim(), target, true).is_some()
+                    && self.defined_name_index(nm, target, true).is_some()
                 {
-                    let node = Node::ScopedName { book: None, sheet: Some(sh_clean), name: nm.trim().into() };
+                    let node = Node::ScopedName {
+                        book: None,
+                        sheet: Some(sh_clean),
+                        name: nm.into(),
+                    };
                     return self.resolve_node_rect(&node, si);
                 }
-            } else if parse_a1(trimmed).is_none() && self.defined_name_index(trimmed, si, false).is_some() {
-                return self.resolve_node_rect(&Node::Name(trimmed.into()), si);
+            } else {
+                let looks_cell = if a1_style {
+                    parse_a1(trimmed).is_some() || trimmed.ends_with('#')
+                } else {
+                    parse_r1c1_atom(trimmed, cur_r, cur_c).is_ok()
+                };
+                if !looks_cell {
+                    if self.defined_name_index(trimmed, si, false).is_some() {
+                        return self.resolve_node_rect(&Node::Name(trimmed.into()), si);
+                    }
+                    if self.has_tables
+                        && let Some((ti, (r1, c1, r2, c2))) =
+                            crate::table::find_table_data_range(self.wb, trimmed)
+                    {
+                        return Ok((ti, r1 as i64, c1 as i64, r2 as i64, c2 as i64));
+                    }
+                }
             }
         }
-        let (sheet, rest) = match trimmed.split_once('!') {
-            Some((sh, r)) => (Some(sh.trim().trim_matches('\'').replace("''", "'")), r.trim()),
+        let (sheet, rest) = match split_indirect_sheet_bang(trimmed) {
+            Some((sh, r)) => (Some(sh), r.trim()),
             None => (None, trimmed),
         };
         let idx = self.sheet_index(sheet.as_deref(), si)?;
         if !a1_style {
-            // R1C1 语法：`R2C3`、`R[1]C[-1]`、`RC`、`R1C1:R3C4`、`R2:R5`、`C1:C3`
-            let cur_r = self.cur.0 as i64;
-            let cur_c = self.cur.1 as i64;
+            // R1C1 语法：`R2C3`、`R[1]C[-1]`、`RC`、`R1C1:R3C4`、`R2:R5`、`C1:C3`、`R1C1#`
+            if let Some(base) = rest.strip_suffix('#') {
+                let (r1, c1, r2, c2) = parse_r1c1_atom(base.trim(), cur_r, cur_c)?;
+                if r1 != r2 || c1 != c2 {
+                    return Err(ErrKind::Ref);
+                }
+                let node = Node::Spill(RefExpr {
+                    book: None,
+                    sheet,
+                    sheet2: None,
+                    row: r1,
+                    col: c1,
+                    row_abs: true,
+                    col_abs: true,
+                });
+                let prev_off = self.ref_offset;
+                self.ref_offset = (0, 0);
+                let res = self.resolve_node_rect(&node, si);
+                self.ref_offset = prev_off;
+                return res;
+            }
             if let Some((a, b)) = rest.split_once(':') {
                 let (ra1, ca1, ra2, ca2) = parse_r1c1_atom(a.trim(), cur_r, cur_c)?;
                 let (rb1, cb1, rb2, cb2) = parse_r1c1_atom(b.trim(), cur_r, cur_c)?;
@@ -7954,7 +11669,27 @@ impl<'a> Calc<'a> {
             let (r1, c1, r2, c2) = parse_r1c1_atom(rest, cur_r, cur_c)?;
             return Ok((idx, r1, c1, r2, c2));
         }
-        // A1 语法：支持单格、区域、整列 (`A:C`)、整行 (`1:5`)
+        // A1 语法：支持单格、溢出引用 (`A1#`)、区域、整列 (`A:C`)、整行 (`1:5`)
+        if let Some(base) = rest.strip_suffix('#') {
+            let re = parse_a1(base.trim()).ok_or(ErrKind::Ref)?;
+            if re.row < 0 || re.col < 0 {
+                return Err(ErrKind::Ref);
+            }
+            let node = Node::Spill(RefExpr {
+                book: None,
+                sheet,
+                sheet2: None,
+                row: re.row,
+                col: re.col,
+                row_abs: true,
+                col_abs: true,
+            });
+            let prev_off = self.ref_offset;
+            self.ref_offset = (0, 0);
+            let res = self.resolve_node_rect(&node, si);
+            self.ref_offset = prev_off;
+            return res;
+        }
         if let Some((a, b)) = rest.split_once(':') {
             let a = a.trim();
             let b = b.trim();
@@ -8036,25 +11771,33 @@ impl<'a> Calc<'a> {
         if !has_formula_col {
             return None;
         }
-        // 解析字段参数
-        let field_v = self.eval_node(&nodes[1], si).scalar();
-        let field_idx = match field_v {
-            FValue::Number(n) => {
-                let k = n.trunc() as isize;
-                if k < 1 || k as usize > dcols {
-                    return Some(FValue::Error(ErrKind::Value));
-                }
-                (k - 1) as usize
+        // 解析字段参数（`DCOUNT`/`DCOUNTA` 允许省略 field，`CA-18`）
+        let field_idx: Option<usize> = if matches!(nodes[1], Node::Empty) {
+            if matches!(name, "DCOUNT" | "DCOUNTA") {
+                None
+            } else {
+                return Some(FValue::Error(ErrKind::Value));
             }
-            FValue::Text(s) => match db_headers.iter().position(|h| h.eq_ignore_ascii_case(&s)) {
-                Some(i) => i,
-                None => return Some(FValue::Error(ErrKind::Value)),
-            },
-            FValue::Error(e) => return Some(FValue::Error(e)),
-            _ => return Some(FValue::Error(ErrKind::Value)),
+        } else {
+            let field_v = self.eval_node(&nodes[1], si).scalar();
+            match field_v {
+                FValue::Number(n) => {
+                    if !n.is_finite() || n.trunc() < 1.0 || n.trunc() as usize > dcols {
+                        return Some(FValue::Error(ErrKind::Value));
+                    }
+                    Some(n.trunc() as usize - 1)
+                }
+                FValue::Text(s) => match db_headers.iter().position(|h| h.eq_ignore_ascii_case(&s)) {
+                    Some(i) => Some(i),
+                    None => return Some(FValue::Error(ErrKind::Value)),
+                },
+                FValue::Error(e) => return Some(FValue::Error(e)),
+                _ => return Some(FValue::Error(ErrKind::Value)),
+            }
         };
 
         // 逐行过滤
+        let mut matched_rows = 0usize;
         let mut vals: Vec<FValue> = Vec::new();
         for r in 1..drows {
             let mut matched_any_row = false;
@@ -8072,7 +11815,7 @@ impl<'a> Calc<'a> {
                             let target = self
                                 .cell_value(db_si, (dr1 + r as i64) as u32, (dc1 + *dc as i64) as u32)
                                 .scalar();
-                            if !functions::match_criteria(&target, &cond.display()) {
+                            if !extra::match_db_criteria(&target, &cond) {
                                 all_ok = false;
                                 break;
                             }
@@ -8106,20 +11849,27 @@ impl<'a> Calc<'a> {
                 }
             }
             if matched_any_row {
-                vals.push(
-                    self.cell_value(db_si, (dr1 + r as i64) as u32, (dc1 + field_idx as i64) as u32)
-                        .scalar(),
-                );
+                matched_rows += 1;
+                if let Some(fi) = field_idx {
+                    vals.push(
+                        self.cell_value(db_si, (dr1 + r as i64) as u32, (dc1 + fi as i64) as u32)
+                            .scalar(),
+                    );
+                }
             }
         }
 
         let res = match name {
-            "DCOUNT" => Ok(FValue::number(
-                vals.iter().filter(|v| matches!(v, FValue::Number(_))).count() as f64,
-            )),
-            "DCOUNTA" => Ok(FValue::number(
-                vals.iter().filter(|v| !matches!(v, FValue::Empty)).count() as f64,
-            )),
+            "DCOUNT" => Ok(FValue::number(if field_idx.is_none() {
+                matched_rows as f64
+            } else {
+                vals.iter().filter(|v| matches!(v, FValue::Number(_))).count() as f64
+            })),
+            "DCOUNTA" => Ok(FValue::number(if field_idx.is_none() {
+                matched_rows as f64
+            } else {
+                vals.iter().filter(|v| !matches!(v, FValue::Empty)).count() as f64
+            })),
             "DGET" => {
                 if vals.is_empty() {
                     Err(ErrKind::Value)
@@ -8130,6 +11880,9 @@ impl<'a> Calc<'a> {
                 }
             }
             _ => {
+                if let Some(FValue::Error(e)) = vals.iter().find(|v| matches!(v, FValue::Error(_))) {
+                    return Some(FValue::Error(*e));
+                }
                 let nums: Vec<f64> = vals
                     .iter()
                     .filter_map(|v| match v {
@@ -8280,27 +12033,144 @@ impl conditional_index::CriteriaDataSource for Calc<'_> {
     }
 }
 
+/// Excel 动态数组广播维度：输出为 `(max(a.0, b.0), max(a.1, b.1))`；
+/// 维度为 1 的轴重复填充，维度 > 1 且越界的槽位由 `broadcast_get` 填 `#N/A`。
 #[inline]
 fn broadcast_dims(a: (usize, usize), b: (usize, usize)) -> Option<(usize, usize)> {
-    let rows = if a.0 == b.0 {
-        a.0
-    } else if a.0 == 1 {
-        b.0
-    } else if b.0 == 1 {
-        a.0
-    } else {
+    if a.0 == 0 || a.1 == 0 || b.0 == 0 || b.1 == 0 {
         return None;
-    };
-    let cols = if a.1 == b.1 {
-        a.1
-    } else if a.1 == 1 {
-        b.1
-    } else if b.1 == 1 {
-        a.1
+    }
+    Some((a.0.max(b.0), a.1.max(b.1)))
+}
+
+#[inline]
+fn broadcast_get<'a>(slice: &'a [FValue], rows: usize, cols: usize, r: usize, c: usize) -> FValue {
+    let rr = if rows == 1 {
+        0
+    } else if r < rows {
+        r
     } else {
-        return None;
+        return FValue::Error(ErrKind::Na);
     };
-    Some((rows, cols))
+    let cc = if cols == 1 {
+        0
+    } else if c < cols {
+        c
+    } else {
+        return FValue::Error(ErrKind::Na);
+    };
+    slice.get(rr * cols + cc).cloned().unwrap_or(FValue::Error(ErrKind::Na))
+}
+
+#[inline]
+fn is_3d_ref_node(node: &Node) -> bool {
+    match node {
+        Node::Ref(r) => r.sheet2.is_some(),
+        Node::Range(a, b) => a.sheet2.is_some() || b.sheet2.is_some(),
+        _ => false,
+    }
+}
+
+fn collect_union_areas<'a>(node: &'a Node, out: &mut Vec<&'a Node>) {
+    match node {
+        Node::Union(items) => {
+            for item in items {
+                collect_union_areas(item, out);
+            }
+        }
+        other => out.push(other),
+    }
+}
+
+fn format_sheet_name_for_ref(sheet: &str) -> String {
+    let is_r1c1 = {
+        let b = sheet.as_bytes();
+        if b.is_empty() {
+            false
+        } else if b[0].eq_ignore_ascii_case(&b'R') {
+            let mut i = 1;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == b.len() {
+                true
+            } else if b[i].eq_ignore_ascii_case(&b'C') {
+                i += 1;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+                i == b.len()
+            } else {
+                false
+            }
+        } else if b[0].eq_ignore_ascii_case(&b'C') {
+            let mut i = 1;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            i == b.len()
+        } else {
+            false
+        }
+    };
+    let plain = !sheet.is_empty()
+        && !sheet.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '.')
+        && sheet
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c > '\u{7f}')
+        && !sheet.eq_ignore_ascii_case("TRUE")
+        && !sheet.eq_ignore_ascii_case("FALSE")
+        && parse_a1(sheet).is_none()
+        && !is_r1c1;
+    if plain {
+        sheet.to_string()
+    } else {
+        format!("'{}'", sheet.replace('\'', "''"))
+    }
+}
+
+/// 拆分 `INDIRECT` 文本中的表名前缀（支持引号内含 `!` 和 `''` 转义，如 `'Q1!Sales'!A1` / `'Bob''s'!A1`）。
+fn split_indirect_sheet_bang(s: &str) -> Option<(String, &str)> {
+    let bytes = s.as_bytes();
+    if bytes.first() == Some(&b'\'') {
+        let mut i = 1usize;
+        let mut sheet = String::new();
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    sheet.push('\'');
+                    i += 2;
+                    continue;
+                }
+                if i + 1 < bytes.len() && bytes[i + 1] == b'!' {
+                    return Some((sheet, &s[i + 2..]));
+                }
+                return None;
+            }
+            let ch = s[i..].chars().next()?;
+            sheet.push(ch);
+            i += ch.len_utf8();
+        }
+        None
+    } else {
+        let (sh, rest) = s.split_once('!')?;
+        Some((sh.trim().to_string(), rest))
+    }
+}
+
+fn crit_cache_key(v: &FValue) -> String {
+    match v {
+        FValue::Empty => "\x00E".to_string(),
+        FValue::Number(n) => {
+            let x = if *n == 0.0 { 0.0 } else { *n };
+            format!("\x00N:{:016x}", x.to_bits())
+        }
+        FValue::Bool(true) => "\x00B:1".to_string(),
+        FValue::Bool(false) => "\x00B:0".to_string(),
+        FValue::Error(e) => format!("\x00X:{}", e.text()),
+        FValue::Text(s) => format!("\x00T:{s}"),
+        _ => "\x00O".to_string(),
+    }
 }
 
 #[inline]
@@ -8362,7 +12232,6 @@ const fn supports_scalar_array_lift(id: FuncId) -> bool {
             | FuncId::Code
             | FuncId::Value
             | FuncId::Text
-            | FuncId::T
             | FuncId::Date
             | FuncId::Time
             | FuncId::Year
@@ -8378,6 +12247,14 @@ const fn supports_scalar_array_lift(id: FuncId) -> bool {
             | FuncId::DateDif
             | FuncId::WeekNum
             | FuncId::YearFrac
+            | FuncId::Pmt
+            | FuncId::Fv
+            | FuncId::Pv
+            | FuncId::Nper
+            | FuncId::Ipmt
+            | FuncId::Ppmt
+            | FuncId::Sln
+            | FuncId::Syd
             | FuncId::Not
             | FuncId::IsBlank
             | FuncId::IsNumber
@@ -8389,7 +12266,6 @@ const fn supports_scalar_array_lift(id: FuncId) -> bool {
             | FuncId::IsError
             | FuncId::IsErr
             | FuncId::IsNa
-            | FuncId::N
             | FuncId::ErrorType
     )
 }
@@ -8412,6 +12288,7 @@ fn supports_extra_scalar_array_lift(name: &str) -> bool {
             | "CLEAN"
             | "ASC"
             | "DOLLAR"
+            | "RMB"
             | "FIXED"
             | "NUMBERVALUE"
             | "DAYS360"
@@ -8442,10 +12319,91 @@ fn supports_extra_scalar_array_lift(name: &str) -> bool {
             | "MIDB"
             | "FINDB"
             | "SEARCHB"
+            | "REPLACEB"
+            | "DBCS"
+            | "WIDECHAR"
+            | "JIS"
+            | "BAHTTEXT"
             | "DATESTRING"
             | "NUMBERSTRING"
+            | "HYPERLINK"
             | "ACCRINT"
             | "ACCRINTM"
+            | "RATE"
+            | "CUMIPMT"
+            | "CUMPRINC"
+            | "DB"
+            | "DDB"
+            | "VDB"
+            | "EFFECT"
+            | "NOMINAL"
+            | "PRICE"
+            | "YIELD"
+            | "DURATION"
+            | "MDURATION"
+            | "CEILING.PRECISE"
+            | "ISO.CEILING"
+            | "FLOOR.PRECISE"
+            | "FACTDOUBLE"
+            | "COMBINA"
+            | "PERMUT"
+            | "PERMUTATIONA"
+            | "BITAND"
+            | "BITOR"
+            | "BITXOR"
+            | "BITLSHIFT"
+            | "BITRSHIFT"
+            | "NORM.DIST"
+            | "NORMDIST"
+            | "NORM.S.DIST"
+            | "NORMSDIST"
+            | "NORM.INV"
+            | "NORMINV"
+            | "NORM.S.INV"
+            | "NORMSINV"
+            | "BINOM.DIST"
+            | "BINOMDIST"
+            | "POISSON.DIST"
+            | "POISSON"
+            | "EXPON.DIST"
+            | "EXPONDIST"
+            | "GAMMA.DIST"
+            | "GAMMADIST"
+            | "GAMMA.INV"
+            | "GAMMAINV"
+            | "CHISQ.DIST"
+            | "CHISQ.DIST.RT"
+            | "CHIDIST"
+            | "CHISQ.INV"
+            | "CHISQ.INV.RT"
+            | "CHIINV"
+            | "T.DIST"
+            | "T.DIST.2T"
+            | "T.DIST.RT"
+            | "TDIST"
+            | "T.INV"
+            | "T.INV.2T"
+            | "TINV"
+            | "F.DIST"
+            | "F.DIST.RT"
+            | "FDIST"
+            | "F.INV"
+            | "F.INV.RT"
+            | "FINV"
+            | "BETA.DIST"
+            | "BETADIST"
+            | "BETA.INV"
+            | "BETAINV"
+            | "WEIBULL.DIST"
+            | "WEIBULL"
+            | "LOGNORM.DIST"
+            | "LOGNORMDIST"
+            | "LOGNORM.INV"
+            | "LOGINV"
+            | "NEGBINOM.DIST"
+            | "NEGBINOMDIST"
+            | "HYPGEOM.DIST"
+            | "HYPGEOMDIST"
     )
 }
 
@@ -8582,13 +12540,24 @@ pub fn from_fvalue(v: &FValue) -> crate::model::Value {
         FValue::Bool(b) => V::Bool(*b),
         FValue::Error(e) => V::Error(*e),
         FValue::Array(a) => from_fvalue(&a.get(0, 0)),
-        // 函数值落盘没有对应类型，Excel 里显示 #CALC!
-        FValue::Lambda(_) => V::Text("#CALC!".into()),
+        // 未调用的 LAMBDA 落盘为标准错误值 #CALC!（`DA-21`）
+        FValue::Lambda(_) => V::Error(ErrKind::Calc),
+    }
+}
+
+/// 将公式单元格/溢出单元格结果落盘为 `Value`：与 Excel 一致，公式结果的 `Empty` 物化为 `0`（`DA-9`）。
+#[inline]
+fn store_formula_fvalue(v: &FValue) -> crate::model::Value {
+    match v {
+        FValue::Empty => crate::model::Value::Number(0.0),
+        FValue::Array(a) => store_formula_fvalue(&a.get(0, 0)),
+        other => from_fvalue(other),
     }
 }
 
 fn callable_cache_candidate(value: &crate::Value) -> bool {
-    matches!(value, crate::Value::Text(text) if text.as_ref() == "#CALC!")
+    matches!(value, crate::Value::Error(ErrKind::Calc))
+        || matches!(value, crate::Value::Text(text) if text.as_ref() == "#CALC!")
 }
 
 thread_local! {
@@ -8804,60 +12773,129 @@ fn array_blocked(wb: &Workbook, si: usize, r: u32, c: u32, a: &value::Array, ign
     let sheet = &wb.sheets[si];
     let r2 = r + a.rows as u32 - 1;
     let c2 = c + a.cols as u32 - 1;
+    // 动态数组溢出不能与合并单元格或 Excel Table 区域相交（`DA-26`）
+    if sheet
+        .merges
+        .iter()
+        .any(|&(mr1, mc1, mr2, mc2)| r <= mr2 && mr1 <= r2 && c <= mc2 && mc1 <= c2)
+    {
+        return true;
+    }
+    if sheet
+        .tables
+        .iter()
+        .any(|t| r <= t.range.2 && t.range.0 <= r2 && c <= t.range.3 && t.range.1 <= c2)
+    {
+        return true;
+    }
     let anchor = CellRef::new(r, c);
+    if !ignore_old_spills
+        && sheet
+            .spilled
+            .iter()
+            .any(|k| *k != anchor && k.row >= r && k.row <= r2 && k.col >= c && k.col <= c2)
+    {
+        return true;
+    }
     sheet.iter_rect((r, c, r2, c2)).any(|(key, cell)| {
         key != anchor
-            && !cell.is_blank()
+            && (!cell.is_blank() || sheet.spilled.contains(&key))
             && !(ignore_old_spills && sheet.spilled.contains(&key))
     })
 }
 
-/// 把求值结果写回工作表（处理动态数组溢出与 #SPILL!）
+/// 把求值结果写回工作表（处理旧式 CSE 固定数组区域、动态数组溢出、`Empty -> 0` 落盘与 `#SPILL!`）
 /// 调用方在写入数组前清空旧溢出区域，已被本批次写入的格子也属于冲突。
 pub fn write_back(wb: &mut Workbook, results: Vec<(usize, u32, u32, FValue)>) {
     for (si, r, c, v) in results {
-            match v {
-                FValue::Array(a) => {
-                    // 检查溢出区域是否被别的数据占着
-                    if array_blocked(wb, si, r, c, &a, false) {
-                        // Track the blocked anchor even when no tail cells exist.
-                        // A later edit may clear the obstruction anywhere in its footprint.
-                        wb.sheets[si].spill_shapes.insert(CellRef::new(r, c), (0, 0));
-                        wb.sheets[si].set_formula_cache(r, c, from_fvalue(&FValue::Error(ErrKind::Spill)));
-                        continue;
-                    }
+        let anchor = CellRef::new(r, c);
+        // 旧式 CSE 数组公式（`sheet.arrays`，非 `=TABLE(...)`）：严格裁剪/按 Excel 规则重复或 `#N/A` 填充到固定矩形（`DA-26`）
+        let cse_rect = if !wb.sheets[si].arrays.is_empty()
+            && !wb.sheets[si]
+                .formula_of(r, c)
+                .is_some_and(is_table_formula)
+        {
+            wb.sheets[si]
+                .arrays
+                .iter()
+                .find(|&&(a, rect)| a == anchor && rect.0 == r && rect.1 == c && rect.2 >= rect.0 && rect.3 >= rect.1)
+                .map(|&(_, rect)| rect)
+        } else {
+            None
+        };
+        if let Some((ar1, ac1, ar2, ac2)) = cse_rect {
+            let target_rows = (ar2 - ar1 + 1) as usize;
+            let target_cols = (ac2 - ac1 + 1) as usize;
+            if target_rows > 1 || target_cols > 1 || matches!(v, FValue::Array(_)) {
+                if target_rows > 1 || target_cols > 1 {
                     wb.sheets[si]
                         .spill_shapes
-                        .insert(CellRef::new(r, c), (a.rows as u32, a.cols as u32));
-                    for i in 0..a.rows {
-                        for j in 0..a.cols {
-                            let key = CellRef::new(r + i as u32, c + j as u32);
-                            let val = from_fvalue(&a.get(i, j));
-                            if i == 0 && j == 0 {
-                                wb.sheets[si].set_formula_cache(key.row, key.col, val);
-                            } else {
-                                wb.sheets[si].set(key.row, key.col, Cell { value: val, formula: None });
-                                wb.sheets[si].spilled.insert(key);
+                        .insert(anchor, (target_rows as u32, target_cols as u32));
+                } else if !wb.sheets[si].spill_shapes.is_empty() {
+                    wb.sheets[si].spill_shapes.remove(&anchor);
+                }
+                for i in 0..target_rows {
+                    for j in 0..target_cols {
+                        let key = CellRef::new(ar1 + i as u32, ac1 + j as u32);
+                        let val = match &v {
+                            FValue::Array(a) => {
+                                let elem = broadcast_get(&a.data, a.rows, a.cols, i, j);
+                                store_formula_fvalue(&elem)
                             }
+                            other => store_formula_fvalue(other),
+                        };
+                        if i == 0 && j == 0 {
+                            wb.sheets[si].set_formula_cache(key.row, key.col, val);
+                        } else {
+                            wb.sheets[si].set(key.row, key.col, Cell { value: val, formula: None });
+                            wb.sheets[si].spilled.insert(key);
                         }
                     }
                 }
-                other => {
-                    let anchor = CellRef::new(r, c);
-                    if matches!(other, FValue::Error(ErrKind::Spill))
-                        && !matches!(
-                            probe_blocked_spill_shape(wb, (si, r, c)),
-                            SpillProbe::NotSpillAnchor
-                        )
-                    {
-                        wb.sheets[si].spill_shapes.insert(anchor, (0, 0));
-                    } else if !wb.sheets[si].spill_shapes.is_empty() {
-                        wb.sheets[si].spill_shapes.remove(&anchor);
-                    }
-                    wb.sheets[si].set_formula_cache(r, c, from_fvalue(&other));
-                }
+                continue;
             }
         }
+        match v {
+            FValue::Array(a) => {
+                // 检查溢出区域是否被别的数据/合并格/表格占着
+                if array_blocked(wb, si, r, c, &a, false) {
+                    // Track the blocked anchor even when no tail cells exist.
+                    // A later edit may clear the obstruction anywhere in its footprint.
+                    wb.sheets[si].spill_shapes.insert(anchor, (0, 0));
+                    wb.sheets[si].set_formula_cache(r, c, from_fvalue(&FValue::Error(ErrKind::Spill)));
+                    continue;
+                }
+                wb.sheets[si]
+                    .spill_shapes
+                    .insert(anchor, (a.rows as u32, a.cols as u32));
+                for i in 0..a.rows {
+                    for j in 0..a.cols {
+                        let key = CellRef::new(r + i as u32, c + j as u32);
+                        let val = store_formula_fvalue(&a.get(i, j));
+                        if i == 0 && j == 0 {
+                            wb.sheets[si].set_formula_cache(key.row, key.col, val);
+                        } else {
+                            wb.sheets[si].set(key.row, key.col, Cell { value: val, formula: None });
+                            wb.sheets[si].spilled.insert(key);
+                        }
+                    }
+                }
+            }
+            other => {
+                if matches!(other, FValue::Error(ErrKind::Spill))
+                    && !matches!(
+                        probe_blocked_spill_shape(wb, (si, r, c)),
+                        SpillProbe::NotSpillAnchor
+                    )
+                {
+                    wb.sheets[si].spill_shapes.insert(anchor, (0, 0));
+                } else if !wb.sheets[si].spill_shapes.is_empty() {
+                    wb.sheets[si].spill_shapes.remove(&anchor);
+                }
+                wb.sheets[si].set_formula_cache(r, c, store_formula_fvalue(&other));
+            }
+        }
+    }
 }
 
 /// 手动模式：把受影响的表记入待计算集合，供“计算工作表”逐表清理。

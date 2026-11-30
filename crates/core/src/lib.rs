@@ -98,8 +98,18 @@ pub use model::*;
 /// OOXML 把新函数写成 _xlfn.XLOOKUP、_xlfn._xlws.FILTER，LAMBDA 参数写成 _xlpm.x。
 /// 我们的函数表里没有这些前缀，统一剥掉。
 
-/// 整列/整行引用在 OOXML 里写作 `Sheet!A:C`，解析器要求带行号。
-/// 加载时直接改写成 `Sheet!$A$1:$C$1048576`，省得词法再分一套规则。
+fn col_letters_in_range(s: &str) -> bool {
+    let mut c = 0u32;
+    for &b in s.as_bytes() {
+        if !b.is_ascii_alphabetic() {
+            return false;
+        }
+        c = c * 26 + u32::from(b.to_ascii_uppercase() - b'A' + 1);
+    }
+    (1..=16_384).contains(&c)
+}
+
+/// 整列引用 `A:C` / `$A:$C` 的匹配（仅匹配 `<= XFD` 的合法列标，避免把 `YTD:ZZZ` 等自定义名称误改写）。
 pub(crate) fn match_cols_bytes<'a>(text: &'a str, i: usize) -> Option<(usize, &'a str, &'a str)> {
     let bytes = text.as_bytes();
     let mut j = i;
@@ -127,8 +137,11 @@ pub(crate) fn match_cols_bytes<'a>(text: &'a str, i: usize) -> Option<(usize, &'
     }
     let second = &text[ls2..j];
     if let Some(&next) = bytes.get(j)
-        && (next.is_ascii_alphanumeric() || matches!(next, b'$' | b'(' | b'!'))
+        && (next.is_ascii_alphanumeric() || matches!(next, b'$' | b'(' | b'!' | b'_' | b'.'))
     {
+        return None;
+    }
+    if !col_letters_in_range(first) || !col_letters_in_range(second) {
         return None;
     }
     Some((j, first, second))
@@ -193,7 +206,12 @@ fn formula_code_mask(chars: &[char]) -> Vec<bool> {
                     quote = None;
                 }
             }
-            None if c == '"' || c == '\'' => quote = Some(c),
+            None if bracket > 0 && c == '\'' => {
+                // Inside structured references `[...]`, `'` escapes the following character.
+                i += 2;
+                continue;
+            }
+            None if bracket == 0 && (c == '"' || c == '\'') => quote = Some(c),
             None if c == '[' => bracket += 1,
             None if c == ']' => bracket = bracket.saturating_sub(1),
             None => mask[i] = bracket == 0,
@@ -238,8 +256,56 @@ pub(crate) fn is_group_reducer(name: &str) -> bool {
         name,
         "SUM" | "AVERAGE" | "COUNT" | "COUNTA" | "MAX" | "MIN" | "MEDIAN" |
         "PRODUCT" | "STDEV.S" | "STDEV.P" | "VAR.S" | "VAR.P" | "PERCENTOF" |
-        "ARRAYTOTEXT" | "CONCAT"
+        "ARRAYTOTEXT" | "CONCAT" | "MODE.SNGL"
     )
+}
+
+fn is_known_builtin_func(upper: &str) -> bool {
+    static BUILTINS: std::sync::LazyLock<std::collections::HashSet<&'static str>> =
+        std::sync::LazyLock::new(|| {
+            let mut set: std::collections::HashSet<&'static str> =
+                crate::formula::functions::implemented().into_iter().collect();
+            set.extend(XLFN_FUNCTIONS.iter().copied());
+            set.extend(XLWS_FUNCTIONS.iter().copied());
+            set.extend(["TTEST", "FTEST", "CHITEST", "TDIST", "STDEVPA", "VARPA", "REPLACEB", "DBCS", "BAHTTEXT"]);
+            set
+        });
+    BUILTINS.contains(upper)
+}
+
+fn init_expr_is_lambda(chars: &[char], range: (usize, usize)) -> bool {
+    let mut s = range.0;
+    let mut e = range.1;
+    while s < e && chars[s].is_whitespace() {
+        s += 1;
+    }
+    while e > s && chars[e - 1].is_whitespace() {
+        e -= 1;
+    }
+    while e > s + 1 && chars[s] == '(' && chars[e - 1] == ')' {
+        s += 1;
+        e -= 1;
+        while s < e && chars[s].is_whitespace() {
+            s += 1;
+        }
+        while e > s && chars[e - 1].is_whitespace() {
+            e -= 1;
+        }
+    }
+    let mut j = s;
+    while j < e && formula_id_char(chars[j]) {
+        j += 1;
+    }
+    if j == s {
+        return false;
+    }
+    let head: String = chars[s..j].iter().collect::<String>().to_ascii_uppercase();
+    let head = head.strip_prefix("_XLFN.").unwrap_or(&head);
+    let mut k = j;
+    while k < e && chars[k].is_whitespace() {
+        k += 1;
+    }
+    head == "LAMBDA" && k < e && chars[k] == '('
 }
 
 fn mark_group_reducers(
@@ -262,21 +328,420 @@ fn mark_group_reducers(
         if k == end && is_group_reducer(&ident) {
             positions.insert(start);
         } else if k < end && chars[k] == '('
-            && matches!(ident.trim_start_matches("_XLFN."), "HSTACK" | "VSTACK")
+            && matches!(ident.strip_prefix("_XLFN.").unwrap_or(&ident), "HSTACK" | "VSTACK")
         {
             pending.extend(formula_call_args(chars, mask, k).into_iter().filter(|arg| arg.1 <= end));
         }
     }
 }
 
+fn looks_like_a1_cell_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() && b[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    if i == 0 || i == b.len() || !col_letters_in_range(&s[..i]) {
+        return false;
+    }
+    let digits = &b[i..];
+    if digits.len() > 7 || digits[0] == b'0' || !digits.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    std::str::from_utf8(digits)
+        .ok()
+        .and_then(|d| d.parse::<u32>().ok())
+        .is_some_and(|r| r >= 1 && r <= crate::sync::MAX_ROWS)
+}
+
+/// 收集工作簿里所有表格的 `name`/`display`（大小写去重，排除形如单元格地址的非法名），
+/// 供 OOXML 保存时把裸表名 `Table1` 规范写成 `Table1[]`（Excel 16 打开裸表名会报 `#NAME?`）。
+pub(crate) fn collect_table_names(wb: &crate::model::Workbook) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in &wb.sheets {
+        for t in &s.tables {
+            for raw in [t.name.as_str(), t.display.as_str()] {
+                if !raw.is_empty()
+                    && !looks_like_a1_cell_name(raw)
+                    && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(raw))
+                {
+                    out.push(raw.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn spill_ref_start(text: &str, hash: usize, last_squote: Option<(usize, usize)>) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut p = hash;
+    while p > 0 && bytes[p - 1].is_ascii_digit() {
+        p -= 1;
+    }
+    let row_bytes = &bytes[p..hash];
+    if row_bytes.is_empty() || row_bytes.len() > 7 || row_bytes[0] == b'0' {
+        return None;
+    }
+    let row_num: u32 = std::str::from_utf8(row_bytes).ok()?.parse().ok()?;
+    if row_num == 0 || row_num > crate::sync::MAX_ROWS {
+        return None;
+    }
+    if p > 0 && bytes[p - 1] == b'$' {
+        p -= 1;
+    }
+    let col_end = p;
+    while p > 0 && bytes[p - 1].is_ascii_alphabetic() {
+        p -= 1;
+    }
+    if !col_letters_in_range(&text[p..col_end]) {
+        return None;
+    }
+    if p > 0 && bytes[p - 1] == b'$' {
+        p -= 1;
+    }
+    let ref_start = p;
+    if ref_start > 0 && bytes[ref_start - 1] == b'!' {
+        let bang = ref_start - 1;
+        if bang > 0 && bytes[bang - 1] == b'\'' {
+            let (sq_s, sq_e) = last_squote?;
+            return (sq_e == bang).then_some(sq_s);
+        }
+        let mut q = bang;
+        while q > 0 {
+            let prev = text[..q].chars().next_back()?;
+            if prev.is_alphanumeric() || matches!(prev, '_' | '.') {
+                q -= prev.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if q == bang {
+            return None;
+        }
+        if q > 0 && bytes[q - 1] == b']' {
+            let mut bstart = q - 1;
+            while bstart > 0 && bytes[bstart] != b'[' {
+                bstart -= 1;
+            }
+            if bytes.get(bstart) == Some(&b'[') {
+                q = bstart;
+            }
+        }
+        if q > 0 {
+            let before = text[..q].chars().next_back()?;
+            if before.is_alphanumeric() || matches!(before, '_' | '.' | '$' | '\'') {
+                return None;
+            }
+        }
+        return Some(q);
+    }
+    if ref_start > 0 {
+        let before = text[..ref_start].chars().next_back()?;
+        if before.is_alphanumeric() || matches!(before, '_' | '.' | '$' | '\'') {
+            return None;
+        }
+    }
+    Some(ref_start)
+}
+
+/// 将溢出引用 `<ref>#`（如 `E1#`、`'My Sheet'!$A$1#`、`[1]Sheet1!A1#`）改写为 OOXML 文件形式
+/// `_xlfn.ANCHORARRAY(<ref>)`，避免 Microsoft Excel 拒绝打开含裸 `#` 的 `.xlsx`。
+fn rewrite_spill_to_anchorarray(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('#') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut in_dquote = false;
+    let mut in_squote = false;
+    let mut sq_start = 0usize;
+    let mut last_squote: Option<(usize, usize)> = None;
+    let mut bracket_depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_dquote {
+            if b == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                    continue;
+                }
+                in_dquote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_squote {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_squote = false;
+                last_squote = Some((sq_start, i + 1));
+            }
+            i += 1;
+            continue;
+        }
+        if bracket_depth > 0 {
+            if b == b'\'' {
+                i += 1;
+                if i < bytes.len() {
+                    i += text[i..].chars().next().map_or(1, char::len_utf8);
+                }
+                continue;
+            }
+            match b {
+                b'[' => bracket_depth += 1,
+                b']' => bracket_depth -= 1,
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_dquote = true,
+            b'\'' => {
+                in_squote = true;
+                sq_start = i;
+            }
+            b'[' => bracket_depth += 1,
+            b'#' => {
+                let next_ok = !bytes
+                    .get(i + 1)
+                    .is_some_and(|&nb| nb.is_ascii_alphanumeric() || nb == b'_' || nb >= 0x80);
+                if next_ok
+                    && let Some(full_start) = spill_ref_start(text, i, last_squote)
+                    && full_start >= copied
+                {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(text.len() + 24));
+                    buf.push_str(&text[copied..full_start]);
+                    buf.push_str("_xlfn.ANCHORARRAY(");
+                    buf.push_str(&text[full_start..i]);
+                    buf.push(')');
+                    copied = i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[copied..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(text),
+    }
+}
+
+fn has_anchorarray_call(text: &str) -> bool {
+    let b = text.as_bytes();
+    if b.len() < 14 {
+        return false;
+    }
+    let mut i = 11usize;
+    while i < b.len() {
+        if b[i] == b'(' {
+            let mut end = i;
+            while end > 0 && b[end - 1].is_ascii_whitespace() {
+                end -= 1;
+            }
+            if end >= 11 && b[end - 11..end].eq_ignore_ascii_case(b"anchorarray") {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 将 OOXML 加载剥离 `_xlfn.` 后的 `ANCHORARRAY(<ref>)` 还原为公式模型形式 `<ref>#`。
+fn rewrite_anchorarray_to_spill(text: &str) -> std::borrow::Cow<'_, str> {
+    if !has_anchorarray_call(text) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut in_dquote = false;
+    let mut in_squote = false;
+    let mut bracket_depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_dquote {
+            if b == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                    continue;
+                }
+                in_dquote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_squote {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_squote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bracket_depth > 0 {
+            if b == b'\'' {
+                i += 1;
+                if i < bytes.len() {
+                    i += text[i..].chars().next().map_or(1, char::len_utf8);
+                }
+                continue;
+            }
+            match b {
+                b'[' => bracket_depth += 1,
+                b']' => bracket_depth -= 1,
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_dquote = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_squote = true;
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            bracket_depth += 1;
+            i += 1;
+            continue;
+        }
+        let boundary = i == 0
+            || !(bytes[i - 1].is_ascii_alphanumeric()
+                || matches!(bytes[i - 1], b'_' | b'.' | b'$')
+                || bytes[i - 1] >= 0x80);
+        if boundary
+            && (b == b'A' || b == b'a')
+            && bytes[i..].len() >= 13
+            && bytes[i..i + 11].eq_ignore_ascii_case(b"anchorarray")
+        {
+            let mut open = i + 11;
+            while open < bytes.len() && bytes[open].is_ascii_whitespace() {
+                open += 1;
+            }
+            if bytes.get(open) == Some(&b'(') {
+                // Find matching closing ')' tracking quotes/brackets/nested parens
+                let mut j = open + 1;
+                let mut depth = 1usize;
+                let mut dq = false;
+                let mut sq = false;
+                let mut br = 0usize;
+                let mut has_top_comma = false;
+                while j < bytes.len() && depth > 0 {
+                    let c = bytes[j];
+                    if dq {
+                        if c == b'"' {
+                            if bytes.get(j + 1) == Some(&b'"') {
+                                j += 2;
+                                continue;
+                            }
+                            dq = false;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    if sq {
+                        if c == b'\'' {
+                            if bytes.get(j + 1) == Some(&b'\'') {
+                                j += 2;
+                                continue;
+                            }
+                            sq = false;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    if br > 0 {
+                        if c == b'\'' {
+                            j += 1;
+                            if j < bytes.len() {
+                                j += text[j..].chars().next().map_or(1, char::len_utf8);
+                            }
+                            continue;
+                        }
+                        match c {
+                            b'[' => br += 1,
+                            b']' => br -= 1,
+                            _ => {}
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    match c {
+                        b'"' => dq = true,
+                        b'\'' => sq = true,
+                        b'[' => br += 1,
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        b',' if depth == 1 => has_top_comma = true,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if depth == 0 && !has_top_comma {
+                    let inner = text[open + 1..j].trim();
+                    if !inner.is_empty() {
+                        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                        buf.push_str(&text[copied..i]);
+                        buf.push_str(inner);
+                        buf.push('#');
+                        copied = j + 1;
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[copied..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(text),
+    }
+}
+
 /// 保存前把公式写回 OOXML 的函数名形式（`normalize_formula` 剥前缀的逆操作）：
-/// 新函数加 `_xlfn.`（FILTER/SORT 是 `_xlfn._xlws.`），LET/LAMBDA 的参数名加 `_xlpm.`。
+/// 新函数加 `_xlfn.`（FILTER/SORT 是 `_xlfn._xlws.`），LET/LAMBDA 的参数名加 `_xlpm.`，
+/// 溢出引用 `<ref>#` 写为 `_xlfn.ANCHORARRAY(<ref>)`。
 /// 只改引号与结构化引用方括号之外的标识符；已带前缀的不再重复加。传入的公式不带开头的 `=`。
 pub fn add_fn_prefixes(text: &str) -> String {
+    add_fn_prefixes_with_tables(text, &[])
+}
+
+/// 与 `add_fn_prefixes` 相同，额外把工作簿内裸表名（如 `SUM(Table1)`）规范为 OOXML 要求的
+/// `Table1[]`（Excel 16 对不带 `[]` 的裸表名会直接报 `#NAME?`）。
+pub(crate) fn add_fn_prefixes_with_tables(text: &str, table_names: &[String]) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mask = formula_code_mask(&chars);
     let at_boundary = |i: usize| {
-        i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || matches!(chars[i - 1], '_' | '.' | '$'))
+        i == 0 || !(formula_id_char(chars[i - 1]) || chars[i - 1] == '$')
     };
     // 标识符 [i, j) 及其后（跳过空白）是否紧跟左括号
     let ident_end = |i: usize| {
@@ -293,8 +758,8 @@ pub fn add_fn_prefixes(text: &str) -> String {
         k
     };
 
-    // 1. 收集 LET / LAMBDA 的参数名
-    let mut params: Vec<(String, std::ops::Range<usize>)> = Vec::new();
+    // 1. 收集 LET / LAMBDA 的参数名：(name, scope, is_callable_lambda)
+    let mut params: Vec<(String, std::ops::Range<usize>, bool)> = Vec::new();
     let mut group_reducers = std::collections::HashSet::new();
     let mut i = 0;
     while i < chars.len() {
@@ -309,25 +774,31 @@ pub fn add_fn_prefixes(text: &str) -> String {
                     mark_group_reducers(&chars, &mask, arg, &mut group_reducers);
                 }
             }
-            if k < chars.len() && chars[k] == '(' && (name == "LET" || name == "LAMBDA") {
+            if k < chars.len() && chars[k] == '(' && (function == "LET" || function == "LAMBDA") {
                 let args = formula_call_args(&chars, &mask, k);
                 let n = args.len();
                 for (idx, (s, e)) in args.iter().enumerate() {
-                    let is_param = if name == "LET" { idx % 2 == 0 && idx + 1 < n } else { idx + 1 < n };
+                    let is_param = if function == "LET" { idx % 2 == 0 && idx + 1 < n } else { idx + 1 < n };
                     if !is_param {
                         continue;
                     }
                     let p: String = chars[*s..*e].iter().collect::<String>().trim().to_string();
                     let valid = p.chars().next().is_some_and(formula_id_start)
                         && p.chars().all(formula_id_char)
-                        && !p.starts_with("_xlpm.");
+                        && !p.to_ascii_lowercase().starts_with("_xlpm.");
                     if valid {
-                        params.push((p.clone(), *s..*e));
+                        let callable = if function == "LET" {
+                            args.get(idx + 1)
+                                .is_some_and(|&init| init_expr_is_lambda(&chars, init))
+                        } else {
+                            false
+                        };
+                        params.push((p.clone(), *s..*e, callable));
                         // LET binds after evaluating the initializer. A LAMBDA parameter
                         // is in scope in the body, and neither binding escapes the call.
-                        let first_use = if name == "LET" { idx + 2 } else { n - 1 };
+                        let first_use = if function == "LET" { idx + 2 } else { n - 1 };
                         if let (Some(first), Some(last)) = (args.get(first_use), args.last()) {
-                            params.push((p, first.0..last.1));
+                            params.push((p, first.0..last.1, callable));
                         }
                     }
                 }
@@ -348,31 +819,73 @@ pub fn add_fn_prefixes(text: &str) -> String {
             let upper = name.to_ascii_uppercase();
             let k = next_non_space(j);
             let is_call = k < chars.len() && chars[k] == '(';
-            // `Sheet!A1` 的表名、`A:C` 整列引用里的列字母都不是参数名
+            let has_brackets = k < chars.len() && chars[k] == '[';
+            // `Sheet!A1` 的表名、`Sheet1!x` 的工作表作用域名称、`A:C` 整列引用里的列字母都不是参数名
             let before_sheet_bang = chars.get(j) == Some(&'!');
+            let after_sheet_bang = i > 0 && chars[i - 1] == '!';
             let in_col_range = chars.get(j) == Some(&':') || (i > 0 && chars[i - 1] == ':');
-            let is_param = !before_sheet_bang
-                && !in_col_range
-                && params.iter().any(|(p, scope)| scope.contains(&i) && p.eq_ignore_ascii_case(&name));
+            let matched_param = if !before_sheet_bang && !after_sheet_bang && !in_col_range {
+                params
+                    .iter()
+                    .rev()
+                    .find(|(p, scope, _)| scope.contains(&i) && p.eq_ignore_ascii_case(&name))
+            } else {
+                None
+            };
+            // Inside LET/LAMBDA, a call `MAX(...)` / `SORT(...)` to a known built-in function
+            // must NOT be prefixed as `_xlpm.MAX(...)` unless the parameter itself is a bound
+            // LAMBDA shadowing that name (e.g. `LET(f, LAMBDA(v, v*2), f(3))`).
+            let is_param = match matched_param {
+                Some((_, _, callable)) => {
+                    if is_call && is_known_builtin_func(&upper) && !*callable {
+                        false
+                    } else {
+                        true
+                    }
+                }
+                None => false,
+            };
+            let mut qualify_bare_table = false;
             if upper.starts_with("_XL") {
                 // 已经是文件形式
             } else if is_param {
                 out.push_str("_xlpm.");
             } else if group_reducers.contains(&i) {
-                out.push_str("_xleta.");
+                if XLWS_FUNCTIONS.contains(&upper.as_str()) {
+                    out.push_str("_xleta._xlfn._xlws.");
+                } else if XLFN_FUNCTIONS.binary_search(&upper.as_str()).is_ok() {
+                    out.push_str("_xleta._xlfn.");
+                } else {
+                    out.push_str("_xleta.");
+                }
             } else if is_call && XLWS_FUNCTIONS.contains(&upper.as_str()) {
                 out.push_str("_xlfn._xlws.");
             } else if is_call && XLFN_FUNCTIONS.binary_search(&upper.as_str()).is_ok() {
                 out.push_str("_xlfn.");
+            } else if !table_names.is_empty()
+                && !is_call
+                && !has_brackets
+                && !before_sheet_bang
+                && !after_sheet_bang
+                && !in_col_range
+                && table_names.iter().any(|t| t.eq_ignore_ascii_case(&name))
+            {
+                qualify_bare_table = true;
             }
             out.push_str(&name);
+            if qualify_bare_table {
+                out.push_str("[]");
+            }
             i = j;
             continue;
         }
         out.push(chars[i]);
         i += 1;
     }
-    out
+    match rewrite_spill_to_anchorarray(&out) {
+        std::borrow::Cow::Borrowed(_) => out,
+        std::borrow::Cow::Owned(rewritten) => rewritten,
+    }
 }
 
 /// 把公式按引号切成 `(是否在引号内, 片段)`。
@@ -441,11 +954,18 @@ pub(crate) fn expand_whole_cols_cow(text: &str) -> std::borrow::Cow<'_, str> {
         if !in_quote {
             let bytes = seg.as_bytes();
             let mut i = 0usize;
+            let mut bracket_depth = 0usize;
             while i < bytes.len() {
                 let b = bytes[i];
-                let boundary = i == 0
-                    || !(bytes[i - 1].is_ascii_alphanumeric()
-                        || matches!(bytes[i - 1], b'$' | b'.' | b'_'));
+                if b == b'[' {
+                    bracket_depth += 1;
+                } else if b == b']' {
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                }
+                let boundary = bracket_depth == 0
+                    && (i == 0
+                        || !(bytes[i - 1].is_ascii_alphanumeric()
+                            || matches!(bytes[i - 1], b'$' | b'.' | b'_')));
                 if boundary
                     && (b == b'$' || b.is_ascii_alphabetic())
                     && let Some((end, first, second)) = match_cols_bytes(seg, i)
@@ -515,8 +1035,7 @@ pub(crate) fn match_rows_bytes(bytes: &[u8], i: usize) -> Option<(usize, u32, u3
     Some((j, first, second, a_abs, b_abs))
 }
 
-/// 整行引用在 OOXML/公式里是 `1:3`；解析器只认 A1 区域，因此先展开成
-/// `A1:XFD3`（或绝对行 `A$1:XFD$3`），求值时再按实际使用范围裁剪。
+/// 整行/整列引用在解析前临时展开（模型与 OOXML 保留 `1:3`、`A:C` 原文，求值时再按实际使用区裁剪）。
 pub(crate) fn expand_whole_rows(text: &str) -> String {
     expand_whole_rows_cow(text).into_owned()
 }
@@ -567,9 +1086,12 @@ pub(crate) fn expand_whole_rows_cow(text: &str) -> std::borrow::Cow<'_, str> {
     match out {
         Some(mut buf) => {
             buf.push_str(&text[copied..]);
-            std::borrow::Cow::Owned(buf)
+            match expand_whole_cols_cow(&buf) {
+                std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Owned(buf),
+                std::borrow::Cow::Owned(both) => std::borrow::Cow::Owned(both),
+            }
         }
-        None => std::borrow::Cow::Borrowed(text),
+        None => expand_whole_cols_cow(text),
     }
 }
 
@@ -578,31 +1100,33 @@ pub fn normalize_formula(text: &str) -> String {
 }
 
 pub(crate) fn normalize_formula_cow(text: &str) -> std::borrow::Cow<'_, str> {
-    let has_xl = text.contains("_xl");
-    let has_colon = text.contains(':');
-    if !has_xl && !has_colon {
+    // 整行引用（1:3）和整列引用（A:C）都保留原文，避免加载时把相对 A:A 锁成绝对 $A$1:$A$1048576
+    // 或破坏复制/插列语义；求值与依赖解析时再由 `expand_whole_rows_cow` / `expand_whole_cols_cow` 临时展开。
+    let has_xl = text.contains("_xl") || text.contains("_XL");
+    if !has_xl && !has_anchorarray_call(text) {
         return std::borrow::Cow::Borrowed(text);
     }
-    // 整行引用必须保留原文（1:3），否则加载后复制/插列会把 A1:XFD3 当作
-    // 普通全宽区域平移，#REF 或漏掉 A 列。求值/依赖解析时再临时展开。
-    let cols_expanded = expand_whole_cols_cow(text);
-    if !has_xl {
-        return cols_expanded;
-    }
-    let src: &str = &cols_expanded;
-    let mut out = String::with_capacity(src.len());
-    for (in_quote, seg) in split_quoted(src) {
-        if in_quote || !seg.contains("_xl") {
-            out.push_str(seg);
-        } else {
-            out.push_str(&strip_fn_prefixes(seg));
+    let stripped = if has_xl {
+        let mut out = String::with_capacity(text.len());
+        for (in_quote, seg) in split_quoted(text) {
+            if in_quote || (!seg.contains("_xl") && !seg.contains("_XL")) {
+                out.push_str(seg);
+            } else {
+                out.push_str(&strip_fn_prefixes(seg));
+            }
         }
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    match rewrite_anchorarray_to_spill(&stripped) {
+        std::borrow::Cow::Borrowed(_) => stripped,
+        std::borrow::Cow::Owned(rewritten) => std::borrow::Cow::Owned(rewritten),
     }
-    std::borrow::Cow::Owned(out)
 }
 
-/// 剥掉 `_xlfn.` / `_xlfn._xlws.` / `_xludf.` 这类**函数调用前缀**。
-fn strip_fn_prefixes(seg: &str) -> String {
+/// 剥掉 `_xlfn.` / `_xlfn._xlws.` / `_xludf.` / `_xlpm.` / `_xleta.` / `_xleta._xlfn.` 前缀。
+pub(crate) fn strip_fn_prefixes(seg: &str) -> String {
     const FN_PREFIXES: [&[u8]; 3] = [b"_xlfn.", b"_xlws.", b"_xludf."];
     let bytes = seg.as_bytes();
     let mut out = String::with_capacity(seg.len());
@@ -624,7 +1148,7 @@ fn strip_fn_prefixes(seg: &str) -> String {
                     || matches!(bytes[i - 1], b'_' | b'.' | b'$')
                     || bytes[i - 1] >= 0x80));
         if boundary && b == b'_' {
-            if bytes[i..].starts_with(b"_xlpm.") {
+            if bytes[i..].len() > 6 && bytes[i..i + 6].eq_ignore_ascii_case(b"_xlpm.") {
                 let name_start = i + 6;
                 let mut j = name_start;
                 while j < bytes.len() && id_byte(bytes[j]) {
@@ -638,9 +1162,33 @@ fn strip_fn_prefixes(seg: &str) -> String {
                     continue;
                 }
             }
+            // `_xleta.` / `_xleta._xlfn.` / `_xleta._xlfn._xlws.` (GROUPBY/PIVOTBY eta-reduced functions, no trailing `(`)
+            if bytes[i..].len() > 7 && bytes[i..i + 7].eq_ignore_ascii_case(b"_xleta.") {
+                let mut j = i + 7;
+                while let Some(p) = FN_PREFIXES
+                    .iter()
+                    .find(|p| bytes[j..].len() >= p.len() && bytes[j..j + p.len()].eq_ignore_ascii_case(p))
+                {
+                    j += p.len();
+                }
+                let name_start = j;
+                while j < bytes.len() && id_byte(bytes[j]) {
+                    j += 1;
+                }
+                if j > name_start && id_start(bytes[name_start]) {
+                    out.push_str(&seg[copied..i]);
+                    out.push_str(&seg[name_start..j]);
+                    copied = j;
+                    i = j;
+                    continue;
+                }
+            }
             let mut j = i;
             let mut matched = false;
-            while let Some(p) = FN_PREFIXES.iter().find(|p| bytes[j..].starts_with(p)) {
+            while let Some(p) = FN_PREFIXES
+                .iter()
+                .find(|p| bytes[j..].len() >= p.len() && bytes[j..j + p.len()].eq_ignore_ascii_case(p))
+            {
                 j += p.len();
                 matched = true;
             }
@@ -668,6 +1216,295 @@ fn strip_fn_prefixes(seg: &str) -> String {
     out
 }
 
+/// Replace structured table references with shape-equivalent A1 placeholders (`A1` for `@`/`#This Row`,
+/// `A1:A2` for column/table ranges) strictly for dynamic-array AST shape analysis.
+fn replace_structured_for_shape(body: &str) -> std::borrow::Cow<'_, str> {
+    if !body.contains('[') {
+        return std::borrow::Cow::Borrowed(body);
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut changed = false;
+    for (in_quote, seg) in split_quoted(body) {
+        if in_quote || !seg.contains('[') {
+            out.push_str(seg);
+            continue;
+        }
+        let bytes = seg.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'[' {
+                // Find balanced closing bracket (respecting structured-ref `'` escapes)
+                let mut depth = 0usize;
+                let mut j = i;
+                while j < bytes.len() {
+                    if bytes[j] == b'\'' {
+                        j += 1;
+                        if j < bytes.len() {
+                            j += seg[j..].chars().next().map_or(1, char::len_utf8);
+                        }
+                        continue;
+                    }
+                    match bytes[j] {
+                        b'[' => depth += 1,
+                        b']' => {
+                            depth = depth.saturating_sub(1);
+                            j += 1;
+                            if depth == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if depth == 0 && j > i + 1 {
+                    let after = seg[j..].trim_start();
+                    let looks_ext = after.starts_with('!')
+                        || after.starts_with('\'')
+                        || after.chars().next().is_some_and(|ch| ch.is_alphabetic() || ch == '_');
+                    if !looks_ext {
+                        let inner = &seg[i + 1..j - 1];
+                        let trimmed_inner = inner.trim();
+                        let is_this_row = trimmed_inner.starts_with('@')
+                            || inner
+                                .as_bytes()
+                                .windows(9)
+                                .any(|w| w.eq_ignore_ascii_case(b"#THIS ROW"));
+                        let is_multi_col = !is_this_row
+                            && (trimmed_inner.is_empty()
+                                || trimmed_inner.contains("]:[")
+                                || trimmed_inner.eq_ignore_ascii_case("#DATA")
+                                || trimmed_inner.eq_ignore_ascii_case("#ALL")
+                                || trimmed_inner.eq_ignore_ascii_case("#HEADERS")
+                                || trimmed_inner.eq_ignore_ascii_case("#TOTALS"));
+                        // Strip any immediately preceding table identifier written into `out`
+                        let mut trim_len = out.len();
+                        while trim_len > 0 {
+                            let ch = out[..trim_len].chars().next_back().unwrap();
+                            if ch.is_alphanumeric() || matches!(ch, '_' | '.' | '\\') {
+                                trim_len -= ch.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                        out.truncate(trim_len);
+                        out.push_str(if is_this_row {
+                            "A1"
+                        } else if is_multi_col {
+                            "A1:B2"
+                        } else {
+                            "A1:A2"
+                        });
+                        changed = true;
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+            let ch = seg[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    if changed {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(body)
+    }
+}
+
+/// Returns `true` when a formula requires OOXML dynamic-array cell metadata (`cm="1"` +
+/// `<f t="array" ref="...">` + `xl/metadata.xml`) even when its evaluated result is a 1×1 scalar,
+/// so Microsoft Excel does not inject legacy `@` implicit intersection on reopen.
+pub(crate) fn formula_needs_dynamic_meta(raw: &str) -> bool {
+    let body = raw.strip_prefix('=').unwrap_or(raw).trim();
+    if body.is_empty()
+        || !body
+            .bytes()
+            .any(|b| matches!(b, b':' | b'{' | b'#' | b'(' | b'['))
+    {
+        return false;
+    }
+    let norm = normalize_formula_cow(body);
+    let shaped = replace_structured_for_shape(&norm);
+    let Ok(node) = crate::formula::parse(&shaped) else {
+        return false;
+    };
+    fn is_native_dynamic_fn(up: &str) -> bool {
+        matches!(
+            up,
+            "FILTER"
+                | "SORT"
+                | "SORTBY"
+                | "UNIQUE"
+                | "SEQUENCE"
+                | "RANDARRAY"
+                | "VSTACK"
+                | "HSTACK"
+                | "TAKE"
+                | "DROP"
+                | "CHOOSEROWS"
+                | "CHOOSECOLS"
+                | "TOCOL"
+                | "TOROW"
+                | "WRAPROWS"
+                | "WRAPCOLS"
+                | "EXPAND"
+                | "TEXTSPLIT"
+                | "GROUPBY"
+                | "PIVOTBY"
+                | "MAP"
+                | "SCAN"
+                | "BYROW"
+                | "BYCOL"
+                | "MAKEARRAY"
+                | "ANCHORARRAY"
+                | "REGEXEXTRACT"
+        )
+    }
+    fn arg_accepts_range(up: &str, idx: usize) -> bool {
+        match up {
+            "SUM" | "AVERAGE" | "AVERAGEA" | "COUNT" | "COUNTA" | "COUNTBLANK" | "MAX" | "MAXA"
+            | "MIN" | "MINA" | "PRODUCT" | "MEDIAN" | "MODE" | "MODE.SNGL" | "MODE.MULT"
+            | "STDEV" | "STDEV.S" | "STDEV.P" | "STDEVP" | "STDEVA" | "STDEVPA" | "VAR"
+            | "VAR.S" | "VAR.P" | "VARP" | "VARA" | "VARPA" | "AVEDEV" | "DEVSQ" | "GEOMEAN"
+            | "HARMEAN" | "SUMSQ" | "SUMPRODUCT" | "KURT" | "SKEW" | "SKEW.P" | "SUBTOTAL"
+            | "AGGREGATE" | "NPV" | "IRR" | "MIRR" | "XNPV" | "XIRR" | "CONCAT" | "TEXTJOIN"
+            | "CORREL" | "PEARSON" | "RSQ" | "SLOPE" | "INTERCEPT" | "STEYX" | "COVAR"
+            | "COVARIANCE.P" | "COVARIANCE.S" | "COVARIANCE" | "SUMX2MY2" | "SUMX2PY2"
+            | "SUMXMY2" | "CHISQ.TEST" | "CHITEST" | "F.TEST" | "FTEST" | "T.TEST" | "TTEST"
+            | "Z.TEST" | "ZTEST" | "PROB" | "TRIMMEAN" | "AND" | "OR" | "XOR" | "DSUM"
+            | "DAVERAGE" | "DCOUNT" | "DCOUNTA" | "DGET" | "DMAX" | "DMIN" | "DPRODUCT"
+            | "DSTDEV" | "DSTDEVP" | "DVAR" | "DVARP" | "ROWS" | "COLUMNS" | "AREAS"
+            | "SHEETS" | "FREQUENCY" | "LINEST" | "LOGEST" | "TREND" | "GROWTH" | "MMULT"
+            | "MDETERM" | "MINVERSE" | "TRANSPOSE" | "ARRAYTOTEXT" | "PERCENTOF" | "FVSCHEDULE"
+            | "FORECAST" | "FORECAST.LINEAR" | "FORECAST.ETS" | "FORECAST.ETS.CONFINT"
+            | "FORECAST.ETS.SEASONALITY" | "FORECAST.ETS.STAT" | "SERIESSUM" | "MULTINOMIAL"
+            | "GCD" | "LCM" | "GETPIVOTDATA" | "ISREF" | "SHEET" | "TYPE" | "TABLE" | "LET"
+            | "LAMBDA" | "REDUCE" | "__CALL__" => true,
+            "VLOOKUP" | "HLOOKUP" | "MATCH" | "XMATCH" | "RANK" | "RANK.EQ" | "RANK.AVG"
+            | "CELL" => idx == 1,
+            "XLOOKUP" | "LOOKUP" => idx == 1 || idx == 2,
+            "INDEX" | "COUNTIF" | "LARGE" | "SMALL" | "PERCENTILE" | "PERCENTILE.INC"
+            | "PERCENTILE.EXC" | "QUARTILE" | "QUARTILE.INC" | "QUARTILE.EXC" | "PERCENTRANK"
+            | "PERCENTRANK.INC" | "PERCENTRANK.EXC" | "OFFSET" => idx == 0,
+            "SUMIF" | "AVERAGEIF" => idx == 0 || idx == 2,
+            "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => idx == 0 || idx % 2 == 1,
+            "COUNTIFS" => idx % 2 == 0,
+            "NETWORKDAYS" | "WORKDAY" => idx == 2,
+            "NETWORKDAYS.INTL" | "WORKDAY.INTL" => idx == 3,
+            "IF" | "CHOOSE" => idx >= 1,
+            _ => false,
+        }
+    }
+    /// Returns `Some((multi_row, multi_col))` when a node's 2D extent is statically known.
+    fn node_shape(n: &crate::formula::Node) -> Option<(bool, bool)> {
+        use crate::formula::Node;
+        match n {
+            Node::Range(a, b) => Some((a.row != b.row, a.col != b.col)),
+            Node::Array(r, c, _) => Some((*r > 1, *c > 1)),
+            Node::Ref(_) => Some((false, false)),
+            _ => None,
+        }
+    }
+    /// Returns `(produces_array, needs_dynamic_meta)`.
+    fn walk(n: &crate::formula::Node) -> (bool, bool) {
+        use crate::formula::Node;
+        match n {
+            Node::Empty
+            | Node::Number(_)
+            | Node::Text(_)
+            | Node::Bool(_)
+            | Node::Err(_)
+            | Node::Ref(_)
+            | Node::Name(_)
+            | Node::ScopedName { .. } => (false, false),
+            Node::Array(r, c, _) => (*r > 1 || *c > 1, false),
+            Node::Range(a, b) => (
+                a.row != b.row || a.col != b.col || a.sheet2.is_some() || b.sheet2.is_some(),
+                false,
+            ),
+            Node::DynRange(a, b) => {
+                let (_, da) = walk(a);
+                let (_, db) = walk(b);
+                (true, da || db)
+            }
+            Node::Intersect(a, b) => {
+                let (_, da) = walk(a);
+                let (_, db) = walk(b);
+                (false, da || db)
+            }
+            Node::Union(items) => {
+                let any_d = items.iter().any(|it| walk(it).1);
+                (false, any_d)
+            }
+            Node::Spill(_) => (true, true),
+            Node::Implicit(inner) => (false, walk(inner).1),
+            Node::Unary(_, inner) | Node::Percent(inner) => {
+                let (a, d) = walk(inner);
+                if a { (true, true) } else { (false, d) }
+            }
+            Node::Binary(_, l, r) => {
+                let (la, ld) = walk(l);
+                let (ra, rd) = walk(r);
+                if la || ra {
+                    (true, true)
+                } else {
+                    (false, ld || rd)
+                }
+            }
+            Node::Func(name, args) => {
+                let raw_up = name.to_ascii_uppercase();
+                let up = raw_up
+                    .strip_prefix("_XLFN._XLWS.")
+                    .or_else(|| raw_up.strip_prefix("_XLFN."))
+                    .unwrap_or(&raw_up);
+                if is_native_dynamic_fn(up) {
+                    return (true, true);
+                }
+                if matches!(up, "ROW" | "COLUMN") {
+                    let (a0, d0) = args.first().map_or((false, false), walk);
+                    return (a0, a0 || d0);
+                }
+                let mut any_dyn = false;
+                let mut lifted = false;
+                for (idx, arg) in args.iter().enumerate() {
+                    let (aa, ad) = walk(arg);
+                    any_dyn |= ad;
+                    if aa && !arg_accepts_range(up, idx) {
+                        lifted = true;
+                        any_dyn = true;
+                    }
+                }
+                // Multi-column / multi-row XLOOKUP (e.g. `=XLOOKUP(E4,A4:A5,B4:D5)`) can spill a
+                // full row or column once matched, so emit `cm="1"` even when currently `#N/A` or
+                // aggregated inside `SUM(XLOOKUP(...))`.
+                if up == "XLOOKUP" && args.len() >= 3 {
+                    let multi_return = match (node_shape(&args[1]), node_shape(&args[2])) {
+                        (_, Some((true, true))) => true,
+                        (Some((_, false)), Some((false, true))) => true,
+                        (Some((false, true)), Some((true, false))) => true,
+                        _ => matches!(args[2], Node::DynRange(..)),
+                    };
+                    if multi_return {
+                        lifted = true;
+                        any_dyn = true;
+                    }
+                }
+                let returns_array = lifted
+                    || matches!(
+                        up,
+                        "TRANSPOSE" | "MMULT" | "MINVERSE" | "FREQUENCY" | "LINEST" | "LOGEST"
+                            | "TREND" | "GROWTH" | "MODE.MULT"
+                    );
+                (returns_array, any_dyn)
+            }
+        }
+    }
+    walk(&node).1
+}
+
 #[cfg(test)]
 mod xlfn_table_tests {
     #[test]
@@ -676,5 +1513,16 @@ mod xlfn_table_tests {
         for w in super::XLFN_FUNCTIONS.windows(2) {
             assert!(w[0] < w[1], "{} 应排在 {} 之前", w[0], w[1]);
         }
+    }
+
+    #[test]
+    fn whole_col_and_row_expand_respect_brackets_and_xfd() {
+        assert_eq!(super::expand_whole_cols("=SUM(A:A)"), "=SUM($A$1:$A$1048576)");
+        assert_eq!(super::expand_whole_cols("=SUM(XFD:XFD)"), "=SUM($XFD$1:$XFD$1048576)");
+        assert_eq!(super::expand_whole_cols("=SUM(XFE:XFE)"), "=SUM(XFE:XFE)");
+        assert_eq!(super::expand_whole_cols("=SUM(YTD:ZZZ)"), "=SUM(YTD:ZZZ)");
+        assert_eq!(super::expand_whole_cols("=SUM(Table1[Jan:Mar])"), "=SUM(Table1[Jan:Mar])");
+        assert_eq!(super::expand_whole_rows("=SUM(1:3)"), "=SUM(A1:XFD3)");
+        assert_eq!(super::expand_whole_rows("=SUM(A:A)"), "=SUM($A$1:$A$1048576)");
     }
 }

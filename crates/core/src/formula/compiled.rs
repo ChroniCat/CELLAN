@@ -148,7 +148,8 @@ pub(crate) fn summarize_template_refs(node: &Node) -> TemplateRefSummary {
                         super::FuncId::Let | super::FuncId::Lambda | super::FuncId::InternalCall
                     )
                     || id.is_volatile_ref()
-                    || (id == super::FuncId::SumIf && args.len() >= 3)
+                    || (matches!(id, super::FuncId::SumIf | super::FuncId::AverageIf)
+                        && args.len() >= 3)
                 {
                     acc.complex = true;
                     return;
@@ -748,7 +749,7 @@ pub(super) fn eval_projected_scalar(
         Node::Ref(r) => {
             let row = r.row + if r.row_abs { 0 } else { dr };
             let col = r.col + if r.col_abs { 0 } else { dc };
-            if row < 0 || col < 0 {
+            if row < 0 || col < 0 || row > 1_048_575 || col > 16_383 {
                 return Some(FValue::Error(ErrKind::Ref));
             }
             read(r.sheet.as_deref(), row as u32, col as u32)?.scalar()
@@ -833,7 +834,7 @@ pub(super) fn visit_projected_refs(
         Node::Ref(r) => {
             let row = r.row + if r.row_abs { 0 } else { dr };
             let col = r.col + if r.col_abs { 0 } else { dc };
-            if row >= 0 && col >= 0 {
+            if (0..=1_048_575).contains(&row) && (0..=16_383).contains(&col) {
                 visit(r.sheet.as_deref(), row as u32, col as u32);
             }
         }

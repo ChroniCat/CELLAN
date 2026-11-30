@@ -4462,9 +4462,11 @@ fn save_plain_at(
         must_save!("pivot-shifts", crate::patch::shift_pivot_caches(path, &wb.pivot_shifts));
     }
 
-    // 自定义名称
-    if wb.names_dirty {
-        crate::patch::write_user_names(path, &wb.names).context("名称回写失败")?;
+    // 自定义名称（新建簿绕过 write_direct 时骨架不含 definedNames，需同步写出）
+    let table_names = crate::collect_table_names(wb);
+    if wb.names_dirty || (fresh_base && !wb.names.is_empty()) {
+        crate::patch::write_user_names_with_tables(path, &wb.names, &table_names)
+            .context("名称回写失败")?;
     }
 
     // 图表删除、内容改写、锚点移动与引用改写
@@ -4510,7 +4512,10 @@ fn save_plain_at(
                 && (fresh_base || sheet.source_part.is_none() || fail_step_active)
                 && std::env::var("SC_NO_TABLE_ATTACH").is_err()
             {
-                must_save!("table-attach", crate::table::attach(path, &sheet.name, &sheet.tables));
+                must_save!(
+                    "table-attach",
+                    crate::table::attach_with_tables(path, &sheet.name, &sheet.tables, &table_names)
+                );
             }
         }
     }
@@ -4940,13 +4945,14 @@ fn apply_cf_patch(
         }
         sheet_dxf_maps.push(map);
     }
+    let table_names = crate::collect_table_names(wb);
     for (si, sheet) in wb.sheets.iter().enumerate() {
         if let Some(t) = targets.get(&sheet.name) {
             let cf = if do_cf {
                 let map = &sheet_dxf_maps[si];
                 let identity = map.iter().enumerate().all(|(i, &m)| i == m);
                 if identity {
-                    crate::patch::cf_blocks_xml(&sheet.cf.blocks)
+                    crate::patch::cf_blocks_xml_with_tables(&sheet.cf.blocks, &table_names)
                 } else {
                     let mut remapped = sheet.cf.blocks.clone();
                     for blk in &mut remapped {
@@ -4954,12 +4960,16 @@ fn apply_cf_patch(
                             rule.kind.remap_dxf(map);
                         }
                     }
-                    crate::patch::cf_blocks_xml(&remapped)
+                    crate::patch::cf_blocks_xml_with_tables(&remapped, &table_names)
                 }
             } else {
                 String::new()
             };
-            let dv = if do_dv { crate::patch::dv_xml(&sheet.dv) } else { String::new() };
+            let dv = if do_dv {
+                crate::patch::dv_xml_with_tables(&sheet.dv, &table_names)
+            } else {
+                String::new()
+            };
             let has_color_filter = sheet
                 .filter
                 .as_ref()

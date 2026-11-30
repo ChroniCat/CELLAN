@@ -71,6 +71,7 @@ struct StyleChanges {
     // A derived XF belongs to a specific pre-edit raw XF. Confirm that
     // original on the worksheet too, including model-default/ambiguous cells.
     sources: HashMap<CellRef, u16>,
+    table_names: Vec<String>,
 }
 
 impl StyleChanges {
@@ -628,6 +629,7 @@ fn coordinates(
     let editable_dynamic = dynamic_index.is_some();
     let base = &source.store;
     let can_bulk_fast = source.clean_shell.is_some()
+        && !editable_dynamic
         && sheet.len() >= 32_768
         && !sheet.source_needs_dom_repair
         && !sheet.styles_dirty
@@ -812,18 +814,40 @@ fn coordinates(
         }
     }
     if editable_dynamic {
-        let fixed: HashSet<_> = sheet.arrays.iter().map(|(k,_)| k).collect();
-        for &key in source.spill_shapes.keys().chain(sheet.spill_shapes.keys()) {
-            if fixed.contains(&key) { continue; }
-            let before = source.spill_shapes.get(&key);
-            let after = sheet.spill_shapes.get(&key);
+        let fixed: HashSet<_> = sheet.arrays.iter().map(|(k, _)| *k).collect();
+        let mut dyn_candidates: BTreeSet<CellRef> = source
+            .spill_shapes
+            .keys()
+            .chain(sheet.spill_shapes.keys())
+            .copied()
+            .collect();
+        for &k in &keys {
+            if !fixed.contains(&k)
+                && sheet
+                    .formula_of(k.row, k.col)
+                    .is_some_and(crate::formula_needs_dynamic_meta)
+            {
+                dyn_candidates.insert(k);
+            }
+        }
+        for key in dyn_candidates {
+            if fixed.contains(&key) {
+                continue;
+            }
+            let before = source.spill_shapes.get(&key).copied();
+            let after = sheet.spill_shapes.get(&key).copied().or_else(|| {
+                sheet
+                    .formula_of(key.row, key.col)
+                    .filter(|f| crate::formula_needs_dynamic_meta(f))
+                    .map(|_| (1, 1))
+            });
             if before != after || keys.contains(&key) {
                 keys.insert(key);
-                let rect = |shape: Option<&(u32,u32)>| match shape {
-                    Some(&s) => Some(Some(super::dynamic::area(key,s)?)),
+                let rect = |shape: Option<(u32, u32)>| match shape {
+                    Some(s) => Some(Some(super::dynamic::area(key, s)?)),
                     None => Some(None),
                 };
-                changed_styles.dynamic.insert(key, (rect(before)?,rect(after)?));
+                changed_styles.dynamic.insert(key, (rect(before)?, rect(after)?));
             }
         }
     }
@@ -1027,7 +1051,10 @@ fn replacement(
                                     return None;
                                 }
                                 let formula = new?.formula.as_deref()?;
-                                let f = crate::add_fn_prefixes(formula.strip_prefix('=').unwrap_or(formula));
+                                let f = crate::add_fn_prefixes_with_tables(
+                                    formula.strip_prefix('=').unwrap_or(formula),
+                                    &styles.table_names,
+                                );
                                 definition = Some(std::borrow::Cow::Owned(format!(
                                     "<f t=\"shared\" ref=\"{}\" si=\"{si}\">{}</f>",
                                     super::dynamic::reference(new_rect),
@@ -1085,19 +1112,22 @@ fn replacement(
         if let Some(rect) = new {
             out.push_str(&format!(" cm=\"{}\"", styles.dynamic_index?));
             let formula = cell.formula.as_deref()?;
-            let f = crate::add_fn_prefixes(formula.strip_prefix('=').unwrap_or(formula));
+            let f = crate::add_fn_prefixes_with_tables(
+                formula.strip_prefix('=').unwrap_or(formula),
+                &styles.table_names,
+            );
             let f = format!("<f t=\"array\" ref=\"{}\">{}</f>",super::dynamic::reference(*rect),xml_text(&f)?);
             if cell.value == Value::Error(crate::formula::ErrKind::Spill) {
                 return Some(format!("{out} t=\"e\">{f}<v>#SPILL!</v></c>"));
             }
-            return model_cell_xml(out, cell, Some(&f));
+            return model_cell_xml(out, cell, Some(&f), &styles.table_names);
         }
-        return cell_with_runs(out,cell,None,sheet.rich.get(&(key.row,key.col)).map(Vec::as_slice));
+        return cell_with_runs(out, cell, None, sheet.rich.get(&(key.row,key.col)).map(Vec::as_slice), &styles.table_names);
     }
     if same_formula && cell.formula.is_some() && !saw_formula_tag {
         return None;
     }
-    cell_with_runs(out, cell, definition.as_deref(), sheet.rich.get(&(key.row, key.col)).map(Vec::as_slice))
+    cell_with_runs(out, cell, definition.as_deref(), sheet.rich.get(&(key.row, key.col)).map(Vec::as_slice), &styles.table_names)
 }
 
 pub(super) fn supports_runs(cell: &Cell, runs: &[crate::richtext::RichRun]) -> bool {
@@ -1107,15 +1137,26 @@ pub(super) fn supports_runs(cell: &Cell, runs: &[crate::richtext::RichRun]) -> b
             && r.size.is_none_or(|v| v.is_finite() && v > 0.0))
 }
 
-pub(super) fn cell_with_runs(out: String, cell: &Cell, original_formula: Option<&str>, runs: Option<&[crate::richtext::RichRun]>) -> Option<String> {
+pub(super) fn cell_with_runs(
+    out: String,
+    cell: &Cell,
+    original_formula: Option<&str>,
+    runs: Option<&[crate::richtext::RichRun]>,
+    table_names: &[String],
+) -> Option<String> {
     let Some(runs) = runs.filter(|r| !r.is_empty()) else {
-        return model_cell_xml(out,cell,original_formula);
+        return model_cell_xml(out, cell, original_formula, table_names);
     };
     if !supports_runs(cell,runs) { return None; }
     Some(format!("{out} t=\"inlineStr\">{}</c>", crate::richtext::runs_to_inline(runs)))
 }
 
-pub(super) fn model_cell_xml(mut out: String, cell: &Cell, original_formula: Option<&str>) -> Option<String> {
+pub(super) fn model_cell_xml(
+    mut out: String,
+    cell: &Cell,
+    original_formula: Option<&str>,
+    table_names: &[String],
+) -> Option<String> {
     match &cell.value {
         Value::Empty => {}
         Value::Number(n) if n.is_finite() => {}
@@ -1144,7 +1185,7 @@ pub(super) fn model_cell_xml(mut out: String, cell: &Cell, original_formula: Opt
             }
             out.push_str(definition);
         } else {
-            let f = crate::add_fn_prefixes(f.strip_prefix('=').unwrap_or(f));
+            let f = crate::add_fn_prefixes_with_tables(f.strip_prefix('=').unwrap_or(f), table_names);
             let esc = xml_text(&f)?;
             out.push_str("<f>");
             out.push_str(&esc);
@@ -1762,6 +1803,7 @@ fn plain_new_sheet_supported(sheet: &Sheet) -> bool {
         && sheet.rich.is_empty()
         && sheet.arrays.is_empty()
         && sheet.spill_shapes.is_empty()
+        && !super::fresh::has_dynamic(sheet)
         && sheet.hyperlinks.is_empty()
         && sheet.textboxes.is_empty()
         && sheet.sparklines.is_empty()
@@ -1988,8 +2030,9 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
             } else {
                 true
             };
+        let table_names = crate::collect_table_names(wb);
         let Some((mini, sig)) =
-            super::fresh::write_sheet_parallel_zip(part, &shell, sheet, sst_lookup, &direct_xf)?
+            super::fresh::write_sheet_parallel_zip(part, &shell, sheet, sst_lookup, &direct_xf, &table_names)?
         else {
             return Ok(None);
         };
@@ -2082,8 +2125,9 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
     shell.push_str("<sheetData/>");
     shell.push_str(footer);
 
+    let table_names = crate::collect_table_names(wb);
     let Some((mini, sig)) =
-        super::fresh::write_sheet_parallel_zip(part, &shell, sheet, None, &direct_xf)?
+        super::fresh::write_sheet_parallel_zip(part, &shell, sheet, None, &direct_xf, &table_names)?
     else {
         return Ok(None);
     };
@@ -2107,6 +2151,7 @@ pub(super) fn write_with_style_receipt(
     let mut handled_note_sheets: HashSet<u64> = HashSet::new();
     let sst = signature(&mut zip, "xl/sharedStrings.xml");
     let style_part = signature(&mut zip, "xl/styles.xml");
+    let table_names = crate::collect_table_names(wb);
     let style_xml = std::cell::OnceCell::new();
     let dynamic = std::cell::OnceCell::new();
     let mut base_targets: Option<HashMap<String, String>> = None;
@@ -2171,7 +2216,8 @@ pub(super) fn write_with_style_receipt(
             return Ok(DeltaSummary::default());
         }
         let has_live_dynamic = super::fresh::has_dynamic(sheet);
-        let edit_dynamic = if source.spill_shapes.is_empty() && sheet.spill_shapes.is_empty() {
+        let mut sheet_wants_new_meta = false;
+        let edit_dynamic = if source.spill_shapes.is_empty() && !has_live_dynamic {
             None
         } else {
             match *dynamic.get_or_init(|| super::dynamic::editable(&mut zip)) {
@@ -2180,7 +2226,7 @@ pub(super) fn write_with_style_receipt(
                     && has_live_dynamic
                     && zip.index_for_name(super::dynamic::PART).is_none() =>
                 {
-                    need_new_metadata = true;
+                    sheet_wants_new_meta = true;
                     Some(1)
                 }
                 None => None,
@@ -2195,6 +2241,12 @@ pub(super) fn write_with_style_receipt(
         }) else {
             return Ok(DeltaSummary::default());
         };
+        changes.styles.table_names = table_names.clone();
+        if sheet_wants_new_meta
+            && changes.styles.dynamic.values().any(|(_, after)| after.is_some())
+        {
+            need_new_metadata = true;
+        }
         if sheet.layout_dirty || sheet.filter_dirty {
             let diff = crate::patch::layout_xml::Changes::diff_from_sheet(sheet, &source.layout);
             if !diff.rows.is_empty() || !diff.cols.is_empty() {
@@ -2557,7 +2609,7 @@ pub(super) fn write_with_style_receipt(
                     .compression_method(zip::CompressionMethod::Deflated)
                     .compression_level(Some(1)),
             )?;
-            if let Some(s) = super::fresh::write_plain_new_sheet(sheet, &mut out)? {
+            if let Some(s) = super::fresh::write_plain_new_sheet(sheet, &table_names, &mut out)? {
                 trusted_parts.insert(part, s);
             }
         } else {

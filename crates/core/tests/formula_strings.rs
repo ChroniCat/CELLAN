@@ -106,7 +106,7 @@ fn single_quoted_sheet_name_is_not_mistaken_for_a_table() {
 fn real_function_prefixes_are_still_normalized() {
     assert_eq!(
         sheetcore::normalize_formula("=_xlfn.XLOOKUP(A1,A:A,B:B)"),
-        "=XLOOKUP(A1,$A$1:$A$1048576,$B$1:$B$1048576)"
+        "=XLOOKUP(A1,A:A,B:B)"
     );
     assert_eq!(
         sheetcore::normalize_formula("=_xlfn._xlws.FILTER(A1:A3,B1:B3>0)"),
@@ -236,8 +236,8 @@ fn input_save_load_copy_keep_the_formula_text() {
         Some(moved.as_str()),
         "复制后的公式存盘重开被改写"
     );
-    // 再存一次，文本不变
-    sheetcore::xlsx::save_atomic(&path, &back).expect("二次保存失败");
+    // 再存一次，文本不变（基于最新重开版本保存，避免触发并发修改保护）
+    sheetcore::xlsx::save_atomic(&path, &reopened).expect("二次保存失败");
     let again = sheetcore::xlsx::load(&path).expect("二次载入失败");
     assert_eq!(again.sheets[0].get(0, 2).unwrap().formula.as_deref(), Some(r#"="Sales[Amount]""#));
 }

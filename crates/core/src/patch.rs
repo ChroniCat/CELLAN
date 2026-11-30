@@ -453,12 +453,15 @@ fn range_sqref(r: &(u32, u32, u32, u32)) -> String {
     )
 }
 
-fn cfvo_xml(c: &crate::cf::Cfvo) -> String {
+fn cfvo_xml(c: &crate::cf::Cfvo, table_names: &[String]) -> String {
     use crate::cf::CfvoKind;
     match c.kind {
         CfvoKind::Min => "<cfvo type=\"min\"/>".to_string(),
         CfvoKind::Max => "<cfvo type=\"max\"/>".to_string(),
-        CfvoKind::Formula => format!("<cfvo type=\"formula\" val=\"{}\"/>", esc(&c.formula)),
+        CfvoKind::Formula => {
+            let f = crate::add_fn_prefixes_with_tables(c.formula.trim_start_matches('='), table_names);
+            format!("<cfvo type=\"formula\" val=\"{}\"/>", esc(&f))
+        }
         _ => format!("<cfvo type=\"{}\" val=\"{}\"/>", c.type_name(), crate::model::format_number(c.val)),
     }
 }
@@ -466,6 +469,10 @@ fn cfvo_xml(c: &crate::cf::Cfvo) -> String {
 /// 按 Excel 的 priority 语义写出：priority 原样保留（0 的补号），
 /// 同表内按 priority 升序排列，XML 顺序不再是求值依据。
 pub fn cf_blocks_xml(blocks: &[crate::cf::CfBlock]) -> String {
+    cf_blocks_xml_with_tables(blocks, &[])
+}
+
+pub(crate) fn cf_blocks_xml_with_tables(blocks: &[crate::cf::CfBlock], table_names: &[String]) -> String {
     use crate::cf::CfKind;
     let mut out = String::new();
     // 先给所有规则一个最终 priority（未指定的按出现顺序补）
@@ -522,9 +529,11 @@ pub fn cf_blocks_xml(blocks: &[crate::cf::CfBlock]) -> String {
                     out.push_str(&format!(
                         "<cfRule type=\"cellIs\" operator=\"{opname}\" dxfId=\"{dxf}\" priority=\"{prio}\"{stop}>"
                     ));
-                    out.push_str(&format!("<formula>{}</formula>", esc(a)));
+                    let fa = crate::add_fn_prefixes_with_tables(a.trim_start_matches('='), table_names);
+                    out.push_str(&format!("<formula>{}</formula>", esc(&fa)));
                     if matches!(op, crate::cf::CfOp::Between | crate::cf::CfOp::NotBetween) {
-                        out.push_str(&format!("<formula>{}</formula>", esc(b2)));
+                        let fb = crate::add_fn_prefixes_with_tables(b2.trim_start_matches('='), table_names);
+                        out.push_str(&format!("<formula>{}</formula>", esc(&fb)));
                     }
                     out.push_str("</cfRule>");
                 }
@@ -607,16 +616,17 @@ pub fn cf_blocks_xml(blocks: &[crate::cf::CfBlock]) -> String {
                     ));
                 }
                 CfKind::Expr { formula, dxf } => {
+                    let f = crate::add_fn_prefixes_with_tables(formula.trim_start_matches('='), table_names);
                     out.push_str(&format!(
                         "<cfRule type=\"expression\" dxfId=\"{dxf}\" priority=\"{prio}\"{stop}><formula>{}</formula></cfRule>",
-                        esc(formula.trim_start_matches('='))
+                        esc(&f)
                     ));
                 }
                 CfKind::Scale { points } => {
                     out.push_str(&format!("<cfRule type=\"colorScale\" priority=\"{prio}\"{stop}><colorScale>"));
                     // schema：先全部 <cfvo>，再全部 <color>，不能交错
                     for (v, _) in points.iter() {
-                        out.push_str(&cfvo_xml(v));
+                        out.push_str(&cfvo_xml(v, table_names));
                     }
                     for (_, c) in points.iter() {
                         out.push_str(&format!(
@@ -634,15 +644,15 @@ pub fn cf_blocks_xml(blocks: &[crate::cf::CfBlock]) -> String {
                         if *show_value { 1 } else { 0 }
                     ));
                     for t in thresholds.iter() {
-                        out.push_str(&cfvo_xml(t));
+                        out.push_str(&cfvo_xml(t, table_names));
                     }
                     out.push_str("</iconSet></cfRule>");
                 }
                 CfKind::Bar { color, neg_color: _, min, max, show_value } => {
                     let sv = if *show_value { "" } else { " showValue=\"0\"" };
                     out.push_str(&format!("<cfRule type=\"dataBar\" priority=\"{prio}\"{stop}><dataBar{sv}>"));
-                    out.push_str(&cfvo_xml(min));
-                    out.push_str(&cfvo_xml(max));
+                    out.push_str(&cfvo_xml(min, table_names));
+                    out.push_str(&cfvo_xml(max, table_names));
                     out.push_str(&format!("<color rgb=\"FF{:02X}{:02X}{:02X}\"/>", color[0], color[1], color[2]));
                     out.push_str("</dataBar></cfRule>");
                 }
@@ -863,6 +873,10 @@ mod tests {
 // ---------------------------------------------------------------------------
 
 pub fn dv_xml(list: &[crate::dv::DataValidation]) -> String {
+    dv_xml_with_tables(list, &[])
+}
+
+pub(crate) fn dv_xml_with_tables(list: &[crate::dv::DataValidation], table_names: &[String]) -> String {
     use crate::dv::DvKind;
     let list: Vec<&crate::dv::DataValidation> = list
         .iter()
@@ -935,9 +949,11 @@ pub fn dv_xml(list: &[crate::dv::DataValidation]) -> String {
             None
         };
         out.push('>');
-        out.push_str(&format!("<formula1>{}</formula1>", esc(&f1)));
+        let f1_xml = crate::add_fn_prefixes_with_tables(f1.trim_start_matches('='), table_names);
+        out.push_str(&format!("<formula1>{}</formula1>", esc(&f1_xml)));
         if let Some(f2) = f2 {
-            out.push_str(&format!("<formula2>{}</formula2>", esc(&f2)));
+            let f2_xml = crate::add_fn_prefixes_with_tables(f2.trim_start_matches('='), table_names);
+            out.push_str(&format!("<formula2>{}</formula2>", esc(&f2_xml)));
         }
         out.push_str("</dataValidation>");
     }
@@ -2547,6 +2563,14 @@ pub(crate) fn defined_names_xml(xml: &str) -> Vec<(String, Option<usize>, String
 
 /// 覆盖写全部自定义名称，保留 _xlnm.* 内置打印/筛选名称。
 pub fn write_user_names(path: &Path, names: &[(String, Option<usize>, String)]) -> Result<()> {
+    write_user_names_with_tables(path, names, &[])
+}
+
+pub(crate) fn write_user_names_with_tables(
+    path: &Path,
+    names: &[(String, Option<usize>, String)],
+    table_names: &[String],
+) -> Result<()> {
     let previous = read_defined_names(path);
     let prev_names: std::collections::HashSet<&str> =
         previous.iter().map(|(name, _, _)| name.as_str()).collect();
@@ -2560,17 +2584,17 @@ pub fn write_user_names(path: &Path, names: &[(String, Option<usize>, String)]) 
         let mut defs = String::new();
         for (name, local, text) in names {
             // OOXML 的 definedName 正文不带前导 '='；带了 Excel 会拒绝打开
-            let body = text.trim_start_matches('=');
+            let body = crate::add_fn_prefixes_with_tables(text.trim_start_matches('='), table_names);
             match local {
                 Some(i) => defs.push_str(&format!(
                     "<{pfx}definedName name=\"{}\" localSheetId=\"{i}\">{}</{pfx}definedName>",
                     esc(name),
-                    esc(body)
+                    esc(&body)
                 )),
                 None => defs.push_str(&format!(
                     "<{pfx}definedName name=\"{}\">{}</{pfx}definedName>",
                     esc(name),
-                    esc(body)
+                    esc(&body)
                 )),
             }
         }

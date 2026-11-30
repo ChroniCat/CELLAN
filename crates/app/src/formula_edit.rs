@@ -6,6 +6,7 @@ use crate::{EditState, debug_flags, theme};
 use eframe::egui;
 
 /// 参数名来自函数签名：`SUM(number1,[number2],…)` → ["number1","number2（可选）"]。
+/// 正确处理带方括号组与省略号的签名（如 `MAP(array1,[array2,…],lambda)`、`GETPIVOTDATA(data_field,pivot_table,[field,item]…)`）。
 pub(super) fn fn_arg_names(name: &str) -> Vec<String> {
     let sig = formula_signature(name);
     let (Some(open), Some(close)) = (sig.find('('), sig.rfind(')')) else {
@@ -15,20 +16,98 @@ pub(super) fn fn_arg_names(name: &str) -> Vec<String> {
     if inner.trim().is_empty() || inner.trim() == "参数…" {
         return Vec::new();
     }
-    inner
-        .split(',')
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty() && p != "…")
-        .map(|p| {
-            let opt = p.starts_with('[');
-            let p = p.trim_matches(|c| c == '[' || c == ']');
-            if opt {
-                format!("{p}（可选）")
-            } else {
-                p.to_string()
-            }
-        })
-        .collect()
+    let mut out = Vec::new();
+    let mut in_bracket = false;
+    for raw in inner.split(',') {
+        let trimmed = raw.trim();
+        let starts_opt = trimmed.starts_with('[');
+        let ends_opt = trimmed.ends_with(']') || trimmed.ends_with("]…");
+        let opt = in_bracket || starts_opt;
+        if starts_opt && !ends_opt {
+            in_bracket = true;
+        } else if ends_opt {
+            in_bracket = false;
+        }
+        let cleaned = trimmed.trim_matches(|c| matches!(c, '[' | ']' | '…' | ' '));
+        if cleaned.is_empty() {
+            continue;
+        }
+        if opt {
+            out.push(format!("{cleaned}（可选）"));
+        } else {
+            out.push(cleaned.to_string());
+        }
+    }
+    out
+}
+
+/// 判断函数是否接受可变长参数（签名含 `…`）。
+pub(super) fn fn_is_variadic(name: &str) -> bool {
+    let sig = formula_signature(name);
+    let (Some(open), Some(close)) = (sig.find('('), sig.rfind(')')) else {
+        return false;
+    };
+    let inner = sig[open + 1..close].trim();
+    inner != "参数…" && inner.contains('…')
+}
+
+/// 可变长函数每追加一组参数的步长（成对条件函数为 2，其余为 1）。
+pub(super) fn fn_variadic_step(name: &str) -> usize {
+    let up = name.to_ascii_uppercase();
+    if matches!(
+        up.as_str(),
+        "SUMIFS"
+            | "COUNTIFS"
+            | "AVERAGEIFS"
+            | "MAXIFS"
+            | "MINIFS"
+            | "IFS"
+            | "SWITCH"
+            | "GETPIVOTDATA"
+            | "LET"
+            | "SORTBY"
+    ) {
+        2
+    } else {
+        1
+    }
+}
+
+/// 按需为向导生成至少 `count` 个参数标签（支持可变长参数动态扩行，绝不截断已有参数）。
+pub(super) fn fn_arg_labels_for(name: &str, count: usize) -> Vec<String> {
+    let mut labels = fn_arg_names(name);
+    if labels.is_empty() || count <= labels.len() {
+        return labels;
+    }
+    let step = fn_variadic_step(name);
+    let base_len = labels.len();
+    let split_stem_num = |lbl: &str| -> (String, usize) {
+        let plain = fn_arg_plain(lbl);
+        let digits_start = plain
+            .rfind(|c: char| !c.is_ascii_digit())
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let (stem, digits) = plain.split_at(digits_start);
+        let base_num = digits.parse::<usize>().unwrap_or(1);
+        let stem = if stem.is_empty() { plain } else { stem };
+        (stem.to_string(), base_num)
+    };
+    while labels.len() < count {
+        let idx = labels.len();
+        if step == 2 && base_len >= 2 {
+            let pair_off = (idx - base_len) % 2;
+            let group_step = (idx - base_len) / 2 + 1;
+            let tmpl = &labels[base_len - 2 + pair_off];
+            let (stem, base_num) = split_stem_num(tmpl);
+            labels.push(format!("{stem}{}（可选）", base_num + group_step));
+        } else {
+            let tmpl = &labels[base_len - 1];
+            let (stem, base_num) = split_stem_num(tmpl);
+            let num = base_num + (idx - base_len) + 1;
+            labels.push(format!("{stem}{num}（可选）"));
+        }
+    }
+    labels
 }
 
 /// 参数名去掉「（可选）」标记，用作输入框的值占位。
@@ -99,6 +178,62 @@ fn is_inside_string_literal(buf: &str, byte_pos: usize) -> bool {
     in_str
 }
 
+/// 判断字节位置 `byte_pos` 是否落在双引号字符串、单引号工作表名或 `[...]` 结构化引用内部。
+fn is_inside_quoted_or_bracket(buf: &str, byte_pos: usize) -> bool {
+    let limit = byte_pos.min(buf.len());
+    let bytes = buf.as_bytes();
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut in_quote = false;
+    let mut bracket = 0usize;
+    while i < limit {
+        let b = bytes[i];
+        if in_str {
+            if b == b'"' {
+                if i + 1 < limit && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_quote {
+            if b == b'\'' {
+                if i + 1 < limit && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bracket > 0 {
+            if b == b'\'' && i + 1 < limit && matches!(bytes[i + 1], b'\'' | b'[' | b']' | b'#' | b'@') {
+                i += 2;
+                continue;
+            }
+            if b == b'[' {
+                bracket += 1;
+            } else if b == b']' {
+                bracket -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'\'' => in_quote = true,
+            b'[' => bracket += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    in_str || in_quote || bracket > 0
+}
+
 pub(super) fn formula_signature(name: &str) -> String {
     sheetcore::formula::fncat::signature(name)
 }
@@ -108,13 +243,13 @@ pub(super) fn function_desc(name: &str) -> &'static str {
 }
 
 /// 取 `=` 后位于 `caret_chars` 处正在输入的函数名前缀字节区间 `(start, end)`；
-/// 跳过双引号字符串字面量，数字开头或前导非运算符/分隔符返回 None。
+/// 跳过双引号字符串、单引号表名与 `[...]` 结构化引用，数字开头或前导非运算符/分隔符返回 None。
 fn formula_token_span_at(buf: &str, caret_chars: usize) -> Option<(usize, usize)> {
     if !buf.starts_with('=') {
         return None;
     }
     let caret = byte_index_of_char(buf, caret_chars);
-    if is_inside_string_literal(buf, caret) {
+    if is_inside_quoted_or_bracket(buf, caret) {
         return None;
     }
     let prefix = &buf[..caret];
@@ -155,7 +290,7 @@ fn formula_token_span_at(buf: &str, caret_chars: usize) -> Option<(usize, usize)
     Some((start, end))
 }
 
-/// 当前光标位置最内层未闭合函数的签名与当前参数索引（跳过 `"..."` 字符串字面量）。
+/// 当前光标位置最内层未闭合函数的签名与当前参数索引（跳过 `"..."` 字符串、`'...'` 表名、`{...}` 数组常量与 `[...]` 结构化引用）。
 fn formula_open_signature_at(buf: &str, caret_chars: usize) -> Option<(String, usize)> {
     if !buf.starts_with('=') {
         return None;
@@ -164,6 +299,9 @@ fn formula_open_signature_at(buf: &str, caret_chars: usize) -> Option<(String, u
     let bytes = buf.as_bytes();
     let mut i = 0usize;
     let mut in_str = false;
+    let mut in_quote = false;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
     // 栈帧：(左括号字节偏移, 该层已见逗号数)
     let mut stack: Vec<(usize, usize)> = Vec::new();
     while i < caret {
@@ -179,13 +317,41 @@ fn formula_open_signature_at(buf: &str, caret_chars: usize) -> Option<(String, u
             i += 1;
             continue;
         }
+        if in_quote {
+            if b == b'\'' {
+                if i + 1 < caret && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bracket_depth > 0 {
+            if b == b'\'' && i + 1 < caret && matches!(bytes[i + 1], b'\'' | b'[' | b']' | b'#' | b'@') {
+                i += 2;
+                continue;
+            }
+            if b == b'[' {
+                bracket_depth += 1;
+            } else if b == b']' {
+                bracket_depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
         match b {
             b'"' => in_str = true,
-            b'(' => stack.push((i, 0)),
-            b')' => {
+            b'\'' => in_quote = true,
+            b'[' => bracket_depth += 1,
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'(' if brace_depth == 0 => stack.push((i, 0)),
+            b')' if brace_depth == 0 => {
                 let _ = stack.pop();
             }
-            b',' => {
+            b',' if brace_depth == 0 => {
                 if let Some(top) = stack.last_mut() {
                     top.1 += 1;
                 }
@@ -209,7 +375,7 @@ fn formula_open_signature_at(buf: &str, caret_chars: usize) -> Option<(String, u
             continue;
         }
         let name = buf[start..open].to_ascii_uppercase();
-        if sheetcore::formula::functions::implemented().iter().any(|f| *f == name) {
+        if sheetcore::formula::fncat::is_catalog_function(&name) {
             return Some((formula_signature(&name), arg_idx));
         }
     }
@@ -239,7 +405,7 @@ pub(super) fn formula_help_at(buf: &str, caret_chars: usize) -> Option<FormulaHe
         if token.chars().count() >= 2 {
             let up = token.to_ascii_uppercase();
             let mut ranked: Vec<(u8, &'static str)> = Vec::new();
-            for f in sheetcore::formula::functions::implemented() {
+            for f in sheetcore::formula::fncat::catalog() {
                 if let Some(tier) = func_match_tier(f, &up) {
                     ranked.push((tier, f));
                 }
@@ -342,6 +508,45 @@ pub(super) fn apply_formula_pick(ed: &mut EditState, help: &FormulaHelp, idx: us
 }
 
 /// 在编辑框下方（放不下则上方）画候选/签名提示。
+/// 计算参数提示条（`draw_formula_help`）中当前 `arg_idx` 应高亮的签名片段索引。
+/// 正确处理成对重复的可变长参数（如 `SUMIFS`/`COUNTIFS`/`AVERAGEIFS`/`MAXIFS`/`MINIFS`/
+/// `IFS`/`SWITCH`/`LET`/`SORTBY`/`GETPIVOTDATA`）以及中置省略号签名（如 `LET`/`MAP`/`LAMBDA`）。
+pub(super) fn active_signature_part_index(sig: &str, arg_idx: usize) -> Option<usize> {
+    let (open, close) = (sig.find('(')?, sig.rfind(')')?);
+    if close <= open {
+        return None;
+    }
+    let fn_name = sig[..open].trim();
+    let inner = &sig[open + 1..close];
+    if inner.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = inner.split(',').collect();
+    let is_ellipsis_only = |p: &str| {
+        p.trim_matches(|c: char| matches!(c, '[' | ']' | '…' | ' '))
+            .is_empty()
+    };
+    let repeat_at = parts
+        .iter()
+        .position(|p| is_ellipsis_only(p))
+        .or_else(|| parts.iter().any(|p| p.contains('…')).then_some(parts.len()));
+    match repeat_at {
+        None => (arg_idx < parts.len()).then_some(arg_idx),
+        Some(ep) => {
+            if arg_idx < ep {
+                Some(arg_idx)
+            } else if ep == 0 {
+                None
+            } else {
+                let step = fn_variadic_step(fn_name);
+                let group_len = step.min(ep);
+                let group_start = ep - group_len;
+                Some(group_start + (arg_idx - ep) % group_len)
+            }
+        }
+    }
+}
+
 pub(super) fn draw_formula_help(
     ctx: &egui::Context,
     anchor: egui::Pos2,
@@ -398,17 +603,7 @@ pub(super) fn draw_formula_help(
                         } else {
                             inner.split(',').collect()
                         };
-                        let has_ellipsis = parts.iter().any(|p| p.trim() == "…");
-                        let target_idx = if parts.is_empty() {
-                            None
-                        } else if arg_idx < parts.len() && parts[arg_idx].trim() != "…" {
-                            Some(arg_idx)
-                        } else if has_ellipsis {
-                            // 可变长参数（如 SUM(number1,[number2],…)）：高亮最后一个实际参数位
-                            parts.iter().rposition(|p| p.trim() != "…")
-                        } else {
-                            None
-                        };
+                        let target_idx = active_signature_part_index(sig, arg_idx);
                         job.append(&sig[..=open], 0.0, normal_fmt.clone());
                         for (idx, p) in parts.iter().enumerate() {
                             if idx > 0 {
@@ -446,30 +641,16 @@ pub(super) fn formula_expects_ref_at_caret(buf: &str, caret: usize) -> bool {
     )
 }
 
-/// 解析外层公式调用 `=FUNC(arg1, arg2, ...)` 用于函数向导回填（正确跳过引号与嵌套括号）。
-pub(super) fn parse_outer_formula_call(raw: &str) -> Option<(String, Vec<String>)> {
-    let t = raw.trim();
-    let body = t.strip_prefix('=')?.trim();
-    let open = body.find('(')?;
-    let name = body[..open].trim().to_ascii_uppercase();
-    if name.is_empty()
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
-    {
-        return None;
-    }
-    if !sheetcore::formula::functions::implemented()
-        .iter()
-        .any(|f| *f == name)
-    {
-        return None;
-    }
-    let bytes = body.as_bytes();
+/// 扫描从 `open`（`(` 字节偏移）开始的函数参数列表，返回 `(args, close_paren_byte_opt)`；
+/// 正确跳过 `"..."`、`'...'`、`{...}` 与 `[...]` 内部的逗号与括号。
+fn split_call_args_from_open(s: &str, open: usize) -> (Vec<String>, Option<usize>) {
+    let bytes = s.as_bytes();
     let mut i = open + 1;
     let mut depth = 1i32;
     let mut brace = 0i32;
+    let mut bracket = 0i32;
     let mut in_str = false;
+    let mut in_quote = false;
     let mut arg_start = i;
     let mut args = Vec::new();
     let mut close_pos = None;
@@ -486,35 +667,58 @@ pub(super) fn parse_outer_formula_call(raw: &str) -> Option<(String, Vec<String>
             i += 1;
             continue;
         }
+        if in_quote {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bracket > 0 {
+            if b == b'\''
+                && i + 1 < bytes.len()
+                && matches!(bytes[i + 1], b'\'' | b'[' | b']' | b'#' | b'@')
+            {
+                i += 2;
+                continue;
+            }
+            if b == b'[' {
+                bracket += 1;
+            } else if b == b']' {
+                bracket -= 1;
+            }
+            i += 1;
+            continue;
+        }
         match b {
             b'"' => in_str = true,
-            b'(' => depth += 1,
-            b')' => {
+            b'\'' => in_quote = true,
+            b'[' => bracket += 1,
+            b'{' => brace += 1,
+            b'}' => brace = (brace - 1).max(0),
+            b'(' if brace == 0 => depth += 1,
+            b')' if brace == 0 => {
                 depth -= 1;
                 if depth == 0 {
-                    args.push(body[arg_start..i].trim().to_string());
+                    args.push(s[arg_start..i].trim().to_string());
                     close_pos = Some(i);
                     break;
                 }
             }
-            b'{' => brace += 1,
-            b'}' => brace -= 1,
             b',' if depth == 1 && brace == 0 => {
-                args.push(body[arg_start..i].trim().to_string());
+                args.push(s[arg_start..i].trim().to_string());
                 arg_start = i + 1;
             }
             _ => {}
         }
         i += 1;
     }
-    if let Some(cp) = close_pos {
-        // 确保外层是单一函数调用而非 `=SUM(A1)+SUM(B1)`
-        if !body[cp + 1..].trim().is_empty() {
-            return None;
-        }
-    } else {
-        // 未闭合括号也尽量回填已输入参数
-        let tail = body[arg_start..].trim();
+    if close_pos.is_none() {
+        let tail = s[arg_start..].trim();
         if !tail.is_empty() || !args.is_empty() {
             args.push(tail.to_string());
         }
@@ -522,5 +726,134 @@ pub(super) fn parse_outer_formula_call(raw: &str) -> Option<(String, Vec<String>
     if args.len() == 1 && args[0].is_empty() {
         args.clear();
     }
+    (args, close_pos)
+}
+
+/// 解析外层公式调用 `=FUNC(arg1, arg2, ...)` 用于函数向导回填（正确跳过双引号、单引号、数组花括号与结构化方括号）。
+pub(super) fn parse_outer_formula_call(raw: &str) -> Option<(String, Vec<String>)> {
+    let t = raw.trim();
+    let body = t.strip_prefix('=')?.trim();
+    let open = body.find('(')?;
+    let name = body[..open].trim().to_ascii_uppercase();
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+    {
+        return None;
+    }
+    if !sheetcore::formula::fncat::is_catalog_function(&name) {
+        return None;
+    }
+    let (args, close_pos) = split_call_args_from_open(body, open);
+    if let Some(cp) = close_pos {
+        // 确保外层是单一函数调用而非 `=SUM(A1)+SUM(B1)`
+        if !body[cp + 1..].trim().is_empty() {
+            return None;
+        }
+    }
     Some((name, args))
+}
+
+/// 在编辑态打开 `fx` 时定位要替换的函数调用字符区间 `(start_char, end_char, name, args)`：
+/// 优先匹配光标所在的最内层函数调用区间（不含前导 `=`），若光标落在外层公式之外（如 `=` 前）
+/// 则回退到整条外层公式（含前导 `=`），以便确定后原地替换而不重复拼接。
+pub(super) fn parse_formula_call_at_caret(
+    raw: &str,
+    caret_chars: usize,
+) -> Option<(usize, usize, String, Vec<String>)> {
+    if !raw.trim_start().starts_with('=') {
+        return None;
+    }
+    let caret = byte_index_of_char(raw, caret_chars);
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut in_quote = false;
+    let mut brace = 0usize;
+    let mut bracket = 0usize;
+    let mut best: Option<(usize, usize, String, Vec<String>)> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_quote {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bracket > 0 {
+            if b == b'\''
+                && i + 1 < bytes.len()
+                && matches!(bytes[i + 1], b'\'' | b'[' | b']' | b'#' | b'@')
+            {
+                i += 2;
+                continue;
+            }
+            if b == b'[' {
+                bracket += 1;
+            } else if b == b']' {
+                bracket -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'\'' => in_quote = true,
+            b'[' => bracket += 1,
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'(' if brace == 0 => {
+                let mut ns = i;
+                while ns > 0 {
+                    let Some(ch) = raw[..ns].chars().next_back() else { break };
+                    if ch.is_ascii_alphanumeric() || ch == '.' || ch == '_' {
+                        ns -= ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if ns < i {
+                    let name = raw[ns..i].to_ascii_uppercase();
+                    if sheetcore::formula::fncat::is_catalog_function(&name) {
+                        let (args, close_pos) = split_call_args_from_open(raw, i);
+                        let end_b = close_pos.map(|cp| cp + 1).unwrap_or(raw.len());
+                        if caret >= ns && caret <= end_b {
+                            let s_ch = raw[..ns].chars().count();
+                            let e_ch = raw[..end_b].chars().count();
+                            let replace = match &best {
+                                None => true,
+                                Some((bs, be, _, _)) => (e_ch - s_ch) <= (be - bs),
+                            };
+                            if replace {
+                                best = Some((s_ch, e_ch, name, args));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if best.is_some() {
+        return best;
+    }
+    parse_outer_formula_call(raw).map(|(name, args)| (0, raw.chars().count(), name, args))
 }

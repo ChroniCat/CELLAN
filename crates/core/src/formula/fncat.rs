@@ -324,7 +324,20 @@ static TABLE: &[(&str, &str)] = &[
     ("NETWORKDAYS.INTL", "日期与时间"),
     ("IMAGE", "查找与引用"),
     ("DISPIMG", "查找与引用"),
-    ("DATESTRING", "日期"),
+    ("DATESTRING", "日期与时间"),
+    ("CHITEST", "统计"),
+    ("FTEST", "统计"),
+    ("TDIST", "统计"),
+    ("TTEST", "统计"),
+    ("STDEVPA", "统计"),
+    ("VARPA", "统计"),
+    ("MUNIT", "数学与三角函数"),
+    ("REPLACEB", "文本"),
+    ("DBCS", "文本"),
+    ("WIDECHAR", "文本"),
+    ("JIS", "文本"),
+    ("BAHTTEXT", "文本"),
+    ("RMB", "文本"),
     ("NUMBERSTRING", "文本"),
     ("NUMBERVALUE", "文本"),
     ("ODDFPRICE", "财务"),
@@ -436,7 +449,7 @@ static RULES: &[(&str, &str)] = &[
     ("MODE", "统计"),
     ("STDEV", "统计"),
     ("VAR", "统计"),
-    ("COVARIANCE", "统计"),
+    ("COVARIANCE.", "统计"),
     ("PEARSON", "统计"),
     ("RSQ", "统计"),
     ("FORECAST", "统计"),
@@ -536,6 +549,7 @@ static DOCS: &[(&str, &str, &str)] = &[
     ("AVERAGEA", "AVERAGEA(value1,[value2],…)", "计算含文本与逻辑值在内的平均值"),
     ("AVERAGEIF", "AVERAGEIF(range,criteria,[average_range])", "计算满足单个条件的单元格平均值"),
     ("AVERAGEIFS", "AVERAGEIFS(average_range,criteria_range1,criteria1,…)", "计算满足多组条件的单元格平均值"),
+    ("BAHTTEXT", "BAHTTEXT(number)", "将数字转换为泰铢文本"),
     ("BASE", "BASE(number,radix,[min_length])", "将十进制整数转换为指定进制文本"),
     ("BESSELI", "BESSELI(x,n)", "返回修正贝塞尔函数 In(x)"),
     ("BESSELJ", "BESSELJ(x,n)", "返回贝塞尔函数 Jn(x)"),
@@ -571,6 +585,7 @@ static DOCS: &[(&str, &str, &str)] = &[
     ("CHISQ.INV", "CHISQ.INV(probability,deg_freedom)", "返回卡方分布左尾反函数"),
     ("CHISQ.INV.RT", "CHISQ.INV.RT(probability,deg_freedom)", "返回卡方分布右尾反函数"),
     ("CHISQ.TEST", "CHISQ.TEST(actual_range,expected_range)", "返回卡方独立性检验 P 值"),
+    ("CHITEST", "CHITEST(actual_range,expected_range)", "返回卡方独立性检验值（兼容版）"),
     ("CHOOSE", "CHOOSE(index_num,value1,[value2],…)", "根据索引号从参数列表中选取对应项"),
     ("CHOOSECOLS", "CHOOSECOLS(array,col_num1,[col_num2],…)", "从数组中提取指定序号的列"),
     ("CHOOSEROWS", "CHOOSEROWS(array,row_num1,[row_num2],…)", "从数组中提取指定序号的行"),
@@ -604,7 +619,6 @@ static DOCS: &[(&str, &str, &str)] = &[
     ("COUPNUM", "COUPNUM(settlement,maturity,frequency,[basis])", "返回成交日至到期日之间的付息次数"),
     ("COUPPCD", "COUPPCD(settlement,maturity,frequency,[basis])", "返回成交日之前的上一个付息日"),
     ("COVAR", "COVAR(array1,array2)", "返回总体协方差（兼容版）"),
-    ("COVARIANCE", "COVARIANCE(array1,array2)", "返回协方差"),
     ("COVARIANCE.P", "COVARIANCE.P(array1,array2)", "返回两组数据的总体协方差"),
     ("COVARIANCE.S", "COVARIANCE.S(array1,array2)", "返回两组数据的样本协方差"),
     ("CRITBINOM", "CRITBINOM(trials,probability_s,alpha)", "返回累积二项分布临界值（兼容版）"),
@@ -621,6 +635,7 @@ static DOCS: &[(&str, &str, &str)] = &[
     ("DAYS", "DAYS(end_date,start_date)", "返回两个日期之间相隔的天数"),
     ("DAYS360", "DAYS360(start_date,end_date,[method])", "按一年 360 天计算两日期间隔天数"),
     ("DB", "DB(cost,salvage,life,period,[month])", "使用固定余额递减法计算资产折旧"),
+    ("DBCS", "DBCS(text)", "将字符串中的半角英文字母或片假名转换为全角字符"),
     ("DCOUNT", "DCOUNT(database,field,criteria)", "统计数据库满足条件记录的数值个数"),
     ("DCOUNTA", "DCOUNTA(database,field,criteria)", "统计数据库满足条件记录的非空个数"),
     ("DDB", "DDB(cost,salvage,life,period,[factor])", "使用双倍余额递减法计算资产折旧"),
@@ -689,6 +704,7 @@ static DOCS: &[(&str, &str, &str)] = &[
     ("FORECAST.LINEAR", "FORECAST.LINEAR(x,known_y's,known_x's)", "使用线性回归沿趋势预测未来值"),
     ("FORMULATEXT", "FORMULATEXT(reference)", "以文本形式返回引用单元格的公式"),
     ("FREQUENCY", "FREQUENCY(data_array,bins_array)", "计算数值在各区间内的频次分布"),
+    ("FTEST", "FTEST(array1,array2)", "返回 F 检验的双尾概率（兼容版）"),
     ("FV", "FV(rate,nper,pmt,[pv],[type])", "计算固定利率下投资的终值"),
     ("FVSCHEDULE", "FVSCHEDULE(principal,schedule)", "计算本金经一系列变动利率复利后的终值"),
     ("GAMMA", "GAMMA(number)", "返回伽马函数值 Γ(x)"),
@@ -720,7 +736,6 @@ static DOCS: &[(&str, &str, &str)] = &[
     ("IFNA", "IFNA(value,value_if_na)", "若表达式返回 #N/A 则返回指定替代值"),
     ("IFS", "IFS(test1,value1,[test2,value2],…)", "依次检查多个条件并返回首个为真的结果"),
     ("IMABS", "IMABS(inumber)", "返回复数的绝对值（模）"),
-    ("IMADD", "IMADD(inumber1,[inumber2],…)", "返回复数之和"),
     ("IMAGE", "IMAGE(source, [alt_text], [sizing], [height], [width])", "从 HTTPS 地址显示单元格图片"),
     ("IMAGINARY", "IMAGINARY(inumber)", "返回复数的虚部系数"),
     ("IMARGUMENT", "IMARGUMENT(inumber)", "返回复数的辐角（弧度）"),
@@ -731,7 +746,6 @@ static DOCS: &[(&str, &str, &str)] = &[
     ("IMLN", "IMLN(inumber)", "返回复数的自然对数"),
     ("IMLOG10", "IMLOG10(inumber)", "返回复数的以 10 为底对数"),
     ("IMLOG2", "IMLOG2(inumber)", "返回复数的以 2 为底对数"),
-    ("IMMUL", "IMMUL(inumber1,[inumber2],…)", "返回复数的乘积"),
     ("IMPOWER", "IMPOWER(inumber,number)", "返回复数的指定次幂"),
     ("IMPRODUCT", "IMPRODUCT(inumber1,[inumber2],…)", "返回多个复数的乘积"),
     ("IMREAL", "IMREAL(inumber)", "返回复数的实部系数"),
@@ -763,6 +777,7 @@ static DOCS: &[(&str, &str, &str)] = &[
     ("ISOWEEKNUM", "ISOWEEKNUM(date)", "返回日期所属的 ISO 标准周数"),
     ("ISREF", "ISREF(value)", "判断参数是否为有效单元格引用"),
     ("ISTEXT", "ISTEXT(value)", "判断值是否为文本"),
+    ("JIS", "JIS(text)", "将字符串中的半角英文字母或片假名转换为全角字符"),
     ("KURT", "KURT(number1,[number2],…)", "返回数据集的峰值"),
     ("LAMBDA", "LAMBDA([parameter1,…],calculation)", "定义可复用的自定义匿名函数"),
     ("LARGE", "LARGE(array,k)", "返回数据集中第 k 大的值"),
@@ -808,6 +823,7 @@ static DOCS: &[(&str, &str, &str)] = &[
     ("MONTH", "MONTH(serial_number)", "提取日期对应的月份（1–12）"),
     ("MROUND", "MROUND(number,multiple)", "舍入到最接近的指定倍数"),
     ("MULTINOMIAL", "MULTINOMIAL(number1,[number2],…)", "返回参数和的阶乘与各参数阶乘乘积之比"),
+    ("MUNIT", "MUNIT(dimension)", "返回指定维度的单位矩阵"),
     ("N", "N(value)", "将值转换为数字"),
     ("NA", "NA()", "返回 #N/A 错误值"),
     ("NEGBINOM.DIST", "NEGBINOM.DIST(number_f,number_s,probability_s,cumulative)", "返回负二项分布"),
@@ -883,9 +899,11 @@ static DOCS: &[(&str, &str, &str)] = &[
     ("REGEXREPLACE", "REGEXREPLACE(text,pattern,replacement,[occurrence],[case_sensitivity])", "按正则表达式替换文本中的匹配内容"),
     ("REGEXTEST", "REGEXTEST(text,pattern,[case_sensitivity])", "检测文本是否匹配指定正则表达式"),
     ("REPLACE", "REPLACE(old_text,start_num,num_chars,new_text)", "按起始位置与长度替换文本中的字符"),
+    ("REPLACEB", "REPLACEB(old_text,start_num,num_bytes,new_text)", "按字节数替换文本中的指定字符"),
     ("REPT", "REPT(text,number_times)", "按指定次数重复显示文本"),
     ("RIGHT", "RIGHT(text,[num_chars])", "从文本右侧截取指定数量字符"),
     ("RIGHTB", "RIGHTB(text,[num_bytes])", "从文本右侧按双字节数截取子串"),
+    ("RMB", "RMB(number,[decimals])", "按人民币货币格式将数字转换为文本"),
     ("ROMAN", "ROMAN(number,[form])", "将阿拉伯数字转换为罗马数字文本"),
     ("ROUND", "ROUND(number,num_digits)", "按指定小数位数四舍五入"),
     ("ROUNDDOWN", "ROUNDDOWN(number,num_digits)", "沿趋近零方向舍去多余小数位"),
@@ -922,6 +940,7 @@ static DOCS: &[(&str, &str, &str)] = &[
     ("STDEV.S", "STDEV.S(number1,[number2],…)", "估算样本标准差"),
     ("STDEVA", "STDEVA(value1,[value2],…)", "估算含文本和逻辑值的样本标准差"),
     ("STDEVP", "STDEVP(number1,[number2],…)", "计算总体标准差（兼容版）"),
+    ("STDEVPA", "STDEVPA(value1,[value2],…)", "计算含文本和逻辑值的总体标准差"),
     ("STEYX", "STEYX(known_y's,known_x's)", "计算线性回归预测值的标准误差"),
     ("SUBSTITUTE", "SUBSTITUTE(text,old_text,new_text,[instance_num])", "将文本中指定旧子串替换为新子串"),
     ("SUBTOTAL", "SUBTOTAL(function_num,ref1,[ref2],…)", "分类汇总（1–11 含隐藏行，101–111 忽略隐藏行）"),
@@ -948,6 +967,7 @@ static DOCS: &[(&str, &str, &str)] = &[
     ("TBILLEQ", "TBILLEQ(settlement,maturity,discount)", "返回国库券的等效债券收益率"),
     ("TBILLPRICE", "TBILLPRICE(settlement,maturity,discount)", "返回面值 100 元国库券的价格"),
     ("TBILLYIELD", "TBILLYIELD(settlement,maturity,pr)", "返回国库券的收益率"),
+    ("TDIST", "TDIST(x,deg_freedom,tails)", "返回学生 t 分布的概率（兼容版）"),
     ("TEXT", "TEXT(value,format_text)", "按自定义数字格式将数值转为文本"),
     ("TEXTAFTER", "TEXTAFTER(text,delimiter,[instance_num],[match_mode],[match_end],[if_not_found])", "提取指定分隔符之后的文本"),
     ("TEXTBEFORE", "TEXTBEFORE(text,delimiter,[instance_num],[match_mode],[match_end],[if_not_found])", "提取指定分隔符之前的文本"),
@@ -965,6 +985,7 @@ static DOCS: &[(&str, &str, &str)] = &[
     ("TRIMMEAN", "TRIMMEAN(array,percent)", "剔除首尾极端值后计算内部均值"),
     ("TRUE", "TRUE()", "返回逻辑值 TRUE"),
     ("TRUNC", "TRUNC(number,[num_digits])", "直接截断保留指定小数位数"),
+    ("TTEST", "TTEST(array1,array2,tails,type)", "返回与学生 t 检验相关的概率（兼容版）"),
     ("TYPE", "TYPE(value)", "返回表示值数据类型的代码（1/2/4/16/64）"),
     ("UNICHAR", "UNICHAR(number)", "返回 Unicode 码位对应的字符"),
     ("UNICODE", "UNICODE(text)", "返回文本首字符的 Unicode 码位"),
@@ -977,6 +998,7 @@ static DOCS: &[(&str, &str, &str)] = &[
     ("VAR.S", "VAR.S(number1,[number2],…)", "估算样本方差"),
     ("VARA", "VARA(value1,[value2],…)", "估算含文本和逻辑值的样本方差"),
     ("VARP", "VARP(number1,[number2],…)", "计算总体方差（兼容版）"),
+    ("VARPA", "VARPA(value1,[value2],…)", "计算含文本和逻辑值的总体方差"),
     ("VDB", "VDB(cost,salvage,life,start_period,end_period,[factor],[no_switch])", "按可变余额递减法计算跨期折旧额"),
     ("VLOOKUP", "VLOOKUP(lookup_value,table_array,col_index_num,[range_lookup])", "在表格首列纵向查找并返回同行指定列的值"),
     ("VSTACK", "VSTACK(array1,[array2],…)", "将多个数组按垂直方向堆叠"),
@@ -984,6 +1006,7 @@ static DOCS: &[(&str, &str, &str)] = &[
     ("WEEKNUM", "WEEKNUM(serial_number,[return_type])", "返回日期在一年中的周数"),
     ("WEIBULL", "WEIBULL(x,alpha,beta,cumulative)", "返回韦伯分布（兼容版）"),
     ("WEIBULL.DIST", "WEIBULL.DIST(x,alpha,beta,cumulative)", "返回韦伯分布概率密度或累积分布"),
+    ("WIDECHAR", "WIDECHAR(text)", "将字符串中的半角字符转换为全角字符"),
     ("WORKDAY", "WORKDAY(start_date,days,[holidays])", "返回指定工作日数之前或之后的日期"),
     ("WORKDAY.INTL", "WORKDAY.INTL(start_date,days,[weekend],[holidays])", "按自定义周末计算增减工作日后的日期"),
     ("WRAPCOLS", "WRAPCOLS(vector,wrap_count,[pad_with])", "将一维向量按指定行数折成多列"),
@@ -1026,4 +1049,74 @@ pub fn description(name: &str) -> &'static str {
         .ok()
         .map(|idx| DOCS[idx].2)
         .unwrap_or("函数")
+}
+
+/// 非 Excel 标准函数名（不应暴露在自动补全 / 函数向导目录中，避免导出到 Excel 后出现 `#NAME?`）。
+const NON_EXCEL_CATALOG_EXCLUDED: &[&str] = &["COVARIANCE", "IMADD", "IMMUL"];
+
+/// 已在引擎实现且属于标准 Excel 兼容函数、应包含在函数目录中的补充列表。
+const EXTRA_CATALOG_FUNCTIONS: &[&str] = &[];
+
+/// 返回面向用户界面（自动补全、参数提示、函数向导）的标准已实现函数目录（按字母排序且去重）。
+pub fn catalog() -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = super::functions::implemented()
+        .into_iter()
+        .chain(EXTRA_CATALOG_FUNCTIONS.iter().copied())
+        .filter(|name| !NON_EXCEL_CATALOG_EXCLUDED.contains(name))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// 判断函数名是否属于用户可见函数目录（大小写不敏感）。
+pub fn is_catalog_function(name: &str) -> bool {
+    let up = name.to_ascii_uppercase();
+    if NON_EXCEL_CATALOG_EXCLUDED.contains(&up.as_str()) {
+        return false;
+    }
+    DOCS.binary_search_by(|(n, _, _)| (*n).cmp(up.as_str())).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docs_are_strictly_sorted_and_table_categories_are_valid() {
+        for w in DOCS.windows(2) {
+            assert!(
+                w[0].0 < w[1].0,
+                "DOCS 必须严格按字典序排列以便二分查找：{} >= {}",
+                w[0].0,
+                w[1].0
+            );
+        }
+        for &(name, cat) in TABLE {
+            assert!(
+                CATEGORIES.contains(&cat),
+                "函数 {name} 的分类 {cat:?} 不在 CATEGORIES 中"
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_includes_compat_stat_funcs_and_excludes_non_excel_aliases() {
+        let cat = catalog();
+        for name in ["TTEST", "FTEST", "CHITEST", "TDIST"] {
+            assert!(cat.contains(&name), "{name} 应出现在函数目录中");
+            assert_eq!(category(name), "统计");
+            assert!(signature_ref(name).is_some());
+            assert_ne!(description(name), "函数");
+            assert!(is_catalog_function(name));
+        }
+        assert_eq!(category("DATESTRING"), "日期与时间");
+        for non_excel in ["COVARIANCE", "IMADD", "IMMUL"] {
+            assert!(!cat.contains(&non_excel), "非 Excel 函数 {non_excel} 不应出现在目录中");
+            assert!(!is_catalog_function(non_excel));
+        }
+        // Standard COVARIANCE.P / COVARIANCE.S remain properly categorized
+        assert_eq!(category("COVARIANCE.P"), "统计");
+        assert_eq!(category("COVARIANCE.S"), "统计");
+    }
 }

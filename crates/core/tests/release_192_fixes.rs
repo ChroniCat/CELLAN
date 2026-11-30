@@ -101,7 +101,8 @@ fn groupby_and_pivotby_sort_mixed_types_and_errors_without_panicking() {
     assert_eq!(sh.value(1, 4), Value::Text("alpha".into()));
     assert_eq!(sh.value(2, 4), Value::Text("Beta".into()));
     assert_eq!(sh.value(3, 4), Value::Bool(true));
-    assert_eq!(sh.value(4, 4), Value::Empty);
+    // DA-9 (Excel 16): blank cell spilled onto worksheet grid materializes as numeric 0.
+    assert_eq!(sh.value(4, 4), Value::Number(0.0));
     // Descending metric sort (-2) does not panic even when one group sums to #DIV/0!
     assert_eq!(sh.value(0, 7), Value::Number(5.0));
     // PIVOTBY produced non-error top-left result without panicking

@@ -284,6 +284,11 @@ fn evaluate_cell<'a>(
     })
     .ok()
     .flatten()
+    .map(|v| match v {
+        // Formula-cell boundary: materialize Empty as 0.0 (DA-9 / P1-2)
+        FValue::Empty => FValue::Number(0.0),
+        other => other,
+    })
 }
 
 pub(super) struct Batch {
@@ -330,12 +335,14 @@ pub(super) fn evaluate_in<'a>(
     const SAMPLES: usize = 16;
     let stride = keys.len() / SAMPLES;
     let mut probe = None;
-    let eligible = (0..SAMPLES)
-        .filter(|&i| {
-            let slot = i * stride + (i * 37 + 17) % stride;
-            evaluate_cell(wb, scope, shared, ctx, keys[slot], &mut probe).is_some()
-        })
-        .count();
+    let eligible = super::functions::with_date_system(ctx.date_system, || {
+        (0..SAMPLES)
+            .filter(|&i| {
+                let slot = i * stride + (i * 37 + 17) % stride;
+                evaluate_cell(wb, scope, shared, ctx, keys[slot], &mut probe).is_some()
+            })
+            .count()
+    });
     if eligible < SAMPLES / 2 {
         return None;
     }
@@ -347,34 +354,36 @@ pub(super) fn evaluate_in<'a>(
         .collect();
 
     pool::run_parallel(workers, |_| {
-        let mut worker = None;
-        loop {
-            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                aborted.store(true, Ordering::Relaxed);
-                return;
-            }
-            let ci = next_chunk.fetch_add(1, Ordering::Relaxed);
-            if ci >= num_chunks {
-                return;
-            }
-            let start = ci * CHUNK;
-            let end = (start + CHUNK).min(keys.len());
-            let mut vals = Vec::with_capacity(end - start);
-            let mut completed = 0usize;
-            for (idx, &key) in keys[start..end].iter().enumerate() {
-                if idx % 256 == 0 && cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        super::functions::with_date_system(ctx.date_system, || {
+            let mut worker = None;
+            loop {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                     aborted.store(true, Ordering::Relaxed);
                     return;
                 }
-                let v = evaluate_cell(wb, scope, shared, ctx, key, &mut worker);
-                completed += usize::from(v.is_some());
-                vals.push(v);
+                let ci = next_chunk.fetch_add(1, Ordering::Relaxed);
+                if ci >= num_chunks {
+                    return;
+                }
+                let start = ci * CHUNK;
+                let end = (start + CHUNK).min(keys.len());
+                let mut vals = Vec::with_capacity(end - start);
+                let mut completed = 0usize;
+                for (idx, &key) in keys[start..end].iter().enumerate() {
+                    if idx % 256 == 0 && cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        aborted.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    let v = evaluate_cell(wb, scope, shared, ctx, key, &mut worker);
+                    completed += usize::from(v.is_some());
+                    vals.push(v);
+                }
+                if let Some(done) = done {
+                    done.fetch_add(completed, Ordering::Relaxed);
+                }
+                *chunk_outputs[ci].lock().unwrap() = vals;
             }
-            if let Some(done) = done {
-                done.fetch_add(completed, Ordering::Relaxed);
-            }
-            *chunk_outputs[ci].lock().unwrap() = vals;
-        }
+        });
     });
 
     if aborted.load(Ordering::Relaxed) || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {

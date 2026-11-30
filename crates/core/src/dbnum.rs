@@ -2,6 +2,7 @@
 
 const DIGITS_LOWER: [&str; 10] = ["〇", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
 const DIGITS_UPPER: [&str; 10] = ["零", "壹", "贰", "叁", "肆", "伍", "陆", "柒", "捌", "玖"];
+const DIGITS_FULLWIDTH: [&str; 10] = ["０", "１", "２", "３", "４", "５", "６", "７", "８", "９"];
 const UNITS_LOWER: [&str; 4] = ["", "十", "百", "千"];
 const UNITS_UPPER: [&str; 4] = ["", "拾", "佰", "仟"];
 const BIG_UNITS: [&str; 5] = ["", "万", "亿", "兆", "京"];
@@ -10,7 +11,7 @@ const BIG_UNITS: [&str; 5] = ["", "万", "亿", "兆", "京"];
 pub enum DbNumKind {
     /// `[DBNum1]` 中文小写数字
     Lower,
-    /// `[DBNum2]` 中文大写数字（含 `￥`/`¥`/`元` 时为人民币大写）
+    /// `[DBNum2]` 中文大写数字（含 `￥`/`¥`/`rmb` 货币预设时为人民币大写）
     Upper { rmb: bool },
     /// `[DBNum3]` 全角数字
     FullWidth,
@@ -20,10 +21,7 @@ pub enum DbNumKind {
 pub fn detect_dbnum(raw: &str) -> Option<DbNumKind> {
     let lower = raw.to_ascii_lowercase();
     if lower.contains("[dbnum2]") {
-        let rmb = raw.contains('￥')
-            || raw.contains('¥')
-            || raw.contains('元')
-            || lower.contains("rmb");
+        let rmb = raw.contains('￥') || raw.contains('¥') || lower.contains("rmb");
         Some(DbNumKind::Upper { rmb })
     } else if lower.contains("[dbnum1]") {
         Some(DbNumKind::Lower)
@@ -34,22 +32,101 @@ pub fn detect_dbnum(raw: &str) -> Option<DbNumKind> {
     }
 }
 
-/// 用 `[DBNum1]` / `[DBNum2]` / `[DBNum3]` 规则格式化数值。
+/// 用 `[DBNum1]` / `[DBNum2]` / `[DBNum3]` General 规则格式化数值。
 ///
-/// 对于包含 `#`/`0` 小数位定义的格式，非 RMB 模式下会按小数位数四舍五入后输出；
-/// RMB 模式下统一精确到分（两位小数）并按财务规范输出 `元/角/分/整`。
-pub fn format_dbnum(val: f64, kind: DbNumKind, raw: &str) -> Option<String> {
+/// - RMB 预设模式（如 `[DBNum2][$¥-804]#,##0.00`）精确到分输出 `元/角/分/整`；
+/// - Excel 常规 `[DBNum1]` / `[DBNum2]` / `[DBNum3]`（`General` / `G/通用格式` / 裸 `[DBNumN]`）
+///   对整数部分按位权输出中文单位 + 对应数字（`[DBNum3]` 为全角数字配小写单位，如 `１千２百３十４.５６`），
+///   负号与小数点采用 ASCII `'-'` / `'.'`，小数逐位映射对应数字。
+pub fn format_dbnum(val: f64, kind: DbNumKind, _raw: &str) -> Option<String> {
     if !val.is_finite() {
         return None;
     }
     match kind {
-        DbNumKind::Lower => Some(format_chinese_number(val, false, infer_decimals(raw))),
+        DbNumKind::Lower => Some(format_dbnum_general_with(val, &DIGITS_LOWER, &UNITS_LOWER)),
         DbNumKind::Upper { rmb: false } => {
-            Some(format_chinese_number(val, true, infer_decimals(raw)))
+            Some(format_dbnum_general_with(val, &DIGITS_UPPER, &UNITS_UPPER))
         }
         DbNumKind::Upper { rmb: true } => Some(format_rmb_upper(val)),
-        DbNumKind::FullWidth => Some(to_fullwidth(&format_plain_fallback(val))),
+        DbNumKind::FullWidth => Some(format_dbnum_general_with(
+            val,
+            &DIGITS_FULLWIDTH,
+            &UNITS_LOWER,
+        )),
     }
+}
+
+/// 将已按显式数字格式（如 `0.00`、`0元`、`000000`、`#,##0.00`）渲染出的文本逐位映射为 `[DBNumN]` 数字字符，
+/// 保留 `-`、`.`、`,`、`%` 与字面后缀不变（与 Excel 16 `[DBNum1]`/`[DBNum2]`/`[DBNum3]` 显式数字格式一致）。
+pub fn map_digits_for_number(text: &str, kind: DbNumKind) -> String {
+    match kind {
+        DbNumKind::FullWidth => to_fullwidth(text),
+        DbNumKind::Lower => map_ascii_digits(text, &DIGITS_LOWER),
+        DbNumKind::Upper { .. } => map_ascii_digits(text, &DIGITS_UPPER),
+    }
+}
+
+fn map_ascii_digits(text: &str, digits: &[&str; 10]) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            out.push_str(digits[(ch as u8 - b'0') as usize]);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Excel `[DBNum1]` / `[DBNum2]` 常规（General / G/通用格式）格式化：
+/// 整数部分输出中文位权数字，负数前加 ASCII `'-'`，小数用 ASCII `'.'` + 逐位中文数字。
+pub fn format_dbnum_general(val: f64, upper: bool) -> String {
+    if upper {
+        format_dbnum_general_with(val, &DIGITS_UPPER, &UNITS_UPPER)
+    } else {
+        format_dbnum_general_with(val, &DIGITS_LOWER, &UNITS_LOWER)
+    }
+}
+
+fn format_dbnum_general_with(
+    val: f64,
+    digits: &[&str; 10],
+    units: &[&str; 4],
+) -> String {
+    let negative = val < 0.0;
+    let abs = val.abs();
+    let formatted = crate::model::format_number(abs);
+    if formatted == "0" {
+        return digits[0].to_string();
+    }
+    if formatted.contains(['E', 'e']) {
+        let mut out = String::new();
+        if negative {
+            out.push('-');
+        }
+        out.push_str(&map_ascii_digits(&formatted, digits));
+        return out;
+    }
+    let (int_str, frac_opt) = match formatted.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (formatted.as_str(), None),
+    };
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+    if let Ok(ip) = int_str.parse::<u64>() {
+        out.push_str(&uint_to_place_value(ip, digits, units));
+    } else {
+        out.push_str(&map_ascii_digits(int_str, digits));
+    }
+    if let Some(fp) = frac_opt
+        && !fp.is_empty()
+    {
+        out.push('.');
+        out.push_str(&map_ascii_digits(fp, digits));
+    }
+    out
 }
 
 /// 将阿拉伯数字字符串中的数字转换为中文小写/大写或全角（用于日期等文本后处理）。
@@ -61,15 +138,6 @@ pub fn map_digits_for_date(text: &str, kind: DbNumKind) -> String {
     }
 }
 
-fn format_plain_fallback(val: f64) -> String {
-    if val == 0.0 {
-        return "0".to_string();
-    }
-    let s = format!("{val:.6}");
-    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-    trimmed.to_string()
-}
-
 fn to_fullwidth(text: &str) -> String {
     text.chars()
         .map(|c| match c {
@@ -79,49 +147,14 @@ fn to_fullwidth(text: &str) -> String {
         .collect()
 }
 
-fn infer_decimals(raw: &str) -> Option<usize> {
-    // 忽略方括号和引号内部，统计小数点后的 `0` / `#` 位数
-    let mut in_bracket = false;
-    let mut in_quote = false;
-    let mut after_dot = false;
-    let mut count = 0usize;
-    let mut saw_dot = false;
-    for ch in raw.chars() {
-        if in_quote {
-            if ch == '"' {
-                in_quote = false;
-            }
-            continue;
-        }
-        if in_bracket {
-            if ch == ']' {
-                in_bracket = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_quote = true,
-            '[' => in_bracket = true,
-            '.' => {
-                saw_dot = true;
-                after_dot = true;
-            }
-            '0' | '#' if after_dot => count += 1,
-            _ if after_dot => {}
-            _ => {}
-        }
-    }
-    if saw_dot {
-        Some(count.min(6))
-    } else {
-        None
-    }
-}
-
 /// 将非负整数转换为中文数字（`0`..=`9_999_999_999_999_999`）。
-fn uint_to_chinese(mut n: u64, upper: bool) -> String {
+fn uint_to_chinese(n: u64, upper: bool) -> String {
     let digits = if upper { &DIGITS_UPPER } else { &DIGITS_LOWER };
     let units = if upper { &UNITS_UPPER } else { &UNITS_LOWER };
+    uint_to_place_value(n, digits, units)
+}
+
+fn uint_to_place_value(mut n: u64, digits: &[&str; 10], units: &[&str; 4]) -> String {
     let zero_word = digits[0];
 
     if n == 0 {

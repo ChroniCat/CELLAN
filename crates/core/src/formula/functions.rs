@@ -31,6 +31,159 @@ pub(crate) fn opt_num(args: &[Arg], i: usize, d: f64) -> Result<f64, ErrKind> {
     }
 }
 
+fn lift_unary(
+    args: &[Arg],
+    f: impl Fn(&FValue) -> Result<FValue, ErrKind>,
+) -> Result<FValue, ErrKind> {
+    if args.len() != 1 {
+        return Err(ErrKind::Value);
+    }
+    let a = &args[0];
+    let (rows, cols) = range_dims(a);
+    if rows <= 1 && cols <= 1 {
+        let v = a.slice().first().unwrap_or(&FValue::Empty);
+        return f(v);
+    }
+    let total = super::checked_array_len(rows, cols, super::MAX_ARRAY_CELLS)?;
+    let slice = a.slice();
+    let mut out = Vec::with_capacity(total);
+    for idx in 0..total {
+        let v = slice.get(idx).unwrap_or(&FValue::Empty);
+        out.push(f(v).unwrap_or_else(FValue::Error));
+    }
+    Ok(FValue::Array(std::sync::Arc::new(super::value::Array::new(rows, cols, out))))
+}
+
+fn lift_args(
+    args: &[Arg],
+    used: usize,
+    f: impl Fn(&[&FValue]) -> Result<FValue, ErrKind>,
+) -> Result<FValue, ErrKind> {
+    let n = used.min(args.len()).min(4);
+    let mut rows = 1usize;
+    let mut cols = 1usize;
+    let mut is_array = false;
+    let mut dims = [(1usize, 1usize); 4];
+    for (i, a) in args[..n].iter().enumerate() {
+        let (r, c) = range_dims(a);
+        dims[i] = (r, c);
+        if r > 1 || c > 1 {
+            is_array = true;
+            rows = rows.max(r);
+            cols = cols.max(c);
+        }
+    }
+    if !is_array {
+        let mut refs: [&FValue; 4] = [&FValue::Empty; 4];
+        for i in 0..n {
+            refs[i] = args[i].slice().first().unwrap_or(&FValue::Empty);
+        }
+        return f(&refs[..n]);
+    }
+    let total = super::checked_array_len(rows, cols, super::MAX_ARRAY_CELLS)?;
+    let mut slices: [&[FValue]; 4] = [&[]; 4];
+    for i in 0..n {
+        slices[i] = args[i].slice();
+    }
+    let mut out = Vec::with_capacity(total);
+    let mut refs: [&FValue; 4] = [&FValue::Empty; 4];
+    for r in 0..rows {
+        for c in 0..cols {
+            let mut oob = false;
+            for i in 0..n {
+                let (ar, ac) = dims[i];
+                let ri = if ar <= 1 { 0 } else { r };
+                let ci = if ac <= 1 { 0 } else { c };
+                if ri >= ar || ci >= ac {
+                    oob = true;
+                    break;
+                }
+                refs[i] = slices[i].get(ri * ac.max(1) + ci).unwrap_or(&FValue::Empty);
+            }
+            if oob {
+                out.push(FValue::Error(ErrKind::Na));
+            } else {
+                out.push(f(&refs[..n]).unwrap_or_else(FValue::Error));
+            }
+        }
+    }
+    Ok(FValue::Array(std::sync::Arc::new(super::value::Array::new(rows, cols, out))))
+}
+
+/// 任意数量参数的 Excel `#N/A` 补齐广播提升。
+fn lift_broadcast(
+    args: &[&Arg],
+    f: impl Fn(&[&FValue]) -> Result<FValue, ErrKind>,
+) -> Result<FValue, ErrKind> {
+    let mut rows = 1usize;
+    let mut cols = 1usize;
+    let mut is_array = false;
+    let mut dims = Vec::with_capacity(args.len());
+    for a in args {
+        let (r, c) = range_dims(a);
+        dims.push((r, c));
+        if r > 1 || c > 1 {
+            is_array = true;
+            rows = rows.max(r);
+            cols = cols.max(c);
+        }
+    }
+    if !is_array {
+        let mut refs = Vec::with_capacity(args.len());
+        for a in args {
+            refs.push(a.slice().first().unwrap_or(&FValue::Empty));
+        }
+        return f(&refs);
+    }
+    let total = super::checked_array_len(rows, cols, super::MAX_ARRAY_CELLS)?;
+    let slices: Vec<&[FValue]> = args.iter().map(|a| a.slice()).collect();
+    let mut out = Vec::with_capacity(total);
+    let mut refs = Vec::with_capacity(args.len());
+    for r in 0..rows {
+        for c in 0..cols {
+            refs.clear();
+            let mut oob = false;
+            for (i, &(ar, ac)) in dims.iter().enumerate() {
+                let ri = if ar <= 1 { 0 } else { r };
+                let ci = if ac <= 1 { 0 } else { c };
+                if ri >= ar || ci >= ac {
+                    oob = true;
+                    break;
+                }
+                refs.push(slices[i].get(ri * ac.max(1) + ci).unwrap_or(&FValue::Empty));
+            }
+            if oob {
+                out.push(FValue::Error(ErrKind::Na));
+            } else {
+                out.push(f(&refs).unwrap_or_else(FValue::Error));
+            }
+        }
+    }
+    Ok(FValue::Array(std::sync::Arc::new(super::value::Array::new(rows, cols, out))))
+}
+
+#[inline]
+pub(super) fn date_val(sys: DateSystem, v: &FValue) -> Result<f64, ErrKind> {
+    match v {
+        FValue::Text(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Err(ErrKind::Value);
+            }
+            if let Ok(n) = t.parse::<f64>() {
+                return if n.is_finite() { Ok(n) } else { Err(ErrKind::Value) };
+            }
+            super::extra::parse_excel_datetime_str(t, sys.is_1904()).ok_or(ErrKind::Value)
+        }
+        _ => v.to_number(),
+    }
+}
+
+#[inline]
+pub(super) fn date_arg(sys: DateSystem, args: &[Arg], i: usize) -> Result<f64, ErrKind> {
+    date_val(sys, &arg(args, i))
+}
+
 pub(crate) fn text(args: &[Arg], i: usize) -> Result<String, ErrKind> {
     arg(args, i).to_text()
 }
@@ -218,8 +371,15 @@ pub fn serial_to_date_in(sys: DateSystem, serial: f64) -> Option<(i32, u32, u32)
         return None;
     }
     let d = serial.floor();
+    if d > max_date_serial(sys) as f64 {
+        return None;
+    }
     if sys.is_1904() {
         return Some(civil_from_days(days_from_civil(1904, 1, 1) + d as i64));
+    }
+    // 1900 体系：序列 0 对应 Excel 的 1900-01-00（YEAR(0)=1900, MONTH(0)=1, DAY(0)=0）
+    if d == 0.0 {
+        return Some((1900, 1, 0));
     }
     // 1900 体系：序列 60 是 Excel 虚构的 1900-02-29；不能落到公历 03-01。
     if d == 60.0 {
@@ -227,6 +387,21 @@ pub fn serial_to_date_in(sys: DateSystem, serial: f64) -> Option<(i32, u32, u32)
     }
     let days = if d < 60.0 { d - 25_568.0 } else { d - 25_569.0 };
     Some(civil_from_days(days as i64))
+}
+
+fn serial_to_date_unclamped(sys: DateSystem, serial_day: i64) -> (i32, u32, u32) {
+    if sys.is_1904() {
+        return civil_from_days(days_from_civil(1904, 1, 1) + serial_day);
+    }
+    if serial_day == 60 {
+        return (1900, 2, 29);
+    }
+    let days = if serial_day < 60 {
+        serial_day - 25_568
+    } else {
+        serial_day - 25_569
+    };
+    civil_from_days(days)
 }
 
 pub(crate) fn date_to_serial(y: i32, m: u32, d: u32) -> Option<f64> {
@@ -456,12 +631,24 @@ pub(crate) fn now_serial() -> f64 {
 
 /// Excel 的通配符与比较条件（"">10"、"<>x"、"a*" 等）
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CritKind {
+    Standard,
+    BlankOrEmptyStr,
+    EmptyOnly,
+    NonEmpty,
+    ExactBool(bool),
+    ExactError(ErrKind),
+    NeverMatch,
+}
+
 /// 预编译的筛选条件：解析一次，逐格比较不再分配
 pub(crate) struct Crit {
     pub(super) op: &'static str,
     pub(super) num: Option<f64>,
     pub(super) text: String,
     pub(super) wild: bool,
+    pub(super) kind: CritKind,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -514,61 +701,12 @@ impl BuiltGroups {
         {
             return None;
         }
-        let mut distinct_nums: Vec<Option<Vec<f64>>> = Vec::with_capacity(cond_cols.len());
         for (col, &is_num) in cond_cols.iter().zip(numeric) {
-            if !is_num {
-                distinct_nums.push(None);
-                continue;
-            }
-            if col.has_non_finite {
+            if is_num && col.has_non_finite {
                 return None;
             }
-            let all_int = col.len == rows
-                && !col.has_coerced_non_strict
-                && col.pages.iter().all(|p| p.all_exact_int);
-            if all_int {
-                distinct_nums.push(None);
-                continue;
-            }
-            let mut any_fract = false;
-            for r in 0..rows {
-                if let Some(n) = col.coerced_number_at(r)
-                    && n.fract() != 0.0
-                {
-                    any_fract = true;
-                    break;
-                }
-            }
-            if !any_fract {
-                distinct_nums.push(None);
-            } else {
-                let mut vals = if col.len == rows
-                    && let Some(sorted) = col.sorted_nums()
-                {
-                    let mut v: Vec<f64> = sorted
-                        .iter()
-                        .map(|&(n, _)| if n == 0.0 { 0.0 } else { n })
-                        .collect();
-                    v.dedup_by(|a, b| a.to_bits() == b.to_bits());
-                    v
-                } else {
-                    let mut v = Vec::new();
-                    for r in 0..rows {
-                        if let Some(n) = col.coerced_number_at(r) {
-                            v.push(if n == 0.0 { 0.0 } else { n });
-                        }
-                    }
-                    v.sort_unstable_by(f64::total_cmp);
-                    v.dedup_by(|a, b| a.to_bits() == b.to_bits());
-                    v
-                };
-                if vals.windows(2).any(|w| w[1] - w[0] <= 2.0 * f64::EPSILON) {
-                    return None;
-                }
-                vals.shrink_to_fit();
-                distinct_nums.push(Some(vals));
-            }
         }
+        let distinct_nums: Vec<Option<Vec<f64>>> = vec![None; cond_cols.len()];
 
         let empty_arc: std::sync::Arc<str> = "".into();
         let mut map: FxHashMap<Vec<GroupValue>, GroupStats> = FxHashMap::default();
@@ -581,19 +719,25 @@ impl BuiltGroups {
                 return None;
             }
             key.clear();
-            for (j, (col, &is_num)) in cond_cols.iter().zip(numeric).enumerate() {
+            for (col, &is_num) in cond_cols.iter().zip(numeric) {
                 key.push(if is_num {
-                    let Some(n) = col.coerced_number_at(row) else {
+                    let Some(n) = col.coerced_number_at(row).or_else(|| {
+                        if col.has_non_num && col.is_non_empty_at(row) {
+                            if let FValue::Text(s) = col.cond_fvalue_at(row) {
+                                super::value::parse_excel_criteria_number(&s)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }) else {
                         continue 'row;
                     };
-                    let canonical = if let Some(ref vals) = distinct_nums[j] {
-                        let c = if n == 0.0 { 0.0 } else { n };
-                        let idx = vals.binary_search_by(|x| x.total_cmp(&c)).ok()?;
-                        vals[idx]
-                    } else {
-                        n
-                    };
-                    GroupValue::Number(GroupValue::canonical_bits(canonical))
+                    if !n.is_finite() {
+                        continue 'row;
+                    }
+                    GroupValue::Number(GroupValue::canonical_bits(n))
                 } else {
                     let Some(t) = col.lower_text_opt_at(row, &empty_arc) else {
                         continue 'row;
@@ -640,27 +784,15 @@ impl BuiltGroups {
 
     pub(crate) fn answer(&self, function: u8, raw_criteria: &[Crit]) -> Option<FValue> {
         let mut query = Vec::with_capacity(raw_criteria.len());
-        for (crit, distinct) in raw_criteria.iter().zip(&self.distinct_nums) {
+        for crit in raw_criteria {
+            if !crit.indexable() {
+                return None;
+            }
             if let Some(n) = crit.num {
                 if !n.is_finite() {
                     return Some(Self::empty_answer(function));
                 }
-                let bits = match distinct {
-                    None => {
-                        if n.fract() != 0.0 {
-                            return Some(Self::empty_answer(function));
-                        }
-                        GroupValue::canonical_bits(n)
-                    }
-                    Some(vals) => {
-                        let pos = vals.partition_point(|v| *v - n < -f64::EPSILON);
-                        match vals.get(pos) {
-                            Some(&d) if (d - n).abs() <= f64::EPSILON => GroupValue::canonical_bits(d),
-                            _ => return Some(Self::empty_answer(function)),
-                        }
-                    }
-                };
-                query.push(GroupValue::Number(bits));
+                query.push(GroupValue::Number(GroupValue::canonical_bits(n)));
             } else {
                 query.push(GroupValue::Text(crit.text.as_str().into()));
             }
@@ -856,8 +988,8 @@ impl GroupedRange {
             .min(amounts.map_or(usize::MAX, |v| v.len()));
         let eq_num = |v: &FValue| -> Option<f64> {
             match v {
-                FValue::Number(n) => Some(*n),
-                FValue::Text(s) => s.trim().parse::<f64>().ok(),
+                FValue::Number(n) if n.is_finite() => Some(*n),
+                FValue::Text(s) => super::value::parse_excel_criteria_number(s),
                 _ => None,
             }
         };
@@ -866,65 +998,24 @@ impl GroupedRange {
         {
             return None;
         }
-        let mut distinct_nums: Vec<Option<Vec<f64>>> = Vec::with_capacity(columns.len());
-        for (col, &is_num) in columns.iter().zip(&self.numeric) {
-            if !is_num {
-                distinct_nums.push(None);
-                continue;
-            }
-            let mut any_fract = false;
-            for v in &col[..rows] {
-                if let Some(n) = eq_num(v) {
-                    if !n.is_finite() {
-                        return None;
-                    }
-                    if n.fract() != 0.0 {
-                        any_fract = true;
-                    }
-                }
-            }
-            if !any_fract {
-                distinct_nums.push(None);
-            } else {
-                let mut vals = Vec::new();
-                for v in &col[..rows] {
-                    if let Some(n) = eq_num(v) {
-                        vals.push(if n == 0.0 { 0.0 } else { n });
-                    }
-                }
-                vals.sort_unstable_by(f64::total_cmp);
-                vals.dedup_by(|a, b| a.to_bits() == b.to_bits());
-                if vals.windows(2).any(|w| w[1] - w[0] <= 2.0 * f64::EPSILON) {
-                    return None;
-                }
-                distinct_nums.push(Some(vals));
-            }
-        }
+        let distinct_nums: Vec<Option<Vec<f64>>> = vec![None; columns.len()];
 
         let mut map: FxHashMap<Vec<GroupValue>, GroupStats> = FxHashMap::default();
         let mut key = Vec::with_capacity(columns.len());
         'row: for row in 0..rows {
             key.clear();
-            for (j, (col, &numeric)) in columns.iter().zip(&self.numeric).enumerate() {
+            for (col, &numeric) in columns.iter().zip(&self.numeric) {
                 let value = &col[row];
                 key.push(if numeric {
                     let Some(n) = eq_num(value) else { continue 'row };
-                    let canonical = if let Some(ref vals) = distinct_nums[j] {
-                        let c = if n == 0.0 { 0.0 } else { n };
-                        let idx = vals.binary_search_by(|x| x.total_cmp(&c)).ok()?;
-                        vals[idx]
-                    } else {
-                        n
-                    };
-                    GroupValue::Number(GroupValue::canonical_bits(canonical))
+                    GroupValue::Number(GroupValue::canonical_bits(n))
                 } else {
                     let text: std::sync::Arc<str> = match value {
                         FValue::Text(s) => super::lookup_cache::lowercase_arc(s),
                         FValue::Empty => "".into(),
-                        FValue::Bool(true) => "true".into(),
-                        FValue::Bool(false) => "false".into(),
-                        FValue::Error(e) => e.text().to_ascii_lowercase().into(),
-                        FValue::Number(_) => continue 'row,
+                        // Bool/Error criteria are non-indexable (ExactBool/ExactError),
+                        // so do not conflate them with text strings "true"/"#n/a".
+                        FValue::Number(_) | FValue::Bool(_) | FValue::Error(_) => continue 'row,
                         other => other.display().to_lowercase().into(),
                     };
                     GroupValue::Text(text)
@@ -988,11 +1079,14 @@ fn count_index_agrees_with_single_criterion_scan() {
         FValue::Text("ä".into()), FValue::Bool(true), FValue::Text("true".into()), FValue::Error(ErrKind::Value),
     ];
     let index = CountIndex::new(&data);
-    for query in ["0","1.50","HELLO","ä","Ä","true","","NaN","inf","0.00000000000000022"] {
+    for query in ["0","1.50","HELLO","ä","Ä","","NaN","inf","0.00000000000000022"] {
         let crit = Crit::parse(query);
+        assert!(crit.indexable(), "{query}");
         assert_eq!(index.count(&crit), data.iter().filter(|v| crit.matches(v)).count(), "{query}");
     }
-    for query in ["a*", "a?", ">0", "<>x"] { assert!(!Crit::parse(query).indexable()); }
+    for query in ["a*", "a?", ">0", "<>x", "=", "<>", "true", "#N/A"] {
+        assert!(!Crit::parse(query).indexable(), "{query}");
+    }
 }
 
 impl CountIndex {
@@ -1012,10 +1106,8 @@ impl CountIndex {
             match value {
                 FValue::Number(n) if n.is_finite() => self.numbers.push((*n, row)),
                 FValue::Text(s) => {
-                    if let Ok(n) = s.trim().parse::<f64>() {
-                        if n.is_finite() {
-                            self.numbers.push((n, row));
-                        }
+                    if let Some(n) = super::value::parse_excel_criteria_number(s) {
+                        self.numbers.push((n, row));
                     }
                 }
                 _ => {}
@@ -1034,7 +1126,6 @@ impl CountIndex {
         self.empty_only_count = 0;
         for (row, value) in data.iter().enumerate() {
             let text = match value {
-                FValue::Number(_) => continue,
                 FValue::Text(s) => {
                     if s.is_ascii() {
                         s.to_ascii_lowercase()
@@ -1042,9 +1133,8 @@ impl CountIndex {
                         s.to_lowercase()
                     }
                 }
-                FValue::Bool(b) => b.to_string(),
-                FValue::Error(e) => e.text().to_ascii_lowercase(),
                 FValue::Empty => String::new(),
+                // Number/Bool/Error never match plain indexable text criteria.
                 _ => continue,
             };
             self.text.entry(text).or_default().push(row);
@@ -1072,8 +1162,8 @@ impl CountIndex {
             return (&[], self.text.get(&crit.text).map_or(&[], Vec::as_slice));
         };
         if !n.is_finite() { return (&[], &[]); }
-        let start = self.numbers.partition_point(|(v, _)| v - n < -f64::EPSILON);
-        let end = self.numbers.partition_point(|(v, _)| v - n <= f64::EPSILON);
+        let start = self.numbers.partition_point(|(v, _)| *v < n);
+        let end = self.numbers.partition_point(|(v, _)| *v <= n);
         (&self.numbers[start..end], &[])
     }
 
@@ -1171,65 +1261,236 @@ impl CountIndexes {
 }
 
 impl Crit {
-    pub(super) fn numeric_query(&self) -> Option<(&'static str,f64)> {
-        self.num.map(|n| (self.op,n))
+    pub(super) fn numeric_query(&self) -> Option<(&'static str, f64)> {
+        if self.kind == CritKind::Standard {
+            self.num.map(|n| (self.op, n))
+        } else {
+            None
+        }
     }
 
     pub(super) fn numeric_bounds(&self) -> Option<(&'static str, f64)> {
+        if self.kind != CritKind::Standard {
+            return None;
+        }
         let n = self.num?;
         (n.is_finite() && matches!(self.op, ">" | "<" | ">=" | "<=" | "<>")).then_some((self.op, n))
     }
 
     pub(super) fn indexable(&self) -> bool {
-        self.op == "=" && !self.wild
+        self.op == "=" && !self.wild && matches!(self.kind, CritKind::Standard | CritKind::BlankOrEmptyStr)
+    }
+
+    pub(super) fn from_fvalue(v: &FValue) -> Crit {
+        match v {
+            FValue::Empty => Crit {
+                op: "=",
+                num: Some(0.0),
+                text: "0".into(),
+                wild: false,
+                kind: CritKind::Standard,
+            },
+            FValue::Number(n) => {
+                if n.is_finite() {
+                    let n = if *n == 0.0 { 0.0 } else { *n };
+                    Crit {
+                        op: "=",
+                        num: Some(n),
+                        text: crate::model::format_number(n),
+                        wild: false,
+                        kind: CritKind::Standard,
+                    }
+                } else {
+                    Crit {
+                        op: "=",
+                        num: None,
+                        text: String::new(),
+                        wild: false,
+                        kind: CritKind::NeverMatch,
+                    }
+                }
+            }
+            FValue::Bool(b) => Crit {
+                op: "=",
+                num: None,
+                text: if *b { "true" } else { "false" }.into(),
+                wild: false,
+                kind: CritKind::ExactBool(*b),
+            },
+            FValue::Error(e) => Crit {
+                op: "=",
+                num: None,
+                text: e.text().to_ascii_lowercase(),
+                wild: false,
+                kind: CritKind::ExactError(*e),
+            },
+            FValue::Text(s) => Crit::parse(s),
+            FValue::Array(a) => Crit::from_fvalue(&a.get(0, 0)),
+            FValue::Lambda(_) => Crit {
+                op: "=",
+                num: None,
+                text: String::new(),
+                wild: false,
+                kind: CritKind::NeverMatch,
+            },
+        }
     }
 
     pub(crate) fn parse(crit: &str) -> Crit {
-        let c = crit.trim();
-        let (op, rest) = if let Some(x) = c.strip_prefix(">=") {
+        if crit.is_empty() {
+            return Crit {
+                op: "=",
+                num: None,
+                text: String::new(),
+                wild: false,
+                kind: CritKind::BlankOrEmptyStr,
+            };
+        }
+        let (op, rest) = if let Some(x) = crit.strip_prefix(">=") {
             (">=", x)
-        } else if let Some(x) = c.strip_prefix("<=") {
+        } else if let Some(x) = crit.strip_prefix("<=") {
             ("<=", x)
-        } else if let Some(x) = c.strip_prefix("<>") {
+        } else if let Some(x) = crit.strip_prefix("<>") {
             ("<>", x)
-        } else if let Some(x) = c.strip_prefix('>') {
+        } else if let Some(x) = crit.strip_prefix('>') {
             (">", x)
-        } else if let Some(x) = c.strip_prefix('<') {
+        } else if let Some(x) = crit.strip_prefix('<') {
             ("<", x)
-        } else if let Some(x) = c.strip_prefix('=') {
+        } else if let Some(x) = crit.strip_prefix('=') {
             ("=", x)
         } else {
-            ("=", c)
+            ("=", crit)
         };
-        let rest = rest.trim();
-        let num = rest.parse::<f64>().ok();
+        if rest.is_empty() {
+            let kind = match op {
+                "=" => CritKind::EmptyOnly,
+                "<>" => CritKind::NonEmpty,
+                _ => CritKind::Standard,
+            };
+            return Crit {
+                op,
+                num: None,
+                text: String::new(),
+                wild: false,
+                kind,
+            };
+        }
+        if let Some(n) = super::value::parse_excel_criteria_number(rest) {
+            let n = if n == 0.0 { 0.0 } else { n };
+            return Crit {
+                op,
+                num: Some(n),
+                text: rest.to_lowercase(),
+                wild: false,
+                kind: CritKind::Standard,
+            };
+        }
+        if rest.eq_ignore_ascii_case("true") {
+            return Crit {
+                op,
+                num: None,
+                text: "true".into(),
+                wild: false,
+                kind: CritKind::ExactBool(true),
+            };
+        }
+        if rest.eq_ignore_ascii_case("false") {
+            return Crit {
+                op,
+                num: None,
+                text: "false".into(),
+                wild: false,
+                kind: CritKind::ExactBool(false),
+            };
+        }
+        if rest.starts_with('#')
+            && rest.trim() == rest
+            && let Some(e) = ErrKind::from_text(rest)
+        {
+            return Crit {
+                op,
+                num: None,
+                text: e.text().to_ascii_lowercase(),
+                wild: false,
+                kind: CritKind::ExactError(e),
+            };
+        }
         Crit {
             op,
-            num,
+            num: None,
             text: rest.to_lowercase(),
-            wild: is_wildcard(rest),
+            wild: crit_is_wildcard(rest),
+            kind: CritKind::Standard,
+        }
+    }
+
+    #[inline]
+    fn cmp_num(&self, n: f64, t: f64) -> bool {
+        match self.op {
+            ">=" => n >= t,
+            "<=" => n <= t,
+            ">" => n > t,
+            "<" => n < t,
+            "<>" => n != t,
+            _ => n == t,
+        }
+    }
+
+    #[inline]
+    fn cmp_bool(&self, b: bool, target: bool) -> bool {
+        match self.op {
+            ">=" => b >= target,
+            "<=" => b <= target,
+            ">" => b > target,
+            "<" => b < target,
+            "<>" => b != target,
+            _ => b == target,
         }
     }
 
     #[inline]
     pub(crate) fn matches(&self, v: &FValue) -> bool {
+        match self.kind {
+            CritKind::NeverMatch => return false,
+            CritKind::EmptyOnly => return matches!(v, FValue::Empty),
+            CritKind::NonEmpty => return !matches!(v, FValue::Empty),
+            CritKind::BlankOrEmptyStr => {
+                return matches!(v, FValue::Empty)
+                    || matches!(v, FValue::Text(s) if s.is_empty());
+            }
+            CritKind::ExactBool(target) => {
+                return match v {
+                    FValue::Bool(b) => self.cmp_bool(*b, target),
+                    _ => self.op == "<>",
+                };
+            }
+            CritKind::ExactError(target) => {
+                return match v {
+                    FValue::Error(e) => {
+                        let eq = *e == target || e.text() == target.text();
+                        match self.op {
+                            "=" => eq,
+                            "<>" => !eq,
+                            _ => false,
+                        }
+                    }
+                    _ => self.op == "<>",
+                };
+            }
+            CritKind::Standard => {}
+        }
         if let Some(t) = self.num {
             let n = match v {
                 FValue::Number(n) => *n,
-                FValue::Text(s) if self.op == "=" || self.op == "<>" => match s.trim().parse::<f64>() {
-                    Ok(n) => n,
-                    Err(_) => return self.op == "<>",
-                },
+                FValue::Text(s) if self.op == "=" => {
+                    match super::value::parse_excel_criteria_number(s) {
+                        Some(n) => n,
+                        None => return false,
+                    }
+                }
                 _ => return self.op == "<>",
             };
-            return match self.op {
-                ">=" => n >= t,
-                "<=" => n <= t,
-                ">" => n > t,
-                "<" => n < t,
-                "<>" => (n - t).abs() > f64::EPSILON,
-                _ => (n - t).abs() <= f64::EPSILON,
-            };
+            return self.cmp_num(n, t);
         }
         match v {
             FValue::Text(s) => {
@@ -1247,30 +1508,9 @@ impl Crit {
                     _ => ord.is_eq(),
                 }
             }
-            FValue::Empty => match self.op {
-                "=" => self.text.is_empty(),
-                "<>" => !self.text.is_empty(),
-                _ => false,
-            },
-            FValue::Bool(b) => {
-                let eq = (if *b { "true" } else { "false" }) == self.text;
-                match self.op {
-                    "=" => eq,
-                    "<>" => !eq,
-                    _ => false,
-                }
+            FValue::Empty | FValue::Number(_) | FValue::Bool(_) | FValue::Error(_) => {
+                self.op == "<>"
             }
-            FValue::Error(e) => {
-                let eq = e.text().eq_ignore_ascii_case(&self.text);
-                match self.op {
-                    "=" => eq,
-                    "<>" => !eq,
-                    _ => false,
-                }
-            }
-            // When `self.num.is_none()`, the criterion text failed `parse::<f64>()`,
-            // so no numeric cell can equal `self.text`, match wildcards, or satisfy text `<`/`>`.
-            FValue::Number(_) => self.op == "<>",
             _ => self.op == "<>",
         }
     }
@@ -1278,41 +1518,61 @@ impl Crit {
     /// Zero-conversion criterion match directly on a raw `f64` from `ColSlab::Numbers`.
     #[inline]
     pub(crate) fn matches_number(&self, n: f64) -> bool {
-        if let Some(t) = self.num {
-            return match self.op {
-                ">=" => n >= t,
-                "<=" => n <= t,
-                ">" => n > t,
-                "<" => n < t,
-                "<>" => (n - t).abs() > f64::EPSILON,
-                _ => (n - t).abs() <= f64::EPSILON,
-            };
+        match self.kind {
+            CritKind::NeverMatch | CritKind::EmptyOnly | CritKind::BlankOrEmptyStr => false,
+            CritKind::NonEmpty => true,
+            CritKind::ExactBool(_) | CritKind::ExactError(_) => self.op == "<>",
+            CritKind::Standard => match self.num {
+                Some(t) => self.cmp_num(n, t),
+                None => self.op == "<>",
+            },
         }
-        self.op == "<>"
     }
 
     /// Zero-conversion criterion match directly on a stored `crate::Value` in a Sheet page slab.
     #[inline]
     pub(crate) fn matches_value(&self, v: &crate::Value) -> bool {
+        match self.kind {
+            CritKind::NeverMatch => return false,
+            CritKind::EmptyOnly => return matches!(v, crate::Value::Empty),
+            CritKind::NonEmpty => return !matches!(v, crate::Value::Empty),
+            CritKind::BlankOrEmptyStr => {
+                return matches!(v, crate::Value::Empty)
+                    || matches!(v, crate::Value::Text(s) if s.is_empty());
+            }
+            CritKind::ExactBool(target) => {
+                return match v {
+                    crate::Value::Bool(b) => self.cmp_bool(*b, target),
+                    _ => self.op == "<>",
+                };
+            }
+            CritKind::ExactError(target) => {
+                return match v {
+                    crate::Value::Error(e) => {
+                        let eq = *e == target || e.text() == target.text();
+                        match self.op {
+                            "=" => eq,
+                            "<>" => !eq,
+                            _ => false,
+                        }
+                    }
+                    _ => self.op == "<>",
+                };
+            }
+            CritKind::Standard => {}
+        }
         if let Some(t) = self.num {
             let n = match v {
                 crate::Value::Number(n) => *n,
-                crate::Value::Text(s) if self.op == "=" || self.op == "<>" => {
-                    match s.trim().parse::<f64>() {
-                        Ok(n) => n,
-                        Err(_) => return self.op == "<>",
+                crate::Value::Text(s) if self.op == "=" => {
+                    match super::value::parse_excel_criteria_number(s) {
+                        Some(n) => n,
+                        None => return false,
                     }
                 }
                 _ => return self.op == "<>",
             };
-            return match self.op {
-                ">=" => n >= t,
-                "<=" => n <= t,
-                ">" => n > t,
-                "<" => n < t,
-                "<>" => (n - t).abs() > f64::EPSILON,
-                _ => (n - t).abs() <= f64::EPSILON,
-            };
+            return self.cmp_num(n, t);
         }
         match v {
             crate::Value::Text(s) => {
@@ -1330,41 +1590,22 @@ impl Crit {
                     _ => ord.is_eq(),
                 }
             }
-            crate::Value::Empty => match self.op {
-                "=" => self.text.is_empty(),
-                "<>" => !self.text.is_empty(),
-                _ => false,
-            },
-            crate::Value::Bool(b) => {
-                let eq = (if *b { "true" } else { "false" }) == self.text;
-                match self.op {
-                    "=" => eq,
-                    "<>" => !eq,
-                    _ => false,
-                }
-            }
-            crate::Value::Error(e) => {
-                let eq = e.text().eq_ignore_ascii_case(&self.text);
-                match self.op {
-                    "=" => eq,
-                    "<>" => !eq,
-                    _ => false,
-                }
-            }
-            crate::Value::Number(_) => self.op == "<>",
+            crate::Value::Empty
+            | crate::Value::Number(_)
+            | crate::Value::Bool(_)
+            | crate::Value::Error(_) => self.op == "<>",
         }
     }
 
     /// Legacy multi-condition functions coerce numeric text, blanks and booleans through
     /// to_number. Retain those rules when sharing the compiled criterion.
     pub(super) fn matches_coerced(&self, v: &FValue) -> bool {
+        if self.kind != CritKind::Standard {
+            return self.matches(v);
+        }
         if let Some(target) = self.num {
             let Ok(n) = v.to_number() else { return self.op == "<>" };
-            return match self.op {
-                ">=" => n >= target, "<=" => n <= target, ">" => n > target, "<" => n < target,
-                "<>" => (n - target).abs() > f64::EPSILON,
-                _ => (n - target).abs() <= f64::EPSILON,
-            };
+            return self.cmp_num(n, target);
         }
         if let FValue::Number(n) = v
             && n.is_finite()
@@ -1433,16 +1674,14 @@ fn wildcard_ascii_ci(text: &[u8], pat: &[u8]) -> bool {
                     continue;
                 }
                 b'~' => {
-                    let lit = if pi + 1 < pat.len() {
-                        pi += 2;
-                        pat[pi - 1]
-                    } else {
-                        pi += 1;
-                        b'~'
-                    };
-                    if text[ti].eq_ignore_ascii_case(&lit) {
-                        ti += 1;
-                        continue;
+                    // Excel 16 规则：通配符模式下 ~ 转义其后任意字符，尾部孤立 ~ 忽略
+                    if pi + 1 < pat.len() {
+                        let lit = pat[pi + 1];
+                        if text[ti].eq_ignore_ascii_case(&lit) {
+                            ti += 1;
+                            pi += 2;
+                            continue;
+                        }
                     }
                 }
                 c if text[ti].eq_ignore_ascii_case(&c) => {
@@ -1462,6 +1701,9 @@ fn wildcard_ascii_ci(text: &[u8], pat: &[u8]) -> bool {
         }
     }
     while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    if pi + 1 == pat.len() && pat[pi] == b'~' {
         pi += 1;
     }
     pi == pat.len()
@@ -1501,12 +1743,21 @@ fn wildcard_unicode_ci(text: &str, pat: &str) -> bool {
                 }
             }
             Some('~') => {
-                let lit = p_peek.next().unwrap_or('~');
-                let mut t_peek = t_it.clone();
-                if t_peek.next() == Some(lit) {
-                    t_it = t_peek;
-                    p_it = p_peek;
-                    continue;
+                let mut after_tilde = p_peek.clone();
+                match after_tilde.next() {
+                    Some(lit) => {
+                        let mut t_peek = t_it.clone();
+                        if t_peek.next() == Some(lit) {
+                            t_it = t_peek;
+                            p_it = after_tilde;
+                            continue;
+                        }
+                    }
+                    None => {
+                        if t_it.clone().next().is_none() {
+                            return true;
+                        }
+                    }
                 }
             }
             Some(pc) => {
@@ -1542,10 +1793,10 @@ pub(super) fn criteria_pairs(args: &[Arg], shape: (usize, usize)) -> Result<Vec<
     if args.is_empty() || !args.len().is_multiple_of(2) {
         return Err(ErrKind::Value);
     }
-    let pairs = args.chunks_exact(2).map(|pair| {
-        let text = pair[1].first().to_text()?;
-        Ok((pair[0].slice(), Crit::parse(&text)))
-    }).collect::<Result<Vec<_>, ErrKind>>()?;
+    let pairs = args
+        .chunks_exact(2)
+        .map(|pair| Ok((pair[0].slice(), Crit::from_fvalue(&pair[1].first()))))
+        .collect::<Result<Vec<_>, ErrKind>>()?;
     if args.chunks_exact(2).any(|pair| range_dims(&pair[0]) != shape) {
         return Err(ErrKind::Value);
     }
@@ -1575,6 +1826,9 @@ pub(super) enum LookupKind {
     Number,
     Text,
     Bool,
+    /// XLOOKUP/XMATCH binary search operates on all non-error values in total order
+    /// (`Number < Text < Bool < Empty`).
+    AnyNonError,
 }
 
 impl LookupKind {
@@ -1587,13 +1841,18 @@ impl LookupKind {
         }
     }
 
-    /// Empty table cells, errors and other types have no position in this
-    /// ordered sequence. A blank lookup key itself is numeric zero.
+    /// Empty table cells, errors and other types have no position in legacy MATCH/VLOOKUP
+    /// ordered sequences; `AnyNonError` includes all non-error values (including Empty)
+    /// for XLOOKUP/XMATCH binary search.
     pub(super) fn positions(self, data: &[FValue], len: usize, stride: usize) -> Option<Vec<usize>> {
         let mut positions = None;
         for i in 0..len {
-            let eligible = data.get(i * stride)
-                .is_some_and(|v| !matches!(v, FValue::Empty) && Self::of(v) == Some(self));
+            let eligible = data.get(i * stride).is_some_and(|v| match self {
+                Self::AnyNonError => {
+                    !matches!(v, FValue::Error(_) | FValue::Array(_) | FValue::Lambda(_))
+                }
+                _ => !matches!(v, FValue::Empty) && Self::of(v) == Some(self),
+            });
             match &mut positions {
                 Some(indices) if eligible => Vec::push(indices, i),
                 None if !eligible => positions = Some((0..i).collect()),
@@ -1628,9 +1887,23 @@ pub(super) fn search_sorted(
     lo.checked_sub(1).map(index)
 }
 
-fn approximate_match(data: &[FValue], len: usize, stride: usize, needle: &FValue, ascending: bool) -> Option<usize> {
+pub(super) fn approximate_match(data: &[FValue], len: usize, stride: usize, needle: &FValue, ascending: bool) -> Option<usize> {
     let positions = LookupKind::of(needle)?.positions(data, len, stride);
     search_sorted(data, len, stride, positions.as_deref(), needle, ascending)
+}
+
+/// Excel XLOOKUP / XMATCH total ordering: `Number < Text < Bool < Empty`.
+/// Errors cannot be ordered and return `Err`.
+#[inline]
+pub(super) fn xlookup_cmp(a: &FValue, b: &FValue) -> Result<std::cmp::Ordering, ErrKind> {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (FValue::Error(e), _) | (_, FValue::Error(e)) => Err(*e),
+        (FValue::Empty, FValue::Empty) => Ok(Ordering::Equal),
+        (FValue::Empty, _) => Ok(Ordering::Greater),
+        (_, FValue::Empty) => Ok(Ordering::Less),
+        _ => a.compare(b),
+    }
 }
 
 pub(super) fn xlookup_search(
@@ -1651,41 +1924,45 @@ pub(super) fn xlookup_search(
     }
     if search_mode.abs() == 2 {
         let ascending = search_mode == 2;
-        let Some(kind) = LookupKind::of(needle) else {
-            return Ok(None);
-        };
         let owned_pos;
         let pos = match positions {
             Some(p) => Some(p),
             None => {
-                owned_pos = kind.positions(data, len, stride);
+                owned_pos = LookupKind::AnyNonError.positions(data, len, stride);
                 owned_pos.as_deref()
             }
-        };
-        let needle_cmp = if matches!(needle, FValue::Empty) {
-            &FValue::Number(0.0)
-        } else {
-            needle
         };
         let index = |i: usize| pos.map_or(i, |p| p[i]);
         let count = pos.map_or(len, |p| p.len());
         if count == 0 {
             return Ok(None);
         }
+        let desc_exact = !ascending && match_mode == 0;
         let (mut lo, mut hi) = (0usize, count);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let Ok(ord) = data[index(mid) * stride].compare(needle_cmp) else {
+            let Ok(ord) = xlookup_cmp(&data[index(mid) * stride], needle) else {
                 return Ok(None);
             };
-            let go_right = if ascending { ord.is_lt() } else { ord.is_gt() };
+            let go_right = if ascending {
+                ord.is_lt()
+            } else if desc_exact {
+                !ord.is_lt()
+            } else {
+                ord.is_gt()
+            };
             if go_right {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
-        if lo < count && matches!(data[index(lo) * stride].compare(needle_cmp), Ok(Ordering::Equal)) {
+        if desc_exact {
+            return Ok(lo.checked_sub(1).filter(|&i| {
+                matches!(xlookup_cmp(&data[index(i) * stride], needle), Ok(Ordering::Equal))
+            }).map(index));
+        }
+        if lo < count && matches!(xlookup_cmp(&data[index(lo) * stride], needle), Ok(Ordering::Equal)) {
             return Ok(Some(index(lo)));
         }
         return Ok(match (match_mode, ascending) {
@@ -1699,7 +1976,6 @@ pub(super) fn xlookup_search(
     }
 
     let forward = search_mode >= 0;
-    let needle_kind = LookupKind::of(needle);
     let mut best: Option<(usize, &FValue)> = None;
     for step in 0..len {
         let i = if forward { step } else { len - 1 - step };
@@ -1707,34 +1983,26 @@ pub(super) fn xlookup_search(
         if match_mode == 2 {
             let hit = match (cell, needle) {
                 (FValue::Text(a), FValue::Text(b)) => wildcard_match_ci(b, a),
-                (FValue::Empty, FValue::Empty) => true,
-                (FValue::Empty, _) | (_, FValue::Empty) => false,
-                _ => matches!(cell.compare(needle), Ok(Ordering::Equal)),
+                _ => matches!(xlookup_cmp(cell, needle), Ok(Ordering::Equal)),
             };
             if hit {
                 return Ok(Some(i));
             }
             continue;
         }
-        if matches!(cell, FValue::Empty) != matches!(needle, FValue::Empty) {
-            continue;
-        }
         if match_mode == 0 {
-            if matches!(cell.compare(needle), Ok(Ordering::Equal)) {
+            if matches!(xlookup_cmp(cell, needle), Ok(Ordering::Equal)) {
                 return Ok(Some(i));
             }
             continue;
         }
-        if !matches!(needle, FValue::Empty) && LookupKind::of(cell) != needle_kind {
-            continue;
-        }
-        let Ok(ord) = cell.compare(needle) else { continue };
+        let Ok(ord) = xlookup_cmp(cell, needle) else { continue };
         match ord {
             Ordering::Equal => return Ok(Some(i)),
             Ordering::Less if match_mode == -1 => {
                 let replace = match best {
                     None => true,
-                    Some((_, prev)) => matches!(cell.compare(prev), Ok(Ordering::Greater)),
+                    Some((_, prev)) => matches!(xlookup_cmp(cell, prev), Ok(Ordering::Greater)),
                 };
                 if replace {
                     best = Some((i, cell));
@@ -1743,7 +2011,7 @@ pub(super) fn xlookup_search(
             Ordering::Greater if match_mode == 1 => {
                 let replace = match best {
                     None => true,
-                    Some((_, prev)) => matches!(cell.compare(prev), Ok(Ordering::Less)),
+                    Some((_, prev)) => matches!(xlookup_cmp(cell, prev), Ok(Ordering::Less)),
                 };
                 if replace {
                     best = Some((i, cell));
@@ -1807,6 +2075,74 @@ fn truncate_decimal(n: f64, digits: f64) -> f64 {
         if seen > kept { '0' } else { ch }
     }).collect();
     format!("{truncated}e{exp}").parse().unwrap_or(n)
+}
+
+fn round_decimal(n: f64, digits: f64, up: bool) -> Result<f64, ErrKind> {
+    if !n.is_finite() || !digits.is_finite() {
+        return Err(ErrKind::Num);
+    }
+    if n == 0.0 {
+        return Ok(0.0);
+    }
+    let d_trunc = digits.trunc();
+    let exp = n.abs().log10().floor();
+    if exp + d_trunc >= 15.0 {
+        return Ok(n);
+    }
+    if exp + d_trunc < -1.0 {
+        if !up {
+            return Ok(0.0);
+        }
+        let step = 10f64.powf(-d_trunc);
+        if !step.is_finite() {
+            return Err(ErrKind::Num);
+        }
+        return Ok(n.signum() * step);
+    }
+    let d = d_trunc as i32;
+    let apply = |scaled: f64| -> f64 {
+        let x = round_sig15(scaled);
+        if up {
+            if x >= 0.0 { x.ceil() } else { x.floor() }
+        } else {
+            x.round()
+        }
+    };
+    let out = if d >= 0 {
+        if d <= 300 {
+            let f = 10f64.powi(d);
+            let scaled = n * f;
+            if scaled.is_finite() {
+                apply(scaled) / f
+            } else {
+                let d1 = d / 2;
+                let f1 = 10f64.powi(d1);
+                let f2 = 10f64.powi(d - d1);
+                apply((n * f1) * f2) / f2 / f1
+            }
+        } else {
+            let d1 = d / 2;
+            let f1 = 10f64.powi(d1);
+            let f2 = 10f64.powi(d - d1);
+            apply((n * f1) * f2) / f2 / f1
+        }
+    } else {
+        let neg_d = -d;
+        if neg_d <= 300 {
+            let f = 10f64.powi(neg_d);
+            apply(n / f) * f
+        } else {
+            let d1 = neg_d / 2;
+            let f1 = 10f64.powi(d1);
+            let f2 = 10f64.powi(neg_d - d1);
+            apply(n / f1 / f2) * f2 * f1
+        }
+    };
+    if !out.is_finite() {
+        Err(ErrKind::Num)
+    } else {
+        Ok(if out == 0.0 { 0.0 } else { out })
+    }
 }
 
 /// Excel 的算术只保留 15 位有效数字：57*275.75*0.62 在二进制里是
@@ -1920,16 +2256,13 @@ pub(super) fn call_by_id_in(
 
         FuncId::Round => r(|| {
             let n = num(args, 0)?;
-            let d = int_arg(args, 1)?;
-            let f = 10f64.powi(d as i32);
-            Ok(FValue::number(round_sig15(n * f).round() / f))
+            let d = num(args, 1)?;
+            Ok(FValue::number(round_decimal(n, d, false)?))
         }),
         FuncId::RoundUp => r(|| {
             let n = num(args, 0)?;
-            let d = int_arg(args, 1)?;
-            let f = 10f64.powi(d as i32);
-            let x = round_sig15(n * f);
-            Ok(FValue::number(if x >= 0.0 { x.ceil() } else { x.floor() } / f))
+            let d = num(args, 1)?;
+            Ok(FValue::number(round_decimal(n, d, true)?))
         }),
         FuncId::Trunc | FuncId::RoundDown => r(|| {
             let n = num(args, 0)?;
@@ -2034,24 +2367,54 @@ pub(super) fn call_by_id_in(
             Ok(FValue::number(v))
         }),
         FuncId::Gcd => r(|| {
+            const MAX_INT: f64 = 9_007_199_254_740_992.0; // 2^53
             let v = numbers(args, 0)?;
-            let mut g = 0i64;
+            let mut g = 0u64;
             for x in v {
-                g = gcd(g, x.abs() as i64);
+                if !x.is_finite() || x < 0.0 || x.trunc() > MAX_INT {
+                    return Err(ErrKind::Num);
+                }
+                let mut a = g;
+                let mut b = x.trunc() as u64;
+                while b != 0 {
+                    let t = a % b;
+                    a = b;
+                    b = t;
+                }
+                g = a;
             }
             Ok(FValue::number(g as f64))
         }),
         FuncId::Lcm => r(|| {
+            const MAX_INT: f64 = 9_007_199_254_740_992.0; // 2^53
+            const MAX_INT_U128: u128 = 9_007_199_254_740_992;
             let v = numbers(args, 0)?;
-            let mut l = 1i64;
+            let mut l: u128 = 1;
+            let mut has_zero = false;
             for x in v {
-                let x = x.abs() as i64;
-                if x == 0 {
-                    return Ok(FValue::number(0.0));
+                if !x.is_finite() || x < 0.0 || x.trunc() > MAX_INT {
+                    return Err(ErrKind::Num);
                 }
-                l = l / gcd(l, x) * x;
+                let xu = x.trunc() as u128;
+                if xu == 0 {
+                    has_zero = true;
+                    continue;
+                }
+                if !has_zero {
+                    let mut a = l;
+                    let mut b = xu;
+                    while b != 0 {
+                        let t = a % b;
+                        a = b;
+                        b = t;
+                    }
+                    l = (l / a).checked_mul(xu).ok_or(ErrKind::Num)?;
+                    if l > MAX_INT_U128 {
+                        return Err(ErrKind::Num);
+                    }
+                }
             }
-            Ok(FValue::number(l as f64))
+            Ok(FValue::number(if has_zero { 0.0 } else { l as f64 }))
         }),
         FuncId::Combin => r(|| {
             let n = int_arg(args, 0)?;
@@ -2068,18 +2431,33 @@ pub(super) fn call_by_id_in(
         FuncId::Ceiling => r(|| {
             let n = num(args, 0)?;
             let s = opt_num(args, 1, 1.0)?;
-            if s == 0.0 {
+            if n == 0.0 || s == 0.0 {
                 return Ok(FValue::number(0.0));
             }
-            Ok(FValue::number((n / s).ceil() * s))
+            if n > 0.0 && s < 0.0 {
+                return Err(ErrKind::Num);
+            }
+            let units = round_sig15(n / s);
+            Ok(FValue::number(units.ceil() * s))
         }),
         FuncId::Floor => r(|| {
             let n = num(args, 0)?;
             let s = opt_num(args, 1, 1.0)?;
             if s == 0.0 {
-                return Err(ErrKind::Div0);
+                return if n == 0.0 {
+                    Ok(FValue::number(0.0))
+                } else {
+                    Err(ErrKind::Div0)
+                };
             }
-            Ok(FValue::number((n / s).floor() * s))
+            if n == 0.0 {
+                return Ok(FValue::number(0.0));
+            }
+            if n > 0.0 && s < 0.0 {
+                return Err(ErrKind::Num);
+            }
+            let units = round_sig15(n / s);
+            Ok(FValue::number(units.floor() * s))
         }),
         FuncId::CeilingMath | FuncId::FloorMath => r(|| {
             let n = num(args, 0)?;
@@ -2093,10 +2471,14 @@ pub(super) fn call_by_id_in(
         FuncId::MRound => r(|| {
             let n = num(args, 0)?;
             let s = num(args, 1)?;
-            if s == 0.0 {
+            if s == 0.0 || n == 0.0 {
                 return Ok(FValue::number(0.0));
             }
-            Ok(FValue::number((n / s).round() * s))
+            if (n > 0.0) != (s > 0.0) {
+                return Err(ErrKind::Num);
+            }
+            let units = round_sig15(n / s);
+            Ok(FValue::number(units.round() * s))
         }),
         FuncId::Even => r(|| {
             let n = num(args, 0)?;
@@ -2123,7 +2505,12 @@ pub(super) fn call_by_id_in(
         }),
         FuncId::SumSq => r(|| Ok(FValue::number(numbers(args, 0)?.iter().map(|x| x * x).sum()))),
         FuncId::SumProduct => r(|| {
-            // 各参数必须同形（标量 1×1 可参与），只比元素个数会把 2×2 与 1×4 当成一样
+            // 先传播直接标量错误（如 SUMPRODUCT(1/0, A1:A3) -> #DIV/0!），再严格要求各参数同形（1×1 不广播）
+            for a in args {
+                if let Arg::Val(FValue::Error(e)) = a {
+                    return Err(*e);
+                }
+            }
             let grids: Vec<_> = args
                 .iter()
                 .map(|a| {
@@ -2131,16 +2518,11 @@ pub(super) fn call_by_id_in(
                     (rows, cols, a.slice())
                 })
                 .collect();
-            let shape = grids
-                .iter()
-                .map(|(r, c, _)| (*r, *c))
-                .find(|(r, c)| *r != 1 || *c != 1);
-            let (rows, cols) = shape.unwrap_or((1, 1));
-            for (r, c, _) in &grids {
-                let ok = (*r == 1 && *c == 1) || (*r == rows && *c == cols);
-                if !ok {
-                    return Err(ErrKind::Value);
-                }
+            let Some(&(rows, cols, _)) = grids.first() else {
+                return Err(ErrKind::Value);
+            };
+            if grids.iter().any(|&(r, c, _)| r != rows || c != cols) {
+                return Err(ErrKind::Value);
             }
             let total = rows * cols;
             let cell_num = |v: &FValue| -> Result<f64, ErrKind> {
@@ -2181,7 +2563,6 @@ pub(super) fn call_by_id_in(
             Ok(FValue::number(sum))
         }),
         FuncId::SumIf => r(|| {
-            let crit = Crit::parse(&text(args, 1)?);
             for reference in [args.first(), args.get(2)].into_iter().flatten() {
                 if let Arg::Val(FValue::Error(error)) = reference {
                     return Err(*error);
@@ -2189,10 +2570,14 @@ pub(super) fn call_by_id_in(
             }
             let target = args.first().map(|a| a.slice()).unwrap_or(&[]);
             let sum_range = args.get(2).map(|a| a.slice()).unwrap_or(target);
-            let mut s = 0.0;
-            for (i, v) in target.iter().enumerate() {
-                if crit.matches(v) {
-                    if let Some(sv) = sum_range.get(i) {
+            let crit_arg = args.get(1).ok_or(ErrKind::Value)?;
+            let eval_one = |cv: &FValue| -> Result<FValue, ErrKind> {
+                let crit = Crit::from_fvalue(cv);
+                let mut s = 0.0;
+                for (i, v) in target.iter().enumerate() {
+                    if crit.matches(v)
+                        && let Some(sv) = sum_range.get(i)
+                    {
                         match sv {
                             FValue::Number(n) => s += n,
                             FValue::Error(e) => return Err(*e),
@@ -2200,24 +2585,51 @@ pub(super) fn call_by_id_in(
                         }
                     }
                 }
-            }
-            Ok(FValue::number(s))
+                Ok(FValue::number(s))
+            };
+            lift_broadcast(&[crit_arg], |vals| eval_one(vals[0]))
         }),
         FuncId::SumIfs => r(|| {
             let amounts = args.first().ok_or(ErrKind::Value)?;
-            let pairs = criteria_pairs(&args[1..], range_dims(amounts))?;
+            if let Arg::Val(FValue::Error(e)) = amounts {
+                return Err(*e);
+            }
+            let rest = &args[1..];
+            if rest.is_empty() || !rest.len().is_multiple_of(2) {
+                return Err(ErrKind::Value);
+            }
+            let shape = range_dims(amounts);
+            let mut ranges = Vec::with_capacity(rest.len() / 2);
+            let mut crit_args = Vec::with_capacity(rest.len() / 2);
+            for pair in rest.chunks_exact(2) {
+                if let Arg::Val(FValue::Error(e)) = &pair[0] {
+                    return Err(*e);
+                }
+                if range_dims(&pair[0]) != shape {
+                    return Err(ErrKind::Value);
+                }
+                ranges.push(pair[0].slice());
+                crit_args.push(&pair[1]);
+            }
             let sum_range = amounts.slice();
-            let mut s = 0.0;
-            for (i, v) in sum_range.iter().enumerate() {
-                if pairs.iter().all(|(rg, c)| rg.get(i).is_some_and(|x| c.matches(x))) {
-                    match v {
-                        FValue::Number(n) => s += n,
-                        FValue::Error(e) => return Err(*e),
-                        _ => {}
+            lift_broadcast(&crit_args, |cvals| {
+                let crits: Vec<Crit> = cvals.iter().map(|cv| Crit::from_fvalue(cv)).collect();
+                let mut s = 0.0;
+                for (i, v) in sum_range.iter().enumerate() {
+                    if ranges
+                        .iter()
+                        .zip(&crits)
+                        .all(|(rg, c)| rg.get(i).is_some_and(|x| c.matches(x)))
+                    {
+                        match v {
+                            FValue::Number(n) => s += n,
+                            FValue::Error(e) => return Err(*e),
+                            _ => {}
+                        }
                     }
                 }
-            }
-            Ok(FValue::number(s))
+                Ok(FValue::number(s))
+            })
         }),
         FuncId::Subtotal => r(|| {
             let f = int_arg(args, 0)?;
@@ -2247,15 +2659,53 @@ pub(super) fn call_by_id_in(
             let mut s = 0.0;
             let mut n = 0usize;
             for a in args {
-                for v in a.slice() {
-                    match v {
+                match a {
+                    Arg::Range { values, .. } => {
+                        for v in values.iter() {
+                            match v {
+                                FValue::Number(x) => {
+                                    s += x;
+                                    n += 1;
+                                }
+                                FValue::Error(e) => return Err(*e),
+                                _ => {}
+                            }
+                        }
+                    }
+                    Arg::Val(FValue::Array(arr)) => {
+                        for v in arr.data.iter() {
+                            match v {
+                                FValue::Number(x) => {
+                                    s += x;
+                                    n += 1;
+                                }
+                                FValue::Error(e) => return Err(*e),
+                                _ => {}
+                            }
+                        }
+                    }
+                    Arg::Val(v) => match v {
                         FValue::Number(x) => {
-                            s += x;
+                            s += *x;
+                            n += 1;
+                        }
+                        FValue::Bool(b) => {
+                            if *b {
+                                s += 1.0;
+                            }
+                            n += 1;
+                        }
+                        FValue::Text(_) => {
+                            s += v.to_number()?;
+                            n += 1;
+                        }
+                        FValue::Empty => {
                             n += 1;
                         }
                         FValue::Error(e) => return Err(*e),
-                        _ => {}
-                    }
+                        FValue::Lambda(_) => return Err(ErrKind::Value),
+                        FValue::Array(_) => unreachable!(),
+                    },
                 }
             }
             if n == 0 {
@@ -2346,26 +2796,49 @@ pub(super) fn call_by_id_in(
         FuncId::Count => r(|| {
             let mut n = 0usize;
             for a in args {
-                // 直接写在参数里的 TRUE/FALSE 要计数；引用区域里的逻辑值不计数
-                let scalar_bool = matches!(a, Arg::Val(FValue::Bool(_)));
-                if scalar_bool {
-                    n += 1;
-                    continue;
-                }
-                for v in a.slice() {
-                    if matches!(v, FValue::Number(_)) {
-                        n += 1;
+                match a {
+                    Arg::Range { values, .. } => {
+                        for v in values.iter() {
+                            if matches!(v, FValue::Number(_)) {
+                                n += 1;
+                            }
+                        }
                     }
+                    Arg::Val(FValue::Array(arr)) => {
+                        for v in arr.data.iter() {
+                            if matches!(v, FValue::Number(_)) {
+                                n += 1;
+                            }
+                        }
+                    }
+                    // 直接标量参数：数字、逻辑值、可转数字/日期的文本、省略空参数均计数；不可解析文本/错误不报错不计数
+                    Arg::Val(v) => match v {
+                        FValue::Number(_) | FValue::Bool(_) | FValue::Empty => n += 1,
+                        FValue::Text(_) => {
+                            if v.to_number().is_ok() {
+                                n += 1;
+                            }
+                        }
+                        _ => {}
+                    },
                 }
             }
             Ok(FValue::number(n as f64))
         }),
         FuncId::CountA => r(|| {
-            let n = args
+            let n: usize = args
                 .iter()
-                .flat_map(|a| a.slice())
-                .filter(|v| !matches!(v, FValue::Empty))
-                .count();
+                .map(|a| match a {
+                    Arg::Range { values, .. } => {
+                        values.iter().filter(|v| !matches!(v, FValue::Empty)).count()
+                    }
+                    Arg::Val(FValue::Array(arr)) => {
+                        arr.data.iter().filter(|v| !matches!(v, FValue::Empty)).count()
+                    }
+                    // 直接标量参数（含 COUNTA(1,,3) 中省略的空参数）计数为 1
+                    Arg::Val(_) => 1,
+                })
+                .sum();
             Ok(FValue::number(n as f64))
         }),
         FuncId::CountBlank => r(|| {
@@ -2381,38 +2854,67 @@ pub(super) fn call_by_id_in(
             Ok(FValue::number(n as f64))
         }),
         FuncId::CountIf => r(|| {
-            let crit = Crit::parse(&text(args, 1)?);
-            let mut n = 0usize;
-            if let Some(a) = args.first() {
-                for v in a.slice() {
+            let target = args.first().map(|a| a.slice()).unwrap_or(&[]);
+            let crit_arg = args.get(1).ok_or(ErrKind::Value)?;
+            lift_broadcast(&[crit_arg], |vals| {
+                let crit = Crit::from_fvalue(vals[0]);
+                let mut n = 0usize;
+                for v in target {
                     if crit.matches(v) {
                         n += 1;
                     }
                 }
-            }
-            Ok(FValue::number(n as f64))
+                Ok(FValue::number(n as f64))
+            })
         }),
         FuncId::CountIfs => r(|| {
-            let mut count = 0usize;
             let first = args.first().ok_or(ErrKind::Value)?;
-            let pairs = criteria_pairs(args, range_dims(first))?;
-            let len = first.slice().len();
-            for i in 0..len {
-                if pairs.iter().all(|(rg, c)| rg.get(i).is_some_and(|x| c.matches(x))) {
-                    count += 1;
-                }
+            if args.len() < 2 || !args.len().is_multiple_of(2) {
+                return Err(ErrKind::Value);
             }
-            Ok(FValue::number(count as f64))
+            let shape = range_dims(first);
+            let mut ranges = Vec::with_capacity(args.len() / 2);
+            let mut crit_args = Vec::with_capacity(args.len() / 2);
+            for pair in args.chunks_exact(2) {
+                if range_dims(&pair[0]) != shape {
+                    return Err(ErrKind::Value);
+                }
+                ranges.push(pair[0].slice());
+                crit_args.push(&pair[1]);
+            }
+            let len = first.slice().len();
+            lift_broadcast(&crit_args, |cvals| {
+                let crits: Vec<Crit> = cvals.iter().map(|cv| Crit::from_fvalue(cv)).collect();
+                let mut count = 0usize;
+                for i in 0..len {
+                    if ranges
+                        .iter()
+                        .zip(&crits)
+                        .all(|(rg, c)| rg.get(i).is_some_and(|x| c.matches(x)))
+                    {
+                        count += 1;
+                    }
+                }
+                Ok(FValue::number(count as f64))
+            })
         }),
         FuncId::AverageIf => r(|| {
-            let crit = Crit::parse(&text(args, 1)?);
+            for reference in [args.first(), args.get(2)].into_iter().flatten() {
+                if let Arg::Val(FValue::Error(error)) = reference {
+                    return Err(*error);
+                }
+            }
             let target = args.first().map(|a| a.slice()).unwrap_or(&[]);
             let vals = args.get(2).map(|a| a.slice()).unwrap_or(target);
-            let mut s = 0.0;
-            let mut n = 0.0;
-            for (i, v) in target.iter().enumerate() {
-                if crit.matches(v) {
-                    if let Some(sv) = vals.get(i) {
+            let crit_arg = args.get(1).ok_or(ErrKind::Value)?;
+            lift_broadcast(&[crit_arg], |cvals| {
+                let crit = Crit::from_fvalue(cvals[0]);
+                let mut s = 0.0;
+                let mut n = 0.0;
+                for (i, v) in target.iter().enumerate() {
+                    if crit.matches(v)
+                        && let Some(sv) = vals.get(i)
+                    {
                         match sv {
                             FValue::Number(x) => {
                                 s += x;
@@ -2423,27 +2925,50 @@ pub(super) fn call_by_id_in(
                         }
                     }
                 }
-            }
-            if n == 0.0 {
-                return Err(ErrKind::Div0);
-            }
-            Ok(FValue::number(s / n))
+                if n == 0.0 {
+                    return Err(ErrKind::Div0);
+                }
+                Ok(FValue::number(s / n))
+            })
         }),
         FuncId::Max => r(|| {
             let mut m = f64::NEG_INFINITY;
             let mut any = false;
+            let mut push = |x: f64| {
+                any = true;
+                if x > m {
+                    m = x;
+                }
+            };
             for a in args {
-                for v in a.slice() {
-                    match v {
-                        FValue::Number(n) => {
-                            any = true;
-                            if *n > m {
-                                m = *n;
+                match a {
+                    Arg::Range { values, .. } => {
+                        for v in values.iter() {
+                            match v {
+                                FValue::Number(n) => push(*n),
+                                FValue::Error(e) => return Err(*e),
+                                _ => {}
                             }
                         }
-                        FValue::Error(e) => return Err(*e),
-                        _ => {}
                     }
+                    Arg::Val(FValue::Array(arr)) => {
+                        for v in arr.data.iter() {
+                            match v {
+                                FValue::Number(n) => push(*n),
+                                FValue::Error(e) => return Err(*e),
+                                _ => {}
+                            }
+                        }
+                    }
+                    Arg::Val(v) => match v {
+                        FValue::Number(n) => push(*n),
+                        FValue::Bool(b) => push(if *b { 1.0 } else { 0.0 }),
+                        FValue::Text(_) => push(v.to_number()?),
+                        FValue::Empty => push(0.0),
+                        FValue::Error(e) => return Err(*e),
+                        FValue::Lambda(_) => return Err(ErrKind::Value),
+                        FValue::Array(_) => unreachable!(),
+                    },
                 }
             }
             Ok(FValue::number(if any { m } else { 0.0 }))
@@ -2451,18 +2976,41 @@ pub(super) fn call_by_id_in(
         FuncId::Min => r(|| {
             let mut m = f64::INFINITY;
             let mut any = false;
+            let mut push = |x: f64| {
+                any = true;
+                if x < m {
+                    m = x;
+                }
+            };
             for a in args {
-                for v in a.slice() {
-                    match v {
-                        FValue::Number(n) => {
-                            any = true;
-                            if *n < m {
-                                m = *n;
+                match a {
+                    Arg::Range { values, .. } => {
+                        for v in values.iter() {
+                            match v {
+                                FValue::Number(n) => push(*n),
+                                FValue::Error(e) => return Err(*e),
+                                _ => {}
                             }
                         }
-                        FValue::Error(e) => return Err(*e),
-                        _ => {}
                     }
+                    Arg::Val(FValue::Array(arr)) => {
+                        for v in arr.data.iter() {
+                            match v {
+                                FValue::Number(n) => push(*n),
+                                FValue::Error(e) => return Err(*e),
+                                _ => {}
+                            }
+                        }
+                    }
+                    Arg::Val(v) => match v {
+                        FValue::Number(n) => push(*n),
+                        FValue::Bool(b) => push(if *b { 1.0 } else { 0.0 }),
+                        FValue::Text(_) => push(v.to_number()?),
+                        FValue::Empty => push(0.0),
+                        FValue::Error(e) => return Err(*e),
+                        FValue::Lambda(_) => return Err(ErrKind::Value),
+                        FValue::Array(_) => unreachable!(),
+                    },
                 }
             }
             Ok(FValue::number(if any { m } else { 0.0 }))
@@ -2533,7 +3081,7 @@ pub(super) fn call_by_id_in(
             let v = numbers(args, 0)?;
             let mut best = (f64::NAN, 0usize);
             for &x in &v {
-                let c = v.iter().filter(|y| (**y - x).abs() < 1e-12).count();
+                let c = v.iter().filter(|y| **y == x).count();
                 if c > best.1 {
                     best = (x, c);
                 }
@@ -2545,25 +3093,52 @@ pub(super) fn call_by_id_in(
         }),
         FuncId::Large | FuncId::Small => r(|| {
             let mut v = first_numbers(args)?;
-            let k = int_arg(args, 1)?;
-            if k < 1 || k as usize > v.len() {
-                return Err(ErrKind::Num);
-            }
-            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let k_arg = args.get(1).ok_or(ErrKind::Value)?;
+            v.sort_by(|a, b| a.total_cmp(b));
             let n = v.len();
-            let idx = if name == "LARGE" { n - k as usize } else { k as usize - 1 };
-            Ok(FValue::number(v[idx]))
+            let is_large = id == FuncId::Large;
+            lift_broadcast(&[k_arg], |vals| {
+                let k_f = vals[0].to_number()?;
+                if !k_f.is_finite() {
+                    return Err(ErrKind::Num);
+                }
+                let k = k_f.trunc() as i64;
+                if k < 1 || k as usize > n {
+                    return Err(ErrKind::Num);
+                }
+                let idx = if is_large { n - k as usize } else { k as usize - 1 };
+                Ok(FValue::number(v[idx]))
+            })
         }),
         FuncId::Rank | FuncId::RankEq => r(|| {
-            let x = num(args, 0)?;
-            let v = args.get(1).map(|a| a.numbers()).transpose()?.unwrap_or_default();
-            let asc = opt_num(args, 2, 0.0)? != 0.0;
-            let mut sorted = v.clone();
-            sorted.sort_by(|a, b| if asc { a.partial_cmp(b).unwrap() } else { b.partial_cmp(a).unwrap() });
-            match sorted.iter().position(|y| (y - x).abs() < 1e-12) {
-                Some(i) => Ok(FValue::number((i + 1) as f64)),
-                None => Err(ErrKind::Na),
-            }
+            let x_arg = args.first().ok_or(ErrKind::Value)?;
+            let mut sorted = args.get(1).ok_or(ErrKind::Value)?.numbers()?;
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let n = sorted.len();
+            let empty_order = Arg::Val(FValue::Number(0.0));
+            let order_arg = args.get(2).unwrap_or(&empty_order);
+            lift_broadcast(&[x_arg, order_arg], |vals| {
+                let x = vals[0].to_number()?;
+                let asc = match vals[1] {
+                    FValue::Empty => false,
+                    other => other.to_number()? != 0.0,
+                };
+                if asc {
+                    let lo = sorted.partition_point(|y| *y < x);
+                    if sorted.get(lo).is_some_and(|y| *y == x) {
+                        Ok(FValue::number((lo + 1) as f64))
+                    } else {
+                        Err(ErrKind::Na)
+                    }
+                } else {
+                    let hi = sorted.partition_point(|y| *y <= x);
+                    if hi > 0 && sorted[hi - 1] == x {
+                        Ok(FValue::number((n - hi + 1) as f64))
+                    } else {
+                        Err(ErrKind::Na)
+                    }
+                }
+            })
         }),
         FuncId::Stdev | FuncId::StdevS | FuncId::StdevP | FuncId::StdevDotP => r(|| {
             let v = numbers(args, 0)?;
@@ -2598,38 +3173,49 @@ pub(super) fn call_by_id_in(
         }),
         FuncId::HarMean => r(|| {
             let v = numbers(args, 0)?;
-            if v.is_empty() || v.iter().any(|x| *x == 0.0) {
+            if v.is_empty() || v.iter().any(|x| *x <= 0.0) {
                 return Err(ErrKind::Num);
             }
             Ok(FValue::number(v.len() as f64 / v.iter().map(|x| 1.0 / x).sum::<f64>()))
         }),
         FuncId::Percentile | FuncId::PercentileInc => r(|| {
             let mut v = first_numbers(args)?;
-            let p = num(args, 1)?;
-            if v.is_empty() || !(0.0..=1.0).contains(&p) {
-                return Err(ErrKind::Num);
-            }
-            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            Ok(FValue::number(percentile(&v, p)))
+            let p_arg = args.get(1).ok_or(ErrKind::Value)?;
+            v.sort_by(|a, b| a.total_cmp(b));
+            lift_broadcast(&[p_arg], |vals| {
+                let p = vals[0].to_number()?;
+                if v.is_empty() || !(0.0..=1.0).contains(&p) {
+                    return Err(ErrKind::Num);
+                }
+                Ok(FValue::number(percentile(&v, p)))
+            })
         }),
         FuncId::Quartile | FuncId::QuartileInc => r(|| {
             let mut v = first_numbers(args)?;
-            let q = int_arg(args, 1)?;
-            if !(0..=4).contains(&q) || v.is_empty() {
-                return Err(ErrKind::Num);
-            }
-            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            Ok(FValue::number(percentile(&v, q as f64 / 4.0)))
+            let q_arg = args.get(1).ok_or(ErrKind::Value)?;
+            v.sort_by(|a, b| a.total_cmp(b));
+            lift_broadcast(&[q_arg], |vals| {
+                let q_f = vals[0].to_number()?;
+                if !q_f.is_finite() {
+                    return Err(ErrKind::Num);
+                }
+                let q = q_f.trunc() as i64;
+                if !(0..=4).contains(&q) || v.is_empty() {
+                    return Err(ErrKind::Num);
+                }
+                Ok(FValue::number(percentile(&v, q as f64 / 4.0)))
+            })
         }),
         FuncId::Correl => r(|| {
-            let a = args.first().map(|x| x.numbers()).transpose()?.unwrap_or_default();
-            let b = args.get(1).map(|x| x.numbers()).transpose()?.unwrap_or_default();
-            let n = a.len().min(b.len());
+            let a_arg = args.first().ok_or(ErrKind::Value)?;
+            let b_arg = args.get(1).ok_or(ErrKind::Value)?;
+            let (a, b) = super::extra::paired_numbers(a_arg, b_arg)?;
+            let n = a.len();
             if n < 2 {
                 return Err(ErrKind::Div0);
             }
-            let ma = a[..n].iter().sum::<f64>() / n as f64;
-            let mb = b[..n].iter().sum::<f64>() / n as f64;
+            let ma = a.iter().sum::<f64>() / n as f64;
+            let mb = b.iter().sum::<f64>() / n as f64;
             let mut num = 0.0;
             let mut da = 0.0;
             let mut db = 0.0;
@@ -2646,14 +3232,15 @@ pub(super) fn call_by_id_in(
             Ok(FValue::number(num / (da.sqrt() * db.sqrt())))
         }),
         FuncId::Slope => r(|| {
-            let y = args.first().map(|x| x.numbers()).transpose()?.unwrap_or_default();
-            let x = args.get(1).map(|x| x.numbers()).transpose()?.unwrap_or_default();
-            let n = x.len().min(y.len());
+            let y_arg = args.first().ok_or(ErrKind::Value)?;
+            let x_arg = args.get(1).ok_or(ErrKind::Value)?;
+            let (y, x) = super::extra::paired_numbers(y_arg, x_arg)?;
+            let n = x.len();
             if n < 2 {
                 return Err(ErrKind::Div0);
             }
-            let mx = x[..n].iter().sum::<f64>() / n as f64;
-            let my = y[..n].iter().sum::<f64>() / n as f64;
+            let mx = x.iter().sum::<f64>() / n as f64;
+            let my = y.iter().sum::<f64>() / n as f64;
             let mut a = 0.0;
             let mut b = 0.0;
             for i in 0..n {
@@ -2666,14 +3253,15 @@ pub(super) fn call_by_id_in(
             Ok(FValue::number(a / b))
         }),
         FuncId::Intercept => r(|| {
-            let y = args.first().map(|x| x.numbers()).transpose()?.unwrap_or_default();
-            let x = args.get(1).map(|x| x.numbers()).transpose()?.unwrap_or_default();
-            let n = x.len().min(y.len());
+            let y_arg = args.first().ok_or(ErrKind::Value)?;
+            let x_arg = args.get(1).ok_or(ErrKind::Value)?;
+            let (y, x) = super::extra::paired_numbers(y_arg, x_arg)?;
+            let n = x.len();
             if n < 2 {
                 return Err(ErrKind::Div0);
             }
-            let mx = x[..n].iter().sum::<f64>() / n as f64;
-            let my = y[..n].iter().sum::<f64>() / n as f64;
+            let mx = x.iter().sum::<f64>() / n as f64;
+            let my = y.iter().sum::<f64>() / n as f64;
             let mut a = 0.0;
             let mut b = 0.0;
             for i in 0..n {
@@ -2688,29 +3276,48 @@ pub(super) fn call_by_id_in(
         }),
 
         // ---------------- 文本
-        FuncId::Len => r(|| Ok(FValue::number(text(args, 0)?.chars().count() as f64))),
-        FuncId::Left => r(|| {
-            let s = text(args, 0)?;
-            let n = opt_num(args, 1, 1.0)?.max(0.0) as usize;
+        FuncId::Len => r(|| lift_unary(args, |v| Ok(FValue::number(v.to_text()?.chars().count() as f64)))),
+        FuncId::Left => r(|| lift_args(args, 2, |v| {
+            let s = v.first().copied().unwrap_or(&FValue::Empty).to_text()?;
+            let nf = match v.get(1) {
+                None => 1.0,
+                Some(x) => x.to_number()?,
+            };
+            if !nf.is_finite() || nf < 0.0 {
+                return Err(ErrKind::Value);
+            }
+            let n = nf.trunc().min(s.len() as f64) as usize;
             Ok(FValue::Text(s.chars().take(n).collect::<String>().into()))
-        }),
-        FuncId::Right => r(|| {
-            let s = text(args, 0)?;
-            let n = opt_num(args, 1, 1.0)?.max(0.0) as usize;
+        })),
+        FuncId::Right => r(|| lift_args(args, 2, |v| {
+            let s = v.first().copied().unwrap_or(&FValue::Empty).to_text()?;
+            let nf = match v.get(1) {
+                None => 1.0,
+                Some(x) => x.to_number()?,
+            };
+            if !nf.is_finite() || nf < 0.0 {
+                return Err(ErrKind::Value);
+            }
+            let n = nf.trunc().min(s.len() as f64) as usize;
             let len = s.chars().count();
             let skip = len.saturating_sub(n);
             Ok(FValue::Text(s.chars().skip(skip).collect::<String>().into()))
-        }),
-        FuncId::Mid => r(|| {
-            let s = text(args, 0)?;
-            let start = num(args, 1)?.max(1.0) as usize;
-            let n = num(args, 2)?.max(0.0) as usize;
+        })),
+        FuncId::Mid => r(|| lift_args(args, 3, |v| {
+            let s = v.first().copied().unwrap_or(&FValue::Empty).to_text()?;
+            let start_f = v.get(1).copied().unwrap_or(&FValue::Empty).to_number()?;
+            let n_f = v.get(2).copied().unwrap_or(&FValue::Empty).to_number()?;
+            if !start_f.is_finite() || start_f < 1.0 || !n_f.is_finite() || n_f < 0.0 {
+                return Err(ErrKind::Value);
+            }
+            let start = start_f.trunc().min((s.len() + 2) as f64) as usize;
+            let n = n_f.trunc().min(s.len() as f64) as usize;
             Ok(FValue::Text(s.chars().skip(start - 1).take(n).collect::<String>().into()))
-        }),
-        FuncId::Lower => r(|| Ok(FValue::Text(text(args, 0)?.to_lowercase().into()))),
-        FuncId::Upper => r(|| Ok(FValue::Text(text(args, 0)?.to_uppercase().into()))),
-        FuncId::Proper => r(|| {
-            let s = text(args, 0)?;
+        })),
+        FuncId::Lower => r(|| lift_unary(args, |v| Ok(FValue::Text(v.to_text()?.to_lowercase().into())))),
+        FuncId::Upper => r(|| lift_unary(args, |v| Ok(FValue::Text(v.to_text()?.to_uppercase().into())))),
+        FuncId::Proper => r(|| lift_unary(args, |v| {
+            let s = v.to_text()?;
             let mut out = String::new();
             let mut cap = true;
             for ch in s.chars() {
@@ -2727,35 +3334,74 @@ pub(super) fn call_by_id_in(
                 }
             }
             Ok(FValue::Text(out.into()))
-        }),
-        FuncId::Trim => r(|| {
-            let s = text(args, 0)?;
-            let parts: Vec<&str> = s.split_whitespace().collect();
-            Ok(FValue::Text(parts.join(" ").into()))
-        }),
-        FuncId::Concat | FuncId::Concatenate => r(|| {
+        })),
+        FuncId::Trim => r(|| lift_unary(args, |v| {
+            let s = v.to_text()?;
+            // Excel TRIM 仅去除首尾并压缩连续 ASCII 空格 (0x20) 及 CJK 全角空格 (U+3000)，保留 \n/\t/NBSP
+            let is_trim_space = |c: char| c == ' ' || c == '\u{3000}';
+            let trimmed = s.trim_matches(is_trim_space);
+            let mut out = String::with_capacity(trimmed.len());
+            let mut prev_space = false;
+            for ch in trimmed.chars() {
+                if is_trim_space(ch) {
+                    if !prev_space {
+                        out.push(ch);
+                        prev_space = true;
+                    }
+                } else {
+                    out.push(ch);
+                    prev_space = false;
+                }
+            }
+            Ok(FValue::Text(out.into()))
+        })),
+        FuncId::Concat => r(|| {
             let mut out = String::new();
             for a in args {
                 for v in a.slice() {
-                    out.push_str(&v.display());
+                    out.push_str(&v.to_text()?);
                 }
             }
             Ok(FValue::Text(out.into()))
         }),
+        FuncId::Concatenate => r(|| {
+            let arg_refs: Vec<&Arg> = args.iter().collect();
+            lift_broadcast(&arg_refs, |vals| {
+                let mut out = String::new();
+                for v in vals {
+                    out.push_str(&v.to_text()?);
+                }
+                Ok(FValue::Text(out.into()))
+            })
+        }),
         FuncId::TextJoin => r(|| {
-            let sep = text(args, 0)?;
-            let ignore_empty = arg(args, 1).to_bool()?;
-            let mut parts = Vec::new();
+            let sep_arg = args.first().ok_or(ErrKind::Value)?;
+            let mut seps = Vec::with_capacity(sep_arg.slice().len().max(1));
+            for v in sep_arg.slice() {
+                seps.push(v.to_text()?);
+            }
+            if seps.is_empty() {
+                seps.push(String::new());
+            }
+            let ignore_empty = args.get(1).ok_or(ErrKind::Value)?.first().to_bool()?;
+            let mut out = String::new();
+            let mut first = true;
+            let mut sep_idx = 0usize;
             for a in args.iter().skip(2) {
                 for v in a.slice() {
-                    let s = v.display();
+                    let s = v.to_text()?;
                     if ignore_empty && s.is_empty() {
                         continue;
                     }
-                    parts.push(s);
+                    if !first {
+                        out.push_str(&seps[sep_idx % seps.len()]);
+                        sep_idx += 1;
+                    }
+                    out.push_str(&s);
+                    first = false;
                 }
             }
-            Ok(FValue::Text(parts.join(&sep).into()))
+            Ok(FValue::Text(out.into()))
         }),
         FuncId::Rept => r(|| {
             let s = text(args, 0)?;
@@ -2779,17 +3425,30 @@ pub(super) fn call_by_id_in(
             }
             Ok(FValue::Text(s.repeat(n).into()))
         }),
-        FuncId::Substitute => r(|| {
-            let s = text(args, 0)?;
-            let old = text(args, 1)?;
-            let new = text(args, 2)?;
-            if old.is_empty() {
-                return Ok(FValue::Text(s.into()));
-            }
-            match args.get(3) {
-                None => Ok(FValue::Text(s.replace(&old, &new).into())),
-                Some(_) => {
-                    let nth = num(args, 3)?.max(1.0) as usize;
+        FuncId::Substitute => r(|| lift_args(args, 4, |v| {
+            let s = v.first().copied().unwrap_or(&FValue::Empty).to_text()?;
+            let old = v.get(1).copied().unwrap_or(&FValue::Empty).to_text()?;
+            let new = v.get(2).copied().unwrap_or(&FValue::Empty).to_text()?;
+            match v.get(3) {
+                None => {
+                    if old.is_empty() {
+                        return Ok(FValue::Text(s.into()));
+                    }
+                    Ok(FValue::Text(s.replace(&old, &new).into()))
+                }
+                Some(nth_v) => {
+                    let nth_f = nth_v.to_number()?;
+                    if !nth_f.is_finite() || nth_f < 1.0 {
+                        return Err(ErrKind::Value);
+                    }
+                    if old.is_empty() {
+                        return Ok(FValue::Text(s.into()));
+                    }
+                    let nth = nth_f.trunc();
+                    if nth > s.len() as f64 + 1.0 {
+                        return Ok(FValue::Text(s.into()));
+                    }
+                    let nth = nth as usize;
                     let mut count = 0;
                     let mut out = String::new();
                     let mut rest = s.as_str();
@@ -2809,23 +3468,31 @@ pub(super) fn call_by_id_in(
                     Ok(FValue::Text(out.into()))
                 }
             }
-        }),
-        FuncId::Replace => r(|| {
-            let s = text(args, 0)?;
-            let start = num(args, 1)?.max(1.0) as usize;
-            let count = num(args, 2)?.max(0.0) as usize;
-            let new = text(args, 3)?;
+        })),
+        FuncId::Replace => r(|| lift_args(args, 4, |v| {
+            let s = v.first().copied().unwrap_or(&FValue::Empty).to_text()?;
+            let start_f = v.get(1).copied().unwrap_or(&FValue::Empty).to_number()?;
+            let count_f = v.get(2).copied().unwrap_or(&FValue::Empty).to_number()?;
+            if !start_f.is_finite() || start_f < 1.0 || !count_f.is_finite() || count_f < 0.0 {
+                return Err(ErrKind::Value);
+            }
+            let new = v.get(3).copied().unwrap_or(&FValue::Empty).to_text()?;
             let chars: Vec<char> = s.chars().collect();
+            let start = start_f.trunc().min((chars.len() + 2) as f64) as usize;
+            let count = count_f.trunc().min(chars.len() as f64) as usize;
             let mut out: String = chars.iter().take(start - 1).collect();
             out.push_str(&new);
-            out.extend(chars.iter().skip((start - 1 + count).min(chars.len())));
+            out.extend(chars.iter().skip((start - 1).saturating_add(count).min(chars.len())));
             Ok(FValue::Text(out.into()))
-        }),
-        FuncId::Find | FuncId::Search => r(|| {
-            let needle = text(args, 0)?;
-            let hay = text(args, 1)?;
-            let start_f = opt_num(args, 2, 1.0)?;
-            if start_f < 1.0 {
+        })),
+        FuncId::Find | FuncId::Search => r(|| lift_args(args, 3, |v| {
+            let needle = v.first().copied().unwrap_or(&FValue::Empty).to_text()?;
+            let hay = v.get(1).copied().unwrap_or(&FValue::Empty).to_text()?;
+            let start_f = match v.get(2) {
+                None => 1.0,
+                Some(x) => x.to_number()?,
+            };
+            if !start_f.is_finite() || start_f < 1.0 {
                 return Err(ErrKind::Value);
             }
             let start = start_f.trunc() as usize;
@@ -2849,98 +3516,135 @@ pub(super) fn call_by_id_in(
                 Some(prefix_chars) => Ok(FValue::number((start + prefix_chars) as f64)),
                 None => Err(ErrKind::Value),
             }
-        }),
-        FuncId::Exact => r(|| Ok(FValue::Bool(text(args, 0)? == text(args, 1)?))),
+        })),
+        FuncId::Exact => r(|| lift_args(args, 2, |v| {
+            let a = v.first().copied().unwrap_or(&FValue::Empty).to_text()?;
+            let b = v.get(1).copied().unwrap_or(&FValue::Empty).to_text()?;
+            Ok(FValue::Bool(a == b))
+        })),
         FuncId::Char => r(|| {
+            const WIN1252_80_9F: [char; 32] = [
+                '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
+                '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}',
+                '\u{017D}', '\u{008F}', '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
+                '\u{2022}', '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}',
+                '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+            ];
             let n = int_arg(args, 0)?;
             if !(1..=255).contains(&n) {
                 return Err(ErrKind::Value);
             }
-            Ok(FValue::Text(((n as u8) as char).to_string().into()))
+            let ch = if (128..=159).contains(&n) {
+                WIN1252_80_9F[(n - 128) as usize]
+            } else {
+                (n as u8) as char
+            };
+            Ok(FValue::Text(ch.to_string().into()))
         }),
         FuncId::Code => r(|| {
             let s = text(args, 0)?;
             let c = s.chars().next().ok_or(ErrKind::Value)?;
             Ok(FValue::number(c as u32 as f64))
         }),
-        FuncId::Value => r(|| {
-            let s = text(args, 0)?;
-            let t = s.replace(',', "").replace('¥', "").replace('$', "");
-            let t = t.trim();
-            if let Ok(n) = t.parse::<f64>() {
-                return Ok(FValue::number(n));
-            }
-            if let Some(p) = t.strip_suffix('%') {
-                if let Ok(n) = p.trim().parse::<f64>() {
-                    return Ok(FValue::number(n / 100.0));
+        FuncId::Value => r(|| lift_unary(args, |v| match v {
+            FValue::Error(e) => Err(*e),
+            FValue::Empty => Ok(FValue::number(0.0)),
+            FValue::Number(n) => Ok(FValue::number(*n)),
+            FValue::Text(s) => {
+                if let Some(n) = super::value::parse_excel_formatted_number(s) {
+                    return Ok(FValue::number(n));
                 }
+                let raw = s.trim();
+                if !raw.is_empty()
+                    && let Some(serial) =
+                        super::extra::parse_excel_datetime_str(raw, ctx.date_system.is_1904())
+                {
+                    return Ok(FValue::number(serial));
+                }
+                Err(ErrKind::Value)
             }
-            Err(ErrKind::Value)
-        }),
-        FuncId::Text => r(|| {
-            let v = arg(args, 0);
-            if let FValue::Error(e) = v {
-                return Err(e);
+            _ => Err(ErrKind::Value),
+        })),
+        FuncId::Text => r(|| lift_args(args, 2, |v| {
+            let val = v.first().copied().unwrap_or(&FValue::Empty);
+            if let FValue::Error(e) = val {
+                return Err(*e);
             }
-            let fmt = text(args, 1)?;
-            Ok(FValue::Text(format_value_in(ctx.date_system, &v, &fmt).into()))
-        }),
-        FuncId::T => r(|| match arg(args, 0) {
-            FValue::Text(s) => Ok(FValue::Text(s)),
+            let fmt = v.get(1).copied().unwrap_or(&FValue::Empty).to_text()?;
+            Ok(FValue::Text(format_value_in(ctx.date_system, val, &fmt)?.into()))
+        })),
+        FuncId::T => r(|| lift_unary(args, |v| match v {
+            FValue::Text(s) => Ok(FValue::Text(s.clone())),
+            FValue::Error(e) => Err(*e),
             _ => Ok(FValue::Text("".into())),
-        }),
+        })),
 
         // ---------------- 逻辑
         FuncId::True => FValue::Bool(true),
         FuncId::False => FValue::Bool(false),
-        FuncId::Not => r(|| Ok(FValue::Bool(!arg(args, 0).to_bool()?))),
-        FuncId::And => r(|| {
+        FuncId::Not => r(|| lift_unary(args, |v| Ok(FValue::Bool(!v.to_bool()?)))),
+        FuncId::And | FuncId::Or | FuncId::Xor => r(|| {
             let mut any = false;
+            let mut acc = match id {
+                FuncId::And => true,
+                FuncId::Or | FuncId::Xor => false,
+                _ => unreachable!(),
+            };
+            let mut feed = |b: bool| {
+                any = true;
+                match id {
+                    FuncId::And => acc &= b,
+                    FuncId::Or => acc |= b,
+                    FuncId::Xor => acc ^= b,
+                    _ => unreachable!(),
+                }
+            };
+            // 不短路：必须扫描全部参数以传播靠后的错误；区域/数组中忽略文本与空白，直接标量省略空参按 FALSE
             for a in args {
-                for v in a.slice() {
-                    if matches!(v, FValue::Empty) {
-                        continue;
+                match a {
+                    Arg::Range { values, .. } => {
+                        for v in values.iter() {
+                            match v {
+                                FValue::Error(e) => return Err(*e),
+                                FValue::Bool(b) => feed(*b),
+                                FValue::Number(n) => feed(*n != 0.0),
+                                FValue::Empty | FValue::Text(_) | FValue::Array(_) => {}
+                                FValue::Lambda(_) => return Err(ErrKind::Value),
+                            }
+                        }
                     }
-                    any = true;
-                    if !v.to_bool()? {
-                        return Ok(FValue::Bool(false));
+                    Arg::Val(FValue::Array(arr)) => {
+                        for v in arr.data.iter() {
+                            match v {
+                                FValue::Error(e) => return Err(*e),
+                                FValue::Bool(b) => feed(*b),
+                                FValue::Number(n) => feed(*n != 0.0),
+                                FValue::Empty | FValue::Text(_) | FValue::Array(_) => {}
+                                FValue::Lambda(_) => return Err(ErrKind::Value),
+                            }
+                        }
                     }
+                    Arg::Val(v) => match v {
+                        FValue::Error(e) => return Err(*e),
+                        FValue::Bool(b) => feed(*b),
+                        FValue::Number(n) => feed(*n != 0.0),
+                        FValue::Empty => feed(false),
+                        FValue::Text(s) => {
+                            if s.eq_ignore_ascii_case("TRUE") {
+                                feed(true);
+                            } else if s.eq_ignore_ascii_case("FALSE") {
+                                feed(false);
+                            }
+                        }
+                        FValue::Lambda(_) => return Err(ErrKind::Value),
+                        FValue::Array(_) => unreachable!(),
+                    },
                 }
             }
             if !any {
                 return Err(ErrKind::Value);
             }
-            Ok(FValue::Bool(true))
-        }),
-        FuncId::Or => r(|| {
-            let mut any = false;
-            for a in args {
-                for v in a.slice() {
-                    if matches!(v, FValue::Empty) {
-                        continue;
-                    }
-                    any = true;
-                    if v.to_bool()? {
-                        return Ok(FValue::Bool(true));
-                    }
-                }
-            }
-            if !any {
-                return Err(ErrKind::Value);
-            }
-            Ok(FValue::Bool(false))
-        }),
-        FuncId::Xor => r(|| {
-            let mut t = false;
-            for a in args {
-                for v in a.slice() {
-                    if matches!(v, FValue::Empty) {
-                        continue;
-                    }
-                    t ^= v.to_bool()?;
-                }
-            }
-            Ok(FValue::Bool(t))
+            Ok(FValue::Bool(acc))
         }),
         FuncId::If => {
             let cond = arg(args, 0);
@@ -2986,21 +3690,30 @@ pub(super) fn call_by_id_in(
             }
             FValue::Error(ErrKind::Na)
         }
-        FuncId::Switch => {
-            let target = arg(args, 0);
-            let mut i = 1;
-            while i + 1 < args.len() {
-                if let Ok(std::cmp::Ordering::Equal) = target.compare(&arg(args, i)) {
-                    return arg(args, i + 1);
+        FuncId::Switch => r(|| {
+            if args.is_empty() {
+                return Err(ErrKind::Value);
+            }
+            let arg_refs: Vec<&Arg> = args.iter().collect();
+            lift_broadcast(&arg_refs, |vals| {
+                let target = vals[0];
+                if let FValue::Error(e) = target {
+                    return Err(*e);
                 }
-                i += 2;
-            }
-            if i < args.len() {
-                arg(args, i)
-            } else {
-                FValue::Error(ErrKind::Na)
-            }
-        }
+                let mut i = 1;
+                while i + 1 < vals.len() {
+                    if let Ok(std::cmp::Ordering::Equal) = target.compare(vals[i]) {
+                        return Ok(vals[i + 1].clone());
+                    }
+                    i += 2;
+                }
+                if i < vals.len() {
+                    Ok(vals[i].clone())
+                } else {
+                    Err(ErrKind::Na)
+                }
+            })
+        }),
 
         // ---------------- 查找
         FuncId::Row => r(|| {
@@ -3015,86 +3728,235 @@ pub(super) fn call_by_id_in(
             }
             Ok(FValue::number(1.0))
         }),
-        FuncId::Rows => {
-            let (rows, _) = range_dims(args.first().unwrap_or(&Arg::Val(FValue::Empty)));
-            FValue::number(rows as f64)
-        }
-        FuncId::Columns => {
-            let (_, cols) = range_dims(args.first().unwrap_or(&Arg::Val(FValue::Empty)));
-            FValue::number(cols as f64)
-        }
+        FuncId::Rows => match args.first() {
+            Some(Arg::Val(FValue::Error(e))) => FValue::Error(*e),
+            Some(a) => FValue::number(range_dims(a).0 as f64),
+            None => FValue::Error(ErrKind::Value),
+        },
+        FuncId::Columns => match args.first() {
+            Some(Arg::Val(FValue::Error(e))) => FValue::Error(*e),
+            Some(a) => FValue::number(range_dims(a).1 as f64),
+            None => FValue::Error(ErrKind::Value),
+        },
         FuncId::Choose => r(|| {
-            let i = index_arg(args, 0)?;
-            Ok(arg(args, i + 1))
+            if args.len() < 2 {
+                return Err(ErrKind::Value);
+            }
+            let idx_arg = &args[0];
+            let (ir, ic) = range_dims(idx_arg);
+            if ir <= 1 && ic <= 1 {
+                let idx_f = arg(args, 0).to_number()?;
+                if !idx_f.is_finite() || idx_f < 1.0 {
+                    return Err(ErrKind::Value);
+                }
+                let i = idx_f.trunc() as usize;
+                if i < 1 || i >= args.len() {
+                    return Err(ErrKind::Value);
+                }
+                return Ok(match &args[i] {
+                    Arg::Val(v) => v.clone(),
+                    Arg::Range { values, rows, cols } => {
+                        if *rows <= 1 && *cols <= 1 {
+                            values.first().cloned().unwrap_or(FValue::Empty)
+                        } else {
+                            FValue::Array(std::sync::Arc::new(
+                                super::value::Array::from_shared(*rows, *cols, values.clone()),
+                            ))
+                        }
+                    }
+                });
+            }
+            // 数组 index_num：先收集被选中的候选项最大维度，再逐格广播
+            let mut out_r = ir;
+            let mut out_c = ic;
+            let idx_slice = idx_arg.slice();
+            for v in idx_slice {
+                if let Ok(f) = v.to_number()
+                    && f.is_finite()
+                    && f >= 1.0
+                {
+                    let i = f.trunc() as usize;
+                    if i >= 1 && i < args.len() {
+                        let (cr, cc) = range_dims(&args[i]);
+                        out_r = out_r.max(cr);
+                        out_c = out_c.max(cc);
+                    }
+                }
+            }
+            let total = super::checked_array_len(out_r, out_c, super::MAX_ARRAY_CELLS)?;
+            let mut out = Vec::with_capacity(total);
+            for rr in 0..out_r {
+                for cc in 0..out_c {
+                    let ri = if ir <= 1 { 0 } else { rr };
+                    let ci = if ic <= 1 { 0 } else { cc };
+                    if ri >= ir || ci >= ic {
+                        out.push(FValue::Error(ErrKind::Na));
+                        continue;
+                    }
+                    let iv = idx_slice.get(ri * ic.max(1) + ci).unwrap_or(&FValue::Empty);
+                    let idx_f = match iv.to_number() {
+                        Ok(f) => f,
+                        Err(e) => {
+                            out.push(FValue::Error(e));
+                            continue;
+                        }
+                    };
+                    if !idx_f.is_finite() || idx_f < 1.0 {
+                        out.push(FValue::Error(ErrKind::Value));
+                        continue;
+                    }
+                    let i = idx_f.trunc() as usize;
+                    if i < 1 || i >= args.len() {
+                        out.push(FValue::Error(ErrKind::Value));
+                        continue;
+                    }
+                    let choice = &args[i];
+                    let (cr, cc_dim) = range_dims(choice);
+                    let cri = if cr <= 1 { 0 } else { rr };
+                    let cci = if cc_dim <= 1 { 0 } else { cc };
+                    if cri >= cr || cci >= cc_dim {
+                        out.push(FValue::Error(ErrKind::Na));
+                    } else {
+                        out.push(range_get(choice, cri, cci));
+                    }
+                }
+            }
+            Ok(FValue::Array(std::sync::Arc::new(super::value::Array::new(out_r, out_c, out))))
         }),
         FuncId::VLookup | FuncId::HLookup => r(|| {
-            let needle = arg(args, 0);
-            if let FValue::Error(e) = needle {
-                return Err(e);
-            }
+            let key_arg = args.first().ok_or(ErrKind::Value)?;
             let table = args.get(1).ok_or(ErrKind::Value)?;
-            let idx = index_arg(args, 2)?;
-            let approx = opt_bool(args, 3, true);
+            if let Arg::Val(FValue::Error(e)) = table {
+                return Err(*e);
+            }
+            let idx_arg = args.get(2).ok_or(ErrKind::Value)?;
+            let is_v = id == FuncId::VLookup;
             let (rows, cols) = range_dims(table);
-            let (n, limit) = if name == "VLOOKUP" { (rows, cols) } else { (cols, rows) };
-            if idx >= limit {
-                return Err(ErrKind::Ref);
-            }
-            let stride = if name == "VLOOKUP" { cols } else { 1 };
+            let (n, limit) = if is_v { (rows, cols) } else { (cols, rows) };
+            let stride = if is_v { cols } else { 1 };
             let data = table.slice();
-            let best = if approx {
-                approximate_match(data, n, stride, &needle, true)
-            } else {
-                (0..n).find(|&i| match (data.get(i * stride).unwrap_or(&FValue::Empty), &needle) {
-                    (FValue::Text(a), FValue::Text(b)) if is_wildcard(b) => wildcard_match_ci(b, a),
-                    (cell, key) => matches!(cell.compare(key), Ok(std::cmp::Ordering::Equal)),
-                })
-            };
-            match best {
-                Some(i) => Ok(if name == "VLOOKUP" {
-                    range_get(table, i, idx)
+            let mut lift_vec = Vec::with_capacity(3);
+            lift_vec.push(key_arg);
+            lift_vec.push(idx_arg);
+            if let Some(approx_arg) = args.get(3) {
+                lift_vec.push(approx_arg);
+            }
+            lift_broadcast(&lift_vec, |vals| {
+                let needle = vals[0];
+                if let FValue::Error(e) = needle {
+                    return Err(*e);
+                }
+                let idx_f = vals[1].to_number()?;
+                if !idx_f.is_finite() || idx_f < 1.0 {
+                    return Err(ErrKind::Value);
+                }
+                let idx = idx_f.trunc() as usize - 1;
+                if idx >= limit {
+                    return Err(ErrKind::Ref);
+                }
+                let approx = match vals.get(2) {
+                    None => true,
+                    Some(v) => v.to_bool()?,
+                };
+                let best = if approx {
+                    approximate_match(data, n, stride, needle, true)
                 } else {
-                    range_get(table, idx, i)
-                }),
-                None => Err(ErrKind::Na),
-            }
+                    (0..n).find(|&i| {
+                        legacy_exact_eq(data.get(i * stride).unwrap_or(&FValue::Empty), needle)
+                    })
+                };
+                match best {
+                    Some(i) => Ok(if is_v {
+                        range_get(table, i, idx)
+                    } else {
+                        range_get(table, idx, i)
+                    }),
+                    None => Err(ErrKind::Na),
+                }
+            })
         }),
-        FuncId::Match | FuncId::XMatch => r(|| {
-            let needle = arg(args, 0);
-            if let FValue::Error(e) = needle {
-                return Err(e);
-            }
+        FuncId::Match => r(|| {
+            let key_arg = args.first().ok_or(ErrKind::Value)?;
             let lookup = args.get(1).ok_or(ErrKind::Value)?;
-            let match_type = opt_num(args, 2, if name == "MATCH" { 1.0 } else { 0.0 })?;
-            let vals = lookup.slice();
-            if name == "MATCH" {
+            let (l_rows, l_cols) = range_dims(lookup);
+            if l_rows > 1 && l_cols > 1 {
+                return Err(ErrKind::Na);
+            }
+            let vals_slice = lookup.slice();
+            let mut lift_vec = Vec::with_capacity(2);
+            lift_vec.push(key_arg);
+            if let Some(mt_arg) = args.get(2) {
+                lift_vec.push(mt_arg);
+            }
+            lift_broadcast(&lift_vec, |vals| {
+                let needle = vals[0];
+                if let FValue::Error(e) = needle {
+                    return Err(*e);
+                }
+                let match_type = match vals.get(1) {
+                    None => 1.0,
+                    Some(v) => v.to_number()?,
+                };
                 if match_type == 0.0 {
-                    for (i, v) in vals.iter().enumerate() {
-                        let hit = match (v, &needle) {
-                            (FValue::Text(a), FValue::Text(b)) if is_wildcard(b) => {
-                                wildcard_match_ci(b, a)
-                            }
-                            _ => matches!(v.compare(&needle), Ok(std::cmp::Ordering::Equal)),
-                        };
-                        if hit {
+                    for (i, v) in vals_slice.iter().enumerate() {
+                        if legacy_exact_eq(v, needle) {
                             return Ok(FValue::number((i + 1) as f64));
                         }
                     }
                     return Err(ErrKind::Na);
                 }
-                return approximate_match(vals, vals.len(), 1, &needle, match_type > 0.0)
+                approximate_match(vals_slice, vals_slice.len(), 1, needle, match_type > 0.0)
                     .map(|i| FValue::number((i + 1) as f64))
-                    .ok_or(ErrKind::Na);
-            }
-            let search_mode = opt_num(args, 3, 1.0)?.trunc() as i64;
-            let hit = xlookup_search(vals, vals.len(), 1, None, &needle, match_type.trunc() as i64, search_mode)?;
-            hit.map(|i| FValue::number((i + 1) as f64)).ok_or(ErrKind::Na)
+                    .ok_or(ErrKind::Na)
+            })
         }),
-        FuncId::XLookup => r(|| {
+        FuncId::XMatch => r(|| {
+            let key_arg = args.first().ok_or(ErrKind::Value)?;
+            let lookup = args.get(1).ok_or(ErrKind::Value)?;
+            let match_type = opt_num(args, 2, 0.0)?;
+            let vals = lookup.slice();
+            let (l_rows, l_cols) = range_dims(lookup);
+            if l_rows > 1 && l_cols > 1 {
+                return Err(ErrKind::Value);
+            }
+            let mm = match_type.trunc() as i64;
+            let search_mode = opt_num(args, 3, 1.0)?.trunc() as i64;
+            if !matches!(mm, -1..=2)
+                || !matches!(search_mode, -2 | -1 | 1 | 2)
+                || (mm == 2 && search_mode.abs() == 2)
+            {
+                return Err(ErrKind::Value);
+            }
+            let (kr, kc) = range_dims(key_arg);
+            if kr > 1 || kc > 1 {
+                let total = super::checked_array_len(kr, kc, super::MAX_ARRAY_CELLS)?;
+                let pos = if search_mode.abs() == 2 {
+                    LookupKind::AnyNonError.positions(vals, vals.len(), 1)
+                } else {
+                    None
+                };
+                let mut out = Vec::with_capacity(total);
+                for needle in key_arg.slice().iter().take(total) {
+                    if let FValue::Error(e) = needle {
+                        out.push(FValue::Error(*e));
+                        continue;
+                    }
+                    match xlookup_search(vals, vals.len(), 1, pos.as_deref(), needle, mm, search_mode)? {
+                        Some(i) => out.push(FValue::number((i + 1) as f64)),
+                        None => out.push(FValue::Error(ErrKind::Na)),
+                    }
+                }
+                return Ok(FValue::Array(std::sync::Arc::new(super::value::Array::new(kr, kc, out))));
+            }
             let needle = arg(args, 0);
             if let FValue::Error(e) = needle {
                 return Err(e);
             }
+            let hit = xlookup_search(vals, vals.len(), 1, None, &needle, mm, search_mode)?;
+            hit.map(|i| FValue::number((i + 1) as f64)).ok_or(ErrKind::Na)
+        }),
+        FuncId::XLookup => r(|| {
+            let key_arg = args.first().ok_or(ErrKind::Value)?;
             let lookup = args.get(1).ok_or(ErrKind::Value)?;
             let ret = args.get(2).ok_or(ErrKind::Value)?;
             let vals = lookup.slice();
@@ -3116,12 +3978,61 @@ pub(super) fn call_by_id_in(
             }
             let match_mode = opt_num(args, 4, 0.0)?.trunc() as i64;
             let search_mode = opt_num(args, 5, 1.0)?.trunc() as i64;
-            if let Some(i) = xlookup_search(vals, vals.len(), 1, None, &needle, match_mode, search_mode)? {
-                let vertical_ret = if l_rows == 1 && l_cols == 1 {
-                    rows == 1
+            if !matches!(match_mode, -1..=2)
+                || !matches!(search_mode, -2 | -1 | 1 | 2)
+                || (match_mode == 2 && search_mode.abs() == 2)
+            {
+                return Err(ErrKind::Value);
+            }
+            let vertical_ret = if l_rows == 1 && l_cols == 1 {
+                rows == 1
+            } else {
+                vertical
+            };
+            let (kr, kc) = range_dims(key_arg);
+            if kr > 1 || kc > 1 {
+                let total = super::checked_array_len(kr, kc, super::MAX_ARRAY_CELLS)?;
+                let pos = if search_mode.abs() == 2 {
+                    LookupKind::AnyNonError.positions(vals, vals.len(), 1)
                 } else {
-                    vertical
+                    None
                 };
+                let miss_val = match args.get(3) {
+                    None | Some(Arg::Val(FValue::Empty)) => FValue::Error(ErrKind::Na),
+                    Some(Arg::Val(FValue::Array(a))) if a.rows > 1 || a.cols > 1 => {
+                        FValue::Error(ErrKind::Value)
+                    }
+                    Some(Arg::Val(v)) => v.scalar(),
+                    Some(Arg::Range { values, rows, cols }) => {
+                        if *rows > 1 || *cols > 1 {
+                            FValue::Error(ErrKind::Value)
+                        } else {
+                            values.first().cloned().unwrap_or(FValue::Empty)
+                        }
+                    }
+                };
+                let mut out = Vec::with_capacity(total);
+                for needle in key_arg.slice().iter().take(total) {
+                    if let FValue::Error(e) = needle {
+                        out.push(FValue::Error(*e));
+                        continue;
+                    }
+                    match xlookup_search(vals, vals.len(), 1, pos.as_deref(), needle, match_mode, search_mode)? {
+                        Some(i) => out.push(if vertical_ret {
+                            range_get(ret, i, 0)
+                        } else {
+                            range_get(ret, 0, i)
+                        }),
+                        None => out.push(miss_val.clone()),
+                    }
+                }
+                return Ok(FValue::Array(std::sync::Arc::new(super::value::Array::new(kr, kc, out))));
+            }
+            let needle = arg(args, 0);
+            if let FValue::Error(e) = needle {
+                return Err(e);
+            }
+            if let Some(i) = xlookup_search(vals, vals.len(), 1, None, &needle, match_mode, search_mode)? {
                 return Ok(if vertical_ret {
                     if cols <= 1 {
                         range_get(ret, i, 0)
@@ -3154,80 +4065,151 @@ pub(super) fn call_by_id_in(
         }),
         FuncId::Index => r(|| {
             let area = args.first().ok_or(ErrKind::Value)?;
-            let row_raw = num(args, 1)?;
-            if row_raw < 0.0 {
-                return Err(ErrKind::Value);
+            if let Arg::Val(FValue::Error(e)) = area {
+                return Err(*e);
             }
-            let row = row_raw.trunc() as usize;
-            let (rows, cols) = range_dims(area);
-            let has_col = args.len() > 2;
-            let col = if has_col {
-                let col_raw = num(args, 2)?;
-                if col_raw < 0.0 {
+            if args.len() >= 4 {
+                let area_f = num(args, 3)?;
+                if !area_f.is_finite() || area_f < 1.0 {
                     return Err(ErrKind::Value);
                 }
-                col_raw.trunc() as usize
-            } else {
-                0
-            };
-            if !has_col && rows == 1 && cols > 1 {
-                if row == 0 {
-                    let data = (0..cols).map(|c| range_get(area, 0, c)).collect();
-                    return Ok(FValue::Array(std::sync::Arc::new(super::value::Array::new(1, cols, data))));
+                let area_i = area_f.trunc() as usize;
+                if area_i > 1 {
+                    return Err(ErrKind::Ref);
                 }
-                return Ok(range_get(area, 0, row - 1));
             }
-            if row == 0 {
-                let target_c = if has_col {
-                    if col == 0 {
-                        let data = area.slice().to_vec();
-                        return Ok(FValue::Array(std::sync::Arc::new(super::value::Array::new(rows, cols, data))));
+            let (rows, cols) = range_dims(area);
+            let has_col = args.len() > 2;
+            let row_arg = args.get(1).ok_or(ErrKind::Value)?;
+            let (rr, rc) = range_dims(row_arg);
+            let (cr, cc) = args.get(2).map_or((1, 1), range_dims);
+            let is_lifted = rr > 1 || rc > 1 || cr > 1 || cc > 1;
+
+            let eval_one = |rv: &FValue, cv_opt: Option<&FValue>, scalar_only: bool| -> Result<FValue, ErrKind> {
+                let row_raw = rv.to_number()?;
+                if !row_raw.is_finite() || row_raw < 0.0 {
+                    return Err(ErrKind::Value);
+                }
+                let row = row_raw.trunc() as usize;
+                let col = if let Some(cv) = cv_opt {
+                    let col_raw = cv.to_number()?;
+                    if !col_raw.is_finite() || col_raw < 0.0 {
+                        return Err(ErrKind::Value);
                     }
-                    if col > cols {
-                        return Err(ErrKind::Ref);
-                    }
-                    col - 1
+                    col_raw.trunc() as usize
                 } else {
                     0
                 };
-                if rows <= 1 {
-                    return Ok(range_get(area, 0, target_c));
-                }
-                let col_data = (0..rows).map(|r| range_get(area, r, target_c)).collect();
-                return Ok(FValue::Array(std::sync::Arc::new(super::value::Array::new(rows, 1, col_data))));
-            }
-            if has_col && col == 0 {
-                if row > rows {
+                if !has_col && rows > 1 && cols > 1 {
                     return Err(ErrKind::Ref);
                 }
-                if cols <= 1 {
-                    return Ok(range_get(area, row - 1, 0));
+                if !has_col && rows == 1 && cols > 1 {
+                    if row == 0 {
+                        if scalar_only {
+                            return Ok(range_get(area, 0, 0));
+                        }
+                        let data = (0..cols).map(|c| range_get(area, 0, c)).collect();
+                        return Ok(FValue::Array(std::sync::Arc::new(super::value::Array::new(1, cols, data))));
+                    }
+                    if row > cols {
+                        return Err(ErrKind::Ref);
+                    }
+                    return Ok(range_get(area, 0, row - 1));
                 }
-                let row_data = (0..cols).map(|c| range_get(area, row - 1, c)).collect();
-                return Ok(FValue::Array(std::sync::Arc::new(super::value::Array::new(1, cols, row_data))));
+                if row == 0 {
+                    let target_c = if has_col {
+                        if col == 0 {
+                            if scalar_only {
+                                return Ok(range_get(area, 0, 0));
+                            }
+                            let data = area.slice().to_vec();
+                            return Ok(FValue::Array(std::sync::Arc::new(super::value::Array::new(rows, cols, data))));
+                        }
+                        if col > cols {
+                            return Err(ErrKind::Ref);
+                        }
+                        col - 1
+                    } else {
+                        0
+                    };
+                    if scalar_only || rows <= 1 {
+                        return Ok(range_get(area, 0, target_c));
+                    }
+                    let col_data = (0..rows).map(|r| range_get(area, r, target_c)).collect();
+                    return Ok(FValue::Array(std::sync::Arc::new(super::value::Array::new(rows, 1, col_data))));
+                }
+                if has_col && col == 0 {
+                    if row > rows {
+                        return Err(ErrKind::Ref);
+                    }
+                    if scalar_only || cols <= 1 {
+                        return Ok(range_get(area, row - 1, 0));
+                    }
+                    let row_data = (0..cols).map(|c| range_get(area, row - 1, c)).collect();
+                    return Ok(FValue::Array(std::sync::Arc::new(super::value::Array::new(1, cols, row_data))));
+                }
+                let target_c = if has_col { col - 1 } else { 0 };
+                if row > rows || target_c >= cols {
+                    return Err(ErrKind::Ref);
+                }
+                Ok(range_get(area, row - 1, target_c))
+            };
+
+            if !is_lifted {
+                let rv = row_arg.first();
+                let cv = args.get(2).map(Arg::first);
+                return eval_one(&rv, cv.as_ref(), false);
             }
-            let target_c = if has_col { col - 1 } else { 0 };
-            Ok(range_get(area, row - 1, target_c))
+            let mut lift_vec = Vec::with_capacity(2);
+            lift_vec.push(row_arg);
+            if let Some(col_arg) = args.get(2) {
+                lift_vec.push(col_arg);
+            }
+            lift_broadcast(&lift_vec, |vals| eval_one(vals[0], vals.get(1).copied(), true))
         }),
         FuncId::Lookup => r(|| {
-            let needle = arg(args, 0);
-            let lookup_vals = args.get(1).ok_or(ErrKind::Value)?.slice();
-            let result_vals = args
-                .get(2)
-                .map(|a| a.slice())
-                .unwrap_or(lookup_vals);
-            let mut last: Option<usize> = None;
-            for (i, v) in lookup_vals.iter().enumerate() {
-                if let Ok(o) = v.compare(&needle) {
-                    if o != std::cmp::Ordering::Greater {
-                        last = Some(i);
-                    }
+            let key_arg = args.first().ok_or(ErrKind::Value)?;
+            let lookup_arg = args.get(1).ok_or(ErrKind::Value)?;
+            if let Arg::Val(FValue::Error(e)) = lookup_arg {
+                return Err(*e);
+            }
+            let (lr, lc) = range_dims(lookup_arg);
+            let lookup_slice = lookup_arg.slice();
+            if let Some(result_arg) = args.get(2) {
+                // 3-arg 向量形式
+                if lr > 1 && lc > 1 {
+                    return Err(ErrKind::Na);
                 }
+                let res_slice = result_arg.slice();
+                let l_len = lookup_slice.len();
+                return lift_broadcast(&[key_arg], |vals| {
+                    let needle = vals[0];
+                    if let FValue::Error(e) = needle {
+                        return Err(*e);
+                    }
+                    match approximate_match(lookup_slice, l_len, 1, needle, true) {
+                        Some(i) => Ok(res_slice.get(i).cloned().unwrap_or(FValue::Error(ErrKind::Na))),
+                        None => Err(ErrKind::Na),
+                    }
+                });
             }
-            match last {
-                Some(i) => Ok(result_vals.get(i).cloned().unwrap_or(FValue::Error(ErrKind::Na))),
-                None => Err(ErrKind::Na),
-            }
+            // 2-arg 数组形式：rows >= cols 时搜首列返末列，否则搜首行返末行
+            let by_col = lr >= lc;
+            let (l_len, stride) = if by_col { (lr, lc) } else { (lc, 1) };
+            lift_broadcast(&[key_arg], |vals| {
+                let needle = vals[0];
+                if let FValue::Error(e) = needle {
+                    return Err(*e);
+                }
+                match approximate_match(lookup_slice, l_len, stride, needle, true) {
+                    Some(i) => Ok(if by_col {
+                        range_get(lookup_arg, i, lc.saturating_sub(1))
+                    } else {
+                        range_get(lookup_arg, lr.saturating_sub(1), i)
+                    }),
+                    None => Err(ErrKind::Na),
+                }
+            })
         }),
 
         // ---------------- 日期时间
@@ -3254,39 +4236,53 @@ pub(super) fn call_by_id_in(
             Ok(FValue::number(serial))
         }),
         FuncId::Time => r(|| {
-            let h = num(args, 0)?;
-            let m = num(args, 1)?;
-            let s = num(args, 2)?;
-            Ok(FValue::number(
-                (h * 3600.0 + m * 60.0 + s) / 86_400.0,
-            ))
+            let h = int_arg(args, 0)?;
+            let m = int_arg(args, 1)?;
+            let s = int_arg(args, 2)?;
+            let total = h
+                .checked_mul(3600)
+                .and_then(|v| v.checked_add(m.checked_mul(60)?))
+                .and_then(|v| v.checked_add(s))
+                .ok_or(ErrKind::Num)?;
+            if total < 0 {
+                return Err(ErrKind::Num);
+            }
+            Ok(FValue::number((total.rem_euclid(86_400) as f64) / 86_400.0))
         }),
         FuncId::Year => r(|| {
-            let (y, _, _) = serial_to_date_in(ctx.date_system, num(args, 0)?).ok_or(ErrKind::Num)?;
+            let (y, _, _) =
+                serial_to_date_in(ctx.date_system, date_arg(ctx.date_system, args, 0)?)
+                    .ok_or(ErrKind::Num)?;
             Ok(FValue::number(y as f64))
         }),
         FuncId::Month => r(|| {
-            let (_, m, _) = serial_to_date_in(ctx.date_system, num(args, 0)?).ok_or(ErrKind::Num)?;
+            let (_, m, _) =
+                serial_to_date_in(ctx.date_system, date_arg(ctx.date_system, args, 0)?)
+                    .ok_or(ErrKind::Num)?;
             Ok(FValue::number(m as f64))
         }),
         FuncId::Day => r(|| {
-            let (_, _, d) = serial_to_date_in(ctx.date_system, num(args, 0)?).ok_or(ErrKind::Num)?;
+            let (_, _, d) =
+                serial_to_date_in(ctx.date_system, date_arg(ctx.date_system, args, 0)?)
+                    .ok_or(ErrKind::Num)?;
             Ok(FValue::number(d as f64))
         }),
-        FuncId::Hour => r(|| {
-            let s = num(args, 0)?.rem_euclid(1.0);
-            Ok(FValue::number((s * 24.0).floor()))
-        }),
-        FuncId::Minute => r(|| {
-            let s = num(args, 0)?.rem_euclid(1.0);
-            Ok(FValue::number(((s * 24.0 * 60.0) % 60.0).floor()))
-        }),
-        FuncId::Second => r(|| {
-            let s = num(args, 0)?.rem_euclid(1.0);
-            Ok(FValue::number(((s * 86_400.0) % 60.0).floor()))
+        FuncId::Hour | FuncId::Minute | FuncId::Second => r(|| {
+            let serial = date_arg(ctx.date_system, args, 0)?;
+            if !serial.is_finite() || serial < 0.0 {
+                return Err(ErrKind::Num);
+            }
+            let total_secs = ((serial.fract() * 86_400.0).round() as u64) % 86_400;
+            let val = match id {
+                FuncId::Hour => total_secs / 3600,
+                FuncId::Minute => (total_secs % 3600) / 60,
+                FuncId::Second => total_secs % 60,
+                _ => unreachable!(),
+            };
+            Ok(FValue::number(val as f64))
         }),
         FuncId::Weekday => r(|| {
-            let serial = checked_date_serial(ctx.date_system, num(args, 0)?)?;
+            let serial = checked_date_serial(ctx.date_system, date_arg(ctx.date_system, args, 0)?)?;
             let t = opt_num(args, 1, 1.0)?.trunc() as i64;
             let adj = serial + if ctx.date_system.is_1904() { 1462 } else { 0 };
             let sun0 = (adj + 6).rem_euclid(7); // 0=Sunday .. 6=Saturday
@@ -3304,28 +4300,50 @@ pub(super) fn call_by_id_in(
             Ok(FValue::number(v as f64))
         }),
         FuncId::EDate => r(|| {
-            let serial = num(args, 0)?;
+            let serial = date_arg(ctx.date_system, args, 0)?;
             let months = int_arg(args, 1)?;
             let (y, m, d) = serial_to_date_in(ctx.date_system, serial).ok_or(ErrKind::Num)?;
             let total = y as i64 * 12 + (m as i64 - 1) + months;
             let (y2, m2) = (total.div_euclid(12) as i32, (total.rem_euclid(12) + 1) as u32);
-            let d2 = d.min(days_in_month(y2, m2));
-            Ok(FValue::number(date_to_serial_in(ctx.date_system, y2, m2, d2).ok_or(ErrKind::Num)?))
+            let out = if d == 0 {
+                if months == 0 {
+                    0.0
+                } else {
+                    date_to_serial_in(ctx.date_system, y2, m2, 1).ok_or(ErrKind::Num)? - 1.0
+                }
+            } else {
+                let d2 = d.min(days_in_month(y2, m2));
+                date_to_serial_in(ctx.date_system, y2, m2, d2).ok_or(ErrKind::Num)?
+            };
+            if !out.is_finite() || out < 0.0 || out > max_date_serial(ctx.date_system) as f64 {
+                return Err(ErrKind::Num);
+            }
+            Ok(FValue::number(out))
         }),
         FuncId::EOMonth => r(|| {
-            let serial = num(args, 0)?;
+            let serial = date_arg(ctx.date_system, args, 0)?;
             let months = int_arg(args, 1)?;
             let (y, m, _) = serial_to_date_in(ctx.date_system, serial).ok_or(ErrKind::Num)?;
             let total = y as i64 * 12 + (m as i64 - 1) + months;
             let (y2, m2) = (total.div_euclid(12) as i32, (total.rem_euclid(12) + 1) as u32);
-            Ok(FValue::number(
-                date_to_serial_in(ctx.date_system, y2, m2, days_in_month(y2, m2)).ok_or(ErrKind::Num)?,
-            ))
+            let out = date_to_serial_in(ctx.date_system, y2, m2, days_in_month(y2, m2))
+                .ok_or(ErrKind::Num)?;
+            if !out.is_finite() || out < 0.0 || out > max_date_serial(ctx.date_system) as f64 {
+                return Err(ErrKind::Num);
+            }
+            Ok(FValue::number(out))
         }),
-        FuncId::Days => r(|| Ok(FValue::number(num(args, 0)?.floor() - num(args, 1)?.floor()))),
+        FuncId::Days => r(|| {
+            let end = date_arg(ctx.date_system, args, 0)?.floor();
+            let start = date_arg(ctx.date_system, args, 1)?.floor();
+            Ok(FValue::number(end - start))
+        }),
         FuncId::DateDif => r(|| {
-            let a = num(args, 0)?.floor();
-            let b = num(args, 1)?.floor();
+            let a = date_arg(ctx.date_system, args, 0)?.floor();
+            let b = date_arg(ctx.date_system, args, 1)?.floor();
+            if a > b {
+                return Err(ErrKind::Num);
+            }
             let unit = text(args, 2)?.to_ascii_uppercase();
             let (y1, m1, d1) = serial_to_date_in(ctx.date_system, a).ok_or(ErrKind::Num)?;
             let (y2, m2, d2) = serial_to_date_in(ctx.date_system, b).ok_or(ErrKind::Num)?;
@@ -3343,26 +4361,37 @@ pub(super) fn call_by_id_in(
                     }
                     md as f64
                 }
-                "YD" => (b - a) % 365.25,
+                "YD" => {
+                    let (sy1, sm1, sd1) = if d1 == 0 { (1899, 12, 31) } else { (y1, m1, d1) };
+                    let (sy2, sm2, sd2) = if d2 == 0 { (1899, 12, 31) } else { (y2, m2, d2) };
+                    let ann_y = if (sm2, sd2) >= (sm1, sd1) { sy2 } else { sy2 - 1 };
+                    if ann_y == sy1 {
+                        b - a
+                    } else {
+                        let ann_d = sd1.min(days_in_month(ann_y, sm1));
+                        (days_from_civil(sy2, sm2, sd2) - days_from_civil(ann_y, sm1, ann_d)) as f64
+                    }
+                }
                 _ => return Err(ErrKind::Num),
             };
             Ok(FValue::number(v))
         }),
         FuncId::WeekNum => r(|| {
-            let serial = num(args, 0)?.floor();
+            let s_int = checked_date_serial(ctx.date_system, date_arg(ctx.date_system, args, 0)?)?;
+            let serial = s_int as f64;
             let rt = opt_num(args, 1, 1.0)?.trunc() as i64;
             if rt == 21 {
                 // ISO 8601 周数（周一为周首，含当年首个周四的周为第 1 周）
-                let adj = serial as i64 + if ctx.date_system.is_1904() { 1462 } else { 0 };
+                let adj = s_int + if ctx.date_system.is_1904() { 1462 } else { 0 };
                 let mon0 = (adj + 5).rem_euclid(7); // 0=Mon..6=Sun
-                let thu_serial = serial + (3 - mon0) as f64;
-                let (iso_y, _, _) = serial_to_date_in(ctx.date_system, thu_serial).ok_or(ErrKind::Num)?;
-                let jan4 = date_to_serial_in(ctx.date_system, iso_y, 1, 4).ok_or(ErrKind::Num)?;
-                let jan4_adj = jan4 as i64 + if ctx.date_system.is_1904() { 1462 } else { 0 };
+                let thu_serial = s_int + (3 - mon0);
+                let (iso_y, _, _) = serial_to_date_unclamped(ctx.date_system, thu_serial);
+                let jan4 = date_to_serial_in(ctx.date_system, iso_y, 1, 4).ok_or(ErrKind::Num)? as i64;
+                let jan4_adj = jan4 + if ctx.date_system.is_1904() { 1462 } else { 0 };
                 let jan4_mon0 = (jan4_adj + 5).rem_euclid(7);
-                let week1_mon = jan4 - jan4_mon0 as f64;
-                let wn = ((serial - week1_mon) / 7.0).floor() + 1.0;
-                return Ok(FValue::number(wn));
+                let week1_mon = jan4 - jan4_mon0;
+                let wn = (s_int - week1_mon).div_euclid(7) + 1;
+                return Ok(FValue::number(wn as f64));
             }
             let start_dow: i64 = match rt {
                 1 | 17 => 0, // Sun
@@ -3382,8 +4411,8 @@ pub(super) fn call_by_id_in(
             Ok(FValue::number(((serial - jan1 + offset) / 7.0).floor() + 1.0))
         }),
         FuncId::NetworkDays => r(|| {
-            let a = num(args, 0)?;
-            let b = num(args, 1)?;
+            let a = date_arg(ctx.date_system, args, 0)?;
+            let b = date_arg(ctx.date_system, args, 1)?;
             let mut holidays = Vec::new();
             if let Some(h_arg) = args.get(2) {
                 for v in h_arg.slice() {
@@ -3391,7 +4420,7 @@ pub(super) fn call_by_id_in(
                         FValue::Empty => {}
                         FValue::Error(e) => return Err(*e),
                         _ => {
-                            let hf = v.to_number()?;
+                            let hf = date_val(ctx.date_system, v)?;
                             if !hf.is_finite() {
                                 return Err(ErrKind::Num);
                             }
@@ -3404,7 +4433,7 @@ pub(super) fn call_by_id_in(
             networkdays_core(ctx.date_system, a, b, &mask, &holidays).map(FValue::number)
         }),
         FuncId::Workday => r(|| {
-            let start = num(args, 0)?;
+            let start = date_arg(ctx.date_system, args, 0)?;
             let days = num(args, 1)?;
             let mut holidays = Vec::new();
             if let Some(h_arg) = args.get(2) {
@@ -3413,7 +4442,7 @@ pub(super) fn call_by_id_in(
                         FValue::Empty => {}
                         FValue::Error(e) => return Err(*e),
                         _ => {
-                            let hf = v.to_number()?;
+                            let hf = date_val(ctx.date_system, v)?;
                             if !hf.is_finite() {
                                 return Err(ErrKind::Num);
                             }
@@ -3426,8 +4455,8 @@ pub(super) fn call_by_id_in(
             workday_core(ctx.date_system, start, days, &mask, &holidays).map(FValue::number)
         }),
         FuncId::YearFrac => r(|| {
-            let start = num(args, 0)?.floor();
-            let end = num(args, 1)?.floor();
+            let start = date_arg(ctx.date_system, args, 0)?.floor();
+            let end = date_arg(ctx.date_system, args, 1)?.floor();
             let basis = opt_num(args, 2, 0.0)?.trunc() as i32;
             year_fraction_in(ctx.date_system, start.min(end), start.max(end), basis).map(FValue::number)
         }),
@@ -3438,7 +4467,7 @@ pub(super) fn call_by_id_in(
             let nper = num(args, 1)?;
             let pv = num(args, 2)?;
             let fv = opt_num(args, 3, 0.0)?;
-            let t = opt_num(args, 4, 0.0)?;
+            let t = if opt_num(args, 4, 0.0)? != 0.0 { 1.0 } else { 0.0 };
             Ok(FValue::number(pmt(rate, nper, pv, fv, t)))
         }),
         FuncId::Fv => r(|| {
@@ -3446,7 +4475,7 @@ pub(super) fn call_by_id_in(
             let nper = num(args, 1)?;
             let pmt_v = num(args, 2)?;
             let pv = opt_num(args, 3, 0.0)?;
-            let t = opt_num(args, 4, 0.0)?;
+            let t = if opt_num(args, 4, 0.0)? != 0.0 { 1.0 } else { 0.0 };
             Ok(FValue::number(fv(rate, nper, pmt_v, pv, t)))
         }),
         FuncId::Pv => r(|| {
@@ -3454,7 +4483,7 @@ pub(super) fn call_by_id_in(
             let nper = num(args, 1)?;
             let pmt_v = num(args, 2)?;
             let fv_ = opt_num(args, 3, 0.0)?;
-            let t = opt_num(args, 4, 0.0)?;
+            let t = if opt_num(args, 4, 0.0)? != 0.0 { 1.0 } else { 0.0 };
             Ok(FValue::number(pv(rate, nper, pmt_v, fv_, t)))
         }),
         FuncId::Nper => r(|| {
@@ -3462,7 +4491,7 @@ pub(super) fn call_by_id_in(
             let pmt_v = num(args, 1)?;
             let pv_ = num(args, 2)?;
             let fv_ = opt_num(args, 3, 0.0)?;
-            let t = opt_num(args, 4, 0.0)?;
+            let t = if opt_num(args, 4, 0.0)? != 0.0 { 1.0 } else { 0.0 };
             if rate == 0.0 {
                 if pmt_v == 0.0 {
                     return Err(ErrKind::Div0);
@@ -3528,20 +4557,36 @@ pub(super) fn call_by_id_in(
             let salvage = num(args, 1)?;
             let life = num(args, 2)?;
             let per = num(args, 3)?;
+            if life <= 0.0 || per <= 0.0 || per > life {
+                return Err(ErrKind::Num);
+            }
             Ok(FValue::number((cost - salvage) * (life - per + 1.0) * 2.0 / (life * (life + 1.0))))
         }),
 
         // ---------------- 信息
-        FuncId::IsBlank => FValue::Bool(matches!(arg(args, 0), FValue::Empty)),
-        FuncId::IsNumber => FValue::Bool(matches!(arg(args, 0), FValue::Number(_))),
-        FuncId::IsText => FValue::Bool(matches!(arg(args, 0), FValue::Text(_))),
-        FuncId::IsNonText => FValue::Bool(!matches!(arg(args, 0), FValue::Text(_))),
-        FuncId::IsLogical => FValue::Bool(matches!(arg(args, 0), FValue::Bool(_))),
-        FuncId::IsEven => FValue::Bool(matches!(arg(args, 0).to_number(), Ok(n) if (n.trunc() as i64) % 2 == 0)),
-        FuncId::IsOdd => FValue::Bool(matches!(arg(args, 0).to_number(), Ok(n) if (n.trunc() as i64) % 2 != 0)),
-        FuncId::IsError => FValue::Bool(arg(args, 0).is_error()),
-        FuncId::IsErr => FValue::Bool(matches!(arg(args, 0), FValue::Error(e) if e != ErrKind::Na)),
-        FuncId::IsNa => FValue::Bool(matches!(arg(args, 0), FValue::Error(ErrKind::Na))),
+        FuncId::IsBlank => r(|| lift_unary(args, |v| Ok(FValue::Bool(matches!(v, FValue::Empty))))),
+        FuncId::IsNumber => r(|| lift_unary(args, |v| Ok(FValue::Bool(matches!(v, FValue::Number(_)))))),
+        FuncId::IsText => r(|| lift_unary(args, |v| Ok(FValue::Bool(matches!(v, FValue::Text(_)))))),
+        FuncId::IsNonText => r(|| lift_unary(args, |v| Ok(FValue::Bool(!matches!(v, FValue::Text(_)))))),
+        FuncId::IsLogical => r(|| lift_unary(args, |v| Ok(FValue::Bool(matches!(v, FValue::Bool(_)))))),
+        FuncId::IsEven | FuncId::IsOdd => r(|| lift_unary(args, |v| {
+            let n = match v {
+                FValue::Error(e) => return Err(*e),
+                FValue::Bool(_) => return Err(ErrKind::Value),
+                FValue::Empty => 0.0,
+                FValue::Number(n) => *n,
+                FValue::Text(_) => v.to_number()?,
+                _ => return Err(ErrKind::Value),
+            };
+            if !n.is_finite() {
+                return Err(ErrKind::Num);
+            }
+            let even = (n.trunc() % 2.0) == 0.0;
+            Ok(FValue::Bool(if id == FuncId::IsEven { even } else { !even }))
+        })),
+        FuncId::IsError => r(|| lift_unary(args, |v| Ok(FValue::Bool(v.is_error())))),
+        FuncId::IsErr => r(|| lift_unary(args, |v| Ok(FValue::Bool(matches!(v, FValue::Error(e) if *e != ErrKind::Na))))),
+        FuncId::IsNa => r(|| lift_unary(args, |v| Ok(FValue::Bool(matches!(v, FValue::Error(ErrKind::Na)))))),
         FuncId::IsRef => FValue::Bool(false),
         FuncId::Na => FValue::Error(ErrKind::Na),
         FuncId::N => r(|| match arg(args, 0) {
@@ -3550,14 +4595,18 @@ pub(super) fn call_by_id_in(
             FValue::Error(e) => Err(e),
             _ => Ok(FValue::number(0.0)),
         }),
-        FuncId::Type => FValue::number(match arg(args, 0) {
-            FValue::Array(_) => 64.0,
-            FValue::Number(_) => 1.0,
-            FValue::Text(_) => 2.0,
-            FValue::Bool(_) => 4.0,
-            FValue::Lambda(_) => 128.0,
-            FValue::Error(_) => 16.0,
-            FValue::Empty => 1.0,
+        FuncId::Type => FValue::number(match args.first() {
+            None => 1.0,
+            Some(Arg::Range { rows, cols, .. }) if *rows > 1 || *cols > 1 => 64.0,
+            Some(Arg::Val(FValue::Array(_))) => 64.0,
+            Some(a) => match a.first() {
+                FValue::Array(_) => 64.0,
+                FValue::Number(_) | FValue::Empty => 1.0,
+                FValue::Text(_) => 2.0,
+                FValue::Bool(_) => 4.0,
+                FValue::Error(_) => 16.0,
+                FValue::Lambda(_) => 128.0,
+            },
         }),
         FuncId::ErrorType => r(|| match arg(args, 0) {
             FValue::Error(e) => Ok(FValue::number(match e {
@@ -3570,7 +4619,7 @@ pub(super) fn call_by_id_in(
                 ErrKind::Na => 7.0,
                 ErrKind::Circular => 4.0,
                 ErrKind::Spill => 9.0,
-                ErrKind::Field => 11.0,
+                ErrKind::Field => 13.0,
                 ErrKind::Calc => 14.0,
             })),
             _ => Err(ErrKind::Na),
@@ -3801,8 +4850,42 @@ fn format_date_tokens(fmt: &str, y: i32, m: u32, d: u32) -> Option<String> {
     Some(out)
 }
 
+/// Excel 传统查找函数（VLOOKUP/HLOOKUP/MATCH）的精确匹配语义：
+/// - 空白查询键按 `0` 匹配；
+/// - 查找表中的空白单元格永不匹配（即使是 `0`、`""`、`FALSE` 或空白查询键）；
+/// - 不同类型间不匹配；文本支持通配符且大小写不敏感。
+#[inline]
+pub(super) fn legacy_exact_eq(cell: &FValue, needle: &FValue) -> bool {
+    if matches!(cell, FValue::Empty | FValue::Error(_) | FValue::Array(_) | FValue::Lambda(_)) {
+        return false;
+    }
+    let key = if matches!(needle, FValue::Empty) {
+        &FValue::Number(0.0)
+    } else {
+        needle
+    };
+    match (cell, key) {
+        (FValue::Text(a), FValue::Text(b)) if is_wildcard(b) => wildcard_match_ci(b, a),
+        (FValue::Text(a), FValue::Text(b)) => super::value::compare_text(a, b).is_eq(),
+        (FValue::Number(_), FValue::Number(_)) => {
+            matches!(cell.compare(key), Ok(std::cmp::Ordering::Equal))
+        }
+        (FValue::Bool(a), FValue::Bool(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Wildcard check for `VLOOKUP`/`HLOOKUP`/`MATCH`: in Excel 16 any `*`, `?`, or `~`
+/// activates wildcard/escape matching (`~` escapes any following char; trailing `~` is dropped).
 pub(crate) fn is_wildcard(s: &str) -> bool {
-    s.contains('*') || s.contains('?') || s.contains('~')
+    s.bytes().any(|b| matches!(b, b'*' | b'?' | b'~'))
+}
+
+/// Wildcard check for `COUNTIF`/`SUMIF`/`*IFS`: in Excel 16 wildcard mode activates ONLY
+/// when `*` or `?` is present (`"A~B"` is literal, `"A~B*"` escapes `B` and matches `"AB*"`).
+#[inline]
+pub(crate) fn crit_is_wildcard(s: &str) -> bool {
+    s.bytes().any(|b| matches!(b, b'*' | b'?'))
 }
 
 /// 按顶层 `;` 切分 TEXT 格式（引号内的分号不算分隔符）。Excel 最多 4 段：
@@ -3868,7 +4951,7 @@ fn search_wildcard_char_pos(hay: &str, pat: &str) -> Option<usize> {
         Lit(char),
     }
     let mut toks: Vec<Tok> = Vec::new();
-    let mut chars = pat.chars();
+    let mut chars = pat.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '*' => {
@@ -3878,9 +4961,10 @@ fn search_wildcard_char_pos(hay: &str, pat: &str) -> Option<usize> {
             }
             '?' => toks.push(Tok::Any),
             '~' => {
-                let lit = chars.next().unwrap_or('~');
-                for lc in lit.to_lowercase() {
-                    toks.push(Tok::Lit(lc));
+                if let Some(esc) = chars.next() {
+                    for lc in esc.to_lowercase() {
+                        toks.push(Tok::Lit(lc));
+                    }
                 }
             }
             other => {
@@ -3961,25 +5045,24 @@ fn search_wildcard_char_pos(hay: &str, pat: &str) -> Option<usize> {
     None
 }
 
-fn format_value_in(sys: DateSystem, v: &FValue, fmt: &str) -> String {
+fn format_value_in(sys: DateSystem, v: &FValue, fmt: &str) -> Result<String, ErrKind> {
     let mv = match v {
         FValue::Number(n) => crate::model::Value::Number(*n),
         FValue::Empty => crate::model::Value::Number(0.0),
         FValue::Bool(b) => crate::model::Value::Bool(*b),
-        FValue::Error(e) => crate::model::Value::Error(*e),
+        FValue::Error(e) => return Err(*e),
         FValue::Text(t) => {
-            if !fmt.contains('@')
-                && let Ok(n) = t.trim().parse::<f64>()
-                && n.is_finite()
+            if super::value::parse_excel_formatted_number(t).is_none()
+                && let Some(serial) = super::extra::parse_excel_datetime_str(t, sys.is_1904())
             {
-                crate::model::Value::Number(n)
+                crate::model::Value::Number(serial)
             } else {
                 crate::model::Value::Text(t.clone())
             }
         }
         other => crate::model::Value::Text(other.display().into()),
     };
-    crate::style::format_value_literal_in(sys, &mv, fmt)
+    crate::style::format_for_text_fn(&mv, fmt, sys.is_1904()).map_err(|()| ErrKind::Value)
 }
 
 /// 已实现的函数名列表（用于覆盖率统计与文档）
@@ -3994,8 +5077,9 @@ pub(super) fn listed_builtin(name: &str) -> bool {
 }
 
 const IMPLEMENTED: &[&str] = &[
-    "ABS","ACOS","ACOSH","ACOT","AND","ARABIC","ARRAYTOTEXT","ASIN","ASINH","ATAN","ATAN2","ATANH","AVEDEV","AVERAGE","AVERAGEA","AVERAGEIF","BASE","BETA.DIST","BETA.INV","BETADIST","BETAINV","BIN2DEC","BIN2HEX","BIN2OCT","BINOM.DIST","BINOM.INV","BINOMDIST","BITAND","BITLSHIFT","BITOR","BITRSHIFT","BITXOR","CEILING","CEILING.MATH","CEILING.PRECISE","CHAR","CHIDIST","CHIINV","CHISQ.DIST","CHISQ.DIST.RT","CHISQ.INV","CHISQ.INV.RT","CHOOSE","CHOOSECOLS","CHOOSEROWS","CODE","COLUMN","COLUMNS","COMBIN","COMBINA","COMPLEX","CONCAT","CONCATENATE","CONFIDENCE","CONFIDENCE.NORM","CONFIDENCE.T","CORREL","COS","COSH","COT","COTH","COUNT","COUNTA","COUNTBLANK","COUNTIF","COUNTIFS","CRITBINOM","CSC","CSCH","CUMIPMT","CUMPRINC","DATE","DATEDIF","DAVERAGE","DAY","DAYS","DB","DCOUNT","DCOUNTA","DDB","DEC2BIN","DEC2HEX","DEC2OCT","DECIMAL","DEGREES","DELTA","DEVSQ","DGET","DMAX","DMIN","DOLLARDE","DOLLARFR","DPRODUCT","DROP","DSTDEV","DSTDEVP","DSUM","DVAR","DVARP","EDATE","EFFECT","EOMONTH","ERF","ERF.PRECISE","ERFC","ERFC.PRECISE","ERROR.TYPE","EVEN","EXACT","EXP","EXPAND","EXPON.DIST","EXPONDIST","F.DIST","F.DIST.RT","F.INV","F.INV.RT","FACT","FACTDOUBLE","FALSE","FDIST","FILTER","FIND","FINV","FISHER","FISHERINV","FLOOR","FLOOR.MATH","FLOOR.PRECISE","FV","FVSCHEDULE","GAMMA.DIST","GAMMA.INV","GAMMADIST","GAMMAINV","GAMMALN","GAMMALN.PRECISE","GCD","GEOMEAN","GESTEP","HARMEAN","HEX2BIN","HEX2DEC","HEX2OCT","HLOOKUP","HOUR","HSTACK","HYPGEOM.DIST","HYPGEOMDIST","IF","IFERROR","IFNA","IFS","IMABS","IMADD","IMAGINARY","IMARGUMENT","IMCONJUGATE","IMCOS","IMDIV","IMEXP","IMLN","IMLOG10","IMLOG2","IMMUL","IMPOWER","IMPRODUCT","IMREAL","IMSIN","IMSQRT","IMSUB","IMSUM","IMTAN","INDEX","INT","INTERCEPT","IPMT","IRR","ISBLANK","ISERR","ISERROR","ISEVEN","ISLOGICAL","ISNA","ISNONTEXT","ISNUMBER","ISO.CEILING","ISODD","ISREF","ISTEXT","KURT","LARGE","LCM","LEFT","LEN","LET","LN","LOG","LOG10","LOGINV","LOGNORM.DIST","LOGNORM.INV","LOGNORMDIST","LOOKUP","LOWER","MATCH","MAX","MAXA","MAXIFS","MEDIAN","MID","MIN","MINA","MINIFS","MINUTE","MIRR","MMULT","MOD","MODE","MONTH","MROUND","MULTINOMIAL","N","NA","NEGBINOM.DIST","NEGBINOMDIST","NETWORKDAYS","NOMINAL","NORM.DIST","NORM.INV","NORM.S.DIST","NORM.S.INV","NORMDIST","NORMINV","NORMSDIST","NORMSINV","NOT","NOW","NPER","NPV","OCT2BIN","OCT2DEC","OCT2HEX","ODD","OR","PDURATION","PERCENTILE","PERCENTILE.INC","PERMUT","PI","PMT","POISSON","POISSON.DIST","POWER","PPMT","PRODUCT","PROPER","PV","QUARTILE","QUARTILE.INC","QUOTIENT","RADIANS","RAND","RANDARRAY","RANDBETWEEN","RANK","RANK.EQ","RATE","REPLACE","REPT","RIGHT","ROMAN","ROUND","ROUNDDOWN","ROUNDUP","ROW","ROWS","RRI","SEARCH","SEC","SECH","SECOND","SEQUENCE","SERIESSUM","SIGN","SIN","SINH","SKEW","SKEW.P","SLN","SLOPE","SMALL","SORT","SORTBY","SQRT","SQRTPI","STANDARDIZE","STDEV","STDEV.P","STDEV.S","STDEVP","SUBSTITUTE","SUBTOTAL","SUM","SUMIF","SUMIFS","SUMPRODUCT","SUMSQ","SUMX2MY2","SUMX2PY2","SUMXMY2","SWITCH","SYD","T","T.DIST","T.DIST.2T","T.DIST.RT","T.INV","T.INV.2T","TAKE","TAN","TANH","TEXT","TEXTAFTER","TEXTBEFORE","TEXTJOIN","TIME","TINV","TOCOL","TODAY","TOROW","TRANSPOSE","TRIM","TRIMMEAN","TRUE","TRUNC","TYPE","UNICHAR","UNICODE","UNIQUE","UPPER","VALUE","VALUETOTEXT","VAR","VAR.P","VAR.S","VARP","VLOOKUP","VSTACK","WEEKDAY","WEEKNUM","WEIBULL","WEIBULL.DIST","WORKDAY","XIRR","XLOOKUP","XMATCH","XNPV","XOR","YEAR","YEARFRAC","Z.TEST","ZTEST","T.TEST","F.TEST","CHISQ.TEST","RSQ","FORECAST","FORECAST.LINEAR","STEYX","TREND","GROWTH","LINEST","PERCENTRANK","PERCENTRANK.INC","PERCENTILE.EXC","QUARTILE.EXC","RANK.AVG","CONVERT","VDB","DURATION","MDURATION","TBILLPRICE","TBILLYIELD","TBILLEQ","AMORLINC","AMORDEGRC","AVERAGEIFS","MODE.SNGL","MODE.MULT","AGGREGATE","FREQUENCY","PROB","STDEVA","VARA","COVARIANCE.P","COVARIANCE.S","COVARIANCE","PEARSON","HYPERLINK","ENCODEURL","TEXTSPLIT","WRAPROWS","WRAPCOLS","ISFORMULA","FORMULATEXT","SHEET","SHEETS","ADDRESS","INDIRECT","OFFSET","LAMBDA","MAP","REDUCE","SCAN","BYROW","BYCOL","MAKEARRAY","ISOMITTED",
+    "ABS","ACOS","ACOSH","ACOT","AND","ARABIC","ARRAYTOTEXT","ASIN","ASINH","ATAN","ATAN2","ATANH","AVEDEV","AVERAGE","AVERAGEA","AVERAGEIF","BASE","BETA.DIST","BETA.INV","BETADIST","BETAINV","BIN2DEC","BIN2HEX","BIN2OCT","BINOM.DIST","BINOM.INV","BINOMDIST","BITAND","BITLSHIFT","BITOR","BITRSHIFT","BITXOR","CEILING","CEILING.MATH","CEILING.PRECISE","CHAR","CHIDIST","CHIINV","CHISQ.DIST","CHISQ.DIST.RT","CHISQ.INV","CHISQ.INV.RT","CHOOSE","CHOOSECOLS","CHOOSEROWS","CODE","COLUMN","COLUMNS","COMBIN","COMBINA","COMPLEX","CONCAT","CONCATENATE","CONFIDENCE","CONFIDENCE.NORM","CONFIDENCE.T","CORREL","COS","COSH","COT","COTH","COUNT","COUNTA","COUNTBLANK","COUNTIF","COUNTIFS","CRITBINOM","CSC","CSCH","CUMIPMT","CUMPRINC","DATE","DATEDIF","DAVERAGE","DAY","DAYS","DB","DCOUNT","DCOUNTA","DDB","DEC2BIN","DEC2HEX","DEC2OCT","DECIMAL","DEGREES","DELTA","DEVSQ","DGET","DMAX","DMIN","DOLLARDE","DOLLARFR","DPRODUCT","DROP","DSTDEV","DSTDEVP","DSUM","DVAR","DVARP","EDATE","EFFECT","EOMONTH","ERF","ERF.PRECISE","ERFC","ERFC.PRECISE","ERROR.TYPE","EVEN","EXACT","EXP","EXPAND","EXPON.DIST","EXPONDIST","F.DIST","F.DIST.RT","F.INV","F.INV.RT","FACT","FACTDOUBLE","FALSE","FDIST","FILTER","FIND","FINV","FISHER","FISHERINV","FLOOR","FLOOR.MATH","FLOOR.PRECISE","FV","FVSCHEDULE","GAMMA.DIST","GAMMA.INV","GAMMADIST","GAMMAINV","GAMMALN","GAMMALN.PRECISE","GCD","GEOMEAN","GESTEP","HARMEAN","HEX2BIN","HEX2DEC","HEX2OCT","HLOOKUP","HOUR","HSTACK","HYPGEOM.DIST","HYPGEOMDIST","IF","IFERROR","IFNA","IFS","IMABS","IMAGINARY","IMARGUMENT","IMCONJUGATE","IMCOS","IMDIV","IMEXP","IMLN","IMLOG10","IMLOG2","IMPOWER","IMPRODUCT","IMREAL","IMSIN","IMSQRT","IMSUB","IMSUM","IMTAN","INDEX","INT","INTERCEPT","IPMT","IRR","ISBLANK","ISERR","ISERROR","ISEVEN","ISLOGICAL","ISNA","ISNONTEXT","ISNUMBER","ISO.CEILING","ISODD","ISREF","ISTEXT","KURT","LARGE","LCM","LEFT","LEN","LET","LN","LOG","LOG10","LOGINV","LOGNORM.DIST","LOGNORM.INV","LOGNORMDIST","LOOKUP","LOWER","MATCH","MAX","MAXA","MAXIFS","MEDIAN","MID","MIN","MINA","MINIFS","MINUTE","MIRR","MMULT","MOD","MODE","MONTH","MROUND","MULTINOMIAL","N","NA","NEGBINOM.DIST","NEGBINOMDIST","NETWORKDAYS","NOMINAL","NORM.DIST","NORM.INV","NORM.S.DIST","NORM.S.INV","NORMDIST","NORMINV","NORMSDIST","NORMSINV","NOT","NOW","NPER","NPV","OCT2BIN","OCT2DEC","OCT2HEX","ODD","OR","PDURATION","PERCENTILE","PERCENTILE.INC","PERMUT","PI","PMT","POISSON","POISSON.DIST","POWER","PPMT","PRODUCT","PROPER","PV","QUARTILE","QUARTILE.INC","QUOTIENT","RADIANS","RAND","RANDARRAY","RANDBETWEEN","RANK","RANK.EQ","RATE","REPLACE","REPT","RIGHT","ROMAN","ROUND","ROUNDDOWN","ROUNDUP","ROW","ROWS","RRI","SEARCH","SEC","SECH","SECOND","SEQUENCE","SERIESSUM","SIGN","SIN","SINH","SKEW","SKEW.P","SLN","SLOPE","SMALL","SORT","SORTBY","SQRT","SQRTPI","STANDARDIZE","STDEV","STDEV.P","STDEV.S","STDEVP","SUBSTITUTE","SUBTOTAL","SUM","SUMIF","SUMIFS","SUMPRODUCT","SUMSQ","SUMX2MY2","SUMX2PY2","SUMXMY2","SWITCH","SYD","T","T.DIST","T.DIST.2T","T.DIST.RT","T.INV","T.INV.2T","TAKE","TAN","TANH","TEXT","TEXTAFTER","TEXTBEFORE","TEXTJOIN","TIME","TINV","TOCOL","TODAY","TOROW","TRANSPOSE","TRIM","TRIMMEAN","TRUE","TRUNC","TYPE","UNICHAR","UNICODE","UNIQUE","UPPER","VALUE","VALUETOTEXT","VAR","VAR.P","VAR.S","VARP","VLOOKUP","VSTACK","WEEKDAY","WEEKNUM","WEIBULL","WEIBULL.DIST","WORKDAY","XIRR","XLOOKUP","XMATCH","XNPV","XOR","YEAR","YEARFRAC","Z.TEST","ZTEST","T.TEST","F.TEST","CHISQ.TEST","RSQ","FORECAST","FORECAST.LINEAR","STEYX","TREND","GROWTH","LINEST","PERCENTRANK","PERCENTRANK.INC","PERCENTILE.EXC","QUARTILE.EXC","RANK.AVG","CONVERT","VDB","DURATION","MDURATION","TBILLPRICE","TBILLYIELD","TBILLEQ","AMORLINC","AMORDEGRC","AVERAGEIFS","MODE.SNGL","MODE.MULT","AGGREGATE","FREQUENCY","PROB","STDEVA","VARA","COVARIANCE.P","COVARIANCE.S","PEARSON","HYPERLINK","ENCODEURL","TEXTSPLIT","WRAPROWS","WRAPCOLS","ISFORMULA","FORMULATEXT","SHEET","SHEETS","ADDRESS","INDIRECT","OFFSET","LAMBDA","MAP","REDUCE","SCAN","BYROW","BYCOL","MAKEARRAY","ISOMITTED",
     "GETPIVOTDATA","GROUPBY","PIVOTBY","ACOTH","GAMMA","GAUSS","PHI","PERMUTATIONA","BINOM.DIST.RANGE","COVAR","PERCENTOF","PERCENTRANK.EXC","LOGEST","MDETERM","MINVERSE","CLEAN","ASC","DOLLAR","FIXED","NUMBERVALUE","DAYS360","DATEVALUE","TIMEVALUE","ISOWEEKNUM","CELL","AREAS","INFO","COUPPCD","COUPNCD","COUPNUM","COUPDAYS","COUPDAYBS","COUPDAYSNC","PRICE","YIELD","DISC","INTRATE","RECEIVED","PRICEDISC","YIELDDISC","PRICEMAT","YIELDMAT","REGEXTEST","REGEXEXTRACT","REGEXREPLACE","NETWORKDAYS.INTL","WORKDAY.INTL","ODDFPRICE","ODDFYIELD","ODDLPRICE","ODDLYIELD","BESSELI","BESSELJ","BESSELK","BESSELY","FORECAST.ETS","FORECAST.ETS.CONFINT","FORECAST.ETS.SEASONALITY","FORECAST.ETS.STAT","LENB","LEFTB","RIGHTB","MIDB","FINDB","SEARCHB","NUMBERSTRING","DATESTRING","IMAGE","DISPIMG","ACCRINT","ACCRINTM",
+    "TTEST","FTEST","CHITEST","TDIST","STDEVPA","VARPA","MUNIT","REPLACEB","DBCS","WIDECHAR","JIS","BAHTTEXT","RMB",
 ];
 
 #[cfg(test)]

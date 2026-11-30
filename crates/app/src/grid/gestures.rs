@@ -16,116 +16,166 @@ impl SheetApp {
         let off_y = surface.view.y.scroll;
         let cols = surface.view.x.axis;
         let rows = surface.view.y.axis;
-        // UI-11.5：编辑公式时按行号/列标 = 整行/整列引用（A:A / 1:1）。
+        // UI-11.5：编辑公式时按行号/列标 = 整行/整列引用（A:A / 1:1），并支持按住拖选 B:D / 2:5 与 Shift+点扩展。
         // 要在下面的「提交草稿」判断之前处理，否则这一按会先把编辑提交掉。
-        let mut header_ref_done = false;
-        if grid_input_enabled
-            && !self.dialog_modal
-            && (resp.drag_started() || resp.clicked())
+        let editing_formula = self.wiz_pick.is_none()
             && self
                 .editing
                 .as_ref()
-                .is_some_and(|ed| ed.buf.starts_with('='))
+                .is_some_and(|ed| ed.buf.starts_with('='));
+        let mut header_ref_done = false;
+        if grid_input_enabled
+            && !self.dialog_modal
+            && !self.palette_open
+            && !self.file_menu_open
+            && editing_formula
+            && ui.input(|i| i.pointer.primary_pressed())
         {
-            // clicked() 是松开那一帧，press_origin 已经清空，退回到指针位置
-            let press_at = ui
-                .ctx()
-                .input(|i| i.pointer.press_origin())
-                .or_else(|| resp.interact_pointer_pos());
-            if let Some(p) = press_at {
-                let in_col_head = p.y < origin.y + hh && p.x >= origin.x + head_w;
-                let in_row_head = p.x < origin.x + head_w && p.y >= origin.y + hh;
+            if let Some(p) = ui.ctx().input(|i| i.pointer.press_origin()) {
+                let over_overlay = self.ctx_rects.iter().any(|r| r.contains(p))
+                    || ui_kit::pointer_over_floating_window(ctx, p)
+                    || ui
+                        .ctx()
+                        .layer_id_at(p)
+                        .is_some_and(|lid| lid.order > ui.layer_id().order);
+                let in_col_head =
+                    !over_overlay && resp.rect.contains(p) && p.y < origin.y + hh && p.x >= origin.x + head_w;
+                let in_row_head =
+                    !over_overlay && resp.rect.contains(p) && p.x < origin.x + head_w && p.y >= origin.y + hh;
                 if in_col_head || in_row_head {
-                    let shift = ui.input(|i| i.modifiers.shift);
-                    let prev_whole_col = self
-                        .pick_rect
-                        .is_some_and(|(r1, _, r2, _)| r1 == 0 && r2 == 1_048_575);
-                    let prev_whole_row = self
-                        .pick_rect
-                        .is_some_and(|(_, c1, _, c2)| c1 == 0 && c2 == 16_383);
-                    if in_col_head
-                        && shift
-                        && prev_whole_col
-                        && self.pick_anchor.is_some()
-                        && self.pick_span.is_some()
-                    {
-                        let c = view.x.index_at(p.x);
-                        let anchor_c = self.pick_anchor.unwrap().1;
-                        let span = self.pick_span.unwrap();
-                        let (c1, c2) = (anchor_c.min(c), anchor_c.max(c));
-                        let label = self.qualify_ref(&format!("{}:{}", col_label(c1), col_label(c2)));
-                        if let Some(ed) = self.editing.as_mut() {
-                            let (buf, caret) = replace_char_span(&ed.buf, span, &label);
-                            ed.buf = buf;
-                            ed.caret = caret;
-                            ed.caret_override = Some(caret);
-                            ed.focus_requested = true;
-                        }
-                        self.pick_span = Some((span.0, span.0 + label.chars().count()));
-                        self.pick_rect = Some((0u32, c1, 1_048_575u32, c2));
-                        self.status = format!("已插入引用 {label}");
-                        header_ref_done = true;
-                    } else if in_row_head
-                        && shift
-                        && prev_whole_row
-                        && self.pick_anchor.is_some()
-                        && self.pick_span.is_some()
-                    {
-                        let r = view.y.index_at(p.y);
-                        let anchor_r = self.pick_anchor.unwrap().0;
-                        let span = self.pick_span.unwrap();
-                        let (r1, r2) = (anchor_r.min(r), anchor_r.max(r));
-                        let label = self.qualify_ref(&format!("{}:{}", r1 + 1, r2 + 1));
-                        if let Some(ed) = self.editing.as_mut() {
-                            let (buf, caret) = replace_char_span(&ed.buf, span, &label);
-                            ed.buf = buf;
-                            ed.caret = caret;
-                            ed.caret_override = Some(caret);
-                            ed.focus_requested = true;
-                        }
-                        self.pick_span = Some((span.0, span.0 + label.chars().count()));
-                        self.pick_rect = Some((r1, 0u32, r2, 16_383u32));
-                        self.status = format!("已插入引用 {label}");
-                        header_ref_done = true;
+                    let is_col = in_col_head;
+                    let idx = if is_col {
+                        view.x.index_at(p.x)
                     } else {
-                        let (label, anchor, rect) = if in_col_head {
-                            let c = view.x.index_at(p.x);
-                            (whole_col_label(c), (0u32, c), (0u32, c, 1_048_575u32, c))
-                        } else {
-                            let r = view.y.index_at(p.y);
-                            (whole_row_label(r), (r, 0u32), (r, 0u32, r, 16_383u32))
+                        view.y.index_at(p.y)
+                    };
+                    let shift = ui.input(|i| i.modifiers.shift);
+                    if shift
+                        && self.pick_header_axis.is_some_and(|(was_col, _)| was_col == is_col)
+                        && self.pick_span.is_some()
+                    {
+                        let (_, anchor) = self.pick_header_axis.unwrap();
+                        let span = self.pick_span.unwrap();
+                        let sheet_name = match self.edit_sheet {
+                            Some(es) if es != self.sheet_idx => self
+                                .wb
+                                .sheets
+                                .get(self.sheet_idx)
+                                .map(|s| s.name.clone()),
+                            _ => None,
                         };
-                        let label = self.qualify_ref(&label);
+                        let label = pick_header_label(sheet_name.as_deref(), is_col, anchor, idx);
+                        if let Some(ed) = self.editing.as_mut() {
+                            let (buf, caret) = replace_char_span(&ed.buf, span, &label);
+                            ed.buf = buf;
+                            ed.caret = caret;
+                            ed.caret_override = Some(caret);
+                            ed.focus_requested = true;
+                        }
+                        let (lo, hi) = (anchor.min(idx), anchor.max(idx));
+                        self.pick_anchor = None;
+                        self.pick_span = Some((span.0, span.0 + label.chars().count()));
+                        self.pick_rect = Some(if is_col {
+                            (0u32, lo, 1_048_575u32, hi)
+                        } else {
+                            (lo, 0u32, hi, 16_383u32)
+                        });
+                        self.status = format!("已插入引用 {label}");
+                    } else {
+                        let (core, rect) = if is_col {
+                            (whole_col_label(idx), (0u32, idx, 1_048_575u32, idx))
+                        } else {
+                            (whole_row_label(idx), (idx, 0u32, idx, 16_383u32))
+                        };
+                        let label = self.qualify_ref(&core);
                         let mut span = None;
                         if let Some(ed) = self.editing.as_mut() {
                             let (buf, caret) = insert_reference(&ed.buf, ed.caret, &label);
-                            let len = label.chars().count();
-                            span = Some((caret.saturating_sub(len), caret));
                             ed.buf = buf;
                             ed.caret = caret;
                             ed.caret_override = Some(caret);
                             ed.focus_requested = true;
+                            span = Some((caret.saturating_sub(label.chars().count()), caret));
                         }
-                        self.pick_anchor = Some(anchor);
+                        self.pick_anchor = None;
+                        self.pick_header_axis = Some((is_col, idx));
                         self.pick_span = span;
                         self.pick_rect = Some(rect);
                         self.status = format!("已插入引用 {label}");
-                        header_ref_done = true;
                     }
+                    header_ref_done = true;
                 }
             }
         }
         // A rejected draft must keep its original cell and sheet coordinates.
-        // UI-11.3：正在用鼠标给公式取引用时不提交（Excel 里点/拖格子是建引用，不是结束编辑）
-        let picking_ref = self.pick_rect.is_some()
-            && self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('='));
+        // UI-11.3：正在用鼠标给公式取引用或函数向导拾取时不提交（Excel 里点/拖格子或表头是建引用，不是结束编辑）
         if grid_input_enabled
             && (resp.clicked() || resp.drag_started() || resp.dragged())
             && self.editing.is_some()
-            && !picking_ref
+            && self.wiz_pick.is_none()
+            && !editing_formula
         {
             if !self.finish_pending_edit() {
                 return None;
+            }
+        }
+
+        // UI-11.5：按住列标/行号拖动 = 把整列/整行引用扩成 `B:D` / `2:5`（跨表带表名）。
+        if grid_input_enabled
+            && editing_formula
+            && self.pick_header_axis.is_some()
+            && self.pick_span.is_some()
+            && ui.input(|i| i.pointer.primary_down() && !i.pointer.primary_pressed())
+        {
+            let (is_col, anchor) = self.pick_header_axis.unwrap();
+            let pressed_in_hdr = ui.ctx().input(|i| i.pointer.press_origin()).is_some_and(|op| {
+                resp.rect.contains(op)
+                    && if is_col {
+                        op.y < origin.y + hh && op.x >= origin.x + head_w
+                    } else {
+                        op.x < origin.x + head_w && op.y >= origin.y + hh
+                    }
+            });
+            if pressed_in_hdr {
+                if let Some(p) = ui.ctx().pointer_interact_pos() {
+                    if resp.rect.contains(p) {
+                        let cur = if is_col {
+                            let x = p.x.clamp(origin.x + head_w + 1.0, (origin.x + avail.x - 1.0).max(origin.x + head_w + 1.0));
+                            view.x.index_at(x)
+                        } else {
+                            let y = p.y.clamp(origin.y + hh + 1.0, (origin.y + avail.y - 1.0).max(origin.y + hh + 1.0));
+                            view.y.index_at(y)
+                        };
+                        let (lo, hi) = (anchor.min(cur), anchor.max(cur));
+                        let new_rect = if is_col {
+                            (0u32, lo, 1_048_575u32, hi)
+                        } else {
+                            (lo, 0u32, hi, 16_383u32)
+                        };
+                        if self.pick_rect != Some(new_rect) {
+                            let span = self.pick_span.unwrap();
+                            let sheet_name = match self.edit_sheet {
+                                Some(es) if es != self.sheet_idx => self
+                                    .wb
+                                    .sheets
+                                    .get(self.sheet_idx)
+                                    .map(|s| s.name.clone()),
+                                _ => None,
+                            };
+                            let label = pick_header_label(sheet_name.as_deref(), is_col, anchor, cur);
+                            if let Some(ed) = self.editing.as_mut() {
+                                let (buf, caret) = replace_char_span(&ed.buf, span, &label);
+                                ed.buf = buf;
+                                ed.caret = caret;
+                                ed.caret_override = Some(caret);
+                                ed.focus_requested = true;
+                            }
+                            self.pick_span = Some((span.0, span.0 + label.chars().count()));
+                            self.pick_rect = Some(new_rect);
+                            self.status = format!("已插入引用 {label}");
+                        }
+                    }
+                }
             }
         }
 
@@ -139,39 +189,42 @@ impl SheetApp {
             && !pick_is_whole_axis
             && self.pick_anchor.is_some()
             && self.pick_span.is_some()
-            && self
-                .editing
-                .as_ref()
-                .is_some_and(|ed| ed.buf.starts_with('='))
-            && ui.input(|i| i.pointer.primary_down())
+            && editing_formula
+            && ui.input(|i| i.pointer.primary_down() && !i.pointer.primary_pressed())
         {
-            if let Some(p) = ui.ctx().pointer_interact_pos() {
-                if p.x > origin.x + head_w && p.y > origin.y + hh && resp.rect.contains(p) {
-                    let a = self.pick_anchor.unwrap();
-                    let span = self.pick_span.unwrap();
-                    let c = view.x.index_at(p.x);
-                    let r = view.y.index_at(p.y);
-                    if (r, c) != a {
-                        // 跨表拖动时引用要带表名（Sheet2!B2:C3），同表则只写 A1 风格
-                        let name = match self.edit_sheet {
-                            Some(es) if es != self.sheet_idx => self
-                                .wb
-                                .sheets
-                                .get(self.sheet_idx)
-                                .map(|s| s.name.clone()),
-                            _ => None,
-                        };
-                        let label = pick_range_label(name.as_deref(), a, (r, c));
-                        if let Some(ed) = self.editing.as_mut() {
-                            let (buf, caret) = replace_char_span(&ed.buf, span, &label);
-                            ed.buf = buf;
-                            ed.caret = caret;
-                            ed.caret_override = Some(caret);
+            let pressed_in_body = ui.ctx().input(|i| i.pointer.press_origin()).is_some_and(|op| {
+                resp.rect.contains(op) && op.x > origin.x + head_w && op.y > origin.y + hh
+            });
+            if pressed_in_body {
+                if let Some(p) = ui.ctx().pointer_interact_pos() {
+                    if p.x > origin.x + head_w && p.y > origin.y + hh && resp.rect.contains(p) {
+                        let a = self.pick_anchor.unwrap();
+                        let span = self.pick_span.unwrap();
+                        let c = view.x.index_at(p.x);
+                        let r = view.y.index_at(p.y);
+                        let new_rect = (a.0.min(r), a.1.min(c), a.0.max(r), a.1.max(c));
+                        if self.pick_rect != Some(new_rect) {
+                            // 跨表拖动时引用要带表名（Sheet2!B2:C3），同表则只写 A1 风格
+                            let name = match self.edit_sheet {
+                                Some(es) if es != self.sheet_idx => self
+                                    .wb
+                                    .sheets
+                                    .get(self.sheet_idx)
+                                    .map(|s| s.name.clone()),
+                                _ => None,
+                            };
+                            let label = pick_range_label(name.as_deref(), a, (r, c));
+                            if let Some(ed) = self.editing.as_mut() {
+                                let (buf, caret) = replace_char_span(&ed.buf, span, &label);
+                                ed.buf = buf;
+                                ed.caret = caret;
+                                ed.caret_override = Some(caret);
+                                ed.focus_requested = true;
+                            }
+                            self.pick_span = Some((span.0, span.0 + label.chars().count()));
+                            self.pick_rect = Some(new_rect);
+                            self.status = format!("已插入引用 {label}");
                         }
-                        self.pick_span = Some((span.0, span.0 + label.chars().count()));
-                        self.pick_rect =
-                            Some((a.0.min(r), a.1.min(c), a.0.max(r), a.1.max(c)));
-                        self.status = format!("已插入引用 {label}");
                     }
                 }
             }
@@ -222,8 +275,9 @@ impl SheetApp {
             // 没有移动状态时不做处理（留给其它分支）
         }
 
-        // 拖动选区边框 = 移动单元格（Excel 的基础操作）
+        // 拖动选区边框 = 移动单元格（Excel 的基础操作；编辑中不抢拖动）
         if grid_input_enabled
+            && self.editing.is_none()
             && resp.drag_started()
             && self.col_drag.is_none()
             && self.row_drag.is_none()
@@ -309,6 +363,7 @@ impl SheetApp {
         let dragging_sel = body_drag
             || (self.grid_press.is_some() && ui.input(|i| i.pointer.primary_down()));
         if grid_input_enabled
+            && (self.editing.is_none() || self.wiz_pick.is_some())
             && dragging_sel
             && self.tb_drag.is_none()
             && self.fill_drag.is_none()
@@ -343,7 +398,7 @@ impl SheetApp {
         }
 
         // 悬停在选区边框：给四向移动光标（不然用户根本不知道能拖）
-        if grid_input_enabled && self.cell_move.is_none() && resp.hovered() {
+        if grid_input_enabled && self.editing.is_none() && self.cell_move.is_none() && resp.hovered() {
             if let Some(p) = ui.ctx().pointer_interact_pos() {
                 if p.x > origin.x + head_w && p.y > origin.y + hh {
                     let (r1, c1, r2, c2) = self.sel_rect();
@@ -376,6 +431,11 @@ impl SheetApp {
         let cols = surface.view.x.axis;
         let rows = surface.view.y.axis;
         let (base_cols, base_rows) = axes;
+        let editing_formula = self.wiz_pick.is_none()
+            && self
+                .editing
+                .as_ref()
+                .is_some_and(|ed| ed.buf.starts_with('='));
         // 表头边界拖拽：列宽 / 行高；表头本体：点选 / Shift+点连续多选 / Ctrl+点追加 / 拖选 / Shift+拖已选整行整列移动
         if grid_input_enabled {
             let edge_zone = 3.5;
@@ -390,7 +450,9 @@ impl SheetApp {
                     if in_col_head {
                         // 边界属于「左边界所在的列」：指针正好在 x=边界 时要取左边那列
                         let c = view.x.index_at((p.x - 1.0).max(origin.x + head_w));
-                        if (p.x - (view.x.position(c) + cols.size(c))).abs() <= edge_zone {
+                        if editing_formula {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        } else if (p.x - (view.x.position(c) + cols.size(c))).abs() <= edge_zone {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                         } else if shift_held && whole_cols_sel && c >= cur_sc1 && c <= cur_sc2 {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
@@ -399,7 +461,9 @@ impl SheetApp {
                         }
                     } else if in_row_head {
                         let r = view.y.index_at((p.y - 1.0).max(origin.y + hh));
-                        if (p.y - (view.y.position(r) + rows.size(r))).abs() <= edge_zone {
+                        if editing_formula {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        } else if (p.y - (view.y.position(r) + rows.size(r))).abs() <= edge_zone {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
                         } else if shift_held && whole_rows_sel && r >= cur_sr1 && r <= cur_sr2 {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
@@ -409,7 +473,12 @@ impl SheetApp {
                     }
                 }
             }
-            if resp.drag_started() && !header_ref_done && self.chart_drag.is_none() && self.pic_drag.is_none() {
+            if resp.drag_started()
+                && !header_ref_done
+                && !editing_formula
+                && self.chart_drag.is_none()
+                && self.pic_drag.is_none()
+            {
                 // drag_started 在指针已经移动后才触发，起点要用按下时的位置
                 let press = ui
                     .ctx()
@@ -447,6 +516,9 @@ impl SheetApp {
                             // WPS/Excel 默认：列头拖选连续多列（按住 Ctrl 时保留已有选区）
                             if self.select_axis_header(c, true, ctrl_held, false) {
                                 self.header_sel_drag = Some((false, c));
+                                if self.wiz_pick.is_some() {
+                                    self.wiz_pick_armed = true;
+                                }
                             }
                         }
                     } else if in_row_head {
@@ -475,6 +547,9 @@ impl SheetApp {
                             // WPS/Excel 默认：行头拖选连续多行（按住 Ctrl 时保留已有选区）
                             if self.select_axis_header(r, false, ctrl_held, false) {
                                 self.header_sel_drag = Some((true, r));
+                                if self.wiz_pick.is_some() {
+                                    self.wiz_pick_armed = true;
+                                }
                             }
                         }
                     }
@@ -547,8 +622,8 @@ impl SheetApp {
             }
         }
 
-        // 点表头：整列 / 整行 / 全选（支持 Shift 连续多选、Ctrl 追加多选、Ctrl+Shift 组合）
-        if grid_input_enabled && !header_ref_done && resp.clicked() {
+        // 点表头：整列 / 整行 / 全选（支持 Shift 连续多选、Ctrl 追加多选、Ctrl+Shift 组合；编辑公式时点表头用于插入引用，绝不篡改 self.sel）
+        if grid_input_enabled && resp.clicked() && !header_ref_done && !editing_formula {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let in_head_x = pos.x < origin.x + head_w;
                 let in_head_y = pos.y < origin.y + hh;
@@ -706,8 +781,10 @@ impl SheetApp {
                         egui::pos2(view.x.position(cur_c1), view.y.position(cur_r1)),
                         egui::pos2(view.x.end_position(cur_c2), view.y.end_position(cur_r2)),
                     );
-                    let on_border =
-                        cur_box.expand(4.0).contains(p) && !cur_box.shrink(4.0).contains(p);
+                    let same_edit_sheet = self.edit_sheet.is_none_or(|es| es == self.sheet_idx);
+                    let on_border = self.editing.is_none()
+                        && cur_box.expand(4.0).contains(p)
+                        && !cur_box.shrink(4.0).contains(p);
                     let on_handle = self.editing.is_none()
                         && Rect::from_min_size(
                             egui::pos2(cur_box.right() - 7.0, cur_box.bottom() - 7.0),
@@ -715,24 +792,26 @@ impl SheetApp {
                         )
                         .contains(p);
                     let on_tb = tb_rects.iter().any(|(_, r)| r.contains(p));
-                    // 正在编辑的格子（内联编辑器浮在格子上，可能向右延展）：点进去是放光标，不能改选区
-                    let on_editor = self
-                        .editing
-                        .as_ref()
-                        .filter(|ed| ed.spot == EditSpot::Grid)
-                        .is_some_and(|ed| {
-                            let (ed_rect, _, _) = self.grid_editor_rect(
-                                ctx,
-                                &ed.buf,
-                                cur_box.left(),
-                                cur_box.top(),
-                                cur_box.width(),
-                                cur_box.height(),
-                                origin.x + avail.x,
-                                false,
-                            );
-                            ed_rect.contains(p)
-                        });
+                    // 正在编辑的格子（内联编辑器浮在格子上，可能向右延展）：点进去是放光标，不能改选区；
+                    // 跨表点选引用时（edit_sheet != sheet_idx）目标表的当前格不是编辑格，必须正常拾取引用。
+                    let on_editor = same_edit_sheet
+                        && self
+                            .editing
+                            .as_ref()
+                            .filter(|ed| ed.spot == EditSpot::Grid)
+                            .is_some_and(|ed| {
+                                let (ed_rect, _, _) = self.grid_editor_rect(
+                                    ctx,
+                                    &ed.buf,
+                                    cur_box.left(),
+                                    cur_box.top(),
+                                    cur_box.width(),
+                                    cur_box.height(),
+                                    origin.x + avail.x,
+                                    false,
+                                );
+                                ed_rect.contains(p)
+                            });
                     let on_chart = self.wb.sheet(self.sheet_idx).charts.iter().any(|ch| {
                         let (cr1, cc1, cr2, cc2) = ch.anchor;
                         Rect::from_min_max(
@@ -781,6 +860,7 @@ impl SheetApp {
                                 ed.caret_override = Some(caret);
                                 ed.focus_requested = true;
                             }
+                            self.pick_header_axis = None;
                             self.pick_span = Some((span.0, span.0 + label.chars().count()));
                             self.pick_rect =
                                 Some((a.0.min(r), a.1.min(c), a.0.max(r), a.1.max(c)));
@@ -790,15 +870,15 @@ impl SheetApp {
                             self.insert_pick_reference(r, c);
                         }
                     }
-                    // 正在编辑时不在按下这一拍改选区：草稿被数据验证拒绝时要留在原格
-                    // （edit_regression_tests 里的两条用例守着这个不变量）
+                    // 正在编辑时不在按下这一拍改选区：草稿被数据验证拒绝时要留在原格；
+                    // 仅函数向导区域拾取（wiz_pick）允许在表格上框选区域。
                     if inside
                         && !on_border
                         && !on_handle
                         && !on_tb
                         && !on_chart
                         && !on_editor
-                        && self.editing.is_none()
+                        && (self.editing.is_none() || self.wiz_pick.is_some())
                     {
                         let c = view.x.index_at(p.x);
                         let r = view.y.index_at(p.y);
@@ -826,6 +906,9 @@ impl SheetApp {
                                 self.sel_end = hit;
                             }
                             self.grid_press = Some(hit);
+                            if self.wiz_pick.is_some() {
+                                self.wiz_pick_armed = true;
+                            }
                         }
                     }
                 }
@@ -885,27 +968,28 @@ impl SheetApp {
 
         // 点击选中
         if grid_input_enabled && resp.clicked() && !chart_hit && !pic_hit {
-            // 点到别人正在编辑的格子，直接告诉他
-            if let Some(pos) = resp.interact_pointer_pos() {
-                if pos.x > origin.x + head_w && pos.y > origin.y + hh {
-                    if let Some(id) = ctx.memory(|m| m.focused()) {
-                        ctx.memory_mut(|m| m.surrender_focus(id));
-                    }
-                    ctx.memory_mut(|m| m.stop_text_input());
-                    let cc = view.x.index_at(pos.x);
-                    let rr = view.y.index_at(pos.y);
-                    if let Some(holder) = self.lock_holder(rr, cc) {
-                        self.status = format!(
-                            "{} 正在编辑 {}，同一格只能一个人改",
-                            holder,
-                            cell_name(rr, cc)
-                        );
+            // UI-11.3：编辑公式点选引用 → 不抢编辑器焦点、不提交、不搬选区（Excel 的取引用模式）
+            let ref_pick = self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('='));
+            if !ref_pick {
+                // 点到别人正在编辑的格子，直接告诉他
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    if pos.x > origin.x + head_w && pos.y > origin.y + hh {
+                        if let Some(id) = ctx.memory(|m| m.focused()) {
+                            ctx.memory_mut(|m| m.surrender_focus(id));
+                        }
+                        ctx.memory_mut(|m| m.stop_text_input());
+                        let cc = view.x.index_at(pos.x);
+                        let rr = view.y.index_at(pos.y);
+                        if let Some(holder) = self.lock_holder(rr, cc) {
+                            self.status = format!(
+                                "{} 正在编辑 {}，同一格只能一个人改",
+                                holder,
+                                cell_name(rr, cc)
+                            );
+                        }
                     }
                 }
             }
-            // UI-11.3：这一下点击刚给公式插了引用 → 不提交、不搬选区（Excel 的取引用模式）
-            let ref_pick = self.pick_rect.is_some()
-                && self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('='));
             if let Some(pos) = resp.interact_pointer_pos().filter(|_| !ref_pick) {
                 let dx = pos.x - (origin.x + head_w);
                 let dy = pos.y - (origin.y + hh);

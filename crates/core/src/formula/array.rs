@@ -3,28 +3,97 @@
 use super::functions::{int_arg, opt_num, r};
 use super::value::Array;
 use super::{Arg, ErrKind, FValue};
+use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 fn arr(a: Array) -> FValue {
     FValue::Array(Arc::new(a))
 }
 
-fn truthy(v: &FValue) -> bool {
-    v.to_bool().unwrap_or(false)
+#[inline]
+fn unbox_scalar(mut v: &FValue) -> &FValue {
+    while let FValue::Array(a) = v {
+        v = a.data.first().unwrap_or(&FValue::Empty);
+    }
+    v
 }
 
-fn sort_key_cmp(a: &FValue, b: &FValue) -> std::cmp::Ordering {
-    a.compare(b).unwrap_or(std::cmp::Ordering::Equal)
+fn opt_int_arg(args: &[Arg], i: usize, default: i64) -> Result<i64, ErrKind> {
+    match args.get(i) {
+        None | Some(Arg::Val(FValue::Empty)) => Ok(default),
+        Some(_) => int_arg(args, i),
+    }
+}
+
+fn opt_bool_arg(args: &[Arg], i: usize, default: bool) -> Result<bool, ErrKind> {
+    match args.get(i) {
+        None | Some(Arg::Val(FValue::Empty)) => Ok(default),
+        Some(a) => a.first().to_bool(),
+    }
+}
+
+/// Excel `SORT` / `SORTBY` strict total weak order:
+/// - Non-blank types order as `Number < Text (case-insensitive) < Bool < Error`, reversed when `desc == true`.
+/// - Blank cells (`FValue::Empty`) are ALWAYS sorted last in both ascending and descending order.
+/// Avoids transitivity cycles and error-equality breaks in `FValue::compare`.
+fn sort_key_cmp_dir(a: &FValue, b: &FValue, desc: bool) -> Ordering {
+    let a = unbox_scalar(a);
+    let b = unbox_scalar(b);
+    match (matches!(a, FValue::Empty), matches!(b, FValue::Empty)) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        (false, false) => {}
+    }
+    fn rank(v: &FValue) -> u8 {
+        match v {
+            FValue::Number(_) => 0,
+            FValue::Text(_) => 1,
+            FValue::Bool(_) => 2,
+            FValue::Error(_) => 3,
+            FValue::Lambda(_) => 4,
+            FValue::Empty | FValue::Array(_) => 5,
+        }
+    }
+    let ra = rank(a);
+    let rb = rank(b);
+    let ord = if ra != rb {
+        ra.cmp(&rb)
+    } else {
+        match (a, b) {
+            (FValue::Number(x), FValue::Number(y)) => {
+                let x = if *x == 0.0 { 0.0 } else { *x };
+                let y = if *y == 0.0 { 0.0 } else { *y };
+                x.total_cmp(&y)
+            }
+            (FValue::Text(x), FValue::Text(y)) => super::value::compare_text(x, y),
+            (FValue::Bool(x), FValue::Bool(y)) => x.cmp(y),
+            _ => Ordering::Equal,
+        }
+    };
+    if desc { ord.reverse() } else { ord }
+}
+
+fn filter_if_empty(args: &[Arg]) -> Result<FValue, ErrKind> {
+    match args.get(2) {
+        Some(Arg::Range { values, rows, cols }) => {
+            if *rows == 1 && *cols == 1 {
+                Ok(values.first().cloned().unwrap_or(FValue::Empty))
+            } else {
+                Ok(arr(Array::from_shared(*rows, *cols, values.clone())))
+            }
+        }
+        Some(Arg::Val(v)) => Ok(v.clone()),
+        None => Err(ErrKind::Calc),
+    }
 }
 
 pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
     let v = match name {
         "SEQUENCE" => r(|| {
             let rows_i = int_arg(args, 0)?;
-            let cols_i = match args.get(1) {
-                Some(_) => int_arg(args, 1)?,
-                None => 1,
-            };
+            let cols_i = opt_int_arg(args, 1, 1)?;
             if rows_i <= 0 || cols_i <= 0 {
                 return Err(ErrKind::Calc);
             }
@@ -40,14 +109,8 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
             Ok(arr(Array::new(rows, cols, data)))
         }),
         "RANDARRAY" => r(|| {
-            let rows_i = match args.first() {
-                Some(_) => int_arg(args, 0)?,
-                None => 1,
-            };
-            let cols_i = match args.get(1) {
-                Some(_) => int_arg(args, 1)?,
-                None => 1,
-            };
+            let rows_i = opt_int_arg(args, 0, 1)?;
+            let cols_i = opt_int_arg(args, 1, 1)?;
             if rows_i <= 0 || cols_i <= 0 {
                 return Err(ErrKind::Calc);
             }
@@ -56,7 +119,7 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
             let total = super::checked_array_len(rows, cols, super::MAX_ARRAY_CELLS)?;
             let min = opt_num(args, 2, 0.0)?;
             let max = opt_num(args, 3, 1.0)?;
-            let whole = args.get(4).map(|a| a.first().to_bool().unwrap_or(false)).unwrap_or(false);
+            let whole = opt_bool_arg(args, 4, false)?;
             if min > max {
                 return Err(ErrKind::Value);
             }
@@ -93,35 +156,41 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
         }),
         "UNIQUE" => r(|| {
             let (rows, cols, data) = args.first().ok_or(ErrKind::Value)?.grid_slice();
-            let by_col = args.get(1).map(|a| a.first().to_bool().unwrap_or(false)).unwrap_or(false);
-            let once = args.get(2).map(|a| a.first().to_bool().unwrap_or(false)).unwrap_or(false);
+            let by_col = opt_bool_arg(args, 1, false)?;
+            let once = opt_bool_arg(args, 2, false)?;
             let (lines, width) = if by_col { (cols, rows) } else { (rows, cols) };
             let index = |line: usize, offset: usize| {
                 if by_col { offset * cols + line } else { line * cols + offset }
             };
 
-            #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+            #[derive(Clone, PartialEq, Eq, Hash)]
             enum UniqueAtom<'a> {
                 Empty,
                 Num(u64),
-                Text(&'a str),
+                Text(Cow<'a, str>),
                 Bool(bool),
                 Err(ErrKind),
                 Func,
             }
 
             #[inline]
-            fn atom_of(mut v: &FValue) -> UniqueAtom<'_> {
-                while let FValue::Array(a) = v {
-                    v = a.data.first().unwrap_or(&FValue::Empty);
-                }
-                match v {
+            fn atom_of(v: &FValue) -> UniqueAtom<'_> {
+                match unbox_scalar(v) {
                     FValue::Empty => UniqueAtom::Empty,
                     FValue::Number(n) => {
                         let c = if *n == 0.0 { 0.0 } else { *n };
                         UniqueAtom::Num(c.to_bits())
                     }
-                    FValue::Text(s) => UniqueAtom::Text(s.as_ref()),
+                    FValue::Text(s) => {
+                        let raw = s.as_ref();
+                        if raw.bytes().all(|b| !b.is_ascii_uppercase() && b < 0x80) {
+                            UniqueAtom::Text(Cow::Borrowed(raw))
+                        } else if raw.is_ascii() {
+                            UniqueAtom::Text(Cow::Owned(raw.to_ascii_lowercase()))
+                        } else {
+                            UniqueAtom::Text(Cow::Owned(raw.to_lowercase()))
+                        }
+                    }
                     FValue::Bool(b) => UniqueAtom::Bool(*b),
                     FValue::Error(e) => UniqueAtom::Err(*e),
                     FValue::Lambda(_) => UniqueAtom::Func,
@@ -147,7 +216,7 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
                 let mut first: super::fxhash::FxHashMap<[UniqueAtom<'_>; 4], usize> =
                     super::fxhash::FxHashMap::default();
                 for line in 0..lines {
-                    let mut k = [UniqueAtom::Empty; 4];
+                    let mut k: [UniqueAtom<'_>; 4] = std::array::from_fn(|_| UniqueAtom::Empty);
                     for offset in 0..width {
                         k[offset] = atom_of(&data[index(line, offset)]);
                     }
@@ -180,6 +249,9 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
             if once {
                 keep.retain(|&line| !repeated[line]);
             }
+            if keep.is_empty() || width == 0 {
+                return Err(ErrKind::Calc);
+            }
             let mut out = Vec::with_capacity(keep.len() * width);
             if by_col {
                 for row in 0..rows {
@@ -195,48 +267,75 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
         }),
         "SORT" => r(|| {
             let (rows, cols, data) = args.first().ok_or(ErrKind::Value)?.grid_slice();
-            let by_col = args.get(3).map(|a| a.first().to_bool().unwrap_or(false)).unwrap_or(false);
+            if rows == 0 || cols == 0 {
+                return Err(ErrKind::Value);
+            }
+            let by_col = opt_bool_arg(args, 3, false)?;
             let limit = if by_col { rows } else { cols };
             let indices: Vec<usize> = match args.get(1) {
                 Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => {
-                    let mut out = Vec::new();
-                    for v in a.slice() {
-                        let k = v.to_number()?.trunc() as i64;
+                    let (ir, ic, slice) = a.grid_slice();
+                    if ir > 1 && ic > 1 {
+                        return Err(ErrKind::Value);
+                    }
+                    let mut out = Vec::with_capacity(slice.len());
+                    for v in slice.iter() {
+                        let n = v.to_number()?;
+                        if !n.is_finite() {
+                            return Err(ErrKind::Value);
+                        }
+                        let k = n.trunc() as i64;
                         if k < 1 || k as usize > limit {
                             return Err(ErrKind::Value);
                         }
                         out.push((k - 1) as usize);
                     }
-                    if out.is_empty() { vec![0] } else { out }
+                    if out.is_empty() {
+                        return Err(ErrKind::Value);
+                    }
+                    out
                 }
                 _ => vec![0],
             };
             let orders: Vec<bool> = match args.get(2) {
                 Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => {
-                    let mut out = Vec::new();
-                    for v in a.slice() {
-                        let o = v.to_number()?.trunc() as i64;
+                    let (or, oc, slice) = a.grid_slice();
+                    if or > 1 && oc > 1 {
+                        return Err(ErrKind::Value);
+                    }
+                    let mut out = Vec::with_capacity(slice.len());
+                    for v in slice.iter() {
+                        let n = v.to_number()?;
+                        if !n.is_finite() {
+                            return Err(ErrKind::Value);
+                        }
+                        let o = n.trunc() as i64;
                         if o != 1 && o != -1 {
                             return Err(ErrKind::Value);
                         }
                         out.push(o < 0);
                     }
-                    if out.is_empty() { vec![false] } else { out }
+                    if out.is_empty() {
+                        return Err(ErrKind::Value);
+                    }
+                    out
                 }
                 _ => vec![false],
             };
+            if orders.len() != 1 && orders.len() != indices.len() {
+                return Err(ErrKind::Value);
+            }
             if by_col {
                 let mut order: Vec<usize> = (0..cols).collect();
                 order.sort_by(|&a, &b| {
                     for (ki, &idx) in indices.iter().enumerate() {
                         let desc = orders.get(ki).copied().unwrap_or(orders[0]);
-                        let cmp = sort_key_cmp(&data[idx * cols + a], &data[idx * cols + b]);
-                        let ord = if desc { cmp.reverse() } else { cmp };
-                        if ord != std::cmp::Ordering::Equal {
+                        let ord = sort_key_cmp_dir(&data[idx * cols + a], &data[idx * cols + b], desc);
+                        if ord != Ordering::Equal {
                             return ord;
                         }
                     }
-                    std::cmp::Ordering::Equal
+                    Ordering::Equal
                 });
                 let mut out = Vec::with_capacity(rows * cols);
                 for i in 0..rows {
@@ -250,13 +349,12 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
                 order.sort_by(|&a, &b| {
                     for (ki, &idx) in indices.iter().enumerate() {
                         let desc = orders.get(ki).copied().unwrap_or(orders[0]);
-                        let cmp = sort_key_cmp(&data[a * cols + idx], &data[b * cols + idx]);
-                        let ord = if desc { cmp.reverse() } else { cmp };
-                        if ord != std::cmp::Ordering::Equal {
+                        let ord = sort_key_cmp_dir(&data[a * cols + idx], &data[b * cols + idx], desc);
+                        if ord != Ordering::Equal {
                             return ord;
                         }
                     }
-                    std::cmp::Ordering::Equal
+                    Ordering::Equal
                 });
                 let mut out = Vec::with_capacity(rows * cols);
                 for &row in &order {
@@ -267,27 +365,40 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
         }),
         "SORTBY" => r(|| {
             let (rows, cols, data) = args.first().ok_or(ErrKind::Value)?.grid_slice();
-            if args.len() < 2 {
+            if args.len() < 2 || rows == 0 || cols == 0 {
                 return Err(ErrKind::Value);
             }
             let (br0, bc0, _) = args[1].grid_slice();
-            let by_col = br0 == 1 && bc0 == cols && !(bc0 == 1 && br0 == rows);
+            let is_row_key = bc0 == 1 && br0 == rows;
+            let is_col_key = br0 == 1 && bc0 == cols;
+            if !is_row_key && !is_col_key {
+                return Err(ErrKind::Value);
+            }
+            let by_col = is_col_key && !is_row_key;
             let expected_len = if by_col { cols } else { rows };
             let mut keys: Vec<(&[FValue], bool)> = Vec::new();
             let mut i = 1;
             while i < args.len() {
-                let (kr, kc, by) = args[i].grid_slice();
+                let (kr, kc, _) = args[i].grid_slice();
                 let valid = if by_col {
                     kr == 1 && kc == expected_len
                 } else {
                     kc == 1 && kr == expected_len
                 };
-                if !valid && by.len() != expected_len {
+                if !valid {
                     return Err(ErrKind::Value);
                 }
                 let desc = match args.get(i + 1) {
                     Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => {
-                        let o = a.first().to_number()?.trunc() as i64;
+                        let (sr, sc, _) = a.grid_slice();
+                        if sr != 1 || sc != 1 {
+                            return Err(ErrKind::Value);
+                        }
+                        let n = a.first().to_number()?;
+                        if !n.is_finite() {
+                            return Err(ErrKind::Value);
+                        }
+                        let o = n.trunc() as i64;
                         if o != 1 && o != -1 {
                             return Err(ErrKind::Value);
                         }
@@ -299,14 +410,17 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
                 i += 2;
             }
             let mut order: Vec<usize> = (0..expected_len).collect();
-            for (by, desc) in keys.iter().rev() {
-                order.sort_by(|&a, &b| {
+            order.sort_by(|&a, &b| {
+                for &(by, desc) in &keys {
                     let va = by.get(a).unwrap_or(&FValue::Empty);
                     let vb = by.get(b).unwrap_or(&FValue::Empty);
-                    let cmp = sort_key_cmp(va, vb);
-                    if *desc { cmp.reverse() } else { cmp }
-                });
-            }
+                    let ord = sort_key_cmp_dir(va, vb, desc);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                Ordering::Equal
+            });
             if by_col {
                 let mut out = Vec::with_capacity(rows * cols);
                 for r0 in 0..rows {
@@ -325,25 +439,20 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
         }),
         "FILTER" => r(|| {
             let first_arg = args.first().ok_or(ErrKind::Value)?;
+            if let Arg::Val(FValue::Error(e)) = first_arg {
+                return Err(*e);
+            }
+            let include_arg = args.get(1).ok_or(ErrKind::Value)?;
+            if let Arg::Val(FValue::Error(e)) = include_arg {
+                return Err(*e);
+            }
             let (rows, cols, data) = first_arg.grid_slice();
-            // 条件按**形状**判方向，不能按元素个数：2×2 数据配 1×2 条件，
-            // 个数也等于 2，若按长度猜就会错当成「按行」。
-            let (ir, ic, include) = args.get(1).ok_or(ErrKind::Value)?.grid_slice();
-            if ir == 1 && ic == 1 {
-                // 标量条件：TRUE 返回整块，FALSE 走 if_empty
-                if include.first().map(truthy).unwrap_or(false) {
-                    return match first_arg {
-                        Arg::Range { values, .. } => Ok(arr(Array::from_shared(rows, cols, values.clone()))),
-                        Arg::Val(FValue::Array(a)) => Ok(FValue::Array(a.clone())),
-                        _ => Ok(arr(Array::new(rows, cols, data.into_owned()))),
-                    };
-                }
-                if let Some(f) = args.get(2) {
-                    return Ok(f.first());
-                }
+            let (ir, ic, include) = include_arg.grid_slice();
+            if rows == 0 || cols == 0 {
                 return Err(ErrKind::Value);
             }
-            // 列向量（n×1）= 按行筛；行向量（1×n）= 按列筛；其余（含 2×2 条件）= #VALUE!
+            // 列向量（rows×1）= 按行筛；行向量（1×cols）= 按列筛；
+            // 1×1 条件仅当 array 为 1×1 / 1×N / N×1 时匹配对应轴，2D array 配 1×1 条件返回 #VALUE!。
             let by_row = ic == 1 && ir == rows;
             let by_col = ir == 1 && ic == cols && !by_row;
             if !by_row && !by_col {
@@ -352,15 +461,12 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
             if by_col {
                 let mut keep = Vec::new();
                 for c in 0..cols {
-                    if include.get(c).map(truthy).unwrap_or(false) {
+                    if include.get(c).unwrap_or(&FValue::Empty).to_bool()? {
                         keep.push(c);
                     }
                 }
                 if keep.is_empty() {
-                    if let Some(f) = args.get(2) {
-                        return Ok(f.first());
-                    }
-                    return Err(ErrKind::Value);
+                    return filter_if_empty(args);
                 }
                 let n = keep.len();
                 let mut out = Vec::with_capacity(rows * n);
@@ -373,15 +479,12 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
             } else {
                 let mut keep = Vec::new();
                 for i in 0..rows {
-                    if include.get(i).map(truthy).unwrap_or(false) {
+                    if include.get(i).unwrap_or(&FValue::Empty).to_bool()? {
                         keep.push(i);
                     }
                 }
                 if keep.is_empty() {
-                    if let Some(f) = args.get(2) {
-                        return Ok(f.first());
-                    }
-                    return Err(ErrKind::Value);
+                    return filter_if_empty(args);
                 }
                 let n = keep.len();
                 let mut out = Vec::with_capacity(n * cols);
@@ -393,26 +496,50 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
         }),
         "TAKE" | "DROP" => r(|| {
             let (rows, cols, data) = args.first().ok_or(ErrKind::Value)?.grid_slice();
-            let n_rows = if args.len() > 1 { int_arg(args, 1)? } else { 0 };
-            let n_cols = if args.len() > 2 { int_arg(args, 2)? } else { 0 };
-            let pick = |n: i64, total: usize| -> (usize, usize) {
-                if n == 0 {
-                    return (0, total);
-                }
-                if n > 0 {
-                    let k = (n as usize).min(total);
-                    if name == "TAKE" { (0, k) } else { (k, total) }
-                } else {
-                    let k = ((-n) as usize).min(total);
-                    if name == "TAKE" { (total - k, total) } else { (0, total - k) }
+            if args.len() < 2 {
+                return Err(ErrKind::Value);
+            }
+            let opt_rows = match args.get(1) {
+                None | Some(Arg::Val(FValue::Empty)) => None,
+                Some(_) => Some(int_arg(args, 1)?),
+            };
+            let opt_cols = match args.get(2) {
+                None | Some(Arg::Val(FValue::Empty)) => None,
+                Some(_) => Some(int_arg(args, 2)?),
+            };
+            if opt_rows.is_none() && opt_cols.is_none() {
+                return Err(ErrKind::Value);
+            }
+            let pick = |opt: Option<i64>, total: usize| -> Result<(usize, usize), ErrKind> {
+                match opt {
+                    None => Ok((0, total)),
+                    Some(0) => {
+                        if name == "TAKE" {
+                            Err(ErrKind::Calc)
+                        } else {
+                            Ok((0, total))
+                        }
+                    }
+                    Some(n) if n > 0 => {
+                        let k = (n as usize).min(total);
+                        if name == "TAKE" { Ok((0, k)) } else { Ok((k, total)) }
+                    }
+                    Some(n) => {
+                        let k = (n.unsigned_abs() as usize).min(total);
+                        if name == "TAKE" {
+                            Ok((total - k, total))
+                        } else {
+                            Ok((0, total - k))
+                        }
+                    }
                 }
             };
-            let (r0, r1) = pick(n_rows, rows);
-            let (c0, c1) = pick(n_cols, cols);
+            let (r0, r1) = pick(opt_rows, rows)?;
+            let (c0, c1) = pick(opt_cols, cols)?;
             let rs = r1.saturating_sub(r0);
             let cs = c1.saturating_sub(c0);
             if rs == 0 || cs == 0 {
-                return Err(ErrKind::Value);
+                return Err(ErrKind::Calc);
             }
             let mut out = Vec::with_capacity(rs * cs);
             if c0 == 0 && c1 == cols {
@@ -425,10 +552,14 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
             Ok(arr(Array::new(rs, cs, out)))
         }),
         "HSTACK" => r(|| {
+            if args.is_empty() {
+                return Err(ErrKind::Value);
+            }
             let grids: Vec<_> = args.iter().map(|a| a.grid_slice()).collect();
             let rows = grids.iter().map(|g| g.0).max().unwrap_or(0);
-            let cols: usize = grids.iter().map(|g| g.1).sum();
-            let mut out = vec![FValue::Error(ErrKind::Na); rows * cols];
+            let cols = grids.iter().try_fold(0usize, |acc, g| acc.checked_add(g.1)).ok_or(ErrKind::Num)?;
+            let total = super::checked_array_len(rows, cols, super::MAX_ARRAY_CELLS)?;
+            let mut out = vec![FValue::Error(ErrKind::Na); total];
             let mut c_off = 0;
             for (gr, gc, gd) in &grids {
                 for i in 0..*gr {
@@ -440,10 +571,14 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
             Ok(arr(Array::new(rows, cols, out)))
         }),
         "VSTACK" => r(|| {
+            if args.is_empty() {
+                return Err(ErrKind::Value);
+            }
             let grids: Vec<_> = args.iter().map(|a| a.grid_slice()).collect();
             let cols = grids.iter().map(|g| g.1).max().unwrap_or(0);
-            let rows: usize = grids.iter().map(|g| g.0).sum();
-            let mut out = vec![FValue::Error(ErrKind::Na); rows * cols];
+            let rows = grids.iter().try_fold(0usize, |acc, g| acc.checked_add(g.0)).ok_or(ErrKind::Num)?;
+            let total = super::checked_array_len(rows, cols, super::MAX_ARRAY_CELLS)?;
+            let mut out = vec![FValue::Error(ErrKind::Na); total];
             let mut r_off = 0;
             for (gr, gc, gd) in &grids {
                 for i in 0..*gr {
@@ -456,24 +591,38 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
         }),
         "CHOOSECOLS" | "CHOOSEROWS" => r(|| {
             let (rows, cols, data) = args.first().ok_or(ErrKind::Value)?.grid_slice();
+            if args.len() < 2 || rows == 0 || cols == 0 {
+                return Err(ErrKind::Value);
+            }
             let mut idx: Vec<i64> = Vec::new();
             for a in args.iter().skip(1) {
                 for v in a.slice() {
-                    if let Ok(n) = v.to_number() {
-                        idx.push(n as i64);
-                    }
-                }
-            }
-            if name == "CHOOSECOLS" {
-                let mut cols_checked = Vec::with_capacity(idx.len());
-                for &k in &idx {
-                    let c = if k < 0 { cols as i64 + k } else { k - 1 };
-                    if c < 0 || c >= cols as i64 {
+                    let n = v.to_number()?;
+                    if !n.is_finite() {
                         return Err(ErrKind::Value);
                     }
+                    let k = n.trunc() as i64;
+                    if k == 0 {
+                        return Err(ErrKind::Value);
+                    }
+                    idx.push(k);
+                }
+            }
+            if idx.is_empty() {
+                return Err(ErrKind::Value);
+            }
+            if name == "CHOOSECOLS" {
+                let cols_i = cols as i64;
+                let mut cols_checked = Vec::with_capacity(idx.len());
+                for &k in &idx {
+                    if k < -cols_i || k > cols_i {
+                        return Err(ErrKind::Value);
+                    }
+                    let c = if k < 0 { cols_i + k } else { k - 1 };
                     cols_checked.push(c as usize);
                 }
-                let mut out = Vec::with_capacity(rows * cols_checked.len());
+                let total = super::checked_array_len(rows, cols_checked.len(), super::MAX_ARRAY_CELLS)?;
+                let mut out = Vec::with_capacity(total);
                 for i in 0..rows {
                     let base = i * cols;
                     for &c in &cols_checked {
@@ -482,13 +631,19 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
                 }
                 Ok(arr(Array::new(rows, cols_checked.len(), out)))
             } else {
-                let mut out = Vec::with_capacity(idx.len() * cols);
+                let rows_i = rows as i64;
+                let mut rows_checked = Vec::with_capacity(idx.len());
                 for &k in &idx {
-                    let rr = if k < 0 { rows as i64 + k } else { k - 1 };
-                    if rr < 0 || rr >= rows as i64 {
+                    if k < -rows_i || k > rows_i {
                         return Err(ErrKind::Value);
                     }
-                    let start = rr as usize * cols;
+                    let rr = if k < 0 { rows_i + k } else { k - 1 };
+                    rows_checked.push(rr as usize);
+                }
+                let total = super::checked_array_len(rows_checked.len(), cols, super::MAX_ARRAY_CELLS)?;
+                let mut out = Vec::with_capacity(total);
+                for rr in rows_checked {
+                    let start = rr * cols;
                     out.extend_from_slice(&data[start..start + cols]);
                 }
                 Ok(arr(Array::new(idx.len(), cols, out)))
@@ -497,11 +652,11 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
         "TOROW" | "TOCOL" => r(|| {
             let first_arg = args.first().ok_or(ErrKind::Value)?;
             let (rows, cols, data) = first_arg.grid_slice();
-            let ignore = if args.len() > 1 { int_arg(args, 1)? } else { 0 };
-            let scan_by_col = args
-                .get(2)
-                .map(|a| a.first().to_bool().unwrap_or(false))
-                .unwrap_or(false);
+            let ignore = opt_int_arg(args, 1, 0)?;
+            if !(0..=3).contains(&ignore) {
+                return Err(ErrKind::Value);
+            }
+            let scan_by_col = opt_bool_arg(args, 2, false)?;
             let keep = |v: &FValue| -> bool {
                 match ignore {
                     1 => !matches!(v, FValue::Empty),
@@ -528,7 +683,7 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
                 }
             }
             if v.is_empty() {
-                return Err(ErrKind::Value);
+                return Err(ErrKind::Calc);
             }
             let len = v.len();
             if name == "TOCOL" {
@@ -539,18 +694,18 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
         }),
         "EXPAND" => r(|| {
             let (rows, cols, data) = args.first().ok_or(ErrKind::Value)?.grid_slice();
-            let req_rows = int_arg(args, 1)?;
-            let req_cols = match args.get(2) {
-                Some(_) => int_arg(args, 2)?,
-                None => cols as i64,
-            };
+            let req_rows = opt_int_arg(args, 1, rows as i64)?;
+            let req_cols = opt_int_arg(args, 2, cols as i64)?;
             if req_rows < rows as i64 || req_cols < cols as i64 || req_rows <= 0 || req_cols <= 0 {
                 return Err(ErrKind::Value);
             }
             let new_rows = usize::try_from(req_rows).map_err(|_| ErrKind::Num)?;
             let new_cols = usize::try_from(req_cols).map_err(|_| ErrKind::Num)?;
             let total = super::checked_array_len(new_rows, new_cols, super::MAX_ARRAY_CELLS)?;
-            let pad = args.get(3).map(|a| a.first()).unwrap_or(FValue::Error(ErrKind::Na));
+            let pad = match args.get(3) {
+                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => a.first(),
+                _ => FValue::Error(ErrKind::Na),
+            };
             let mut out = vec![pad; total];
             for i in 0..rows {
                 out[i * new_cols..i * new_cols + cols]
@@ -561,17 +716,28 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
         "MMULT" => r(|| {
             let (r1, c1, d1) = args.first().ok_or(ErrKind::Value)?.grid_slice();
             let (r2, c2, d2) = args.get(1).ok_or(ErrKind::Value)?.grid_slice();
-            if c1 != r2 {
+            if r1 == 0 || c1 == 0 || r2 == 0 || c2 == 0 || c1 != r2 {
                 return Err(ErrKind::Value);
             }
-            let n1: Vec<f64> = d1.iter().map(|v| v.to_number().unwrap_or(0.0)).collect();
+            let out_total = super::checked_array_len(r1, c2, super::MAX_ARRAY_CELLS)?;
+            let strict_num = |v: &FValue| -> Result<f64, ErrKind> {
+                match unbox_scalar(v) {
+                    FValue::Number(n) => Ok(*n),
+                    FValue::Error(e) => Err(*e),
+                    _ => Err(ErrKind::Value),
+                }
+            };
+            let mut n1 = Vec::with_capacity(r1 * c1);
+            for v in d1.iter() {
+                n1.push(strict_num(v)?);
+            }
             let mut n2_t = vec![0.0; c2 * r2];
             for r in 0..r2 {
                 for c in 0..c2 {
-                    n2_t[c * r2 + r] = d2[r * c2 + c].to_number().unwrap_or(0.0);
+                    n2_t[c * r2 + r] = strict_num(&d2[r * c2 + c])?;
                 }
             }
-            let mut out = Vec::with_capacity(r1 * c2);
+            let mut out = Vec::with_capacity(out_total);
             for i in 0..r1 {
                 let row = &n1[i * c1..(i + 1) * c1];
                 for j in 0..c2 {

@@ -1862,6 +1862,7 @@ impl SheetApp {
                         if ctx.input(|i| i.pointer.primary_pressed()) {
                             ed.reference_resize = Some(formula_edit::references::ReferenceResize::new(&ed.buf,span,fixed,p));
                             self.pick_anchor = None;
+                            self.pick_header_axis = None;
                             self.pick_span = None;
                         }
                     }

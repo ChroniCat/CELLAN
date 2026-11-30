@@ -186,7 +186,17 @@ pub fn gamma_p(a: f64, x: f64) -> f64 {
 }
 
 pub fn gamma_q(a: f64, x: f64) -> f64 {
-    1.0 - gamma_p(a, x)
+    if x < 0.0 || a <= 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return 1.0;
+    }
+    if x < a + 1.0 {
+        1.0 - gamma_p_series(a, x)
+    } else {
+        gamma_q_cf(a, x)
+    }
 }
 
 /// 不完全贝塔 I_x(a,b)
@@ -238,6 +248,9 @@ fn betacf(a: f64, b: f64, x: f64) -> f64 {
 }
 
 pub fn ibeta(a: f64, b: f64, x: f64) -> f64 {
+    if a <= 0.0 || b <= 0.0 || !a.is_finite() || !b.is_finite() || !x.is_finite() {
+        return f64::NAN;
+    }
     if x <= 0.0 {
         return 0.0;
     }
@@ -252,31 +265,114 @@ pub fn ibeta(a: f64, b: f64, x: f64) -> f64 {
     }
 }
 
-/// 单调函数求逆（二分 + 迭代，足够稳）
-pub fn invert<F: Fn(f64) -> f64>(f: F, target: f64, lo: f64, hi: f64) -> f64 {
-    let (mut a, mut b) = (lo, hi);
+/// 单调函数求逆（动态上下界外扩 + 相对误差二分）
+pub fn invert_monotone<F: Fn(f64) -> f64>(
+    f: F,
+    target: f64,
+    lo: f64,
+    hi: f64,
+    min_lo: Option<f64>,
+    max_hi: Option<f64>,
+    increasing: bool,
+) -> f64 {
+    let mut a = lo;
+    let mut b = hi;
     let mut fa = f(a) - target;
-    let fb = f(b) - target;
+    let mut fb = f(b) - target;
     if fa == 0.0 {
         return a;
     }
     if fb == 0.0 {
         return b;
     }
+    if !fa.is_finite() || !fb.is_finite() {
+        return f64::NAN;
+    }
+
+    // 根据单调方向动态外扩下界或上界，避免固定上界截断重尾分布（如 T.INV(0.99999, 1)、F.INV）
+    let need_lower = |fa_v: f64| if increasing { fa_v > 0.0 } else { fa_v < 0.0 };
+    let need_upper = |fb_v: f64| if increasing { fb_v < 0.0 } else { fb_v > 0.0 };
+
     if fa * fb > 0.0 {
-        // 端点外扩
-        for _ in 0..60 {
-            if fa * fb < 0.0 {
-                break;
+        if need_lower(fa) {
+            let mut step = (b - a).abs().max(1.0);
+            for _ in 0..120 {
+                if let Some(ml) = min_lo
+                    && a <= ml
+                {
+                    break;
+                }
+                let next_a = match min_lo {
+                    Some(ml) => (a - step).max(ml),
+                    None => a - step,
+                };
+                if next_a == a || !next_a.is_finite() || next_a.abs() > 1e150 {
+                    break;
+                }
+                let f_next = f(next_a) - target;
+                if !f_next.is_finite() {
+                    break;
+                }
+                if f_next == 0.0 {
+                    return next_a;
+                }
+                b = a;
+                fb = fa;
+                a = next_a;
+                fa = f_next;
+                if fa * fb <= 0.0 {
+                    break;
+                }
+                step *= 2.0;
             }
-            a -= (b - a);
-            fa = f(a) - target;
+        } else if need_upper(fb) {
+            let mut step = (b - a).abs().max(1.0);
+            for _ in 0..120 {
+                if let Some(mh) = max_hi
+                    && b >= mh
+                {
+                    break;
+                }
+                let next_b = match max_hi {
+                    Some(mh) => (b + step).min(mh),
+                    None => b + step,
+                };
+                if next_b == b || !next_b.is_finite() || next_b.abs() > 1e150 {
+                    break;
+                }
+                let f_next = f(next_b) - target;
+                if !f_next.is_finite() {
+                    break;
+                }
+                if f_next == 0.0 {
+                    return next_b;
+                }
+                a = b;
+                fa = fb;
+                b = next_b;
+                fb = f_next;
+                if fa * fb <= 0.0 {
+                    break;
+                }
+                step *= 2.0;
+            }
         }
     }
-    for _ in 0..300 {
+
+    if fa * fb > 0.0 {
+        return f64::NAN;
+    }
+
+    for _ in 0..200 {
         let m = 0.5 * (a + b);
+        if m == a || m == b {
+            return m;
+        }
         let fm = f(m) - target;
-        if fm.abs() < 1e-13 || (b - a).abs() < 1e-12 {
+        if !fm.is_finite() {
+            return f64::NAN;
+        }
+        if fm == 0.0 || (b - a) <= 1e-14 * m.abs().max(1.0) {
             return m;
         }
         if fa * fm <= 0.0 {
@@ -287,6 +383,13 @@ pub fn invert<F: Fn(f64) -> f64>(f: F, target: f64, lo: f64, hi: f64) -> f64 {
         }
     }
     0.5 * (a + b)
+}
+
+/// 单调函数求逆（自动推断单调方向，动态外扩上下界）
+pub fn invert<F: Fn(f64) -> f64>(f: F, target: f64, lo: f64, hi: f64) -> f64 {
+    let increasing = f(hi) >= f(lo);
+    let min_lo = if lo == 0.0 { Some(0.0) } else { None };
+    invert_monotone(f, target, lo, hi, min_lo, None, increasing)
 }
 
 /// 学生 t 分布 CDF（x 可以是任意实数，df>0）
@@ -300,6 +403,17 @@ pub fn t_cdf(t: f64, df: f64) -> f64 {
     }
 }
 
+/// 学生 t 分布右尾概率 P(T >= t)（t >= 0 时无 1-p 精度损失）
+pub fn t_sf(t: f64, df: f64) -> f64 {
+    let x = df / (df + t * t);
+    let p = 0.5 * ibeta(df / 2.0, 0.5, x);
+    if t >= 0.0 {
+        p
+    } else {
+        1.0 - p
+    }
+}
+
 pub fn chisq_cdf(x: f64, df: f64) -> f64 {
     if x <= 0.0 {
         0.0
@@ -308,50 +422,103 @@ pub fn chisq_cdf(x: f64, df: f64) -> f64 {
     }
 }
 
+/// 卡方分布右尾概率 P(X >= x)（直接使用连分式避免 1-cdf 抵消）
+pub fn chisq_sf(x: f64, df: f64) -> f64 {
+    if x <= 0.0 {
+        1.0
+    } else {
+        gamma_q(df / 2.0, x / 2.0)
+    }
+}
+
 pub fn f_cdf(f: f64, d1: f64, d2: f64) -> f64 {
     if f <= 0.0 {
         0.0
+    } else if d1 * f > d2 {
+        1.0 - f_sf(f, d1, d2)
     } else {
         let x = d1 * f / (d1 * f + d2);
         ibeta(d1 / 2.0, d2 / 2.0, x)
     }
 }
 
+/// F 分布右尾概率 P(F >= f)（大 f 时无 1-x 精度损失）
+pub fn f_sf(f: f64, d1: f64, d2: f64) -> f64 {
+    if f <= 0.0 {
+        1.0
+    } else {
+        let y = d2 / (d1 * f + d2);
+        ibeta(d2 / 2.0, d1 / 2.0, y)
+    }
+}
+
 pub fn beta_pdf(x: f64, a: f64, b: f64) -> f64 {
-    if x <= 0.0 || x >= 1.0 {
-        return 0.0;
+    if a <= 0.0 || b <= 0.0 || x < 0.0 || x > 1.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return if a <= 1.0 { f64::NAN } else { 0.0 };
+    }
+    if x == 1.0 {
+        return if b <= 1.0 { f64::NAN } else { 0.0 };
     }
     ((gamma_ln(a + b) - gamma_ln(a) - gamma_ln(b)) + (a - 1.0) * x.ln() + (b - 1.0) * (1.0 - x).ln())
         .exp()
 }
 
 pub fn gamma_pdf(x: f64, a: f64) -> f64 {
-    if x <= 0.0 {
-        return 0.0;
+    if a <= 0.0 || x < 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return if a <= 1.0 { f64::NAN } else { 0.0 };
     }
     ((-gamma_ln(a)) + (a - 1.0) * x.ln() - x).exp()
 }
 
 pub fn chisq_pdf(x: f64, df: f64) -> f64 {
-    if x <= 0.0 {
-        return 0.0;
+    if df <= 0.0 || x < 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return if df < 2.0 {
+            f64::NAN
+        } else if df == 2.0 {
+            0.5
+        } else {
+            0.0
+        };
     }
     let k = df / 2.0;
-    ((-x / 2.0) + (k - 1.0) * (x / 2.0).ln() - gamma_ln(k) - (2.0f64).ln() * k + (2.0f64).ln() * (k - 1.0)).exp()
-        .max(0.0)
+    ((-x / 2.0) + (k - 1.0) * (x / 2.0).ln() - gamma_ln(k) - (2.0f64).ln()).exp().max(0.0)
 }
 
 pub fn t_pdf(t: f64, df: f64) -> f64 {
-    let c = (gamma_ln((df + 1.0) / 2.0) - gamma_ln(df / 2.0) - 0.5 * (df * std::f64::consts::PI).ln()).exp();
-    c * (1.0 + t * t / df).powf(-(df + 1.0) / 2.0)
+    let log_pdf = gamma_ln((df + 1.0) / 2.0)
+        - gamma_ln(df / 2.0)
+        - 0.5 * (df * std::f64::consts::PI).ln()
+        - 0.5 * (df + 1.0) * (t * t / df).ln_1p();
+    log_pdf.exp()
 }
 
 pub fn f_pdf(f: f64, d1: f64, d2: f64) -> f64 {
-    if f <= 0.0 {
-        return 0.0;
+    if d1 <= 0.0 || d2 <= 0.0 || f < 0.0 {
+        return f64::NAN;
+    }
+    if f == 0.0 {
+        return if d1 < 2.0 {
+            f64::NAN
+        } else if d1 == 2.0 {
+            1.0
+        } else {
+            0.0
+        };
     }
     let a = d1 / 2.0;
     let b = d2 / 2.0;
-    let c = (gamma_ln(a + b) - gamma_ln(a) - gamma_ln(b) + a * (d1 / d2).ln()).exp();
-    c * f.powf(a - 1.0) * (1.0 + d1 * f / d2).powf(-(a + b))
+    let log_pdf = gamma_ln(a + b) - gamma_ln(a) - gamma_ln(b)
+        + a * (d1 / d2).ln()
+        + (a - 1.0) * f.ln()
+        - (a + b) * (1.0 + d1 * f / d2).ln();
+    log_pdf.exp()
 }
