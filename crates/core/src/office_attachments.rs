@@ -150,6 +150,7 @@ fn passive_relation(kind: &str) -> bool {
                 | "core-properties"
                 | "extended-properties"
                 | "custom-properties"
+                | "thumbnail"
                 | "worksheet"
                 | "styles"
                 | "theme"
@@ -494,10 +495,10 @@ impl Original {
                 .into_temp_path();
             fs::copy(&self.file, &temp)?;
             let mut dest = cfb::open_rw(&temp)?;
-            ensure!(
-                !dest.is_stream("ETExtData") || donor.is_stream("ETExtData"),
-                "原生保存件缺少 WPS 扩展流"
-            );
+            if dest.is_stream("ETExtData") && !donor.is_stream("ETExtData") {
+                ensure!(self.format == 56, "原生保存件缺少 WPS 扩展流");
+                dest.remove_stream("/ETExtData")?;
+            }
             if donor.is_stream("ETExtData") {
                 super::records::inspect_wps_extension(&mut donor.open_stream("ETExtData")?)?;
             }

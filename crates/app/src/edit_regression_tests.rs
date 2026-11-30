@@ -4913,6 +4913,54 @@ fn rescue_save_started_before_switching_tabs_clears_diag_when_it_finishes() {
 }
 
 #[test]
+fn load_banner_distinguishes_compat_inplace_biff_from_damaged_document() {
+    let env = crate::test_env::TestEnv::new("c14_compat_banner");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+
+    // 1. 真正损坏的 xlsx：横幅应显示「打开不完整，已禁止覆盖保存」
+    let bad = env.path("bad.xlsx");
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].name = "数据".into();
+    wb.sheets[0].set(0, 0, Cell { value: Value::Number(5.0), formula: None });
+    sheetcore::xlsx::save(&bad, &wb).unwrap();
+    let part = sheetcore::patch::sheet_targets(&bad).unwrap().get("数据").cloned().unwrap();
+    sheetcore::fixups::write_parts(&bad, &[(part, b"<worksheet><sheetData><row>".to_vec())]).unwrap();
+    let (wb_bad, diag_bad) = sheetcore::xlsx::load_diag(&bad).unwrap();
+    assert!(!sheetcore::xlsx::can_save_compat_diagnostics(&wb_bad, &diag_bad));
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.tasks.open_rx = Some(rx);
+    tx.send(crate::OpenMsg::Loaded(Box::new(wb_bad), false, Box::new(diag_bad), String::new())).unwrap();
+    drop(tx);
+    app.poll_open();
+    assert_eq!(
+        app.notice.as_ref().map(|n| n.title.as_str()),
+        Some("打开不完整，已禁止覆盖保存")
+    );
+
+    // 2. BIFF8 受限原位兼容打开：横幅应如实提示受限兼容而非完全禁止保存
+    let xls = env.path("compat.xls");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../core/tests/fixtures/office-compat/metadata.xls");
+    std::fs::copy(fixture, &xls).unwrap();
+    let (wb_xls, diag_xls) = sheetcore::xlsx::load_diag(&xls).unwrap();
+    assert!(
+        wb_xls.biff8_source.is_some() && sheetcore::xlsx::can_save_compat_diagnostics(&wb_xls, &diag_xls),
+        "无 Office 转换时 metadata.xls 应进入 BIFF8 原包受限写回：{diag_xls:?}"
+    );
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    app.tasks.open_rx = Some(rx2);
+    tx2.send(crate::OpenMsg::Loaded(Box::new(wb_xls), false, Box::new(diag_xls), String::new())).unwrap();
+    drop(tx2);
+    app.poll_open();
+    assert_eq!(
+        app.notice.as_ref().map(|n| n.title.as_str()),
+        Some("原格式受限兼容打开（复杂编辑需另存为）")
+    );
+    drop(env);
+}
+
+#[test]
 fn csv_import_from_the_app_keeps_quoted_newlines_and_registers_a_refreshable_source() {
     let env = crate::test_env::TestEnv::new("c09_app_import");
     let ctx = egui::Context::default();

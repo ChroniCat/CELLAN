@@ -10,7 +10,13 @@ $check = $null
 $blank = $null
 $owned = $false
 try {
-    $app = New-PrivateOfficeInstance $request.provider
+    $provider = [string]$request.provider
+    if ($request.fallbackProvider -and
+        $null -eq [Type]::GetTypeFromProgID($provider) -and
+        $null -ne [Type]::GetTypeFromProgID([string]$request.fallbackProvider)) {
+        $provider = [string]$request.fallbackProvider
+    }
+    $app = New-PrivateOfficeInstance $provider
     $owned = $true
     $app.Visible = $false
     $app.DisplayAlerts = $false
@@ -112,7 +118,7 @@ try {
     $after = Inventory $check
     if ($after -ne $before) { throw '工作表或对象属性改变' }
     $actual = [int]$check.FileFormat
-    if ($actual -ne $format -and -not ($request.provider -eq 'Ket.Application' -and
+    if ($actual -ne $format -and -not ($provider -eq 'Ket.Application' -and
           $format -in @(65521,65522) -and $actual -in @(56,17))) {
         throw '文件格式不匹配'
     }

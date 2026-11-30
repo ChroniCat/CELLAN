@@ -162,6 +162,7 @@ pub(crate) fn inspect_project(path: &Path, project: bool) -> Result<()> {
                         "core-properties",
                         "extended-properties",
                         "custom-properties",
+                        "thumbnail",
                         "worksheet",
                         "styles",
                         "theme",
@@ -202,9 +203,11 @@ pub(crate) fn inspect_project(path: &Path, project: bool) -> Result<()> {
                 "文件含额外嵌入流，无法核验转换"
             );
         }
-        if cf.is_stream("ETExtData") {
-            records::inspect_wps_extension(&mut cf.open_stream("ETExtData")?)?;
-        }
+        let wps_ext = if cf.is_stream("ETExtData") {
+            Some(records::inspect_wps_extension(&mut cf.open_stream("ETExtData")?)?)
+        } else {
+            None
+        };
         let part = if cf.exists("Workbook") {
             "Workbook"
         } else {
@@ -214,6 +217,9 @@ pub(crate) fn inspect_project(path: &Path, project: bool) -> Result<()> {
         let mut bytes = Vec::new();
         input.read_to_end(&mut bytes)?;
         let mut offset = 0;
+        let mut in_globals = true;
+        let mut xf_count = 0usize;
+        let mut sheet_count = 0usize;
         while let Some(head) = bytes.get(offset..offset + 4) {
             let tag = u16::from_le_bytes([head[0], head[1]]);
             let size = usize::from(u16::from_le_bytes([head[2], head[3]]));
@@ -221,6 +227,14 @@ pub(crate) fn inspect_project(path: &Path, project: bool) -> Result<()> {
             ensure!(records::biff8(tag), "工作簿数据流含未识别的 BIFF8 记录 0x{tag:04X}，无法迁移其中的位置引用");
             let end = offset + 4 + size;
             let body = bytes.get(offset + 4..end).context("BIFF 记录不完整")?;
+            if in_globals {
+                match tag {
+                    0x00e0 => xf_count += 1,
+                    0x0085 => sheet_count += 1,
+                    0x000a => in_globals = false,
+                    _ => {}
+                }
+            }
             match tag {
                 0x85 => ensure!(body.get(5) == Some(&0), "只支持普通工作表"),
                 0x1ae => ensure!(
@@ -236,6 +250,13 @@ pub(crate) fn inspect_project(path: &Path, project: bool) -> Result<()> {
                 _ => {}
             }
             offset = end;
+        }
+        if let Some(ext) = wps_ext {
+            ensure!(
+                ext.xf_count == xf_count
+                    && (ext.sheet_count == 0 || ext.sheet_count == sheet_count),
+                "WPS 扩展流与工作簿样式或工作表数量不匹配，无法验证其中的位置引用"
+            );
         }
     }
     Ok(())
@@ -343,7 +364,13 @@ pub(crate) fn convert(
         .stderr(Stdio::piped())
         .spawn()
         .context("无法启动本机 Office 转换器")?;
-    let req = serde_json::json!({"source":source,"target":target,"echo":echo,"inheritedWidths":widths,"format":output,"password":password,"manual":manual,"project":project,"provider":if native>65000{"Ket.Application"}else{"Excel.Application"}});
+    let provider = if native > 65000 {
+        "Ket.Application"
+    } else {
+        "Excel.Application"
+    };
+    let fallback_provider = (native == 56).then_some("Ket.Application");
+    let req = serde_json::json!({"source":source,"target":target,"echo":echo,"inheritedWidths":widths,"format":output,"password":password,"manual":manual,"project":project,"provider":provider,"fallbackProvider":fallback_provider});
     let write = (|| -> Result<()> {
         let mut pipe = child.stdin.take().context("转换通道不可用")?;
         serde_json::to_writer(&mut pipe, &req)?;
@@ -443,4 +470,86 @@ pub(crate) fn restrict_scratch(path: &Path) -> Result<()> {
         return Err(error).context("无法保护明文暂存目录");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_minimal_wps_cfb(path: &Path, wb_xfs: u16, ext_xfs: u16, wb_sheets: u16, ext_sheets: u16) {
+        let mut cf = cfb::create(path).unwrap();
+        let push = |out: &mut Vec<u8>, tag: u16, body: &[u8]| {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            out.extend_from_slice(body);
+        };
+        let mut wb = Vec::new();
+        push(&mut wb, 0x0809, &[0; 16]);
+        for _ in 0..wb_xfs {
+            push(&mut wb, 0x00e0, &[0; 20]);
+        }
+        for i in 0..wb_sheets {
+            let mut bs = vec![0u8; 10];
+            bs[5] = 0; // ordinary worksheet
+            bs[6] = 2; // name len
+            bs[7] = 0; // compressed ASCII
+            bs[8] = b'S';
+            bs[9] = b'1' + (i as u8);
+            push(&mut wb, 0x0085, &bs);
+        }
+        push(&mut wb, 0x000a, &[]);
+        cf.create_stream("/Workbook").unwrap().write_all(&wb).unwrap();
+
+        let mut ext = Vec::new();
+        push(&mut ext, 0x0809, &[0; 16]);
+        let mut payload = vec![0u8; 6 + usize::from(ext_xfs) * 8];
+        payload[4..6].copy_from_slice(&ext_xfs.to_le_bytes());
+        for (idx, chunk) in payload.chunks(8224).enumerate() {
+            push(&mut ext, if idx == 0 { 0x0ffb } else { 0x003c }, chunk);
+        }
+        for i in 0..ext_sheets {
+            let mut body = [0u8; 12];
+            body[..2].copy_from_slice(&i.to_le_bytes());
+            push(&mut ext, 0x0ff7, &body);
+        }
+        push(&mut ext, 0x000a, &[]);
+        cf.create_stream("/ETExtData").unwrap().write_all(&ext).unwrap();
+    }
+
+    #[test]
+    fn inspect_accepts_matching_wps_597xf_and_continue_and_rejects_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok_597 = dir.path().join("ok_597.xls");
+        build_minimal_wps_cfb(&ok_597, 597, 597, 1, 1);
+        inspect(&ok_597).expect("597-XF (4782-byte 0x0FFB) matching Workbook must pass");
+
+        let ok_cont = dir.path().join("ok_2564.et");
+        build_minimal_wps_cfb(&ok_cont, 2564, 2564, 3, 3);
+        inspect(&ok_cont).expect("2564-XF multi-CONTINUE 0x0FFB matching Workbook must pass");
+
+        let bad_xf = dir.path().join("bad_xf.xls");
+        build_minimal_wps_cfb(&bad_xf, 64, 65, 1, 1);
+        assert!(inspect(&bad_xf).is_err(), "mismatched XF count must fail");
+
+        let bad_sheet = dir.path().join("bad_sheet.et");
+        build_minimal_wps_cfb(&bad_sheet, 64, 64, 1, 2);
+        assert!(inspect(&bad_sheet).is_err(), "mismatched sheet count must fail");
+    }
+
+    #[test]
+    fn inspect_accepts_ooxml_package_thumbnail_relationship() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thumb.xlsx");
+        crate::xlsx::save_atomic(&path, &Workbook::new_blank()).unwrap();
+        let rels = String::from_utf8(crate::xlsx::read_part(&path, "_rels/.rels").unwrap())
+            .unwrap()
+            .replace(
+                "</Relationships>",
+                r#"<Relationship Id="rIdThumb" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail" Target="docProps/thumbnail.jpeg"/></Relationships>"#,
+            );
+        crate::patch::append_entry(&path, "_rels/.rels", rels.as_bytes()).unwrap();
+        crate::patch::append_entry(&path, "docProps/thumbnail.jpeg", &[0xFF, 0xD8, 0xFF, 0xD9])
+            .unwrap();
+        inspect(&path).expect("standard package thumbnail relationship must pass");
+    }
 }

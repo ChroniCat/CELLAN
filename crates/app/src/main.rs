@@ -3795,13 +3795,24 @@ impl SheetApp {
         let mut open = self.show_load_diag;
         let mut close = false;
         let fatal = diag.problems.iter().filter(|p| p.fatal).count();
+        let compat_inplace = sheetcore::xlsx::can_save_compat_diagnostics(&self.wb, &diag);
         ui_kit::window(ctx, "工作簿加载诊断", 560.0)
             .open(&mut open)
             .resizable(true)
             .default_width(560.0)
             .show(ctx, |ui| {
                 // UI-29.3：统一状态条（错误红 / 警告琥珀），不再各写一个 colored_label
-                if fatal > 0 {
+                if fatal > 0 && compat_inplace {
+                    ui_kit::state_banner(
+                        ui,
+                        ui_kit::StateKind::Warn,
+                        "工作簿以原格式受限兼容模式打开",
+                        &format!(
+                            "{} 处诊断（其中 {fatal} 处原生写入受限）；已保留原文件并支持受限原位保存，复杂编辑或结构修改请用「另存为」导出 XLSX 副本",
+                            diag.problems.len()
+                        ),
+                    );
+                } else if fatal > 0 {
                     ui_kit::state_banner(
                         ui,
                         ui_kit::StateKind::Error,
@@ -4098,11 +4109,27 @@ impl SheetApp {
                         }
                     }
                     // 不完整时必须压过普通提示：用户第一眼就要知道这份文件没读全，并挂上持久警告横幅
-                    if let Some(summary) = self.load_diag.as_ref().filter(|d| d.has_fatal()).map(|d| d.summary()) {
+                    if let Some(diag) = self.load_diag.as_ref().filter(|d| d.has_fatal()) {
+                        let summary = diag.summary();
+                        let compat_inplace =
+                            sheetcore::xlsx::can_save_compat_diagnostics(&self.wb, diag);
+                        let (title, detail) = if compat_inplace {
+                            (
+                                "原格式受限兼容打开（复杂编辑需另存为）".into(),
+                                format!(
+                                    "{summary}。已保留原文件，仅支持受限原位保存，复杂编辑或结构修改请使用「另存为」。"
+                                ),
+                            )
+                        } else {
+                            (
+                                "打开不完整，已禁止覆盖保存".into(),
+                                format!("{summary}。请查看详情或使用「另存为」保存抢救副本。"),
+                            )
+                        };
                         self.set_notice(NoticeBanner {
                             level: NoticeLevel::Warn,
-                            title: "打开不完整，已禁止覆盖保存".into(),
-                            detail: format!("{summary}。请查看详情或使用「另存为」保存抢救副本。"),
+                            title,
+                            detail,
                             actions: vec![
                                 ("查看详情".into(), NoticeAction::OpenLoadDiag),
                                 ("另存为".into(), NoticeAction::SaveAs),

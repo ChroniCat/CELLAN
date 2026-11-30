@@ -31,32 +31,102 @@ fn biff12(tag: u16) -> bool {
     )
 }
 
-// WPS writes an extra BIFF-framed root stream alongside the Workbook stream.
-// Unrecognized records in that stream could bind to individual cells.
-pub(super) fn inspect_wps_extension(input: &mut impl Read) -> Result<()> {
+const MAX_BIFF8_RECORD: usize = 8224;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WpsExtension {
+    pub(super) xf_count: usize,
+    pub(super) sheet_count: usize,
+}
+
+// WPS writes an extra BIFF-framed root stream alongside the Workbook stream:
+// - 0x0809 (16 bytes): BOF
+// - 0x0FFB (+ optional 0x003C CONTINUE chunks when > 8224 bytes):
+//   u32 checksum + u16 xf_count + xf_count * 8-byte per-XF extended attributes
+// - 0x0FF7 (12 bytes each, 0..sheet_count): per-sheet paper size metadata
+// - 0x000A (0 bytes): EOF
+// None of these validated records carry cell coordinates; unrecognized records
+// or malformed lengths are still rejected.
+pub(super) fn inspect_wps_extension(input: &mut impl Read) -> Result<WpsExtension> {
     let mut input = io::BufReader::new(input);
     let mut header = [0u8; 4];
-    let mut stage = 0;
+    let mut stage = 0u8;
+    let mut xf_count = 0usize;
+    let mut ffb_expected = 0usize;
+    let mut ffb_seen = 0usize;
+    let mut sheet_count = 0usize;
+
     while input.read(&mut header[..1])? != 0 {
         input.read_exact(&mut header[1..])?;
         let tag = u16::from_le_bytes([header[0], header[1]]);
         let size = u16::from_le_bytes([header[2], header[3]]);
-        stage = match (stage, tag, size) {
-            (0, 0x0809, 16) => 1,
-            (1, 0x0ffb, 518 | 526) => 2,
-            (2, 0x0ff7, 12) => 2,
-            (2, 0x000a, 0) => 3,
-            _ => anyhow::bail!(
+        let size_usize = usize::from(size);
+        let bail_unrecognized = || {
+            anyhow::anyhow!(
                 "WPS 扩展流含未识别的记录 0x{tag:04X} 或长度 {size}，无法验证其中的位置引用"
-            ),
+            )
         };
-        ensure!(
-            io::copy(&mut input.by_ref().take(size.into()), &mut io::sink())? == u64::from(size),
-            "WPS 扩展流不完整"
-        );
+
+        match (stage, tag) {
+            (0, 0x0809) if size_usize == 16 => {
+                ensure!(
+                    io::copy(&mut input.by_ref().take(16), &mut io::sink())? == 16,
+                    "WPS 扩展流不完整"
+                );
+                stage = 1;
+            }
+            (1, 0x0ffb) if (6..=MAX_BIFF8_RECORD).contains(&size_usize) => {
+                let mut ffb_head = [0u8; 6];
+                input.read_exact(&mut ffb_head).map_err(|_| anyhow::anyhow!("WPS 扩展流不完整"))?;
+                xf_count = usize::from(u16::from_le_bytes([ffb_head[4], ffb_head[5]]));
+                ffb_expected = 6usize
+                    .checked_add(xf_count.checked_mul(8).ok_or_else(bail_unrecognized)?)
+                    .ok_or_else(bail_unrecognized)?;
+                if size_usize > ffb_expected {
+                    return Err(bail_unrecognized());
+                }
+                let rem = (size_usize - 6) as u64;
+                ensure!(
+                    io::copy(&mut input.by_ref().take(rem), &mut io::sink())? == rem,
+                    "WPS 扩展流不完整"
+                );
+                ffb_seen = size_usize;
+                stage = 2;
+            }
+            (2, 0x003c)
+                if size_usize > 0
+                    && size_usize <= MAX_BIFF8_RECORD
+                    && ffb_seen < ffb_expected
+                    && ffb_seen.checked_add(size_usize).is_some_and(|n| n <= ffb_expected) =>
+            {
+                let take = u64::from(size);
+                ensure!(
+                    io::copy(&mut input.by_ref().take(take), &mut io::sink())? == take,
+                    "WPS 扩展流不完整"
+                );
+                ffb_seen += size_usize;
+            }
+            (2 | 3, 0x0ff7) if size_usize == 12 && ffb_seen == ffb_expected => {
+                let mut body = [0u8; 12];
+                input.read_exact(&mut body).map_err(|_| anyhow::anyhow!("WPS 扩展流不完整"))?;
+                let idx = usize::from(u16::from_le_bytes([body[0], body[1]]));
+                if idx != sheet_count {
+                    return Err(bail_unrecognized());
+                }
+                sheet_count += 1;
+                stage = 3;
+            }
+            (2 | 3, 0x000a) if size_usize == 0 && ffb_seen == ffb_expected => {
+                stage = 4;
+            }
+            _ => return Err(bail_unrecognized()),
+        }
     }
-    ensure!(stage == 3, "WPS 扩展流不完整");
-    Ok(())
+    ensure!(stage == 4 && ffb_seen == ffb_expected, "WPS 扩展流不完整");
+    Ok(WpsExtension {
+        xf_count,
+        sheet_count,
+    })
 }
 
 pub(super) fn inspect_biff12(input: &mut impl Read, part: &str) -> Result<Vec<[u8; 16]>> {
@@ -111,4 +181,97 @@ pub(super) fn inspect_biff12(input: &mut impl Read, part: &str) -> Result<Vec<[u
     }
     ensure!(previous != 0x0c00, "不完整的对象标识记录");
     Ok(uids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_rec(out: &mut Vec<u8>, tag: u16, body: &[u8]) {
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        out.extend_from_slice(body);
+    }
+
+    fn build_wps_ext(xf_count: u16, sheet_count: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_rec(&mut out, 0x0809, &[0; 16]);
+        let mut payload = Vec::with_capacity(6 + usize::from(xf_count) * 8);
+        payload.extend_from_slice(&0x5CBD_22B7u32.to_le_bytes());
+        payload.extend_from_slice(&xf_count.to_le_bytes());
+        payload.resize(6 + usize::from(xf_count) * 8, 0x11);
+        for (idx, chunk) in payload.chunks(MAX_BIFF8_RECORD).enumerate() {
+            push_rec(&mut out, if idx == 0 { 0x0ffb } else { 0x003c }, chunk);
+        }
+        for i in 0..sheet_count {
+            let mut body = [0u8; 12];
+            body[..2].copy_from_slice(&i.to_le_bytes());
+            body[2..4].copy_from_slice(&9u16.to_le_bytes());
+            push_rec(&mut out, 0x0ff7, &body);
+        }
+        push_rec(&mut out, 0x000a, &[]);
+        out
+    }
+
+    #[test]
+    fn wps_extension_accepts_variable_xf_counts_and_continue_chunks() {
+        for (xfs, sheets) in [(64, 1), (65, 1), (597, 1), (1264, 2), (2564, 5)] {
+            let bytes = build_wps_ext(xfs, sheets);
+            let parsed = inspect_wps_extension(&mut bytes.as_slice())
+                .unwrap_or_else(|e| panic!("xfs={xfs} sheets={sheets}: {e:#}"));
+            assert_eq!(
+                parsed,
+                WpsExtension {
+                    xf_count: usize::from(xfs),
+                    sheet_count: usize::from(sheets),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn wps_extension_rejects_malformed_lengths_continue_and_unknown_records() {
+        // 1. Declared xf_count (597) does not match payload bytes (4780 != 4782)
+        let mut short_ffb = Vec::new();
+        push_rec(&mut short_ffb, 0x0809, &[0; 16]);
+        let mut body = vec![0u8; 4780];
+        body[4..6].copy_from_slice(&597u16.to_le_bytes());
+        push_rec(&mut short_ffb, 0x0ffb, &body);
+        push_rec(&mut short_ffb, 0x000a, &[]);
+        assert!(inspect_wps_extension(&mut short_ffb.as_slice()).is_err());
+
+        // 2. CONTINUE after 0x0FF7 is rejected
+        let mut bad_continue = build_wps_ext(64, 1);
+        let eof_pos = bad_continue.len() - 4;
+        bad_continue.splice(eof_pos..eof_pos, [0x3c, 0x00, 2, 0, 1, 2]);
+        assert!(inspect_wps_extension(&mut bad_continue.as_slice()).is_err());
+
+        // 3. Unknown WPS record (e.g. 0x0FF8) is still rejected
+        let mut unknown = build_wps_ext(64, 1);
+        let eof_pos = unknown.len() - 4;
+        unknown.splice(eof_pos..eof_pos, [0xf8, 0x0f, 4, 0, 1, 2, 3, 4]);
+        assert!(inspect_wps_extension(&mut unknown.as_slice()).is_err());
+
+        // 4. Non-sequential sheet index in 0x0FF7 is rejected
+        let mut bad_sheet_idx = build_wps_ext(64, 2);
+        let second_ff7_body = bad_sheet_idx.len() - 4 - 12;
+        bad_sheet_idx[second_ff7_body..second_ff7_body + 2].copy_from_slice(&5u16.to_le_bytes());
+        assert!(inspect_wps_extension(&mut bad_sheet_idx.as_slice()).is_err());
+
+        // 5. Trailing data after EOF is rejected
+        let mut trailing = build_wps_ext(64, 1);
+        push_rec(&mut trailing, 0x000a, &[]);
+        assert!(inspect_wps_extension(&mut trailing.as_slice()).is_err());
+
+        // 6. Zero-length CONTINUE is rejected
+        let mut empty_cont = Vec::new();
+        push_rec(&mut empty_cont, 0x0809, &[0; 16]);
+        let mut head = vec![0u8; MAX_BIFF8_RECORD];
+        head[4..6].copy_from_slice(&1264u16.to_le_bytes());
+        push_rec(&mut empty_cont, 0x0ffb, &head);
+        push_rec(&mut empty_cont, 0x003c, &[]);
+        push_rec(&mut empty_cont, 0x003c, &vec![0u8; 1894]);
+        push_rec(&mut empty_cont, 0x000a, &[]);
+        assert!(inspect_wps_extension(&mut empty_cont.as_slice()).is_err());
+    }
 }
