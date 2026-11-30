@@ -72,7 +72,17 @@ fn p0_8_dbnum_general_digit_mapping_and_wps_rmb_preset() {
     assert_text(&wb, r#"=TEXT(1234,"[DBNum2]G/通用格式")"#, "壹仟贰佰叁拾肆");
     assert_text(&wb, r#"=TEXT(-1234,"[DBNum2]G/通用格式")"#, "-壹仟贰佰叁拾肆");
     assert_text(&wb, r#"=TEXT(1234,"[DBNum2]")"#, "壹仟贰佰叁拾肆");
-    assert_text(&wb, r#"=TEXT(1234,"[DBNum3]General")"#, "１２３４");
+    // Excel 16 COM verified `[DBNum3]General` / bare `[DBNum3]` place-value fullwidth numerals.
+    assert_text(&wb, r#"=TEXT(0,"[DBNum3]General")"#, "０");
+    assert_text(&wb, r#"=TEXT(10,"[DBNum3]General")"#, "１十");
+    assert_text(&wb, r#"=TEXT(12,"[DBNum3]General")"#, "１十２");
+    assert_text(&wb, r#"=TEXT(1005,"[DBNum3]General")"#, "１千０５");
+    assert_text(&wb, r#"=TEXT(1234,"[DBNum3]General")"#, "１千２百３十４");
+    assert_text(&wb, r#"=TEXT(1234.56,"[DBNum3]General")"#, "１千２百３十４.５６");
+    assert_text(&wb, r#"=TEXT(-1234.56,"[DBNum3]General")"#, "-１千２百３十４.５６");
+    assert_text(&wb, r#"=TEXT(12345,"[DBNum3]General")"#, "１万２千３百４十５");
+    assert_text(&wb, r#"=TEXT(100000,"[DBNum3]General")"#, "１十万");
+    assert_text(&wb, r#"=TEXT(1234.56,"[DBNum3]")"#, "１千２百３十４.５６");
 
     // Explicit numeric patterns: Excel digit-by-digit mapping (NOT place-value / RMB).
     assert_text(&wb, r#"=TEXT(1234.50,"[DBNum2]0.00")"#, "壹贰叁肆.伍零");
@@ -80,6 +90,7 @@ fn p0_8_dbnum_general_digit_mapping_and_wps_rmb_preset() {
     assert_text(&wb, r#"=TEXT(1234.56,"[DBNum2]0元")"#, "壹贰叁伍元");
     assert_text(&wb, r#"=TEXT(1234,"[DBNum2]000000")"#, "零零壹贰叁肆");
     assert_text(&wb, r#"=TEXT(1234.50,"[DBNum1]0.00")"#, "一二三四.五〇");
+    assert_text(&wb, r#"=TEXT(1234.56,"[DBNum3]0.00")"#, "１２３４.５６");
     assert_text(&wb, r#"=TEXT(1234,"[DBNum3]000000")"#, "００１２３４");
 
     // Date [DBNum1] still maps dates properly.

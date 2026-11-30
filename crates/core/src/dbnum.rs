@@ -2,6 +2,7 @@
 
 const DIGITS_LOWER: [&str; 10] = ["〇", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
 const DIGITS_UPPER: [&str; 10] = ["零", "壹", "贰", "叁", "肆", "伍", "陆", "柒", "捌", "玖"];
+const DIGITS_FULLWIDTH: [&str; 10] = ["０", "１", "２", "３", "４", "５", "６", "７", "８", "９"];
 const UNITS_LOWER: [&str; 4] = ["", "十", "百", "千"];
 const UNITS_UPPER: [&str; 4] = ["", "拾", "佰", "仟"];
 const BIG_UNITS: [&str; 5] = ["", "万", "亿", "兆", "京"];
@@ -34,18 +35,24 @@ pub fn detect_dbnum(raw: &str) -> Option<DbNumKind> {
 /// 用 `[DBNum1]` / `[DBNum2]` / `[DBNum3]` General 规则格式化数值。
 ///
 /// - RMB 预设模式（如 `[DBNum2][$¥-804]#,##0.00`）精确到分输出 `元/角/分/整`；
-/// - Excel 常规 `[DBNum1]` / `[DBNum2]`（`General` / `G/通用格式` / 裸 `[DBNumN]`）对整数部分按位权输出中文数字，
-///   负号与小数点采用 ASCII `'-'` / `'.'`，小数逐位映射中文数字；
-/// - `[DBNum3]` 将数字转为全角数字。
+/// - Excel 常规 `[DBNum1]` / `[DBNum2]` / `[DBNum3]`（`General` / `G/通用格式` / 裸 `[DBNumN]`）
+///   对整数部分按位权输出中文单位 + 对应数字（`[DBNum3]` 为全角数字配小写单位，如 `１千２百３十４.５６`），
+///   负号与小数点采用 ASCII `'-'` / `'.'`，小数逐位映射对应数字。
 pub fn format_dbnum(val: f64, kind: DbNumKind, _raw: &str) -> Option<String> {
     if !val.is_finite() {
         return None;
     }
     match kind {
-        DbNumKind::Lower => Some(format_dbnum_general(val, false)),
-        DbNumKind::Upper { rmb: false } => Some(format_dbnum_general(val, true)),
+        DbNumKind::Lower => Some(format_dbnum_general_with(val, &DIGITS_LOWER, &UNITS_LOWER)),
+        DbNumKind::Upper { rmb: false } => {
+            Some(format_dbnum_general_with(val, &DIGITS_UPPER, &UNITS_UPPER))
+        }
         DbNumKind::Upper { rmb: true } => Some(format_rmb_upper(val)),
-        DbNumKind::FullWidth => Some(to_fullwidth(&crate::model::format_number(val))),
+        DbNumKind::FullWidth => Some(format_dbnum_general_with(
+            val,
+            &DIGITS_FULLWIDTH,
+            &UNITS_LOWER,
+        )),
     }
 }
 
@@ -74,7 +81,18 @@ fn map_ascii_digits(text: &str, digits: &[&str; 10]) -> String {
 /// Excel `[DBNum1]` / `[DBNum2]` 常规（General / G/通用格式）格式化：
 /// 整数部分输出中文位权数字，负数前加 ASCII `'-'`，小数用 ASCII `'.'` + 逐位中文数字。
 pub fn format_dbnum_general(val: f64, upper: bool) -> String {
-    let digits = if upper { &DIGITS_UPPER } else { &DIGITS_LOWER };
+    if upper {
+        format_dbnum_general_with(val, &DIGITS_UPPER, &UNITS_UPPER)
+    } else {
+        format_dbnum_general_with(val, &DIGITS_LOWER, &UNITS_LOWER)
+    }
+}
+
+fn format_dbnum_general_with(
+    val: f64,
+    digits: &[&str; 10],
+    units: &[&str; 4],
+) -> String {
     let negative = val < 0.0;
     let abs = val.abs();
     let formatted = crate::model::format_number(abs);
@@ -98,7 +116,7 @@ pub fn format_dbnum_general(val: f64, upper: bool) -> String {
         out.push('-');
     }
     if let Ok(ip) = int_str.parse::<u64>() {
-        out.push_str(&uint_to_chinese(ip, upper));
+        out.push_str(&uint_to_place_value(ip, digits, units));
     } else {
         out.push_str(&map_ascii_digits(int_str, digits));
     }
@@ -130,9 +148,13 @@ fn to_fullwidth(text: &str) -> String {
 }
 
 /// 将非负整数转换为中文数字（`0`..=`9_999_999_999_999_999`）。
-fn uint_to_chinese(mut n: u64, upper: bool) -> String {
+fn uint_to_chinese(n: u64, upper: bool) -> String {
     let digits = if upper { &DIGITS_UPPER } else { &DIGITS_LOWER };
     let units = if upper { &UNITS_UPPER } else { &UNITS_LOWER };
+    uint_to_place_value(n, digits, units)
+}
+
+fn uint_to_place_value(mut n: u64, digits: &[&str; 10], units: &[&str; 4]) -> String {
     let zero_word = digits[0];
 
     if n == 0 {
