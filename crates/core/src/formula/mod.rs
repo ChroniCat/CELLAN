@@ -3137,6 +3137,17 @@ impl<'a> Calc<'a> {
         })
     }
 
+    pub fn eval_node_at(&mut self, node: &Node, si: usize, at: (u32, u32)) -> FValue {
+        let prev_cur = self.cur;
+        let prev_sheet = self.cur_sheet;
+        self.cur = at;
+        self.cur_sheet = si;
+        let out = self.eval_node(node, si);
+        self.cur = prev_cur;
+        self.cur_sheet = prev_sheet;
+        out
+    }
+
     pub fn eval_node(&mut self, node: &Node, si: usize) -> FValue {
         if self.requested.is_some() { return FValue::Error(ErrKind::Ref); }
         match node {
@@ -5028,7 +5039,32 @@ impl<'a> Calc<'a> {
         if raw_rows == 0 || raw_cols == 0 {
             return FValue::Error(ErrKind::Ref);
         }
+        if raw_rows > 1 && raw_cols > 1 {
+            return FValue::Error(ErrKind::Value);
+        }
         let vertical = !(raw_rows == 1 && raw_cols > 1);
+        let ret_resolved = self.resolve_range_node(&nodes[2], si);
+        if let Some(ref ret_r) = ret_resolved {
+            let rr1 = ret_r.r1();
+            let rc1 = ret_r.c1();
+            let rr2 = ret_r.r2();
+            let rc2 = ret_r.c2();
+            if rr1 < 0 || rc1 < 0 || rr2 < rr1 || rc2 < rc1 {
+                return FValue::Error(ErrKind::Ref);
+            }
+            let ret_rows = (rr2 - rr1 + 1) as usize;
+            let ret_cols = (rc2 - rc1 + 1) as usize;
+            let dims_ok = if raw_rows == 1 && raw_cols == 1 {
+                ret_rows == 1 || ret_cols == 1
+            } else if vertical {
+                ret_rows == raw_rows
+            } else {
+                ret_cols == raw_cols
+            };
+            if !dims_ok {
+                return FValue::Error(ErrKind::Value);
+            }
+        }
         let mut eff_lr2 = lr2;
         if ext_target.is_none() {
             if (lr1 == 0 && eff_lr2 == 1_048_575)
@@ -5100,7 +5136,7 @@ impl<'a> Calc<'a> {
             };
         };
 
-        if let Some(ret_r) = self.resolve_range_node(&nodes[2], si) {
+        if let Some(ret_r) = ret_resolved {
             let rr1 = ret_r.r1();
             let rc1 = ret_r.c1();
             let rr2 = ret_r.r2();
@@ -5109,7 +5145,12 @@ impl<'a> Calc<'a> {
                 return FValue::Error(ErrKind::Ref);
             }
             let ret_ext = ret_r.is_ext();
-            if vertical {
+            let vertical_ret = if raw_rows == 1 && raw_cols == 1 {
+                rr1 == rr2
+            } else {
+                vertical
+            };
+            if vertical_ret {
                 let tr = rr1 + i as i64;
                 if tr > rr2 {
                     return FValue::Error(ErrKind::Ref);
@@ -9220,6 +9261,7 @@ fn recalc_dirty_impl(
             }
         }
         functions::set_now_snapshot(prev_now);
+        wb.mark_recalc_synced();
         return Some(last_count);
     }
 

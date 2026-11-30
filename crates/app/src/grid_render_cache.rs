@@ -389,6 +389,8 @@ pub(crate) struct CellCacheEpoch {
     pub layout_zoom_bits: u32,
     pub paint_scale_bits: u32,
     pub show_formulas: bool,
+    pub protected: bool,
+    pub date_system: sheetcore::model::DateSystem,
     pub text_spill: bool,
     pub fonts_gen: u64,
     pub font_atlas: FontAtlasId,
@@ -411,6 +413,8 @@ impl CellCacheEpoch {
             && self.layout_zoom_bits == other.layout_zoom_bits
             && self.paint_scale_bits == other.paint_scale_bits
             && self.show_formulas == other.show_formulas
+            && self.protected == other.protected
+            && self.date_system == other.date_system
             && self.text_spill == other.text_spill
             && self.fonts_gen == other.fonts_gen
             && self.font_atlas == other.font_atlas
@@ -2385,6 +2389,8 @@ mod tests {
             font_atlas: FontAtlasId::default(),
             tables_fp: 0,
             sparklines_len: 0,
+            protected: false,
+            date_system: sheetcore::model::DateSystem::D1900,
         };
         cache.ensure_epoch(&epoch1);
         let mk = |rev: u64, dep: bool| PreparedCell {

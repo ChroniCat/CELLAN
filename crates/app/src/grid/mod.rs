@@ -718,7 +718,7 @@ impl SheetApp {
                                     c,
                                     |f, r0, c0| {
                                         formulas.shifted(f, r0, c0).ok().map(|node| {
-                                            match calc.eval_node(&node, si) {
+                                            match calc.eval_node_at(&node, si, (r, c)) {
                                                 sheetcore::formula::FValue::Number(n) => sheetcore::Value::Number(n),
                                                 sheetcore::formula::FValue::Text(t) => sheetcore::Value::Text(t.into()),
                                                 sheetcore::formula::FValue::Bool(b) => sheetcore::Value::Bool(b),
@@ -794,7 +794,7 @@ impl SheetApp {
                             c,
                             |f, r0, c0| {
                                 formulas.shifted(f, r0, c0).ok().map(|node| {
-                                    match calc.eval_node(&node, si) {
+                                    match calc.eval_node_at(&node, si, (r, c)) {
                                         sheetcore::formula::FValue::Number(n) => sheetcore::Value::Number(n),
                                         sheetcore::formula::FValue::Text(t) => sheetcore::Value::Text(t.into()),
                                         sheetcore::formula::FValue::Bool(b) => sheetcore::Value::Bool(b),
@@ -829,8 +829,8 @@ impl SheetApp {
         for (mr1, mc1, mr2, mc2) in vis_merges.iter() {
             let x = view.x.position(*mc1);
             let y = view.y.position(*mr1);
-            let w = view.x.position(*mc2 + 1) - x;
-            let h = view.y.position(*mr2 + 1) - y;
+            let w = view.x.end_position(*mc2) - x;
+            let h = view.y.end_position(*mr2) - y;
             if w < 1.0 || h < 1.0 {
                 continue;
             }
@@ -911,8 +911,8 @@ impl SheetApp {
                     }
                     let x0 = view.x.position(c1);
                     let y0 = view.y.position(r1);
-                    let w = view.x.position(c2 + 1) - x0;
-                    let h = view.y.position(r2 + 1) - y0;
+                    let w = view.x.end_position(c2) - x0;
+                    let h = view.y.end_position(r2) - y0;
                     if w > 0.0 && h > 0.0 {
                         pt.rect_filled(
                             Rect::from_min_size(egui::pos2(x0, y0), Vec2::new(w, h)),
@@ -981,6 +981,8 @@ impl SheetApp {
                 layout_zoom_bits: self.zoom.to_bits(),
                 paint_scale_bits: self.paint_scale.to_bits(),
                 show_formulas: self.show_formulas,
+                protected: sh.protection.is_some(),
+                date_system: self.wb.date_system,
                 text_spill: self.text_spill,
                 fonts_gen,
                 font_atlas: grid_render_cache::FontAtlasId::current(ctx),
@@ -1270,23 +1272,24 @@ impl SheetApp {
 
         let chart_ui_consumed = self.draw_canvas_objects(ctx, &surface, visible, &tb_rects, dumping, &mut dump);
 
-        if (self.show_pages && !page_mode) || self.view_mode == 2 {
+        let dragging_page_break = if (self.show_pages && !page_mode) || self.view_mode == 2 {
             let sh = self.wb.sheet(self.sheet_idx);
             let (r1, c1, _, _) = sh.page.print_area.or_else(|| sh.used_bounds()).unwrap_or_default();
             let sh_id_for_break = sh.identity;
             let breaks = self.normal_page_breaks.get(sh);
             let clip = Rect::from_min_max(egui::pos2(body_x, body_y), resp.rect.max);
+            let mut dragging_page_break = false;
             for horizontal in [false, true] {
                 let positions = if horizontal { &breaks.1 } else { &breaks.0 };
                 for (i, distance) in positions.iter().enumerate() {
                     let (index, edge) = if horizontal {
-                        let index = rows.index_at(rows.pos(r1) + distance * self.zoom);
+                        let index = rows.index_at(rows.pos(r1) + distance * self.zoom + 0.25);
                         let edge = pg.as_ref().map_or_else(|| view.y.body(index), |g| {
                             body_y + PAGE_PAD + (i + 1) as f32 * (g.paper_h + PAGE_GAP) - PAGE_GAP - off_y
                         });
                         (index, edge)
                     } else {
-                        let index = cols.index_at(cols.pos(c1) + distance * self.zoom);
+                        let index = cols.index_at(cols.pos(c1) + distance * self.zoom + 0.25);
                         let edge = pg.as_ref().map_or_else(|| view.x.body(index), |g| {
                             body_x + PAGE_PAD + (i + 1) as f32 * (g.paper_w + PAGE_GAP) - PAGE_GAP - off_x
                         });
@@ -1306,6 +1309,10 @@ impl SheetApp {
                     if drag.hovered() || drag.dragged() {
                         ctx.set_cursor_icon(if horizontal { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal });
                     }
+                    if drag.dragged() || drag.drag_started() || drag.drag_stopped() || (drag.hovered() && ctx.input(|i| i.pointer.primary_pressed())) {
+                        dragging_page_break = true;
+                        self.grid_press = None;
+                    }
                     if let Some(p) = drag.interact_pointer_pos() {
                         if drag.dragged() {
                             let delta = if horizontal { Vec2::new(0., p.y - edge) } else { Vec2::new(p.x - edge, 0.) };
@@ -1318,8 +1325,14 @@ impl SheetApp {
                     }
                 }
             }
+            if dragging_page_break {
+                self.grid_press = None;
+            }
             if dumping { dump.push(format!("page-breaks x={} y={}", breaks.0.len(), breaks.1.len())); }
-        }
+            dragging_page_break
+        } else {
+            false
+        };
 
         self.draw_audit_and_selection_overlays(ui, ctx, &surface);
 
@@ -1329,8 +1342,8 @@ impl SheetApp {
                 for (cr1, cc1, cr2, cc2) in self.clip_outline.visible(clip.rect, &body_rows, &body_cols, &frozen_rows, &frozen_cols) {
                     let cx0 = view.x.position(cc1);
                     let cy0 = view.y.position(cr1);
-                    let cx1 = view.x.position(cc2 + 1);
-                    let cy1 = view.y.position(cr2 + 1);
+                    let cx1 = view.x.end_position(cc2);
+                    let cy1 = view.y.end_position(cr2);
                     let grid_vis = Rect::from_min_max(
                         egui::pos2(origin.x + head_w, origin.y + hh),
                         resp.rect.max,
@@ -1433,8 +1446,8 @@ impl SheetApp {
         }
         let sx = view.x.position(ec1);
         let sy = view.y.position(er1);
-        let sw = view.x.position(ec2 + 1) - sx;
-        let sh = view.y.position(er2 + 1) - sy;
+        let sw = view.x.end_position(ec2) - sx;
+        let sh = view.y.end_position(er2) - sy;
         let grid_editing =
             !readonly && self.editing.as_ref().is_some_and(|ed| ed.spot == EditSpot::Grid);
         let sel_clip_x = if ec1 < fx { origin.x + head_w } else { body_x };
@@ -1507,46 +1520,13 @@ impl SheetApp {
             }
         }
 
-        // 输入提示：选中带提示的验证格时，弹一个黄框
-        if let Some(dv) = sheetcore::dv::find(&self.wb.sheet(self.sheet_idx).dv, self.sel.0, self.sel.1) {
-            if !dv.prompt_msg.is_empty() || !dv.prompt_title.is_empty() {
-                let text = if dv.prompt_title.is_empty() {
-                    dv.prompt_msg.clone()
-                } else if dv.prompt_msg.is_empty() {
-                    dv.prompt_title.clone()
-                } else {
-                    format!("{}\n{}", dv.prompt_title, dv.prompt_msg)
-                };
-                let w = 190.0f32.min(text.chars().count() as f32 * 12.0 + 16.0).max(80.0);
-                let top = sy + sh + 4.0;
-                let box_rect = Rect::from_min_size(egui::pos2(sx, top), Vec2::new(w, 34.0));
-                painter.rect_filled(box_rect, 3.0, Color32::from_rgb(255, 249, 196));
-                painter.rect_stroke(
-                    box_rect,
-                    3.0,
-                    Stroke::new(1.0, Color32::from_rgb(214, 190, 90)),
-                    egui::StrokeKind::Inside,
-                );
-                painter.text(
-                    box_rect.min + Vec2::new(6.0, 5.0),
-                    Align2::LEFT_TOP,
-                    text,
-                    FontId::proportional(11.0),
-                    Color32::from_rgb(80, 70, 20),
-                );
-                if dumping {
-                    dump.push(format!("dv-prompt at ({},{})", self.sel.0, self.sel.1));
-                }
-            }
-        }
-
         // 填充柄：选区右下角的小方块，拖到底就填充（编辑单元格时按 Excel/WPS 惯例隐藏）。
         // 拖拽一旦开始，跟踪指针与边缘自动滚动脱离原始填充柄的可见判定，避免滚出视口后填充卡死。
         let grid_content_rect = Rect::from_min_max(
             egui::pos2(origin.x + head_w, origin.y + hh),
             egui::pos2(origin.x + avail.x, origin.y + avail.y),
         );
-        if self.editing.is_none() {
+        if !readonly && self.editing.is_none() {
             let hx = sx + sw;
             let hy = sy + sh;
             if hx > origin.x + head_w && hy > origin.y + hh {
@@ -1556,7 +1536,7 @@ impl SheetApp {
                 let grab = Rect::from_min_size(egui::pos2(hx - 7.0, hy - 7.0), Vec2::splat(14.0));
                 let resp_h = ui.interact(
                     grab,
-                    egui::Id::new(("fill_handle", self.sheet_idx)),
+                    ui.make_persistent_id(("fill_handle", self.sheet_idx)),
                     egui::Sense::click_and_drag(),
                 );
                 if !readonly && resp_h.double_clicked() {
@@ -1596,19 +1576,19 @@ impl SheetApp {
                         let vertical = (p.y - hy).abs() >= (p.x - hx).abs();
                         self.fill_drag = Some((if vertical { 0 } else { 1 }, rr, cc));
                         let preview = if vertical && rr > sr2 {
-                            Some((Rect::from_min_max(egui::pos2(sx, sy), egui::pos2(sx + sw, view.y.position(rr + 1))), false))
+                            Some((Rect::from_min_max(egui::pos2(sx, sy), egui::pos2(sx + sw, view.y.end_position(rr))), false))
                         } else if vertical && rr < sr1 {
                             Some((Rect::from_min_max(egui::pos2(sx, view.y.position(rr)), egui::pos2(sx + sw, sy + sh)), false))
                         } else if vertical && rr >= sr1 && rr < sr2 {
                             // 拖回选区内部：高亮待清除尾部行
-                            Some((Rect::from_min_max(egui::pos2(sx, view.y.position(rr + 1)), egui::pos2(sx + sw, sy + sh)), true))
+                            Some((Rect::from_min_max(egui::pos2(sx, view.y.end_position(rr)), egui::pos2(sx + sw, sy + sh)), true))
                         } else if !vertical && cc > sc2 {
-                            Some((Rect::from_min_max(egui::pos2(sx, sy), egui::pos2(view.x.position(cc + 1), sy + sh)), false))
+                            Some((Rect::from_min_max(egui::pos2(sx, sy), egui::pos2(view.x.end_position(cc), sy + sh)), false))
                         } else if !vertical && cc < sc1 {
                             Some((Rect::from_min_max(egui::pos2(view.x.position(cc), sy), egui::pos2(sx + sw, sy + sh)), false))
                         } else if !vertical && cc >= sc1 && cc < sc2 {
                             // 拖回选区内部：高亮待清除尾部列
-                            Some((Rect::from_min_max(egui::pos2(view.x.position(cc + 1), sy), egui::pos2(sx + sw, sy + sh)), true))
+                            Some((Rect::from_min_max(egui::pos2(view.x.end_position(cc), sy), egui::pos2(sx + sw, sy + sh)), true))
                         } else {
                             None
                         };
@@ -1738,9 +1718,9 @@ impl SheetApp {
                     let col = view.x.index_at(p.x).min(16_383);
                     let distances = [
                         p.x - view.x.position(col),
-                        view.x.position(col + 1) - p.x,
+                        view.x.end_position(col) - p.x,
                         p.y - view.y.position(row),
-                        view.y.position(row + 1) - p.y,
+                        view.y.end_position(row) - p.y,
                     ];
                     let side = distances
                         .iter()
@@ -1760,8 +1740,8 @@ impl SheetApp {
                 let rect = Rect::from_min_max(
                     egui::pos2(view.x.position(start.col.min(end.col)), view.y.position(start.row.min(end.row))),
                     egui::pos2(
-                        view.x.position(start.col.max(end.col) + 1),
-                        view.y.position(start.row.max(end.row) + 1),
+                        view.x.end_position(start.col.max(end.col)),
+                        view.y.end_position(start.row.max(end.row)),
                     ),
                 );
                 let preview = Stroke::new(1.5, Color32::from_rgb(32, 120, 83));
@@ -1834,8 +1814,8 @@ impl SheetApp {
                 for &((rr1, rc1, rr2, rc2), ci, bs, be) in local_refs.iter() {
                     let x0 = view.x.position(rc1);
                     let y0 = view.y.position(rr1);
-                    let x1 = view.x.position(rc2 + 1);
-                    let y1 = view.y.position(rr2 + 1);
+                    let x1 = view.x.end_position(rc2);
+                    let y1 = view.y.end_position(rr2);
                     let raw = Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
                     if !raw.intersects(ref_clip) {
                         continue;
@@ -1897,7 +1877,7 @@ impl SheetApp {
                     if let Some((pr1, pc1, pr2, pc2)) = self.pick_rect {
                         let r = Rect::from_min_max(
                             egui::pos2(view.x.position(pc1), view.y.position(pr1)),
-                            egui::pos2(view.x.position(pc2 + 1), view.y.position(pr2 + 1)),
+                            egui::pos2(view.x.end_position(pc2), view.y.end_position(pr2)),
                         );
                         if r.intersects(ref_clip) {
                             ref_painter.rect_stroke(
@@ -1912,7 +1892,7 @@ impl SheetApp {
             }
         }
 
-        let grid_input_enabled = !readonly && !resizing_reference;
+        let grid_input_enabled = !readonly && !resizing_reference && !dragging_page_break;
         let Some(header_ref_done) = self.handle_reference_and_selection_drag(ui, ctx, &surface, grid_input_enabled, grid_content_rect) else { return; };
         if self.handle_grid_headers(ui, ctx, &surface, grid_input_enabled, header_ref_done,
             secondary_in_head, (&base_cols, &base_rows)) { return; }
@@ -1933,7 +1913,7 @@ impl SheetApp {
                 let in_col_head = p.y < origin.y + hh && p.x >= origin.x + head_w;
                 let in_row_head = p.x < origin.x + head_w && p.y >= origin.y + hh;
                 if in_col_head {
-                    let c = cols.index_at((off_x + p.x - (origin.x + head_w) - 1.0).max(0.0));
+                    let c = view.x.index_at(p.x);
                     self.sel = (0, c);
                     self.sel_end = (1_048_575, c);
                     self.ctx_menu = Some(CtxMenuState {
@@ -1947,7 +1927,7 @@ impl SheetApp {
                     });
                     ui.ctx().request_repaint();
                 } else if in_row_head {
-                    let r = rows.index_at((off_y + p.y - (origin.y + hh) - 1.0).max(0.0));
+                    let r = view.y.index_at(p.y);
                     self.sel = (r, 0);
                     self.sel_end = (r, 16_383);
                     self.ctx_menu = Some(CtxMenuState {
@@ -1975,7 +1955,7 @@ impl SheetApp {
             if let Some(tip) = tip {
                 let (r, c) = self.sel;
                 let x = view.x.position(c) + 2.0;
-                let y = view.y.position(r + 1) + 3.0;
+                let y = view.y.end_position(r) + 3.0;
                 let w = 230.0;
                 let color = Color32::from_rgb(60, 60, 40);
                 let galley =

@@ -132,12 +132,15 @@ impl SheetApp {
                 self.commit_edit(None);
             }
         } else if choice == DvAlertChoice::Secondary {
+            self.cse_pending = false;
             if !a.fill_selection {
                 self.sel = (a.r, a.c);
             }
             self.editing = Some(a.draft.unwrap_or_else(|| EditState::new(a.buf)));
             self.status = a.msg;
         } else {
+            self.cse_pending = false;
+            self.release_lock();
             self.status = format!("已取消输入：{}", a.msg);
         }
     }
@@ -262,7 +265,7 @@ impl SheetApp {
             match sheetcore::formula::parse(expr) {
                 Ok(node) => {
                     let mut calc = sheetcore::formula::Calc::new(wb);
-                    match calc.eval_node(&node, sheet_idx) {
+                    match calc.eval_node_at(&node, sheet_idx, (r, c)) {
                         sheetcore::formula::FValue::Empty => Value::Empty,
                         sheetcore::formula::FValue::Number(n) => Value::Number(n),
                         sheetcore::formula::FValue::Text(t) => Value::Text(t),
@@ -301,7 +304,7 @@ impl SheetApp {
                     cc.saturating_sub(ac),
                 );
                 match sheetcore::formula::parse(&shifted) {
-                    Ok(node) => calc.eval_node(&node, sheet_idx),
+                    Ok(node) => calc.eval_node_at(&node, sheet_idx, (rr, cc)),
                     Err(e) => {
                         config_err = Some(format!("公式阈值无法解析：{f}（{e}）"));
                         sheetcore::formula::FValue::Error(sheetcore::formula::ErrKind::Value)
@@ -370,6 +373,7 @@ impl SheetApp {
         self.pick_span = None;
         // 用户在警告框里点了“是”：这一笔跳过验证（一次性）
         let force = std::mem::replace(&mut self.dv_force_once, false);
+        let cse_requested = std::mem::replace(&mut self.cse_pending, false);
         if let Some(ed) = self.editing.take() {
             let (r, c) = self.sel;
             // 数据验证：停止样式留在编辑框（Excel 的「重试」）；警告/信息样式先弹框，
@@ -398,8 +402,7 @@ impl SheetApp {
             } else {
                 sheetcore::input_parse::normalize_formula_input(&ed.buf)
             };
-            let is_cse = !is_text_fmt && self.cse_pending && normalized_formula.is_some();
-            self.cse_pending = false;
+            let is_cse = !is_text_fmt && cse_requested && normalized_formula.is_some();
             let (cse_r1, cse_c1, cse_r2, cse_c2) = self.sel_rect();
             let extra_sheets: Vec<usize> = if !is_cse
                 && self.selected_sheets.len() > 1
@@ -537,21 +540,27 @@ impl SheetApp {
                 }
             }
 
-            self.wb.sheet_mut(self.sheet_idx).set(r, c, cell);
-            if let Some(g) = &growth { g.apply(self.wb.sheet_mut(self.sheet_idx)); }
-            if let Some((new_sid, _)) = &style_update {
-                self.wb.sheet_mut(self.sheet_idx).set_style(r, c, *new_sid);
-            }
             if is_cse {
                 let sheet = self.wb.sheet_mut(self.sheet_idx);
+                for rr in cse_r1..=cse_r2 {
+                    for cc in cse_c1..=cse_c2 {
+                        if (rr, cc) != (cse_r1, cse_c1) {
+                            sheet.remove(rr, cc);
+                        }
+                    }
+                }
+                sheet.set(cse_r1, cse_c1, cell);
                 sheet.arrays.retain(|(a, _)| *a != sheetcore::model::CellRef::new(cse_r1, cse_c1));
                 sheet.arrays.push((
                     sheetcore::model::CellRef::new(cse_r1, cse_c1),
                     (cse_r1, cse_c1, cse_r2, cse_c2),
                 ));
-                if (cse_r1, cse_c1) != (r, c) {
-                    sheet.set(cse_r1, cse_c1, cell_clone.clone());
-                }
+            } else {
+                self.wb.sheet_mut(self.sheet_idx).set(r, c, cell);
+            }
+            if let Some(g) = &growth { g.apply(self.wb.sheet_mut(self.sheet_idx)); }
+            if let Some((new_sid, _)) = &style_update {
+                self.wb.sheet_mut(self.sheet_idx).set_style(r, c, *new_sid);
             }
             for &si in &extra_sheets {
                 let sh = self.wb.sheet_mut(si);
@@ -757,7 +766,7 @@ impl SheetApp {
                         .sheet(bsi)
                         .get(br, bc)
                         .map(|c| c.into_owned())
-                        .unwrap_or_else(|| cell_clone.clone());
+                        .unwrap_or_default();
                     let op = peer.local_set(bsi, br, bc, &live_cell);
                     net.broadcast_op(op);
                 }

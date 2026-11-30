@@ -962,7 +962,6 @@ fn paint_cartesian(
     let mut pos_acc = vec![0.0f64; n];
     let mut neg_acc = vec![0.0f64; n];
     let mut line_acc = vec![0.0f64; n];
-    let zero_y1 = plot.max.y - plot.height() * sc1.zero_norm();
     let max_buckets = (plot.width().ceil() as usize).clamp(64, 2048);
 
     // 先画柱形与面积，再画折线（避免柱形遮挡折线）
@@ -1160,17 +1159,24 @@ fn paint_cartesian(
                                 + bw * b_pos as f32;
                             let vy = y_of(v);
                             let r = Rect::from_min_max(
-                                Pos2::new(bx, zero_y1.min(vy)),
-                                Pos2::new(bx + bw, zero_y1.max(vy).max(zero_y1.min(vy) + 1.0)),
+                                Pos2::new(bx, zero_y.min(vy)),
+                                Pos2::new(bx + bw, zero_y.max(vy).max(zero_y.min(vy) + 1.0)),
                             );
                             (r, if v >= 0.0 { r.min.y - 2.0 } else { r.max.y + 10.0 })
                         };
                         cv.rect_filled(bar_r, cr, col);
                         if chart.show_labels && bar_r.width() >= 14.0 && n <= 36 {
+                            let fmt = if !chart.label_opts.num_fmt.is_empty() {
+                                chart.label_opts.num_fmt.as_str()
+                            } else if s.secondary {
+                                chart.y2_axis.num_fmt.as_str()
+                            } else {
+                                y1_cfg.num_fmt.as_str()
+                            };
                             let txt = if skind.is_percent_stacked() || chart.label_opts.show_pct {
                                 format_percent(raw / totals[i])
                             } else {
-                                format_chart_number(raw, &y1_cfg.num_fmt, sys)
+                                format_chart_number(raw, fmt, sys)
                             };
                             let fg = if skind.is_stacked() {
                                 Color32::WHITE

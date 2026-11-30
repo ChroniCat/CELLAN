@@ -107,6 +107,14 @@ impl SheetApp {
                 }
                 net::NetEvent::RoomTxCommitted { site, id, phase, patch, snapshot, seq, first_ts } => {
                     if snapshot {
+                        if self.net.as_ref().is_some_and(|n| n.site == site)
+                            && let sheetcore::tx::RoomTxPatch::ConditionalPaste(p) = &*patch
+                            && !p.cells.is_empty()
+                        {
+                            self.shift_intro
+                                .committed_shift_ts_ranges
+                                .push((first_ts, first_ts + p.cells.len() as u64 - 1));
+                        }
                         self.shift_intro.room_tx_receipt = Some((id, phase, patch));
                     } else {
                         let pre_clock = self.peer.as_ref().map(|p| p.clock).unwrap_or(0);

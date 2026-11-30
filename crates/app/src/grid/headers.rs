@@ -372,7 +372,7 @@ impl SheetApp {
             }
             if x + w > origin.x + head_w + frozen_w {
                 if c >= sc1 && c <= sc2 {
-                    painter.rect_filled(
+                    colhead.rect_filled(
                         Rect::from_min_size(egui::pos2(x, origin.y), Vec2::new(w, hh)),
                         0.0,
                         head_sel,
@@ -392,7 +392,7 @@ impl SheetApp {
                     );
                     col_outline_button(
                         ui,
-                        &painter,
+                        &colhead,
                         col_groups.as_slice(),
                         c,
                         x,
@@ -466,7 +466,7 @@ impl SheetApp {
             let bs = 12.0;
             let mut hit: Option<(bool, u8)> = None;
             let mut draw_btn = |rect: Rect, n: u8, key: (&'static str, bool, u8)| {
-                let id = egui::Id::new(("ol_lvl", key.1, key.2));
+                let id = ui.make_persistent_id(("ol_lvl", key.1, key.2));
                 let resp = ui.interact(rect, id, Sense::click());
                 let bg = if resp.hovered() {
                     grid_pal.hover
@@ -567,7 +567,7 @@ impl SheetApp {
             }
             if y + h > origin.y + hh + frozen_h {
                 if r >= sr1 && r <= sr2 {
-                    painter.rect_filled(
+                    gutter.rect_filled(
                         Rect::from_min_size(egui::pos2(origin.x, y), Vec2::new(head_w, h)),
                         0.0,
                         head_sel,
@@ -608,10 +608,10 @@ impl SheetApp {
                         );
                         let br = ui.interact(
                             brect,
-                            egui::Id::new(("outline_btn", *gs, *ge)),
+                            ui.make_persistent_id(("outline_btn", *gs, *ge)),
                             Sense::click(),
                         );
-                        painter.rect_filled(
+                        gutter.rect_filled(
                             brect,
                             1.0,
                             if br.hovered() {
@@ -620,19 +620,19 @@ impl SheetApp {
                                 head_bg
                             },
                         );
-                        painter.rect_stroke(
+                        gutter.rect_stroke(
                             brect,
                             1.0,
                             Stroke::new(lines.pixel, header_line),
                             egui::StrokeKind::Inside,
                         );
                         let c = brect.center();
-                        painter.line_segment(
+                        gutter.line_segment(
                             [egui::pos2(c.x - 2.5, c.y), egui::pos2(c.x + 2.5, c.y)],
                             Stroke::new(1.2, head_fg),
                         );
                         if hidden {
-                            painter.line_segment(
+                            gutter.line_segment(
                                 [egui::pos2(c.x, c.y - 2.5), egui::pos2(c.x, c.y + 2.5)],
                                 Stroke::new(1.2, head_fg),
                             );

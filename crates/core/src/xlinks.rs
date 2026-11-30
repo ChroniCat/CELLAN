@@ -2167,6 +2167,86 @@ pub fn break_link(wb: &mut Workbook, link_idx: usize) -> usize {
             }
         }
     }
+    let shift_aux_formula = |orig: &str| -> Option<String> {
+        if !orig.contains('[') {
+            return None;
+        }
+        let bytes = orig.as_bytes();
+        let mut out = String::with_capacity(orig.len());
+        let mut changed = false;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                let s0 = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        if bytes.get(i + 1) == Some(&b'"') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push_str(&orig[s0..i]);
+                continue;
+            }
+            if bytes[i] == b'[' {
+                if let Some(close) = bytes[i + 1..].iter().position(|&c| c == b']') {
+                    let inner = &orig[i + 1..i + 1 + close];
+                    let starts_in_sq = i > 0 && bytes[i - 1] == b'\'';
+                    let looks_like_book = inner.bytes().all(|c| c.is_ascii_digit())
+                        || has_bang_after_bytes(orig, i + close + 2, starts_in_sq);
+                    if looks_like_book {
+                        if let Ok(n) = inner.trim().parse::<usize>() {
+                            if n > broken_num {
+                                out.push('[');
+                                out.push_str(&(n - 1).to_string());
+                                out.push(']');
+                                changed = true;
+                                i += close + 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            let ch = orig[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        changed.then_some(out)
+    };
+    for dn in &mut wb.names {
+        if let Some(next) = shift_aux_formula(&dn.2) {
+            dn.2 = next;
+            wb.names_dirty = true;
+        }
+    }
+    for sheet in &mut wb.sheets {
+        for block in &mut sheet.cf.blocks {
+            for rule in &mut block.rules {
+                if let crate::cf::CfKind::Expr { formula: expr, .. } = &mut rule.kind {
+                    if let Some(next) = shift_aux_formula(expr) {
+                        *expr = next;
+                        sheet.cf_dirty = true;
+                    }
+                }
+            }
+        }
+        for dv in &mut sheet.dv {
+            if let Some(next) = shift_aux_formula(&dv.f1) {
+                dv.f1 = next;
+                sheet.dv_dirty = true;
+            }
+            if let Some(next) = shift_aux_formula(&dv.f2) {
+                dv.f2 = next;
+                sheet.dv_dirty = true;
+            }
+        }
+    }
     wb.links.remove(link_idx);
     wb.links_removed = true;
     wb.dirty = true;

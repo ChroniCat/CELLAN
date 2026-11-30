@@ -797,7 +797,7 @@ fn rewrite_table_column_refs(
                 || !text[..i]
                     .chars()
                     .next_back()
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.'))
         {
             // 表名匹配不区分大小写，但输出保留用户原文的写法。
             out.push_str(&text[i..i + table.len()]);
@@ -989,7 +989,7 @@ fn convert_target_table_refs(
             || !(body[..i]
                 .chars()
                 .next_back()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.'));
+                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.'));
         if prev_ok {
             if let Some(tlen) = name_len_at(&body[i..], table_name) {
                 let after = i + tlen;
@@ -1015,7 +1015,7 @@ fn convert_target_table_refs(
                         || !(body[..i]
                             .chars()
                             .next_back()
-                            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == ']')));
+                            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == ']')));
                 if bare_ok {
                     let token = &body[i..i + end];
                     if let Some(exp) =

@@ -136,6 +136,51 @@ impl Calc<'_> {
 
 type Key = Vec<String>;
 
+/// Strict total weak order for GROUPBY/PIVOTBY sorting (Excel sort order:
+/// Number < Text (case-insensitive) < Bool < Error < Empty), avoiding both
+/// Error->Equal transitivity loss and Empty/Number/Text cycles in `FValue::compare`.
+fn sort_cmp_fvalue(a: &FValue, b: &FValue) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    fn rank(v: &FValue) -> u8 {
+        match v {
+            FValue::Number(_) => 0,
+            FValue::Text(_) => 1,
+            FValue::Bool(_) => 2,
+            FValue::Error(_) => 3,
+            FValue::Empty => 4,
+            FValue::Array(_) | FValue::Lambda(_) => 5,
+        }
+    }
+    let ra = rank(a);
+    let rb = rank(b);
+    if ra != rb {
+        return ra.cmp(&rb);
+    }
+    match (a, b) {
+        (FValue::Number(x), FValue::Number(y)) => {
+            let x = if *x == 0.0 { 0.0 } else { *x };
+            let y = if *y == 0.0 { 0.0 } else { *y };
+            x.total_cmp(&y)
+        }
+        (FValue::Text(x), FValue::Text(y)) => {
+            let mut xi = x.chars().flat_map(char::to_lowercase);
+            let mut yi = y.chars().flat_map(char::to_lowercase);
+            loop {
+                match (xi.next(), yi.next()) {
+                    (Some(cx), Some(cy)) if cx != cy => return cx.cmp(&cy),
+                    (Some(_), Some(_)) => continue,
+                    (None, Some(_)) => return Ordering::Less,
+                    (Some(_), None) => return Ordering::Greater,
+                    (None, None) => return Ordering::Equal,
+                }
+            }
+        }
+        (FValue::Bool(x), FValue::Bool(y)) => x.cmp(y),
+        (FValue::Error(x), FValue::Error(y)) => x.text().cmp(y.text()),
+        _ => Ordering::Equal,
+    }
+}
+
 struct Axis {
     levels: usize,
     labels: std::collections::HashMap<Key, Vec<FValue>>,
@@ -181,9 +226,7 @@ impl Axis {
             .cloned()
             .collect();
         let cmp = |a: &Key, b: &Key, index: usize| {
-            self.labels[a][index]
-                .compare(&self.labels[b][index])
-                .unwrap_or(std::cmp::Ordering::Equal)
+            sort_cmp_fvalue(&self.labels[a][index], &self.labels[b][index])
         };
         let fields: Vec<_> = if table || self.levels <= 1 {
             sort.to_vec()
@@ -212,11 +255,12 @@ impl Axis {
                     cmp(a, b, idx)
                 } else {
                     let idx = idx - self.levels;
-                    metric
-                        .get(&(a.clone(), idx))
-                        .zip(metric.get(&(b.clone(), idx)))
-                        .and_then(|(a, b)| a.compare(b).ok())
-                        .unwrap_or(std::cmp::Ordering::Equal)
+                    match (metric.get(&(a.clone(), idx)), metric.get(&(b.clone(), idx))) {
+                        (Some(va), Some(vb)) => sort_cmp_fvalue(va, vb),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => std::cmp::Ordering::Equal,
+                    }
                 };
                 if !order.is_eq() {
                     return if field < 0 { order.reverse() } else { order };

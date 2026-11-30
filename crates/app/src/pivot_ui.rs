@@ -3765,9 +3765,52 @@ impl SheetApp {
                 egui::ScrollArea::vertical()
                     .max_height(220.0)
                     .show(ui, |ui| {
+                        let src_sh = self
+                            .wb
+                            .sheets
+                            .iter()
+                            .find(|s| s.name == model.source_sheet);
+                        let is_pure_date_col = |col: u32| -> bool {
+                            let Some(sh) = src_sh else { return false };
+                            let (r1, _, r2, _) = model.spec.source;
+                            let mut any = false;
+                            for r in (r1 + 1)..=r2 {
+                                let Some(cell) = sh.get(r, col) else { continue };
+                                if matches!(cell.value, sheetcore::model::Value::Empty) {
+                                    continue;
+                                }
+                                any = true;
+                                match &cell.value {
+                                    sheetcore::model::Value::Number(n) => {
+                                        let fmt = &self.wb.styles.get(sh.style_of(r, col)).format;
+                                        if !sheetcore::style::is_date_format(fmt)
+                                            || sheetcore::formula::functions::serial_to_date_in(
+                                                self.wb.date_system,
+                                                *n,
+                                            )
+                                            .is_none()
+                                        {
+                                            return false;
+                                        }
+                                    }
+                                    sheetcore::model::Value::Text(t) => {
+                                        if sheetcore::clipboard_xmlss::iso_to_serial(
+                                            self.wb.date_system,
+                                            t,
+                                        )
+                                        .is_none()
+                                        {
+                                            return false;
+                                        }
+                                    }
+                                    _ => return false,
+                                }
+                            }
+                            any
+                        };
                         for prof in profiles
                             .iter()
-                            .filter(|p| !self.pivot_ui.timeline_picker || p.kind == FieldKind::Date)
+                            .filter(|p| !self.pivot_ui.timeline_picker || (p.kind == FieldKind::Date && is_pure_date_col(p.col)))
                         {
                             let mut on = self.pivot_ui.slicer_picker_checked.contains(&prof.col);
                             if ui

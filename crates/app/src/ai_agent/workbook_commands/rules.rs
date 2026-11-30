@@ -357,7 +357,9 @@ impl RulePlan {
                     return Ok(());
                 }
                 let hidden = app.wb.sheet(si).hidden_rows.clone();
-                app.wb.sheet_mut(si).filter = next;
+                let sh = app.wb.sheet_mut(si);
+                sh.filter = next;
+                sh.filter_dirty = true;
                 app.recalc_filter_hidden_on(si);
                 app.record_filter_undo("AI 筛选", old, hidden);
             }

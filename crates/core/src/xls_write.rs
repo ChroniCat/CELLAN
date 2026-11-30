@@ -985,6 +985,9 @@ pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
     let mut has_tbs = false;
     let mut has_notes = false;
     let mut has_spills = false;
+    let mut has_arrays = false;
+    let mut has_scenarios = false;
+    let mut has_rich = false;
     let mut over_bounds = false;
     for sh in &wb.sheets {
         if sh
@@ -1002,9 +1005,18 @@ pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
         has_tbs |= !sh.textboxes.is_empty();
         has_notes |= !sh.notes.is_empty() || !sh.threads.is_empty();
         has_spills |= !sh.spilled.is_empty();
+        has_arrays |= !sh.arrays.is_empty();
+        has_scenarios |= !sh.scenarios.is_empty();
+        has_rich |= !sh.rich.is_empty();
     }
     if over_bounds {
         warns.push("存在超出 .xls 上限（65536 行 / 256 列）的数据，将无法保存为 .xls".into());
+    }
+    if !wb.pivots.is_empty() || !wb.external_pivots.is_empty() {
+        warns.push("数据透视表在旧版 .xls 写入器中不会被保留，仅保留当前网格值".into());
+    }
+    if !wb.cell_images.is_empty() {
+        warns.push("嵌入式单元格图片（DISPIMG）在旧版 .xls 中不会被保留".into());
     }
     if wb.sheets.iter().any(|s|s.filter.is_some()) {
         warns.push("筛选条件不会写入旧版 .xls，隐藏的行仍保留".into());
@@ -1024,8 +1036,14 @@ pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
     if has_sparks {
         warns.push("迷你图（Sparklines）在旧版 .xls 中不支持，将被丢弃".into());
     }
-    if has_spills {
-        warns.push("动态数组溢出公式在 .xls 中仅保留当前计算结果".into());
+    if has_spills || has_arrays {
+        warns.push("动态数组溢出、旧式数组与模拟运算表在 .xls 中仅保留当前计算结果".into());
+    }
+    if has_scenarios {
+        warns.push("方案管理器（Scenarios）在旧版 .xls 写入器中不会被保留".into());
+    }
+    if has_rich {
+        warns.push("单元格内分段富文本格式在旧版 .xls 中将降级为普通文本".into());
     }
     if has_charts || has_pics || has_tbs {
         warns.push("图表、图片与形状/文本框在旧版 .xls 写入器中不会被保留".into());
@@ -1644,6 +1662,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn lossy_features_detects_pivots_cell_images_arrays_scenarios_and_rich() {
+        let mut wb = Workbook::new_blank();
+        assert!(lossy_features(&wb).is_empty());
+
+        wb.sheets[0].arrays.push((crate::model::CellRef::new(0, 0), (0, 0, 1, 1)));
+        assert!(lossy_features(&wb).iter().any(|w| w.contains("数组")));
+
+        wb.sheets[0].arrays.clear();
+        wb.sheets[0].scenarios.push(crate::scenarios::Scenario::new("乐观"));
+        assert!(lossy_features(&wb).iter().any(|w| w.contains("方案")));
+
+        wb.sheets[0].scenarios.clear();
+        let mut run = crate::richtext::RichRun::plain("富文本");
+        run.bold = true;
+        wb.sheets[0].rich.insert((0, 0), vec![run]);
+        assert!(lossy_features(&wb).iter().any(|w| w.contains("富文本")));
+
+        wb.sheets[0].rich.clear();
+        wb.cell_images.insert(
+            "img1".into(),
+            crate::cell_images::CellImage {
+                data: std::sync::Arc::new(vec![0u8; 4]),
+                ext: "png".into(),
+                alt: String::new(),
+                width: 1,
+                height: 1,
+            },
+        );
+        assert!(lossy_features(&wb).iter().any(|w| w.contains("嵌入式单元格图片")));
+
+        wb.cell_images.clear();
+        wb.pivots.push(crate::pivot_engine::PivotTableModel::new(
+            "P1".into(),
+            "Sheet1".into(),
+            None,
+            0,
+            (0, 0),
+            crate::pivot_multi::PivotSpec2 {
+                source: (0, 0, 1, 1),
+                rows: vec![],
+                cols: vec![],
+                values: vec![],
+                filters: vec![],
+                layout: Default::default(),
+            },
+        ));
+        assert!(lossy_features(&wb).iter().any(|w| w.contains("数据透视表")));
     }
 
 }

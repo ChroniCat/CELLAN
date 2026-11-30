@@ -1734,6 +1734,22 @@ impl HostWatermark {
                 }
             }
         }
+        if !self.merges.is_empty() {
+            let merges = Arc::make_mut(&mut self.merges);
+            let mut next = Vec::with_capacity(merges.len());
+            for (seq, msh, r1, c1, r2, c2, on) in merges.drain(..) {
+                if msh == sheet {
+                    if let Some((nr1, nc1, nr2, nc2)) =
+                        shift_structural_merge_rect((r1, c1, r2, c2), op)
+                    {
+                        next.push((seq, msh, nr1, nc1, nr2, nc2, on));
+                    }
+                } else {
+                    next.push((seq, msh, r1, c1, r2, c2, on));
+                }
+            }
+            *merges = next;
+        }
         let seq = self.bump();
         self.log_floor_seq = seq;
         self.op_log.clear();
@@ -2896,7 +2912,37 @@ fn update_host_palette_styles(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn shift_structural_merge_rect(
+    rect: (u32, u32, u32, u32),
+    op: &sheetcore::structural::Structural,
+) -> Option<(u32, u32, u32, u32)> {
+    op.shift_merge_rect(rect)
+}
+
+fn shift_delta_merges(
+    delta_merges: &Mutex<Vec<(usize, u32, u32, u32, u32, bool)>>,
+    sheet: usize,
+    op: &sheetcore::structural::Structural,
+) {
+    let mut dm = delta_merges.lock().unwrap_or_else(|e| e.into_inner());
+    if dm.is_empty() {
+        return;
+    }
+    let mut next = Vec::with_capacity(dm.len());
+    for (msh, r1, c1, r2, c2, on) in dm.drain(..) {
+        if msh == sheet {
+            if let Some((nr1, nc1, nr2, nc2)) =
+                shift_structural_merge_rect((r1, c1, r2, c2), op)
+            {
+                next.push((msh, nr1, nc1, nr2, nc2, on));
+            }
+        } else {
+            next.push((msh, r1, c1, r2, c2, on));
+        }
+    }
+    *dm = next;
+}
+
 fn shift_state(
     baseline: &SharedBaseline,
     formula_keys: &Mutex<BTreeSet<(usize, u32, u32)>>,
@@ -5401,6 +5447,9 @@ impl Net {
                 op,
             );
         }
+        if let Some(dm) = &self.delta_merges {
+            shift_delta_merges(dm, sheet, op);
+        }
         if let Some(ht) = &self.host_threads {
             shift_host_threads(ht, sheet, op);
         }
@@ -7423,6 +7472,7 @@ fn host_initialized(
                                         break;
                                     }
                                     shift_state(&host_baseline, &formula_keys, &state, &delta_ops, &host_base_hash, &styles, &delta_styles, &locks, &cursors, &sheet_names.lock().unwrap_or_else(|e| e.into_inner()), sheet, &op);
+                                    shift_delta_merges(&delta_merges, sheet, &op);
                                     shift_host_threads(&host_threads, sheet, &op);
                                     let struct_rev = {
                                         let mut h = structs.lock().unwrap_or_else(|e| e.into_inner());

@@ -787,8 +787,10 @@ mod win_gdi {
                     esc,
                     if t.bold { FW_BOLD } else { FW_NORMAL },
                     u32::from(t.italic),
-                    u32::from(t.underline && !t.double_underline),
-                    u32::from(t.strikethrough),
+                    // Underline, double underline, and strikethrough are already emitted as clipped
+                    // vector primitives in `out.lines` by `sheetcore::print::emit_text_with_decorations`.
+                    0,
+                    0,
                     DEFAULT_CHARSET,
                     OUT_TT_PRECIS,
                     CLIP_DEFAULT_PRECIS,
@@ -811,21 +813,6 @@ mod win_gdi {
                     wide.len() as u32,
                     null(),
                 );
-                if t.double_underline && t.rotation.abs() < 0.5 {
-                    let est_w = sheetcore::display::text_width(&t.text, t.size);
-                    let lw = (t.size * 0.055 * sy).round().max(1.0) as i32;
-                    let pen = make_pen(lw, device_rgb(t.color), &[], sx);
-                    let old_p = SelectObject(hdc, pen);
-                    let y1 = to_y(t.baseline - t.size * 0.12);
-                    let y2 = to_y(t.baseline - t.size * 0.24);
-                    let x2 = to_x(t.x + est_w);
-                    MoveToEx(hdc, gx, y1, null_mut());
-                    LineTo(hdc, x2, y1);
-                    MoveToEx(hdc, gx, y2, null_mut());
-                    LineTo(hdc, x2, y2);
-                    SelectObject(hdc, old_p);
-                    DeleteObject(pen);
-                }
                 SelectObject(hdc, old_font);
                 DeleteObject(font);
                 if saved > 0 {
@@ -833,9 +820,9 @@ mod win_gdi {
                 }
             }
 
-            // 9. 原生矢量水印（预混合半透明浅色，兼容所有激光与虚拟打印机）
+            // 9. 原生矢量水印（`emit_watermarks` 已把 `(wm.x, wm.y)` 换算为旋转后左基线原点，用 TA_LEFT 对齐 PDF）
             if !out.watermarks.is_empty() {
-                SetTextAlign(hdc, TA_CENTER | TA_BASELINE);
+                SetTextAlign(hdc, TA_LEFT | TA_BASELINE);
                 for wm in &out.watermarks {
                     let h_px = -((wm.size * sy).round() as i32).max(2);
                     let esc = (wm.angle_deg * 10.0).round() as i32;

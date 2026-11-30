@@ -15666,3 +15666,158 @@ fn switching_sheet_or_document_cancels_pending_layout_drags_before_release() {
         }
     }
 }
+
+#[test]
+fn v192_guard_ime_keys_clears_stuck_composing_on_plain_text() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    app.begin_edit_at(Some("a".into()), EditSpot::Grid);
+    app.editing.as_mut().unwrap().ime_composing = true;
+
+    ctx.input_mut(|i| {
+        i.events.clear();
+        i.events.push(egui::Event::Text("b".into()));
+    });
+    let guarded = app.editing.as_mut().unwrap().guard_ime_keys(&ctx);
+    assert!(!guarded, "plain Event::Text without Preedit should clear stuck ime_composing");
+    assert!(!app.editing.as_ref().unwrap().ime_composing);
+}
+
+#[test]
+fn v192_cse_reverse_selection_writes_only_top_left_without_self_spill() {
+    let mut app = app();
+    // Reverse selection: active cell (2, 1) to (0, 0)
+    app.sel = (2, 1);
+    app.sel_end = (0, 0);
+    app.begin_edit_at(Some("=SEQUENCE(3,2)".into()), EditSpot::Grid);
+    app.cse_pending = true;
+    assert!(app.commit_edit(None));
+    assert!(!app.cse_pending);
+
+    let sh = app.wb.sheet(0);
+    assert_eq!(sh.formula_of(0, 0), Some("=SEQUENCE(3,2)"));
+    assert_eq!(sh.formula_of(2, 1), None, "non-anchor cell must not get duplicate formula");
+    assert_eq!(sh.value(0, 0), Value::Number(1.0));
+    assert_eq!(sh.value(2, 1), Value::Number(6.0));
+}
+
+#[test]
+fn v192_cse_pending_clears_when_dv_alert_rejects_edit() {
+    let mut app = app();
+    app.wb.sheet_mut(0).dv.push(sheetcore::dv::DataValidation {
+        kind: sheetcore::dv::DvKind::Whole,
+        op: sheetcore::dv::DvOp::Between,
+        f1: "1".into(),
+        f2: "10".into(),
+        error_style: sheetcore::dv::DvStyle::Stop,
+        ranges: vec![(0, 0, 0, 0)],
+        ..Default::default()
+    });
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.begin_edit_at(Some("99".into()), EditSpot::Grid);
+    app.cse_pending = true;
+    assert!(!app.commit_edit(None));
+    assert!(!app.cse_pending, "rejected DV edit must not leave cse_pending armed");
+}
+
+#[test]
+fn v192_disable_filter_marks_filter_dirty_even_with_zero_hidden_rows() {
+    let mut app = app();
+    let sh = app.wb.sheet_mut(0);
+    sh.set(0, 0, text("名称"));
+    sh.set(1, 0, text("甲"));
+    sh.set(2, 0, text("乙"));
+    sh.filter = Some(sheetcore::sort_filter::Filter {
+        range: (0, 0, 2, 0),
+        ..Default::default()
+    });
+    sh.filter_dirty = false;
+
+    app.disable_filter();
+    assert!(app.wb.sheet(0).filter.is_none());
+    assert!(app.wb.sheet(0).filter_dirty, "removing 0-hidden-row filter must mark filter_dirty");
+}
+
+#[test]
+fn v192_office_paste_clears_stale_values_under_pasted_merge() {
+    let _env = crate::test_env::TestEnv::new("v192-office-paste-merge-clear");
+    let mut app = app();
+    app.wb.sheet_mut(0).set(0, 1, number(500.0));
+    app.wb.sheet_mut(0).set(0, 2, formula("=SUM(A1:B1)"));
+    sheetcore::formula::recalc_all(&mut app.wb);
+    app.deps = sheetcore::formula::deps::Deps::build(&app.wb).into();
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+
+    let block = office_clipboard::parse_html("<table><tr><td colspan='2'>73</td></tr></table>");
+    assert!(app.paste_office_block(&block));
+    assert_eq!(app.wb.sheet(0).merges, [(0, 0, 0, 1)]);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(73.0));
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty, "covered merge cell must be cleared");
+    assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(73.0), "SUM must not include hidden stale value");
+
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(500.0), "undo must restore cleared cell");
+    assert!(app.wb.sheet(0).merges.is_empty());
+}
+
+#[test]
+fn v192_toggle_totals_row_respects_protection_and_undoes_in_one_step() {
+    let mut app = app();
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, text("项"));
+        sh.set(0, 1, text("值"));
+        sh.set(1, 0, text("A"));
+        sh.set(1, 1, number(10.0));
+        sh.set(2, 0, text("B"));
+        sh.set(2, 1, number(20.0));
+    }
+    app.sel = (0, 0);
+    app.sel_end = (2, 1);
+    app.make_table();
+    let name = app.wb.sheet(0).tables[0].name.clone();
+
+    // Protect sheet: toggle_totals_row must be blocked!
+    app.wb.sheet_mut(0).protection = Some(sheetcore::protection::SheetProtection {
+        sheet: true,
+        ..Default::default()
+    });
+    app.toggle_totals_row(&name);
+    assert!(!app.wb.sheet(0).tables[0].totals_row, "protected sheet must block totals row toggle");
+    assert_eq!(app.wb.sheet(0).value(3, 0), Value::Empty);
+
+    // Unprotect and toggle totals row ON, then undo in ONE step
+    app.wb.sheet_mut(0).protection = None;
+    app.toggle_totals_row(&name);
+    assert!(app.wb.sheet(0).tables[0].totals_row);
+    assert_eq!(app.wb.sheet(0).value(3, 1), Value::Number(30.0));
+
+    app.do_undo(false);
+    assert!(!app.wb.sheet(0).tables[0].totals_row, "single undo must revert totals_row metadata");
+    assert_eq!(app.wb.sheet(0).value(3, 0), Value::Empty, "single undo must clear totals row cells");
+    assert_eq!(app.wb.sheet(0).value(3, 1), Value::Empty);
+}
+
+#[test]
+fn v192_data_table_run_respects_sheet_protection() {
+    let mut app = app();
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, number(2.0)); // col input cell A1
+        sh.set(2, 1, number(10.0)); // input values B3:B4
+        sh.set(3, 1, number(20.0));
+        sh.set(1, 2, formula("=A1*3")); // formula above result col C2
+        sh.protection = Some(sheetcore::protection::SheetProtection {
+            sheet: true,
+            ..Default::default()
+        });
+    }
+    app.sel = (2, 1);
+    app.sel_end = (3, 2);
+    let res = app.data_table_run(None, Some((0, 0)));
+    assert!(res.is_err(), "protected sheet must block data_table_run");
+    assert!(app.wb.sheet(0).arrays.is_empty());
+    assert_eq!(app.wb.sheet(0).formula_of(2, 2), None);
+}

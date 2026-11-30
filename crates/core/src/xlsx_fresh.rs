@@ -138,6 +138,9 @@ fn encode_rich_inline(runs: &[crate::richtext::RichRun], prefix: &str) -> String
         let _ = write!(out, "<{prefix}r>");
         let has_pr = run.bold
             || run.italic
+            || run.underline
+            || run.strikethrough
+            || matches!(run.vert_align, 1 | 2)
             || run.color.is_some()
             || run.size.is_some_and(|v| v.is_finite() && v > 0.0)
             || run.font.as_ref().is_some_and(|f| !f.is_empty());
@@ -148,6 +151,21 @@ fn encode_rich_inline(runs: &[crate::richtext::RichRun], prefix: &str) -> String
             }
             if run.italic {
                 let _ = write!(out, "<{prefix}i/>");
+            }
+            if run.strikethrough {
+                let _ = write!(out, "<{prefix}strike/>");
+            }
+            if run.underline {
+                let _ = write!(out, "<{prefix}u/>");
+            }
+            match run.vert_align {
+                1 => {
+                    let _ = write!(out, "<{prefix}vertAlign val=\"superscript\"/>");
+                }
+                2 => {
+                    let _ = write!(out, "<{prefix}vertAlign val=\"subscript\"/>");
+                }
+                _ => {}
             }
             if let Some([r, g, b]) = run.color {
                 let _ = write!(out, "<{prefix}color rgb=\"FF{r:02X}{g:02X}{b:02X}\"/>");
@@ -2356,6 +2374,15 @@ fn format_font_xml(
         } else {
             let _ = write!(out, "<{prefix}u/>");
         }
+    }
+    match st.vert_align {
+        1 => {
+            let _ = write!(out, "<{prefix}vertAlign val=\"superscript\"/>");
+        }
+        2 => {
+            let _ = write!(out, "<{prefix}vertAlign val=\"subscript\"/>");
+        }
+        _ => {}
     }
     let sz = if st.size >= 1.0 && st.size.is_finite() {
         st.size

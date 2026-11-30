@@ -109,6 +109,31 @@ impl Structural {
             Structural::DeleteCols { at, n } => format!("删除 {n} 列（第 {} 列起）", crate::model::col_label(*at)),
         }
     }
+
+    /// Shift a single merge rectangle `(r1, c1, r2, c2)` identically to `Sheet::apply_structural`.
+    /// Returns `None` if the merge collapses to a single cell or is completely deleted.
+    pub fn shift_merge_rect(&self, (r1, c1, r2, c2): (u32, u32, u32, u32)) -> Option<(u32, u32, u32, u32)> {
+        let shift = self.reference_shift();
+        let mapped = MappedShift { shift: &shift, insertions: &[] };
+        match self {
+            Structural::InsertRows { .. } => {
+                let (nr1, nr2) = mapped.map_range_bounded(r1, r2)?;
+                Some((nr1, c1, nr2, c2))
+            }
+            Structural::DeleteRows { .. } => {
+                let (a, b) = mapped.map_range_bounded(r1, r2)?;
+                (b > a || c2 > c1).then_some((a, c1, b, c2))
+            }
+            Structural::InsertCols { .. } => {
+                let (nc1, nc2) = mapped.map_range_bounded(c1, c2)?;
+                Some((r1, nc1, r2, nc2))
+            }
+            Structural::DeleteCols { .. } => {
+                let (a, b) = mapped.map_range_bounded(c1, c2)?;
+                (r2 > r1 || b > a).then_some((r1, a, r2, b))
+            }
+        }
+    }
 }
 
 fn shift_axis(v: u32, at: u32, n: u32, del: bool, limit: u32) -> Option<u32> {

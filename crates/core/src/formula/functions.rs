@@ -2201,6 +2201,9 @@ pub(super) fn call_by_id_in(
         }),
         FuncId::Subtotal => r(|| {
             let f = int_arg(args, 0)?;
+            if !((1..=11).contains(&f) || (101..=111).contains(&f)) {
+                return Err(ErrKind::Value);
+            }
             let base = f % 100;
             let sub = &args[1.min(args.len())..];
             Ok(match base {
@@ -3076,12 +3079,30 @@ pub(super) fn call_by_id_in(
             let ret = args.get(2).ok_or(ErrKind::Value)?;
             let vals = lookup.slice();
             let (l_rows, l_cols) = range_dims(lookup);
+            if l_rows > 1 && l_cols > 1 {
+                return Err(ErrKind::Value);
+            }
             let (rows, cols) = range_dims(ret);
             let vertical = !(l_rows == 1 && l_cols > 1);
+            let dims_ok = if l_rows == 1 && l_cols == 1 {
+                rows == 1 || cols == 1
+            } else if vertical {
+                rows == l_rows
+            } else {
+                cols == l_cols
+            };
+            if !dims_ok {
+                return Err(ErrKind::Value);
+            }
             let match_mode = opt_num(args, 4, 0.0)?.trunc() as i64;
             let search_mode = opt_num(args, 5, 1.0)?.trunc() as i64;
             if let Some(i) = xlookup_search(vals, vals.len(), 1, None, &needle, match_mode, search_mode)? {
-                return Ok(if vertical {
+                let vertical_ret = if l_rows == 1 && l_cols == 1 {
+                    rows == 1
+                } else {
+                    vertical
+                };
+                return Ok(if vertical_ret {
                     if cols <= 1 {
                         range_get(ret, i, 0)
                     } else {
@@ -3095,10 +3116,18 @@ pub(super) fn call_by_id_in(
                     FValue::Array(std::sync::Arc::new(super::value::Array::new(rows, 1, col_data)))
                 });
             }
-            if args.len() > 3 {
-                let fallback = arg(args, 3);
-                if !matches!(fallback, FValue::Empty) {
-                    return Ok(fallback);
+            if let Some(nf) = args.get(3) {
+                match nf {
+                    Arg::Val(FValue::Empty) => {}
+                    Arg::Val(v) => return Ok(v.clone()),
+                    Arg::Range { values, rows, cols } => {
+                        if *rows <= 1 && *cols <= 1 {
+                            return Ok(values.first().cloned().unwrap_or(FValue::Empty));
+                        }
+                        return Ok(FValue::Array(std::sync::Arc::new(
+                            super::value::Array::from_shared(*rows, *cols, values.clone()),
+                        )));
+                    }
                 }
             }
             Err(ErrKind::Na)

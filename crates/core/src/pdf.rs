@@ -731,8 +731,11 @@ impl Page {
             rgb[2] as f32 / 255.0,
         );
         let gs = self.alpha_state(alpha);
+        let isolated = gs.is_some() || synthetic_bold;
         if let Some(k) = gs {
             let _ = write!(self.ops, "q /GSa{k} gs ");
+        } else if synthetic_bold {
+            self.ops.push_str("q ");
         }
         let _ = write!(self.ops, "BT {r0:.3} {g0:.3} {b0:.3} rg ");
         if synthetic_bold {
@@ -746,7 +749,7 @@ impl Page {
             self.ops,
             "/{face} {size:.2} Tf {a:.4} {b:.4} {c:.4} {d:.4} {x:.2} {baseline:.2} Tm <{hex}> Tj ET"
         );
-        if gs.is_some() {
+        if isolated {
             self.ops.push_str(" Q\n");
         } else {
             self.ops.push('\n');
@@ -1452,5 +1455,29 @@ impl Doc {
         );
         std::fs::write(path, out)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_bold_isolates_text_rendering_mode_in_graphics_state() {
+        let mut page = Page::new(595.0, 842.0);
+        page.text_styled_on("F1", 10.0, 700.0, 12.0, "0041", [0, 0, 0], true, false, 0.0, 1.0);
+        page.text_styled_on("F1", 10.0, 680.0, 12.0, "0042", [0, 0, 0], false, false, 0.0, 1.0);
+        let lines: Vec<&str> = page.ops.lines().collect();
+        assert_eq!(lines.len(), 2, "unexpected ops: {:?}", page.ops);
+        assert!(
+            lines[0].starts_with("q ") && lines[0].contains("2 Tr ") && lines[0].ends_with(" Q"),
+            "synthetic bold line must isolate 2 Tr inside q ... Q: {}",
+            lines[0]
+        );
+        assert!(
+            !lines[1].contains("2 Tr"),
+            "subsequent normal text must not inherit 2 Tr: {}",
+            lines[1]
+        );
     }
 }

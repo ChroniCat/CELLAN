@@ -1104,6 +1104,9 @@ impl<'a> ListMembership<'a> {
             return portable::next_choices(self.wb, self.sheet, original, r, c)
                 .map(|choices| match value {
                     Value::Empty => self.rule.allow_blank,
+                    Value::Text(s) if self.rule.multi_select => {
+                        valid_selection(s, |item| choices.iter().any(|c| c == item))
+                    }
                     _ => choices.contains(&value.display()),
                 });
         }
@@ -1116,6 +1119,9 @@ impl<'a> ListMembership<'a> {
         }
         self.items.as_ref().map(|items| match value {
             Value::Empty => self.rule.allow_blank,
+            Value::Text(s) if self.rule.multi_select => {
+                valid_selection(s, |item| items.contains(item))
+            }
             Value::Text(s) => items.contains(s.as_ref()),
             _ => value.with_display_str(|s| items.contains(s)),
         })

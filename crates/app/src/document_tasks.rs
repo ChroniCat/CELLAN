@@ -458,7 +458,9 @@ impl DocumentTasks {
         // source/diagnostic checks as an immediate manual save of a binary edit.
         let queued_binary_save =
             self.manual_save_queued && (wb.xlsb_source.is_some() || wb.biff8_source.is_some());
-        if !wb.dirty || wb.document_signature_source.is_some()
+        if !wb.dirty
+            || wb.document_signature_source.is_some()
+            || wb.file_sharing.as_ref().is_some_and(|f| f.requires_password())
             || (wb.load_incomplete && !queued_binary_save)
             || wb.path.as_deref().is_none_or(|p| !sheetcore::xlsx::can_save_document_to(wb, p))
         {

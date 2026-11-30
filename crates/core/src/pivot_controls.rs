@@ -599,18 +599,20 @@ pub(crate) fn save(
             .map(|f| f.keep.as_slice())
             .unwrap_or(&[]);
         let (data, attrs) = if s.timeline {
-            let dates: Vec<_> = labels
+            let parsed: Vec<(&String, Option<String>)> = labels
                 .iter()
-                .map(|v| date(v, wb.date_system))
-                .collect::<Option<_>>()
-                .context("日程表要求日期字段")?;
-            let min = dates.iter().min().context("日期字段没有可用值")?;
-            let max = dates.iter().max().unwrap();
-            let selection: Vec<_> = labels
+                .map(|v| (v, date(v, wb.date_system)))
+                .collect();
+            let valid_dates: Vec<&String> = parsed
                 .iter()
-                .zip(&dates)
-                .filter(|(s, _)| keep.contains(s))
-                .map(|(_, v)| v)
+                .filter_map(|(_, d)| d.as_ref())
+                .collect();
+            let min = valid_dates.iter().copied().min().context("日程表要求日期字段")?;
+            let max = valid_dates.iter().copied().max().unwrap();
+            let selection: Vec<&String> = parsed
+                .iter()
+                .filter(|(label, _)| keep.contains(*label))
+                .filter_map(|(_, d)| d.as_ref())
                 .collect();
             let filt =
                 if let (Some(lo), Some(hi)) = (selection.iter().min(), selection.iter().max()) {
@@ -619,11 +621,32 @@ pub(crate) fn save(
                     String::new()
                 };
             let range = items.range();
-            let field_dates = dates
+            let all_dates = valid_dates.len() == labels.len();
+            let field_items = parsed
                 .iter()
-                .map(|v| format!(r#"<d v="{v}"/>"#))
+                .map(|(raw, d)| match d {
+                    Some(v) => format!(r#"<d v="{v}"/>"#),
+                    None if raw.is_empty() => "<m/>".to_string(),
+                    None => format!(r#"<s v="{}"/>"#, esc(raw)),
+                })
                 .collect::<String>();
-            cache_def.replace_range(range,&format!(r#"<sharedItems xmlns="{MAIN}" count="{}" containsSemiMixedTypes="0" containsNonDate="0" containsDate="1" containsString="0" minDate="{min}" maxDate="{max}">{field_dates}</sharedItems>"#,dates.len()));
+            if all_dates {
+                cache_def.replace_range(
+                    range,
+                    &format!(
+                        r#"<sharedItems xmlns="{MAIN}" count="{}" containsSemiMixedTypes="0" containsNonDate="0" containsDate="1" containsString="0" minDate="{min}" maxDate="{max}">{field_items}</sharedItems>"#,
+                        labels.len()
+                    ),
+                );
+            } else {
+                cache_def.replace_range(
+                    range,
+                    &format!(
+                        r#"<sharedItems xmlns="{MAIN}" count="{}" containsSemiMixedTypes="1" containsNonDate="1" containsDate="1" containsString="1" minDate="{min}" maxDate="{max}">{field_items}</sharedItems>"#,
+                        labels.len()
+                    ),
+                );
+            }
             (
                 format!(
                     r#"<state minimalRefreshVersion="6" lastRefreshVersion="6" pivotCacheId="{extended_id}" filterType="unknown">{filt}<bounds startDate="{min}" endDate="{max}"/></state>"#

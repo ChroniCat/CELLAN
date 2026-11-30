@@ -1304,6 +1304,17 @@ impl CompiledCriterion {
     }
 }
 
+#[inline]
+fn value_in_allows(v: &Value, allows: &HashSet<String>) -> bool {
+    match v {
+        Value::Empty => allows.contains(""),
+        Value::Text(t) => allows.contains(t.as_ref()),
+        Value::Bool(b) => allows.contains(if *b { "TRUE" } else { "FALSE" }),
+        Value::Error(e) => allows.contains(e.text()),
+        Value::Number(n) => crate::model::with_formatted_number(*n, |s| allows.contains(s)),
+    }
+}
+
 impl Filter {
     pub fn new(r1: u32, c1: u32, r2: u32, c2: u32) -> Self {
         Self {
@@ -1319,7 +1330,7 @@ impl Filter {
 
     /// Compute hidden rows directly as coalesced intervals (`HiddenIndices`),
     /// matching native `&Value` without per-cell `display() -> parse::<f64>()` formatting.
-    pub fn hidden_row_intervals(&self, sheet: &Sheet) -> crate::layout::HiddenIndices {
+    fn hidden_row_intervals_skip(&self, sheet: &Sheet, skip_allows_cols: Option<&HashSet<u32>>) -> crate::layout::HiddenIndices {
         let (r1, c1, mut r2, c2) = self.range;
         if (self.allows.is_empty() && self.criteria.is_empty()) || r1 >= r2 {
             return crate::layout::HiddenIndices::default();
@@ -1334,6 +1345,7 @@ impl Filter {
         let mut col_ids: Vec<u32> = self
             .allows
             .keys()
+            .filter(|c| !skip_allows_cols.is_some_and(|s| s.contains(c)))
             .chain(self.criteria.keys())
             .copied()
             .filter(|&c| c >= c1 && c <= c2)
@@ -1357,15 +1369,7 @@ impl Filter {
                     return self.empty_ok;
                 }
                 if let Some(allows) = self.allows {
-                    let ok = match v {
-                        Value::Text(t) => allows.contains(t.as_ref()),
-                        Value::Bool(b) => allows.contains(if *b { "TRUE" } else { "FALSE" }),
-                        Value::Error(e) => allows.contains(e.text()),
-                        Value::Number(n) => {
-                            crate::model::with_formatted_number(*n, |s| allows.contains(s))
-                        }
-                        Value::Empty => unreachable!(),
-                    };
+                    let ok = value_in_allows(v, allows);
                     if !ok {
                         return false;
                     }
@@ -1380,7 +1384,11 @@ impl Filter {
         let rules: Vec<ColRule<'_>> = col_ids
             .iter()
             .map(|&col| {
-                let allows = self.allows.get(&col);
+                let allows = if skip_allows_cols.is_some_and(|s| s.contains(&col)) {
+                    None
+                } else {
+                    self.allows.get(&col)
+                };
                 let crit = self.criteria.get(&col).map(CompiledCriterion::new);
                 let empty_ok = allows.is_none_or(|a| a.contains(""))
                     && crit.as_ref().is_none_or(|c| c.matches_str(""));
@@ -1429,6 +1437,10 @@ impl Filter {
         }
     }
 
+    pub fn hidden_row_intervals(&self, sheet: &Sheet) -> crate::layout::HiddenIndices {
+        self.hidden_row_intervals_skip(sheet, None)
+    }
+
     /// 按当前规则算出要隐藏的行（不含表头行）。
     /// 对整列自动筛选（如 `A1:D1048576`），裁剪到工作表实际数据边界（保留 1 行尾部空行语义），
     /// 避免遍历 104 万空行并往 `hidden_rows` 塞入百万条无效行号。
@@ -1466,10 +1478,22 @@ impl Filter {
         if r1 >= r2 {
             return crate::layout::HiddenIndices::default();
         }
-        let mut hidden = self.hidden_row_intervals(sheet);
+        let or_cols: HashSet<u32> = self
+            .date_groups
+            .iter()
+            .filter(|&(col, groups)| {
+                *col >= c1 && *col <= c2 && !groups.is_empty() && self.allows.contains_key(col)
+            })
+            .map(|(&col, _)| col)
+            .collect();
+        let mut hidden = if or_cols.is_empty() {
+            self.hidden_row_intervals(sheet)
+        } else {
+            self.hidden_row_intervals_skip(sheet, Some(&or_cols))
+        };
 
         // 预计算 Top-N 阈值与 Above/Below Average 均值
-        let mut top_thresh: HashMap<u32, (bool, f64)> = HashMap::new();
+        let mut top_thresh: HashMap<u32, Option<(bool, f64)>> = HashMap::new();
         for (&col, tf) in &self.top_filters {
             if col < c1 || col > c2 {
                 continue;
@@ -1491,11 +1515,20 @@ impl Filter {
                 }
                 .min(vals.len());
                 let thr = if tf.top { vals[vals.len() - k] } else { vals[k - 1] };
-                top_thresh.insert(col, (tf.top, thr));
+                top_thresh.insert(col, Some((tf.top, thr)));
+            } else {
+                top_thresh.insert(col, None);
             }
         }
         let mut avg_map: HashMap<u32, f64> = HashMap::new();
-        let today = crate::cf::today_excel_serial();
+        let today = {
+            let t1900 = crate::cf::today_excel_serial();
+            if sys == crate::model::DateSystem::D1904 {
+                t1900 - 1462
+            } else {
+                t1900
+            }
+        };
         for (&col, df) in &self.dynamic_filters {
             if col < c1 || col > c2 || df.is_date() {
                 continue;
@@ -1525,15 +1558,22 @@ impl Filter {
                 if col < c1 || col > c2 || groups.is_empty() {
                     continue;
                 }
+                let val_cow = sheet.value_ref(r, col);
+                let val = val_cow.as_ref();
                 let st = styles.get(sheet.style_of(r, col));
-                let matched = match sheet.value_ref(r, col).as_ref() {
+                let date_matched = match val {
                     Value::Number(n) if crate::style::is_date_format(&st.format) => {
                         crate::formula::functions::serial_to_date_in(sys, *n)
                             .is_some_and(|(y, m, d)| groups.iter().any(|g| g.matches(y, m, d)))
                     }
                     _ => false,
                 };
-                if !matched {
+                let allow_matched = or_cols.contains(&col)
+                    && self
+                        .allows
+                        .get(&col)
+                        .is_some_and(|a| value_in_allows(val, a));
+                if !(date_matched || allow_matched) {
                     keep = false;
                     break;
                 }
@@ -1555,9 +1595,9 @@ impl Filter {
                 }
             }
             if keep {
-                for (&col, &(is_top, thr)) in &top_thresh {
-                    let matched = match sheet.value_ref(r, col).as_ref() {
-                        Value::Number(v) if v.is_finite() => {
+                for (&col, thresh) in &top_thresh {
+                    let matched = match (*thresh, sheet.value_ref(r, col).as_ref()) {
+                        (Some((is_top, thr)), Value::Number(v)) if v.is_finite() => {
                             if is_top { *v >= thr } else { *v <= thr }
                         }
                         _ => false,

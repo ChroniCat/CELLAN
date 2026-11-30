@@ -115,13 +115,19 @@ impl SheetApp {
             Err(message) => { self.status = message.into(); return true; }
         };
         let before_cow = use_cow.then(|| self.wb.sheet(si).clone());
+        let mut added_merges: Vec<(u32, u32, u32, u32)> = Vec::new();
         if let Some(edit) = &merge_edit {
             let Some(changes) = edit.apply(&mut self.wb.sheets, true) else {
                 self.status = "粘贴区域中的合并单元格相互冲突".into();
                 return true;
             };
-            if self.net.is_some() || self.room_lost {
-                for (sheet, rect, on) in changes { self.queue_or_broadcast_merge(sheet, rect, on); }
+            for (sheet, rect, on) in changes {
+                if sheet == si && on {
+                    added_merges.push(rect);
+                }
+                if self.net.is_some() || self.room_lost {
+                    self.queue_or_broadcast_merge(sheet, rect, on);
+                }
             }
         }
         let txn = if use_cow { Vec::new() } else { self.txn_begin(&keys) };
@@ -130,6 +136,29 @@ impl SheetApp {
         } else {
             Vec::with_capacity(block.rows.iter().map(Vec::len).sum())
         };
+        // Clear non-anchor cells covered by pasted merges so hidden stale values
+        // never remain underneath merged blocks and pollute downstream formulas like SUM().
+        if !added_merges.is_empty() {
+            let sh = self.wb.sheet_mut(si);
+            for (mr1, mc1, mr2, mc2) in added_merges {
+                if mr1 == mr2 && mc1 == mc2 {
+                    continue;
+                }
+                for rr in mr1..=mr2 {
+                    for cc in mc1..=mc2 {
+                        if (rr, cc) == (mr1, mc1) {
+                            continue;
+                        }
+                        if sh.get(rr, cc).is_some_and(|c| !c.is_blank()) {
+                            sh.remove(rr, cc);
+                            if !use_cow {
+                                touched.push((si, rr, cc));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         #[derive(Hash, PartialEq, Eq)]
         struct OfficeStyleKey<'a> {
             base_id: u16,

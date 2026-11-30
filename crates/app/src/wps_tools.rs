@@ -97,6 +97,7 @@ impl SheetApp {
         }
         let txn = self.txn_begin(&keys);
         let mut cell = Cell::default();
+        let mut style_changed = false;
         if is_time {
             cell.value = Value::Number(now.serial);
             self.wb.sheet_mut(self.sheet_idx).set(r, c, cell);
@@ -106,6 +107,7 @@ impl SheetApp {
                 st.format = "hh:mm".into();
                 let nsid = self.wb.styles.intern(st);
                 self.wb.sheet_mut(self.sheet_idx).set_style(r, c, nsid);
+                style_changed = true;
             }
         } else {
             cell.value = Value::Number(now.serial);
@@ -116,10 +118,15 @@ impl SheetApp {
                 st.format = "yyyy-mm-dd".into();
                 let nsid = self.wb.styles.intern(st);
                 self.wb.sheet_mut(self.sheet_idx).set_style(r, c, nsid);
+                style_changed = true;
             }
         }
         self.txn_end(if is_time { "插入当前时间" } else { "插入当前日期" }, txn);
-        self.recalc_and_broadcast(&[(self.sheet_idx, r, c)]);
+        let keys_3 = [(self.sheet_idx, r, c)];
+        self.recalc_and_broadcast(&keys_3);
+        if style_changed {
+            self.broadcast_cell_styles(&keys_3);
+        }
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.status = if is_time { "已插入当前时间" } else { "已插入当前日期" }.into();
@@ -870,6 +877,9 @@ impl SheetApp {
 
         self.txn_end("智能填充", txn);
         self.recalc_and_broadcast(&touched_cells);
+        if mode != FillMode::ValuesOnly {
+            self.broadcast_cell_styles(&touched_cells);
+        }
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         if record_last {

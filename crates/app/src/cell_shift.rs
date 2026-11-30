@@ -1594,6 +1594,7 @@ impl SheetApp {
                         .push((first_ts, first_ts + p.cells.len() as u64 - 1));
                 }
                 let mut newer = std::collections::HashSet::new();
+                let mut local_deltas = Vec::new();
                 for (c, op) in p
                     .cells
                     .iter()
@@ -1602,19 +1603,34 @@ impl SheetApp {
                     let v = if forward { &c.after } else { &c.before };
                     if self.peer.as_mut().is_none_or(|peer| peer.apply(op)) {
                         let sh = self.wb.sheet_mut(c.sheet);
+                        let prev = sh.get(c.row, c.col).map(|old| old.into_owned()).unwrap_or_default();
+                        let prev_sid = sh.style_of(c.row, c.col);
                         let value = v.to_cell();
-                        if !sh
-                            .get(c.row, c.col)
-                            .map_or_else(|| value.is_blank(), |old| old.same_input(&value))
-                        {
-                            sh.set(c.row, c.col, value);
+                        let changed_cell = !prev.same_input(&value);
+                        if changed_cell {
+                            sh.set(c.row, c.col, value.clone());
                         }
                         c.apply_style(&mut self.wb, forward);
+                        let after_sid = self.wb.sheet(c.sheet).style_of(c.row, c.col);
+                        if local && (changed_cell || prev_sid != after_sid) {
+                            local_deltas.push(sheetcore::undo::CellDelta {
+                                sheet: c.sheet,
+                                row: c.row,
+                                col: c.col,
+                                before: prev,
+                                after: value,
+                                before_style: prev_sid,
+                                after_style: after_sid,
+                            });
+                        }
                     } else {
                         newer.insert((c.sheet, c.row, c.col));
                     }
                 }
                 p.apply_metadata(&mut self.wb, forward, |s, r, c| !newer.contains(&(s, r, c)));
+                if local && !local_deltas.is_empty() {
+                    self.record_revision(label, &local_deltas);
+                }
                 self.apply_tx_effects(
                     label,
                     &TxEffects {

@@ -281,21 +281,40 @@ impl SheetApp {
                 });
             });
         if reset {
-            let before = self.wb.sheet(self.sheet_idx).pictures.clone();
-            if let Some(p) = self.wb.sheet_mut(self.sheet_idx).pictures.get_mut(idx) {
-                p.crop = [0.0; 4];
-                p.rot_deg = 0.0;
+            if self.object_edit_allowed("还原图片变换") {
+                let before = self.wb.sheet(self.sheet_idx).pictures.clone();
+                if let Some(p) = self.wb.sheet_mut(self.sheet_idx).pictures.get_mut(idx) {
+                    p.crop = [0.0; 4];
+                    p.rot_deg = 0.0;
+                }
+                self.pic_commit("还原图片变换", before);
+                self.status = "已还原图片裁剪与旋转".into();
             }
-            self.pic_commit("还原图片变换", before);
-            self.status = "已还原图片裁剪与旋转".into();
         } else if apply {
-            let before = self.wb.sheet(self.sheet_idx).pictures.clone();
-            if let Some(p) = self.wb.sheet_mut(self.sheet_idx).pictures.get_mut(idx) {
-                p.rot_deg = rot.rem_euclid(360.0);
-            }
-            self.pic_set_crop(idx, crop);
-            if before.get(idx).map(|p| (p.rot_deg - rot.rem_euclid(360.0)).abs() > 0.01).unwrap_or(false) {
-                self.wb.sheet_mut(self.sheet_idx).pictures_dirty = true;
+            if self.object_edit_allowed("调整图片裁剪与旋转") {
+                let before = self.wb.sheet(self.sheet_idx).pictures.clone();
+                let next_rot = rot.rem_euclid(360.0);
+                let next_crop = [
+                    crop[0].clamp(0.0, 0.9),
+                    crop[1].clamp(0.0, 0.9),
+                    crop[2].clamp(0.0, 0.9),
+                    crop[3].clamp(0.0, 0.9),
+                ];
+                let mut changed = false;
+                if let Some(p) = self.wb.sheet_mut(self.sheet_idx).pictures.get_mut(idx) {
+                    if (p.rot_deg - next_rot).abs() > 0.01 {
+                        p.rot_deg = next_rot;
+                        changed = true;
+                    }
+                    if p.crop != next_crop {
+                        p.crop = next_crop;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.pic_commit("裁剪与旋转图片", before);
+                    self.status = "已应用图片裁剪与旋转".into();
+                }
             }
             open = false;
         }

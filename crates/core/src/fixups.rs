@@ -1926,6 +1926,8 @@ pub fn normalise_workbook_ct(path: &std::path::Path, macro_enabled: bool) -> any
     for old in [
         "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+        "application/vnd.ms-excel.template.macroEnabled.main+xml",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml",
     ] {
         out = out.replace(old, want);
     }

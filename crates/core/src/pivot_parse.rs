@@ -419,6 +419,7 @@ fn parse_pivot_table_xml(
     let mut col_grand = true;
     let mut empty_caption = String::new();
     let mut loc_rect: Option<(u32, u32, u32, u32)> = None;
+    let mut row_page_count: u32 = 0;
     let mut style_theme = PivotStyleTheme::Blue;
     let mut banded_rows = true;
     let mut banded_cols = false;
@@ -464,6 +465,9 @@ fn parse_pivot_table_xml(
                     if let Some(rf) = attr(&e, "ref") {
                         loc_rect = parse_a1_range(&rf);
                     }
+                    if let Some(rpc) = attr(&e, "rowPageCount").and_then(|s| s.parse().ok()) {
+                        row_page_count = rpc;
+                    }
                 }
                 "pivotFields" => sec = Sec::PivotFields,
                 "rowFields" => sec = Sec::RowFields,
@@ -491,6 +495,9 @@ fn parse_pivot_table_xml(
                 "location" => {
                     if let Some(rf) = attr(&e, "ref") {
                         loc_rect = parse_a1_range(&rf);
+                    }
+                    if let Some(rpc) = attr(&e, "rowPageCount").and_then(|s| s.parse().ok()) {
+                        row_page_count = rpc;
                     }
                 }
                 "pivotField" if sec == Sec::PivotFields => {
@@ -732,15 +739,29 @@ fn parse_pivot_table_xml(
         .iter()
         .find(|s| s.name == cache.source_sheet)
         .map(|s| s.identity);
+    let body_rect = rect;
+    let page_offset = if !spec.filters.is_empty() {
+        let pages = row_page_count.max(spec.filters.len() as u32);
+        let need = pages.saturating_add(1);
+        if body_rect.0 >= need { need } else { 0 }
+    } else {
+        0
+    };
+    let full_rect = (
+        body_rect.0.saturating_sub(page_offset),
+        body_rect.1,
+        body_rect.2,
+        body_rect.3,
+    );
     let mut model = PivotTableModel::new(
         name,
         cache.source_sheet,
         source_sheet_id,
         target_sheet,
-        (rect.0, rect.1),
+        (full_rect.0, full_rect.1),
         spec,
     );
-    model.rect = rect;
+    model.rect = full_rect;
     model.source_name = cache.source_name.clone();
     model.imported_part = Some(part_path.to_string());
     model.modified = false;
@@ -786,23 +807,33 @@ fn parse_pivot_table_xml(
                     };
                     let entries: Vec<_> = list.children().filter(|n| n.has_tag_name("i")).collect();
                     let len = if rows {
-                        (model.rect.2 - model.rect.0 + 1) as usize
+                        (body_rect.2 - body_rect.0 + 1) as usize
                     } else {
-                        (model.rect.3 - model.rect.1 + 1) as usize
+                        (body_rect.3 - body_rect.1 + 1) as usize
                     };
                     if ids.is_empty() || offset + entries.len() != len {
                         continue;
                     }
                     let mut path = Vec::<String>::new();
                     let meta = &mut model.last_meta;
+                    let p_off = if rows { page_offset as usize } else { 0 };
                     if rows {
                         use crate::pivot_engine::PivotRowKind;
-                        meta.row_kinds.resize(len, PivotRowKind::Header);
-                        meta.row_paths_by_grid_row.resize(len, None);
-                        meta.row_indents.resize(len, 0);
-                        for i in 0..offset {
-                            meta.row_kinds[i] = PivotRowKind::Header;
+                        meta.page_filter_rows = page_offset;
+                        meta.row_kinds.resize(p_off + len, PivotRowKind::Header);
+                        meta.row_paths_by_grid_row.resize(p_off + len, None);
+                        meta.row_indents.resize(p_off + len, 0);
+                        for i in 0..p_off {
+                            meta.row_kinds[i] = if i + 1 == p_off {
+                                PivotRowKind::Blank
+                            } else {
+                                PivotRowKind::PageFilter
+                            };
                             meta.row_paths_by_grid_row[i] = None;
+                        }
+                        for i in 0..offset {
+                            meta.row_kinds[p_off + i] = PivotRowKind::Header;
+                            meta.row_paths_by_grid_row[p_off + i] = None;
                         }
                         meta.header_rows = offset as u32;
                     } else {
@@ -853,14 +884,14 @@ fn parse_pivot_table_xml(
                         let p = (!grand && !path.is_empty()).then(|| path.clone());
                         if rows {
                             use crate::pivot_engine::PivotRowKind::*;
-                            meta.row_kinds[offset + i] = if grand {
+                            meta.row_kinds[p_off + offset + i] = if grand {
                                 GrandTotal
                             } else if subtotal {
                                 Subtotal(path.len().saturating_sub(1))
                             } else {
                                 Detail
                             };
-                            meta.row_paths_by_grid_row[offset + i] = p;
+                            meta.row_paths_by_grid_row[p_off + offset + i] = p;
                         } else {
                             meta.col_paths_by_grid_col[offset + i] = p;
                             meta.col_value_idx[offset + i] = Some(measure);

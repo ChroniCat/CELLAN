@@ -563,14 +563,28 @@ impl SheetApp {
         if !tiles.iter().any(|(i, _)| *i == panes.active) {
             panes.active = 3;
         }
-        if let Some(pos) = ctx.input(|i| {
-            i.pointer
-                .any_pressed()
-                .then(|| i.pointer.interact_pos())
-                .flatten()
-        }) && let Some(&(i, _)) = tiles.iter().find(|(_, tile)| tile.contains(pos))
+        let picking_formula = self
+            .editing
+            .as_ref()
+            .is_some_and(|ed| ed.buf.starts_with('='));
+        if !self.dialog_modal
+            && !self.palette_open
+            && !self.file_menu_open
+            && self.ctx_menu.is_none()
+            && let Some(pos) = ctx.input(|i| {
+                i.pointer
+                    .any_pressed()
+                    .then(|| i.pointer.interact_pos())
+                    .flatten()
+            })
+            && !self.ctx_rects.iter().any(|r| r.contains(pos))
+            && !crate::ui_kit::pointer_over_floating_window(ctx, pos)
+            && ctx
+                .layer_id_at(pos)
+                .is_none_or(|lid| lid.order <= ui.layer_id().order)
+            && let Some(&(i, _)) = tiles.iter().find(|(_, tile)| tile.contains(pos))
             && i != panes.active
-            && self.finish_pending_edit()
+            && (picking_formula || self.finish_pending_edit())
         {
             panes.active = i;
         }

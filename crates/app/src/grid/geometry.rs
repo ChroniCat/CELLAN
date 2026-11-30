@@ -45,6 +45,25 @@ mod tests {
         assert_eq!(split.x.index_at(split.x.frozen(1) + 1.), 1);
         assert_eq!(split.y.index_at(split.y.frozen(1) + 1.), 1);
         assert_eq!(split.x.index_at(split.x.position(3) + 1.), 3);
+
+        // Trailing edge of last frozen row/col must stay in the frozen pane when scrolled,
+        // rather than jumping into the scrolled body like position(frozen_index).
+        let scrolled = GridViewport::new(
+            rect,
+            vec2(35., 20.),
+            pos2(175., 92.),
+            (&cols, &rows),
+            (1, 1),
+            vec2(500., 400.),
+            vec2(0., 0.),
+            false,
+            None,
+            1.,
+        );
+        assert!(scrolled.x.end_position(0) > scrolled.x.position(0));
+        assert_eq!(scrolled.x.end_position(0), scrolled.x.position(0) + cols.size(0));
+        assert!(scrolled.y.end_position(0) > scrolled.y.position(0));
+        assert_eq!(scrolled.y.end_position(0), scrolled.y.position(0) + rows.size(0));
     }
 }
 
@@ -104,6 +123,13 @@ impl PaneAxis<'_> {
         } else {
             body
         }
+    }
+
+    /// Trailing edge pixel of `index` (`position(index) + size(index)`), staying
+    /// inside the frozen pane when `index == frozen_index - 1` instead of jumping
+    /// into the scrolled body region like `position(index + 1)`.
+    pub(super) fn end_position(&self, index: u32) -> f32 {
+        self.position(index) + self.axis.size(index)
     }
 
     pub(super) fn index_at(&self, pixel: f32) -> u32 {

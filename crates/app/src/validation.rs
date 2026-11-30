@@ -208,7 +208,7 @@ fn find_invalid(wb: &Workbook, si: usize, cancel: &AtomicBool) -> Option<Circles
                     dv::validate_wb(wb, si, rule, &cell.value, r, c, |src, rr, cc| {
                         let (ar, ac) = dv::range_anchor(rule, rr, cc);
                         match formulas.shifted(src, rr - ar, cc - ac) {
-                            Ok(node) => calc.eval_node(&node, si),
+                            Ok(node) => calc.eval_node_at(&node, si, (rr, cc)),
                             Err(e) => {
                                 result.config_error = Some(format!("公式阈值无法解析：{src}（{e}）"));
                                 formula::FValue::Error(formula::ErrKind::Value)

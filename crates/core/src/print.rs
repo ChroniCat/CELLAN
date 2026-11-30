@@ -1217,7 +1217,7 @@ fn draw_cell(
                     .formulas
                     .shifted(f, r0, c0)
                     .ok()
-                    .map(|node| fvalue_to_value(state.calc.eval_node(&node, si)))
+                    .map(|node| fvalue_to_value(state.calc.eval_node_at(&node, si, (r, c))))
             },
         )
     });

@@ -229,7 +229,7 @@ impl SheetApp {
                     let (r1, c1, r2, c2) = sh.merge_at(r, c).unwrap_or((r, c, r, c));
                     if (r1, c1) != (r, c) { continue; }
                     let cell = Rect::from_min_max(
-                        egui::pos2(view.x.position(c1), view.y.position(r1)), egui::pos2(view.x.position(c2 + 1), view.y.position(r2 + 1)),
+                        egui::pos2(view.x.position(c1), view.y.position(r1)), egui::pos2(view.x.end_position(c2), view.y.end_position(r2)),
                     );
                     let bg = self.wb.styles.get(sh.style_of(r, c)).fill
                         .map(|[r, g, b]| Color32::from_rgb(r, g, b)).unwrap_or(grid_pal.grid_bg);
@@ -681,11 +681,11 @@ impl SheetApp {
                     if x1 - x0 >= 48.0 && y1 - y0 >= 36.0 {
                         let nearest_col = |x: f32| {
                             let col = view.x.index_at(x);
-                            if col < 16_383 && x - view.x.position(col) > view.x.position(col+1) - x { col+1 } else { col }
+                            if col < 16_383 && x - view.x.position(col) > view.x.end_position(col) - x { col+1 } else { col }
                         };
                         let nearest_row = |y: f32| {
                             let row = view.y.index_at(y);
-                            if row < 1_048_575 && y - view.y.position(row) > view.y.position(row+1) - y { row+1 } else { row }
+                            if row < 1_048_575 && y - view.y.position(row) > view.y.end_position(row) - y { row+1 } else { row }
                         };
                         let c1 = nearest_col(x0);
                         let r1 = nearest_row(y0);

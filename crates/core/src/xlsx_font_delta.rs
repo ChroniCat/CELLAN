@@ -920,6 +920,7 @@ impl<'a> Styles<'a> {
         expected.accounting_underline = new.accounting_underline;
         expected.size = new.size;
         expected.strikethrough = new.strikethrough;
+        expected.vert_align = new.vert_align;
         expected.color = new.color;
         expected.fill = new.fill;
         expected.format.clone_from(&new.format);
@@ -951,6 +952,7 @@ impl<'a> Styles<'a> {
             || old.size != new.size
             || old.color != new.color
             || old.strikethrough != new.strikethrough
+            || old.vert_align != new.vert_align
         {
             let original = self.component(base, "fontId", "applyFont")?;
             fields.push((
@@ -1162,6 +1164,36 @@ impl<'a> Styles<'a> {
                 }
                 edits.push((map_r(prop.range()), replacement.to_owned()));
             } else {
+                prefix.push_str(replacement);
+            }
+        }
+        if old.vert_align != new.vert_align {
+            let mut props = font.children().filter(|n| n.has_tag_name((NS, "vertAlign")));
+            let prop = props.next();
+            let source = match prop.and_then(|p| p.attribute("val")) {
+                None | Some("baseline") => 0u8,
+                Some("superscript") => 1u8,
+                Some("subscript") => 2u8,
+                _ => return None,
+            };
+            if props.next().is_some() || source != old.vert_align {
+                return None;
+            }
+            let replacement = match new.vert_align {
+                1 => r#"<vertAlign val="superscript"/>"#,
+                2 => r#"<vertAlign val="subscript"/>"#,
+                _ => "",
+            };
+            if let Some(prop) = prop {
+                if prop.children().any(|n| n.is_element())
+                    || prop
+                        .attributes()
+                        .any(|a| a.namespace().is_some() || a.name() != "val")
+                {
+                    return None;
+                }
+                edits.push((map_r(prop.range()), replacement.to_owned()));
+            } else if !replacement.is_empty() {
                 prefix.push_str(replacement);
             }
         }

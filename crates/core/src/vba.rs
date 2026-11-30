@@ -37,7 +37,13 @@ pub fn restore_vba(path: &Path, vba: &[u8]) -> Result<()> {
                     );
                 }
                 // workbook 的类型要改成 macroEnabled，否则 Excel 认为宏没启用
-                x = x.replace(PLAIN_WORKBOOK, MACRO_WORKBOOK);
+                for old in [
+                    PLAIN_WORKBOOK,
+                    "application/vnd.ms-excel.template.macroEnabled.main+xml",
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml",
+                ] {
+                    x = x.replace(old, MACRO_WORKBOOK);
+                }
                 return x.into_bytes();
             }
         }

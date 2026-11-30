@@ -570,18 +570,35 @@ impl EditState {
     fn guard_ime_keys(&mut self, ctx: &egui::Context) -> bool {
         ctx.input_mut(|input| {
             let mut active = self.ime_composing;
+            let mut saw_preedit = false;
+            let mut saw_plain_text = false;
             for event in &input.events {
-                if let egui::Event::Ime(ime) = event {
-                    match ime {
-                        egui::ImeEvent::Preedit(text) => self.ime_composing = !text.is_empty(),
-                        egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => {
-                            self.ime_composing = false;
-                            active = true;
+                match event {
+                    egui::Event::Ime(ime) => {
+                        match ime {
+                            egui::ImeEvent::Preedit(text) => {
+                                saw_preedit = !text.is_empty();
+                                self.ime_composing = saw_preedit;
+                            }
+                            egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => {
+                                self.ime_composing = false;
+                                active = true;
+                            }
+                            egui::ImeEvent::Enabled => {}
                         }
-                        egui::ImeEvent::Enabled => {}
+                        active |= self.ime_composing;
                     }
-                    active |= self.ime_composing;
+                    egui::Event::Text(text) if !text.is_empty() => {
+                        saw_plain_text = true;
+                    }
+                    _ => {}
                 }
+            }
+            // If OS IME dropped composition silently during a focus/layout switch,
+            // subsequent ordinary Event::Text must unlock `ime_composing`.
+            if saw_plain_text && !saw_preedit && self.ime_composing {
+                self.ime_composing = false;
+                active = false;
             }
             if active {
                 input.events.retain(|event| !matches!(event, egui::Event::Key {
@@ -3273,7 +3290,7 @@ impl SheetApp {
 
     fn open(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Excel", &["xlsx", "xlsm", "xls", "xlsb", "et", "ett", "ods"])
+            .add_filter("Excel", &["xlsx", "xlsm", "xltx", "xltm", "xls", "xlsb", "et", "ett", "ods"])
             .pick_file()
         {
             self.open_any(path);
@@ -3310,7 +3327,7 @@ impl SheetApp {
                     .extension()
                     .and_then(|s| s.to_str())
                     .is_some_and(|ext| {
-                        ["xlsx", "xlsm", "xls", "xlsb", "et", "ett", "ods", "csv", "tsv"]
+                        ["xlsx", "xlsm", "xltx", "xltm", "xls", "xlsb", "et", "ett", "ods", "csv", "tsv"]
                             .iter()
                             .any(|kind| ext.eq_ignore_ascii_case(kind))
                     });
@@ -3342,6 +3359,7 @@ impl SheetApp {
         }
         self.drop_waits_for_edit = false;
         if let Some(path) = self.dropped_workbooks.pop_front() {
+            self.backstage = false;
             self.open_any(path);
             ctx.request_repaint();
         }
@@ -3353,7 +3371,7 @@ impl SheetApp {
         let picked = match std::env::var("SC_OPEN_PATH") {
             Ok(p) if !p.trim().is_empty() => Some(PathBuf::from(p)),
             _ => rfd::FileDialog::new()
-                .add_filter("电子表格", &["xlsx", "xlsm", "xls", "xlsb", "et", "ett", "ods", "csv", "tsv"])
+                .add_filter("电子表格", &["xlsx", "xlsm", "xltx", "xltm", "xls", "xlsb", "et", "ett", "ods", "csv", "tsv"])
                 .pick_file(),
         };
         if let Some(p) = picked {
@@ -10077,11 +10095,21 @@ impl SheetApp {
                     .save_file(),
             };
             if let Some(path) = target {
-                let sh = self.wb.sheet(self.sheet_idx);
+                let mut pending_snapshot;
+                let snapshot = if !self.manual_calc
+                    && (self.tasks.recalc_pending() || self.deps_pending)
+                {
+                    pending_snapshot = self.wb.clone();
+                    sheetcore::formula::recalc_all(&mut pending_snapshot);
+                    &pending_snapshot
+                } else {
+                    &self.wb
+                };
+                let sh = snapshot.sheet(self.sheet_idx);
                 match sheetcore::csv::export_sheet_csv_encoded(
                     sh,
-                    &self.wb.styles,
-                    self.wb.date_system,
+                    &snapshot.styles,
+                    snapshot.date_system,
                     &path,
                     delim,
                     enc,
@@ -15911,10 +15939,14 @@ fn clear_values(&mut self) {
             self.status = "表格已触及工作表最后一行，无法追加汇总行".into();
             return;
         }
-        let keys = sheetcore::undo::rect_keys(r2, c1, (r2 + 1).min(1_048_575), c2);
-        let txn = self.txn_begin(&keys);
+        let target_row = if t.totals_row { r2 } else { r2 + 1 };
+        let keys = sheetcore::undo::rect_keys(target_row, c1, target_row, c2);
         let si = self.sheet_idx;
-        let before_tables = self.wb.sheet(si).tables.clone();
+        if !self.write_preflight_on(si, &keys, "表格汇总行") {
+            return;
+        }
+        let txn = self.txn_begin(&keys);
+        let before = t.clone();
         if t.totals_row {
             // 去掉：清掉汇总行，范围收回
             {
@@ -15937,6 +15969,7 @@ fn clear_values(&mut self) {
             self.status = "已去掉汇总行".into();
         } else {
             let row = r2 + 1;
+            let data_r1 = if t.header_row { r1 + 1 } else { r1 };
             {
                 let sh = self.wb.sheet_mut(si);
                 sh.set(
@@ -15959,7 +15992,7 @@ fn clear_values(&mut self) {
                         .unwrap_or("sum");
                     fns[col_i] = fn_name.to_string();
                     if let Some(code) = sheetcore::table::totals_fn_code(fn_name) {
-                        let a = sheetcore::model::cell_name(r1 + 1, c);
+                        let a = sheetcore::model::cell_name(data_r1, c);
                         let b = sheetcore::model::cell_name(r2, c);
                         sh.set(
                             row,
@@ -15986,22 +16019,17 @@ fn clear_values(&mut self) {
             }
             self.status = "已加汇总行（SUBTOTAL 109，忽略筛选掉的行）".into();
         }
-        let after_tables = self.wb.sheet(si).tables.clone();
         self.recalc_all_and_deps_adaptive();
-        self.txn_end("表格汇总行", txn);
-        if before_tables != after_tables {
-            self.commit_meta_tx(
-                "表格汇总行",
-                (si, self.sel.0, self.sel.1),
-                sheetcore::undo::MetaEdit {
-                    sheet: si,
-                    tables: Some((before_tables, after_tables)),
-                    ..Default::default()
-                },
-                sheetcore::tx::RecalcScope::None,
-                false,
-                Vec::new(),
-            );
+        let deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
+        if let Some(after) = self
+            .wb
+            .sheet(si)
+            .tables
+            .iter()
+            .find(|tb| tb.name == table_name)
+            .cloned()
+        {
+            self.record_table_edit("表格汇总行", deltas, Vec::new(), before, after, false);
         } else {
             self.doc_gen = self.doc_gen.wrapping_add(1);
             self.wb.dirty = true;
@@ -21442,6 +21470,9 @@ fn clear_selection(&mut self) {
         let (or1, oc1, or2, oc2) = out_rect;
         let si = self.sheet_idx;
         let out_keys = sheetcore::undo::rect_keys(or1, oc1, or2, oc2);
+        if !self.write_preflight(&out_keys, "创建模拟运算表") {
+            return Err(self.status.clone());
+        }
         let before_cells = sheetcore::undo::capture(self.wb.sheet(si), si, &out_keys);
         let before_arrays = self.wb.sheet(si).arrays.clone();
         let mut done = 0usize;
@@ -21489,6 +21520,13 @@ fn clear_selection(&mut self) {
         );
         self.deps = sheetcore::formula::deps::Deps::build_after_recalc(&self.wb).into();
         self.deps_built = true;
+        if self.net.is_some() || self.room_lost {
+            let broadcast_keys: Vec<(usize, u32, u32)> =
+                out_keys.iter().map(|&(r, c)| (si, r, c)).collect();
+            self.broadcast_cells(&broadcast_keys);
+        }
+        self.wb.dirty = true;
+        self.doc_gen = self.doc_gen.wrapping_add(1);
         let label = match mode {
             "two" => "双变量动态模拟运算表",
             "col" => "单变量（列）动态模拟运算表",
@@ -26908,7 +26946,11 @@ impl SheetApp {
         }
         let before_filter = self.wb.sheet(self.sheet_idx).filter.clone();
         let before_hidden = self.wb.sheet(self.sheet_idx).hidden_rows.clone();
-        self.wb.sheet_mut(self.sheet_idx).filter = None;
+        {
+            let sh = self.wb.sheet_mut(self.sheet_idx);
+            sh.filter = None;
+            sh.filter_dirty = true;
+        }
         self.recalc_filter_hidden();
         self.record_filter_undo("关闭筛选", before_filter, before_hidden);
         self.wb.dirty = true;
@@ -27434,7 +27476,11 @@ impl SheetApp {
             }
         }
         if self.confirm_native_edit(native_edit_ui::AxisEdit::DeleteVisibleRows(r1, r2)) { return; }
-        if self.net.is_some() {
+        if let Some(net) = &self.net {
+            if !net.hosting && intervals.len() > 1 {
+                self.status = "协作访客暂不支持在筛选状态下一次删除多段不连续行，请逐段删除或取消筛选后操作".into();
+                return;
+            }
             for &(lo, hi) in intervals.iter().rev() {
                 self.structural(sheetcore::structural::Structural::DeleteRows {
                     at: lo,
@@ -34113,6 +34159,7 @@ impl eframe::App for SheetApp {
                     if resp.clicked() || row_resp.clicked() {
                         if let Some(ed) = self.editing.as_mut() {
                             ed.spot = EditSpot::FormulaBar;
+                            ed.ime_composing = false;
                             ed.focus_requested = true;
                             ed.caret_override = Some(ed.caret);
                         }
@@ -34176,13 +34223,13 @@ impl eframe::App for SheetApp {
                             }
                         }
                     }
-                    // Alt+Enter：在光标处插入换行并自动展开多行编辑栏
+                    // Alt+Enter：在光标处插入换行（经 RunBuffer 同步富文本边界）并自动展开多行编辑栏
                     if alt_enter && !ime_active {
                         if let Some(ed) = self.editing.as_mut() {
                             let pass = ui.ctx().cumulative_pass_nr();
                             if ed.alt_frame != pass {
-                                let bpos = byte_index_of_char(&ed.buf, ed.caret);
-                                ed.buf.insert(bpos, '\n');
+                                let mut rb = rich_edit::RunBuffer::new(&mut ed.buf, &ed.rich);
+                                egui::TextBuffer::insert_text(&mut rb, "\n", ed.caret);
                                 ed.caret += 1;
                                 ed.caret_override = Some(ed.caret);
                                 ed.alt_frame = pass;
@@ -34226,6 +34273,10 @@ impl eframe::App for SheetApp {
                                     .id(egui::Id::new("fx_edit"))
                                     .frame(false)
                                     .desired_rows(3)
+                                    .return_key(Some(egui::KeyboardShortcut::new(
+                                        egui::Modifiers::ALT,
+                                        Key::Enter,
+                                    )))
                                     .layouter(&mut layouter),
                             )
                         } else {
@@ -34272,13 +34323,9 @@ impl eframe::App for SheetApp {
                             te.request_focus();
                             ed.focus_requested = false;
                         }
-                        // 编辑栏键控：仅在非 IME 组字态下响应 Enter / Tab / Escape
+                        // 编辑栏键控：仅在非 IME 组字态下响应 Enter / Tab / Escape，并立即消费按键防止同帧 handle_keys 二次触发
                         if !alt_enter && !ime_active && (te.has_focus() || te.lost_focus()) {
                             if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                // 多行 TextEdit 可能会先插入一个尾随换行；去掉因非 Alt+Enter 产生的多余换行
-                                if use_multiline && ed.buf.ends_with('\n') && ed.caret == ed.buf.chars().count() {
-                                    ed.buf.pop();
-                                }
                                 if ctrl && shift {
                                     self.cse_pending = true;
                                     commit = true;
@@ -34289,11 +34336,20 @@ impl eframe::App for SheetApp {
                                     commit = true;
                                     commit_adv = Some((if shift { -1 } else { 1 }, 0));
                                 }
+                                ui.ctx().input_mut(|i| {
+                                    i.events.retain(|ev| !matches!(ev, egui::Event::Key { key: Key::Enter, pressed: true, .. }));
+                                });
                             } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                                 cancel = true;
+                                ui.ctx().input_mut(|i| {
+                                    i.events.retain(|ev| !matches!(ev, egui::Event::Key { key: Key::Escape, pressed: true, .. }));
+                                });
                             } else if !has_suggestions && ui.input(|i| i.key_pressed(egui::Key::Tab)) {
                                 commit = true;
                                 commit_adv = Some((0, if shift { -1 } else { 1 }));
+                                ui.ctx().input_mut(|i| {
+                                    i.events.retain(|ev| !matches!(ev, egui::Event::Key { key: Key::Tab, pressed: true, .. }));
+                                });
                             }
                         }
                     }
@@ -35020,6 +35076,8 @@ impl eframe::App for SheetApp {
             || self.tasks.recalc_cancel.is_some()
             || self.bg_deps_rx.is_some()
             || self.bg_recalc_rx.is_some()
+            || self.bg_print_rx.is_some()
+            || self.bg_printers_rx.is_some()
             || self.pivot_ui.bg_rx.is_some()
             || self.ai.busy;
         let ants_animating = !self.show_start

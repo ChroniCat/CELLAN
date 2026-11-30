@@ -1309,9 +1309,11 @@ pub fn auto_filter_xml_with_dxfs(
         if set.is_none() && dgs.is_none() {
             continue;
         }
-        out.push_str(&format!("<filterColumn colId=\"{col_id}\"><filters>"));
+        let has_blank = set.is_some_and(|s| s.contains(""));
+        let blank_attr = if has_blank { " blank=\"1\"" } else { "" };
+        out.push_str(&format!("<filterColumn colId=\"{col_id}\"><filters{blank_attr}>"));
         if let Some(set) = set {
-            let mut vals: Vec<&String> = set.iter().collect();
+            let mut vals: Vec<&String> = set.iter().filter(|v| !v.is_empty()).collect();
             vals.sort();
             for v in vals {
                 out.push_str(&format!("<filter val=\"{}\"/>", esc(v)));

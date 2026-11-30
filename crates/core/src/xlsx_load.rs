@@ -392,6 +392,7 @@ struct ParsedFont {
     double_underline: bool,
     accounting_underline: bool,
     strikethrough: bool,
+    vert_align: u8,
     color: RawColor,
     has_color: bool,
 }
@@ -407,6 +408,7 @@ impl Default for ParsedFont {
             double_underline: false,
             accounting_underline: false,
             strikethrough: false,
+            vert_align: 0,
             color: RawColor::default(),
             has_color: false,
         }
@@ -581,6 +583,7 @@ impl ParsedStylesBook {
             cs.double_underline = f.double_underline;
             cs.accounting_underline = f.accounting_underline;
             cs.strikethrough = f.strikethrough;
+            cs.vert_align = f.vert_align;
             if !f.name.is_empty() {
                 cs.font.clone_from(&f.name);
             }
@@ -946,6 +949,19 @@ impl ParsedStylesBook {
                                         }
                                         cur_font.strikethrough =
                                             val.as_deref().map_or(true, parse_ooxml_bool);
+                                    }
+                                    "vertAlign" => {
+                                        let mut val = None;
+                                        for a in e.attributes().flatten() {
+                                            if local_attr_name(a.key.as_ref()) == "val" {
+                                                val = Some(a.value);
+                                            }
+                                        }
+                                        cur_font.vert_align = match val.as_deref() {
+                                            Some("superscript") => 1,
+                                            Some("subscript") => 2,
+                                            _ => 0,
+                                        };
                                     }
                                     "color" => {
                                         cur_font.color = RawColor::from_elem(e);
@@ -1734,6 +1750,18 @@ fn string_item(r: &mut Reader<&[u8]>) -> Result<(String, Vec<RichRun>)> {
                             match prop {
                                 "b" => run.bold = on,
                                 "i" => run.italic = on,
+                                "u" => {
+                                    run.underline =
+                                        !matches!(val.as_deref(), Some("none" | "0" | "false"));
+                                }
+                                "strike" => run.strikethrough = on,
+                                "vertAlign" => {
+                                    run.vert_align = match val.as_deref() {
+                                        Some("superscript") => 1,
+                                        Some("subscript") => 2,
+                                        _ => 0,
+                                    };
+                                }
                                 "rFont" => run.font = val.map(|v| crate::model::xml_unescape(&v)),
                                 "sz" => run.size = val.and_then(|v| v.parse().ok()),
                                 "color" => {
@@ -2063,8 +2091,10 @@ fn cell(
                             Some("dataTable") => {
                                 let rect = attr(e, "ref").and_then(|v| crate::arr::parse_a1_range(&v));
                                 let flag = |key| attr(e, key).is_some_and(|v| matches!(v.as_ref(), "1" | "true"));
-                                let input = |key| attr(e, key).and_then(|v| crate::sparse::parse_ref(&v))
-                                    .map(|(r,c)| crate::model::cell_name(r,c));
+                                let input = |key| attr(e, key).and_then(|v| {
+                                    let clean: String = v.chars().filter(|&ch| ch != '$').collect();
+                                    crate::sparse::parse_ref(&clean)
+                                }).map(|(r,c)| crate::model::cell_name(r,c));
                                 if let Some(rect) = rect && (rect.0,rect.1) == pos && rect.0 > 0 && rect.1 > 0
                                     && (rect.2 - rect.0 + 1) as u64 * (rect.3 - rect.1 + 1) as u64 <= 1_000_000
                                     && !flag("del1") && !flag("del2") && let Some(first) = input("r1")

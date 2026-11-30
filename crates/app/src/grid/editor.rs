@@ -189,13 +189,14 @@ impl SheetApp {
                     g
                 };
                 let mut buffer = rich_edit::RunBuffer::new(&mut ed.buf, &ed.rich);
-                        let out = if multiline {
+                let out = if multiline {
                     egui::TextEdit::multiline(&mut buffer)
                         .id(egui::Id::new("grid_edit"))
                         .frame(false)
                         .margin(egui::Margin::ZERO)
                         .desired_rows(1)
                         .desired_width(text_rect.width())
+                        .return_key(Some(egui::KeyboardShortcut::new(egui::Modifiers::ALT, Key::Enter)))
                         .layouter(&mut layouter)
                         .show(&mut child)
                 } else {
@@ -454,7 +455,7 @@ impl SheetApp {
                 self.refresh_dv_source(dr, dc);
                 let all_count = self.dv_cache.len();
                 if !self.dv_cache.is_empty() {
-                    let pos = egui::pos2(view.x.body(dc), view.y.body(dr) + rows.size(dr));
+                    let pos = egui::pos2(view.x.position(dc), view.y.end_position(dr));
                     let mut picked: Option<(usize, String)> = None;
                     let mut close = false;
                     let selection = if dv.multi_select {

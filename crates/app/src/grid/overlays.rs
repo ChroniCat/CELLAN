@@ -267,8 +267,8 @@ impl SheetApp {
                 for (idx, &(pr1, pc1, pr2, pc2)) in preview.rects.iter().enumerate() {
                     let x0 = view.x.position(pc1);
                     let y0 = view.y.position(pr1);
-                    let x1 = view.x.position(pc2 + 1);
-                    let y1 = view.y.position(pr2 + 1);
+                    let x1 = view.x.end_position(pc2);
+                    let y1 = view.y.end_position(pr2);
                     let rr = Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
                     if !rr.intersects(clip) {
                         continue;
@@ -413,7 +413,7 @@ impl SheetApp {
                 );
                 let ir = ui.interact(
                     icon_rect.expand(3.0),
-                    egui::Id::new(("cross_trace_icon", idx)),
+                    ui.make_persistent_id(("cross_trace_icon", idx)),
                     Sense::click(),
                 );
                 if ir

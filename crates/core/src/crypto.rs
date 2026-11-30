@@ -99,11 +99,11 @@ fn attr<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     Some(&rest[..q])
 }
 
-/// 截取一个自闭合标签块（含属性），找不到返回 None
+/// 截取一个元素起始标签块（支持 `<tag .../>` 及 `<tag ...>...</tag>` 的开始标签），找不到返回 None
 fn tag_block<'a>(xml: &'a str, start_tag: &str) -> Option<&'a str> {
     let i = xml.find(start_tag)?;
     let rest = &xml[i..];
-    let end = rest.find("/>").map(|e| e + 2)?;
+    let end = rest.find('>').map(|e| e + 1)?;
     Some(&rest[..end])
 }
 
@@ -1097,14 +1097,17 @@ pub fn decrypt_bytes(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
         bail!("EncryptedPackage 太短");
     }
 
-    // HMAC dataIntegrity 完整性校验（若 EncryptionInfo 提供）
-    if let (Some(enc_hk), Some(enc_hv)) = (&mat.enc_hmac_key, &mat.enc_hmac_value) {
-        let hlen = mat.data_hash_alg.digest_len();
-        let iv_hk = derive_iv_alg(mat.data_hash_alg, &mat.salt_pkg, &BLOCK_HMAC_KEY);
-        let iv_hv = derive_iv_alg(mat.data_hash_alg, &mat.salt_pkg, &BLOCK_HMAC_VALUE);
-        let dec_hk = aes_cbc_decrypt_any(&mat.key, &iv_hk, enc_hk)?;
-        let dec_hv = aes_cbc_decrypt_any(&mat.key, &iv_hv, enc_hv)?;
-        if dec_hk.len() >= hlen && dec_hv.len() >= hlen {
+    // HMAC dataIntegrity 完整性校验（若 EncryptionInfo 提供任一属性则必须完整通过）
+    match (&mat.enc_hmac_key, &mat.enc_hmac_value) {
+        (Some(enc_hk), Some(enc_hv)) => {
+            let hlen = mat.data_hash_alg.digest_len();
+            let iv_hk = derive_iv_alg(mat.data_hash_alg, &mat.salt_pkg, &BLOCK_HMAC_KEY);
+            let iv_hv = derive_iv_alg(mat.data_hash_alg, &mat.salt_pkg, &BLOCK_HMAC_VALUE);
+            let dec_hk = aes_cbc_decrypt_any(&mat.key, &iv_hk, enc_hk)?;
+            let dec_hv = aes_cbc_decrypt_any(&mat.key, &iv_hv, enc_hv)?;
+            if dec_hk.len() < hlen || dec_hv.len() < hlen {
+                bail!("加密包 dataIntegrity HMAC 字段长度异常：文件可能已被篡改或损坏");
+            }
             let computed = hmac_generic(mat.data_hash_alg, &dec_hk[..hlen], &pkg);
             // 常量时间比对，防止密文被篡改静默解出损坏包
             let mut diff = 0u8;
@@ -1115,6 +1118,10 @@ pub fn decrypt_bytes(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
                 bail!("加密包 HMAC 完整性校验失败：文件可能已被篡改或损坏");
             }
         }
+        (Some(_), None) | (None, Some(_)) => {
+            bail!("加密包 dataIntegrity 字段不完整：文件可能已被篡改或损坏");
+        }
+        (None, None) => {}
     }
 
     let mut size_bytes = [0u8; 8];

@@ -37,10 +37,10 @@ impl SheetApp {
                 let in_row_head = p.x < origin.x + head_w && p.y >= origin.y + hh;
                 if in_col_head || in_row_head {
                     let (label, rect) = if in_col_head {
-                        let c = cols.index_at((off_x + p.x - (origin.x + head_w) - 1.0).max(0.0));
+                        let c = view.x.index_at(p.x);
                         (whole_col_label(c), (0u32, c, 1_048_575u32, c))
                     } else {
-                        let r = rows.index_at((off_y + p.y - (origin.y + hh) - 1.0).max(0.0));
+                        let r = view.y.index_at(p.y);
                         (whole_row_label(r), (r, 0u32, r, 16_383u32))
                     };
                     let label = self.qualify_ref(&label);
@@ -180,7 +180,7 @@ impl SheetApp {
                     let (r1, c1, r2, c2) = self.sel_rect();
                     let boxr = Rect::from_min_max(
                         egui::pos2(view.x.position(c1), view.y.position(r1)),
-                        egui::pos2(view.x.position(c2 + 1), view.y.position(r2 + 1)),
+                        egui::pos2(view.x.end_position(c2), view.y.end_position(r2)),
                     );
                     // 边框环：离边框 4px 以内、且不在选区内部
                     let near_border =
@@ -206,7 +206,7 @@ impl SheetApp {
                 let nc2 = nc1 + (c2 - c1);
                 let g = Rect::from_min_max(
                     egui::pos2(view.x.position(nc1), view.y.position(nr1)),
-                    egui::pos2(view.x.position(nc2 + 1), view.y.position(nr2 + 1)),
+                    egui::pos2(view.x.end_position(nc2), view.y.end_position(nr2)),
                 );
                 painter.rect_stroke(
                     g,
@@ -288,7 +288,7 @@ impl SheetApp {
                     let (r1, c1, r2, c2) = self.sel_rect();
                     let boxr = Rect::from_min_max(
                         egui::pos2(view.x.position(c1), view.y.position(r1)),
-                        egui::pos2(view.x.position(c2 + 1), view.y.position(r2 + 1)),
+                        egui::pos2(view.x.end_position(c2), view.y.end_position(r2)),
                     );
                     if boxr.expand(3.5).contains(p) && !boxr.shrink(3.5).contains(p) {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
@@ -325,7 +325,7 @@ impl SheetApp {
                     let shift_held = ui.ctx().input(|i| i.modifiers.shift);
                     if in_col_head {
                         // 边界属于「左边界所在的列」：指针正好在 x=边界 时要取左边那列
-                        let c = cols.index_at((off_x + p.x - (origin.x + head_w) - 1.0).max(0.0));
+                        let c = view.x.index_at((p.x - 1.0).max(origin.x + head_w));
                         if (p.x - (view.x.position(c) + cols.size(c))).abs() <= edge_zone {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                         } else if shift_held {
@@ -334,7 +334,7 @@ impl SheetApp {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
                     } else if in_row_head {
-                        let r = rows.index_at((off_y + p.y - (origin.y + hh) - 1.0).max(0.0));
+                        let r = view.y.index_at((p.y - 1.0).max(origin.y + hh));
                         if (p.y - (view.y.position(r) + rows.size(r))).abs() <= edge_zone {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
                         } else if shift_held {
@@ -356,7 +356,7 @@ impl SheetApp {
                     let in_col_head = p.y < origin.y + hh && p.x >= origin.x + head_w;
                     let in_row_head = p.x < origin.x + head_w && p.y >= origin.y + hh;
                     if in_col_head {
-                        let c = cols.index_at((off_x + p.x - (origin.x + head_w) - 1.0).max(0.0));
+                        let c = view.x.index_at((p.x - 1.0).max(origin.x + head_w));
                         if (p.x - (view.x.position(c) + cols.size(c))).abs() <= edge_zone + 2.0 {
                             // 记模型宽度；若当前选中了包含 c 的连续多整列，保持多列选区并同步拖动全部选中列宽
                             let raw_w = self.wb.sheet(self.sheet_idx).cols.size(c);
@@ -385,7 +385,7 @@ impl SheetApp {
                             self.sel_end = (1_048_575, c);
                         }
                     } else if in_row_head {
-                        let r = rows.index_at((off_y + p.y - (origin.y + hh) - 1.0).max(0.0));
+                        let r = view.y.index_at((p.y - 1.0).max(origin.y + hh));
                         if (p.y - (view.y.position(r) + rows.size(r))).abs() <= edge_zone + 2.0 {
                             let raw_h = self.wb.sheet(self.sheet_idx).rows.size(r);
                             let Some(targets) = self.axis_drag_targets(r, false) else { return true };
@@ -458,7 +458,7 @@ impl SheetApp {
                     self.sel_end = (1_048_575, 16_383);
                     self.status = "已选中全表".into();
                 } else if in_head_y {
-                    let c = cols.index_at((off_x + pos.x - (origin.x + head_w) - 1.0).max(0.0));
+                    let c = view.x.index_at((pos.x - 1.0).max(origin.x + head_w));
                     // 双击列右边界 = 自适应列宽
                     let edge = view.x.position(c) + cols.size(c);
                     if debug_flags::hit_log() {
@@ -599,7 +599,7 @@ impl SheetApp {
                     }
                     let cur_box = Rect::from_min_max(
                         egui::pos2(view.x.position(cur_c1), view.y.position(cur_r1)),
-                        egui::pos2(view.x.position(cur_c2 + 1), view.y.position(cur_r2 + 1)),
+                        egui::pos2(view.x.end_position(cur_c2), view.y.end_position(cur_r2)),
                     );
                     let on_border =
                         cur_box.expand(4.0).contains(p) && !cur_box.shrink(4.0).contains(p);
@@ -654,10 +654,18 @@ impl SheetApp {
                         let r = view.y.index_at(p.y);
                         let shift = ui.input(|i| i.modifiers.shift);
                         if shift && self.pick_anchor.is_some() && self.pick_span.is_some() {
-                            // Shift+点：把上一次插入的单格引用扩成区域（锚点仍在第一次点的格）
+                            // Shift+点：把上一次插入的单格引用扩成区域（锚点仍在第一次点的格，跨表保留表名）
                             let a = self.pick_anchor.unwrap();
                             let span = self.pick_span.unwrap();
-                            let label = range_label(a, (r, c));
+                            let name = match self.edit_sheet {
+                                Some(es) if es != self.sheet_idx => self
+                                    .wb
+                                    .sheets
+                                    .get(self.sheet_idx)
+                                    .map(|s| s.name.clone()),
+                                _ => None,
+                            };
+                            let label = pick_range_label(name.as_deref(), a, (r, c));
                             if let Some(ed) = self.editing.as_mut() {
                                 let (buf, caret) = replace_char_span(&ed.buf, span, &label);
                                 ed.buf = buf;

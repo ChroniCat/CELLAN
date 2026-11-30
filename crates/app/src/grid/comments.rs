@@ -16,6 +16,9 @@ impl SheetApp {
         let body_x = surface.view.x.body_start;
         let body_y = surface.view.y.body_start;
         let readonly = surface.readonly;
+        if self.split_panes.is_some() && readonly {
+            return;
+        }
         // 计算任意（可能合并的）单元格在当前窗格中的精确屏幕矩形与所属窗格裁剪边界：
         // 彻底修复冻结首行/首列末尾格调用 view.x.position(mc2+1)/view.y.position(mr2+1) 跌入滚动区导致浮签漂移或穿模的问题。
         let cell_screen_bounds = |mr1: u32, mc1: u32, mr2: u32, mc2: u32| -> Option<(Rect, Rect)> {

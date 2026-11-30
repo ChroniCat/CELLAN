@@ -536,6 +536,21 @@ pub fn build_sheet(
                         .map_or(c1, |f| f.col);
                     ((field - c1).to_string(), "1048828".to_owned())
                 }
+                None if matches!(
+                    v.show_as,
+                    ShowAs::RunningTotal
+                        | ShowAs::PercentRunningTotal
+                        | ShowAs::RankAsc
+                        | ShowAs::RankDesc
+                ) =>
+                {
+                    let field = spec
+                        .rows
+                        .last()
+                        .or_else(|| spec.cols.last())
+                        .map_or(c1, |f| f.col);
+                    ((field - c1).to_string(), "0".to_owned())
+                }
                 None => ("0".to_string(), "0".to_string()),
             };
             format!(
@@ -1022,6 +1037,21 @@ pub fn build_model_wb(
                     .map_or(c1, |f| f.col);
                 ((field - c1).to_string(), "1048828".to_owned())
             }
+            None if matches!(
+                v.show_as,
+                ShowAs::RunningTotal
+                    | ShowAs::PercentRunningTotal
+                    | ShowAs::RankAsc
+                    | ShowAs::RankDesc
+            ) =>
+            {
+                let field = spec
+                    .rows
+                    .last()
+                    .or_else(|| spec.cols.last())
+                    .map_or(c1, |f| f.col);
+                ((field - c1).to_string(), "0".to_owned())
+            }
             None => ("0".to_string(), "0".to_string()),
         };
         let _ = write!(
@@ -1045,13 +1075,19 @@ pub fn build_model_wb(
     };
 
     let out_rect = model.rect;
+    let body_top = out_rect.0.saturating_add(meta.page_filter_rows).min(out_rect.2);
     let loc = format!(
         "{}{}:{}{}",
         col_name(out_rect.1),
-        out_rect.0 + 1,
+        body_top + 1,
         col_name(out_rect.3),
         out_rect.2 + 1
     );
+    let page_count_attrs = if !spec.filters.is_empty() && meta.page_filter_rows > 0 {
+        format!(" rowPageCount=\"{}\" colPageCount=\"1\"", spec.filters.len())
+    } else {
+        String::new()
+    };
     let compact_flag = u8::from(opts.report_layout == crate::pivot_engine::ReportLayout::Compact);
     let outline_flag = u8::from(opts.report_layout != crate::pivot_engine::ReportLayout::Compact);
     let rgrand_attr = if opts.row_grand_totals { "" } else { " rowGrandTotals=\"0\"" };
@@ -1068,7 +1104,7 @@ pub fn build_model_wb(
     let c_stripes = u8::from(opts.banded_cols);
 
     let table = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><pivotTableDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" name=\"{}\" cacheId=\"{cache_id}\" dataCaption=\"值\" updatedVersion=\"6\" minRefreshableVersion=\"3\" createdVersion=\"6\" applyWidthHeightFormats=\"1\" useAutoFormatting=\"1\" itemPrintTitles=\"1\" indent=\"0\" outline=\"{outline_flag}\" outlineData=\"{outline_flag}\" compact=\"{compact_flag}\" compactData=\"{compact_flag}\" multipleFieldFilters=\"1\"{rgrand_attr}{cgrand_attr}{missing_attr}><location ref=\"{loc}\" firstHeaderRow=\"1\" firstDataRow=\"{first_data_row}\" firstDataCol=\"{first_data_col}\"/><pivotFields count=\"{total_cache_fields}\">{pfields}</pivotFields>{row_fields_xml}{col_fields_xml}{page_fields_xml}{data_fields_section}<pivotTableStyleInfo name=\"{style_name}\" showRowHeaders=\"1\" showColHeaders=\"1\" showRowStripes=\"{r_stripes}\" showColStripes=\"{c_stripes}\" showLastColumn=\"1\"/></pivotTableDefinition>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><pivotTableDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" name=\"{}\" cacheId=\"{cache_id}\" dataCaption=\"值\" updatedVersion=\"6\" minRefreshableVersion=\"3\" createdVersion=\"6\" applyWidthHeightFormats=\"1\" useAutoFormatting=\"1\" itemPrintTitles=\"1\" indent=\"0\" outline=\"{outline_flag}\" outlineData=\"{outline_flag}\" compact=\"{compact_flag}\" compactData=\"{compact_flag}\" multipleFieldFilters=\"1\"{rgrand_attr}{cgrand_attr}{missing_attr}><location ref=\"{loc}\" firstHeaderRow=\"1\" firstDataRow=\"{first_data_row}\" firstDataCol=\"{first_data_col}\"{page_count_attrs}/><pivotFields count=\"{total_cache_fields}\">{pfields}</pivotFields>{row_fields_xml}{col_fields_xml}{page_fields_xml}{data_fields_section}<pivotTableStyleInfo name=\"{style_name}\" showRowHeaders=\"1\" showColHeaders=\"1\" showRowStripes=\"{r_stripes}\" showColStripes=\"{c_stripes}\" showLastColumn=\"1\"/></pivotTableDefinition>",
         esc(table_name)
     );
 

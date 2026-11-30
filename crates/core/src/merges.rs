@@ -620,6 +620,19 @@ fn parse_layout_with_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> SheetLayout {
                             }
                         }
                     }
+                } else if name == "filters" || name.ends_with(":filters") {
+                    if let (Some(col), Some(range)) = (cur_col, af_range)
+                        && let Some(key) = range.1.checked_add(col).filter(|&k| k < 16_384)
+                    {
+                        for a in e.attributes().flatten() {
+                            if a.key.as_ref().ends_with("blank") {
+                                let v = crate::model::xml_unescape(&a.value.to_string());
+                                if v == "1" || v.eq_ignore_ascii_case("true") {
+                                    af_allows.entry(key).or_default().insert(String::new());
+                                }
+                            }
+                        }
+                    }
                 } else if name == "filter" || name.ends_with(":filter") {
                     if let (Some(col), Some(range)) = (cur_col, af_range)
                         && let Some(key) = range.1.checked_add(col).filter(|&k| k < 16_384)

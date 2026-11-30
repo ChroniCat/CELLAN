@@ -581,7 +581,7 @@ impl FileTree {
             }
         } else {
             let ext = ext_of(path);
-            let editable = matches!(ext.as_str(), "xlsx" | "xlsm" | "xls" | "ods" | "csv" | "tsv");
+            let editable = matches!(ext.as_str(), "xlsx" | "xlsm" | "xltx" | "xltm" | "xls" | "xlsb" | "et" | "ett" | "ods" | "csv" | "tsv");
             if !editable {
                 return; // 文件树只列能打开的表
             }

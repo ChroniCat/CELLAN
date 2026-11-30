@@ -401,16 +401,9 @@ pub(crate) fn paint_out_on_egui(
                 font_id: FontId::new(px_size, fam),
                 color: col,
                 italics: t.italic,
-                underline: if t.underline && !t.double_underline {
-                    Stroke::new((px_size * 0.065).max(0.5), col)
-                } else {
-                    Stroke::NONE
-                },
-                strikethrough: if t.strikethrough {
-                    Stroke::new((px_size * 0.065).max(0.5), col)
-                } else {
-                    Stroke::NONE
-                },
+                // Decorations are already emitted as clipped vector lines in `ops.lines`.
+                underline: Stroke::NONE,
+                strikethrough: Stroke::NONE,
                 ..Default::default()
             },
         );
@@ -423,25 +416,11 @@ pub(crate) fn paint_out_on_egui(
                 egui::epaint::TextShape::new(top_left, galley, col).with_angle(angle),
             ));
         } else {
-            let gw = galley.size().x;
             target_painter.galley(top_left, galley, col);
-            if t.double_underline {
-                let lw = (px_size * 0.055).max(0.5);
-                let y1 = base.y + (px_size * 0.08).max(0.8);
-                let y2 = y1 + (lw * 2.1).max(1.4);
-                target_painter.line_segment(
-                    [egui::pos2(base.x, y1), egui::pos2(base.x + gw, y1)],
-                    Stroke::new(lw, col),
-                );
-                target_painter.line_segment(
-                    [egui::pos2(base.x, y2), egui::pos2(base.x + gw, y2)],
-                    Stroke::new(lw, col),
-                );
-            }
         }
     }
 
-    // 9. 半透明斜角 / 平铺矢量水印
+    // 9. 半透明斜角 / 平铺矢量水印（`(wm.x, wm.y)` 已是旋转后左基线原点，只需沿法线抬升字高基线）
     if !ops.watermarks.is_empty() {
         let wp = painter.with_clip_rect(page_rect);
         for wm in &ops.watermarks {
@@ -455,13 +434,9 @@ pub(crate) fn paint_out_on_egui(
             );
             let angle = -wm.angle_deg.to_radians();
             let (sa, ca) = angle.sin_cos();
-            let hx = galley.size().x * 0.5;
-            let hy = galley.size().y * 0.5;
-            let center = to_xy(wm.x, wm.y);
-            let pos = egui::pos2(
-                center.x - (hx * ca - hy * sa),
-                center.y - (hx * sa + hy * ca),
-            );
+            let ascent = galley.size().y * 0.84;
+            let base = to_xy(wm.x, wm.y);
+            let pos = egui::pos2(base.x + ascent * sa, base.y - ascent * ca);
             wp.add(egui::Shape::Text(
                 egui::epaint::TextShape::new(pos, galley, col).with_angle(angle),
             ));

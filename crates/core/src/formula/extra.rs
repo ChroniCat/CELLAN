@@ -4267,11 +4267,12 @@ fn format_cn_number(n: u64, upper: bool) -> String {
         }
         need_zero = false;
         let ds = [g / 1000, (g / 100) % 10, (g / 10) % 10, g % 10];
+        let mut group_started = false;
         let mut inner_zero = false;
         for (pos, &d) in ds.iter().enumerate() {
             let u = 3 - pos;
             if d == 0 {
-                if !out.is_empty() {
+                if group_started {
                     inner_zero = true;
                 }
             } else {
@@ -4285,6 +4286,7 @@ fn format_cn_number(n: u64, upper: bool) -> String {
                     out.push(digs[d]);
                     out.push_str(units[u]);
                 }
+                group_started = true;
             }
         }
         out.push_str(bigs[gi.min(bigs.len() - 1)]);
