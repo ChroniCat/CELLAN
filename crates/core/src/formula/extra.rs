@@ -3,8 +3,8 @@
 
 use super::dist;
 use super::functions::{
-    arg, current_date_system, date_to_serial_in, first_numbers, flatten_values, int_arg,
-    match_criteria, num, numbers, opt_num, r, range_dims, range_get, serial_to_date_in, text,
+    arg, current_date_system, date_to_serial_in, first_numbers, int_arg, match_criteria, num,
+    numbers, opt_num, r, range_dims, range_get, serial_to_date_in, text,
 };
 use super::{Arg, ErrKind, FValue};
 use crate::model::DateSystem;
@@ -66,6 +66,675 @@ fn check_p(p: f64) -> Result<f64, ErrKind> {
     }
 }
 
+fn check_p_open(p: f64) -> Result<f64, ErrKind> {
+    if p > 0.0 && p < 1.0 {
+        Ok(p)
+    } else {
+        Err(ErrKind::Num)
+    }
+}
+
+fn strict_num(v: &FValue) -> Result<f64, ErrKind> {
+    match v {
+        FValue::Number(n) if n.is_finite() => Ok(*n),
+        FValue::Error(e) => Err(*e),
+        _ => Err(ErrKind::Value),
+    }
+}
+
+/// 成对提取两个区域/数组中同位置均为 `FValue::Number` 的数值对。
+/// 长度不等返回 `#N/A`，任一侧遇到错误立即传播，任一侧为空白/文本/布尔则跳过该对。
+pub(super) fn paired_numbers(a: &Arg, b: &Arg) -> Result<(Vec<f64>, Vec<f64>), ErrKind> {
+    if let Arg::Val(FValue::Error(e)) = a {
+        return Err(*e);
+    }
+    if let Arg::Val(FValue::Error(e)) = b {
+        return Err(*e);
+    }
+    let sa = a.slice();
+    let sb = b.slice();
+    if sa.len() != sb.len() {
+        return Err(ErrKind::Na);
+    }
+    let mut xs = Vec::with_capacity(sa.len());
+    let mut ys = Vec::with_capacity(sb.len());
+    for (va, vb) in sa.iter().zip(sb.iter()) {
+        if let FValue::Error(e) = va {
+            return Err(*e);
+        }
+        if let FValue::Error(e) = vb {
+            return Err(*e);
+        }
+        if let (FValue::Number(na), FValue::Number(nb)) = (va, vb) {
+            xs.push(*na);
+            ys.push(*nb);
+        }
+    }
+    Ok((xs, ys))
+}
+
+/// 将单参数统计查询（如 PERCENTILE.EXC / QUARTILE.EXC / FORECAST）沿数组参数提升。
+fn lift_single_arg(
+    a: &Arg,
+    f: impl Fn(&FValue) -> Result<FValue, ErrKind>,
+) -> Result<FValue, ErrKind> {
+    let (rows, cols) = range_dims(a);
+    if rows <= 1 && cols <= 1 {
+        return f(&a.first());
+    }
+    let total = super::checked_array_len(rows, cols, super::MAX_ARRAY_CELLS)?;
+    let slice = a.slice();
+    let mut out = Vec::with_capacity(total);
+    for idx in 0..total {
+        let v = slice.get(idx).unwrap_or(&FValue::Empty);
+        out.push(f(v).unwrap_or_else(FValue::Error));
+    }
+    Ok(FValue::Array(Arc::new(super::value::Array::new(rows, cols, out))))
+}
+
+/// 沿任意数量标量/数组参数按 Excel `#N/A` 补齐广播规则进行元素级提升。
+fn lift_broadcast_args(
+    args: &[&Arg],
+    f: impl Fn(&[&FValue]) -> Result<FValue, ErrKind>,
+) -> Result<FValue, ErrKind> {
+    let mut rows = 1usize;
+    let mut cols = 1usize;
+    let mut is_array = false;
+    let dims: Vec<(usize, usize)> = args
+        .iter()
+        .map(|a| {
+            let (r, c) = range_dims(a);
+            if r > 1 || c > 1 {
+                is_array = true;
+                rows = rows.max(r);
+                cols = cols.max(c);
+            }
+            (r, c)
+        })
+        .collect();
+    if !is_array {
+        let vals: Vec<FValue> = args.iter().map(|a| a.first()).collect();
+        let refs: Vec<&FValue> = vals.iter().collect();
+        return f(&refs);
+    }
+    let total = super::checked_array_len(rows, cols, super::MAX_ARRAY_CELLS)?;
+    let slices: Vec<&[FValue]> = args.iter().map(|a| a.slice()).collect();
+    let na = FValue::Error(ErrKind::Na);
+    let mut out = Vec::with_capacity(total);
+    let mut refs: Vec<&FValue> = Vec::with_capacity(args.len());
+    for rr in 0..rows {
+        for cc in 0..cols {
+            refs.clear();
+            let mut oob = false;
+            for (i, &(ar, ac)) in dims.iter().enumerate() {
+                let ri = if ar <= 1 { 0 } else { rr };
+                let ci = if ac <= 1 { 0 } else { cc };
+                if ri >= ar || ci >= ac {
+                    oob = true;
+                    break;
+                }
+                let idx = ri * ac.max(1) + ci;
+                refs.push(slices[i].get(idx).unwrap_or(&FValue::Empty));
+            }
+            if oob {
+                out.push(na.clone());
+            } else {
+                out.push(f(&refs).unwrap_or_else(FValue::Error));
+            }
+        }
+    }
+    Ok(FValue::Array(Arc::new(super::value::Array::new(rows, cols, out))))
+}
+
+fn collect_a_numbers(args: &[Arg]) -> Result<Vec<f64>, ErrKind> {
+    let mut nums = Vec::new();
+    for a in args {
+        match a {
+            Arg::Range { values, .. } => {
+                for v in values.iter() {
+                    match v {
+                        FValue::Error(e) => return Err(*e),
+                        FValue::Empty => {}
+                        FValue::Number(n) => nums.push(*n),
+                        FValue::Bool(b) => nums.push(if *b { 1.0 } else { 0.0 }),
+                        FValue::Text(_) => nums.push(0.0),
+                        FValue::Lambda(_) => return Err(ErrKind::Value),
+                        FValue::Array(_) => {}
+                    }
+                }
+            }
+            Arg::Val(FValue::Array(arr)) => {
+                for v in arr.data.iter() {
+                    match v {
+                        FValue::Error(e) => return Err(*e),
+                        FValue::Empty => {}
+                        FValue::Number(n) => nums.push(*n),
+                        FValue::Bool(b) => nums.push(if *b { 1.0 } else { 0.0 }),
+                        FValue::Text(_) => nums.push(0.0),
+                        FValue::Lambda(_) => return Err(ErrKind::Value),
+                        FValue::Array(_) => {}
+                    }
+                }
+            }
+            Arg::Val(v) => match v {
+                FValue::Error(e) => return Err(*e),
+                FValue::Empty => nums.push(0.0),
+                FValue::Number(n) => nums.push(*n),
+                FValue::Bool(b) => nums.push(if *b { 1.0 } else { 0.0 }),
+                FValue::Text(_) => nums.push(v.to_number()?),
+                FValue::Lambda(_) => return Err(ErrKind::Value),
+                FValue::Array(_) => unreachable!(),
+            },
+        }
+    }
+    Ok(nums)
+}
+
+pub(super) fn stdevpa(args: &[Arg]) -> Result<FValue, ErrKind> {
+    let nums = collect_a_numbers(args)?;
+    Ok(FValue::number(super::functions::std_dev(&nums, false)?))
+}
+
+pub(super) fn varpa(args: &[Arg]) -> Result<FValue, ErrKind> {
+    let nums = collect_a_numbers(args)?;
+    let sd = super::functions::std_dev(&nums, false)?;
+    Ok(FValue::number(sd * sd))
+}
+
+pub(super) fn munit(args: &[Arg]) -> Result<FValue, ErrKind> {
+    let dim = int_arg(args, 0)?;
+    if dim <= 0 {
+        return Err(ErrKind::Value);
+    }
+    let n = dim as usize;
+    let total = super::checked_array_len(n, n, super::MAX_ARRAY_CELLS)?;
+    let mut out = vec![FValue::Number(0.0); total];
+    for i in 0..n {
+        out[i * n + i] = FValue::Number(1.0);
+    }
+    Ok(FValue::Array(Arc::new(super::value::Array::new(n, n, out))))
+}
+
+fn binom_pmf_safe(k: f64, n: f64, p: f64) -> f64 {
+    if p == 0.0 {
+        return if k == 0.0 { 1.0 } else { 0.0 };
+    }
+    if p == 1.0 {
+        return if k == n { 1.0 } else { 0.0 };
+    }
+    let ln_c = dist::gamma_ln(n + 1.0) - dist::gamma_ln(k + 1.0) - dist::gamma_ln(n - k + 1.0);
+    (ln_c + k * p.ln() + (n - k) * (1.0 - p).ln()).exp()
+}
+
+fn parse_en_month(tok: &str) -> Option<u32> {
+    match tok.to_ascii_lowercase().as_str() {
+        "jan" | "january" => Some(1),
+        "feb" | "february" => Some(2),
+        "mar" | "march" => Some(3),
+        "apr" | "april" => Some(4),
+        "may" => Some(5),
+        "jun" | "june" => Some(6),
+        "jul" | "july" => Some(7),
+        "aug" | "august" => Some(8),
+        "sep" | "sept" | "september" => Some(9),
+        "oct" | "october" => Some(10),
+        "nov" | "november" => Some(11),
+        "dec" | "december" => Some(12),
+        _ => None,
+    }
+}
+
+fn expand_two_digit_year(tok: &str, raw: i32) -> i32 {
+    if tok.len() <= 2 {
+        if raw < 30 { 2000 + raw } else { 1900 + raw }
+    } else {
+        raw
+    }
+}
+
+fn validated_date_serial(sys: DateSystem, y: i32, m: u32, d: u32) -> Option<f64> {
+    let min_year = if sys.is_1904() { 1904 } else { 1900 };
+    if y < min_year || y > 9999 {
+        return None;
+    }
+    let serial = date_to_serial_in(sys, y, m, d)?;
+    if (!sys.is_1904() && serial < 1.0) || serial < 0.0 {
+        return None;
+    }
+    Some(serial)
+}
+
+fn parse_date_only(s: &str, sys: DateSystem) -> Option<f64> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    // 中文日期：YYYY年M月D日 / YYYY年M月D
+    if t.contains('年') && t.contains('月') {
+        let rest = t.strip_suffix('日').unwrap_or(t);
+        let (ys, after_y) = rest.split_once('年')?;
+        let (ms, ds) = after_y.split_once('月')?;
+        let ys = ys.trim();
+        let ms = ms.trim();
+        let ds = ds.trim();
+        if ys.is_empty() || ms.is_empty() || ds.is_empty() {
+            return None;
+        }
+        let y = ys.parse::<i32>().ok()?;
+        let m = ms.parse::<u32>().ok()?;
+        let d = ds.parse::<u32>().ok()?;
+        return validated_date_serial(sys, y, m, d);
+    }
+
+    // 英文月份格式：15-Jan-2024 / Jan 15, 2024 / January 15 2024 / 2024-Jan-15
+    if t.bytes().any(|b| b.is_ascii_alphabetic()) {
+        let tokens: Vec<&str> = t
+            .split(|c: char| c == '-' || c == '/' || c == ',' || c.is_ascii_whitespace())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if tokens.len() != 3 {
+            return None;
+        }
+        let m0 = parse_en_month(tokens[0]);
+        let m1 = parse_en_month(tokens[1]);
+        let m2 = parse_en_month(tokens[2]);
+        let (y, m, d) = match (m0, m1, m2) {
+            (Some(m), None, None) => {
+                // Mon DD, YYYY
+                if !tokens[1].bytes().all(|b| b.is_ascii_digit())
+                    || !tokens[2].bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                let d = tokens[1].parse::<u32>().ok()?;
+                let y = expand_two_digit_year(tokens[2], tokens[2].parse::<i32>().ok()?);
+                (y, m, d)
+            }
+            (None, Some(m), None) => {
+                if !tokens[0].bytes().all(|b| b.is_ascii_digit())
+                    || !tokens[2].bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                let a = tokens[0].parse::<i32>().ok()?;
+                let c = tokens[2].parse::<i32>().ok()?;
+                if tokens[0].len() == 4 || a > 31 {
+                    // YYYY-Mon-DD
+                    (a, m, u32::try_from(c).ok()?)
+                } else {
+                    // DD-Mon-YYYY
+                    let y = expand_two_digit_year(tokens[2], c);
+                    (y, m, u32::try_from(a).ok()?)
+                }
+            }
+            _ => return None,
+        };
+        return validated_date_serial(sys, y, m, d);
+    }
+
+    // 纯数字分隔日期：YYYY-MM-DD / YYYY/MM/DD / M/D/YYYY / M-D-YYYY
+    let sep = if t.contains('-') && !t.contains('/') {
+        '-'
+    } else if t.contains('/') && !t.contains('-') {
+        '/'
+    } else {
+        return None;
+    };
+    let parts: Vec<&str> = t.split(sep).collect();
+    if parts.len() != 3 || parts.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let a = parts[0].parse::<i32>().ok()?;
+    let b = parts[1].parse::<u32>().ok()?;
+    let c = parts[2].parse::<i32>().ok()?;
+    let (y, m, d) = if parts[0].len() == 4 || a > 31 {
+        // ISO YYYY-MM-DD / YYYY/MM/DD
+        (a, b, u32::try_from(c).ok()?)
+    } else if parts[2].len() == 4 || parts[2].len() == 2 {
+        // Excel 美式 M/D/Y
+        let y = expand_two_digit_year(parts[2], c);
+        (y, u32::try_from(a).ok()?, b)
+    } else {
+        return None;
+    };
+    validated_date_serial(sys, y, m, d)
+}
+
+fn parse_time_only(s: &str) -> Option<f64> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let upper = t.to_ascii_uppercase();
+    let (body, am, pm) = if let Some(b) = upper.strip_suffix("AM") {
+        (b.trim_end(), true, false)
+    } else if let Some(b) = upper.strip_suffix("PM") {
+        (b.trim_end(), false, true)
+    } else {
+        (upper.as_str(), false, false)
+    };
+    if body.is_empty() || body.contains(|c: char| c.is_ascii_whitespace()) {
+        return None;
+    }
+    let parts: Vec<&str> = body.split(':').collect();
+    if parts.len() < 2 || parts.len() > 3 {
+        return None;
+    }
+    if parts[0].is_empty()
+        || !parts[0].bytes().all(|b| b.is_ascii_digit())
+        || parts[1].is_empty()
+        || !parts[1].bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut h = parts[0].parse::<u64>().ok()?;
+    let m = parts[1].parse::<u64>().ok()?;
+    if m >= 60 {
+        return None;
+    }
+    if (am || pm) && h > 12 {
+        return None;
+    }
+    let sec = if parts.len() == 3 {
+        let sp = parts[2];
+        if sp.is_empty()
+            || !sp.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            || !sp.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        {
+            return None;
+        }
+        let sv = sp.parse::<f64>().ok()?;
+        if !sv.is_finite() || !(0.0..60.0).contains(&sv) {
+            return None;
+        }
+        sv
+    } else {
+        0.0
+    };
+    if pm && h < 12 {
+        h += 12;
+    }
+    if am && h == 12 {
+        h = 0;
+    }
+    Some((h as f64 * 3600.0 + m as f64 * 60.0 + sec) / 86400.0)
+}
+
+fn parse_excel_datetime_parts(s: &str, date1904: bool) -> Option<(Option<f64>, Option<f64>)> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let sys = if date1904 { DateSystem::D1904 } else { DateSystem::D1900 };
+    if let Some(d) = parse_date_only(t, sys) {
+        return Some((Some(d), None));
+    }
+    if let Some(tm) = parse_time_only(t) {
+        return Some((None, Some(tm)));
+    }
+    // 日期 + 时间组合：如 "2024-01-15 14:30:00"、"2024-01-15T14:30:00"、"Jan 15, 2024 2:30 PM"
+    let colon_idx = t.find(':')?;
+    let bytes = t.as_bytes();
+    let mut h_start = colon_idx;
+    while h_start > 0 && bytes[h_start - 1].is_ascii_digit() {
+        h_start -= 1;
+    }
+    if h_start == 0 || h_start == colon_idx {
+        return None;
+    }
+    let sep = bytes[h_start - 1];
+    if sep != b' ' && sep != b'\t' && sep != b'T' && sep != b't' {
+        return None;
+    }
+    let date_part = t[..h_start - 1].trim();
+    let time_part = t[h_start..].trim();
+    if date_part.is_empty() {
+        return None;
+    }
+    let d = parse_date_only(date_part, sys)?;
+    let tm = parse_time_only(time_part)?;
+    Some((Some(d), Some(tm)))
+}
+
+/// 解析 Excel 日期/时间文本为序列号（供 `DATEVALUE`/`TIMEVALUE` 及 Wave 2 `functions.rs`/`value.rs` 复用）。
+pub(crate) fn parse_excel_datetime_str(s: &str, date1904: bool) -> Option<f64> {
+    match parse_excel_datetime_parts(s, date1904)? {
+        (Some(d), Some(tm)) => Some(d + tm),
+        (Some(d), None) => Some(d),
+        (None, Some(tm)) => Some(tm),
+        (None, None) => None,
+    }
+}
+
+fn date_val(sys: DateSystem, v: &FValue) -> Result<f64, ErrKind> {
+    match v {
+        FValue::Text(s) => v
+            .to_number()
+            .or_else(|_| parse_excel_datetime_str(s, sys.is_1904()).ok_or(ErrKind::Value)),
+        _ => v.to_number(),
+    }
+}
+
+fn date_num(sys: DateSystem, args: &[Arg], i: usize) -> Result<f64, ErrKind> {
+    date_val(sys, &arg(args, i))
+}
+
+fn date_series(sys: DateSystem, a: &Arg) -> Result<Vec<f64>, ErrKind> {
+    let mut out = Vec::new();
+    for v in a.slice() {
+        match v {
+            FValue::Error(e) => return Err(*e),
+            FValue::Number(n) => out.push(*n),
+            FValue::Text(s) => {
+                let d = v
+                    .to_number()
+                    .or_else(|_| parse_excel_datetime_str(s, sys.is_1904()).ok_or(ErrKind::Value))?;
+                out.push(d);
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn days360_count(sys: DateSystem, start: f64, end: f64, european: bool) -> Result<i64, ErrKind> {
+    let (y1, m1, d1) = serial_to_date_in(sys, start).ok_or(ErrKind::Num)?;
+    let (y2, m2, d2) = serial_to_date_in(sys, end).ok_or(ErrKind::Num)?;
+    let mut dd1 = d1 as i64;
+    let mut dd2 = d2 as i64;
+    if european {
+        dd1 = dd1.min(30);
+        dd2 = dd2.min(30);
+    } else {
+        let last_feb = |y: i32, m: u32, d: u32| m == 2 && d == days_in_month(y, 2);
+        if last_feb(y1, m1, d1) {
+            dd1 = 30;
+            if last_feb(y2, m2, d2) {
+                dd2 = 30;
+            }
+        } else if dd1 == 31 {
+            dd1 = 30;
+        }
+        if dd2 == 31 && dd1 >= 30 {
+            dd2 = 30;
+        }
+    }
+    Ok((y2 as i64 - y1 as i64) * 360 + (m2 as i64 - m1 as i64) * 30 + (dd2 - dd1))
+}
+
+fn round_half_away(x: f64, dec: i32) -> f64 {
+    if !x.is_finite() || x == 0.0 {
+        return 0.0;
+    }
+    let out = if dec >= 0 {
+        if dec > 300 {
+            x
+        } else {
+            let f = 10f64.powi(dec);
+            super::functions::round_sig15(x * f).round() / f
+        }
+    } else if dec < -308 {
+        0.0
+    } else {
+        let f = 10f64.powi(-dec);
+        super::functions::round_sig15(x / f).round() * f
+    };
+    if out == 0.0 { 0.0 } else { out }
+}
+
+fn format_value_to_text(v: &FValue, strict: bool) -> String {
+    match v {
+        FValue::Array(a) => format_value_to_text(&a.get(0, 0), strict),
+        FValue::Empty => String::new(),
+        FValue::Number(n) => crate::model::format_number(*n),
+        FValue::Bool(b) => if *b { "TRUE".into() } else { "FALSE".into() },
+        FValue::Error(e) => e.text().to_string(),
+        FValue::Lambda(_) => "#CALC!".into(),
+        FValue::Text(s) => {
+            if strict {
+                format!("\"{s}\"")
+            } else {
+                s.to_string()
+            }
+        }
+    }
+}
+
+pub(super) fn replaceb(args: &[Arg]) -> Result<FValue, ErrKind> {
+    let old_text = text(args, 0)?;
+    let start = int_arg(args, 1)?;
+    let count = int_arg(args, 2)?;
+    let new_text = text(args, 3)?;
+    if start < 1 || count < 0 {
+        return Err(ErrKind::Value);
+    }
+    let start_b = (start - 1) as usize;
+    let end_b = start_b.saturating_add(count as usize);
+    let mut prefix = String::new();
+    let mut suffix = String::new();
+    let mut pos = 0usize;
+    for ch in old_text.chars() {
+        let w = dbcs_char_bytes(ch);
+        let next = pos + w;
+        if next <= start_b {
+            prefix.push(ch);
+        } else if pos >= end_b {
+            suffix.push(ch);
+        } else {
+            // 字符与替换区间 [start_b, end_b) 相交
+            if pos < start_b {
+                prefix.push(' ');
+            }
+            if next > end_b {
+                suffix.push(' ');
+            }
+        }
+        pos = next;
+    }
+    Ok(FValue::Text(format!("{prefix}{new_text}{suffix}").into()))
+}
+
+pub(super) fn dbcs(args: &[Arg]) -> Result<FValue, ErrKind> {
+    let s = text(args, 0)?;
+    let out: String = s
+        .chars()
+        .map(|c| {
+            let u = c as u32;
+            if (0x21..=0x7E).contains(&u) {
+                char::from_u32(u + 0xFEE0).unwrap_or(c)
+            } else if u == 0x20 {
+                '\u{3000}'
+            } else {
+                c
+            }
+        })
+        .collect();
+    Ok(FValue::Text(out.into()))
+}
+
+fn thai_group_under_million(n: u64) -> String {
+    const DIGITS: [&str; 10] = [
+        "", "หนึ่ง", "สอง", "สาม", "สี่", "ห้า", "หก", "เจ็ด", "แปด", "เก้า",
+    ];
+    const UNITS: [&str; 6] = ["", "สิบ", "ร้อย", "พัน", "หมื่น", "แสน"];
+    let mut out = String::new();
+    let mut div = 100_000u64;
+    let mut has_higher = false;
+    for pos in (0..6).rev() {
+        let d = ((n / div) % 10) as usize;
+        div /= 10;
+        if d == 0 {
+            continue;
+        }
+        if pos == 1 && d == 1 {
+            out.push_str(UNITS[pos]);
+        } else if pos == 1 && d == 2 {
+            out.push_str("ยี่");
+            out.push_str(UNITS[pos]);
+        } else if pos == 0 && d == 1 && has_higher {
+            out.push_str("เอ็ด");
+        } else {
+            out.push_str(DIGITS[d]);
+            out.push_str(UNITS[pos]);
+        }
+        has_higher = true;
+    }
+    out
+}
+
+fn thai_integer(n: u128) -> String {
+    if n == 0 {
+        return "ศูนย์".into();
+    }
+    let mut groups = Vec::new();
+    let mut v = n;
+    while v > 0 {
+        groups.push((v % 1_000_000) as u64);
+        v /= 1_000_000;
+    }
+    let mut out = String::new();
+    for (idx, &g) in groups.iter().enumerate().rev() {
+        if g > 0 {
+            out.push_str(&thai_group_under_million(g));
+        }
+        if idx > 0 && !out.is_empty() {
+            out.push_str("ล้าน");
+        }
+    }
+    out
+}
+
+pub(super) fn bahttext(args: &[Arg]) -> Result<FValue, ErrKind> {
+    let n = num(args, 0)?;
+    if !n.is_finite() || n.abs() >= 1e15 {
+        return Err(ErrKind::Value);
+    }
+    let satang = super::functions::round_sig15(n.abs() * 100.0).round() as u128;
+    if satang == 0 {
+        return Ok(FValue::Text("ศูนย์บาทถ้วน".into()));
+    }
+    let baht = satang / 100;
+    let frac = satang % 100;
+    let mut out = String::new();
+    if n < 0.0 {
+        out.push_str("ลบ");
+    }
+    if baht > 0 {
+        out.push_str(&thai_integer(baht));
+        out.push_str("บาท");
+        if frac == 0 {
+            out.push_str("ถ้วน");
+        } else {
+            out.push_str(&thai_integer(frac));
+            out.push_str("สตางค์");
+        }
+    } else {
+        out.push_str(&thai_integer(frac));
+        out.push_str("สตางค์");
+    }
+    Ok(FValue::Text(out.into()))
+}
+
 pub fn call_extra(name: &str, args: &[Arg]) -> Option<FValue> {
     call_extra_in(current_date_system(), name, args)
 }
@@ -96,7 +765,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             }))
         }),
         "NORM.INV" | "NORMINV" => r(|| {
-            let p = check_p(num(args, 0)?)?;
+            let p = check_p_open(num(args, 0)?)?;
             let mean = num(args, 1)?;
             let sd = num(args, 2)?;
             if sd <= 0.0 {
@@ -105,7 +774,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             Ok(FValue::number(mean + sd * dist::norm_inv(p)))
         }),
         "NORM.S.INV" | "NORMSINV" => r(|| {
-            let p = check_p(num(args, 0)?)?;
+            let p = check_p_open(num(args, 0)?)?;
             Ok(FValue::number(dist::norm_inv(p)))
         }),
         "LOGNORM.DIST" | "LOGNORMDIST" => r(|| {
@@ -123,7 +792,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             }))
         }),
         "LOGNORM.INV" | "LOGINV" => r(|| {
-            let p = check_p(num(args, 0)?)?;
+            let p = check_p_open(num(args, 0)?)?;
             let mean = num(args, 1)?;
             let sd = num(args, 2)?;
             if sd <= 0.0 {
@@ -149,11 +818,14 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if x < 0.0 || mean < 0.0 {
                 return Err(ErrKind::Num);
             }
-            let pmf = (-mean + x * mean.ln() - dist::gamma_ln(x + 1.0)).exp();
-            Ok(FValue::number(if cum(args, 2)? {
-                1.0 - dist::gamma_p(x + 1.0, mean)
+            let cumulative = cum(args, 2)?;
+            if mean == 0.0 {
+                return Ok(FValue::number(if cumulative || x == 0.0 { 1.0 } else { 0.0 }));
+            }
+            Ok(FValue::number(if cumulative {
+                dist::gamma_q(x + 1.0, mean)
             } else {
-                pmf
+                (-mean + x * mean.ln() - dist::gamma_ln(x + 1.0)).exp()
             }))
         }),
         "BINOM.DIST" | "BINOMDIST" => r(|| {
@@ -163,21 +835,36 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if k < 0.0 || n < 0.0 || k > n {
                 return Err(ErrKind::Num);
             }
-            let ln_c = dist::gamma_ln(n + 1.0) - dist::gamma_ln(k + 1.0) - dist::gamma_ln(n - k + 1.0);
-            let pmf = (ln_c + k * p.ln() + (n - k) * (1.0 - p).ln()).exp();
-            Ok(FValue::number(if cum(args, 3)? {
-                dist::ibeta(n - k, k + 1.0, 1.0 - p)
+            let cumulative = cum(args, 3)?;
+            if cumulative {
+                let cdf = if k == n || p == 0.0 {
+                    1.0
+                } else if p == 1.0 {
+                    0.0
+                } else {
+                    dist::ibeta(n - k, k + 1.0, 1.0 - p)
+                };
+                Ok(FValue::number(cdf))
             } else {
-                pmf
-            }))
+                Ok(FValue::number(binom_pmf_safe(k, n, p)))
+            }
         }),
         "BINOM.INV" | "CRITBINOM" => r(|| {
             let n = num(args, 0)?.floor();
             let p = check_p(num(args, 1)?)?;
-            let alpha = check_p(num(args, 2)?)?;
+            let alpha = check_p_open(num(args, 2)?)?;
+            if n < 0.0 {
+                return Err(ErrKind::Num);
+            }
             let mut k = 0.0;
             while k <= n {
-                let cdf = dist::ibeta(n - k, k + 1.0, 1.0 - p);
+                let cdf = if k == n || p == 0.0 {
+                    1.0
+                } else if p == 1.0 {
+                    0.0
+                } else {
+                    dist::ibeta(n - k, k + 1.0, 1.0 - p)
+                };
                 if cdf >= alpha {
                     return Ok(FValue::number(k));
                 }
@@ -235,14 +922,21 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             }))
         }),
         "GAMMA.INV" | "GAMMAINV" => r(|| {
-            let p = check_p(num(args, 0)?)?;
+            let p = num(args, 0)?;
             let a = num(args, 1)?;
             let b = num(args, 2)?;
-            if a <= 0.0 || b <= 0.0 {
+            if !(0.0..1.0).contains(&p) || a <= 0.0 || b <= 0.0 {
                 return Err(ErrKind::Num);
             }
-            let hi = (a + 10.0 * a.sqrt() + 10.0) * 4.0;
-            let x = dist::invert(|t| dist::gamma_p(a, t), p, 0.0, hi.max(10.0));
+            if p == 0.0 {
+                return Ok(FValue::number(0.0));
+            }
+            let hi = (a + 10.0 * a.sqrt() + 10.0).max(10.0);
+            let x = if p > 0.5 {
+                dist::invert_monotone(|t| dist::gamma_q(a, t), 1.0 - p, 0.0, hi, Some(0.0), None, false)
+            } else {
+                dist::invert_monotone(|t| dist::gamma_p(a, t), p, 0.0, hi, Some(0.0), None, true)
+            };
             Ok(FValue::number(x * b))
         }),
         "GAMMALN" | "GAMMALN.PRECISE" => r(|| {
@@ -252,27 +946,45 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             }
             Ok(FValue::number(dist::gamma_ln(x)))
         }),
-        "BETA.DIST" | "BETADIST" => r(|| {
+        "BETA.DIST" => r(|| {
             let x = num(args, 0)?;
             let a = num(args, 1)?;
             let b = num(args, 2)?;
-            if a <= 0.0 || b <= 0.0 || x < 0.0 || x > 1.0 {
+            let cumulative = cum(args, 3)?;
+            let lo = opt_num(args, 4, 0.0)?;
+            let hi = opt_num(args, 5, 1.0)?;
+            if a <= 0.0 || b <= 0.0 || lo >= hi || x < lo || x > hi {
                 return Err(ErrKind::Num);
             }
-            Ok(FValue::number(if cum(args, 3)? {
-                dist::ibeta(a, b, x)
+            let z = (x - lo) / (hi - lo);
+            Ok(FValue::number(if cumulative {
+                dist::ibeta(a, b, z)
             } else {
-                dist::beta_pdf(x, a, b)
+                dist::beta_pdf(z, a, b) / (hi - lo)
             }))
         }),
-        "BETA.INV" | "BETAINV" => r(|| {
-            let p = check_p(num(args, 0)?)?;
+        "BETADIST" => r(|| {
+            let x = num(args, 0)?;
             let a = num(args, 1)?;
             let b = num(args, 2)?;
-            if a <= 0.0 || b <= 0.0 {
+            let lo = opt_num(args, 3, 0.0)?;
+            let hi = opt_num(args, 4, 1.0)?;
+            if a <= 0.0 || b <= 0.0 || lo >= hi || x < lo || x > hi {
                 return Err(ErrKind::Num);
             }
-            Ok(FValue::number(dist::invert(|t| dist::ibeta(a, b, t), p, 0.0, 1.0)))
+            Ok(FValue::number(dist::ibeta(a, b, (x - lo) / (hi - lo))))
+        }),
+        "BETA.INV" | "BETAINV" => r(|| {
+            let p = check_p_open(num(args, 0)?)?;
+            let a = num(args, 1)?;
+            let b = num(args, 2)?;
+            let lo = opt_num(args, 3, 0.0)?;
+            let hi = opt_num(args, 4, 1.0)?;
+            if a <= 0.0 || b <= 0.0 || lo >= hi {
+                return Err(ErrKind::Num);
+            }
+            let z = dist::invert_monotone(|t| dist::ibeta(a, b, t), p, 0.0, 1.0, Some(0.0), Some(1.0), true);
+            Ok(FValue::number(lo + z * (hi - lo)))
         }),
         "CHISQ.DIST" => r(|| {
             let x = num(args, 0)?;
@@ -292,21 +1004,43 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if x < 0.0 || df < 1.0 {
                 return Err(ErrKind::Num);
             }
-            Ok(FValue::number(1.0 - dist::chisq_cdf(x, df)))
+            Ok(FValue::number(dist::chisq_sf(x, df)))
         }),
         "CHISQ.INV" => r(|| {
-            let p = check_p(num(args, 0)?)?;
+            let p = num(args, 0)?;
             let df = num(args, 1)?;
-            Ok(FValue::number(dist::invert(|t| dist::chisq_cdf(t, df), p, 0.0, df * 20.0 + 100.0)))
+            if !(0.0..1.0).contains(&p) || df < 1.0 {
+                return Err(ErrKind::Num);
+            }
+            if p == 0.0 {
+                return Ok(FValue::number(0.0));
+            }
+            let hi = df * 2.0 + 10.0;
+            let x = if p > 0.5 {
+                dist::invert_monotone(|t| dist::chisq_sf(t, df), 1.0 - p, 0.0, hi, Some(0.0), None, false)
+            } else {
+                dist::invert_monotone(|t| dist::chisq_cdf(t, df), p, 0.0, hi, Some(0.0), None, true)
+            };
+            Ok(FValue::number(x))
         }),
         "CHISQ.INV.RT" | "CHIINV" => r(|| {
-            let p = check_p(num(args, 0)?)?;
+            let p = num(args, 0)?;
             let df = num(args, 1)?;
-            Ok(FValue::number(dist::invert(
-                |t| 1.0 - dist::chisq_cdf(t, df),
+            if p <= 0.0 || p > 1.0 || df < 1.0 {
+                return Err(ErrKind::Num);
+            }
+            if p == 1.0 {
+                return Ok(FValue::number(0.0));
+            }
+            let hi = df * 2.0 + 10.0;
+            Ok(FValue::number(dist::invert_monotone(
+                |t| dist::chisq_sf(t, df),
                 p,
                 0.0,
-                df * 20.0 + 100.0,
+                hi,
+                Some(0.0),
+                None,
+                false,
             )))
         }),
         "T.DIST" => r(|| {
@@ -324,23 +1058,50 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         "T.DIST.RT" => r(|| {
             let t = num(args, 0)?;
             let df = num(args, 1)?;
-            Ok(FValue::number(1.0 - dist::t_cdf(t, df)))
+            if df < 1.0 {
+                return Err(ErrKind::Num);
+            }
+            Ok(FValue::number(dist::t_sf(t, df)))
         }),
         "T.DIST.2T" => r(|| {
-            let t = num(args, 0)?.abs();
+            let t = num(args, 0)?;
             let df = num(args, 1)?;
-            Ok(FValue::number(2.0 * (1.0 - dist::t_cdf(t, df))))
+            if t < 0.0 || df < 1.0 {
+                return Err(ErrKind::Num);
+            }
+            Ok(FValue::number(2.0 * dist::t_sf(t, df)))
         }),
         "T.INV" => r(|| {
-            let p = check_p(num(args, 0)?)?;
+            let p = check_p_open(num(args, 0)?)?;
             let df = num(args, 1)?;
-            Ok(FValue::number(dist::invert(|t| dist::t_cdf(t, df), p, -1e4, 1e4)))
+            if df < 1.0 {
+                return Err(ErrKind::Num);
+            }
+            if p == 0.5 {
+                return Ok(FValue::number(0.0));
+            }
+            let (tail, sign) = if p > 0.5 { (1.0 - p, 1.0) } else { (p, -1.0) };
+            let mag = dist::invert_monotone(|t| dist::t_sf(t, df), tail, 0.0, 10.0, Some(0.0), None, false);
+            Ok(FValue::number(sign * mag))
         }),
         "T.INV.2T" | "TINV" => r(|| {
-            let p = check_p(num(args, 0)?)?;
+            let p = num(args, 0)?;
             let df = num(args, 1)?;
-            let target = 1.0 - p / 2.0;
-            Ok(FValue::number(dist::invert(|t| dist::t_cdf(t, df), target, -1e4, 1e4)))
+            if p <= 0.0 || p > 1.0 || df < 1.0 {
+                return Err(ErrKind::Num);
+            }
+            if p == 1.0 {
+                return Ok(FValue::number(0.0));
+            }
+            Ok(FValue::number(dist::invert_monotone(
+                |t| dist::t_sf(t, df),
+                p / 2.0,
+                0.0,
+                10.0,
+                Some(0.0),
+                None,
+                false,
+            )))
         }),
         "F.DIST" => r(|| {
             let x = num(args, 0)?;
@@ -359,23 +1120,46 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let x = num(args, 0)?;
             let d1 = num(args, 1)?;
             let d2 = num(args, 2)?;
-            Ok(FValue::number(1.0 - dist::f_cdf(x, d1, d2)))
+            if x < 0.0 || d1 < 1.0 || d2 < 1.0 {
+                return Err(ErrKind::Num);
+            }
+            Ok(FValue::number(dist::f_sf(x, d1, d2)))
         }),
         "F.INV" => r(|| {
-            let p = check_p(num(args, 0)?)?;
+            let p = num(args, 0)?;
             let d1 = num(args, 1)?;
             let d2 = num(args, 2)?;
-            Ok(FValue::number(dist::invert(|t| dist::f_cdf(t, d1, d2), p, 0.0, 1e5)))
+            if !(0.0..1.0).contains(&p) || d1 < 1.0 || d2 < 1.0 {
+                return Err(ErrKind::Num);
+            }
+            if p == 0.0 {
+                return Ok(FValue::number(0.0));
+            }
+            let x = if p > 0.5 {
+                dist::invert_monotone(|t| dist::f_sf(t, d1, d2), 1.0 - p, 0.0, 10.0, Some(0.0), None, false)
+            } else {
+                dist::invert_monotone(|t| dist::f_cdf(t, d1, d2), p, 0.0, 10.0, Some(0.0), None, true)
+            };
+            Ok(FValue::number(x))
         }),
         "F.INV.RT" | "FINV" => r(|| {
-            let p = check_p(num(args, 0)?)?;
+            let p = num(args, 0)?;
             let d1 = num(args, 1)?;
             let d2 = num(args, 2)?;
-            Ok(FValue::number(dist::invert(
-                |t| 1.0 - dist::f_cdf(t, d1, d2),
+            if p <= 0.0 || p > 1.0 || d1 < 1.0 || d2 < 1.0 {
+                return Err(ErrKind::Num);
+            }
+            if p == 1.0 {
+                return Ok(FValue::number(0.0));
+            }
+            Ok(FValue::number(dist::invert_monotone(
+                |t| dist::f_sf(t, d1, d2),
                 p,
                 0.0,
-                1e5,
+                10.0,
+                Some(0.0),
+                None,
+                false,
             )))
         }),
         "WEIBULL.DIST" | "WEIBULL" => r(|| {
@@ -393,7 +1177,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             }))
         }),
         "CONFIDENCE.NORM" | "CONFIDENCE" => r(|| {
-            let alpha = check_p(num(args, 0)?)?;
+            let alpha = check_p_open(num(args, 0)?)?;
             let sd = num(args, 1)?;
             let n = num(args, 2)?;
             if sd <= 0.0 || n < 1.0 {
@@ -402,13 +1186,21 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             Ok(FValue::number(dist::norm_inv(1.0 - alpha / 2.0) * sd / n.sqrt()))
         }),
         "CONFIDENCE.T" => r(|| {
-            let alpha = check_p(num(args, 0)?)?;
+            let alpha = check_p_open(num(args, 0)?)?;
             let sd = num(args, 1)?;
             let n = num(args, 2)?;
             if sd <= 0.0 || n < 2.0 {
                 return Err(ErrKind::Num);
             }
-            let t = dist::invert(|t| dist::t_cdf(t, n - 1.0), 1.0 - alpha / 2.0, -1e4, 1e4);
+            let t = dist::invert_monotone(
+                |t| dist::t_sf(t, n - 1.0),
+                alpha / 2.0,
+                0.0,
+                10.0,
+                Some(0.0),
+                None,
+                false,
+            );
             Ok(FValue::number(t * sd / n.sqrt()))
         }),
         "STANDARDIZE" => r(|| {
@@ -500,8 +1292,8 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "TRIMMEAN" => r(|| {
             let mut v = first_numbers(args)?;
-            let p = check_p(num(args, 1)?)?;
-            if v.is_empty() {
+            let p = num(args, 1)?;
+            if !(0.0..1.0).contains(&p) || v.is_empty() {
                 return Err(ErrKind::Num);
             }
             v.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -512,17 +1304,24 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         "Z.TEST" | "ZTEST" => r(|| {
             let v = first_numbers(args)?;
             let x = num(args, 1)?;
-            let sigma = opt_num(args, 2, 0.0)?;
             let n = v.len() as f64;
             if n < 1.0 {
                 return Err(ErrKind::Div0);
             }
             let mean = v.iter().sum::<f64>() / n;
-            let s = if sigma > 0.0 {
-                sigma
-            } else {
-                super::functions::std_dev(&v, true)?
+            let s = match args.get(2) {
+                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => {
+                    let sig = a.first().to_number()?;
+                    if sig <= 0.0 {
+                        return Err(ErrKind::Num);
+                    }
+                    sig
+                }
+                _ => super::functions::std_dev(&v, true)?,
             };
+            if s == 0.0 {
+                return Err(ErrKind::Div0);
+            }
             Ok(FValue::number(1.0 - dist::norm_cdf((mean - x) / (s / n.sqrt()))))
         }),
 
@@ -631,15 +1430,20 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if !has_pos || !has_neg {
                 return Err(ErrKind::Num);
             }
+            let scale = flows.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+            if scale == 0.0 || !scale.is_finite() {
+                return Err(ErrKind::Num);
+            }
+            let scaled: Vec<f64> = flows.iter().map(|v| v / scale).collect();
             let f = |rate: f64| -> f64 {
-                flows
+                scaled
                     .iter()
                     .enumerate()
                     .map(|(i, v)| v / (1.0 + rate).powi(i as i32))
                     .sum()
             };
             let df = |rate: f64| -> f64 {
-                flows
+                scaled
                     .iter()
                     .enumerate()
                     .skip(1)
@@ -673,20 +1477,24 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         "XNPV" => r(|| {
             let rate = num(args, 0)?;
             let flows = args.get(1).ok_or(ErrKind::Value)?.numbers()?;
-            let dates = args.get(2).ok_or(ErrKind::Value)?.numbers()?;
-            if flows.len() != dates.len() || flows.is_empty() {
+            let dates = date_series(sys, args.get(2).ok_or(ErrKind::Value)?)?;
+            if flows.len() != dates.len() || flows.is_empty() || rate <= -1.0 {
                 return Err(ErrKind::Num);
             }
-            let d0 = dates[0];
+            let d0 = dates[0].floor();
             let mut s = 0.0;
             for i in 0..flows.len() {
-                s += flows[i] / (1.0 + rate).powf((dates[i] - d0) / 365.0);
+                let di = dates[i].floor();
+                if di < d0 {
+                    return Err(ErrKind::Num);
+                }
+                s += flows[i] / (1.0 + rate).powf((di - d0) / 365.0);
             }
             Ok(FValue::number(s))
         }),
         "XIRR" => r(|| {
-            let flows = args.get(0).ok_or(ErrKind::Value)?.numbers()?;
-            let dates = args.get(1).ok_or(ErrKind::Value)?.numbers()?;
+            let flows = args.first().ok_or(ErrKind::Value)?.numbers()?;
+            let dates = date_series(sys, args.get(1).ok_or(ErrKind::Value)?)?;
             let guess = opt_num(args, 2, 0.1)?;
             if flows.len() != dates.len() || flows.is_empty() {
                 return Err(ErrKind::Num);
@@ -696,20 +1504,33 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if !has_pos || !has_neg {
                 return Err(ErrKind::Num);
             }
-            let d0 = dates[0];
+            let d0 = dates[0].floor();
+            let mut days = Vec::with_capacity(dates.len());
+            for &d in &dates {
+                let df = d.floor();
+                if df < d0 {
+                    return Err(ErrKind::Num);
+                }
+                days.push((df - d0) / 365.0);
+            }
+            let scale = flows.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+            if scale == 0.0 || !scale.is_finite() {
+                return Err(ErrKind::Num);
+            }
+            let scaled: Vec<f64> = flows.iter().map(|v| v / scale).collect();
             let f = |rate: f64| -> f64 {
-                flows
+                scaled
                     .iter()
                     .enumerate()
-                    .map(|(i, v)| v / (1.0 + rate).powf((dates[i] - d0) / 365.0))
+                    .map(|(i, v)| v / (1.0 + rate).powf(days[i]))
                     .sum()
             };
             let df = |rate: f64| -> f64 {
-                flows
+                scaled
                     .iter()
                     .enumerate()
                     .map(|(i, v)| {
-                        let t = (dates[i] - d0) / 365.0;
+                        let t = days[i];
                         -t * v / (1.0 + rate).powf(t + 1.0)
                     })
                     .sum()
@@ -721,20 +1542,25 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let pmt_v = num(args, 1)?;
             let pv = num(args, 2)?;
             let fv_ = opt_num(args, 3, 0.0)?;
-            let t = opt_num(args, 4, 0.0)?;
+            let t = if opt_num(args, 4, 0.0)? != 0.0 { 1.0 } else { 0.0 };
             let guess = opt_num(args, 5, 0.1)?;
             if nper <= 0.0 {
                 return Err(ErrKind::Num);
             }
+            let scale = pv.abs().max(pmt_v.abs()).max(fv_.abs());
+            if scale == 0.0 {
+                return Err(ErrKind::Num);
+            }
+            let (pv_s, pmt_s, fv_s) = (pv / scale, pmt_v / scale, fv_ / scale);
             let f = |rate: f64| -> f64 {
                 if rate.abs() < 1e-12 {
-                    return pv + pmt_v * nper + fv_;
+                    return pv_s + pmt_s * nper + fv_s;
                 }
                 let p = (1.0 + rate).powf(nper);
-                pv * p + pmt_v * (1.0 + rate * t) * (p - 1.0) / rate + fv_
+                pv_s * p + pmt_s * (1.0 + rate * t) * (p - 1.0) / rate + fv_s
             };
             let df = |rate: f64| -> f64 {
-                let h = 1e-7;
+                let h = 1e-7 * (1.0 + rate.abs());
                 (f(rate + h) - f(rate - h)) / (2.0 * h)
             };
             solve_financial_root(f, df, guess).map(FValue::number)
@@ -761,19 +1587,34 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let life = num(args, 2)?;
             let period = num(args, 3)?;
             let factor = opt_num(args, 4, 2.0)?;
-            if life <= 0.0 || period <= 0.0 {
+            if cost < 0.0
+                || salvage < 0.0
+                || life <= 0.0
+                || period <= 0.0
+                || period > life
+                || factor <= 0.0
+            {
                 return Err(ErrKind::Num);
             }
-            let rate = (factor / life).min(1.0);
-            let mut book = cost;
-            let mut dep = 0.0;
-            for p in 1..=(period.floor() as i64) {
-                dep = (book * rate).min(book - salvage).max(0.0);
-                if p as f64 == period.floor() {
-                    break;
-                }
-                book -= dep;
+            if cost == 0.0 || cost <= salvage {
+                return Ok(FValue::number(0.0));
             }
+            let rate = factor / life;
+            let dep = if rate >= 1.0 {
+                if period <= 1.0 {
+                    (cost - salvage).max(0.0)
+                } else {
+                    0.0
+                }
+            } else {
+                let old_book = if period <= 1.0 {
+                    cost
+                } else {
+                    cost * (1.0 - rate).powf(period - 1.0)
+                };
+                let new_book = cost * (1.0 - rate).powf(period);
+                (old_book.max(salvage) - new_book.max(salvage)).max(0.0)
+            };
             Ok(FValue::number(dep))
         }),
         "DB" => r(|| {
@@ -781,14 +1622,28 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let salvage = num(args, 1)?;
             let life = num(args, 2)?;
             let period = num(args, 3)?;
-            let month = opt_num(args, 4, 12.0)?;
-            if cost <= 0.0 || life <= 0.0 || period <= 0.0 {
+            let month = opt_num(args, 4, 12.0)?.trunc();
+            if cost < 0.0
+                || salvage < 0.0
+                || life <= 0.0
+                || period < 1.0
+                || month < 1.0
+                || month > 12.0
+            {
                 return Err(ErrKind::Num);
+            }
+            let p_target = period.trunc() as i64;
+            let max_period = life.trunc() as i64 + if month < 12.0 { 1 } else { 0 };
+            if p_target < 1 || p_target > max_period {
+                return Err(ErrKind::Num);
+            }
+            if cost == 0.0 {
+                return Ok(FValue::number(0.0));
             }
             let rate = (1.0 - (salvage / cost).powf(1.0 / life)).round_to(3);
             let mut book = cost;
             let mut dep = 0.0;
-            for p in 1..=(period.ceil() as i64) {
+            for p in 1..=p_target {
                 dep = if p == 1 {
                     book * rate * month / 12.0
                 } else if (p as f64) > life {
@@ -796,7 +1651,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 } else {
                     book * rate
                 };
-                if p as f64 >= period.ceil() {
+                if p == p_target {
                     break;
                 }
                 book -= dep;
@@ -905,7 +1760,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if s == 0.0 {
                 return Ok(FValue::number(0.0));
             }
-            Ok(FValue::number((n / s).ceil() * s))
+            Ok(FValue::number(super::functions::round_sig15(n / s).ceil() * s))
         }),
         "FLOOR.PRECISE" => r(|| {
             let n = num(args, 0)?;
@@ -913,14 +1768,14 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if s == 0.0 {
                 return Ok(FValue::number(0.0));
             }
-            Ok(FValue::number((n / s).floor() * s))
+            Ok(FValue::number(super::functions::round_sig15(n / s).floor() * s))
         }),
         "SUMX2MY2" | "SUMX2PY2" | "SUMXMY2" => r(|| {
-            let x = args.first().ok_or(ErrKind::Value)?.numbers()?;
-            let y = args.get(1).ok_or(ErrKind::Value)?.numbers()?;
-            let n = x.len().min(y.len());
+            let a = args.first().ok_or(ErrKind::Value)?;
+            let b = args.get(1).ok_or(ErrKind::Value)?;
+            let (x, y) = paired_numbers(a, b)?;
             let mut s = 0.0;
-            for i in 0..n {
+            for i in 0..x.len() {
                 s += match name {
                     "SUMX2MY2" => x[i] * x[i] - y[i] * y[i],
                     "SUMX2PY2" => x[i] * x[i] + y[i] * y[i],
@@ -942,11 +1797,17 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "MULTINOMIAL" => r(|| {
             let v = numbers(args, 0)?;
-            let total: f64 = v.iter().sum();
-            let mut ln = dist::gamma_ln(total + 1.0);
+            let mut total = 0.0f64;
+            let mut sum_ln = 0.0f64;
             for x in v {
-                ln -= dist::gamma_ln(x + 1.0);
+                if x < 0.0 {
+                    return Err(ErrKind::Num);
+                }
+                let t = x.trunc();
+                total += t;
+                sum_ln += dist::gamma_ln(t + 1.0);
             }
+            let ln = dist::gamma_ln(total + 1.0) - sum_ln;
             Ok(FValue::number(ln.exp().round()))
         }),
         "FACTDOUBLE" => r(|| {
@@ -1013,7 +1874,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             Ok(FValue::number(n.atanh()))
         }),
         "TEXTBEFORE" | "TEXTAFTER" => r(|| {
-            let s = text(args, 0)?;
+            let text_arg = args.first().ok_or(ErrKind::Value)?;
             let delims: Vec<String> = {
                 let d_arg = args.get(1).ok_or(ErrKind::Value)?;
                 let mut out = Vec::new();
@@ -1025,82 +1886,95 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 }
                 out
             };
-            let inst = match args.get(2) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 2)?,
-                _ => 1,
-            };
-            if inst == 0 || (!s.is_empty() && inst > 0 && inst as usize > s.chars().count()) {
-                return Err(ErrKind::Value);
-            }
-            if s.is_empty() && name == "TEXTBEFORE" {
-                return Ok(FValue::Text("".into()));
-            }
-            let match_mode = match args.get(3) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 3)?,
-                _ => 0,
-            };
-            let match_end = match args.get(4) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 4)?,
-                _ => 0,
-            };
-            let fallback = |args: &[Arg]| -> Result<FValue, ErrKind> {
-                if let Some(a) = args.get(5)
-                    && !matches!(a, Arg::Val(FValue::Empty))
-                {
-                    Ok(a.first())
-                } else {
-                    Err(ErrKind::Na)
+            let has_empty_delim = delims.iter().any(|d| d.is_empty());
+            let empty_arg = Arg::Val(FValue::Empty);
+            let inst_arg = args.get(2).unwrap_or(&empty_arg);
+            let mm_arg = args.get(3).unwrap_or(&empty_arg);
+            let me_arg = args.get(4).unwrap_or(&empty_arg);
+            let has_nf = args.get(5).is_some_and(|a| !matches!(a, Arg::Val(FValue::Empty)));
+            let nf_arg = args.get(5).unwrap_or(&empty_arg);
+
+            let eval_one = |vals: &[&FValue]| -> Result<FValue, ErrKind> {
+                let s = vals[0].to_text()?;
+                let inst = match vals[1] {
+                    FValue::Empty => 1i64,
+                    v => v.to_number()?.trunc() as i64,
+                };
+                let match_mode = match vals[2] {
+                    FValue::Empty => 0i64,
+                    v => v.to_number()?.trunc() as i64,
+                };
+                let match_end = match vals[3] {
+                    FValue::Empty => 0i64,
+                    v => v.to_number()?.trunc() as i64,
+                };
+                if (match_mode != 0 && match_mode != 1) || (match_end != 0 && match_end != 1) {
+                    return Err(ErrKind::Value);
                 }
-            };
-            if delims.iter().any(|d| d.is_empty()) {
-                return Ok(FValue::Text(if (name == "TEXTBEFORE") == (inst > 0) {
-                    "".into()
-                } else {
-                    s.into()
-                }));
-            }
-            let ci = match_mode == 1;
-            let matches = find_delim_matches(&s, &delims, ci);
-            if inst > 0 {
-                let k = inst as usize;
-                if k <= matches.len() {
-                    let (start, end) = matches[k - 1];
-                    return Ok(FValue::Text(if name == "TEXTBEFORE" {
-                        s[..start].into()
+                if inst == 0 || (!s.is_empty() && inst.unsigned_abs() as usize > s.chars().count()) {
+                    return Err(ErrKind::Value);
+                }
+                let fallback = || -> Result<FValue, ErrKind> {
+                    if has_nf {
+                        Ok(vals[4].clone())
                     } else {
-                        s[end..].into()
-                    }));
-                }
-                if match_end == 1 && k == matches.len() + 1 {
-                    return Ok(FValue::Text(if name == "TEXTBEFORE" {
-                        s.into()
-                    } else {
-                        "".into()
-                    }));
-                }
-                fallback(args)
-            } else {
-                let k = inst.unsigned_abs() as usize;
-                if k <= matches.len() {
-                    let (start, end) = matches[matches.len() - k];
-                    return Ok(FValue::Text(if name == "TEXTBEFORE" {
-                        s[..start].into()
-                    } else {
-                        s[end..].into()
-                    }));
-                }
-                if match_end == 1 && k == matches.len() + 1 {
-                    return Ok(FValue::Text(if name == "TEXTBEFORE" {
+                        Err(ErrKind::Na)
+                    }
+                };
+                if has_empty_delim {
+                    return Ok(FValue::Text(if (name == "TEXTBEFORE") == (inst > 0) {
                         "".into()
                     } else {
                         s.into()
                     }));
                 }
-                fallback(args)
-            }
+                let ci = match_mode == 1;
+                let matches = find_delim_matches(&s, &delims, ci);
+                if inst > 0 {
+                    let k = inst as usize;
+                    if k <= matches.len() {
+                        let (start, end) = matches[k - 1];
+                        return Ok(FValue::Text(if name == "TEXTBEFORE" {
+                            s[..start].into()
+                        } else {
+                            s[end..].into()
+                        }));
+                    }
+                    if match_end == 1 && k == matches.len() + 1 {
+                        return Ok(FValue::Text(if name == "TEXTBEFORE" {
+                            s.into()
+                        } else {
+                            "".into()
+                        }));
+                    }
+                    fallback()
+                } else {
+                    let k = inst.unsigned_abs() as usize;
+                    if k <= matches.len() {
+                        let (start, end) = matches[matches.len() - k];
+                        return Ok(FValue::Text(if name == "TEXTBEFORE" {
+                            s[..start].into()
+                        } else {
+                            s[end..].into()
+                        }));
+                    }
+                    if match_end == 1 && k == matches.len() + 1 {
+                        return Ok(FValue::Text(if name == "TEXTBEFORE" {
+                            "".into()
+                        } else {
+                            s.into()
+                        }));
+                    }
+                    fallback()
+                }
+            };
+            lift_broadcast_args(&[text_arg, inst_arg, mm_arg, me_arg, nf_arg], eval_one)
         }),
         "UNICHAR" => r(|| {
             let n = int_arg(args, 0)?;
+            if !(1..=0x10FFFF).contains(&n) {
+                return Err(ErrKind::Value);
+            }
             let c = char::from_u32(n as u32).ok_or(ErrKind::Value)?;
             Ok(FValue::Text(c.to_string().into()))
         }),
@@ -1109,10 +1983,50 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let c = s.chars().next().ok_or(ErrKind::Value)?;
             Ok(FValue::number(c as u32 as f64))
         }),
-        "ARRAYTOTEXT" | "VALUETOTEXT" => r(|| {
-            let vals = flatten_values(args, 0);
-            let parts: Vec<String> = vals.iter().map(|v| v.display()).collect();
-            Ok(FValue::Text(parts.join(",").into()))
+        "VALUETOTEXT" => r(|| {
+            let val_arg = args.first().ok_or(ErrKind::Value)?;
+            let empty_arg = Arg::Val(FValue::Empty);
+            let fmt_arg = args.get(1).unwrap_or(&empty_arg);
+            lift_broadcast_args(&[val_arg, fmt_arg], |vals| {
+                let fmt = match vals[1] {
+                    FValue::Empty => 0i64,
+                    v => v.to_number()?.trunc() as i64,
+                };
+                if fmt != 0 && fmt != 1 {
+                    return Err(ErrKind::Value);
+                }
+                Ok(FValue::Text(format_value_to_text(vals[0], fmt == 1).into()))
+            })
+        }),
+        "ARRAYTOTEXT" => r(|| {
+            let arr_arg = args.first().ok_or(ErrKind::Value)?;
+            let fmt = match args.get(1) {
+                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 1)?,
+                _ => 0,
+            };
+            if fmt != 0 && fmt != 1 {
+                return Err(ErrKind::Value);
+            }
+            let (rows, cols, data) = arr_arg.grid_slice();
+            if fmt == 0 {
+                let parts: Vec<String> = data.iter().map(|v| format_value_to_text(v, false)).collect();
+                return Ok(FValue::Text(parts.join(", ").into()));
+            }
+            let mut out = String::from("{");
+            for r_idx in 0..rows {
+                if r_idx > 0 {
+                    out.push(';');
+                }
+                for c_idx in 0..cols {
+                    if c_idx > 0 {
+                        out.push(',');
+                    }
+                    let v = data.get(r_idx * cols + c_idx).unwrap_or(&FValue::Empty);
+                    out.push_str(&format_value_to_text(v, true));
+                }
+            }
+            out.push('}');
+            Ok(FValue::Text(out.into()))
         }),
         "ROMAN" => r(|| {
             let n = int_arg(args, 0)?;
@@ -1129,17 +2043,18 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
 
         // ============================ 假设检验
         "T.TEST" | "TTEST" => r(|| {
-            let a = first_numbers(args)?;
-            let b = args.get(1).ok_or(ErrKind::Value)?.numbers()?;
-            let tails = int_arg(args, 2)?.max(1);
-            let kind = int_arg(args, 3)?.max(1);
+            let arg0 = args.first().ok_or(ErrKind::Value)?;
+            let arg1 = args.get(1).ok_or(ErrKind::Value)?;
+            let tails = int_arg(args, 2)?;
+            let kind = int_arg(args, 3)?;
             if tails != 1 && tails != 2 {
                 return Err(ErrKind::Num);
             }
             let (t, df) = match kind {
                 1 => {
-                    if a.len() != b.len() || a.len() < 2 {
-                        return Err(ErrKind::Num);
+                    let (a, b) = paired_numbers(arg0, arg1)?;
+                    if a.len() < 2 {
+                        return Err(ErrKind::Div0);
                     }
                     let d: Vec<f64> = a.iter().zip(b.iter()).map(|(x, y)| x - y).collect();
                     let n = d.len() as f64;
@@ -1150,11 +2065,33 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                     }
                     (m / (var / n).sqrt(), n - 1.0)
                 }
-                2 | 3 => {
+                2 => {
+                    let a = arg0.numbers()?;
+                    let b = arg1.numbers()?;
+                    let n1 = a.len() as f64;
+                    let n2 = b.len() as f64;
+                    if n1 < 1.0 || n2 < 1.0 || n1 + n2 < 3.0 {
+                        return Err(ErrKind::Div0);
+                    }
+                    let m1 = a.iter().sum::<f64>() / n1;
+                    let m2 = b.iter().sum::<f64>() / n2;
+                    let ss1: f64 = a.iter().map(|x| (x - m1).powi(2)).sum();
+                    let ss2: f64 = b.iter().map(|x| (x - m2).powi(2)).sum();
+                    let df = n1 + n2 - 2.0;
+                    let sp2 = (ss1 + ss2) / df;
+                    let se = (sp2 * (1.0 / n1 + 1.0 / n2)).sqrt();
+                    if se == 0.0 {
+                        return Err(ErrKind::Div0);
+                    }
+                    ((m1 - m2) / se, df)
+                }
+                3 => {
+                    let a = arg0.numbers()?;
+                    let b = arg1.numbers()?;
                     let n1 = a.len() as f64;
                     let n2 = b.len() as f64;
                     if n1 < 2.0 || n2 < 2.0 {
-                        return Err(ErrKind::Num);
+                        return Err(ErrKind::Div0);
                     }
                     let m1 = a.iter().sum::<f64>() / n1;
                     let m2 = b.iter().sum::<f64>() / n2;
@@ -1165,18 +2102,13 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                         return Err(ErrKind::Div0);
                     }
                     let t = (m1 - m2) / se;
-                    let df = if kind == 2 {
-                        n1 + n2 - 2.0
-                    } else {
-                        let num = (v1 / n1 + v2 / n2).powi(2);
-                        let den = (v1 / n1).powi(2) / (n1 - 1.0) + (v2 / n2).powi(2) / (n2 - 1.0);
-                        num / den
-                    };
-                    (t, df)
+                    let num_ = (v1 / n1 + v2 / n2).powi(2);
+                    let den = (v1 / n1).powi(2) / (n1 - 1.0) + (v2 / n2).powi(2) / (n2 - 1.0);
+                    (t, num_ / den)
                 }
                 _ => return Err(ErrKind::Num),
             };
-            let p = 1.0 - super::dist::t_cdf(t.abs(), df);
+            let p = super::dist::t_sf(t.abs(), df);
             Ok(FValue::number(if tails == 2 { 2.0 * p } else { p }))
         }),
         "F.TEST" | "FTEST" => r(|| {
@@ -1192,13 +2124,16 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             } else {
                 (v2 / v1, (b.len() - 1) as f64, (a.len() - 1) as f64)
             };
-            let p = 1.0 - super::dist::f_cdf(f, d1, d2);
+            let p = super::dist::f_sf(f, d1, d2);
             Ok(FValue::number((2.0 * p).min(1.0)))
         }),
         "CHISQ.TEST" | "CHITEST" => r(|| {
             let (r1, c1, obs) = args.first().ok_or(ErrKind::Value)?.grid();
             let (r2, c2, exp) = args.get(1).ok_or(ErrKind::Value)?.grid();
-            if r1 != r2 || c1 != c2 || r1 < 2 || c1 < 2 {
+            if r1 != r2 || c1 != c2 {
+                return Err(ErrKind::Na);
+            }
+            if r1 == 0 || c1 == 0 || (r1 == 1 && c1 == 1) {
                 return Err(ErrKind::Num);
             }
             let mut chi = 0.0;
@@ -1210,32 +2145,44 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 }
                 chi += (o - e).powi(2) / e;
             }
-            let df = ((r1 - 1) * (c1 - 1)) as f64;
-            Ok(FValue::number(1.0 - super::dist::chisq_cdf(chi, df)))
+            let df = if r1 == 1 {
+                (c1 - 1) as f64
+            } else if c1 == 1 {
+                (r1 - 1) as f64
+            } else {
+                ((r1 - 1) * (c1 - 1)) as f64
+            };
+            Ok(FValue::number(super::dist::chisq_sf(chi, df)))
         }),
 
         // ============================ 回归
         "RSQ" => r(|| {
-            let y = first_numbers(args)?;
-            let x = args.get(1).ok_or(ErrKind::Value)?.numbers()?;
+            let a = args.first().ok_or(ErrKind::Value)?;
+            let b = args.get(1).ok_or(ErrKind::Value)?;
+            let (y, x) = paired_numbers(a, b)?;
             let r = pearson(&x, &y)?;
             Ok(FValue::number(r * r))
         }),
         "FORECAST" | "FORECAST.LINEAR" => r(|| {
-            let x0 = num(args, 0)?;
-            let y = args.get(1).ok_or(ErrKind::Value)?.numbers()?;
-            let x = args.get(2).ok_or(ErrKind::Value)?.numbers()?;
+            let x0_arg = args.first().ok_or(ErrKind::Value)?;
+            let y_arg = args.get(1).ok_or(ErrKind::Value)?;
+            let x_arg = args.get(2).ok_or(ErrKind::Value)?;
+            let (y, x) = paired_numbers(y_arg, x_arg)?;
             let (m, b) = linfit(&x, &y)?;
-            Ok(FValue::number(m * x0 + b))
+            lift_single_arg(x0_arg, |xv| {
+                let x0 = xv.to_number()?;
+                Ok(FValue::number(m * x0 + b))
+            })
         }),
         "STEYX" => r(|| {
-            let y = first_numbers(args)?;
-            let x = args.get(1).ok_or(ErrKind::Value)?.numbers()?;
-            let n = x.len().min(y.len());
+            let a = args.first().ok_or(ErrKind::Value)?;
+            let b = args.get(1).ok_or(ErrKind::Value)?;
+            let (y, x) = paired_numbers(a, b)?;
+            let n = x.len();
             if n < 3 {
                 return Err(ErrKind::Div0);
             }
-            let (m, b) = linfit(&x[..n], &y[..n])?;
+            let (m, b) = linfit(&x, &y)?;
             let ss: f64 = (0..n).map(|i| (y[i] - (m * x[i] + b)).powi(2)).sum();
             Ok(FValue::number((ss / (n as f64 - 2.0)).sqrt()))
         }),
@@ -1244,7 +2191,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let (yr, yc, y_raw) = args.first().ok_or(ErrKind::Value)?.grid_slice();
             let mut ys = Vec::with_capacity(y_raw.len());
             for v in y_raw.iter() {
-                let n = v.to_number()?;
+                let n = strict_num(v)?;
                 if log_mode && n <= 0.0 {
                     return Err(ErrKind::Num);
                 }
@@ -1267,7 +2214,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                     if k == 1 {
                         let mut rows = Vec::with_capacity(nd.len());
                         for v in nd.iter() {
-                            rows.push(vec![v.to_number()?]);
+                            rows.push(vec![strict_num(v)?]);
                         }
                         (rows, nr, nc)
                     } else if horiz_y {
@@ -1278,7 +2225,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                         for j in 0..nc {
                             let mut row = Vec::with_capacity(k);
                             for i in 0..k {
-                                row.push(nd[i * nc + j].to_number()?);
+                                row.push(strict_num(&nd[i * nc + j])?);
                             }
                             rows.push(row);
                         }
@@ -1291,7 +2238,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                         for i in 0..nr {
                             let mut row = Vec::with_capacity(k);
                             for j in 0..k {
-                                row.push(nd[i * nc + j].to_number()?);
+                                row.push(strict_num(&nd[i * nc + j])?);
                             }
                             rows.push(row);
                         }
@@ -1322,7 +2269,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let (yr, yc, y_raw) = args.first().ok_or(ErrKind::Value)?.grid_slice();
             let mut ys = Vec::with_capacity(y_raw.len());
             for v in y_raw.iter() {
-                ys.push(v.to_number()?);
+                ys.push(strict_num(v)?);
             }
             if ys.is_empty() {
                 return Err(ErrKind::Value);
@@ -1338,60 +2285,32 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             };
             let (xs_rows, k) = extract_ols_x(args.get(1), yr, yc, horiz_y)?;
             let fit = ols_fit(&ys, &xs_rows, k, with_const)?;
-            let cols = k + 1;
-            // Excel 规则：斜率逆序输出 [m_k, ..., m_1, b]
-            let mut row0 = Vec::with_capacity(cols);
-            for j in (0..k).rev() {
-                row0.push(FValue::number(fit.slopes[j]));
-            }
-            row0.push(FValue::number(fit.intercept));
-            if !stats {
-                return Ok(FValue::Array(Arc::new(super::value::Array::new(1, cols, row0))));
-            }
-            let mut data = Vec::with_capacity(5 * cols);
-            data.extend(row0);
-            // Row 1: 标准误 [se_k, ..., se_1, se_b]
-            for j in (0..k).rev() {
-                data.push(FValue::number(fit.se_slopes[j]));
-            }
-            data.push(if with_const {
-                FValue::number(fit.se_intercept)
-            } else {
-                FValue::Error(ErrKind::Na)
-            });
-            // Row 2: [r2, sey, #N/A...]
-            data.push(FValue::number(fit.r2));
-            data.push(FValue::number(fit.sey));
-            for _ in 2..cols {
-                data.push(FValue::Error(ErrKind::Na));
-            }
-            // Row 3: [F, df, #N/A...]
-            data.push(FValue::number(fit.f_stat));
-            data.push(FValue::number(fit.df));
-            for _ in 2..cols {
-                data.push(FValue::Error(ErrKind::Na));
-            }
-            // Row 4: [ss_reg, ss_resid, #N/A...]
-            data.push(FValue::number(fit.ss_reg));
-            data.push(FValue::number(fit.ss_resid));
-            for _ in 2..cols {
-                data.push(FValue::Error(ErrKind::Na));
-            }
-            Ok(FValue::Array(Arc::new(super::value::Array::new(5, cols, data))))
+            Ok(build_ols_output(&fit, k, with_const, stats, false))
         }),
 
         // ============================ 百分位 / 排名补充
         "PERCENTRANK" | "PERCENTRANK.INC" => r(|| {
             let mut v = first_numbers(args)?;
-            let x = num(args, 1)?;
+            let x_arg = args.get(1).ok_or(ErrKind::Value)?;
+            let sig_arg = args.get(2);
             v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            if v.is_empty() || x < v[0] || x > *v.last().unwrap() {
-                return Err(ErrKind::Na);
-            }
-            let pos = v.iter().position(|y| (*y - x).abs() < 1e-12);
-            let frac = match pos {
-                Some(i) => i as f64 / (v.len() - 1) as f64,
-                None => {
+            let eval_one = |xv: &FValue, sv: Option<&FValue>| -> Result<FValue, ErrKind> {
+                let x = xv.to_number()?;
+                let sig = match sv {
+                    Some(FValue::Empty) | None => 3i64,
+                    Some(s) => s.to_number()?.trunc() as i64,
+                };
+                if sig < 1 {
+                    return Err(ErrKind::Num);
+                }
+                if v.is_empty() || x < v[0] || x > *v.last().unwrap() {
+                    return Err(ErrKind::Na);
+                }
+                let frac = if v.len() == 1 {
+                    1.0
+                } else if let Some(i) = v.iter().position(|y| *y == x) {
+                    i as f64 / (v.len() - 1) as f64
+                } else {
                     let mut k = 0;
                     while k + 1 < v.len() && v[k + 1] < x {
                         k += 1;
@@ -1399,59 +2318,86 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                     let lo = v[k];
                     let hi = v[k + 1];
                     (k as f64 + (x - lo) / (hi - lo)) / (v.len() - 1) as f64
-                }
+                };
+                let scale = 10f64.powi(sig.min(15) as i32);
+                Ok(FValue::number(
+                    super::functions::round_sig15(frac * scale).trunc() / scale,
+                ))
             };
-            Ok(FValue::number((frac * 1000.0).floor() / 1000.0))
+            match sig_arg {
+                Some(sa) => lift_broadcast_args(&[x_arg, sa], |vals| eval_one(vals[0], Some(vals[1]))),
+                None => lift_single_arg(x_arg, |xv| eval_one(xv, None)),
+            }
         }),
         "PERCENTILE.EXC" => r(|| {
             let mut v = first_numbers(args)?;
-            let p = check_p(num(args, 1)?)?;
+            let k_arg = args.get(1).ok_or(ErrKind::Value)?;
             v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            if p <= 0.0 || p >= 1.0 || v.is_empty() {
-                return Err(ErrKind::Num);
-            }
-            let pos = p * (v.len() + 1) as f64 - 1.0;
-            if pos < 0.0 || pos > (v.len() - 1) as f64 {
-                return Err(ErrKind::Num);
-            }
-            let lo = pos.floor() as usize;
-            let hi = pos.ceil() as usize;
-            let frac = pos - lo as f64;
-            Ok(FValue::number(v[lo] + (v[hi.min(v.len() - 1)] - v[lo]) * frac))
+            lift_single_arg(k_arg, |kv| {
+                let p = check_p_open(kv.to_number()?)?;
+                if v.is_empty() {
+                    return Err(ErrKind::Num);
+                }
+                let pos = p * (v.len() + 1) as f64 - 1.0;
+                if pos < 0.0 || pos > (v.len() - 1) as f64 {
+                    return Err(ErrKind::Num);
+                }
+                let lo = pos.floor() as usize;
+                let hi = pos.ceil() as usize;
+                let frac = pos - lo as f64;
+                Ok(FValue::number(v[lo] + (v[hi.min(v.len() - 1)] - v[lo]) * frac))
+            })
         }),
         "QUARTILE.EXC" => r(|| {
-            let v = first_numbers(args)?;
-            let q = int_arg(args, 1)?;
-            if !(1..=3).contains(&q) || v.is_empty() {
-                return Err(ErrKind::Num);
-            }
-            let mut sorted = v;
+            let mut sorted = first_numbers(args)?;
+            let q_arg = args.get(1).ok_or(ErrKind::Value)?;
             sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let p = q as f64 / 4.0;
-            let pos = p * (sorted.len() + 1) as f64 - 1.0;
-            if pos < 0.0 || pos > (sorted.len() - 1) as f64 {
-                return Err(ErrKind::Num);
-            }
-            let lo = pos.floor() as usize;
-            let hi = pos.ceil() as usize;
-            let frac = pos - lo as f64;
-            Ok(FValue::number(sorted[lo] + (sorted[hi.min(sorted.len() - 1)] - sorted[lo]) * frac))
+            lift_single_arg(q_arg, |qv| {
+                let q = qv.to_number()?.trunc() as i64;
+                if !(1..=3).contains(&q) || sorted.is_empty() {
+                    return Err(ErrKind::Num);
+                }
+                let p = q as f64 / 4.0;
+                let pos = p * (sorted.len() + 1) as f64 - 1.0;
+                if pos < 0.0 || pos > (sorted.len() - 1) as f64 {
+                    return Err(ErrKind::Num);
+                }
+                let lo = pos.floor() as usize;
+                let hi = pos.ceil() as usize;
+                let frac = pos - lo as f64;
+                Ok(FValue::number(
+                    sorted[lo] + (sorted[hi.min(sorted.len() - 1)] - sorted[lo]) * frac,
+                ))
+            })
         }),
         "RANK.AVG" => r(|| {
-            let x = num(args, 0)?;
-            let v = args.get(1).ok_or(ErrKind::Value)?.numbers()?;
-            let asc = opt_num(args, 2, 0.0)? != 0.0;
-            let mut sorted = v.clone();
-            sorted.sort_by(|a, b| if asc { a.partial_cmp(b).unwrap() } else { b.partial_cmp(a).unwrap() });
-            let hits: Vec<usize> = sorted.iter().enumerate()
-                .filter(|(_, y)| (**y - x).abs() < 1e-12)
-                .map(|(i, _)| i + 1)
-                .collect();
-            if hits.is_empty() {
-                return Err(ErrKind::Na);
+            let x_arg = args.first().ok_or(ErrKind::Value)?;
+            let mut sorted = args.get(1).ok_or(ErrKind::Value)?.numbers()?;
+            let order_arg = args.get(2);
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let n = sorted.len();
+            let eval_one = |xv: &FValue, ov: Option<&FValue>| -> Result<FValue, ErrKind> {
+                let x = xv.to_number()?;
+                let asc = match ov {
+                    Some(FValue::Empty) | None => false,
+                    Some(o) => o.to_number()? != 0.0,
+                };
+                let lo = sorted.partition_point(|&y| y < x);
+                let hi = sorted.partition_point(|&y| y <= x);
+                if lo == hi {
+                    return Err(ErrKind::Na);
+                }
+                let avg = if asc {
+                    (lo + 1 + hi) as f64 / 2.0
+                } else {
+                    (2 * n - hi - lo + 1) as f64 / 2.0
+                };
+                Ok(FValue::number(avg))
+            };
+            match order_arg {
+                Some(oa) => lift_broadcast_args(&[x_arg, oa], |vals| eval_one(vals[0], Some(vals[1]))),
+                None => lift_single_arg(x_arg, |xv| eval_one(xv, None)),
             }
-            let avg = hits.iter().sum::<usize>() as f64 / hits.len() as f64;
-            Ok(FValue::number(avg))
         }),
 
         // ============================ 单位换算
@@ -1470,8 +2416,22 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let start = num(args, 3)?;
             let end = num(args, 4)?;
             let factor = opt_num(args, 5, 2.0)?;
-            if cost <= 0.0 || life <= 0.0 || start < 0.0 || end < start {
+            let no_switch = match args.get(6) {
+                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => a.first().to_bool()?,
+                _ => false,
+            };
+            if cost < 0.0
+                || salvage < 0.0
+                || life <= 0.0
+                || start < 0.0
+                || end < start
+                || end > life
+                || factor <= 0.0
+            {
                 return Err(ErrKind::Num);
+            }
+            if cost == 0.0 || cost <= salvage || start == end {
+                return Ok(FValue::number(0.0));
             }
             let rate = (factor / life).min(1.0);
             let mut book = cost;
@@ -1479,15 +2439,20 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let mut period = 0.0f64;
             while period < end {
                 let remaining_life = life - period;
-                let straight = if remaining_life > 0.0 { (book - salvage) / remaining_life } else { 0.0 };
+                let step_len = remaining_life.min(1.0);
+                let straight = if remaining_life > 0.0 {
+                    ((book - salvage) / remaining_life).max(0.0)
+                } else {
+                    0.0
+                };
                 let mut dep = (book * rate).min(book - salvage).max(0.0);
-                if straight > dep {
-                    dep = straight.max(0.0);
+                if !no_switch && straight > dep {
+                    dep = straight;
                 }
-                let frac_start = (start - period).max(0.0).min(1.0);
-                let frac_end = (end - period).max(0.0).min(1.0);
+                let frac_start = (start - period).clamp(0.0, step_len);
+                let frac_end = (end - period).clamp(0.0, step_len);
                 total += dep * (frac_end - frac_start);
-                book -= dep;
+                book -= dep * step_len;
                 period += 1.0;
                 if book <= salvage {
                     break;
@@ -1496,25 +2461,36 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             Ok(FValue::number(total))
         }),
         "DURATION" | "MDURATION" => r(|| {
-            let settlement = num(args, 0)?.floor();
-            let maturity = num(args, 1)?.floor();
+            let settlement = date_num(sys, args, 0)?.floor();
+            let maturity = date_num(sys, args, 1)?.floor();
             let coupon = num(args, 2)?;
             let yld = num(args, 3)?;
-            let freq = int_arg(args, 4)?.max(1) as f64;
-            let days = maturity - settlement;
-            if days <= 0.0 {
+            let freq = int_arg(args, 4)?;
+            let basis = match args.get(5) {
+                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 5)? as i32,
+                _ => 0,
+            };
+            if settlement >= maturity
+                || coupon < 0.0
+                || yld < 0.0
+                || !matches!(freq, 1 | 2 | 4)
+                || !(0..=4).contains(&basis)
+            {
                 return Err(ErrKind::Num);
             }
-            let n = (days / (365.0 / freq)).ceil().max(1.0);
-            let c = coupon * 100.0 / freq;
-            let y = yld / freq;
+            let (_, _, n, e_len, _, dsc) = coupon_days(sys, settlement, maturity, freq, basis)?;
+            let frac = if e_len > 0.0 { dsc / e_len } else { 0.0 };
+            let freq_f = freq as f64;
+            let c = coupon * 100.0 / freq_f;
+            let y = yld / freq_f;
             let mut price = 0.0;
             let mut weighted = 0.0;
-            for t in 1..=(n as i64) {
-                let cf = c + if t as f64 == n { 100.0 } else { 0.0 };
-                let pv = cf / (1.0 + y).powi(t as i32);
+            for k in 1..=n {
+                let t_periods = (k as f64 - 1.0) + frac;
+                let cf = c + if k == n { 100.0 } else { 0.0 };
+                let pv = cf / (1.0 + y).powf(t_periods);
                 price += pv;
-                weighted += pv * (t as f64 / freq);
+                weighted += pv * (t_periods / freq_f);
             }
             if price == 0.0 {
                 return Err(ErrKind::Div0);
@@ -1523,8 +2499,8 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             Ok(FValue::number(if name == "MDURATION" { dur / (1.0 + y) } else { dur }))
         }),
         "TBILLPRICE" => r(|| {
-            let settlement = num(args, 0)?.floor();
-            let maturity = num(args, 1)?.floor();
+            let settlement = date_num(sys, args, 0)?.floor();
+            let maturity = date_num(sys, args, 1)?.floor();
             let discount = num(args, 2)?;
             let days = maturity - settlement;
             if days <= 0.0 || days > 365.0 || discount <= 0.0 {
@@ -1533,8 +2509,8 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             Ok(FValue::number(100.0 * (1.0 - discount * days / 360.0)))
         }),
         "TBILLYIELD" => r(|| {
-            let settlement = num(args, 0)?.floor();
-            let maturity = num(args, 1)?.floor();
+            let settlement = date_num(sys, args, 0)?.floor();
+            let maturity = date_num(sys, args, 1)?.floor();
             let price = num(args, 2)?;
             let days = maturity - settlement;
             if days <= 0.0 || price <= 0.0 {
@@ -1543,8 +2519,8 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             Ok(FValue::number((100.0 - price) / price * 360.0 / days))
         }),
         "TBILLEQ" => r(|| {
-            let settlement = num(args, 0)?.floor();
-            let maturity = num(args, 1)?.floor();
+            let settlement = date_num(sys, args, 0)?.floor();
+            let maturity = date_num(sys, args, 1)?.floor();
             let discount = num(args, 2)?;
             let days = maturity - settlement;
             if days <= 0.0 || days > 365.0 {
@@ -1614,7 +2590,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let v = numbers(args, 0)?;
             let mut best: Option<(f64, usize)> = None;
             for x in &v {
-                let c = v.iter().filter(|y| (**y - *x).abs() < 1e-12).count();
+                let c = v.iter().filter(|y| **y == *x).count();
                 if c > 1 && best.map(|(_, bc)| c > bc).unwrap_or(true) {
                     best = Some((*x, c));
                 }
@@ -1625,8 +2601,8 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let v = numbers(args, 0)?;
             let mut out: Vec<(f64, usize)> = Vec::new();
             for x in &v {
-                let c = v.iter().filter(|y| (**y - *x).abs() < 1e-12).count();
-                if c > 1 && !out.iter().any(|(y, _)| (*y - *x).abs() < 1e-12) {
+                let c = v.iter().filter(|y| **y == *x).count();
+                if c > 1 && !out.iter().any(|(y, _)| *y == *x) {
                     out.push((*x, c));
                 }
             }
@@ -1639,7 +2615,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 .filter(|(_, c)| *c == top)
                 .map(|(x, _)| FValue::number(x))
                 .collect();
-            Ok(FValue::Array(Arc::new(super::value::Array::new(1, vals.len(), vals))))
+            Ok(FValue::Array(Arc::new(super::value::Array::new(vals.len(), 1, vals))))
         }),
         "AGGREGATE" => r(|| {
             const FUNCTIONS: [&str; 19] = [
@@ -1694,19 +2670,15 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         // ============================ 统计补充
         "FREQUENCY" => r(|| {
             let data = args.first().ok_or(ErrKind::Value)?.numbers()?;
-            let mut bins = args.get(1).ok_or(ErrKind::Value)?.numbers()?;
-            bins.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let bins = args.get(1).ok_or(ErrKind::Value)?.numbers()?;
+            let mut order: Vec<usize> = (0..bins.len()).collect();
+            order.sort_by(|&i, &j| bins[i].total_cmp(&bins[j]));
             let mut counts = vec![0f64; bins.len() + 1];
             for x in &data {
-                let mut placed = false;
-                for (i, b) in bins.iter().enumerate() {
-                    if *x <= *b {
-                        counts[i] += 1.0;
-                        placed = true;
-                        break;
-                    }
-                }
-                if !placed {
+                let pos = order.partition_point(|&idx| bins[idx] < *x);
+                if pos < order.len() {
+                    counts[order[pos]] += 1.0;
+                } else {
                     counts[bins.len()] += 1.0;
                 }
             }
@@ -1734,43 +2706,47 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             Ok(FValue::number(s))
         }),
         "STDEVA" | "VARA" => r(|| {
-            let mut nums: Vec<f64> = Vec::new();
-            for v in args.iter().flat_map(|a| a.values()) {
-                match v {
-                    FValue::Number(n) => nums.push(n),
-                    FValue::Text(_) => nums.push(0.0),
-                    FValue::Bool(b) => nums.push(if b { 1.0 } else { 0.0 }),
-                    _ => {}
-                }
-            }
+            let nums = collect_a_numbers(args)?;
             let sd = super::functions::std_dev(&nums, true)?;
             Ok(FValue::number(if name == "VARA" { sd * sd } else { sd }))
         }),
+        "STDEVPA" => r(|| stdevpa(args)),
+        "VARPA" => r(|| varpa(args)),
         "COVARIANCE.P" | "COVARIANCE.S" | "COVARIANCE" => r(|| {
-            let a = first_numbers(args)?;
-            let b = args.get(1).ok_or(ErrKind::Value)?.numbers()?;
-            let n = a.len().min(b.len());
-            let denom = if name == "COVARIANCE.P" { n as f64 } else { (n as f64) - 1.0 };
-            if n < 2 {
+            let a_arg = args.first().ok_or(ErrKind::Value)?;
+            let b_arg = args.get(1).ok_or(ErrKind::Value)?;
+            let (a, b) = paired_numbers(a_arg, b_arg)?;
+            let n = a.len();
+            let is_pop = name == "COVARIANCE.P";
+            if (is_pop && n < 1) || (!is_pop && n < 2) {
                 return Err(ErrKind::Div0);
             }
-            let ma = a[..n].iter().sum::<f64>() / n as f64;
-            let mb = b[..n].iter().sum::<f64>() / n as f64;
+            let denom = if is_pop { n as f64 } else { (n as f64) - 1.0 };
+            let ma = a.iter().sum::<f64>() / n as f64;
+            let mb = b.iter().sum::<f64>() / n as f64;
             let s: f64 = (0..n).map(|i| (a[i] - ma) * (b[i] - mb)).sum();
             Ok(FValue::number(s / denom))
         }),
         "PEARSON" => r(|| {
-            let a = first_numbers(args)?;
-            let b = args.get(1).ok_or(ErrKind::Value)?.numbers()?;
+            let a_arg = args.first().ok_or(ErrKind::Value)?;
+            let b_arg = args.get(1).ok_or(ErrKind::Value)?;
+            let (a, b) = paired_numbers(a_arg, b_arg)?;
             Ok(FValue::number(pearson(&a, &b)?))
         }),
 
         // ============================ 文本 / 链接
         "HYPERLINK" => r(|| {
-            let _ = text(args, 0)?;
+            let url_arg = args.first().ok_or(ErrKind::Value)?;
             match args.get(1) {
-                Some(a) => Ok(FValue::Text(a.first().to_text().unwrap_or_default().into())),
-                None => Ok(FValue::Text(text(args, 0)?.into())),
+                None => lift_single_arg(url_arg, |u| Ok(FValue::Text(u.to_text()?.into()))),
+                Some(friendly_arg) => lift_broadcast_args(&[url_arg, friendly_arg], |vals| {
+                    let _ = vals[0].to_text()?;
+                    match vals[1] {
+                        FValue::Error(e) => Err(*e),
+                        FValue::Empty => Ok(FValue::number(0.0)),
+                        other => Ok(other.clone()),
+                    }
+                }),
             }
         }),
         "ENCODEURL" => r(|| {
@@ -1788,32 +2764,25 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "TEXTSPLIT" => r(|| {
             let s = text(args, 0)?;
-            let col_delims: Vec<String> = match args.get(1) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => {
-                    let mut v = Vec::new();
-                    for item in a.slice() {
-                        let t = item.to_text()?;
-                        if !t.is_empty() {
-                            v.push(t);
-                        }
-                    }
-                    v
+            let parse_delims = |a_opt: Option<&Arg>| -> Result<Vec<String>, ErrKind> {
+                let Some(a) = a_opt else {
+                    return Ok(Vec::new());
+                };
+                if matches!(a, Arg::Val(FValue::Empty)) {
+                    return Ok(Vec::new());
                 }
-                _ => Vec::new(),
-            };
-            let row_delims: Vec<String> = match args.get(2) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => {
-                    let mut v = Vec::new();
-                    for item in a.slice() {
-                        let t = item.to_text()?;
-                        if !t.is_empty() {
-                            v.push(t);
-                        }
+                let mut v = Vec::new();
+                for item in a.slice() {
+                    let t = item.to_text()?;
+                    if t.is_empty() {
+                        return Err(ErrKind::Value);
                     }
-                    v
+                    v.push(t);
                 }
-                _ => Vec::new(),
+                Ok(v)
             };
+            let col_delims = parse_delims(args.get(1))?;
+            let row_delims = parse_delims(args.get(2))?;
             if col_delims.is_empty() && row_delims.is_empty() {
                 return Err(ErrKind::Value);
             }
@@ -1825,39 +2794,96 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 4)?,
                 _ => 0,
             };
+            if match_mode != 0 && match_mode != 1 {
+                return Err(ErrKind::Value);
+            }
             let pad_with = match args.get(5) {
                 Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => a.first(),
                 _ => FValue::Error(ErrKind::Na),
             };
             let ci = match_mode == 1;
-            let mut rows_src: Vec<String> = if row_delims.is_empty() {
-                vec![s]
+            let col_lows: Vec<String> = if ci {
+                col_delims.iter().map(|d| d.to_lowercase()).collect()
             } else {
-                split_by_delims(&s, &row_delims, ci)
+                Vec::new()
             };
-            if ignore_empty && !row_delims.is_empty() {
-                rows_src.retain(|r| !r.is_empty());
-            }
-            let mut grid: Vec<Vec<FValue>> = Vec::with_capacity(rows_src.len());
-            for line in &rows_src {
-                let mut parts = if col_delims.is_empty() {
-                    vec![line.clone()]
+            let row_lows: Vec<String> = if ci {
+                row_delims.iter().map(|d| d.to_lowercase()).collect()
+            } else {
+                Vec::new()
+            };
+            let match_len_at = |rem: &str, delims: &[String], lows: &[String]| -> usize {
+                let mut best = 0usize;
+                if ci {
+                    for (di, d) in delims.iter().enumerate() {
+                        let dc = d.chars().count();
+                        let mut end_b = 0usize;
+                        let mut cnt = 0usize;
+                        for (bi, ch) in rem.char_indices() {
+                            if cnt == dc {
+                                break;
+                            }
+                            end_b = bi + ch.len_utf8();
+                            cnt += 1;
+                        }
+                        if cnt == dc && rem[..end_b].to_lowercase() == lows[di] && end_b > best {
+                            best = end_b;
+                        }
+                    }
                 } else {
-                    split_by_delims(line, &col_delims, ci)
-                };
-                if ignore_empty {
-                    parts.retain(|p| !p.is_empty());
+                    for d in delims {
+                        if rem.starts_with(d.as_str()) && d.len() > best {
+                            best = d.len();
+                        }
+                    }
                 }
-                if ignore_empty && parts.is_empty() {
+                best
+            };
+
+            let mut grid: Vec<Vec<FValue>> = Vec::new();
+            let mut cur_row: Vec<FValue> = Vec::new();
+            let mut token_start = 0usize;
+            let mut i = 0usize;
+            while i < s.len() {
+                let rem = &s[i..];
+                let c_len = match_len_at(rem, &col_delims, &col_lows);
+                let r_len = match_len_at(rem, &row_delims, &row_lows);
+                if c_len == 0 && r_len == 0 {
+                    if let Some(ch) = rem.chars().next() {
+                        i += ch.len_utf8();
+                    } else {
+                        break;
+                    }
                     continue;
                 }
-                grid.push(parts.into_iter().map(|c| FValue::Text(c.into())).collect());
+                let tok = &s[token_start..i];
+                if !ignore_empty || !tok.is_empty() {
+                    cur_row.push(FValue::Text(tok.into()));
+                }
+                if c_len >= r_len {
+                    i += c_len;
+                    token_start = i;
+                } else {
+                    if !ignore_empty || !cur_row.is_empty() {
+                        grid.push(std::mem::take(&mut cur_row));
+                    }
+                    i += r_len;
+                    token_start = i;
+                }
+            }
+            let tail = &s[token_start..];
+            if !ignore_empty || !tail.is_empty() {
+                cur_row.push(FValue::Text(tail.into()));
+            }
+            if !ignore_empty || !cur_row.is_empty() {
+                grid.push(cur_row);
             }
             if grid.is_empty() {
                 return Err(ErrKind::Calc);
             }
             let cols = grid.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
-            let mut data = Vec::with_capacity(grid.len() * cols);
+            let total = super::checked_array_len(grid.len(), cols, super::MAX_ARRAY_CELLS)?;
+            let mut data = Vec::with_capacity(total);
             for row in &grid {
                 for c in 0..cols {
                     data.push(row.get(c).cloned().unwrap_or_else(|| pad_with.clone()));
@@ -1866,30 +2892,42 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             Ok(FValue::Array(Arc::new(super::value::Array::new(grid.len(), cols, data))))
         }),
         "WRAPROWS" | "WRAPCOLS" => r(|| {
-            let vals = args.first().ok_or(ErrKind::Value)?.slice();
+            let a0 = args.first().ok_or(ErrKind::Value)?;
+            if let Arg::Val(FValue::Error(e)) = a0 {
+                return Err(*e);
+            }
+            let (in_r, in_c) = range_dims(a0);
+            if in_r > 1 && in_c > 1 {
+                return Err(ErrKind::Value);
+            }
+            let vals = a0.slice();
             let n = int_arg(args, 1)?;
             if n <= 0 {
                 return Err(ErrKind::Num);
             }
-            let pad = args.get(2).cloned().map(|a| a.first()).unwrap_or(FValue::Error(ErrKind::Na));
+            let pad = match args.get(2) {
+                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => a.first(),
+                _ => FValue::Error(ErrKind::Na),
+            };
             let n = n as usize;
-            let rows = vals.len().div_ceil(n);
-            let mut data = Vec::with_capacity(rows * n);
-            for i in 0..rows * n {
+            let groups = vals.len().div_ceil(n);
+            let (out_r, out_c) = if name == "WRAPROWS" { (groups, n) } else { (n, groups) };
+            let total = super::checked_array_len(out_r, out_c, super::MAX_ARRAY_CELLS)?;
+            let mut data = Vec::with_capacity(total);
+            for i in 0..total {
                 data.push(vals.get(i).cloned().unwrap_or_else(|| pad.clone()));
             }
             if name == "WRAPROWS" {
-                Ok(FValue::Array(Arc::new(super::value::Array::new(rows, n, data))))
+                Ok(FValue::Array(Arc::new(super::value::Array::new(groups, n, data))))
             } else {
-                // WRAPCOLS: 每列高 n，共 cols = rows 列；输出 n 行 × cols 列，(r, c) 取第 c 列的第 r 个元素 data[c * n + r]
-                let cols_out = rows;
-                let mut t = Vec::with_capacity(n * cols_out);
+                // WRAPCOLS: 每列高 n，共 cols = groups 列；输出 n 行 × groups 列
+                let mut t = Vec::with_capacity(total);
                 for r in 0..n {
-                    for c in 0..cols_out {
+                    for c in 0..groups {
                         t.push(data[c * n + r].clone());
                     }
                 }
-                Ok(FValue::Array(Arc::new(super::value::Array::new(n, cols_out, t))))
+                Ok(FValue::Array(Arc::new(super::value::Array::new(n, groups, t))))
             }
         }),
 
@@ -1931,36 +2969,39 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let p = check_p(num(args, 1)?)?;
             let s1 = int_arg(args, 2)?;
             let s2 = match args.get(3) {
-                Some(_) => int_arg(args, 3)?,
-                None => s1,
+                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 3)?,
+                _ => s1,
             };
-            if s1 > s2 || s2 > n {
+            if n < 0 || s1 < 0 || s1 > s2 || s2 > n {
                 return Err(ErrKind::Num);
             }
             let mut acc = 0.0;
             for k in s1..=s2 {
-                let c = binom_coef(n as usize, k as usize);
-                acc += c * p.powi(k as i32) * (1.0 - p).powi((n - k) as i32);
+                acc += binom_pmf_safe(k as f64, n as f64, p);
             }
-            Ok(FValue::number(acc))
+            Ok(FValue::number(acc.min(1.0)))
         }),
         "TDIST" => r(|| {
             // 旧版：只给右尾/双尾，没有 cumulative 参数
-            let x = num(args, 0)?.abs();
+            let x = num(args, 0)?;
             let df = num(args, 1)?;
             let tails = int_arg(args, 2)?;
-            let p = 1.0 - super::dist::t_cdf(x, df);
+            if x < 0.0 || df < 1.0 || (tails != 1 && tails != 2) {
+                return Err(ErrKind::Num);
+            }
+            let p = super::dist::t_sf(x, df);
             Ok(FValue::number(if tails == 2 { 2.0 * p } else { p }))
         }),
         "COVAR" => r(|| {
-            let a = first_numbers(args)?;
-            let b = args.get(1).ok_or(ErrKind::Value)?.numbers()?;
-            let n = a.len().min(b.len());
+            let a_arg = args.first().ok_or(ErrKind::Value)?;
+            let b_arg = args.get(1).ok_or(ErrKind::Value)?;
+            let (a, b) = paired_numbers(a_arg, b_arg)?;
+            let n = a.len();
             if n == 0 {
                 return Err(ErrKind::Div0);
             }
-            let ma = a[..n].iter().sum::<f64>() / n as f64;
-            let mb = b[..n].iter().sum::<f64>() / n as f64;
+            let ma = a.iter().sum::<f64>() / n as f64;
+            let mb = b.iter().sum::<f64>() / n as f64;
             let s: f64 = (0..n).map(|i| (a[i] - ma) * (b[i] - mb)).sum();
             Ok(FValue::number(s / n as f64))
         }),
@@ -1974,47 +3015,91 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "PERCENTRANK.EXC" => r(|| {
             let mut v = first_numbers(args)?;
-            let x = num(args, 1)?;
+            let x_arg = args.get(1).ok_or(ErrKind::Value)?;
+            let sig_arg = args.get(2);
             v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            if v.is_empty() || x < v[0] || x > *v.last().unwrap() {
-                return Err(ErrKind::Na);
-            }
-            let n = v.len() as f64;
-            let frac = match v.iter().position(|y| (*y - x).abs() < 1e-12) {
-                Some(i) => (i as f64 + 1.0) / (n + 1.0),
-                None => {
-                    let mut k = 0;
-                    while k + 1 < v.len() && v[k + 1] < x {
-                        k += 1;
-                    }
-                    let lo = v[k];
-                    let hi = v[k + 1];
-                    (k as f64 + 1.0 + (x - lo) / (hi - lo)) / (n + 1.0)
+            let eval_one = |xv: &FValue, sv: Option<&FValue>| -> Result<FValue, ErrKind> {
+                let x = xv.to_number()?;
+                let sig = match sv {
+                    Some(FValue::Empty) | None => 3i64,
+                    Some(s) => s.to_number()?.trunc() as i64,
+                };
+                if sig < 1 {
+                    return Err(ErrKind::Num);
                 }
+                if v.is_empty() || x < v[0] || x > *v.last().unwrap() {
+                    return Err(ErrKind::Na);
+                }
+                let n = v.len() as f64;
+                let frac = match v.iter().position(|y| *y == x) {
+                    Some(i) => (i as f64 + 1.0) / (n + 1.0),
+                    None => {
+                        let mut k = 0;
+                        while k + 1 < v.len() && v[k + 1] < x {
+                            k += 1;
+                        }
+                        let lo = v[k];
+                        let hi = v[k + 1];
+                        (k as f64 + 1.0 + (x - lo) / (hi - lo)) / (n + 1.0)
+                    }
+                };
+                let scale = 10f64.powi(sig.min(15) as i32);
+                Ok(FValue::number(
+                    super::functions::round_sig15(frac * scale).trunc() / scale,
+                ))
             };
-            Ok(FValue::number((frac * 1000.0).floor() / 1000.0))
+            match sig_arg {
+                Some(sa) => lift_broadcast_args(&[x_arg, sa], |vals| eval_one(vals[0], Some(vals[1]))),
+                None => lift_single_arg(x_arg, |xv| eval_one(xv, None)),
+            }
         }),
         "LOGEST" => r(|| {
-            let ys = first_numbers(args)?;
-            let xs = args.get(1).map(|a| a.numbers()).transpose()?.unwrap_or_else(|| {
-                (1..=ys.len()).map(|i| i as f64).collect()
-            });
-            let ln_y: Vec<f64> = ys.iter().map(|v| v.ln()).collect();
-            let (m, b) = linfit(&xs, &ln_y)?;
-            let out = vec![FValue::number(m.exp()), FValue::number(b.exp())];
-            Ok(FValue::Array(Arc::new(super::value::Array::new(1, 2, out))))
+            let (yr, yc, y_raw) = args.first().ok_or(ErrKind::Value)?.grid_slice();
+            let mut ln_ys = Vec::with_capacity(y_raw.len());
+            for v in y_raw.iter() {
+                let y = strict_num(v)?;
+                if y <= 0.0 {
+                    return Err(ErrKind::Num);
+                }
+                ln_ys.push(y.ln());
+            }
+            if ln_ys.is_empty() {
+                return Err(ErrKind::Value);
+            }
+            let horiz_y = yr == 1 && yc > 1;
+            let with_const = match args.get(2) {
+                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => a.first().to_bool()?,
+                _ => true,
+            };
+            let stats = match args.get(3) {
+                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => a.first().to_bool()?,
+                _ => false,
+            };
+            let (xs_rows, k) = extract_ols_x(args.get(1), yr, yc, horiz_y)?;
+            let fit = ols_fit(&ln_ys, &xs_rows, k, with_const)?;
+            Ok(build_ols_output(&fit, k, with_const, stats, true))
         }),
 
         // ============================ 矩阵
+        "MUNIT" => r(|| munit(args)),
         "MDETERM" | "MINVERSE" => r(|| {
             let (rows, cols, data) = args.first().ok_or(ErrKind::Value)?.grid_slice();
             if rows != cols || rows == 0 {
                 return Err(ErrKind::Value);
             }
             let n = rows;
-            let mut m: Vec<Vec<f64>> = (0..n)
-                .map(|r| (0..n).map(|c| data[r * n + c].to_number().unwrap_or(0.0)).collect())
-                .collect();
+            let mut m = vec![vec![0.0; n]; n];
+            let mut norm_inf = 0.0f64;
+            for r in 0..n {
+                let mut row_sum = 0.0;
+                for c in 0..n {
+                    let v = strict_num(&data[r * n + c])?;
+                    m[r][c] = v;
+                    row_sum += v.abs();
+                }
+                norm_inf = norm_inf.max(row_sum);
+            }
+            let tol = norm_inf * 1e-14;
             if name == "MDETERM" {
                 let mut det = 1.0;
                 for i in 0..n {
@@ -2024,7 +3109,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                             piv = r;
                         }
                     }
-                    if m[piv][i].abs() < 1e-14 {
+                    if m[piv][i].abs() <= tol {
                         return Ok(FValue::number(0.0));
                     }
                     if piv != i {
@@ -2053,7 +3138,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                         piv = r;
                     }
                 }
-                if m[piv][i].abs() < 1e-14 {
+                if m[piv][i].abs() <= tol {
                     return Err(ErrKind::Num);
                 }
                 m.swap(i, piv);
@@ -2102,17 +3187,25 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 .collect();
             Ok(FValue::Text(out.as_str().into()))
         }),
-        "DOLLAR" | "FIXED" => r(|| {
+        "DBCS" | "WIDECHAR" | "JIS" => r(|| dbcs(args)),
+        "BAHTTEXT" => r(|| bahttext(args)),
+        "DOLLAR" | "RMB" | "FIXED" => r(|| {
             let v = num(args, 0)?;
             let dec = match args.get(1) {
-                Some(_) => int_arg(args, 1)? as i32,
-                None => 2,
+                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 1)? as i32,
+                _ => 2,
             };
-            let no_commas = match args.get(2) {
-                Some(a) => a.first().to_bool().unwrap_or(false),
-                None => false,
+            let no_commas = if name == "FIXED" {
+                match args.get(2) {
+                    Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => a.first().to_bool()?,
+                    _ => false,
+                }
+            } else {
+                false
             };
-            let body = format!("{:.*}", dec.max(0) as usize, v.abs());
+            let rounded = round_half_away(v, dec);
+            let is_neg = rounded < 0.0;
+            let body = format!("{:.*}", dec.max(0) as usize, rounded.abs());
             let (int_part, frac) = match body.split_once('.') {
                 Some((i, f)) => (i.to_string(), Some(f.to_string())),
                 None => (body.clone(), None),
@@ -2126,10 +3219,10 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 grouped.push(*ch);
             }
             let mut out = String::new();
-            if v < 0.0 {
+            if is_neg {
                 out.push('-');
             }
-            if name == "DOLLAR" {
+            if matches!(name, "DOLLAR" | "RMB") {
                 out.push('¥');
             }
             out.push_str(&grouped);
@@ -2141,173 +3234,220 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "NUMBERVALUE" => r(|| {
             let s = text(args, 0)?;
-            let dec = args.get(1).map(|a| a.first().to_text()).transpose()?.unwrap_or(".".into());
-            let grp = args.get(2).map(|a| a.first().to_text()).transpose()?.unwrap_or(",".into());
-            let mut t = s.trim().to_string();
-            if !grp.is_empty() {
-                t = t.replace(grp.as_str(), "");
+            let dec = match args.get(1) {
+                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => {
+                    a.first().to_text()?.chars().next().ok_or(ErrKind::Value)?
+                }
+                _ => '.',
+            };
+            let grp = match args.get(2) {
+                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => {
+                    let g = a.first().to_text()?.chars().next().ok_or(ErrKind::Value)?;
+                    if g == dec {
+                        return Err(ErrKind::Value);
+                    }
+                    Some(g)
+                }
+                _ => {
+                    if dec == ',' {
+                        None
+                    } else {
+                        Some(',')
+                    }
+                }
+            };
+            let cleaned: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+            if cleaned.is_empty() {
+                return Ok(FValue::number(0.0));
             }
-            let t = if dec != "." { t.replace(dec.as_str(), ".") } else { t };
-            let pct = t.ends_with('%');
-            let t = t.trim_end_matches('%');
-            match t.parse::<f64>() {
-                Ok(v) => Ok(FValue::number(if pct { v / 100.0 } else { v })),
-                Err(_) => Err(ErrKind::Value),
+            let pct_count = cleaned.bytes().rev().take_while(|&b| b == b'%').count();
+            let body = &cleaned[..cleaned.len() - pct_count];
+            if body.is_empty() {
+                return Err(ErrKind::Value);
+            }
+            let mut dec_split = body.split(dec);
+            let int_part = dec_split.next().unwrap_or("");
+            let frac_part = dec_split.next();
+            if dec_split.next().is_some() {
+                return Err(ErrKind::Value);
+            }
+            if let (Some(g), Some(fp)) = (grp, frac_part)
+                && fp.contains(g)
+            {
+                return Err(ErrKind::Value);
+            }
+            let int_clean: String = match grp {
+                Some(g) => int_part.chars().filter(|&c| c != g).collect(),
+                None => int_part.to_string(),
+            };
+            let norm = match frac_part {
+                Some(fp) => format!("{int_clean}.{fp}"),
+                None => int_clean,
+            };
+            match norm.parse::<f64>() {
+                Ok(v) if v.is_finite() => {
+                    let scaled = if pct_count > 0 {
+                        v / 100.0f64.powi(pct_count as i32)
+                    } else {
+                        v
+                    };
+                    Ok(FValue::number(scaled))
+                }
+                _ => Err(ErrKind::Value),
             }
         }),
 
         // ============================ 日期补充
         "DAYS360" => r(|| {
-            let (y1, m1, d1) = serial_to_date_in(sys, num(args, 0)?).ok_or(ErrKind::Num)?;
-            let (y2, m2, d2) = serial_to_date_in(sys, num(args, 1)?).ok_or(ErrKind::Num)?;
+            let start = date_num(sys, args, 0)?.floor();
+            let end = date_num(sys, args, 1)?.floor();
             let european = match args.get(2) {
-                Some(a) => a.first().to_bool().unwrap_or(false),
-                None => false,
+                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => a.first().to_bool()?,
+                _ => false,
             };
-            let mut dd1 = d1 as i64;
-            let mut dd2 = d2 as i64;
-            if european {
-                dd1 = dd1.min(30);
-                dd2 = dd2.min(30);
-            } else {
-                if dd1 == 31 {
-                    dd1 = 30;
-                }
-                if dd2 == 31 && dd1 == 30 {
-                    dd2 = 30;
-                }
-            }
-            let diff = (y2 as i64 - y1 as i64) * 360
-                + (m2 as i64 - m1 as i64) * 30
-                + (dd2 - dd1);
+            let diff = days360_count(sys, start, end, european)?;
             Ok(FValue::number(diff as f64))
         }),
         "DATEVALUE" => r(|| {
-            let s = text(args, 0)?.trim().to_string();
-            let cleaned = s
-                .replace('年', "-")
-                .replace('月', "-")
-                .replace('日', "")
-                .replace('/', "-");
-            let parts: Vec<&str> = cleaned.split('-').filter(|p| !p.is_empty()).collect();
-            if parts.len() != 3 {
-                return Err(ErrKind::Value);
+            let s = text(args, 0)?;
+            match parse_excel_datetime_parts(&s, sys.is_1904()) {
+                Some((Some(d), _)) => Ok(FValue::number(d)),
+                Some((None, Some(_))) => Ok(FValue::number(0.0)),
+                _ => Err(ErrKind::Value),
             }
-            let a = parts[0].parse::<i32>().map_err(|_| ErrKind::Value)?;
-            let b = parts[1].parse::<u32>().map_err(|_| ErrKind::Value)?;
-            let c = parts[2].parse::<u32>().map_err(|_| ErrKind::Value)?;
-            // 年份在最前 → ISO；否则按 月/日/年
-            let (y, m, d): (i32, u32, u32) = if a > 31 { (a, b, c) } else { (c as i32, b, a as u32) };
-            date_to_serial_in(sys, y, m, d).map(FValue::number).ok_or(ErrKind::Value)
         }),
         "TIMEVALUE" => r(|| {
-            let s = text(args, 0)?.trim().to_ascii_uppercase();
-            let pm = s.ends_with("PM");
-            let am = s.ends_with("AM");
-            let body = s.trim_end_matches("PM").trim_end_matches("AM").trim();
-            let parts: Vec<&str> = body.split(':').collect();
-            if parts.len() < 2 {
-                return Err(ErrKind::Value);
+            let s = text(args, 0)?;
+            match parse_excel_datetime_parts(&s, sys.is_1904()) {
+                Some((_, Some(tm))) => Ok(FValue::number(tm.rem_euclid(1.0))),
+                Some((Some(_), None)) => Ok(FValue::number(0.0)),
+                _ => Err(ErrKind::Value),
             }
-            let mut h: f64 = parts[0].parse().map_err(|_| ErrKind::Value)?;
-            let m: f64 = parts[1].parse().map_err(|_| ErrKind::Value)?;
-            let sec: f64 = if parts.len() > 2 { parts[2].parse().unwrap_or(0.0) } else { 0.0 };
-            if pm && h < 12.0 {
-                h += 12.0;
-            }
-            if am && h == 12.0 {
-                h = 0.0;
-            }
-            Ok(FValue::number((h * 3600.0 + m * 60.0 + sec) / 86400.0))
         }),
         "ISOWEEKNUM" => r(|| {
-            let serial = num(args, 0)?;
+            let serial = date_num(sys, args, 0)?;
             let (y, m, d) = serial_to_date_in(sys, serial).ok_or(ErrKind::Num)?;
             Ok(FValue::number(iso_week(y, m, d) as f64))
         }),
 
         // ============================ 债券：票息日推算
         "COUPPCD" | "COUPNCD" | "COUPNUM" | "COUPDAYS" | "COUPDAYBS" | "COUPDAYSNC" => r(|| {
-            let settlement = num(args, 0)?.floor();
-            let maturity = num(args, 1)?.floor();
-            let freq = int_arg(args, 2)?.max(1);
-            if settlement >= maturity {
+            let settlement = date_num(sys, args, 0)?.floor();
+            let maturity = date_num(sys, args, 1)?.floor();
+            let freq = int_arg(args, 2)?;
+            let basis = match args.get(3) {
+                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 3)? as i32,
+                _ => 0,
+            };
+            if settlement >= maturity || !matches!(freq, 1 | 2 | 4) || !(0..=4).contains(&basis) {
                 return Err(ErrKind::Num);
             }
-            let (d_prev, _, d_next, n) = coupon_frame(sys, settlement, maturity, freq)?;
-            let period = d_next - d_prev;
+            let (d_prev, d_next, n, e_len, a_days, dsc) =
+                coupon_days(sys, settlement, maturity, freq, basis)?;
             match name {
                 "COUPPCD" => Ok(FValue::number(d_prev)),
                 "COUPNCD" => Ok(FValue::number(d_next)),
                 "COUPNUM" => Ok(FValue::number(n as f64)),
-                "COUPDAYS" => Ok(FValue::number(period)),
-                "COUPDAYBS" => Ok(FValue::number(settlement - d_prev)),
-                _ => Ok(FValue::number(d_next - settlement)),
+                "COUPDAYS" => Ok(FValue::number(e_len)),
+                "COUPDAYBS" => Ok(FValue::number(a_days)),
+                _ => Ok(FValue::number(dsc)),
             }
         }),
         "PRICE" | "YIELD" => r(|| {
-            let settlement = num(args, 0)?.floor();
-            let maturity = num(args, 1)?.floor();
+            let settlement = date_num(sys, args, 0)?.floor();
+            let maturity = date_num(sys, args, 1)?.floor();
             let rate = num(args, 2)?;
             // PRICE/YIELD: (settlement, maturity, rate, yld|pr, redemption, frequency, [basis])
-            let freq = int_arg(args, 5)?.max(1);
-            if settlement >= maturity {
+            let redemption = if args.len() > 4 { num(args, 4)? } else { 100.0 };
+            let freq = int_arg(args, 5)?;
+            let basis = match args.get(6) {
+                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 6)? as i32,
+                _ => 0,
+            };
+            if settlement >= maturity
+                || rate < 0.0
+                || redemption <= 0.0
+                || !matches!(freq, 1 | 2 | 4)
+                || !(0..=4).contains(&basis)
+            {
                 return Err(ErrKind::Num);
             }
-            let (pcd, s, ncd, n) = coupon_frame(sys, settlement, maturity, freq)?;
-            let dsc = ncd - s;
-            let a = s - pcd;
-            let e_len = ncd - pcd;
+            let (_, _, n, e_len, a_days, dsc) =
+                coupon_days(sys, settlement, maturity, freq, basis)?;
+            let freq_f = freq as f64;
             let frac = if e_len > 0.0 { dsc / e_len } else { 0.0 };
-            let accrued_frac = if e_len > 0.0 { a / e_len } else { 0.0 };
-            let c = rate * 100.0 / freq as f64;
+            let accrued_frac = if e_len > 0.0 { a_days / e_len } else { 0.0 };
+            let c = rate * 100.0 / freq_f;
+
+            let price_at = |yld: f64| -> f64 {
+                if n == 1 {
+                    let t1 = redemption + c;
+                    let t2 = 1.0 + frac * (yld / freq_f);
+                    t1 / t2 - c * accrued_frac
+                } else {
+                    let y = yld / freq_f;
+                    let mut pv = 0.0;
+                    for k in 1..=n {
+                        let t = (k as f64 - 1.0) + frac;
+                        pv += c / (1.0 + y).powf(t);
+                    }
+                    let red = redemption / (1.0 + y).powf((n as f64 - 1.0) + frac);
+                    pv + red - c * accrued_frac
+                }
+            };
 
             if name == "PRICE" {
                 let yld = num(args, 3)?;
-                let redemption = if args.len() > 4 { num(args, 4)? } else { 100.0 };
-                let y = yld / freq as f64;
-                if y <= -1.0 {
+                if yld < 0.0 {
                     return Err(ErrKind::Num);
                 }
-                let mut pv = 0.0;
-                for k in 1..=n {
-                    let t = (k as f64 - 1.0) + frac;
-                    pv += c / (1.0 + y).powf(t);
-                }
-                let red = redemption / (1.0 + y).powf((n as f64 - 1.0) + frac);
-                return Ok(FValue::number(pv + red - c * accrued_frac));
+                return Ok(FValue::number(price_at(yld)));
             }
 
-            // YIELD：用二分法反解
+            // YIELD：N == 1 解析闭式解，N > 1 动态扩界二分求解
             let price = num(args, 3)?;
-            let redemption = if args.len() > 4 { num(args, 4)? } else { 100.0 };
-            let f = |yld: f64| -> f64 {
-                let y = yld / freq as f64;
-                let mut pv = 0.0;
-                for k in 1..=n {
-                    let t = (k as f64 - 1.0) + frac;
-                    pv += c / (1.0 + y).powf(t);
+            if price <= 0.0 {
+                return Err(ErrKind::Num);
+            }
+            if n == 1 {
+                if dsc <= 0.0 {
+                    return Err(ErrKind::Num);
                 }
-                pv + redemption / (1.0 + y).powf((n as f64 - 1.0) + frac) - c * accrued_frac
-            };
-            let mut lo = -0.99;
-            let mut hi = 10.0;
-            if (f(lo) - price) * (f(hi) - price) > 0.0 {
+                let dirty = price + c * accrued_frac;
+                if dirty <= 0.0 {
+                    return Err(ErrKind::Num);
+                }
+                let yld = ((redemption + c - dirty) / dirty) * (freq_f * e_len / dsc);
+                return Ok(FValue::number(yld));
+            }
+            let mut lo = -freq_f + 1e-6;
+            let mut hi = 1.0f64;
+            while price_at(hi) > price && hi < 1e6 {
+                lo = hi;
+                hi *= 2.0;
+            }
+            let flo = price_at(lo) - price;
+            let fhi = price_at(hi) - price;
+            if !flo.is_finite() || !fhi.is_finite() || flo * fhi > 0.0 {
                 return Err(ErrKind::Num);
             }
             for _ in 0..200 {
-                let mid = (lo + hi) / 2.0;
-                if f(mid) > price {
+                let mid = 0.5 * (lo + hi);
+                let fm = price_at(mid) - price;
+                if fm == 0.0 || (hi - lo) <= 1e-14 * mid.abs().max(1.0) {
+                    return Ok(FValue::number(mid));
+                }
+                if fm > 0.0 {
                     lo = mid;
                 } else {
                     hi = mid;
                 }
             }
-            Ok(FValue::number((lo + hi) / 2.0))
+            Ok(FValue::number(0.5 * (lo + hi)))
         }),
         "DISC" | "INTRATE" | "RECEIVED" | "PRICEDISC" | "YIELDDISC" => r(|| {
-            let settlement = num(args, 0)?.floor();
-            let maturity = num(args, 1)?.floor();
+            let settlement = date_num(sys, args, 0)?.floor();
+            let maturity = date_num(sys, args, 1)?.floor();
             let days = maturity - settlement;
             if days <= 0.0 {
                 return Err(ErrKind::Num);
@@ -2355,9 +3495,9 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             }
         }),
         "PRICEMAT" | "YIELDMAT" => r(|| {
-            let settlement = num(args, 0)?.floor();
-            let maturity = num(args, 1)?.floor();
-            let issue = num(args, 2)?.floor();
+            let settlement = date_num(sys, args, 0)?.floor();
+            let maturity = date_num(sys, args, 1)?.floor();
+            let issue = date_num(sys, args, 2)?.floor();
             let rate = num(args, 3)?;
             let dsm = maturity - settlement;
             let dim = maturity - issue;
@@ -2548,8 +3688,11 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 let next = pos + w;
                 if pos >= start_b && next <= end_b {
                     out.push(ch);
-                } else if pos < start_b && next > start_b && next <= end_b {
+                } else if pos < start_b && next > start_b && end_b > start_b {
                     // 半个双字节字符起始：Excel 补一个空格
+                    out.push(' ');
+                } else if pos >= start_b && pos < end_b && next > end_b {
+                    // 半个双字节字符结尾：Excel 补一个空格
                     out.push(' ');
                 }
                 pos = next;
@@ -2559,6 +3702,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             }
             Ok(FValue::Text(out.into()))
         }),
+        "REPLACEB" => r(|| replaceb(args)),
         "FINDB" | "SEARCHB" => r(|| {
             let needle = text(args, 0)?;
             let hay = text(args, 1)?;
@@ -2600,11 +3744,11 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         // ============================ 中文数字转换（财务常用 NUMBERSTRING）
         "DATESTRING" => r(|| {
             if args.len() != 1 { return Err(ErrKind::Value); }
-            let serial = num(args, 0)?;
+            let serial = date_num(sys, args, 0)?;
             let (year, month, day) = serial_to_date_in(sys, serial).ok_or(ErrKind::Num)?;
             if !(1..=9999).contains(&year) { return Err(ErrKind::Num); }
             Ok(FValue::Text(format!("{}年{}月{}日", format_cn_digits(year as u64),
-                format_cn_number(month as u64, false), format_cn_number(day as u64, false)).into()))
+                format_cn_number(month as u64, false, true), format_cn_number(day as u64, false, true)).into()))
         }),
         "NUMBERSTRING" => r(|| {
             let n = num(args, 0)?;
@@ -2612,10 +3756,10 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if n < 0.0 || !n.is_finite() {
                 return Err(ErrKind::Num);
             }
-            let iv = n.trunc() as u64;
+            let iv = super::functions::round_sig15(n).round() as u64;
             let s = match kind {
-                1 => format_cn_number(iv, false),
-                2 => format_cn_number(iv, true),
+                1 => format_cn_number(iv, false, false),
+                2 => format_cn_number(iv, true, false),
                 3 => format_cn_digits(iv),
                 _ => return Err(ErrKind::Value),
             };
@@ -2624,9 +3768,9 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
 
         // ============================ 债券应计利息 ACCRINT / ACCRINTM
         "ACCRINT" => r(|| {
-            let issue = num(args, 0)?.floor();
-            let first_int = num(args, 1)?.floor();
-            let settlement = num(args, 2)?.floor();
+            let issue = date_num(sys, args, 0)?.floor();
+            let first_int = date_num(sys, args, 1)?.floor();
+            let settlement = date_num(sys, args, 2)?.floor();
             let rate = num(args, 3)?;
             let par = match args.get(4) {
                 Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => a.first().to_number()?,
@@ -2666,8 +3810,8 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             Ok(FValue::number(accrued))
         }),
         "ACCRINTM" => r(|| {
-            let issue = num(args, 0)?.floor();
-            let settlement = num(args, 1)?.floor();
+            let issue = date_num(sys, args, 0)?.floor();
+            let settlement = date_num(sys, args, 1)?.floor();
             let rate = num(args, 2)?;
             let par = match args.get(3) {
                 Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => a.first().to_number()?,
@@ -2689,7 +3833,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let weekend_mask = |a: Option<&Arg>| -> Result<[bool; 7], ErrKind> {
                 let mut m = [false; 7]; // 0=周一 .. 6=周日
                 match a.map(|x| x.first()) {
-                    None => {
+                    None | Some(FValue::Empty) => {
                         m[5] = true;
                         m[6] = true;
                     }
@@ -2741,7 +3885,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                             FValue::Empty => {}
                             FValue::Error(e) => return Err(*e),
                             _ => {
-                                let hf = v.to_number()?;
+                                let hf = date_val(sys, v)?;
                                 if !hf.is_finite() {
                                     return Err(ErrKind::Num);
                                 }
@@ -2755,11 +3899,11 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             };
             let m = weekend_mask(args.get(2))?;
             if name == "NETWORKDAYS.INTL" {
-                let start = num(args, 0)?;
-                let end = num(args, 1)?;
+                let start = date_num(sys, args, 0)?;
+                let end = date_num(sys, args, 1)?;
                 super::functions::networkdays_core(sys, start, end, &m, &holidays).map(FValue::number)
             } else {
-                let start = num(args, 0)?;
+                let start = date_num(sys, args, 0)?;
                 let days = num(args, 1)?;
                 super::functions::workday_core(sys, start, days, &m, &holidays).map(FValue::number)
             }
@@ -2767,8 +3911,8 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
 
         // ============================ 不规则首/末期的债券
         "ODDFPRICE" | "ODDFYIELD" | "ODDLPRICE" | "ODDLYIELD" => r(|| {
-            let settlement = num(args, 0)?.floor();
-            let maturity = num(args, 1)?.floor();
+            let settlement = date_num(sys, args, 0)?.floor();
+            let maturity = date_num(sys, args, 1)?.floor();
             if settlement >= maturity {
                 return Err(ErrKind::Num);
             }
@@ -2779,7 +3923,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let y_or_price = if odd_first { num(args, 5)? } else { num(args, 4)? };
             let redemption = if odd_first { num(args, 6)? } else { num(args, 5)? };
             let freq = if odd_first { int_arg(args, 7)? } else { int_arg(args, 6)? }.max(1);
-            let anchor = num(args, 2)?.floor(); // issue 或 last_interest
+            let anchor = date_num(sys, args, 2)?.floor(); // issue 或 last_interest
 
             let flows = odd_cashflows(sys, settlement, maturity, anchor, rate, freq, odd_first)?;
             if flows.items.is_empty() {
@@ -2868,13 +4012,17 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             };
             let season_arg = match name {
                 "FORECAST.ETS.SEASONALITY" => 0.0,
+                "FORECAST.ETS.CONFINT" => match args.get(4) {
+                    Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => a.first().to_number()?,
+                    _ => 0.0,
+                },
                 "FORECAST.ETS.STAT" => match args.get(3) {
-                    Some(a) => a.first().to_number().unwrap_or(0.0),
-                    None => 0.0,
+                    Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => a.first().to_number()?,
+                    _ => 0.0,
                 },
                 _ => match args.get(3) {
-                    Some(a) => a.first().to_number().unwrap_or(0.0),
-                    None => 0.0,
+                    Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => a.first().to_number()?,
+                    _ => 0.0,
                 },
             };
             let period = if season_arg >= 2.0 {
@@ -2900,10 +4048,10 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if name == "FORECAST.ETS.CONFINT" {
                 let target = num(args, 0)?;
                 let conf = match args.get(3) {
-                    Some(a) => a.first().to_number().unwrap_or(0.95),
-                    None => 0.95,
+                    Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => a.first().to_number()?,
+                    _ => 0.95,
                 };
-                if !(0.0..1.0).contains(&conf) {
+                if conf <= 0.0 || conf >= 1.0 {
                     return Err(ErrKind::Num);
                 }
                 let z = super::dist::norm_inv(0.5 + conf / 2.0);
@@ -3219,12 +4367,77 @@ impl RoundTo for f64 {
 
 // ---------------------------------------------------------------- 数据库函数
 
+/// Excel 数据库条件匹配：
+/// - 带前导比较符（`=`、`<>`、`<=`、`>=`、`<`、`>`）：按精确/比较规则匹配（如 `"=Ap"` 仅精确匹配 `"Ap"`）；
+/// - 纯文本条件（非数值、非布尔）：大小写不敏感前缀匹配（如 `"Ap"` 匹配 `"Apple"`）；
+/// - 数值/布尔/错误：精确匹配。
+pub(super) fn match_db_criteria(target: &FValue, cond: &FValue) -> bool {
+    match cond {
+        FValue::Empty => true,
+        FValue::Text(s) => {
+            if s.is_empty() {
+                return true;
+            }
+            if &**s == "=" {
+                return matches!(target, FValue::Empty);
+            }
+            if &**s == "<>" {
+                return !matches!(target, FValue::Empty);
+            }
+            if s.starts_with("<>")
+                || s.starts_with("<=")
+                || s.starts_with(">=")
+                || s.starts_with('=')
+                || s.starts_with('<')
+                || s.starts_with('>')
+            {
+                return match_criteria(target, s);
+            }
+            if s.trim().parse::<f64>().is_ok_and(|x| x.is_finite())
+                || s.eq_ignore_ascii_case("TRUE")
+                || s.eq_ignore_ascii_case("FALSE")
+            {
+                return match_criteria(target, s);
+            }
+            let FValue::Text(ts) = target else {
+                return false;
+            };
+            // 若尾部存在奇数个 `~`，先补一个 `~` 使尾部 `~` 保持字面义，再追加 `*` 实现前缀匹配
+            let trailing_tildes = s.chars().rev().take_while(|&c| c == '~').count();
+            let pat = if trailing_tildes % 2 == 1 {
+                format!("{s}~*")
+            } else {
+                format!("{s}*")
+            };
+            super::functions::wildcard_match_ci(&pat, ts)
+        }
+        FValue::Bool(b) => matches!(target, FValue::Bool(tb) if tb == b),
+        FValue::Error(e) => matches!(target, FValue::Error(te) if te == e),
+        FValue::Number(_) => match_criteria(target, &cond.display()),
+        _ => match_criteria(target, &cond.display()),
+    }
+}
+
 fn database_fn(name: &str, args: &[Arg]) -> Result<FValue, ErrKind> {
     let db = args.first().ok_or(ErrKind::Value)?;
     let (rows, cols) = range_dims(db);
+    if rows == 0 || cols == 0 {
+        return Err(ErrKind::Value);
+    }
     let field_arg = arg(args, 1);
-    let field_idx = match &field_arg {
-        FValue::Number(n) => (*n as usize).saturating_sub(1),
+    let field_idx: Option<usize> = match &field_arg {
+        FValue::Empty if matches!(name, "DCOUNT" | "DCOUNTA") => None,
+        FValue::Error(e) => return Err(*e),
+        FValue::Number(n) => {
+            if !n.is_finite() {
+                return Err(ErrKind::Value);
+            }
+            let k = n.trunc() as i64;
+            if k < 1 || (k as usize) > cols {
+                return Err(ErrKind::Value);
+            }
+            Some((k - 1) as usize)
+        }
         FValue::Text(s) => {
             let mut found = None;
             for c in 0..cols {
@@ -3233,15 +4446,15 @@ fn database_fn(name: &str, args: &[Arg]) -> Result<FValue, ErrKind> {
                     break;
                 }
             }
-            found.ok_or(ErrKind::Value)?
+            Some(found.ok_or(ErrKind::Value)?)
         }
         _ => return Err(ErrKind::Value),
     };
-    if field_idx >= cols {
-        return Err(ErrKind::Value);
-    }
     let crit = args.get(2).ok_or(ErrKind::Value)?;
     let (crows, ccols) = range_dims(crit);
+    if crows < 2 || ccols == 0 {
+        return Err(ErrKind::Value);
+    }
 
     // 条件表头对应的数据库列
     let mut crit_cols: Vec<(usize, usize)> = Vec::new(); // (crit_col, db_col)
@@ -3268,7 +4481,7 @@ fn database_fn(name: &str, args: &[Arg]) -> Result<FValue, ErrKind> {
                     continue;
                 }
                 let target = range_get(db, r, *dc);
-                if !match_criteria(&target, &cond.display()) {
+                if !match_db_criteria(&target, &cond) {
                     all = false;
                     break;
                 }
@@ -3280,20 +4493,28 @@ fn database_fn(name: &str, args: &[Arg]) -> Result<FValue, ErrKind> {
         false
     };
 
+    let mut matched_rows = 0usize;
     let mut vals: Vec<FValue> = Vec::new();
     for r in 1..rows {
         if row_matches(r) {
-            vals.push(range_get(db, r, field_idx));
+            matched_rows += 1;
+            if let Some(fi) = field_idx {
+                vals.push(range_get(db, r, fi));
+            }
         }
     }
 
     match name {
-        "DCOUNT" => Ok(FValue::number(
-            vals.iter().filter(|v| matches!(v, FValue::Number(_))).count() as f64,
-        )),
-        "DCOUNTA" => Ok(FValue::number(
-            vals.iter().filter(|v| !matches!(v, FValue::Empty)).count() as f64,
-        )),
+        "DCOUNT" => Ok(FValue::number(if field_idx.is_none() {
+            matched_rows as f64
+        } else {
+            vals.iter().filter(|v| matches!(v, FValue::Number(_))).count() as f64
+        })),
+        "DCOUNTA" => Ok(FValue::number(if field_idx.is_none() {
+            matched_rows as f64
+        } else {
+            vals.iter().filter(|v| !matches!(v, FValue::Empty)).count() as f64
+        })),
         "DGET" => {
             if vals.is_empty() {
                 return Err(ErrKind::Value);
@@ -3304,13 +4525,14 @@ fn database_fn(name: &str, args: &[Arg]) -> Result<FValue, ErrKind> {
             Ok(vals[0].clone())
         }
         _ => {
-            let nums: Vec<f64> = vals
-                .iter()
-                .filter_map(|v| match v {
-                    FValue::Number(n) => Some(*n),
-                    _ => None,
-                })
-                .collect();
+            let mut nums = Vec::with_capacity(vals.len());
+            for v in &vals {
+                match v {
+                    FValue::Error(e) => return Err(*e),
+                    FValue::Number(n) => nums.push(*n),
+                    _ => {}
+                }
+            }
             let out = match name {
                 "DSUM" => nums.iter().sum(),
                 "DPRODUCT" => {
@@ -3346,18 +4568,6 @@ fn database_fn(name: &str, args: &[Arg]) -> Result<FValue, ErrKind> {
 
 
 
-fn binom_coef(n: usize, k: usize) -> f64 {
-    if k > n {
-        return 0.0;
-    }
-    let k = k.min(n - k);
-    let mut acc = 1.0f64;
-    for i in 0..k {
-        acc = acc * (n - i) as f64 / (i + 1) as f64;
-    }
-    acc
-}
-
 /// ISO 8601 周数（基于纯公历日序计算，避免 1904 体系年初跨回 1903 时出现负序列号）
 fn iso_week(y: i32, m: u32, d: u32) -> u32 {
     let days = super::functions::days_from_civil(y, m, d);
@@ -3371,15 +4581,16 @@ fn iso_week(y: i32, m: u32, d: u32) -> u32 {
 
 
 /// 票息框架：返回 (上一票息日, 结算日, 下一票息日, 剩余票息次数)
-/// 从到期日按 12/freq 个月往前推，票息日序列 d_j = maturity - j*step。
+/// 从到期日按 12/freq 个月往前推，若到期日为月末则保持月末（Excel EOM 规则）。
 fn coupon_frame(sys: DateSystem, settlement: f64, maturity: f64, freq: i64) -> Result<(f64, f64, f64, usize), ErrKind> {
-    let step = (12 / freq.max(1)) as u32;
-    if step == 0 {
+    if !matches!(freq, 1 | 2 | 4) {
         return Err(ErrKind::Num);
     }
+    let step = 12 / freq;
     let (my, mm, md) = serial_to_date_in(sys, maturity).ok_or(ErrKind::Num)?;
+    let is_eom = md == days_in_month(my, mm);
     let at = |j: u32| -> Option<f64> {
-        let (y, m, d) = months_back(my, mm, md, j * step);
+        let (y, m, d) = shift_months_eom(my, mm, md, -(j as i64) * step, is_eom);
         date_to_serial_in(sys, y, m, d)
     };
     // 票息日随时间递减，找到第一个不晚于结算日的下标 jp
@@ -3403,6 +4614,52 @@ fn coupon_frame(sys: DateSystem, settlement: f64, maturity: f64, freq: i64) -> R
         return Err(ErrKind::Num);
     }
     Ok((pcd, settlement, ncd, jp as usize))
+}
+
+/// 按 `basis ∈ 0..=4` 计算票息期天数：返回 `(pcd, ncd, N, E, A, DSC)`。
+fn coupon_days(
+    sys: DateSystem,
+    settlement: f64,
+    maturity: f64,
+    freq: i64,
+    basis: i32,
+) -> Result<(f64, f64, usize, f64, f64, f64), ErrKind> {
+    let (pcd, s, ncd, n) = coupon_frame(sys, settlement, maturity, freq)?;
+    let freq_f = freq as f64;
+    let (e_len, a_days, dsc) = match basis {
+        0 => {
+            let e = 360.0 / freq_f;
+            let a = days360_count(sys, pcd, s, false)? as f64;
+            let d = (e - a).max(0.0);
+            (e, a, d)
+        }
+        1 => {
+            let e = ncd - pcd;
+            let a = s - pcd;
+            let d = ncd - s;
+            (e, a, d)
+        }
+        2 => {
+            let e = 360.0 / freq_f;
+            let a = s - pcd;
+            let d = ncd - s;
+            (e, a, d)
+        }
+        3 => {
+            let e = 365.0 / freq_f;
+            let a = s - pcd;
+            let d = ncd - s;
+            (e, a, d)
+        }
+        4 => {
+            let e = 360.0 / freq_f;
+            let a = days360_count(sys, pcd, s, true)? as f64;
+            let d = (e - a).max(0.0);
+            (e, a, d)
+        }
+        _ => return Err(ErrKind::Num),
+    };
+    Ok((pcd, ncd, n, e_len, a_days, dsc))
 }
 
 /// 往前推 n 个月，日取不超过原日的最小值
@@ -4005,13 +5262,13 @@ fn convert_unit(v: f64, from: &str, to: &str) -> Result<FValue, ErrKind> {
     }
 }
 
-/// 财务收益率求根（IRR / XIRR / RATE）：先从 `guess` 出发跑 Newton-Raphson，
-/// 不收敛时在分段区间内搜索变号区间并二分，无根则返回 `#NUM!`。
+/// 财务收益率求根（IRR / XIRR / RATE）：调用方须先按现金流幅值归一化 `f`/`df`，
+/// 先从 `guess` 出发跑 Newton-Raphson，不收敛时在分段区间内搜索变号区间并二分，无根则返回 `#NUM!`。
 fn solve_financial_root(f: impl Fn(f64) -> f64, df: impl Fn(f64) -> f64, guess: f64) -> Result<f64, ErrKind> {
     let mut x = if guess.is_finite() && guess > -0.9999 { guess } else { 0.1 };
-    for _ in 0..80 {
+    for _ in 0..100 {
         let fx = f(x);
-        if fx.is_finite() && fx.abs() < 1e-10 {
+        if fx.is_finite() && fx.abs() < 1e-12 {
             return Ok(x);
         }
         let d = df(x);
@@ -4022,8 +5279,8 @@ fn solve_financial_root(f: impl Fn(f64) -> f64, df: impl Fn(f64) -> f64, guess: 
         if !next.is_finite() || next <= -0.999999 || next > 1e6 {
             break;
         }
-        if (next - x).abs() < 1e-12 * (1.0 + x.abs()) {
-            if f(next).abs() < 1e-5 {
+        if (next - x).abs() < 1e-13 * (1.0 + x.abs()) {
+            if f(next).abs() < 1e-7 {
                 return Ok(next);
             }
             break;
@@ -4032,41 +5289,40 @@ fn solve_financial_root(f: impl Fn(f64) -> f64, df: impl Fn(f64) -> f64, guess: 
     }
     // 扫描分段网格寻找变号区间再二分
     const GRID: &[f64] = &[
-        -0.999, -0.99, -0.95, -0.9, -0.75, -0.5, -0.25, -0.1, -0.05, 0.0,
-        0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 50.0, 100.0, 1000.0,
+        -0.9999, -0.999, -0.99, -0.95, -0.9, -0.75, -0.5, -0.25, -0.1, -0.05, 0.0,
+        0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 50.0, 100.0, 1000.0, 10000.0,
     ];
     for w in GRID.windows(2) {
         let (mut a, mut b) = (w[0], w[1]);
-        let (mut fa, mut fb) = (f(a), f(b));
+        let (mut fa, fb) = (f(a), f(b));
         if !fa.is_finite() || !fb.is_finite() {
             continue;
         }
-        if fa.abs() < 1e-10 {
+        if fa.abs() < 1e-12 {
             return Ok(a);
         }
-        if fb.abs() < 1e-10 {
+        if fb.abs() < 1e-12 {
             return Ok(b);
         }
         if fa * fb < 0.0 {
-            for _ in 0..100 {
+            for _ in 0..120 {
                 let mid = 0.5 * (a + b);
                 let fm = f(mid);
                 if !fm.is_finite() {
                     break;
                 }
-                if fm.abs() < 1e-10 || (b - a).abs() < 1e-13 * (1.0 + mid.abs()) {
+                if fm.abs() < 1e-12 || (b - a).abs() < 1e-14 * (1.0 + mid.abs()) {
                     return Ok(mid);
                 }
                 if fa * fm <= 0.0 {
                     b = mid;
-                    fb = fm;
                 } else {
                     a = mid;
                     fa = fm;
                 }
             }
             let mid = 0.5 * (a + b);
-            if f(mid).abs() < 1e-4 {
+            if f(mid).abs() < 1e-6 {
                 return Ok(mid);
             }
         }
@@ -4174,18 +5430,6 @@ fn find_delim_matches(s: &str, delims: &[String], ci: bool) -> Vec<(usize, usize
     out
 }
 
-fn split_by_delims(s: &str, delims: &[String], ci: bool) -> Vec<String> {
-    let matches = find_delim_matches(s, delims, ci);
-    let mut out = Vec::with_capacity(matches.len() + 1);
-    let mut pos = 0usize;
-    for (a, b) in matches {
-        out.push(s[pos..a].to_string());
-        pos = b;
-    }
-    out.push(s[pos..].to_string());
-    out
-}
-
 #[inline]
 fn dbcs_char_bytes(c: char) -> usize {
     if (c as u32) <= 0x7F { 1 } else { 2 }
@@ -4212,11 +5456,16 @@ fn find_ci_wildcard(hay: &str, needle: &str) -> Option<usize> {
         }
         return None;
     }
-    // 通配符匹配：从每个起始字符尝试
+    // 通配符匹配：从每个起始字符尝试；若尾部有奇数个 `~`，先补 `~` 避免吞掉附加的 `*`
+    let trailing_tildes = needle.chars().rev().take_while(|&c| c == '~').count();
+    let pat_any = if trailing_tildes % 2 == 1 {
+        format!("{needle}~*")
+    } else {
+        format!("{needle}*")
+    };
     for i in 0..=h_chars.len() {
         let bi = h_chars.get(i).map_or(hay.len(), |(b, _)| *b);
         let suffix = &hay[bi..];
-        let pat_any = format!("{needle}*");
         if super::functions::wildcard_match_ci(&pat_any, suffix) {
             return Some(bi);
         }
@@ -4232,7 +5481,7 @@ fn format_cn_digits(n: u64) -> String {
         .collect()
 }
 
-fn format_cn_number(n: u64, upper: bool) -> String {
+fn format_cn_number(n: u64, upper: bool, omit_leading_one_ten: bool) -> String {
     let digs: [char; 10] = if upper {
         ['零', '壹', '贰', '叁', '肆', '伍', '陆', '柒', '捌', '玖']
     } else {
@@ -4280,7 +5529,7 @@ fn format_cn_number(n: u64, upper: bool) -> String {
                     out.push(digs[0]);
                     inner_zero = false;
                 }
-                if !upper && d == 1 && u == 1 && out.is_empty() {
+                if omit_leading_one_ten && !upper && d == 1 && u == 1 && out.is_empty() {
                     out.push_str(units[u]);
                 } else {
                     out.push(digs[d]);
@@ -4307,6 +5556,60 @@ struct OlsResult {
     ss_resid: f64,
 }
 
+fn build_ols_output(
+    fit: &OlsResult,
+    k: usize,
+    with_const: bool,
+    stats: bool,
+    exp_coeffs: bool,
+) -> FValue {
+    let cols = k + 1;
+    // Excel 规则：斜率逆序输出 [m_k, ..., m_1, b]
+    let mut row0 = Vec::with_capacity(cols);
+    for j in (0..k).rev() {
+        let v = if exp_coeffs { fit.slopes[j].exp() } else { fit.slopes[j] };
+        row0.push(FValue::number(v));
+    }
+    row0.push(FValue::number(if exp_coeffs {
+        fit.intercept.exp()
+    } else {
+        fit.intercept
+    }));
+    if !stats {
+        return FValue::Array(Arc::new(super::value::Array::new(1, cols, row0)));
+    }
+    let mut data = Vec::with_capacity(5 * cols);
+    data.extend(row0);
+    // Row 1: 标准误 [se_k, ..., se_1, se_b]
+    for j in (0..k).rev() {
+        data.push(FValue::number(fit.se_slopes[j]));
+    }
+    data.push(if with_const {
+        FValue::number(fit.se_intercept)
+    } else {
+        FValue::Error(ErrKind::Na)
+    });
+    // Row 2: [r2, sey, #N/A...]
+    data.push(FValue::number(fit.r2));
+    data.push(FValue::number(fit.sey));
+    for _ in 2..cols {
+        data.push(FValue::Error(ErrKind::Na));
+    }
+    // Row 3: [F, df, #N/A...]
+    data.push(FValue::number(fit.f_stat));
+    data.push(FValue::number(fit.df));
+    for _ in 2..cols {
+        data.push(FValue::Error(ErrKind::Na));
+    }
+    // Row 4: [ss_reg, ss_resid, #N/A...]
+    data.push(FValue::number(fit.ss_reg));
+    data.push(FValue::number(fit.ss_resid));
+    for _ in 2..cols {
+        data.push(FValue::Error(ErrKind::Na));
+    }
+    FValue::Array(Arc::new(super::value::Array::new(5, cols, data)))
+}
+
 fn extract_ols_x(
     x_arg: Option<&Arg>,
     yr: usize,
@@ -4322,7 +5625,7 @@ fn extract_ols_x(
     if xr == yr && xc == yc {
         let mut rows = Vec::with_capacity(n);
         for v in xd.iter() {
-            rows.push(vec![v.to_number()?]);
+            rows.push(vec![strict_num(v)?]);
         }
         return Ok((rows, 1));
     }
@@ -4335,7 +5638,7 @@ fn extract_ols_x(
         for j in 0..xc {
             let mut row = Vec::with_capacity(k);
             for i in 0..k {
-                row.push(xd[i * xc + j].to_number()?);
+                row.push(strict_num(&xd[i * xc + j])?);
             }
             rows.push(row);
         }
@@ -4349,7 +5652,7 @@ fn extract_ols_x(
         for i in 0..xr {
             let mut row = Vec::with_capacity(k);
             for j in 0..k {
-                row.push(xd[i * xc + j].to_number()?);
+                row.push(strict_num(&xd[i * xc + j])?);
             }
             rows.push(row);
         }
@@ -4382,6 +5685,12 @@ fn ols_fit(ys: &[f64], xs_rows: &[Vec<f64>], k: usize, with_const: bool) -> Resu
             xtx[a * p + b] = xtx[b * p + a];
         }
     }
+    let mut xtx_norm = 0.0f64;
+    for i in 0..p {
+        let rs: f64 = (0..p).map(|j| xtx[i * p + j].abs()).sum();
+        xtx_norm = xtx_norm.max(rs);
+    }
+    let piv_tol = xtx_norm * 1e-15;
     // Gauss-Jordan 求 (X^T X)^-1，同时求解 beta = (X^T X)^-1 X^T y
     let mut aug = vec![0.0f64; p * (2 * p)];
     for i in 0..p {
@@ -4400,7 +5709,7 @@ fn ols_fit(ys: &[f64], xs_rows: &[Vec<f64>], k: usize, with_const: bool) -> Resu
                 piv = r;
             }
         }
-        if best < 1e-15 {
+        if best <= piv_tol {
             return Err(ErrKind::Num);
         }
         if piv != col {
@@ -4449,6 +5758,10 @@ fn ols_fit(ys: &[f64], xs_rows: &[Vec<f64>], k: usize, with_const: bool) -> Resu
             ys[i].powi(2)
         };
     }
+    // 精确拟合时消除正规方程机器精度残差，避免 F 统计量落入伪有限大数
+    if ss_tot > 0.0 && ss_resid <= 1e-26 * ss_tot {
+        ss_resid = 0.0;
+    }
     let ss_reg = (ss_tot - ss_resid).max(0.0);
     let r2 = if ss_tot > 0.0 {
         (1.0 - ss_resid / ss_tot).clamp(0.0, 1.0)
@@ -4469,7 +5782,7 @@ fn ols_fit(ys: &[f64], xs_rows: &[Vec<f64>], k: usize, with_const: bool) -> Resu
     let f_stat = if df > 0.0 && mse > 0.0 {
         (ss_reg / k as f64) / mse
     } else {
-        0.0
+        f64::NAN
     };
     Ok(OlsResult {
         slopes,
