@@ -946,3 +946,237 @@ fn wave3_xlsx2_and_xlsx3_bare_table_refs_and_fresh_defined_names() {
     // Re-saved D1 must stay Table1[] (never Table1[][])
     assert!(!sheet_xml2.contains("Table1[][]"), "must not double-bracket: {sheet_xml2}");
 }
+
+// ---------------------------------------------------------------------------
+// Phase 2 docx fixes:
+// - P0-7: BIFF8 `.xls` Array-class tokens (`0x65`/`0x64`/`0x63`/`0x7A`/`0x7B`/`0x61`/`0x62`)
+//         + `ptgParen (0x15)` inside SUMPRODUCT and array-class functions
+// - P1-12: `formula_needs_dynamic_meta` for multi-col/row XLOOKUP (even when `#N/A`),
+//          `ISFORMULA`/`FORMULATEXT` array lifting, and structured multi-col XLOOKUP
+// ---------------------------------------------------------------------------
+
+#[test]
+fn docx_p0_7_biff8_sumproduct_array_class_tokens_and_parens() {
+    // 1. Plain SUMPRODUCT(C2:C6, C2:C6) must emit ptgAreaA (0x65), NOT ptgAreaR (0x25) or ptgAreaV (0x45)
+    let (t_plain, _) = compile_xls("SUMPRODUCT(C2:C6,C2:C6)", &[]);
+    assert_eq!(t_plain[0], 0x65, "arg0 must be ptgAreaA (0x65): {t_plain:02X?}");
+    assert_eq!(t_plain[9], 0x65, "arg1 must be ptgAreaA (0x65): {t_plain:02X?}");
+    assert_eq!(
+        &t_plain[t_plain.len() - 4..],
+        &[0x42, 2, 228, 0],
+        "outer SUMPRODUCT must be ptgFuncVarV (0x42): {t_plain:02X?}"
+    );
+
+    // 2. Boolean-product SUMPRODUCT emits ptgAreaA (0x65) + ptgParen (0x15) around comparisons
+    let (t_bool, _) = compile_xls("SUMPRODUCT((A2:A6=\"销售部\")*(B2:B6=\"1月\"),C2:C6)", &[]);
+    assert_eq!(t_bool[0], 0x65, "A2:A6 must be ptgAreaA (0x65): {t_bool:02X?}");
+    assert!(
+        t_bool.windows(2).filter(|w| w == &[0x0B, 0x15]).count() == 2,
+        "both Eq subexpressions inside Mul must emit ptgParen (0x15): {t_bool:02X?}"
+    );
+    assert_eq!(
+        &t_bool[t_bool.len() - 4..],
+        &[0x42, 2, 228, 0],
+        "outer SUMPRODUCT must be ptgFuncVarV: {t_bool:02X?}"
+    );
+
+    // 3. Double-unary SUMPRODUCT(--(A2:A6="销售部"),C2:C6) emits ptgAreaA + ptgParen + two ptgUminus
+    let (t_unary, _) = compile_xls("SUMPRODUCT(--(A2:A6=\"销售部\"),C2:C6)", &[]);
+    assert_eq!(t_unary[0], 0x65, "A2:A6 inside --() must be ptgAreaA (0x65): {t_unary:02X?}");
+    assert!(
+        t_unary.windows(4).any(|w| w == [0x0B, 0x15, 0x13, 0x13]),
+        "--(A2:A6=...) must emit Eq + ptgParen + Uminus + Uminus: {t_unary:02X?}"
+    );
+
+    // 4. Nested scalar functions inside SUMPRODUCT lift to ptgFuncA (0x61) / ptgFuncVarA (0x62)
+    let (t_nested, _) = compile_xls("SUMPRODUCT(ISNUMBER(SEARCH(\"差旅\",A2:A6))*C2:C6)", &[]);
+    assert!(
+        t_nested.windows(4).any(|w| w == [0x62, 2, 82, 0]),
+        "SEARCH inside SUMPRODUCT must emit ptgFuncVarA (0x62, iftab=82): {t_nested:02X?}"
+    );
+    assert!(
+        t_nested.windows(3).any(|w| w == [0x61, 128, 0]),
+        "ISNUMBER inside SUMPRODUCT must emit ptgFuncA (0x61, iftab=128): {t_nested:02X?}"
+    );
+
+    // 5. COUNTIF inside SUMPRODUCT keeps arg0 as ptgAreaR (0x25) while lifting arg1 to ptgAreaA (0x65)
+    let (t_cnt, _) = compile_xls("SUMPRODUCT(1/COUNTIF(A2:A6,A2:A6))", &[]);
+    // Skip leading `1` (0x1E, 0x01, 0x00)
+    assert_eq!(t_cnt[3], 0x25, "COUNTIF arg0 must remain ptgAreaR (0x25): {t_cnt:02X?}");
+    assert_eq!(t_cnt[12], 0x65, "COUNTIF arg1 must be ptgAreaA (0x65): {t_cnt:02X?}");
+    assert_eq!(&t_cnt[21..24], &[0x61, 90, 1], "COUNTIF token must be ptgFuncA (0x61, iftab=346): {t_cnt:02X?}");
+
+    // 6. Cross-sheet area & defined name inside SUMPRODUCT emit ptgArea3dA (0x7B) & ptgNameA (0x63)
+    let sheets = vec!["Sheet1".to_string(), "Sheet2".to_string()];
+    let mut externs = Externs::default();
+    let mut names = NameSpace::default();
+    names.push_user("Dept".into(), None);
+    let books = Vec::new();
+    let mut comp = Compiler {
+        sheets: &sheets,
+        cur_sheet: 0,
+        externs: &mut externs,
+        names: &mut names,
+        books: &books,
+        extra: Vec::new(),
+    };
+    let t_3d = comp
+        .compile(&parse("SUMPRODUCT((Sheet2!A2:A6=\"x\")*Dept)").unwrap())
+        .unwrap();
+    assert_eq!(t_3d[0], 0x7B, "cross-sheet area in SUMPRODUCT must be ptgArea3dA (0x7B): {t_3d:02X?}");
+    assert!(
+        t_3d.windows(5).any(|w| w == [0x63, 1, 0, 0, 0]),
+        "defined name in SUMPRODUCT must be ptgNameA (0x63): {t_3d:02X?}"
+    );
+
+    // 7. Other BIFF8 Array-class functions (MDETERM, CORREL) emit ptgAreaA (0x65)
+    let (t_det, _) = compile_xls("MDETERM(A1:B2)", &[]);
+    assert_eq!(t_det[0], 0x65, "MDETERM arg0 must be ptgAreaA (0x65): {t_det:02X?}");
+    let (t_cor, _) = compile_xls("CORREL(A1:A5,B1:B5)", &[]);
+    assert_eq!(t_cor[0], 0x65, "CORREL arg0 must be ptgAreaA (0x65): {t_cor:02X?}");
+    assert_eq!(t_cor[9], 0x65, "CORREL arg1 must be ptgAreaA (0x65): {t_cor:02X?}");
+
+    // 8. Full .xls write + calamine decode + CELLAN reload/recalc for all 4 SUMPRODUCT forms
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("docx_p0_7_sumproduct.xls");
+    let mut wb = Workbook::new_blank();
+    {
+        let s = &mut wb.sheets[0];
+        let rows = [
+            ("销售部", "1月", 100.0),
+            ("销售部", "2月", 200.0),
+            ("研发部", "1月", 300.0),
+            ("销售部", "1月", 500.0),
+            ("研发部", "2月", 400.0),
+        ];
+        for (i, (dept, mon, amt)) in rows.iter().enumerate() {
+            let r = (i + 1) as u32; // rows 2..6
+            s.set(r, 0, Cell { value: Value::Text((*dept).into()), formula: None });
+            s.set(r, 1, Cell { value: Value::Text((*mon).into()), formula: None });
+            s.set(r, 2, Cell { value: Value::Number(*amt), formula: None });
+        }
+        s.set(1, 4, Cell { value: Value::Empty, formula: Some("=SUMPRODUCT((A2:A6=\"销售部\")*(B2:B6=\"1月\"),C2:C6)".into()) }); // E2 = 600
+        s.set(2, 4, Cell { value: Value::Empty, formula: Some("=SUMPRODUCT(--(A2:A6=\"销售部\"),C2:C6)".into()) }); // E3 = 800
+        s.set(3, 4, Cell { value: Value::Empty, formula: Some("=SUMPRODUCT((A2:A6=\"销售部\")*C2:C6)".into()) }); // E4 = 800
+        s.set(4, 4, Cell { value: Value::Empty, formula: Some("=SUMPRODUCT(C2:C6,C2:C6)".into()) }); // E5 = 550000
+    }
+    sheetcore::formula::recalc_all(&mut wb);
+    assert_eq!(wb.sheets[0].value(1, 4), Value::Number(600.0));
+    assert_eq!(wb.sheets[0].value(2, 4), Value::Number(800.0));
+    assert_eq!(wb.sheets[0].value(3, 4), Value::Number(800.0));
+    assert_eq!(wb.sheets[0].value(4, 4), Value::Number(550000.0));
+
+    xls_write::write(&path, &wb).expect("xls_write with SUMPRODUCT failed");
+
+    use calamine::{open_workbook, Reader, Xls};
+    let mut xls: Xls<_> = open_workbook(&path).expect("calamine open .xls failed");
+    let formulas = xls.worksheet_formula("Sheet1").expect("calamine read formulas failed");
+    let f_e2 = formulas.get_value((1, 4)).cloned().unwrap_or_default();
+    let f_e3 = formulas.get_value((2, 4)).cloned().unwrap_or_default();
+    let f_e4 = formulas.get_value((3, 4)).cloned().unwrap_or_default();
+    let f_e5 = formulas.get_value((4, 4)).cloned().unwrap_or_default();
+    assert!(
+        f_e2.contains("(A2:A6=\"销售部\")*(B2:B6=\"1月\")"),
+        "E2 must preserve parens around comparisons: {f_e2:?}"
+    );
+    assert!(
+        f_e3.contains("--(A2:A6=\"销售部\")"),
+        "E3 must preserve parens after double-unary: {f_e3:?}"
+    );
+    assert!(
+        f_e4.contains("(A2:A6=\"销售部\")*C2:C6"),
+        "E4 must preserve parens around comparison: {f_e4:?}"
+    );
+    assert!(
+        f_e5.contains("SUMPRODUCT(C2:C6,C2:C6)"),
+        "E5 must decode cleanly: {f_e5:?}"
+    );
+
+    let mut back = xlsx::load(&path).expect("reload .xls failed");
+    sheetcore::formula::recalc_all(&mut back);
+    assert_eq!(back.sheets[0].value(1, 4), Value::Number(600.0));
+    assert_eq!(back.sheets[0].value(2, 4), Value::Number(800.0));
+    assert_eq!(back.sheets[0].value(3, 4), Value::Number(800.0));
+    assert_eq!(back.sheets[0].value(4, 4), Value::Number(550000.0));
+}
+
+#[test]
+fn docx_p1_12_dynamic_meta_multicol_xlookup_and_isformula() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("docx_p1_12.xlsx");
+
+    let mut wb = Workbook::new_blank();
+    {
+        let s = &mut wb.sheets[0];
+        s.tables.push(Table {
+            name: "T1".into(),
+            display: "T1".into(),
+            range: (0, 0, 2, 3), // A1:D3
+            columns: vec!["Key".into(), "C1".into(), "C2".into(), "C3".into()],
+            header_row: true,
+            totals_row: false,
+            ..Default::default()
+        });
+        s.set(0, 0, Cell { value: Value::Text("Key".into()), formula: None });
+        s.set(0, 1, Cell { value: Value::Text("C1".into()), formula: None });
+        s.set(0, 2, Cell { value: Value::Text("C2".into()), formula: None });
+        s.set(0, 3, Cell { value: Value::Text("C3".into()), formula: None });
+        s.set(1, 0, Cell { value: Value::Text("k1".into()), formula: None });
+        s.set(1, 1, Cell { value: Value::Number(10.0), formula: None });
+        s.set(1, 2, Cell { value: Value::Number(20.0), formula: None });
+        s.set(1, 3, Cell { value: Value::Number(30.0), formula: None });
+        s.set(2, 0, Cell { value: Value::Text("k2".into()), formula: None });
+        s.set(2, 1, Cell { value: Value::Number(40.0), formula: None });
+        s.set(2, 2, Cell { value: Value::Number(50.0), formula: None });
+        s.set(2, 3, Cell { value: Value::Number(60.0), formula: None });
+
+        // G1:G5 mix of values and formulas (3 formulas, 2 constants)
+        s.set(0, 6, Cell { value: Value::Number(1.0), formula: None });
+        s.set(1, 6, Cell { value: Value::Empty, formula: Some("=1+1".into()) });
+        s.set(2, 6, Cell { value: Value::Empty, formula: Some("=2+2".into()) });
+        s.set(3, 6, Cell { value: Value::Number(5.0), formula: None });
+        s.set(4, 6, Cell { value: Value::Empty, formula: Some("=3+3".into()) });
+
+        // E4 holds an unmatched key so XLOOKUP evaluates to #N/A (spill_shapes is EMPTY!)
+        s.set(3, 4, Cell { value: Value::Text("missing".into()), formula: None });
+
+        // MUST emit cm="1" + t="array"
+        s.set(0, 8, Cell { value: Value::Empty, formula: Some("=XLOOKUP(E4,A2:A3,B2:D3)".into()) }); // I1: 2D return_array, currently #N/A
+        s.set(1, 8, Cell { value: Value::Empty, formula: Some("=XLOOKUP(E4,A:A,B:D)".into()) }); // I2: whole-col multi-col return_array, #N/A
+        s.set(2, 8, Cell { value: Value::Empty, formula: Some("=SUM(XLOOKUP(\"k1\",A2:A3,B2:D3))".into()) }); // I3: scalar wrapper around multi-col XLOOKUP
+        s.set(3, 8, Cell { value: Value::Empty, formula: Some("=SUM(--ISFORMULA(G1:G5))".into()) }); // I4: lifted ISFORMULA
+        s.set(4, 8, Cell { value: Value::Empty, formula: Some("=COUNTA(FORMULATEXT(G1:G5))".into()) }); // I5: lifted FORMULATEXT
+        s.set(5, 8, Cell { value: Value::Empty, formula: Some("=XLOOKUP(E4,T1[Key],T1[[C1]:[C3]])".into()) }); // I6: structured multi-col XLOOKUP (#N/A)
+
+        // MUST NOT emit cm="1" or t="array" (plain scalar formulas)
+        s.set(0, 9, Cell { value: Value::Empty, formula: Some("=XLOOKUP(\"k1\",A2:A3,B2:B3)".into()) }); // J1: 1D vertical XLOOKUP
+        s.set(1, 9, Cell { value: Value::Empty, formula: Some("=XLOOKUP(\"k1\",A2:D2,A3:D3)".into()) }); // J2: 1D horizontal XLOOKUP
+        s.set(2, 9, Cell { value: Value::Empty, formula: Some("=ISFORMULA(G2)".into()) }); // J3: scalar ISFORMULA
+        s.set(3, 9, Cell { value: Value::Empty, formula: Some("=FORMULATEXT(G2)".into()) }); // J4: scalar FORMULATEXT
+        s.set(4, 9, Cell { value: Value::Empty, formula: Some("=TYPE(G1:G5)".into()) }); // J5: scalar TYPE(range)
+        s.set(5, 9, Cell { value: Value::Empty, formula: Some("=CELL(\"address\",G1:G5)".into()) }); // J6: scalar CELL
+        s.set(6, 9, Cell { value: Value::Empty, formula: Some("=XLOOKUP(E4,T1[Key],T1[C1])".into()) }); // J7: structured 1D XLOOKUP
+    }
+    sheetcore::formula::recalc_all(&mut wb);
+    assert_eq!(wb.sheets[0].value(2, 8), Value::Number(60.0));
+    assert_eq!(wb.sheets[0].value(3, 8), Value::Number(3.0));
+    assert_eq!(wb.sheets[0].value(0, 9), Value::Number(10.0));
+
+    xlsx::save(&path, &wb).expect("fresh save failed");
+    assert!(read_zip_part(&path, "xl/metadata.xml").is_some());
+    let sheet_xml = read_zip_part(&path, "xl/worksheets/sheet1.xml").unwrap();
+
+    for addr in ["I1", "I2", "I3", "I4", "I5", "I6"] {
+        let tag = cell_tag(&sheet_xml, addr);
+        assert!(tag.contains("cm=\"1\""), "{addr} missing cm=\"1\": {tag}");
+        assert!(
+            tag.contains(&format!("<f t=\"array\" ref=\"{addr}\">")),
+            "{addr} missing t=\"array\": {tag}"
+        );
+    }
+    for addr in ["J1", "J2", "J3", "J4", "J5", "J6", "J7"] {
+        let tag = cell_tag(&sheet_xml, addr);
+        assert!(!tag.contains("cm=\""), "{addr} should NOT have cm: {tag}");
+        assert!(!tag.contains("t=\"array\""), "{addr} should NOT have t=\"array\": {tag}");
+    }
+}

@@ -16340,3 +16340,106 @@ fn piu19_wizard_cross_sheet_pick_qualifies_and_restores_origin_sheet() {
     assert_eq!((app.sel, app.sel_end), ((2, 2), (2, 2)));
     assert_eq!(app.fn_wizard.as_ref().unwrap().args[1], "'Q1'!B:C");
 }
+
+#[test]
+fn docx_p2_8_formula_help_variadic_paired_param_highlight() {
+    use crate::formula_edit::active_signature_part_index;
+    // 1. SUMIFS(sum_range,criteria_range1,criteria1,…) — args >= 3 alternate (criteria_range1, criteria1)
+    let sumifs = formula_signature("SUMIFS");
+    assert_eq!(active_signature_part_index(&sumifs, 0), Some(0));
+    assert_eq!(active_signature_part_index(&sumifs, 1), Some(1));
+    assert_eq!(active_signature_part_index(&sumifs, 2), Some(2));
+    assert_eq!(active_signature_part_index(&sumifs, 3), Some(1));
+    assert_eq!(active_signature_part_index(&sumifs, 4), Some(2));
+    assert_eq!(active_signature_part_index(&sumifs, 5), Some(1));
+    assert_eq!(active_signature_part_index(&sumifs, 6), Some(2));
+
+    // End-to-end with formula_help_at on live typing
+    let s1 = "=SUMIFS(C2:C10,A2:A10,\"销售部\",B2:B10";
+    let h1 = formula_help_at(s1, s1.chars().count()).unwrap();
+    assert_eq!(h1.active_arg, Some(3));
+    assert_eq!(
+        active_signature_part_index(h1.signature.as_deref().unwrap(), h1.active_arg.unwrap()),
+        Some(1)
+    );
+    let s2 = "=SUMIFS(C2:C10,A2:A10,\"销售部\",B2:B10,\"1月\"";
+    let h2 = formula_help_at(s2, s2.chars().count()).unwrap();
+    assert_eq!(h2.active_arg, Some(4));
+    assert_eq!(
+        active_signature_part_index(h2.signature.as_deref().unwrap(), h2.active_arg.unwrap()),
+        Some(2)
+    );
+
+    // 2. COUNTIFS(criteria_range1,criteria1,…) — args >= 2 alternate (0, 1)
+    let countifs = formula_signature("COUNTIFS");
+    assert_eq!(active_signature_part_index(&countifs, 0), Some(0));
+    assert_eq!(active_signature_part_index(&countifs, 1), Some(1));
+    assert_eq!(active_signature_part_index(&countifs, 2), Some(0));
+    assert_eq!(active_signature_part_index(&countifs, 3), Some(1));
+    assert_eq!(active_signature_part_index(&countifs, 4), Some(0));
+
+    // 3. AVERAGEIFS / MAXIFS / MINIFS / SORTBY — same 1-lead + 2-repeating pair layout
+    for name in ["AVERAGEIFS", "MAXIFS", "MINIFS", "SORTBY"] {
+        let sig = formula_signature(name);
+        assert_eq!(active_signature_part_index(&sig, 0), Some(0), "{name} arg 0");
+        assert_eq!(active_signature_part_index(&sig, 1), Some(1), "{name} arg 1");
+        assert_eq!(active_signature_part_index(&sig, 2), Some(2), "{name} arg 2");
+        assert_eq!(active_signature_part_index(&sig, 3), Some(1), "{name} arg 3");
+        assert_eq!(active_signature_part_index(&sig, 4), Some(2), "{name} arg 4");
+    }
+    // SORTBY wizard labels expand in pairs too
+    let sortby_labels = fn_arg_labels_for("SORTBY", 5);
+    assert_eq!(
+        sortby_labels,
+        vec![
+            "array",
+            "by_array1",
+            "sort_order1（可选）",
+            "by_array2（可选）",
+            "sort_order2（可选）",
+        ]
+    );
+
+    // 4. IFS(test1,value1,[test2,value2],…) & SWITCH(expression,value1,result1,[default_or_value2,result2],…)
+    let ifs = formula_signature("IFS");
+    assert_eq!(active_signature_part_index(&ifs, 3), Some(3));
+    assert_eq!(active_signature_part_index(&ifs, 4), Some(2));
+    assert_eq!(active_signature_part_index(&ifs, 5), Some(3));
+
+    let sw = formula_signature("SWITCH");
+    assert_eq!(active_signature_part_index(&sw, 4), Some(4));
+    assert_eq!(active_signature_part_index(&sw, 5), Some(3));
+    assert_eq!(active_signature_part_index(&sw, 6), Some(4));
+
+    // 5. LET(name1,value1,[name2,value2],…,calculation) — mid-signature ellipsis alternates (2, 3)
+    let let_sig = formula_signature("LET");
+    assert_eq!(active_signature_part_index(&let_sig, 0), Some(0));
+    assert_eq!(active_signature_part_index(&let_sig, 3), Some(3));
+    assert_eq!(active_signature_part_index(&let_sig, 4), Some(2));
+    assert_eq!(active_signature_part_index(&let_sig, 5), Some(3));
+    assert_eq!(active_signature_part_index(&let_sig, 6), Some(2));
+
+    // 6. GETPIVOTDATA(data_field,pivot_table,[field,item]…) — attached ellipsis alternates (2, 3)
+    let gpd = formula_signature("GETPIVOTDATA");
+    assert_eq!(active_signature_part_index(&gpd, 2), Some(2));
+    assert_eq!(active_signature_part_index(&gpd, 3), Some(3));
+    assert_eq!(active_signature_part_index(&gpd, 4), Some(2));
+    assert_eq!(active_signature_part_index(&gpd, 5), Some(3));
+
+    // 7. Single-step variadic (SUM, MAP) & fixed-arity (XLOOKUP) stay accurate
+    let sum_sig = formula_signature("SUM");
+    assert_eq!(active_signature_part_index(&sum_sig, 0), Some(0));
+    assert_eq!(active_signature_part_index(&sum_sig, 1), Some(1));
+    assert_eq!(active_signature_part_index(&sum_sig, 2), Some(1));
+    assert_eq!(active_signature_part_index(&sum_sig, 5), Some(1));
+
+    let map_sig = formula_signature("MAP");
+    assert_eq!(active_signature_part_index(&map_sig, 0), Some(0));
+    assert_eq!(active_signature_part_index(&map_sig, 1), Some(1));
+    assert_eq!(active_signature_part_index(&map_sig, 2), Some(1));
+    assert_eq!(active_signature_part_index(&map_sig, 3), Some(1));
+
+    let xlk = formula_signature("XLOOKUP");
+    assert_eq!(active_signature_part_index(&xlk, 5), Some(5));
+    assert_eq!(active_signature_part_index(&xlk, 6), None);
+}

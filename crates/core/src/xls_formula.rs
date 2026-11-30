@@ -407,21 +407,31 @@ pub struct Compiler<'a> {
     pub extra: Vec<u8>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TokenClass {
+    /// Reference class (`0x2x` / `0x3x`): e.g. `ptgRefR (0x24)`, `ptgAreaR (0x25)`.
+    Ref,
+    /// Value class (`0x4x` / `0x5x`): e.g. `ptgRefV (0x44)`, `ptgAreaV (0x45)`.
+    Value,
+    /// Array class (`0x6x` / `0x7x`): e.g. `ptgRefA (0x64)`, `ptgAreaA (0x65)`, `ptgArea3dA (0x7B)`.
+    Array,
+}
+
 impl Compiler<'_> {
     pub fn compile(&mut self, node: &Node) -> Result<Vec<u8>> {
         let mut out = Vec::new();
-        self.emit_ctx(node, false, &mut out)?;
+        self.emit_ctx(node, TokenClass::Value, &mut out)?;
         Ok(out)
     }
 
     /// 编译定义名称公式（顶层区域/单元格采用 Reference 类记号 `0x24`/`0x25`）。
     pub fn compile_name(&mut self, node: &Node) -> Result<Vec<u8>> {
         let mut out = Vec::new();
-        self.emit_ctx(node, true, &mut out)?;
+        self.emit_ctx(node, TokenClass::Ref, &mut out)?;
         Ok(out)
     }
 
-    fn emit_ctx(&mut self, node: &Node, ref_ctx: bool, out: &mut Vec<u8>) -> Result<()> {
+    fn emit_ctx(&mut self, node: &Node, ctx: TokenClass, out: &mut Vec<u8>) -> Result<()> {
         match node {
             Node::Number(n) => {
                 if *n >= 0.0 && *n <= 65535.0 && n.fract() == 0.0 {
@@ -453,51 +463,86 @@ impl Compiler<'_> {
                 out.push(err_code(*e));
             }
             Node::Empty => out.push(0x16),
-            Node::Ref(r) => self.emit_ref(r, ref_ctx, out)?,
+            Node::Ref(r) => self.emit_ref(r, ctx, out)?,
             Node::Spill(_) => bail!("动态数组溢出引用 A1# 不能写入 .xls"),
             Node::Implicit(_) => bail!("隐式交集 @ 不能写入 .xls"),
-            Node::Range(a, b) => self.emit_area(a, b, ref_ctx, out)?,
+            Node::Range(a, b) => self.emit_area(a, b, ctx, out)?,
             Node::Array(rows, cols, vals) => self.emit_array(*rows, *cols, vals, out)?,
             Node::ScopedName { .. } => bail!("作用域限定名称暂不支持写入 .xls"),
             Node::Name(n) => {
                 let Some(idx) = self.names.lookup(n) else {
                     bail!("名称「{n}」没有定义，写不进 .xls");
                 };
-                out.push(0x23);
+                out.push(if ctx == TokenClass::Array { 0x63 } else { 0x23 });
                 out.extend_from_slice(&idx.to_le_bytes());
                 out.extend_from_slice(&[0, 0]);
             }
             Node::Unary(neg, inner) => {
-                self.emit_ctx(inner, false, out)?;
+                let op_ctx = if ctx == TokenClass::Array {
+                    TokenClass::Array
+                } else {
+                    TokenClass::Value
+                };
+                self.emit_ctx(inner, op_ctx, out)?;
+                if matches!(inner.as_ref(), Node::Binary(..)) {
+                    out.push(0x15); // ptgParen preserves display precedence, e.g. --(A2:A6="x")
+                }
                 out.push(if *neg { 0x13 } else { 0x12 });
             }
             Node::Percent(inner) => {
-                self.emit_ctx(inner, false, out)?;
+                let op_ctx = if ctx == TokenClass::Array {
+                    TokenClass::Array
+                } else {
+                    TokenClass::Value
+                };
+                self.emit_ctx(inner, op_ctx, out)?;
+                if matches!(inner.as_ref(), Node::Binary(..) | Node::Unary(..)) {
+                    out.push(0x15);
+                }
                 out.push(0x14);
             }
             Node::Binary(op, a, b) => {
-                self.emit_ctx(a, false, out)?;
-                self.emit_ctx(b, false, out)?;
+                let op_ctx = if ctx == TokenClass::Array {
+                    TokenClass::Array
+                } else {
+                    TokenClass::Value
+                };
+                self.emit_ctx(a, op_ctx, out)?;
+                if lhs_needs_paren(*op, a) {
+                    out.push(0x15);
+                }
+                self.emit_ctx(b, op_ctx, out)?;
+                if rhs_needs_paren(*op, b) {
+                    out.push(0x15);
+                }
                 out.push(binop_code(*op));
             }
             Node::Func(name, args) => {
                 let upper = name.to_ascii_uppercase();
-                let ret_ref = ref_ctx && func_returns_ref(&upper);
+                let ret_cls = func_token_class(&upper, ctx);
                 if let Some((idx, fixed)) = func_spec(&upper) {
                     for (i, a) in args.iter().enumerate() {
-                        let child_ref = arg_expects_ref(&upper, i, ref_ctx);
-                        self.emit_ctx(a, child_ref, out)?;
+                        let child_cls = arg_class(&upper, i, ctx);
+                        self.emit_ctx(a, child_cls, out)?;
                     }
                     if (fixed != 0 && args.len() as u8 == fixed)
                         || (fixed == 0 && args.is_empty() && is_const_func(&upper))
                     {
-                        out.push(if ret_ref { 0x21 } else { 0x41 });
+                        out.push(match ret_cls {
+                            TokenClass::Ref => 0x21,
+                            TokenClass::Value => 0x41,
+                            TokenClass::Array => 0x61,
+                        });
                         out.extend_from_slice(&idx.to_le_bytes());
                     } else {
                         if args.len() > 250 {
                             bail!("函数 {name} 参数太多（{} 个），.xls 放不下", args.len());
                         }
-                        out.push(if ret_ref { 0x22 } else { 0x42 });
+                        out.push(match ret_cls {
+                            TokenClass::Ref => 0x22,
+                            TokenClass::Value => 0x42,
+                            TokenClass::Array => 0x62,
+                        });
                         out.push(args.len() as u8);
                         out.extend_from_slice(&idx.to_le_bytes());
                     }
@@ -513,29 +558,33 @@ impl Compiler<'_> {
                     out.extend_from_slice(&idx.to_le_bytes());
                     out.extend_from_slice(&[0, 0]);
                     for (i, a) in args.iter().enumerate() {
-                        let child_ref = arg_expects_ref(&upper, i, ref_ctx);
-                        self.emit_ctx(a, child_ref, out)?;
+                        let child_cls = arg_class(&upper, i, ctx);
+                        self.emit_ctx(a, child_cls, out)?;
                     }
-                    out.push(if ret_ref { 0x22 } else { 0x42 });
+                    out.push(match ret_cls {
+                        TokenClass::Ref => 0x22,
+                        TokenClass::Value => 0x42,
+                        TokenClass::Array => 0x62,
+                    });
                     out.push(args.len() as u8 + 1);
                     out.extend_from_slice(&[0xFF, 0x00]);
                 }
             }
             Node::DynRange(a, b) => {
-                self.emit_ctx(a, true, out)?;
-                self.emit_ctx(b, true, out)?;
+                self.emit_ctx(a, TokenClass::Ref, out)?;
+                self.emit_ctx(b, TokenClass::Ref, out)?;
                 out.push(0x11); // tRange (:)
             }
             Node::Intersect(a, b) => {
-                self.emit_ctx(a, true, out)?;
-                self.emit_ctx(b, true, out)?;
+                self.emit_ctx(a, TokenClass::Ref, out)?;
+                self.emit_ctx(b, TokenClass::Ref, out)?;
                 out.push(0x0F); // tIsect ( )
             }
             Node::Union(items) => {
                 if let Some((first, rest)) = items.split_first() {
-                    self.emit_ctx(first, true, out)?;
+                    self.emit_ctx(first, TokenClass::Ref, out)?;
                     for item in rest {
-                        self.emit_ctx(item, true, out)?;
+                        self.emit_ctx(item, TokenClass::Ref, out)?;
                         out.push(0x10); // tUnion (,)
                     }
                     out.push(0x15); // tParen
@@ -590,14 +639,15 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    fn emit_ref(&mut self, r: &RefExpr, ref_ctx: bool, out: &mut Vec<u8>) -> Result<()> {
+    fn emit_ref(&mut self, r: &RefExpr, ctx: TokenClass, out: &mut Vec<u8>) -> Result<()> {
         let (row, col) = self.check_coords(r)?;
+        let ref3d_op = if ctx == TokenClass::Array { 0x7A } else { 0x3A };
         if let (Some(first), Some(last)) = (r.sheet.as_deref(), r.sheet2.as_deref()) {
             let ixti = match r.book.as_deref() {
                 Some(book) => self.book_ixti_span(book, first, last)?,
                 None => self.ixti_span(first, last)?,
             };
-            out.push(0x3A);
+            out.push(ref3d_op);
             out.extend_from_slice(&ixti.to_le_bytes());
             out.extend_from_slice(&row.to_le_bytes());
             out.extend_from_slice(&self.col_word(col, r).to_le_bytes());
@@ -605,7 +655,7 @@ impl Compiler<'_> {
         }
         if let Some(book) = r.book.clone() {
             let ixti = self.book_ixti(&book, r.sheet.as_deref())?;
-            out.push(0x3A);
+            out.push(ref3d_op);
             out.extend_from_slice(&ixti.to_le_bytes());
             out.extend_from_slice(&row.to_le_bytes());
             out.extend_from_slice(&self.col_word(col, r).to_le_bytes());
@@ -613,13 +663,17 @@ impl Compiler<'_> {
         }
         match &r.sheet {
             None => {
-                out.push(if ref_ctx { 0x24 } else { 0x44 });
+                out.push(match ctx {
+                    TokenClass::Ref => 0x24,
+                    TokenClass::Value => 0x44,
+                    TokenClass::Array => 0x64,
+                });
                 out.extend_from_slice(&row.to_le_bytes());
                 out.extend_from_slice(&self.col_word(col, r).to_le_bytes());
             }
             Some(sh) => {
                 let ixti = self.ixti(sh)?;
-                out.push(0x3A);
+                out.push(ref3d_op);
                 out.extend_from_slice(&ixti.to_le_bytes());
                 out.extend_from_slice(&row.to_le_bytes());
                 out.extend_from_slice(&self.col_word(col, r).to_le_bytes());
@@ -632,7 +686,7 @@ impl Compiler<'_> {
         &mut self,
         a: &RefExpr,
         b: &RefExpr,
-        ref_ctx: bool,
+        ctx: TokenClass,
         out: &mut Vec<u8>,
     ) -> Result<()> {
         let mut a = a.clone();
@@ -656,23 +710,28 @@ impl Compiler<'_> {
         let book = a.book.clone().or_else(|| b.book.clone());
         let sheet = a.sheet.clone().or_else(|| b.sheet.clone());
         let end_sheet = b.sheet2.as_deref().or(a.sheet2.as_deref());
+        let area3d_op = if ctx == TokenClass::Array { 0x7B } else { 0x3B };
         if let (Some(first), Some(last)) = (sheet.as_deref(), end_sheet) {
             let ixti = match book.as_deref() {
                 Some(bk) => self.book_ixti_span(bk, first, last)?,
                 None => self.ixti_span(first, last)?,
             };
-            out.push(0x3B);
+            out.push(area3d_op);
             out.extend_from_slice(&ixti.to_le_bytes());
         } else if let Some(book) = book {
             let ixti = self.book_ixti(&book, sheet.as_deref())?;
-            out.push(0x3B);
+            out.push(area3d_op);
             out.extend_from_slice(&ixti.to_le_bytes());
         } else if let Some(sh) = sheet {
             let ixti = self.ixti(&sh)?;
-            out.push(0x3B);
+            out.push(area3d_op);
             out.extend_from_slice(&ixti.to_le_bytes());
         } else {
-            out.push(if ref_ctx { 0x25 } else { 0x45 });
+            out.push(match ctx {
+                TokenClass::Ref => 0x25,
+                TokenClass::Value => 0x45,
+                TokenClass::Array => 0x65,
+            });
         }
         out.extend_from_slice(&r1.to_le_bytes());
         out.extend_from_slice(&r2.to_le_bytes());
@@ -798,43 +857,206 @@ fn func_returns_ref(upper: &str) -> bool {
     )
 }
 
-/// Whether parameter `idx` (0-based) of BIFF8 function `upper` expects a Reference-class
-/// operand (`ptgRefR` `0x24` / `ptgAreaR` `0x25`) rather than Value-class (`0x44` / `0x45`).
-fn arg_expects_ref(upper: &str, idx: usize, parent_ref_ctx: bool) -> bool {
-    match upper {
-        "COUNTIF" | "OFFSET" | "INDEX" | "ROW" | "COLUMN" | "ROWS" | "COLUMNS"
-        | "AREAS" | "ISREF" | "ISFORMULA" | "FORMULATEXT" | "SHEET" | "SHEETS"
-        | "PHONETIC" | "COUNTBLANK" | "LARGE" | "SMALL" | "PERCENTILE"
-        | "PERCENTILE.INC" | "PERCENTILE.EXC" | "QUARTILE" | "QUARTILE.INC"
-        | "QUARTILE.EXC" | "PERCENTRANK" | "PERCENTRANK.INC" | "PERCENTRANK.EXC"
-        | "TRIMMEAN" | "IRR" | "MIRR" => idx == 0,
-        "CELL" | "VLOOKUP" | "HLOOKUP" | "MATCH" | "XMATCH" | "RANK" | "RANK.EQ"
-        | "RANK.AVG" | "GETPIVOTDATA" => idx == 1,
-        "SUMIF" | "AVERAGEIF" | "DSUM" | "DAVERAGE" | "DCOUNT" | "DCOUNTA"
-        | "DMAX" | "DMIN" | "DPRODUCT" | "DSTDEV" | "DSTDEVP" | "DVAR" | "DVARP"
-        | "DGET" => idx == 0 || idx == 2,
-        "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => idx == 0 || idx % 2 == 1,
-        "COUNTIFS" => idx % 2 == 0,
-        "LOOKUP" | "XLOOKUP" | "FORECAST" | "FORECAST.LINEAR" | "XNPV" => {
-            idx == 1 || idx == 2
+/// BIFF8 functions whose native return class is Array (`0x61`/`0x62`).
+fn func_returns_array(upper: &str) -> bool {
+    matches!(
+        upper,
+        "TRANSPOSE" | "MMULT" | "MINVERSE" | "FREQUENCY" | "LINEST" | "LOGEST" | "TREND" | "GROWTH"
+    )
+}
+
+/// BIFF8 token class (`R`/`V`/`A`) for a function call token given the caller's expected `ctx`.
+fn func_token_class(upper: &str, ctx: TokenClass) -> TokenClass {
+    match ctx {
+        TokenClass::Ref => {
+            if func_returns_ref(upper) {
+                TokenClass::Ref
+            } else if func_returns_array(upper) {
+                TokenClass::Array
+            } else {
+                TokenClass::Value
+            }
         }
-        "FREQUENCY" | "PROB" | "LINEST" | "LOGEST" | "TREND" | "GROWTH"
-        | "CORREL" | "COVAR" | "PEARSON" | "RSQ" | "SLOPE" | "INTERCEPT"
-        | "STEYX" | "FTEST" | "TTEST" | "CHITEST" | "SUMX2MY2" | "SUMX2PY2"
-        | "SUMXMY2" | "XIRR" => idx == 0 || idx == 1,
-        "NPV" | "SUBTOTAL" => idx >= 1,
-        "AGGREGATE" | "TEXTJOIN" => idx >= 2,
-        "SUM" | "AVERAGE" | "AVERAGEA" | "COUNT" | "COUNTA" | "MAX" | "MAXA"
-        | "MIN" | "MINA" | "PRODUCT" | "MEDIAN" | "MODE" | "MODE.SNGL"
-        | "STDEV" | "STDEVA" | "STDEVP" | "STDEVPA" | "STDEV.S" | "STDEV.P"
-        | "VAR" | "VARA" | "VARP" | "VARPA" | "VAR.S" | "VAR.P" | "AVEDEV"
-        | "DEVSQ" | "GEOMEAN" | "HARMEAN" | "KURT" | "SKEW" | "SUMSQ"
-        | "SUMPRODUCT" | "AND" | "OR" | "XOR" | "CONCAT" => true,
-        "IF" => parent_ref_ctx && (idx == 1 || idx == 2),
-        "CHOOSE" => parent_ref_ctx && idx >= 1,
-        "IFERROR" | "IFNA" => parent_ref_ctx && (idx == 0 || idx == 1),
-        _ => false,
+        TokenClass::Value => TokenClass::Value,
+        TokenClass::Array => TokenClass::Array,
     }
+}
+
+/// BIFF8 operand class for parameter `idx` (0-based) of function `upper` under `parent_ctx`:
+/// - Array-class params (`SUMPRODUCT`, `MMULT`, `TRANSPOSE`, `CORREL`, etc.) emit `Array` (`0x65`/`0x64`/`0x7B`).
+/// - Reference-class params (`SUM`, `COUNTIF` arg 0, `INDEX` arg 0, etc.) stay `Ref` (`0x25`/`0x24`).
+/// - Pass-through conditional branches (`IF`, `CHOOSE`, `IFERROR`, `IFNA`) inherit `parent_ctx`.
+/// - Value-class params promote to `Array` when `parent_ctx == Array` so nested expressions and
+///   scalar functions (`SEARCH`, `ISNUMBER`, `LEFT`, `COUNTIF` arg 1) evaluate element-wise inside
+///   `SUMPRODUCT` without Excel injecting `@` implicit intersection.
+fn arg_class(upper: &str, idx: usize, parent_ctx: TokenClass) -> TokenClass {
+    let val_or_arr = if parent_ctx == TokenClass::Array {
+        TokenClass::Array
+    } else {
+        TokenClass::Value
+    };
+    match upper {
+        // BIFF8 Array-class parameters
+        "SUMPRODUCT" => TokenClass::Array,
+        "MDETERM" | "MINVERSE" | "TRANSPOSE" => {
+            if idx == 0 {
+                TokenClass::Array
+            } else {
+                val_or_arr
+            }
+        }
+        "MMULT" | "CORREL" | "COVAR" | "PEARSON" | "RSQ" | "SLOPE" | "INTERCEPT" | "STEYX"
+        | "FTEST" | "TTEST" | "CHITEST" | "SUMX2MY2" | "SUMX2PY2" | "SUMXMY2" | "PROB" => {
+            if idx == 0 || idx == 1 {
+                TokenClass::Array
+            } else {
+                val_or_arr
+            }
+        }
+        "FORECAST" | "FORECAST.LINEAR" => {
+            if idx == 1 || idx == 2 {
+                TokenClass::Array
+            } else {
+                val_or_arr
+            }
+        }
+        // Conditional pass-through branches inherit parent_ctx
+        "IF" => {
+            if idx == 1 || idx == 2 {
+                parent_ctx
+            } else {
+                val_or_arr
+            }
+        }
+        "CHOOSE" => {
+            if idx >= 1 {
+                parent_ctx
+            } else {
+                val_or_arr
+            }
+        }
+        "IFERROR" | "IFNA" => {
+            if idx == 0 || idx == 1 {
+                parent_ctx
+            } else {
+                val_or_arr
+            }
+        }
+        // BIFF8 Reference-class parameters
+        "COUNTIF" | "OFFSET" | "INDEX" | "ROW" | "COLUMN" | "ROWS" | "COLUMNS" | "AREAS"
+        | "ISREF" | "ISFORMULA" | "FORMULATEXT" | "SHEET" | "SHEETS" | "PHONETIC"
+        | "COUNTBLANK" | "LARGE" | "SMALL" | "PERCENTILE" | "PERCENTILE.INC"
+        | "PERCENTILE.EXC" | "QUARTILE" | "QUARTILE.INC" | "QUARTILE.EXC" | "PERCENTRANK"
+        | "PERCENTRANK.INC" | "PERCENTRANK.EXC" | "TRIMMEAN" | "IRR" | "MIRR" => {
+            if idx == 0 {
+                TokenClass::Ref
+            } else {
+                val_or_arr
+            }
+        }
+        "CELL" | "VLOOKUP" | "HLOOKUP" | "MATCH" | "XMATCH" | "RANK" | "RANK.EQ"
+        | "RANK.AVG" | "GETPIVOTDATA" => {
+            if idx == 1 {
+                TokenClass::Ref
+            } else {
+                val_or_arr
+            }
+        }
+        "SUMIF" | "AVERAGEIF" | "DSUM" | "DAVERAGE" | "DCOUNT" | "DCOUNTA" | "DMAX" | "DMIN"
+        | "DPRODUCT" | "DSTDEV" | "DSTDEVP" | "DVAR" | "DVARP" | "DGET" => {
+            if idx == 0 || idx == 2 {
+                TokenClass::Ref
+            } else {
+                val_or_arr
+            }
+        }
+        "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => {
+            if idx == 0 || idx % 2 == 1 {
+                TokenClass::Ref
+            } else {
+                val_or_arr
+            }
+        }
+        "COUNTIFS" => {
+            if idx % 2 == 0 {
+                TokenClass::Ref
+            } else {
+                val_or_arr
+            }
+        }
+        "LOOKUP" | "XLOOKUP" | "XNPV" => {
+            if idx == 1 || idx == 2 {
+                TokenClass::Ref
+            } else {
+                val_or_arr
+            }
+        }
+        "FREQUENCY" | "LINEST" | "LOGEST" | "TREND" | "GROWTH" | "XIRR" => {
+            if idx == 0 || idx == 1 {
+                TokenClass::Ref
+            } else {
+                val_or_arr
+            }
+        }
+        "NPV" | "SUBTOTAL" => {
+            if idx >= 1 {
+                TokenClass::Ref
+            } else {
+                val_or_arr
+            }
+        }
+        "AGGREGATE" | "TEXTJOIN" => {
+            if idx >= 2 {
+                TokenClass::Ref
+            } else {
+                val_or_arr
+            }
+        }
+        "SUM" | "AVERAGE" | "AVERAGEA" | "COUNT" | "COUNTA" | "MAX" | "MAXA" | "MIN" | "MINA"
+        | "PRODUCT" | "MEDIAN" | "MODE" | "MODE.SNGL" | "STDEV" | "STDEVA" | "STDEVP"
+        | "STDEVPA" | "STDEV.S" | "STDEV.P" | "VAR" | "VARA" | "VARP" | "VARPA" | "VAR.S"
+        | "VAR.P" | "AVEDEV" | "DEVSQ" | "GEOMEAN" | "HARMEAN" | "KURT" | "SKEW" | "SUMSQ"
+        | "AND" | "OR" | "XOR" | "CONCAT" => TokenClass::Ref,
+        _ => val_or_arr,
+    }
+}
+
+fn binop_prec(op: BinOp) -> u8 {
+    match op {
+        BinOp::Lt | BinOp::Le | BinOp::Eq | BinOp::Ge | BinOp::Gt | BinOp::Ne => 1,
+        BinOp::Concat => 2,
+        BinOp::Add | BinOp::Sub => 3,
+        BinOp::Mul | BinOp::Div => 4,
+        BinOp::Pow => 5,
+    }
+}
+
+fn lhs_needs_paren(parent: BinOp, lhs: &Node) -> bool {
+    matches!(lhs, Node::Binary(l_op, ..) if binop_prec(*l_op) < binop_prec(parent))
+}
+
+fn rhs_needs_paren(parent: BinOp, rhs: &Node) -> bool {
+    let Node::Binary(r_op, ..) = rhs else {
+        return false;
+    };
+    let rp = binop_prec(*r_op);
+    let pp = binop_prec(parent);
+    if rp < pp {
+        return true;
+    }
+    rp == pp
+        && matches!(
+            parent,
+            BinOp::Sub
+                | BinOp::Div
+                | BinOp::Pow
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Eq
+                | BinOp::Ge
+                | BinOp::Gt
+                | BinOp::Ne
+        )
 }
 
 fn binop_code(op: BinOp) -> u8 {

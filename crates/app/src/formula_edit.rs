@@ -65,6 +65,7 @@ pub(super) fn fn_variadic_step(name: &str) -> usize {
             | "SWITCH"
             | "GETPIVOTDATA"
             | "LET"
+            | "SORTBY"
     ) {
         2
     } else {
@@ -507,6 +508,45 @@ pub(super) fn apply_formula_pick(ed: &mut EditState, help: &FormulaHelp, idx: us
 }
 
 /// 在编辑框下方（放不下则上方）画候选/签名提示。
+/// 计算参数提示条（`draw_formula_help`）中当前 `arg_idx` 应高亮的签名片段索引。
+/// 正确处理成对重复的可变长参数（如 `SUMIFS`/`COUNTIFS`/`AVERAGEIFS`/`MAXIFS`/`MINIFS`/
+/// `IFS`/`SWITCH`/`LET`/`SORTBY`/`GETPIVOTDATA`）以及中置省略号签名（如 `LET`/`MAP`/`LAMBDA`）。
+pub(super) fn active_signature_part_index(sig: &str, arg_idx: usize) -> Option<usize> {
+    let (open, close) = (sig.find('(')?, sig.rfind(')')?);
+    if close <= open {
+        return None;
+    }
+    let fn_name = sig[..open].trim();
+    let inner = &sig[open + 1..close];
+    if inner.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = inner.split(',').collect();
+    let is_ellipsis_only = |p: &str| {
+        p.trim_matches(|c: char| matches!(c, '[' | ']' | '…' | ' '))
+            .is_empty()
+    };
+    let repeat_at = parts
+        .iter()
+        .position(|p| is_ellipsis_only(p))
+        .or_else(|| parts.iter().any(|p| p.contains('…')).then_some(parts.len()));
+    match repeat_at {
+        None => (arg_idx < parts.len()).then_some(arg_idx),
+        Some(ep) => {
+            if arg_idx < ep {
+                Some(arg_idx)
+            } else if ep == 0 {
+                None
+            } else {
+                let step = fn_variadic_step(fn_name);
+                let group_len = step.min(ep);
+                let group_start = ep - group_len;
+                Some(group_start + (arg_idx - ep) % group_len)
+            }
+        }
+    }
+}
+
 pub(super) fn draw_formula_help(
     ctx: &egui::Context,
     anchor: egui::Pos2,
@@ -563,21 +603,7 @@ pub(super) fn draw_formula_help(
                         } else {
                             inner.split(',').collect()
                         };
-                        let is_ellipsis_only = |p: &str| {
-                            p.trim_matches(|c: char| matches!(c, '[' | ']' | '…' | ' '))
-                                .is_empty()
-                        };
-                        let has_ellipsis = inner.contains('…');
-                        let target_idx = if parts.is_empty() {
-                            None
-                        } else if arg_idx < parts.len() && !is_ellipsis_only(parts[arg_idx]) {
-                            Some(arg_idx)
-                        } else if has_ellipsis {
-                            // 可变长参数（如 SUM(number1,[number2,…]) / IFS(...)）：高亮最后一个实际参数位
-                            parts.iter().rposition(|p| !is_ellipsis_only(p))
-                        } else {
-                            None
-                        };
+                        let target_idx = active_signature_part_index(sig, arg_idx);
                         job.append(&sig[..=open], 0.0, normal_fmt.clone());
                         for (idx, p) in parts.iter().enumerate() {
                             if idx > 0 {
