@@ -1265,11 +1265,19 @@ fn replace_structured_for_shape(body: &str) -> std::borrow::Cow<'_, str> {
                         || after.chars().next().is_some_and(|ch| ch.is_alphabetic() || ch == '_');
                     if !looks_ext {
                         let inner = &seg[i + 1..j - 1];
-                        let is_this_row = inner.trim_start().starts_with('@')
+                        let trimmed_inner = inner.trim();
+                        let is_this_row = trimmed_inner.starts_with('@')
                             || inner
                                 .as_bytes()
                                 .windows(9)
                                 .any(|w| w.eq_ignore_ascii_case(b"#THIS ROW"));
+                        let is_multi_col = !is_this_row
+                            && (trimmed_inner.is_empty()
+                                || trimmed_inner.contains("]:[")
+                                || trimmed_inner.eq_ignore_ascii_case("#DATA")
+                                || trimmed_inner.eq_ignore_ascii_case("#ALL")
+                                || trimmed_inner.eq_ignore_ascii_case("#HEADERS")
+                                || trimmed_inner.eq_ignore_ascii_case("#TOTALS"));
                         // Strip any immediately preceding table identifier written into `out`
                         let mut trim_len = out.len();
                         while trim_len > 0 {
@@ -1281,7 +1289,13 @@ fn replace_structured_for_shape(body: &str) -> std::borrow::Cow<'_, str> {
                             }
                         }
                         out.truncate(trim_len);
-                        out.push_str(if is_this_row { "A1" } else { "A1:A2" });
+                        out.push_str(if is_this_row {
+                            "A1"
+                        } else if is_multi_col {
+                            "A1:B2"
+                        } else {
+                            "A1:A2"
+                        });
                         changed = true;
                         i = j;
                         continue;
@@ -1367,12 +1381,10 @@ pub(crate) fn formula_needs_dynamic_meta(raw: &str) -> bool {
             | "MDETERM" | "MINVERSE" | "TRANSPOSE" | "ARRAYTOTEXT" | "PERCENTOF" | "FVSCHEDULE"
             | "FORECAST" | "FORECAST.LINEAR" | "FORECAST.ETS" | "FORECAST.ETS.CONFINT"
             | "FORECAST.ETS.SEASONALITY" | "FORECAST.ETS.STAT" | "SERIESSUM" | "MULTINOMIAL"
-            | "GCD" | "LCM" | "GETPIVOTDATA" | "ISREF" | "FORMULATEXT" | "ISFORMULA" | "CELL"
-            | "SHEET" | "TYPE" | "HYPERLINK" | "TABLE" | "LET" | "LAMBDA" | "REDUCE"
-            | "__CALL__" => true,
-            "VLOOKUP" | "HLOOKUP" | "MATCH" | "XMATCH" | "RANK" | "RANK.EQ" | "RANK.AVG" => {
-                idx == 1
-            }
+            | "GCD" | "LCM" | "GETPIVOTDATA" | "ISREF" | "SHEET" | "TYPE" | "TABLE" | "LET"
+            | "LAMBDA" | "REDUCE" | "__CALL__" => true,
+            "VLOOKUP" | "HLOOKUP" | "MATCH" | "XMATCH" | "RANK" | "RANK.EQ" | "RANK.AVG"
+            | "CELL" => idx == 1,
             "XLOOKUP" | "LOOKUP" => idx == 1 || idx == 2,
             "INDEX" | "COUNTIF" | "LARGE" | "SMALL" | "PERCENTILE" | "PERCENTILE.INC"
             | "PERCENTILE.EXC" | "QUARTILE" | "QUARTILE.INC" | "QUARTILE.EXC" | "PERCENTRANK"
@@ -1384,6 +1396,16 @@ pub(crate) fn formula_needs_dynamic_meta(raw: &str) -> bool {
             "NETWORKDAYS.INTL" | "WORKDAY.INTL" => idx == 3,
             "IF" | "CHOOSE" => idx >= 1,
             _ => false,
+        }
+    }
+    /// Returns `Some((multi_row, multi_col))` when a node's 2D extent is statically known.
+    fn node_shape(n: &crate::formula::Node) -> Option<(bool, bool)> {
+        use crate::formula::Node;
+        match n {
+            Node::Range(a, b) => Some((a.row != b.row, a.col != b.col)),
+            Node::Array(r, c, _) => Some((*r > 1, *c > 1)),
+            Node::Ref(_) => Some((false, false)),
+            _ => None,
         }
     }
     /// Returns `(produces_array, needs_dynamic_meta)`.
@@ -1451,6 +1473,21 @@ pub(crate) fn formula_needs_dynamic_meta(raw: &str) -> bool {
                     let (aa, ad) = walk(arg);
                     any_dyn |= ad;
                     if aa && !arg_accepts_range(up, idx) {
+                        lifted = true;
+                        any_dyn = true;
+                    }
+                }
+                // Multi-column / multi-row XLOOKUP (e.g. `=XLOOKUP(E4,A4:A5,B4:D5)`) can spill a
+                // full row or column once matched, so emit `cm="1"` even when currently `#N/A` or
+                // aggregated inside `SUM(XLOOKUP(...))`.
+                if up == "XLOOKUP" && args.len() >= 3 {
+                    let multi_return = match (node_shape(&args[1]), node_shape(&args[2])) {
+                        (_, Some((true, true))) => true,
+                        (Some((_, false)), Some((false, true))) => true,
+                        (Some((false, true)), Some((true, false))) => true,
+                        _ => matches!(args[2], Node::DynRange(..)),
+                    };
+                    if multi_return {
                         lifted = true;
                         any_dyn = true;
                     }
