@@ -1762,8 +1762,7 @@ impl TxAction {
                             || wb.sheets.len() != *index + 1
                             || wb.sheets[*index].identity != *identity
                             || wb.names.iter().any(|(_, scope, _)| *scope == Some(*index))
-                            || wb.pivots_pending.iter().any(|(sheet, ..)| *sheet == *index)
-                            || wb.pivots_pending2.iter().any(|(sheet, ..)| *sheet == *index)
+                            || wb.pivots.iter().any(|p| p.target_sheet == *index)
                         {
                             return None;
                         }
@@ -2754,11 +2753,6 @@ struct ForeignReferences {
     sparklines: Option<Vec<crate::sparkline::Sparkline>>,
 }
 
-type PendingPivot = (usize, crate::pivot::PivotSpec, crate::pivot::PivotResult,
-    (u32, u32, u32, u32), String);
-type PendingPivot2 = (usize, crate::pivot_multi::PivotSpec2, crate::pivot_multi::PivotGrid,
-    (u32, u32, u32, u32));
-
 /// A structural edit owns one complete sheet, plus only the foreign formulas
 /// and reference metadata that the edit changes. Unrelated sheets' value cells
 /// are never copied. File paths and source-part identities remain live state.
@@ -2774,8 +2768,6 @@ pub struct StructureSnapshot {
     foreign: Vec<ForeignReferences>,
     names: Vec<(String, Option<usize>, String)>,
     pivot_shifts: Vec<(String, u8, u32, u32, bool)>,
-    pending_pivots: Vec<PendingPivot>,
-    pending_pivots2: Vec<PendingPivot2>,
     pivots: Vec<crate::pivot_engine::PivotTableModel>,
     external_pivots: Vec<crate::pivot_parse::external::ExternalPivot>,
     pivots_removed_parts: Vec<String>,
@@ -2842,8 +2834,6 @@ fn snapshot_with_mapping(wb: &Workbook, sheet: usize, shift: crate::refs::Shift,
         foreign,
         names: wb.names.clone(),
         pivot_shifts: wb.pivot_shifts.clone(),
-        pending_pivots: wb.pivots_pending.clone(),
-        pending_pivots2: wb.pivots_pending2.clone(),
         pivots: wb.pivots.clone(),
         external_pivots: wb.external_pivots.clone(),
         pivots_removed_parts: wb.pivots_removed_parts.clone(),
@@ -2974,8 +2964,6 @@ impl StructureSnapshot {
             }).collect(),
             names: wb.names.clone(),
             pivot_shifts: wb.pivot_shifts.clone(),
-            pending_pivots: wb.pivots_pending.clone(),
-            pending_pivots2: wb.pivots_pending2.clone(),
             pivots: wb.pivots.clone(),
             external_pivots: wb.external_pivots.clone(),
             pivots_removed_parts: wb.pivots_removed_parts.clone(),
@@ -3094,8 +3082,6 @@ impl StructureSnapshot {
             self.compact.as_ref().map_or_else(|| sheet_inputs_match(s,&self.target),
                 |history| history.matches(s,&self.target)))
             && (self.pivot_shifts == desired.pivot_shifts || wb.pivot_shifts == self.pivot_shifts)
-            && (self.pending_pivots == desired.pending_pivots || wb.pivots_pending == self.pending_pivots)
-            && (self.pending_pivots2 == desired.pending_pivots2 || wb.pivots_pending2 == self.pending_pivots2)
             && (self.pivots == desired.pivots || wb.pivots == self.pivots)
             && (self.external_pivots == desired.external_pivots || wb.external_pivots == self.external_pivots)
             && (self.pivots_removed_parts == desired.pivots_removed_parts
@@ -3356,12 +3342,6 @@ fn restore_structure(wb: &mut Workbook, snap: &StructureSnapshot, expected: &Str
     }
     // A deleted source/field/output removes its refreshable definition. Restore
     // the full entry on undo; save keeps this session-owned list authoritative.
-    if expected.pending_pivots != snap.pending_pivots {
-        wb.pivots_pending.clone_from(&snap.pending_pivots);
-    }
-    if expected.pending_pivots2 != snap.pending_pivots2 {
-        wb.pivots_pending2.clone_from(&snap.pending_pivots2);
-    }
     if expected.pivots != snap.pivots {
         wb.pivots.clone_from(&snap.pivots);
     }

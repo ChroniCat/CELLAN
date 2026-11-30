@@ -3,7 +3,8 @@
 //! 用法：`cargo run -p sheetcore --example pivot_multi_probe -- <A|B|C> <out.xlsx>`
 
 use sheetcore::pivot::{Agg, GroupBy};
-use sheetcore::pivot_multi::{self, AxisField, PivotLayout, PivotSpec2, ValueField};
+use sheetcore::pivot_engine::{compute_table, write_table_styled, PivotTableModel};
+use sheetcore::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ValueField};
 use sheetcore::{Cell, Value, Workbook, xlsx};
 
 fn text(s: &str) -> Cell {
@@ -142,14 +143,22 @@ fn main() {
         other => panic!("未知用例 {other}"),
     };
 
-    let grid = pivot_multi::compute(&wb.sheets[0], &spec);
-    let rect = pivot_multi::write_grid(&mut wb.sheets[0], (8, 0), &grid);
-    let id = sheetcore::pivot_xml::attach2_for_session(
+    let mut model = PivotTableModel::new(
+        format!("数据透视表_{case}"),
+        "Data".into(),
+        Some(wb.sheets[0].identity),
+        0,
+        (8, 0),
+        spec.clone(),
+    );
+    let computed = compute_table(&wb.sheets[0], &model);
+    let rect = write_table_styled(&mut wb.sheets[0], &mut wb.styles, (8, 0), &computed, &model);
+    model.rect = rect;
+    model.last_meta = computed.meta;
+    let id = sheetcore::pivot_xml::attach_model_for_session_wb(
         &path,
-        "Data",
-        &spec,
-        &grid,
-        rect,
+        &wb,
+        &model,
         "probe",
     )
     .expect("attach multi pivot");

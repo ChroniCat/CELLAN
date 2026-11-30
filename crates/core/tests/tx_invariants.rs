@@ -20,9 +20,9 @@ use sheetcore::notes::{Note, ThreadEntry, ThreadedComment};
 use sheetcore::page::PageSetup;
 use sheetcore::participant::{CellShiftMode, CoordParticipant};
 use sheetcore::pic::Picture;
-use sheetcore::pivot::{Agg, GroupBy, PivotResult, PivotSpec};
+use sheetcore::pivot::Agg;
 use sheetcore::pivot_engine::{PivotSlicerSpec, PivotTableModel};
-use sheetcore::pivot_multi::{AxisField, PivotGrid, PivotLayout, PivotSpec2, ShowAs, ValueField};
+use sheetcore::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
 use sheetcore::protection::ProtectedRange;
 use sheetcore::refs::Axis;
 use sheetcore::richtext::RichRun;
@@ -388,8 +388,6 @@ struct BusinessState {
     private_names: Vec<(String, Option<usize>, String)>,
     sources: Vec<Source>,
     pivots: Vec<PivotModelSnapshot>,
-    pivots_pending: Vec<(usize, PivotSpec, (u32, u32, u32, u32), String)>,
-    pivots_pending2: Vec<(usize, PivotSpec2, (u32, u32, u32, u32))>,
     pivot_shifts: Vec<(String, u8, u32, u32, bool)>,
 }
 
@@ -544,16 +542,6 @@ impl BusinessState {
             private_names,
             sources: wb.sources.clone(),
             pivots: wb.pivots.iter().map(PivotModelSnapshot::read).collect(),
-            pivots_pending: wb
-                .pivots_pending
-                .iter()
-                .map(|(si, spec, _, out, val)| (*si, spec.clone(), *out, val.clone()))
-                .collect(),
-            pivots_pending2: wb
-                .pivots_pending2
-                .iter()
-                .map(|(si, spec, _, out)| (*si, spec.clone(), *out))
-                .collect(),
             pivot_shifts: wb.pivot_shifts.clone(),
         }
     }
@@ -632,8 +620,6 @@ impl BusinessState {
         cmp_wb!(private_names);
         cmp_wb!(sources);
         cmp_wb!(pivots);
-        cmp_wb!(pivots_pending);
-        cmp_wb!(pivots_pending2);
         cmp_wb!(pivot_shifts);
         diffs
     }
@@ -876,14 +862,6 @@ fn assert_physical_bounds(wb: &Workbook, trace: &Trace, step: usize, label: &str
         check_point(piv.last_meta.anchor.0, piv.last_meta.anchor.1, "wb.pivots.last_meta.anchor");
         check_rect(piv.last_meta.rect, "wb.pivots.last_meta.rect");
         check_rect(piv.spec.source, "wb.pivots.spec.source");
-    }
-    for (_, spec, _, out, _) in &wb.pivots_pending {
-        check_rect(spec.source, "wb.pivots_pending.source");
-        check_rect(*out, "wb.pivots_pending.out");
-    }
-    for (_, spec, _, out) in &wb.pivots_pending2 {
-        check_rect(spec.source, "wb.pivots_pending2.source");
-        check_rect(*out, "wb.pivots_pending2.out");
     }
 }
 
@@ -1353,24 +1331,6 @@ fn build_rich_workbook(seed: u64) -> RichFixtures {
         native_name: String::new(), cache_name: String::new(), timeline: false, display_sheet: None,
     });
     wb.pivots.push(piv);
-
-    wb.pivots_pending.push((
-        0,
-        PivotSpec {
-            source: (21, 0, 23, 2),
-            row_field: 0,
-            col_field: None,
-            value_field: 1,
-            agg: Agg::Sum,
-            group: GroupBy::None,
-            exclude: Vec::new(),
-        },
-        PivotResult::default(),
-        (21, 8, 24, 10),
-        "SumVal".into(),
-    ));
-    wb.pivots_pending2
-        .push((0, spec2, PivotGrid::default(), (21, 12, 24, 14)));
 
     wb.dirty = false;
     RichFixtures { wb, style_ids }
@@ -3230,24 +3190,6 @@ fn invariant_5_coord_participant_lifecycle_matrix_completeness() {
                 piv.last_meta.anchor = (2, 0);
                 piv.last_meta.rect = (2, 0, 4, 1);
                 baseline.pivots.push(piv);
-                baseline.pivots_pending.push((
-                    0,
-                    PivotSpec {
-                        source: (0, 0, 1, 1),
-                        row_field: 0,
-                        col_field: None,
-                        value_field: 1,
-                        agg: Agg::Sum,
-                        group: GroupBy::None,
-                        exclude: Vec::new(),
-                    },
-                    PivotResult::default(),
-                    (0, 5, 1, 6),
-                    "V".into(),
-                ));
-                baseline
-                    .pivots_pending2
-                    .push((0, spec2, PivotGrid::default(), (0, 8, 1, 9)));
                 (TxIntent::from_axis_permute(0, Axis::Row, 0, 2, 4).unwrap(), true)
             }
             CoordParticipant::ArraysAndSpills => {

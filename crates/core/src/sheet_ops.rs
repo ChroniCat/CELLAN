@@ -23,12 +23,6 @@ pub fn insert_sheet(wb: &mut Workbook, idx: usize, mut sheet: Sheet) -> bool {
             if *i >= idx { *i += 1; wb.names_dirty = true; }
         }
     }
-    for (i, ..) in &mut wb.pivots_pending {
-        if *i >= idx { *i += 1; }
-    }
-    for (i, ..) in &mut wb.pivots_pending2 {
-        if *i >= idx { *i += 1; }
-    }
     for (i, ..) in &mut wb.pivot_calc_fields {
         if *i >= idx { *i += 1; }
     }
@@ -89,25 +83,6 @@ pub fn delete_sheet(wb: &mut Workbook, idx: usize) -> bool {
 pub struct DeletedSheetPivots {
     pub(crate) local_name_positions: Vec<usize>,
     pub(crate) pivots: Vec<(usize, crate::pivot_engine::PivotTableModel)>,
-    pub(crate) pivots_pending: Vec<(
-        usize,
-        (
-            usize,
-            crate::pivot::PivotSpec,
-            crate::pivot::PivotResult,
-            (u32, u32, u32, u32),
-            String,
-        ),
-    )>,
-    pub(crate) pivots_pending2: Vec<(
-        usize,
-        (
-            usize,
-            crate::pivot_multi::PivotSpec2,
-            crate::pivot_multi::PivotGrid,
-            (u32, u32, u32, u32),
-        ),
-    )>,
     pub(crate) pivot_shifts: Vec<(usize, (String, u8, u32, u32, bool))>,
     pub(crate) pivot_calc_fields: Vec<(usize, (usize, String, String))>,
 }
@@ -116,8 +91,6 @@ impl std::fmt::Debug for DeletedSheetPivots {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeletedSheetPivots")
             .field("pivots", &self.pivots.len())
-            .field("pivots_pending", &self.pivots_pending.len())
-            .field("pivots_pending2", &self.pivots_pending2.len())
             .field("pivot_shifts", &self.pivot_shifts.len())
             .field("pivot_calc_fields", &self.pivot_calc_fields.len())
             .finish()
@@ -170,30 +143,6 @@ pub(crate) fn delete_with_history(wb: &mut Workbook, idx: usize) -> Option<Delet
     }
     wb.pivot_shifts = kept_shifts;
 
-    let mut deleted_pending = Vec::new();
-    let mut kept_pending = Vec::with_capacity(wb.pivots_pending.len());
-    for (orig_pos, mut entry) in std::mem::take(&mut wb.pivots_pending).into_iter().enumerate() {
-        if entry.0 == idx {
-            deleted_pending.push((orig_pos, entry));
-        } else {
-            if entry.0 > idx { entry.0 -= 1; }
-            kept_pending.push(entry);
-        }
-    }
-    wb.pivots_pending = kept_pending;
-
-    let mut deleted_pending2 = Vec::new();
-    let mut kept_pending2 = Vec::with_capacity(wb.pivots_pending2.len());
-    for (orig_pos, mut entry) in std::mem::take(&mut wb.pivots_pending2).into_iter().enumerate() {
-        if entry.0 == idx {
-            deleted_pending2.push((orig_pos, entry));
-        } else {
-            if entry.0 > idx { entry.0 -= 1; }
-            kept_pending2.push(entry);
-        }
-    }
-    wb.pivots_pending2 = kept_pending2;
-
     let mut deleted_calc_fields = Vec::new();
     let mut kept_calc_fields = Vec::with_capacity(wb.pivot_calc_fields.len());
     for (orig_pos, mut entry) in std::mem::take(&mut wb.pivot_calc_fields).into_iter().enumerate() {
@@ -234,8 +183,6 @@ pub(crate) fn delete_with_history(wb: &mut Workbook, idx: usize) -> Option<Delet
         pivots: DeletedSheetPivots {
             local_name_positions,
             pivots: deleted_pivots,
-            pivots_pending: deleted_pending,
-            pivots_pending2: deleted_pending2,
             pivot_shifts: deleted_shifts,
             pivot_calc_fields: deleted_calc_fields,
         },
@@ -313,18 +260,6 @@ pub(crate) fn restore_deleted_sheet(
         let pos = (*orig_pos).min(wb.pivots.len());
         wb.pivots.insert(pos, p);
     }
-    for (orig_pos, entry) in deleted_pivots.pivots_pending.iter() {
-        let mut entry = entry.clone();
-        entry.0 = idx;
-        let pos = (*orig_pos).min(wb.pivots_pending.len());
-        wb.pivots_pending.insert(pos, entry);
-    }
-    for (orig_pos, entry) in deleted_pivots.pivots_pending2.iter() {
-        let mut entry = entry.clone();
-        entry.0 = idx;
-        let pos = (*orig_pos).min(wb.pivots_pending2.len());
-        wb.pivots_pending2.insert(pos, entry);
-    }
     for (orig_pos, entry) in deleted_pivots.pivot_calc_fields.iter() {
         let mut entry = entry.clone();
         entry.0 = idx;
@@ -374,8 +309,6 @@ pub fn move_sheet(wb: &mut Workbook, from: usize, to: usize) -> bool {
             *i = mapped;
         }
     }
-    for (sheet, ..) in &mut wb.pivots_pending { *sheet = remap(*sheet); }
-    for (sheet, ..) in &mut wb.pivots_pending2 { *sheet = remap(*sheet); }
     for p in &mut wb.pivots { p.target_sheet = remap(p.target_sheet); }
     wb.bump_coord_epoch();
     wb.dirty = true;

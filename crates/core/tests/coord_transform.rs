@@ -8,9 +8,9 @@ use sheetcore::{
     charts::{Chart, ChartKind, Series},
     external::{Kind, Source},
     hyperlinks::Hyperlink,
-    pivot::{Agg, GroupBy, PivotResult, PivotSpec},
+    pivot::Agg,
     pivot_engine::{PivotSlicerSpec, PivotTableModel},
-    pivot_multi::{AxisField, FilterField, PivotGrid, PivotLayout, PivotSpec2, ShowAs, ValueField},
+    pivot_multi::{AxisField, FilterField, PivotLayout, PivotSpec2, ShowAs, ValueField},
     protection::ProtectedRange,
     refs::Axis,
     scenarios::Scenario,
@@ -478,7 +478,7 @@ fn axis_permute_updates_charts_sparklines_pivots_names_sources_and_sheet_metadat
         csv_opts: None,
     });
 
-    // Pivots: wb.pivots (intact & split), wb.pivots_pending, wb.pivots_pending2
+    // Pivots: wb.pivots (intact & split)
     let spec2_intact = PivotSpec2 {
         source: (1, 0, 2, 2),
         rows: vec![AxisField::plain(0)],
@@ -521,23 +521,6 @@ fn axis_permute_updates_charts_sparklines_pivots_names_sources_and_sheet_metadat
     p_split.imported_part = Some("xl/pivotTables/pivotTable9.xml".into());
     wb.pivots.push(p_split);
 
-    wb.pivots_pending.push((
-        0,
-        PivotSpec {
-            source: (1, 0, 2, 2),
-            row_field: 0,
-            col_field: Some(1),
-            value_field: 2,
-            agg: Agg::Sum,
-            group: GroupBy::None,
-            exclude: Vec::new(),
-        },
-        PivotResult::default(),
-        (1, 14, 2, 15),
-        "Pending1".into(),
-    ));
-    wb.pivots_pending2.push((0, spec2_intact, PivotGrid::default(), (1, 17, 2, 18)));
-
     // Move rows 1..=2 (2 rows) to drop 7 -> final at = 5 (rows 5..=6)!
     move_rows_wb(&mut wb, 0, 1, 2, 7);
 
@@ -574,10 +557,6 @@ fn axis_permute_updates_charts_sparklines_pivots_names_sources_and_sheet_metadat
     assert_eq!(wb.pivots[0].anchor, (5, 10));
     assert_eq!(wb.pivots[0].last_meta.rect, (5, 10, 6, 12));
     assert_eq!(wb.pivots_removed_parts, vec!["xl/pivotTables/pivotTable9.xml".to_string()]);
-    assert_eq!(wb.pivots_pending[0].1.source, (5, 0, 6, 2));
-    assert_eq!(wb.pivots_pending[0].3, (5, 14, 6, 15));
-    assert_eq!(wb.pivots_pending2[0].1.source, (5, 0, 6, 2));
-    assert_eq!(wb.pivots_pending2[0].3, (5, 17, 6, 18));
 
     // Names & sources
     assert_eq!(wb.names[0].2, "Data!$B$6:$B$7");
@@ -628,11 +607,6 @@ fn axis_permute_updates_charts_sparklines_pivots_names_sources_and_sheet_metadat
     assert_eq!(wb.pivots[0].spec.values[0].base.as_ref().map(|(c, _)| *c), Some(0));
     assert_eq!(wb.pivots[0].spec.filters[0].col, 0);
     assert_eq!(wb.pivots[0].options.slicers[0].col, 1);
-    assert_eq!(wb.pivots_pending[0].1.row_field, 2);
-    assert_eq!(wb.pivots_pending[0].1.col_field, Some(0));
-    assert_eq!(wb.pivots_pending[0].1.value_field, 1);
-    assert_eq!(wb.pivots_pending2[0].1.rows[0].col, 2);
-    assert_eq!(wb.pivots_pending2[0].1.values[0].col, 1);
     assert_eq!(wb.sheets[0].tables[0].columns, vec!["C1", "C2", "C0"]);
     assert!(wb.sheets[0].filter.as_ref().unwrap().allows.contains_key(&2));
 }

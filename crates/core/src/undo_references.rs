@@ -19,14 +19,6 @@ enum Location {
     Spark(u64, u32, u32, (u32, u32, u32, u32)),
     Source((u32, u32, u32, u32)),
     SourceDestination((u32, u32), u32, u32),
-    Pivot(
-        (u32, u32, u32, u32),
-        (u32, u32, u32, u32),
-        u32,
-        Option<u32>,
-        u32,
-    ),
-    MultiPivot(usize, (u32, u32, u32, u32), (u32, u32, u32, u32)),
     PivotModel {
         id: u64,
         target_sheet: usize,
@@ -261,43 +253,6 @@ fn visit(
             .unwrap_or("");
         if tx.rewrite_formula(text, target_name, own_name) != *text {
             emit((Location::Name(*scope, name.clone()), text.as_str().into()));
-        }
-    }
-    for (index, spec, _, out, label) in &wb.pivots_pending {
-        if *index == target
-            && (tx.rect_changes(spec.source)
-                || tx.rect_changes(*out)
-                || (whole_axis_col
-                    && [Some(spec.row_field), spec.col_field, Some(spec.value_field)]
-                        .into_iter()
-                        .flatten()
-                        .any(index_changes)))
-        {
-            emit((
-                Location::Pivot(
-                    spec.source,
-                    *out,
-                    spec.row_field,
-                    spec.col_field,
-                    spec.value_field,
-                ),
-                label.as_str().into(),
-            ));
-        }
-    }
-    for (i, (sheet, spec, _, out)) in wb.pivots_pending2.iter().enumerate() {
-        if *sheet == target {
-            let col_field_changes = whole_axis_col
-                && (spec.rows.iter().any(|f| index_changes(f.col))
-                    || spec.cols.iter().any(|f| index_changes(f.col))
-                    || spec.values.iter().any(|f| {
-                        index_changes(f.col)
-                            || f.base.as_ref().is_some_and(|(bc, _)| index_changes(*bc))
-                    })
-                    || spec.filters.iter().any(|f| index_changes(f.col)));
-            if tx.rect_changes(spec.source) || tx.rect_changes(*out) || col_field_changes {
-                emit((Location::MultiPivot(i, spec.source, *out), "".into()));
-            }
         }
     }
     for p in &wb.pivots {

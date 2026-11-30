@@ -985,7 +985,7 @@ impl SheetApp {
         if all {
             let ids: Vec<u64> = self.wb.pivots.iter().map(|p| p.id).collect();
             if ids.is_empty() {
-                self.refresh_pivot();
+                self.status = "当前工作簿中没有数据透视表".into();
                 return;
             }
             for id in ids {
@@ -1008,7 +1008,7 @@ impl SheetApp {
             let id = first.id;
             self.recompute_pivot_by_id(id, "刷新数据透视表", true);
         } else {
-            self.refresh_pivot();
+            self.status = "请先选中一个数据透视表".into();
         }
     }
 
@@ -1308,8 +1308,6 @@ impl SheetApp {
                         .filter(|s| s.timeline == self.pivot_ui.timeline_picker)
                         .map(|s| s.col)
                         .collect();
-                } else if self.pivot_last.is_some() {
-                    self.slicer_open();
                 } else {
                     self.status = "请先新建或选中一个数据透视表".into();
                 }

@@ -8,7 +8,6 @@
 //! 结果区仍然由我们写一份「值」，这样即使 Excel 不刷新也能看到数字；
 //! `refreshOnLoad="1"` 让 Excel 打开时自己重算。
 
-use crate::pivot::{Agg, PivotResult, PivotSpec};
 use anyhow::{Context, Result, ensure};
 use quick_xml::{Reader, Writer, XmlVersion, events::{BytesStart, Event}};
 use std::{collections::HashSet, io::Read, path::Path};
@@ -17,119 +16,11 @@ const MAIN_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main
 const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const PACKAGE_REL_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 
-fn col_name(mut c: u32) -> String {
-    let mut s = String::new();
-    loop {
-        s.insert(0, (b'A' + (c % 26) as u8) as char);
-        if c < 26 {
-            break;
-        }
-        c = c / 26 - 1;
-    }
-    s
-}
-
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
-}
-
-fn agg_label(a: Agg) -> &'static str {
-    crate::pivot::agg_prefix(a)
-}
-
-/// 在已保存的文件上追加透视表部件；返回 cacheId
-pub fn attach(
-    path: &Path,
-    sheet_name: &str,
-    spec: &PivotSpec,
-    res: &PivotResult,
-    out_rect: (u32, u32, u32, u32),
-    value_label: &str,
-) -> Result<u32> {
-    attach_impl(path, None, sheet_name, spec, res, out_rect, value_label, "sheetcore")
-}
-
-/// 直接使用内存 `&Workbook` 追加透视表部件（省去二次 `xlsx::load(path)` 整包解压解析！）
-pub fn attach_wb(
-    path: &Path,
-    wb: &crate::model::Workbook,
-    sheet_name: &str,
-    spec: &PivotSpec,
-    res: &PivotResult,
-    out_rect: (u32, u32, u32, u32),
-    value_label: &str,
-) -> Result<u32> {
-    attach_impl(path, Some(wb), sheet_name, spec, res, out_rect, value_label, "sheetcore")
-}
-
-/// Mark attachments owned by one live workbook session so a later save can
-/// rebuild its pending pivots without consuming edits made during a save.
-pub fn attach_for_session(
-    path: &Path, sheet_name: &str, spec: &PivotSpec, res: &PivotResult,
-    out_rect: (u32, u32, u32, u32), value_label: &str, session: &str,
-) -> Result<u32> {
-    attach_impl(path, None, sheet_name, spec, res, out_rect, value_label, &format!("sheetcore:{session}"))
-}
-
-/// 直接使用内存 `&Workbook` 附挂当前会话的透视表部件（零二次读盘！）
-pub fn attach_for_session_wb(
-    path: &Path,
-    wb: &crate::model::Workbook,
-    sheet_name: &str,
-    spec: &PivotSpec,
-    res: &PivotResult,
-    out_rect: (u32, u32, u32, u32),
-    value_label: &str,
-    session: &str,
-) -> Result<u32> {
-    attach_impl(path, Some(wb), sheet_name, spec, res, out_rect, value_label, &format!("sheetcore:{session}"))
-}
-
-fn attach_impl(
-    path: &Path,
-    wb: Option<&crate::model::Workbook>,
-    sheet_name: &str,
-    spec: &PivotSpec,
-    res: &PivotResult,
-    out_rect: (u32, u32, u32, u32),
-    value_label: &str,
-    refreshed_by: &str,
-) -> Result<u32> {
-    let valid_rect = |(r1, c1, r2, c2)| r1 <= r2 && c1 <= c2 && r2 < 1_048_576 && c2 < 16_384;
-    ensure!(valid_rect(spec.source), "透视表源区域无效");
-    ensure!(valid_rect(out_rect), "透视表输出区域无效");
-    let valid_field = |col| col >= spec.source.1 && col <= spec.source.3;
-    ensure!(valid_field(spec.row_field) && valid_field(spec.value_field)
-        && spec.col_field.is_none_or(valid_field), "透视表字段超出源区域");
-    let plan = AttachmentPlan::read(path, sheet_name)?;
-    let cache_id = plan.cache_id;
-    let table_idx = plan.table_idx;
-
-    let (def, records, def_table) = match wb {
-        Some(wb) => crate::pivot_parts::build_wb(
-            wb, sheet_name, spec, res, out_rect, value_label, cache_id, &plan.table_name, refreshed_by,
-        )?,
-        None => crate::pivot_parts::build(
-            path, sheet_name, spec, res, out_rect, value_label, cache_id, &plan.table_name, refreshed_by,
-        )?,
-    };
-
-    write_parts(path, &plan, cache_id, table_idx, def, records, def_table)
-}
-
-fn numeric_range(res: &PivotResult, col: usize) -> (Option<f64>, Option<f64>) {
-    let mut min: Option<f64> = None;
-    let mut max: Option<f64> = None;
-    for r in res.rows.iter().take(res.rows.len().saturating_sub(1)) {
-        if let Some(crate::model::Value::Number(v)) = r.get(col).cloned() {
-            min = Some(min.map_or(v, |m: f64| m.min(v)));
-            max = Some(max.map_or(v, |m: f64| m.max(v)));
-        }
-    }
-    (min, max)
 }
 
 fn attr(tag: &BytesStart<'_>, key: &str) -> Result<Option<String>> {
@@ -467,71 +358,13 @@ fn write_parts(
     Ok(cache_id)
 }
 
-/// 多字段透视（PivotSpec2 + PivotGrid）附挂入口。
-pub fn attach2_for_session(
-    path: &Path,
-    sheet_name: &str,
-    spec: &crate::pivot_multi::PivotSpec2,
-    grid: &crate::pivot_multi::PivotGrid,
-    out_rect: (u32, u32, u32, u32),
-    session: &str,
-) -> Result<u32> {
-    attach2_impl(path, None, sheet_name, spec, grid, out_rect, session)
-}
-
-/// 直接使用内存 `&Workbook` 附挂多字段透视部件（零二次读盘！）
-pub fn attach2_for_session_wb(
+/// 将一等公民 [`crate::pivot_engine::PivotTableModel`] 挂入已保存的 `.xlsx`（默认 `"sheetcore"` 来源标记）。
+pub fn attach_model_wb(
     path: &Path,
     wb: &crate::model::Workbook,
-    sheet_name: &str,
-    spec: &crate::pivot_multi::PivotSpec2,
-    grid: &crate::pivot_multi::PivotGrid,
-    out_rect: (u32, u32, u32, u32),
-    session: &str,
+    model: &crate::pivot_engine::PivotTableModel,
 ) -> Result<u32> {
-    attach2_impl(path, Some(wb), sheet_name, spec, grid, out_rect, session)
-}
-
-fn attach2_impl(
-    path: &Path,
-    wb: Option<&crate::model::Workbook>,
-    sheet_name: &str,
-    spec: &crate::pivot_multi::PivotSpec2,
-    grid: &crate::pivot_multi::PivotGrid,
-    out_rect: (u32, u32, u32, u32),
-    session: &str,
-) -> Result<u32> {
-    let (r1, c1, r2, c2) = spec.source;
-    ensure!(r1 <= r2 && c1 <= c2, "透视表源区域无效");
-    let (or1, oc1, or2, oc2) = out_rect;
-    ensure!(or1 <= or2 && oc1 <= oc2, "透视表输出区域无效");
-    let plan = AttachmentPlan::read(path, sheet_name)?;
-    let cache_id = plan.cache_id;
-    let table_idx = plan.table_idx;
-    let refreshed_by = format!("sheetcore:{session}");
-    let (def, records, def_table) = match wb {
-        Some(wb) => crate::pivot_parts2::build_wb(
-            wb,
-            sheet_name,
-            spec,
-            grid,
-            out_rect,
-            cache_id,
-            &plan.table_name,
-            &refreshed_by,
-        )?,
-        None => crate::pivot_parts2::build(
-            path,
-            sheet_name,
-            spec,
-            grid,
-            out_rect,
-            cache_id,
-            &plan.table_name,
-            &refreshed_by,
-        )?,
-    };
-    write_parts(path, &plan, cache_id, table_idx, def, records, def_table)
+    attach_model_impl(path, wb, model, "sheetcore")
 }
 
 /// 将一等公民 [`crate::pivot_engine::PivotTableModel`]（支持跨表源区/页筛选/排序/样式/计算字段）挂入已保存的 `.xlsx`。
@@ -541,6 +374,26 @@ pub fn attach_model_for_session_wb(
     model: &crate::pivot_engine::PivotTableModel,
     session: &str,
 ) -> Result<u32> {
+    attach_model_impl(path, wb, model, &format!("sheetcore:{session}"))
+}
+
+fn attach_model_impl(
+    path: &Path,
+    wb: &crate::model::Workbook,
+    model: &crate::pivot_engine::PivotTableModel,
+    refreshed_by: &str,
+) -> Result<u32> {
+    let valid_rect = |(r1, c1, r2, c2)| r1 <= r2 && c1 <= c2 && r2 < 1_048_576 && c2 < 16_384;
+    ensure!(valid_rect(model.spec.source), "透视表源区域无效");
+    ensure!(valid_rect(model.rect), "透视表输出区域无效");
+    let valid_field = |col| col >= model.spec.source.1 && col <= model.spec.source.3;
+    ensure!(
+        model.spec.rows.iter().all(|f| valid_field(f.col))
+            && model.spec.cols.iter().all(|f| valid_field(f.col))
+            && model.spec.values.iter().all(|f| valid_field(f.col))
+            && model.spec.filters.iter().all(|f| valid_field(f.col)),
+        "透视表字段超出源区域"
+    );
     let target_sheet = wb
         .sheets
         .get(model.target_sheet)
@@ -548,7 +401,6 @@ pub fn attach_model_for_session_wb(
     let plan = AttachmentPlan::read(path, &target_sheet.name)?;
     let cache_id = plan.cache_id;
     let table_idx = plan.table_idx;
-    let refreshed_by = format!("sheetcore:{session}");
     let table_name = if model.name.trim().is_empty() {
         plan.table_name.clone()
     } else {
@@ -559,7 +411,7 @@ pub fn attach_model_for_session_wb(
         model,
         cache_id,
         &table_name,
-        &refreshed_by,
+        refreshed_by,
     )?;
     if let Some(source_name)=&model.source_name {
         let src=wb.sheets.iter().find(|s|s.name==model.source_sheet);

@@ -591,7 +591,7 @@ fn foreign_cfvo_scale_bar_iconset_formulas_undo_redo_across_structural_axis_move
 fn axis_move_undo_redo_restores_charts_case_insensitive_sparklines_and_pivots_with_cas() {
     use sheetcore::{
         charts::{Chart, ChartKind, Series},
-        pivot::{Agg, GroupBy, PivotSpec},
+        pivot::Agg,
         pivot_engine::{PivotSlicerSpec, PivotTableModel},
         pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField},
         sparkline::Sparkline,
@@ -635,7 +635,7 @@ fn axis_move_undo_redo_restores_charts_case_insensitive_sparklines_and_pivots_wi
         p
     };
 
-    // 1) Row move: target + foreign charts (with size_ref/source_range), case-insensitive foreign sparklines, wb.pivots, pivots_pending, pivots_pending2
+    // 1) Row move: target + foreign charts (with size_ref/source_range), case-insensitive foreign sparklines, wb.pivots
     let mut wb = Workbook::new_blank();
     wb.sheets[0].name = "Data".into();
     let data_id = wb.sheets[0].identity;
@@ -689,23 +689,10 @@ fn axis_move_undo_redo_restores_charts_case_insensitive_sparklines_and_pivots_wi
 
     let orig_pivot = make_pivot_model(data_id, 1, (1, 0, 2, 1), (0, 3, 3, 5), 0, 1);
     wb.pivots.push(orig_pivot.clone());
-    let legacy_spec = PivotSpec {
-        source: (1, 0, 2, 1),
-        row_field: 0,
-        col_field: None,
-        value_field: 1,
-        agg: Agg::Sum,
-        group: GroupBy::None,
-        exclude: Vec::new(),
-    };
-    wb.pivots_pending.push((0, legacy_spec.clone(), Default::default(), (10, 0, 12, 1), "Val".into()));
-    wb.pivots_pending2.push((0, PivotSpec2::from_legacy(&legacy_spec), Default::default(), (14, 0, 16, 1)));
 
     let orig_target_chart = wb.sheets[0].charts[0].clone();
     let orig_foreign_chart = wb.sheets[1].charts[0].clone();
     let orig_spark = wb.sheets[1].sparklines[0].clone();
-    let orig_pending = wb.pivots_pending[0].1.source;
-    let orig_pending2 = wb.pivots_pending2[0].1.source;
 
     // Move rows 1..=2 down before row 6 (drop = 6 -> final at = 4, rows 1..=2 move to 4..=5).
     let mut undo = UndoStack::new();
@@ -722,8 +709,6 @@ fn axis_move_undo_redo_restores_charts_case_insensitive_sparklines_and_pivots_wi
     assert_eq!(wb.sheets[1].charts[0].source_range, "Data!$A$5:$B$6");
     assert_eq!(wb.sheets[1].sparklines[0].rect, (4, 0, 5, 0));
     assert_eq!(wb.pivots[0].spec.source, (4, 0, 5, 1));
-    assert_eq!(wb.pivots_pending[0].1.source, (4, 0, 5, 1));
-    assert_eq!(wb.pivots_pending2[0].1.source, (4, 0, 5, 1));
 
     // Foreign chart presentation edit survives undo while refs & ref_fixes restore.
     wb.sheets[1].charts[0].title = "EditedTitle".into();
@@ -739,8 +724,6 @@ fn axis_move_undo_redo_restores_charts_case_insensitive_sparklines_and_pivots_wi
     assert!(wb.sheets[1].charts[0].ref_fixes.contains(&("Data!$C$5:$C$6".into(), "Data!$C$2:$C$3".into())));
     assert_eq!(wb.sheets[1].sparklines[0], orig_spark);
     assert_eq!(wb.pivots[0].spec.source, orig_pivot.spec.source);
-    assert_eq!(wb.pivots_pending[0].1.source, orig_pending);
-    assert_eq!(wb.pivots_pending2[0].1.source, orig_pending2);
 
     undo.redo_workbook(&mut wb, |_, _, _, _| true).unwrap();
     assert_eq!(wb.sheets[1].charts[0].series[0].size_ref, "Data!$C$5:$C$6");

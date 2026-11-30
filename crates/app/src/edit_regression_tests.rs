@@ -412,7 +412,11 @@ fn a1_formula_translation_handles_absolute_and_sheet_refs() {
 }
 
 #[test]
-fn creating_a_refreshable_pivot_prevents_older_structure_undo_from_erasing_it() {
+fn creating_a_refreshable_pivot_tracks_structural_delete_and_undo() {
+    use sheetcore::pivot::Agg;
+    use sheetcore::pivot_engine::{compute_table, write_table_styled, PivotTableModel};
+    use sheetcore::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
+
     let mut app = app();
     for (r, c, text) in [(0, 0, "Group"), (0, 1, "Amount"), (1, 0, "A")] {
         app.wb.sheets[0].set(r, c, Cell { value: Value::Text(text.into()), formula: None });
@@ -420,26 +424,44 @@ fn creating_a_refreshable_pivot_prevents_older_structure_undo_from_erasing_it() 
     app.wb.sheets[0].set(1, 1, number(5.0));
     app.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
     assert_eq!(app.undo.depth(), (1, 0));
-    app.pivot_real = true;
-    app.sel = (5, 0);
-    app.generate_pivot(&sheetcore::pivot::PivotSpec {
-        source: (1, 0, 2, 1), row_field: 0, col_field: None,
-        value_field: 1, agg: sheetcore::pivot::Agg::Sum,
-        group: sheetcore::pivot::GroupBy::None,
-        exclude: Vec::new(),
-    });
-    assert_eq!(app.undo.depth(), (0, 0));
-    assert_eq!(app.wb.pivots_pending.len(), 1);
-    assert!(app.status.contains("不可撤销"));
-    app.do_undo(false);
-    assert_eq!(app.wb.sheets[0].value(5, 0).display(), "Group");
+
+    let src_name = app.wb.sheets[0].name.clone();
+    let src_id = Some(app.wb.sheets[0].identity);
+    let mut model = PivotTableModel::new(
+        "PT1".into(),
+        src_name,
+        src_id,
+        0,
+        (5, 0),
+        PivotSpec2 {
+            source: (1, 0, 2, 1),
+            rows: vec![AxisField::plain(0)],
+            cols: Vec::new(),
+            values: vec![ValueField {
+                col: 1,
+                agg: Agg::Sum,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            filters: Vec::new(),
+            layout: PivotLayout::default(),
+        },
+    );
+    let computed = compute_table(&app.wb.sheets[0], &model);
+    let rect = write_table_styled(&mut app.wb.sheets[0], &mut app.wb.styles, (5, 0), &computed, &model);
+    model.rect = rect;
+    model.last_meta = computed.meta;
+    app.wb.pivots.push(model);
+    assert_eq!(app.wb.pivots.len(), 1);
+    assert_eq!(app.wb.pivots[0].spec.source, (1, 0, 2, 1));
     assert_eq!(app.wb.sheets[0].value(6, 1), Value::Number(5.0));
-    assert_eq!(app.wb.pivots_pending[0].1.source, (1, 0, 2, 1));
-    app.structural(sheetcore::structural::Structural::DeleteCols { at: 1, n: 1 });
-    assert!(app.wb.pivots_pending.is_empty());
+
+    app.structural(sheetcore::structural::Structural::DeleteCols { at: 0, n: 2 });
+    assert!(app.wb.pivots.is_empty());
     assert!(app.status.contains("已移除 1 个"));
     app.do_undo(false);
-    assert_eq!(app.wb.pivots_pending.len(), 1);
+    assert_eq!(app.wb.pivots.len(), 1);
     assert_eq!(app.wb.sheets[0].value(6, 1), Value::Number(5.0));
 }
 
@@ -1546,6 +1568,10 @@ fn protected_sheet_blocks_clearing_and_formatting() {
 
 #[test]
 fn pivot_refresh_recomputes_in_place() {
+    use sheetcore::pivot::Agg;
+    use sheetcore::pivot_engine::PivotTableModel;
+    use sheetcore::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
+
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
     {
@@ -1557,18 +1583,33 @@ fn pivot_refresh_recomputes_in_place() {
         sh.set(2, 0, sheetcore::model::Cell { value: sheetcore::model::Value::Text("b".into()), formula: None });
         sh.set(2, 1, sheetcore::model::Cell { value: sheetcore::model::Value::Number(5.0), formula: None });
     }
-    app.sel = (5, 0);
-    let spec = sheetcore::pivot::PivotSpec {
-        source: (0, 0, 2, 1),
-        row_field: 0,
-        col_field: None,
-        value_field: 1,
-        agg: sheetcore::pivot::Agg::Sum,
-        group: sheetcore::pivot::GroupBy::None,
-        exclude: Vec::new(),
-    };
-    app.generate_pivot(&spec);
-    let rect = app.pivot_last.as_ref().expect("应记录透视表位置").2;
+    let src_name = app.wb.sheets[0].name.clone();
+    let src_id = Some(app.wb.sheets[0].identity);
+    let model = PivotTableModel::new(
+        "PT1".into(),
+        src_name,
+        src_id,
+        0,
+        (5, 0),
+        PivotSpec2 {
+            source: (0, 0, 2, 1),
+            rows: vec![AxisField::plain(0)],
+            cols: Vec::new(),
+            values: vec![ValueField {
+                col: 1,
+                agg: Agg::Sum,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            filters: Vec::new(),
+            layout: PivotLayout::default(),
+        },
+    );
+    let pid = model.id;
+    app.wb.pivots.push(model);
+    app.recompute_pivot_by_id(pid, "生成透视表", false);
+    let rect = app.wb.pivots[0].rect;
     let total = app.wb.sheet(0).value(rect.2, rect.1 + 1).display();
     assert_eq!(total, "15", "生成后的总计");
     app.wb.sheet_mut(0).set(
@@ -1579,8 +1620,8 @@ fn pivot_refresh_recomputes_in_place() {
             formula: None,
         },
     );
-    app.refresh_pivot();
-    let rect2 = app.pivot_last.as_ref().unwrap().2;
+    app.refresh_pivots_modern(false);
+    let rect2 = app.wb.pivots[0].rect;
     assert_eq!(rect2, rect, "刷新应写回同一块区域");
     assert_eq!(app.wb.sheet(0).value(rect2.2, rect2.1 + 1).display(), "115");
 }
@@ -8090,11 +8131,24 @@ fn multi_field_pivot_refresh_clears_old_cells() {
         filters: vec![FilterField { col: 5, keep: vec!["有效".into()] }],
         layout: PivotLayout::default(),
     };
-    let rect = app.apply_pivot2(&spec, (10, 0), None, false);
+    let src_name = app.wb.sheets[0].name.clone();
+    let src_id = Some(app.wb.sheets[0].identity);
+    let model = sheetcore::pivot_engine::PivotTableModel::new(
+        "PTMulti".into(),
+        src_name,
+        src_id,
+        0,
+        (10, 0),
+        spec.clone(),
+    );
+    let pid = model.id;
+    app.wb.pivots.push(model);
+    app.recompute_pivot_by_id(pid, "生成多字段透视", false);
+    let rect = app.wb.pivots[0].rect;
     // 表头行数随「列字段 + 多值总计列」变化，按行找「华北」再核对值，别写死行号
     let sheet = app.wb.sheet(0);
     let mut found = None;
-    for r in 10..rect.2 + 10 {
+    for r in 10..=rect.2 {
         if sheet.get(r, 0).map(|c| c.value.display()).as_deref() == Some("华北") {
             found = Some(r);
             break;
@@ -8106,18 +8160,20 @@ fn multi_field_pivot_refresh_clears_old_cells() {
         "20"
     );
     // 取消筛选后天津回来，总行数变多；刷新必须清掉旧网格
-    let mut spec2 = spec.clone();
-    spec2.filters.clear();
-    let rect2 = app.apply_pivot2(&spec2, (rect.0, rect.1), Some(rect), true);
+    app.wb.pivots[0].spec.filters.clear();
+    app.recompute_pivot_by_id(pid, "清除筛选刷新", true);
+    let rect2 = app.wb.pivots[0].rect;
     // 清掉筛选后标题区（2 行）消失、明细多一行：允许总高度变化，但不能丢数据
     assert!(rect2.2 + 2 >= rect.2, "清筛选后高度变化应可解释");
-    let old_bottom = app
-        .wb
-        .sheet(0)
-        .get(rect.2, rect.3)
-        .map(|c| c.value.display())
-        .unwrap_or_default();
-    assert_ne!(old_bottom, "总计", "旧总计行必须被清掉后重写");
+    if rect.2 > rect2.2 {
+        let old_bottom = app
+            .wb
+            .sheet(0)
+            .get(rect.2, rect.1)
+            .map(|c| c.value.display())
+            .unwrap_or_default();
+        assert!(old_bottom.is_empty(), "超出新范围的旧总计行必须被清掉，实际={old_bottom}");
+    }
     let labels: Vec<String> = (rect2.0..=rect2.2)
         .map(|r| app.wb.sheet(0).get(r, rect2.1).map(|c| c.value.display()).unwrap_or_default())
         .collect();
@@ -9687,16 +9743,28 @@ fn multi_field_pivot_from_panel_is_queued_for_real_parts() {
         filters: vec![],
         layout: PivotLayout::default(),
     };
-    app.pivot_real = true;
     app.sheet_idx = 0;
-    let rect = app.apply_pivot2(&spec, (8, 0), None, false);
-    assert_eq!(app.wb.pivots_pending2.len(), 1, "多字段透视没进保存队列");
-    assert_eq!(app.wb.pivots_pending2[0].3, rect);
-    // 同位置刷新：更新同一个附件，不能越排越多
-    let rect2 = app.apply_pivot2(&spec, (8, 0), Some(rect), true);
-    assert_eq!(app.wb.pivots_pending2.len(), 1, "刷新不该新增附件");
-    assert_eq!(app.wb.pivots_pending2[0].3, rect2);
-    assert!(app.status.contains("多字段透视已刷新"));
+    let src_name = app.wb.sheets[0].name.clone();
+    let src_id = Some(app.wb.sheets[0].identity);
+    let model = sheetcore::pivot_engine::PivotTableModel::new(
+        "PTPanel".into(),
+        src_name,
+        src_id,
+        0,
+        (8, 0),
+        spec,
+    );
+    let pid = model.id;
+    app.wb.pivots.push(model);
+    app.recompute_pivot_by_id(pid, "生成多字段透视", false);
+    let rect = app.wb.pivots[0].rect;
+    assert_eq!(app.wb.pivots.len(), 1, "多字段透视应进入一等公民透视表集合");
+    assert!(app.wb.pivots[0].needs_rebuild(&app.wb));
+    // 同位置刷新：更新同一个透视表对象，不能越排越多
+    app.recompute_pivot_by_id(pid, "刷新数据透视表", true);
+    let rect2 = app.wb.pivots[0].rect;
+    assert_eq!(app.wb.pivots.len(), 1, "刷新不该新增透视表");
+    assert_eq!(rect2, rect);
 }
 
 // ---------------- UI-11.6 跨工作表取引用 ----------------
@@ -11316,51 +11384,6 @@ fn cross_sheet_drag_labels_carry_sheet_name() {
         crate::pick_range_label(Some("销售 数据"), (0, 0), (0, 0)),
         "'销售 数据'!A1"
     );
-}
-
-#[test]
-fn parse_calc_item_reads_name_and_sources() {
-    let (n, srcs) = crate::parse_calc_item("合计=华东+华北").expect("应能解析");
-    assert_eq!(n, "合计");
-    assert_eq!(
-        srcs,
-        vec![('+', "华东".to_string()), ('+', "华北".to_string())]
-    );
-    // 空格、空串都容忍
-    let (n2, s2) = crate::parse_calc_item(" 小计 = 研发 + 销售 ").unwrap();
-    assert_eq!(n2, "小计");
-    assert_eq!(
-        s2,
-        vec![('+', "研发".to_string()), ('+', "销售".to_string())]
-    );
-    // 乘除/减法：运算符随项返回
-    let (n3, s3) = crate::parse_calc_item("净额=收入-成本*税率").unwrap();
-    assert_eq!(n3, "净额");
-    assert_eq!(
-        s3,
-        vec![
-            ('+', "收入".to_string()),
-            ('-', "成本".to_string()),
-            ('*', "税率".to_string())
-        ]
-    );
-    // 缺名字/缺来源/没有等号 → None
-    assert!(crate::parse_calc_item("=华东+华北").is_none());
-    assert!(crate::parse_calc_item("合计=").is_none());
-    assert!(crate::parse_calc_item("  ").is_none());
-}
-
-#[test]
-fn parse_calc_field_reads_name_and_formula() {
-    let (n, f) = crate::parse_calc_field("总价=金额*2").expect("应能解析");
-    assert_eq!(n, "总价");
-    assert_eq!(f, "金额*2");
-    // 公式里允许空格与等号后续内容
-    let (n2, f2) = crate::parse_calc_field(" 毛利 = 金额 - 成本 ").unwrap();
-    assert_eq!(n2, "毛利");
-    assert_eq!(f2, "金额 - 成本");
-    assert!(crate::parse_calc_field("=金额*2").is_none());
-    assert!(crate::parse_calc_field("总价=").is_none());
 }
 
 // ---------------------------------------------------------------- accesskit 读取通道

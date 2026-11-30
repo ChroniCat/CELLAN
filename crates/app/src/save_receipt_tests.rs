@@ -151,16 +151,42 @@ fn saving_during_pivot_replacement_preserves_only_the_live_pending_attachment() 
         }
         sheet.set(1, 1, Cell { value: Value::Number(7.0), formula: None });
     }
-    let spec = sheetcore::pivot::PivotSpec {
-        source: (0, 0, 1, 1), row_field: 0, col_field: None,
-        value_field: 1, agg: sheetcore::pivot::Agg::Sum,
-        group: sheetcore::pivot::GroupBy::None,
-        exclude: Vec::new(),
+    let spec = sheetcore::pivot_multi::PivotSpec2 {
+        source: (0, 0, 1, 1),
+        rows: vec![sheetcore::pivot_multi::AxisField::plain(0)],
+        cols: Vec::new(),
+        values: vec![sheetcore::pivot_multi::ValueField {
+            col: 1,
+            agg: sheetcore::pivot::Agg::Sum,
+            label: None,
+            show_as: sheetcore::pivot_multi::ShowAs::Normal,
+            base: None,
+        }],
+        filters: Vec::new(),
+        layout: sheetcore::pivot_multi::PivotLayout::default(),
     };
     let queue = |wb: &mut Workbook| {
-        let result = sheetcore::pivot::compute(&wb.sheets[0], &spec);
-        let rect = sheetcore::pivot::write_to(&mut wb.sheets[0], (5, 0), &result);
-        wb.pivots_pending.push((0, spec.clone(), result, rect, "Amount".into()));
+        let src_name = wb.sheets[0].name.clone();
+        let src_id = Some(wb.sheets[0].identity);
+        let mut model = sheetcore::pivot_engine::PivotTableModel::new(
+            "PivotLive".into(),
+            src_name,
+            src_id,
+            0,
+            (5, 0),
+            spec.clone(),
+        );
+        let computed = sheetcore::pivot_engine::compute_table(&wb.sheets[0], &model);
+        let rect = sheetcore::pivot_engine::write_table_styled(
+            &mut wb.sheets[0],
+            &mut wb.styles,
+            (5, 0),
+            &computed,
+            &model,
+        );
+        model.rect = rect;
+        model.last_meta = computed.meta;
+        wb.pivots.push(model);
     };
     let wait = |tasks: &mut DocumentTasks, wb: &mut Workbook| {
         let started = Instant::now();
@@ -177,7 +203,7 @@ fn saving_during_pivot_replacement_preserves_only_the_live_pending_attachment() 
     queue(&mut wb);
     wait(&mut tasks, &mut wb);
     assert!(wb.dirty);
-    assert_eq!(wb.pivots_pending.len(), 1, "completion must not consume new attachments");
+    assert_eq!(wb.pivots.len(), 1, "completion must not consume new attachments");
     for _ in 0..3 {
         tasks.start_save(&mut wb, path.clone());
         wait(&mut tasks, &mut wb);

@@ -125,7 +125,14 @@ fn deleted_sheet_remaps_surviving_names_before_structure_edits_and_save() {
 
 #[test]
 fn metadata_references_and_pending_pivots_follow_sheet_identity() {
-    use sheetcore::{cf::{CfBlock, CfKind, CfRule}, dv::DataValidation, external::{Source, Kind}, pivot::{PivotSpec, PivotResult, Agg}};
+    use sheetcore::{
+        cf::{CfBlock, CfKind, CfRule},
+        dv::DataValidation,
+        external::{Kind, Source},
+        pivot::Agg,
+        pivot_engine::PivotTableModel,
+        pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField},
+    };
     let mut wb = workbook();
     wb.sheets[1].cf.blocks.push(CfBlock {
         ranges: vec![(0, 0, 0, 0)],
@@ -136,23 +143,35 @@ fn metadata_references_and_pending_pivots_follow_sheet_identity() {
     wb.sheets[1].charts.push(chart);
     wb.sources.push(Source { name: "Source".into(), kind: Kind::Internal { sheet: "Sheet1".into(), rect: (0, 0, 1, 1) }, at: (0, 0), target_sheet: None, rows: 2, cols: 2, csv_opts: None });
     wb.pivot_shifts.push(("Sheet1".into(), 0, 0, 1, false));
-    let spec = PivotSpec { source: (0, 0, 1, 1), row_field: 0, col_field: None, value_field: 1, agg: Agg::Sum, group: sheetcore::pivot::GroupBy::None, exclude: Vec::new() };
-    wb.pivots_pending.push((0, spec.clone(), PivotResult::default(), (2, 0, 3, 1), "First".into()));
-    wb.pivots_pending.push((1, spec, PivotResult::default(), (2, 0, 3, 1), "Second".into()));
+    let spec = PivotSpec2 {
+        source: (0, 0, 1, 1),
+        rows: vec![AxisField::plain(0)],
+        cols: Vec::new(),
+        values: vec![ValueField { col: 1, agg: Agg::Sum, label: None, show_as: ShowAs::Normal, base: None }],
+        filters: Vec::new(),
+        layout: PivotLayout::default(),
+    };
+    let mut p0 = PivotTableModel::new("First".into(), "Sheet1".into(), Some(wb.sheets[0].identity), 0, (2, 0), spec.clone());
+    p0.rect = (2, 0, 3, 1);
+    let mut p1 = PivotTableModel::new("Second".into(), "Sheet1".into(), Some(wb.sheets[0].identity), 1, (2, 0), spec);
+    p1.rect = (2, 0, 3, 1);
+    wb.pivots.push(p0);
+    wb.pivots.push(p1);
     assert!(rename_sheet(&mut wb, 0, "Renamed"));
     assert!(wb.sheets[1].cf_dirty && wb.sheets[1].dv_dirty && wb.sheets[1].charts_dirty);
     assert_eq!(wb.sheets[1].dv[0].f1, "'Renamed'!$A$1");
     assert_eq!(wb.sheets[1].charts[0].series[0].val_ref, "'Renamed'!$B$2:$B$2");
     assert_eq!(wb.pivot_shifts[0].0, "Renamed");
+    assert_eq!(wb.pivots[0].source_sheet, "Renamed");
     assert!(matches!(&wb.sources[0].kind, Kind::Internal { sheet, .. } if sheet == "Renamed"));
     assert!(insert_sheet(&mut wb, 0, Sheet::new("Inserted")));
-    assert_eq!(wb.pivots_pending.iter().map(|p| p.0).collect::<Vec<_>>(), vec![1, 2]);
+    assert_eq!(wb.pivots.iter().map(|p| p.target_sheet).collect::<Vec<_>>(), vec![1, 2]);
     assert_eq!(wb.names[0].1, Some(2));
     assert!(move_sheet(&mut wb, 1, 2));
-    assert_eq!(wb.pivots_pending.iter().map(|p| p.0).collect::<Vec<_>>(), vec![2, 1]);
+    assert_eq!(wb.pivots.iter().map(|p| p.target_sheet).collect::<Vec<_>>(), vec![2, 1]);
     assert!(delete_sheet(&mut wb, 2));
-    assert_eq!(wb.pivots_pending.len(), 1);
-    assert_eq!(wb.pivots_pending[0].0, 1);
+    assert_eq!(wb.pivots.len(), 1);
+    assert_eq!(wb.pivots[0].target_sheet, 1);
     assert!(wb.pivot_shifts.is_empty());
     assert!(matches!(&wb.sources[0].kind, Kind::Internal { sheet, .. } if sheet == "#REF!"));
     assert_eq!(wb.sheets[1].charts[0].series[0].val_ref, "#REF!");

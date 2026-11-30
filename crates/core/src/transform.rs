@@ -313,8 +313,6 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
         names,
         sources,
         pivot_shifts,
-        pivots_pending,
-        pivots_pending2,
         pivots,
         external_pivots,
         sheets,
@@ -370,10 +368,6 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
     assert_field_participant(sources, CoordParticipant::ExternalSources);
     assert_field_policy(pivot_shifts, FieldCoordPolicy::CoordBound);
     assert_field_participant(pivot_shifts, CoordParticipant::Pivots);
-    assert_field_policy(pivots_pending, FieldCoordPolicy::CoordBound);
-    assert_field_participant(pivots_pending, CoordParticipant::Pivots);
-    assert_field_policy(pivots_pending2, FieldCoordPolicy::CoordBound);
-    assert_field_participant(pivots_pending2, CoordParticipant::Pivots);
     assert_field_policy(external_pivots, FieldCoordPolicy::CoordBound);
     assert_field_participant(external_pivots, CoordParticipant::Pivots);
     assert_field_policy(pivots, FieldCoordPolicy::CoordBound);
@@ -1302,90 +1296,6 @@ impl CoordTransform {
     ) {
         let axis = self.axis();
         let is_permute = matches!(self, Self::AxisPermute { .. });
-
-        wb.pivots_pending.retain_mut(|(idx, spec, _, rect, _)| {
-            if *idx != sheet_idx {
-                return true;
-            }
-            let mapped = (|| {
-                let source = self.map_rect(spec.source)?;
-                let output = self.map_rect(*rect)?;
-                let (row_field, col_field, value_field) = if axis == Axis::Col {
-                    let col_field = match spec.col_field {
-                        Some(c) => Some(self.map_index(c)?),
-                        None => None,
-                    };
-                    (
-                        self.map_index(spec.row_field)?,
-                        col_field,
-                        self.map_index(spec.value_field)?,
-                    )
-                } else {
-                    (spec.row_field, spec.col_field, spec.value_field)
-                };
-                Some((source, output, row_field, col_field, value_field))
-            })();
-            let Some((source, output, row_field, col_field, value_field)) = mapped else {
-                return false;
-            };
-            spec.source = source;
-            spec.row_field = row_field;
-            spec.col_field = col_field;
-            spec.value_field = value_field;
-            *rect = output;
-            true
-        });
-
-        wb.pivots_pending2.retain_mut(|(idx, spec, _, rect)| {
-            if *idx != sheet_idx {
-                return true;
-            }
-            let Some(source) = self.map_rect(spec.source) else {
-                return false;
-            };
-            let Some(output) = self.map_rect(*rect) else {
-                return false;
-            };
-            spec.source = source;
-            *rect = output;
-            if axis == Axis::Col {
-                spec.rows.retain_mut(|f| match self.map_index(f.col) {
-                    Some(nc) => {
-                        f.col = nc;
-                        true
-                    }
-                    None => false,
-                });
-                spec.cols.retain_mut(|f| match self.map_index(f.col) {
-                    Some(nc) => {
-                        f.col = nc;
-                        true
-                    }
-                    None => false,
-                });
-                spec.values.retain_mut(|f| match self.map_index(f.col) {
-                    Some(nc) => {
-                        f.col = nc;
-                        if let Some((bc, item)) = f.base.take() {
-                            f.base = self.map_index(bc).map(|nbc| (nbc, item));
-                        }
-                        true
-                    }
-                    None => false,
-                });
-                spec.filters.retain_mut(|f| match self.map_index(f.col) {
-                    Some(nc) => {
-                        f.col = nc;
-                        true
-                    }
-                    None => false,
-                });
-                if spec.rows.is_empty() && spec.cols.is_empty() && spec.values.is_empty() {
-                    return false;
-                }
-            }
-            true
-        });
 
         wb.external_pivots.retain_mut(|p| {
             if p.sheet_id != target_sid { return true }

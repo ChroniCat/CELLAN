@@ -565,7 +565,7 @@ impl PivotTableModel {
             && self.source_sheet == other.source_sheet
             && self.spec.source == other.spec.source
     }
-    pub(crate) fn needs_rebuild(&self, wb: &crate::model::Workbook) -> bool {
+    pub fn needs_rebuild(&self, wb: &crate::model::Workbook) -> bool {
         self.modified
             || self.imported_part.is_none()
             || wb.pivots.iter().any(|p| p.modified && p.shares_cache(self))

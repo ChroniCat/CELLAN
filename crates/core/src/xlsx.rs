@@ -662,8 +662,6 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
             crate::model::DateSystem::D1900
         },
         pivot_calc_fields: Vec::new(),
-        pivots_pending: Vec::new(),
-        pivots_pending2: Vec::new(),
         pivots: Vec::new(),
         external_pivots: Vec::new(),
         pivots_removed_parts: Vec::new(),
@@ -3382,8 +3380,6 @@ fn try_load_ooxml_from_memory(
             crate::model::DateSystem::D1900
         },
         pivot_calc_fields: Vec::new(),
-        pivots_pending: Vec::new(),
-        pivots_pending2: Vec::new(),
         pivots: Vec::new(),
         external_pivots: Vec::new(),
         pivots_removed_parts: Vec::new(),
@@ -4525,35 +4521,6 @@ fn save_plain_at(
     }
     if prof {
         eprintln!("  [save] 收尾修补 {:.2}s", t_fix.elapsed().as_secs_f64());
-    }
-    // Session attachments were stripped from the private base. Rebuild them
-    // from the complete current model.
-    for (si, spec, res, rect, label) in &wb.pivots_pending {
-        let sheet = wb.sheets.get(*si).context("透视表所属工作表不存在")?;
-        crate::pivot_xml::attach_for_session_wb(
-            path,
-            wb,
-            &sheet.name,
-            spec,
-            res,
-            *rect,
-            label,
-            wb.pivot_session.token(),
-        )
-        .context("透视表部件写入失败")?;
-    }
-    for (si, spec, grid, rect) in &wb.pivots_pending2 {
-        let sheet = wb.sheets.get(*si).context("多字段透视所属工作表不存在")?;
-        crate::pivot_xml::attach2_for_session_wb(
-            path,
-            wb,
-            &sheet.name,
-            spec,
-            grid,
-            *rect,
-            wb.pivot_session.token(),
-        )
-        .context("多字段透视部件写入失败")?;
     }
     // 一等公民数据透视表对象：仅对新建或已修改的透视表写出真 pivotTable 部件（未改动的导入透视表原样保留）
     for model in &wb.pivots {

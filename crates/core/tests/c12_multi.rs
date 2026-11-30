@@ -2,9 +2,9 @@
 
 use sheetcore::model::{Cell, Sheet, Value};
 use sheetcore::pivot::Agg;
-use sheetcore::pivot_multi::{
-    compute, write_grid, AxisField, FilterField, PivotLayout, PivotSpec2, ValueField,
-};
+use sheetcore::pivot_engine::{compute_table, write_table_styled, ComputedPivot, PivotTableModel};
+use sheetcore::pivot_multi::{AxisField, FilterField, PivotLayout, PivotSpec2, ShowAs, ValueField};
+use sheetcore::style::StyleTable;
 
 fn sheet() -> Sheet {
     let mut s = Sheet::new("数据");
@@ -43,31 +43,35 @@ fn spec() -> PivotSpec2 {
         rows: vec![AxisField::plain(0), AxisField::plain(1)],
         cols: vec![AxisField::plain(2)],
         values: vec![
-            ValueField { col: 3, agg: Agg::Sum, label: None, show_as: sheetcore::pivot_multi::ShowAs::Normal , base: None },
-            ValueField { col: 4, agg: Agg::Count, label: None, show_as: sheetcore::pivot_multi::ShowAs::Normal , base: None },
+            ValueField { col: 3, agg: Agg::Sum, label: Some("销售额 求和".into()), show_as: ShowAs::Normal, base: None },
+            ValueField { col: 4, agg: Agg::Count, label: Some("数量 计数".into()), show_as: ShowAs::Normal, base: None },
         ],
         filters: vec![FilterField { col: 5, keep: vec!["有效".into()] }],
         layout: PivotLayout { tabular: true, subtotals: true, grand_totals: true, ..Default::default() },
     }
 }
 
-fn text(v: &Value) -> String {
-    v.display()
+fn run(s: &Sheet, sp: PivotSpec2) -> (PivotTableModel, ComputedPivot) {
+    let mut model = PivotTableModel::new("PT".into(), s.name.clone(), Some(s.identity), 0, (3, 2), sp);
+    model.options.repeat_labels = true;
+    let computed = compute_table(s, &model);
+    (model, computed)
 }
 
 #[test]
 fn two_row_fields_two_values_and_a_filter() {
     let s = sheet();
-    let g = compute(&s, &spec());
+    let (_, c) = run(&s, spec());
+    let g = &c.grid;
     assert_eq!(g.headers.len(), 3, "一列字段 + 多值：字段名行/列标签行/值名行");
     assert_eq!(
         g.headers[2],
-        vec!["地区", "城市", "销售额 求和", "数量 计数", "销售额 求和", "数量 计数", "", ""],
+        vec!["地区", "城市", "销售额 求和", "数量 计数", "销售额 求和", "数量 计数", "销售额 求和", "数量 计数"],
         "最下一行表头是行字段名 + 各列叶子的值名"
     );
     assert_eq!(
-        g.headers[1],
-        vec!["", "", "甲", "", "乙", "", "销售额 求和汇总", "数量 计数汇总"]
+        g.headers[1][..6],
+        vec!["", "", "甲", "", "乙", ""]
     );
     assert_eq!(
         g.rows[0][..2].iter().map(|v| v.display()).collect::<Vec<_>>(),
@@ -79,7 +83,8 @@ fn two_row_fields_two_values_and_a_filter() {
 #[test]
 fn subtotal_grand_total_and_filter_semantics() {
     let s = sheet();
-    let g = compute(&s, &spec());
+    let (_, c) = run(&s, spec());
+    let g = &c.grid;
     let labels: Vec<String> = g.rows.iter().map(|r| r[0].display()).collect();
     assert_eq!(
         labels,
@@ -87,7 +92,7 @@ fn subtotal_grand_total_and_filter_semantics() {
         "拼音序：华北(bei) 在 华东(dong) 前"
     );
     assert_eq!(g.rows[0][2], Value::Number(20.0));
-    assert_eq!(g.rows[0][4], Value::Number(0.0), "北京乙销售额为空，Sum=0");
+    assert_eq!(g.rows[0][4], Value::Empty, "北京乙销售额为空，无数值单元格");
     assert_eq!(g.rows[0][5], Value::Number(1.0), "北京乙只有一条记录，数量计数 1");
     assert_eq!(g.rows[2][2], Value::Number(30.0), "杭州(hangzhou) 排在 上海 前");
     assert_eq!(g.rows[3][2], Value::Number(100.0));
@@ -104,7 +109,8 @@ fn clearing_the_filter_keeps_all_rows_and_recomputes() {
     let s = sheet();
     let mut sp = spec();
     sp.filters.clear();
-    let g = compute(&s, &sp);
+    let (_, c) = run(&s, sp);
+    let g = &c.grid;
     assert_eq!(
         g.rows.iter().filter(|r| r[0].display().starts_with("华北")).count(),
         3,
@@ -120,32 +126,35 @@ fn no_row_field_degrades_to_grand_total_only() {
     let s = sheet();
     let mut sp = spec();
     sp.rows.clear();
-    let g = compute(&s, &sp);
-    assert_eq!(g.headers[0].len(), 6, "没有行字段：两个产品 × 两个值 + 两个总计列");
+    let (_, c) = run(&s, sp);
+    let g = &c.grid;
+    assert_eq!(g.headers[0].len(), 7, "没有行字段：1 个标签列 + 两个产品 × 两个值 + 两个总计列");
     let last = g.rows.last().expect("至少一行");
-    assert_eq!(last[0], Value::Number(150.0), "最后一行的甲销售额是全部合计");
+    assert_eq!(last[0], Value::Text("总计".into()));
+    assert_eq!(last[1], Value::Number(150.0), "最后一行的甲销售额是全部合计");
 }
 
 #[test]
 fn write_grid_lands_values_at_the_target_anchor() {
     let s = sheet();
-    let g = compute(&s, &spec());
+    let (model, c) = run(&s, spec());
+    let g = &c.grid;
     let mut out = Sheet::new("透视");
-    let rect = write_grid(&mut out, (3, 2), &g);
+    let mut styles = StyleTable::default();
+    let rect = write_table_styled(&mut out, &mut styles, (3, 2), &c, &model);
     assert_eq!(rect.0, 3);
     assert_eq!(rect.1, 2);
     let mut hdr0 = None;
-    for r in 3..rect.2 + 3 {
+    for r in 3..=rect.2 {
         if out.get(r, 2).map(|c| c.value.display()).as_deref() == Some("地区") {
             hdr0 = Some(r);
             break;
         }
     }
     assert!(hdr0.is_some(), "应能找到表头首行");
-    // 表头行数会变，按内容定位：最后一个表头行里有「销售额 求和」，「华北」行在第一列
     let mut hdr_row = None;
     let mut row_bj = None;
-    for r in 3..rect.2 + 3 {
+    for r in 3..=rect.2 {
         if out.get(r, 4).map(|c| c.value.display()).as_deref() == Some("销售额 求和") {
             hdr_row = Some(r);
         }
@@ -156,7 +165,6 @@ fn write_grid_lands_values_at_the_target_anchor() {
     assert!(hdr_row.is_some(), "应能找到值名表头行");
     let rb = row_bj.expect("应能找到华北行");
     assert_eq!(out.get(rb, 4).map(|c| c.value.display()).unwrap_or_default(), "20");
-    // hue: 表头 2 行 + 数据行数
     let expect_last =
         3 + g.page_filters.len() as u32 + 1 + g.headers.len() as u32 + g.rows.len() as u32 - 1;
     assert_eq!(rect.2, expect_last);

@@ -191,24 +191,6 @@ pub(crate) enum RepeatAction {
     CommitText(String),
 }
 
-pub(crate) enum BgPivotResult {
-    Generate {
-        uid: u64,
-        sheet_idx: usize,
-        at: (u32, u32),
-        spec: sheetcore::pivot::PivotSpec,
-        res: sheetcore::pivot::PivotResult,
-        pivot_real: bool,
-    },
-    Refresh {
-        uid: u64,
-        sheet_idx: usize,
-        old_rect: (u32, u32, u32, u32),
-        spec: sheetcore::pivot::PivotSpec,
-        res: sheetcore::pivot::PivotResult,
-    },
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct ShiftCellsDlg {
     pub(crate) insert: bool,
@@ -659,41 +641,6 @@ struct FnWizard {
     orig_sel: (u32, u32),
 }
 
-/// 「名称=项1+项2*项3」→ (名称, [(运算符, 来源项)…])。空串或格式不对返回 None。
-///
-/// 第一项前面的运算符没有意义，统一记成 `+`。
-fn parse_calc_item(s: &str) -> Option<(String, Vec<(char, String)>)> {
-    let (name, rest) = s.split_once('=')?;
-    let name = name.trim();
-    if name.is_empty() {
-        return None;
-    }
-    let mut out: Vec<(char, String)> = Vec::new();
-    let mut cur = String::new();
-    let mut op = '+';
-    for ch in rest.chars() {
-        match ch {
-            '+' | '-' | '*' | '/' => {
-                let item = cur.trim();
-                if !item.is_empty() {
-                    out.push((op, item.to_string()));
-                }
-                cur.clear();
-                op = ch;
-            }
-            _ => cur.push(ch),
-        }
-    }
-    let item = cur.trim();
-    if !item.is_empty() {
-        out.push((op, item.to_string()));
-    }
-    if out.is_empty() {
-        return None;
-    }
-    Some((name.to_string(), out))
-}
-
 /// 「常规,文本,日期,跳过」→ Vec<ColMode>；空串返回 None（=全部常规）
 fn parse_col_modes(s: &str) -> Option<Vec<sheetcore::data_tools::ColMode>> {
     use sheetcore::data_tools::ColMode;
@@ -708,17 +655,6 @@ fn parse_col_modes(s: &str) -> Option<Vec<sheetcore::data_tools::ColMode>> {
         });
     }
     if out.is_empty() { None } else { Some(out) }
-}
-
-/// 「名称=公式」→ (名称, 公式)；公式里可以有空格，空名字/空公式返回 None。
-fn parse_calc_field(s: &str) -> Option<(String, String)> {
-    let (name, formula) = s.split_once('=')?;
-    let name = name.trim().to_string();
-    let formula = formula.trim().to_string();
-    if name.is_empty() || formula.is_empty() {
-        return None;
-    }
-    Some((name, formula))
 }
 
 /// 数据验证的警告/信息提示框（Excel 的「是/否/取消」与「确定」）。
@@ -1031,17 +967,6 @@ struct ConsDlg {
     msg: String,
 }
 
-/// 切片器面板：绑在当前透视表上，勾选状态直接映射到 PivotSpec.exclude
-#[derive(Clone)]
-struct SlicerUI {
-    pos: egui::Pos2,
-    sheet: usize,
-    /// 行字段名（面板标题）
-    field: String,
-    /// 取值 + 是否显示
-    items: Vec<(String, bool)>,
-}
-
 /// 文本框拖动/缩放：记下按下时的矩形与动作前的模型（松手时进撤销栈）
 #[derive(Clone)]
 struct TbDrag {
@@ -1273,8 +1198,6 @@ struct SheetApp {
     tb_insert: bool,
     /// 文本框编辑对话框：(下标, 草稿)
     tb_dlg: Option<(usize, sheetcore::textbox::TextBox)>,
-    /// 切片器面板
-    slicer: Option<SlicerUI>,
     fc_dlg: Option<ForecastDlg>,
     /// 辅助功能检查器：问题列表 + 打开状态
     a11y_open: bool,
@@ -1643,8 +1566,6 @@ struct SheetApp {
     /// 名称管理器：勾选后保存为当前工作表局部名称
     name_scope_local: bool,
     name_err: String,
-    /// 最近生成的透视表：(表索引, 规格, 结果区域)
-    pivot_last: Option<(usize, sheetcore::pivot::PivotSpec, (u32, u32, u32, u32))>,
     /// 现代化多透视表交互状态（创建向导、右侧字段停靠栏、筛选弹窗、切片器等）
     pivot_ui: pivot_ui::PivotUiState,
     /// 点了功能区的“对话框启动器”
@@ -1836,18 +1757,6 @@ struct SheetApp {
     chart_mgr: bool,
     /// Chart Studio 现代化图表向导与实时设计器状态
     chart_studio: chart_ui::ChartStudioState,
-    /// 透视表草稿
-    pivot_edit: Option<sheetcore::pivot::PivotSpec>,
-    /// 多字段透视：编辑中的规格与输出锚点
-    pivot2_edit: Option<(sheetcore::pivot_multi::PivotSpec2, (u32, u32))>,
-    /// 最近一次多字段透视（表, 规格, 占用区域），刷新用
-    pivot2_last: Option<(usize, sheetcore::pivot_multi::PivotSpec2, (u32, u32, u32, u32))>,
-    /// C12.4 计算项输入：「名称=项1+项2」，空表示不加
-    pivot2_calc_item: String,
-    /// C12.4 计算字段输入：「名称=公式」，空表示不加
-    pivot2_calc_field: String,
-    /// 透视表是否生成真正的 pivotTable 部件
-    pivot_real: bool,
     /// 并排比较的第二个工作簿 + 表序号 + 滚动
     compare: Option<(sheetcore::model::Workbook, usize, Vec2)>,
     /// 同步滚动
@@ -1988,7 +1897,6 @@ struct SheetApp {
     bg_print_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     bg_printers_rx: Option<std::sync::mpsc::Receiver<(Vec<String>, Option<String>)>>,
     bg_goal_seek_rx: Option<std::sync::mpsc::Receiver<(u64, usize, u32, u32, u32, u32, Result<f64, String>)>>,
-    bg_pivot_rx: Option<std::sync::mpsc::Receiver<BgPivotResult>>,
     bg_paste: Option<clipboard::BackgroundPaste>,
     /// 平滑滚轮目标偏移与系统滚动行数缓存
     scroll_target: Option<Vec2>,
@@ -2620,7 +2528,6 @@ impl SheetApp {
             tb_drag: None,
             tb_insert: false,
             tb_dlg: None,
-            slicer: None,
             fc_dlg: None,
             a11y_open: false,
             a11y_list: Vec::new(),
@@ -2881,7 +2788,6 @@ impl SheetApp {
             name_edit_idx: None,
             name_scope_local: false,
             name_err: String::new(),
-            pivot_last: None,
             pivot_ui: pivot_ui::PivotUiState::default(),
             fmt_pending: false,
             paint_scale: 1.0,
@@ -3014,12 +2920,6 @@ impl SheetApp {
             chart_reload_src: false,
             chart_mgr: false,
             chart_studio: chart_ui::ChartStudioState::default(),
-            pivot_edit: None,
-            pivot2_edit: None,
-            pivot2_last: None,
-            pivot2_calc_item: String::new(),
-            pivot2_calc_field: String::new(),
-            pivot_real: true,
             compare: {
                 let mut c = None;
                 if let Some(p) = debug_flags::var("SC_COMPARE") {
@@ -3091,7 +2991,6 @@ impl SheetApp {
             bg_print_rx: None,
             bg_printers_rx: None,
             bg_goal_seek_rx: None,
-            bg_pivot_rx: None,
             bg_paste: None,
             scroll_target: None,
             wheel_scroll_lines: win_chrome::system_wheel_scroll_lines(),
@@ -4492,61 +4391,6 @@ impl SheetApp {
                             }
                         }
                     }
-                    // 无界面验收：SC_PIVOT="源区域" 直接生成透视表；SC_SLICER=1 再开切片器
-                    if let Ok(spec) = std::env::var("SC_PIVOT") {
-                        let rect = SheetApp::parse_rect(&spec).or_else(|| {
-                            let (r, c) = self.sel;
-                            Some((r, c, r + 20, c + 12))
-                        });
-                        if let Some(src) = rect {
-                            let p = sheetcore::pivot::PivotSpec {
-                                source: src,
-                                row_field: src.1,
-                                col_field: None,
-                                value_field: src.3,
-                                agg: sheetcore::pivot::Agg::Sum,
-                                group: sheetcore::pivot::GroupBy::None,
-                                exclude: Vec::new(),
-                            };
-                            let at = (src.2 + 2, src.1);
-                            self.sel = at;
-                            self.generate_pivot(&p);
-                            eprintln!(
-                                "[pivot] 生成 rect={:?} 规格={:?}",
-                                self.pivot_last.as_ref().map(|x| x.2),
-                                self.pivot_last.is_some()
-                            );
-                        }
-                    }
-                    if std::env::var("SC_SLICER").is_ok() {
-                        self.slicer_open();
-                        eprintln!(
-                            "[slicer] 面板={} 项={:?}",
-                            self.slicer.is_some(),
-                            self.slicer
-                                .as_ref()
-                                .map(|s| (s.field.clone(), s.items.len()))
-                        );
-                        // SC_SLICER_OFF=\"甲,乙\" 模拟取消勾选后应用
-                        if let Ok(off) = std::env::var("SC_SLICER_OFF") {
-                            if let Some(s) = self.slicer.as_mut() {
-                                for name in off.split(',') {
-                                    let name = name.trim();
-                                    for (v, on) in s.items.iter_mut() {
-                                        if v == name {
-                                            *on = false;
-                                        }
-                                    }
-                                }
-                            }
-                            self.slicer_apply();
-                            eprintln!(
-                                "[slicer] 筛掉 {:?}，透视表规格 exclude={:?}",
-                                off,
-                                self.pivot_last.as_ref().map(|x| x.1.exclude.clone())
-                            );
-                        }
-                    }
                     // 无界面验收：SC_OPEN_DIALOG=format/revision/xlink 直接开对话框截图
                     match std::env::var("SC_OPEN_DIALOG").as_deref() {
                         Ok("format") => {
@@ -5601,7 +5445,7 @@ impl SheetApp {
     fn host_receipt_covers_workbook(&self) -> bool {
         let wb = &self.wb;
         !wb.dirty || (self.only_shared_cell_edits() && !wb.names_dirty
-            && wb.pivots_pending.is_empty() && wb.pivots_pending2.is_empty()
+            && !wb.pivots.iter().any(|p| p.needs_rebuild(wb))
             && wb.pivot_calc_fields.is_empty() && wb.pivot_shifts.is_empty()
             && wb.chart_edits.is_empty() && !wb.links.iter().any(|l| l.refreshed)
             && wb.encryption.as_ref().map(|e| (&e.password, e.spin))
@@ -6495,75 +6339,6 @@ impl SheetApp {
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.bg_goal_seek_rx = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        if let Some(rx) = &self.bg_pivot_rx {
-            match rx.try_recv() {
-                Ok(BgPivotResult::Generate { uid, sheet_idx, at, spec, res, pivot_real }) => {
-                    self.bg_pivot_rx = None;
-                    if uid == self.doc_uid && sheet_idx < self.wb.sheets.len() {
-                        let rect = sheetcore::pivot::write_to(self.wb.sheet_mut(sheet_idx), at, &res);
-                        if pivot_real {
-                            let vname = self
-                                .wb
-                                .sheet(sheet_idx)
-                                .get(spec.source.0, spec.value_field)
-                                .map(|c| c.value.display())
-                                .unwrap_or_default();
-                            self.wb.pivots_pending.push((sheet_idx, spec.clone(), res, rect, vname));
-                            self.undo.clear();
-                        }
-                        self.pivot_last = Some((sheet_idx, spec.clone(), rect));
-                        self.wb.dirty = true;
-                        self.doc_gen = self.doc_gen.wrapping_add(1);
-                        self.status = format!(
-                            "透视表已生成：{} 行 × {} 列（{}）{}",
-                            rect.2 - rect.0 + 1,
-                            rect.3 - rect.1 + 1,
-                            spec.agg.label(),
-                            if pivot_real { "；生成操作不可撤销，已清空旧撤销记录" } else { "" },
-                        );
-                    }
-                }
-                Ok(BgPivotResult::Refresh { uid, sheet_idx, old_rect, spec, res }) => {
-                    self.bg_pivot_rx = None;
-                    if uid == self.doc_uid && sheet_idx < self.wb.sheets.len() {
-                        {
-                            let sh = self.wb.sheet_mut(sheet_idx);
-                            for r in old_rect.0..=old_rect.2 {
-                                for c in old_rect.1..=old_rect.3 {
-                                    sh.remove(r, c);
-                                }
-                            }
-                        }
-                        let nrect = sheetcore::pivot::write_to(
-                            self.wb.sheet_mut(sheet_idx),
-                            (old_rect.0, old_rect.1),
-                            &res,
-                        );
-                        if let Some(p) = self
-                            .wb
-                            .pivots_pending
-                            .iter_mut()
-                            .find(|(s, _, _, r, _)| *s == sheet_idx && *r == old_rect)
-                        {
-                            p.2 = res;
-                            p.3 = nrect;
-                        }
-                        self.pivot_last = Some((sheet_idx, spec, nrect));
-                        self.wb.dirty = true;
-                        self.doc_gen = self.doc_gen.wrapping_add(1);
-                        self.status = format!(
-                            "透视表已刷新：{} 行 × {} 列",
-                            nrect.2 - nrect.0 + 1,
-                            nrect.3 - nrect.1 + 1
-                        );
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.bg_pivot_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -24037,171 +23812,6 @@ fn clear_selection(&mut self) {
         Some(v.saturating_sub(1))
     }
 
-    // ---------------------------------------------------------------- 切片器
-
-    /// 插入切片器：绑到当前透视表的行字段，列出可勾选的取值
-    fn slicer_open(&mut self) {
-        let Some((si, spec, _)) = self.pivot_last.clone() else {
-            self.status = "先插入一个数据透视表，切片器才有可筛选的字段".into();
-            return;
-        };
-        let field = self
-            .wb
-            .sheet(si)
-            .get(spec.source.0, spec.row_field)
-            .map(|c| c.value.display())
-            .unwrap_or_else(|| "行字段".into());
-        let vals = sheetcore::formula::with_date_system(self.wb.date_system, || {
-            sheetcore::pivot::row_values(self.wb.sheet(si), &spec)
-        });
-        if vals.is_empty() {
-            self.status = "这个透视表的行字段没有可筛选的取值".into();
-            return;
-        }
-        let items = vals
-            .into_iter()
-            .map(|v| {
-                let on = !spec.exclude.iter().any(|e| e == &v);
-                (v, on)
-            })
-            .collect();
-        self.slicer = Some(SlicerUI {
-            pos: egui::pos2(340.0, 320.0),
-            sheet: si,
-            field,
-            items,
-        });
-        self.status = "切片器：取消勾选即可筛掉该值".into();
-    }
-
-    /// 把切片器勾选状态写回透视表规格并重算
-    fn slicer_apply(&mut self) {
-        let Some(s) = self.slicer.clone() else { return };
-        let Some((si, mut spec, _)) = self.pivot_last.clone() else {
-            return;
-        };
-        if si != s.sheet {
-            return;
-        }
-        spec.exclude = s
-            .items
-            .iter()
-            .filter(|(_, on)| !*on)
-            .map(|(v, _)| v.clone())
-            .collect();
-        self.pivot_last = Some((si, spec, self.pivot_last.as_ref().unwrap().2));
-        self.refresh_pivot();
-        let hidden = self
-            .slicer
-            .as_ref()
-            .map(|s| s.items.iter().filter(|(_, on)| !*on).count())
-            .unwrap_or(0);
-        self.status = format!("切片器：筛掉 {hidden} 个取值");
-    }
-
-    /// 切片器面板（浮在表上，可拖动标题栏）
-    fn slicer_window(&mut self, ctx: &egui::Context) {
-        let Some(mut s) = self.slicer.clone() else {
-            return;
-        };
-        let mut close = false;
-        let mut changed = false;
-        let mut cleared = false;
-        let id = egui::Id::new("slicer_panel");
-        let mut pos = ctx
-            .data(|d| d.get_temp::<egui::Pos2>(id.with("pos")))
-            .unwrap_or(s.pos);
-        let area = egui::Area::new(id.with("area"))
-            .order(egui::Order::Middle)
-            .fixed_pos(pos)
-            .show(ctx, |ui| {
-                let s_pal = theme::palette();
-                egui::Frame::window(&ctx.style())
-                    .fill(s_pal.dialog_bg)
-                    .stroke(Stroke::new(1.0, s_pal.card_border))
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::same(0))
-                    .show(ui, |ui| {
-                        ui.set_width(210.0);
-                        let (trect, tresp) = ui.allocate_exact_size(
-                            egui::vec2(210.0, 26.0),
-                            egui::Sense::click_and_drag(),
-                        );
-                        ui.painter().rect_filled(trect, 0.0, s_pal.header_bg);
-                        ui.painter().text(
-                            egui::pos2(trect.left() + 8.0, trect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            format!("切片器：{}", s.field),
-                            FontId::proportional(12.0),
-                            s_pal.text,
-                        );
-                        let crect = Rect::from_min_size(
-                            egui::pos2(trect.right() - 22.0, trect.top() + 4.0),
-                            egui::vec2(18.0, 18.0),
-                        );
-                        let cresp = ui.interact(crect, id.with("close"), egui::Sense::click());
-                        let k = 4.0;
-                        let st = Stroke::new(1.1, s_pal.text);
-                        ui.painter().line_segment(
-                            [crect.center() + egui::vec2(-k, -k), crect.center() + egui::vec2(k, k)],
-                            st,
-                        );
-                        ui.painter().line_segment(
-                            [crect.center() + egui::vec2(k, -k), crect.center() + egui::vec2(-k, k)],
-                            st,
-                        );
-                        if cresp.clicked() {
-                            close = true;
-                        }
-                        if tresp.dragged() {
-                            pos += tresp.drag_delta();
-                        }
-                        egui::Frame::none()
-                            .inner_margin(egui::Margin::same(8))
-                            .show(ui, |ui| {
-                                egui::ScrollArea::vertical()
-                                    .max_height(220.0)
-                                    .show(ui, |ui| {
-                                        for (v, on) in s.items.iter_mut() {
-                                            if ui.checkbox(on, v.as_str()).changed() {
-                                                changed = true;
-                                            }
-                                        }
-                                    });
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    if ui_kit::secondary_button(ui, "清除筛选").clicked() {
-                                        cleared = true;
-                                    }
-                                    if ui_kit::primary_button(ui, "应用").clicked() {
-                                        changed = true;
-                                    }
-                                });
-                            });
-                    });
-            });
-        let _ = area;
-        ctx.data_mut(|d| d.insert_temp(id.with("pos"), pos));
-        s.pos = pos;
-        self.slicer = Some(s);
-        if cleared {
-            if let Some(sl) = self.slicer.as_mut() {
-                for (_, on) in sl.items.iter_mut() {
-                    *on = true;
-                }
-            }
-            self.slicer_apply();
-            return;
-        }
-        if changed {
-            self.slicer_apply();
-        }
-        if close {
-            self.slicer = None;
-            self.status = "已关闭切片器（透视表保留当前筛选）".into();
-        }
-    }
-
     // ---------------------------------------------------------------- 文本框
 
     /// 监视窗口：列出当前表的公式单元格
@@ -27351,7 +26961,7 @@ impl SheetApp {
 
     fn apply_local_structural(&mut self, idx: usize, op: sheetcore::structural::Structural) {
         let updates = self.structural_updates(idx, &op);
-        let pending_pivots_before = self.wb.pivots_pending.len();
+        let pivots_before = self.wb.pivots.len();
         let label = op.label();
         let intent = sheetcore::tx::TxIntent::from_structural(idx, &op);
         let (entry_id, effects) = match self.execute_local_tx_with_recalc(
@@ -27367,7 +26977,7 @@ impl SheetApp {
                 return;
             }
         };
-        let removed_pivots = pending_pivots_before.saturating_sub(self.wb.pivots_pending.len());
+        let removed_pivots = pivots_before.saturating_sub(self.wb.pivots.len());
         self.shift_collab_coordinates(idx, &op);
         if let Some(net) = &self.net {
             self.shift_intro.sync_struct_rev(net.structure_seen());
@@ -27461,9 +27071,9 @@ impl SheetApp {
             n: total_deleted,
         };
         let before = sheetcore::undo::snapshot_structure(&self.wb, idx, &summary_op);
-        let pending_pivots_before = self.wb.pivots_pending.len();
+        let pivots_before = self.wb.pivots.len();
         apply_delete_row_intervals_wb(&mut self.wb, idx, &intervals);
-        let removed_pivots = pending_pivots_before.saturating_sub(self.wb.pivots_pending.len());
+        let removed_pivots = pivots_before.saturating_sub(self.wb.pivots.len());
         let after = before.capture_after(&self.wb);
         let label = summary_op.label();
         let effects = sheetcore::tx::TxEffects {
@@ -27530,7 +27140,7 @@ impl SheetApp {
             }
         }
         let label = if is_rows { "移动行" } else { "移动列" };
-        let pending_pivots_before = self.wb.pivots_pending.len();
+        let pivots_before = self.wb.pivots.len();
         let (_entry_id, effects) = match self.execute_local_tx(
             intent,
             Some(label.to_string()),
@@ -27543,7 +27153,7 @@ impl SheetApp {
                 return false;
             }
         };
-        let removed_pivots = pending_pivots_before.saturating_sub(self.wb.pivots_pending.len());
+        let removed_pivots = pivots_before.saturating_sub(self.wb.pivots.len());
         self.status = if is_rows {
             format!("已把第 {}–{} 行移动到第 {} 行前", from + 1, from + n, drop + 1)
         } else {
@@ -28492,198 +28102,6 @@ impl SheetApp {
             Err(e) => self.status = format!("导出失败：{e}"),
         }
     }
-
-    /// 清旧区域 → 重算 → 写网格 → 记录可刷新位置。
-    fn apply_pivot2(
-        &mut self,
-        spec: &sheetcore::pivot_multi::PivotSpec2,
-        pos: (u32, u32),
-        clear: Option<(u32, u32, u32, u32)>,
-        refresh: bool,
-    ) -> (u32, u32, u32, u32) {
-        if let Some(rect) = clear {
-            let sh = self.wb.sheet_mut(self.sheet_idx);
-            for r in rect.0..=rect.2 {
-                for c in rect.1..=rect.3 {
-                    sh.remove(r, c);
-                }
-            }
-        }
-        let mut grid = sheetcore::pivot_multi::compute(self.wb.sheet(self.sheet_idx), spec);
-        // C12.4 计算项：按「名称=项1+项2」把若干行合成一行（真行，XML 三处会跟着长）
-        if let Some((name, terms)) = parse_calc_item(&self.pivot2_calc_item) {
-            use sheetcore::pivot_multi::ItemOp;
-            let ops: Vec<(ItemOp, String)> = terms
-                .iter()
-                .map(|(op, item)| {
-                    let op = match op {
-                        '-' => ItemOp::Sub,
-                        '*' => ItemOp::Mul,
-                        '/' => ItemOp::Div,
-                        _ => ItemOp::Add,
-                    };
-                    (op, item.clone())
-                })
-                .collect();
-            if sheetcore::pivot_multi::append_calc_item_expr(&mut grid, &name, &ops).is_none() {
-                let shown: Vec<&str> = terms.iter().map(|(_, s)| s.as_str()).collect();
-                self.status = format!("计算项「{name}」没找到来源项：{}", shown.join(" / "));
-            }
-        }
-        let rect = sheetcore::pivot_multi::write_grid(self.wb.sheet_mut(self.sheet_idx), pos, &grid);
-        if self.pivot_real {
-            // C12.4：多字段透视也要在保存时挂真 pivotTable 部件，而不是只留值化网格
-            let si = self.sheet_idx;
-            if let Some(p) = self
-                .wb
-                .pivots_pending2
-                .iter_mut()
-                .find(|(s, _, _, r)| *s == si && *r == rect)
-            {
-                p.1 = spec.clone();
-                p.2 = grid.clone();
-            } else {
-                self.wb.pivots_pending2.push((si, spec.clone(), grid.clone(), rect));
-                self.undo.clear();
-            }
-        }
-        // C12.4 计算字段：登记到工作簿，保存时由 xlsx 写进 pivotCacheDefinition
-        if let Some((name, formula)) = parse_calc_field(&self.pivot2_calc_field) {
-            let si = self.sheet_idx;
-            self.wb
-                .pivot_calc_fields
-                .retain(|(s, n, _)| !(*s == si && *n == name));
-            self.wb.pivot_calc_fields.push((si, name, formula));
-        }
-        self.pivot2_last = Some((self.sheet_idx, spec.clone(), rect));
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.status = format!(
-            "多字段透视已{}：{} 行 × {} 列（{} 个值字段）",
-            if refresh { "刷新" } else { "生成" },
-            rect.2 - rect.0 + 1,
-            rect.3 - rect.1 + 1,
-            spec.values.len()
-        );
-        rect
-    }
-
-    /// 刷新最近生成的透视表（清掉旧结果再按当前数据重算）
-    fn refresh_pivot(&mut self) {
-        if self.edit_blocked() {
-            return;
-        }
-        let Some((si, spec, rect)) = self.pivot_last.clone() else {
-            self.status = "还没有生成过透视表".into();
-            return;
-        };
-        if rect.0 == 0 && rect.2 == 0 && rect.1 == 0 && rect.3 == 0 {
-            self.status = "透视表位置已失效，请重新生成".into();
-            return;
-        }
-        if !cfg!(test) && self.wb.sheet(si).len() > 4_096 {
-            let uid = self.doc_uid;
-            let ds = self.wb.date_system;
-            let sh_snap = self.wb.sheet(si).clone();
-            let spec_bg = spec.clone();
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.bg_pivot_rx = Some(rx);
-            self.status = "正在后台刷新透视表…".into();
-            std::thread::spawn(move || {
-                let res = sheetcore::formula::with_date_system(ds, || {
-                    sheetcore::pivot::compute(&sh_snap, &spec_bg)
-                });
-                let _ = tx.send(BgPivotResult::Refresh {
-                    uid,
-                    sheet_idx: si,
-                    old_rect: rect,
-                    spec: spec_bg,
-                    res,
-                });
-            });
-            return;
-        }
-        {
-            let sh = self.wb.sheet_mut(si);
-            for r in rect.0..=rect.2 {
-                for c in rect.1..=rect.3 {
-                    sh.remove(r, c);
-                }
-            }
-        }
-        let res = sheetcore::formula::with_date_system(self.wb.date_system, || {
-            sheetcore::pivot::compute(self.wb.sheet(si), &spec)
-        });
-        let nrect = sheetcore::pivot::write_to(self.wb.sheet_mut(si), (rect.0, rect.1), &res);
-        if let Some(p) = self
-            .wb
-            .pivots_pending
-            .iter_mut()
-            .find(|(s, _, _, r, _)| *s == si && *r == rect)
-        {
-            p.2 = res.clone();
-            p.3 = nrect;
-        }
-        self.pivot_last = Some((si, spec, nrect));
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.status = format!(
-            "透视表已刷新：{} 行 × {} 列",
-            nrect.2 - nrect.0 + 1,
-            nrect.3 - nrect.1 + 1
-        );
-    }
-    fn generate_pivot(&mut self, spec: &sheetcore::pivot::PivotSpec) {
-        if !cfg!(test) && self.wb.sheet(self.sheet_idx).len() > 4_096 {
-            let uid = self.doc_uid;
-            let si = self.sheet_idx;
-            let at = self.sel;
-            let ds = self.wb.date_system;
-            let sh_snap = self.wb.sheet(si).clone();
-            let spec_bg = spec.clone();
-            let pivot_real = self.pivot_real;
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.bg_pivot_rx = Some(rx);
-            self.status = "正在后台生成透视表…".into();
-            std::thread::spawn(move || {
-                let res = sheetcore::formula::with_date_system(ds, || {
-                    sheetcore::pivot::compute(&sh_snap, &spec_bg)
-                });
-                let _ = tx.send(BgPivotResult::Generate {
-                    uid,
-                    sheet_idx: si,
-                    at,
-                    spec: spec_bg,
-                    res,
-                    pivot_real,
-                });
-            });
-            return;
-        }
-        let res = sheetcore::formula::with_date_system(self.wb.date_system, || {
-            sheetcore::pivot::compute(self.wb.sheet(self.sheet_idx), spec)
-        });
-        let at = self.sel;
-        let rect = sheetcore::pivot::write_to(self.wb.sheet_mut(self.sheet_idx), at, &res);
-        if self.pivot_real {
-            let vname = self.wb.sheet(self.sheet_idx).get(spec.source.0, spec.value_field)
-                .map(|c| c.value.display()).unwrap_or_default();
-            self.wb.pivots_pending.push((self.sheet_idx, spec.clone(), res.clone(), rect, vname));
-            // Creating a refreshable pivot is not an undoable cell transaction.
-            // An older structural snapshot must not erase its result cells while
-            // leaving the newly-created attachment in a different coordinate space.
-            self.undo.clear();
-        }
-        self.pivot_last = Some((self.sheet_idx, spec.clone(), rect));
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.status = format!(
-            "透视表已生成：{} 行 × {} 列（{}）{}",
-            rect.2 - rect.0 + 1, rect.3 - rect.1 + 1, spec.agg.label(),
-            if self.pivot_real { "；生成操作不可撤销，已清空旧撤销记录" } else { "" },
-        );
-    }
-
 
     fn outline_groups(&mut self) -> std::sync::Arc<OutlineGroups> {
         let sheet = self.wb.sheet(self.sheet_idx);
@@ -33227,8 +32645,6 @@ impl eframe::App for SheetApp {
         self.update_dialog(ctx);
         self.update_window_title(ctx);
         self.filter_dialog(ctx);
-        self.pivot_dialog(ctx);
-        self.pivot2_dialog(ctx);
         self.dedup_dialog(ctx);
         self.command_palette(ctx);
         self.renew_lock_if_needed();
@@ -33298,7 +32714,6 @@ impl eframe::App for SheetApp {
         self.header_footer_dialog(ctx);
         self.spark_dialog(ctx);
         self.tb_dialog(ctx);
-        self.slicer_window(ctx);
         self.poll_pivot_model_bg();
         self.tick_pivot_auto_refresh();
         self.draw_pivot_create_wizard(ctx);

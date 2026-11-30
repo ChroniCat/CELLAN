@@ -385,7 +385,7 @@ impl SheetApp {
             "SparkAxis" => st.checked = self.spark_at_sel().map(|s| s.axis).unwrap_or(false),
             // 没有选中文本框时，编辑/删除不可用（和 Excel 一样）
             "EditTextBox" | "DeleteTextBox" => st.enabled = self.tb_sel.is_some(),
-            "InsertSlicer" => st.enabled = self.active_pivot().is_some() || self.pivot_last.is_some(),
+            "InsertSlicer" => st.enabled = self.active_pivot().is_some(),
             "PivotName" => {
                 if let Some(p) = self.active_pivot() {
                     st.text = Some(format!("名称：{}", p.name));
@@ -1006,10 +1006,8 @@ impl SheetApp {
             "PivotOptions" => {
                 if self.active_pivot().is_some() {
                     self.run_pivot_command("PivotOptionsDialog");
-                } else if let Some((_, spec, _)) = self.pivot_last.clone() {
-                    self.pivot_edit = Some(spec);
                 } else {
-                    self.status = "先选中数据区域再新建透视表".into();
+                    self.status = "请先选中一个数据透视表".into();
                 }
             }
             "WorkbookLinks" => self.xlink_dlg = true,
@@ -1017,7 +1015,7 @@ impl SheetApp {
                 if self.active_pivot().is_some() {
                     self.run_pivot_command("PivotInsertSlicer");
                 } else {
-                    self.slicer_open();
+                    self.status = "请先选中一个数据透视表".into();
                 }
             }
 

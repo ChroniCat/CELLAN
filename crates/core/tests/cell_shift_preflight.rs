@@ -1,9 +1,9 @@
 use sheetcore::cell_shift_patch::{CellShiftOverlay, CellShiftPatch};
 use sheetcore::cells::Shift;
 use sheetcore::model::{Cell, CellRef, Sheet, Value, Workbook};
-use sheetcore::pivot::{Agg, GroupBy, PivotResult, PivotSpec};
+use sheetcore::pivot::Agg;
 use sheetcore::pivot_engine::PivotTableModel;
-use sheetcore::pivot_multi::{AxisField, PivotGrid, PivotLayout, PivotSpec2, ShowAs, ValueField};
+use sheetcore::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
 use sheetcore::sort_filter::Filter;
 use sheetcore::structural::{CellShift, CellShiftConflict};
 use sheetcore::table::Table;
@@ -496,56 +496,6 @@ fn preflight_pivot_conflict_all_three_stores_and_non_overlapping_allowed() {
     assert_eq!(CellShift::new((0, 0, 0, 0), Shift::Horizontal, true).preflight(&wb, 1), Ok(()));
     assert_eq!(CellShift::new((0, 3, 0, 3), Shift::Vertical, true).preflight(&wb, 1), Ok(()));
     assert_eq!(CellShift::new((6, 4, 6, 4), Shift::Vertical, false).preflight(&wb, 1), Ok(()));
-
-    // 2. wb.pivots_pending
-    let mut wb_p1 = Workbook::new_blank();
-    wb_p1.sheets.push(Sheet::new("Other"));
-    wb_p1.pivots_pending.push((
-        0,
-        PivotSpec {
-            source: (0, 0, 2, 1),
-            row_field: 0,
-            col_field: None,
-            value_field: 1,
-            agg: Agg::Sum,
-            group: GroupBy::None,
-            exclude: Vec::new(),
-        },
-        PivotResult::default(),
-        (4, 4, 7, 5),
-        "P1".into(),
-    ));
-    assert_blocked(
-        &mut wb_p1,
-        0,
-        CellShift::new((0, 0, 0, 0), Shift::Vertical, true),
-        CellShiftConflict::Pivot,
-    );
-    assert_blocked(
-        &mut wb_p1,
-        0,
-        CellShift::new((5, 0, 5, 0), Shift::Horizontal, true),
-        CellShiftConflict::Pivot,
-    );
-    assert_eq!(CellShift::new((0, 2, 0, 2), Shift::Vertical, true).preflight(&wb_p1, 0), Ok(()));
-    assert_eq!(CellShift::new((0, 0, 0, 0), Shift::Vertical, true).preflight(&wb_p1, 1), Ok(()));
-
-    // 3. wb.pivots_pending2
-    let mut wb_p2 = Workbook::new_blank();
-    wb_p2.pivots_pending2.push((0, spec2, PivotGrid::default(), (5, 5, 8, 7)));
-    assert_blocked(
-        &mut wb_p2,
-        0,
-        CellShift::new((1, 2, 1, 2), Shift::Vertical, false),
-        CellShiftConflict::Pivot,
-    );
-    assert_blocked(
-        &mut wb_p2,
-        0,
-        CellShift::new((6, 0, 6, 0), Shift::Horizontal, true),
-        CellShiftConflict::Pivot,
-    );
-    assert_eq!(CellShift::new((0, 4, 0, 4), Shift::Vertical, true).preflight(&wb_p2, 0), Ok(()));
 }
 
 #[test]
@@ -1073,7 +1023,7 @@ fn whole_axis_and_multi_insert_reject_tail_overflow_across_all_participants_with
         assert_overflow_untouched("col table", wb, col_tx.clone());
     }
 
-    // 5. Pivots (wb.pivots, wb.pivots_pending, wb.pivots_pending2)
+    // 5. Pivots (wb.pivots: row overflow + col overflow)
     {
         let mut wb = base_wb();
         let sid = wb.sheets[0].identity;
@@ -1091,32 +1041,29 @@ fn whole_axis_and_multi_insert_reject_tail_overflow_across_all_participants_with
             filters: Vec::new(),
             layout: PivotLayout::default(),
         };
-        let p = PivotTableModel::new("PT".into(), "S".into(), Some(sid), 1, (0, 0), spec2.clone());
+        let p = PivotTableModel::new("PT".into(), "S".into(), Some(sid), 1, (0, 0), spec2);
         wb.pivots.push(p);
         assert_overflow_untouched("row pivot source", wb, row_tx.clone());
 
         let mut wb = base_wb();
-        wb.pivots_pending.push((
-            0,
-            PivotSpec {
-                source: (0, last_c - 1, 2, last_c),
-                row_field: 0,
-                col_field: None,
-                value_field: 1,
+        let sid = wb.sheets[0].identity;
+        let spec_col = PivotSpec2 {
+            source: (0, last_c - 1, 2, last_c),
+            rows: vec![AxisField::plain(last_c - 1)],
+            cols: Vec::new(),
+            values: vec![ValueField {
+                col: last_c,
                 agg: Agg::Sum,
-                group: GroupBy::None,
-                exclude: Vec::new(),
-            },
-            PivotResult::default(),
-            (0, 0, 2, 1),
-            "P1".into(),
-        ));
-        assert_overflow_untouched("col pivot_pending", wb, col_tx.clone());
-
-        let mut wb = base_wb();
-        wb.pivots_pending2
-            .push((0, spec2, PivotGrid::default(), (0, 0, 2, 1)));
-        assert_overflow_untouched("row pivot_pending2", wb, row_tx.clone());
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            filters: Vec::new(),
+            layout: PivotLayout::default(),
+        };
+        let p_col = PivotTableModel::new("PTCol".into(), "S".into(), Some(sid), 0, (0, 0), spec_col);
+        wb.pivots.push(p_col);
+        assert_overflow_untouched("col pivot source", wb, col_tx.clone());
     }
 
     // 6. Sparklines (same-sheet anchor & cross-sheet data rect)

@@ -418,8 +418,6 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
             && !wb.links_removed
             && wb.sources == base.sources
             && wb.pivot_shifts.is_empty()
-            && wb.pivots_pending.is_empty()
-            && wb.pivots_pending2.is_empty()
             && wb.pivot_calc_fields.is_empty()
             && wb.pivots == base.pivots
             && wb.external_pivots == base.external_pivots

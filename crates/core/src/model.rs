@@ -2275,23 +2275,8 @@ pub struct Workbook {
     pub pivot_shifts: Vec<(String, u8, u32, u32, bool)>,
     pub pivot_cache_base: std::sync::Arc<PivotCacheBase>,
     pub pivot_session: PivotSession,
-    /// 保存时要挂上的透视表部件：(表序号, 规格, 结果, 输出矩形, 值字段名)
-    pub pivots_pending: Vec<(
-        usize,
-        crate::pivot::PivotSpec,
-        crate::pivot::PivotResult,
-        (u32, u32, u32, u32),
-        String,
-    )>,
-    /// 多字段透视：保存时挂真 pivotTable 部件（C12.4）
     /// C12.4 计算字段：(工作表, 名称, 公式)，保存时写进透视缓存
     pub pivot_calc_fields: Vec<(usize, String, String)>,
-    pub pivots_pending2: Vec<(
-        usize,
-        crate::pivot_multi::PivotSpec2,
-        crate::pivot_multi::PivotGrid,
-        (u32, u32, u32, u32),
-    )>,
     /// 现代化一等公民数据透视表对象集合（包含导入还原与会话新建，支持跨表/样式/下钻/持久化）
     pub pivots: Vec<crate::pivot_engine::PivotTableModel>,
     pub external_pivots: Vec<crate::pivot_parse::external::ExternalPivot>,
@@ -2367,9 +2352,7 @@ impl Workbook {
             pivot_cache_base: Default::default(),
             pivot_session: Default::default(),
             names_dirty: false,
-            pivots_pending: Vec::new(),
             pivot_calc_fields: Vec::new(),
-            pivots_pending2: Vec::new(),
             pivots: Vec::new(),
             external_pivots: Vec::new(),
             pivots_removed_parts: Vec::new(),

@@ -1,7 +1,8 @@
 //! C12.2：行标签排序口径 —— 拼音（Excel 新建默认）vs 数据源顺序（既有文件 rowItems）
 
 use sheetcore::pivot::Agg;
-use sheetcore::pivot_multi::{self, AxisField, AxisSort, PivotLayout, PivotSpec2, ValueField};
+use sheetcore::pivot_engine::{compute_table, write_table_styled, FieldSortMode, PivotTableModel};
+use sheetcore::pivot_multi::{AxisField, AxisSort, PivotGrid, PivotLayout, PivotSpec2, ShowAs, ValueField};
 use sheetcore::{Cell, Value, Workbook, xlsx};
 use std::path::PathBuf;
 
@@ -62,8 +63,8 @@ fn book(path: &std::path::Path) -> Workbook {
     wb
 }
 
-fn spec(sort: AxisSort) -> PivotSpec2 {
-    PivotSpec2 {
+fn model_for(wb: &Workbook, sort: AxisSort) -> PivotTableModel {
+    let spec = PivotSpec2 {
         source: (0, 0, 3, 1),
         rows: vec![AxisField::plain(0)],
         cols: vec![],
@@ -71,12 +72,28 @@ fn spec(sort: AxisSort) -> PivotSpec2 {
             col: 1,
             agg: Agg::Sum,
             label: None,
-            show_as: pivot_multi::ShowAs::Normal,
+            show_as: ShowAs::Normal,
             base: None,
         }],
         filters: vec![],
         layout: PivotLayout { sort, ..Default::default() },
+    };
+    let mut model = PivotTableModel::new(
+        String::new(),
+        "Data".into(),
+        Some(wb.sheets[0].identity),
+        0,
+        (5, 0),
+        spec,
+    );
+    model.ensure_ext_synced();
+    if let Some(ext) = model.options.row_ext.first_mut() {
+        ext.sort = match sort {
+            AxisSort::Pinyin => FieldSortMode::PinyinAsc,
+            AxisSort::Source => FieldSortMode::Source,
+        };
     }
+    model
 }
 
 #[test]
@@ -84,9 +101,9 @@ fn pinyin_and_source_orders_differ() {
     let f = Fixture::new("orders");
     let path = f.file("a.xlsx");
     let wb = book(&path);
-    let py = pivot_multi::compute(&wb.sheets[0], &spec(AxisSort::Pinyin));
-    let src = pivot_multi::compute(&wb.sheets[0], &spec(AxisSort::Source));
-    let labels = |g: &pivot_multi::PivotGrid| -> Vec<String> {
+    let py = compute_table(&wb.sheets[0], &model_for(&wb, AxisSort::Pinyin)).grid;
+    let src = compute_table(&wb.sheets[0], &model_for(&wb, AxisSort::Source)).grid;
+    let labels = |g: &PivotGrid| -> Vec<String> {
         g.rows
             .iter()
             .filter_map(|r| r.first().map(|v| v.display()))
@@ -102,10 +119,12 @@ fn source_order_is_written_into_row_items() {
     let f = Fixture::new("rowitems");
     let path = f.file("b.xlsx");
     let mut wb = book(&path);
-    let sp = spec(AxisSort::Source);
-    let grid = pivot_multi::compute(&wb.sheets[0], &sp);
-    let rect = pivot_multi::write_grid(&mut wb.sheets[0], (5, 0), &grid);
-    sheetcore::pivot_xml::attach2_for_session(&path, "Data", &sp, &grid, rect, "test")
+    let mut model = model_for(&wb, AxisSort::Source);
+    let computed = compute_table(&wb.sheets[0], &model);
+    let rect = write_table_styled(&mut wb.sheets[0], &mut wb.styles, (5, 0), &computed, &model);
+    model.rect = rect;
+    model.last_meta = computed.meta;
+    sheetcore::pivot_xml::attach_model_for_session_wb(&path, &wb, &model, "test")
         .expect("附挂");
     let xml = {
         use std::io::Read;
@@ -134,10 +153,12 @@ fn pinyin_order_is_written_into_row_items() {
     let f = Fixture::new("pyitems");
     let path = f.file("c.xlsx");
     let mut wb = book(&path);
-    let sp = spec(AxisSort::Pinyin);
-    let grid = pivot_multi::compute(&wb.sheets[0], &sp);
-    let rect = pivot_multi::write_grid(&mut wb.sheets[0], (5, 0), &grid);
-    sheetcore::pivot_xml::attach2_for_session(&path, "Data", &sp, &grid, rect, "test")
+    let mut model = model_for(&wb, AxisSort::Pinyin);
+    let computed = compute_table(&wb.sheets[0], &model);
+    let rect = write_table_styled(&mut wb.sheets[0], &mut wb.styles, (5, 0), &computed, &model);
+    model.rect = rect;
+    model.last_meta = computed.meta;
+    sheetcore::pivot_xml::attach_model_for_session_wb(&path, &wb, &model, "test")
         .expect("附挂");
     let xml = {
         use std::io::Read;

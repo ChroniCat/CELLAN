@@ -11,9 +11,9 @@ fn main() {
 
     let mut wb = sheetcore::xlsx::load(&input).expect("打开失败");
     println!(
-        "loaded sheets={} pivots_pending={} path={:?}",
+        "loaded sheets={} pivots={} path={:?}",
         wb.sheets.len(),
-        wb.pivots_pending.len(),
+        wb.pivots.len(),
         wb.path.as_ref().map(|p| p.display().to_string())
     );
     wb.path = Some(input.clone());
