@@ -15846,3 +15846,250 @@ fn v192_data_table_run_respects_sheet_protection() {
     assert!(app.wb.sheet(0).arrays.is_empty());
     assert_eq!(app.wb.sheet(0).formula_of(2, 2), None);
 }
+
+#[test]
+fn shift_click_row_and_column_headers_extends_and_reanchors_selection() {
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let row_pos = |app: &SheetApp, r: u32| {
+        let sh = &app.wb.sheets[0];
+        egui::pos2(HEAD_W * 0.5, HEAD_H + sh.rows.pos(r) + sh.rows.size(r) * 0.5)
+    };
+    let col_pos = |app: &SheetApp, c: u32| {
+        let sh = &app.wb.sheets[0];
+        egui::pos2(HEAD_W + sh.cols.pos(c) + sh.cols.size(c) * 0.5, HEAD_H * 0.5)
+    };
+
+    // 1. 行号：点第 3 行 → Shift+点第 6 行 → 连续选中第 3–6 行，锚点保持第 3 行
+    let r2 = row_pos(&app, 2);
+    let r5 = row_pos(&app, 5);
+    let r0 = row_pos(&app, 0);
+    click_grid(&mut app, &ctx, r2);
+    assert_eq!(app.sel_rect(), (2, 0, 2, 16_383));
+    click_grid_mods(&mut app, &ctx, r5, egui::Modifiers::SHIFT);
+    assert_eq!(app.sel, (2, 0), "Shift+点行号应保持起始行锚点");
+    assert_eq!(app.sel_end, (5, 16_383));
+    assert_eq!(app.sel_rect(), (2, 0, 5, 16_383));
+    assert_eq!(app.status, "已选中第 3–6 行");
+
+    // 2. 再次按住 Shift 点锚点上方的第 1 行：以第 3 行为锚点向上反选第 1–3 行
+    click_grid_mods(&mut app, &ctx, r0, egui::Modifiers::SHIFT);
+    assert_eq!(app.sel, (2, 0));
+    assert_eq!(app.sel_end, (0, 16_383));
+    assert_eq!(app.sel_rect(), (0, 0, 2, 16_383));
+    assert_eq!(app.status, "已选中第 1–3 行");
+
+    // 3. 列标：点 B 列 → Shift+点 E 列 → 再 Shift+点 A 列
+    let c1 = col_pos(&app, 1);
+    let c4 = col_pos(&app, 4);
+    let c0 = col_pos(&app, 0);
+    click_grid(&mut app, &ctx, c1);
+    assert_eq!(app.sel_rect(), (0, 1, 1_048_575, 1));
+    click_grid_mods(&mut app, &ctx, c4, egui::Modifiers::SHIFT);
+    assert_eq!(app.sel, (0, 1), "Shift+点列标应保持起始列锚点");
+    assert_eq!(app.sel_end, (1_048_575, 4));
+    assert_eq!(app.sel_rect(), (0, 1, 1_048_575, 4));
+    assert_eq!(app.status, "已选中 B–E 列");
+    click_grid_mods(&mut app, &ctx, c0, egui::Modifiers::SHIFT);
+    assert_eq!(app.sel, (0, 1));
+    assert_eq!(app.sel_end, (1_048_575, 0));
+    assert_eq!(app.sel_rect(), (0, 0, 1_048_575, 1));
+
+    // 4. 从单元格出发直接 Shift+点行号/列标：按当前活动格行/列为锚点扩选整行/整列
+    app.sel = (3, 2);
+    app.sel_end = (3, 2);
+    let r6 = row_pos(&app, 6);
+    click_grid_mods(&mut app, &ctx, r6, egui::Modifiers::SHIFT);
+    assert_eq!(app.sel_rect(), (3, 0, 6, 16_383));
+    app.sel = (3, 2);
+    app.sel_end = (3, 2);
+    let c5 = col_pos(&app, 5);
+    click_grid_mods(&mut app, &ctx, c5, egui::Modifiers::SHIFT);
+    assert_eq!(app.sel_rect(), (0, 2, 1_048_575, 5));
+
+    // 5. Ctrl+点第 1 行 + Ctrl+点第 4 行 + Ctrl+Shift+点第 7 行：保留第 1 行并连续扩展第 4–7 行
+    let r3 = row_pos(&app, 3);
+    click_grid(&mut app, &ctx, r0);
+    click_grid_mods(&mut app, &ctx, r3, egui::Modifiers::COMMAND);
+    click_grid_mods(
+        &mut app,
+        &ctx,
+        r6,
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+    );
+    assert_eq!(app.extra_sel, vec![(0, 0, 0, 16_383)]);
+    assert_eq!(app.sel_rect(), (3, 0, 6, 16_383));
+
+    // 6. 右击已选多行内部（第 5 行）不得塌缩多行选区；右击区域外（第 10 行）再切换为单行
+    let r4 = row_pos(&app, 4);
+    let secondary = |p: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: p,
+        button: egui::PointerButton::Secondary,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    };
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(r4)]);
+    run_grid_frame(&mut app, &ctx, vec![secondary(r4, true)]);
+    run_grid_frame(&mut app, &ctx, vec![secondary(r4, false)]);
+    assert_eq!(app.sel_rect(), (3, 0, 6, 16_383), "右击多行选区内部应保留多行选区");
+    assert_eq!(app.extra_sel, vec![(0, 0, 0, 16_383)]);
+    app.ctx_menu = None;
+
+    let r9 = row_pos(&app, 9);
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(r9)]);
+    run_grid_frame(&mut app, &ctx, vec![secondary(r9, true)]);
+    run_grid_frame(&mut app, &ctx, vec![secondary(r9, false)]);
+    assert_eq!(app.sel_rect(), (9, 0, 9, 16_383), "右击选区外行号应切到该单行");
+    assert!(app.extra_sel.is_empty());
+}
+
+#[test]
+fn shift_arrow_and_ctrl_shift_arrow_extend_whole_rows_and_cols_without_jumping_viewport() {
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    {
+        let sh = app.wb.sheet_mut(0);
+        for r in 0..5 {
+            sh.set(r, 0, number((r + 1) as f64));
+        }
+        for c in 0..4 {
+            sh.set(0, c, number((c + 10) as f64));
+        }
+    }
+
+    // 整行选中第 2 行 → Shift+↓ 两次选中第 2–4 行，且横向滚动留在 0（不能跳到 XFD 列）
+    app.sel = (1, 0);
+    app.sel_end = (1, 16_383);
+    app.scroll = egui::Vec2::ZERO;
+    run_keys(&mut app, &ctx, vec![key_event(egui::Key::ArrowDown, true)]);
+    run_keys(&mut app, &ctx, vec![key_event(egui::Key::ArrowDown, true)]);
+    assert_eq!(app.sel_rect(), (1, 0, 3, 16_383));
+    assert_eq!(app.scroll.x, 0.0, "整行 Shift+↓ 不得把视口横向滚到 XFD");
+    // 整行选区下按 Shift+→/← 应保持整行且不跳视口
+    run_keys(&mut app, &ctx, vec![key_event(egui::Key::ArrowLeft, true)]);
+    assert_eq!(app.sel_rect(), (1, 0, 3, 16_383));
+    assert_eq!(app.scroll.x, 0.0);
+
+    // 整列选中 B 列 → Shift+→ 两次选中 B–D 列，且纵向滚动留在 0（不能跳到 1048576 行）
+    app.sel = (0, 1);
+    app.sel_end = (1_048_575, 1);
+    app.scroll = egui::Vec2::ZERO;
+    run_keys(&mut app, &ctx, vec![key_event(egui::Key::ArrowRight, true)]);
+    run_keys(&mut app, &ctx, vec![key_event(egui::Key::ArrowRight, true)]);
+    assert_eq!(app.sel_rect(), (0, 1, 1_048_575, 3));
+    assert_eq!(app.scroll.y, 0.0, "整列 Shift+→ 不得把视口纵向滚到 1048576 行");
+
+    // 整行选中第 1 行 → Ctrl+Shift+↓ 沿 A 列数据边界扩选到第 5 行，不跳横向滚动
+    app.sel = (0, 0);
+    app.sel_end = (0, 16_383);
+    app.scroll = egui::Vec2::ZERO;
+    run_keys(&mut app, &ctx, vec![ctrl_key(egui::Key::ArrowDown, true)]);
+    assert_eq!(app.sel_rect(), (0, 0, 4, 16_383));
+    assert_eq!(app.scroll.x, 0.0);
+
+    // 整列选中 A 列 → Ctrl+Shift+→ 沿第 1 行数据边界扩选到 D 列，不跳纵向滚动
+    app.sel = (0, 0);
+    app.sel_end = (1_048_575, 0);
+    app.scroll = egui::Vec2::ZERO;
+    run_keys(&mut app, &ctx, vec![ctrl_key(egui::Key::ArrowRight, true)]);
+    assert_eq!(app.sel_rect(), (0, 0, 1_048_575, 3));
+    assert_eq!(app.scroll.y, 0.0);
+}
+
+#[test]
+fn shift_click_header_while_editing_formula_extends_whole_axis_reference() {
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.sel = (0, 5);
+    app.sel_end = (0, 5);
+    app.editing = Some(EditState::new("=SUM(".into()));
+    let col_b = {
+        let sh = &app.wb.sheets[0];
+        egui::pos2(HEAD_W + sh.cols.pos(1) + 12.0, HEAD_H * 0.5)
+    };
+    let col_d = {
+        let sh = &app.wb.sheets[0];
+        egui::pos2(HEAD_W + sh.cols.pos(3) + 12.0, HEAD_H * 0.5)
+    };
+    click_grid(&mut app, &ctx, col_b);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(B:B");
+    click_grid_mods(&mut app, &ctx, col_d, egui::Modifiers::SHIFT);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(B:D");
+    assert_eq!(app.pick_rect, Some((0, 1, 1_048_575, 3)));
+
+    app.editing = Some(EditState::new("=SUM(".into()));
+    app.pick_rect = None;
+    app.pick_anchor = None;
+    app.pick_span = None;
+    let row_3 = {
+        let sh = &app.wb.sheets[0];
+        egui::pos2(HEAD_W * 0.5, HEAD_H + sh.rows.pos(2) + 8.0)
+    };
+    let row_6 = {
+        let sh = &app.wb.sheets[0];
+        egui::pos2(HEAD_W * 0.5, HEAD_H + sh.rows.pos(5) + 8.0)
+    };
+    click_grid(&mut app, &ctx, row_3);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(3:3");
+    click_grid_mods(&mut app, &ctx, row_6, egui::Modifiers::SHIFT);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(3:6");
+    assert_eq!(app.pick_rect, Some((2, 0, 5, 16_383)));
+}
+
+#[test]
+fn shift_drag_unselected_header_extends_selection_instead_of_moving_rows() {
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    for r in 0..7 {
+        app.wb.sheet_mut(0).set(r, 0, number((r + 1) as f64));
+    }
+    let row_pos = |app: &SheetApp, r: u32| {
+        let sh = &app.wb.sheets[0];
+        egui::pos2(HEAD_W * 0.5, HEAD_H + sh.rows.pos(r) + sh.rows.size(r) * 0.5)
+    };
+    let r1 = row_pos(&app, 1);
+    let r4 = row_pos(&app, 4);
+    let r5 = row_pos(&app, 5);
+    click_grid(&mut app, &ctx, r1);
+    assert_eq!(app.sel_rect(), (1, 0, 1, 16_383));
+
+    // 按住 Shift 在未选中的第 5 行按下并轻微拖到第 6 行：必须连续扩选第 2–6 行，绝不误触发整行移动
+    let m = egui::Modifiers::SHIFT;
+    let mut step = |events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            modifiers: m,
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+        });
+    };
+    step(vec![
+        egui::Event::PointerMoved(r4),
+        egui::Event::PointerButton {
+            pos: r4,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: m,
+        },
+    ]);
+    step(vec![egui::Event::PointerMoved(r5)]);
+    step(vec![egui::Event::PointerButton {
+        pos: r5,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: m,
+    }]);
+
+    assert!(app.header_move.is_none());
+    assert_eq!(app.sel_rect(), (1, 0, 5, 16_383));
+    assert_eq!(app.wb.sheet(0).value(4, 0), Value::Number(5.0), "行数据不得被误移动");
+    assert_eq!(app.wb.sheet(0).value(5, 0), Value::Number(6.0));
+}

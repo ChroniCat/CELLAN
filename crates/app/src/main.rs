@@ -1270,6 +1270,8 @@ struct SheetApp {
     /// 别的进程问"你开的是不是这个文件"
     open_requests: Option<std::sync::mpsc::Receiver<PathBuf>>,
     shared_instance_state: Option<std::sync::Arc<std::sync::Mutex<single_instance::InstanceState>>>,
+    /// 当前主窗口是否接受其他进程转发的新文件并入多标签页（常规窗口恒为 true；仅 --host/--join 专用进程关闭）
+    allow_instance_handoff: bool,
     /// 没带文件启动时显示最近文件
     show_start: bool,
     confirm_close_target: Option<(usize, u64)>,
@@ -2449,8 +2451,19 @@ impl FrameProbe {
 }
 
 impl SheetApp {
-    fn new(cc: &eframe::CreationContext<'_>, initial: Option<PathBuf>) -> Self {
-        Self::new_with_context(&cc.egui_ctx, initial)
+    fn new_with_paths(cc: &eframe::CreationContext<'_>, initial_paths: Vec<PathBuf>) -> Self {
+        Self::new_with_context_paths(&cc.egui_ctx, initial_paths)
+    }
+
+    fn new_with_context_paths(ctx: &egui::Context, initial_paths: Vec<PathBuf>) -> Self {
+        let mut iter = initial_paths.into_iter();
+        let first = iter.next();
+        let mut app = Self::new_with_context(ctx, first);
+        let rest: Vec<PathBuf> = iter.collect();
+        if !rest.is_empty() {
+            app.open_multiple_paths(rest);
+        }
+        app
     }
 
     fn new_with_context(ctx: &egui::Context, initial: Option<PathBuf>) -> Self {
@@ -2602,6 +2615,7 @@ impl SheetApp {
             last_title: String::new(),
             open_requests: None,
             shared_instance_state: None,
+            allow_instance_handoff: true,
             show_start: false,
             text_spill: true,
             confirm_close_target: None,
@@ -3193,12 +3207,7 @@ impl SheetApp {
     }
 
     fn open(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Excel", &["xlsx", "xlsm", "xltx", "xltm", "xls", "xlsb", "et", "ett", "ods"])
-            .pick_file()
-        {
-            self.open_any(path);
-        }
+        self.open_dialog();
     }
 
     /// Ctrl+N / 开始页“新建”：冷启动没有已打开工作簿时直接进空白文档，否则在新标签里开一份空白（不丢失已开文档）。
@@ -3269,30 +3278,65 @@ impl SheetApp {
         }
     }
 
-    /// Ctrl+O / 开始页“打开”：冷启动直接载入首份文档，已有打开文档时在新标签打开。
-    /// 无界面验收可用 SC_OPEN_PATH=路径 只替换系统对话框。
+    /// Ctrl+O / 开始页“打开” / 文件菜单“打开”：支持多选工作簿并全部以多标签页在当前窗口打开。
+    /// 无界面验收可用 SC_OPEN_PATH=路径 或 SC_OPEN_PATHS=路径1;路径2 替换系统对话框。
     fn open_dialog(&mut self) {
-        let picked = match std::env::var("SC_OPEN_PATH") {
-            Ok(p) if !p.trim().is_empty() => Some(PathBuf::from(p)),
-            _ => rfd::FileDialog::new()
-                .add_filter("电子表格", &["xlsx", "xlsm", "xltx", "xltm", "xls", "xlsb", "et", "ett", "ods", "csv", "tsv"])
-                .pick_file(),
+        let picked: Vec<PathBuf> = match std::env::var("SC_OPEN_PATHS") {
+            Ok(ps) if !ps.trim().is_empty() => std::env::split_paths(&ps)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect(),
+            _ => match std::env::var("SC_OPEN_PATH") {
+                Ok(p) if !p.trim().is_empty() => vec![PathBuf::from(p)],
+                _ => rfd::FileDialog::new()
+                    .add_filter(
+                        "电子表格",
+                        &["xlsx", "xlsm", "xltx", "xltm", "xls", "xlsb", "et", "ett", "ods", "csv", "tsv"],
+                    )
+                    .pick_files()
+                    .unwrap_or_default(),
+            },
         };
-        if let Some(p) = picked {
-            if self.focus_existing_tab_by_path(&p) {
-                return;
+        if !picked.is_empty() {
+            self.open_multiple_paths(picked);
+        }
+    }
+
+    /// 依次在当前窗口以多标签页打开多个工作簿（已打开文件自动去重切回；
+    /// 若遇到密码/CSV 导入等模态弹窗或未通过校验的编辑草稿，则将剩余路径入队待其完成后继续打开）。
+    pub(crate) fn open_multiple_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        let mut iter = paths.into_iter().filter(|p| !p.as_os_str().is_empty());
+        let modal_blocking = |app: &Self| {
+            app.dialog_modal
+                || app.csv_dlg.is_some()
+                || app.csv_job.is_some()
+                || app.pw_prompt.is_some()
+                || app.dv_alert.is_some()
+                || app.tab_close_confirm.is_some()
+        };
+        if modal_blocking(self) {
+            for p in iter {
+                self.dropped_workbooks.push_back(p);
             }
+            return;
+        }
+        if self.editing.is_some() && !self.finish_pending_edit() {
+            self.drop_waits_for_edit = true;
+            for p in iter {
+                self.dropped_workbooks.push_back(p);
+            }
+            return;
+        }
+        self.drop_waits_for_edit = false;
+        while let Some(path) = iter.next() {
+            self.backstage = false;
             self.show_start = false;
-            if !self.has_open_workbook {
-                self.tabs = vec![TabSlot::Active];
-                self.active_tab = 0;
-                self.open_path(p);
-            } else {
-                if self.tabs.is_empty() {
-                    self.tabs = vec![TabSlot::Active];
-                    self.active_tab = 0;
+            self.print_preview = false;
+            self.open_any(path);
+            if modal_blocking(self) {
+                for rest in iter {
+                    self.dropped_workbooks.push_back(rest);
                 }
-                self.open_in_new_tab(p);
+                break;
             }
         }
     }
@@ -3352,18 +3396,30 @@ impl SheetApp {
         false
     }
 
-    /// 打开文件：若文件已在某标签打开则直接切过去；若当前是「没动过的空白标签」则复用，否则开新标签（WPS 行为）
+    /// 打开文件：若文件已在某标签打开则直接切过去；若尚未打开工作簿或当前是「没动过且未在加载中的空白标签」则复用，否则开新标签（WPS 行为）
     fn open_any(&mut self, path: PathBuf) {
         if self.focus_existing_tab_by_path(&path) {
             return;
         }
-        let untouched_blank = self.tabs.len() == 1
-            && self.wb.path.is_none()
-            && !self.wb.dirty
-            && self.editing.is_none()
-            && self.wb.sheets.len() == 1
-            && self.wb.sheet(0).used_bounds().is_none();
+        let untouched_blank = !self.has_open_workbook
+            || (self.tabs.len() == 1
+                && self.wb.path.is_none()
+                && self.tasks.open_path.is_none()
+                && self.tasks.open_rx.is_none()
+                && self.tasks.saving.is_none()
+                && self.pw_prompt.is_none()
+                && self.csv_dlg.is_none()
+                && self.csv_job.is_none()
+                && self.net.is_none()
+                && !self.wb.dirty
+                && self.editing.is_none()
+                && self.wb.sheets.len() == 1
+                && self.wb.sheet(0).used_bounds().is_none());
         if untouched_blank {
+            if self.tabs.is_empty() {
+                self.tabs = vec![TabSlot::Active];
+                self.active_tab = 0;
+            }
             self.open_path(path);
         } else {
             self.open_in_new_tab(path);
@@ -5251,9 +5307,10 @@ impl SheetApp {
             let mut parked_done = parked_disconnected;
             for msg in parked_msgs {
                 match msg {
-                    OpenMsg::Loaded(wb, _, diag, _) => {
+                    OpenMsg::Loaded(wb, _, diag, base_hash) => {
                         doc.tasks.busy = false;
                         doc.tasks.open_label = None;
+                        doc.wb_base_hash = base_hash;
                         doc.load_diag = if diag.is_complete() { None } else { Some(*diag) };
                         doc.wb = *wb;
                         doc.sheet_idx = doc.wb.sheets.iter().position(|s|!s.hidden).unwrap_or(0);
@@ -5268,6 +5325,9 @@ impl SheetApp {
                             .map(|s| s.to_string_lossy().into_owned())
                             .unwrap_or_else(|| "未命名".into());
                         let p_path = doc.wb.path.clone();
+                        if let Some(p) = p_path.as_deref() {
+                            recent::touch(p);
+                        }
                         let (audit_st, audit_banner) = audit_ui::init_audit_state_for_loaded(
                             &mut doc.wb,
                             p_path.as_deref(),
@@ -13730,9 +13790,14 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
 
     /// 让指定单元格 `(r, c)` 留在可视范围内（Shift+方向扩选时追踪 `sel_end`）。
     fn ensure_cell_visible(&mut self, r: u32, c: u32) {
+        self.ensure_row_visible(r);
+        self.ensure_col_visible(c);
+    }
+
+    /// 仅在纵向滚动使第 `r` 行留在可视范围内（整行 Shift 扩选时不碰水平滚动，防止跳到 XFD 列）。
+    fn ensure_row_visible(&mut self, r: u32) {
         self.scroll_target = None;
-        let (cols, rows) = self.view_axes();
-        let view_w = (self.last_view.x - HEAD_W).max(64.0);
+        let (_, rows) = self.view_axes();
         let view_h = (self.last_view.y - HEAD_H).max(44.0);
         let top = rows.pos(r);
         let bot = top + rows.size(r);
@@ -13741,6 +13806,13 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         } else if bot > self.scroll.y + view_h {
             self.scroll.y = bot - view_h;
         }
+    }
+
+    /// 仅在横向滚动使第 `c` 列留在可视范围内（整列 Shift 扩选时不碰纵向滚动，防止跳到 1048576 行）。
+    fn ensure_col_visible(&mut self, c: u32) {
+        self.scroll_target = None;
+        let (cols, _) = self.view_axes();
+        let view_w = (self.last_view.x - HEAD_W).max(64.0);
         let left = cols.pos(c);
         let right = left + cols.size(c);
         if left < self.scroll.x {
@@ -13837,12 +13909,21 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
     }
 
     /// PageUp/PageDown：按原视口边界翻页（保留一行重叠），同时保持活动格
-    /// 在页内的相对位置；不能把新活动格直接当作新视口首行，否则会跳过中间行。
-    fn page_move(&mut self, down: bool) {
+    /// 在页内的相对位置；按住 Shift 时从 `sel_end` 沿纵向扩选（支持整行选区）。
+    fn page_move(&mut self, down: bool, extend: bool) {
+        let whole_cols = extend
+            && self.sel.0 == 0
+            && self.sel_end.0 == sheetcore::sync::MAX_ROWS - 1;
+        if whole_cols {
+            return;
+        }
+        let whole_rows = extend
+            && self.sel.1 == 0
+            && self.sel_end.1 == sheetcore::sync::MAX_COLS - 1;
         let step = self.visible_page_rows().saturating_sub(1).max(1);
         let (first, _last) = self.visible_page_bounds();
         let (_, rows) = self.view_axes();
-        let (mut r, c) = self.sel;
+        let (mut r, c) = if extend { self.sel_end } else { self.sel };
         let mut moved = 0u32;
         for _ in 0..step {
             let nr = Self::axis_step_visible(&rows, r, 1_048_575, down);
@@ -13851,6 +13932,15 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             }
             r = nr;
             moved += 1;
+        }
+        if extend {
+            if self.rect_sel_blocked(self.sel, (r, c)) {
+                self.block_selection();
+                return;
+            }
+        } else if self.sel_blocked_at(r, c) {
+            self.block_selection();
+            return;
         }
         if moved > 0 {
             // 视口首行跟着移动同样的可见行数，而不是贴着新活动格。
@@ -13864,11 +13954,20 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             }
             self.scroll.y = rows.pos(top);
         }
-        self.sel = (r, c);
-        self.sel_end = (r, c);
-        self.extra_sel.clear();
         self.nav_rect = None;
-        self.ensure_visible();
+        if extend {
+            self.sel_end = (r, c);
+            if whole_rows {
+                self.ensure_row_visible(r);
+            } else {
+                self.ensure_cell_visible(r, c);
+            }
+        } else {
+            self.sel = (r, c);
+            self.sel_end = (r, c);
+            self.extra_sel.clear();
+            self.ensure_visible();
+        }
     }
 
     /// UI-16：把当前表的选区/滚动/缩放存到该表的 identity 下。
@@ -14959,7 +15058,8 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         }
         if pgup || pgdn {
             self.commit_edit(None);
-            self.page_move(pgdn);
+            let shift = ctx.input(|i| i.modifiers.shift);
+            self.page_move(pgdn, shift);
             return;
         }
         if ctrl && (ctx.input(|i| i.key_pressed(Key::ArrowUp))
@@ -14975,14 +15075,37 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             });
             self.commit_edit(None);
             let shift = ctx.input(|i| i.modifiers.shift);
-            let from = if shift { self.sel_end } else { self.sel };
-            let (r, c) = self.jump_edge_from(from, dr, dc);
+            let whole_rows = shift
+                && self.sel.1 == 0
+                && self.sel_end.1 == sheetcore::sync::MAX_COLS - 1;
+            let whole_cols = shift
+                && self.sel.0 == 0
+                && self.sel_end.0 == sheetcore::sync::MAX_ROWS - 1;
+            if (whole_rows && dr == 0 && dc != 0) || (whole_cols && dc == 0 && dr != 0) {
+                return;
+            }
+            let (r, c) = if whole_rows && dr != 0 && dc == 0 {
+                let (jr, _) = self.jump_edge_from((self.sel_end.0, self.sel.1), dr, 0);
+                (jr, sheetcore::sync::MAX_COLS - 1)
+            } else if whole_cols && dc != 0 && dr == 0 {
+                let (_, jc) = self.jump_edge_from((self.sel.0, self.sel_end.1), 0, dc);
+                (sheetcore::sync::MAX_ROWS - 1, jc)
+            } else {
+                let from = if shift { self.sel_end } else { self.sel };
+                self.jump_edge_from(from, dr, dc)
+            };
             if shift {
                 if self.rect_sel_blocked(self.sel, (r, c)) {
                     self.block_selection();
                 } else {
                     self.sel_end = (r, c);
-                    self.ensure_cell_visible(r, c);
+                    if whole_rows {
+                        self.ensure_row_visible(r);
+                    } else if whole_cols {
+                        self.ensure_col_visible(c);
+                    } else {
+                        self.ensure_cell_visible(r, c);
+                    }
                 }
             } else if self.sel_blocked_at(r, c) {
                 self.block_selection();
@@ -15054,48 +15177,64 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             } else {
                 self.nav_rect = None;
                 let extend = ctx.input(|i| i.modifiers.shift);
-                let origin_cell = if extend { self.sel_end } else { self.sel };
-                let cur_merge = (!extend)
-                    .then(|| self.merge_rect_at(origin_cell.0, origin_cell.1))
-                    .flatten();
-                let mut nr = if dr > 0 {
-                    let base = cur_merge.map_or(origin_cell.0, |(_, _, mr2, _)| mr2);
-                    self.next_visible_row(base, true)
-                } else if dr < 0 {
-                    let base = cur_merge.map_or(origin_cell.0, |(mr1, _, _, _)| mr1);
-                    self.next_visible_row(base, false)
-                } else {
-                    origin_cell.0
-                };
-                let mut nc = if dc > 0 {
-                    let base = cur_merge.map_or(origin_cell.1, |(_, _, _, mc2)| mc2);
-                    self.next_visible_col(base, true)
-                } else if dc < 0 {
-                    let base = cur_merge.map_or(origin_cell.1, |(_, mc1, _, _)| mc1);
-                    self.next_visible_col(base, false)
-                } else {
-                    origin_cell.1
-                };
-                if !extend {
-                    (nr, nc) = self.merge_anchor_at(nr, nc);
-                }
-                let blocked = if extend {
-                    // Shift+方向键整块扩选，中间有禁选格就不能扩
-                    self.rect_sel_blocked(self.sel, (nr, nc))
-                } else {
-                    self.sel_blocked_at(nr, nc)
-                };
-                if blocked {
-                    self.block_selection();
-                } else if extend {
-                    // Excel 语义：活动格锚点留在 self.sel，仅移动选区尾角 self.sel_end
-                    self.sel_end = (nr, nc);
-                    self.ensure_cell_visible(nr, nc);
-                } else {
-                    self.sel = (nr, nc);
-                    self.sel_end = (nr, nc);
-                    self.extra_sel.clear();
-                    self.ensure_visible();
+                let whole_rows = extend
+                    && self.sel.1 == 0
+                    && self.sel_end.1 == sheetcore::sync::MAX_COLS - 1;
+                let whole_cols = extend
+                    && self.sel.0 == 0
+                    && self.sel_end.0 == sheetcore::sync::MAX_ROWS - 1;
+                let whole_axis_noop =
+                    (whole_rows && dr == 0 && dc != 0) || (whole_cols && dc == 0 && dr != 0);
+                if !whole_axis_noop {
+                    let origin_cell = if extend { self.sel_end } else { self.sel };
+                    let cur_merge = (!extend)
+                        .then(|| self.merge_rect_at(origin_cell.0, origin_cell.1))
+                        .flatten();
+                    let mut nr = if dr > 0 && !whole_cols {
+                        let base = cur_merge.map_or(origin_cell.0, |(_, _, mr2, _)| mr2);
+                        self.next_visible_row(base, true)
+                    } else if dr < 0 && !whole_cols {
+                        let base = cur_merge.map_or(origin_cell.0, |(mr1, _, _, _)| mr1);
+                        self.next_visible_row(base, false)
+                    } else {
+                        origin_cell.0
+                    };
+                    let mut nc = if dc > 0 && !whole_rows {
+                        let base = cur_merge.map_or(origin_cell.1, |(_, _, _, mc2)| mc2);
+                        self.next_visible_col(base, true)
+                    } else if dc < 0 && !whole_rows {
+                        let base = cur_merge.map_or(origin_cell.1, |(_, mc1, _, _)| mc1);
+                        self.next_visible_col(base, false)
+                    } else {
+                        origin_cell.1
+                    };
+                    if !extend {
+                        (nr, nc) = self.merge_anchor_at(nr, nc);
+                    }
+                    let blocked = if extend {
+                        // Shift+方向键整块扩选，中间有禁选格就不能扩
+                        self.rect_sel_blocked(self.sel, (nr, nc))
+                    } else {
+                        self.sel_blocked_at(nr, nc)
+                    };
+                    if blocked {
+                        self.block_selection();
+                    } else if extend {
+                        // Excel 语义：活动格锚点留在 self.sel，仅移动选区尾角 self.sel_end
+                        self.sel_end = (nr, nc);
+                        if whole_rows {
+                            self.ensure_row_visible(nr);
+                        } else if whole_cols {
+                            self.ensure_col_visible(nc);
+                        } else {
+                            self.ensure_cell_visible(nr, nc);
+                        }
+                    } else {
+                        self.sel = (nr, nc);
+                        self.sel_end = (nr, nc);
+                        self.extra_sel.clear();
+                        self.ensure_visible();
+                    }
                 }
             }
         }
@@ -15143,24 +15282,55 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
 
     /// 画表格：行列标题、单元格、选区、远端光标
 
-    /// 选区矩形列表：主选区 + Ctrl+点击追加的块
-    fn select_axis_header(&mut self, index: u32, columns: bool, add: bool) {
-        let previous = self.sel_rect();
-        if add {
+    /// 选中或按 Shift/Ctrl 扩展/追加整列或整行表头选区：
+    /// - 普通点击：单选目标行/列；
+    /// - Shift+点击：以当前锚点（`self.sel`）连续扩选到目标行/列，再次 Shift+点击仍保持原锚点；
+    /// - Ctrl+点击：保留已有选区并追加目标行/列；
+    /// - Ctrl+Shift+点击：保留 `extra_sel`，并从当前锚点连续扩选到目标行/列。
+    fn select_axis_header(&mut self, index: u32, columns: bool, add: bool, extend: bool) -> bool {
+        use sheetcore::sync::{MAX_COLS, MAX_ROWS};
+        let (new_sel, new_end) = if extend {
+            if columns {
+                ((0, self.sel.1), (MAX_ROWS - 1, index))
+            } else {
+                ((self.sel.0, 0), (index, MAX_COLS - 1))
+            }
+        } else if columns {
+            ((0, index), (MAX_ROWS - 1, index))
+        } else {
+            ((index, 0), (index, MAX_COLS - 1))
+        };
+        if self.rect_sel_blocked(new_sel, new_end) {
+            self.block_selection();
+            return false;
+        }
+        if add && !extend {
+            let previous = self.sel_rect();
             if !self.extra_sel.contains(&previous) {
                 self.extra_sel.push(previous);
             }
-        } else {
+        } else if !add {
             self.extra_sel.clear();
         }
         self.nav_rect = None;
-        if columns {
-            self.sel = (0, index);
-            self.sel_end = (sheetcore::sync::MAX_ROWS - 1, index);
+        self.sel = new_sel;
+        self.sel_end = new_end;
+        self.status = if columns {
+            let (c1, c2) = (new_sel.1.min(new_end.1), new_sel.1.max(new_end.1));
+            if c1 == c2 {
+                format!("已选中 {} 列", col_label(c1))
+            } else {
+                format!("已选中 {}–{} 列", col_label(c1), col_label(c2))
+            }
         } else {
-            self.sel = (index, 0);
-            self.sel_end = (index, sheetcore::sync::MAX_COLS - 1);
-        }
+            let (r1, r2) = (new_sel.0.min(new_end.0), new_sel.0.max(new_end.0));
+            if r1 == r2 {
+                format!("已选中第 {} 行", r1 + 1)
+            } else {
+                format!("已选中第 {}–{} 行", r1 + 1, r2 + 1)
+            }
+        };
+        true
     }
 
     fn axis_drag_targets(
@@ -15192,7 +15362,9 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             }),
         );
         if !intervals.contains(&anchor) {
-            self.select_axis_header(anchor, columns, false);
+            if !self.select_axis_header(anchor, columns, false, false) {
+                return None;
+            }
             intervals = Default::default();
             intervals.insert_range(anchor, anchor);
         }
@@ -28983,7 +29155,7 @@ impl SheetApp {
         let Some(shared) = &self.shared_instance_state else { return };
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.net.is_none().hash(&mut h);
+        self.allow_instance_handoff.hash(&mut h);
         self.wb.path.hash(&mut h);
         self.tasks.open_path.hash(&mut h);
         self.tabs.len().hash(&mut h);
@@ -29017,7 +29189,7 @@ impl SheetApp {
         }
         if let Ok(mut st) = shared.lock() {
             st.open_files = files;
-            st.accept_new_tab = self.net.is_none();
+            st.accept_new_tab = self.allow_instance_handoff;
             st.wake_ctx = Some(ctx.clone());
         }
     }
@@ -29035,51 +29207,8 @@ impl SheetApp {
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        for path in forwarded {
-            let fname = path
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| path.display().to_string());
-            let active_hit = self
-                .wb
-                .path
-                .as_ref()
-                .is_some_and(|p| single_instance::same_file_path(p, &path))
-                || self
-                    .tasks
-                    .open_path
-                    .as_ref()
-                    .is_some_and(|p| single_instance::same_file_path(p, &path));
-            self.show_start = false;
-            self.backstage = false;
-            if active_hit {
-                self.status = format!("{fname} 已在当前标签页中打开");
-                eprintln!("[single] 同一文件已在活动标签打开，已唤醒窗口");
-                continue;
-            }
-            let parked_idx = self.tabs.iter().position(|tab| match tab {
-                TabSlot::Parked(doc) => {
-                    doc.wb
-                        .path
-                        .as_ref()
-                        .is_some_and(|p| single_instance::same_file_path(p, &path))
-                        || doc
-                            .tasks
-                            .open_path
-                            .as_ref()
-                            .is_some_and(|p| single_instance::same_file_path(p, &path))
-                }
-                TabSlot::Active => false,
-            });
-            if let Some(idx) = parked_idx {
-                self.switch_tab(idx);
-                self.status = format!("已切换到 {fname}");
-                eprintln!("[single] 同一文件已在后台标签 {idx}，已唤醒聚焦");
-                continue;
-            }
-            self.open_any(path);
-            eprintln!("[single] 已将外部打开文件并入多标签页");
-        }
+        self.open_multiple_paths(forwarded);
+        eprintln!("[single] 已将外部打开文件并入多标签页");
         self.sync_instance_state(ctx);
     }
 
@@ -30938,6 +31067,7 @@ fn elide(s: &str, max_chars: usize) -> String {
             .wb
             .path
             .as_ref()
+            .or(self.tasks.open_path.as_ref())
             .and_then(|p| p.file_name())
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "未命名".into());
@@ -31115,6 +31245,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                 .wb
                 .path
                 .as_ref()
+                .or(self.tasks.open_path.as_ref())
                 .and_then(|p| p.file_name())
                 .map(|s| s.to_string_lossy().to_string())
                 .or_else(|| {
@@ -32686,11 +32817,17 @@ impl eframe::App for SheetApp {
         if debug_flags::dump() && self.dump_once {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
-        // 网络事件主动唤醒界面；仅轮询没有完成通知的后台工作。
-        let parked_save = self.tabs.iter().any(|tab| {
-            matches!(tab, TabSlot::Parked(doc) if doc.tasks.saving.is_some())
+        // 网络事件主动唤醒界面；仅轮询没有完成通知的后台工作（含后台加载/保存中的标签页）。
+        let parked_busy = self.tabs.iter().any(|tab| {
+            matches!(
+                tab,
+                TabSlot::Parked(doc)
+                    if doc.tasks.saving.is_some()
+                        || doc.tasks.open_rx.is_some()
+                        || doc.tasks.busy
+            )
         });
-        if self.tasks.busy || self.tasks.saving.is_some() || parked_save {
+        if self.tasks.busy || self.tasks.saving.is_some() || parked_busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         self.dv_dialog(ctx);
@@ -35964,7 +36101,7 @@ fn main() -> eframe::Result<()> {
     let _ = START.set(std::time::Instant::now());
     install_crash_hook();
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let mut initial: Option<PathBuf> = None;
+    let mut initial_paths: Vec<PathBuf> = Vec::new();
     let mut auto_host = false;
     let mut auto_join: Option<String> = None;
     let mut auto_pass: Option<String> = None;
@@ -35996,7 +36133,10 @@ fn main() -> eframe::Result<()> {
         } else if let Some(pid_s) = a.strip_prefix("--after-update=") {
             after_update_pid = pid_s.trim().parse::<u32>().ok();
         } else if !a.starts_with("--") {
-            initial = Some(PathBuf::from(a));
+            let p = single_instance::normalize_forward_path(PathBuf::from(a));
+            if !initial_paths.iter().any(|existing| single_instance::same_file_path(existing, &p)) {
+                initial_paths.push(p);
+            }
         }
         i += 1;
     }
@@ -36025,21 +36165,22 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
-    // 单实例：双击新文件并入多标签页，重复双击已打开文件聚焦并唤醒已有窗口
+    // 单实例：双击或批量打开多个文件时统一并入同一窗口的多标签页，重复打开则聚焦到原标签页
     // 用 Rc<RefCell<..>> 是因为渲染后端重试时闭包会被构造多次
+    let allow_handoff = !auto_host && auto_join.is_none();
     let instance_state = std::sync::Arc::new(std::sync::Mutex::new(
         single_instance::InstanceState {
-            open_files: initial.iter().cloned().collect(),
-            accept_new_tab: !auto_host && auto_join.is_none(),
+            open_files: initial_paths.clone(),
+            accept_new_tab: allow_handoff,
             wake_ctx: None,
         },
     ));
-    let forward_arg = if !auto_host && auto_join.is_none() && !is_headless_probe_env() {
-        initial.clone()
+    let forward_paths = if allow_handoff && !is_headless_probe_env() {
+        initial_paths.clone()
     } else {
-        None
+        Vec::new()
     };
-    let role = single_instance::claim(forward_arg, instance_state.clone());
+    let role = single_instance::claim_paths(forward_paths, instance_state.clone());
     let open_requests = match role {
         single_instance::Role::FocusedExisting => {
             println!("已在此窗口中打开");
@@ -36198,7 +36339,7 @@ fn main() -> eframe::Result<()> {
         let r = run_app(
             &mut opts,
             grid_paste.clone(),
-            initial.clone(),
+            initial_paths.clone(),
             auto_host,
             auto_join.clone(),
             auto_pass.clone(),
@@ -36248,7 +36389,7 @@ fn main() -> eframe::Result<()> {
 fn run_app(
     opts: &mut eframe::NativeOptions,
     grid_paste: std::rc::Rc<office_clipboard::shortcut::GridPaste>,
-    initial: Option<PathBuf>,
+    initial_paths: Vec<PathBuf>,
     auto_host: bool,
     auto_join: Option<String>,
     auto_pass: Option<String>,
@@ -36262,7 +36403,7 @@ fn run_app(
         "cellan",
         options,
         {
-            let initial = initial.clone();
+            let initial_paths = initial_paths.clone();
             let auto_join = auto_join.clone();
             let open_requests = open_requests.clone();
             Box::new(move |cc| {
@@ -36271,12 +36412,14 @@ fn run_app(
                 if let Some((backend, fp)) = persist_backend.as_ref() {
                     ui_prefs::persist_probed_gpu_backend(backend, fp);
                 }
-                let mut app = SheetApp::new(cc, initial.clone());
+                let first_initial = initial_paths.first().cloned();
+                let mut app = SheetApp::new_with_paths(cc, initial_paths.clone());
                 grid_paste.attach(cc);
                 win_chrome::install_snap_layouts(cc);
                 app.grid_paste = Some(grid_paste);
                 app.open_requests = open_requests.borrow_mut().take();
-                app.apply_cold_start_mode(initial.as_deref(), auto_host, auto_join.is_some());
+                app.allow_instance_handoff = !auto_host && auto_join.is_none();
+                app.apply_cold_start_mode(first_initial.as_deref(), auto_host, auto_join.is_some());
                 if std::env::var("SC_SHOW_HOME").is_ok() {
                     app.wb = templates::build(0);
                     app.deps = sheetcore::formula::deps::Deps::build(&app.wb).into();
@@ -36292,7 +36435,7 @@ fn run_app(
                 }
                 // 打开文件是异步的：共享/加入要等表读进来再执行，
                 // 否则宿主快照是空的（客户端只会收到 0 条操作）
-                if initial.is_some() {
+                if first_initial.is_some() {
                     app.tasks.pending_host = auto_host;
                     app.tasks.pending_join = auto_join.clone();
                 } else if auto_host {

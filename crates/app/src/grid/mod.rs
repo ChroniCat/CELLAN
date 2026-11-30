@@ -1921,8 +1921,12 @@ impl SheetApp {
                 let in_row_head = p.x < origin.x + head_w && p.y >= origin.y + hh;
                 if in_col_head {
                     let c = view.x.index_at(p.x);
-                    self.sel = (0, c);
-                    self.sel_end = (1_048_575, c);
+                    let in_whole_col_sel = self.sel_rects().into_iter().any(|(r1, c1, r2, c2)| {
+                        r1 == 0 && r2 == sheetcore::sync::MAX_ROWS - 1 && c >= c1 && c <= c2
+                    });
+                    if !in_whole_col_sel {
+                        self.select_axis_header(c, true, false, false);
+                    }
                     self.ctx_menu = Some(CtxMenuState {
                         pos: p,
                         frame: ui.ctx().cumulative_pass_nr(),
@@ -1935,8 +1939,12 @@ impl SheetApp {
                     ui.ctx().request_repaint();
                 } else if in_row_head {
                     let r = view.y.index_at(p.y);
-                    self.sel = (r, 0);
-                    self.sel_end = (r, 16_383);
+                    let in_whole_row_sel = self.sel_rects().into_iter().any(|(r1, c1, r2, c2)| {
+                        c1 == 0 && c2 == sheetcore::sync::MAX_COLS - 1 && r >= r1 && r <= r2
+                    });
+                    if !in_whole_row_sel {
+                        self.select_axis_header(r, false, false, false);
+                    }
                     self.ctx_menu = Some(CtxMenuState {
                         pos: p,
                         frame: ui.ctx().cumulative_pass_nr(),

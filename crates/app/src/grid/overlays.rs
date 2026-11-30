@@ -231,20 +231,33 @@ impl SheetApp {
         let resp = surface.response;
         let readonly = surface.readonly;
         let grid_pal = theme::palette();
-        // Ctrl+点击追加的选区：同样的浅绿底 + 边框
-        for (er1, ec1, er2, ec2) in self.extra_sel.clone() {
-            let x0 = view.x.body(ec1);
-            let y0 = view.y.body(er1);
-            let w = cols.pos(ec2 + 1) - cols.pos(ec1);
-            let h = rows.pos(er2 + 1) - rows.pos(er1);
-            let r = Rect::from_min_size(egui::pos2(x0, y0), Vec2::new(w, h));
-            painter.rect_filled(r, 0.0, grid_pal.accent.gamma_multiply(0.12));
-            painter.rect_stroke(
-                r,
-                0.0,
-                Stroke::new(1.5, grid_pal.accent),
-                egui::StrokeKind::Inside,
-            );
+        // Ctrl+点击追加的选区：同样的浅绿底 + 边框（裁剪到可视区避免整行/整列坐标溢出）
+        if !self.extra_sel.is_empty() {
+            let extra_clip = Rect::from_min_max(
+                egui::pos2(origin.x + head_w, origin.y + hh),
+                resp.rect.max,
+            )
+            .intersect(painter.clip_rect());
+            let extra_painter = painter.with_clip_rect(extra_clip);
+            let vis_pad = extra_clip.expand(4.0);
+            for &(er1, ec1, er2, ec2) in &self.extra_sel {
+                let x0 = view.x.position(ec1);
+                let y0 = view.y.position(er1);
+                let x1 = view.x.end_position(ec2);
+                let y1 = view.y.end_position(er2);
+                let raw = Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
+                if !raw.intersects(extra_clip) {
+                    continue;
+                }
+                let r = raw.intersect(vis_pad);
+                extra_painter.rect_filled(r, 0.0, grid_pal.accent.gamma_multiply(0.12));
+                extra_painter.rect_stroke(
+                    r,
+                    0.0,
+                    Stroke::new(1.5_f32, grid_pal.accent),
+                    egui::StrokeKind::Inside,
+                );
+            }
         }
 
         // AI 待确认修改的网格高亮预览：在表格上直接标出受影响区域，悬停显示「原值 → 新值」对比

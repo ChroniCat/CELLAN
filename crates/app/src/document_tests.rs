@@ -5077,3 +5077,89 @@ fn large_invoice_recalculates_requested_caches_and_saves_every_formula() {
     assert!(!app.has_pending_save());
     check(&sheetcore::xlsx::load(&path).unwrap());
 }
+
+#[test]
+fn opening_multiple_files_concurrently_or_during_collab_uses_multiple_tabs() {
+    let env = crate::test_env::TestEnv::new("multi-file-tabs");
+    let dir = env.path("docs");
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("alpha.xlsx");
+    let b = dir.join("beta.xlsx");
+    let c = dir.join("gamma.xlsx");
+    let d = dir.join("delta.xlsx");
+    sheetcore::xlsx::save(&a, &book(11.0)).unwrap();
+    sheetcore::xlsx::save(&b, &book(22.0)).unwrap();
+    sheetcore::xlsx::save(&c, &book(33.0)).unwrap();
+    sheetcore::xlsx::save(&d, &book(44.0)).unwrap();
+
+    let drain_all_tabs = |app: &mut SheetApp| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            app.poll_open();
+            let active_loading = app.tasks.busy || app.tasks.open_rx.is_some();
+            let parked_loading = app.tabs.iter().any(|t| {
+                matches!(t, TabSlot::Parked(doc) if doc.tasks.busy || doc.tasks.open_rx.is_some())
+            });
+            if !active_loading && !parked_loading {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.poll_open();
+    };
+
+    // 1. 命令行一次传入多个文件：即使首个文件仍在后台加载，后续文件也必须新建独立标签页，绝不覆盖首标签
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context_paths(&ctx, vec![a.clone(), b.clone(), c.clone()]);
+    assert_eq!(app.tabs.len(), 3, "启动打开 3 个文件必须形成 3 个标签页");
+    assert_eq!(app.tab_title(0), "alpha.xlsx", "后台加载中的标签也应立即显示真实文件名");
+    assert_eq!(app.tab_title(1), "beta.xlsx");
+    assert_eq!(app.tab_title(2), "gamma.xlsx");
+    drain_all_tabs(&mut app);
+    assert_eq!(app.tabs.len(), 3);
+    assert_eq!(app.wb.path.as_ref(), Some(&c));
+    app.switch_tab(0);
+    assert_eq!(app.wb.path.as_ref(), Some(&a));
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(11.0));
+    app.switch_tab(1);
+    assert_eq!(app.wb.path.as_ref(), Some(&b));
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(22.0));
+
+    // 2. 首个文件还在加载时外部单实例转发第 2 个文件：绝不能把正在加载中的首标签当成空白页覆盖
+    let mut app2 = SheetApp::new_with_context(&ctx, None);
+    app2.has_open_workbook = false;
+    app2.show_start = true;
+    let (tx, rx) = mpsc::channel();
+    app2.open_requests = Some(rx);
+    tx.send(a.clone()).unwrap();
+    tx.send(b.clone()).unwrap();
+    app2.poll_open_requests(&ctx);
+    assert_eq!(app2.tabs.len(), 2, "同批外部打开 2 个文件应立即形成 2 个标签页");
+    drain_all_tabs(&mut app2);
+    assert_eq!(app2.wb.path.as_ref(), Some(&b));
+    app2.switch_tab(0);
+    assert_eq!(app2.wb.path.as_ref(), Some(&a));
+
+    // 3. 即使当前工作簿开启了共享/自动协作（net.is_some()），常规主窗口仍允许外部双击新文件并入多标签页
+    let shared_state = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::single_instance::InstanceState::default(),
+    ));
+    app2.shared_instance_state = Some(shared_state.clone());
+    app2.net = Some(crate::net::host_for_test(77, "测试员", "alpha.xlsx", "pw").0);
+    app2.sync_instance_state(&ctx);
+    assert!(
+        shared_state.lock().unwrap().accept_new_tab,
+        "常规窗口开启协作/自动共享后仍应接受外部文件并入多标签页，避免弹出多个独立窗口"
+    );
+    if let Some(n) = app2.net.take() {
+        n.shutdown();
+    }
+
+    // 4. 打开对话框多选（SC_OPEN_PATHS）：一次选择多个文件全部以多标签页打开并自动去重已开文件
+    let multi = std::env::join_paths([&c, &d, &a]).unwrap();
+    env.sc("SC_OPEN_PATHS", multi.to_str().unwrap());
+    app2.open_dialog();
+    drain_all_tabs(&mut app2);
+    assert_eq!(app2.tabs.len(), 4, "a/b 已有 + 新增 c/d，总计应为 4 个标签页且不重复开 a");
+    assert_eq!(app2.wb.path.as_ref(), Some(&a), "最后一个重复项 a 应切回原标签页");
+}

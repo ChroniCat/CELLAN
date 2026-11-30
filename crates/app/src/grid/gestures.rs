@@ -36,25 +36,82 @@ impl SheetApp {
                 let in_col_head = p.y < origin.y + hh && p.x >= origin.x + head_w;
                 let in_row_head = p.x < origin.x + head_w && p.y >= origin.y + hh;
                 if in_col_head || in_row_head {
-                    let (label, rect) = if in_col_head {
+                    let shift = ui.input(|i| i.modifiers.shift);
+                    let prev_whole_col = self
+                        .pick_rect
+                        .is_some_and(|(r1, _, r2, _)| r1 == 0 && r2 == 1_048_575);
+                    let prev_whole_row = self
+                        .pick_rect
+                        .is_some_and(|(_, c1, _, c2)| c1 == 0 && c2 == 16_383);
+                    if in_col_head
+                        && shift
+                        && prev_whole_col
+                        && self.pick_anchor.is_some()
+                        && self.pick_span.is_some()
+                    {
                         let c = view.x.index_at(p.x);
-                        (whole_col_label(c), (0u32, c, 1_048_575u32, c))
-                    } else {
+                        let anchor_c = self.pick_anchor.unwrap().1;
+                        let span = self.pick_span.unwrap();
+                        let (c1, c2) = (anchor_c.min(c), anchor_c.max(c));
+                        let label = self.qualify_ref(&format!("{}:{}", col_label(c1), col_label(c2)));
+                        if let Some(ed) = self.editing.as_mut() {
+                            let (buf, caret) = replace_char_span(&ed.buf, span, &label);
+                            ed.buf = buf;
+                            ed.caret = caret;
+                            ed.caret_override = Some(caret);
+                            ed.focus_requested = true;
+                        }
+                        self.pick_span = Some((span.0, span.0 + label.chars().count()));
+                        self.pick_rect = Some((0u32, c1, 1_048_575u32, c2));
+                        self.status = format!("已插入引用 {label}");
+                        header_ref_done = true;
+                    } else if in_row_head
+                        && shift
+                        && prev_whole_row
+                        && self.pick_anchor.is_some()
+                        && self.pick_span.is_some()
+                    {
                         let r = view.y.index_at(p.y);
-                        (whole_row_label(r), (r, 0u32, r, 16_383u32))
-                    };
-                    let label = self.qualify_ref(&label);
-                    if let Some(ed) = self.editing.as_mut() {
-                        let (buf, caret) = insert_reference(&ed.buf, ed.caret, &label);
-                        ed.buf = buf;
-                        ed.caret = caret;
-                        ed.caret_override = Some(caret);
+                        let anchor_r = self.pick_anchor.unwrap().0;
+                        let span = self.pick_span.unwrap();
+                        let (r1, r2) = (anchor_r.min(r), anchor_r.max(r));
+                        let label = self.qualify_ref(&format!("{}:{}", r1 + 1, r2 + 1));
+                        if let Some(ed) = self.editing.as_mut() {
+                            let (buf, caret) = replace_char_span(&ed.buf, span, &label);
+                            ed.buf = buf;
+                            ed.caret = caret;
+                            ed.caret_override = Some(caret);
+                            ed.focus_requested = true;
+                        }
+                        self.pick_span = Some((span.0, span.0 + label.chars().count()));
+                        self.pick_rect = Some((r1, 0u32, r2, 16_383u32));
+                        self.status = format!("已插入引用 {label}");
+                        header_ref_done = true;
+                    } else {
+                        let (label, anchor, rect) = if in_col_head {
+                            let c = view.x.index_at(p.x);
+                            (whole_col_label(c), (0u32, c), (0u32, c, 1_048_575u32, c))
+                        } else {
+                            let r = view.y.index_at(p.y);
+                            (whole_row_label(r), (r, 0u32), (r, 0u32, r, 16_383u32))
+                        };
+                        let label = self.qualify_ref(&label);
+                        let mut span = None;
+                        if let Some(ed) = self.editing.as_mut() {
+                            let (buf, caret) = insert_reference(&ed.buf, ed.caret, &label);
+                            let len = label.chars().count();
+                            span = Some((caret.saturating_sub(len), caret));
+                            ed.buf = buf;
+                            ed.caret = caret;
+                            ed.caret_override = Some(caret);
+                            ed.focus_requested = true;
+                        }
+                        self.pick_anchor = Some(anchor);
+                        self.pick_span = span;
+                        self.pick_rect = Some(rect);
+                        self.status = format!("已插入引用 {label}");
+                        header_ref_done = true;
                     }
-                    self.pick_anchor = None;
-                    self.pick_span = None;
-                    self.pick_rect = Some(rect);
-                    self.status = format!("已插入引用 {label}");
-                    header_ref_done = true;
                 }
             }
         }
@@ -75,7 +132,11 @@ impl SheetApp {
         // UI-11.5：按住拖动 = 把引用扩成「锚点:当前格」，原地改写上次插入的那串。
         // 这里用全局指针状态而不是 resp.dragged()：这块是自绘面板，
         // Response 的 drag 状态不会随指针按住而成立（既有拖动选区也走全局指针）。
+        let pick_is_whole_axis = self
+            .pick_rect
+            .is_some_and(|(r1, c1, r2, c2)| (r1 == 0 && r2 == 1_048_575) || (c1 == 0 && c2 == 16_383));
         if grid_input_enabled
+            && !pick_is_whole_axis
             && self.pick_anchor.is_some()
             && self.pick_span.is_some()
             && self
@@ -315,9 +376,12 @@ impl SheetApp {
         let cols = surface.view.x.axis;
         let rows = surface.view.y.axis;
         let (base_cols, base_rows) = axes;
-        // 表头边界拖拽：列宽 / 行高（Excel 的基础操作）
+        // 表头边界拖拽：列宽 / 行高；表头本体：点选 / Shift+点连续多选 / Ctrl+点追加 / 拖选 / Shift+拖已选整行整列移动
         if grid_input_enabled {
             let edge_zone = 3.5;
+            let (cur_sr1, cur_sc1, cur_sr2, cur_sc2) = self.sel_rect();
+            let whole_cols_sel = cur_sr1 == 0 && cur_sr2 == sheetcore::sync::MAX_ROWS - 1;
+            let whole_rows_sel = cur_sc1 == 0 && cur_sc2 == sheetcore::sync::MAX_COLS - 1;
             if resp.hovered() {
                 if let Some(p) = ui.ctx().pointer_interact_pos() {
                     let in_col_head = p.y < origin.y + hh && p.x >= origin.x + head_w;
@@ -328,7 +392,7 @@ impl SheetApp {
                         let c = view.x.index_at((p.x - 1.0).max(origin.x + head_w));
                         if (p.x - (view.x.position(c) + cols.size(c))).abs() <= edge_zone {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                        } else if shift_held {
+                        } else if shift_held && whole_cols_sel && c >= cur_sc1 && c <= cur_sc2 {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                         } else {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -337,7 +401,7 @@ impl SheetApp {
                         let r = view.y.index_at((p.y - 1.0).max(origin.y + hh));
                         if (p.y - (view.y.position(r) + rows.size(r))).abs() <= edge_zone {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-                        } else if shift_held {
+                        } else if shift_held && whole_rows_sel && r >= cur_sr1 && r <= cur_sr2 {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                         } else {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -351,7 +415,8 @@ impl SheetApp {
                     .ctx()
                     .input(|i| i.pointer.press_origin())
                     .or_else(|| resp.interact_pointer_pos());
-                let shift_move = ui.ctx().input(|i| i.modifiers.shift);
+                let (shift_held, ctrl_held) =
+                    ui.ctx().input(|i| (i.modifiers.shift, i.modifiers.command));
                 if let Some(p) = press {
                     let in_col_head = p.y < origin.y + hh && p.x >= origin.x + head_w;
                     let in_row_head = p.x < origin.x + head_w && p.y >= origin.y + hh;
@@ -369,20 +434,20 @@ impl SheetApp {
                                 start_pos: p.x,
                                 start_size: raw_w,
                             });
-                        } else if shift_move {
-                            let (_, sc1, _, sc2) = self.sel_rect();
-                            let (from, n) = if c >= sc1 && c <= sc2 && sc2 > sc1 {
-                                (sc1, sc2 - sc1 + 1)
-                            } else {
-                                (c, 1)
-                            };
-                            self.header_move = Some((false, from, n));
+                        } else if shift_held && !ctrl_held && whole_cols_sel && c >= cur_sc1 && c <= cur_sc2 {
+                            // Shift+拖动已选整列列标：整列移动
+                            self.header_move = Some((false, cur_sc1, cur_sc2 - cur_sc1 + 1));
+                        } else if shift_held {
+                            // Shift+按下未选列标并拖动：以原锚点连续扩选多列（防止手抖误触发移列）
+                            let anchor = self.sel.1;
+                            if self.select_axis_header(c, true, ctrl_held, true) {
+                                self.header_sel_drag = Some((false, anchor));
+                            }
                         } else {
-                            // WPS/Excel 默认：列头拖选连续多列
-                            self.header_sel_drag = Some((false, c));
-                            self.extra_sel.clear();
-                            self.sel = (0, c);
-                            self.sel_end = (1_048_575, c);
+                            // WPS/Excel 默认：列头拖选连续多列（按住 Ctrl 时保留已有选区）
+                            if self.select_axis_header(c, true, ctrl_held, false) {
+                                self.header_sel_drag = Some((false, c));
+                            }
                         }
                     } else if in_row_head {
                         let r = view.y.index_at((p.y - 1.0).max(origin.y + hh));
@@ -397,21 +462,20 @@ impl SheetApp {
                                 start_pos: p.y,
                                 start_size: raw_h,
                             });
-                        } else if shift_move {
-                            // Shift+拖动行号本体：整行移动
-                            let (sr1, _, sr2, _) = self.sel_rect();
-                            let (from, n) = if r >= sr1 && r <= sr2 && sr2 > sr1 {
-                                (sr1, sr2 - sr1 + 1)
-                            } else {
-                                (r, 1)
-                            };
-                            self.header_move = Some((true, from, n));
+                        } else if shift_held && !ctrl_held && whole_rows_sel && r >= cur_sr1 && r <= cur_sr2 {
+                            // Shift+拖动已选整行行号：整行移动
+                            self.header_move = Some((true, cur_sr1, cur_sr2 - cur_sr1 + 1));
+                        } else if shift_held {
+                            // Shift+按下未选行号并拖动：以原锚点连续扩选多行（防止手抖误触发移行）
+                            let anchor = self.sel.0;
+                            if self.select_axis_header(r, false, ctrl_held, true) {
+                                self.header_sel_drag = Some((true, anchor));
+                            }
                         } else {
-                            // WPS/Excel 默认：行头拖选连续多行
-                            self.header_sel_drag = Some((true, r));
-                            self.extra_sel.clear();
-                            self.sel = (r, 0);
-                            self.sel_end = (r, 16_383);
+                            // WPS/Excel 默认：行头拖选连续多行（按住 Ctrl 时保留已有选区）
+                            if self.select_axis_header(r, false, ctrl_held, false) {
+                                self.header_sel_drag = Some((true, r));
+                            }
                         }
                     }
                 }
@@ -419,18 +483,54 @@ impl SheetApp {
             if let Some((is_row_hdr, anchor)) = self.header_sel_drag {
                 if ui.ctx().input(|i| i.pointer.any_down()) {
                     if let Some(p) = ui.ctx().pointer_interact_pos() {
+                        let content_rect = Rect::from_min_max(
+                            egui::pos2(origin.x + head_w, origin.y + hh),
+                            resp.rect.max,
+                        );
+                        let dt = ui.input(|i| i.stable_dt);
+                        let delta = edge_autoscroll(p, content_rect, dt);
                         if is_row_hdr {
-                            let cur = view.y.index_at(p.y);
-                            let (r1, r2) = (anchor.min(cur), anchor.max(cur));
-                            self.sel = (r1, 0);
-                            self.sel_end = (r2, 16_383);
-                            self.status = format!("已选中第 {}–{} 行", r1 + 1, r2 + 1);
+                            if delta.y.abs() > 0.01 {
+                                self.scroll_target = None;
+                                self.scroll.y = (self.scroll.y + delta.y).max(0.0);
+                                ctx.request_repaint();
+                            }
+                            let cur = view.y.index_at(p.y.clamp(content_rect.top() + 1.0, content_rect.bottom() - 1.0));
+                            let new_sel = (anchor, 0);
+                            let new_end = (cur, sheetcore::sync::MAX_COLS - 1);
+                            if self.rect_sel_blocked(new_sel, new_end) {
+                                self.block_selection();
+                            } else {
+                                self.sel = new_sel;
+                                self.sel_end = new_end;
+                                let (r1, r2) = (anchor.min(cur), anchor.max(cur));
+                                self.status = if r1 == r2 {
+                                    format!("已选中第 {} 行", r1 + 1)
+                                } else {
+                                    format!("已选中第 {}–{} 行", r1 + 1, r2 + 1)
+                                };
+                            }
                         } else {
-                            let cur = view.x.index_at(p.x);
-                            let (c1, c2) = (anchor.min(cur), anchor.max(cur));
-                            self.sel = (0, c1);
-                            self.sel_end = (1_048_575, c2);
-                            self.status = format!("已选中 {}–{} 列", col_label(c1), col_label(c2));
+                            if delta.x.abs() > 0.01 {
+                                self.scroll_target = None;
+                                self.scroll.x = (self.scroll.x + delta.x).max(0.0);
+                                ctx.request_repaint();
+                            }
+                            let cur = view.x.index_at(p.x.clamp(content_rect.left() + 1.0, content_rect.right() - 1.0));
+                            let new_sel = (0, anchor);
+                            let new_end = (sheetcore::sync::MAX_ROWS - 1, cur);
+                            if self.rect_sel_blocked(new_sel, new_end) {
+                                self.block_selection();
+                            } else {
+                                self.sel = new_sel;
+                                self.sel_end = new_end;
+                                let (c1, c2) = (anchor.min(cur), anchor.max(cur));
+                                self.status = if c1 == c2 {
+                                    format!("已选中 {} 列", col_label(c1))
+                                } else {
+                                    format!("已选中 {}–{} 列", col_label(c1), col_label(c2))
+                                };
+                            }
                         }
                     }
                 } else {
@@ -447,16 +547,22 @@ impl SheetApp {
             }
         }
 
-        // 点表头：整列 / 整行 / 全选
-        if grid_input_enabled && resp.clicked() {
+        // 点表头：整列 / 整行 / 全选（支持 Shift 连续多选、Ctrl 追加多选、Ctrl+Shift 组合）
+        if grid_input_enabled && !header_ref_done && resp.clicked() {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let in_head_x = pos.x < origin.x + head_w;
                 let in_head_y = pos.y < origin.y + hh;
+                let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
                 if in_head_x && in_head_y {
-                    self.extra_sel.clear();
-                    self.sel = (0, 0);
-                    self.sel_end = (1_048_575, 16_383);
-                    self.status = "已选中全表".into();
+                    if self.rect_sel_blocked((0, 0), (1_048_575, 16_383)) {
+                        self.block_selection();
+                    } else {
+                        self.extra_sel.clear();
+                        self.nav_rect = None;
+                        self.sel = (0, 0);
+                        self.sel_end = (1_048_575, 16_383);
+                        self.status = "已选中全表".into();
+                    }
                 } else if in_head_y {
                     let c = view.x.index_at((pos.x - 1.0).max(origin.x + head_w));
                     // 双击列右边界 = 自适应列宽
@@ -483,8 +589,7 @@ impl SheetApp {
                         }
                         return true;
                     }
-                    self.select_axis_header(c, true, ui.input(|i| i.modifiers.command));
-                    self.status = format!("已选中 {} 列", cell_name(0, c).trim_end_matches('1'));
+                    self.select_axis_header(c, true, ctrl, shift);
                 } else if in_head_x {
                     let r = view.y.index_at(pos.y);
                     let edge = view.y.position(r) + rows.size(r);
@@ -510,8 +615,7 @@ impl SheetApp {
                         }
                         return true;
                     }
-                    self.select_axis_header(r, false, ui.input(|i| i.modifiers.command));
-                    self.status = format!("已选中第 {} 行", r + 1);
+                    self.select_axis_header(r, false, ctrl, shift);
                 }
             }
         }
@@ -653,7 +757,10 @@ impl SheetApp {
                         let c = view.x.index_at(p.x);
                         let r = view.y.index_at(p.y);
                         let shift = ui.input(|i| i.modifiers.shift);
-                        if shift && self.pick_anchor.is_some() && self.pick_span.is_some() {
+                        let pick_is_whole_axis = self.pick_rect.is_some_and(|(r1, c1, r2, c2)| {
+                            (r1 == 0 && r2 == 1_048_575) || (c1 == 0 && c2 == 16_383)
+                        });
+                        if shift && !pick_is_whole_axis && self.pick_anchor.is_some() && self.pick_span.is_some() {
                             // Shift+点：把上一次插入的单格引用扩成区域（锚点仍在第一次点的格，跨表保留表名）
                             let a = self.pick_anchor.unwrap();
                             let span = self.pick_span.unwrap();

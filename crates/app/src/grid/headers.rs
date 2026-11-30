@@ -272,13 +272,24 @@ impl SheetApp {
         let col_groups = &outline.cols;
         let mut pending_col_toggle: Vec<(u32, u32)> = Vec::new();
         let (mut sr1, mut sc1, mut sr2, mut sc2) = self.sel_rect();
-        // 活动格落在合并区里时，Excel 会把整块合并区覆盖的行/列都高亮
-        if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(self.sel.0, self.sel.1) {
-            sr1 = mr1;
-            sc1 = mc1;
-            sr2 = mr2;
-            sc2 = mc2;
+        // 单格活动格落在合并区里时，Excel 会把整块合并区覆盖的行/列都高亮；多格/多行/多列选区不能被缩回单块合并区
+        if sr1 == sr2 && sc1 == sc2 {
+            if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(self.sel.0, self.sel.1) {
+                sr1 = mr1;
+                sc1 = mc1;
+                sr2 = mr2;
+                sc2 = mc2;
+            }
         }
+        let extra_sel = self.extra_sel.clone();
+        let col_selected = |c: u32| -> bool {
+            (sc1..=sc2).contains(&c)
+                || extra_sel.iter().any(|&(_, ec1, _, ec2)| (ec1..=ec2).contains(&c))
+        };
+        let row_selected = |r: u32| -> bool {
+            (sr1..=sr2).contains(&r)
+                || extra_sel.iter().any(|&(er1, _, er2, _)| (er1..=er2).contains(&r))
+        };
         painter.rect_filled(
             Rect::from_min_size(origin, Vec2::new(avail.x, hh)),
             0.0,
@@ -297,7 +308,8 @@ impl SheetApp {
             if x + w <= origin.x + head_w || x >= body_x {
                 continue;
             }
-            if c >= sc1 && c <= sc2 {
+            let is_col_sel = col_selected(c);
+            if is_col_sel {
                 frozen_colhead.rect_filled(
                     Rect::from_min_size(egui::pos2(x, origin.y), Vec2::new(w, hh)),
                     0.0,
@@ -310,7 +322,7 @@ impl SheetApp {
                     Align2::CENTER_CENTER,
                     col_label(c),
                     head_font.clone(),
-                    if (sc1..=sc2).contains(&c) {
+                    if is_col_sel {
                         selected_head_fg
                     } else {
                         head_fg
@@ -353,8 +365,9 @@ impl SheetApp {
         for &c in body_cols {
             let x = view.x.body(c);
             let w = cols.size(c);
+            let is_col_sel = col_selected(c);
             if header_a11y {
-                let col_sel = c >= sc1 && c <= sc2;
+                let col_sel = is_col_sel;
                 Self::publish_header_a11y(
                     ctx,
                     resp.id.with(("ch", c)),
@@ -371,7 +384,7 @@ impl SheetApp {
                 );
             }
             if x + w > origin.x + head_w + frozen_w {
-                if c >= sc1 && c <= sc2 {
+                if is_col_sel {
                     colhead.rect_filled(
                         Rect::from_min_size(egui::pos2(x, origin.y), Vec2::new(w, hh)),
                         0.0,
@@ -384,7 +397,7 @@ impl SheetApp {
                         Align2::CENTER_CENTER,
                         col_label(c),
                         FontId::new(12.0, family_named("latin")),
-                        if (sc1..=sc2).contains(&c) {
+                        if is_col_sel {
                             selected_head_fg
                         } else {
                             head_fg
@@ -430,7 +443,8 @@ impl SheetApp {
             if h < 1.0 || y + h <= origin.y + hh || y >= body_y {
                 continue;
             }
-            if r >= sr1 && r <= sr2 {
+            let is_row_sel = row_selected(r);
+            if is_row_sel {
                 frozen_rowhead.rect_filled(
                     Rect::from_min_size(egui::pos2(origin.x, y), Vec2::new(head_w, h)),
                     0.0,
@@ -443,7 +457,7 @@ impl SheetApp {
                     Align2::CENTER_CENTER,
                     (r + 1).to_string(),
                     FontId::new(12.0, family_named("latin")),
-                    row_num_fg(r, (sr1..=sr2).contains(&r)),
+                    row_num_fg(r, is_row_sel),
                 );
             }
             if y >= origin.y + hh {
@@ -545,8 +559,9 @@ impl SheetApp {
         for &r in body_rows {
             let y = view.y.body(r);
             let h = rows.size(r);
+            let is_row_sel = row_selected(r);
             if header_a11y && h >= 1.0 {
-                let row_sel = r >= sr1 && r <= sr2;
+                let row_sel = is_row_sel;
                 Self::publish_header_a11y(
                     ctx,
                     resp.id.with(("rh", r)),
@@ -566,7 +581,7 @@ impl SheetApp {
                 continue;
             }
             if y + h > origin.y + hh + frozen_h {
-                if r >= sr1 && r <= sr2 {
+                if is_row_sel {
                     gutter.rect_filled(
                         Rect::from_min_size(egui::pos2(origin.x, y), Vec2::new(head_w, h)),
                         0.0,
@@ -579,7 +594,7 @@ impl SheetApp {
                         Align2::CENTER_CENTER,
                         (r + 1).to_string(),
                         FontId::new(12.0, family_named("latin")),
-                        row_num_fg(r, (sr1..=sr2).contains(&r)),
+                        row_num_fg(r, is_row_sel),
                     );
                     // 分级显示：明细在下方时按钮画在组最后一行下面那行，在上方时画在上面那行
                     let (sum_below, symbols_on) = {

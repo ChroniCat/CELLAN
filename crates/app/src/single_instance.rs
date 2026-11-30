@@ -30,7 +30,7 @@ pub fn port() -> u16 {
 pub struct InstanceState {
     /// 当前窗口所有标签页已打开或正在打开的文件路径（含活动标签与后台 Parked 标签）
     pub open_files: Vec<PathBuf>,
-    /// 当前窗口是否允许并入新标签页（实时协作 `net.is_some()` 时禁止切走活动标签）
+    /// 当前窗口是否允许并入新标签页（常规窗口始终允许，仅退出清理阶段或独立测试进程关闭）
     pub accept_new_tab: bool,
     /// 主窗口 egui Context，用于在最小化/空闲时立即唤醒处理转发请求
     pub wake_ctx: Option<eframe::egui::Context>,
@@ -43,6 +43,16 @@ pub enum Role {
     FocusedExisting,
     /// 无法并入已有实例（或无需转发）：照常独立运行
     Standalone,
+}
+
+/// 将相对路径按当前工作目录补全为绝对路径，避免跨进程转交给工作目录不同的已有窗口时找不到文件。
+pub fn normalize_forward_path(path: PathBuf) -> PathBuf {
+    if path.as_os_str().is_empty() || path.is_absolute() {
+        return path;
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(&path))
+        .unwrap_or(path)
 }
 
 /// 比较两个路径是否指向同一个本地文件（优先 canonicalize，Windows 回退忽略大小写比对）
@@ -63,74 +73,91 @@ pub fn same_file_path(a: &Path, b: &Path) -> bool {
     false
 }
 
-/// 试着自己当主实例；如果已有实例在跑，尝试把文件并入该窗口的多标签或切换到对应标签页
-pub fn claim(forward: Option<PathBuf>, state: Arc<Mutex<InstanceState>>) -> Role {
-    claim_with_port(port(), forward, state)
+fn spawn_listener(listener: TcpListener, state: Arc<Mutex<InstanceState>>) -> Role {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let tx = tx.clone();
+            let state = state.clone();
+            std::thread::spawn(move || {
+                let mut writer = match stream.try_clone() {
+                    Ok(w) => w,
+                    Err(_) => return,
+                };
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {}
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let path = PathBuf::from(trimmed);
+                    // 直接在后台线程比对并判定：界面最小化/被遮挡时不重绘，
+                    // 不能等 UI 线程回复再决定，否则发送方会超时
+                    let (accept, wake) = state
+                        .lock()
+                        .map(|st| {
+                            let already_open =
+                                st.open_files.iter().any(|p| same_file_path(p, &path));
+                            (already_open || st.accept_new_tab, st.wake_ctx.clone())
+                        })
+                        .unwrap_or((false, None));
+                    // The GUI receiver may have been dropped while an old
+                    // clipboard owner finishes in the background.
+                    let accept = accept && tx.send(path).is_ok();
+                    if writeln!(writer, "{}", if accept { "yes" } else { "no" }).is_err() {
+                        return;
+                    }
+                    let _ = writer.flush();
+                    if accept {
+                        if let Some(ctx) = wake {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            });
+        }
+    });
+    Role::Primary(rx)
 }
 
+/// 试着自己当主实例；如果已有实例在跑，尝试把文件并入该窗口的多标签或切换到对应标签页
+#[allow(dead_code)]
+pub fn claim(forward: Option<PathBuf>, state: Arc<Mutex<InstanceState>>) -> Role {
+    claim_paths(forward.into_iter().collect(), state)
+}
+
+#[allow(dead_code)]
 pub fn claim_with_port(
     bind_port: u16,
     forward: Option<PathBuf>,
     state: Arc<Mutex<InstanceState>>,
 ) -> Role {
+    claim_paths_with_port(bind_port, forward.into_iter().collect(), state)
+}
+
+/// 试着自己当主实例；如果已有实例在跑，把命令行传入的一个或多个文件全部并入已有窗口的多标签页
+pub fn claim_paths(forward: Vec<PathBuf>, state: Arc<Mutex<InstanceState>>) -> Role {
+    claim_paths_with_port(port(), forward, state)
+}
+
+pub fn claim_paths_with_port(
+    bind_port: u16,
+    forward: Vec<PathBuf>,
+    state: Arc<Mutex<InstanceState>>,
+) -> Role {
     match TcpListener::bind(("127.0.0.1", bind_port)) {
-        Ok(listener) => {
-            let (tx, rx) = channel();
-            std::thread::spawn(move || {
-                for stream in listener.incoming().flatten() {
-                    let tx = tx.clone();
-                    let state = state.clone();
-                    std::thread::spawn(move || {
-                        let mut writer = match stream.try_clone() {
-                            Ok(w) => w,
-                            Err(_) => return,
-                        };
-                        let mut reader = BufReader::new(stream);
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).is_err() {
-                            return;
-                        }
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
-                            return;
-                        }
-                        let path = PathBuf::from(trimmed);
-                        // 直接在后台线程比对并判定：界面最小化/被遮挡时不重绘，
-                        // 不能等 UI 线程回复再决定，否则发送方会超时
-                        let (accept, wake) = state
-                            .lock()
-                            .map(|st| {
-                                let already_open =
-                                    st.open_files.iter().any(|p| same_file_path(p, &path));
-                                (already_open || st.accept_new_tab, st.wake_ctx.clone())
-                            })
-                            .unwrap_or((false, None));
-                        // The GUI receiver may have been dropped while an old
-                        // clipboard owner finishes in the background.
-                        let accept = accept && tx.send(path).is_ok();
-                        let _ = writeln!(writer, "{}", if accept { "yes" } else { "no" });
-                        let _ = writer.flush();
-                        if accept {
-                            if let Some(ctx) = wake {
-                                ctx.request_repaint();
-                            }
-                        }
-                    });
-                }
-            });
-            Role::Primary(rx)
-        }
+        Ok(listener) => spawn_listener(listener, state),
         Err(_) => {
-            let Some(path) = forward else {
+            if forward.is_empty() {
                 return Role::Standalone;
-            };
-            let Ok(mut s) = TcpStream::connect_timeout(
-                &format!("127.0.0.1:{bind_port}").parse().unwrap(),
-                Duration::from_millis(600),
-            ) else {
-                return Role::Standalone;
-            };
-            let _ = s.set_read_timeout(Some(Duration::from_millis(1500)));
+            }
+            let addr = format!("127.0.0.1:{bind_port}").parse().unwrap();
             #[cfg(windows)]
             unsafe {
                 // 允许已运行的主实例窗口主动置顶到前台，不受 Windows 前台焦点锁限制
@@ -141,17 +168,31 @@ pub fn claim_with_port(
                 const ASFW_ANY: u32 = 0xFFFF_FFFF;
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
             }
-            if writeln!(s, "{}", path.display()).is_err() {
-                return Role::Standalone;
+            for (idx, path) in forward.into_iter().enumerate() {
+                let mut s = match TcpStream::connect_timeout(&addr, Duration::from_millis(1500)) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        // 若旧主实例刚好在 bind 失败与 connect 之间退出，顺势接任主实例，避免后续打开再起多窗
+                        if idx == 0 && err.kind() == std::io::ErrorKind::ConnectionRefused {
+                            if let Ok(listener) = TcpListener::bind(("127.0.0.1", bind_port)) {
+                                return spawn_listener(listener, state);
+                            }
+                        }
+                        return Role::Standalone;
+                    }
+                };
+                let _ = s.set_read_timeout(Some(Duration::from_millis(3000)));
+                let norm = normalize_forward_path(path);
+                if writeln!(s, "{}", norm.display()).is_err() || s.flush().is_err() {
+                    return Role::Standalone;
+                }
+                let mut answer = String::new();
+                let mut reader = BufReader::new(s);
+                if reader.read_line(&mut answer).is_err() || answer.trim() != "yes" {
+                    return Role::Standalone;
+                }
             }
-            let _ = s.flush();
-            let mut answer = String::new();
-            let mut reader = BufReader::new(s);
-            if reader.read_line(&mut answer).is_ok() && answer.trim() == "yes" {
-                Role::FocusedExisting
-            } else {
-                Role::Standalone
-            }
+            Role::FocusedExisting
         }
     }
 }
@@ -283,5 +324,32 @@ mod tests {
         ));
         let received = rx.recv_timeout(Duration::from_secs(2)).expect("parked duplicate forwarded");
         assert_eq!(received, parked_doc);
+    }
+
+    #[test]
+    fn handoff_forwards_multiple_paths_into_existing_window() {
+        let port = reserve_loopback_port();
+        let state = Arc::new(Mutex::new(InstanceState {
+            open_files: vec![PathBuf::from(r"C:\work\first.xlsx")],
+            accept_new_tab: true,
+            wake_ctx: None,
+        }));
+        let Role::Primary(rx) = claim_paths_with_port(port, Vec::new(), state) else {
+            panic!("first instance must become Primary");
+        };
+
+        let batch = vec![
+            PathBuf::from(r"C:\work\second.xlsx"),
+            PathBuf::from(r"C:\work\third.xls"),
+            PathBuf::from(r"C:\work\fourth.csv"),
+        ];
+        assert!(matches!(
+            claim_paths_with_port(port, batch.clone(), Arc::new(Mutex::new(InstanceState::default()))),
+            Role::FocusedExisting
+        ));
+        let received: Vec<PathBuf> = (0..batch.len())
+            .map(|_| rx.recv_timeout(Duration::from_secs(2)).expect("forwarded batch path"))
+            .collect();
+        assert_eq!(received, batch);
     }
 }
