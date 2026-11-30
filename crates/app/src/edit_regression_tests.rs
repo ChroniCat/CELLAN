@@ -14964,6 +14964,7 @@ fn phase6_p2b_apply_undo_shares_post_mutation_cache_and_epoch_effects() {
             search: String::new(),
             items: Vec::new(),
             selected: Default::default(),
+            top_n_draft: None,
             top_n_input: String::new(),
             last_scroll_y: 0.0,
         });

@@ -88,7 +88,10 @@ pub fn build_model_wb(
     let source_sheet = wb
         .sheets
         .iter()
-        .find(|s| model.source_sheet_id == Some(s.identity) || s.name == model.source_sheet)
+        .find(|s| {
+            model.source_sheet_id == Some(s.identity)
+                || s.name.eq_ignore_ascii_case(&model.source_sheet)
+        })
         .with_context(|| format!("透视表：源工作表 {} 不存在", model.source_sheet))?;
     let spec = &model.spec;
     let opts = &model.options;
@@ -354,9 +357,17 @@ pub fn build_model_wb(
                 }
             }
             items_xml.push_str("<item t=\"default\"/>");
+            let pf_compact = u8::from(
+                row_pos.is_some()
+                    && opts.report_layout == crate::pivot_engine::ReportLayout::Compact,
+            );
+            let pf_outline = u8::from(
+                row_pos.is_some()
+                    && opts.report_layout == crate::pivot_engine::ReportLayout::Outline,
+            );
             let _ = write!(
                 pfields,
-                "<pivotField{attrs} compact=\"0\" outline=\"0\" showAll=\"0\"><items count=\"{}\">{items_xml}</items></pivotField>",
+                "<pivotField{attrs} compact=\"{pf_compact}\" outline=\"{pf_outline}\" showAll=\"0\"><items count=\"{}\">{items_xml}</items></pivotField>",
                 shared[i].len() + 1
             );
         } else {
@@ -381,7 +392,12 @@ pub fn build_model_wb(
             if kind == "grand" {
                 item.push_str("<x/>");
             } else {
-                for (i, &f) in fields.iter().enumerate() {
+                // 小计或分组标题行仅输出实际前缀层数，避免补写多余 `<x/>` 破坏 Excel 小计与下钻
+                let emit_len = match path {
+                    Some(p) if !p.is_empty() && p.len() < fields.len() => p.len(),
+                    _ => fields.len(),
+                };
+                for (i, &f) in fields.iter().take(emit_len).enumerate() {
                     let idx = path
                         .and_then(|p| p.get(i))
                         .and_then(|key| shared_map[f].get(key));
@@ -413,7 +429,7 @@ pub fn build_model_wb(
             .enumerate()
             .filter_map(|(i, kind)| {
                 let kind = match kind {
-                    Detail | CalcItem => "",
+                    Detail | CalcItem | GroupHeader(_) => "",
                     Subtotal(_) => "default",
                     GrandTotal => "grand",
                     _ => return None,
@@ -428,11 +444,14 @@ pub fn build_model_wb(
                 ))
             })
             .collect::<Vec<_>>();
+        let (row_items_count, row_items_body) = if items.is_empty() {
+            (1, "<i/>".to_owned())
+        } else {
+            (items.len(), items.concat())
+        };
         format!(
-            r#"<rowFields count="{}">{inner}</rowFields><rowItems count="{}">{}</rowItems>"#,
+            r#"<rowFields count="{}">{inner}</rowFields><rowItems count="{row_items_count}">{row_items_body}</rowItems>"#,
             row_fields.len(),
-            items.len(),
-            items.concat()
         )
     };
     let col_fields_xml = if col_fields.is_empty() && k <= 1 {
@@ -467,11 +486,14 @@ pub fn build_model_wb(
                 ))
             })
             .collect::<Vec<_>>();
+        let (col_items_count, col_items_body) = if items.is_empty() {
+            (1, "<i/>".to_owned())
+        } else {
+            (items.len(), items.concat())
+        };
         format!(
-            r#"<colFields count="{}">{inner}</colFields><colItems count="{}">{}</colItems>"#,
+            r#"<colFields count="{}">{inner}</colFields><colItems count="{col_items_count}">{col_items_body}</colItems>"#,
             col_fields.len() + usize::from(k > 1),
-            items.len(),
-            items.concat()
         )
     };
     let page_fields_xml = if page_fields.is_empty() {

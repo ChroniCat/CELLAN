@@ -455,6 +455,7 @@ struct RawPivotField {
     hidden_indices: Vec<usize>,
     sort_desc: bool,
     subtotal_off: bool,
+    outline_attr: Option<bool>,
 }
 
 fn parse_pivot_table_xml(
@@ -599,11 +600,13 @@ fn parse_pivot_table_xml(
                 "pivotField" if sec == Sec::PivotFields => {
                     let sort_desc = attr(&e, "sortType").as_deref() == Some("descending");
                     let subtotal_off = attr(&e, "defaultSubtotal").as_deref() == Some("0");
+                    let outline_attr = attr(&e, "outline").map(|s| s != "0");
                     pivot_fields.push(RawPivotField {
                         item_indices: Vec::new(),
                         hidden_indices: Vec::new(),
                         sort_desc,
                         subtotal_off,
+                        outline_attr,
                     });
                 }
                 "pivotTableStyleInfo" => {
@@ -636,11 +639,13 @@ fn parse_pivot_table_xml(
                 "pivotField" if sec == Sec::PivotFields => {
                     let sort_desc = attr(&e, "sortType").as_deref() == Some("descending");
                     let subtotal_off = attr(&e, "defaultSubtotal").as_deref() == Some("0");
+                    let outline_attr = attr(&e, "outline").map(|s| s != "0");
                     pivot_fields.push(RawPivotField {
                         item_indices: Vec::new(),
                         hidden_indices: Vec::new(),
                         sort_desc,
                         subtotal_off,
+                        outline_attr,
                     });
                 }
                 "item" if sec == Sec::PivotFields => {
@@ -809,9 +814,16 @@ fn parse_pivot_table_xml(
             let mut keep = Vec::new();
             if let Some(item_idx) = item_opt
                 && let Some((_, shared, _)) = cache.fields.get(fi)
-                && let Some(val) = shared.get(item_idx)
             {
-                keep.push(val.clone());
+                let shared_idx = pivot_fields
+                    .get(fi)
+                    .and_then(|pf| pf.item_indices.get(item_idx))
+                    .copied()
+                    .flatten()
+                    .unwrap_or(item_idx);
+                if let Some(val) = shared.get(shared_idx) {
+                    keep.push(val.clone());
+                }
             } else if let Some(pf) = pivot_fields.get(fi)
                 && !pf.hidden_indices.is_empty()
                 && let Some((_, shared, _)) = cache.fields.get(fi)
@@ -857,6 +869,14 @@ fn parse_pivot_table_xml(
                 };
                 Some((c1 + bf as u32, item))
             });
+            // 自动默认标题（如 "求和项:金额"）还原为 None，避免重载后切换汇总方式标题被写死
+            let default_auto_label = cache
+                .fields
+                .get(fi)
+                .map(|(n, _, _)| format!("{}:{}", crate::pivot::agg_prefix(agg), n));
+            let label = label.filter(|l| {
+                !l.is_empty() && default_auto_label.as_deref() != Some(l.as_str())
+            });
             values.push(ValueField {
                 col: c1 + fi as u32,
                 agg,
@@ -870,10 +890,16 @@ fn parse_pivot_table_xml(
         }
     }
 
+    let has_explicit_row_outline = row_field_ids.iter().any(|&fid| {
+        fid >= 0
+            && pivot_fields
+                .get(fid as usize)
+                .is_some_and(|pf| pf.outline_attr == Some(true))
+    });
     let report_layout = if compact {
         ReportLayout::Compact
-    } else if outline {
-        ReportLayout::Tabular
+    } else if has_explicit_row_outline && outline {
+        ReportLayout::Outline
     } else {
         ReportLayout::Tabular
     };
@@ -1826,5 +1852,112 @@ mod tests {
             .map(|b| (b.row, b.col))
             .collect();
         assert_eq!(page_btns, vec![(1, 1), (1, 4)]);
+    }
+
+    #[test]
+    fn audit_ooxml_roundtrip_subtotals_outline_default_label_rename_undo_and_delete_source_save() {
+        use crate::model::{Cell, Sheet, Value, Workbook};
+        use crate::pivot::Agg;
+        use crate::pivot_engine::{compute_table, write_table_styled, PivotTableModel, ReportLayout};
+        use crate::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
+        use crate::structural::{apply_structural_wb, Structural};
+        use crate::tx::{SheetTabIntent, TxIntent, WorkbookTx};
+        use crate::undo::UndoStack;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "数据".into();
+        {
+            let sh = wb.sheet_mut(0);
+            for (c, h) in ["区域", "品类", "金额"].iter().enumerate() {
+                sh.set(0, c as u32, Cell { value: Value::Text((*h).into()), formula: None });
+            }
+            for (i, &(r, c, a)) in [("华东", "手机", 100.0), ("华东", "电脑", 200.0), ("华北", "手机", 300.0)].iter().enumerate() {
+                let row = i as u32 + 1;
+                sh.set(row, 0, Cell { value: Value::Text(r.into()), formula: None });
+                sh.set(row, 1, Cell { value: Value::Text(c.into()), formula: None });
+                sh.set(row, 2, Cell { value: Value::Number(a), formula: None });
+            }
+        }
+        wb.sheets.push(Sheet::new("透视页"));
+
+        let spec = PivotSpec2 {
+            source: (0, 0, 3, 2),
+            rows: vec![AxisField::plain(0), AxisField::plain(1)],
+            cols: vec![],
+            values: vec![ValueField {
+                col: 2,
+                agg: Agg::Sum,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            filters: vec![],
+            layout: PivotLayout::default(),
+        };
+        let mut model = PivotTableModel::new(
+            "大纲透视".into(),
+            "数据".into(),
+            Some(wb.sheets[0].identity),
+            1,
+            (1, 0),
+            spec,
+        );
+        model.options.report_layout = ReportLayout::Outline;
+        let comp = compute_table(&wb.sheets[0], &model);
+        let rect = write_table_styled(&mut wb.sheets[1], &mut wb.styles, (1, 0), &comp, &model);
+        model.rect = rect;
+        model.last_meta = comp.meta;
+        model.last_meta.rect = rect;
+        wb.pivots.push(model);
+
+        // 1) 保存并校验 XML：小计行 <i t="default"> 仅输出 1 个 <x v="..."/>，不得补写多余 <x/>
+        let path = tmp.path().join("outline_subtotals.xlsx");
+        crate::xlsx::save(&path, &wb).unwrap();
+        let pt_xml = String::from_utf8(
+            crate::fixups::read_part(&path, "xl/pivotTables/pivotTable1.xml").unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !pt_xml.contains(r#"t="default"><x v="0"/><x/>"#)
+                && !pt_xml.contains(r#"t="default"><x v="1"/><x/>"#),
+            "1 级小计项不应写出多余的尾随 <x/>：{pt_xml}"
+        );
+
+        // 2) 重载后：ReportLayout::Outline 保留、默认汇总标签不写死（label == None）
+        let mut reopened = crate::xlsx::load(&path).unwrap();
+        assert_eq!(reopened.pivots.len(), 1);
+        assert_eq!(reopened.pivots[0].options.report_layout, ReportLayout::Outline);
+        assert_eq!(reopened.pivots[0].spec.values[0].label, None, "自动默认标题不应被冻结进自定义 label");
+
+        // 3) 重命名源工作表 + Ctrl+Z 撤销：source_sheet 必须同步回退
+        let mut undo = UndoStack::new();
+        let c_ren = WorkbookTx::execute(
+            &mut reopened,
+            TxIntent::from_sheet_tab(SheetTabIntent::Rename {
+                index: 0,
+                name: "源明细".into(),
+            }),
+            (0, 0, 0),
+        )
+        .unwrap();
+        undo.push_tx(c_ren);
+        assert_eq!(reopened.pivots[0].source_sheet, "源明细");
+        undo.undo_workbook(&mut reopened, |_, _, _, _| true).unwrap();
+        assert_eq!(reopened.pivots[0].source_sheet, "数据", "撤销工作表重命名后透视表 source_sheet 应回退");
+
+        // 4) 在透视表上方插入 2 行 + 左侧插入 1 列：覆盖层按钮与数据条列号同步平移
+        let orig_flt: Vec<(u32, u32)> = reopened.pivots[0].last_meta.filter_buttons.iter().map(|b| (b.row, b.col)).collect();
+        apply_structural_wb(&mut reopened, 1, &Structural::InsertRows { at: 0, n: 2 });
+        apply_structural_wb(&mut reopened, 1, &Structural::InsertCols { at: 0, n: 1 });
+        let shifted_flt: Vec<(u32, u32)> = reopened.pivots[0].last_meta.filter_buttons.iter().map(|b| (b.row, b.col)).collect();
+        let expected_flt: Vec<(u32, u32)> = orig_flt.into_iter().map(|(r, c)| (r + 2, c + 1)).collect();
+        assert_eq!(shifted_flt, expected_flt, "行列插入后透视表筛选按钮坐标应同步平移");
+
+        // 5) 删除源工作表后，工作簿仍可安全保存（不阻断 Ctrl+S）
+        reopened.pivots[0].modified = true;
+        assert!(crate::sheet_ops::delete_sheet(&mut reopened, 0));
+        let path_after_del = tmp.path().join("after_delete_source_sheet.xlsx");
+        crate::xlsx::save(&path_after_del, &reopened).expect("删除透视表源表后工作簿保存不得失败");
     }
 }

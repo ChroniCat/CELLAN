@@ -455,22 +455,40 @@ impl SheetApp {
                 st.checked = self.active_pivot().is_some_and(|p| !p.options.row_grand_totals && !p.options.col_grand_totals);
             }
             "PivotStyleBlue" => {
-                st.checked = self.active_pivot().is_some_and(|p| p.options.style_theme == sheetcore::pivot_engine::PivotStyleTheme::Blue);
+                let th = sheetcore::pivot_engine::PivotStyleTheme::Blue;
+                let bg = th.palette().header_bg;
+                st.swatch = Some(egui::Color32::from_rgb(bg[0], bg[1], bg[2]));
+                st.checked = self.active_pivot().is_some_and(|p| p.options.style_theme == th);
             }
             "PivotStyleGreen" => {
-                st.checked = self.active_pivot().is_some_and(|p| p.options.style_theme == sheetcore::pivot_engine::PivotStyleTheme::Green);
+                let th = sheetcore::pivot_engine::PivotStyleTheme::Green;
+                let bg = th.palette().header_bg;
+                st.swatch = Some(egui::Color32::from_rgb(bg[0], bg[1], bg[2]));
+                st.checked = self.active_pivot().is_some_and(|p| p.options.style_theme == th);
             }
             "PivotStyleSlate" => {
-                st.checked = self.active_pivot().is_some_and(|p| p.options.style_theme == sheetcore::pivot_engine::PivotStyleTheme::Slate);
+                let th = sheetcore::pivot_engine::PivotStyleTheme::Slate;
+                let bg = th.palette().header_bg;
+                st.swatch = Some(egui::Color32::from_rgb(bg[0], bg[1], bg[2]));
+                st.checked = self.active_pivot().is_some_and(|p| p.options.style_theme == th);
             }
             "PivotStyleAmber" => {
-                st.checked = self.active_pivot().is_some_and(|p| p.options.style_theme == sheetcore::pivot_engine::PivotStyleTheme::Amber);
+                let th = sheetcore::pivot_engine::PivotStyleTheme::Amber;
+                let bg = th.palette().header_bg;
+                st.swatch = Some(egui::Color32::from_rgb(bg[0], bg[1], bg[2]));
+                st.checked = self.active_pivot().is_some_and(|p| p.options.style_theme == th);
             }
             "PivotStyleDark" => {
-                st.checked = self.active_pivot().is_some_and(|p| p.options.style_theme == sheetcore::pivot_engine::PivotStyleTheme::Dark);
+                let th = sheetcore::pivot_engine::PivotStyleTheme::Dark;
+                let bg = th.palette().header_bg;
+                st.swatch = Some(egui::Color32::from_rgb(bg[0], bg[1], bg[2]));
+                st.checked = self.active_pivot().is_some_and(|p| p.options.style_theme == th);
             }
             "PivotStyleMinimal" => {
-                st.checked = self.active_pivot().is_some_and(|p| p.options.style_theme == sheetcore::pivot_engine::PivotStyleTheme::Minimal);
+                let th = sheetcore::pivot_engine::PivotStyleTheme::Minimal;
+                let bg = th.palette().border;
+                st.swatch = Some(egui::Color32::from_rgb(bg[0], bg[1], bg[2]));
+                st.checked = self.active_pivot().is_some_and(|p| p.options.style_theme == th);
             }
             "TableName" => {
                 if let Some(t) = self.table_at_sel() {

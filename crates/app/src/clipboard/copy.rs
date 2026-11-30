@@ -276,8 +276,17 @@ impl SheetApp {
     }
 
     pub(crate) fn clip_copy(&mut self, cut: bool, ctx: &egui::Context) {
-        self.clip_generation=self.clip_generation.wrapping_add(1);
         let si = self.sheet_idx;
+        if cut
+            && self
+                .sel_rects()
+                .into_iter()
+                .any(|rect| self.rect_overlaps_any_pivot(si, rect))
+        {
+            self.status = "不能剪切数据透视表区域（可复制数值，或右键「删除透视表」）".into();
+            return;
+        }
+        self.clip_generation=self.clip_generation.wrapping_add(1);
         // 多区域复制（Excel 语义：多个非连续区域若同行或同列对齐，自动拼接成连续矩形复制）
         if !self.extra_sel.is_empty() {
             if cut {

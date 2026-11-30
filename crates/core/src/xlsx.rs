@@ -4587,6 +4587,14 @@ fn save_plain_at(
         if !model.needs_rebuild(wb) {
             continue;
         }
+        // 源工作表已被删除时，保留目标表静态数值而不阻断整个工作簿保存
+        let source_exists = wb.sheets.iter().any(|s| {
+            model.source_sheet_id == Some(s.identity)
+                || s.name.eq_ignore_ascii_case(&model.source_sheet)
+        });
+        if !source_exists {
+            continue;
+        }
         crate::pivot_xml::attach_model_for_session_wb(
             path,
             wb,

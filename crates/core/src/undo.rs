@@ -1197,10 +1197,36 @@ impl PivotUndoEdit {
             if redo {
                 if ins_idx <= wb.sheets.len() {
                     wb.sheets.insert(ins_idx, new_sh.clone());
+                    for (_, local, _) in &mut wb.names {
+                        if let Some(i) = local.as_mut()
+                            && *i >= ins_idx
+                        {
+                            *i += 1;
+                            wb.names_dirty = true;
+                        }
+                    }
+                    for entry in &mut wb.pivot_calc_fields {
+                        if entry.0 >= ins_idx {
+                            entry.0 += 1;
+                        }
+                    }
                     wb.bump_coord_epoch();
                 }
             } else if ins_idx < wb.sheets.len() && wb.sheets.len() > 1 {
                 wb.sheets.remove(ins_idx);
+                for (_, local, _) in &mut wb.names {
+                    if let Some(i) = local.as_mut()
+                        && *i > ins_idx
+                    {
+                        *i -= 1;
+                        wb.names_dirty = true;
+                    }
+                }
+                for entry in &mut wb.pivot_calc_fields {
+                    if entry.0 > ins_idx {
+                        entry.0 -= 1;
+                    }
+                }
                 wb.bump_coord_epoch();
             }
         } else if let Some(sh) = wb.sheets.get_mut(self.target_sheet) {

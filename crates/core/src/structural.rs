@@ -3148,6 +3148,22 @@ pub fn delete_row_intervals_wb(
             p.rect = new_out;
             p.last_meta.anchor = p.anchor;
             p.last_meta.rect = new_out;
+            p.last_meta.filter_buttons.retain_mut(|b| {
+                if let Some((nr, _)) = del_map.map_range(b.row, b.row) {
+                    b.row = nr;
+                    true
+                } else {
+                    false
+                }
+            });
+            p.last_meta.collapse_buttons.retain_mut(|b| {
+                if let Some((nr, _)) = del_map.map_range(b.row, b.row) {
+                    b.row = nr;
+                    true
+                } else {
+                    false
+                }
+            });
             if p.imported_part.is_none() {
                 p.modified = true;
             }

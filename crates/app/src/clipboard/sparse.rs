@@ -228,6 +228,10 @@ impl SheetApp {
             return;
         };
         let target_rect = (r, c, dest_rows.at(h - 1), c + w - 1);
+        if self.rect_overlaps_any_pivot(si, target_rect) {
+            self.status = "不能粘贴覆盖数据透视表区域".into();
+            return;
+        }
         let movement = self.clip.as_ref().filter(|clip| clip.cut)
             .map(|clip| super::cut::CutRange::new(clip, &self.wb, si, (r,c),
                 dest_rows.filtered.then(|| (0..h).map(|i|dest_rows.at(i)).collect())));
@@ -669,6 +673,10 @@ impl SheetApp {
             return true;
         };
         let target_rect = (r0, c0, dest_rows.at(block.rows-1), c0 + block.cols - 1);
+        if self.rect_overlaps_any_pivot(si, target_rect) {
+            self.status = "不能粘贴覆盖数据透视表区域".into();
+            return true;
+        }
         let max_keys = sheetcore::undo::MAX_DENSE_RECT_KEYS;
         let use_cow = self.net.is_none() && !self.room_lost
             && (block.cells.len() > sheetcore::undo::COW_BATCH_THRESHOLD

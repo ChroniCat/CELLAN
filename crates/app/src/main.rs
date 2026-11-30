@@ -14239,12 +14239,32 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         self.ensure_visible();
     }
 
-    /// Ctrl+A：第一次选当前数据区域，第二次在已选整块时选全表（Excel 的两段行为）。
+    /// Ctrl+A：第一次选当前数据区域（落在透视表内时精准选中该透视表完整区域），第二次在已选整块时选全表（Excel 的两段行为）。
     fn select_region_or_all(&mut self) {
         self.commit_edit(None);
-        let (r1, c1, r2, c2) =
-            Self::current_region_fast(self.wb.sheet(self.sheet_idx), self.sel.0, self.sel.1);
-        let already = self.sel == (r1, c1) && self.sel_end == (r2, c2);
+        let pivot_rect = self
+            .pivot_at_sel()
+            .map(|pi| self.wb.pivots[pi].rect)
+            .or_else(|| {
+                let sid = self.wb.sheet(self.sheet_idx).identity;
+                let (r, c) = self.sel;
+                self.wb
+                    .external_pivots
+                    .iter()
+                    .find(|ep| {
+                        ep.sheet_id == sid
+                            && r >= ep.rect.0
+                            && r <= ep.rect.2
+                            && c >= ep.rect.1
+                            && c <= ep.rect.3
+                    })
+                    .map(|ep| ep.rect)
+            });
+        let (r1, c1, r2, c2) = pivot_rect.unwrap_or_else(|| {
+            Self::current_region_fast(self.wb.sheet(self.sheet_idx), self.sel.0, self.sel.1)
+        });
+        let cur = self.sel_rect();
+        let already = cur == (r1, c1, r2, c2);
         self.extra_sel.clear();
         self.nav_rect = None;
         if already {
@@ -14256,7 +14276,11 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             self.sel = (r1, c1);
             self.sel_end = (r2, c2);
             self.ensure_visible();
-            self.status = format!("已选择当前区域 {}:{}", cell_name(r1, c1), cell_name(r2, c2));
+            self.status = if pivot_rect.is_some() {
+                format!("已选择整个透视表 {}:{}", cell_name(r1, c1), cell_name(r2, c2))
+            } else {
+                format!("已选择当前区域 {}:{}", cell_name(r1, c1), cell_name(r2, c2))
+            };
         }
     }
 
@@ -14533,7 +14557,13 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         // 模态对话框自己消费 Enter/Esc；不能把同一次按键再漏给网格。
         // `dialog_modal` 只覆盖查找/数据验证/函数向导，格式对话框用独立
         // `fmt_dlg` 开关，必须在 handle_keys 这里一并挡住。
-        if self.dialog_modal || self.fmt_dlg || self.profile_open || self.about_open || self.help_open {
+        if self.dialog_modal
+            || self.fmt_dlg
+            || self.profile_open
+            || self.about_open
+            || self.help_open
+            || self.pivot_ui.grid_filter.is_some()
+        {
             return;
         }
 
@@ -15563,6 +15593,63 @@ fn clear_values(&mut self) {
         let rects = self.visible_rects_for_filter(&self.sel_rects());
         if rects.is_empty() {
             self.status = "选区内没有可见单元格（筛选隐藏行已保留）".into();
+            return;
+        }
+        // 数据透视表保护：全选单张原生透视表按 Delete/清除内容或全部时整体删除（可撤销）；
+        // 禁止局部清除透视表单元格破坏报表结构。
+        let si_cur = self.sheet_idx;
+        if rects.iter().any(|&r| self.rect_overlaps_any_pivot(si_cur, r)) {
+            if part != ClearPart::Formats && rects.len() == 1 {
+                let (sr1, sc1, sr2, sc2) = rects[0];
+                let hit_native: Vec<(u64, (u32, u32, u32, u32))> = self
+                    .wb
+                    .pivots
+                    .iter()
+                    .filter(|p| {
+                        p.target_sheet == si_cur
+                            && sr1 <= p.rect.2
+                            && sr2 >= p.rect.0
+                            && sc1 <= p.rect.3
+                            && sc2 >= p.rect.1
+                    })
+                    .map(|p| (p.id, p.rect))
+                    .collect();
+                let sid = self.wb.sheet(si_cur).identity;
+                let hits_ext = self.wb.external_pivots.iter().any(|ep| {
+                    ep.sheet_id == sid
+                        && sr1 <= ep.rect.2
+                        && sr2 >= ep.rect.0
+                        && sc1 <= ep.rect.3
+                        && sc2 >= ep.rect.1
+                });
+                if !hits_ext
+                    && hit_native.len() == 1
+                    && sr1 <= hit_native[0].1.0
+                    && sc1 <= hit_native[0].1.1
+                    && sr2 >= hit_native[0].1.2
+                    && sc2 >= hit_native[0].1.3
+                {
+                    let (pid, pr) = hit_native[0];
+                    let exact = (sr1, sc1, sr2, sc2) == pr;
+                    let extra_nonempty = !exact
+                        && self
+                            .wb
+                            .sheet(si_cur)
+                            .iter_rect_views((sr1, sc1, sr2, sc2))
+                            .any(|(pos, cell)| {
+                                !(pos.row >= pr.0
+                                    && pos.row <= pr.2
+                                    && pos.col >= pr.1
+                                    && pos.col <= pr.3)
+                                    && !matches!(cell.value().as_ref(), sheetcore::model::Value::Empty)
+                            });
+                    if !extra_nonempty {
+                        self.delete_pivot_by_id(pid);
+                        return;
+                    }
+                }
+            }
+            self.status = "不能直接清除数据透视表的局部内容（请全选透视表按 Delete 或右键「删除透视表」）".into();
             return;
         }
         let total_area: u64 = rects
@@ -18157,6 +18244,10 @@ fn clear_selection(&mut self) {
         let (r1, c1, r2, c2) = self.sel_rect();
         if r1 == r2 && c1 == c2 {
             self.status = "请选择两个以上单元格再合并".into();
+            return;
+        }
+        if self.rect_overlaps_any_pivot(self.sheet_idx, (r1, c1, r2, c2)) {
+            self.status = "不能在数据透视表区域合并单元格".into();
             return;
         }
         let area = (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64;
@@ -26633,6 +26724,10 @@ impl SheetApp {
     }
 
     fn sort_region(&mut self, region: (u32, u32, u32, u32), col: u32, asc: bool) {
+        if self.rect_overlaps_any_pivot(self.sheet_idx, region) {
+            self.status = "数据透视表请使用表内 ▾ 筛选箭头或右键「透视排序」进行排序".into();
+            return;
+        }
         self.run_reorder(region, data_reorder::Operation::Rows { col, asc });
     }
 
@@ -26797,7 +26892,15 @@ impl SheetApp {
             return;
         }
         let (r, c) = self.sel;
+        if self.cell_in_any_pivot(self.sheet_idx, r, c) {
+            self.status = "数据透视表自带表内 ▾ 筛选箭头，无需再启用普通自动筛选".into();
+            return;
+        }
         let (r1, c1, r2, c2) = Self::current_region_fast(self.wb.sheet(self.sheet_idx), r, c);
+        if self.rect_overlaps_any_pivot(self.sheet_idx, (r1, c1, r2, c2)) {
+            self.status = "数据透视表自带表内 ▾ 筛选箭头，无需再启用普通自动筛选".into();
+            return;
+        }
         if r2 <= r1 {
             self.status = "区域太小，无法筛选".into();
             return;
@@ -28711,7 +28814,33 @@ impl SheetApp {
         let unmerge_ok = self.selection_has_merge() && !blocked;
         let del_note_ok = self.selection_has_comment() && !blocked;
 
+        let is_native_pivot = self.pivot_at_sel().is_some();
+        let is_ext_pivot = !is_native_pivot && self.external_pivot_at(self.sel).is_some();
+        let in_pivot = is_native_pivot || is_ext_pivot;
         let apply_act = |act: CtxAct| -> bool {
+            if in_pivot
+                && matches!(
+                    act,
+                    CtxAct::Cut
+                        | CtxAct::Paste
+                        | CtxAct::PasteValues
+                        | CtxAct::PasteFormulas
+                        | CtxAct::PasteFormats
+                        | CtxAct::PasteTranspose
+                        | CtxAct::PasteAsPicture
+                        | CtxAct::PasteSpecial
+                        | CtxAct::ClearContents
+                        | CtxAct::MergeCells
+                        | CtxAct::UnmergeCells
+                        | CtxAct::SortAsc
+                        | CtxAct::SortDesc
+                        | CtxAct::SortCustom
+                        | CtxAct::ToggleFilter
+                        | CtxAct::FilterByCellValue
+                )
+            {
+                return false;
+            }
             match act {
                 CtxAct::Copy => true,
                 CtxAct::Paste
@@ -28730,7 +28859,7 @@ impl SheetApp {
         };
 
         let mut rows = ctx_menu_rows(has_filter);
-        if self.pivot_at_sel().is_some() || self.external_pivot_at(self.sel).is_some() {
+        if is_native_pivot {
             let mut pivot_rows = vec![
                 CtxRow::item("刷新透视表", Some(Icon::PivotRefresh), "", CtxAct::PivotRefresh),
                 CtxRow::item("更改数据源…", Some(Icon::Table), "", CtxAct::PivotChangeSource),
@@ -28796,13 +28925,28 @@ impl SheetApp {
             ];
             pivot_rows.extend(rows);
             rows = pivot_rows;
+        } else if is_ext_pivot {
+            let mut pivot_rows = vec![
+                CtxRow::item("刷新透视表", Some(Icon::PivotRefresh), "", CtxAct::PivotRefresh),
+                CtxRow::item("查看明细（下钻）", Some(Icon::Find), "双击", CtxAct::PivotDrillDown),
+                CtxRow::item(
+                    if self.pivot_ui.sidebar_open { "隐藏字段列表" } else { "显示字段列表" },
+                    Some(Icon::ViewPane),
+                    "",
+                    CtxAct::PivotToggleFieldList,
+                ),
+                CtxRow::item("删除透视表", Some(Icon::Eraser), "", CtxAct::PivotDelete),
+                CtxRow::sep(),
+            ];
+            pivot_rows.extend(rows);
+            rows = pivot_rows;
         }
         for row in &mut rows {
             if row.is_sep() {
                 continue;
             }
             if row.strip {
-                row.enabled = paste_ok;
+                row.enabled = paste_ok && !in_pivot;
                 continue;
             }
             if !row.children.is_empty() {
@@ -31047,6 +31191,7 @@ fn elide(s: &str, max_chars: usize) -> String {
     /// 把当前文档从 self 上"取下来"
     fn park_current(&mut self) -> Box<ParkedDoc> {
         self.finish_pivot_refreshes_before_park();
+        self.pivot_ui.clear_transient_on_doc_switch();
         self.cancel_layout_drags();
         self.clear_cancelled_offline_drafts();
         self.drop_merge_confirmation();
@@ -31122,6 +31267,7 @@ fn elide(s: &str, max_chars: usize) -> String {
 
     /// 把一份挂起的文档装到 self 上
     fn activate_parked(&mut self, doc: Box<ParkedDoc>) {
+        self.pivot_ui.clear_transient_on_doc_switch();
         self.clear_cancelled_offline_drafts();
         self.drop_merge_confirmation();
         self.selected_sheets.clear();
@@ -32383,7 +32529,12 @@ impl eframe::App for SheetApp {
             || self.options_dlg_open
             || self.csv_export_dlg.is_some()
             || self.pic_crop_dlg.is_some()
-            || (self.fn_wizard.is_some() && self.wiz_pick.is_none());
+            || (self.fn_wizard.is_some() && self.wiz_pick.is_none())
+            || self.pivot_ui.field_settings.is_some()
+            || self.pivot_ui.options_pivot_id.is_some()
+            || self.pivot_ui.slicer_picker_pivot_id.is_some()
+            || self.pivot_ui.create_wizard.as_ref().is_some_and(|w| w.pick_target.is_none())
+            || self.pivot_ui.change_source.as_ref().is_some_and(|d| !d.picking);
         if debug_flags::has_any_sc() {
         // 无界面验收：SC_DRAG_SEL="x1,y1,x2,y2" 注入真实的按下→拖动→松开，验证「按下即落锚点」
         if let Some(spec) = debug_flags::var("SC_DRAG_SEL") {
@@ -32923,6 +33074,15 @@ impl eframe::App for SheetApp {
         self.tb_dialog(ctx);
         self.poll_pivot_model_bg();
         self.tick_pivot_auto_refresh();
+        // 在右键菜单与功能区渲染前先同步透视表焦点与上下文页签（折叠功能区时也确保及时退回开始页签）
+        self.sync_pivot_sidebar_selection();
+        if self.tasks.open_rx.is_none()
+            && (self.ribbon_tab == 103 || self.ribbon_tab == 104)
+            && self.active_pivot().is_none()
+            && self.external_pivot_at(self.sel).is_none()
+        {
+            self.ribbon_tab = 1;
+        }
         self.draw_pivot_create_wizard(ctx);
         self.draw_pivot_field_settings_popup(ctx);
         self.draw_pivot_change_source_dialog(ctx);

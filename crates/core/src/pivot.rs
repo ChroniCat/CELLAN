@@ -228,15 +228,21 @@ pub fn group_key(v: &Value, g: &GroupBy) -> String {
             }
         }
         GroupBy::Bucket(w) => {
-            let n = match v {
-                Value::Number(n) => *n,
-                Value::Text(t) => t.trim().parse::<f64>().unwrap_or(0.0),
-                _ => 0.0,
-            };
-            if *w <= 0.0 {
+            if !w.is_finite() || *w <= 0.0 {
                 return v.display();
             }
+            let n = match v {
+                Value::Number(n) if n.is_finite() => *n,
+                Value::Text(t) => match t.trim().parse::<f64>() {
+                    Ok(n) if n.is_finite() => n,
+                    _ => return v.display(),
+                },
+                _ => return v.display(),
+            };
             let b = (n / w).floor() * w;
+            if !b.is_finite() {
+                return v.display();
+            }
             let show = |v: f64| {
                 if v.fract().abs() < 1e-9 {
                     format!("{}", v as i64)

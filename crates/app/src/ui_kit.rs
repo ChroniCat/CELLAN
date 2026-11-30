@@ -3582,6 +3582,19 @@ pub fn filter_list_box<T, S: std::hash::Hash>(
                             .size(11.0)
                             .color(pal.text_weak),
                     );
+                    if !search.trim().is_empty() && !matched.is_empty() {
+                        if ui
+                            .small_button("仅选结果")
+                            .on_hover_text("仅勾选当前搜索匹配到的项目，取消勾选其余项目")
+                            .clicked()
+                        {
+                            selected.clear();
+                            for &idx in &matched {
+                                selected.insert(key_of(&items[idx]).to_owned());
+                            }
+                            changed = true;
+                        }
+                    }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         let all_lbl = if search.trim().is_empty() {
                             "(全选)"

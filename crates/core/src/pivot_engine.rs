@@ -375,6 +375,8 @@ pub enum PivotRowKind {
     PageFilter,
     Blank,
     Header,
+    /// 压缩/大纲形式下不带数值的父级分组标题行（避免被当作明细行填 0、参与差值/占比计算或触发下钻）
+    GroupHeader(usize),
     Detail,
     Subtotal(usize),
     CalcItem,
@@ -781,6 +783,24 @@ impl PivotTableModel {
                     borders,
                 })
             }
+            PivotRowKind::GroupHeader(_) => {
+                let bold = rel_c < meta.row_label_cols;
+                let borders = if let Some(bc) = vis.grid_border {
+                    let b = Some(Border { style: 1, color: bc });
+                    [b, b, b, b]
+                } else {
+                    [None; 4]
+                };
+                if !bold && borders.iter().all(Option::is_none) {
+                    return None;
+                }
+                Some(PivotCellVisual {
+                    fill: None,
+                    fg: None,
+                    bold,
+                    borders,
+                })
+            }
             PivotRowKind::PageFilter | PivotRowKind::Blank => None,
         }
     }
@@ -1046,7 +1066,10 @@ impl RichAcc {
     }
 
     #[inline]
-    fn push_num(&mut self, n: f64) {
+    fn push_num_with_key(&mut self, n: f64, exact_distinct_key: Option<&str>) {
+        if !n.is_finite() {
+            return;
+        }
         self.count_nonempty += 1;
         self.numeric += 1;
         self.sum += n;
@@ -1063,7 +1086,11 @@ impl RichAcc {
             self.has_product = true;
         }
         if let Some(d) = self.distinct.as_mut() {
-            d.insert(crate::model::format_number(n));
+            if let Some(key) = exact_distinct_key {
+                d.insert(key.to_string());
+            } else {
+                d.insert(crate::model::format_number(n));
+            }
         }
         if let Some(s) = self.samples.as_mut() {
             s.push(n);
@@ -1074,14 +1101,18 @@ impl RichAcc {
         let Some(v) = v else { return };
         match v {
             Value::Empty => {}
-            Value::Number(n) => self.push_num(*n),
+            Value::Number(n) => self.push_num_with_key(*n, None),
             other => {
                 other.with_display_str(|t| {
                     if t.is_empty() {
                         return;
                     }
-                    if let Ok(n) = t.trim().parse::<f64>() {
-                        self.push_num(n);
+                    if let Ok(n) = t.trim().parse::<f64>()
+                        && n.is_finite()
+                    {
+                        // 文本型数字（如前导零编码 "001"、18 位身份证/银行卡/订单号）保留原始精确文本键用于非重复计数，
+                        // 避免经 f64 转换丢失精度或发生碰撞
+                        self.push_num_with_key(n, Some(t));
                     } else {
                         self.count_nonempty += 1;
                         if let Some(d) = self.distinct.as_mut() {
@@ -1849,6 +1880,16 @@ pub fn detect_expanded_source(
     sheet: &Sheet,
     source: (u32, u32, u32, u32),
 ) -> Option<(u32, u32, u32, u32)> {
+    detect_expanded_source_excluding(sheet, source, &[])
+}
+
+/// 探测源区域下方新追加的连续非空数据行，自动避开位于同表的既有透视表矩形，
+/// 防止下方同表透视表紧邻源区域时被误吞进数据源导致刷新冲突或重复汇总。
+pub fn detect_expanded_source_excluding(
+    sheet: &Sheet,
+    source: (u32, u32, u32, u32),
+    excluded_rects: &[(u32, u32, u32, u32)],
+) -> Option<(u32, u32, u32, u32)> {
     let (r1, c1, r2, c2) = source;
     let mut nr2 = r2;
     let max_row = sheet
@@ -1860,6 +1901,12 @@ pub fn detect_expanded_source(
         .min(r2.saturating_add(50_000));
     while nr2 < max_row {
         let next = nr2 + 1;
+        if excluded_rects
+            .iter()
+            .any(|&(pr1, pc1, pr2, pc2)| next >= pr1 && next <= pr2 && c1 <= pc2 && c2 >= pc1)
+        {
+            break;
+        }
         let mut any = false;
         for c in c1..=c2 {
             if !matches!(sheet.value_ref(next, c).as_ref(), Value::Empty) {
@@ -2369,9 +2416,11 @@ fn compute_table_inner(
                 for ci in 0..n_src_cols {
                     let v = source_sheet.value_ref(r, c1 + ci as u32);
                     match v.as_ref() {
-                        Value::Number(n) => bucket.1[ci] += *n,
+                        Value::Number(n) if n.is_finite() => bucket.1[ci] += *n,
                         Value::Text(t) => {
-                            if let Ok(n) = t.trim().parse::<f64>() {
+                            if let Ok(n) = t.trim().parse::<f64>()
+                                && n.is_finite()
+                            {
                                 bucket.1[ci] += n;
                             }
                         }
@@ -2960,6 +3009,12 @@ fn compute_table_inner(
         Vec::new()
     };
 
+    let col_allowed = |cp: &Vec<String>| -> bool {
+        allowed_top_cols
+            .as_ref()
+            .is_none_or(|set| cp.first().is_some_and(|t| set.contains(t)))
+    };
+
     let eval_parent_col_totals_for_cm =
         |cols_map: &BTreeMap<Vec<String>, CellBucket>| -> HashMap<(Vec<String>, usize), f64> {
             let mut out = HashMap::new();
@@ -2968,10 +3023,15 @@ fn compute_table_inner(
             }
             for pref in &col_parent_prefixes {
                 let mut merged = make_bucket();
+                let mut matched = false;
                 for (cp, b) in cols_map {
-                    if cp.starts_with(pref) {
+                    if cp.starts_with(pref) && col_allowed(cp) {
                         merge_bucket(&mut merged, b);
+                        matched = true;
                     }
+                }
+                if !matched {
+                    continue;
                 }
                 for vi in 0..total_val_count {
                     if let Value::Number(n) = finish_slot(&merged, vi)
@@ -2986,8 +3046,15 @@ fn compute_table_inner(
 
     let eval_row_totals_for_cm = |cols_map: &BTreeMap<Vec<String>, CellBucket>| -> Vec<Option<f64>> {
         let mut row_all = make_bucket();
-        for b in cols_map.values() {
-            merge_bucket(&mut row_all, b);
+        let mut matched = false;
+        for (cp, b) in cols_map {
+            if col_allowed(cp) {
+                merge_bucket(&mut row_all, b);
+                matched = true;
+            }
+        }
+        if !matched {
+            return vec![None; total_val_count];
         }
         (0..total_val_count)
             .map(|vi| match finish_slot(&row_all, vi) {
@@ -3002,36 +3069,47 @@ fn compute_table_inner(
         for (si, slot) in col_slots.iter().enumerate() {
             let base = si * total_val_count.max(1);
             let mut merged = make_bucket();
+            let mut matched = false;
             match slot {
                 ActiveColSlot::Leaf(cp) => {
                     if let Some(b) = cols_map.get(cp) {
                         merged = b.clone();
+                        matched = true;
                     }
                 }
                 ActiveColSlot::Collapsed { prefix, .. }
                 | ActiveColSlot::Subtotal { prefix, .. } => {
                     for (cp, b) in cols_map {
-                        if cp.starts_with(prefix) {
+                        if cp.starts_with(prefix) && col_allowed(cp) {
                             merge_bucket(&mut merged, b);
+                            matched = true;
                         }
                     }
                 }
             }
-            for vi in 0..total_val_count {
-                if base + vi < vals.len() {
-                    vals[base + vi] = finish_slot(&merged, vi);
+            if matched {
+                for vi in 0..total_val_count {
+                    if base + vi < vals.len() {
+                        vals[base + vi] = finish_slot(&merged, vi);
+                    }
                 }
             }
         }
         if show_col_grand {
             let mut row_all = make_bucket();
-            for b in cols_map.values() {
-                merge_bucket(&mut row_all, b);
+            let mut matched = false;
+            for (cp, b) in cols_map {
+                if col_allowed(cp) {
+                    merge_bucket(&mut row_all, b);
+                    matched = true;
+                }
             }
-            let base = grand_base - row_label_cols;
-            for vi in 0..total_val_count {
-                if base + vi < vals.len() {
-                    vals[base + vi] = finish_slot(&row_all, vi);
+            if matched {
+                let base = grand_base - row_label_cols;
+                for vi in 0..total_val_count {
+                    if base + vi < vals.len() {
+                        vals[base + vi] = finish_slot(&row_all, vi);
+                    }
                 }
             }
         }
@@ -3188,7 +3266,7 @@ fn compute_table_inner(
                 row_kinds_data.push(if show_top_sub && opts.subtotal_pos == SubtotalPos::Top {
                     PivotRowKind::Subtotal(0)
                 } else {
-                    PivotRowKind::Detail
+                    PivotRowKind::GroupHeader(0)
                 });
                 row_indents_data.push(0);
                 row_paths_data.push(Some(top_pref.clone()));
@@ -3197,6 +3275,25 @@ fn compute_table_inner(
             }
 
             for (gi, rp) in group_paths.iter().enumerate() {
+                if opts.report_layout == ReportLayout::Compact && rp.len() >= 3 {
+                    // 压缩形式 3 级及以上行字段：补齐所有中间层分组标题行，防止中间层标签丢失
+                    for d in 1..(rp.len() - 1) {
+                        if prev_labels[d] != rp[d] {
+                            prev_labels[d] = rp[d].clone();
+                            for deeper in &mut prev_labels[(d + 1)..] {
+                                deeper.clear();
+                            }
+                            let mut hline = vec![Value::Empty; total_cols];
+                            hline[0] = Value::Text(fmt_row_key(d, &rp[d]).into());
+                            rows.push(hline);
+                            row_kinds_data.push(PivotRowKind::GroupHeader(d));
+                            row_indents_data.push((d * 2).min(12) as u8);
+                            row_paths_data.push(Some(rp[..=d].to_vec()));
+                            true_row_totals.push(vec![None; total_val_count]);
+                            true_parent_col_totals.push(HashMap::new());
+                        }
+                    }
+                }
                 let grid_r = data_start_row + rows.len() as u32;
                 if gi == 0 && !emit_header_group_row {
                     meta.collapse_buttons.push(PivotCollapseButton {
@@ -3215,25 +3312,47 @@ fn compute_table_inner(
                             .map(|s| fmt_row_key(rp.len() - 1, s))
                             .unwrap_or_default();
                         line[0] = Value::Text(tail.into());
+                        if let Some(last) = rp.last() {
+                            prev_labels[rp.len() - 1] = last.clone();
+                        }
                         ((rp.len().saturating_sub(1)) * 2).min(12) as u8
                     }
                     ReportLayout::Outline => {
+                        if opts.repeat_labels {
+                            line[0] = Value::Text(top_disp.clone().into());
+                        }
+                        let mut ancestor_changed = false;
                         for d in 1..rp.len() {
-                            let show = opts.repeat_labels || prev_labels[d] != rp[d];
+                            let changed = prev_labels[d] != rp[d];
+                            let show = opts.repeat_labels
+                                || ancestor_changed
+                                || d + 1 == rp.len()
+                                || changed;
                             if show {
                                 line[d] = Value::Text(fmt_row_key(d, &rp[d]).into());
                             }
-                            prev_labels[d] = rp[d].clone();
+                            if changed {
+                                ancestor_changed = true;
+                                prev_labels[d] = rp[d].clone();
+                            }
                         }
                         0
                     }
                     ReportLayout::Tabular => {
+                        let mut ancestor_changed = false;
                         for d in 0..rp.len() {
-                            let show = opts.repeat_labels || d + 1 == rp.len() || prev_labels[d] != rp[d];
+                            let changed = prev_labels[d] != rp[d];
+                            let show = opts.repeat_labels
+                                || ancestor_changed
+                                || d + 1 == rp.len()
+                                || changed;
                             if show {
                                 line[d] = Value::Text(fmt_row_key(d, &rp[d]).into());
                             }
-                            prev_labels[d] = rp[d].clone();
+                            if changed {
+                                ancestor_changed = true;
+                                prev_labels[d] = rp[d].clone();
+                            }
                         }
                         0
                     }
@@ -3279,7 +3398,7 @@ fn compute_table_inner(
             true_col_totals.insert(row_label_cols + vi, *n);
         }
     }
-    if opts.row_grand_totals && !rows.is_empty() && total_val_count > 0 {
+    if opts.row_grand_totals && !spec.rows.is_empty() && !rows.is_empty() && total_val_count > 0 {
         let mut gline = vec![Value::Empty; total_cols];
         gline[0] = Value::Text("总计".into());
         for (vi, v) in all_col_vals.into_iter().enumerate() {
@@ -3977,7 +4096,8 @@ pub fn write_table_styled(
         .collect();
 
     // 记录每列最大文本视觉宽度用于自动列宽
-    let mut col_max_px: Vec<f32> = vec![76.0; total_cols];
+    let page_cols = if computed.grid.page_filters.is_empty() { 0 } else { 2 };
+    let mut col_max_px: Vec<f32> = vec![76.0; total_cols.max(page_cols)];
     let measure_px = |s: &str, extra: f32| -> f32 {
         let mut w = 0.0f32;
         for ch in s.chars() {
@@ -4009,7 +4129,7 @@ pub fn write_table_styled(
             },
         );
         sheet.set_style(r, c0 + 1, filter_val_st);
-        if total_cols > 1 {
+        if col_max_px.len() > 1 {
             col_max_px[1] = col_max_px[1].max(measure_px(val, 22.0));
         }
         r += 1;
@@ -4094,6 +4214,12 @@ pub fn write_table_styled(
                 cs.border[BorderSide::Top.idx()] = thin_b;
                 cs.border[BorderSide::Bottom.idx()] = dbl_b;
             }
+            // 4 = GroupHeader（压缩/大纲父级分组标题行，仅加粗标签不铺底色）
+            4 => {
+                if !is_num_col {
+                    cs.bold = true;
+                }
+            }
             // 3 = GrandTotal col on detail row
             _ => {
                 cs.bold = true;
@@ -4150,6 +4276,7 @@ pub fn write_table_styled(
             let kind_code = match rk {
                 PivotRowKind::GrandTotal => 2,
                 PivotRowKind::Subtotal(_) | PivotRowKind::CalcItem => 1,
+                PivotRowKind::GroupHeader(_) => 4,
                 _ if is_grand_col || is_sub_col => 3,
                 _ => 0,
             };
@@ -4193,7 +4320,8 @@ pub fn write_table_styled(
     if opts.autofit_cols {
         for (ci, &px) in col_max_px.iter().enumerate() {
             let cur = sheet.cols.size(c0 + ci as u32);
-            if px > cur || (cur - px).abs() > 2.0 {
+            // 仅扩大不缩窄，防止同表透视表压扁上方或用户手工调宽的源数据列
+            if px > cur {
                 sheet.cols.set(c0 + ci as u32, px);
             }
         }
@@ -4202,11 +4330,20 @@ pub fn write_table_styled(
     sheet.styles_dirty = true;
     sheet.bump_display_style_revision();
 
+    let max_page_rel_col = computed
+        .meta
+        .page_filter_offsets
+        .iter()
+        .map(|&(_, _, c2)| c2)
+        .max()
+        .unwrap_or(0);
     (
         r0,
         c0,
         r.saturating_sub(1).max(r0),
-        c0 + (total_cols as u32).saturating_sub(1),
+        c0 + (total_cols.max(1) as u32)
+            .saturating_sub(1)
+            .max(max_page_rel_col),
     )
 }
 
@@ -4214,23 +4351,21 @@ pub fn write_table_styled(
 // 6. 双击下钻明细（提取构成任意汇总格的全部源数据明细行）
 // =========================================================================
 
-pub fn drill_down_rows(
+/// 返回构成下钻汇总格的全部源数据行号（0-based，不含表头行）。
+pub fn drill_down_row_indices(
     source_sheet: &Sheet,
     model: &PivotTableModel,
     drill: &DrillFilter,
-) -> Vec<Vec<Value>> {
+) -> Vec<u32> {
     let spec = &model.spec;
     let opts = &model.options;
     let (r1, c1, r2, c2) = spec.source;
-    let width = (c2.saturating_sub(c1) + 1) as usize;
-
-    let mut out = Vec::new();
-    // 表头行
-    let mut header_row = Vec::with_capacity(width);
-    for c in c1..=c2 {
-        header_row.push(Value::Text(header_name(source_sheet, r1, c).into()));
+    let first_row = r1.saturating_add(1);
+    let max_used = source_sheet.used_bounds().map(|b| b.2).unwrap_or(r1);
+    let eff_r2 = r2.min(max_used);
+    if first_row > eff_r2 {
+        return Vec::new();
     }
-    out.push(header_row);
 
     let compiled_page_filters: Vec<(u32, FxHashSet<&str>)> = spec
         .filters
@@ -4261,11 +4396,8 @@ pub fn drill_down_rows(
         })
         .collect();
 
-    let first_row = r1.saturating_add(1);
-    if first_row > r2 {
-        return out;
-    }
-    for r in first_row..=r2 {
+    let mut matched = Vec::new();
+    for r in first_row..=eff_r2 {
         let mut any = false;
         for c in c1..=c2 {
             if !matches!(source_sheet.value_ref(r, c).as_ref(), Value::Empty) {
@@ -4318,9 +4450,27 @@ pub fn drill_down_rows(
                 break;
             }
         }
-        if !ok {
-            continue;
+        if ok {
+            matched.push(r);
         }
+    }
+    matched
+}
+
+pub fn drill_down_rows(
+    source_sheet: &Sheet,
+    model: &PivotTableModel,
+    drill: &DrillFilter,
+) -> Vec<Vec<Value>> {
+    let (r1, c1, _, c2) = model.spec.source;
+    let width = (c2.saturating_sub(c1) + 1) as usize;
+    let mut out = Vec::new();
+    let mut header_row = Vec::with_capacity(width);
+    for c in c1..=c2 {
+        header_row.push(Value::Text(header_name(source_sheet, r1, c).into()));
+    }
+    out.push(header_row);
+    for r in drill_down_row_indices(source_sheet, model, drill) {
         let mut row_vals = Vec::with_capacity(width);
         for c in c1..=c2 {
             row_vals.push(source_sheet.value_ref(r, c).into_owned());
@@ -4552,5 +4702,187 @@ mod tests {
         assert_eq!(computed.grid.page_filters[0].1, "2023/6/2");
         assert_eq!(computed.grid.rows[0][0], Value::Text("2023/6/2".into()));
         assert_eq!(computed.grid.rows[0][1], Value::Number(1.0));
+    }
+
+    #[test]
+    fn audit_core_engine_accuracy_layout_and_expand_fixes() {
+        // 1. detect_expanded_source_excluding 不吞并紧邻源表下方的同表透视表
+        {
+            let mut sh = sample_sales_sheet();
+            // 第 7 行（row 7）追加 1 条真数据，第 8..12 行放同表透视表
+            sh.set(7, 1, Cell { value: Value::Text("华西".into()), formula: None });
+            sh.set(7, 4, Cell { value: Value::Number(88.0), formula: None });
+            sh.set(8, 1, Cell { value: Value::Text("透视汇总".into()), formula: None });
+            sh.set(9, 1, Cell { value: Value::Text("总计".into()), formula: None });
+            let expanded = detect_expanded_source_excluding(&sh, (0, 0, 6, 5), &[(8, 0, 12, 5)]);
+            assert_eq!(expanded, Some((0, 0, 7, 5)), "应仅扩展到新增行 row 7，不得吞并 row 8 起的透视表");
+            let blocked = detect_expanded_source_excluding(&sh, (0, 0, 6, 5), &[(7, 0, 12, 5)]);
+            assert_eq!(blocked, None, "紧贴透视表时不应继续向下扩展");
+        }
+
+        // 2. 空交叉格不得对 Avg / StdDev / CalcField 输出 #DIV/0! 或常数
+        {
+            let mut sh = Sheet::new("交叉");
+            for (c, h) in ["区域", "季度", "金额"].iter().enumerate() {
+                sh.set(0, c as u32, Cell { value: Value::Text((*h).into()), formula: None });
+            }
+            let data = [("华东", "Q1", 100.0), ("华东", "Q2", 200.0), ("华北", "Q2", 300.0)];
+            for (i, &(r, q, amt)) in data.iter().enumerate() {
+                let row = i as u32 + 1;
+                sh.set(row, 0, Cell { value: Value::Text(r.into()), formula: None });
+                sh.set(row, 1, Cell { value: Value::Text(q.into()), formula: None });
+                sh.set(row, 2, Cell { value: Value::Number(amt), formula: None });
+            }
+            let spec = PivotSpec2 {
+                source: (0, 0, 3, 2),
+                rows: vec![AxisField::plain(0)],
+                cols: vec![AxisField::plain(1)],
+                values: vec![
+                    ValueField { col: 2, agg: Agg::Avg, label: None, show_as: ShowAs::Normal, base: None },
+                    ValueField { col: 2, agg: Agg::StdDev, label: None, show_as: ShowAs::Normal, base: None },
+                ],
+                filters: vec![],
+                layout: PivotLayout::default(),
+            };
+            let mut model = PivotTableModel::new("交叉均值".into(), "交叉".into(), None, 0, (6, 0), spec);
+            model.options.calc_fields.push(("加百".into(), "金额+100".into()));
+            let res = compute_table(&sh, &model);
+            let huabei = res.grid.rows.iter().find(|r| r[0] == Value::Text("华北".into())).unwrap();
+            // 华北在 Q1 无记录 -> 列槽 0 (Avg/StdDev/加百 = col 1,2,3) 全部应为空，绝不能是 #DIV/0! 或 100
+            assert_eq!(huabei[1], Value::Empty, "无匹配交叉格 Avg 应为空");
+            assert_eq!(huabei[2], Value::Empty, "无匹配交叉格 StdDev 应为空");
+            assert_eq!(huabei[3], Value::Empty, "无匹配交叉格计算字段应为空");
+        }
+
+        // 3. RichAcc 抵御 NaN/inf 文本并保持 18 位身份证/前导零编码非重复计数不碰撞
+        {
+            let mut sh = Sheet::new("精度");
+            sh.set(0, 0, Cell { value: Value::Text("组".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("编号".into()), formula: None });
+            sh.set(0, 2, Cell { value: Value::Text("值".into()), formula: None });
+            let samples = [
+                ("A", "001", "10"),
+                ("A", "1", "20"),
+                ("A", "110101199001011234", "NaN"),
+                ("A", "110101199001011235", "inf"),
+                ("A", "110101199001011236", "-infinity"),
+                ("A", "001", "30"),
+            ];
+            for (i, &(g, id, val)) in samples.iter().enumerate() {
+                let r = i as u32 + 1;
+                sh.set(r, 0, Cell { value: Value::Text(g.into()), formula: None });
+                sh.set(r, 1, Cell { value: Value::Text(id.into()), formula: None });
+                sh.set(r, 2, Cell { value: Value::Text(val.into()), formula: None });
+            }
+            let spec = PivotSpec2 {
+                source: (0, 0, 6, 2),
+                rows: vec![AxisField::plain(0)],
+                cols: vec![],
+                values: vec![
+                    ValueField { col: 1, agg: Agg::DistinctCount, label: None, show_as: ShowAs::Normal, base: None },
+                    ValueField { col: 2, agg: Agg::Sum, label: None, show_as: ShowAs::Normal, base: None },
+                ],
+                filters: vec![],
+                layout: PivotLayout::default(),
+            };
+            let model = PivotTableModel::new("精度测试".into(), "精度".into(), None, 0, (10, 0), spec);
+            let res = compute_table(&sh, &model);
+            assert_eq!(res.grid.rows[0][1], Value::Number(5.0), "001/1/3个18位号应精确区分出 5 个唯一项");
+            assert_eq!(res.grid.rows[0][2], Value::Number(60.0), "NaN/inf/-infinity 不得污染求和结果");
+        }
+
+        // 4. 无行字段透视表不输出重复「总计」行；列 Top-N 同步约束行总计列
+        {
+            let sh = sample_sales_sheet();
+            let spec = PivotSpec2 {
+                source: (0, 0, 6, 5),
+                rows: vec![],
+                cols: vec![AxisField::plain(1)],
+                values: vec![ValueField { col: 4, agg: Agg::Sum, label: None, show_as: ShowAs::Normal, base: None }],
+                filters: vec![],
+                layout: PivotLayout::default(),
+            };
+            let mut model = PivotTableModel::new("无行".into(), "销售明细".into(), None, 0, (10, 0), spec);
+            model.options.row_grand_totals = true;
+            model.options.col_grand_totals = true;
+            model.options.col_ext[0].top_n = Some(TopNFilter { kind: TopNKind::Top, count: 2, value_idx: 0 });
+            let res = compute_table(&sh, &model);
+            assert_eq!(res.grid.rows.len(), 1, "无行字段时只应有单行「汇总」，不得再重复输出「总计」");
+            assert_eq!(res.grid.rows[0][0], Value::Text("汇总".into()));
+            // 华北 900 + 华东 600 = 1500（华南 50 已被列 Top 2 过滤）
+            assert_eq!(res.grid.rows[0].last(), Some(&Value::Number(1500.0)), "总计列应仅汇总列 Top-N 保留项");
+        }
+
+        // 5. GroupBy::Bucket 空白与非数值文本不再落入 0~W
+        assert_eq!(group_key(&Value::Empty, &GroupBy::Bucket(100.0)), "");
+        assert_eq!(group_key(&Value::Text("未知".into()), &GroupBy::Bucket(100.0)), "未知");
+        assert_eq!(group_key(&Value::Number(150.0), &GroupBy::Bucket(100.0)), "100~200");
+
+        // 6. 3 级行字段 Compact 保留中间层 & GroupHeader 不填 0；Outline 同名叶节点跨父组不隐藏
+        {
+            let mut sh = Sheet::new("三级");
+            for (c, h) in ["区域", "省份", "品类", "金额"].iter().enumerate() {
+                sh.set(0, c as u32, Cell { value: Value::Text((*h).into()), formula: None });
+            }
+            let recs = [
+                ("华东", "浙江", "手机", 100.0),
+                ("华东", "浙江", "电脑", 200.0),
+                ("华东", "江苏", "手机", 300.0),
+            ];
+            for (i, &(r, p, c, a)) in recs.iter().enumerate() {
+                let row = i as u32 + 1;
+                sh.set(row, 0, Cell { value: Value::Text(r.into()), formula: None });
+                sh.set(row, 1, Cell { value: Value::Text(p.into()), formula: None });
+                sh.set(row, 2, Cell { value: Value::Text(c.into()), formula: None });
+                sh.set(row, 3, Cell { value: Value::Number(a), formula: None });
+            }
+            let spec = PivotSpec2 {
+                source: (0, 0, 3, 3),
+                rows: vec![AxisField::plain(0), AxisField::plain(1), AxisField::plain(2)],
+                cols: vec![],
+                values: vec![ValueField { col: 3, agg: Agg::Sum, label: None, show_as: ShowAs::Normal, base: None }],
+                filters: vec![],
+                layout: PivotLayout::default(),
+            };
+            let mut m_compact = PivotTableModel::new("三级压缩".into(), "三级".into(), None, 0, (6, 0), spec.clone());
+            m_compact.options.report_layout = ReportLayout::Compact;
+            m_compact.options.subtotal_pos = SubtotalPos::Bottom;
+            m_compact.options.empty_cell_text = "0".into();
+            let rc = compute_table(&sh, &m_compact);
+            let labels: Vec<String> = rc.grid.rows.iter().map(|r| r[0].display()).collect();
+            assert!(labels.contains(&"浙江".to_string()) && labels.contains(&"江苏".to_string()), "压缩形式 3 级必须保留中间层省份：{labels:?}");
+            // GroupHeader 行不得被 empty_cell_text 填 0
+            assert_eq!(rc.row_kinds_data[0], PivotRowKind::GroupHeader(0));
+            assert_eq!(rc.grid.rows[0][1], Value::Empty, "空分组头行不应被 empty_cell_text 填 0");
+
+            let mut m_outline = PivotTableModel::new("三级大纲".into(), "三级".into(), None, 0, (6, 0), spec);
+            m_outline.options.report_layout = ReportLayout::Outline;
+            m_outline.options.subtotal_pos = SubtotalPos::Off;
+            let ro = compute_table(&sh, &m_outline);
+            // 江苏 -> 手机 这一行的第 2 列（品类）必须显示「手机」，不得因前一行也是手机而隐藏
+            let phone_rows: Vec<&Vec<Value>> = ro.grid.rows.iter().filter(|r| r[2] == Value::Text("手机".into())).collect();
+            assert_eq!(phone_rows.len(), 2, "大纲形式下不同省份的同名叶项「手机」均须显示");
+        }
+
+        // 7. write_table_styled 包含页筛选宽度且不把更宽的既有列压窄
+        {
+            let sh = sample_sales_sheet();
+            let mut out_sh = Sheet::new("输出");
+            out_sh.cols.set(0, 220.0);
+            let mut styles = StyleTable::new();
+            let spec = PivotSpec2 {
+                source: (0, 0, 6, 5),
+                rows: vec![AxisField::plain(1)],
+                cols: vec![],
+                values: vec![],
+                filters: vec![crate::pivot_multi::FilterField { col: 2, keep: vec![] }],
+                layout: PivotLayout::default(),
+            };
+            let model = PivotTableModel::new("单列页筛选".into(), "销售明细".into(), None, 0, (0, 0), spec);
+            let comp = compute_table_with_styles(&sh, &styles, &model);
+            let rect = write_table_styled(&mut out_sh, &mut styles, (0, 0), &comp, &model);
+            assert!(rect.3 >= 1, "单列主体带页筛选时返回矩形应覆盖页筛选值列 c0+1：{rect:?}");
+            assert!((out_sh.cols.size(0) - 220.0).abs() < 1e-3, "自动列宽不应压窄本已更宽的同表列");
+        }
     }
 }

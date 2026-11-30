@@ -314,6 +314,10 @@ impl SheetApp {
             self.status = "选择性粘贴超出工作表行列边界".into();
             return;
         }
+        if self.rect_overlaps_any_pivot(si_cur, (r0, c0, target_last_row, c0 + cols - 1)) {
+            self.status = "不能粘贴覆盖数据透视表区域".into();
+            return;
+        }
         let keys: Vec<(u32, u32)> = if let Some(ref vr) = dst_rows {
             let mut ks = Vec::with_capacity((rows as usize) * (cols as usize));
             for &rr in vr {

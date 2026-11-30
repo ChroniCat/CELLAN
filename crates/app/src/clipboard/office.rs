@@ -104,6 +104,10 @@ impl SheetApp {
             return true;
         };
         let target_rect = (dest_rows.at(0), c0, dest_rows.at(rows - 1), c0 + cols - 1);
+        if self.rect_overlaps_any_pivot(si, target_rect) {
+            self.status = "不能粘贴覆盖数据透视表区域".into();
+            return true;
+        }
         let use_cow = self.net.is_none() && !self.room_lost && area > sheetcore::undo::COW_BATCH_THRESHOLD as u64;
         let keys = if use_cow { Vec::new() } else { dest_rows.keys(c0, target_rect.3) };
         if !dest_rows.preflight(self, si, c0, target_rect.3, &keys, "从 Excel 粘贴") {

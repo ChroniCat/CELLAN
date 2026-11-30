@@ -1418,6 +1418,33 @@ impl CoordTransform {
                 p.rect = new_out;
                 p.last_meta.anchor = p.anchor;
                 p.last_meta.rect = new_out;
+                // 同步平移表内交互覆盖层坐标（筛选下拉、折叠按钮与数据条列号），防止行列增删后按钮漂移
+                p.last_meta.filter_buttons.retain_mut(|b| match axis {
+                    Axis::Row => match self.map_index(b.row) {
+                        Some(nr) => { b.row = nr; true }
+                        None => false,
+                    },
+                    Axis::Col => match self.map_index(b.col) {
+                        Some(nc) => { b.col = nc; true }
+                        None => false,
+                    },
+                });
+                p.last_meta.collapse_buttons.retain_mut(|b| match axis {
+                    Axis::Row => match self.map_index(b.row) {
+                        Some(nr) => { b.row = nr; true }
+                        None => false,
+                    },
+                    Axis::Col => match self.map_index(b.col) {
+                        Some(nc) => { b.col = nc; true }
+                        None => false,
+                    },
+                });
+                if axis == Axis::Col {
+                    p.last_meta.value_col_stats.retain_mut(|s| match self.map_index(s.col) {
+                        Some(nc) => { s.col = nc; true }
+                        None => false,
+                    });
+                }
                 if p.imported_part.is_none() || (is_permute && out_changed) {
                     p.modified = true;
                 }

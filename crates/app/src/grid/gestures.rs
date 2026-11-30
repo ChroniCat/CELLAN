@@ -685,6 +685,7 @@ impl SheetApp {
             if pressed {
                 if let Some(p) = ui.ctx().input(|i| i.pointer.press_origin()) {
                     let over_overlay = self.ctx_rects.iter().any(|r| r.contains(p))
+                        || self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
                         || ui_kit::pointer_over_floating_window(ctx, p)
                         || ui
                             .ctx()
@@ -980,12 +981,16 @@ impl SheetApp {
                     if self.format_painter.is_some() {
                         self.apply_format_painter();
                     }
-                    // 双击单元格：落在数据透视表数值格则下钻明细，否则进入编辑（Excel 的基础操作）
+                    // 双击单元格：落在数据透视表数值格则下钻明细，透视表非数值格不进入编辑，普通格进入编辑
                     let body_double = resp.double_clicked()
                         && pos.x > origin.x + head_w
                         && pos.y > origin.y + hh;
                     if body_double {
-                        if !self.try_drill_down_pivot_at(hit.0, hit.1) {
+                        if self.cell_in_any_pivot(self.sheet_idx, hit.0, hit.1) {
+                            if !self.try_drill_down_pivot_at(hit.0, hit.1) {
+                                self.status = "双击透视表的数值汇总单元格可查看源明细".into();
+                            }
+                        } else {
                             self.begin_edit(None);
                         }
                     }

@@ -43,6 +43,10 @@ impl SheetApp {
                 self.sel_end = (r, c);
             }
         }
+        if self.cell_in_any_pivot(self.sheet_idx, r, c) {
+            self.status = "不能直接修改数据透视表的局部内容（请通过右侧字段列表或更改数据源调整）".into();
+            return;
+        }
         {
             if self.wb.sheet(self.sheet_idx).protection.is_some() && self.cell_locked_on(self.sheet_idx, r, c) {
                 self.status = "工作表已受保护，该单元格已锁定，无法编辑".into();
@@ -1122,6 +1126,7 @@ impl SheetApp {
     pub(crate) fn reset_editor_state(&mut self) {
         self.cancel_layout_drags();
         self.clear_cancelled_offline_drafts();
+        self.pivot_ui.clear_transient_on_doc_switch();
         self.reset_struct_history();
         self.auto_probe = None;
         self.drop_merge_confirmation();

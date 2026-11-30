@@ -357,7 +357,18 @@ impl RenameReferences {
             None
         });
         if matched != self.0.len() { return false; }
+        let old = wb.sheets[idx].name.clone();
+        let sid = wb.sheets[idx].identity;
         wb.sheets[idx].name = name.to_owned();
+        for p in &mut wb.pivots {
+            if p.source_sheet_id == Some(sid) || p.source_sheet.eq_ignore_ascii_case(&old) {
+                p.source_sheet = name.to_owned();
+                p.source_sheet_id = Some(sid);
+                if p.imported_part.is_none() {
+                    p.modified = true;
+                }
+            }
+        }
         visit_references(wb, |field, _| {
             let (before, after) = self.0.get(&field)?;
             Some(if redo { after } else { before }.clone())

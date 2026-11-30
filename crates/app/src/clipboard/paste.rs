@@ -421,6 +421,10 @@ impl SheetApp {
             .as_ref()
             .and_then(|v| v.last().copied())
             .unwrap_or_else(|| r.saturating_add(h.saturating_sub(1)));
+        if h > 0 && w > 0 && self.rect_overlaps_any_pivot(si, (r, c, target_last_row, c + w - 1)) {
+            self.status = "不能粘贴覆盖数据透视表区域".into();
+            return;
+        }
         let carry_cf = use_internal && !values_only && self.clip_cf.touches(&self.wb.sheet(si).cf,
             c,(clip_base_h,clip_base_w),(h,w),|i|dst_rows.as_ref().map_or(r+i,|v|v[i as usize]),false,None);
         if carry_cf && !self.can_cut_rules(cut_src.as_ref().map(|src| src.0)) { return; }

@@ -461,7 +461,12 @@ impl SheetApp {
                     &cols,
                     &rows,
                     piv_grid_vis,
-                    readonly,
+                    view.y.frozen_index,
+                    view.x.frozen_index,
+                    view.x.body_start,
+                    view.y.body_start,
+                    self.paint_scale,
+                    readonly || self.dialog_modal,
                 );
             }
         }
