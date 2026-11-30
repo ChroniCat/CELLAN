@@ -192,16 +192,19 @@ fn ca10_and_ca25_exact_float_and_tilde_wildcards() {
         "1+EPS != 1",
     );
 
-    // CA-25: ~ only escapes *, ?, ~
+    // P1-15 (Excel 16): COUNTIF wildcard mode activates ONLY when `*` or `?` is present;
+    // when active, `~` escapes ANY following char (so "a~b*" matches "ab", NOT "a~b").
     set_val(&mut wb, 0, 1, Value::Text("a~b".into()));
     set_val(&mut wb, 1, 1, Value::Text("ab".into()));
     set_val(&mut wb, 2, 1, Value::Text("a*b".into()));
     set_val(&mut wb, 3, 1, Value::Text("a?b".into()));
     assert_num(eval_formula(&wb, 0, r#"=COUNTIF(B1:B4,"a~b")"#), 1.0, "a~b literal");
-    assert_num(eval_formula(&wb, 0, r#"=COUNTIF(B1:B4,"a~b*")"#), 1.0, "a~b* literal tilde + star");
+    assert_num(eval_formula(&wb, 0, r#"=COUNTIF(B1:B1,"a~b*")"#), 0.0, "a~b* does not match a~b");
+    assert_num(eval_formula(&wb, 0, r#"=COUNTIF(B2:B2,"a~b*")"#), 1.0, "a~b* escapes b -> matches ab");
     assert_num(eval_formula(&wb, 0, r#"=COUNTIF(B1:B4,"a~*b")"#), 1.0, "a~*b escapes star");
     assert_num(eval_formula(&wb, 0, r#"=COUNTIF(B1:B4,"a~?b")"#), 1.0, "a~?b escapes qmark");
-    assert_num(eval_formula(&wb, 0, r#"=COUNTIF(B1:B4,"a~~b")"#), 1.0, "a~~b escapes tilde");
+    assert_num(eval_formula(&wb, 0, r#"=COUNTIF(B1:B4,"a~~b")"#), 0.0, "a~~b literal (no * or ?)");
+    assert_num(eval_formula(&wb, 0, r#"=COUNTIF(B1:B4,"a~~b*")"#), 1.0, "a~~b* escapes tilde");
 }
 
 // =========================================================================
@@ -565,8 +568,8 @@ fn tdf3_tdf17_tdf18_tdf19_text_and_info() {
     assert_err(eval_formula(&wb, 0, r#"=SUBSTITUTE("aaa","a","b",)"#), ErrKind::Value, "SUBSTITUTE empty inst");
     assert_err(eval_formula(&wb, 0, r#"=FIND("a","abc",)"#), ErrKind::Value, "FIND empty start");
     assert_err(eval_formula(&wb, 0, r#"=SEARCH("a","abc",)"#), ErrKind::Value, "SEARCH empty start");
-    assert_num(eval_formula(&wb, 0, r#"=SEARCH("a~b","a~b")"#), 1.0, "SEARCH literal tilde");
-    assert_err(eval_formula(&wb, 0, r#"=SEARCH("a~b","ab")"#), ErrKind::Value, "SEARCH ~b does not strip ~");
+    assert_err(eval_formula(&wb, 0, r#"=SEARCH("a~b","a~b")"#), ErrKind::Value, "SEARCH ~b escapes b (P1-15)");
+    assert_num(eval_formula(&wb, 0, r#"=SEARCH("a~b","ab")"#), 1.0, "SEARCH ~b matches b (P1-15)");
 
     // TDF-18 TRIM preserves \n, \t, NBSP; strips ASCII 0x20 & U+3000
     assert_text(eval_formula(&wb, 0, r#"=TRIM("  hello   world  ")"#), "hello world", "TRIM ascii");
@@ -627,7 +630,7 @@ fn tdf4_tdf5_tdf6_tdf7_tdf21_tdf23_tdf28_dates_text_value_and_fin() {
     assert_num(eval_formula(&wb, 0, r#"=VALUE("2024-01-15")"#), 45306.0, "VALUE date text");
     assert_num(eval_formula(&wb, 0, r#"=VALUE("(123.45)")"#), -123.45, "VALUE parens");
     assert_num(eval_formula(&wb, 0, "=VALUE(Z9)"), 0.0, "VALUE(blank) = 0");
-    assert_err(eval_formula(&wb, 0, r#"=VALUE("￥100")"#), ErrKind::Value, "VALUE fullwidth yen #VALUE!");
+    assert_num(eval_formula(&wb, 0, r#"=VALUE("￥100")"#), 100.0, "VALUE fullwidth yen (P1-13)");
     assert_num(eval_formula(&wb, 0, r#"="2024-01-15"+1"#), 45307.0, "arithmetic date text coercion");
 
     // TDF-5 DATEDIF
