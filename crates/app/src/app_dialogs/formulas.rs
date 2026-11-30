@@ -129,10 +129,22 @@ impl SheetApp {
     }
 
     /// UI-11.4：功能区「插入函数」与编辑栏 fx 共用同一个入口。
-    /// 若当前编辑缓冲或活动单元格已包含公式（如 `=VLOOKUP(A1,B1:D10,2,FALSE)`），自动回填函数名与参数列表。
+    /// 若当前编辑缓冲或活动单元格已包含公式（如 `=VLOOKUP(A1,B1:D10,2,FALSE)`），自动回填函数名与参数列表，
+    /// 并记录被编辑的函数调用字符区间，以便确定后原地替换而不重复拼接。
     pub(crate) fn open_fn_wizard(&mut self) {
-        let existing_src = if let Some(ed) = self.editing.as_ref() {
-            Some(ed.buf.clone())
+        let orig_sheet = if self.editing.is_some() {
+            self.edit_sheet.unwrap_or(self.sheet_idx)
+        } else {
+            self.sheet_idx
+        };
+        let orig_sel = if self.editing.is_some() {
+            self.edit_sel.unwrap_or(self.sel)
+        } else {
+            self.sel
+        };
+        let parsed = if let Some(ed) = self.editing.as_ref() {
+            parse_formula_call_at_caret(&ed.buf, ed.caret)
+                .map(|(s, e, n, a)| (Some((s, e)), n, a))
         } else {
             let (r, c) = self.sel;
             let sh = self.wb.sheet(self.sheet_idx);
@@ -141,20 +153,28 @@ impl SheetApp {
             if hidden {
                 None
             } else {
-                sh.formula_of(r, c).map(str::to_string)
+                sh.formula_of(r, c)
+                    .and_then(parse_outer_formula_call)
+                    .map(|(n, a)| (None, n, a))
             }
         };
-        let (name, args) = existing_src
-            .as_deref()
-            .and_then(parse_outer_formula_call)
-            .map(|(n, mut a)| {
+        let (replace_span, name, args) = parsed
+            .map(|(span, n, mut a)| {
                 let labels = fn_arg_names(&n);
                 if !labels.is_empty() && a.len() < labels.len() {
                     a.resize(labels.len(), String::new());
                 }
-                (n, a)
+                if fn_is_variadic(&n)
+                    && a.len() < 255
+                    && a.last().is_some_and(|s| !s.trim().is_empty())
+                {
+                    let step = fn_variadic_step(&n);
+                    let target = (a.len() + step).min(255);
+                    a.resize(target, String::new());
+                }
+                (span, n, a)
             })
-            .unwrap_or_else(|| ("SUM".into(), Vec::new()));
+            .unwrap_or_else(|| (None, "SUM".into(), Vec::new()));
         self.fn_wizard = Some(FnWizard {
             query: String::new(),
             name,
@@ -162,8 +182,88 @@ impl SheetApp {
             scrolled: false,
             editing: self.editing.is_some(),
             cat: String::new(),
-            orig_sel: self.sel,
+            orig_sheet,
+            orig_sel,
+            replace_span,
         });
+    }
+
+    /// 应用函数向导确认结果：编辑已有公式且存在 `replace_span` 时原地替换调用区间（绝不重复拼接），
+    /// 否则在当前光标处插入；跨表拾取中断时自动恢复原始工作表与目标格。
+    pub(crate) fn apply_fn_wizard(&mut self, w: &FnWizard) {
+        self.wiz_pick = None;
+        self.wiz_pick_armed = false;
+        if self.sheet_idx != w.orig_sheet && w.orig_sheet < self.wb.sheets.len() {
+            self.remember_sheet_view();
+            self.load_sheet_view(w.orig_sheet);
+        }
+        if !w.editing {
+            self.sel = w.orig_sel;
+            self.sel_end = w.orig_sel;
+        }
+        let formula = fn_formula_from_args(&w.name, &w.args);
+        if w.editing {
+            if let Some(span) = w.replace_span {
+                self.replace_formula_span(span, &formula);
+            } else {
+                self.insert_formula_at_caret(&formula);
+            }
+        } else {
+            self.insert_formula_at_caret(&formula);
+        }
+        if !cfg!(test) || debug_flags::fnrecent_record() {
+            crate::fnrecent::record(&w.name);
+        }
+        self.status = format!("已插入函数 {}", w.name);
+    }
+
+    /// 完成函数向导区域拾取：跨表拾取时自动补上工作表名前缀（`Sheet2!A1:B3` / `'Q1'!A1:B3`），
+    /// 写入目标参数槽并按需扩展可变长槽位，然后切回打开向导时的原始工作表与目标格。
+    pub(crate) fn apply_wiz_pick_selection(&mut self) -> Option<String> {
+        let i = self.wiz_pick.take()?;
+        self.wiz_pick_armed = false;
+        let picked_sheet = self.sheet_idx;
+        let core = wiz_range_label(self.sel, self.sel_end);
+        let orig_sheet = self.fn_wizard.as_ref().map(|w| w.orig_sheet);
+        let label = if let Some(os) = orig_sheet
+            && os != picked_sheet
+            && let Some(sh) = self.wb.sheets.get(picked_sheet)
+        {
+            format!("{}!{core}", sheet_ref_name(&sh.name))
+        } else {
+            core
+        };
+        let mut restore_sheet = None;
+        let mut restore_sel = None;
+        if let Some(w) = self.fn_wizard.as_mut() {
+            if i >= w.args.len() {
+                w.args.resize(i + 1, String::new());
+            }
+            w.args[i] = label.clone();
+            if fn_is_variadic(&w.name)
+                && w.args.len() < 255
+                && w.args.last().is_some_and(|s| !s.trim().is_empty())
+            {
+                let step = fn_variadic_step(&w.name);
+                let target = (w.args.len() + step).min(255);
+                w.args.resize(target, String::new());
+            }
+            restore_sheet = Some(w.orig_sheet);
+            restore_sel = Some(w.orig_sel);
+        }
+        if let Some(os) = restore_sheet
+            && self.sheet_idx != os
+            && os < self.wb.sheets.len()
+        {
+            self.remember_sheet_view();
+            self.load_sheet_view(os);
+        }
+        if let Some(orig) = restore_sel {
+            self.sel = orig;
+            self.sel_end = orig;
+        }
+        self.status = format!("拾取 {label}");
+        Some(label)
     }
 
     /// UI-11.4：插入函数向导 —— 搜索 + 参数填空 + 插到光标处。
@@ -176,7 +276,7 @@ impl SheetApp {
         }
         let mut pick_req: Option<usize> = None;
         let q = w.query.trim().to_ascii_uppercase();
-        let mut list: Vec<&'static str> = sheetcore::formula::functions::implemented()
+        let mut list: Vec<&'static str> = sheetcore::formula::fncat::catalog()
             .into_iter()
             .filter(|n| {
                 (q.is_empty() || n.contains(&q))
@@ -245,9 +345,9 @@ impl SheetApp {
                         .show(ui, |ui| {
                             ui.set_min_width(244.0);
                             // 关键：ScrollArea 会继承外层 horizontal 的布局，
-                            // 不显式 vertical 的话 400 行会被排成一行（窗口宽 4 万像素）
+                            // 不显式 vertical 的话数百行会被排成一行（窗口宽 4 万像素）
                             ui.vertical(|ui| {
-                                for name in list.iter().take(400) {
+                                for name in &list {
                                     let label = format!("{name:<14} {}", function_desc(name));
                                     let resp = ui.selectable_label(w.name == **name, label);
                                     if w.name == **name && !w.scrolled {
@@ -277,37 +377,58 @@ impl SheetApp {
                             egui::RichText::new(formula_signature(&w.name)).monospace(),
                         );
                         ui.add_space(6.0);
-                        let labels = fn_arg_names(&w.name);
-                        if labels.is_empty() {
+                        let base_labels = fn_arg_names(&w.name);
+                        if base_labels.is_empty() && w.args.is_empty() {
                             ui.weak("签名不固定：参数直接在编辑框里输入。");
                         } else {
-                            if w.args.len() != labels.len() {
-                                w.args.resize(labels.len(), String::new());
+                            // 绝不截断已有参数（例如 4 参 SUM 或 5 参 SUMIFS）；
+                            // 可变长函数在末尾槽位非空时自动追加下一组可选输入槽。
+                            if w.args.len() < base_labels.len() {
+                                w.args.resize(base_labels.len(), String::new());
                             }
-                            egui::Grid::new("fn_wizard_args")
-                                .num_columns(2)
-                                .spacing([8.0, 6.0])
+                            if fn_is_variadic(&w.name)
+                                && w.args.len() < 255
+                                && w.args.last().is_some_and(|s| !s.trim().is_empty())
+                            {
+                                let step = fn_variadic_step(&w.name);
+                                let target = (w.args.len() + step).min(255);
+                                w.args.resize(target, String::new());
+                            }
+                            let labels = fn_arg_labels_for(&w.name, w.args.len());
+                            egui::ScrollArea::vertical()
+                                .id_salt("fn_wizard_args_scroll")
+                                .max_height(190.0)
+                                .auto_shrink([false, true])
                                 .show(ui, |ui| {
-                                    for (i, label) in labels.iter().enumerate() {
-                                        ui.label(fn_arg_plain(label));
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut w.args[i])
-                                                .desired_width(140.0)
-                                                .hint_text(if label.ends_with("（可选）") {
-                                                    "可空"
-                                                } else {
-                                                    ""
-                                                }),
-                                        );
-                                        if ui
-                                            .small_button("拾取")
-                                            .on_hover_text("点这里，然后在表格里拖选区域")
-                                            .clicked()
-                                        {
-                                            pick_req = Some(i);
-                                        }
-                                        ui.end_row();
-                                    }
+                                    egui::Grid::new("fn_wizard_args")
+                                        .num_columns(3)
+                                        .spacing([8.0, 6.0])
+                                        .show(ui, |ui| {
+                                            for i in 0..w.args.len() {
+                                                let label = labels
+                                                    .get(i)
+                                                    .map(|s| s.as_str())
+                                                    .unwrap_or("arg（可选）");
+                                                ui.label(fn_arg_plain(label));
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut w.args[i])
+                                                        .desired_width(140.0)
+                                                        .hint_text(if label.ends_with("（可选）") {
+                                                            "可空"
+                                                        } else {
+                                                            ""
+                                                        }),
+                                                );
+                                                if ui
+                                                    .small_button("拾取")
+                                                    .on_hover_text("点这里，然后在表格里拖选区域（支持切表）")
+                                                    .clicked()
+                                                {
+                                                    pick_req = Some(i);
+                                                }
+                                                ui.end_row();
+                                            }
+                                        });
                                 });
                         }
                         ui.add_space(6.0);
@@ -353,14 +474,8 @@ impl SheetApp {
             ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
             });
-            if !w.editing {
-                self.sel = w.orig_sel;
-                self.sel_end = w.orig_sel;
-            }
             let formula = fn_formula_from_args(&w.name, &w.args);
-            self.insert_formula_at_caret(&formula);
-            crate::fnrecent::record(&w.name);
-            self.status = format!("已插入函数 {}", w.name);
+            self.apply_fn_wizard(&w);
             if std::env::var("SC_WIZ_LOG").is_ok() {
                 eprintln!(
                     "[wiz] applied formula={:?} editing={:?} sel={:?}",
@@ -371,32 +486,27 @@ impl SheetApp {
             }
         } else if !cancel && open {
             self.fn_wizard = Some(w);
+        } else {
+            self.wiz_pick = None;
+            self.wiz_pick_armed = false;
+            if self.sheet_idx != w.orig_sheet && w.orig_sheet < self.wb.sheets.len() {
+                self.remember_sheet_view();
+                self.load_sheet_view(w.orig_sheet);
+            }
         }
         if let Some(i) = pick_req {
             self.wiz_pick = Some(i);
+            self.wiz_pick_armed = false;
             self.wiz_pick_time = ctx.input(|i| i.time);
-            self.status = "在表格里拖选区域，松手后填进参数".into();
+            self.status = "在表格里拖选区域（可切工作表），松手后填进参数".into();
         }
-        // 拾取：松手那一帧把当前选区写成 A1 或 A1:B2，并把活动格还原回打开向导时的目标格，防止覆写源格
-        if let Some(i) = self.wiz_pick {
-            if ctx.input(|i| i.time) > self.wiz_pick_time
-                && ctx.input(|inp| inp.pointer.any_released())
-            {
-                let label = wiz_range_label(self.sel, self.sel_end);
-                let mut restore = None;
-                if let Some(w) = self.fn_wizard.as_mut() {
-                    if i < w.args.len() {
-                        w.args[i] = label.clone();
-                    }
-                    restore = Some(w.orig_sel);
-                }
-                if let Some(orig) = restore {
-                    self.sel = orig;
-                    self.sel_end = orig;
-                }
-                self.status = format!("拾取 {label}");
-                self.wiz_pick = None;
-            }
+        // 拾取：在表格内按下拖选并松手那一帧，把选区（含跨表前缀）写入目标参数槽并还原原表与目标格
+        if self.wiz_pick.is_some()
+            && self.wiz_pick_armed
+            && ctx.input(|i| i.time) > self.wiz_pick_time
+            && ctx.input(|inp| inp.pointer.any_released())
+        {
+            self.apply_wiz_pick_selection();
         }
     }
 

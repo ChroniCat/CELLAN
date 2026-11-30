@@ -16015,3 +16015,328 @@ fn v192_data_table_run_respects_sheet_protection() {
     assert!(app.wb.sheet(0).arrays.is_empty());
     assert_eq!(app.wb.sheet(0).formula_of(2, 2), None);
 }
+
+#[test]
+fn piu8_wizard_catalog_unbounded_variadic_args_and_in_place_edit_replace() {
+    let _env = crate::test_env::TestEnv::new("piu8-wizard");
+    let cat = sheetcore::formula::fncat::catalog();
+    assert!(cat.len() > 400, "完整函数目录应超过 400 个（不能再截断），当前 {}", cat.len());
+    for must_have in ["SUM", "VLOOKUP", "XLOOKUP", "XMATCH", "TTEST", "FTEST", "CHITEST", "TDIST"] {
+        assert!(cat.contains(&must_have), "目录必须包含 {must_have}");
+    }
+    for non_excel in ["COVARIANCE", "IMADD", "IMMUL"] {
+        assert!(!cat.contains(&non_excel), "目录不应包含非 Excel 函数 {non_excel}");
+    }
+
+    // 动态参数标签不截断可变长函数
+    assert_eq!(
+        fn_arg_labels_for("SUM", 4),
+        vec!["number1", "number2（可选）", "number3（可选）", "number4（可选）"]
+    );
+    assert_eq!(
+        fn_arg_labels_for("SUMIFS", 5),
+        vec![
+            "sum_range",
+            "criteria_range1",
+            "criteria1",
+            "criteria_range2（可选）",
+            "criteria2（可选）"
+        ]
+    );
+    assert_eq!(
+        fn_arg_labels_for("IFS", 6),
+        vec![
+            "test1",
+            "value1",
+            "test2（可选）",
+            "value2（可选）",
+            "test3（可选）",
+            "value3（可选）"
+        ]
+    );
+
+    let mut app = app();
+    // 1) 回填 4 参 SUM 与 5 参 SUMIFS 不得截断额外参数
+    app.wb.sheet_mut(0).set(0, 0, formula("=SUM(A1,B1,C1,D1)"));
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.open_fn_wizard();
+    let w = app.fn_wizard.take().unwrap();
+    assert_eq!(w.name, "SUM");
+    assert_eq!(&w.args[..4], &["A1", "B1", "C1", "D1"]);
+    assert_eq!(w.args.len(), 5, "末尾非空的可变长函数应留出下一空槽");
+    assert_eq!(fn_formula_from_args(&w.name, &w.args), "=SUM(A1,B1,C1,D1)");
+
+    app.wb
+        .sheet_mut(0)
+        .set(0, 1, formula("=SUMIFS(C:C,A:A,\"x\",B:B,\">0\")"));
+    app.sel = (0, 1);
+    app.sel_end = (0, 1);
+    app.open_fn_wizard();
+    let w = app.fn_wizard.take().unwrap();
+    assert_eq!(w.name, "SUMIFS");
+    assert_eq!(&w.args[..5], &["C:C", "A:A", "\"x\"", "B:B", "\">0\""]);
+    assert_eq!(w.args.len(), 7, "成对可变长函数应追加一组两个空槽");
+    assert_eq!(
+        fn_formula_from_args(&w.name, &w.args),
+        "=SUMIFS(C:C,A:A,\"x\",B:B,\">0\")"
+    );
+
+    // 2) 编辑态打开 fx 修改整条公式时原地替换，绝不拼成 =SUM(...)SUM(...)
+    app.editing = Some(EditState::new("=SUM(A1:A5)".into()));
+    app.open_fn_wizard();
+    let mut w = app.fn_wizard.take().unwrap();
+    assert!(w.editing);
+    assert!(w.replace_span.is_some());
+    w.args[0] = "A1:A10".into();
+    app.apply_fn_wizard(&w);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(A1:A10)");
+
+    // 3) 编辑嵌套公式时仅原地替换光标所在的内层调用
+    let mut ed = EditState::new("=IF(SUM(A1:A5)>0,1,0)".into());
+    ed.caret = 10; // 光标位于 SUM(A1:A5) 内
+    app.editing = Some(ed);
+    app.open_fn_wizard();
+    let mut w = app.fn_wizard.take().unwrap();
+    assert_eq!(w.name, "SUM");
+    w.args[0] = "A1:A9".into();
+    app.apply_fn_wizard(&w);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=IF(SUM(A1:A9)>0,1,0)");
+
+    // 4) 编辑复合公式 `=A1+SUM(B1:B5)` 时仅原地替换 SUM(...)
+    let mut ed2 = EditState::new("=A1+SUM(B1:B5)".into());
+    ed2.caret = 12;
+    app.editing = Some(ed2);
+    app.open_fn_wizard();
+    let mut w2 = app.fn_wizard.take().unwrap();
+    assert_eq!(w2.name, "SUM");
+    w2.args[0] = "B1:B20".into();
+    app.apply_fn_wizard(&w2);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=A1+SUM(B1:B20)");
+}
+
+#[test]
+fn piu9_f4_guards_plain_text_and_cycles_pick_span_range_without_corruption() {
+    let mut app = app();
+
+    // 1) 编辑普通文本时按 F4 绝不能把 "Room B2" 改写成 "Room $B$2"
+    app.editing = Some(EditState::new("Room B2".into()));
+    assert!(!app.handle_f4_in_edit(), "非公式文本不应触发 F4 绝对引用切换");
+    assert_eq!(app.editing.as_ref().unwrap().buf, "Room B2");
+    let mut plain = "Room B2".to_string();
+    assert_eq!(cycle_formula_ref_at(&mut plain, 7), None);
+    assert_eq!(plain, "Room B2");
+
+    // 2) 点选模式单格按 F4 后必须同步更新 pick_span，后续 Shift+↓ 扩选不得残留 "$2"
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.editing = Some(EditState::new("=SUM(".into()));
+    app.step_formula_point_ref(1, 0, false, false); // ArrowDown -> A2
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(A2");
+    assert_eq!(app.pick_span, Some((5, 7)));
+    assert!(app.handle_f4_in_edit());
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM($A$2");
+    assert_eq!(app.pick_span, Some((5, 9)), "F4 后必须更新 pick_span 终点");
+    assert_eq!(app.editing.as_ref().unwrap().caret, 9);
+    app.step_formula_point_ref(1, 0, true, false); // Shift+ArrowDown -> A2:A3
+    assert_eq!(
+        app.editing.as_ref().unwrap().buf,
+        "=SUM(A2:A3",
+        "扩选不能残留旧的 $2 碎片"
+    );
+    assert_eq!(app.pick_span, Some((5, 10)));
+
+    // 3) 点选模式区域按 F4 同时循环两端点（四态全循环），且同步更新 pick_span
+    app.editing = Some(EditState::new("=SUM(A1:C10".into()));
+    app.pick_span = Some((5, 11));
+    for (want_buf, want_span) in [
+        ("=SUM($A$1:$C$10", (5, 15)),
+        ("=SUM(A$1:C$10", (5, 13)),
+        ("=SUM($A1:$C10", (5, 13)),
+        ("=SUM(A1:C10", (5, 11)),
+    ] {
+        assert!(app.handle_f4_in_edit());
+        assert_eq!(app.editing.as_ref().unwrap().buf, want_buf);
+        assert_eq!(app.pick_span, Some(want_span));
+        assert_eq!(app.editing.as_ref().unwrap().caret, want_span.1);
+    }
+
+    // 跨表点选区域同样保留表名并循环两端点
+    app.editing = Some(EditState::new("=SUM(Sheet2!A1:C10".into()));
+    app.pick_span = Some((5, 18));
+    assert!(app.handle_f4_in_edit());
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(Sheet2!$A$1:$C$10");
+    assert_eq!(app.pick_span, Some((5, 22)));
+
+    // 4) 非点选模式（pick_span == None）保持原有行为：=SUM(B2:C3) 末尾只循环 C3
+    app.pick_span = None;
+    app.editing = Some(EditState::new("=SUM(B2:C3)".into()));
+    assert!(app.handle_f4_in_edit());
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(B2:$C$3)");
+}
+
+#[test]
+fn piu15_arg_hints_and_wizard_parse_skip_braces_brackets_and_quoted_sheets() {
+    // 1) 数组常量 `{1,2;3,4}` 内的逗号不计入参数位
+    let f1 = "=VLOOKUP(A1,{1,2;3,4},2,FALSE)";
+    let pos_col_idx = f1.find(",2,").unwrap() + 1;
+    let h1 = formula_help_at(f1, pos_col_idx).expect("应有 VLOOKUP 签名提示");
+    assert_eq!(h1.active_arg, Some(2), "数组常量内逗号不能偏移 active_arg");
+    let (n1, a1) = parse_outer_formula_call(f1).expect("应解析外层 VLOOKUP");
+    assert_eq!(n1, "VLOOKUP");
+    assert_eq!(a1, vec!["A1", "{1,2;3,4}", "2", "FALSE"]);
+
+    // 2) 结构化表引用 `[...]` 内的逗号不计入参数位
+    let f2 = "=SUMIFS(Table1[[#Data],[Amount]],Table1[[#Data],[Dept]],\"Fin\")";
+    let pos_fin = f2.find("\"Fin\"").unwrap();
+    let h2 = formula_help_at(f2, pos_fin).expect("应有 SUMIFS 签名提示");
+    assert_eq!(h2.active_arg, Some(2), "结构化引用内逗号不能偏移 active_arg");
+    let (n2, a2) = parse_outer_formula_call(f2).expect("应解析外层 SUMIFS");
+    assert_eq!(n2, "SUMIFS");
+    assert_eq!(
+        a2,
+        vec![
+            "Table1[[#Data],[Amount]]",
+            "Table1[[#Data],[Dept]]",
+            "\"Fin\""
+        ]
+    );
+
+    // 3) 单引号表名 `'Sales (Q1), 2026'!A1:A5` 内的括号与逗号不干扰参数位与函数名解析
+    let f3 = "=SUM('Sales (Q1), 2026'!A1:A5, B1)";
+    let pos_b1 = f3.find("B1").unwrap();
+    let h3 = formula_help_at(f3, pos_b1).expect("应有 SUM 签名提示");
+    assert_eq!(h3.active_arg, Some(1), "引号表名内的括号和逗号不能破坏参数计数");
+    let (n3, a3) = parse_outer_formula_call(f3).expect("应解析外层 SUM");
+    assert_eq!(n3, "SUM");
+    assert_eq!(a3, vec!["'Sales (Q1), 2026'!A1:A5", "B1"]);
+}
+
+#[test]
+fn piu16_sheet_quoting_ref_highlighting_and_f4_structured_bounds() {
+    // 1) sheet_ref_name 必须为 A1/R1C1/布尔/数字或点开头表名加单引号
+    for must_quote in [
+        "Q1", "FY26", "A1", "R1C1", "R", "C", "R1", "C1", "RC", "TRUE", "FALSE", "2026",
+        ".hidden", "Sheet 2",
+    ] {
+        let out = sheet_ref_name(must_quote);
+        assert!(
+            out.starts_with('\'') && out.ends_with('\''),
+            "表名 {must_quote:?} 必须加单引号，实际得到 {out:?}"
+        );
+    }
+    for plain in ["Sheet2", "Data_2026", "收入表"] {
+        assert_eq!(sheet_ref_name(plain), plain, "普通表名 {plain:?} 不应多余加引号");
+    }
+
+    // 2) ref_byte_spans 绝不高亮单引号表名内部、外部工作簿或超 XFD 标识符
+    assert!(
+        ref_byte_spans("='Q1 B2'!MyName").is_empty(),
+        "单引号表名里的 B2 绝不能误高亮"
+    );
+    let q_ok = "='Q1 B2'!A1";
+    let sp_q: Vec<&str> = ref_byte_spans(q_ok)
+        .into_iter()
+        .map(|(s, e, _)| &q_ok[s..e])
+        .collect();
+    assert_eq!(sp_q, vec!["'Q1 B2'!A1"]);
+
+    let ext = "='[Foreign.xlsx]Sheet 1'!B2+A1";
+    let sp_ext: Vec<&str> = ref_byte_spans(ext)
+        .into_iter()
+        .map(|(s, e, _)| &ext[s..e])
+        .collect();
+    assert_eq!(sp_ext, vec!["A1"]);
+
+    let bounds = "=SUM(ZZZ1,A1,XFD1048576,XFE1,A1048577)";
+    let sp_b: Vec<&str> = ref_byte_spans(bounds)
+        .into_iter()
+        .map(|(s, e, _)| &bounds[s..e])
+        .collect();
+    assert_eq!(sp_b, vec!["A1", "XFD1048576"]);
+
+    // 3) F4 跳过结构化引用 `Table1[Q1]`、超界 `ZZZ1` 与单引号表名内部
+    let mut s_tbl = "=SUM(Table1[Q1])".to_string();
+    let s_tbl_len = s_tbl.chars().count();
+    assert_eq!(cycle_formula_ref_at(&mut s_tbl, 14), None);
+    assert_eq!(cycle_formula_ref_at(&mut s_tbl, s_tbl_len), None);
+    assert_eq!(s_tbl, "=SUM(Table1[Q1])");
+
+    let mut s_zzz = "=ZZZ1".to_string();
+    assert_eq!(cycle_formula_ref_at(&mut s_zzz, 5), None);
+    assert_eq!(s_zzz, "=ZZZ1");
+
+    let mut s_qname = "='Q1 B2'!MyName".to_string();
+    assert_eq!(cycle_formula_ref_at(&mut s_qname, 7), None);
+    assert_eq!(s_qname, "='Q1 B2'!MyName");
+
+    let mut s_mix = "=A1+Table1[Q1]".to_string();
+    assert_eq!(cycle_formula_ref_at(&mut s_mix, 3), Some(5));
+    assert_eq!(s_mix, "=$A$1+Table1[Q1]");
+}
+
+#[test]
+fn piu17_arg_names_cleanup_and_catalog_autocomplete() {
+    let map_args = fn_arg_names("MAP");
+    assert!(
+        !map_args.iter().any(|a| a.contains('…') || a.contains('[') || a.contains(']')),
+        "MAP 参数名不应含省略号或残留括号: {map_args:?}"
+    );
+    let lam_args = fn_arg_names("LAMBDA");
+    assert!(
+        !lam_args.iter().any(|a| a.contains('…') || a.contains('[') || a.contains(']')),
+        "LAMBDA 参数名不应含省略号或残留括号: {lam_args:?}"
+    );
+    assert_eq!(
+        fn_arg_names("GETPIVOTDATA"),
+        vec!["data_field", "pivot_table", "field（可选）", "item（可选）"]
+    );
+    assert_eq!(sheetcore::formula::fncat::category("DATESTRING"), "日期与时间");
+
+    let h_ttest = formula_help_at("=TTES", 5).expect("应提示 TTEST");
+    assert!(h_ttest.suggestions.iter().any(|(n, _)| n == "TTEST"));
+    let h_im = formula_help_at("=IMAD", 5);
+    assert!(
+        h_im.as_ref()
+            .is_none_or(|h| !h.suggestions.iter().any(|(n, _)| n == "IMADD")),
+        "非 Excel 函数 IMADD 不应出现在补全建议中"
+    );
+    let h_cov = formula_help_at("=COVARIANCE", 11).expect("应提示 COVARIANCE.P / COVARIANCE.S");
+    assert!(h_cov.suggestions.iter().any(|(n, _)| n == "COVARIANCE.P"));
+    assert!(!h_cov.suggestions.iter().any(|(n, _)| n == "COVARIANCE"));
+}
+
+#[test]
+fn piu19_wizard_cross_sheet_pick_qualifies_and_restores_origin_sheet() {
+    let mut app = app();
+    app.wb.sheets.push(sheetcore::Sheet::new("Sheet2"));
+    app.wb.sheets.push(sheetcore::Sheet::new("Q1"));
+    app.sheet_idx = 0;
+    app.sel = (2, 2); // C3
+    app.sel_end = (2, 2);
+    app.open_fn_wizard();
+
+    // 切到 Sheet2 拾取 A1:B3 -> 自动带 Sheet2! 前缀并还原回 Sheet1!C3
+    app.wiz_pick = Some(0);
+    assert!(app.activate_sheet_tab(1));
+    assert_eq!(app.sheet_idx, 1);
+    app.sel = (0, 0);
+    app.sel_end = (2, 1);
+    let picked1 = app.apply_wiz_pick_selection().expect("应完成拾取");
+    assert_eq!(picked1, "Sheet2!A1:B3");
+    assert_eq!(app.sheet_idx, 0, "拾取后应切回打开向导时的原工作表");
+    assert_eq!((app.sel, app.sel_end), ((2, 2), (2, 2)));
+    assert_eq!(app.fn_wizard.as_ref().unwrap().args[0], "Sheet2!A1:B3");
+
+    // 切到形如 A1 的表名 Q1 拾取整列 B:C -> 自动加单引号 `'Q1'!B:C` 并还原原表
+    app.wiz_pick = Some(1);
+    assert!(app.activate_sheet_tab(2));
+    assert_eq!(app.sheet_idx, 2);
+    app.sel = (0, 1);
+    app.sel_end = (1_048_575, 2);
+    let picked2 = app.apply_wiz_pick_selection().expect("应完成跨表整列拾取");
+    assert_eq!(picked2, "'Q1'!B:C");
+    assert_eq!(app.sheet_idx, 0);
+    assert_eq!((app.sel, app.sel_end), ((2, 2), (2, 2)));
+    assert_eq!(app.fn_wizard.as_ref().unwrap().args[1], "'Q1'!B:C");
+}

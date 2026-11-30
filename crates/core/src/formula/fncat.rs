@@ -324,7 +324,11 @@ static TABLE: &[(&str, &str)] = &[
     ("NETWORKDAYS.INTL", "日期与时间"),
     ("IMAGE", "查找与引用"),
     ("DISPIMG", "查找与引用"),
-    ("DATESTRING", "日期"),
+    ("DATESTRING", "日期与时间"),
+    ("CHITEST", "统计"),
+    ("FTEST", "统计"),
+    ("TDIST", "统计"),
+    ("TTEST", "统计"),
     ("NUMBERSTRING", "文本"),
     ("NUMBERVALUE", "文本"),
     ("ODDFPRICE", "财务"),
@@ -436,7 +440,7 @@ static RULES: &[(&str, &str)] = &[
     ("MODE", "统计"),
     ("STDEV", "统计"),
     ("VAR", "统计"),
-    ("COVARIANCE", "统计"),
+    ("COVARIANCE.", "统计"),
     ("PEARSON", "统计"),
     ("RSQ", "统计"),
     ("FORECAST", "统计"),
@@ -571,6 +575,7 @@ static DOCS: &[(&str, &str, &str)] = &[
     ("CHISQ.INV", "CHISQ.INV(probability,deg_freedom)", "返回卡方分布左尾反函数"),
     ("CHISQ.INV.RT", "CHISQ.INV.RT(probability,deg_freedom)", "返回卡方分布右尾反函数"),
     ("CHISQ.TEST", "CHISQ.TEST(actual_range,expected_range)", "返回卡方独立性检验 P 值"),
+    ("CHITEST", "CHITEST(actual_range,expected_range)", "返回卡方独立性检验值（兼容版）"),
     ("CHOOSE", "CHOOSE(index_num,value1,[value2],…)", "根据索引号从参数列表中选取对应项"),
     ("CHOOSECOLS", "CHOOSECOLS(array,col_num1,[col_num2],…)", "从数组中提取指定序号的列"),
     ("CHOOSEROWS", "CHOOSEROWS(array,row_num1,[row_num2],…)", "从数组中提取指定序号的行"),
@@ -689,6 +694,7 @@ static DOCS: &[(&str, &str, &str)] = &[
     ("FORECAST.LINEAR", "FORECAST.LINEAR(x,known_y's,known_x's)", "使用线性回归沿趋势预测未来值"),
     ("FORMULATEXT", "FORMULATEXT(reference)", "以文本形式返回引用单元格的公式"),
     ("FREQUENCY", "FREQUENCY(data_array,bins_array)", "计算数值在各区间内的频次分布"),
+    ("FTEST", "FTEST(array1,array2)", "返回 F 检验的双尾概率（兼容版）"),
     ("FV", "FV(rate,nper,pmt,[pv],[type])", "计算固定利率下投资的终值"),
     ("FVSCHEDULE", "FVSCHEDULE(principal,schedule)", "计算本金经一系列变动利率复利后的终值"),
     ("GAMMA", "GAMMA(number)", "返回伽马函数值 Γ(x)"),
@@ -948,6 +954,7 @@ static DOCS: &[(&str, &str, &str)] = &[
     ("TBILLEQ", "TBILLEQ(settlement,maturity,discount)", "返回国库券的等效债券收益率"),
     ("TBILLPRICE", "TBILLPRICE(settlement,maturity,discount)", "返回面值 100 元国库券的价格"),
     ("TBILLYIELD", "TBILLYIELD(settlement,maturity,pr)", "返回国库券的收益率"),
+    ("TDIST", "TDIST(x,deg_freedom,tails)", "返回学生 t 分布的概率（兼容版）"),
     ("TEXT", "TEXT(value,format_text)", "按自定义数字格式将数值转为文本"),
     ("TEXTAFTER", "TEXTAFTER(text,delimiter,[instance_num],[match_mode],[match_end],[if_not_found])", "提取指定分隔符之后的文本"),
     ("TEXTBEFORE", "TEXTBEFORE(text,delimiter,[instance_num],[match_mode],[match_end],[if_not_found])", "提取指定分隔符之前的文本"),
@@ -965,6 +972,7 @@ static DOCS: &[(&str, &str, &str)] = &[
     ("TRIMMEAN", "TRIMMEAN(array,percent)", "剔除首尾极端值后计算内部均值"),
     ("TRUE", "TRUE()", "返回逻辑值 TRUE"),
     ("TRUNC", "TRUNC(number,[num_digits])", "直接截断保留指定小数位数"),
+    ("TTEST", "TTEST(array1,array2,tails,type)", "返回与学生 t 检验相关的概率（兼容版）"),
     ("TYPE", "TYPE(value)", "返回表示值数据类型的代码（1/2/4/16/64）"),
     ("UNICHAR", "UNICHAR(number)", "返回 Unicode 码位对应的字符"),
     ("UNICODE", "UNICODE(text)", "返回文本首字符的 Unicode 码位"),
@@ -1026,4 +1034,74 @@ pub fn description(name: &str) -> &'static str {
         .ok()
         .map(|idx| DOCS[idx].2)
         .unwrap_or("函数")
+}
+
+/// 非 Excel 标准函数名（不应暴露在自动补全 / 函数向导目录中，避免导出到 Excel 后出现 `#NAME?`）。
+const NON_EXCEL_CATALOG_EXCLUDED: &[&str] = &["COVARIANCE", "IMADD", "IMMUL"];
+
+/// 已在引擎实现且属于标准 Excel 兼容函数、应包含在函数目录中的补充列表。
+const EXTRA_CATALOG_FUNCTIONS: &[&str] = &["CHITEST", "FTEST", "TDIST", "TTEST"];
+
+/// 返回面向用户界面（自动补全、参数提示、函数向导）的标准已实现函数目录（按字母排序且去重）。
+pub fn catalog() -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = super::functions::implemented()
+        .into_iter()
+        .chain(EXTRA_CATALOG_FUNCTIONS.iter().copied())
+        .filter(|name| !NON_EXCEL_CATALOG_EXCLUDED.contains(name))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// 判断函数名是否属于用户可见函数目录（大小写不敏感）。
+pub fn is_catalog_function(name: &str) -> bool {
+    let up = name.to_ascii_uppercase();
+    if NON_EXCEL_CATALOG_EXCLUDED.contains(&up.as_str()) {
+        return false;
+    }
+    DOCS.binary_search_by(|(n, _, _)| (*n).cmp(up.as_str())).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docs_are_strictly_sorted_and_table_categories_are_valid() {
+        for w in DOCS.windows(2) {
+            assert!(
+                w[0].0 < w[1].0,
+                "DOCS 必须严格按字典序排列以便二分查找：{} >= {}",
+                w[0].0,
+                w[1].0
+            );
+        }
+        for &(name, cat) in TABLE {
+            assert!(
+                CATEGORIES.contains(&cat),
+                "函数 {name} 的分类 {cat:?} 不在 CATEGORIES 中"
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_includes_compat_stat_funcs_and_excludes_non_excel_aliases() {
+        let cat = catalog();
+        for name in ["TTEST", "FTEST", "CHITEST", "TDIST"] {
+            assert!(cat.contains(&name), "{name} 应出现在函数目录中");
+            assert_eq!(category(name), "统计");
+            assert!(signature_ref(name).is_some());
+            assert_ne!(description(name), "函数");
+            assert!(is_catalog_function(name));
+        }
+        assert_eq!(category("DATESTRING"), "日期与时间");
+        for non_excel in ["COVARIANCE", "IMADD", "IMMUL"] {
+            assert!(!cat.contains(&non_excel), "非 Excel 函数 {non_excel} 不应出现在目录中");
+            assert!(!is_catalog_function(non_excel));
+        }
+        // Standard COVARIANCE.P / COVARIANCE.S remain properly categorized
+        assert_eq!(category("COVARIANCE.P"), "统计");
+        assert_eq!(category("COVARIANCE.S"), "统计");
+    }
 }

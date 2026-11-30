@@ -18,10 +18,11 @@ impl SheetApp {
         let rows = surface.view.y.axis;
         // UI-11.5：编辑公式时按行号/列标 = 整行/整列引用（A:A / 1:1），并支持按住拖选 B:D / 2:5 与 Shift+点扩展。
         // 要在下面的「提交草稿」判断之前处理，否则这一按会先把编辑提交掉。
-        let editing_formula = self
-            .editing
-            .as_ref()
-            .is_some_and(|ed| ed.buf.starts_with('='));
+        let editing_formula = self.wiz_pick.is_none()
+            && self
+                .editing
+                .as_ref()
+                .is_some_and(|ed| ed.buf.starts_with('='));
         let mut header_ref_done = false;
         if grid_input_enabled
             && !self.dialog_modal
@@ -107,10 +108,11 @@ impl SheetApp {
             }
         }
         // A rejected draft must keep its original cell and sheet coordinates.
-        // UI-11.3：正在用鼠标给公式取引用时不提交（Excel 里点/拖格子或表头是建引用，不是结束编辑）
+        // UI-11.3：正在用鼠标给公式取引用或函数向导拾取时不提交（Excel 里点/拖格子或表头是建引用，不是结束编辑）
         if grid_input_enabled
             && (resp.clicked() || resp.drag_started() || resp.dragged())
             && self.editing.is_some()
+            && self.wiz_pick.is_none()
             && !editing_formula
         {
             if !self.finish_pending_edit() {
@@ -357,7 +359,7 @@ impl SheetApp {
         let dragging_sel = body_drag
             || (self.grid_press.is_some() && ui.input(|i| i.pointer.primary_down()));
         if grid_input_enabled
-            && self.editing.is_none()
+            && (self.editing.is_none() || self.wiz_pick.is_some())
             && dragging_sel
             && self.tb_drag.is_none()
             && self.fill_drag.is_none()
@@ -425,10 +427,11 @@ impl SheetApp {
         let cols = surface.view.x.axis;
         let rows = surface.view.y.axis;
         let (base_cols, base_rows) = axes;
-        let editing_formula = self
-            .editing
-            .as_ref()
-            .is_some_and(|ed| ed.buf.starts_with('='));
+        let editing_formula = self.wiz_pick.is_none()
+            && self
+                .editing
+                .as_ref()
+                .is_some_and(|ed| ed.buf.starts_with('='));
         // 表头边界拖拽：列宽 / 行高（Excel 的基础操作）
         if grid_input_enabled {
             let edge_zone = 3.5;
@@ -506,6 +509,9 @@ impl SheetApp {
                             self.extra_sel.clear();
                             self.sel = (0, c);
                             self.sel_end = (1_048_575, c);
+                            if self.wiz_pick.is_some() {
+                                self.wiz_pick_armed = true;
+                            }
                         }
                     } else if in_row_head {
                         let r = view.y.index_at((p.y - 1.0).max(origin.y + hh));
@@ -535,6 +541,9 @@ impl SheetApp {
                             self.extra_sel.clear();
                             self.sel = (r, 0);
                             self.sel_end = (r, 16_383);
+                            if self.wiz_pick.is_some() {
+                                self.wiz_pick_armed = true;
+                            }
                         }
                     }
                 }
@@ -810,15 +819,15 @@ impl SheetApp {
                             self.insert_pick_reference(r, c);
                         }
                     }
-                    // 正在编辑时不在按下这一拍改选区：草稿被数据验证拒绝时要留在原格
-                    // （edit_regression_tests 里的两条用例守着这个不变量）
+                    // 正在编辑时不在按下这一拍改选区：草稿被数据验证拒绝时要留在原格；
+                    // 仅函数向导区域拾取（wiz_pick）允许在表格上框选区域。
                     if inside
                         && !on_border
                         && !on_handle
                         && !on_tb
                         && !on_chart
                         && !on_editor
-                        && self.editing.is_none()
+                        && (self.editing.is_none() || self.wiz_pick.is_some())
                     {
                         let c = view.x.index_at(p.x);
                         let r = view.y.index_at(p.y);
@@ -846,6 +855,9 @@ impl SheetApp {
                                 self.sel_end = hit;
                             }
                             self.grid_press = Some(hit);
+                            if self.wiz_pick.is_some() {
+                                self.wiz_pick_armed = true;
+                            }
                         }
                     }
                 }
