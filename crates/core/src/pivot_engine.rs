@@ -1875,6 +1875,227 @@ pub fn detect_expanded_source(
     (nr2 > r2).then_some((r1, c1, nr2, c2))
 }
 
+/// 透视字段去重项：
+/// - `key` 为引擎内部匹配键（与 `spec.filters.keep` / `hidden_items` / OOXML 缓存完全对齐）；
+/// - `label` 为面向用户的展示文本（如将日期格式列的序列号 `44409` 格式化为 `2021/8/1`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DistinctFieldItem {
+    pub key: String,
+    pub label: String,
+}
+
+/// 将有效 Excel 日期序列号格式化为清晰、无损日的展示标签（与 Excel 透视筛选器一致，如 `2021/8/1`）。
+/// 若包含非零时间分量则附加 `H:MM:SS`，确保不同日期/时刻不会发生标签折叠。
+pub fn format_date_serial_label(serial: f64) -> Option<String> {
+    if !serial.is_finite() || !(1.0..2_958_466.0).contains(&serial) {
+        return None;
+    }
+    let frac = serial.fract();
+    let total_secs = if frac.abs() < 1e-6 {
+        0u32
+    } else {
+        (frac * 86_400.0).round().max(0.0) as u32
+    };
+    let (day_serial, secs) = if total_secs >= 86_400 {
+        (serial.floor() + 1.0, 0u32)
+    } else {
+        (serial.floor(), total_secs)
+    };
+    let (y, m, d) = crate::formula::serial_to_date_pub(day_serial)?;
+    if secs == 0 {
+        Some(format!("{y}/{m}/{d}"))
+    } else {
+        let hh = secs / 3600;
+        let mm = (secs % 3600) / 60;
+        let ss = secs % 60;
+        Some(format!("{y}/{m}/{d} {hh}:{mm:02}:{ss:02}"))
+    }
+}
+
+/// 判断源表某列是否主要由带日期数字格式的 Excel 序列号构成（稀疏扫描，兼容整列 `A1:H1048576`）。
+pub fn is_date_formatted_col(
+    sheet: &Sheet,
+    styles: &StyleTable,
+    source: (u32, u32, u32, u32),
+    col: u32,
+) -> bool {
+    let (r1, _, r2, _) = source;
+    let first = r1.saturating_add(1);
+    if first > r2 {
+        return false;
+    }
+    let mut date_nums = 0usize;
+    let mut other_nums = 0usize;
+    let total_rows = (r2 - first + 1) as usize;
+    let mut inspect = |r: u32, v: &Value| -> bool {
+        if let Value::Number(n) = v {
+            let fmt = &styles.get(sheet.style_of(r, col)).format;
+            if !fmt.is_empty()
+                && crate::style::is_calendar_format(fmt)
+                && (1.0..2_958_466.0).contains(n)
+            {
+                date_nums += 1;
+            } else {
+                other_nums += 1;
+            }
+        }
+        date_nums + other_nums >= 128
+    };
+    if total_rows > 4096 && sheet.len() * 4 < total_rows {
+        for (pos, cell) in sheet.iter_rect_views((first, col, r2, col)) {
+            if inspect(pos.row, cell.value().as_ref()) {
+                break;
+            }
+        }
+    } else {
+        for r in first..=r2 {
+            let v = sheet.value_ref(r, col);
+            if inspect(r, v.as_ref()) {
+                break;
+            }
+        }
+    }
+    date_nums > 0 && date_nums * 2 >= (date_nums + other_nums)
+}
+
+/// 透视筛选搜索匹配：兼容展示标签、原始键以及 `2025/5/1` 与 `2025-05-01` / `2025/05` 等常见日期写法。
+pub fn pivot_item_matches_query(item: &DistinctFieldItem, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    let lbl = item.label.to_lowercase();
+    if lbl.contains(&q) || item.key.to_lowercase().contains(&q) {
+        return true;
+    }
+    if lbl.contains('/') {
+        let q_slash = q.replace('-', "/");
+        if lbl.contains(&q_slash) {
+            return true;
+        }
+        // 生成补零版日期（如 `2021/8/1` -> `2021/08/01`），方便按 `2021/08` 或 `2021-08` 搜索
+        let date_part = lbl.split_whitespace().next().unwrap_or(&lbl);
+        let parts: Vec<&str> = date_part.split('/').collect();
+        if parts.len() == 3
+            && let (Ok(y), Ok(m), Ok(d)) = (
+                parts[0].parse::<i32>(),
+                parts[1].parse::<u32>(),
+                parts[2].parse::<u32>(),
+            )
+        {
+            let padded_slash = format!("{y:04}/{m:02}/{d:02}");
+            if padded_slash.contains(&q_slash) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 返回源表某列按分组方式归一后的所有去重项（带日期格式化展示标签与按时间/拼音排序，供筛选器与切片器使用）。
+pub fn distinct_field_items_with_styles(
+    sheet: &Sheet,
+    styles: Option<&StyleTable>,
+    source: (u32, u32, u32, u32),
+    col: u32,
+    group: &GroupBy,
+) -> Vec<DistinctFieldItem> {
+    let (r1, _, r2, _) = source;
+    let first = r1.saturating_add(1);
+    if first > r2 {
+        return Vec::new();
+    }
+    let col_is_date = *group == GroupBy::None
+        && styles.is_some_and(|st| is_date_formatted_col(sheet, st, source, col));
+    let total_rows = (r2 - first + 1) as usize;
+    // key -> (formatted_label, optional_date_serial_for_chronological_sort)
+    let mut map: HashMap<String, (String, Option<f64>)> = HashMap::new();
+    let mut non_empty_rows = 0usize;
+    let mut has_blank = false;
+
+    let mut visit_cell = |r: u32, v: &Value| {
+        if matches!(v, Value::Empty) {
+            has_blank = true;
+            return;
+        }
+        non_empty_rows += 1;
+        let k = group_key(v, group);
+        if k.is_empty() {
+            has_blank = true;
+            return;
+        }
+        let mut date_info: Option<(String, f64)> = None;
+        if *group == GroupBy::None
+            && let Value::Number(n) = v
+        {
+            let cell_is_date = col_is_date
+                || styles.is_some_and(|st| {
+                    let fmt = &st.get(sheet.style_of(r, col)).format;
+                    !fmt.is_empty() && crate::style::is_calendar_format(fmt)
+                });
+            if cell_is_date && let Some(formatted) = format_date_serial_label(*n) {
+                date_info = Some((formatted, *n));
+            }
+        }
+        match map.get_mut(&k) {
+            Some(entry) => {
+                if entry.1.is_none()
+                    && let Some((formatted, serial)) = date_info
+                {
+                    entry.0 = formatted;
+                    entry.1 = Some(serial);
+                }
+            }
+            None => {
+                let (label, serial) = match date_info {
+                    Some((formatted, s)) => (formatted, Some(s)),
+                    None => (k.clone(), None),
+                };
+                map.insert(k, (label, serial));
+            }
+        }
+    };
+
+    if total_rows > 4096 && sheet.len() * 4 < total_rows {
+        for (pos, cell) in sheet.iter_rect_views((first, col, r2, col)) {
+            visit_cell(pos.row, cell.value().as_ref());
+        }
+        if non_empty_rows < total_rows {
+            has_blank = true;
+        }
+    } else {
+        for r in first..=r2 {
+            let v = sheet.value_ref(r, col);
+            visit_cell(r, v.as_ref());
+        }
+    }
+
+    let mut items: Vec<(Option<f64>, Vec<u8>, DistinctFieldItem)> = map
+        .into_iter()
+        .map(|(key, (label, serial))| {
+            let sk = crate::collate::sort_key(&label);
+            (serial, sk, DistinctFieldItem { key, label })
+        })
+        .collect();
+    // 日期项优先按时间先后排序，文本项按拼音排序
+    items.sort_by(|a, b| match (a.0, b.0) {
+        (Some(sa), Some(sb)) => sa
+            .total_cmp(&sb)
+            .then_with(|| a.2.key.cmp(&b.2.key)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.1.cmp(&b.1).then_with(|| a.2.label.cmp(&b.2.label)),
+    });
+    let mut out: Vec<DistinctFieldItem> = items.into_iter().map(|(_, _, it)| it).collect();
+    if has_blank {
+        out.push(DistinctFieldItem {
+            key: "(空白)".into(),
+            label: "(空白)".into(),
+        });
+    }
+    out
+}
+
 /// 返回源表某列按分组方式归一后的所有去重标签（已按拼音排序，供筛选器与切片器使用）
 pub fn distinct_field_values(
     sheet: &Sheet,
@@ -1882,36 +2103,10 @@ pub fn distinct_field_values(
     col: u32,
     group: &GroupBy,
 ) -> Vec<String> {
-    let (r1, _, r2, _) = source;
-    let first = r1.saturating_add(1);
-    if first > r2 {
-        return Vec::new();
-    }
-    let mut set: FxHashSet<String> = Default::default();
-    let mut has_blank = false;
-    for r in first..=r2 {
-        let v = sheet.value_ref(r, col);
-        if matches!(v.as_ref(), Value::Empty) {
-            has_blank = true;
-            continue;
-        }
-        let k = group_key(v.as_ref(), group);
-        if k.is_empty() {
-            has_blank = true;
-        } else {
-            set.insert(k);
-        }
-    }
-    let mut vals: Vec<(Vec<u8>, String)> = set
+    distinct_field_items_with_styles(sheet, None, source, col, group)
         .into_iter()
-        .map(|s| (crate::collate::sort_key(&s), s))
-        .collect();
-    vals.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let mut out: Vec<String> = vals.into_iter().map(|(_, s)| s).collect();
-    if has_blank {
-        out.push("(空白)".into());
-    }
-    out
+        .map(|it| it.key)
+        .collect()
 }
 
 #[inline]
@@ -1928,12 +2123,73 @@ fn normalize_blank(s: String) -> String {
 // =========================================================================
 
 pub fn compute_table(source_sheet: &Sheet, model: &PivotTableModel) -> ComputedPivot {
+    compute_table_inner(source_sheet, None, model)
+}
+
+/// 带工作簿样式表的透视表计算：可将带日期格式的序列号在页筛选单项、行/列标签及小计中渲染为易读日期（如 `2021/8/1`），
+/// 同时保持内部匹配键与 OOXML 缓存完全一致。
+pub fn compute_table_with_styles(
+    source_sheet: &Sheet,
+    styles: &StyleTable,
+    model: &PivotTableModel,
+) -> ComputedPivot {
+    compute_table_inner(source_sheet, Some(styles), model)
+}
+
+fn compute_table_inner(
+    source_sheet: &Sheet,
+    styles: Option<&StyleTable>,
+    model: &PivotTableModel,
+) -> ComputedPivot {
     let spec = &model.spec;
     let opts = &model.options;
     let (r1, c1, r2, c2) = spec.source;
     let n_src_cols = (c2.saturating_sub(c1) + 1) as usize;
     let src_headers: Vec<String> = (c1..=c2).map(|c| header_name(source_sheet, r1, c)).collect();
     let hdr = |col: u32| header_name(source_sheet, r1, col);
+
+    // 预检引用到的筛选/行/列字段哪些列为日期格式列，避免把序列号原样展示给用户
+    let mut date_cols: FxHashSet<u32> = FxHashSet::default();
+    if let Some(st) = styles {
+        let mut check_col = |col: u32| {
+            if !date_cols.contains(&col) && is_date_formatted_col(source_sheet, st, spec.source, col) {
+                date_cols.insert(col);
+            }
+        };
+        for f in &spec.filters {
+            check_col(f.col);
+        }
+        for rf in &spec.rows {
+            if rf.group == GroupBy::None {
+                check_col(rf.col);
+            }
+        }
+        for cf in &spec.cols {
+            if cf.group == GroupBy::None {
+                check_col(cf.col);
+            }
+        }
+    }
+    let fmt_key = |col: u32, group: &GroupBy, raw: &str| -> String {
+        if *group == GroupBy::None
+            && date_cols.contains(&col)
+            && let Ok(serial) = raw.parse::<f64>()
+            && let Some(date_str) = format_date_serial_label(serial)
+        {
+            return date_str;
+        }
+        raw.to_string()
+    };
+    let fmt_row_key = |depth: usize, raw: &str| -> String {
+        spec.rows
+            .get(depth)
+            .map_or_else(|| raw.to_string(), |rf| fmt_key(rf.col, &rf.group, raw))
+    };
+    let fmt_col_key = |depth: usize, raw: &str| -> String {
+        spec.cols
+            .get(depth)
+            .map_or_else(|| raw.to_string(), |cf| fmt_key(cf.col, &cf.group, raw))
+    };
 
     // 解析计算字段
     let parsed_calc_fields: Vec<(String, CalcExpr)> = opts
@@ -1968,7 +2224,7 @@ pub fn compute_table(source_sheet: &Sheet, model: &PivotTableModel) -> ComputedP
             let label = if f.keep.is_empty() {
                 "(全部)".to_string()
             } else if f.keep.len() == 1 {
-                f.keep[0].clone()
+                fmt_key(f.col, &GroupBy::None, &f.keep[0])
             } else {
                 format!("(多项：{} 项)", f.keep.len())
             };
@@ -2352,10 +2608,11 @@ pub fn compute_table(source_sheet: &Sheet, model: &PivotTableModel) -> ComputedP
                 ci += 1;
             }
             let pref = vec![top.clone()];
+            let top_disp = fmt_col_key(0, &top);
             if collapsed_col_set.contains(&pref) {
                 col_slots.push(ActiveColSlot::Collapsed {
                     prefix: pref,
-                    label: top,
+                    label: top_disp,
                 });
             } else {
                 for p in &col_paths[start..ci] {
@@ -2366,7 +2623,7 @@ pub fn compute_table(source_sheet: &Sheet, model: &PivotTableModel) -> ComputedP
                 if show_col_sub {
                     col_slots.push(ActiveColSlot::Subtotal {
                         prefix: pref,
-                        label: format!("{top} 汇总"),
+                        label: format!("{top_disp} 汇总"),
                     });
                 }
             }
@@ -2586,9 +2843,10 @@ pub fn compute_table(source_sheet: &Sheet, model: &PivotTableModel) -> ComputedP
                 match slot {
                     ActiveColSlot::Leaf(p) => {
                         if let Some(lbl) = p.get(lvl) {
+                            let disp = fmt_col_key(lvl, lbl);
                             if lvl == 0 && col_depth >= 2 {
                                 if *lbl != prev_top {
-                                    h[gc] = lbl.clone();
+                                    h[gc] = disp;
                                     prev_top = lbl.clone();
                                     meta.collapse_buttons.push(PivotCollapseButton {
                                         row: hr,
@@ -2599,7 +2857,7 @@ pub fn compute_table(source_sheet: &Sheet, model: &PivotTableModel) -> ComputedP
                                     });
                                 }
                             } else {
-                                h[gc] = lbl.clone();
+                                h[gc] = disp;
                             }
                         }
                     }
@@ -2817,7 +3075,7 @@ pub fn compute_table(source_sheet: &Sheet, model: &PivotTableModel) -> ComputedP
     } else if spec.rows.len() == 1 {
         for rp in &row_paths {
             let mut line = vec![Value::Empty; total_cols];
-            line[0] = Value::Text(rp[0].clone().into());
+            line[0] = Value::Text(fmt_row_key(0, &rp[0]).into());
             let vals = eval_row_values(&data[rp]);
             for (i, v) in vals.into_iter().enumerate() {
                 line[row_label_cols + i] = v;
@@ -2868,6 +3126,7 @@ pub fn compute_table(source_sheet: &Sheet, model: &PivotTableModel) -> ComputedP
             }
             let group_paths = &row_paths[start..i];
             let top_pref = vec![top.clone()];
+            let top_disp = fmt_row_key(0, &top);
             let is_collapsed = collapsed_row_set.contains(&top_pref);
             let group_cm = merge_cols_maps(group_paths);
             let group_vals = eval_row_values(&group_cm);
@@ -2892,7 +3151,7 @@ pub fn compute_table(source_sheet: &Sheet, model: &PivotTableModel) -> ComputedP
                     collapsed: true,
                 });
                 let mut line = vec![Value::Empty; total_cols];
-                line[0] = Value::Text(top.clone().into());
+                line[0] = Value::Text(top_disp.clone().into());
                 for (vi, v) in group_vals.into_iter().enumerate() {
                     line[row_label_cols + vi] = v;
                 }
@@ -2919,7 +3178,7 @@ pub fn compute_table(source_sheet: &Sheet, model: &PivotTableModel) -> ComputedP
                     collapsed: false,
                 });
                 let mut line = vec![Value::Empty; total_cols];
-                line[0] = Value::Text(top.clone().into());
+                line[0] = Value::Text(top_disp.clone().into());
                 if show_top_sub && opts.subtotal_pos == SubtotalPos::Top {
                     for (vi, v) in group_vals.iter().cloned().enumerate() {
                         line[row_label_cols + vi] = v;
@@ -2951,7 +3210,10 @@ pub fn compute_table(source_sheet: &Sheet, model: &PivotTableModel) -> ComputedP
                 let mut line = vec![Value::Empty; total_cols];
                 let indent: u8 = match opts.report_layout {
                     ReportLayout::Compact => {
-                        let tail = rp.last().cloned().unwrap_or_default();
+                        let tail = rp
+                            .last()
+                            .map(|s| fmt_row_key(rp.len() - 1, s))
+                            .unwrap_or_default();
                         line[0] = Value::Text(tail.into());
                         ((rp.len().saturating_sub(1)) * 2).min(12) as u8
                     }
@@ -2959,7 +3221,7 @@ pub fn compute_table(source_sheet: &Sheet, model: &PivotTableModel) -> ComputedP
                         for d in 1..rp.len() {
                             let show = opts.repeat_labels || prev_labels[d] != rp[d];
                             if show {
-                                line[d] = Value::Text(rp[d].clone().into());
+                                line[d] = Value::Text(fmt_row_key(d, &rp[d]).into());
                             }
                             prev_labels[d] = rp[d].clone();
                         }
@@ -2969,7 +3231,7 @@ pub fn compute_table(source_sheet: &Sheet, model: &PivotTableModel) -> ComputedP
                         for d in 0..rp.len() {
                             let show = opts.repeat_labels || d + 1 == rp.len() || prev_labels[d] != rp[d];
                             if show {
-                                line[d] = Value::Text(rp[d].clone().into());
+                                line[d] = Value::Text(fmt_row_key(d, &rp[d]).into());
                             }
                             prev_labels[d] = rp[d].clone();
                         }
@@ -2990,7 +3252,7 @@ pub fn compute_table(source_sheet: &Sheet, model: &PivotTableModel) -> ComputedP
 
             if show_top_sub && opts.subtotal_pos == SubtotalPos::Bottom {
                 let mut sline = vec![Value::Empty; total_cols];
-                sline[0] = Value::Text(format!("{top} 汇总").into());
+                sline[0] = Value::Text(format!("{top_disp} 汇总").into());
                 for (vi, v) in group_vals.into_iter().enumerate() {
                     sline[row_label_cols + vi] = v;
                 }
@@ -4204,5 +4466,91 @@ mod tests {
         assert_eq!(res.grid.rows[1][0], Value::Text("2026-Q2".into()));
         assert_eq!(res.grid.rows[1][1], Value::Number(1550.0));
         assert_eq!(res.grid.rows[1][2], Value::Number(2.0));
+    }
+
+    #[test]
+    fn date_serial_column_formats_labels_chronologically_and_filters_accurately() {
+        let mut sh = Sheet::new("-202506");
+        let mut styles = StyleTable::new();
+        let date_sid = styles.intern(CellStyle {
+            format: "yyyy/mm".into(),
+            ..Default::default()
+        });
+        let set_t = |sh: &mut Sheet, r: u32, c: u32, s: &str| {
+            sh.set(r, c, Cell { value: Value::Text(s.into()), formula: None });
+        };
+        let set_n = |sh: &mut Sheet, r: u32, c: u32, n: f64| {
+            sh.set(r, c, Cell { value: Value::Number(n), formula: None });
+        };
+        set_t(&mut sh, 0, 0, "关联编号");
+        set_t(&mut sh, 0, 1, "数值编号");
+        set_t(&mut sh, 0, 2, "日期");
+
+        // 乱序写入 Excel 日期序列号（含同月不同日 2023/6/1 与 2023/6/2）
+        let samples = [
+            (1u32, "A1", 44409.0, 44562.0), // 2022/1/1
+            (2, "A2", 44440.0, 44409.0),    // 2021/8/1
+            (3, "A3", 44531.0, 44531.0),    // 2021/12/1
+            (4, "A4", 44562.0, 44440.0),    // 2021/9/1
+            (5, "A5", 45078.0, 45079.0),    // 2023/6/2
+            (6, "A6", 45079.0, 45078.0),    // 2023/6/1
+        ];
+        for (r, id, plain_num, date_serial) in samples {
+            set_t(&mut sh, r, 0, id);
+            set_n(&mut sh, r, 1, plain_num);
+            set_n(&mut sh, r, 2, date_serial);
+            sh.set_style(r, 2, date_sid);
+        }
+
+        // 模拟整列引用 A1:C1048576（百万行稀疏源表）
+        let src = (0, 0, 1_048_575, 2);
+        let date_items = distinct_field_items_with_styles(&sh, Some(&styles), src, 2, &GroupBy::None);
+        let labels: Vec<&str> = date_items.iter().map(|i| i.label.as_str()).collect();
+        let keys: Vec<&str> = date_items.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["2021/8/1", "2021/9/1", "2021/12/1", "2022/1/1", "2023/6/1", "2023/6/2", "(空白)"],
+            "日期格式列应按时间先后展示可读日期且不得把同月不同日折叠"
+        );
+        assert_eq!(
+            keys,
+            vec!["44409", "44440", "44531", "44562", "45078", "45079", "(空白)"],
+            "内部匹配键必须保持原序列号字符串以兼容筛选与 OOXML"
+        );
+
+        // 非日期格式的普通数值列必须保留数字，不得误转成日期
+        let plain_items = distinct_field_items_with_styles(&sh, Some(&styles), src, 1, &GroupBy::None);
+        assert_eq!(plain_items[0].label, "44409");
+
+        // 搜索辅助兼容 2023/6、2023-06、2023/06/02
+        let june2 = &date_items[5];
+        assert!(pivot_item_matches_query(june2, "2023/6/2"));
+        assert!(pivot_item_matches_query(june2, "2023-06"));
+        assert!(pivot_item_matches_query(june2, "2023/06/02"));
+        assert!(!pivot_item_matches_query(june2, "2022"));
+
+        // 单选一个日期作为页筛选，并且用日期做行字段时，展示格都应为 2023/6/2 而非 45079
+        let spec = PivotSpec2 {
+            source: src,
+            rows: vec![AxisField::plain(2)],
+            cols: vec![],
+            values: vec![ValueField {
+                col: 0,
+                agg: Agg::Count,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            filters: vec![crate::pivot_multi::FilterField {
+                col: 2,
+                keep: vec!["45079".into()],
+            }],
+            layout: PivotLayout::default(),
+        };
+        let model = PivotTableModel::new("日期筛选".into(), "-202506".into(), None, 0, (0, 5), spec);
+        let computed = compute_table_with_styles(&sh, &styles, &model);
+        assert_eq!(computed.grid.page_filters[0].1, "2023/6/2");
+        assert_eq!(computed.grid.rows[0][0], Value::Text("2023/6/2".into()));
+        assert_eq!(computed.grid.rows[0][1], Value::Number(1.0));
     }
 }

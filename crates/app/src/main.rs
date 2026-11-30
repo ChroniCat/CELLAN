@@ -32810,6 +32810,34 @@ impl eframe::App for SheetApp {
                 }
             }
         }
+        // 无界面验收：SC_PIVOT_FILTER="page:0"（或 row:0 / col:0）自动打开当前表首张透视表对应字段的筛选下拉框
+        if let Some(spec) = debug_flags::var("SC_PIVOT_FILTER")
+            && self.tasks.open_rx.is_none()
+            && !self.wb.pivots.is_empty()
+        {
+            static DONE: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
+                && let Some((kind, idx_s)) = spec.split_once(':')
+                && let Ok(fi) = idx_s.trim().parse::<usize>()
+                && let Some(pid) = self
+                    .wb
+                    .pivots
+                    .iter()
+                    .find(|p| p.target_sheet == self.sheet_idx)
+                    .map(|p| p.id)
+            {
+                let target = match kind.trim() {
+                    "page" => Some(sheetcore::pivot_engine::PivotFilterTarget::PageFilter(fi)),
+                    "row" => Some(sheetcore::pivot_engine::PivotFilterTarget::RowField(fi)),
+                    "col" => Some(sheetcore::pivot_engine::PivotFilterTarget::ColField(fi)),
+                    _ => None,
+                };
+                if let Some(t) = target {
+                    self.open_pivot_grid_filter(pid, t, egui::pos2(168.0, 286.0));
+                }
+            }
+        }
         // 无界面验收：SC_CTX_MENU="x,y" 在该屏幕位置弹出单元格右键菜单；SC_CTX_SUB=n 展开第 n 行的子菜单
         if let Some(spec) = debug_flags::var("SC_CTX_MENU") {
             if self.tasks.open_rx.is_none() {

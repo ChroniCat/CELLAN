@@ -17,11 +17,12 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec
 use sheetcore::model::{Cell, Sheet, Value};
 use sheetcore::pivot::{Agg, GroupBy};
 use sheetcore::pivot_engine::{
-    compute_table, detect_expanded_source, distinct_field_values, drill_down_rows,
-    next_pivot_id, profile_source_fields, suggest_presets, write_table_styled, AxisFieldExt,
-    ComputedPivot, FieldKind, FieldProfile, FieldSortMode, PivotFilterTarget, PivotPreset,
-    PivotRowKind, PivotSlicerSpec, PivotStyleTheme, PivotTableModel, ReportLayout, SubtotalPos,
-    TopNFilter, TopNKind, ValueFieldExt,
+    compute_table, compute_table_with_styles, detect_expanded_source,
+    distinct_field_items_with_styles, distinct_field_values, drill_down_rows, next_pivot_id,
+    pivot_item_matches_query, profile_source_fields, suggest_presets, write_table_styled,
+    AxisFieldExt, ComputedPivot, DistinctFieldItem, FieldKind, FieldProfile, FieldSortMode,
+    PivotFilterTarget, PivotPreset, PivotRowKind, PivotSlicerSpec, PivotStyleTheme,
+    PivotTableModel, ReportLayout, SubtotalPos, TopNFilter, TopNKind, ValueFieldExt,
 };
 use sheetcore::pivot_multi::{AxisField, FilterField, PivotLayout, PivotSpec2, ShowAs, ValueField};
 use sheetcore::pivot_parse::parse_a1_range;
@@ -105,8 +106,10 @@ pub(crate) struct PivotFilterPopupState {
     pub target: PivotFilterTarget,
     pub anchor_pos: Pos2,
     pub search: String,
-    pub items: Vec<String>,
+    pub items: Vec<DistinctFieldItem>,
+    pub selected: std::collections::HashSet<String>,
     pub top_n_input: String,
+    pub last_scroll_y: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -126,13 +129,13 @@ pub(crate) enum FieldSettingsPopup {
         bucket_step: String,
         top_n_count: String,
         search: String,
-        distinct_items: Vec<String>,
+        distinct_items: Vec<DistinctFieldItem>,
     },
     Filter {
         pivot_id: u64,
         filter_idx: usize,
         search: String,
-        distinct_items: Vec<String>,
+        distinct_items: Vec<DistinctFieldItem>,
     },
 }
 
@@ -416,7 +419,9 @@ impl SheetApp {
         // 计算并写入样式化网格
         let computed = computed.unwrap_or_else(|| {
             let src = &self.wb.sheets[self.source_sheet_index_of(&model).unwrap_or(src_idx)];
-            sheetcore::formula::with_date_system(self.wb.date_system, || compute_table(src, &model))
+            sheetcore::formula::with_date_system(self.wb.date_system, || {
+                compute_table_with_styles(src, &self.wb.styles, &model)
+            })
         });
 
         let mut deltas = Vec::new();
@@ -617,13 +622,14 @@ impl SheetApp {
             let target_id = self.wb.sheets[model_snap.target_sheet].identity;
             let ds = self.wb.date_system;
             let src_snap = self.wb.sheets[src_idx].clone();
+            let styles_snap = self.wb.styles.clone();
             let lbl = label.to_string();
             let (tx, rx) = std::sync::mpsc::channel();
             self.pivot_ui.bg_rx = Some(rx);
             self.status = format!("正在后台刷新透视表「{}」…", model_snap.name);
             std::thread::spawn(move || {
                 let computed = sheetcore::formula::with_date_system(ds, || {
-                    compute_table(&src_snap, &model_snap)
+                    compute_table_with_styles(&src_snap, &styles_snap, &model_snap)
                 });
                 let _ = tx.send(BgModelPivotDone {
                     doc_uid,
@@ -643,7 +649,7 @@ impl SheetApp {
         }
 
         let computed = sheetcore::formula::with_date_system(self.wb.date_system, || {
-            compute_table(&self.wb.sheets[src_idx], &model_snap)
+            compute_table_with_styles(&self.wb.sheets[src_idx], &self.wb.styles, &model_snap)
         });
         self.commit_computed_pivot(
             pivot_id,
@@ -2059,7 +2065,7 @@ impl SheetApp {
                                         );
                                         match act {
                                             ChipAct::Click => {
-                                                let items = self.distinct_for_col(&edit_model, col, &GroupBy::None);
+                                                let items = self.distinct_items_for_col(&edit_model, col, &GroupBy::None);
                                                 open_settings_req = Some(FieldSettingsPopup::Filter {
                                                     pivot_id: pid,
                                                     filter_idx: i,
@@ -2109,7 +2115,7 @@ impl SheetApp {
                                         );
                                         match act {
                                             ChipAct::Click => {
-                                                let items = self.distinct_for_col(&edit_model, col, &grp);
+                                                let items = self.distinct_items_for_col(&edit_model, col, &grp);
                                                 let step = match grp {
                                                     GroupBy::Bucket(w) => format!("{w}"),
                                                     _ => "100".into(),
@@ -2178,7 +2184,7 @@ impl SheetApp {
                                         );
                                         match act {
                                             ChipAct::Click => {
-                                                let items = self.distinct_for_col(&edit_model, col, &grp);
+                                                let items = self.distinct_items_for_col(&edit_model, col, &grp);
                                                 let step = match grp {
                                                     GroupBy::Bucket(w) => format!("{w}"),
                                                     _ => "100".into(),
@@ -2496,12 +2502,23 @@ impl SheetApp {
         rect
     }
 
-    fn distinct_for_col(&self, model: &PivotTableModel, col: u32, group: &GroupBy) -> Vec<String> {
+    fn distinct_items_for_col(
+        &self,
+        model: &PivotTableModel,
+        col: u32,
+        group: &GroupBy,
+    ) -> Vec<DistinctFieldItem> {
         let Some(si) = self.source_sheet_index_of(model) else {
             return Vec::new();
         };
         sheetcore::formula::with_date_system(self.wb.date_system, || {
-            distinct_field_values(&self.wb.sheets[si], model.spec.source, col, group)
+            distinct_field_items_with_styles(
+                &self.wb.sheets[si],
+                Some(&self.wb.styles),
+                model.spec.source,
+                col,
+                group,
+            )
         })
     }
 
@@ -2636,38 +2653,46 @@ impl SheetApp {
                                             .as_ref()
                                             .map(|(_, v)| v.as_str())
                                             .unwrap_or(PREVIOUS_ITEM);
+                                        let grp = axes
+                                            .rows
+                                            .iter()
+                                            .chain(&axes.cols)
+                                            .find(|f| f.col == col)
+                                            .map(|f| f.group.clone())
+                                            .unwrap_or(GroupBy::None);
+                                        let base_items = self.distinct_items_for_col(model, col, &grp);
                                         let display = |item: &str| match item {
                                             PREVIOUS_ITEM => "（上一项）".to_owned(),
                                             NEXT_ITEM => "（下一项）".to_owned(),
-                                            _ => item.to_owned(),
+                                            _ => base_items
+                                                .iter()
+                                                .find(|it| it.key == item)
+                                                .map(|it| it.label.clone())
+                                                .unwrap_or_else(|| item.to_owned()),
                                         };
                                         egui::ComboBox::from_id_salt("pivot_base_item")
                                             .selected_text(display(item))
                                             .show_ui(ui, |ui| {
-                                                let grp = axes
-                                                    .rows
-                                                    .iter()
-                                                    .chain(&axes.cols)
-                                                    .find(|f| f.col == col)
-                                                    .map(|f| f.group.clone())
-                                                    .unwrap_or(GroupBy::None);
-                                                for choice in
-                                                    [PREVIOUS_ITEM.to_owned(), NEXT_ITEM.to_owned()]
-                                                        .into_iter()
-                                                        .chain(
-                                                            self.distinct_for_col(model, col, &grp),
-                                                        )
-                                                {
+                                                for (choice_key, choice_label) in [
+                                                    (PREVIOUS_ITEM.to_owned(), "（上一项）".to_owned()),
+                                                    (NEXT_ITEM.to_owned(), "（下一项）".to_owned()),
+                                                ]
+                                                .into_iter()
+                                                .chain(
+                                                    base_items
+                                                        .iter()
+                                                        .map(|it| (it.key.clone(), it.label.clone())),
+                                                ) {
                                                     if ui
                                                         .selectable_label(
                                                             vf.base
                                                                 .as_ref()
-                                                                .is_some_and(|(_, v)| *v == choice),
-                                                            display(&choice),
+                                                                .is_some_and(|(_, v)| *v == choice_key),
+                                                            &choice_label,
                                                         )
                                                         .clicked()
                                                     {
-                                                        vf.base = Some((col, choice));
+                                                        vf.base = Some((col, choice_key));
                                                     }
                                                 }
                                             });
@@ -2915,27 +2940,42 @@ impl SheetApp {
                                 ext.hidden_items.clear();
                             }
                             if ui.small_button("全不选").clicked() {
-                                ext.hidden_items = distinct_items.clone();
+                                ext.hidden_items = distinct_items.iter().map(|it| it.key.clone()).collect();
                             }
                         });
-                        let q = search.trim().to_lowercase();
-                        egui::ScrollArea::vertical()
-                            .id_salt("pas_items_scroll")
-                            .max_height(150.0)
+                        let pal = theme::palette();
+                        egui::Frame::NONE
+                            .fill(pal.page_bg)
+                            .stroke(Stroke::new(1.0, pal.card_border))
+                            .corner_radius(4.0)
+                            .inner_margin(egui::Margin::symmetric(4, 4))
                             .show(ui, |ui| {
-                                for it in distinct_items.iter() {
-                                    if !q.is_empty() && !it.to_lowercase().contains(&q) {
-                                        continue;
-                                    }
-                                    let mut vis = !ext.hidden_items.iter().any(|h| h == it);
-                                    if ui.checkbox(&mut vis, it).changed() {
-                                        if vis {
-                                            ext.hidden_items.retain(|h| h != it);
-                                        } else {
-                                            ext.hidden_items.push(it.clone());
+                                ui.spacing_mut().scroll.floating = false;
+                                ui.spacing_mut().scroll.foreground_color = true;
+                                ui.spacing_mut().scroll.bar_width = 8.0;
+                                let matched: Vec<usize> = distinct_items
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, it)| pivot_item_matches_query(it, search))
+                                    .map(|(i, _)| i)
+                                    .collect();
+                                egui::ScrollArea::vertical()
+                                    .id_salt("pas_items_scroll")
+                                    .max_height(150.0)
+                                    .auto_shrink([false, false])
+                                    .show_rows(ui, 22.0, matched.len(), |ui, range| {
+                                        for pos in range {
+                                            let it = &distinct_items[matched[pos]];
+                                            let mut vis = !ext.hidden_items.iter().any(|h| h == &it.key);
+                                            if ui.checkbox(&mut vis, &it.label).changed() {
+                                                if vis {
+                                                    ext.hidden_items.retain(|h| h != &it.key);
+                                                } else {
+                                                    ext.hidden_items.push(it.key.clone());
+                                                }
+                                            }
                                         }
-                                    }
-                                }
+                                    });
                             });
 
                         ui.add_space(6.0);
@@ -2992,7 +3032,7 @@ impl SheetApp {
                     apply_id = Some((pid, format!("「{fname}」按年+月层次组合")));
                     keep_open = false;
                 } else if group_changed {
-                    let new_items = self.distinct_for_col(&self.wb.pivots[pidx], field.col, &field.group);
+                    let new_items = self.distinct_items_for_col(&self.wb.pivots[pidx], field.col, &field.group);
                     *distinct_items = new_items;
                     ext.hidden_items.clear();
                     if row_flag {
@@ -3050,40 +3090,55 @@ impl SheetApp {
                             }
                         });
                         ui.add_space(4.0);
-                        let q = search.trim().to_lowercase();
-                        egui::ScrollArea::vertical()
-                            .id_salt("pfs_scroll")
-                            .max_height(210.0)
+                        let pal = theme::palette();
+                        egui::Frame::NONE
+                            .fill(pal.page_bg)
+                            .stroke(Stroke::new(1.0, pal.card_border))
+                            .corner_radius(4.0)
+                            .inner_margin(egui::Margin::symmetric(4, 4))
                             .show(ui, |ui| {
-                                for it in distinct_items.iter() {
-                                    if !q.is_empty() && !it.to_lowercase().contains(&q) {
-                                        continue;
-                                    }
-                                    let mut on = keep.is_empty() || keep.iter().any(|k| k == it);
-                                    if ui.checkbox(&mut on, it).changed() {
-                                        if keep.is_empty() {
-                                            // 从「全部」切为具体保留列表（排除当前项）
-                                            keep = distinct_items
-                                                .iter()
-                                                .filter(|x| *x != it)
-                                                .cloned()
-                                                .collect();
-                                        } else if on {
-                                            keep.retain(|k| k != "\u{0001}__NONE__");
-                                            if !keep.iter().any(|k| k == it) {
-                                                keep.push(it.clone());
-                                            }
-                                            if keep.len() >= distinct_items.len() {
-                                                keep.clear();
-                                            }
-                                        } else {
-                                            keep.retain(|k| k != it);
-                                            if keep.is_empty() {
-                                                keep.push("\u{0001}__NONE__".into());
+                                ui.spacing_mut().scroll.floating = false;
+                                ui.spacing_mut().scroll.foreground_color = true;
+                                ui.spacing_mut().scroll.bar_width = 8.0;
+                                let matched: Vec<usize> = distinct_items
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, it)| pivot_item_matches_query(it, search))
+                                    .map(|(i, _)| i)
+                                    .collect();
+                                egui::ScrollArea::vertical()
+                                    .id_salt("pfs_scroll")
+                                    .max_height(210.0)
+                                    .auto_shrink([false, false])
+                                    .show_rows(ui, 22.0, matched.len(), |ui, range| {
+                                        for pos in range {
+                                            let it = &distinct_items[matched[pos]];
+                                            let mut on = keep.is_empty() || keep.iter().any(|k| k == &it.key);
+                                            if ui.checkbox(&mut on, &it.label).changed() {
+                                                if keep.is_empty() {
+                                                    // 从「全部」切为具体保留列表（排除当前项）
+                                                    keep = distinct_items
+                                                        .iter()
+                                                        .filter(|x| x.key != it.key)
+                                                        .map(|x| x.key.clone())
+                                                        .collect();
+                                                } else if on {
+                                                    keep.retain(|k| k != "\u{0001}__NONE__");
+                                                    if !keep.iter().any(|k| k == &it.key) {
+                                                        keep.push(it.key.clone());
+                                                    }
+                                                    if keep.len() >= distinct_items.len() {
+                                                        keep.clear();
+                                                    }
+                                                } else {
+                                                    keep.retain(|k| k != &it.key);
+                                                    if keep.is_empty() {
+                                                        keep.push("\u{0001}__NONE__".into());
+                                                    }
+                                                }
                                             }
                                         }
-                                    }
-                                }
+                                    });
                             });
                         ui.separator();
                         ui.horizontal(|ui| {
@@ -3638,7 +3693,12 @@ impl SheetApp {
         }
     }
 
-    fn open_pivot_grid_filter(&mut self, pivot_id: u64, target: PivotFilterTarget, pos: Pos2) {
+    pub(crate) fn open_pivot_grid_filter(
+        &mut self,
+        pivot_id: u64,
+        target: PivotFilterTarget,
+        pos: Pos2,
+    ) {
         let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pivot_id) else {
             return;
         };
@@ -3671,14 +3731,58 @@ impl SheetApp {
                 (f.col, f.group.clone(), tn)
             }
         };
-        let items = self.distinct_for_col(model, col, &grp);
+        let items = self.distinct_items_for_col(model, col, &grp);
+        let selected: std::collections::HashSet<String> = match target {
+            PivotFilterTarget::PageFilter(fi) => {
+                let keep = &model.spec.filters[fi].keep;
+                if keep.is_empty() {
+                    items.iter().map(|it| it.key.clone()).collect()
+                } else {
+                    let keep_set: std::collections::HashSet<&str> =
+                        keep.iter().map(String::as_str).collect();
+                    items
+                        .iter()
+                        .filter(|it| keep_set.contains(it.key.as_str()))
+                        .map(|it| it.key.clone())
+                        .collect()
+                }
+            }
+            PivotFilterTarget::RowField(fi) => {
+                let hidden: std::collections::HashSet<&str> = model
+                    .options
+                    .row_ext
+                    .get(fi)
+                    .map(|e| e.hidden_items.iter().map(String::as_str).collect())
+                    .unwrap_or_default();
+                items
+                    .iter()
+                    .filter(|it| !hidden.contains(it.key.as_str()))
+                    .map(|it| it.key.clone())
+                    .collect()
+            }
+            PivotFilterTarget::ColField(fi) => {
+                let hidden: std::collections::HashSet<&str> = model
+                    .options
+                    .col_ext
+                    .get(fi)
+                    .map(|e| e.hidden_items.iter().map(String::as_str).collect())
+                    .unwrap_or_default();
+                items
+                    .iter()
+                    .filter(|it| !hidden.contains(it.key.as_str()))
+                    .map(|it| it.key.clone())
+                    .collect()
+            }
+        };
         self.pivot_ui.grid_filter = Some(PivotFilterPopupState {
             pivot_id,
             target,
             anchor_pos: pos,
             search: String::new(),
             items,
+            selected,
             top_n_input: tn,
+            last_scroll_y: 0.0,
         });
     }
 
@@ -3695,6 +3799,79 @@ impl SheetApp {
         let pal = theme::palette();
         let mut keep_open = true;
         let mut apply_label: Option<String> = None;
+        let mut commit_selection = false;
+
+        let draw_filter_row = |ui: &mut egui::Ui, label: &str, checked: bool, mixed: bool| -> bool {
+            let row_h = 22.0;
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width().max(80.0), row_h), Sense::click());
+            let p = ui.painter();
+            if resp.hovered() || resp.is_pointer_button_down_on() {
+                let bg = if resp.is_pointer_button_down_on() {
+                    pal.pressed
+                } else {
+                    pal.hover
+                };
+                p.rect_filled(rect.shrink2(Vec2::new(2.0, 0.0)), 3.0, bg);
+            }
+            let boxr = Rect::from_min_size(
+                Pos2::new(rect.left() + 6.0, rect.center().y - 6.5),
+                Vec2::splat(13.0),
+            );
+            let active = checked || mixed;
+            let ink = if pal.theme.is_dark() {
+                Color32::BLACK
+            } else {
+                Color32::WHITE
+            };
+            p.rect_filled(boxr, 2.5, if active { pal.accent } else { pal.card_bg });
+            p.rect_stroke(
+                boxr,
+                2.5,
+                Stroke::new(1.0, if active { pal.accent } else { pal.text_muted }),
+                egui::StrokeKind::Inside,
+            );
+            if mixed {
+                p.rect_filled(Rect::from_center_size(boxr.center(), Vec2::new(7.0, 1.6)), 0.0, ink);
+            } else if checked {
+                let st_ck = Stroke::new(1.6, ink);
+                let mid = Pos2::new(boxr.left() + 5.2, boxr.bottom() - 3.2);
+                p.line_segment([Pos2::new(boxr.left() + 2.6, boxr.center().y), mid], st_ck);
+                p.line_segment([mid, Pos2::new(boxr.right() - 2.2, boxr.top() + 3.2)], st_ck);
+            }
+            let text_left = boxr.right() + 7.0;
+            let max_text_w = (rect.right() - text_left - 4.0).max(20.0);
+            let font = FontId::proportional(12.0);
+            let galley = p.layout_no_wrap(label.to_string(), font.clone(), pal.text);
+            let clipped = galley.size().x > max_text_w;
+            let text_clip = Rect::from_min_max(
+                Pos2::new(text_left, rect.top()),
+                Pos2::new(rect.right() - 4.0, rect.bottom()),
+            );
+            p.with_clip_rect(ui.clip_rect().intersect(text_clip)).galley(
+                Pos2::new(text_left, rect.center().y - galley.size().y * 0.5),
+                galley,
+                pal.text,
+            );
+            if clipped {
+                resp.on_hover_text(label).clicked()
+            } else {
+                resp.clicked()
+            }
+        };
+
+        let is_page_filter = matches!(st.target, PivotFilterTarget::PageFilter(_));
+        let screen_h = ctx.screen_rect().height();
+        let list_h = if is_page_filter {
+            (screen_h - 170.0).clamp(110.0, 236.0)
+        } else {
+            (screen_h - 240.0).clamp(100.0, 204.0)
+        };
+        let scroll_salt = match st.target {
+            PivotFilterTarget::PageFilter(fi) => ("pgf_page_scroll", st.pivot_id, fi),
+            PivotFilterTarget::RowField(fi) => ("pgf_row_scroll", st.pivot_id, fi),
+            PivotFilterTarget::ColField(fi) => ("pgf_col_scroll", st.pivot_id, fi),
+        };
 
         let area = egui::Area::new(egui::Id::new("pivot_grid_filter_popup"))
             .order(egui::Order::Foreground)
@@ -3707,156 +3884,289 @@ impl SheetApp {
                     .corner_radius(6.0)
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
-                        ui.set_width(248.0);
-                        match st.target {
-                            PivotFilterTarget::RowField(fi) | PivotFilterTarget::ColField(fi) => {
-                                let is_row = matches!(st.target, PivotFilterTarget::RowField(_));
-                                let ext = if is_row {
-                                    &mut self.wb.pivots[pidx].options.row_ext[fi]
-                                } else {
-                                    &mut self.wb.pivots[pidx].options.col_ext[fi]
-                                };
-                                // 快捷排序按钮行
-                                ui.horizontal(|ui| {
-                                    if ui.selectable_label(ext.sort == FieldSortMode::PinyinAsc, "A→Z").clicked() {
-                                        ext.sort = FieldSortMode::PinyinAsc;
-                                        apply_label = Some("按标签升序排列".into());
-                                    }
-                                    if ui.selectable_label(ext.sort == FieldSortMode::PinyinDesc, "Z→A").clicked() {
-                                        ext.sort = FieldSortMode::PinyinDesc;
-                                        apply_label = Some("按标签降序排列".into());
-                                    }
-                                    if ui.selectable_label(matches!(ext.sort, FieldSortMode::ValueDesc(_)), "按值↓").clicked() {
-                                        ext.sort = FieldSortMode::ValueDesc(0);
-                                        apply_label = Some("按汇总值降序排列".into());
-                                    }
-                                    if ui.selectable_label(matches!(ext.sort, FieldSortMode::ValueAsc(_)), "按值↑").clicked() {
-                                        ext.sort = FieldSortMode::ValueAsc(0);
-                                        apply_label = Some("按汇总值升序排列".into());
-                                    }
-                                });
-                                // Top N 快捷行
-                                ui.horizontal(|ui| {
-                                    let mut tn_on = ext.top_n.is_some();
-                                    if ui.checkbox(&mut tn_on, "Top").changed() {
-                                        if tn_on {
-                                            let c = st.top_n_input.trim().parse::<usize>().unwrap_or(10).max(1);
-                                            ext.top_n = Some(TopNFilter { kind: TopNKind::Top, count: c, value_idx: 0 });
-                                        } else {
-                                            ext.top_n = None;
-                                        }
-                                        apply_label = Some("切换 Top N 筛选".into());
-                                    }
-                                    if ui
-                                        .add(egui::TextEdit::singleline(&mut st.top_n_input).desired_width(36.0))
-                                        .changed()
-                                        && let Some(tn) = ext.top_n.as_mut()
-                                        && let Ok(c) = st.top_n_input.trim().parse::<usize>()
-                                        && c > 0
-                                    {
-                                        tn.count = c;
-                                        apply_label = Some(format!("筛选前 {c} 项"));
-                                    }
-                                    if ext.top_n.is_some() && ui.small_button("清除").clicked() {
+                        let popup_w = 264.0;
+                        ui.set_width(popup_w);
+                        if let PivotFilterTarget::RowField(fi) | PivotFilterTarget::ColField(fi) =
+                            st.target
+                        {
+                            let is_row = matches!(st.target, PivotFilterTarget::RowField(_));
+                            let ext = if is_row {
+                                &mut self.wb.pivots[pidx].options.row_ext[fi]
+                            } else {
+                                &mut self.wb.pivots[pidx].options.col_ext[fi]
+                            };
+                            // 快捷排序按钮行
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .selectable_label(ext.sort == FieldSortMode::PinyinAsc, "A→Z")
+                                    .clicked()
+                                {
+                                    ext.sort = FieldSortMode::PinyinAsc;
+                                    apply_label = Some("按标签升序排列".into());
+                                }
+                                if ui
+                                    .selectable_label(ext.sort == FieldSortMode::PinyinDesc, "Z→A")
+                                    .clicked()
+                                {
+                                    ext.sort = FieldSortMode::PinyinDesc;
+                                    apply_label = Some("按标签降序排列".into());
+                                }
+                                if ui
+                                    .selectable_label(
+                                        matches!(ext.sort, FieldSortMode::ValueDesc(_)),
+                                        "按值↓",
+                                    )
+                                    .clicked()
+                                {
+                                    ext.sort = FieldSortMode::ValueDesc(0);
+                                    apply_label = Some("按汇总值降序排列".into());
+                                }
+                                if ui
+                                    .selectable_label(
+                                        matches!(ext.sort, FieldSortMode::ValueAsc(_)),
+                                        "按值↑",
+                                    )
+                                    .clicked()
+                                {
+                                    ext.sort = FieldSortMode::ValueAsc(0);
+                                    apply_label = Some("按汇总值升序排列".into());
+                                }
+                            });
+                            // Top N 快捷行
+                            ui.horizontal(|ui| {
+                                let mut tn_on = ext.top_n.is_some();
+                                if ui.checkbox(&mut tn_on, "Top").changed() {
+                                    if tn_on {
+                                        let c = st
+                                            .top_n_input
+                                            .trim()
+                                            .parse::<usize>()
+                                            .unwrap_or(10)
+                                            .max(1);
+                                        ext.top_n = Some(TopNFilter {
+                                            kind: TopNKind::Top,
+                                            count: c,
+                                            value_idx: 0,
+                                        });
+                                    } else {
                                         ext.top_n = None;
-                                        apply_label = Some("清除 Top N 筛选".into());
                                     }
-                                });
-                                ui.separator();
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut st.search)
-                                            .hint_text("搜索项目…")
-                                            .desired_width(142.0),
-                                    );
-                                    if ui.small_button("全选").clicked() {
-                                        ext.hidden_items.clear();
-                                        apply_label = Some("清除字段筛选".into());
-                                    }
-                                    if ui.small_button("反选").clicked() {
-                                        let old: std::collections::HashSet<String> =
-                                            ext.hidden_items.iter().cloned().collect();
-                                        ext.hidden_items = st
-                                            .items
-                                            .iter()
-                                            .filter(|x| !old.contains(*x))
-                                            .cloned()
-                                            .collect();
-                                        apply_label = Some("反选字段筛选".into());
-                                    }
-                                });
-                                let q = st.search.trim().to_lowercase();
-                                egui::ScrollArea::vertical()
-                                    .id_salt("pgf_axis_scroll")
-                                    .max_height(190.0)
-                                    .show(ui, |ui| {
-                                        for it in &st.items {
-                                            if !q.is_empty() && !it.to_lowercase().contains(&q) {
-                                                continue;
-                                            }
-                                            let mut vis = !ext.hidden_items.iter().any(|h| h == it);
-                                            if ui.checkbox(&mut vis, it).changed() {
-                                                if vis {
-                                                    ext.hidden_items.retain(|h| h != it);
-                                                } else {
-                                                    ext.hidden_items.push(it.clone());
-                                                }
-                                                apply_label = Some("筛选透视表项目".into());
-                                            }
-                                        }
-                                    });
-                            }
-                            PivotFilterTarget::PageFilter(fi) => {
-                                let keep = &mut self.wb.pivots[pidx].spec.filters[fi].keep;
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut st.search)
-                                            .hint_text("搜索筛选值…")
-                                            .desired_width(166.0),
-                                    );
-                                    if ui.small_button("全部").clicked() {
-                                        keep.clear();
-                                        apply_label = Some("清除报表筛选".into());
-                                    }
-                                });
-                                let q = st.search.trim().to_lowercase();
-                                egui::ScrollArea::vertical()
-                                    .id_salt("pgf_page_scroll")
-                                    .max_height(210.0)
-                                    .show(ui, |ui| {
-                                        for it in &st.items {
-                                            if !q.is_empty() && !it.to_lowercase().contains(&q) {
-                                                continue;
-                                            }
-                                            let mut on = keep.is_empty() || keep.iter().any(|k| k == it);
-                                            if ui.checkbox(&mut on, it).changed() {
-                                                if keep.is_empty() {
-                                                    *keep = st
-                                                        .items
-                                                        .iter()
-                                                        .filter(|x| *x != it)
-                                                        .cloned()
-                                                        .collect();
-                                                } else if on {
-                                                    if !keep.iter().any(|k| k == it) {
-                                                        keep.push(it.clone());
-                                                    }
-                                                    if keep.len() >= st.items.len() {
-                                                        keep.clear();
-                                                    }
-                                                } else {
-                                                    keep.retain(|k| k != it);
-                                                }
-                                                apply_label = Some("更新报表筛选".into());
-                                            }
-                                        }
-                                    });
-                            }
+                                    apply_label = Some("切换 Top N 筛选".into());
+                                }
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut st.top_n_input)
+                                            .desired_width(36.0),
+                                    )
+                                    .changed()
+                                    && let Some(tn) = ext.top_n.as_mut()
+                                    && let Ok(c) = st.top_n_input.trim().parse::<usize>()
+                                    && c > 0
+                                {
+                                    tn.count = c;
+                                    apply_label = Some(format!("筛选前 {c} 项"));
+                                }
+                                if ext.top_n.is_some() && ui.small_button("清除").clicked() {
+                                    ext.top_n = None;
+                                    apply_label = Some("清除 Top N 筛选".into());
+                                }
+                            });
+                            ui.separator();
                         }
-                        ui.separator();
+
+                        // 搜索栏（支持日期 2025/5、2025-05 等写法）
                         ui.horizontal(|ui| {
+                            ui.set_width(popup_w);
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("完成").clicked() {
+                                if !st.search.is_empty() && ui.small_button("×").clicked() {
+                                    st.search.clear();
+                                }
+                                let edit_w = ui.available_width().max(80.0);
+                                ui.add_sized(
+                                    [edit_w, 24.0],
+                                    egui::TextEdit::singleline(&mut st.search)
+                                        .desired_width(edit_w)
+                                        .hint_text("搜索筛选值…"),
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+
+                        let matched: Vec<usize> = st
+                            .items
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, it)| pivot_item_matches_query(it, &st.search))
+                            .map(|(i, _)| i)
+                            .collect();
+                        let matched_checked = matched
+                            .iter()
+                            .filter(|&&i| st.selected.contains(&st.items[i].key))
+                            .count();
+                        let all_matched_on = !matched.is_empty() && matched_checked == matched.len();
+                        let mixed_matched = matched_checked > 0 && matched_checked < matched.len();
+
+                        // 固定在顶部的「(全选)」复选框 + 已选计数，与下方列表框内复选框像素对齐
+                        egui::Frame::NONE
+                            .inner_margin(egui::Margin::symmetric(4, 0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.set_width((popup_w - 8.0).max(120.0));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{}/{}",
+                                                    st.selected.len(),
+                                                    st.items.len()
+                                                ))
+                                                .size(11.0)
+                                                .color(pal.text_weak),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    let all_lbl = if st.search.trim().is_empty() {
+                                                        "(全选)"
+                                                    } else {
+                                                        "(全选搜索结果)"
+                                                    };
+                                                    if draw_filter_row(
+                                                        ui,
+                                                        all_lbl,
+                                                        all_matched_on,
+                                                        mixed_matched,
+                                                    ) {
+                                                        if all_matched_on {
+                                                            for &idx in &matched {
+                                                                st.selected
+                                                                    .remove(&st.items[idx].key);
+                                                            }
+                                                        } else {
+                                                            for &idx in &matched {
+                                                                st.selected.insert(
+                                                                    st.items[idx].key.clone(),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        },
+                                    );
+                                });
+                            });
+                        ui.add_space(3.0);
+
+                        // 带边框的铺满宽度虚拟化滚动列表：
+                        // auto_shrink([false, false]) 确保整个列表宽都能响应滚轮，滚动条紧贴右侧且清晰可见。
+                        egui::Frame::NONE
+                            .fill(pal.page_bg)
+                            .stroke(Stroke::new(1.0, pal.card_border))
+                            .corner_radius(4.0)
+                            .inner_margin(egui::Margin::symmetric(4, 4))
+                            .show(ui, |ui| {
+                                let list_w = ui.available_width().max(120.0);
+                                ui.set_min_width(list_w);
+                                ui.set_max_width(list_w);
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.spacing_mut().scroll.floating = false;
+                                ui.spacing_mut().scroll.foreground_color = false;
+                                ui.spacing_mut().scroll.bar_width = 7.0;
+                                // 定制柔和中灰滚动条滑块（避免纯黑突兀，也避免浅灰近乎不可见）
+                                let thumb_idle = if pal.theme.is_dark() {
+                                    Color32::from_rgb(112, 122, 138)
+                                } else {
+                                    Color32::from_rgb(168, 177, 190)
+                                };
+                                let thumb_hover = if pal.theme.is_dark() {
+                                    Color32::from_rgb(148, 158, 174)
+                                } else {
+                                    Color32::from_rgb(122, 133, 148)
+                                };
+                                let thumb_active = if pal.theme.is_dark() {
+                                    Color32::from_rgb(180, 190, 204)
+                                } else {
+                                    Color32::from_rgb(92, 103, 118)
+                                };
+                                ui.visuals_mut().widgets.inactive.bg_fill = thumb_idle;
+                                ui.visuals_mut().widgets.hovered.bg_fill = thumb_hover;
+                                ui.visuals_mut().widgets.active.bg_fill = thumb_active;
+                                if matched.is_empty() {
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(list_w, list_h.min(120.0)),
+                                        egui::Layout::centered_and_justified(
+                                            egui::Direction::TopDown,
+                                        ),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new("无匹配项")
+                                                    .size(12.0)
+                                                    .color(pal.text_weak),
+                                            );
+                                        },
+                                    );
+                                    st.last_scroll_y = 0.0;
+                                } else {
+                                    let scroll_out = egui::ScrollArea::vertical()
+                                        .id_salt(scroll_salt)
+                                        .max_height(list_h)
+                                        .min_scrolled_height(list_h.min(120.0))
+                                        .auto_shrink([false, false])
+                                        .scroll_bar_visibility(
+                                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                                        )
+                                        .show_rows(ui, 22.0, matched.len(), |ui, range| {
+                                            for pos in range {
+                                                let it = &st.items[matched[pos]];
+                                                let on = st.selected.contains(&it.key);
+                                                if draw_filter_row(ui, &it.label, on, false) {
+                                                    if on {
+                                                        st.selected.remove(&it.key);
+                                                    } else {
+                                                        st.selected.insert(it.key.clone());
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    st.last_scroll_y = scroll_out.state.offset.y;
+                                }
+                            });
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.set_width(popup_w);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui_kit::secondary_button(ui, "取消").clicked() {
+                                    keep_open = false;
+                                }
+                                let can_confirm = !is_page_filter || !st.selected.is_empty();
+                                let ok_resp = ui.add_enabled(
+                                    can_confirm,
+                                    egui::Button::new(
+                                        egui::RichText::new("确定")
+                                            .size(12.0)
+                                            .color(if can_confirm {
+                                                pal.on_accent()
+                                            } else {
+                                                pal.text_muted
+                                            }),
+                                    )
+                                    .fill(if can_confirm {
+                                        pal.accent
+                                    } else {
+                                        pal.page_bg
+                                    })
+                                    .corner_radius(4.0)
+                                    .min_size(Vec2::new(56.0, 24.0)),
+                                );
+                                if !can_confirm {
+                                    ok_resp.on_disabled_hover_text("请至少勾选一项");
+                                } else if ok_resp.clicked() {
+                                    commit_selection = true;
                                     keep_open = false;
                                 }
                             });
@@ -3864,7 +4174,7 @@ impl SheetApp {
                     });
             });
 
-        // 点到外部或按 Esc 关闭
+        // 点到外部或按 Esc 关闭（不提交未确认勾选）
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             keep_open = false;
         } else if ctx.input(|i| i.pointer.primary_pressed())
@@ -3872,6 +4182,50 @@ impl SheetApp {
             && !area.response.rect.contains(p)
         {
             keep_open = false;
+        }
+
+        if commit_selection {
+            match st.target {
+                PivotFilterTarget::PageFilter(fi) => {
+                    if let Some(f) = self.wb.pivots[pidx].spec.filters.get_mut(fi) {
+                        let all_selected =
+                            !st.items.is_empty() && st.items.iter().all(|it| st.selected.contains(&it.key));
+                        if all_selected {
+                            f.keep.clear();
+                        } else {
+                            f.keep = st
+                                .items
+                                .iter()
+                                .filter(|it| st.selected.contains(&it.key))
+                                .map(|it| it.key.clone())
+                                .collect();
+                        }
+                        apply_label = Some("更新报表筛选".into());
+                    }
+                }
+                PivotFilterTarget::RowField(fi) => {
+                    if let Some(ext) = self.wb.pivots[pidx].options.row_ext.get_mut(fi) {
+                        ext.hidden_items = st
+                            .items
+                            .iter()
+                            .filter(|it| !st.selected.contains(&it.key))
+                            .map(|it| it.key.clone())
+                            .collect();
+                        apply_label = Some("筛选透视表项目".into());
+                    }
+                }
+                PivotFilterTarget::ColField(fi) => {
+                    if let Some(ext) = self.wb.pivots[pidx].options.col_ext.get_mut(fi) {
+                        ext.hidden_items = st
+                            .items
+                            .iter()
+                            .filter(|it| !st.selected.contains(&it.key))
+                            .map(|it| it.key.clone())
+                            .collect();
+                        apply_label = Some("筛选透视表项目".into());
+                    }
+                }
+            }
         }
 
         if let Some(lbl) = apply_label {
@@ -4059,7 +4413,7 @@ impl SheetApp {
                 {
                     continue;
                 }
-                let items = self.distinct_for_col(&self.wb.pivots[pidx], sl.col, &GroupBy::None);
+                let items = self.distinct_items_for_col(&self.wb.pivots[pidx], sl.col, &GroupBy::None);
                 // 读取当前筛选保留集（若已在 filters 里则联动 filters，否则自动挂入 filters）
                 let existing_keep: Vec<String> = self.wb.pivots[pidx]
                     .spec
@@ -4159,7 +4513,8 @@ impl SheetApp {
                                                     || {
                                                         items
                                                             .iter()
-                                                            .filter_map(|v| {
+                                                            .filter_map(|it| {
+                                                                let v = &it.key;
                                                                 let value = v
                                                                     .parse::<f64>()
                                                                     .ok()
@@ -4229,13 +4584,14 @@ impl SheetApp {
                                         egui::ScrollArea::vertical()
                                             .id_salt(area_id.with("sc"))
                                             .max_height(196.0)
+                                            .auto_shrink([false, false])
                                             .show(ui, |ui| {
                                                 for chunk in items.chunks(cols_n) {
                                                     ui.horizontal(|ui| {
                                                         ui.spacing_mut().item_spacing.x = 5.0;
                                                         for it in chunk {
                                                             let active = existing_keep.is_empty()
-                                                                || existing_keep.iter().any(|k| k == it);
+                                                                || existing_keep.iter().any(|k| k == &it.key);
                                                             let fill = if active {
                                                                 pal.accent_tint
                                                             } else {
@@ -4252,7 +4608,7 @@ impl SheetApp {
                                                                 pal.text_weak
                                                             };
                                                             let btn = egui::Button::new(
-                                                                egui::RichText::new(it)
+                                                                egui::RichText::new(&it.label)
                                                                     .size(12.0)
                                                                     .color(fg),
                                                             )
@@ -4270,22 +4626,22 @@ impl SheetApp {
                                                                     if next.is_empty() {
                                                                         next = items
                                                                             .iter()
-                                                                            .filter(|x| *x != it)
-                                                                            .cloned()
+                                                                            .filter(|x| x.key != it.key)
+                                                                            .map(|x| x.key.clone())
                                                                             .collect();
                                                                     } else if active {
-                                                                        next.retain(|k| k != it);
+                                                                        next.retain(|k| k != &it.key);
                                                                     } else {
-                                                                        next.push(it.clone());
+                                                                        next.push(it.key.clone());
                                                                         if next.len() >= items.len() {
                                                                             next.clear();
                                                                         }
                                                                     }
-                                                                } else if next.len() == 1 && next[0] == *it {
+                                                                } else if next.len() == 1 && next[0] == it.key {
                                                                     // 再次单击唯一选中项 → 恢复全部
                                                                     next.clear();
                                                                 } else {
-                                                                    next = vec![it.clone()];
+                                                                    next = vec![it.key.clone()];
                                                                 }
                                                                 new_keep = Some(next);
                                                             }
@@ -5400,5 +5756,146 @@ mod tests {
                 "DPI {ppp}x 下侧边栏不应累积漂移：w0={w0:.2}, after20={wn:.2}"
             );
         }
+    }
+
+    #[test]
+    fn pivot_grid_filter_popup_shows_formatted_dates_and_scrolls_across_full_width() {
+        let _env = TestEnv::new("pivot_filter_date_and_scroll");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = new_test_app(&ctx);
+
+        // 构造带 yyyy/mm 日期格式（60 个不同日期序列号）的源表与透视表
+        let date_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            format: "yyyy/mm".into(),
+            ..Default::default()
+        });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.name = "源数据".into();
+            sh.set(0, 0, Cell { value: Value::Text("日期".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("编号".into()), formula: None });
+            sh.set(0, 2, Cell { value: Value::Text("金额".into()), formula: None });
+            for i in 0..60u32 {
+                let r = i + 1;
+                sh.set(r, 0, Cell { value: Value::Number(44409.0 + f64::from(i)), formula: None });
+                sh.set_style(r, 0, date_sid);
+                sh.set(r, 1, Cell { value: Value::Text(format!("ID-{i:03}").into()), formula: None });
+                sh.set(r, 2, Cell { value: Value::Number(10.0), formula: None });
+            }
+        }
+        app.wb.sheets.push(sheetcore::model::Sheet::new("透视"));
+        app.sheet_idx = 1;
+        app.load_sheet_view(1);
+        let spec = PivotSpec2 {
+            source: (0, 0, 60, 2),
+            rows: vec![AxisField::plain(1)],
+            cols: vec![],
+            values: vec![ValueField {
+                col: 2,
+                agg: Agg::Sum,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            filters: vec![FilterField {
+                col: 0,
+                keep: vec![],
+            }],
+            layout: PivotLayout::default(),
+        };
+        let mut model = PivotTableModel::new(
+            "日期透视".into(),
+            "源数据".into(),
+            Some(app.wb.sheets[0].identity),
+            1,
+            (1, 0),
+            spec,
+        );
+        let pid = model.id;
+        let computed = sheetcore::formula::with_date_system(app.wb.date_system, || {
+            compute_table_with_styles(&app.wb.sheets[0], &app.wb.styles, &model)
+        });
+        model.rect = write_table_styled(&mut app.wb.sheets[1], &mut app.wb.styles, (1, 0), &computed, &model);
+        model.last_meta = computed.meta;
+        app.wb.pivots.push(model);
+
+        // 1. 打开「日期」页筛选下拉框：展示标签必须为 2021/8/1、2021/8/2… 而非 44409
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::PageFilter(0), egui::pos2(120.0, 90.0));
+        let st = app.pivot_ui.grid_filter.as_ref().expect("应打开筛选下拉框");
+        assert_eq!(st.items.len(), 60);
+        assert_eq!(st.items[0].key, "44409");
+        assert_eq!(st.items[0].label, "2021/8/1");
+        assert_eq!(st.items[31].key, "44440");
+        assert_eq!(st.items[31].label, "2021/9/1");
+
+        // 2. 在下拉框右侧空白区域滚动滚轮：列表必须真正向下滚动，且底层工作表网格不能被误滚
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let run_frame = |app: &mut SheetApp, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.draw_grid_pane(ui, ctx, false);
+                });
+                app.draw_pivot_grid_filter_popup(ctx);
+            });
+        };
+        for _ in 0..3 {
+            run_frame(&mut app, vec![]);
+        }
+        let area_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("pivot_grid_filter_popup")))
+            .expect("筛选弹窗 area_rect 应存在");
+        // 指针故意放在弹窗右侧 78% 处（此前因 auto_shrink 导致死区无法滚动的位置）
+        let right_half_pos = Pos2::new(
+            area_rect.left() + area_rect.width() * 0.78,
+            area_rect.top() + area_rect.height() * 0.55,
+        );
+        run_frame(&mut app, vec![egui::Event::PointerMoved(right_half_pos)]);
+        for _ in 0..5 {
+            run_frame(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(right_half_pos),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: Vec2::new(0.0, -120.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        for _ in 0..6 {
+            run_frame(&mut app, vec![]);
+        }
+        let scroll_y_after = app
+            .pivot_ui
+            .grid_filter
+            .as_ref()
+            .expect("滚轮滚动不应关闭筛选弹窗")
+            .last_scroll_y;
+        assert!(
+            scroll_y_after > 80.0,
+            "在筛选下拉框右侧悬停滚动滚轮必须真正向下滚动列表：scroll_y_after={scroll_y_after:.1}"
+        );
+        assert!(
+            app.scroll.y.abs() <= 0.1,
+            "在透视表筛选下拉框内滚动滚轮不应滚动背后主网格：grid scroll.y={}",
+            app.scroll.y
+        );
+
+        // 3. 仅保留 2021/9/1（序列号 44440）并应用筛选，验证 B2 页筛选格展示 2021/9/1 而非 44440
+        app.wb.pivots[0].spec.filters[0].keep = vec!["44440".into()];
+        app.recompute_pivot_by_id(pid, "测试日期单选筛选", false);
+        assert_eq!(
+            app.wb.sheets[1].value(1, 1).display(),
+            "2021/9/1",
+            "页筛选单选日期时单元格应显示 2021/9/1 而非序列号 44440"
+        );
+        assert_eq!(app.wb.pivots[0].last_meta.matched_row_count, 1);
     }
 }

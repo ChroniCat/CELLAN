@@ -343,7 +343,13 @@ impl SheetApp {
         // 滚轮：Ctrl+滚轮仅缩放松手不滚动；Shift+滚轮横向滚动；
         // 拆分窗格开启时，悬停在上方/左侧拆分窗格的滚轮仅独立滚动对应拆分窗格（self.split_scroll）；
         // 按 Windows 系统滚动行数（SPI_GETWHEELSCROLLLINES）换算像素，并支持平滑缓动。
-        if resp.hovered() && !self.dialog_modal {
+        let pivot_hover_pos = ui.input(|i| i.pointer.hover_pos());
+        let over_pivot_filter = self.pivot_ui.grid_filter.is_some()
+            && pivot_hover_pos.is_some_and(|p| {
+                ctx.memory(|m| m.area_rect(egui::Id::new("pivot_grid_filter_popup")))
+                    .is_some_and(|r| r.contains(p))
+            });
+        if resp.hovered() && !self.dialog_modal && !over_pivot_filter {
             let (ctrl, shift, d, hover_pos) = ui.input(|i| (i.modifiers.command, i.modifiers.shift, i.raw_scroll_delta, i.pointer.hover_pos()));
             if !ctrl && (d.x.abs() > 0.01 || d.y.abs() > 0.01) {
                 let scale_y = if self.wheel_scroll_lines == u32::MAX {
