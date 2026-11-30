@@ -29,14 +29,16 @@ mod validation;
 mod find_navigation;
 mod formula_edit;
 use formula_edit::{
-    apply_formula_pick, byte_index_of_char, draw_formula_help, fn_arg_names, fn_arg_plain,
-    fn_formula_from_args, formula_expects_ref_at_caret, formula_help_at, formula_help_keys,
-    formula_signature, function_desc, help_url, parse_outer_formula_call,
+    apply_formula_pick, byte_index_of_char, draw_formula_help, fn_arg_labels_for, fn_arg_names,
+    fn_arg_plain, fn_formula_from_args, fn_is_variadic, fn_variadic_step,
+    formula_expects_ref_at_caret, formula_help_at, formula_help_keys, formula_signature,
+    function_desc, help_url, parse_formula_call_at_caret, parse_outer_formula_call,
 };
 use formula_edit::references::{
-    cycle_formula_ref_at, formula_layout_job, insert_reference, parse_local_ref_token,
-    pick_header_label, pick_range_label, range_label, ref_byte_spans, ref_color, ref_spans,
-    replace_char_span, sheet_ref_name, whole_col_label, whole_row_label, wiz_range_label,
+    cycle_formula_ref_at, cycle_formula_ref_span, formula_layout_job, insert_reference,
+    parse_local_ref_token, pick_header_label, pick_range_label, range_label, ref_byte_spans,
+    ref_color, ref_spans, replace_char_span, sheet_ref_name, whole_col_label, whole_row_label,
+    wiz_range_label,
 };
 #[cfg(test)]
 use formula_edit::{formula_help, references::cycle_formula_ref};
@@ -635,12 +637,16 @@ struct FnWizard {
     args: Vec<String>,
     /// 打开后把选中的函数滚进列表视野（只做一次）
     scrolled: bool,
-    /// 打开时已经有编辑会话（插入到光标处），否则从当前格新起一个公式
+    /// 打开时已经有编辑会话（插入/替换到当前公式中），否则从当前格新起一个公式
     editing: bool,
     /// 类别筛选；空/"全部" 表示不过滤
     cat: String,
+    /// 打开向导时的原始工作表下标，跨表拾取完区域后还原并自动补表名前缀
+    orig_sheet: usize,
     /// 打开向导时的原始目标格，拾取完区域后还原，防止覆写源格
     orig_sel: (u32, u32),
+    /// 编辑已有公式打开向导时，当前函数调用在缓冲里的字符区间 `[start, end)`，确认时原地替换避免重复拼接
+    replace_span: Option<(usize, usize)>,
 }
 
 /// 「常规,文本,日期,跳过」→ Vec<ColMode>；空串返回 None（=全部常规）
@@ -1592,9 +1598,10 @@ struct SheetApp {
     /// UI-11.5：点选/拖动列标或行号建立整列/整行引用时的锚点 `(是否列, 索引)`
     pick_header_axis: Option<(bool, u32)>,
     pick_span: Option<(usize, usize)>,
-    /// UI-11：向导里点「拾取」后，下一帧起在表格里松手就把区域填进该参数
+    /// UI-11：向导里点「拾取」后，下一帧起在表格里按下并松手就把区域填进该参数（允许先切工作表再拖选）
     wiz_pick: Option<usize>,
     wiz_pick_time: f64,
+    wiz_pick_armed: bool,
     /// UI-11.6：编辑会话所属工作表与目标格（跨表取引用时视图会切到别的表）
     edit_sheet: Option<usize>,
     edit_sel: Option<(u32, u32)>,
@@ -2821,6 +2828,7 @@ impl SheetApp {
             pick_span: None,
             wiz_pick: None,
             wiz_pick_time: 0.0,
+            wiz_pick_armed: false,
             edit_sheet: None,
             edit_sel: None,
             ctx_menu: None,
@@ -14295,6 +14303,36 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         out
     }
 
+    /// F4 在编辑态下处理：仅对以 `=` 开头的公式生效，绝不改写普通文本；
+    /// 若当前处于点选引用模式（`pick_span` 有效且光标落在其中），循环整个点选引用（含区域两端点）
+    /// 并同步更新 `pick_span`，避免后续 Shift+方向键扩选时残留 `$` 碎片。
+    pub(crate) fn handle_f4_in_edit(&mut self) -> bool {
+        let Some(ed) = self.editing.as_mut() else {
+            return false;
+        };
+        if !ed.buf.starts_with('=') {
+            return false;
+        }
+        if let Some(span) = self.pick_span {
+            if ed.caret >= span.0 && ed.caret <= span.1 {
+                if let Some(new_span) = cycle_formula_ref_span(&mut ed.buf, span) {
+                    self.pick_span = Some(new_span);
+                    ed.caret = new_span.1;
+                    ed.caret_override = Some(new_span.1);
+                    return true;
+                }
+            } else {
+                self.pick_span = None;
+            }
+        }
+        if let Some(new_caret) = cycle_formula_ref_at(&mut ed.buf, ed.caret) {
+            ed.caret = new_caret;
+            ed.caret_override = Some(new_caret);
+            return true;
+        }
+        false
+    }
+
     /// 键盘：方向键移动、回车/制表符提交并移动、直接键入进入编辑。
     fn handle_keys(&mut self, ctx: &egui::Context) {
         // 保存/打开/新建/打印/撤销/重做由 crate::command 的命令表统一处理
@@ -14306,12 +14344,8 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         // F4：编辑公式时按光标位置循环所在引用的绝对/相对形式；非编辑态重复上一步操作（Excel 同款）
         if ctx.input(|i| i.key_pressed(Key::F4)) {
             if self.editing.is_some() {
-                if let Some(ed) = self.editing.as_mut() {
-                    if let Some(new_caret) = cycle_formula_ref_at(&mut ed.buf, ed.caret) {
-                        ed.caret = new_caret;
-                        ed.caret_override = Some(new_caret);
-                        return;
-                    }
+                if self.handle_f4_in_edit() {
+                    return;
                 }
             } else if !self.dialog_modal && !ctx.wants_keyboard_input() {
                 self.repeat_last_action(ctx);
@@ -22820,10 +22854,17 @@ fn clear_selection(&mut self) {
         self.sheet_move_dlg = if open { Some(d) } else { None };
     }
 
-    /// 标签栏和列表共用的单选行为。公式编辑保留原位置以便跨表取引用。
+    /// 标签栏和列表共用的单选行为。公式编辑与向导拾取保留原位置以便跨表取引用。
     fn activate_sheet_tab(&mut self, idx: usize) -> bool {
         if self.wb.sheets.get(idx).is_none_or(|sheet| sheet.hidden) {
             return false;
+        }
+        if self.wiz_pick.is_some() {
+            if idx != self.sheet_idx {
+                self.remember_sheet_view();
+                self.load_sheet_view(idx);
+            }
+            return true;
         }
         if self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('=')) {
             return self.switch_sheet_for_ref(idx);
@@ -27414,6 +27455,37 @@ impl SheetApp {
         ed.caret = caret_new;
         ed.caret_override = Some(caret_new);
         ed.focus_requested = true;
+    }
+
+    /// UI-11.4：将当前编辑缓冲中的字符区间 `[start, end)` 原地替换为向导生成的公式（避免重复拼接）。
+    /// 当 `span.0 > 0` 时表示替换复合公式中的嵌套函数调用，自动去掉多余的前导 `=`。
+    fn replace_formula_span(&mut self, span: (usize, usize), formula: &str) {
+        if self.editing.is_none() {
+            self.insert_formula_at_caret(formula);
+            return;
+        }
+        let Some(ed) = self.editing.as_mut() else {
+            return;
+        };
+        let chars: Vec<char> = ed.buf.chars().collect();
+        let s = span.0.min(chars.len());
+        let e = span.1.max(s).min(chars.len());
+        let mut text = formula.to_string();
+        if s > 0 && text.starts_with('=') {
+            text.remove(0);
+        }
+        let mut out: String = chars[..s].iter().collect();
+        out.push_str(&text);
+        out.extend(chars[e..].iter());
+        let mut caret_new = s + text.chars().count();
+        if text.ends_with("()") {
+            caret_new -= 1;
+        }
+        ed.buf = out;
+        ed.caret = caret_new;
+        ed.caret_override = Some(caret_new);
+        ed.focus_requested = true;
+        self.pick_span = None;
     }
 
     /// 收集可用于自动匹配外部链接源文件的候选路径（同窗口已打开标签页 + 最近打开记录）
