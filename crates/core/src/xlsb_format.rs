@@ -223,7 +223,8 @@ fn sheet(data: impl Read, sh: &mut Sheet, ids: &[u16]) -> Result<()> {
 
 pub(super) fn apply(path: &Path, wb: &mut Workbook) -> Result<()> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
-    let (sheets, style_part) = parts(&mut zip)?;
+    let (sheets, style_part, precision_as_displayed) = parts(&mut zip)?;
+    wb.precision_as_displayed = precision_as_displayed;
     let palette = crate::style_theme::load(path, &[]).palette;
     let ids = if let Some(part) = style_part {
         styles(zip.by_name(&part)?, &palette, wb)?
@@ -239,7 +240,7 @@ pub(super) fn apply(path: &Path, wb: &mut Workbook) -> Result<()> {
 
 pub(super) fn parts(
     zip: &mut zip::ZipArchive<std::fs::File>,
-) -> Result<(HashMap<String, String>, Option<String>)> {
+) -> Result<(HashMap<String, String>, Option<String>, bool)> {
     let mut rels = String::new();
     zip.by_name("xl/_rels/workbook.bin.rels")?
         .read_to_string(&mut rels)?;
@@ -270,8 +271,12 @@ pub(super) fn parts(
         }
     }
     let mut sheets = HashMap::new();
+    let mut precision_as_displayed = false;
     records(zip.by_name("xl/workbook.bin")?, |id, b| {
-        if id == 0x9c
+        if id == 0x9d && b.len() >= 26 {
+            // BrtCalcProp.fFullPrec is bit 3 of the flags word after cConcurrentCalc.
+            precision_as_displayed = word(b, 24) & 0x0008 == 0;
+        } else if id == 0x9c
             && let Some((rid, at)) = wide(b, 8)
             && let Some((name, _)) = wide(b, at)
             && let Some(part) = targets.get(&rid)
@@ -279,5 +284,27 @@ pub(super) fn parts(
             sheets.insert(name, part.clone());
         }
     })?;
-    Ok((sheets, style_part))
+    Ok((sheets, style_part, precision_as_displayed))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn native_xlsb_import_reads_brt_calc_prop_full_precision() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/office-compat/real.xlsb");
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("precision.xlsb");
+        let mut body = crate::fixups::read_part_file(&fixture, "xl/workbook.bin").unwrap();
+        let mut matches = body.windows(3).enumerate().filter(|(_, b)| *b == [0x9d, 0x01, 26]);
+        let flags = matches.next().unwrap().0 + 3 + 24;
+        assert!(matches.next().is_none());
+        for (bit, displayed) in [(0, true), (8, false)] {
+            std::fs::copy(&fixture, &path).unwrap();
+            body[flags] = (body[flags] & !8) | bit;
+            crate::patch::append_entry(&path, "xl/workbook.bin", &body).unwrap();
+            let (workbook, _) = super::super::load_xlsb(&path, false, None).unwrap();
+            assert_eq!(workbook.precision_as_displayed, displayed);
+        }
+    }
 }

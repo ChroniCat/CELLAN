@@ -512,3 +512,90 @@ fn pivot_page_filter_location_and_show_as_base_field_roundtrip() {
     assert_eq!(pv.rect.0, 6, "parsed pivot rect should start at page filter top row 6");
     assert_eq!(pv.spec.values[0].show_as, ShowAs::RunningTotal);
 }
+
+// The expected caches in these inputs were calculated and saved by desktop Excel.
+#[test]
+fn excel_precision_and_truncation_caches_survive_save_and_reopen() {
+    let dir = tempdir().unwrap();
+    for filename in ["precision.xlsx", "round.xlsx"] {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/release-192").join(filename);
+        let reference = xlsx::load(&src).unwrap();
+        let mut book = reference.clone();
+        assert_eq!(book.precision_as_displayed, filename == "precision.xlsx");
+        // A stale or missing cache cannot make this test pass by package preservation.
+        for sh in &mut book.sheets {
+            let coords: Vec<_> = sh.formula_cells().map(|(key, _)| key).collect();
+            for key in coords { sh.set_formula_cache(key.row, key.col, Value::Number(-999.0)); }
+        }
+        formula::recalc_all_force(&mut book);
+        let file = dir.path().join(filename);
+        xlsx::save_atomic(&file, &book).unwrap();
+        let reopened = xlsx::load(&file).unwrap();
+        assert_eq!(reopened.precision_as_displayed, reference.precision_as_displayed);
+        for (key, cell) in reference.sheet(0).iter() {
+            let actual = reopened.sheet(0).get(key.row, key.col).unwrap();
+            assert_eq!(actual.formula, cell.formula, "{filename} {key:?}");
+            match (&actual.value, &cell.value) {
+                (Value::Number(a), Value::Number(b)) => assert!((a-b).abs() < 1e-12, "{filename} {key:?}: {a} vs {b}"),
+                _ => assert_eq!(actual.value, cell.value),
+            }
+        }
+    }
+}
+
+#[test]
+fn displayed_precision_respects_formats_inputs_and_cross_sheet_dependents() {
+    let dir = tempdir().unwrap();
+    let mut wb = Workbook::new_blank();
+    wb.precision_as_displayed = true;
+    wb.sheets.push(sheetcore::Sheet::new("Totals"));
+    let cases = [("General", 43210.56789345), ("0", 43211.), ("0.00", 43210.57),
+        ("0.0%", 43210.568), ("#,##0,", 43000.), ("0.00E+00", 43200.), ("##0.0E+00", 43000.),
+        ("# ?/?", 43210. + 4./7.), ("# ?/8", 43210.625), ("hh:mm", 43210.56789345)];
+    for (r, (fmt, _)) in cases.iter().enumerate() {
+        let mut style = wb.styles.get(0).clone();
+        style.format = (*fmt).into();
+        let id = wb.styles.intern(style);
+        wb.sheet_mut(0).set_row_style(r as u32, id);
+        wb.sheet_mut(0).set(r as u32, 0, num(43210.56789345));
+        wb.sheet_mut(0).set(r as u32, 1, form("=43210.56789345"));
+    }
+    let sh_name = &wb.sheet(0).name;
+    let sum = format!("=SUM('{sh_name}'!A1:B{})", cases.len());
+    wb.sheet_mut(1).set(0, 0, form(&sum));
+    formula::recalc_all_force(&mut wb);
+    let file = dir.path().join("formats.xlsx");
+    xlsx::save_atomic(&file, &wb).unwrap();
+    let back = xlsx::load(&file).unwrap();
+    assert!(back.precision_as_displayed);
+    for (r, (fmt, expected)) in cases.iter().enumerate() {
+        for col in 0..2 {
+            let Value::Number(n) = back.sheet(0).value(r as u32, col) else { panic!("{fmt}") };
+            assert!((n-expected).abs() < 1e-9, "{fmt}: {n} vs {expected}");
+        }
+    }
+    let Value::Number(total) = back.sheet(1).value(0,0) else { panic!("cross-sheet SUM") };
+    assert!((total - 2.*cases.iter().map(|(_,n)| n).sum::<f64>()).abs() < 1e-8);
+    // A format-only change invalidates dependent formula caches at the save boundary.
+    let mut edited = back;
+    let mut whole = edited.styles.get(0).clone();
+    whole.format = "0".to_owned();
+    let id = edited.styles.intern(whole);
+    edited.sheet_mut(0).set_style(0, 0, id);
+    xlsx::save_atomic(&file, &edited).unwrap();
+    let back = xlsx::load(&file).unwrap();
+    assert_eq!(back.sheet(0).value(0,0), Value::Number(43211.0));
+    let Value::Number(after) = back.sheet(1).value(0,0) else { panic!("cross-sheet SUM after restyling") };
+    assert!((after - total - (43211.0-43210.56789345)).abs() < 1e-8);
+    let binary = dir.path().join("formats.xls");
+    xlsx::save_atomic(&binary, &back).unwrap();
+    assert!(xlsx::load(&binary).unwrap().precision_as_displayed);
+    for name in ["ROUNDDOWN", "TRUNC"] {
+        assert_eq!(formula::eval_formula(&back, 0, &format!("={name}(123456789012345+0.5,0)")), FValue::Number(123456789012346.));
+        assert_eq!(formula::eval_formula(&back, 0, &format!("={name}(2-1E-14,0)")), FValue::Number(1.));
+        for (n, d, expected) in [(-0.29, 2, -0.29), (1.9999999999999, 0, 1.),
+            (-29.9, -1, -20.), (12.34, 1000, 12.34), (12.34, -1000, 0.)] {
+            assert_eq!(formula::eval_formula(&back, 0, &format!("={name}({n},{d})")), FValue::Number(expected));
+        }
+    }
+}

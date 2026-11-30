@@ -1,6 +1,8 @@
 //! Reversible clipboard changes for a room. Styles and differential formats travel
 //! by value because style indices belong to the workbook that interned them.
 mod moved_refs;
+mod reorder;
+use reorder::ReorderGuard;
 use super::*;
 use crate::cf::CfSheet;
 use moved_refs::PasteReferences;
@@ -16,6 +18,8 @@ pub struct PasteSheet {
     pub notes: Vec<ShiftPoint<Option<Note>>>,
     pub threads: Vec<ShiftPoint<Option<ThreadedComment>>>,
     rich: Vec<ShiftPoint<Option<Vec<RichRun>>>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hyperlinks: Vec<ShiftPoint<Option<Hyperlink>>>,
     pub widths: Vec<(u32, f32, f32)>,
 }
 
@@ -90,6 +94,8 @@ impl TableEdit {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConditionalPastePatch {
     pub destination: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reorder: Option<ReorderGuard>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     images: crate::cell_images::Assets,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
@@ -115,7 +121,7 @@ fn style_parts(
     )
 }
 
-fn valid_input(value: &ShiftValue) -> bool {
+fn valid_input(value: &ShiftValue, moving_record: bool) -> bool {
     let value_ok = match &value.value {
         ValueWire::Number(n) => n.is_finite(),
         ValueWire::Text(s) => s.len() <= crate::sync::MAX_COMPACT_TEXT_BYTES,
@@ -124,7 +130,7 @@ fn valid_input(value: &ShiftValue) -> bool {
     };
     value_ok
         && value.formula.as_ref().is_none_or(|f| {
-            !f.is_empty() && valid_name_formula(f) && matches!(value.value, ValueWire::Empty)
+            !f.is_empty() && valid_name_formula(f) && (moving_record || matches!(value.value, ValueWire::Empty))
         })
 }
 
@@ -159,10 +165,10 @@ fn valid_extras(extras: &StyleExtras) -> bool {
         })
 }
 
-fn valid_cell(c: &ShiftCell) -> bool {
+fn valid_cell(c: &ShiftCell, moving_record: bool) -> bool {
     valid_point(c.row, c.col)
-        && valid_input(&c.before)
-        && valid_input(&c.after)
+        && valid_input(&c.before, moving_record)
+        && valid_input(&c.after, moving_record)
         && c.before_style.iter().chain(&c.after_style).all(valid_style)
         && c.before_extras
             .iter()
@@ -337,6 +343,7 @@ impl ConditionalPastePatch {
                 })
             };
             let rich = changes(&a.rich, &b.rich);
+            let hyperlinks = changes(&a.hyperlinks, &b.hyperlinks);
             let mut touched = if sheet == destination {
                 std::mem::take(&mut target_cells)
             } else {
@@ -392,6 +399,7 @@ impl ConditionalPastePatch {
                 || !notes.is_empty()
                 || !threads.is_empty()
                 || !rich.is_empty()
+                || !hyperlinks.is_empty()
                 || !widths.is_empty()
             {
                 sheets.push(PasteSheet {
@@ -403,6 +411,7 @@ impl ConditionalPastePatch {
                     notes,
                     threads,
                     rich,
+                    hyperlinks,
                     widths,
                 });
             }
@@ -414,17 +423,40 @@ impl ConditionalPastePatch {
             resolve_image_ids(after, destination, &computed, &mut ids);
             ids.into_iter().filter_map(|id| after.cell_images.get(&id).map(|asset| (id, asset.clone()))).collect()
         };
-        let patch = Self {
+        let mut patch = Self {
             added_images: images.keys().filter(|id| !before.cell_image_catalog.contains(*id)).cloned().collect(),
             images,
             destination,
+            reorder: None,
             references,
             cut,
             rich_edit,
             cells,
             sheets,
         };
+        if cut {
+            patch.carry_manual_formula_values(before, after);
+        }
         patch.wire_valid().then_some(patch)
+    }
+
+    // Manual workbooks retain the last calculated result when a formula moves.
+    // Put that result on the same LWW op as the formula, including snapshot replay.
+    fn carry_manual_formula_values(&mut self, before: &Workbook, after: &Workbook) {
+        if before.calc_manual {
+            for cell in &mut self.cells {
+                for (input, book) in [(&mut cell.before, before), (&mut cell.after, after)] {
+                    if input.formula.is_some() {
+                        input.value = ValueWire::from(&book.sheet(cell.sheet).value(cell.row, cell.col));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn carries_formula_values(&self) -> bool {
+        self.cells.iter().any(|c| [&c.before, &c.after].into_iter()
+            .any(|v| v.formula.is_some() && !matches!(v.value, ValueWire::Empty)))
     }
 
     pub fn affects_metadata(&self, si: usize, r: u32, c: u32) -> bool {
@@ -432,8 +464,13 @@ impl ConditionalPastePatch {
             return false;
         };
         let covers = |&(r1, c1, r2, c2): &Rect| (r1..=r2).contains(&r) && (c1..=c2).contains(&c);
-        s.table_edit
-            .as_ref()
+        self.reorder.as_ref().is_some_and(|g| si == self.destination && covers(&g.rect))
+            || s.hyperlinks.iter().any(|p| {
+                p.before.iter().chain(&p.after).any(|link| {
+                    covers(&(p.row, p.col, p.row + link.span.0, p.col + link.span.1))
+                })
+            })
+            || s.table_edit.as_ref()
             .is_some_and(|t| covers(&t.before.range) || covers(&t.after.range))
             || s.notes.iter().any(|p| (p.row, p.col) == (r, c))
             || s.threads.iter().any(|p| (p.row, p.col) == (r, c))
@@ -463,6 +500,7 @@ impl ConditionalPastePatch {
     pub fn wire_valid(&self) -> bool {
         let ordered = self.sheets.windows(2).all(|ss| ss[0].sheet < ss[1].sheet);
         ordered
+            && self.reorder.as_ref().is_none_or(|g| valid_rect(&g.rect) && !self.cut && !self.rich_edit)
             && self.references.valid()
             && self.images.len() <= MAX_ENTRIES
             && self.added_images.iter().all(|id| self.images.contains_key(id))
@@ -489,7 +527,7 @@ impl ConditionalPastePatch {
                 self.sheets
                     .binary_search_by_key(&c.sheet, |s| s.sheet)
                     .is_ok()
-                    && valid_cell(c)
+                    && valid_cell(c, self.cut || self.reorder.is_some())
             })
             && self.sheets.iter().all(|s| {
                 s.sheet < crate::sync::MAX_SHEET_INDEX
@@ -506,6 +544,9 @@ impl ConditionalPastePatch {
                             && crate::merges::are_disjoint(a)
                             && crate::merges::are_disjoint(b)
                     })
+                    && s.hyperlinks.len() <= MAX_ENTRIES
+                    && s.hyperlinks.windows(2).all(|w| (w[0].row, w[0].col) < (w[1].row, w[1].col))
+                    && valid_changes(&s.hyperlinks, valid_link)
                     && valid_changes(&s.notes, valid_note)
                     && valid_changes(&s.threads, valid_thread)
                     && s.rich
@@ -575,11 +616,13 @@ impl ConditionalPastePatch {
     }
     pub fn matches(&self, wb: &Workbook, forward: bool) -> bool {
         self.can_install(wb)
+            && self.reorder.as_ref().is_none_or(|g| g.matches(wb, self.destination, forward))
             && self.references.matches(wb, forward)
             && self.cells.iter().all(|c| {
                 let (st, ex) = style_parts(wb, c.sheet, c.row, c.col);
-                ShiftValue::read(wb.sheet(c.sheet), c.row, c.col)
-                    == *pick(&c.before, &c.after, !forward)
+                let actual = ShiftValue::read(wb.sheet(c.sheet), c.row, c.col);
+                let expected = pick(&c.before, &c.after, !forward);
+                (actual.formula == expected.formula && (actual.formula.is_some() || actual.value == expected.value))
                     && st == *pick(&c.before_style, &c.after_style, !forward)
                     && ex == *pick(&c.before_extras, &c.after_extras, !forward)
             })
@@ -592,6 +635,7 @@ impl ConditionalPastePatch {
                     && s.merges.as_ref().is_none_or(|(a, b)| {
                         sh.merges.as_slice() == pick(a, b, !forward).as_slice()
                     })
+                    && map_matches(&sh.hyperlinks, &s.hyperlinks, forward)
                     && map_matches(&sh.notes, &s.notes, forward)
                     && map_matches(&sh.threads, &s.threads, forward)
                     && map_matches(&sh.rich, &s.rich, forward)
@@ -617,10 +661,14 @@ impl ConditionalPastePatch {
         if !self.can_install(wb) {
             return false;
         }
+        let carries_formula_values = self.carries_formula_values();
         for c in &self.cells {
             let sh = wb.sheet_mut(c.sheet);
             let value = pick(&c.before, &c.after, forward);
-            if ShiftValue::read(sh, c.row, c.col) != *value {
+            if ShiftValue::read(sh, c.row, c.col) != *value
+                || (carries_formula_values && value.formula.is_some()
+                    && ValueWire::from(&sh.value(c.row, c.col)) != value.value)
+            {
                 sh.set(c.row, c.col, value.to_cell());
             }
             c.apply_style(wb, forward);
@@ -661,6 +709,11 @@ impl ConditionalPastePatch {
                 apply_map(&mut sh.notes, &s.notes, forward);
                 sh.notes_dirty = true;
             }
+            if !s.hyperlinks.is_empty() {
+                apply_map(&mut sh.hyperlinks, &s.hyperlinks, forward);
+                sh.hyperlinks_dirty = true;
+                sh.bump_display_style_revision();
+            }
             if !s.threads.is_empty() {
                 apply_map(&mut sh.threads, &s.threads, forward);
                 sh.threads_dirty = true;
@@ -688,12 +741,15 @@ impl ConditionalPastePatch {
                     && s.merges.is_none()
                     && s.notes.is_empty()
                     && s.threads.is_empty()
+                    && s.hyperlinks.is_empty()
                     && s.rich.is_empty()
                     && s.widths.is_empty()
             })
     }
     pub fn label(&self) -> &'static str {
-        if !self.images.is_empty() {
+        if let Some(g) = &self.reorder {
+            if g.dedup { "删除重复" } else { "排序" }
+        } else if !self.images.is_empty() {
             "插入单元格图片"
         } else if self.sheets.iter().any(|s| s.table_edit.is_some()) {
             "编辑表格"
@@ -710,6 +766,37 @@ impl ConditionalPastePatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn manual_cut_keeps_cached_formula_results_on_wire_and_through_undo() {
+        let mut before = Workbook::new_blank();
+        before.calc_manual = true;
+        let cached = Cell { value: crate::Value::Number(78.), formula: Some("1+2".into()) };
+        before.sheet_mut(0).set(0, 0, cached.clone());
+        let mut after = before.clone();
+        after.sheet_mut(0).set(0, 0, Cell::default());
+        after.sheet_mut(0).set(0, 1, cached.clone());
+        let generated = ConditionalPastePatch::between(&before, &after, 0, true, false).unwrap();
+        let patch: ConditionalPastePatch = serde_json::from_slice(&serde_json::to_vec(&generated).unwrap()).unwrap();
+        assert!(patch.carries_formula_values());
+        let mut peer = before.clone();
+        for forward in [true, false, true] {
+            assert!(patch.apply(&mut peer, forward));
+            assert_eq!(peer.sheet(0).get(0, u32::from(forward)).as_deref(), Some(&cached));
+            assert_eq!(peer.sheet(0).value(0, u32::from(!forward)), crate::Value::Empty);
+        }
+        // An earlier sender left formula results empty. Its original input-only
+        // patch still validates and can be applied to the same workbook.
+        let mut legacy = patch;
+        for c in &mut legacy.cells {
+            for v in [&mut c.before, &mut c.after] {
+                if v.formula.is_some() { v.value = ValueWire::Empty; }
+            }
+        }
+        assert!(!legacy.carries_formula_values());
+        assert!(legacy.apply(&mut before, true));
+        assert_eq!(before.sheet(0).formula_of(0,1), Some("1+2"));
+    }
+
     #[test]
     fn conditional_paste_wire_binds_runs_to_their_cell_input_and_validates_styles() {
         let mut before = Workbook::new_blank();

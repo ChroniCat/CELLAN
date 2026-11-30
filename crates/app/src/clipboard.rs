@@ -5,7 +5,7 @@ mod room_paste;
 pub(crate) use room_paste::QueuedPaste;
 mod rules;
 pub(crate) use rules::{CopiedRules, LastPasteRules};
-mod cut;
+pub(crate) mod cut;
 mod notes;
 mod office;
 mod paste;

@@ -260,6 +260,11 @@ fn handshake_legacy_room_tx(
 
 fn handshake_room_with_features(port: u16, site: u32, full_tx_overlay: bool, conditional: bool)
     -> (BufReader<TcpStream>, TcpStream, sheetcore::wire::Session, serde_json::Value) {
+    handshake_room_capabilities(port, site, full_tx_overlay, conditional, true)
+}
+
+fn handshake_room_capabilities(port: u16, site: u32, full_tx_overlay: bool, conditional: bool, record_moves: bool)
+    -> (BufReader<TcpStream>, TcpStream, sheetcore::wire::Session, serde_json::Value) {
     use serde_json::{json, Value};
     let writer = TcpStream::connect(("127.0.0.1", port)).unwrap();
     writer
@@ -298,6 +303,9 @@ fn handshake_room_with_features(port: u16, site: u32, full_tx_overlay: bool, con
     if conditional {
         hello["conditional_paste"] = json!(true);
         hello["overlay_unicode_labels"] = json!(true);
+    }
+    if record_moves {
+        hello["reorder_tx"] = json!(true);
     }
     if full_tx_overlay {
         hello["full_tx_overlay"] = json!(true);
@@ -530,6 +538,7 @@ fn phase7_f2_rejects_unknown_future_overlay_format_version() {
             room_tx: true,
             full_tx_overlay: true,
             conditional_paste: true,
+            reorder_tx: true,
             table_image_sync: true,
             sort_permutation: true,
             structural_ack: true,
@@ -647,9 +656,10 @@ fn phase7_f2_direction_b_rejects_post_axis_permute_v0_overlay_from_legacy_host()
             stream.write_all(f.as_bytes()).unwrap();
             stream.flush().unwrap();
         };
-        // Legacy 1c84f4f Welcome: room_tx=true, cell_shifts=true, NO full_tx_overlay field.
+        // Exercise the legacy overlay codec with the current record admission contract.
         send_json(json!({
             "t": "Welcome",
+            "reorder_tx": true,
             "site": 2,
             "doc": "doc",
             "peers": [[1, "LegacyHost", 1]],
@@ -837,4 +847,73 @@ fn room_cell_images_require_support_before_a_legacy_member_can_join_or_edit() {
     let (_, _, _, denied) = handshake_room_with_features(port, 2, true, true);
     assert_eq!(denied["t"], "Denied");
     assert!(denied["reason"].as_str().unwrap().contains("升级"));
+}
+#[test]
+fn legacy_guest_cannot_write_individual_cells_to_a_new_room_before_its_first_record_transaction() {
+    let env = crate::test_env::TestEnv::new("legacy-record-admission");
+    let (host, port) = tests::host_for_test(1, "Host", "doc", "test-pw");
+    let mut book = Workbook::new_blank();
+    let mut peer = sheetcore::sync::Peer::new(1);
+    let records = [(101., 100.), (101., 990.), (202., 2000.)];
+    for (row, &(id, amount)) in records.iter().enumerate() {
+        for (col, value) in [(0,id), (1,amount)] {
+            let cell = Cell { value: Value::Number(value), formula: None };
+            peer.seed_cell(0,row as u32,col,&cell);
+            book.sheet_mut(0).set(row as u32,col,cell);
+        }
+    }
+    host.seed_snapshot(&peer,&book,Cursor { site:1,name:"Host".into(),color:1,sheet:0,row:0,col:0,end_row:None,end_col:None });
+    let (_, _, _, denied) = handshake_room_capabilities(port, 2, true, true, false);
+    assert_eq!(denied["t"], "Denied");
+    assert!(denied["reason"].as_str().unwrap().contains("升级客户端"));
+    let guest = join(3, "Guest".into(), "doc".into(), &format!("127.0.0.1:{port}"), "test-pw".into()).unwrap();
+    let mut reopened = Workbook::new_blank();
+    loop {
+        match wait_event(&guest, |e| matches!(e,NetEvent::Ops(_) | NetEvent::SnapshotDone)) {
+            NetEvent::Ops(batch) => for op in batch {
+                reopened.sheet_mut(op.sheet).set(op.row,op.col,Cell {
+                    formula: op.formula, value: (&op.value).into(),
+                });
+            },
+            NetEvent::SnapshotDone => break,
+            _ => unreachable!(),
+        }
+    }
+    assert!(!host.events.try_iter().any(|e| matches!(e,NetEvent::PeerJoined(2,..) | NetEvent::Ops(_))));
+    let path = env.path("before-first-transaction.xlsx");
+    sheetcore::xlsx::save_atomic(&path,&reopened).unwrap();
+    let disk = sheetcore::xlsx::load(&path).unwrap();
+    for (row, &(id, amount)) in records.iter().enumerate() {
+        assert_eq!(disk.sheet(0).value(row as u32,0), Value::Number(id));
+        assert_eq!(disk.sheet(0).value(row as u32,1), Value::Number(amount));
+    }
+}
+
+#[test]
+fn guarded_reorder_requires_capable_room_members_before_writing_or_joining() {
+    use sheetcore::cell_shift_patch::ConditionalPastePatch;
+    let _env = crate::test_env::TestEnv::new("legacy-record-reorder");
+    let (host, port) = tests::host_for_test(1, "Host", "doc", "test-pw");
+    let (before, _) = seed(&host);
+    let mut after = before.clone();
+    after.sheets[0].set(0, 0, Cell { value: Value::Number(81.), formula: None });
+    let patch = Arc::new(RoomTxPatch::ConditionalPaste(
+        ConditionalPastePatch::between_reorder(&before, &after, 0, (0,0,1,1), true).unwrap()
+    ));
+    // This peer understands record moves but disabled one of their required codecs.
+    let (reader,writer,_,welcome) = handshake_room_with_features(port,2,true,false);
+    assert_eq!(welcome["reorder_tx"],true);
+    wait_event(&host, |e| matches!(e, NetEvent::PeerJoined(2,..)));
+    host.request_room_tx(40,CellShiftPhase::Forward,patch.clone()).unwrap();
+    assert!(matches!(wait_event(&host, |e| matches!(e,NetEvent::StructuralRejected(_))),
+        NetEvent::StructuralRejected(message) if message.contains("升级")));
+    host.finish_structure();
+    drop((reader,writer));
+    wait_event(&host, |e| matches!(e,NetEvent::PeerLeft(2)));
+    host.request_room_tx(41,CellShiftPhase::Forward,patch.clone()).unwrap();
+    let NetEvent::CheckRoomTx { reply, .. } = wait_event(&host,|e|matches!(e,NetEvent::CheckRoomTx {..})) else { unreachable!() };
+    reply.send(Ok(patch)).unwrap();
+    wait_event(&host,|e|matches!(e,NetEvent::RoomTxCommitted{id:41,..}));
+    let (_,_,_,message) = handshake_room_with_features(port,3,true,false);
+    assert_eq!(message["t"],"Denied");
 }

@@ -497,6 +497,11 @@ impl RoomTxPatch {
         TxPatch::from(self.clone())
     }
 
+    pub fn needs_record_move_sync(&self) -> bool {
+        matches!(self, Self::ConditionalPaste(p) if p.cut || p.reorder_rect().is_some()
+            || p.sheets.iter().any(|s| !s.hyperlinks.is_empty()) || p.carries_formula_values())
+    }
+
     pub fn needs_table_image_sync(&self) -> bool {
         matches!(self, Self::ConditionalPaste(p) if p.uses_table_or_image())
     }

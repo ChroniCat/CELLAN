@@ -20,6 +20,129 @@ pub struct Hyperlink {
     pub attributes: Vec<(String, String)>,
 }
 
+impl Hyperlink {
+    pub fn rect(&self, (row, col): (u32, u32)) -> (u32, u32, u32, u32) {
+        (row, col, row.saturating_add(self.span.0), col.saturating_add(self.span.1))
+    }
+}
+
+pub type LinkChange = (usize, (u32, u32), Option<Hyperlink>, Option<Hyperlink>);
+
+/// Reorder the cell coverage of each link. A rectangular link may become several
+/// disjoint rectangles when only some of its rows or columns move.
+pub(crate) fn reorder_links(
+    sheet: &crate::Sheet, sheet_idx: usize, rect: (u32, u32, u32, u32),
+    order: &[u32], inverse: &HashMap<u32, u32>, horizontal: bool,
+) -> Vec<LinkChange> {
+    let mut removed = Vec::new();
+    let mut placed = Vec::new();
+    let (first, last) = if horizontal { (rect.1, rect.3) } else { (rect.0, rect.2) };
+    for (&pos, link) in &sheet.hyperlinks {
+        let source = link.rect(pos);
+        let overlap = (source.0.max(rect.0), source.1.max(rect.1), source.2.min(rect.2), source.3.min(rect.3));
+        if overlap.0 > overlap.2 || overlap.1 > overlap.3 { continue; }
+        let (lo, hi) = if horizontal { (overlap.1, overlap.3) } else { (overlap.0, overlap.2) };
+        let mut spans: Vec<(u32, u32)> = Vec::new();
+        if (lo, hi) == (first, last) {
+            if !order.is_empty() { spans.push((first, first + order.len() as u32 - 1)); }
+        } else if lo == hi {
+            if let Some(&dst) = inverse.get(&lo) { spans.push((dst, dst)); }
+        } else {
+            let mut lines: Vec<_> = (lo..=hi).filter_map(|line| inverse.get(&line).copied()).collect();
+            lines.sort_unstable();
+            for line in lines {
+                match spans.last_mut() {
+                    Some((_, end)) if *end + 1 == line => *end = line,
+                    _ => spans.push((line, line)),
+                }
+            }
+        }
+        if spans.as_slice() == [(lo, hi)] { continue; }
+        removed.push(pos);
+        let moved = spans.into_iter().map(|(lo, hi)| if horizontal {
+            (overlap.0, lo, overlap.2, hi)
+        } else {
+            (lo, overlap.1, hi, overlap.3)
+        });
+        for (r, c, end_r, end_c) in crate::cf::subtract_rect(&[source], overlap).into_iter().chain(moved) {
+            let mut part = link.clone();
+            part.span = (end_r - r, end_c - c);
+            placed.push(((r, c), Some(part)));
+        }
+    }
+    let mut changes: std::collections::BTreeMap<_, _> = removed.into_iter().map(|pos| (pos, None)).collect();
+    changes.extend(placed);
+    changes.into_iter().filter_map(|(pos, after)| {
+        let before = sheet.hyperlinks.get(&pos);
+        (before != after.as_ref()).then(|| (sheet_idx, pos, before.cloned(), after))
+    }).collect()
+}
+
+/// Move the hyperlinks covered by a cut, clearing links in overwritten cells.
+/// Each block maps a contiguous set of physical source rows to destination rows.
+pub fn cut_links(
+    wb: &crate::Workbook, from: usize, source: (u32,u32,u32,u32), to: usize, dest: (u32,u32),
+    rows: Option<&[u32]>, dest_rows: Option<&[u32]>, values_only: bool,
+) -> Vec<LinkChange> {
+    if wb.sheet(from).hyperlinks.is_empty() && wb.sheet(to).hyperlinks.is_empty() { return Vec::new(); }
+    let (r1,c1,r2,c2) = source;
+    let height = rows.map_or(r2-r1+1, |v| v.len() as u32);
+    if height == 0 { return Vec::new(); }
+    let mut blocks: Vec<(u32,u32,u32)> = Vec::new(); // source first, source last, destination first
+    if rows.is_none() && dest_rows.is_none() {
+        blocks.push((r1, r2, dest.0));
+    } else {
+        for i in 0..height {
+            let src = rows.map_or(r1+i, |v| v[i as usize]);
+            let dst = dest_rows.map_or(dest.0+i, |v| v[i as usize]);
+            match blocks.last_mut() {
+                Some((a,b,d)) if *b+1 == src && *d+(src-*a) == dst => *b = src,
+                _ => blocks.push((src,src,dst)),
+            }
+        }
+    }
+    let mut touched = std::collections::BTreeMap::new();
+    let mut incoming = Vec::new();
+    for si in [Some(from), (from != to).then_some(to)].into_iter().flatten() {
+        for (&pos, link) in &wb.sheet(si).hyperlinks {
+            let rect = link.rect(pos);
+            let mut pieces = vec![rect];
+            for source_side in [true,false] {
+                if (source_side && si != from) || (!source_side && si != to) { continue; }
+                let left = if source_side { c1 } else { dest.1 };
+                let right = left + (c2-c1);
+                if rect.3 < left || right < rect.1 { continue; }
+                let first = blocks.partition_point(|&(a,b,d)| if source_side { b < rect.0 } else { d+(b-a) < rect.0 });
+                for &(a,b,d) in &blocks[first..] {
+                    let top = if source_side { a } else { d };
+                    if top > rect.2 { break; }
+                    let bottom = top+(b-a);
+                    pieces = crate::cf::subtract_rect(&pieces, (top,left,bottom,right));
+                    if source_side && !values_only {
+                        let r = d+(rect.0.max(a)-a);
+                        let c = dest.1+(rect.1.max(c1)-c1);
+                        let mut moved = link.clone();
+                        moved.span = (rect.2.min(b)-rect.0.max(a),rect.3.min(c2)-rect.1.max(c1));
+                        incoming.push(((to,(r,c)),Some(moved)));
+                    }
+                }
+            }
+            if pieces.as_slice() == [rect] { continue; }
+            touched.insert((si,pos),None);
+            for (r,c,b,d) in pieces {
+                let mut remaining = link.clone();
+                remaining.span = (b-r,d-c);
+                touched.insert((si,(r,c)),Some(remaining));
+            }
+        }
+    }
+    touched.extend(incoming);
+    touched.into_iter().filter_map(|((si,pos),after)| {
+        let before = wb.sheet(si).hyperlinks.get(&pos);
+        (before != after.as_ref()).then(|| (si,pos,before.cloned(),after))
+    }).collect()
+}
+
 /// 工作表 XML 里的 `<hyperlink>` 原始条目
 #[derive(Clone, Debug, Default)]
 pub struct RawLink {

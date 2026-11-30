@@ -1,6 +1,9 @@
 //! Plan large sorts and duplicate removal on a read-only snapshot. Recheck the
 //! document and the full selection's permissions before applying one undoable edit.
 
+#[cfg(test)]
+mod integrity_tests;
+
 use super::SheetApp;
 use sheetcore::{Sheet, data_tools, sort_filter};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -11,7 +14,7 @@ fn sort_apps(env: &crate::test_env::TestEnv) -> (SheetApp,SheetApp) {
 }
 
 #[cfg(test)]
-fn sort_apps_with_baseline(
+pub(crate) fn sort_apps_with_baseline(
     env: &crate::test_env::TestEnv,
     baseline: impl Fn(&mut sheetcore::Workbook),
 ) -> (SheetApp, SheetApp) {
@@ -41,13 +44,13 @@ fn sort_apps_with_baseline(
     guest.net = Some(crate::net::join(2,"G".into(),"doc".into(),&format!("127.0.0.1:{port}"),"sort".into()).unwrap());
     guest.peer = Some(Peer::new(2));
     guest.undo.set_site(2);
-    until(&mut host,&mut guest,|_,g| !g.in_snapshot && g.wb.sheet(0).value(0,0)==Value::Number(2.));
+    until(&mut host,&mut guest,|_,g| g.joined_doc && !g.in_snapshot && g.wb.sheet(0).value(0,0)==Value::Number(2.));
     (host,guest)
 }
 
 #[cfg(test)]
 #[track_caller]
-fn until(h: &mut SheetApp,g: &mut SheetApp,mut done: impl FnMut(&SheetApp,&SheetApp)-> bool) {
+pub(crate) fn until(h: &mut SheetApp,g: &mut SheetApp,mut done: impl FnMut(&SheetApp,&SheetApp)-> bool) {
     let start=std::time::Instant::now();
     while !done(h,g) {
         h.poll_net(); g.poll_net();
@@ -396,13 +399,13 @@ fn future_sort_epoch_repairs_the_guest_without_disconnecting() {
     let env = crate::test_env::TestEnv::new("future_sort_epoch");
     let (mut host,mut guest) = sort_apps(&env);
     guest.net.as_ref().unwrap().note_structure(1);
-    guest.sort_region((0,0,1,0),0,true);
+    guest.send_legacy_sort_for_test((0,0,1,0),0,true);
     until(&mut host,&mut guest,|_,g| g.net.as_ref().unwrap().structure_seen()==0
         && g.net.as_ref().unwrap().pending_sort_ranges().is_empty());
     assert_eq!(guest.wb.sheet(0).value(0,0),Value::Number(2.));
     assert_eq!(guest.undo.depth().0,0);
     assert!(!guest.room_lost);
-    guest.sort_region((0,0,1,0),0,true);
+    guest.send_legacy_sort_for_test((0,0,1,0),0,true);
     until(&mut host,&mut guest,|h,g| h.wb.sheet(0).value(0,0)==Value::Number(1.)
         && g.net.as_ref().unwrap().pending_sort_ranges().is_empty());
     assert_eq!(guest.wb.sheet(0).value(1,0),Value::Number(2.));
@@ -425,7 +428,7 @@ fn rejected_sort_crossing_a_structural_frame_repairs_moved_cells_and_history() {
             // Force a full-data retry after the host verifies a different source.
             guest.wb.sheet_mut(0).set(0,0,sheetcore::Cell { value: Value::Number(8.),formula: None });
         }
-        guest.sort_region((0,0,1,0),0,true);
+        guest.send_legacy_sort_for_test((0,0,1,0),0,true);
         wait.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
         host.structural(sheetcore::structural::Structural::InsertRows { at:0, n:1 });
         assert_eq!(host.wb.sheet(0).value(1,0),Value::Number(2.));
@@ -451,7 +454,7 @@ fn disconnected_sort_is_not_replayed_as_cells_but_a_later_ordinary_edit_is() {
         paused.send(()).unwrap(); resume.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
     }));
     host.net.as_ref().unwrap().request_lock(0,0,0,"H");
-    guest.sort_region((0,0,1,0),0,true);
+    guest.send_legacy_sort_for_test((0,0,1,0),0,true);
     wait.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
     guest.net.as_ref().unwrap().disconnect_socket_for_test();
     guest.wb.sheet_mut(0).set(3,0,Cell {value:Value::Number(77.),formula:None});
@@ -471,7 +474,7 @@ fn sort_ready_and_optimistic_style_follow_host_order_on_the_writing_guest() {
     use sheetcore::Value;
     let env = crate::test_env::TestEnv::new("sort_optimistic_style");
     let (mut host,mut guest) = sort_apps(&env);
-    host.sort_region((0,0,1,0),0,true);
+    host.send_legacy_sort_for_test((0,0,1,0),0,true);
     let guest_net = guest.net.as_ref().unwrap();
     // Capture the pre-sort model. The worker can finish, but the guest has not
     // yet applied its validated result when the user changes the target format.
@@ -576,7 +579,7 @@ fn negotiated_sort_and_guarded_undo_converge_through_both_apps() {
     let env = crate::test_env::TestEnv::new("sort_app_roundtrip");
     let (mut host,mut guest) = sort_apps(&env);
     let number = |n| Cell { value: Value::Number(n), formula: None };
-    guest.sort_region((0,0,1,0),0,true);
+    guest.send_legacy_sort_for_test((0,0,1,0),0,true);
     until(&mut host,&mut guest,|h,_| h.wb.sheet(0).value(1,0)==Value::Number(2.));
     assert!(host.wb.styles.get(host.wb.sheet(0).style_of(1,0)).bold);
     assert!(host.rev.iter().any(|e| e.remote && e.label=="远端排序"));
@@ -592,7 +595,7 @@ fn negotiated_sort_and_guarded_undo_converge_through_both_apps() {
     for app in [&host,&guest] { assert_eq!(app.wb.sheet(0).value(0,0),Value::Number(99.)); }
     // A different local cached result must not be permuted into the host's data.
     guest.wb.sheet_mut(0).set(1,0,number(777.));
-    host.sort_region((0,0,1,0),0,true);
+    host.send_legacy_sort_for_test((0,0,1,0),0,true);
     until(&mut host,&mut guest,|_,g| g.wb.sheet(0).value(1,0)==Value::Number(99.));
     assert_eq!(guest.wb.sheet(0).value(0,0),Value::Number(1.));
     // The host grants a lease just after the guest's last event poll. Reject
@@ -602,7 +605,7 @@ fn negotiated_sort_and_guarded_undo_converge_through_both_apps() {
     host.edit_sel = Some((0,0));
     host.net.as_ref().unwrap().request_lock(0,0,0,"H");
     let depth = guest.undo.depth().0;
-    guest.sort_region((0,0,1,0),0,false);
+    guest.send_legacy_sort_for_test((0,0,1,0),0,false);
     assert_eq!(guest.wb.sheet(0).value(0,0),Value::Number(99.));
     guest.wb.sheet_mut(0).set(1,0,number(55.));
     guest.broadcast_cells(&[(0,1,0)]);
@@ -782,6 +785,26 @@ fn phase5_bg_gate_data_reorder_rejects_coord_epoch_advance_and_keeps_ordinary_ed
     assert_eq!(app.undo.depth(), (1, 0));
 }
 
+/// These maps were committed together by the host. Local metadata added after
+/// the transaction must still block a delegated save, even at the same generation.
+pub(crate) struct SharedRecordMetadata {
+    notes: sheetcore::CellMetadata<sheetcore::CellRef, sheetcore::notes::Note>,
+    rich: sheetcore::CellMetadata<(u32,u32), Vec<sheetcore::richtext::RichRun>>,
+    hyperlinks: sheetcore::CellMetadata<(u32,u32), sheetcore::hyperlinks::Hyperlink>,
+}
+
+impl SharedRecordMetadata {
+    pub(crate) fn capture(sh: &Sheet) -> Self {
+        Self { notes: sh.notes.clone(), rich: sh.rich.clone(), hyperlinks: sh.hyperlinks.clone() }
+    }
+
+    pub(crate) fn covers(&self, sh: &Sheet) -> bool {
+        (!sh.notes_dirty || self.notes == sh.notes)
+            && (!sh.rich_dirty || self.rich == sh.rich)
+            && (!sh.hyperlinks_dirty || self.hyperlinks == sh.hyperlinks)
+    }
+}
+
 type Rect = (u32, u32, u32, u32);
 
 pub(super) enum Operation {
@@ -896,14 +919,6 @@ impl Operation {
 
 pub(crate) const ASYNC_REORDER_CELLS: u64 = 20_000;
 
-type PrebuiltSortItem = (
-    u32,
-    u32,
-    sheetcore::sync::ValueWire,
-    Option<std::sync::Arc<str>>,
-    Option<sheetcore::style::CellStyle>,
-);
-
 pub(crate) struct Pending {
     sheet: usize,
     target: super::sheet_edit_target::SheetEditTarget,
@@ -915,19 +930,13 @@ pub(crate) struct Pending {
 
 enum PreparedChanges {
     Cells(data_tools::RowChanges),
+    Room { count: usize },
     CowSort {
         order_perm: data_tools::LinePermutation,
         moved_lines: usize,
         total: usize,
         sample: Vec<sheetcore::undo::CellDelta>,
         batch: Option<sheetcore::undo::PreparedCowBatch>,
-    },
-    Permutation {
-        order: data_tools::CompactSort,
-        note_edit: sheetcore::undo::NoteUndoEdit,
-        total: usize,
-        sample: Vec<sheetcore::undo::CellDelta>,
-        collab: Option<Vec<PrebuiltSortItem>>,
     },
 }
 
@@ -1093,68 +1102,15 @@ impl SheetApp {
         }
     }
 
-    fn broadcast_prebuilt_permutation(
-        &mut self,
-        sheet: usize,
-        (region, horizontal, order): data_tools::LinePermutation,
-        items: Vec<PrebuiltSortItem>,
-    ) -> Option<u64> {
-        let (Some(peer), Some(net)) = (self.peer.as_mut(), self.net.as_ref()) else {
-            return None;
-        };
-        if items.is_empty() {
-            return None;
-        }
-        let sh_name = self.wb.sheet(sheet).name.clone();
-        let site = peer.site;
-        let mut ops = Vec::with_capacity(items.len());
-        let mut styles = Vec::new();
-        for (row, col, value, formula, style) in items {
-            peer.clock = peer.clock.saturating_add(1);
-            let op = std::sync::Arc::new(sheetcore::sync::Op {
-                sheet,
-                row,
-                col,
-                value,
-                formula,
-                ts: peer.clock,
-                site,
-            });
-            peer.cells.insert((sheet, row, col), op.clone());
-            ops.push(op);
-            if let Some(st) = style {
-                styles.push((row, col, st));
-            }
-        }
-        let first_ts = ops[0].ts;
-        let plan = sheetcore::sync::SortPermutation {
-            structural_revision: net.structure_seen(),
-            sheet,
-            name: sh_name,
-            region,
-            horizontal,
-            order,
-            first_ts,
-            site,
-            digest: [0; 32],
-        };
-        if plan.valid() {
-            net.broadcast_sort(crate::net_sort::SortBatch::new(plan, ops, styles));
-            Some(first_ts)
-        } else {
-            for chunk in ops.chunks(sheetcore::sync::LIVE_OP_BATCH) {
-                net.broadcast_ops(chunk.iter().map(|o| (**o).clone()).collect());
-            }
-            for chunk in styles.chunks(sheetcore::sync::STYLE_PALETTE_CHUNK_ITEMS) {
-                net.broadcast_style(sheet, chunk.to_vec());
-            }
-            None
-        }
-    }
-
     #[inline]
     fn rect_has_locked_cell(&self, sheet: usize, rect: Rect) -> bool {
         crate::column_clip::rect_has_any_locked(&self.wb, self.wb.sheet(sheet), rect)
+    }
+
+    pub(super) fn reorder_formula_results_pending(&self, sheet: usize, rect: Rect) -> bool {
+        !self.wb.calc_manual
+            && (self.tasks.recalc_pending() || self.bg_recalc_rx.is_some() || self.tasks.open_rx.is_some())
+            && self.wb.sheet(sheet).iter_rect_views(rect).any(|(_, v)| v.formula().is_some())
     }
 
     fn preflight_reorder(&mut self, sheet: usize, rect: Rect, operation: &Operation) -> bool {
@@ -1201,18 +1157,30 @@ impl SheetApp {
         if !self.preflight_reorder(self.sheet_idx, rect, &operation) {
             return;
         }
+        let shared = self.net.is_some() || self.room_lost;
+        if shared && self.net.is_none() {
+            self.status = "协作房间已关闭，请重新连接后再执行数据重排".into();
+            return;
+        }
         let sheet = self.wb.sheet(self.sheet_idx);
+        if self.reorder_formula_results_pending(self.sheet_idx, rect) {
+            self.status = "选区公式正在重算，请在计算完成后再执行数据重排".into();
+            return;
+        }
         let area = u64::from(rect.2 - rect.0 + 1) * u64::from(rect.3 - rect.1 + 1);
         if area <= ASYNC_REORDER_CELLS {
             let changes = operation.plan(sheet, self.sheet_idx, rect);
-            self.finish_reorder(&operation, changes, None, (self.sheet_idx,self.sel.0,self.sel.1));
+            if shared {
+                let changes = match changes { Ok(changes) => changes, Err(reason) => { self.status = reason; return; } };
+                let mut draft = self.wb.clone();
+                changes.apply(draft.sheet_mut(self.sheet_idx));
+                self.submit_shared_reorder(self.sheet_idx, rect, &operation, draft, changes.count);
+            } else {
+                self.finish_reorder(&operation, changes, None, (self.sheet_idx,self.sel.0,self.sel.1));
+            }
             return;
         }
         let snapshot = sheet.reorder_snapshot();
-        let collab_palette = self
-            .net
-            .is_some()
-            .then(|| std::sync::Arc::new(self.wb.styles.clone()));
         let index = self.sheet_idx;
         let focus = (index, self.sel.0, self.sel.1);
         self.status = format!("正在计算{}…", operation.label());
@@ -1271,64 +1239,40 @@ impl SheetApp {
                     Operation::Dedup { .. } => None,
                 };
                 if let Some(order) = sort {
-                    if collab_palette.is_none() {
-                        let (total, sample) = order.apply_to_sheet_with_sample(
-                            &mut prepared,
-                            sheetcore::revision::MAX_CELLS,
-                        );
-                        let moved_lines = order.moved_lines();
-                        let order_perm = order.permutation();
-                        let notes_changed =
-                            snapshot.notes != prepared.notes || snapshot.threads != prepared.threads;
-                        let batch = (total > 0 || notes_changed).then(|| {
-                            sheetcore::undo::PreparedCowBatch::from_sheets(
-                                worker_op.label(),
-                                index,
-                                &snapshot,
-                                &prepared,
-                                focus,
-                                0,
-                            )
-                        }).flatten();
-                        drop(order);
-                        return Ok((
-                            snapshot,
-                            prepared,
-                            PreparedChanges::CowSort {
-                                order_perm,
-                                moved_lines,
-                                total,
-                                sample,
-                                batch,
-                            },
-                        ));
+                    if shared {
+                        order.apply_to_sheet_with_sample(&mut prepared, 0);
+                        return Ok((snapshot, prepared, PreparedChanges::Room { count: order.moved_lines() }));
                     }
-                    let note_edit = order.plan_notes(&snapshot);
                     let (total, sample) = order.apply_to_sheet_with_sample(
                         &mut prepared,
                         sheetcore::revision::MAX_CELLS,
                     );
-                    let mut collab = collab_palette.as_ref().map(|_| Vec::with_capacity(total));
-                    let mut style_cache: std::collections::HashMap<u16, sheetcore::style::CellStyle> =
-                        std::collections::HashMap::new();
-                    if let (Some(out), Some(pal)) = (collab.as_mut(), collab_palette.as_ref()) {
-                        for d in order.deltas() {
-                            let effective_st = if d.before_style != d.after_style {
-                                let sid = prepared.style_of(d.row, d.col);
-                                Some(
-                                    style_cache
-                                        .entry(sid)
-                                        .or_insert_with(|| pal.get(sid).clone())
-                                        .clone(),
-                                )
-                            } else {
-                                None
-                            };
-                            let val_wire = (&d.after.value).into();
-                            out.push((d.row, d.col, val_wire, d.after.formula, effective_st));
-                        }
-                    }
-                    return Ok((snapshot, prepared, PreparedChanges::Permutation { order, note_edit, total, sample, collab }));
+                    let moved_lines = order.moved_lines();
+                    let order_perm = order.permutation();
+                    let notes_changed =
+                        snapshot.notes != prepared.notes || snapshot.threads != prepared.threads || snapshot.hyperlinks != prepared.hyperlinks || snapshot.rich != prepared.rich;
+                    let batch = (total > 0 || notes_changed).then(|| {
+                        sheetcore::undo::PreparedCowBatch::from_sheets(
+                            worker_op.label(),
+                            index,
+                            &snapshot,
+                            &prepared,
+                            focus,
+                            0,
+                        )
+                    }).flatten();
+                    drop(order);
+                    return Ok((
+                        snapshot,
+                        prepared,
+                        PreparedChanges::CowSort {
+                            order_perm,
+                            moved_lines,
+                            total,
+                            sample,
+                            batch,
+                        },
+                    ));
                 }
                 let changes = worker_op.plan(&snapshot, index, rect)?;
                 changes.apply(&mut prepared);
@@ -1389,6 +1333,16 @@ impl SheetApp {
                     |k| (r1..=r2).contains(&k.row) && (c1..=c2).contains(&k.col));
             }
             match changes {
+                PreparedChanges::Room { count } => {
+                    let mut draft = self.wb.clone();
+                    draft.sheet_mut(pending.sheet).take_row_changes(&mut prepared);
+                    self.submit_shared_reorder(pending.sheet,pending.rect,&pending.operation,draft,count);
+                }
+                PreparedChanges::Cells(changes) if self.net.is_some() || self.room_lost => {
+                    let mut draft = self.wb.clone();
+                    draft.sheet_mut(pending.sheet).take_row_changes(&mut prepared);
+                    self.submit_shared_reorder(pending.sheet,pending.rect,&pending.operation,draft,changes.count);
+                }
                 PreparedChanges::Cells(changes) => {
                     self.finish_reorder(&pending.operation, Ok(changes), Some(&mut prepared), focus);
                 }
@@ -1418,56 +1372,32 @@ impl SheetApp {
                     self.tasks.last_edit = Some(std::time::Instant::now());
                     std::thread::spawn(move || drop((source, prepared)));
                 }
-                PreparedChanges::Permutation { order, note_edit, total, sample, collab } => {
-                    let operation = &pending.operation;
-                    self.status = operation.completed(order.moved_lines());
-                    if !self.thread_change_allowed(!note_edit.threads.is_empty()) { return; }
-                    if total == 0 && note_edit.is_empty() { return; }
-                    self.wb.sheet_mut(pending.sheet).take_row_changes(&mut prepared);
-                    self.wb.dirty = true;
-                    self.doc_gen = self.doc_gen.wrapping_add(1);
-                    self.recalc_all_and_deps_adaptive();
-                    self.recalc_filter_hidden_on(pending.sheet);
-                    let ts = if self.net.is_some() {
-                        if whole_snapshot_matches {
-                            if let Some(prebuilt) = collab {
-                                self.broadcast_prebuilt_permutation(
-                                    pending.sheet,
-                                    order.permutation(),
-                                    prebuilt,
-                                )
-                            } else {
-                                self.broadcast_line_permutation(
-                                    pending.sheet,
-                                    order.permutation(),
-                                    order.deltas().map(|d| (d.row, d.col, d.before_style != d.after_style)),
-                                )
-                            }
-                        } else {
-                            self.broadcast_line_permutation(
-                                pending.sheet,
-                                order.permutation(),
-                                order.deltas().map(|d| (d.row, d.col, d.before_style != d.after_style)),
-                            )
-                        }
-                    } else {
-                        None
-                    };
-                    if !note_edit.is_empty() {
-                        self.broadcast_note_undo_edit(&note_edit);
-                    }
-                    self.record_revision_sample(operation.label(), &sample, total);
-                    self.undo.push_compact_sort_with_notes(
-                        operation.label(),
-                        order,
-                        (!note_edit.is_empty()).then_some(note_edit),
-                        focus,
-                    );
-                    if let Some(ts) = ts { self.undo.track_sort(ts,None); }
-                    self.tasks.last_edit = Some(std::time::Instant::now());
-                }
             }
         }
+    }
+
+    /// Exercise the SortPermutation frames still accepted from older peers.
+    #[cfg(test)]
+    fn send_legacy_sort_for_test(&mut self, rect: Rect, col: u32, asc: bool) {
+        let op = Operation::Rows { col, asc };
+        let changes = op.plan(self.wb.sheet(self.sheet_idx),self.sheet_idx,rect);
+        self.finish_reorder(&op,changes,None,(self.sheet_idx,self.sel.0,self.sel.1));
+    }
+
+    fn submit_shared_reorder(&mut self, sheet: usize, rect: Rect, operation: &Operation, draft: sheetcore::Workbook, count: usize) {
+        use sheetcore::{cell_shift_patch::ConditionalPastePatch, sync::CellShiftPhase, tx::RoomTxPatch};
+        let Some(patch) = ConditionalPastePatch::between_reorder(&self.wb, &draft, sheet, rect,
+            matches!(operation, Operation::Dedup { .. })) else {
+            self.status = "数据重排超出协作事务范围，未写入".into();
+            return;
+        };
+        if patch.is_empty() {
+            self.status = operation.completed(count);
+            return;
+        }
+        let Ok(id) = getrandom::u64() else { self.status = "无法创建协作事务，请重试".into(); return; };
+        self.queue_room_paste(id, CellShiftPhase::Forward,
+            std::sync::Arc::new(RoomTxPatch::ConditionalPaste(patch)), None);
     }
 
     fn finish_reorder(
@@ -1540,3 +1470,7 @@ impl SheetApp {
         self.status = message;
     }
 }
+
+#[cfg(test)]
+#[path = "sort_link_tests.rs"]
+mod sort_link_tests;

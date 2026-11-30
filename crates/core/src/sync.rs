@@ -843,6 +843,8 @@ pub enum Msg {
         #[serde(default)]
         conditional_paste: bool,
         #[serde(default)]
+        reorder_tx: bool,
+        #[serde(default)]
         table_image_sync: bool,
         /// 客户端是否支持 255 Unicode 字符表格/保护区名称的快照校验（1.90 旧客户端为 false）
         #[serde(default)]
@@ -890,6 +892,8 @@ pub enum Msg {
         full_tx_overlay: bool,
         #[serde(default)]
         conditional_paste: bool,
+        #[serde(default)]
+        reorder_tx: bool,
         #[serde(default)]
         table_image_sync: bool,
     },
@@ -2123,6 +2127,7 @@ pub fn calc_snapshot_workbook(wb: &crate::model::Workbook) -> crate::model::Work
     out.path = wb.path.clone();
     out.date_system = wb.date_system;
     out.calc_manual = wb.calc_manual;
+    out.precision_as_displayed = wb.precision_as_displayed;
     out.calc_iterate = wb.calc_iterate;
     out.calc_max_iterations = wb.calc_max_iterations;
     out.calc_max_change = wb.calc_max_change;

@@ -52,6 +52,7 @@ impl Range {
         book.sheets[0].identity = source.identity;
         book.sheets[0].merges = source.merges.clone();
         book.sheets[0].rich = source.rich.clone();
+        book.sheets[0].hyperlinks = source.hyperlinks.clone();
         book.sheets[0].hidden_cols = source.hidden_cols.clone();
         book.sheets[0].hidden_rows = source.hidden_rows.clone();
         book.sheets[0].hidden_rows_user = source.hidden_rows_user.clone();
@@ -126,6 +127,10 @@ impl Range {
                 .filter(overlaps)
                 .eq(live.merges.iter().filter(overlaps))
         {
+            return false;
+        }
+        if source.hyperlinks != live.hyperlinks && source.hyperlinks.iter().chain(live.hyperlinks.iter())
+            .any(|(&pos, link)| overlaps(&&link.rect(pos)) && source.hyperlinks.get(&pos) != live.hyperlinks.get(&pos)) {
             return false;
         }
         for col in c1..=c2 {

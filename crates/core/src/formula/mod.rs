@@ -2634,6 +2634,24 @@ impl<'a> Calc<'a> {
                 v = FValue::Error(ErrKind::Spill);
             }
         }
+        if self.wb.precision_as_displayed {
+            let round = |r, c, n| {
+                let style = self.wb.sheets[si].style_of(r, c);
+                crate::style::displayed_precision(n, &self.wb.styles.get(style).format)
+            };
+            match &mut v {
+                FValue::Number(n) => *n = round(r, c, *n),
+                FValue::Array(a) if a.cols > 0 => {
+                    let cols = a.cols;
+                    for (i, v) in std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(a).data).iter_mut().enumerate() {
+                        if let FValue::Number(n) = v {
+                            *n = round(r + (i / cols) as u32, c + (i % cols) as u32, *n);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         (self.cur_sheet, self.cur, self.ref_offset) = previous;
         self.remove_visiting(key);
         if self.requested.is_none() && !self.aborted {
@@ -9120,6 +9138,7 @@ fn recalc_dirty_impl(
     let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
     if cancelled() { return None; }
     if wb.calc_manual {
+        normalize_displayed_seeds(wb, seeds);
         mark_pending(wb, deps, seeds);
         return Some(0);
     }
@@ -9135,7 +9154,9 @@ fn recalc_dirty_impl(
         }
     }
     // TABLE reads scenario headers and the master formula implicitly.
-    let use_dirty = !deps.requires_full_recalc() && !has_registered_data_tables(wb);
+    // The parallel evaluators operate on unformatted values. Use the cell evaluator when
+    // the workbook quantizes each formula before its dependents can read the result.
+    let use_dirty = !wb.precision_as_displayed && !deps.requires_full_recalc() && !has_registered_data_tables(wb);
     let Some(seeds) = use_dirty.then(|| spill_edit_seeds(wb,deps,seeds,true)).flatten() else {
         let count = wb.sheets.iter().map(|s| s.formula_cells().count()).sum();
         return recalc_all_force_impl(wb, cancel, None).then_some(count);
@@ -9481,6 +9502,7 @@ pub fn recalc_interactive_plan(
 ) -> InteractiveRecalc {
     use InteractiveRecalc::*;
     if wb.calc_manual {
+        normalize_displayed_seeds(wb, seeds);
         mark_pending(wb, deps, seeds);
         return Complete;
     }
@@ -9496,7 +9518,7 @@ pub fn recalc_interactive_plan(
         recalc_dirty(wb, deps, seeds);
         return Complete;
     }
-    if has_registered_data_tables(wb) {
+    if wb.precision_as_displayed || has_registered_data_tables(wb) {
         return BackgroundFull;
     }
     let deadline = std::time::Instant::now() + INTERACTIVE_FRAME_BUDGET;
@@ -9673,10 +9695,41 @@ fn spill_values(wb: &Workbook, selected: Option<&[bool]>) -> HashMap<deps::CellK
     }).collect()
 }
 
+fn normalize_displayed_seeds(wb: &mut Workbook, seeds: &[deps::CellKey]) {
+    if !wb.precision_as_displayed { return; }
+    for &(si, r, c) in seeds {
+        let Some(sh) = wb.sheets.get_mut(si) else { continue };
+        let Some(cell) = sh.get_view(r, c) else { continue };
+        if cell.has_formula() { continue; }
+        if let Some(n) = cell.as_f64() {
+            let rounded = crate::style::displayed_precision(n, &wb.styles.get(sh.style_of(r,c)).format);
+            if n != rounded { sh.set(r, c, Cell { value: crate::Value::Number(rounded), formula: None }); }
+        }
+    }
+}
+
+/// Normalize stored inputs once before evaluation so scalar and bulk range reads agree.
+pub fn normalize_displayed_inputs(wb: &mut Workbook) {
+    if !wb.precision_as_displayed { return; }
+    for sh in &mut wb.sheets {
+        let updates: Vec<_> = sh.iter_views().filter_map(|(key, cell)| {
+            if cell.has_formula() { return None; }
+            let n = cell.as_f64()?;
+            let style = wb.styles.get(sh.style_of(key.row, key.col));
+            let rounded = crate::style::displayed_precision(n, &style.format);
+            (n != rounded).then_some((key, rounded))
+        }).collect();
+        for (key, rounded) in updates {
+            sh.set(key.row, key.col, Cell { value: crate::Value::Number(rounded), formula: None });
+        }
+    }
+}
+
 /// 全量计算后物化数组，再计算读取溢出格的公式，直到溢出内容稳定。
 /// 非收敛的溢出循环显式记为循环引用，避免把尚未稳定的数字当成结果。
 pub fn recalc_all(wb: &mut Workbook) {
     if wb.calc_manual {
+        normalize_displayed_inputs(wb);
         wb.calc_pending_sheets = wb.sheets.iter().enumerate()
             .filter(|(_, s)| s.has_formulas())
             .map(|(i, _)| i)
@@ -9717,6 +9770,7 @@ fn recalc_selected(
         }
         return false;
     }
+    normalize_displayed_inputs(wb);
     if profile_enabled() { prof_reset(); }
     let prev_now = functions::ensure_now_snapshot_in(wb.date_system);
     let eval_ctx = functions::EvalCtx::for_workbook(wb.date_system);
@@ -9790,7 +9844,7 @@ fn recalc_selected(
             done.store(0, Ordering::Relaxed);
         }
         let shared_caches = SharedCalcCaches::default();
-        let parallel = if !wb.calc_iterate && !profile_enabled() {
+        let parallel = if !wb.precision_as_displayed && !wb.calc_iterate && !profile_enabled() {
             let done = progress.map(|p| p.0);
             let independent = scalar_batch::evaluate_in(
                 wb,

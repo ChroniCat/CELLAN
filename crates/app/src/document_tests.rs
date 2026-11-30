@@ -979,6 +979,60 @@ fn duplicate_insertion_keeps_existing_local_name_scopes() {
 }
 
 #[test]
+fn macro_save_as_never_redirects_to_an_unselected_sibling() {
+    let env = crate::test_env::TestEnv::new("confirmed-macro-save-as");
+    let source = env.path("source.xlsm");
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/data/real_macro.xlsm"),
+        &source,
+    ).unwrap();
+    let selected = env.path("ledger.xlsx");
+    let sibling = env.path("ledger.xlsm");
+    sheetcore::xlsx::save_atomic(&sibling, &book(1000.0)).unwrap();
+    let untouched = std::fs::read(&sibling).unwrap();
+    let mut app = app();
+    app.wb = sheetcore::xlsx::load(&source).unwrap();
+    assert!(app.wb.has_vba);
+    put(&mut app.wb, 11.0);
+    env.sc("SC_SAVE_AS", selected.to_str().unwrap());
+    app.save(true);
+    wait_for_background_saves(&mut app);
+    assert!(app.status.contains(".xlsm"), "{}", app.status);
+    assert!(app.wb.dirty);
+    assert_eq!(app.wb.path.as_ref(), Some(&source));
+    assert!(!selected.exists());
+    assert_eq!(std::fs::read(&sibling).unwrap(), untouched);
+    assert_eq!(sheetcore::xlsx::load(&sibling).unwrap().sheets[0].value(0, 0), Value::Number(1000.0));
+
+    let approved = env.path("approved.xlsm");
+    env.sc("SC_SAVE_AS", approved.to_str().unwrap());
+    app.save(true);
+    wait_for_background_saves(&mut app);
+    let saved = sheetcore::xlsx::load(&approved).unwrap();
+    assert_eq!(app.wb.path.as_ref(), Some(&approved));
+    assert!(saved.has_vba);
+    assert_eq!(saved.sheets[0].value(0, 0), Value::Number(11.0));
+    assert_eq!(std::fs::read(&sibling).unwrap(), untouched);
+}
+
+#[test]
+fn save_as_worker_keeps_a_target_created_after_selection() {
+    let env = crate::test_env::TestEnv::new("worker-save-as-race");
+    let target = env.path("posted.xlsx");
+    let mut app = app();
+    put(&mut app.wb, 11.0);
+    app.tasks.start_save_checked(&mut app.wb, target.clone(), None, None, None, |target| {
+        sheetcore::xlsx::save_atomic(target, &book(1000.0)).unwrap();
+        None
+    });
+    wait_for_background_saves(&mut app);
+    assert!(app.wb.dirty, "{}", app.status);
+    assert!(app.status.contains("其他进程"), "{}", app.status);
+    assert_eq!(sheetcore::xlsx::load(&target).unwrap().sheets[0].value(0, 0), Value::Number(1000.0));
+    assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(11.0));
+}
+
+#[test]
 fn ctrl_s_preserves_external_changes_and_save_as_keeps_local_work() {
     let env = crate::test_env::TestEnv::new("ctrl-s-save-conflict");
     let original = env.path("original.xlsx");

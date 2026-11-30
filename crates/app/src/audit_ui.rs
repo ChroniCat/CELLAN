@@ -1126,6 +1126,15 @@ impl SheetApp {
         let Some(dest) = dest else {
             return;
         };
+        let selection = match sheetcore::xlsx::SaveTarget::for_workbook(&self.wb, &dest) {
+            Ok(selection) => selection,
+            Err(e) => {
+                let msg = format!("无法核验导出目标：{e:#}");
+                self.status = msg.clone();
+                self.audit_archive_msg = Some((false, msg));
+                return;
+            }
+        };
         if self
             .wb
             .path
@@ -1137,7 +1146,13 @@ impl SheetApp {
             self.audit_archive_msg = Some((false, msg));
             return;
         }
-        match sheetcore::audit::save_clean_copy(&dest, &self.wb) {
+        let selection = if std::env::var("SC_CLEAN_EXPORT").is_ok_and(|p| !p.trim().is_empty()) {
+            selection
+        } else {
+            let Some(approved) = Self::confirm_bound_export(selection) else { return };
+            approved
+        };
+        match sheetcore::audit::save_clean_copy_to(&selection, &self.wb) {
             Ok(()) => {
                 let msg = format!("已导出对外干净副本（不含审计记录）：{}", dest.display());
                 self.status = msg.clone();
@@ -1181,9 +1196,8 @@ impl SheetApp {
         else {
             return;
         };
-        match serde_json::to_vec_pretty(&archive).and_then(|b| {
-            std::fs::write(&dest, b).map_err(serde_json::Error::io)
-        }) {
+        let Some(target) = self.selected_export_target(&dest) else { return };
+        match target.write_export(|stage| Ok(std::fs::write(stage, serde_json::to_vec_pretty(&archive)?)?)) {
             Ok(()) => {
                 self.audit_archive_msg = Some((
                     true,
@@ -2048,8 +2062,8 @@ impl SheetApp {
                 .add_filter("CSV 表格", &["csv"])
                 .save_file()
             {
-                let csv = export_unified_rows_csv(&rows_to_export);
-                match std::fs::write(&dest, csv.as_bytes()) {
+                let Some(target) = self.selected_export_target(&dest) else { return };
+                match target.write_export(|stage| Ok(std::fs::write(stage, export_unified_rows_csv(&rows_to_export))?)) {
                     Ok(_) => {
                         self.audit_archive_msg = Some((
                             true,

@@ -80,11 +80,19 @@ pub fn read_calc_manual(path: &Path) -> bool {
 }
 
 pub fn read_calc_manual_stream(stream: &[u8]) -> bool {
+    zero_setting(stream, CALCMODE)
+}
+
+pub(crate) fn precision_as_displayed(stream: &[u8]) -> bool {
+    zero_setting(stream, 0x000e) // BIFF8 PRECISION in the workbook globals stream.
+}
+
+fn zero_setting(stream: &[u8], record: u16) -> bool {
     let mut i = 0usize;
     while i + 4 <= stream.len() {
         let t = u16le(stream, i).unwrap();
         let l = u16le(stream, i + 2).unwrap() as usize;
-        if t == CALCMODE && l >= 2 {
+        if t == record && l >= 2 {
             return u16le(stream, i + 4) == Some(0);
         }
         let n = (i + 4 + l).min(stream.len());
@@ -531,6 +539,7 @@ pub fn load_from_stream(path: &Path, stream: &[u8]) -> Result<Workbook> {
 
     let mut wb = Workbook::new_blank();
     wb.calc_manual = calc_manual;
+    wb.precision_as_displayed = precision_as_displayed(stream);
     if date1904 {
         wb.date_system = crate::model::DateSystem::D1904;
     }

@@ -625,11 +625,15 @@ fn build_fresh_package_xmls(
         }
     }
 
-    if full_calc_on_load {
-        wb_xml.push_str("<calcPr calcId=\"0\" fullCalcOnLoad=\"1\"/>");
+    wb_xml.push_str(if full_calc_on_load {
+        "<calcPr calcId=\"0\" fullCalcOnLoad=\"1\""
     } else {
-        wb_xml.push_str("<calcPr calcId=\"191029\"/>");
+        "<calcPr calcId=\"191029\""
+    });
+    if wb.precision_as_displayed {
+        wb_xml.push_str(" fullPrecision=\"0\"");
     }
+    wb_xml.push_str("/>");
     wb_xml.push_str("</workbook>");
 
     if include_direct_workbook_meta {

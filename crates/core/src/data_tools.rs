@@ -282,7 +282,7 @@ pub fn plan_reorder_notes(
     horizontal: bool,
 ) -> crate::undo::NoteUndoEdit {
     let mut out = crate::undo::NoteUndoEdit::default();
-    if sheet.notes.is_empty() && sheet.threads.is_empty() {
+    if sheet.notes.is_empty() && sheet.threads.is_empty() && sheet.hyperlinks.is_empty() && sheet.rich.is_empty() {
         return out;
     }
     let (r1, c1, r2, c2) = rect;
@@ -295,7 +295,7 @@ pub fn plan_reorder_notes(
     };
     let has_note_in_rect = sheet.notes.keys().any(in_rect);
     let has_thread_in_rect = sheet.threads.keys().any(in_rect);
-    if !has_note_in_rect && !has_thread_in_rect {
+    if !has_note_in_rect && !has_thread_in_rect && sheet.hyperlinks.is_empty() && sheet.rich.is_empty() {
         return out;
     }
     let mut inverse: HashMap<u32, u32> = HashMap::with_capacity(order.len());
@@ -303,6 +303,7 @@ pub fn plan_reorder_notes(
         let dst = first + i as u32;
         inverse.insert(src, dst);
     }
+    out.links = crate::hyperlinks::reorder_links(sheet, sheet_idx, rect, order, &inverse, horizontal);
     let collect_coords = |keys: Vec<crate::model::CellRef>| -> Vec<(u32, u32)> {
         let mut coords = Vec::with_capacity(keys.len() * 2);
         for k in keys {
@@ -319,6 +320,16 @@ pub fn plan_reorder_notes(
         coords.dedup();
         coords
     };
+    if !sheet.rich.is_empty() {
+        let coords = sheet.rich.keys().map(|&(r,c)| crate::CellRef::new(r,c)).filter(in_rect).collect();
+        for (r,c) in collect_coords(coords) {
+            let line = if horizontal { c } else { r };
+            let source = order.get((line-first) as usize).map(|&src| if horizontal { (r,src) } else { (src,c) });
+            let before = sheet.rich.get(&(r,c));
+            let after = source.and_then(|key| sheet.rich.get(&key));
+            if before != after { out.rich.push((sheet_idx,(r,c),before.cloned(),after.cloned())); }
+        }
+    }
     if has_note_in_rect {
         let keys: Vec<_> = sheet.notes.keys().copied().filter(in_rect).collect();
         for (dst_r, dst_c) in collect_coords(keys) {
@@ -830,7 +841,7 @@ impl NumericSort {
                 sheet.styles_dirty = true;
             }
         }
-        if !sheet.notes.is_empty() || !sheet.threads.is_empty() {
+        if !sheet.notes.is_empty() || !sheet.threads.is_empty() || !sheet.hyperlinks.is_empty() || !sheet.rich.is_empty() {
             let abs_order: Vec<u32> = self.order.iter().map(|&line| self.first_row + line).collect();
             let rect = (
                 self.first_row,
@@ -926,7 +937,7 @@ impl CompactSort {
                 }
                 if *horizontal {
                     let changed = apply_horizontal_gather(source, sheet, *region, order);
-                    if !sheet.notes.is_empty() || !sheet.threads.is_empty() {
+                    if !sheet.notes.is_empty() || !sheet.threads.is_empty() || !sheet.hyperlinks.is_empty() || !sheet.rich.is_empty() {
                         let note_edit = plan_reorder_notes(sheet, self.sheet(), *region, order, true);
                         if !note_edit.is_empty() {
                             note_edit.apply_on_sheet(sheet, true);
@@ -1057,7 +1068,7 @@ impl CompactSort {
                         }
                     }
                 }
-                if !sheet.notes.is_empty() || !sheet.threads.is_empty() {
+                if !sheet.notes.is_empty() || !sheet.threads.is_empty() || !sheet.hyperlinks.is_empty() || !sheet.rich.is_empty() {
                     let note_edit = plan_reorder_notes(sheet, self.sheet(), *region, order, false);
                     if !note_edit.is_empty() {
                         note_edit.apply_on_sheet(sheet, true);
@@ -2046,26 +2057,55 @@ fn rows_match_on_cols(sheet: &Sheet, r_a: u32, r_b: u32, cols: &[u32]) -> bool {
         .all(|&c| values_same_display(sheet.value_ref(r_a, c).as_ref(), sheet.value_ref(r_b, c).as_ref()))
 }
 
-fn distinct_rows(
+/// Trim large record selections without discarding fields that only carry metadata.
+pub fn record_move_bounds(
     sheet: &Sheet,
-    region: (u32, u32, u32, u32),
-    cols: &[u32],
-    header: bool,
-) -> Option<((u32, u32, u32, u32), Vec<u32>)> {
-    let (mut r1, c1, mut r2, mut c2) = region;
-    if header && r2 > r1 {
-        r1 += 1;
-    }
+    (r1,c1,mut r2,mut c2): (u32,u32,u32,u32),
+) -> Option<(u32,u32,u32,u32)> {
     if r2 < r1 || c2 < c1 {
         return None;
     }
     if (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64 > 200_000 {
-        let (_, _, ur2, uc2) = sheet.used_bounds()?;
-        r2 = r2.min(ur2);
-        c2 = c2.min(uc2);
+        // Trim the genuinely empty tail. Notes, links, and explicit formats can
+        // belong to a record even when its last field contains no cell value.
+        let mut extent = sheet.used_bounds().map(|(_, _, r, c)| (r.min(r2), c.min(c2)));
+        let mut include = |r, c| {
+            if (r1..=r2).contains(&r) && (c1..=c2).contains(&c) {
+                extent = Some(extent.map_or((r,c), |(er,ec)| (er.max(r), ec.max(c))));
+            }
+        };
+        for k in sheet.notes.keys().chain(sheet.threads.keys()) {
+            include(k.row, k.col);
+        }
+        for &(r,c) in sheet.rich.keys() {
+            include(r,c);
+        }
+        for (k, _) in sheet.styles.iter_rect((r1,c1,r2,c2)) {
+            include(k.row, k.col);
+        }
+        for (&pos, link) in &sheet.hyperlinks {
+            let (r,c,er,ec) = link.rect(pos);
+            if r <= r2 && c <= c2 && er >= r1 && ec >= c1 {
+                include(er.min(r2),ec.min(c2));
+            }
+        }
+        (r2,c2) = extent?;
         if r2 < r1 || c2 < c1 {
             return None;
         }
+    }
+    Some((r1,c1,r2,c2))
+}
+
+fn distinct_rows(
+    sheet: &Sheet,
+    region: (u32,u32,u32,u32),
+    cols: &[u32],
+    header: bool,
+) -> Option<((u32,u32,u32,u32),Vec<u32>)> {
+    let (mut r1,c1,r2,c2) = record_move_bounds(sheet,region)?;
+    if header && r2 > r1 {
+        r1 += 1;
     }
     let mut use_cols: Vec<u32> = if cols.is_empty() {
         (c1..=c2).collect()
@@ -2173,6 +2213,8 @@ pub fn remove_duplicates(sheet: &mut Sheet, region: (u32, u32, u32, u32), cols: 
         .iter_pages_in(p_lo, p_hi)
         .any(|(_, p)| p.may_have_formula);
     if !rect_has_formulas {
+        let metadata = plan_reorder_notes(sheet, 0, rect, &keep, false);
+        metadata.apply_on_sheet(sheet, true);
         let source = sheet.search_snapshot();
         let (cells, cleared) = sheet.cells_and_cleared_mut();
         let cell_changed = cells.gather_rows(source.cells(), rect, &keep, &source.name, cleared);

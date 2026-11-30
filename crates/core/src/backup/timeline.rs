@@ -1,6 +1,6 @@
 //! Persistent per-user workbook versions. Capture uses the bytes written by the
 //! application's ordinary save, including its signature and unmodeled parts.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, Write};
@@ -343,13 +343,11 @@ impl Version {
         let absolute = std::path::absolute(to)?;
         let parent = absolute.parent().context("无目标目录")?.canonicalize()?;
         let to = parent.join(absolute.file_name().context("缺少副本文件名")?);
-        if to.exists() {
-            bail!("请选择尚不存在的副本文件名")
-        }
+        let target = crate::xlsx::SaveTarget::new_file(&to)?;
         let mut tmp = tempfile::NamedTempFile::new_in(&parent)?;
         self.unpack(tmp.as_file_mut())?;
         tmp.as_file().sync_all()?;
-        tmp.persist_noclobber(to)?;
+        target.commit_export(&tmp.into_temp_path())?;
         Ok(())
     }
 

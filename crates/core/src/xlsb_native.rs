@@ -271,7 +271,7 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
             && base.calc_max_change == wb.calc_max_change,
         "工作表或计算配置发生改变"
     );
-    let (sheets, _) = format::parts(&mut zip)?;
+    let (sheets, _, _) = format::parts(&mut zip)?;
     let mut replaced = HashMap::new();
     let mut sst = if zip.index_for_name("xl/sharedStrings.bin").is_some() {
         read(&mut zip, "xl/sharedStrings.bin")?

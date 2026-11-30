@@ -619,6 +619,7 @@ struct RoomRoster {
     room_tx_members: HashMap<u32, u64>,
     full_overlay_members: HashMap<u32, u64>,
     conditional_paste_members: HashMap<u32, u64>,
+    reorder_tx_members: HashMap<u32, u64>,
     table_image_sync_members: HashMap<u32, u64>,
 }
 
@@ -663,6 +664,7 @@ impl RoomRoster {
             room_tx_members: HashMap::new(),
             full_overlay_members: HashMap::new(),
             conditional_paste_members: HashMap::new(),
+            reorder_tx_members: HashMap::new(),
             table_image_sync_members: HashMap::new(),
         }
     }
@@ -790,6 +792,7 @@ impl RoomRoster {
                 self.room_tx_members.remove(&site);
                 self.full_overlay_members.remove(&site);
                 self.conditional_paste_members.remove(&site);
+                self.reorder_tx_members.remove(&site);
                 self.table_image_sync_members.remove(&site);
             }
             self.names.remove(&site);
@@ -2163,6 +2166,7 @@ pub struct Net {
     room_tx_cap: Arc<AtomicBool>,
     full_tx_overlay_cap: Arc<AtomicBool>,
     conditional_paste_cap: Arc<AtomicBool>,
+    reorder_tx_cap: Arc<AtomicBool>,
     table_image_sync_cap: Arc<AtomicBool>,
     shift_host: Option<Arc<CellShiftHost>>,
     shift_pending: ShiftPending,
@@ -6478,6 +6482,7 @@ fn host_initialized(
                                 room_tx,
                                 full_tx_overlay,
                                 conditional_paste,
+                                reorder_tx,
                                 table_image_sync,
                                 sort_permutation,
                                 palette_styles,
@@ -6511,6 +6516,7 @@ fn host_initialized(
                                     room_tx,
                                     full_tx_overlay,
                                     conditional_paste,
+                                    reorder_tx,
                                     table_image_sync,
                                     overlay_unicode_labels,
                                 ) {
@@ -6556,6 +6562,11 @@ fn host_initialized(
                                         r.table_image_sync_members.insert(site, conn_id);
                                     } else {
                                         r.table_image_sync_members.remove(&site);
+                                    }
+                                    if reorder_tx && conditional_paste && full_tx_overlay && cell_shifts && room_tx {
+                                        r.reorder_tx_members.insert(site, conn_id);
+                                    } else {
+                                        r.reorder_tx_members.remove(&site);
                                     }
                                     if conditional_paste && full_tx_overlay && cell_shifts && room_tx {
                                         r.conditional_paste_members.insert(site, conn_id);
@@ -6693,6 +6704,7 @@ fn host_initialized(
                                         room_tx: true,
                                         full_tx_overlay: true,
                                         conditional_paste: true,
+                                        reorder_tx: true,
                                         table_image_sync: true,
                                         sort_permutation: true,
                                         structural_ack: true,
@@ -7089,6 +7101,7 @@ fn host_initialized(
                                     room_tx: true,
                                     full_tx_overlay,
                                     conditional_paste,
+                                    reorder_tx,
                                     table_image_sync,
                                     sort_permutation: false,
                                     palette_styles: false,
@@ -8293,6 +8306,7 @@ fn host_initialized(
         room_tx_cap: Arc::new(AtomicBool::new(true)),
         full_tx_overlay_cap: Arc::new(AtomicBool::new(true)),
         conditional_paste_cap: Arc::new(AtomicBool::new(true)),
+        reorder_tx_cap: Arc::new(AtomicBool::new(true)),
         table_image_sync_cap: Arc::new(AtomicBool::new(true)),
         shift_host: Some(shift_host_for_self), shift_pending: Default::default(), room_tx_pending: Default::default(), force_full: Default::default(),
         connection_generation: Default::default(),
@@ -8718,6 +8732,8 @@ fn join_session(
     let table_image_sync_cap = Arc::new(AtomicBool::new(false));
     let full_tx_overlay_cap_reader = full_tx_overlay_cap.clone();
     let conditional_paste_cap_reader = conditional_paste_cap.clone();
+    let reorder_tx_cap = Arc::new(AtomicBool::new(false));
+    let reorder_tx_cap_reader = reorder_tx_cap.clone();
     let table_image_sync_cap_reader = table_image_sync_cap.clone();
     let shift_pending: ShiftPending = Default::default();
     let shift_pending_reader = shift_pending.clone();
@@ -9139,6 +9155,7 @@ fn join_session(
                                 room_tx: true,
                                 full_tx_overlay: true,
                                 conditional_paste: true,
+                                reorder_tx: true,
                                 table_image_sync: true,
                                 sort_permutation: true,
                                 palette_styles: true,
@@ -9175,6 +9192,7 @@ fn join_session(
                             room_tx,
                             full_tx_overlay,
                             conditional_paste,
+                            reorder_tx,
                             table_image_sync,
                             sort_permutation,
                             structural_ack,
@@ -9188,6 +9206,11 @@ fn join_session(
                             acked_op_ts,
                             ..
                         } if !got_welcome => {
+                            if !reorder_tx {
+                                let _ = evt_tx.send(NetEvent::Denied("协作宿主未支持整笔移动记录，请升级宿主后加入".into()));
+                                denied = true;
+                                break;
+                            }
                             if require_same_document && remote_doc != doc {
                                 let _ = evt_tx.send(NetEvent::Denied("共享地址已属于另一工作簿，请刷新协作会话".into()));
                                 denied = true;
@@ -9261,6 +9284,7 @@ fn join_session(
                             room_tx_cap_reader.store(room_tx, Ordering::Release);
                             full_tx_overlay_cap_reader.store(full_tx_overlay, Ordering::Release);
                             conditional_paste_cap_reader.store(conditional_paste, Ordering::Release);
+                            reorder_tx_cap_reader.store(reorder_tx, Ordering::Release);
                             table_image_sync_cap_reader.store(table_image_sync, Ordering::Release);
                             thread_changes_for_reader.store(thread_changes, Ordering::Release);
                             palette_for_reader.store(palette_styles, Ordering::Release);
@@ -9527,7 +9551,7 @@ fn join_session(
                             reject_pending_room_tx(&evt_tx, &room_tx_pending_reader, id, phase, reason);
                         }
                         Msg::RoomTxCommitted { site, id, phase, first_ts, seq, patch } => {
-                            if in_initial_snapshot || !room_tx_cap_reader.load(Ordering::Acquire) || (patch.needs_table_image_sync() && !table_image_sync_cap_reader.load(Ordering::Acquire)) || (matches!(*patch,RoomTxPatch::ConditionalPaste(_)) && !conditional_paste_cap_reader.load(Ordering::Acquire)) { break; }
+                            if in_initial_snapshot || (patch.needs_record_move_sync() && !reorder_tx_cap_reader.load(Ordering::Acquire)) || !room_tx_cap_reader.load(Ordering::Acquire) || (patch.needs_table_image_sync() && !table_image_sync_cap_reader.load(Ordering::Acquire)) || (matches!(*patch,RoomTxPatch::ConditionalPaste(_)) && !conditional_paste_cap_reader.load(Ordering::Acquire)) { break; }
                             if seq > room_tx_seq {
                                 room_tx_seq = seq;
                                 if matches!(*patch, RoomTxPatch::AxisPermute(_) | RoomTxPatch::CellShift(_)) {
@@ -9945,7 +9969,7 @@ fn join_session(
         structural_ack,
         palette_styles_cap,
         thread_changes_cap,
-        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, table_image_sync_cap, shift_host: None, shift_pending, room_tx_pending, force_full,
+        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, reorder_tx_cap, table_image_sync_cap, shift_host: None, shift_pending, room_tx_pending, force_full,
         connection_generation,
         pending_sorts: pending_for_net,
         local_sort_ranges: Default::default(),
@@ -10462,6 +10486,7 @@ mod integrity_tests {
             room_tx: false,
             full_tx_overlay: false,
             conditional_paste: false,
+            reorder_tx: true,
             table_image_sync: false,
             sort_permutation: false,
             palette_styles: false,
@@ -11607,6 +11632,7 @@ mod integrity_tests {
             room_tx: false,
             full_tx_overlay: false,
             conditional_paste: false,
+            reorder_tx: true,
             table_image_sync: false,
             sort_permutation: false,
             palette_styles: true,
@@ -11873,8 +11899,16 @@ mod integrity_tests {
     }
 
     #[test]
-    fn v3_client_falls_back_to_v2_against_legacy_v2_only_host() {
-        // 模拟仅支持 v2 文本行的 1.74/1.75 旧版宿主（不识别 binary_v3，Welcome 中不含 binary_v3）
+    fn record_capable_client_can_still_use_v2_text_frames() {
+        v2_host_handshake(true);
+    }
+
+    #[test]
+    fn legacy_host_without_record_transactions_is_refused_before_snapshot() {
+        v2_host_handshake(false);
+    }
+
+    fn v2_host_handshake(record_moves: bool) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock legacy host");
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
@@ -11907,8 +11941,10 @@ mod integrity_tests {
             );
 
             // 旧宿主回传不含 binary_v3 字段的传统 Welcome + 空 Snapshot（v2 文本行）
-            let legacy_welcome = r#"{"t":"Welcome","site":5,"doc":"doc","peers":[[1,"旧宿主",1]],"delta_sync":false,"batch_ops":true,"clock":1}"#;
-            write_line(&mut w, &host_sess.seal(legacy_welcome)).unwrap();
+            let mut welcome = serde_json::json!({"t":"Welcome","site":5,"doc":"doc","peers":[[1,"Host",1]],"delta_sync":false,"batch_ops":true,"clock":1});
+            if record_moves { welcome["reorder_tx"] = true.into(); }
+            write_line(&mut w, &host_sess.seal(&welcome.to_string())).unwrap();
+            if !record_moves { return; }
             let snap = serde_json::to_string(&Msg::Snapshot { ops: Vec::new() }).unwrap();
             write_line(&mut w, &host_sess.seal(&snap)).unwrap();
 
@@ -11942,6 +11978,13 @@ mod integrity_tests {
 
         let addr = format!("127.0.0.1:{port}");
         let client = join(5, "新客户端".into(), "doc".into(), &addr, "legacy-pw".into()).unwrap();
+        if !record_moves {
+            assert!(matches!(wait_event(&client, 5000, |e| matches!(e, NetEvent::Denied(_) | NetEvent::SnapshotDone)),
+                Some(NetEvent::Denied(reason)) if reason.contains("升级宿主")));
+            assert!(!client.is_live());
+            server.join().unwrap();
+            return;
+        }
         assert!(wait_event(&client, 5000, |e| matches!(e, NetEvent::SnapshotDone)).is_some());
         client.broadcast_ops(vec![Op {
             sheet: 0,

@@ -3,8 +3,8 @@ use serde_json::{Value, json};
 use sheetcore::notes::{Note, ThreadEntry, ThreadedComment};
 use sheetcore::sync::SheetMetaKind;
 
-/// A v1.83.0 text-frame client. Its Hello and comment operations deliberately
-/// bypass the current Msg and SheetMetaKind serializers.
+/// Uses the v1.83 text and comment codecs while advertising today's writable
+/// record-move contract. A genuinely old Hello is tested at room admission.
 pub(super) struct LegacyPeer {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -41,7 +41,7 @@ impl LegacyPeer {
         peer.send(json!({
             "t": "Hello", "site": site, "name": format!("Guest {site}"), "doc": "doc",
             "proof": room.proof(challenge["nonce"].as_u64().unwrap()), "auth": format!("old-{site}"),
-            "base_hash": "", "sort_permutation": false, "palette_styles": false,
+            "base_hash": "", "reorder_tx": true, "sort_permutation": false, "palette_styles": false,
             "resume_room": room_id, "resume_watermark": watermark, "resume_struct_rev": 0,
             "binary_v3": false, "compact_v3": false
         }));
@@ -178,7 +178,7 @@ fn legacy_welcome_keeps_normal_notes_available_and_rejects_conditional_thread_up
             .unwrap();
         let hello: Value = serde_json::from_str(&session.open(&hello).unwrap()).unwrap();
         assert_eq!(hello["proof"], key.proof(42));
-        let welcome = r#"{"t":"Welcome","site":2,"doc":"doc","peers":[[1,"Host",1]],"delta_sync":false,"batch_ops":true,"clock":1,"binary_v3":false,"compact_v3":false}"#;
+        let welcome = r#"{"t":"Welcome","site":2,"doc":"doc","peers":[[1,"Host",1]],"delta_sync":false,"batch_ops":true,"clock":1,"reorder_tx":true,"binary_v3":false,"compact_v3":false}"#;
         write_line(&mut writer, &session.seal(welcome)).unwrap();
         write_line(&mut writer, &session.seal(r#"{"t":"Snapshot","ops":[]}"#)).unwrap();
         loop {

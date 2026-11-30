@@ -639,31 +639,25 @@ mod tests {
 
     #[test]
     fn sorting_and_dedup_send_format_only_cells_and_empty_tails_to_a_peer() {
-        let _env = TestEnv::new("reorder-remote");
-        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
-        let mut bold = app.wb.styles.get(0).clone();
-        bold.bold = true;
-        let id = app.wb.styles.intern(bold);
-        let sh = &mut app.wb.sheets[0];
-        for (row, n) in [2.0, 1.0, 1.0].into_iter().enumerate() {
-            sh.set(row as u32, 0, num(n));
-            sh.set(row as u32, 1, num(10.0));
-        }
-        sh.set_style(0, 1, id);
-        let remote = connect(&mut app);
-        let rect = (0, 0, 2, 1);
-        app.sort_region(rect, 0, true);
-        wait_style(&remote, 0, 2, 1, true);
-        assert_eq!(app.peer.as_ref().unwrap().cells[&(0, 2, 1)].site, 88);
-        app.do_undo(false);
-        wait_style(&remote, 0, 2, 1, false);
-        assert_eq!(app.wb.sheets[0].style_of(0, 1), id);
-        app.apply_dedup(rect, false, &[0]);
-        wait_event(&remote, |e| {
-            matches!(e, net::NetEvent::Ops(ops)
-            if ops.iter().any(|op| (op.sheet, op.row, op.col) == (0, 2, 1) && op.value == ValueWire::Empty))
+        let env = TestEnv::new("reorder-remote");
+        let (mut host,mut guest) = crate::data_reorder::sort_apps_with_baseline(&env, |wb| {
+            for (r, n) in [2.0, 1.0, 1.0].into_iter().enumerate() {
+                wb.sheets[0].set(r as u32, 0, num(n));
+                wb.sheets[0].set(r as u32, 1, num(10.0));
+            }
+            let mut bold = wb.styles.get(0).clone();
+            bold.bold = true;
+            let id = wb.styles.intern(bold);
+            wb.sheets[0].set_style(0, 1, id);
         });
-        app.do_undo(false);
-        assert_eq!(app.wb.sheets[0].get(2, 1).map(|c| c.into_owned()), Some(num(10.0)));
+        let rect = (0,0,2,1);
+        guest.sort_region(rect,0,true);
+        crate::data_reorder::until(&mut host,&mut guest,|h,g| [h,g].iter().all(|a| a.wb.styles.get(a.wb.sheet(0).style_of(2,1)).bold));
+        guest.do_undo(false);
+        crate::data_reorder::until(&mut host,&mut guest,|h,g| [h,g].iter().all(|a| a.wb.styles.get(a.wb.sheet(0).style_of(0,1)).bold));
+        guest.apply_dedup(rect,false,&[0]);
+        crate::data_reorder::until(&mut host,&mut guest,|h,g| [h,g].iter().all(|a| a.wb.sheet(0).value(2,1) == Value::Empty));
+        guest.do_undo(false);
+        crate::data_reorder::until(&mut host,&mut guest,|h,g| [h,g].iter().all(|a| a.wb.sheet(0).value(2,1) == Value::Number(10.0)));
     }
 }

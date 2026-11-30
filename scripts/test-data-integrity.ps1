@@ -1,0 +1,87 @@
+# This gate is also callable on its own. It does not sign or publish a build.
+$ErrorActionPreference = "Stop"
+$repo = Split-Path -Parent $PSScriptRoot
+$targetRoot = Join-Path $repo "target"
+$runDir = Join-Path $targetRoot ("data-integrity-" + [guid]::NewGuid().ToString("N"))
+$prior = @{}
+Push-Location $repo
+try {
+    foreach ($key in @("LOCALAPPDATA", "TEMP", "TMP")) {
+        $prior[$key] = [Environment]::GetEnvironmentVariable($key, "Process")
+        $dir = Join-Path $runDir $key
+        [void][IO.Directory]::CreateDirectory($dir)
+        [Environment]::SetEnvironmentVariable($key, $dir, "Process")
+    }
+    $cargo = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"
+    if (-not (Test-Path -LiteralPath $cargo)) { $cargo = "cargo" }
+
+    function Invoke-RequiredTests([string[]]$Target, [string[]]$Names) {
+        # libtest accepts multiple substring filters. Verify every expected name
+        # in its result as cargo also exits successfully when zero tests match.
+        $output = @(& $cargo test --locked --offline @Target -- --test-threads=1 @Names)
+        $exitCode = $LASTEXITCODE
+        $output | ForEach-Object { Write-Host $_ }
+        if ($exitCode -ne 0) { throw "Data integrity tests failed ($exitCode) for $Target" }
+        foreach ($name in $Names) {
+            $pattern = "^test (?:\S+::)?" + [regex]::Escape($name) + " \.\.\. ok$"
+            if (-not ($output -cmatch $pattern)) { throw "Required data integrity test did not pass: $name" }
+        }
+    }
+
+    Invoke-RequiredTests @("-p", "sheetcore", "--lib") @(
+        "manual_cut_keeps_cached_formula_results_on_wire_and_through_undo",
+        "native_xlsb_import_reads_brt_calc_prop_full_precision")
+    Invoke-RequiredTests @("-p", "sheetcore", "--test", "release_192_fixes") @(
+        "excel_precision_and_truncation_caches_survive_save_and_reopen",
+        "displayed_precision_respects_formats_inputs_and_cross_sheet_dependents",
+        "xlinks_break_link_renumbers_names_cf_and_dv")
+    Invoke-RequiredTests @("-p", "sheetcore", "--test", "workbook_save_conflicts") @(
+        "stale_xlsx_save_retains_new_sheet_and_cells_and_allows_save_as",
+        "breaking_book_freezes_its_named_operand_and_preserves_numeric_table_headers",
+        "save_as_uses_the_approved_destination_version",
+        "native_xls_keeps_its_opened_generation_across_repeated_saves",
+        "text_and_generic_exports_preserve_a_newer_destination",
+        "folder_export_preserves_a_concurrent_directory_and_cleans_failed_staging")
+    Invoke-RequiredTests @("-p", "sheetcore", "--test", "signed_save_as") @(
+        "neither_an_open_signed_document_nor_an_unrelated_workbook_can_replace_a_signed_target")
+    Invoke-RequiredTests @("-p", "sheetcore", "--test", "excel_multiselect_export") @(
+        "a_macro_enabled_source_keeps_its_original_project_in_an_xlsm_copy")
+    Invoke-RequiredTests @("-p", "sheetcore", "--test", "gap4_data_tools") @(
+        "native_data_table_10001_recalculates_all_scenarios_and_persists_formulas")
+    Invoke-RequiredTests @("-p", "app", "--no-default-features", "--features", "glow", "--bin", "app") @(
+        "background_pdf_exports_preserve_a_file_created_after_selection",
+        "save_and_exit_refuses_to_overwrite_another_open_document",
+        "imported_ods_stays_intact_through_autosave_and_manual_save_as",
+        "macro_save_as_never_redirects_to_an_unselected_sibling",
+        "save_as_worker_keeps_a_target_created_after_selection",
+        "ctrl_s_preserves_external_changes_and_save_as_keeps_local_work",
+        "plain_room_cut_rejects_new_destination_lease_without_saving_partial_move",
+        "plain_room_cut_commits_then_undo_and_redo_restore_both_cells",
+        "room_record_drag_commits_links_foreign_formula_and_history_together",
+        "cut_invoice_link_across_sheets_preserves_source_and_destination_on_undo",
+        "insert_drag_keeps_record_and_foreign_references_in_one_undo",
+        "wide_dedup_compares_every_selected_column_and_moves_the_whole_record",
+        "large_dedup_moves_a_metadata_only_last_column_with_its_record",
+        "guarded_reorder_requires_capable_room_members_before_writing_or_joining",
+        "legacy_guest_cannot_write_individual_cells_to_a_new_room_before_its_first_record_transaction",
+        "legacy_host_without_record_transactions_is_refused_before_snapshot",
+        "record_capable_client_can_still_use_v2_text_frames",
+        "sorting_and_dedup_send_format_only_cells_and_empty_tails_to_a_peer",
+        "room_dedup_new_lease_or_changed_kept_record_leaves_every_row_intact_after_save",
+        "room_dedup_and_sort_move_invoice_link_and_reject_the_entire_conflicting_undo",
+        "sort_invoice_links_save_and_history",
+        "sort_rectangular_links_preserve_coverage",
+        "pivot_refresh_expansion_preserves_adjacent_formula_after_save",
+        "pivot_refresh_updates_getpivotdata_and_downstream_through_save",
+        "pivot_batch_refresh_all_large_reports_save_and_history",
+        "merge_external_invoice_uses_recalculated_amount_before_values_only_copy")
+    Write-Host "[gate] All required data integrity regressions passed."
+} finally {
+    foreach ($key in $prior.Keys) {
+        [Environment]::SetEnvironmentVariable($key, $prior[$key], "Process")
+    }
+    if ((Split-Path -Parent ([IO.Path]::GetFullPath($runDir))) -eq $targetRoot -and (Test-Path -LiteralPath $runDir)) {
+        Remove-Item -LiteralPath $runDir -Recurse -Force
+    }
+    Pop-Location
+}

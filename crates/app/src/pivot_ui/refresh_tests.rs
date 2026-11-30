@@ -71,6 +71,7 @@ fn save_and_reopen(app: &mut SheetApp) -> sheetcore::Workbook {
     app.save(false);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while app.has_pending_save() && std::time::Instant::now() < deadline {
+        app.poll_pivot_model_bg();
         app.poll_save();
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -249,4 +250,48 @@ fn pivot_refresh_resolves_new_item_outside_previously_watched_output() {
     app.wb.sheet_mut(0).set(2, 1, number(50.));
     app.refresh_pivots_modern(false);
     assert_eq!(app.wb.sheet(1).value(0, 4), Value::Number(50.));
+}
+
+#[test]
+fn pivot_batch_refresh_all_large_reports_save_and_history() {
+    let env = TestEnv::new("large-pivot-batch");
+    let ctx = egui::Context::default();
+    for auto in [false, true] {
+        let mut app = report_app(auto);
+        let mut second = app.wb.pivots[0].clone();
+        second.id = next_pivot_id();
+        second.name = "Department".into();
+        second.anchor = (0, 3);
+        second.rect = (0, 3, 0, 3);
+        let id = second.id;
+        app.wb.pivots.push(second);
+        app.recompute_pivot_by_id(id, "initialize", false);
+        for row in 2..=8001 {
+            app.wb.sheet_mut(0).set(row, 0, text("North"));
+            app.wb.sheet_mut(0).set(row, 1, number(1.));
+        }
+        app.wb.sheet_mut(0).set(1, 1, number(300.));
+        let depth = app.undo.depth();
+        if auto { app.tick_pivot_auto_refresh(); }
+        else { app.refresh_pivots_modern(true); }
+        assert!(app.pivot_ui.bg_rx.is_some());
+        // Saving immediately must wait for both independent workers to finish.
+        app.wb.path = Some(env.path(if auto { "auto.xlsx" } else { "manual.xlsx" }));
+        let saved = save_and_reopen(&mut app);
+        assert_eq!(saved.sheet(1).value(2, 1), Value::Number(8300.));
+        assert_eq!(saved.sheet(1).value(2, 4), Value::Number(8300.));
+        assert!(saved.pivots.iter().all(|p| p.spec.source.2 == 8001));
+        if auto {
+            assert_eq!(app.undo.depth(), depth);
+        } else {
+            for (action, first, second) in [("Undo", 8300., 100.), ("Undo", 100., 100.),
+                ("Redo", 8300., 100.), ("Redo", 8300., 8300.)] {
+                app.ribbon_action(action, &ctx);
+                assert_eq!(app.wb.sheet(1).value(2, 1), Value::Number(first));
+                assert_eq!(app.wb.sheet(1).value(2, 4), Value::Number(second));
+                assert_eq!(app.wb.pivots[0].spec.source.2, if first == 100. { 1 } else { 8001 });
+                assert_eq!(app.wb.pivots[1].spec.source.2, if second == 100. { 1 } else { 8001 });
+            }
+        }
+    }
 }

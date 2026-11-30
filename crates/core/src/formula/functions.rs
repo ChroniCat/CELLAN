@@ -1783,10 +1783,36 @@ pub(crate) fn range_get(a: &Arg, r: usize, c: usize) -> FValue {
 
 // ---------------------------------------------------------------- 分发
 
+// Shift the decimal point in Excel's 15-significant-digit representation. Multiplying
+// the binary value by 100 first would turn an exact monetary 0.29 into 28.999… .
+fn truncate_decimal(n: f64, digits: f64) -> f64 {
+    if n == 0.0 { return n; }
+    let digits = digits.trunc();
+    let exponent = n.abs().log10().floor();
+    if exponent + digits >= 14.0 { return round_sig15(n); }
+    if exponent + digits < -1.0 { return 0.0; }
+    let factor = 10f64.powf(digits);
+    let scaled = n * factor;
+    if factor.is_finite() && factor > 0.0 && scaled.is_finite() {
+        return round_sig15(scaled).trunc() / factor;
+    }
+    // Very small or large inputs may have a valid result even when 10^digits overflows.
+    let scientific = format!("{n:.14e}");
+    let (mantissa, exp) = scientific.split_once('e').unwrap();
+    let kept = (exp.parse::<f64>().unwrap() + digits + 1.0).clamp(0.0, 15.0) as usize;
+    if kept == 0 { return 0.0; }
+    let mut seen = 0;
+    let truncated: String = mantissa.chars().map(|ch| {
+        if ch.is_ascii_digit() { seen += 1; }
+        if seen > kept { '0' } else { ch }
+    }).collect();
+    format!("{truncated}e{exp}").parse().unwrap_or(n)
+}
+
 /// Excel 的算术只保留 15 位有效数字：57*275.75*0.62 在二进制里是
 /// 9745.004999999998，Excel 看到的是 9745.005，于是 ROUND 进位到 9745.01。
 /// 先把中间结果收到 15 位有效数字，再按"四舍五入远离零"取整，才能对上。
-pub(super) fn round_sig15(x: f64) -> f64 {
+pub(crate) fn round_sig15(x: f64) -> f64 {
     if !x.is_finite() || x == 0.0 {
         return x;
     }
@@ -1891,12 +1917,7 @@ pub(super) fn call_by_id_in(
             Ok(FValue::number(if n == 0.0 { 0.0 } else { n.signum() }))
         }),
         FuncId::Int => r(|| Ok(FValue::number(num(args, 0)?.floor()))),
-        FuncId::Trunc => r(|| {
-            let n = num(args, 0)?;
-            let d = opt_num(args, 1, 0.0)?;
-            let f = 10f64.powi(d as i32);
-            Ok(FValue::number((n * f).trunc() / f))
-        }),
+
         FuncId::Round => r(|| {
             let n = num(args, 0)?;
             let d = int_arg(args, 1)?;
@@ -1910,11 +1931,10 @@ pub(super) fn call_by_id_in(
             let x = round_sig15(n * f);
             Ok(FValue::number(if x >= 0.0 { x.ceil() } else { x.floor() } / f))
         }),
-        FuncId::RoundDown => r(|| {
+        FuncId::Trunc | FuncId::RoundDown => r(|| {
             let n = num(args, 0)?;
-            let d = int_arg(args, 1)?;
-            let f = 10f64.powi(d as i32);
-            Ok(FValue::number((n * f).trunc() / f))
+            let digits = if id == FuncId::Trunc { opt_num(args, 1, 0.0)? } else { num(args, 1)? };
+            Ok(FValue::number(truncate_decimal(n, digits)))
         }),
         FuncId::Mod => r(|| {
             let a = num(args, 0)?;

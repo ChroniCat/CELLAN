@@ -529,21 +529,7 @@ fn export_sheets(
     date: sheetcore::model::DateSystem,
     assets: &sheetcore::cell_images::Assets,
 ) -> Result<PathBuf> {
-    let mut suffix = 0;
-    let path = loop {
-        let candidate = folder.join(if suffix == 0 {
-            "拆分结果".into()
-        } else {
-            format!("拆分结果 ({suffix})")
-        });
-        match std::fs::create_dir(&candidate) {
-            Ok(()) => break candidate,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => suffix += 1,
-            Err(e) => return Err(e.into()),
-        }
-    };
-    let mut written = Vec::new();
-    let result = (|| -> Result<()> {
+    sheetcore::xlsx::export_folder(folder, "拆分结果", 1, |stage| {
         for (i, sh) in sheets.into_iter().enumerate() {
             let safe: String = sh
                 .name
@@ -556,7 +542,7 @@ fn export_sheets(
                     }
                 })
                 .collect();
-            let file = path.join(format!(
+            let file = stage.join(format!(
                 "{:03}-{}.xlsx",
                 i + 1,
                 safe.trim_end_matches([' ', '.'])
@@ -571,18 +557,9 @@ fn export_sheets(
                 book.cell_images.retain(|id, _| ids.contains(id));
             }
             sheetcore::xlsx::save_atomic(&file, &book)?;
-            written.push(file);
         }
         Ok(())
-    })();
-    if let Err(error) = result {
-        for p in written {
-            let _ = std::fs::remove_file(p);
-        }
-        let _ = std::fs::remove_dir(&path);
-        return Err(error);
-    }
-    Ok(path)
+    })
 }
 
 #[cfg(test)]

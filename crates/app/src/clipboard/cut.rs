@@ -2,7 +2,7 @@
 use super::Clip;
 use sheetcore::{CellRef, Workbook};
 
-pub(super) struct CutRange {
+pub(crate) struct CutRange {
     sheet: usize,
     source_name: String,
     destination_name: String,
@@ -13,6 +13,12 @@ pub(super) struct CutRange {
 }
 
 impl CutRange {
+    pub(crate) fn drag(wb: &Workbook, sheet: usize, rect: (u32,u32,u32,u32), dest: (u32,u32)) -> Self {
+        let name = wb.sheet(sheet).name.clone();
+        Self { sheet, source_name: name.clone(), destination_name: name, rect, dest,
+            rows: None, dest_rows: None }
+    }
+
     pub(super) fn new(
         clip: &Clip,
         wb: &Workbook,
@@ -91,7 +97,7 @@ impl CutRange {
     }
 
     /// Plan both sides before clearing any source cells, including intersecting cuts.
-    pub(super) fn rich_changes(&self, wb: &Workbook, dst: usize, values_only: bool) -> Vec<sheetcore::tx::CellRichDelta> {
+    pub(crate) fn rich_changes(&self, wb: &Workbook, dst: usize, values_only: bool) -> Vec<sheetcore::tx::CellRichDelta> {
         use std::collections::BTreeMap;
         let (r1,c1,r2,c2)=self.rect;
         let (dr,dc)=self.dest;
@@ -126,7 +132,12 @@ impl CutRange {
         }).collect()
     }
 
-    pub(super) fn workbook_references(&self, wb: &Workbook) -> sheetcore::undo::MoveReferences {
+    pub(super) fn link_changes(&self, wb: &Workbook, dst: usize, values_only: bool) -> Vec<sheetcore::hyperlinks::LinkChange> {
+        sheetcore::hyperlinks::cut_links(wb, self.sheet, self.rect, dst, self.dest,
+            self.rows.as_deref(), self.dest_rows.as_deref(), values_only)
+    }
+
+    pub(crate) fn workbook_references(&self, wb: &Workbook) -> sheetcore::undo::MoveReferences {
         sheetcore::undo::MoveReferences::plan(wb, |f, own| self.rewrite(f, own, false, true))
     }
 }

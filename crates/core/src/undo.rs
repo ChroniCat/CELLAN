@@ -440,6 +440,8 @@ impl Action {
 /// 与 `CellDelta` 同步单步原子撤销/重做，并自动产出协作广播载荷。
 #[derive(Clone, Debug, Default)]
 pub struct NoteUndoEdit {
+    pub rich: Vec<(usize, (u32,u32), Option<Vec<crate::richtext::RichRun>>, Option<Vec<crate::richtext::RichRun>>)>,
+    pub links: Vec<crate::hyperlinks::LinkChange>,
     pub notes: Vec<(usize, (u32, u32), Option<crate::notes::Note>, Option<crate::notes::Note>)>,
     pub threads: Vec<(
         usize,
@@ -451,7 +453,7 @@ pub struct NoteUndoEdit {
 
 impl NoteUndoEdit {
     pub fn is_empty(&self) -> bool {
-        self.notes.is_empty() && self.threads.is_empty()
+        self.notes.is_empty() && self.threads.is_empty() && self.links.is_empty() && self.rich.is_empty()
     }
 
     pub fn payload_bytes(&self) -> usize {
@@ -479,19 +481,45 @@ impl NoteUndoEdit {
                 64 + sz(b) + sz(a)
             })
             .sum();
-        note_b + thread_b
+        let links_b = self.links.iter().map(|(_, _, b, a)| {
+            std::mem::size_of::<crate::hyperlinks::LinkChange>() + b.iter().chain(a).map(|l| {
+                l.target.len() + l.location.len() + l.tooltip.len()
+                    + l.attributes.iter().map(|(k,v)| k.len()+v.len()).sum::<usize>()
+            }).sum::<usize>()
+        }).sum::<usize>();
+        let rich_b = self.rich.iter().map(|(_, _, b, a)| {
+            b.iter().chain(a).flatten().map(|run| std::mem::size_of_val(run) + run.text.len()
+                + run.font.as_ref().map_or(0,String::len)).sum::<usize>()
+        }).sum::<usize>();
+        note_b + thread_b + links_b + rich_b
     }
 
     pub fn extend(&mut self, other: NoteUndoEdit) {
         self.notes.extend(other.notes);
         self.threads.extend(other.threads);
+        self.links.extend(other.links);
+        self.rich.extend(other.rich);
     }
 
     pub fn between_sheet(sheet_idx: usize, before: &Sheet, after: &Sheet) -> Option<Self> {
-        if before.notes == after.notes && before.threads == after.threads {
+        if before.notes == after.notes && before.threads == after.threads && before.hyperlinks == after.hyperlinks && before.rich == after.rich {
             return None;
         }
         let mut out = Self::default();
+        if before.rich != after.rich {
+            let keys: std::collections::BTreeSet<_> = before.rich.keys().chain(after.rich.keys()).copied().collect();
+            for pos in keys {
+                let (b, a) = (before.rich.get(&pos), after.rich.get(&pos));
+                if b != a { out.rich.push((sheet_idx, pos, b.cloned(), a.cloned())); }
+            }
+        }
+        if before.hyperlinks != after.hyperlinks {
+            let keys: std::collections::BTreeSet<_> = before.hyperlinks.keys().chain(after.hyperlinks.keys()).copied().collect();
+            for pos in keys {
+                let (b, a) = (before.hyperlinks.get(&pos), after.hyperlinks.get(&pos));
+                if b != a { out.links.push((sheet_idx, pos, b.cloned(), a.cloned())); }
+            }
+        }
         if before.notes != after.notes {
             let mut keys: Vec<CellRef> = before
                 .notes
@@ -529,7 +557,32 @@ impl NoteUndoEdit {
         (!out.is_empty()).then_some(out)
     }
 
+    pub fn install_links(wb: &mut Workbook, links: &[crate::hyperlinks::LinkChange]) {
+        for (si, pos, _, after) in links {
+            Self::set_link(wb.sheet_mut(*si), *pos, after);
+        }
+    }
+
+    fn set_link(sheet: &mut Sheet, pos: (u32, u32), target: &Option<crate::hyperlinks::Hyperlink>) {
+        if let Some(link) = target { sheet.hyperlinks.insert(pos, link.clone()); }
+        else { sheet.hyperlinks.remove(&pos); }
+        sheet.hyperlinks_dirty = true;
+    }
+
+    fn set_reordered_runs(sheet: &mut Sheet, pos: (u32,u32), target: &Option<Vec<crate::richtext::RichRun>>) {
+        if let Some(runs) = target { sheet.rich.insert(pos, runs.clone()); }
+        else { sheet.rich.remove(&pos); }
+        sheet.rich_dirty = true;
+    }
+
     pub fn apply_on_sheet(&self, sheet: &mut Sheet, redo: bool) {
+        for (_, pos, before, after) in &self.rich {
+            Self::set_reordered_runs(sheet, *pos, if redo { after } else { before });
+        }
+        for (_, pos, before, after) in &self.links {
+            Self::set_link(sheet, *pos, if redo { after } else { before });
+        }
+        if !self.links.is_empty() || !self.rich.is_empty() { sheet.bump_display_style_revision(); }
         if !self.notes.is_empty() {
             let mut any = false;
             let iter: Box<dyn Iterator<Item = _>> = if redo {
@@ -654,6 +707,32 @@ impl NoteUndoEdit {
 
     fn apply_history(&mut self, sheets: &mut [Sheet], redo: bool, skipped: &mut usize) -> Vec<(usize, crate::sync::SheetMetaKind)> {
         use crate::sync::SheetMetaKind;
+        // Room reorders with links use a single conditional workbook transaction.
+        // Local history retains the complete OOXML link, including its rectangular span.
+        self.rich.retain(|(si,pos,before,after)| {
+            let Some(sheet) = sheets.get_mut(*si) else { *skipped += 1; return false };
+            let (expected, target) = if redo { (before,after) } else { (after,before) };
+            let current = sheet.rich.get(pos);
+            // Writing the restored cell removes its former text runs when the text changes.
+            if current.is_some() && current != expected.as_ref() && current != target.as_ref() {
+                *skipped += 1; return false;
+            }
+            if let Some(runs) = target && !sheet.value_ref(pos.0,pos.1).as_str()
+                .is_some_and(|s| runs.iter().flat_map(|run| run.text.bytes()).eq(s.bytes())) {
+                *skipped += 1; return false;
+            }
+            Self::set_reordered_runs(sheet,*pos,target);
+            sheet.bump_display_style_revision();
+            true
+        });
+        self.links.retain(|(si, pos, before, after)| {
+            let Some(sheet) = sheets.get_mut(*si) else { *skipped += 1; return false };
+            let (expected, target) = if redo { (before, after) } else { (after, before) };
+            if sheet.hyperlinks.get(pos) != expected.as_ref() { *skipped += 1; return false; }
+            Self::set_link(sheet, *pos, target);
+            sheet.bump_display_style_revision();
+            true
+        });
         let syncs = self.apply(sheets, redo);
         let applied: std::collections::HashSet<_> = syncs.iter().filter_map(|(sheet, kind)| match kind {
             SheetMetaKind::Note { row, col, .. } | SheetMetaKind::ThreadChange { row, col, .. } => Some((*sheet, (*row, *col))),
@@ -2772,6 +2851,32 @@ fn snapshot_with_mapping(wb: &Workbook, sheet: usize, shift: crate::refs::Shift,
 }
 
 impl StructureSnapshot {
+    /// A subsequent cut can update foreign chart and formula references outside the inserted axis.
+    pub fn include_foreign_move_changes(&mut self, original: &Workbook, updated: &Workbook) {
+        for (index, (old, new)) in original.sheets.iter().zip(&updated.sheets).enumerate() {
+            if index == self.sheet { continue; }
+            let cells: Vec<_> = old.changed_cells(new).chain(new.changed_cells(old))
+                .collect::<std::collections::BTreeSet<_>>().into_iter()
+                .filter_map(|key| {
+                    let cell = old.get(key.row, key.col)?;
+                    (cell.formula.is_some() && cell.formula.as_deref() != new.formula_of(key.row, key.col))
+                        .then(|| (key, cell.into_owned()))
+                }).collect();
+            let charts_changed = !chart_refs_match(&old.charts, &new.charts, false);
+            if cells.is_empty() && !charts_changed { continue; }
+            let scope = if let Some(i) = self.foreign.iter().position(|s| s.sheet == index) {
+                &mut self.foreign[i]
+            } else {
+                self.foreign.push(ForeignReferences { sheet: index, identity: old.identity,
+                    cells: Vec::new(), cf: None, dv: None, charts: None, sparklines: None });
+                self.foreign.last_mut().unwrap()
+            };
+            let known: HashSet<_> = scope.cells.iter().map(|(k, _)| *k).collect();
+            scope.cells.extend(cells.into_iter().filter(|(k, _)| !known.contains(k)));
+            if charts_changed { scope.charts = Some(old.charts.clone()); }
+        }
+    }
+
     /// The original positions include formulas whose new text contains only #REF!.
     pub fn foreign_formula_positions(&self) -> impl Iterator<Item = (usize, Vec<(u32, u32)>)> + '_ {
         self.foreign.iter().filter(|scope| !scope.cells.is_empty()).map(|scope| {

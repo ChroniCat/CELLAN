@@ -178,6 +178,9 @@ impl CalculatedSnapshot {
         live.date_system == calc.date_system
             && live.names == calc.names
             && live.calc_manual == calc.calc_manual
+            && live.precision_as_displayed == calc.precision_as_displayed
+            && (!live.precision_as_displayed || live.sheets.iter().zip(&calc.sheets)
+                .all(|(l, s)| l.display_style_revision() == s.display_style_revision()))
             && live.calc_iterate == calc.calc_iterate
             && live.calc_max_iterations == calc.calc_max_iterations
             && live.calc_max_change == calc.calc_max_change
@@ -363,7 +366,7 @@ impl DocumentTasks {
         &mut self,
         wb: Workbook,
         sheet_idx: usize,
-        out_path: PathBuf,
+        target: sheetcore::xlsx::SaveTarget,
         pack: sheetcore::print::PdfFontPack,
         page_indices: Option<Vec<usize>>,
     ) {
@@ -371,15 +374,15 @@ impl DocumentTasks {
         self.pdf_export = Some(rx);
         std::thread::spawn(move || {
             let wb_path = wb.path.clone();
-            let res = sheetcore::print::export_pdf_sheet_with_pack(
+            let res = target.write_export(|stage| sheetcore::print::export_pdf_sheet_with_pack(
                 &wb,
                 sheet_idx,
-                &out_path,
+                stage,
                 pack,
                 wb_path.as_deref(),
                 page_indices.as_deref(),
-            )
-            .map(|n| (out_path, n))
+            ))
+            .map(|n| (target.path().to_owned(), n))
             .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
         });
@@ -388,20 +391,20 @@ impl DocumentTasks {
     pub fn start_workbook_pdf_export(
         &mut self,
         wb: Workbook,
-        out_path: PathBuf,
+        target: sheetcore::xlsx::SaveTarget,
         pack: sheetcore::print::PdfFontPack,
     ) {
         let (tx, rx) = mpsc::channel();
         self.pdf_export = Some(rx);
         std::thread::spawn(move || {
             let wb_path = wb.path.clone();
-            let res = sheetcore::print::export_workbook_pdf_with_pack(
+            let res = target.write_export(|stage| sheetcore::print::export_workbook_pdf_with_pack(
                 &wb,
-                &out_path,
+                stage,
                 pack,
                 wb_path.as_deref(),
-            )
-            .map(|n| (out_path, n))
+            ))
+            .map(|n| (target.path().to_owned(), n))
             .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
         });
@@ -518,6 +521,20 @@ impl DocumentTasks {
         signing_certificate: Option<crate::document_sign_ui::SignatureChoice>,
         check_target: impl FnOnce(&Path) -> Option<String> + Send + 'static,
     ) {
+        let approved = sheetcore::xlsx::SaveTarget::for_workbook(wb, &target);
+        self.start_save_bound(wb, target, approved, deps, generation, signing_certificate, check_target);
+    }
+
+    pub fn start_save_bound(
+        &mut self,
+        wb: &mut Workbook,
+        target: PathBuf,
+        approved: anyhow::Result<sheetcore::xlsx::SaveTarget>,
+        deps: Option<std::sync::Arc<sheetcore::formula::deps::Deps>>,
+        generation: Option<u64>,
+        signing_certificate: Option<crate::document_sign_ui::SignatureChoice>,
+        check_target: impl FnOnce(&Path) -> Option<String> + Send + 'static,
+    ) {
         debug_assert!(self.saving.is_none());
         let mut snapshot = wb.clone();
         let (tx, rx) = mpsc::channel();
@@ -533,7 +550,7 @@ impl DocumentTasks {
         // Subsequent edits set this back to true. Completion never clears it.
         wb.dirty = false;
         self.autosave_dirty_since = None;
-        let pending_recalc = self.recalc_pending();
+        let pending_recalc = self.recalc_pending() || (snapshot.precision_as_displayed && snapshot.needs_full_calc_on_load());
         let recalc = pending_recalc && !snapshot.calc_manual;
         if pending_recalc && snapshot.calc_manual {
             // 手动计算且存在未重算改动：写出时明确标记 calc_pending，避免 Excel 盲信旧缓存。
@@ -541,7 +558,7 @@ impl DocumentTasks {
         }
         let structure = self.structural_recalc.as_ref()
             .filter(|s| recalc && self.needs_full && Some(s.generation) == generation).cloned();
-        let incremental = deps.filter(|_| recalc && !self.needs_full && !snapshot.calc_iterate)
+        let incremental = deps.filter(|_| recalc && !self.needs_full && !snapshot.calc_iterate && !snapshot.precision_as_displayed)
             .map(|graph| (graph, self.dirty_recalc_seeds.iter().copied().collect::<Vec<_>>()));
         let audit_ctx = self.next_audit_ctx.take();
         let history_root = self.history_root.take();
@@ -557,10 +574,16 @@ impl DocumentTasks {
             None
         };
         std::thread::spawn(move || {
+            let approved = match approved {
+                Ok(approved) if approved.path() == target => approved,
+                Ok(_) => { let _ = tx.send(Err("保存目标与已确认路径不符".into())); return; }
+                Err(e) => { let _ = tx.send(Err(format!("{e:#}"))); return; }
+            };
             // A missing original has no package to inherit on Save As.
             snapshot.path = snapshot.path.take().filter(|p| p.exists());
             // Saving or closing can beat the editor's debounce. Finish the
             // captured generation before serializing its formula caches.
+            if snapshot.calc_manual { sheetcore::formula::normalize_displayed_inputs(&mut snapshot); }
             let revisions = recalc.then(|| {
                 let revisions = snapshot.sheets.iter().map(|sh| sh.cell_revision()).collect();
                 if let Some((graph, seeds)) = incremental {
@@ -732,7 +755,7 @@ impl DocumentTasks {
                         snapshot, &cert.thumbprint, cert.use_wps_results,
                     ),
                 Some(_) => Err(anyhow::anyhow!("待签署的工作簿路径已变化")),
-                None => sheetcore::xlsx::save_snapshot_with_receipt(&target, snapshot),
+                None => sheetcore::xlsx::save_snapshot_to_target(&approved, snapshot),
             }.map(|(receipt, snapshot)| {
                     let workbook_time = preparation_time + write_started.elapsed();
                     if let Some(root) = &history_root

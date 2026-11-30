@@ -3224,6 +3224,7 @@ fn phase7_f2_new_guest_against_legacy_host_gates_axis_permute_and_handles_v0_sna
         };
         send_json(json!({
             "t": "Welcome",
+            "reorder_tx": true,
             "site": 2,
             "doc": "doc",
             "peers": [[1, "LegacyHost", 1]],

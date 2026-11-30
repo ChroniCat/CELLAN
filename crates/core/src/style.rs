@@ -1493,6 +1493,40 @@ fn format_sections(fmt: &str) -> std::rc::Rc<[FormatSection]> {
     CACHE.with(|cache| cache.borrow_mut().get_or_compile(fmt))
 }
 
+/// Numeric value consumed by dependent formulas in an Excel precision-as-displayed workbook.
+pub(crate) fn displayed_precision(n: f64, fmt: &str) -> f64 {
+    let n = crate::formula::functions::round_sig15(n);
+    if n == 0.0 || !n.is_finite() || fmt.is_empty() || fmt.eq_ignore_ascii_case("General") {
+        return n;
+    }
+    let sections = format_sections(fmt);
+    let Some((section, _, _)) = select_numeric_section(&sections, n) else { return n };
+    let scale = match &section.kind {
+        SectionKind::Number(f) => f.scale * 10f64.powf(f.dec as f64),
+        SectionKind::Mask(f) => f.scale,
+        SectionKind::Scientific { dec_slots, scale, .. } => {
+            // Excel keeps one leading significant digit even with engineering-format slots.
+            let exponent = (n.abs() * scale).log10().floor();
+            scale * 10f64.powf(dec_slots.len() as f64 - exponent)
+        }
+        SectionKind::Fallback => {
+            let raw = strip_brackets(&section.raw);
+            let Some((_, denominator)) = raw.split_once('/') else { return n };
+            let end = denominator.find(|c: char| !c.is_ascii_digit() && !matches!(c, '?' | '#'))
+                .unwrap_or(denominator.len());
+            if end == 0 || !raw.contains('?') { return n; }
+            let (num, den) = fraction_parts(n.abs().fract(), &denominator[..end]);
+            return crate::formula::functions::round_sig15(n.abs().trunc() + f64::from(num) / f64::from(den)).copysign(n);
+        }
+        // Calendar/time displays, text, and General retain their underlying numeric values.
+        _ => return n,
+    };
+    let scaled = n * scale;
+    if !scaled.is_finite() || scale <= 0.0 || scaled.abs() >= 1e15 { return n; }
+    let rounded = crate::formula::functions::round_sig15(scaled).round() / scale;
+    if rounded.is_finite() { rounded } else { n }
+}
+
 pub fn format_value(v: &crate::model::Value, fmt: &str) -> String {
     format_value_core(v, fmt, true)
 }
@@ -2119,6 +2153,38 @@ fn render_scientific_full(
     out
 }
 
+fn fraction_parts(rest: f64, den_pat: &str) -> (u32, u32) {
+    let fixed: Option<u32> = {
+        let d: String = den_pat.chars().filter(|c| c.is_ascii_digit()).collect();
+        (!d.is_empty()).then(|| d.parse::<u32>().ok()).flatten().filter(|&v| v > 0)
+    };
+    if let Some(d) = fixed {
+        ((rest * d as f64).round() as u32, d)
+    } else {
+        let n = den_pat
+            .chars()
+            .filter(|c| matches!(c, '?' | '#' | '0'))
+            .count()
+            .max(1) as u32;
+        let max = 10u32.pow(n.min(4)).saturating_sub(1).max(9);
+        let (mut best_n, mut best_d) = (0u32, 1u32);
+        let mut best = f64::MAX;
+        for d in 1..=max {
+            let cand = (rest * d as f64).round();
+            let err = (rest - cand / d as f64).abs();
+            if err < best {
+                best = err;
+                best_n = cand as u32;
+                best_d = d;
+            }
+            if err < 1e-12 {
+                break;
+            }
+        }
+        (best_n, best_d)
+    }
+}
+
 fn render_fraction(val: f64, sec: &str) -> Option<String> {
     let slash = sec.find('/')?;
     let left_all = &sec[..slash];
@@ -2173,35 +2239,7 @@ fn render_fraction(val: f64, sec: &str) -> Option<String> {
 
     let a = val.abs();
     let (mut int_part, rest) = (a.trunc(), a.fract());
-    let fixed: Option<u32> = {
-        let d: String = den_pat.chars().filter(|c| c.is_ascii_digit()).collect();
-        (!d.is_empty()).then(|| d.parse::<u32>().ok()).flatten().filter(|&v| v > 0)
-    };
-    let (mut num, den) = if let Some(d) = fixed {
-        ((rest * d as f64).round() as u32, d)
-    } else {
-        let n = den_pat
-            .chars()
-            .filter(|c| matches!(c, '?' | '#' | '0'))
-            .count()
-            .max(1) as u32;
-        let max = 10u32.pow(n.min(4)).saturating_sub(1).max(9);
-        let (mut best_n, mut best_d) = (0u32, 1u32);
-        let mut best = f64::MAX;
-        for d in 1..=max {
-            let cand = (rest * d as f64).round();
-            let err = (rest - cand / d as f64).abs();
-            if err < best {
-                best = err;
-                best_n = cand as u32;
-                best_d = d;
-            }
-            if err < 1e-12 {
-                break;
-            }
-        }
-        (best_n, best_d)
-    };
+    let (mut num, den) = fraction_parts(rest, den_pat);
 
     // 进位修正：0.9999 四舍五入为 d/d 时归入整数部分，避免输出 "0 1/1"
     if num >= den {

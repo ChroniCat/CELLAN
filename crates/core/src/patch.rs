@@ -3642,6 +3642,43 @@ pub fn read_calc_manual(path: &Path) -> bool {
     workbook_xml(path).is_some_and(|xml| calc_manual_xml(&xml))
 }
 
+pub(crate) fn precision_as_displayed_xml(xml: &str) -> bool {
+    roxmltree::Document::parse(xml).ok().is_some_and(|doc| {
+        let root = doc.root_element();
+        root.children().any(|node| node.tag_name().name() == "calcPr" && node.tag_name().namespace() == root.tag_name().namespace()
+            && matches!(node.attribute("fullPrecision"), Some("0" | "false")))
+    })
+}
+
+pub(crate) fn set_displayed_precision(xml: &mut String, displayed: bool) -> anyhow::Result<()> {
+    if !displayed && !xml.contains("fullPrecision") { return Ok(()); }
+    let doc = roxmltree::Document::parse(xml)?;
+    let root = doc.root_element();
+    let children = || root.children().filter(|n| n.is_element() && n.tag_name().namespace() == root.tag_name().namespace());
+    let (range, replacement) = if let Some(pr) = children().find(|n| n.tag_name().name() == "calcPr") {
+        if let Some(attr) = pr.attribute_node("fullPrecision") {
+            if matches!(attr.value(), "false" | "0") == displayed { return Ok(()); }
+            (attr.range_value(), if displayed { "0" } else { "1" }.to_owned())
+        } else {
+            if !displayed { return Ok(()); }
+            let start = pr.range().start + 1;
+            let at = start + xml[start..].find(|c: char| c == '/' || c == '>' || c.is_whitespace()).unwrap();
+            (at..at, " fullPrecision=\"0\"".to_owned())
+        }
+    } else {
+        if !displayed { return Ok(()); }
+        let at = children().find(|n| matches!(n.tag_name().name(), "oleSize" | "customWorkbookViews" |
+            "pivotCaches" | "smartTagPr" | "smartTagTypes" | "webPublishing" | "fileRecoveryPr" |
+            "webPublishObjects" | "extLst")).map(|n| n.range().start)
+            .or_else(|| xml.rfind("</")).context("缺少 workbook 结束标签")?;
+        let prefix = root.tag_name().namespace().and_then(|uri| root.lookup_prefix(uri));
+        let tag = prefix.map_or_else(|| "calcPr".to_owned(), |p| format!("{p}:calcPr"));
+        (at..at, format!("<{tag} fullPrecision=\"0\"/>"))
+    };
+    xml.replace_range(range, &replacement);
+    Ok(())
+}
+
 pub(crate) fn calc_manual_xml(xml: &str) -> bool {
     let mut r = Reader::from_str(xml);
     loop {

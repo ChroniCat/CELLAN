@@ -448,6 +448,7 @@ impl SheetApp {
         let mut ref_keys: BTreeMap<usize, Vec<(u32,u32)>> = BTreeMap::new();
         for &(sheet, row, col, _) in &rewrites { ref_keys.entry(sheet).or_default().push((row,col)); }
         if ref_keys.iter().any(|(&sheet, keys)| !self.write_preflight_on(sheet, keys, "剪切")) { return; }
+        let cut_links = movement.as_ref().map_or_else(Vec::new, |m| m.link_changes(&self.wb, si, values_only));
         let cut_rich = movement.as_ref().map_or_else(Vec::new,|m|m.rich_changes(&self.wb,si,values_only));
         let room_original = self.room_paste_original(clip_cut || carry_cf);
         let merge_changes = if let Some(edit) = &merge_edit {
@@ -541,7 +542,7 @@ impl SheetApp {
         if carry_cf {
             self.paste_rules_with_history(c,(h,w),(h,w),|i| dest_rows.at(i), &mut move_refs);
         }
-        let deferred_note_edit = if !values_only {
+        let mut deferred_note_edit = if !values_only {
             let (cn, ct, cut_rows) = if let Some(clip) = self.clip.as_ref() {
                 let (cn, ct) = self.resolve_clip_notes_for_paste(clip);
                 (cn, ct, clip.source_rows.clone())
@@ -563,6 +564,8 @@ impl SheetApp {
         } else {
             sheetcore::undo::NoteUndoEdit::default()
         };
+        sheetcore::undo::NoteUndoEdit::install_links(&mut self.wb, &cut_links);
+        deferred_note_edit.links = cut_links;
         if let Some(original) = room_original {
             self.submit_room_paste_to_cells(original, clip_cut, false, None, target_coord_set);
             return;

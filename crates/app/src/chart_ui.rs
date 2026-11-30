@@ -694,8 +694,9 @@ impl SheetApp {
         else {
             return;
         };
+        let Some(target) = self.selected_export_target(&path) else { return };
         let svg = sheetcore::chart_svg::render_chart_svg(&ch, 960.0, 560.0, self.wb.date_system);
-        match std::fs::write(&path, svg) {
+        match target.write_export(|stage| Ok(std::fs::write(stage, svg)?)) {
             Ok(()) => {
                 self.status = format!("已导出高清矢量图：{}", path.display());
             }

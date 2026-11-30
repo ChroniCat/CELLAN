@@ -252,6 +252,8 @@ if ($unsyncedFiles.Count -gt 0) {
     throw ("Release version/public key files are not synchronized in HEAD (" + ($unsyncedFiles -join ", ") + "). Run with -PrepareOnly, review, and commit before building.")
 }
 
+& (Join-Path $PSScriptRoot "test-data-integrity.ps1")
+
 # 4. Build static single-file release executable with embedded update endpoint (x86-64-v3 + optional/auto PGO)
 function Test-ValidLlvmProfdata([string]$Candidate) {
     if ([string]::IsNullOrWhiteSpace($Candidate) -or -not (Test-Path -LiteralPath $Candidate)) {

@@ -1479,6 +1479,8 @@ impl Sheet {
         snapshot.spilled = self.spilled.clone();
         snapshot.notes = self.notes.clone();
         snapshot.threads = self.threads.clone();
+        snapshot.hyperlinks = self.hyperlinks.clone();
+        snapshot.rich = self.rich.clone();
         snapshot
     }
 
@@ -1487,7 +1489,7 @@ impl Sheet {
             && self.name == source.name && self.styles == source.styles
             && self.row_styles == source.row_styles && self.col_styles == source.col_styles
             && self.merges == source.merges && self.arrays == source.arrays && self.spilled == source.spilled
-            && self.notes == source.notes && self.threads == source.threads
+            && self.notes == source.notes && self.threads == source.threads && self.hyperlinks == source.hyperlinks && self.rich == source.rich
     }
 
     /// CSV writes cells, while a sort also depends on cached values and formats.
@@ -1555,6 +1557,14 @@ impl Sheet {
             && self.merges.iter().filter(|r| intersects(r)).eq(before.merges.iter().filter(|r| intersects(r)))
             && self.arrays.iter().filter(|(_,r)| intersects(r)).eq(before.arrays.iter().filter(|(_,r)| intersects(r)))
             && !self.spilled.symmetric_difference(&before.spilled).any(|k| inside(*k))
+            && (self.rich == before.rich || self.rich.keys().chain(before.rich.keys())
+                .all(|&(r,c)| !inside(CellRef::new(r,c)) || self.rich.get(&(r,c)) == before.rich.get(&(r,c))))
+            && (self.notes == before.notes || self.notes.keys().chain(before.notes.keys())
+                .all(|k| !inside(*k) || self.notes.get(k) == before.notes.get(k)))
+            && (self.threads == before.threads || self.threads.keys().chain(before.threads.keys())
+                .all(|k| !inside(*k) || self.threads.get(k) == before.threads.get(k)))
+            && (self.hyperlinks == before.hyperlinks || self.hyperlinks.iter().chain(before.hyperlinks.iter())
+                .all(|(&pos, link)| !intersects(&link.rect(pos)) || self.hyperlinks.get(&pos) == before.hyperlinks.get(&pos)))
             && axis_matches(&self.row_styles, &before.row_styles, r1, r2)
             && axis_matches(&self.col_styles, &before.col_styles, c1, c2)
             && !self.styles.changed_keys(&before.styles).chain(before.styles.changed_keys(&self.styles)).any(inside)
@@ -1595,6 +1605,22 @@ impl Sheet {
                 if !in_target(*k) && !self.notes.contains_key(k) {
                     prepared.notes.remove(k);
                 }
+            }
+        }
+        if prepared.rich_dirty && self.rich != before.rich {
+            for (&pos, runs) in &self.rich {
+                if before.rich.get(&pos) != Some(runs) { prepared.rich.insert(pos,runs.clone()); }
+            }
+            for pos in before.rich.keys() {
+                if !self.rich.contains_key(pos) { prepared.rich.remove(pos); }
+            }
+        }
+        if prepared.hyperlinks_dirty && self.hyperlinks != before.hyperlinks {
+            for (&pos, link) in &self.hyperlinks {
+                if before.hyperlinks.get(&pos) != Some(link) { prepared.hyperlinks.insert(pos, link.clone()); }
+            }
+            for pos in before.hyperlinks.keys() {
+                if !self.hyperlinks.contains_key(pos) { prepared.hyperlinks.remove(pos); }
             }
         }
         if prepared.threads_dirty && self.threads != before.threads {
@@ -1677,6 +1703,16 @@ impl Sheet {
         if result.notes_dirty {
             std::mem::swap(&mut self.notes, &mut result.notes);
             self.notes_dirty = true;
+        }
+        if result.rich_dirty {
+            std::mem::swap(&mut self.rich, &mut result.rich);
+            self.rich_dirty = true;
+            self.bump_display_style_revision();
+        }
+        if result.hyperlinks_dirty {
+            std::mem::swap(&mut self.hyperlinks, &mut result.hyperlinks);
+            self.hyperlinks_dirty = true;
+            self.bump_display_style_revision();
         }
         if result.threads_dirty {
             std::mem::swap(&mut self.threads, &mut result.threads);
@@ -2165,6 +2201,7 @@ impl Drop for BasePackage {
 pub(crate) struct PackageSource {
     pub path: PathBuf,
     pub digest: [u8; 32],
+    pub ooxml_template: bool,
     pub preserved: std::sync::Arc<BasePackage>,
 }
 
@@ -2187,7 +2224,7 @@ impl Clone for PackageRevision {
 
 impl PackageRevision {
     pub(crate) fn set(&mut self, source: Option<PackageSource>) {
-        self.template = source.clone();
+        self.template = source.as_ref().filter(|source| source.ooxml_template).cloned();
         self.advance(source);
     }
 
@@ -2270,6 +2307,8 @@ pub struct Workbook {
     pub decrypted: Option<PathBuf>,
     /// 日期体系（workbookPr/@date1904）
     pub date_system: DateSystem,
+    /// Excel calculates with each cell’s displayed precision when fullPrecision is false.
+    pub precision_as_displayed: bool,
     /// 手动计算模式（workbook.xml calcPr/@calcMode="manual"）
     pub calc_manual: bool,
     /// 迭代计算（calcPr/@iterate）：环上的格子用上一轮值反复求值
@@ -2283,7 +2322,7 @@ pub struct Workbook {
     /// 手动模式下具体哪些工作表还有未算编辑；计算单表时不能误清别的表
     pub calc_pending_sheets: std::collections::BTreeSet<usize>,
     /// 上次完整重算/同步缓存时各工作表的 `cell_revision`；用于保存时决定是否需要 `fullCalcOnLoad="1"`。
-    pub recalc_cell_revs: Vec<u64>,
+    pub recalc_cell_revs: Vec<(u64, u64)>,
     /// 打开密码设置；另存时继续加密
     pub encryption: Option<crate::crypto::EncryptionSettings>,
     /// Credentials for the package at `path`, independent of the next save's password.
@@ -2350,6 +2389,7 @@ impl Workbook {
             file_sharing: None,
             date_system: DateSystem::D1900,
             calc_manual: false,
+            precision_as_displayed: false,
             calc_iterate: false,
             calc_max_iterations: 100,
             calc_max_change: 0.001,
@@ -2434,7 +2474,7 @@ impl Workbook {
     /// 标记所有公式缓存与当前单元格修订号一致（重算完成后调用），避免保存时多余写出 `fullCalcOnLoad="1"`。
     pub fn mark_recalc_synced(&mut self) {
         if !self.calc_manual && !self.calc_pending {
-            self.recalc_cell_revs = self.sheets.iter().map(|s| s.cell_revision()).collect();
+            self.recalc_cell_revs = self.sheets.iter().map(|s| (s.cell_revision(), s.display_style_revision())).collect();
         }
     }
 
@@ -2451,7 +2491,8 @@ impl Workbook {
                 .sheets
                 .iter()
                 .zip(&self.recalc_cell_revs)
-                .all(|(s, &r)| s.cell_revision() == r)
+                .all(|(s, &(cells, styles))| s.cell_revision() == cells
+                    && (!self.precision_as_displayed || s.display_style_revision() == styles))
         {
             return false;
         }

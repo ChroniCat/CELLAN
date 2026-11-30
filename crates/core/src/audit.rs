@@ -3170,12 +3170,19 @@ pub fn sync_package_audit(path: &Path, wb: &Workbook) -> Result<()> {
 
 /// 导出不含任何审计日志与标记的「干净副本」`.xlsx`（用于对外发给客户/供应商）
 pub fn save_clean_copy(path: &Path, wb: &Workbook) -> Result<()> {
+    let selected = crate::xlsx::SaveTarget::for_workbook(wb, path)?;
+    save_clean_copy_to(&selected, wb)
+}
+
+pub fn save_clean_copy_to(target: &crate::xlsx::SaveTarget, wb: &Workbook) -> Result<()> {
+    anyhow::ensure!(!wb.path.as_deref().is_some_and(|source| crate::xlsx::same_file(source, target.path())),
+        "对外干净副本不能覆盖当前受审计原文件，请选择新文件名");
     let mut clean = wb.clone();
     clean.audit.log = None;
     clean.audit.stripped_marker = None;
     clean.audit.parse_error = None;
     clean.audit.strip_on_save = true;
-    crate::xlsx::save_atomic(path, &clean)
+    crate::xlsx::save_snapshot_to_target(target, clean).map(|_| ())
 }
 
 // ---------------------------------------------------------------------------

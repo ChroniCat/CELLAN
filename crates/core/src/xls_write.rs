@@ -1077,7 +1077,12 @@ pub fn write(path: &Path, wb: &Workbook) -> Result<()> {
         return crate::xlsx::save_atomic(path, wb);
     }
     if wb.encryption.is_some() { bail!("请通过原子保存入口写入带打开密码的 XLS 文件"); }
-    write_atomic_payload(path,wb)
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xls")) {
+        return crate::xlsx::save_atomic(path, wb);
+    }
+    let target = crate::xlsx::SaveTarget::for_workbook(wb, path)?;
+    anyhow::ensure!(!path.is_file() || !crate::document_sign::is_signed(path)?, "目标文件带有整簿签名");
+    target.write_export(|staged| write_atomic_payload(staged, wb))
 }
 
 pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
@@ -1235,6 +1240,9 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
     while globals+4<=prefix.len() {
         let typ=u16::from_le_bytes([prefix[globals],prefix[globals+1]]);
         let len=usize::from(u16::from_le_bytes([prefix[globals+2],prefix[globals+3]]));
+        if typ == 0x000e && len == 2 {
+            prefix[globals+4..globals+6].copy_from_slice(&w16(u16::from(!wb.precision_as_displayed)));
+        }
         if typ==0x0042 && let Some(f)=&wb.file_sharing {
             let mut body=w16(f.read_only_recommended as u16).to_vec();
             body.extend_from_slice(&w16(f.verifier.legacy.unwrap_or(0)));

@@ -721,11 +721,16 @@ impl SheetApp {
         else {
             return;
         };
-        self.export_workbook_pdf_to(&path);
+        if let Some(target) = self.selected_export_target(&path) { self.export_workbook_pdf_selected(target); }
     }
 
     /// 导出整本工作簿到指定 PDF 路径
     pub(crate) fn export_workbook_pdf_to(&mut self, path: &Path) {
+        if let Some(target) = self.capture_export_target(path) { self.export_workbook_pdf_selected(target); }
+    }
+
+    fn export_workbook_pdf_selected(&mut self, target: sheetcore::xlsx::SaveTarget) {
+        let path = target.path();
         match build_pdf_font_pack() {
             Ok(pack) => {
                 let async_eligible = !cfg!(test)
@@ -733,17 +738,16 @@ impl SheetApp {
                     && std::env::var_os("SC_EXPORT_PDF_EXIT").is_none();
                 if async_eligible {
                     let snapshot = self.wb.clone();
-                    let out_path = path.to_path_buf();
-                    self.status = format!("正在后台导出整簿 PDF {}…", out_path.display());
-                    self.tasks.start_workbook_pdf_export(snapshot, out_path, pack);
+                    self.status = format!("正在后台导出整簿 PDF {}…", path.display());
+                    self.tasks.start_workbook_pdf_export(snapshot, target, pack);
                     return;
                 }
-                match sheetcore::print::export_workbook_pdf_with_pack(
+                match target.write_export(|stage| sheetcore::print::export_workbook_pdf_with_pack(
                     &self.wb,
-                    path,
+                    stage,
                     pack,
                     self.wb.path.as_deref(),
-                ) {
+                )) {
                     Ok(n) => {
                         self.status = format!("已导出整簿 PDF（共 {n} 页，含书签目录）：{}", path.display());
                     }
@@ -769,14 +773,19 @@ impl SheetApp {
         else {
             return;
         };
-        self.export_pdf_from_studio_to(&path);
+        if let Some(target) = self.selected_export_target(&path) { self.export_pdf_from_studio_selected(target); }
     }
 
     pub(crate) fn export_pdf_from_studio_to(&mut self, path: &Path) {
+        if let Some(target) = self.capture_export_target(path) { self.export_pdf_from_studio_selected(target); }
+    }
+
+    fn export_pdf_from_studio_selected(&mut self, target: sheetcore::xlsx::SaveTarget) {
         if self.print_studio.scope == 1 {
-            self.export_workbook_pdf_to(path);
+            self.export_workbook_pdf_selected(target);
             return;
         }
+        let path = target.path();
         let mut wb_snap = self.wb.clone();
         let si = self.sheet_idx;
         if self.print_studio.scope == 2 {
@@ -816,17 +825,17 @@ impl SheetApp {
         if async_eligible {
             self.status = format!("正在后台导出 PDF {}…", path.display());
             self.tasks
-                .start_pdf_export_pack(wb_snap, si, path.to_path_buf(), pack, indices);
+                .start_pdf_export_pack(wb_snap, si, target, pack, indices);
             return;
         }
-        match sheetcore::print::export_pdf_sheet_with_pack(
+        match target.write_export(|stage| sheetcore::print::export_pdf_sheet_with_pack(
             &wb_snap,
             si,
-            path,
+            stage,
             pack,
             wb_snap.path.as_deref(),
             indices.as_deref(),
-        ) {
+        )) {
             Ok(n) => self.status = format!("已导出 PDF（共 {n} 页）：{}", path.display()),
             Err(e) => self.status = format!("导出失败：{e:#}"),
         }
@@ -842,6 +851,7 @@ impl SheetApp {
         else {
             return;
         };
+        let Some(target) = self.selected_export_target(&path) else { return };
         let dpi = self.print_studio.png_dpi;
         let sheet = self.wb.sheet(self.sheet_idx);
         let setup = effective_setup_for_scope(sheet, &sheet.page, self.print_studio.scope, self.sel_rect());
@@ -850,7 +860,7 @@ impl SheetApp {
         let out = page_ops_with(&self.wb, self.sheet_idx, &layout, pi, self.wb.path.as_deref());
         let (pw, ph) = layout.page_size;
         match native_print::render_out_to_png_bytes(pw, ph, dpi, &out)
-            .and_then(|bytes| std::fs::write(&path, bytes).map_err(anyhow::Error::from))
+            .and_then(|bytes| target.write_export(|stage| Ok(std::fs::write(stage, bytes)?)))
         {
             Ok(()) => {
                 self.status = format!("已导出 {dpi} DPI 高清 PNG：{}", path.display());
@@ -1983,6 +1993,28 @@ mod tests {
                 pack.fallback.is_some(),
                 "Windows CJK .ttc/.ttf fallback font should load cleanly"
             );
+        }
+    }
+
+    #[test]
+    fn background_pdf_exports_preserve_a_file_created_after_selection() {
+        let env = TestEnv::new("pdf-target-changed");
+        for whole_book in [false, true] {
+            let file = env.path(if whole_book { "book.pdf" } else { "sheet.pdf" });
+            let target = sheetcore::xlsx::SaveTarget::capture(&file).unwrap();
+            std::fs::write(&file, b"external report").unwrap();
+            let mut tasks = crate::document_tasks::DocumentTasks::default();
+            let mut wb = sheetcore::Workbook::new_blank();
+            wb.sheet_mut(0).set(0, 0, sheetcore::Cell { value: sheetcore::Value::Number(42.), formula: None });
+            let pack = build_pdf_font_pack().unwrap();
+            if whole_book {
+                tasks.start_workbook_pdf_export(wb, target, pack);
+            } else {
+                tasks.start_pdf_export_pack(wb, 0, target, pack, None);
+            }
+            let result = tasks.pdf_export.take().unwrap().recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+            assert!(result.unwrap_err().contains("其他进程创建"));
+            assert_eq!(std::fs::read(&file).unwrap(), b"external report");
         }
     }
 

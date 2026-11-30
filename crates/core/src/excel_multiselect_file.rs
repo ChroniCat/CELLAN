@@ -111,6 +111,7 @@ fn project_parts(path: &Path) -> Result<BTreeMap<String, [u8; 32]>> {
 /// Write a new file without changing the open workbook, publishing only after the
 /// regular workbook saver has verified the complete, optionally encrypted package.
 pub fn export(wb: &Workbook, target: &Path) -> Result<usize> {
+    let destination = xlsx::SaveTarget::new_file(target)?;
     let ext = if wb.has_vba { "xlsm" } else { "xlsx" };
     ensure!(
         target
@@ -188,8 +189,6 @@ pub fn export(wb: &Workbook, target: &Path) -> Result<usize> {
             "副本的 VBA 工程或其签名发生变化，已取消导出"
         );
     }
-    pending
-        .persist_noclobber(target)
-        .context("无法写入新副本，目标文件可能已被创建")?;
+    destination.commit_export(&pending).context("无法写入新副本，目标文件可能已被创建")?;
     Ok(count)
 }

@@ -1464,6 +1464,22 @@ impl SheetApp {
         let forward = !matches!(phase, CellShiftPhase::Undo);
         match patch {
             RoomTxPatch::ConditionalPaste(p) => {
+                if let Some(rect) = p.reorder_rect() {
+                    let Some(sh) = self.wb.sheets.get(p.destination) else {
+                        return Err("数据重排的目标工作表已变更".into());
+                    };
+                    sheetcore::sort_filter::validate_sort_region(sh, rect)?;
+                    if p.reorder_is_sort() && sh.protection.as_ref().is_some_and(|p| !p.can(sheetcore::protection::ProtOp::Sort)) {
+                        return Err("工作表受保护，不能排序".into());
+                    }
+                    if sh.protection.is_some() && crate::column_clip::rect_has_any_locked(&self.wb, sh, rect) {
+                        return Err("数据重排选区包含受保护单元格".into());
+                    }
+                    if phase == CellShiftPhase::Forward && (self.reorder_formula_results_pending(p.destination, rect)
+                        || !p.reorder_formula_values_match(&self.wb)) {
+                        return Err("数据重排所依据的公式结果已改变，请重新执行".into());
+                    }
+                }
                 for (id, asset) in p.image_assets() {
                     if !self.wb.cell_images.contains_key(id) {
                         crate::cell_images::check_shared_asset(asset).map_err(|e| e.to_string())?;
@@ -1507,6 +1523,11 @@ impl SheetApp {
                             && !protection.can(sheetcore::protection::ProtOp::FormatColumns)
                         {
                             return Err("工作表受保护，不能更改列宽".into());
+                        }
+                        if s.hyperlinks.iter().any(|p| p.before.iter().chain(&p.after).any(|link| {
+                            crate::column_clip::rect_has_any_locked(&self.wb,self.wb.sheet(s.sheet),link.rect((p.row,p.col)))
+                        })) {
+                            return Err("受保护的超链接区域包含锁定单元格".into());
                         }
                         if p.cells
                             .iter()
@@ -1587,7 +1608,9 @@ impl SheetApp {
         let label = patch.label();
         match &*patch {
             RoomTxPatch::ConditionalPaste(p) => {
-                let previously_shared = p.uses_table_or_image() && self.host_receipt_covers_workbook();
+                let record_move = patch.needs_record_move_sync();
+                let carries_formula_values = p.carries_formula_values();
+                let previously_shared = (p.uses_table_or_image() || record_move) && self.host_receipt_covers_workbook();
                 if local && !p.cells.is_empty() {
                     self.shift_intro
                         .committed_shift_ts_ranges
@@ -1606,7 +1629,8 @@ impl SheetApp {
                         let prev = sh.get(c.row, c.col).map(|old| old.into_owned()).unwrap_or_default();
                         let prev_sid = sh.style_of(c.row, c.col);
                         let value = v.to_cell();
-                        let changed_cell = !prev.same_input(&value);
+                        let changed_cell = !prev.same_input(&value)
+                            || (carries_formula_values && value.formula.is_some() && prev.value != value.value);
                         if changed_cell {
                             sh.set(c.row, c.col, value.clone());
                         }
@@ -1640,6 +1664,9 @@ impl SheetApp {
                         ..Default::default()
                     },
                 );
+                if p.reorder_rect().is_some() {
+                    self.recalc_filter_hidden_on(p.destination);
+                }
                 if local {
                     if let Some(net) = &self.net {
                         net.finish_structure();
@@ -1650,7 +1677,12 @@ impl SheetApp {
                 }
                 if previously_shared {
                     for s in &p.sheets {
-                        if s.table_edit.is_some() {
+                        if record_move {
+                            let sh = self.wb.sheet(s.sheet);
+                            self.synced_record_metadata.insert((self.doc_uid, sh.identity),
+                                crate::data_reorder::SharedRecordMetadata::capture(sh));
+                        }
+                        if s.table_edit.is_some() || (p.reorder_rect().is_some() && s.sheet == p.destination) {
                             let sh = self.wb.sheet(s.sheet);
                             self.synced_tables.insert((self.doc_uid, sh.identity), (sh.tables.clone(), sh.filter.clone()));
                         }

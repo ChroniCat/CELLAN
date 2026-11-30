@@ -955,9 +955,7 @@ pub fn export_sheet_csv(
     path: &std::path::Path,
     delim: char,
 ) -> std::io::Result<()> {
-    let file = std::fs::File::create(path)?;
-    let writer = std::io::BufWriter::with_capacity(256 * 1024, file);
-    export_sheet_csv_writer(sheet, styles, date_system, writer, delim)
+    export_sheet_csv_encoded(sheet, styles, date_system, path, delim, Encoding::Utf8, false)
 }
 
 /// 将工作表导出为指定编码（UTF-8 / UTF-8 BOM / GB18030-GBK / UTF-16LE）与自定义分隔符的 CSV 字节流。
@@ -1017,6 +1015,21 @@ pub fn export_sheet_csv_encoded(
     encoding: Encoding,
     utf8_bom: bool,
 ) -> std::io::Result<()> {
+    let target = crate::xlsx::SaveTarget::capture(path).map_err(std::io::Error::other)?;
+    export_sheet_csv_to_target(sheet, styles, date_system, &target, delim, encoding, utf8_bom)
+}
+
+/// Export to the exact destination the user approved before recalculating the sheet.
+pub fn export_sheet_csv_to_target(
+    sheet: &crate::model::Sheet,
+    styles: &crate::style::StyleTable,
+    date_system: crate::model::DateSystem,
+    target: &crate::xlsx::SaveTarget,
+    delim: char,
+    encoding: Encoding,
+    utf8_bom: bool,
+) -> std::io::Result<()> {
+    let path = target.path();
     use std::io::Write;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
@@ -1028,6 +1041,5 @@ pub fn export_sheet_csv_encoded(
         temp.write_all(&bytes)?;
     }
     temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|e| e.error)?;
-    Ok(())
+    target.commit_export(&temp.into_temp_path())
 }

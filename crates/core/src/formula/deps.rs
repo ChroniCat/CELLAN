@@ -2411,12 +2411,13 @@ impl Deps {
     pub fn supports_structural(&self, wb: &crate::Workbook) -> bool {
         self.computed_baseline
             && !self.has_uncertain_anchors()
+            && !wb.precision_as_displayed
             && !wb.calc_iterate
             && wb.sheets.iter().all(|s| s.arrays.is_empty())
     }
 
     pub fn can_reuse_calculated_sheets(&self, wb: &crate::Workbook) -> bool {
-        self.computed_baseline && !wb.calc_iterate && !wb.calc_manual && !wb.calc_pending
+        self.computed_baseline && !wb.precision_as_displayed && !wb.calc_iterate && !wb.calc_manual && !wb.calc_pending
     }
 
     fn structural_sheets(&self, edited: usize, count: usize) -> Vec<bool> {

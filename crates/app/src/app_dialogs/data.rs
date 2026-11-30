@@ -22,11 +22,8 @@ impl SheetApp {
         } else {
             raw
         };
-        let rect = self
-            .clamp_rect_to_used(expanded)
-            .unwrap_or((expanded.0, expanded.1, expanded.0, expanded.3.min(expanded.1 + 255)));
-        let c2_clamped = rect.3.min(rect.1 + 511);
-        let rect = (rect.0, rect.1, rect.2, c2_clamped);
+        let rect = sheetcore::data_tools::record_move_bounds(self.wb.sheet(self.sheet_idx), expanded)
+            .unwrap_or((expanded.0, expanded.1, expanded.0, expanded.3));
         let header = sheetcore::sort_filter::has_header(
             self.wb.sheet(self.sheet_idx),
             rect.0,
@@ -93,30 +90,26 @@ impl SheetApp {
                 ui.checkbox(&mut dlg.header, "数据包含标题");
                 ui.separator();
                 ui.label("用于判断重复的列：");
-                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                    egui::Grid::new("dedup_cols").num_columns(2).show(ui, |ui| {
-                        for c in c1..=c2 {
-                            let i = (c - c1) as usize;
-                            let name = self
-                                .wb
-                                .sheet(self.sheet_idx)
-                                .get(dlg.rect.0, c)
-                                .map(|x| x.value.display())
-                                .unwrap_or_default();
-                            let label = if dlg.header && !name.is_empty() {
-                                format!("{} 列（{}）", col_label(c), name)
-                            } else {
-                                format!("{} 列", col_label(c))
-                            };
-                            let mut on = dlg.cols.get(i).copied().unwrap_or(true);
-                            ui.checkbox(&mut on, label);
-                            if i < dlg.cols.len() {
-                                dlg.cols[i] = on;
-                            }
-                            ui.end_row();
+                let row_height = ui.spacing().interact_size.y;
+                let columns = dlg.cols.len();
+                egui::ScrollArea::vertical().max_height(240.0).show_rows(
+                    ui, row_height, columns.div_ceil(2), |ui, visible| {
+                        for row in visible {
+                            ui.horizontal(|ui| {
+                                for i in row * 2..(row * 2 + 2).min(columns) {
+                                    let col = c1 + i as u32;
+                                    let name = self.wb.sheet(self.sheet_idx).value(dlg.rect.0, col).display();
+                                    let label = if dlg.header && !name.is_empty() {
+                                        format!("{} 列（{}）", col_label(col), name)
+                                    } else {
+                                        format!("{} 列", col_label(col))
+                                    };
+                                    ui.checkbox(&mut dlg.cols[i], label);
+                                }
+                            });
                         }
-                    });
-                });
+                    },
+                );
                 ui.separator();
                 ui.label(if chosen.is_empty() {
                     "至少要选一列".to_string()

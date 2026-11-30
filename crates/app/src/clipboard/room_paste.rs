@@ -16,6 +16,7 @@ pub(crate) struct QueuedPaste {
     phase: CellShiftPhase,
     doc: u64,
     clipboard_generation: u64,
+    preserve_clipboard: bool,
     patch: Arc<RoomTxPatch>,
     coord: crate::cell_shift::OutboxCoord,
     state: State,
@@ -112,6 +113,27 @@ impl SheetApp {
         )
     }
 
+    /// A drag is the same guarded source/target move as a cut, without clipboard ownership.
+    pub(crate) fn submit_room_drag(&mut self, original: Workbook, keys: Vec<(u32,u32)>) -> bool {
+        let draft = std::mem::replace(&mut self.wb, original);
+        let Some(patch) = ConditionalPastePatch::between_with_cut_targets(
+            &self.wb, &draft, self.sheet_idx, true, false, keys,
+        ) else {
+            self.status = "协作房间无法完整提交本次移动，源与目标已保留".into();
+            return false;
+        };
+        if patch.is_empty() { return true; }
+        let Ok(id) = getrandom::u64() else {
+            self.status = "无法创建移动事务，请重试".into();
+            return false;
+        };
+        if !self.queue_room_paste(id, CellShiftPhase::Forward, Arc::new(RoomTxPatch::ConditionalPaste(patch)), None) {
+            return false;
+        }
+        if let Some(job) = self.shift_intro.conditional_queue.back_mut() { job.preserve_clipboard = true; }
+        true
+    }
+
     pub(crate) fn queue_room_paste(
         &mut self,
         id: u64,
@@ -157,6 +179,7 @@ impl SheetApp {
             phase,
             doc: self.doc_uid,
             clipboard_generation: self.clip_generation,
+            preserve_clipboard: false,
             patch,
             coord,
             state,
@@ -178,7 +201,7 @@ impl SheetApp {
         {
             let pending = self.shift_intro.conditional_queue.pop_front().unwrap();
             if let RoomTxPatch::ConditionalPaste(p) = &*pending.patch
-                && !p.rich_edit
+                && !pending.preserve_clipboard && !p.rich_edit && p.reorder_rect().is_none()
                 && phase == CellShiftPhase::Forward
             {
                 self.last_paste = pending.badge;

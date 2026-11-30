@@ -68,6 +68,7 @@ mod wps_tools;
 mod wps_data_tools;
 mod cell_images;
 mod excel_multiselect_addin;
+
 mod excel_multiselect_export;
 mod document_sign_ui;
 mod native_edit_ui;
@@ -1370,6 +1371,7 @@ struct SheetApp {
     shared_cell_generation: Option<(u64, u64)>,
     /// Per-(doc_uid, sheet.identity) layout revisions whose `layout_dirty` state was synced to the collab host.
     synced_layout_revs: std::collections::HashMap<(u64, u64), (u64, u64, u64, u64)>,
+    synced_record_metadata: std::collections::HashMap<(u64,u64), data_reorder::SharedRecordMetadata>,
     synced_tables: std::collections::HashMap<(u64, u64), (Vec<sheetcore::table::Table>, Option<sheetcore::sort_filter::Filter>)>,
     /// 缩放对话框（百分比）
     zoom_dlg: Option<f32>,
@@ -2712,6 +2714,7 @@ impl SheetApp {
             shared_client_source: None,
             shared_cell_generation: None,
             synced_layout_revs: std::collections::HashMap::new(),
+            synced_record_metadata: Default::default(),
             synced_tables: Default::default(),
             zoom_dlg: None,
             manual_calc: false,
@@ -5603,12 +5606,13 @@ impl SheetApp {
             && wb.chart_edits.is_empty() && !wb.links.iter().any(|l| l.refreshed)
             && wb.encryption.as_ref().map(|e| (&e.password, e.spin))
                 == wb.source_encryption.as_ref().map(|e| (&e.password, e.spin))
-            && !wb.sheets.iter().any(|sh| sh.page_dirty || sh.notes_dirty || sh.pictures_dirty
+            && !wb.sheets.iter().any(|sh| sh.page_dirty || sh.pictures_dirty
                 || sh.col_styles_dirty || sh.row_styles_dirty || sh.cf_dirty || sh.dv_dirty
                 || sh.freeze_dirty || (sh.layout_dirty && !self.sheet_layout_is_synced(sh))
                 || sh.scenarios_dirty || sh.ignored_errors_dirty
                 || sh.outline_pr_dirty || !self.tables_and_filter_synced(sh) || sh.charts_dirty || sh.tab_color_dirty
-                || sh.protect_dirty || sh.rich_dirty || sh.hyperlinks_dirty
+                || sh.protect_dirty || ((sh.notes_dirty || sh.rich_dirty || sh.hyperlinks_dirty)
+                    && !self.synced_record_metadata.get(&(self.doc_uid,sh.identity)).is_some_and(|m| m.covers(sh)))
                 || sh.sparklines_dirty || sh.textboxes_dirty || sh.hidden_dirty))
     }
 
@@ -5663,6 +5667,11 @@ impl SheetApp {
         if !self.finish_pending_edit() {
             return;
         }
+        if self.pivot_ui.bg_rx.is_some() {
+            self.pivot_ui.save_after_refresh = Some((self.doc_uid, force_dialog, certificate));
+            self.status = "正在刷新透视表，完成后将自动保存".into();
+            return;
+        }
         if !force_dialog && self.tasks.saving.is_some() {
             if self.wb.document_signature_source.is_some() {
                 self.status = "正在保存签名工作簿，新改动可在完成后再次签署".into();
@@ -5709,10 +5718,12 @@ impl SheetApp {
             return;
         }
         let chosen = if force_dialog || self.wb.path.is_none() {
-            let Some(path) = Self::pick_save_path(&self.wb, true) else {
-                self.status = "已取消保存".into();
-                return;
+            let selection = match Self::pick_save_path(&self.wb, true) {
+                Ok(Some(selection)) => selection,
+                Ok(None) => { self.status = "已取消保存".into(); return; }
+                Err(message) => { self.status = message; return; }
             };
+            let path = selection.path();
             let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
             if ext.eq_ignore_ascii_case("csv") || ext.eq_ignore_ascii_case("tsv") {
                 if other_paths.iter().any(|p| single_instance::same_file_path(p, &path)) {
@@ -5730,14 +5741,14 @@ impl SheetApp {
                 } else { &self.wb };
                 let sheet = snapshot.sheet(self.sheet_idx);
                 let delim = if ext.eq_ignore_ascii_case("tsv") { '\t' } else { ',' };
-                self.status = match sheetcore::csv::export_sheet_csv_encoded(sheet, &snapshot.styles, snapshot.date_system,
-                        &path, delim, sheetcore::csv::Encoding::Utf8, true) {
+                self.status = match sheetcore::csv::export_sheet_csv_to_target(sheet, &snapshot.styles, snapshot.date_system,
+                        &selection, delim, sheetcore::csv::Encoding::Utf8, true) {
                     Ok(()) => format!("已将工作表「{}」另存为 {}", sheet.name, path.display()),
                     Err(e) => format!("另存为文本失败：{e}"),
                 };
                 return;
             }
-            Some(path)
+            Some(selection)
         } else { None };
         let host = self.save_host();
         Self::prepare_audit_save_ctx_for(
@@ -5799,13 +5810,44 @@ impl SheetApp {
         paths
     }
 
-    fn pick_save_path(wb: &Workbook, offer_text: bool) -> Option<PathBuf> {
-        if let Ok(path) = std::env::var("SC_SAVE_AS") && !path.trim().is_empty() {
-            return Some(PathBuf::from(path));
+    /// Bind the current version before asking to replace it. A file picker may
+    /// return after another process has created or changed the displayed path.
+    pub(crate) fn confirm_export_path(path: &std::path::Path) -> anyhow::Result<Option<sheetcore::xlsx::SaveTarget>> {
+        let target = sheetcore::xlsx::SaveTarget::capture(path)?;
+        Ok(Self::confirm_bound_export(target))
+    }
+
+    fn confirm_bound_export(target: sheetcore::xlsx::SaveTarget) -> Option<sheetcore::xlsx::SaveTarget> {
+        if !cfg!(test) && target.exists_at_selection() {
+            let answer = rfd::MessageDialog::new()
+                .set_title("确认替换文件")
+                .set_description(format!("替换以下文件的当前版本？\n{}", target.path().display()))
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if answer != rfd::MessageDialogResult::Yes {
+                return None;
+            }
         }
-        let mut dialog = rfd::FileDialog::new()
-            .add_filter("Excel 工作簿", &["xlsx"])
-            .add_filter("Excel 启用宏的工作簿", &["xlsm"])
+        Some(target)
+    }
+
+    fn pick_save_path(wb: &Workbook, offer_text: bool) -> Result<Option<sheetcore::xlsx::SaveTarget>, String> {
+        let bind = |path: PathBuf| {
+            if wb.has_vba && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xlsx")) {
+                return Err("此工作簿含宏，请在另存为窗口选择 .xlsm 文件名以保留宏。".into());
+            }
+            sheetcore::xlsx::SaveTarget::for_workbook(wb, &path).map_err(|e| format!("{e:#}"))
+        };
+        if let Ok(path) = std::env::var("SC_SAVE_AS") && !path.trim().is_empty() {
+            return bind(PathBuf::from(path)).map(Some);
+        }
+        let dialog = rfd::FileDialog::new();
+        let dialog = if wb.has_vba {
+            dialog.add_filter("Excel 启用宏的工作簿", &["xlsm"]).add_filter("Excel 工作簿", &["xlsx"])
+        } else {
+            dialog.add_filter("Excel 工作簿", &["xlsx"]).add_filter("Excel 启用宏的工作簿", &["xlsm"])
+        };
+        let mut dialog = dialog
             .add_filter("Excel 97-2003 工作簿", &["xls"])
             .add_filter("Excel 二进制工作簿", &["xlsb"])
             .add_filter("WPS 表格", &["et"])
@@ -5821,7 +5863,15 @@ impl SheetApp {
         } else { "" };
         let extension = wb.document_signature_source.and_then(|_| wb.path.as_ref()?.extension()?.to_str())
             .unwrap_or(if wb.has_vba { "xlsm" } else { "xlsx" });
-        dialog.set_file_name(format!("{stem}{suffix}.{extension}")).save_file()
+        let Some(path) = dialog.set_file_name(format!("{stem}{suffix}.{extension}")).save_file() else {
+            return Ok(None);
+        };
+        let target = bind(path)?;
+        if wb.path.as_deref().is_some_and(|source| sheetcore::xlsx::same_file(source, target.path())) {
+            Ok(Some(target))
+        } else {
+            Ok(Self::confirm_bound_export(target))
+        }
     }
 
     fn start_document_save(
@@ -5846,7 +5896,7 @@ impl SheetApp {
         host: Option<(String, u64, Option<(u64, usize)>)>,
         generation: u64,
         deps: Option<std::sync::Arc<sheetcore::formula::deps::Deps>>,
-        chosen: Option<PathBuf>,
+        chosen: Option<sheetcore::xlsx::SaveTarget>,
         certificate: Option<document_sign_ui::SignatureChoice>,
     ) -> Result<String, String> {
         if !force_dialog && wb.path.is_some() {
@@ -5860,12 +5910,12 @@ impl SheetApp {
         if tasks.open_rx.is_some() {
             return Err("正在加载或重算，完成后再保存".into());
         }
-        let path = match (chosen, &wb.path, force_dialog) {
-            (Some(path), _, _) => Some(path),
-            (_, Some(path), false) => Some(path.clone()),
-            _ => Self::pick_save_path(wb, false),
+        let selection = match (chosen, &wb.path, force_dialog) {
+            (Some(selection), _, _) => selection,
+            (_, Some(path), false) => sheetcore::xlsx::SaveTarget::for_workbook(wb, path).map_err(|e| format!("{e:#}"))?,
+            _ => Self::pick_save_path(wb, false)?.ok_or_else(|| "已取消保存".to_string())?,
         };
-        let path = path.ok_or_else(|| "已取消保存".to_string())?;
+        let path = selection.path().to_owned();
         if !sheetcore::xlsx::can_save_document_to(wb, &path) {
             return Err("此格式仅支持导入，请另存为 .xlsx、.xlsm 或 .xls 工作簿".into());
         }
@@ -5874,11 +5924,9 @@ impl SheetApp {
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase())
             .unwrap_or_default();
-        let path = if wb.has_vba && ext == "xlsx" {
-            path.with_extension("xlsm")
-        } else {
-            path
-        };
+        if wb.has_vba && ext == "xlsx" {
+            return Err("此工作簿含宏，请另存为 .xlsm 文件以保留宏。".into());
+        }
         if other_paths.contains(&path) {
             return Err(format!("{} 已由其他标签页打开或正在保存，请选择其他目标", path.display()));
         }
@@ -5897,7 +5945,7 @@ impl SheetApp {
             return Err("工作簿来源已变化，请重新选择要签署的文件".into());
         }
         tasks.history_root = version_history::storage_root();
-        tasks.start_save_checked(wb, path, deps, Some(generation), certificate, move |target| {
+        tasks.start_save_bound(wb, path, Ok(selection), deps, Some(generation), certificate, move |target| {
             if others.iter().any(|p| single_instance::same_file_path(p, target)) {
                 return Some(format!("{} 已由其他标签页打开或正在保存，请选择其他目标", target.display()));
             }
@@ -6115,7 +6163,7 @@ impl SheetApp {
     }
 
     fn has_pending_save(&self) -> bool {
-        self.tasks.saving.is_some() || self.tabs.iter().any(|tab| {
+        self.pivot_ui.save_after_refresh.is_some() || self.tasks.saving.is_some() || self.tabs.iter().any(|tab| {
             matches!(tab, TabSlot::Parked(doc) if doc.tasks.saving.is_some())
         })
     }
@@ -6159,7 +6207,7 @@ impl SheetApp {
                     (doc.doc_uid, allowed)
                 }
             };
-            if !enabled || self.closing_document(uid) {
+            if !enabled || self.closing_document(uid) || (active && self.pivot_ui.bg_rx.is_some()) {
                 continue;
             }
             let due = match &mut self.tabs[index] {
@@ -6255,7 +6303,7 @@ impl SheetApp {
         let headless_exit = ["SC_SHOT", "SC_DUMP", "SC_EXIT_AFTER_SHOT", "SC_FRAME_EXIT",
             "SC_SAVE_EXIT", "SC_RECALC_EXIT", "SC_NO_CLOSE_PROMPT", "SC_LOCK", "SC_LOCK_TRY"]
             .iter().any(|key| std::env::var_os(key).is_some());
-        let dirty = self.has_open_workbook && (self.wb.dirty || self.tasks.reorder.is_some() || self.tabs.iter().any(
+        let dirty = self.has_open_workbook && (self.wb.dirty || self.tasks.reorder.is_some() || self.pivot_ui.bg_rx.is_some() || self.tabs.iter().any(
             |t| matches!(t, TabSlot::Parked(doc) if doc.wb.dirty || doc.tasks.reorder.is_some())));
         if !headless_exit && (dirty || self.has_pending_save() || self.tab_close_confirm.is_some()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -6668,7 +6716,7 @@ impl SheetApp {
                 self.prompt_next_dirty_on_exit = false;
                 return;
             }
-            let owner = if self.wb.dirty || self.tasks.reorder.is_some() {
+            let owner = if self.wb.dirty || self.tasks.reorder.is_some() || self.pivot_ui.bg_rx.is_some() {
                 Some(self.active_tab)
             } else {
                 self.tabs.iter().position(|tab| matches!(tab, TabSlot::Parked(doc) if doc.wb.dirty || doc.tasks.reorder.is_some()))
@@ -6701,6 +6749,10 @@ impl SheetApp {
     }
 
     fn save_closing_document(&mut self, idx: usize, choose_path: bool) {
+        if idx == self.active_tab && self.pivot_ui.bg_rx.is_some() {
+            self.poll_pivot_model_bg();
+            return;
+        }
         if idx == self.active_tab && !self.finish_pending_edit() {
             self.save_all_before_exit = false;
             self.pending_tab_closes.retain(|&uid| uid != self.doc_uid);
@@ -9427,7 +9479,11 @@ impl SheetApp {
                     raw
                 }
             } else {
-                self.clamp_rect_to_used(raw)
+                (if tab == 0 {
+                    sheetcore::data_tools::record_move_bounds(self.wb.sheet(self.sheet_idx), raw)
+                } else {
+                    self.clamp_rect_to_used(raw)
+                })
                     .unwrap_or((raw.0, raw.1, raw.0, raw.3.min(raw.1 + 255)))
             };
         let c2_ui = c2.min(c1 + 255);
@@ -9456,7 +9512,7 @@ impl SheetApp {
     }
 
     fn run_sort(&mut self, dlg: &DataDlg) {
-        let Some((r1, c1, r2, c2)) = self.clamp_rect_to_used(self.sel_rect()) else {
+        let Some((r1, c1, r2, c2)) = sheetcore::data_tools::record_move_bounds(self.wb.sheet(self.sheet_idx), self.sel_rect()) else {
             self.status = "选区内没有可排序的数据".into();
             return;
         };
@@ -9547,7 +9603,7 @@ impl SheetApp {
 
     /// 删除重复（旧入口/探针用）：全列比较、无对话框。
     fn run_dedup(&mut self) {
-        let Some((r1, c1, r2, c2)) = self.clamp_rect_to_used(self.sel_rect()) else {
+        let Some((r1, c1, r2, c2)) = sheetcore::data_tools::record_move_bounds(self.wb.sheet(self.sheet_idx), self.sel_rect()) else {
             self.status = "没有重复行".into();
             return;
         };
@@ -9556,7 +9612,7 @@ impl SheetApp {
     }
 
     fn apply_dedup(&mut self, rect: (u32, u32, u32, u32), header: bool, cols: &[u32]) {
-        let Some((r1, c1, r2, c2)) = self.clamp_rect_to_used(rect) else {
+        let Some((r1, c1, r2, c2)) = sheetcore::data_tools::record_move_bounds(self.wb.sheet(self.sheet_idx), rect) else {
             self.status = "没有重复行".into();
             return;
         };
@@ -9973,11 +10029,33 @@ impl SheetApp {
         else {
             return;
         };
-        self.export_pdf_to(&path);
+        if let Some(target) = self.selected_export_target(&path) { self.export_pdf_selected(target); }
     }
 
     /// 导出当前工作表为 PDF（内嵌常规/粗体 + Windows `.ttc` CJK 回退链零豆腐块；大表交互导出走后台线程）
+    fn selected_export_target(&mut self, path: &std::path::Path) -> Option<sheetcore::xlsx::SaveTarget> {
+        match Self::confirm_export_path(path) {
+            Ok(target) => target,
+            Err(e) => { self.status = format!("无法核验导出目标：{e:#}"); None }
+        }
+    }
+
+    fn capture_export_target(&mut self, path: &std::path::Path) -> Option<sheetcore::xlsx::SaveTarget> {
+        match sheetcore::xlsx::SaveTarget::capture(path) {
+            Ok(target) => Some(target),
+            Err(error) => {
+                self.status = format!("无法核验导出目标：{error:#}");
+                None
+            }
+        }
+    }
+
     fn export_pdf_to(&mut self, path: &std::path::Path) {
+        if let Some(target) = self.capture_export_target(path) { self.export_pdf_selected(target); }
+    }
+
+    fn export_pdf_selected(&mut self, target: sheetcore::xlsx::SaveTarget) {
+        let path = target.path();
         match print_studio::build_pdf_font_pack() {
             Ok(pack) => {
                 let async_eligible = !cfg!(test)
@@ -9989,20 +10067,19 @@ impl SheetApp {
                     };
                 if async_eligible {
                     let snapshot = self.wb.clone();
-                    let out_path = path.to_path_buf();
-                    self.status = format!("正在后台导出 {}…", out_path.display());
+                    self.status = format!("正在后台导出 {}…", path.display());
                     self.tasks
-                        .start_pdf_export_pack(snapshot, self.sheet_idx, out_path, pack, None);
+                        .start_pdf_export_pack(snapshot, self.sheet_idx, target, pack, None);
                     return;
                 }
-                match sheetcore::print::export_pdf_sheet_with_pack(
+                match target.write_export(|stage| sheetcore::print::export_pdf_sheet_with_pack(
                     &self.wb,
                     self.sheet_idx,
-                    path,
+                    stage,
                     pack,
                     self.wb.path.as_deref(),
                     None,
-                ) {
+                )) {
                     Ok(n) => {
                         self.status = format!("已导出 {}", path.display());
                         eprintln!("[pdf] 已导出 {} 页 {}", n, path.display());
@@ -10095,6 +10172,20 @@ impl SheetApp {
                     .save_file(),
             };
             if let Some(path) = target {
+                let approval = if std::env::var("SC_EXPORT_CSV").is_ok_and(|p| !p.is_empty()) {
+                    sheetcore::xlsx::SaveTarget::capture(&path).map(Some)
+                } else {
+                    Self::confirm_export_path(&path)
+                };
+                let target = match approval {
+                    Ok(Some(target)) => target,
+                    Ok(None) => { self.csv_export_dlg = Some(d); return; }
+                    Err(e) => {
+                        d.msg = format!("无法核验导出目标：{e:#}");
+                        self.csv_export_dlg = Some(d);
+                        return;
+                    }
+                };
                 let mut pending_snapshot;
                 let snapshot = if !self.manual_calc
                     && (self.tasks.recalc_pending() || self.deps_pending)
@@ -10106,11 +10197,11 @@ impl SheetApp {
                     &self.wb
                 };
                 let sh = snapshot.sheet(self.sheet_idx);
-                match sheetcore::csv::export_sheet_csv_encoded(
+                match sheetcore::csv::export_sheet_csv_to_target(
                     sh,
                     &snapshot.styles,
                     snapshot.date_system,
-                    &path,
+                    &target,
                     delim,
                     enc,
                     bom,
@@ -16141,74 +16232,31 @@ fn clear_values(&mut self) {
         out
     }
 
-    fn relocate_named_and_chart_refs_for_move(
-        &mut self,
-        src_si: usize,
-        src_rect: (u32, u32, u32, u32),
-        dst_si: usize,
-        dr: i64,
-        dc: i64,
-    ) {
-        let src_name = self.wb.sheet(src_si).name.clone();
-        let dst_name = self.wb.sheet(dst_si).name.clone();
-        for (_, scope, refers) in &mut self.wb.names {
-            let own = scope
-                .and_then(|s| self.wb.sheets.get(s))
-                .map(|sh| sh.name.as_str())
-                .unwrap_or("");
-            let nf = sheetcore::refs::relocate_moved_rect(
-                refers, own, &src_name, src_rect, &dst_name, dr, dc,
-            );
-            if nf != *refers {
-                *refers = nf;
-            }
-        }
-        for sh in &mut self.wb.sheets {
-            let own = sh.name.clone();
-            let mut changed = false;
-            for ch in sh.charts.iter_mut() {
-                for s in &mut ch.series {
-                    for rf in [&mut s.name_ref, &mut s.cat_ref, &mut s.val_ref] {
-                        if rf.is_empty() {
-                            continue;
-                        }
-                        let nf = sheetcore::refs::relocate_moved_rect(
-                            rf, &own, &src_name, src_rect, &dst_name, dr, dc,
-                        );
-                        if nf != *rf {
-                            *rf = nf;
-                            changed = true;
-                        }
-                    }
-                }
-            }
-            if changed {
-                sh.charts_dirty = true;
-            }
-        }
+    fn move_selection_by(&mut self, dr: i64, dc: i64) {
+        self.move_selection_with_history(dr, dc, true);
     }
 
-    fn move_selection_by(&mut self, dr: i64, dc: i64) {
+    // An insert-and-move records its own combined structural history after this step.
+    fn move_selection_with_history(&mut self, dr: i64, dc: i64, record_history: bool) -> bool {
         if self.edit_blocked() {
-            return;
+            return false;
         }
         let (r1, c1, r2, c2) = self.sel_rect();
         if (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64 > 200_000 {
             self.status = "移动选区过大（超过 20 万格），操作已取消".into();
-            return;
+            return false;
         }
         let nr1 = (r1 as i64 + dr).max(0) as u32;
         let nc1 = (c1 as i64 + dc).max(0) as u32;
         let nr2 = nr1 + (r2 - r1);
         let nc2 = nc1 + (c2 - c1);
         if (nr1, nc1) == (r1, c1) {
-            return;
+            return false;
         }
-        if !self.thread_rects_allowed(self.sheet_idx, &[(r1, c1, r2, c2), (nr1, nc1, nr2, nc2)]) { return; }
-        let area = (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64;
-        if area > 200_000 {
-            self.status = "移动范围过大（单次最多支持 20 万个单元格）".into();
-            return;
+        if !self.thread_rects_allowed(self.sheet_idx, &[(r1, c1, r2, c2), (nr1, nc1, nr2, nc2)]) { return false; }
+        if nr2 >= sheetcore::sync::MAX_ROWS || nc2 >= sheetcore::sync::MAX_COLS {
+            self.status = "移动目标超出工作表边界".into();
+            return false;
         }
         let eff_dr = nr1 as i64 - r1 as i64;
         let eff_dc = nc1 as i64 - c1 as i64;
@@ -16231,7 +16279,7 @@ fn clear_values(&mut self) {
         keys.sort_unstable();
         keys.dedup();
         if !self.write_preflight(&keys, "移动单元格") {
-            return;
+            return false;
         }
         let cross_before: Vec<(usize, Vec<sheetcore::undo::CellDelta>)> = {
             let mut by_sheet: std::collections::BTreeMap<usize, Vec<(u32, u32)>> =
@@ -16246,14 +16294,23 @@ fn clear_values(&mut self) {
                 .map(|(s, ks)| (s, sheetcore::undo::capture(self.wb.sheet(s), s, &ks)))
                 .collect()
         };
+        for (sheet, captured) in &cross_before {
+            let cells: Vec<_> = captured.iter().map(|d| (d.row,d.col)).collect();
+            if !self.write_preflight_on(*sheet, &cells, "移动单元格") { return false; }
+        }
+        let room_original = self.room_paste_original(true);
+        let link_changes = sheetcore::hyperlinks::cut_links(&self.wb, si, (r1,c1,r2,c2),
+            si, (nr1,nc1), None, None, false);
         let txn = self.txn_begin(&keys);
         let src_sheet_name = self.wb.sheet(si).name.clone();
         let mut cells: Vec<(u32, u32, sheetcore::model::Cell, Option<u16>)> = Vec::new();
         for r in r1..=r2 {
             for c in c1..=c2 {
-                if let Some(cell) = self.wb.sheet(si).get(r, c).map(|c| c.into_owned()) {
-                    let st = self.wb.sheet(si).styles.get(&sheetcore::model::CellRef::new(r, c)).copied();
-                    cells.push((r - r1, c - c1, cell, st));
+                let sheet = self.wb.sheet(si);
+                let cell = sheet.get(r, c).map(|cell| cell.into_owned());
+                let style = sheet.styles.get(&sheetcore::model::CellRef::new(r, c)).copied();
+                if cell.is_some() || style.is_some() {
+                    cells.push((r - r1, c - c1, cell.unwrap_or_default(), style));
                 }
             }
         }
@@ -16300,28 +16357,22 @@ fn clear_values(&mut self) {
                 move_thread_before.entry((nr1 + dr0, nc1 + dc0)).or_insert(None);
             }
         }
-        let rich: Vec<_> = self
-            .wb
-            .sheet(si)
-            .rich
-            .iter()
-            .filter(|((r, c), _)| *r >= r1 && *r <= r2 && *c >= c1 && *c <= c2)
-            .map(|((r, c), v)| ((r - r1, c - c1), v.clone()))
-            .collect();
-        let links: Vec<_> = self
-            .wb
-            .sheet(si)
-            .hyperlinks
-            .iter()
-            .filter(|((r, c), _)| *r >= r1 && *r <= r2 && *c >= c1 && *c <= c2)
-            .map(|((r, c), v)| ((r - r1, c - c1), v.clone()))
-            .collect();
+        let movement = clipboard::cut::CutRange::drag(&self.wb, si, (r1,c1,r2,c2), (nr1,nc1));
+        let rich = movement.rich_changes(&self.wb, si, false);
+        let mut refs = movement.workbook_references(&self.wb);
         {
             let sh = self.wb.sheet_mut(si);
             for r in r1..=r2 {
                 for c in c1..=c2 {
                     sh.remove(r, c);
-                    sh.styles.remove(&sheetcore::model::CellRef::new(r, c));
+                    sh.set_style(r, c, 0);
+                }
+            }
+            // Empty source cells overwrite the corresponding destination slots too.
+            for r in nr1..=nr2 {
+                for c in nc1..=nc2 {
+                    sh.remove(r, c);
+                    sh.set_style(r, c, 0);
                 }
             }
             // 先清掉源区域与目标区域上的附属数据，再把快照写到目标（源/目标重叠也不会丢）
@@ -16342,9 +16393,6 @@ fn clear_values(&mut self) {
                     if sh.rich.remove(&(r, c)).is_some() {
                         sh.rich_dirty = true;
                     }
-                    if sh.hyperlinks.remove(&(r, c)).is_some() {
-                        sh.hyperlinks_dirty = true;
-                    }
                 }
             }
             for ((r, c), mut n) in notes {
@@ -16364,14 +16412,6 @@ fn clear_values(&mut self) {
             }
             if threads_changed {
                 sh.threads_dirty = true;
-            }
-            for ((r, c), v) in rich {
-                sh.rich.insert((nr1 + r, nc1 + c), v);
-                sh.rich_dirty = true;
-            }
-            for ((r, c), v) in links {
-                sh.hyperlinks.insert((nr1 + r, nc1 + c), v);
-                sh.hyperlinks_dirty = true;
             }
             for (dr0, dc0, mut cell, st) in cells {
                 let (r, c) = (nr1 + dr0, nc1 + dc0);
@@ -16394,7 +16434,8 @@ fn clear_values(&mut self) {
                 }
             }
         }
-        let mut move_note_edit = sheetcore::undo::NoteUndoEdit::default();
+        sheetcore::undo::NoteUndoEdit::install_links(&mut self.wb, &link_changes);
+        let mut move_note_edit = sheetcore::undo::NoteUndoEdit { links: link_changes, ..Default::default() };
         {
             let sh = self.wb.sheet(si);
             for ((r, c), before_n) in move_note_before {
@@ -16416,67 +16457,46 @@ fn clear_values(&mut self) {
                 self.wb.sheet_mut(*s).set(*rr, *cc, cell);
             }
         }
-        self.relocate_named_and_chart_refs_for_move(si, (r1, c1, r2, c2), si, eff_dr, eff_dc);
-        let deltas_before_len = self.undo.depth().0;
-        self.txn_end("移动单元格", txn);
-        if !move_note_edit.is_empty() {
-            self.broadcast_note_undo_edit(&move_note_edit);
-            if self.undo.depth().0 > deltas_before_len {
-                self.undo.attach_notes_to_last(move_note_edit);
-            } else {
-                self.undo.push_with_notes(
-                    sheetcore::undo::Action {
-                        label: "移动单元格".into(),
-                        merges: None,
-                        deltas: Vec::new(),
-                        focus: (si, nr1, nc1),
-                        snap_before: None,
-                        snap_after: None,
-                        by_site: 0,
-                        pictures: None,
-                        shapes: None,
-                        refresh_sizes: None,
-                    },
-                    Some(move_note_edit),
-                );
+        let names_changed = refs.replay(&mut self.wb, true);
+        refs.install_cut_rich(&mut self.wb, rich);
+        if let Some(original) = room_original {
+            let submitted = self.submit_room_drag(original, keys);
+            if submitted {
+                self.sel = (nr1, nc1);
+                self.sel_end = (nr2, nc2);
             }
+            return submitted;
         }
-        if !cross_before.is_empty() {
-            let mut extra_deltas = Vec::new();
-            for (s, cap) in cross_before {
-                extra_deltas.extend(sheetcore::undo::finish(cap, self.wb.sheet(s)));
-            }
-            if !extra_deltas.is_empty() {
-                self.undo.extend_last_deltas(extra_deltas);
-            }
+        if !record_history {
+            return true;
         }
+        let label = "移动单元格";
+        let mut deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
+        for (sheet, captured) in cross_before {
+            deltas.extend(sheetcore::undo::finish(captured, self.wb.sheet(sheet)));
+        }
+        let touched: Vec<_> = deltas.iter().map(|d| (d.sheet,d.row,d.col)).collect();
+        self.record_revision(label, &deltas);
+        self.undo.push_with_move_references(sheetcore::undo::Action {
+            label: label.into(), deltas, focus: (si,nr1,nc1), merges: None,
+            snap_before: None, snap_after: None, by_site: 0, pictures: None, shapes: None, refresh_sizes: None,
+        }, (!move_note_edit.is_empty()).then_some(move_note_edit), refs);
         self.sel = (nr1, nc1);
         self.sel_end = (nr2, nc2);
-        let mut moved_keys: Vec<(usize, u32, u32)> = (r1..=r2)
-            .flat_map(|r| (c1..=c2).map(move |c| (si, r, c)))
-            .collect();
-        for r in nr1..=nr2 {
-            for c in nc1..=nc2 {
-                let k = (si, r, c);
-                if !moved_keys.contains(&k) {
-                    moved_keys.push(k);
-                }
-            }
-        }
-        for &(s, rr, cc, _) in &ext_rewrites {
-            let k = (s, rr, cc);
-            if !moved_keys.contains(&k) {
-                moved_keys.push(k);
-            }
-        }
-        self.recalc_and_broadcast(&moved_keys);
+        if names_changed { self.recalc_all_and_deps_adaptive(); }
+        else { self.fast_recalc_cells(&touched); }
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.wb.dirty = true;
         self.status = format!("已移动到 {}", sheetcore::model::cell_name(nr1, nc1));
+        true
     }
 
     /// Shift+拖动：把选区「插」到目标位置（整行下移 / 整列右移），Excel 的 shift 拖放
     fn shift_insert_by(&mut self, dr: i64, dc: i64) {
+        if self.net.is_some() || self.room_lost {
+            self.status = "当前协作房间不能原子提交插入并移动，请使用整行/整列拖动或普通剪切".into();
+            return;
+        }
         if self.edit_blocked() {
             return;
         }
@@ -16536,106 +16556,44 @@ fn clear_values(&mut self) {
             self.status = err.message().into();
             return;
         }
-        // 0) 必须在清空源单元格之前截取结构撤销快照，否则撤销后会永久丢失源块数据！
-        let snap = if self.wb.sheet(idx).len() <= 200_000 {
-            Some(sheetcore::undo::snapshot_structure(&self.wb, idx, &op))
-        } else {
-            None
-        };
-        let sheet_name = self.wb.sheet(idx).name.clone();
-        // 1) 快照源单元格
-        let mut cells: Vec<(u32, u32, sheetcore::model::Cell, Option<u16>)> = Vec::new();
-        for r in r1..=r2 {
-            for c in c1..=c2 {
-                if let Some(cell) = self.wb.sheet(idx).get(r, c).map(|c| c.into_owned()) {
-                    let st = self
-                        .wb
-                        .sheet(idx)
-                        .styles
-                        .get(&sheetcore::model::CellRef::new(r, c))
-                        .copied();
-                    cells.push((r - r1, c - c1, cell, st));
-                }
-            }
-        }
-        // 2) 清源
-        {
-            let sh = self.wb.sheet_mut(idx);
-            for r in r1..=r2 {
-                for c in c1..=c2 {
-                    sh.remove(r, c);
-                    sh.styles.remove(&sheetcore::model::CellRef::new(r, c));
-                }
-            }
-        }
-        // 3) 在目标处插入空行/空列（走结构操作，合并/格式/验证/引用会跟着挪）
-        sheetcore::structural::apply_structural_wb(&mut self.wb, idx, &op);
-        // 计算插入行/列之后源块在公式中对应的当前坐标，以便将指向源块的引用重定位到目标块
-        let (post_sr1, post_sc1, post_sr2, post_sc2) = if vertical {
-            let shift = if nr1 <= r1 { r2 - r1 + 1 } else { 0 };
-            (r1 + shift, c1, r2 + shift, c2)
-        } else {
-            let shift = if nc1 <= c1 { c2 - c1 + 1 } else { 0 };
-            (r1, c1 + shift, r2, c2 + shift)
-        };
+        let height = r2 - r1 + 1;
+        let width = c2 - c1 + 1;
         let (dst_r1, dst_c1) = if vertical { (nr1, c1) } else { (r1, nc1) };
-        let dst_r2 = dst_r1 + (r2 - r1);
-        let dst_c2 = dst_c1 + (c2 - c1);
-        let reloc_dr = dst_r1 as i64 - post_sr1 as i64;
-        let reloc_dc = dst_c1 as i64 - post_sc1 as i64;
-        // 4) 写回目标（保持块外引用不平移；块内自引用重定位到新位置）
-        {
-            let sh = self.wb.sheet_mut(idx);
-            let orig_dr = dst_r1 as i64 - r1 as i64;
-            let orig_dc = dst_c1 as i64 - c1 as i64;
-            for (dr0, dc0, mut cell, st) in cells {
-                if let Some(f) = &cell.formula {
-                    let nf = sheetcore::refs::relocate_moved_rect(
-                        f,
-                        &sheet_name,
-                        &sheet_name,
-                        (r1, c1, r2, c2),
-                        &sheet_name,
-                        orig_dr,
-                        orig_dc,
-                    );
-                    cell.formula = Some(nf.into());
-                }
-                let (r, c) = (dst_r1 + dr0, dst_c1 + dc0);
-                sh.set(r, c, cell);
-                if let Some(id) = st {
-                    sh.set_style(r, c, id);
-                }
-            }
+        if dst_r1 >= sheetcore::sync::MAX_ROWS.saturating_sub(height - 1)
+            || dst_c1 >= sheetcore::sync::MAX_COLS.saturating_sub(width - 1) {
+            self.status = "移动目标超出工作表边界".into();
+            return;
         }
-        // 将其他公式/名称/图表指向原源块的引用同步重定位到插入后的目标块
-        let ext_rewrites = self.collect_move_formula_rewrites(
-            idx,
-            (post_sr1, post_sc1, post_sr2, post_sc2),
-            idx,
-            reloc_dr,
-            reloc_dc,
-            Some((idx, (dst_r1, dst_c1, dst_r2, dst_c2))),
-        );
-        for (s, rr, cc, nf) in ext_rewrites {
-            if let Some(mut cell) = self.wb.sheet(s).get(rr, cc).map(|c| c.into_owned()) {
-                cell.formula = Some(nf.into());
-                self.wb.sheet_mut(s).set(rr, cc, cell);
-            }
+        // Inserting inside the selected rows/columns would split the source rectangle.
+        if (vertical && (r1..=r2).contains(&dst_r1)) || (!vertical && (c1..=c2).contains(&dst_c1)) {
+            return;
         }
-        self.relocate_named_and_chart_refs_for_move(
-            idx,
-            (post_sr1, post_sc1, post_sr2, post_sc2),
-            idx,
-            reloc_dr,
-            reloc_dc,
-        );
-        if let Some(before) = snap {
-            let after = before.capture_after(&self.wb);
-            let label = if vertical { "插入行并移动" } else { "插入列并移动" };
-            self.undo
-                .push_structure(label.to_string(), before, after, (idx, self.sel.0, self.sel.1));
+        let post_r = r1 + if vertical && nr1 <= r1 { height } else { 0 };
+        let post_c = c1 + if !vertical && nc1 <= c1 { width } else { 0 };
+        if post_r >= sheetcore::sync::MAX_ROWS.saturating_sub(height - 1)
+            || post_c >= sheetcore::sync::MAX_COLS.saturating_sub(width - 1) {
+            self.status = "插入后源选区超出工作表边界".into();
+            return;
         }
+        let original = self.wb.clone();
+        let mut before = sheetcore::undo::snapshot_structure(&original, idx, &op);
+        sheetcore::structural::apply_structural_wb(&mut self.wb, idx, &op);
+        let old_selection = (self.sel, self.sel_end);
+        self.sel = (post_r, post_c);
+        self.sel_end = (post_r + height - 1, post_c + width - 1);
+        if !self.move_selection_with_history(i64::from(dst_r1) - i64::from(post_r),
+            i64::from(dst_c1) - i64::from(post_c), false) {
+            self.wb = original;
+            (self.sel, self.sel_end) = old_selection;
+            return;
+        }
+        // Source references before the insertion boundary can still change in the move.
+        before.include_foreign_move_changes(&original, &self.wb);
+        let after = before.capture_after(&self.wb);
+        let label = if vertical { "插入行并移动" } else { "插入列并移动" };
+        let (focus_row, focus_col) = old_selection.0;
+        self.undo.push_structure(label, before, after, (idx, focus_row, focus_col));
+        let (dst_r2, dst_c2) = (dst_r1 + height - 1, dst_c1 + width - 1);
         self.recalc_all_and_deps_adaptive();
         self.cf_stats_gen = u64::MAX;
         self.invalid_gen = u64::MAX;
@@ -17767,7 +17725,7 @@ fn clear_selection(&mut self) {
                 si,
                 &before_sheet,
                 (si, self.sel.0, self.sel.1),
-                sheetcore::tx::RecalcScope::None,
+                if self.wb.precision_as_displayed { sheetcore::tx::RecalcScope::Full } else { sheetcore::tx::RecalcScope::None },
                 false,
             );
             self.audit_note_style_rects("设置格式", si, &rects, self.undo.top_undo_id());
@@ -17971,6 +17929,7 @@ fn clear_selection(&mut self) {
             } else {
                 self.txn_end("设置格式", txn);
             }
+            if self.wb.precision_as_displayed { self.recalc_all_and_deps_adaptive(); }
             if sparse_keys.is_empty() {
                 self.audit_note_style_rects("设置整行/整列格式", self.sheet_idx, &rects, self.undo.top_undo_id());
             }
@@ -18021,7 +17980,7 @@ fn clear_selection(&mut self) {
                 si,
                 &before_sheet,
                 (si, self.sel.0, self.sel.1),
-                sheetcore::tx::RecalcScope::None,
+                if self.wb.precision_as_displayed { sheetcore::tx::RecalcScope::Full } else { sheetcore::tx::RecalcScope::None },
                 false,
             );
             self.audit_note_style_rects("设置格式", si, &rects, self.undo.top_undo_id());
@@ -18109,6 +18068,7 @@ fn clear_selection(&mut self) {
             all_deltas.extend(sheetcore::undo::finish(b, self.wb.sheet(osi)));
         }
         self.record_deltas("设置格式", all_deltas);
+        if self.wb.precision_as_displayed { self.recalc_all_and_deps_adaptive(); }
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         true
@@ -26827,7 +26787,13 @@ impl SheetApp {
 
     fn do_sort(&mut self, col: u32, asc: bool) {
         let (r, c) = self.sel;
-        let region = Self::current_region_fast(self.wb.sheet(self.sheet_idx), r, c);
+        let sheet = self.wb.sheet(self.sheet_idx);
+        let mut region = Self::current_region_fast(sheet, r, c);
+        if self.sel != self.sel_end
+            && let Some((r1,c1,r2,c2)) = sheetcore::data_tools::record_move_bounds(sheet, self.sel_rect())
+        {
+            region = (region.0.min(r1), region.1.min(c1), region.2.max(r2), region.3.max(c2));
+        }
         self.sort_region(region, col, asc);
     }
 
@@ -28518,7 +28484,8 @@ impl SheetApp {
         else {
             return;
         };
-        match std::fs::write(&out, &bytes) {
+        let Some(target) = self.selected_export_target(&out) else { return };
+        match target.write_export(|stage| Ok(std::fs::write(stage, &bytes)?)) {
             Ok(()) => {
                 self.status = format!("已导出 {} 字节到 {}", bytes.len(), out.display());
             }
@@ -31462,6 +31429,7 @@ fn elide(s: &str, max_chars: usize) -> String {
 
     /// 把当前文档从 self 上"取下来"
     fn park_current(&mut self) -> Box<ParkedDoc> {
+        self.finish_pivot_refreshes_before_park();
         self.cancel_layout_drags();
         self.clear_cancelled_offline_drafts();
         self.drop_merge_confirmation();
@@ -31770,7 +31738,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                 self.doc_uid,
                 self.wb.dirty,
                 self.tasks.saving.is_some(),
-                self.tasks.reorder.is_some(),
+                self.tasks.reorder.is_some() || self.pivot_ui.bg_rx.is_some(),
             ),
             TabSlot::Parked(doc) => (
                 doc.doc_uid,
@@ -31853,6 +31821,7 @@ fn elide(s: &str, max_chars: usize) -> String {
             self.split_grids.retain(|(doc, _), _| *doc != uid);
             self.image_links.forget(uid);
             self.synced_tables.retain(|&(doc, _), _| doc != uid);
+            self.synced_record_metadata.retain(|&(doc, _), _| doc != uid);
         }
         if idx == self.active_tab {
             self.clear_cancelled_offline_drafts();

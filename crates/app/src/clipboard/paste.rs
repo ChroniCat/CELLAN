@@ -593,6 +593,7 @@ impl SheetApp {
                 Err(message) => { self.status = message.into(); return; }
             }
         };
+        let cut_links = cut_move.as_ref().map_or_else(Vec::new, |m| m.link_changes(&self.wb, si, values_only));
         let cut_rich = cut_move.as_ref().map_or_else(Vec::new,|m|m.rich_changes(&self.wb,si,values_only));
         let room_original = self.room_paste_original(cut_src.is_some() || carry_cf);
         let merge_changes = if let Some(edit) = &merge_edit {
@@ -642,7 +643,7 @@ impl SheetApp {
         if carry_cf {
             self.paste_rules_with_history(c,(clip_base_h,clip_base_w),(h,w),|i| dst_rows.as_ref().map_or(r+i,|v| v[i as usize]), &mut move_refs);
         }
-        let paste_note_edit = if !values_only && !tsv_paste {
+        let mut paste_note_edit = if !values_only && !tsv_paste {
             self.apply_pasted_notes(
                 si,
                 (r, c),
@@ -693,6 +694,8 @@ impl SheetApp {
                 popup_open: false,
             })
         } else { None };
+        sheetcore::undo::NoteUndoEdit::install_links(&mut self.wb, &cut_links);
+        paste_note_edit.links = cut_links;
         if let Some(original) = room_original {
             self.submit_room_paste_to_cells(original, cut_src.is_some(), false, badge, target_keys);
             return;

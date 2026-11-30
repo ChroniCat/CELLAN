@@ -150,6 +150,14 @@ pub(crate) struct BgModelPivotDone {
     pub pivots_before: Vec<PivotTableModel>,
 }
 
+struct QueuedPivotRefresh {
+    document: u64,
+    id: u64,
+    label: String,
+    record_undo: bool,
+    before: Option<PivotTableModel>,
+}
+
 #[derive(Default)]
 pub(crate) struct PivotUiState {
     desktop: desktop::DesktopState,
@@ -173,6 +181,8 @@ pub(crate) struct PivotUiState {
     pub timeline_picker: bool,
     pub profiles_cache: Option<(u64, u64, (u32, u32, u32, u32), Vec<FieldProfile>)>,
     pub bg_rx: Option<std::sync::mpsc::Receiver<BgModelPivotDone>>,
+    queued_refreshes: std::collections::VecDeque<QueuedPivotRefresh>,
+    pub(super) save_after_refresh: Option<(u64, bool, Option<crate::document_sign_ui::SignatureChoice>)>,
     pub last_auto_check_rev: std::collections::HashMap<u64, u64>,
     /// 修改透视表规格前捕获的 `wb.pivots` 快照，保证 `Ctrl+Z` 精确还原所有选项/字段改动
     pub pending_undo_pivots_before: Option<Vec<PivotTableModel>>,
@@ -568,6 +578,14 @@ impl SheetApp {
         label: &str,
         record_undo: bool,
     ) {
+        if self.pivot_ui.bg_rx.is_some() {
+            let before = self.pivot_ui.pending_undo_pivots_before.take()
+                .and_then(|models| models.into_iter().find(|p| p.id == pivot_id));
+            self.pivot_ui.queued_refreshes.push_back(QueuedPivotRefresh {
+                document: self.doc_uid, id: pivot_id, label: label.to_owned(), record_undo, before,
+            });
+            return;
+        }
         let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pivot_id) else {
             return;
         };
@@ -592,7 +610,7 @@ impl SheetApp {
         let src_rect = model_snap.spec.source;
         let row_span = src_rect.2.saturating_sub(src_rect.0);
 
-        if !cfg!(test) && row_span > 8_000 {
+        if row_span > 8_000 {
             let doc_uid = self.doc_uid;
             let coord_epoch = self.wb.coord_epoch();
             let source_id = self.wb.sheets[src_idx].identity;
@@ -639,10 +657,45 @@ impl SheetApp {
     }
 
     pub(crate) fn poll_pivot_model_bg(&mut self) {
+        self.advance_pivot_refreshes(false);
+    }
+
+    // A document being parked must carry a completed report (and its save request)
+    // with it. Normal GUI frames only poll the running worker.
+    pub(crate) fn finish_pivot_refreshes_before_park(&mut self) {
+        while self.pivot_ui.bg_rx.is_some() { self.advance_pivot_refreshes(true); }
+    }
+
+    fn advance_pivot_refreshes(&mut self, wait: bool) {
+        self.poll_running_pivot(wait);
+        while self.pivot_ui.bg_rx.is_none() {
+            let Some(request) = self.pivot_ui.queued_refreshes.pop_front() else {
+                if let Some((document, dialog, cert)) = self.pivot_ui.save_after_refresh.take()
+                    && document == self.doc_uid {
+                    self.save_with_certificate(dialog, cert);
+                }
+                break;
+            };
+            if request.document != self.doc_uid { continue; }
+            if let Some(before) = request.before {
+                let mut models = self.wb.pivots.clone();
+                if let Some(model) = models.iter_mut().find(|p| p.id == request.id) {
+                    *model = before;
+                    self.pivot_ui.pending_undo_pivots_before = Some(models);
+                }
+            }
+            self.recompute_pivot_by_id(request.id, &request.label, request.record_undo);
+        }
+    }
+
+    fn poll_running_pivot(&mut self, wait: bool) {
         let Some(rx) = &self.pivot_ui.bg_rx else {
             return;
         };
-        match rx.try_recv() {
+        let result = if wait {
+            rx.recv().map_err(|_| std::sync::mpsc::TryRecvError::Disconnected)
+        } else { rx.try_recv() };
+        match result {
             Ok(done) => {
                 self.pivot_ui.bg_rx = None;
                 if done.doc_uid != self.doc_uid {
@@ -932,7 +985,9 @@ impl SheetApp {
             for id in ids {
                 self.recompute_pivot_by_id(id, "刷新全部透视表", true);
             }
-            self.status = format!("已刷新全部 {} 个数据透视表", self.wb.pivots.len());
+            if self.pivot_ui.bg_rx.is_some() {
+                self.status = format!("正在刷新全部 {} 个数据透视表…", self.wb.pivots.len());
+            }
             return;
         }
         if let Some(idx) = self.active_pivot_index() {

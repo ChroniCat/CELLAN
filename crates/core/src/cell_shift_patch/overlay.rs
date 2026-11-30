@@ -1122,6 +1122,8 @@ pub struct CellShiftOverlay {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     calc_manual: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    precision_as_displayed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     calc_iterate: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     calc_max_iterations: Option<u32>,
@@ -1625,6 +1627,7 @@ impl CellShiftOverlay {
             date_system_1904: (wb.date_system == crate::model::DateSystem::D1904).then_some(true),
             // 始终显式携带布尔/数值（Some(false)/Some(true)），以便与省略这些字段的旧版 1.90 宿主（None）严格区分
             calc_manual: Some(wb.calc_manual),
+            precision_as_displayed: Some(wb.precision_as_displayed),
             calc_iterate: Some(wb.calc_iterate),
             calc_max_iterations: (1..=10_000)
                 .contains(&wb.calc_max_iterations)
@@ -2045,6 +2048,11 @@ impl CellShiftOverlay {
             wb.calc_manual = manual;
         } else if adopt_sheets {
             wb.calc_manual = false;
+        }
+        if let Some(displayed) = self.precision_as_displayed {
+            wb.precision_as_displayed = displayed;
+        } else if adopt_sheets {
+            wb.precision_as_displayed = false;
         }
         if let Some(iterate) = self.calc_iterate {
             wb.calc_iterate = iterate;
