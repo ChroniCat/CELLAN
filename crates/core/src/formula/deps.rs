@@ -1458,6 +1458,41 @@ impl Walker<'_> {
         self.names.pop();
     }
 
+    fn walk_eta_reducer(&mut self, node: &Node, si: usize, dr: i64, dc: i64, group_mode: bool) {
+        if group_mode
+            && let Node::Func(f, sub_args) = node
+            && matches!(f.as_str(), "HSTACK" | "VSTACK")
+        {
+            for sub in sub_args {
+                self.walk_eta_reducer(sub, si, dr, dc, true);
+            }
+            return;
+        }
+        if let Node::Name(raw) = node {
+            let upper = raw.to_ascii_uppercase();
+            let explicit_eta = upper.starts_with("_XLETA.");
+            let stripped = upper.strip_prefix("_XLETA.").unwrap_or(&upper);
+            let builtin = stripped.strip_prefix("_XLFN.").unwrap_or(stripped);
+            let is_builtin = if group_mode {
+                crate::is_group_reducer(builtin) || builtin == "MODE.SNGL"
+            } else {
+                FuncId::from_upper(builtin).is_known_builtin()
+                    || super::functions::listed_builtin(builtin)
+                    || crate::is_group_reducer(builtin)
+            };
+            if is_builtin {
+                if !explicit_eta
+                    && !self.bound.iter().rev().any(|v| v.eq_ignore_ascii_case(raw))
+                    && let Some(index) = self.resolve_name(raw, si, false)
+                {
+                    self.definition(si, index);
+                }
+                return;
+            }
+        }
+        self.walk(node, si, dr, dc);
+    }
+
     fn walk(&mut self, node: &Node, si: usize, dr: i64, dc: i64) {
         let wb = self.wb;
         // Only position/layout/visibility-observing functions or dynamic indirections
@@ -1749,11 +1784,30 @@ impl Walker<'_> {
                     // Named and computed anchors need the expanded target recorded at evaluation.
                     self.result.volatile_ref = true;
                 }
+                let group_reducer_arg = match name.as_str() {
+                    "GROUPBY" => Some(2usize),
+                    "PIVOTBY" => Some(3usize),
+                    _ => None,
+                };
+                let lambda_helper_eta = args.len() >= 2
+                    && matches!(
+                        id,
+                        FuncId::ByRow
+                            | FuncId::ByCol
+                            | FuncId::Map
+                            | FuncId::Reduce
+                            | FuncId::Scan
+                            | FuncId::MakeArray
+                    );
                 for (i, a) in args.iter().enumerate() {
                     if i == 2
                         && let Some(rect) = sumif_rect
                     {
                         self.result.rects.push(rect);
+                    } else if group_reducer_arg == Some(i) {
+                        self.walk_eta_reducer(a, si, dr, dc, true);
+                    } else if lambda_helper_eta && i + 1 == args.len() {
+                        self.walk_eta_reducer(a, si, dr, dc, false);
                     } else {
                         self.walk(a, si, dr, dc);
                     }
@@ -3845,5 +3899,27 @@ mod structural_lambda_tests {
             Value::Number(99.0),
             "隔离试算不得污染正式 Deps 的 INDIRECT 追踪表"
         );
+    }
+
+    #[test]
+    fn eta_reduced_builtin_reducers_do_not_set_volatile_ref() {
+        let mut wb = Workbook::new_blank();
+        for (r, f) in [
+            (0, "=GROUPBY(A1:A10,C1:C10,SUM,3,1)"),
+            (1, "=GROUPBY(A1:A10,C1:C10,HSTACK(SUM,AVERAGE,COUNT,MODE.SNGL),3,0)"),
+            (2, "=GROUPBY(A1:A10,C1:C10,VSTACK(SUM,PERCENTOF),3,0)"),
+            (3, "=PIVOTBY(A1:A10,B1:B10,C1:C10,_xleta._xlfn.PERCENTOF,3,1,,1)"),
+            (4, "=BYROW(A1:C10,SUM)"),
+            (5, "=BYCOL(A1:C10,AVERAGE)"),
+        ] {
+            formula::set_formula(wb.sheet_mut(0), r, 5, f, FValue::Empty);
+            let raw = f.strip_prefix('=').unwrap();
+            assert!(
+                parallel_inputs(&wb, (0, r, 5), raw).is_some(),
+                "formula {f} should support parallel_inputs without volatile_ref"
+            );
+        }
+        let deps = Deps::build(&wb);
+        assert_eq!(deps.dynamic_cells().count(), 0);
     }
 }

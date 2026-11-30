@@ -804,62 +804,70 @@ pub(super) fn try_eval_tight_forward_chain(
     }
 
     let n = keys.len();
-    let mut out: Vec<(usize, u32, u32, FValue)> = Vec::with_capacity(n);
-    for slot in 0..n {
-        if slot & 4095 == 0 {
-            if cancelled(cancel) {
+    let out = super::functions::with_date_system(wb.date_system, || {
+        let mut out: Vec<(usize, u32, u32, FValue)> = Vec::with_capacity(n);
+        for slot in 0..n {
+            if slot & 4095 == 0 {
+                if cancelled(cancel) {
+                    return None;
+                }
+                if let Some(d) = done {
+                    d.store(slot, Ordering::Relaxed);
+                }
+            }
+            let (si, r, c) = keys[slot];
+            let f_arc = wb.sheets[si].formula_arc_of(r, c)?;
+            if has_tables && f_arc.as_bytes().contains(&b'[') {
                 return None;
             }
-            if let Some(d) = done {
-                d.store(slot, Ordering::Relaxed);
-            }
-        }
-        let (si, r, c) = keys[slot];
-        let f_arc = wb.sheets[si].formula_arc_of(r, c)?;
-        if has_tables && f_arc.as_bytes().contains(&b'[') {
-            return None;
-        }
-        let val = compiled::with_eval_arc(f_arc, r, c, |node, dr, dc, kind| match kind {
-            compiled::ScalarKind::SameSheet => {
-                compiled::eval_projected_scalar(node, dr, dc, &mut |_, rr, cc| {
-                    if slot > 0 {
-                        let prev = &out[slot - 1];
-                        if (prev.0, prev.1, prev.2) == (si, rr, cc) {
-                            return Some(prev.3.clone());
-                        }
-                    }
-                    match wb.sheets[si].get_view(rr, cc) {
-                        None => Some(FValue::Empty),
-                        Some(crate::store::CellView::Number(num)) => Some(FValue::Number(num)),
-                        Some(crate::store::CellView::Value(v)) => Some(super::to_fvalue(v)),
-                        Some(crate::store::CellView::Cell(cell)) => {
-                            if cell.formula.is_none() {
-                                return Some(super::to_fvalue(&cell.value));
+            let val = compiled::with_eval_arc(f_arc, r, c, |node, dr, dc, kind| match kind {
+                compiled::ScalarKind::SameSheet => {
+                    compiled::eval_projected_scalar(node, dr, dc, &mut |_, rr, cc| {
+                        if slot > 0 {
+                            let prev = &out[slot - 1];
+                            if (prev.0, prev.1, prev.2) == (si, rr, cc) {
+                                return Some(prev.3.clone());
                             }
-                            let target = (si, rr, cc);
-                            if target < (si, r, c) {
-                                if let Ok(dep_slot) = keys[..slot].binary_search(&target) {
-                                    return Some(out[dep_slot].3.clone());
+                        }
+                        match wb.sheets[si].get_view(rr, cc) {
+                            None => Some(FValue::Empty),
+                            Some(crate::store::CellView::Number(num)) => Some(FValue::Number(num)),
+                            Some(crate::store::CellView::Value(v)) => Some(super::to_fvalue(v)),
+                            Some(crate::store::CellView::Cell(cell)) => {
+                                if cell.formula.is_none() {
+                                    return Some(super::to_fvalue(&cell.value));
                                 }
-                            } else if keys[slot..].binary_search(&target).is_ok() {
-                                return None;
-                            }
-                            if is_dirty_subset && !super::callable_cache_candidate(&cell.value) {
-                                Some(super::to_fvalue(&cell.value))
-                            } else {
-                                None
+                                let target = (si, rr, cc);
+                                if target < (si, r, c) {
+                                    if let Ok(dep_slot) = keys[..slot].binary_search(&target) {
+                                        return Some(out[dep_slot].3.clone());
+                                    }
+                                } else if keys[slot..].binary_search(&target).is_ok() {
+                                    return None;
+                                }
+                                if is_dirty_subset && !super::callable_cache_candidate(&cell.value) {
+                                    Some(super::to_fvalue(&cell.value))
+                                } else {
+                                    None
+                                }
                             }
                         }
-                    }
-                })
-            }
-            _ => None,
-        })
-        .ok()
-        .flatten()
-        .filter(|v| !matches!(v, FValue::Array(_) | FValue::Lambda(_)))?;
-        out.push((si, r, c, val));
-    }
+                    })
+                }
+                _ => None,
+            })
+            .ok()
+            .flatten()
+            .filter(|v| !matches!(v, FValue::Array(_) | FValue::Lambda(_)))?;
+            let val = match val {
+                // Formula-cell boundary: materialize Empty as 0.0 (DA-9 / P1-2)
+                FValue::Empty => FValue::Number(0.0),
+                other => other,
+            };
+            out.push((si, r, c, val));
+        }
+        Some(out)
+    })?;
     if let Some(d) = done {
         d.store(n, Ordering::Relaxed);
     }
@@ -936,7 +944,10 @@ fn evaluate_with_workers<'a>(
         let mut unresolved = batch.pending.iter().copied().peekable();
         for (i, (_, _, _, value)) in batch.values.iter().enumerate() {
             if unresolved.next_if_eq(&i).is_none() {
-                init_values[i] = Some(value.clone());
+                init_values[i] = Some(match value {
+                    FValue::Empty => FValue::Number(0.0),
+                    other => other.clone(),
+                });
             }
         }
     }
@@ -973,6 +984,7 @@ fn evaluate_with_workers<'a>(
     let has_tables = wb.sheets.iter().any(|s| !s.tables.is_empty());
 
     pool::run_parallel(effective_workers, |_| {
+        super::functions::with_date_system(ctx.date_system, || {
         let mut calc = Calc::new_worker(wb, ctx, scope, Some(shared_ref));
         calc.fast_scope = fast_scope_ref;
         calc.cancel = cancel;
@@ -1129,6 +1141,12 @@ fn evaluate_with_workers<'a>(
                 v
             };
 
+            let v = match v {
+                // Formula-cell boundary: materialize Empty as 0.0 (DA-9 / P1-2)
+                FValue::Empty => FValue::Number(0.0),
+                other => other,
+            };
+
             // Publish value with Release ordering before decrementing consumers' atomic indegree
             unsafe {
                 *slots[slot].0.get() = Some(v);
@@ -1190,6 +1208,7 @@ fn evaluate_with_workers<'a>(
                 }
             }
         }
+        });
     });
 
     let completed = completed_total.load(Ordering::Relaxed);

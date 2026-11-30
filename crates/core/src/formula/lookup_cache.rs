@@ -16,14 +16,7 @@ pub(crate) enum LookupKey {
 
 #[inline]
 pub(crate) fn canonical_number_bits(n: f64) -> u64 {
-    if n == 0.0 {
-        return 0;
-    }
-    if !n.is_finite() || (n.fract() == 0.0 && n.abs() < 1e15) {
-        return n.to_bits();
-    }
-    let r = super::functions::round_sig15(n);
-    if r == 0.0 { 0 } else { r.to_bits() }
+    if n == 0.0 { 0 } else { n.to_bits() }
 }
 
 impl LookupKey {
@@ -406,6 +399,7 @@ fn same_occupied_keys(a: &[crate::cf::PageSlice], b: &[crate::cf::PageSlice]) ->
 fn invalid_formula_cache(cell: &Cell) -> bool {
     cell.formula.is_some()
         && (cell.value.is_empty()
+            || matches!(&cell.value, Value::Error(ErrKind::Calc))
             || matches!(&cell.value, Value::Text(s) if s.as_ref() == "#CALC!"))
 }
 
