@@ -206,7 +206,12 @@ fn formula_code_mask(chars: &[char]) -> Vec<bool> {
                     quote = None;
                 }
             }
-            None if c == '"' || c == '\'' => quote = Some(c),
+            None if bracket > 0 && c == '\'' => {
+                // Inside structured references `[...]`, `'` escapes the following character.
+                i += 2;
+                continue;
+            }
+            None if bracket == 0 && (c == '"' || c == '\'') => quote = Some(c),
             None if c == '[' => bracket += 1,
             None if c == ']' => bracket = bracket.saturating_sub(1),
             None => mask[i] = bracket == 0,
@@ -330,14 +335,413 @@ fn mark_group_reducers(
     }
 }
 
+fn looks_like_a1_cell_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() && b[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    if i == 0 || i == b.len() || !col_letters_in_range(&s[..i]) {
+        return false;
+    }
+    let digits = &b[i..];
+    if digits.len() > 7 || digits[0] == b'0' || !digits.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    std::str::from_utf8(digits)
+        .ok()
+        .and_then(|d| d.parse::<u32>().ok())
+        .is_some_and(|r| r >= 1 && r <= crate::sync::MAX_ROWS)
+}
+
+/// 收集工作簿里所有表格的 `name`/`display`（大小写去重，排除形如单元格地址的非法名），
+/// 供 OOXML 保存时把裸表名 `Table1` 规范写成 `Table1[]`（Excel 16 打开裸表名会报 `#NAME?`）。
+pub(crate) fn collect_table_names(wb: &crate::model::Workbook) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in &wb.sheets {
+        for t in &s.tables {
+            for raw in [t.name.as_str(), t.display.as_str()] {
+                if !raw.is_empty()
+                    && !looks_like_a1_cell_name(raw)
+                    && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(raw))
+                {
+                    out.push(raw.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn spill_ref_start(text: &str, hash: usize, last_squote: Option<(usize, usize)>) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut p = hash;
+    while p > 0 && bytes[p - 1].is_ascii_digit() {
+        p -= 1;
+    }
+    let row_bytes = &bytes[p..hash];
+    if row_bytes.is_empty() || row_bytes.len() > 7 || row_bytes[0] == b'0' {
+        return None;
+    }
+    let row_num: u32 = std::str::from_utf8(row_bytes).ok()?.parse().ok()?;
+    if row_num == 0 || row_num > crate::sync::MAX_ROWS {
+        return None;
+    }
+    if p > 0 && bytes[p - 1] == b'$' {
+        p -= 1;
+    }
+    let col_end = p;
+    while p > 0 && bytes[p - 1].is_ascii_alphabetic() {
+        p -= 1;
+    }
+    if !col_letters_in_range(&text[p..col_end]) {
+        return None;
+    }
+    if p > 0 && bytes[p - 1] == b'$' {
+        p -= 1;
+    }
+    let ref_start = p;
+    if ref_start > 0 && bytes[ref_start - 1] == b'!' {
+        let bang = ref_start - 1;
+        if bang > 0 && bytes[bang - 1] == b'\'' {
+            let (sq_s, sq_e) = last_squote?;
+            return (sq_e == bang).then_some(sq_s);
+        }
+        let mut q = bang;
+        while q > 0 {
+            let prev = text[..q].chars().next_back()?;
+            if prev.is_alphanumeric() || matches!(prev, '_' | '.') {
+                q -= prev.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if q == bang {
+            return None;
+        }
+        if q > 0 && bytes[q - 1] == b']' {
+            let mut bstart = q - 1;
+            while bstart > 0 && bytes[bstart] != b'[' {
+                bstart -= 1;
+            }
+            if bytes.get(bstart) == Some(&b'[') {
+                q = bstart;
+            }
+        }
+        if q > 0 {
+            let before = text[..q].chars().next_back()?;
+            if before.is_alphanumeric() || matches!(before, '_' | '.' | '$' | '\'') {
+                return None;
+            }
+        }
+        return Some(q);
+    }
+    if ref_start > 0 {
+        let before = text[..ref_start].chars().next_back()?;
+        if before.is_alphanumeric() || matches!(before, '_' | '.' | '$' | '\'') {
+            return None;
+        }
+    }
+    Some(ref_start)
+}
+
+/// 将溢出引用 `<ref>#`（如 `E1#`、`'My Sheet'!$A$1#`、`[1]Sheet1!A1#`）改写为 OOXML 文件形式
+/// `_xlfn.ANCHORARRAY(<ref>)`，避免 Microsoft Excel 拒绝打开含裸 `#` 的 `.xlsx`。
+fn rewrite_spill_to_anchorarray(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('#') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut in_dquote = false;
+    let mut in_squote = false;
+    let mut sq_start = 0usize;
+    let mut last_squote: Option<(usize, usize)> = None;
+    let mut bracket_depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_dquote {
+            if b == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                    continue;
+                }
+                in_dquote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_squote {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_squote = false;
+                last_squote = Some((sq_start, i + 1));
+            }
+            i += 1;
+            continue;
+        }
+        if bracket_depth > 0 {
+            if b == b'\'' {
+                i += 1;
+                if i < bytes.len() {
+                    i += text[i..].chars().next().map_or(1, char::len_utf8);
+                }
+                continue;
+            }
+            match b {
+                b'[' => bracket_depth += 1,
+                b']' => bracket_depth -= 1,
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_dquote = true,
+            b'\'' => {
+                in_squote = true;
+                sq_start = i;
+            }
+            b'[' => bracket_depth += 1,
+            b'#' => {
+                let next_ok = !bytes
+                    .get(i + 1)
+                    .is_some_and(|&nb| nb.is_ascii_alphanumeric() || nb == b'_' || nb >= 0x80);
+                if next_ok
+                    && let Some(full_start) = spill_ref_start(text, i, last_squote)
+                    && full_start >= copied
+                {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(text.len() + 24));
+                    buf.push_str(&text[copied..full_start]);
+                    buf.push_str("_xlfn.ANCHORARRAY(");
+                    buf.push_str(&text[full_start..i]);
+                    buf.push(')');
+                    copied = i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[copied..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(text),
+    }
+}
+
+fn has_anchorarray_call(text: &str) -> bool {
+    let b = text.as_bytes();
+    if b.len() < 14 {
+        return false;
+    }
+    let mut i = 11usize;
+    while i < b.len() {
+        if b[i] == b'(' {
+            let mut end = i;
+            while end > 0 && b[end - 1].is_ascii_whitespace() {
+                end -= 1;
+            }
+            if end >= 11 && b[end - 11..end].eq_ignore_ascii_case(b"anchorarray") {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 将 OOXML 加载剥离 `_xlfn.` 后的 `ANCHORARRAY(<ref>)` 还原为公式模型形式 `<ref>#`。
+fn rewrite_anchorarray_to_spill(text: &str) -> std::borrow::Cow<'_, str> {
+    if !has_anchorarray_call(text) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut in_dquote = false;
+    let mut in_squote = false;
+    let mut bracket_depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_dquote {
+            if b == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                    continue;
+                }
+                in_dquote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_squote {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_squote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bracket_depth > 0 {
+            if b == b'\'' {
+                i += 1;
+                if i < bytes.len() {
+                    i += text[i..].chars().next().map_or(1, char::len_utf8);
+                }
+                continue;
+            }
+            match b {
+                b'[' => bracket_depth += 1,
+                b']' => bracket_depth -= 1,
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_dquote = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_squote = true;
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            bracket_depth += 1;
+            i += 1;
+            continue;
+        }
+        let boundary = i == 0
+            || !(bytes[i - 1].is_ascii_alphanumeric()
+                || matches!(bytes[i - 1], b'_' | b'.' | b'$')
+                || bytes[i - 1] >= 0x80);
+        if boundary
+            && (b == b'A' || b == b'a')
+            && bytes[i..].len() >= 13
+            && bytes[i..i + 11].eq_ignore_ascii_case(b"anchorarray")
+        {
+            let mut open = i + 11;
+            while open < bytes.len() && bytes[open].is_ascii_whitespace() {
+                open += 1;
+            }
+            if bytes.get(open) == Some(&b'(') {
+                // Find matching closing ')' tracking quotes/brackets/nested parens
+                let mut j = open + 1;
+                let mut depth = 1usize;
+                let mut dq = false;
+                let mut sq = false;
+                let mut br = 0usize;
+                let mut has_top_comma = false;
+                while j < bytes.len() && depth > 0 {
+                    let c = bytes[j];
+                    if dq {
+                        if c == b'"' {
+                            if bytes.get(j + 1) == Some(&b'"') {
+                                j += 2;
+                                continue;
+                            }
+                            dq = false;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    if sq {
+                        if c == b'\'' {
+                            if bytes.get(j + 1) == Some(&b'\'') {
+                                j += 2;
+                                continue;
+                            }
+                            sq = false;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    if br > 0 {
+                        if c == b'\'' {
+                            j += 1;
+                            if j < bytes.len() {
+                                j += text[j..].chars().next().map_or(1, char::len_utf8);
+                            }
+                            continue;
+                        }
+                        match c {
+                            b'[' => br += 1,
+                            b']' => br -= 1,
+                            _ => {}
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    match c {
+                        b'"' => dq = true,
+                        b'\'' => sq = true,
+                        b'[' => br += 1,
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        b',' if depth == 1 => has_top_comma = true,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if depth == 0 && !has_top_comma {
+                    let inner = text[open + 1..j].trim();
+                    if !inner.is_empty() {
+                        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                        buf.push_str(&text[copied..i]);
+                        buf.push_str(inner);
+                        buf.push('#');
+                        copied = j + 1;
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[copied..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(text),
+    }
+}
+
 /// 保存前把公式写回 OOXML 的函数名形式（`normalize_formula` 剥前缀的逆操作）：
-/// 新函数加 `_xlfn.`（FILTER/SORT 是 `_xlfn._xlws.`），LET/LAMBDA 的参数名加 `_xlpm.`。
+/// 新函数加 `_xlfn.`（FILTER/SORT 是 `_xlfn._xlws.`），LET/LAMBDA 的参数名加 `_xlpm.`，
+/// 溢出引用 `<ref>#` 写为 `_xlfn.ANCHORARRAY(<ref>)`。
 /// 只改引号与结构化引用方括号之外的标识符；已带前缀的不再重复加。传入的公式不带开头的 `=`。
 pub fn add_fn_prefixes(text: &str) -> String {
+    add_fn_prefixes_with_tables(text, &[])
+}
+
+/// 与 `add_fn_prefixes` 相同，额外把工作簿内裸表名（如 `SUM(Table1)`）规范为 OOXML 要求的
+/// `Table1[]`（Excel 16 对不带 `[]` 的裸表名会直接报 `#NAME?`）。
+pub(crate) fn add_fn_prefixes_with_tables(text: &str, table_names: &[String]) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mask = formula_code_mask(&chars);
     let at_boundary = |i: usize| {
-        i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || matches!(chars[i - 1], '_' | '.' | '$'))
+        i == 0 || !(formula_id_char(chars[i - 1]) || chars[i - 1] == '$')
     };
     // 标识符 [i, j) 及其后（跳过空白）是否紧跟左括号
     let ident_end = |i: usize| {
@@ -415,6 +819,7 @@ pub fn add_fn_prefixes(text: &str) -> String {
             let upper = name.to_ascii_uppercase();
             let k = next_non_space(j);
             let is_call = k < chars.len() && chars[k] == '(';
+            let has_brackets = k < chars.len() && chars[k] == '[';
             // `Sheet!A1` 的表名、`Sheet1!x` 的工作表作用域名称、`A:C` 整列引用里的列字母都不是参数名
             let before_sheet_bang = chars.get(j) == Some(&'!');
             let after_sheet_bang = i > 0 && chars[i - 1] == '!';
@@ -440,6 +845,7 @@ pub fn add_fn_prefixes(text: &str) -> String {
                 }
                 None => false,
             };
+            let mut qualify_bare_table = false;
             if upper.starts_with("_XL") {
                 // 已经是文件形式
             } else if is_param {
@@ -456,15 +862,30 @@ pub fn add_fn_prefixes(text: &str) -> String {
                 out.push_str("_xlfn._xlws.");
             } else if is_call && XLFN_FUNCTIONS.binary_search(&upper.as_str()).is_ok() {
                 out.push_str("_xlfn.");
+            } else if !table_names.is_empty()
+                && !is_call
+                && !has_brackets
+                && !before_sheet_bang
+                && !after_sheet_bang
+                && !in_col_range
+                && table_names.iter().any(|t| t.eq_ignore_ascii_case(&name))
+            {
+                qualify_bare_table = true;
             }
             out.push_str(&name);
+            if qualify_bare_table {
+                out.push_str("[]");
+            }
             i = j;
             continue;
         }
         out.push(chars[i]);
         i += 1;
     }
-    out
+    match rewrite_spill_to_anchorarray(&out) {
+        std::borrow::Cow::Borrowed(_) => out,
+        std::borrow::Cow::Owned(rewritten) => rewritten,
+    }
 }
 
 /// 把公式按引号切成 `(是否在引号内, 片段)`。
@@ -681,18 +1102,27 @@ pub fn normalize_formula(text: &str) -> String {
 pub(crate) fn normalize_formula_cow(text: &str) -> std::borrow::Cow<'_, str> {
     // 整行引用（1:3）和整列引用（A:C）都保留原文，避免加载时把相对 A:A 锁成绝对 $A$1:$A$1048576
     // 或破坏复制/插列语义；求值与依赖解析时再由 `expand_whole_rows_cow` / `expand_whole_cols_cow` 临时展开。
-    if !text.contains("_xl") && !text.contains("_XL") {
+    let has_xl = text.contains("_xl") || text.contains("_XL");
+    if !has_xl && !has_anchorarray_call(text) {
         return std::borrow::Cow::Borrowed(text);
     }
-    let mut out = String::with_capacity(text.len());
-    for (in_quote, seg) in split_quoted(text) {
-        if in_quote || (!seg.contains("_xl") && !seg.contains("_XL")) {
-            out.push_str(seg);
-        } else {
-            out.push_str(&strip_fn_prefixes(seg));
+    let stripped = if has_xl {
+        let mut out = String::with_capacity(text.len());
+        for (in_quote, seg) in split_quoted(text) {
+            if in_quote || (!seg.contains("_xl") && !seg.contains("_XL")) {
+                out.push_str(seg);
+            } else {
+                out.push_str(&strip_fn_prefixes(seg));
+            }
         }
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    match rewrite_anchorarray_to_spill(&stripped) {
+        std::borrow::Cow::Borrowed(_) => stripped,
+        std::borrow::Cow::Owned(rewritten) => std::borrow::Cow::Owned(rewritten),
     }
-    std::borrow::Cow::Owned(out)
 }
 
 /// 剥掉 `_xlfn.` / `_xlfn._xlws.` / `_xludf.` / `_xlpm.` / `_xleta.` / `_xleta._xlfn.` 前缀。

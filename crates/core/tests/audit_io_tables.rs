@@ -733,3 +733,216 @@ fn piu13_biff8_ref_class_whole_refs_and_non_ascii_names() {
         "formula referencing Chinese defined name should decode cleanly, got: {f_name:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Wave 3 live Excel 16 interop fixes:
+// - Wave3-XLSX-1: Spill `#` <-> `_xlfn.ANCHORARRAY(...)`
+// - Wave3-XLSX-2: Bare table refs `Table1` -> `Table1[]` in .xlsx XML
+// - Wave3-XLSX-3: Fresh save with tables + wb.names preserves <definedNames>
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wave3_xlsx1_spill_anchorarray_roundtrip() {
+    let cases = [
+        ("E1#/2", "_xlfn.ANCHORARRAY(E1)/2"),
+        ("SUM(E1#)", "SUM(_xlfn.ANCHORARRAY(E1))"),
+        ("SUM('My Sheet'!A1#)", "SUM(_xlfn.ANCHORARRAY('My Sheet'!A1))"),
+        ("SUM('Q1''26'!$B$10#)", "SUM(_xlfn.ANCHORARRAY('Q1''26'!$B$10))"),
+        ("SUM(Sheet2!A1#)", "SUM(_xlfn.ANCHORARRAY(Sheet2!A1))"),
+        ("SUM([1]Sheet1!A1#)", "SUM(_xlfn.ANCHORARRAY([1]Sheet1!A1))"),
+        ("SUM(A1#:B1#)", "SUM(_xlfn.ANCHORARRAY(A1):_xlfn.ANCHORARRAY(B1))"),
+        ("IFERROR(A1#/2,#DIV/0!)", "IFERROR(_xlfn.ANCHORARRAY(A1)/2,#DIV/0!)"),
+        ("@A1#", "@_xlfn.ANCHORARRAY(A1)"),
+        // String literals, structured refs, and error literals stay untouched
+        ("\"A1#\"&Table1[#Data]", "\"A1#\"&Table1[#Data]"),
+    ];
+    for (model, file) in cases {
+        assert_eq!(add_fn_prefixes(model), file, "save form for {model}");
+        assert_eq!(normalize_formula(file), model, "load form for {file}");
+        assert_eq!(add_fn_prefixes(file), file, "idempotent save for {file}");
+    }
+    // Unprefixed ANCHORARRAY(ref) also normalizes back to ref#
+    assert_eq!(normalize_formula("=ANCHORARRAY(E1)/2"), "=E1#/2");
+    assert_eq!(
+        normalize_formula("=SUM(ANCHORARRAY('My Sheet'!$A$1))"),
+        "=SUM('My Sheet'!$A$1#)"
+    );
+
+    // Full .xlsx fresh save + reload + delta save round-trip
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wave3_spill.xlsx");
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].name = "My Sheet".into();
+    wb.sheets[0].set(0, 4, Cell { value: Value::Empty, formula: Some("=SEQUENCE(3)".into()) }); // E1
+    wb.sheets[0].set(0, 5, Cell { value: Value::Empty, formula: Some("=E1#/2".into()) }); // F1
+    wb.sheets[0].set(0, 6, Cell { value: Value::Empty, formula: Some("=SUM(E1#)".into()) }); // G1
+    let mut s2 = Sheet::new("Summary");
+    s2.set(
+        0,
+        0,
+        Cell {
+            value: Value::Empty,
+            formula: Some("=SUM('My Sheet'!E1#)".into()),
+        },
+    );
+    wb.sheets.push(s2);
+    sheetcore::formula::recalc_all(&mut wb);
+    xlsx::save(&path, &wb).expect("fresh save with spill refs failed");
+
+    let sheet1_xml = read_zip_part(&path, "xl/worksheets/sheet1.xml").unwrap();
+    let sheet2_xml = read_zip_part(&path, "xl/worksheets/sheet2.xml").unwrap();
+    assert!(!sheet1_xml.contains("E1#"), "raw E1# must not appear in XML: {sheet1_xml}");
+    assert!(
+        sheet1_xml.contains("_xlfn.ANCHORARRAY(E1)/2"),
+        "F1 must use _xlfn.ANCHORARRAY(E1)/2: {sheet1_xml}"
+    );
+    let g1 = cell_tag(&sheet1_xml, "G1");
+    assert!(g1.contains("cm=\"1\""), "G1 scalar spill consumer must have cm=1: {g1}");
+    assert!(
+        g1.contains("SUM(_xlfn.ANCHORARRAY(E1))"),
+        "G1 must use _xlfn.ANCHORARRAY(E1): {g1}"
+    );
+    assert!(
+        sheet2_xml.contains("SUM(_xlfn.ANCHORARRAY('My Sheet'!E1))"),
+        "cross-sheet quoted spill ref must use _xlfn.ANCHORARRAY: {sheet2_xml}"
+    );
+
+    // Reload and verify clean `#` restoration + evaluation
+    let mut back = xlsx::load(&path).expect("reload spill xlsx failed");
+    assert_eq!(back.sheets[0].formula_of(0, 5), Some("=E1#/2"));
+    assert_eq!(back.sheets[0].formula_of(0, 6), Some("=SUM(E1#)"));
+    assert_eq!(back.sheets[1].formula_of(0, 0), Some("=SUM('My Sheet'!E1#)"));
+    sheetcore::formula::recalc_all(&mut back);
+    assert_eq!(back.sheets[0].value(0, 5), Value::Number(0.5));
+    assert_eq!(back.sheets[0].value(2, 5), Value::Number(1.5));
+    assert_eq!(back.sheets[0].value(0, 6), Value::Number(6.0));
+    assert_eq!(back.sheets[1].value(0, 0), Value::Number(6.0));
+
+    // Delta-save adding a brand-new spill ref cell H1
+    back.sheets[0].set(0, 7, Cell { value: Value::Empty, formula: Some("=COUNTA(E1#)".into()) });
+    sheetcore::formula::recalc_all(&mut back);
+    xlsx::save(&path, &back).expect("delta save with spill ref failed");
+    let sheet1_delta = read_zip_part(&path, "xl/worksheets/sheet1.xml").unwrap();
+    let h1 = cell_tag(&sheet1_delta, "H1");
+    assert!(h1.contains("cm=\"1\""), "delta H1 must have cm=1: {h1}");
+    assert!(
+        h1.contains("COUNTA(_xlfn.ANCHORARRAY(E1))"),
+        "delta H1 must serialize _xlfn.ANCHORARRAY(E1): {h1}"
+    );
+}
+
+#[test]
+fn wave3_xlsx2_and_xlsx3_bare_table_refs_and_fresh_defined_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wave3_tables_names.xlsx");
+
+    let mut wb = Workbook::new_blank();
+    {
+        let s = &mut wb.sheets[0];
+        s.tables.push(Table {
+            name: "Table1".into(),
+            display: "Table1".into(),
+            range: (0, 0, 3, 1),
+            columns: vec!["Item".into(), "Amt".into()],
+            header_row: true,
+            totals_row: false,
+            ..Default::default()
+        });
+        s.set(0, 0, Cell { value: Value::Text("Item".into()), formula: None });
+        s.set(0, 1, Cell { value: Value::Text("Amt".into()), formula: None });
+        s.set(1, 0, Cell { value: Value::Text("a".into()), formula: None });
+        s.set(1, 1, Cell { value: Value::Number(10.0), formula: None });
+        s.set(2, 0, Cell { value: Value::Text("b".into()), formula: None });
+        s.set(2, 1, Cell { value: Value::Number(20.0), formula: None });
+        s.set(3, 0, Cell { value: Value::Text("c".into()), formula: None });
+        s.set(3, 1, Cell { value: Value::Number(36.0), formula: None });
+
+        s.set(0, 3, Cell { value: Value::Empty, formula: Some("=SUM(Table1)".into()) }); // D1
+        s.set(1, 3, Cell { value: Value::Empty, formula: Some("=ROWS(Table1)".into()) }); // D2
+        s.set(2, 3, Cell { value: Value::Empty, formula: Some("=VLOOKUP(\"b\",Table1,2,FALSE)".into()) }); // D3
+        s.set(3, 3, Cell { value: Value::Empty, formula: Some("=SUM(Table1[Amt])".into()) }); // D4
+        s.set(4, 3, Cell { value: Value::Empty, formula: Some("=LET(Table1,5,Table1+1)".into()) }); // D5
+        s.set(5, 3, Cell { value: Value::Empty, formula: Some("=\"Table1\"".into()) }); // D6
+
+        s.cf.blocks.push(CfBlock {
+            ranges: vec![(0, 3, 0, 3)],
+            rules: vec![CfRule {
+                kind: CfKind::Expr {
+                    formula: "=SUM(Table1)>10".into(),
+                    dxf: 0,
+                },
+                stop: false,
+                priority: 1,
+            }],
+        });
+        s.dv.push(DataValidation {
+            ranges: vec![(0, 4, 0, 4)],
+            kind: DvKind::Custom,
+            f1: "=ROWS(Table1)>1".into(),
+            ..Default::default()
+        });
+    }
+    // Wave3-XLSX-3: Add workbook definedNames WITHOUT setting wb.names_dirty = true
+    // on a fresh workbook that also has tables (bypassing write_direct).
+    wb.names.push(("TaxRate".into(), None, "=0.13".into()));
+    wb.names.push(("TblSum".into(), None, "=SUM(Table1)".into()));
+    assert!(!wb.names_dirty);
+
+    sheetcore::formula::recalc_all(&mut wb);
+    assert_eq!(wb.sheets[0].value(0, 3), Value::Number(66.0));
+    assert_eq!(wb.sheets[0].value(1, 3), Value::Number(3.0));
+    assert_eq!(wb.sheets[0].value(2, 3), Value::Number(20.0));
+    assert_eq!(wb.sheets[0].value(3, 3), Value::Number(66.0));
+    assert_eq!(wb.sheets[0].value(4, 3), Value::Number(6.0));
+
+    xlsx::save(&path, &wb).expect("fresh save with tables + names failed");
+
+    let sheet_xml = read_zip_part(&path, "xl/worksheets/sheet1.xml").unwrap();
+    let wb_xml = read_zip_part(&path, "xl/workbook.xml").unwrap();
+
+    // Bare Table1 in cell formulas, CF, DV, and definedName must all be written as Table1[]
+    assert!(cell_tag(&sheet_xml, "D1").contains("<f>SUM(Table1[])</f>"), "{sheet_xml}");
+    assert!(cell_tag(&sheet_xml, "D2").contains("<f>ROWS(Table1[])</f>"), "{sheet_xml}");
+    assert!(
+        cell_tag(&sheet_xml, "D3").contains("<f>VLOOKUP(\"b\",Table1[],2,FALSE)</f>")
+            || cell_tag(&sheet_xml, "D3").contains("<f>VLOOKUP(&quot;b&quot;,Table1[],2,FALSE)</f>"),
+        "{sheet_xml}"
+    );
+    assert!(cell_tag(&sheet_xml, "D4").contains("<f>SUM(Table1[Amt])</f>"), "{sheet_xml}");
+    assert!(
+        cell_tag(&sheet_xml, "D5").contains("<f>_xlfn.LET(_xlpm.Table1,5,_xlpm.Table1+1)</f>"),
+        "{sheet_xml}"
+    );
+    assert!(
+        cell_tag(&sheet_xml, "D6").contains("<f>\"Table1\"</f>")
+            || cell_tag(&sheet_xml, "D6").contains("<f>&quot;Table1&quot;</f>"),
+        "{sheet_xml}"
+    );
+    assert!(sheet_xml.contains("<formula>SUM(Table1[])&gt;10</formula>"), "{sheet_xml}");
+    assert!(sheet_xml.contains("<formula1>ROWS(Table1[])&gt;1</formula1>"), "{sheet_xml}");
+
+    // Wave3-XLSX-3: definedNames must be emitted even when names_dirty was false
+    assert!(
+        wb_xml.contains("<definedName name=\"TaxRate\">0.13</definedName>"),
+        "TaxRate missing from workbook.xml: {wb_xml}"
+    );
+    assert!(
+        wb_xml.contains("<definedName name=\"TblSum\">SUM(Table1[])</definedName>"),
+        "TblSum missing or unqualified in workbook.xml: {wb_xml}"
+    );
+
+    // Reload, verify definedNames + values, add a new bare-table formula and delta-save
+    let mut back = xlsx::load(&path).expect("reload failed");
+    assert!(back.names.iter().any(|(n, _, _)| n == "TaxRate"));
+    assert!(back.names.iter().any(|(n, _, _)| n == "TblSum"));
+    back.sheets[0].set(6, 3, Cell { value: Value::Empty, formula: Some("=COUNTA(Table1)".into()) }); // D7
+    sheetcore::formula::recalc_all(&mut back);
+    assert_eq!(back.sheets[0].value(0, 3), Value::Number(66.0));
+    assert_eq!(back.sheets[0].value(6, 3), Value::Number(6.0));
+
+    xlsx::save(&path, &back).expect("delta save with bare table failed");
+    let sheet_xml2 = read_zip_part(&path, "xl/worksheets/sheet1.xml").unwrap();
+    assert!(cell_tag(&sheet_xml2, "D7").contains("<f>COUNTA(Table1[])</f>"), "{sheet_xml2}");
+    // Re-saved D1 must stay Table1[] (never Table1[][])
+    assert!(!sheet_xml2.contains("Table1[][]"), "must not double-bracket: {sheet_xml2}");
+}

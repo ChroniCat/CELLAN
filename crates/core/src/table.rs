@@ -360,6 +360,19 @@ impl Table {
 
 /// 生成 tableN.xml
 pub fn table_xml(t: &Table, id: u32) -> String {
+    let mut self_names = Vec::new();
+    for raw in [t.name.as_str(), t.display.as_str()] {
+        if !raw.is_empty()
+            && !looks_like_cell_ref(raw)
+            && !self_names.iter().any(|x: &String| x.eq_ignore_ascii_case(raw))
+        {
+            self_names.push(raw.to_string());
+        }
+    }
+    table_xml_with_tables(t, id, &self_names)
+}
+
+pub(crate) fn table_xml_with_tables(t: &Table, id: u32, table_names: &[String]) -> String {
     let mut cols = String::new();
     let ids = t.stable_column_ids();
     for (i, name) in t.columns.iter().enumerate() {
@@ -389,7 +402,7 @@ pub fn table_xml(t: &Table, id: u32) -> String {
         if let Some(formula) = t.calculated_columns.get(name) {
             cols.truncate(cols.len() - 2); // Replace the empty-element terminator with the column body.
             cols.push_str("><calculatedColumnFormula>");
-            let prefixed = crate::add_fn_prefixes(formula.trim_start_matches('='));
+            let prefixed = crate::add_fn_prefixes_with_tables(formula.trim_start_matches('='), table_names);
             cols.push_str(&esc(&prefixed));
             cols.push_str("</calculatedColumnFormula></tableColumn>");
         }
@@ -430,6 +443,26 @@ showRowStripes=\"1\" showColumnStripes=\"0\"/></table>",
 
 /// 把表格对象写进文件（追加部件 + 工作表 tableParts + 关系 + Content_Types）
 pub fn attach(path: &Path, sheet_name: &str, tables: &[Table]) -> anyhow::Result<()> {
+    let mut names = Vec::new();
+    for t in tables {
+        for raw in [t.name.as_str(), t.display.as_str()] {
+            if !raw.is_empty()
+                && !looks_like_cell_ref(raw)
+                && !names.iter().any(|x: &String| x.eq_ignore_ascii_case(raw))
+            {
+                names.push(raw.to_string());
+            }
+        }
+    }
+    attach_with_tables(path, sheet_name, tables, &names)
+}
+
+pub(crate) fn attach_with_tables(
+    path: &Path,
+    sheet_name: &str,
+    tables: &[Table],
+    table_names: &[String],
+) -> anyhow::Result<()> {
     if tables.is_empty() {
         return Ok(());
     }
@@ -461,7 +494,7 @@ pub fn attach(path: &Path, sheet_name: &str, tables: &[Table]) -> anyhow::Result
     for (i, t) in tables.iter().enumerate() {
         let id = next_id + i as u32;
         let rid = format!("rIdTable{id}");
-        parts.push((format!("xl/tables/table{id}.xml"), table_xml(t, id)));
+        parts.push((format!("xl/tables/table{id}.xml"), table_xml_with_tables(t, id, table_names)));
         refs.push_str(&format!(
             "<Relationship Id=\"{rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table\" Target=\"../tables/table{id}.xml\"/>"
         ));
