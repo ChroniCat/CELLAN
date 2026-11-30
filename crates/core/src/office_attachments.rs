@@ -82,6 +82,7 @@ fn cfb_projection(input: &Path) -> Result<bool> {
     };
     let mut bytes = Vec::new();
     cf.open_stream(stream)?.read_to_end(&mut bytes)?;
+    crate::crypto::biff::decrypt_workbook_stream_if_default(&mut bytes)?;
     for entry in &roots {
         let name = entry.name().to_ascii_lowercase();
         // Compound-document subobjects, rights/encryption streams and OLE controls have

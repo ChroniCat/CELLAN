@@ -5807,7 +5807,12 @@ fn write_rebuilt_sheet(
             };
 
             if let Some(cell) = cell {
-                if skip_spilled && sheet.spilled.contains(&key) {
+                if skip_spilled
+                    && sheet.spilled.contains(&key)
+                    && !arrays.values().any(|&(r1, c1, r2, c2)| {
+                        key.row >= r1 && key.row <= r2 && key.col >= c1 && key.col <= c2
+                    })
+                {
                     continue;
                 }
                 let xf = resolve_cell_xf(explicit, &mut resolve_new_xf)?;
@@ -6878,5 +6883,35 @@ mod tests {
         assert!(dec_diag.is_complete());
         let link = dec_wb.sheets[0].hyperlinks.get(&(0, 0)).expect("internal hyperlink preserved");
         assert_eq!(link.location, "Sheet1!A10");
+    }
+
+    #[test]
+    fn cse_array_cached_values_survive_rebuild_without_dynamic_arrays() {
+        use crate::structural::{Structural, apply_structural_wb};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cse_only.xlsx");
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        wb.sheets[0].set(1, 0, Cell { value: Value::Number(20.0), formula: None });
+        wb.sheets[0].set(2, 0, Cell { value: Value::Number(30.0), formula: None });
+        wb.sheets[0].set(0, 2, Cell { value: Value::Number(100.0), formula: Some("=A1:A3*10".into()) });
+        wb.sheets[0].set(1, 2, Cell { value: Value::Number(200.0), formula: None });
+        wb.sheets[0].set(2, 2, Cell { value: Value::Number(300.0), formula: None });
+        wb.sheets[0].arrays.push((CellRef::new(0, 2), (0, 2, 2, 2)));
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+
+        let (mut loaded, _) = crate::xlsx::load_diag(&path).unwrap();
+        apply_structural_wb(&mut loaded, 0, &Structural::InsertRows { at: 0, n: 1 });
+        apply_structural_wb(&mut loaded, 0, &Structural::InsertCols { at: 0, n: 1 });
+        crate::formula::recalc_all(&mut loaded);
+        assert!(!has_dynamic(&loaded.sheets[0]), "CSE-only workbook has no dynamic arrays");
+        assert!(loaded.sheets[0].spilled.contains(&CellRef::new(2, 3)));
+        crate::xlsx::save_atomic(&path, &loaded).unwrap();
+
+        let (reloaded, diag) = crate::xlsx::load_diag(&path).unwrap();
+        assert!(!diag.has_fatal());
+        assert_eq!(reloaded.sheets[0].value(1, 3), Value::Number(100.0));
+        assert_eq!(reloaded.sheets[0].value(2, 3), Value::Number(200.0));
+        assert_eq!(reloaded.sheets[0].value(3, 3), Value::Number(300.0));
     }
 }

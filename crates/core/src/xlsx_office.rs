@@ -25,6 +25,7 @@ pub(super) fn load(
         }
     }
     let digest = binary::native::digest(&input)?;
+    let wps_origin = office::has_wps_extension(&input);
     let attachments = office::attachments::prepare(&input, &directory, format, raw.has_vba)?;
     office::inspect_project(&input, raw.has_vba)?;
     let normalized = directory.path().join(if raw.has_vba {
@@ -41,6 +42,7 @@ pub(super) fn load(
         "",
         raw.calc_manual,
         raw.has_vba,
+        wps_origin,
         ctrl.as_deref(),
     )?;
     let (mut wb, mut diag) = load_rust(&normalized, ctrl)?;
@@ -75,6 +77,7 @@ pub(super) fn load(
             && format == 56
             && !raw.load_incomplete
             && crate::xls_write::lossy_features(raw).is_empty(),
+        wps_origin,
         password_mode: None,
         normalized,
         _directory: directory,
@@ -137,6 +140,95 @@ fn equivalent_link(a: &crate::hyperlinks::Hyperlink, b: &crate::hyperlinks::Hype
     without_revision(a) == without_revision(b)
 }
 
+fn resolved_rich_run(
+    run: &crate::richtext::RichRun,
+    style: &crate::style::CellStyle,
+) -> crate::richtext::RichRun {
+    let mut out = run.clone();
+    if run.is_plain() {
+        // OOXML omits <rPr> on a run that inherits the cell's base font; WPS
+        // materializes those inherited attributes on .xlsx -> .et -> .xlsx roundtrips.
+        out.bold = style.bold;
+        out.italic = style.italic;
+        out.underline = style.underline || style.double_underline || style.accounting_underline;
+        out.strikethrough = style.strikethrough;
+        out.vert_align = style.vert_align;
+    }
+    if out.color.is_none() {
+        out.color = Some(style.color);
+    }
+    if out.size.is_none() {
+        out.size = Some(style.size);
+    }
+    if out.font.is_none() {
+        out.font = Some(style.font.clone());
+    }
+    out
+}
+
+fn equivalent_rich_maps(
+    expected: &Workbook,
+    a: &crate::model::Sheet,
+    actual: &Workbook,
+    b: &crate::model::Sheet,
+) -> bool {
+    if a.rich.len() != b.rich.len() {
+        return false;
+    }
+    a.rich.iter().all(|(&(r, c), runs_a)| {
+        let Some(runs_b) = b.rich.get(&(r, c)) else {
+            return false;
+        };
+        if runs_a.len() != runs_b.len() {
+            return false;
+        }
+        let style_a = expected.styles.get(a.style_of(r, c));
+        let style_b = actual.styles.get(b.style_of(r, c));
+        runs_a
+            .iter()
+            .zip(runs_b)
+            .all(|(ra, rb)| resolved_rich_run(ra, style_a) == resolved_rich_run(rb, style_b))
+    })
+}
+
+fn normalize_number_format(fmt: &str) -> String {
+    let mut out = String::with_capacity(fmt.len());
+    let mut chars = fmt.chars().peekable();
+    let mut in_quotes = false;
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            out.push(ch);
+        } else if !in_quotes && ch == '\\' {
+            if let Some(&next) = chars.peek() {
+                // WPS escapes literal punctuation like `-` as `\-` when roundtripping BIFF8.
+                if matches!(next, '-' | '+' | ' ' | '(' | ')' | '/' | ':' | '$') {
+                    out.push(chars.next().unwrap());
+                    continue;
+                }
+            }
+            out.push(ch);
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn equivalent_style(a: &crate::style::CellStyle, b: &crate::style::CellStyle) -> bool {
+    if a == b {
+        return true;
+    }
+    let mut na = a.clone();
+    let mut nb = b.clone();
+    na.format = normalize_number_format(&a.format);
+    nb.format = normalize_number_format(&b.format);
+    na == nb
+}
+
 fn verify_cells(expected: &Workbook, actual: &Workbook) -> Result<()> {
     anyhow::ensure!(
         expected.sheets.len() == actual.sheets.len()
@@ -188,7 +280,7 @@ fn verify_cells(expected: &Workbook, actual: &Workbook) -> Result<()> {
                 && a.cf.blocks == b.cf.blocks
                 && a.merges == b.merges
                 && a.protection == b.protection
-                && a.rich == b.rich,
+                && equivalent_rich_maps(expected, a, actual, b),
             "原生复开工作表对象属性改变：{}",
             a.name
         );
@@ -197,7 +289,7 @@ fn verify_cells(expected: &Workbook, actual: &Workbook) -> Result<()> {
             let old = expected.styles.get(id);
             let new = actual.styles.get(b.style_of(pos.row, pos.col));
             anyhow::ensure!(
-                old == new,
+                equivalent_style(old, new),
                 "原生复开格式改变：{} R{}C{}",
                 a.name,
                 pos.row + 1,
@@ -358,6 +450,10 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
         .as_ref()
         .map(|e| e.password.as_str())
         .unwrap_or_default();
+    let wps_origin = wb
+        .office_source
+        .as_ref()
+        .is_some_and(|s| s.wps_origin);
     office::convert(
         &normalized,
         &output,
@@ -367,6 +463,7 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
         if format == 50 { "" } else { password },
         wb.calc_manual,
         wb.has_vba,
+        wps_origin,
         None,
     )?;
     // WPS keeps the native workbook's open password on this verification copy
@@ -416,6 +513,7 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
         original_digest: binary::native::digest(&output)?,
         attachments,
         simple_biff_source: false,
+        wps_origin,
         password_mode: actual_cipher,
         normalized,
         _directory: directory,
@@ -446,6 +544,7 @@ pub(super) fn simple_biff_receipt(path: &Path, wb: &Workbook) -> Result<SaveRece
             normalized,
             attachments: None,
             simple_biff_source: true,
+            wps_origin: source.wps_origin,
             password_mode: crate::crypto::biff::password_mode(path)?,
             _directory: directory,
         }));
@@ -453,4 +552,93 @@ pub(super) fn simple_biff_receipt(path: &Path, wb: &Workbook) -> Result<SaveRece
         receipt.cleared_audit = true;
     }
     Ok(receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{richtext::RichRun, style::CellStyle};
+
+    #[test]
+    fn equivalent_rich_maps_matches_inherited_run0_and_rejects_real_diffs() {
+        let mut expected = Workbook::new_blank();
+        let mut actual = Workbook::new_blank();
+        let mut base = CellStyle::default();
+        base.bold = true;
+        base.size = 11.0;
+        base.font = "宋体".into();
+        base.color = [0x11, 0x22, 0x33];
+        let sid_a = expected.styles.intern(base.clone());
+        let sid_b = actual.styles.intern(base.clone());
+        expected.sheet_mut(0).set_style(0, 0, sid_a);
+        actual.sheet_mut(0).set_style(0, 0, sid_b);
+
+        // Expected run 0 omits <rPr> (inherits base font), actual materializes it.
+        expected.sheet_mut(0).rich.insert(
+            (0, 0),
+            vec![
+                RichRun::plain("合并"),
+                RichRun {
+                    color: Some([0xFF, 0x00, 0x00]),
+                    ..RichRun::plain("标题")
+                },
+            ],
+        );
+        actual.sheet_mut(0).rich.insert(
+            (0, 0),
+            vec![
+                RichRun {
+                    bold: true,
+                    size: Some(11.0),
+                    font: Some("宋体".into()),
+                    color: Some([0x11, 0x22, 0x33]),
+                    ..RichRun::plain("合并")
+                },
+                RichRun {
+                    color: Some([0xFF, 0x00, 0x00]),
+                    size: Some(11.0),
+                    font: Some("宋体".into()),
+                    ..RichRun::plain("标题")
+                },
+            ],
+        );
+        assert!(equivalent_rich_maps(
+            &expected,
+            expected.sheet(0),
+            &actual,
+            actual.sheet(0),
+        ));
+
+        // Actual color change must fail.
+        actual.sheet_mut(0).rich.get_mut(&(0, 0)).unwrap()[0].color = Some([0x00, 0xFF, 0x00]);
+        assert!(!equivalent_rich_maps(
+            &expected,
+            expected.sheet(0),
+            &actual,
+            actual.sheet(0),
+        ));
+    }
+
+    #[test]
+    fn equivalent_style_normalizes_wps_escaped_number_format_punctuation() {
+        let mut a = CellStyle::default();
+        let mut b = CellStyle::default();
+        a.format = r#"yyyy"年"m"月"d"日";-;-;@"#.into();
+        b.format = r#"yyyy"年"m"月"d"日";\-;\-;@"#.into();
+        assert!(equivalent_style(&a, &b));
+
+        // Real format changes must not match.
+        b.format = r#"yyyy"年"m"月"d"日";0.00;\-;@"#.into();
+        assert!(!equivalent_style(&a, &b));
+
+        // Escapes inside quoted literals are preserved verbatim.
+        a.format = r#""a-b"0"#.into();
+        b.format = r#""a\-b"0"#.into();
+        assert!(!equivalent_style(&a, &b));
+
+        // Non-punctuation escapes like \0 vs 0 must not match.
+        a.format = "0".into();
+        b.format = r"\0".into();
+        assert!(!equivalent_style(&a, &b));
+    }
 }

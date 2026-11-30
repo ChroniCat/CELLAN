@@ -35,8 +35,13 @@ pub struct Source {
     pub(crate) normalized: PathBuf,
     pub(crate) attachments: Option<Arc<attachments::Original>>,
     pub(crate) simple_biff_source: bool,
+    pub(crate) wps_origin: bool,
     pub(crate) password_mode: Option<crate::crypto::biff::PasswordMode>,
     pub(crate) _directory: Arc<tempfile::TempDir>,
+}
+
+pub(crate) fn has_wps_extension(path: &Path) -> bool {
+    format(path) == Some(56) && cfb::open(path).is_ok_and(|cf| cf.is_stream("ETExtData"))
 }
 
 impl Source {
@@ -125,11 +130,137 @@ pub(crate) fn inspect(path: &Path) -> Result<()> {
     inspect_project(path, false)
 }
 
+fn is_future_function_name(body: &[u8]) -> bool {
+    // MS-XLS §2.4.150 Lbl (0x0018): Excel and WPS record Excel 2007+ future
+    // functions (_xlfn.*) as workbook-global, non-command NAME stubs whose
+    // formula is empty or the 2-byte PtgErr(#NAME?) token [0x1C, 0x1D].
+    if body.len() < 15 {
+        return false;
+    }
+    let flags = u16::from_le_bytes([body[0], body[1]]);
+    if flags & 0x0004 != 0 {
+        return false;
+    }
+    let cch = usize::from(body[3]);
+    let cce = usize::from(u16::from_le_bytes([body[4], body[5]]));
+    let itab = u16::from_le_bytes([body[8], body[9]]);
+    if itab != 0 {
+        return false;
+    }
+    let wide = body[14] & 1 != 0;
+    let name_bytes = cch.saturating_mul(if wide { 2 } else { 1 });
+    let Some(name_slice) = body.get(15..15 + name_bytes) else {
+        return false;
+    };
+    let Some(rgce) = body.get(15 + name_bytes..15 + name_bytes + cce) else {
+        return false;
+    };
+    if !(rgce.is_empty() || rgce == [0x1c, 0x1d]) {
+        return false;
+    }
+    let name = if wide {
+        String::from_utf16_lossy(
+            &name_slice
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        name_slice.iter().map(|&b| char::from(b)).collect()
+    };
+    let upper = name.to_ascii_uppercase();
+    upper.starts_with("_XLFN.") && passive_formula(&format!("{upper}("))
+}
+
+/// WPS writes boilerplate empty `<allowEditUser>` customXml parts when exporting
+/// `.et`/`.ett` to `.xlsx`. Allow only strictly verified empty default parts.
+fn inspect_empty_wps_custom_xml(
+    zip: &mut zip::ZipArchive<std::fs::File>,
+) -> Result<std::collections::HashSet<String>> {
+    const WPS_NS: &str = "https://web.wps.cn/et/2018/main";
+    const MAIN_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let mut safe = std::collections::HashSet::new();
+    for i in 0..zip.len() {
+        let mut member = zip.by_index(i)?;
+        if member.is_dir() {
+            continue;
+        }
+        let name = member.name().to_ascii_lowercase();
+        if !name.starts_with("customxml/") || member.size() > 256 * 1024 {
+            continue;
+        }
+        let mut data = String::new();
+        if member.read_to_string(&mut data).is_err() {
+            continue;
+        }
+        let Ok(doc) = roxmltree::Document::parse(&data) else {
+            continue;
+        };
+        let root = doc.root_element();
+        let valid = if name.starts_with("customxml/itemprops") && name.ends_with(".xml") {
+            root.has_tag_name("datastoreItem")
+                && root
+                    .descendants()
+                    .filter(|n| n.has_tag_name("schemaRef"))
+                    .all(|n| matches!(n.attribute("uri"), Some(WPS_NS | MAIN_NS)))
+        } else if name.starts_with("customxml/_rels/item") && name.ends_with(".xml.rels") {
+            root.has_tag_name("Relationships")
+                && root
+                    .descendants()
+                    .filter(|n| n.has_tag_name("Relationship"))
+                    .all(|n| {
+                        n.attribute("TargetMode") != Some("External")
+                            && n.attribute("Type")
+                                .and_then(|t| t.rsplit('/').next())
+                                == Some("customXmlProps")
+                    })
+        } else if name.starts_with("customxml/item") && name.ends_with(".xml") {
+            root.has_tag_name((WPS_NS, "allowEditUser"))
+                && matches!(root.attribute("hasInvisiblePropRange"), None | Some("0"))
+                && root.children().filter(|n| n.is_element()).all(|n| {
+                    n.has_tag_name((WPS_NS, "rangeList"))
+                        && n.children().all(|c| !c.is_element())
+                        && matches!(n.attribute("master"), None | Some(""))
+                        && matches!(n.attribute("otherUserPermission"), None | Some("visible"))
+                })
+        } else {
+            false
+        };
+        if valid {
+            safe.insert(name);
+        }
+    }
+    Ok(safe)
+}
+
+fn resolve_rel_target(rels_part: &str, target: &str) -> String {
+    let target = target.replace('\\', "/");
+    if let Some(stripped) = target.strip_prefix('/') {
+        return stripped.to_ascii_lowercase();
+    }
+    let base_dir = rels_part
+        .rsplit_once("/_rels/")
+        .map(|(dir, _)| dir)
+        .unwrap_or("");
+    let mut parts: Vec<&str> = base_dir.split('/').filter(|s| !s.is_empty()).collect();
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/").to_ascii_lowercase()
+}
+
 pub(crate) fn inspect_project(path: &Path, project: bool) -> Result<()> {
     let file = std::fs::File::open(path)?;
     if crate::crypto::has_magic(path, b"PK") {
         ensure_unsigned_package(path)?;
         let mut zip = zip::ZipArchive::new(file)?;
+        let safe_custom_xml = inspect_empty_wps_custom_xml(&mut zip)?;
         for i in 0..zip.len() {
             let mut member = zip.by_index(i)?;
             let original = member.name().to_owned();
@@ -138,7 +269,9 @@ pub(crate) fn inspect_project(path: &Path, project: bool) -> Result<()> {
                 continue;
             }
             ensure!(
-                known_package_member(&name) || (project && attachments::vba_member(&name)),
+                known_package_member(&name)
+                    || safe_custom_xml.contains(&name)
+                    || (project && attachments::vba_member(&name)),
                 "该工作簿含无法核验的部件 {original}"
             );
             if name.ends_with(".bin") && (name == "xl/workbook.bin" || name.starts_with("xl/worksheets/") ||
@@ -181,7 +314,21 @@ pub(crate) fn inspect_project(path: &Path, project: bool) -> Result<()> {
                         "chartColorStyle",
                         "xlBinaryIndex",
                     ];
-                    ensure!(passive.contains(&kind) || (project && (kind == "vbaProject" || kind.starts_with("vbaProjectSignature"))), "工作簿含未核验关系 {kind}");
+                    let safe_wps_rel = (kind == "customXmlProps"
+                        && safe_custom_xml.contains(&name)
+                        && n.attribute("Target").is_some_and(|t| {
+                            safe_custom_xml.contains(&resolve_rel_target(&name, t))
+                        }))
+                        || (kind == "customXml"
+                            && n.attribute("Target").is_some_and(|t| {
+                                safe_custom_xml.contains(&resolve_rel_target(&name, t))
+                            }));
+                    ensure!(
+                        passive.contains(&kind)
+                            || safe_wps_rel
+                            || (project && (kind == "vbaProject" || kind.starts_with("vbaProjectSignature"))),
+                        "工作簿含未核验关系 {kind}"
+                    );
                 }
             }
         }
@@ -216,6 +363,7 @@ pub(crate) fn inspect_project(path: &Path, project: bool) -> Result<()> {
         let mut input = cf.open_stream(part)?;
         let mut bytes = Vec::new();
         input.read_to_end(&mut bytes)?;
+        crate::crypto::biff::decrypt_workbook_stream_if_default(&mut bytes)?;
         let mut offset = 0;
         let mut in_globals = true;
         let mut xf_count = 0usize;
@@ -241,7 +389,12 @@ pub(crate) fn inspect_project(path: &Path, project: bool) -> Result<()> {
                     body.len() == 4 && body[2..] == [1, 4],
                     "文件含外部或加载项引用"
                 ),
-                0x18 if body.len() >= 2 => ensure!(body[0] & 0x0e == 0, "文件含宏定义名称"),
+                0x18 if body.len() >= 2 => {
+                    ensure!(
+                        body[0] & 0x0e == 0 || is_future_function_name(body),
+                        "文件含宏定义名称"
+                    )
+                }
                 0x1b8 | 0x1b6 | 0x5d | 0x1af => {} // Hyperlink, drawing text, shape object and drawing groups.
                 0xd3 if project && body.is_empty() => {} // ObProj marks an embedded VBA project, disabled throughout conversion.
                 0x50 | 0x51 | 0x52 | 0xd3 | 0x1ad | 0x1b5 | 0x876 | 0x801 => {
@@ -329,6 +482,7 @@ pub(crate) fn convert(
     password: &str,
     manual: bool,
     project: bool,
+    wps_origin: bool,
     control: Option<&LoadControl>,
 ) -> Result<()> {
     use base64::Engine;
@@ -364,12 +518,15 @@ pub(crate) fn convert(
         .stderr(Stdio::piped())
         .spawn()
         .context("无法启动本机 Office 转换器")?;
-    let provider = if native > 65000 {
-        "Ket.Application"
+    let (provider, fallback_provider) = if native > 65000 {
+        ("Ket.Application", None)
+    } else if native == 56 && wps_origin {
+        ("Ket.Application", Some("Excel.Application"))
+    } else if native == 56 {
+        ("Excel.Application", Some("Ket.Application"))
     } else {
-        "Excel.Application"
+        ("Excel.Application", None)
     };
-    let fallback_provider = (native == 56).then_some("Ket.Application");
     let req = serde_json::json!({"source":source,"target":target,"echo":echo,"inheritedWidths":widths,"format":output,"password":password,"manual":manual,"project":project,"provider":provider,"fallbackProvider":fallback_provider});
     let write = (|| -> Result<()> {
         let mut pipe = child.stdin.take().context("转换通道不可用")?;
@@ -419,6 +576,7 @@ pub(crate) fn convert(
     _: i32,
     _: i32,
     _: &str,
+    _: bool,
     _: bool,
     _: bool,
     _: Option<&LoadControl>,
@@ -551,5 +709,129 @@ mod tests {
         crate::patch::append_entry(&path, "docProps/thumbnail.jpeg", &[0xFF, 0xD8, 0xFF, 0xD9])
             .unwrap();
         inspect(&path).expect("standard package thumbnail relationship must pass");
+    }
+
+    fn build_biff_with_name_record(path: &Path, name_body: &[u8]) {
+        let mut cf = cfb::create(path).unwrap();
+        let push = |out: &mut Vec<u8>, tag: u16, body: &[u8]| {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            out.extend_from_slice(body);
+        };
+        let mut wb = Vec::new();
+        push(&mut wb, 0x0809, &[0; 16]);
+        let mut bs = vec![0u8; 10];
+        bs[6] = 2;
+        bs[8] = b'S';
+        bs[9] = b'1';
+        push(&mut wb, 0x0085, &bs);
+        push(&mut wb, 0x0018, name_body);
+        push(&mut wb, 0x000a, &[]);
+        cf.create_stream("/Workbook").unwrap().write_all(&wb).unwrap();
+    }
+
+    fn name_record_body(flags: u16, itab: u16, name: &str, wide: bool, rgce: &[u8]) -> Vec<u8> {
+        let mut body = vec![0u8; 14];
+        body[0..2].copy_from_slice(&flags.to_le_bytes());
+        body[3] = name.chars().count() as u8;
+        body[4..6].copy_from_slice(&(rgce.len() as u16).to_le_bytes());
+        body[8..10].copy_from_slice(&itab.to_le_bytes());
+        body.push(u8::from(wide));
+        if wide {
+            for u in name.encode_utf16() {
+                body.extend_from_slice(&u.to_le_bytes());
+            }
+        } else {
+            body.extend_from_slice(name.as_bytes());
+        }
+        body.extend_from_slice(rgce);
+        body
+    }
+
+    #[test]
+    fn inspect_accepts_xlfn_future_function_names_and_rejects_xlm_macros() {
+        let dir = tempfile::tempdir().unwrap();
+        for (file, body) in [
+            ("iferror.et", name_record_body(0x000B, 0, "_xlfn.IFERROR", false, &[0x1c, 0x1d])),
+            ("xlookup.xls", name_record_body(0x000B, 0, "_xlfn.XLOOKUP", false, &[])),
+            ("wide.et", name_record_body(0x000B, 0, "_xlfn.SUMIFS", true, &[0x1c, 0x1d])),
+        ] {
+            let p = dir.path().join(file);
+            build_biff_with_name_record(&p, &body);
+            inspect(&p).unwrap_or_else(|e| panic!("{file} must pass: {e:#}"));
+        }
+
+        for (file, body) in [
+            // fProc bit set (command macro / XLM procedure)
+            ("fproc.xls", name_record_body(0x000F, 0, "_xlfn.IFERROR", false, &[0x1c, 0x1d])),
+            // Non-_xlfn macro name
+            ("macro.xls", name_record_body(0x000B, 0, "Auto_Open", false, &[0x1c, 0x1d])),
+            // Executable formula token instead of passive #NAME? stub
+            ("exec_rgce.xls", name_record_body(0x000B, 0, "_xlfn.IFERROR", false, &[0x1e, 0x01, 0x00])),
+            // Sheet-scoped itab != 0
+            ("scoped.xls", name_record_body(0x000B, 1, "_xlfn.IFERROR", false, &[0x1c, 0x1d])),
+            // External-call future function
+            ("webservice.xls", name_record_body(0x000B, 0, "_xlfn.WEBSERVICE", false, &[0x1c, 0x1d])),
+        ] {
+            let p = dir.path().join(file);
+            build_biff_with_name_record(&p, &body);
+            assert!(inspect(&p).is_err(), "{file} must be rejected");
+        }
+    }
+
+    #[test]
+    fn inspect_accepts_empty_wps_allow_edit_user_custom_xml_and_rejects_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str, item_xml: &str| {
+            let path = dir.path().join(name);
+            crate::xlsx::save_atomic(&path, &Workbook::new_blank()).unwrap();
+            let wb_rels = String::from_utf8(
+                crate::xlsx::read_part(&path, "xl/_rels/workbook.xml.rels").unwrap(),
+            )
+            .unwrap()
+            .replace(
+                "</Relationships>",
+                r#"<Relationship Id="rIdCxml" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../customXml/item1.xml"/></Relationships>"#,
+            );
+            crate::patch::append_entry(&path, "xl/_rels/workbook.xml.rels", wb_rels.as_bytes()).unwrap();
+            crate::patch::append_entry(&path, "customXml/item1.xml", item_xml.as_bytes()).unwrap();
+            crate::patch::append_entry(
+                &path,
+                "customXml/itemProps1.xml",
+                br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><ds:datastoreItem ds:itemID="{11111111-1111-1111-1111-111111111111}" xmlns:ds="http://schemas.openxmlformats.org/officeDocument/2006/customXml"><ds:schemaRefs><ds:schemaRef ds:uri="https://web.wps.cn/et/2018/main"/></ds:schemaRefs></ds:datastoreItem>"#,
+            )
+            .unwrap();
+            crate::patch::append_entry(
+                &path,
+                "customXml/_rels/item1.xml.rels",
+                br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps" Target="itemProps1.xml"/></Relationships>"#,
+            )
+            .unwrap();
+            path
+        };
+
+        let ok = make(
+            "wps_empty_allow_edit.xlsx",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><allowEditUser xmlns="https://web.wps.cn/et/2018/main" hasInvisiblePropRange="0"><rangeList master="" otherUserPermission="visible"/></allowEditUser>"#,
+        );
+        inspect(&ok).expect("empty WPS allowEditUser customXml must pass");
+
+        let bad_invis = make(
+            "wps_invisible_range.xlsx",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><allowEditUser xmlns="https://web.wps.cn/et/2018/main" hasInvisiblePropRange="1"><rangeList master="" otherUserPermission="visible"/></allowEditUser>"#,
+        );
+        assert!(inspect(&bad_invis).is_err(), "non-zero hasInvisiblePropRange must fail");
+
+        let bad_child = make(
+            "wps_nonempty_range.xlsx",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><allowEditUser xmlns="https://web.wps.cn/et/2018/main" hasInvisiblePropRange="0"><rangeList master="" otherUserPermission="visible"><range ref="A1:B2"/></rangeList></allowEditUser>"#,
+        );
+        assert!(inspect(&bad_child).is_err(), "non-empty rangeList must fail");
+
+        let bad_custom = make(
+            "arbitrary_custom_xml.xlsx",
+            r#"<?xml version="1.0" encoding="UTF-8"?><meta><owner>finance</owner></meta>"#,
+        );
+        assert!(inspect(&bad_custom).is_err(), "arbitrary customXml must fail");
     }
 }

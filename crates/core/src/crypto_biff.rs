@@ -7,6 +7,9 @@ use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 #[path = "biff_xor.rs"]
 mod xor;
 const FILEPASS: u16 = 0x002f;
+/// Well-known MS-XLS default password used by Excel and WPS when protecting
+/// workbook structure or write reservation without a user open password.
+pub(crate) const DEFAULT_PASSWORD: &str = "VelvetSweatshop";
 
 fn word(b: &[u8], at: usize) -> Result<u16> {
     Ok(u16::from_le_bytes(
@@ -44,8 +47,45 @@ fn filepass<R: Read + Seek>(cf: &mut cfb::CompoundFile<R>) -> Option<Vec<u8>> {
     }
 }
 
+fn has_default_password<R: Read + Seek>(cf: &mut cfb::CompoundFile<R>) -> bool {
+    filepass(cf).is_some_and(|info| verified_key(&info, DEFAULT_PASSWORD).is_ok())
+}
+
+pub(crate) fn uses_default_password(path: &std::path::Path) -> bool {
+    cfb::open(path).is_ok_and(|mut cf| has_default_password(&mut cf))
+}
+
 pub(super) fn encrypted<R: Read + Seek>(cf: &mut cfb::CompoundFile<R>) -> bool {
-    filepass(cf).is_some()
+    filepass(cf).is_some_and(|info| verified_key(&info, DEFAULT_PASSWORD).is_err())
+}
+
+/// Transparently decrypt a raw BIFF8 Workbook/Book stream in-memory if it is
+/// encrypted with the MS-XLS default password (`VelvetSweatshop`).
+pub(crate) fn decrypt_workbook_stream_if_default(raw: &mut [u8]) -> Result<()> {
+    let mut at = 0usize;
+    let mut fp_body: Option<Vec<u8>> = None;
+    while at + 4 <= raw.len() {
+        let id = word(raw, at)?;
+        let len = usize::from(word(raw, at + 2)?);
+        let next = at + 4 + len;
+        if next > raw.len() {
+            break;
+        }
+        match id {
+            FILEPASS => {
+                fp_body = Some(raw[at + 4..next].to_vec());
+                break;
+            }
+            0x0809 | 0x0086 => at = next,
+            _ => break,
+        }
+    }
+    if let Some(info) = fp_body
+        && let Ok(key) = verified_key(&info, DEFAULT_PASSWORD)
+    {
+        transform_stream(raw, &key, false)?;
+    }
+    Ok(())
 }
 
 enum Key {
@@ -313,6 +353,9 @@ pub(crate) fn password_mode(path: &std::path::Path) -> Result<Option<PasswordMod
     let Some(header) = filepass(&mut package) else {
         return Ok(None);
     };
+    if verified_key(&header, DEFAULT_PASSWORD).is_ok() {
+        return Ok(None);
+    }
     let mode = if header.starts_with(&[0, 0]) {
         PasswordMode::Xor
     } else if header.starts_with(&[1, 0, 1, 0, 1, 0]) {
@@ -356,4 +399,49 @@ pub(crate) fn verify_native_cipher(
         "本机软件无法保持 XLS 的打开密码保护强度，请保留原件并另存受密码保护的 XLSX"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cell, Value, Workbook, crypto::EncryptionSettings};
+
+    fn write_encrypted_xls(path: &std::path::Path, password: &str) {
+        let mut wb = Workbook::new_blank();
+        wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("结构保护测试".into()),
+                formula: None,
+            },
+        );
+        wb.encryption = Some(EncryptionSettings::new(password));
+        crate::xlsx::save_atomic(path, &wb).unwrap();
+    }
+
+    #[test]
+    fn velvet_sweatshop_biff8_is_transparently_decrypted_while_user_passwords_stay_protected() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let default_pw = dir.path().join("wb_protected.xls");
+        write_encrypted_xls(&default_pw, DEFAULT_PASSWORD);
+        assert!(!crate::crypto::needs_password(&default_pw));
+        assert!(!encrypted(&mut cfb::open(&default_pw).unwrap()));
+        assert!(uses_default_password(&default_pw));
+        assert_eq!(password_mode(&default_pw).unwrap(), None);
+        crate::office_compat::inspect(&default_pw)
+            .expect("VelvetSweatshop BIFF8 stream must decrypt cleanly during office_compat inspect");
+        let (loaded, diag) = crate::xlsx::load_diag(&default_pw).unwrap();
+        assert!(!diag.has_fatal(), "unexpected fatal diag: {diag:?}");
+        assert_eq!(loaded.sheet(0).value(0, 0), Value::Text("结构保护测试".into()));
+
+        let user_pw = dir.path().join("user_encrypted.xls");
+        write_encrypted_xls(&user_pw, "real-secret");
+        assert!(crate::crypto::needs_password(&user_pw));
+        assert!(encrypted(&mut cfb::open(&user_pw).unwrap()));
+        assert!(!uses_default_password(&user_pw));
+        assert!(password_mode(&user_pw).unwrap().is_some());
+        assert!(crate::xlsx::load_diag(&user_pw).is_err());
+    }
 }
