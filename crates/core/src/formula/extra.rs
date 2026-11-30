@@ -1891,7 +1891,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let inst_arg = args.get(2).unwrap_or(&empty_arg);
             let mm_arg = args.get(3).unwrap_or(&empty_arg);
             let me_arg = args.get(4).unwrap_or(&empty_arg);
-            let has_nf = args.get(5).is_some_and(|a| !matches!(a, Arg::Val(FValue::Empty)));
+            let has_nf = args.get(5).is_some();
             let nf_arg = args.get(5).unwrap_or(&empty_arg);
 
             let eval_one = |vals: &[&FValue]| -> Result<FValue, ErrKind> {
@@ -1911,12 +1911,15 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 if (match_mode != 0 && match_mode != 1) || (match_end != 0 && match_end != 1) {
                     return Err(ErrKind::Value);
                 }
-                if inst == 0 || (!s.is_empty() && inst.unsigned_abs() as usize > s.chars().count()) {
+                if inst == 0 || inst.unsigned_abs() as usize > s.chars().count().max(1) {
                     return Err(ErrKind::Value);
                 }
                 let fallback = || -> Result<FValue, ErrKind> {
                     if has_nf {
-                        Ok(vals[4].clone())
+                        Ok(match vals[4] {
+                            FValue::Empty => FValue::number(0.0),
+                            other => other.clone(),
+                        })
                     } else {
                         Err(ErrKind::Na)
                     }
@@ -2798,8 +2801,11 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 return Err(ErrKind::Value);
             }
             let pad_with = match args.get(5) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => a.first(),
-                _ => FValue::Error(ErrKind::Na),
+                Some(a) => match a.first() {
+                    FValue::Empty => FValue::number(0.0),
+                    other => other,
+                },
+                None => FValue::Error(ErrKind::Na),
             };
             let ci = match_mode == 1;
             let col_lows: Vec<String> = if ci {
@@ -3250,7 +3256,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 }
                 _ => {
                     if dec == ',' {
-                        None
+                        Some('.')
                     } else {
                         Some(',')
                     }
@@ -3260,9 +3266,28 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if cleaned.is_empty() {
                 return Ok(FValue::number(0.0));
             }
-            let pct_count = cleaned.bytes().rev().take_while(|&b| b == b'%').count();
-            let body = &cleaned[..cleaned.len() - pct_count];
-            if body.is_empty() {
+            let outer_pct = cleaned.bytes().rev().take_while(|&b| b == b'%').count();
+            let before_outer_pct = &cleaned[..cleaned.len() - outer_pct];
+            let allow_parens = !matches!(dec, '(' | ')') && !matches!(grp, Some('(' | ')'));
+            let (neg_parens, inner) = if allow_parens
+                && before_outer_pct.starts_with('(')
+                && before_outer_pct.ends_with(')')
+                && before_outer_pct.len() >= 2
+            {
+                (true, &before_outer_pct[1..before_outer_pct.len() - 1])
+            } else {
+                (false, before_outer_pct)
+            };
+            let inner_pct = if neg_parens {
+                inner.bytes().rev().take_while(|&b| b == b'%').count()
+            } else {
+                0
+            };
+            let pct_count = outer_pct + inner_pct;
+            let body = &inner[..inner.len() - inner_pct];
+            if body.is_empty()
+                || (neg_parens && (body.starts_with('+') || body.starts_with('-')))
+            {
                 return Err(ErrKind::Value);
             }
             let mut dec_split = body.split(dec);
@@ -3286,12 +3311,18 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             };
             match norm.parse::<f64>() {
                 Ok(v) if v.is_finite() => {
-                    let scaled = if pct_count > 0 {
+                    let mut scaled = if pct_count > 0 {
                         v / 100.0f64.powi(pct_count as i32)
                     } else {
                         v
                     };
-                    Ok(FValue::number(scaled))
+                    if neg_parens {
+                        scaled = -scaled;
+                    }
+                    if !scaled.is_finite() {
+                        return Err(ErrKind::Value);
+                    }
+                    Ok(FValue::number(if scaled == 0.0 { 0.0 } else { scaled }))
                 }
                 _ => Err(ErrKind::Value),
             }

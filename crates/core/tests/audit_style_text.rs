@@ -146,14 +146,24 @@ fn tdf28_five_m_month_initial_and_numeric_text_with_at_section() {
         format_for_text_fn(&Value::Text("abc".into()), "0.00;-0.00;0;@", false),
         Ok("abc".into())
     );
-    // Single-section text-only '@' format preserves raw text (including leading zeros).
+    // Excel 16 verified: TEXT() coerces numeric text even for single-section '@' formats,
+    // rendering the number as General; non-numeric text uses '@', and cell display preserves text.
     assert_eq!(
         format_for_text_fn(&Value::Text("00123".into()), "@", false),
-        Ok("00123".into())
+        Ok("123".into())
     );
     assert_eq!(
         format_for_text_fn(&Value::Text("00123".into()), "\"[\"@\"]\"", false),
-        Ok("[00123]".into())
+        Ok("123".into())
+    );
+    assert_eq!(
+        format_for_text_fn(&Value::Text("abc".into()), "\"[\"@\"]\"", false),
+        Ok("[abc]".into())
+    );
+    assert_eq!(format_value(&Value::Text("00123".into()), "@"), "00123");
+    assert_eq!(
+        format_value(&Value::Text("00123".into()), "\"[\"@\"]\""),
+        "[00123]"
     );
     assert_eq!(
         format_value_literal_in(DateSystem::D1900, &Value::Text("123".into()), "0.00;-0.00;0;@"),
