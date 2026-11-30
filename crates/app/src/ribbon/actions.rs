@@ -1321,7 +1321,7 @@ impl SheetApp {
                     .get(&(r, c))
                     .cloned()
                     .unwrap_or_else(|| {
-                        let t = self.wb.sheet(self.sheet_idx).value(r, c).display();
+                        let t = self.wb.display_cell(self.sheet_idx, r, c);
                         vec![sheetcore::richtext::RichRun::plain(t)]
                     });
                 self.rich_dlg = Some(crate::RichDlg {

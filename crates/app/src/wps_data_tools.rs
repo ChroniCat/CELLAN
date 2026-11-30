@@ -398,6 +398,7 @@ impl SheetApp {
                 if matches!(d.action.as_str(), "MergeTables" | "ManageWorksheets") {
                     egui::ScrollArea::vertical()
                         .max_height(170.)
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
                             for &(id, name) in &visible {
                                 let mut on = d.sheets.contains(&id);
@@ -468,7 +469,13 @@ impl SheetApp {
                                         format!(
                                             "{} · {}",
                                             sheetcore::model::col_label(c),
-                                            sh.value(row, c).display()
+                                            sheetcore::style::format_cell_display(
+                                                sh,
+                                                &self.wb.styles,
+                                                self.wb.date_system,
+                                                row,
+                                                c,
+                                            )
                                         )
                                     };
                                     egui::ComboBox::from_label(format!("{label}列"))

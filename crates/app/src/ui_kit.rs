@@ -3173,6 +3173,500 @@ pub fn draw_padlock(painter: &egui::Painter, rect: Rect, col: Color32) {
     painter.circle_filled(body.center(), (s * 0.08).max(0.9), col);
 }
 
+// ---------------------------------------------------------------------------
+// 统一右侧边栏容器（内置防子控件撑宽回弹锁 + 统一外框与边距）
+// ---------------------------------------------------------------------------
+
+/// 右侧可调宽侧边栏标准容器：
+/// - 统一 `.resizable(true)` / `.show_separator_line(false)` / `.width_range(...)`；
+/// - 严格锁定外层与内层最大宽度不超过当前拖拽宽度，杜绝子控件反推导致拖窄时自动回弹变宽；
+/// - 支持默认「圆角悬浮卡片」与「贴边全高面板」（`.flush(...)`）两种视觉预设。
+pub struct SidePanelCard {
+    id: egui::Id,
+    default_width: f32,
+    width_range: std::ops::RangeInclusive<f32>,
+    framed_card: bool,
+    card_shadow: bool,
+    flush_border: bool,
+    inner_margin: egui::Margin,
+    fill_override: Option<Color32>,
+    lock_height: bool,
+}
+
+pub fn side_panel_card(
+    id: impl std::hash::Hash,
+    default_width: f32,
+    width_range: std::ops::RangeInclusive<f32>,
+) -> SidePanelCard {
+    SidePanelCard {
+        id: egui::Id::new(id),
+        default_width,
+        width_range,
+        framed_card: true,
+        card_shadow: false,
+        flush_border: false,
+        inner_margin: egui::Margin::same(10),
+        fill_override: None,
+        lock_height: false,
+    }
+}
+
+impl SidePanelCard {
+    /// 切换为贴边全高样式（不包裹外层 `page_bg` 留白与圆角卡片，如 AI 面板或紧凑工具栏）。
+    pub fn flush(mut self, inner_margin: egui::Margin) -> Self {
+        self.framed_card = false;
+        self.inner_margin = inner_margin;
+        self
+    }
+
+    /// 贴边模式下是否绘制 1px 描边。
+    pub fn flush_border(mut self, v: bool) -> Self {
+        self.flush_border = v;
+        self
+    }
+
+    /// 卡片模式下自定义内边距（默认 `Margin::same(10)`）。
+    pub fn inner_margin(mut self, margin: egui::Margin) -> Self {
+        self.inner_margin = margin;
+        self
+    }
+
+    /// 卡片模式下启用柔和阴影。
+    pub fn with_shadow(mut self, v: bool) -> Self {
+        self.card_shadow = v;
+        self
+    }
+
+    /// 覆写背景填充色（默认使用 `palette().card_bg`）。
+    pub fn fill(mut self, color: Color32) -> Self {
+        self.fill_override = Some(color);
+        self
+    }
+
+    /// 同时锁定最小/最大高度等于当前侧边栏高度（适合内部自行管理滚动区的全高面板）。
+    pub fn lock_height(mut self, v: bool) -> Self {
+        self.lock_height = v;
+        self
+    }
+
+    /// 显示侧边栏并把 `(ui, locked_inner_width)` 传入内容闭包。
+    pub fn show<R>(
+        self,
+        ctx: &egui::Context,
+        add: impl FnOnce(&mut egui::Ui, f32) -> R,
+    ) -> egui::InnerResponse<R> {
+        let pal = crate::theme::palette();
+        let bg = self.fill_override.unwrap_or(pal.card_bg);
+        let min_inner = (*self.width_range.start() - 40.0).max(120.0);
+
+        let outer_frame = if self.framed_card {
+            egui::Frame::NONE
+                .fill(pal.page_bg)
+                .inner_margin(egui::Margin {
+                    left: 0,
+                    right: 8,
+                    top: 4,
+                    bottom: 4,
+                })
+        } else {
+            let mut f = egui::Frame::NONE
+                .fill(bg)
+                .inner_margin(self.inner_margin);
+            if self.flush_border {
+                f = f.stroke(Stroke::new(1.0, pal.card_border));
+            }
+            f
+        };
+
+        egui::SidePanel::right(self.id)
+            .resizable(true)
+            .show_separator_line(false)
+            .default_width(self.default_width)
+            .width_range(self.width_range)
+            .frame(outer_frame)
+            .show(ctx, |ui| {
+                // 严格限制面板外层内容宽度不超过当前拖拽宽度，防止子控件反推造成拖窄回弹。
+                let panel_max_w = ui.available_width();
+                ui.set_max_width(panel_max_w);
+                if self.framed_card {
+                    let mut card = egui::Frame::NONE
+                        .fill(bg)
+                        .stroke(Stroke::new(1.0, pal.card_border))
+                        .corner_radius(CARD_R)
+                        .inner_margin(self.inner_margin);
+                    if self.card_shadow {
+                        card = card.shadow(egui::epaint::Shadow {
+                            offset: [0, 2],
+                            blur: 8,
+                            spread: 0,
+                            color: pal.shadow_color(),
+                        });
+                    }
+                    card.show(ui, |ui| {
+                        // Frame::begin 已扣除 inner_margin + stroke，通过隔离 child Ui + clip_rect
+                        // 彻底阻断内部任何宽控件（如 ui.horizontal 长标签）把 SidePanel min_rect 反推撑宽。
+                        let avail = ui.available_rect_before_wrap();
+                        let inner_w = avail.width().max(min_inner);
+                        let locked_h = if self.lock_height {
+                            ui.max_rect().height().max(avail.height()).max(1.0)
+                        } else {
+                            avail.height().max(1.0)
+                        };
+                        let locked_rect =
+                            egui::Rect::from_min_size(avail.min, Vec2::new(inner_w, locked_h));
+                        ui.advance_cursor_after_rect(locked_rect);
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(locked_rect)
+                                .layout(egui::Layout::top_down(egui::Align::Min)),
+                        );
+                        child.set_clip_rect(locked_rect.intersect(ui.clip_rect()));
+                        child.set_min_width(inner_w);
+                        child.set_max_width(inner_w);
+                        if self.lock_height {
+                            child.set_min_height(locked_h);
+                            child.set_max_height(locked_h);
+                        }
+                        add(&mut child, inner_w)
+                    })
+                    .inner
+                } else {
+                    let avail = ui.available_rect_before_wrap();
+                    let inner_w = avail.width().max(min_inner);
+                    let locked_h = if self.lock_height {
+                        ui.max_rect().height().max(avail.height()).max(1.0)
+                    } else {
+                        avail.height().max(1.0)
+                    };
+                    let locked_rect =
+                        egui::Rect::from_min_size(avail.min, Vec2::new(inner_w, locked_h));
+                    ui.advance_cursor_after_rect(locked_rect);
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(locked_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    child.set_clip_rect(locked_rect.intersect(ui.clip_rect()));
+                    child.set_min_width(inner_w);
+                    child.set_max_width(inner_w);
+                    if self.lock_height {
+                        child.set_min_height(locked_h);
+                        child.set_max_height(locked_h);
+                    }
+                    add(&mut child, inner_w)
+                }
+            })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 统一滚动列表框与标准筛选勾选列表（普通自动筛选 + 透视筛选 + 字段设置共用）
+// ---------------------------------------------------------------------------
+
+/// 为弹出列表/侧边栏滚动区套用清晰柔和的中灰滚动条样式（非浮动、不刺眼、也不过浅隐身）。
+pub fn style_list_scrollbar(ui: &mut egui::Ui) {
+    let pal = crate::theme::palette();
+    ui.spacing_mut().scroll.floating = false;
+    ui.spacing_mut().scroll.foreground_color = false;
+    ui.spacing_mut().scroll.bar_width = 7.0;
+    let (thumb_idle, thumb_hover, thumb_active) = if pal.theme.is_dark() {
+        (
+            Color32::from_rgb(112, 122, 138),
+            Color32::from_rgb(148, 158, 174),
+            Color32::from_rgb(180, 190, 204),
+        )
+    } else {
+        (
+            Color32::from_rgb(168, 177, 190),
+            Color32::from_rgb(122, 133, 148),
+            Color32::from_rgb(92, 103, 118),
+        )
+    };
+    ui.visuals_mut().widgets.inactive.bg_fill = thumb_idle;
+    ui.visuals_mut().widgets.hovered.bg_fill = thumb_hover;
+    ui.visuals_mut().widgets.active.bg_fill = thumb_active;
+}
+
+/// 铺满整行宽度的三态筛选复选行（带悬停高亮、矢量勾选/半选、超长裁切自动悬停提示与 A11y 元信息）。
+pub fn checklist_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    checked: bool,
+    mixed: bool,
+    row_h: f32,
+) -> bool {
+    let pal = crate::theme::palette();
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width().max(80.0), row_h),
+        egui::Sense::click(),
+    );
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, checked, label)
+    });
+    if mixed {
+        let _ = ui.ctx().accesskit_node_builder(resp.id, |node| {
+            node.set_toggled(egui::accesskit::Toggled::Mixed);
+        });
+    }
+    let p = ui.painter();
+    if resp.hovered() || resp.is_pointer_button_down_on() {
+        let bg = if resp.is_pointer_button_down_on() {
+            pal.pressed
+        } else {
+            pal.hover
+        };
+        p.rect_filled(rect.shrink2(Vec2::new(2.0, 0.0)), 3.0, bg);
+    }
+    let box_sz = 13.0_f32.min((row_h - 4.0).max(11.0));
+    let boxr = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 6.0, rect.center().y - box_sz * 0.5),
+        Vec2::splat(box_sz),
+    );
+    let active = checked || mixed;
+    let ink = if pal.theme.is_dark() {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    };
+    p.rect_filled(boxr, 2.5, if active { pal.accent } else { pal.card_bg });
+    p.rect_stroke(
+        boxr,
+        2.5,
+        Stroke::new(1.0, if active { pal.accent } else { pal.text_muted }),
+        egui::StrokeKind::Inside,
+    );
+    if mixed {
+        p.rect_filled(
+            egui::Rect::from_center_size(boxr.center(), Vec2::new(7.0, 1.6)),
+            0.0,
+            ink,
+        );
+    } else if checked {
+        let st_ck = Stroke::new(1.6, ink);
+        let mid = egui::pos2(boxr.left() + box_sz * 0.4, boxr.bottom() - box_sz * 0.25);
+        p.line_segment([egui::pos2(boxr.left() + box_sz * 0.2, boxr.center().y), mid], st_ck);
+        p.line_segment([mid, egui::pos2(boxr.right() - box_sz * 0.17, boxr.top() + box_sz * 0.25)], st_ck);
+    }
+    let text_left = boxr.right() + 7.0;
+    let max_text_w = (rect.right() - text_left - 4.0).max(20.0);
+    let font = FontId::proportional(12.0);
+    let galley = p.layout_no_wrap(label.to_string(), font, pal.text);
+    let clipped = galley.size().x > max_text_w;
+    let text_clip = egui::Rect::from_min_max(
+        egui::pos2(text_left, rect.top()),
+        egui::pos2(rect.right() - 4.0, rect.bottom()),
+    );
+    p.with_clip_rect(ui.clip_rect().intersect(text_clip)).galley(
+        egui::pos2(text_left, rect.center().y - galley.size().y * 0.5),
+        galley,
+        pal.text,
+    );
+    focus_ring(ui, &resp, rect.shrink(1.0), 3.0);
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
+    if clipped {
+        resp.on_hover_text(label).clicked()
+    } else {
+        resp.clicked()
+    }
+}
+
+/// 标准带边框全宽纵向滚动列表框：内置 `auto_shrink([false, false])` 与右侧清晰滚动条，
+/// 确保指针停在列表框任意横向位置都能响应滚轮。
+pub fn scroll_list_frame<R>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    max_height: f32,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let pal = crate::theme::palette();
+    egui::Frame::NONE
+        .fill(pal.page_bg)
+        .stroke(Stroke::new(1.0, pal.card_border))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(4, 4))
+        .show(ui, |ui| {
+            let list_w = ui.available_width().max(120.0);
+            ui.set_min_width(list_w);
+            ui.set_max_width(list_w);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            style_list_scrollbar(ui);
+            egui::ScrollArea::vertical()
+                .id_salt(id_salt)
+                .max_height(max_height)
+                .min_scrolled_height(max_height.min(120.0))
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .show(ui, add_contents)
+        })
+        .inner
+}
+
+/// 标准化筛选勾选列表框配置（搜索 + 固定三态全选 + 虚拟化 `show_rows` + 全宽滚轮滚动）。
+pub struct FilterListConfig<'a, S: std::hash::Hash> {
+    pub scroll_salt: S,
+    pub width: f32,
+    pub list_height: f32,
+    pub search_hint: &'a str,
+    pub empty_text: &'a str,
+    pub row_height: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FilterListOutcome {
+    pub scroll_y: f32,
+    #[allow(dead_code)]
+    pub matched_count: usize,
+    pub changed: bool,
+}
+
+/// 渲染标准筛选列表框（搜索框 + 顶部对齐的三态「(全选)」与已选计数 + 带边框虚拟化滚动复选列表）。
+pub fn filter_list_box<T, S: std::hash::Hash>(
+    ui: &mut egui::Ui,
+    cfg: FilterListConfig<'_, S>,
+    search: &mut String,
+    items: &[T],
+    mut key_of: impl FnMut(&T) -> &str,
+    mut label_of: impl FnMut(&T) -> &str,
+    mut matches_query: impl FnMut(&T, &str) -> bool,
+    selected: &mut std::collections::HashSet<String>,
+) -> FilterListOutcome {
+    let pal = crate::theme::palette();
+    let mut changed = false;
+
+    // 1. 搜索栏 + 快捷清除
+    ui.horizontal(|ui| {
+        ui.set_width(cfg.width);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if !search.is_empty() && ui.small_button("×").clicked() {
+                search.clear();
+            }
+            let edit_w = ui.available_width().max(80.0);
+            ui.add_sized(
+                [edit_w, 24.0],
+                egui::TextEdit::singleline(search)
+                    .desired_width(edit_w)
+                    .hint_text(cfg.search_hint),
+            );
+        });
+    });
+    ui.add_space(4.0);
+
+    let matched: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| matches_query(it, search))
+        .map(|(i, _)| i)
+        .collect();
+    let matched_checked = matched
+        .iter()
+        .filter(|&&i| selected.contains(key_of(&items[i])))
+        .count();
+    let all_matched_on = !matched.is_empty() && matched_checked == matched.len();
+    let mixed_matched = matched_checked > 0 && matched_checked < matched.len();
+
+    // 2. 顶部固定「(全选)」复选行（与下方列表框内复选框像素对齐）+ 已选计数
+    let selected_in_items = items
+        .iter()
+        .filter(|it| selected.contains(key_of(it)))
+        .count();
+    egui::Frame::NONE
+        .inner_margin(egui::Margin::symmetric(4, 0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_width((cfg.width - 8.0).max(120.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{}/{}", selected_in_items, items.len()))
+                            .size(11.0)
+                            .color(pal.text_weak),
+                    );
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let all_lbl = if search.trim().is_empty() {
+                            "(全选)"
+                        } else {
+                            "(全选搜索结果)"
+                        };
+                        if checklist_row(ui, all_lbl, all_matched_on, mixed_matched, cfg.row_height)
+                        {
+                            changed = true;
+                            if all_matched_on {
+                                for &idx in &matched {
+                                    selected.remove(key_of(&items[idx]));
+                                }
+                            } else {
+                                for &idx in &matched {
+                                    selected.insert(key_of(&items[idx]).to_owned());
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+        });
+    ui.add_space(3.0);
+
+    // 3. 带边框全宽虚拟化滚动列表
+    let mut scroll_y = 0.0;
+    egui::Frame::NONE
+        .fill(pal.page_bg)
+        .stroke(Stroke::new(1.0, pal.card_border))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(4, 4))
+        .show(ui, |ui| {
+            let list_w = ui.available_width().max(120.0);
+            ui.set_min_width(list_w);
+            ui.set_max_width(list_w);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            style_list_scrollbar(ui);
+            if matched.is_empty() {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(list_w, cfg.list_height.min(120.0)),
+                    egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new(cfg.empty_text)
+                                .size(12.0)
+                                .color(pal.text_weak),
+                        );
+                    },
+                );
+            } else {
+                let scroll_out = egui::ScrollArea::vertical()
+                    .id_salt(cfg.scroll_salt)
+                    .max_height(cfg.list_height)
+                    .min_scrolled_height(cfg.list_height.min(120.0))
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                    )
+                    .show_rows(ui, cfg.row_height, matched.len(), |ui, range| {
+                        for pos in range {
+                            let it = &items[matched[pos]];
+                            let k = key_of(it);
+                            let on = selected.contains(k);
+                            if checklist_row(ui, label_of(it), on, false, cfg.row_height) {
+                                changed = true;
+                                if on {
+                                    selected.remove(k);
+                                } else {
+                                    selected.insert(k.to_owned());
+                                }
+                            }
+                        }
+                    });
+                scroll_y = scroll_out.state.offset.y;
+            }
+        });
+
+    FilterListOutcome {
+        scroll_y,
+        matched_count: matched.len(),
+        changed,
+    }
+}
+
 #[cfg(test)]
 mod state_tests {
     use super::*;
@@ -3616,5 +4110,180 @@ mod state_tests {
         assert!(!rephc);
 
         crate::theme::set_current_theme(orig);
+    }
+
+    #[test]
+    fn side_panel_card_locks_width_and_resizes_narrower_without_snapback() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let mut last_rect = egui::Rect::NOTHING;
+        let run_frame = |events: Vec<egui::Event>, out_rect: &mut egui::Rect| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                let resp = side_panel_card("unit_test_side_panel_card", 340.0, 240.0..=500.0)
+                    .show(ctx, |ui, inner_w| {
+                        // 故意在内部塞入一行超长标签与宽控件，验证不会把侧边栏反推撑宽
+                        ui.horizontal(|ui| {
+                            ui.set_width(inner_w);
+                            ui.label("这是一段刻意很长很长用来检验防撑宽与防回弹宽锁的标题文字");
+                        });
+                    });
+                *out_rect = resp.response.rect;
+                egui::CentralPanel::default().show(ctx, |_| {});
+            });
+        };
+
+        for _ in 0..4 {
+            run_frame(vec![], &mut last_rect);
+        }
+        let w_initial = last_rect.width();
+        assert!(
+            (w_initial - 340.0).abs() <= 2.0,
+            "侧边栏初始宽度应稳定在 340px 附近，不应被子控件撑宽：w={w_initial:.1}"
+        );
+
+        // 拖动左边缘向右收缩 70px（340 -> ~270）
+        let edge_x = last_rect.left();
+        let edge_y = last_rect.center().y;
+        run_frame(
+            vec![
+                egui::Event::PointerMoved(egui::pos2(edge_x, edge_y)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(edge_x, edge_y),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut last_rect,
+        );
+        for step in 1..=5 {
+            let x = edge_x + 14.0 * step as f32;
+            run_frame(vec![egui::Event::PointerMoved(egui::pos2(x, edge_y))], &mut last_rect);
+        }
+        run_frame(
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(edge_x + 70.0, edge_y),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut last_rect,
+        );
+        let w_after_drag = last_rect.width();
+        assert!(
+            w_after_drag < w_initial - 40.0,
+            "向右拖动收缩后宽度应明显变窄：before={w_initial:.1}, after={w_after_drag:.1}"
+        );
+
+        // 松手后连续跑多帧空闲帧，验证绝不会回弹变宽或逐帧向左漂移
+        for _ in 0..8 {
+            run_frame(vec![], &mut last_rect);
+        }
+        assert!(
+            (last_rect.width() - w_after_drag).abs() <= 1.5,
+            "松手后侧边栏宽度不得回弹或漂移：after_drag={w_after_drag:.1}, settled={:.1}",
+            last_rect.width()
+        );
+    }
+
+    #[test]
+    fn filter_list_box_scrolls_across_full_width_and_supports_search() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1024.0, 768.0));
+        let items: Vec<(String, String)> = (0..60)
+            .map(|i| (format!("k{i}"), format!("2021/{}/1", (i % 12) + 1)))
+            .collect();
+        let mut selected: std::collections::HashSet<String> =
+            items.iter().map(|(k, _)| k.clone()).collect();
+        let mut search = String::new();
+
+        let mut run_frame =
+            |events: Vec<egui::Event>, search_ref: &mut String| -> (FilterListOutcome, egui::Rect) {
+                let mut out = FilterListOutcome::default();
+                let mut rect = egui::Rect::NOTHING;
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    let area = egui::Area::new(egui::Id::new("test_filter_list_box_area"))
+                        .fixed_pos(egui::pos2(100.0, 80.0))
+                        .show(ctx, |ui| {
+                            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                ui.set_width(260.0);
+                                out = filter_list_box(
+                                    ui,
+                                    FilterListConfig {
+                                        scroll_salt: "test_flb_scroll",
+                                        width: 260.0,
+                                        list_height: 180.0,
+                                        search_hint: "搜索…",
+                                        empty_text: "无匹配项",
+                                        row_height: 22.0,
+                                    },
+                                    search_ref,
+                                    &items,
+                                    |(k, _)| k.as_str(),
+                                    |(_, l)| l.as_str(),
+                                    |(_, l), q| q.is_empty() || l.contains(q.trim()),
+                                    &mut selected,
+                                );
+                            });
+                        });
+                    rect = area.response.rect;
+                });
+                (out, rect)
+            };
+
+        let mut last_out = FilterListOutcome::default();
+        let mut area_rect = egui::Rect::NOTHING;
+        for _ in 0..3 {
+            (last_out, area_rect) = run_frame(vec![], &mut search);
+        }
+        assert_eq!(last_out.matched_count, 60);
+
+        // 指针停在列表框右侧 80% 空白处滚动滚轮，必须真正滚下去
+        let right_pos = egui::pos2(
+            area_rect.left() + area_rect.width() * 0.80,
+            area_rect.top() + area_rect.height() * 0.65,
+        );
+        let _ = run_frame(vec![egui::Event::PointerMoved(right_pos)], &mut search);
+        for _ in 0..5 {
+            (last_out, _) = run_frame(
+                vec![
+                    egui::Event::PointerMoved(right_pos),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: Vec2::new(0.0, -100.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut search,
+            );
+        }
+        for _ in 0..4 {
+            (last_out, _) = run_frame(vec![], &mut search);
+        }
+        assert!(
+            last_out.scroll_y > 60.0,
+            "filter_list_box 右侧空白处滚动滚轮必须生效：scroll_y={:.1}",
+            last_out.scroll_y
+        );
+
+        // 搜索过滤与空结果态校验
+        search = "2021/12/1".into();
+        (last_out, _) = run_frame(vec![], &mut search);
+        assert_eq!(last_out.matched_count, 5);
+
+        search = "__no_such_item__".into();
+        (last_out, _) = run_frame(vec![], &mut search);
+        assert_eq!(last_out.matched_count, 0);
+        assert_eq!(last_out.scroll_y, 0.0);
     }
 }

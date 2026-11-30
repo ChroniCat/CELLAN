@@ -542,6 +542,38 @@ pub fn format_value_in(
     crate::formula::with_date_system(sys, || format_value(v, fmt))
 }
 
+/// 面向用户界面的统一单元格展示格式化入口（按单元格样式与工作簿日期体系格式化）。
+/// 弹窗、标签、预览、搜索结果、监视窗口、切片器标题等所有面向用户展示的场景都应调用本函数
+/// 或 `Workbook::display_cell`，禁止对可能含日期/数字格式的单元格裸调 `Value::display()`。
+pub fn format_cell_display(
+    sheet: &crate::model::Sheet,
+    styles: &StyleTable,
+    sys: crate::model::DateSystem,
+    row: u32,
+    col: u32,
+) -> String {
+    let v = sheet.value_ref(row, col);
+    if matches!(v.as_ref(), crate::model::Value::Empty) {
+        return String::new();
+    }
+    let fmt = &styles.get(sheet.style_of(row, col)).format;
+    format_value_in(sys, v.as_ref(), fmt)
+}
+
+/// 已知单元格值与样式索引时的统一 UI 展示格式化入口（避免热循环重复查表）。
+pub fn format_cell_value_display(
+    v: &crate::model::Value,
+    style_id: u16,
+    styles: &StyleTable,
+    sys: crate::model::DateSystem,
+) -> String {
+    if matches!(v, crate::model::Value::Empty) {
+        return String::new();
+    }
+    let fmt = &styles.get(style_id).format;
+    format_value_in(sys, v, fmt)
+}
+
 /// 按字面格式串格式化（供 `TEXT()` 使用，不把 `mm-dd-yy` 改写成本机区域短日期）。
 pub fn format_value_literal_in(
     sys: crate::model::DateSystem,
@@ -3203,5 +3235,48 @@ mod tests {
         assert_eq!(crate::model::format_number(-0.0), "0");
         assert_eq!(crate::model::format_number(123.45000), "123.45");
         assert_eq!(crate::model::format_number(f64::NAN), "#NUM!");
+    }
+
+    #[test]
+    fn format_cell_display_and_workbook_display_cell_respect_formats_and_date_system() {
+        let mut wb = crate::model::Workbook::new_blank();
+        let ym_sid = wb.styles.intern(CellStyle {
+            format: "yyyy/mm".into(),
+            ..Default::default()
+        });
+        let ymd_sid = wb.styles.intern(CellStyle {
+            format: "yyyy-mm-dd".into(),
+            ..Default::default()
+        });
+        let pct_sid = wb.styles.intern(CellStyle {
+            format: "0.0%".into(),
+            ..Default::default()
+        });
+        let money_sid = wb.styles.intern(CellStyle {
+            format: "#,##0.00".into(),
+            ..Default::default()
+        });
+        {
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 0, crate::model::Cell { value: crate::model::Value::Number(44409.0), formula: None });
+            sh.set_style(0, 0, ym_sid);
+            sh.set(0, 1, crate::model::Cell { value: crate::model::Value::Number(44409.0), formula: None });
+            sh.set_style(0, 1, ymd_sid);
+            sh.set(0, 2, crate::model::Cell { value: crate::model::Value::Number(0.25), formula: None });
+            sh.set_style(0, 2, pct_sid);
+            sh.set(0, 3, crate::model::Cell { value: crate::model::Value::Number(1234.5), formula: None });
+            sh.set_style(0, 3, money_sid);
+            sh.set(0, 4, crate::model::Cell { value: crate::model::Value::Number(44409.0), formula: None });
+        }
+        assert_eq!(wb.display_cell(0, 0, 0), "2021/08");
+        assert_eq!(wb.display_cell(0, 0, 1), "2021-08-01");
+        assert_eq!(wb.display_cell(0, 0, 2), "25.0%");
+        assert_eq!(wb.display_cell(0, 0, 3), "1,234.50");
+        assert_eq!(wb.display_cell(0, 0, 4), "44409");
+        assert_eq!(wb.display_cell(0, 9, 9), "");
+
+        // 1904 日期体系下同一序列号多 1462 天（2025-08-02）
+        wb.date_system = crate::model::DateSystem::D1904;
+        assert_eq!(wb.display_cell(0, 0, 1), "2025-08-02");
     }
 }

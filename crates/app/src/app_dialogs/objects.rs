@@ -370,11 +370,10 @@ impl SheetApp {
             .map(|c| {
                 (
                     c,
-                    self.wb
-                        .sheet(self.sheet_idx)
-                        .get(sr1, c)
-                        .map(|x| x.value.display())
-                        .unwrap_or_else(|| cell_name(0, c)),
+                    {
+                        let s = self.wb.display_cell(self.sheet_idx, sr1, c);
+                        if s.is_empty() { cell_name(0, c) } else { s }
+                    },
                 )
             })
             .collect();
@@ -556,11 +555,10 @@ impl SheetApp {
             .map(|c| {
                 (
                     c,
-                    self.wb
-                        .sheet(self.sheet_idx)
-                        .get(sr1, c)
-                        .map(|x| x.value.display())
-                        .unwrap_or_else(|| cell_name(0, c)),
+                    {
+                        let s = self.wb.display_cell(self.sheet_idx, sr1, c);
+                        if s.is_empty() { cell_name(0, c) } else { s }
+                    },
                 )
             })
             .collect();
@@ -761,10 +759,12 @@ impl SheetApp {
                                             .get(spec.source.0 + 1, c)
                                             .map(|x| x.value.display())
                                             .unwrap_or_default();
+                                        let first_disp =
+                                            self.wb.display_cell(self.sheet_idx, spec.source.0 + 1, c);
                                         if ui
                                             .selectable_label(
                                                 matches!(&cur, Some((bc, _)) if *bc == c),
-                                                format!("以 {} 的「{}」为基准", fname(c), first),
+                                                format!("以 {} 的「{}」为基准", fname(c), first_disp),
                                             )
                                             .clicked()
                                         {
@@ -815,7 +815,10 @@ impl SheetApp {
                                     .selected_text(item.clone())
                                     .width(96.0)
                                     .show_ui(ui, |ui| {
-                                        egui::ScrollArea::vertical().max_height(260.0).show_rows(
+                                        egui::ScrollArea::vertical()
+                                            .max_height(260.0)
+                                            .auto_shrink([false, true])
+                                            .show_rows(
                                             ui,
                                             18.0,
                                             items.len(),

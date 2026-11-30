@@ -101,7 +101,10 @@ impl SheetApp {
             .open(&mut open)
             .resizable(false)
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(560.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                     dlg_section(ui, "纸张与方向");
                     ui.horizontal(|ui| {
                         let paper = draft.paper_label().to_string();

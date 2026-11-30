@@ -1747,7 +1747,10 @@ impl SheetApp {
                         egui::popup_below_widget(ui, switcher_id, &resp, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
                             ui.set_width(260.0);
                             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(300.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
                                 for (i, (_uid, title, dirty, active)) in tab_metas.iter().enumerate() {
                                     let text = if *dirty { format!("{title}（未保存）") } else { title.clone() };
                                     let row = egui::SelectableLabel::new(*active, &text);

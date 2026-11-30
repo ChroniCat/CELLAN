@@ -111,7 +111,10 @@ impl SheetApp {
             } else if dialog.certificates.is_empty() {
                 ui.label("未找到可用的 RSA 文档签名证书。请确认 Windows 当前用户的“个人”证书库中有有效证书及其私钥，然后刷新。");
             } else {
-                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(240.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                     for (index, cert) in dialog.certificates.iter().enumerate() {
                         ui.radio_value(&mut dialog.selected, Some(index), &cert.subject);
                         ui.small(format!("有效期至 {}　指纹 {}", cert.expires, cert.thumbprint));

@@ -133,10 +133,8 @@ impl SheetApp {
         let Some(p) = self.external_pivot_at(self.sel).cloned() else {
             return false;
         };
-        let run = egui::SidePanel::right("pivot_external_fields")
-            .resizable(true)
-            .default_width(340.0)
-            .show(ctx, |ui| self.pivot_ui.desktop.show(ui, &p))
+        let run = crate::ui_kit::side_panel_card("pivot_external_fields", 340.0, 260.0..=520.0)
+            .show(ctx, |ui, _inner_w| self.pivot_ui.desktop.show(ui, &p))
             .inner;
         if run {
             self.start_desktop_pivot(p);
@@ -574,6 +572,7 @@ impl DesktopState {
         egui::ScrollArea::vertical()
             .id_salt("external_fields")
             .max_height(230.0)
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 for field in &pivot.cache.fields {
                     let caption = if field.measure {
@@ -662,6 +661,7 @@ impl DesktopState {
             egui::ScrollArea::vertical()
                 .id_salt("external_members")
                 .max_height(180.0)
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
                     for (member, caption) in &control.members {
                         let mut chosen = self.members.contains(member);

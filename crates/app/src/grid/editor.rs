@@ -494,8 +494,10 @@ impl SheetApp {
                                 }
                                 // 长序列只画可视行，10 万项也不会卡住。
                                 let row_h = ui.text_style_height(&egui::TextStyle::Body);
+                                ui_kit::style_list_scrollbar(ui);
                                 egui::ScrollArea::vertical()
                                     .max_height(260.0)
+                                    .auto_shrink([false, true])
                                     .show_rows(ui, row_h, count, |ui, range| {
                                         for i in range {
                                             let it = self.dv_item_at(i);

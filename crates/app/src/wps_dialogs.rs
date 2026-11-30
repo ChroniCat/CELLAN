@@ -304,7 +304,11 @@ impl SheetApp {
                         .inner_margin(egui::Margin::same(4))
                         .show(ui, |ui| {
                             ui.set_width(pop_w);
-                            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                            ui_kit::style_list_scrollbar(ui);
+                            egui::ScrollArea::vertical()
+                                .max_height(180.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
                                 if pop_mode == 1 {
                                     for name in sheetcore::style::FONT_CHOICES {
                                         let lbl = if name.is_empty() { "默认" } else { *name };

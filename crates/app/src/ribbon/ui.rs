@@ -1952,7 +1952,11 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
                 ui.set_width(frame_width);
                 ui.set_max_height(max_height);
                 ui.spacing_mut().item_spacing.y = 2.0;
-                egui::ScrollArea::vertical().id_salt(scroll_key).max_height(max_height).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(scroll_key)
+                    .max_height(max_height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                     let inner_w = ui.available_width().min(frame_width);
                     match &p.kind {
                         PopupKind::Menu(m) => {
@@ -2079,7 +2083,11 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
                     ui.set_width(width);
                     ui.set_max_height(max_height);
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    egui::ScrollArea::vertical().id_salt(&sub.ctl.id).max_height(max_height).show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt(&sub.ctl.id)
+                        .max_height(max_height)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
                         let sub_inner_w = ui.available_width().min(width);
                         draw_menu_nodes(
                             app,
@@ -2239,8 +2247,10 @@ fn font_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
             .show(&ctx, |ui| {
                 ui_kit::popup_frame(ui.style()).show(ui, |ui| {
                     ui.set_min_width(176.0);
+                    ui_kit::style_list_scrollbar(ui);
                     egui::ScrollArea::vertical()
                         .max_height(320.0)
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
                             for name in sheetcore::style::FONT_CHOICES {
                                 let label = if name.is_empty() { "默认" } else { *name };
@@ -2375,8 +2385,10 @@ fn size_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
             .show(&ctx, |ui| {
                 ui_kit::popup_frame(ui.style()).show(ui, |ui| {
                     ui.set_min_width(92.0);
+                    ui_kit::style_list_scrollbar(ui);
                     egui::ScrollArea::vertical()
                         .max_height(300.0)
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
                             for size in [
                                 9.0f32, 10.0, 11.0, 12.0, 14.0, 16.0, 18.0, 20.0, 24.0, 28.0,

@@ -1001,6 +1001,7 @@ impl SheetApp {
                         egui::ScrollArea::vertical()
                             .id_salt("print_studio_controls")
                             .max_height((ui.available_height() - 6.0).max(320.0))
+                            .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 // 1. 打印机与硬件属性
                                 crate::dlg_section(ui, "打印机与作业");
@@ -1505,6 +1506,7 @@ impl SheetApp {
                                         egui::ScrollArea::vertical()
                                             .id_salt("studio_thumbs")
                                             .max_height(canvas_h)
+                                            .auto_shrink([false, false])
                                             .show(ui, |ui| {
                                                 let max_show = total.min(24);
                                                 let th_w = 78.0;
@@ -1572,6 +1574,7 @@ impl SheetApp {
                                     egui::ScrollArea::both()
                                         .id_salt("studio_paper_desk")
                                         .max_height(canvas_h)
+                                        .auto_shrink([false, false])
                                         .show(ui, |ui| {
                                             let base_h = if self.print_studio.facing_pages && ops_next.is_some() {
                                                 410.0

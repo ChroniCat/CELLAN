@@ -471,10 +471,13 @@ pub fn previews() -> &'static [Preview] {
                 for r in 0..3 {
                     let mut row = Vec::new();
                     for c in 0..4 {
-                        let text = sh
-                            .get(r, c)
-                            .map(|cell| cell.value.display())
-                            .unwrap_or_default();
+                        let text = sheetcore::style::format_cell_display(
+                            sh,
+                            &wb.styles,
+                            wb.date_system,
+                            r,
+                            c,
+                        );
                         let st = wb.styles.get(sh.style_of(r, c));
                         row.push(PreviewCell {
                             text,

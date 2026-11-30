@@ -93,7 +93,16 @@ impl HistoryPanel {
                             for r in r1..=r2.min(r1.saturating_add(5)) {
                                 let cells = (c1..=c2.min(c1.saturating_add(4)))
                                     .map(|c| {
-                                        sheet.value(r, c).display().chars().take(100).collect()
+                                        sheetcore::style::format_cell_display(
+                                            sheet,
+                                            &book.styles,
+                                            book.date_system,
+                                            r,
+                                            c,
+                                        )
+                                        .chars()
+                                        .take(100)
+                                        .collect()
                                     })
                                     .collect();
                                 sample.push(cells);
@@ -138,7 +147,7 @@ impl HistoryPanel {
         let mut preview = None;
         let mut export = None;
         let mut refresh = false;
-        egui::SidePanel::right("workbook_version_history").default_width(330.0).resizable(true).show(ctx, |ui| {
+        crate::ui_kit::side_panel_card("workbook_version_history", 330.0, 260.0..=520.0).show(ctx, |ui, _inner_w| {
             ui.horizontal(|ui| {
                 ui.heading("本地版本历史");
                 if ui.button("关闭").clicked() { self.open = false; }
@@ -150,7 +159,11 @@ impl HistoryPanel {
             ui.add_enabled_ui(self.task.is_none(), |ui| {
                 if ui.button("刷新").clicked() { refresh = true; }
                 if self.versions.is_empty() { ui.label("当前没有已留存的版本。"); }
-                egui::ScrollArea::vertical().id_salt("saved_versions").max_height(ui.available_height() * 0.55).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("saved_versions")
+                    .max_height(ui.available_height() * 0.55)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                     for version in &self.versions {
                         ui.separator();
                         ui.label(&version.stamp);
@@ -172,7 +185,10 @@ impl HistoryPanel {
             if !self.preview.is_empty() {
                 ui.separator();
                 ui.label("工作表预览（各表使用区域的前 6 行、5 列）");
-                egui::ScrollArea::both().id_salt("saved_preview").show(ui, |ui| {
+                egui::ScrollArea::both()
+                    .id_salt("saved_preview")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
                     for (i,sheet) in self.preview.iter().enumerate() {
                         ui.collapsing(&sheet.name, |ui| {
                             egui::Grid::new(("version_sheet",i)).striped(true).show(ui, |ui| {

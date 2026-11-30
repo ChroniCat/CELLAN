@@ -207,7 +207,9 @@ impl Value {
         }
     }
 
-    /// 显示用文本（数字去掉多余的 .0）
+    /// 原始未格式化文本（数字去掉多余的 .0，**不应用**日期/货币/百分比等数字格式）。
+    /// 仅用于内部匹配键、序列化、公式或调试；面向用户界面展示时请改用
+    /// `Workbook::display_cell` 或 `crate::style::format_cell_display`。
     pub fn display(&self) -> String {
         match self {
             Value::Empty => String::new(),
@@ -2426,6 +2428,14 @@ impl Workbook {
 
     pub fn sheet(&self, idx: usize) -> &Sheet {
         &self.sheets[idx.min(self.sheets.len() - 1)]
+    }
+
+    /// 面向用户界面的统一单元格展示文本入口（自动套用单元格数字/日期格式与工作簿日期体系）。
+    pub fn display_cell(&self, sheet_idx: usize, row: u32, col: u32) -> String {
+        let Some(sh) = self.sheets.get(sheet_idx) else {
+            return String::new();
+        };
+        crate::style::format_cell_display(sh, &self.styles, self.date_system, row, col)
     }
 
     pub fn sheet_mut(&mut self, idx: usize) -> &mut Sheet {

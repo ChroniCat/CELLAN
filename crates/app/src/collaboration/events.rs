@@ -198,12 +198,22 @@ impl SheetApp {
                         if let Some(initial) = self.pending_edit.take() {
                             let (r, c) = (row, col);
                             let buf = if initial.is_empty() {
-                                match self.wb.sheet(sheet).get(r, c) {
+                                let sh = self.wb.sheet(sheet);
+                                match sh.get(r, c) {
                                     Some(cell) => cell
                                         .formula
                                         .as_deref()
                                         .map(|f| f.to_string())
-                                        .unwrap_or_else(|| cell.value.display()),
+                                        .unwrap_or_else(|| {
+                                            let sid = sh.style_of(r, c);
+                                            let st = self.wb.styles.get(sid);
+                                            sheetcore::input_parse::format_cell_for_edit(
+                                                self.wb.date_system,
+                                                &cell.value,
+                                                &st.format,
+                                                self.wb.styles.quote_of(sid),
+                                            )
+                                        }),
                                     None => String::new(),
                                 }
                             } else {

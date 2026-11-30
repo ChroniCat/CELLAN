@@ -3863,7 +3863,10 @@ impl SheetApp {
                     );
                 }
                 ui.separator();
-                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(260.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                     for p in &diag.problems {
                         let head = format!(
                             "{}{} · {}",
@@ -10507,7 +10510,10 @@ impl SheetApp {
                     ui.checkbox(&mut dlg.header, "首行是表头");
                 }));
                 ui.label("勾选下面的列按文本导入（保留 00123、18 位账号这类前导零）：");
-                egui::ScrollArea::both().max_height(260.0).show(ui, |ui| {
+                egui::ScrollArea::both()
+                    .max_height(260.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                     egui::Grid::new("csv_preview").striped(true).show(ui, |ui| {
                         let cols = dlg.cols;
                         for c in 0..cols {
@@ -10648,12 +10654,7 @@ impl SheetApp {
         }
         let mut names: Vec<String> = Vec::new();
         for c in c1..=c2 {
-            let v = self
-                .wb
-                .sheet(self.sheet_idx)
-                .get(r1, c)
-                .map(|x| x.value.display())
-                .unwrap_or_default();
+            let v = self.wb.display_cell(self.sheet_idx, r1, c);
             names.push(if v.trim().is_empty() {
                 format!("列{}", c - c1 + 1)
             } else {
@@ -11645,7 +11646,10 @@ impl SheetApp {
                 if blocks.is_empty() {
                     ui.label("当前工作表没有条件格式规则。");
                 }
-                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(420.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                     for (bi, blk) in blocks.iter().enumerate() {
                         let range_text = blk
                             .ranges
@@ -12065,12 +12069,7 @@ impl SheetApp {
                     ui.label(egui::RichText::new("按列从左到右写：常规 / 文本 / 日期 / 跳过（跳过=该列不导入，后面的列左移）").weak());
                     ui.checkbox(&mut dlg.detect_types, "识别数字/日期（前导零保留为文本）");
                     let (r1, c1, _, _) = self.sel_rect();
-                    let sample = self
-                        .wb
-                        .sheet(self.sheet_idx)
-                        .get(r1, c1)
-                        .map(|x| x.value.display())
-                        .unwrap_or_default();
+                    let sample = self.wb.display_cell(self.sheet_idx, r1, c1);
                     if !sample.is_empty() {
                         let fixed = if dlg.split_fixed {
                             sheetcore::data_tools::parse_fixed_widths(&dlg.widths)
@@ -17016,7 +17015,10 @@ fn clear_values(&mut self) {
                     ui.label(egui::RichText::new("选区里没有需要转换的内容。").size(12.0));
                 } else {
                     let all_sheets = self.zh_preview_all_sheets;
-                    egui::ScrollArea::vertical().max_height(330.0).show_rows(
+                    egui::ScrollArea::vertical()
+                        .max_height(330.0)
+                        .auto_shrink([false, true])
+                        .show_rows(
                         ui,
                         20.0,
                         self.zh_preview.len(),
@@ -17373,7 +17375,10 @@ fn clear_values(&mut self) {
                         rows_view.extend(order_idx.into_iter().map(ProofRow::Item));
                     }
                     let sc_proof_rect = debug_flags::is_set("SC_PROOF_RECT");
-                    egui::ScrollArea::vertical().max_height(320.0).show_rows(
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .auto_shrink([false, true])
+                        .show_rows(
                         ui,
                         22.0,
                         rows_view.len(),
@@ -18256,10 +18261,11 @@ fn clear_selection(&mut self) {
                     && p.removed == removed_cells
             });
         if loss > 0 && !confirmed {
-            let shown = if anchor.value.display().is_empty() {
+            let anchor_disp = self.wb.display_cell(self.sheet_idx, r1, c1);
+            let shown = if anchor_disp.is_empty() {
                 "（空）".to_string()
             } else {
-                anchor.value.display()
+                anchor_disp
             };
             self.merge_pending = Some(MergePending {
                 wb_epoch: self.wb_epoch,
@@ -19358,8 +19364,8 @@ fn clear_selection(&mut self) {
     /// 打开超链接编辑框并预填已有地址、显示文字与悬停提示（ScreenTip）
     pub(crate) fn open_hyperlink_dialog(&mut self) {
         let (r, c) = self.sel;
+        let text = self.wb.display_cell(self.sheet_idx, r, c);
         let sh = self.wb.sheet(self.sheet_idx);
-        let text = sh.value(r, c).display();
         let (url, tooltip) = if let Some(link) = sh.hyperlinks.get(&(r, c)) {
             let u = if !link.location.is_empty() {
                 if link.location.starts_with('#') {
@@ -19632,7 +19638,7 @@ fn clear_selection(&mut self) {
             return;
         }
         let (r, c) = self.sel;
-        let mut buf = self.wb.sheet(self.sheet_idx).value(r, c).display();
+        let mut buf = self.format_cell_edit_text(r, c);
         buf.push(ch);
         self.editing = Some(EditState::new(buf));
     }
@@ -19799,7 +19805,10 @@ fn clear_selection(&mut self) {
                     ui.label(egui::RichText::new("没有发现错误。").size(12.0));
                 }
                 if !self.error_list.is_empty() {
-                    egui::ScrollArea::vertical().max_height(320.0).show_rows(
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .auto_shrink([false, true])
+                        .show_rows(
                         ui,
                         20.0,
                         self.error_list.len(),
@@ -20562,7 +20571,10 @@ fn clear_selection(&mut self) {
                     let pal = theme::palette();
                     let cur_hover: Option<usize> =
                         ui.data(|d| d.get_temp(egui::Id::new("undo_hist_hover")));
-                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
                         for (idx, lbl) in labels.iter().enumerate() {
                             let (r, resp) = ui.allocate_exact_size(
                                 Vec2::new(ui.available_width(), 22.0),
@@ -20726,7 +20738,10 @@ fn clear_selection(&mut self) {
                     .color(theme::palette().text_weak),
                 );
                 ui.add_space(4.0);
-                egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                     for &(si, r1, c1, r2, c2) in &targets {
                         let sname = self
                             .wb
@@ -20875,7 +20890,10 @@ fn clear_selection(&mut self) {
                         .color(theme::palette().text_weak),
                 );
                 ui.add_space(3.0);
-                egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(150.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                     if list.is_empty() {
                         ui.label(egui::RichText::new("还没有方案").size(11.0));
                     }
@@ -21622,7 +21640,10 @@ fn clear_selection(&mut self) {
                         ],
                     ),
                 ];
-                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(320.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                     for (name, list) in cats {
                         ui.label(egui::RichText::new(name).font(ui_kit::bold(ui_kit::T_BODY)));
                         ui.horizontal_wrapped(|ui| {
@@ -22067,7 +22088,10 @@ fn clear_selection(&mut self) {
                         ],
                     ),
                 ];
-                egui::ScrollArea::vertical().max_height(390.0).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(390.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                     let w = ui.available_width();
                     for (sec_idx, (title, items)) in sections.iter().enumerate() {
                         if sec_idx > 0 {
@@ -22183,7 +22207,10 @@ fn clear_selection(&mut self) {
             .open(&mut open)
             .resizable(true)
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                     egui::Grid::new("nm_grid").striped(true).num_columns(3).show(ui, |ui| {
                         ui.strong("名称");
                         ui.strong("引用位置");
@@ -22336,6 +22363,7 @@ fn clear_selection(&mut self) {
                 ui.label(egui::RichText::new("允许此工作表的所有用户进行：").strong());
                 egui::ScrollArea::vertical()
                     .max_height(180.0)
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
                         use sheetcore::protection::ProtPerms as P;
                         let mut row = |ui: &mut egui::Ui, label: &str, v: &mut bool| {
@@ -23049,7 +23077,10 @@ fn clear_selection(&mut self) {
                     ui_kit::autofocus(ui, &search);
                 });
                 ui.separator();
-                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(360.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                     let matches = self.sheet_list_matches(&query);
                     if matches.is_empty() {
                         ui.weak("没有匹配的工作表");
@@ -23169,7 +23200,10 @@ fn clear_selection(&mut self) {
                     }
                 });
                 ui.separator();
-                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(300.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                     egui::Grid::new("a11y_grid")
                         .num_columns(4)
                         .spacing([10.0, 4.0])
@@ -24045,12 +24079,10 @@ fn clear_selection(&mut self) {
             self.status = "先插入一个数据透视表，切片器才有可筛选的字段".into();
             return;
         };
-        let field = self
-            .wb
-            .sheet(si)
-            .get(spec.source.0, spec.row_field)
-            .map(|c| c.value.display())
-            .unwrap_or_else(|| "行字段".into());
+        let field = {
+            let s = self.wb.display_cell(si, spec.source.0, spec.row_field);
+            if s.is_empty() { "行字段".into() } else { s }
+        };
         let vals = sheetcore::formula::with_date_system(self.wb.date_system, || {
             sheetcore::pivot::row_values(self.wb.sheet(si), &spec)
         });
@@ -24159,8 +24191,10 @@ fn clear_selection(&mut self) {
                         egui::Frame::none()
                             .inner_margin(egui::Margin::same(8))
                             .show(ui, |ui| {
+                                ui_kit::style_list_scrollbar(ui);
                                 egui::ScrollArea::vertical()
                                     .max_height(220.0)
+                                    .auto_shrink([false, true])
                                     .show(ui, |ui| {
                                         for (v, on) in s.items.iter_mut() {
                                             if ui.checkbox(on, v.as_str()).changed() {
@@ -24219,7 +24253,17 @@ fn clear_selection(&mut self) {
                     for c in c1..=c2.min(c1 + 200) {
                         if let Some(cell) = sh.get(r, c) {
                             if let Some(f) = &cell.formula {
-                                out.push((r, c, f.to_string(), cell.value.display()));
+                                out.push((
+                                    r,
+                                    c,
+                                    f.to_string(),
+                                    sheetcore::style::format_cell_value_display(
+                                        &cell.value,
+                                        sh.style_of(r, c),
+                                        &self.wb.styles,
+                                        self.wb.date_system,
+                                    ),
+                                ));
                                 if out.len() >= 200 { break 'scan; }
                             }
                         }
@@ -24237,7 +24281,10 @@ fn clear_selection(&mut self) {
                 if rows.is_empty() {
                     ui.label("当前表没有公式单元格。");
                 }
-                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(280.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                     egui::Grid::new("watch_grid").num_columns(3).spacing([12.0, 4.0]).show(ui, |ui| {
                         ui.label(egui::RichText::new("单元格").size(11.0).weak());
                         ui.label(egui::RichText::new("公式").size(11.0).weak());
@@ -26022,7 +26069,10 @@ fn clear_selection(&mut self) {
                             }
                         });
                     });
-                    egui::ScrollArea::vertical().max_height(130.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(130.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
                         for entry in &tc.entries {
                             let hdr = if entry.timestamp.is_empty() {
                                 entry.author.clone()
@@ -28347,7 +28397,11 @@ impl SheetApp {
                         paint_fitted_label(ui.painter(), rect, title, ui_kit::medium_in(ctx, 11.0), pal.text_weak);
                     }
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    egui::ScrollArea::vertical().id_salt("find_result_rows").max_height(320.0)
+                    ui_kit::style_list_scrollbar(ui);
+                    egui::ScrollArea::vertical()
+                        .id_salt("find_result_rows")
+                        .max_height(320.0)
+                        .auto_shrink([false, true])
                         .show_rows(ui, 28.0, all.len(), |ui, rows| {
                             for i in rows {
                                 let h = &all[i];
@@ -28356,7 +28410,13 @@ impl SheetApp {
                                     .sheets
                                     .get(h.sheet)
                                     .map(|s| {
-                                        let val = s.value(h.row, h.col).display();
+                                        let val = sheetcore::style::format_cell_display(
+                                            s,
+                                            &self.wb.styles,
+                                            self.wb.date_system,
+                                            h.row,
+                                            h.col,
+                                        );
                                         let fml = s.formula_of(h.row, h.col);
                                         let ckey = sheetcore::model::CellRef::new(h.row, h.col);
                                         let thread = s.threads.get(&ckey);
@@ -29802,7 +29862,10 @@ fn elide(s: &str, max_chars: usize) -> String {
         let rect = ui.max_rect();
         // At very high OS scaling, even the compact layout needs vertical scrolling.
         if rect.height() < 320.0 {
-            egui::ScrollArea::vertical().id_salt("home_page_scroll").show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("home_page_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
                 let (page, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 320.0), Sense::hover());
                 self.draw_home_page(ui, page);
             });

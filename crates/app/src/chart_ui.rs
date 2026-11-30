@@ -930,6 +930,7 @@ impl SheetApp {
                         egui::ScrollArea::vertical()
                             .id_salt("chart_wiz_left")
                             .max_height(410.0)
+                            .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 for rec in &w.recs {
                                     let sel = w.selected_kind == rec.kind;
@@ -1224,17 +1225,10 @@ impl SheetApp {
         }
 
         let pal = crate::theme::palette();
-        egui::SidePanel::right("chart_studio_panel")
-            .resizable(true)
-            .default_width(318.0)
-            .width_range(276.0..=440.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(pal.card_bg)
-                    .stroke(Stroke::new(1.0_f32, pal.card_border))
-                    .inner_margin(egui::Margin::symmetric(10, 8)),
-            )
-            .show(ctx, |ui| {
+        ui_kit::side_panel_card("chart_studio_panel", 318.0, 276.0..=440.0)
+            .flush(egui::Margin::symmetric(10, 8))
+            .flush_border(true)
+            .show(ctx, |ui, _inner_w| {
                 // 标题头
                 ui.horizontal(|ui| {
                     ui.label(

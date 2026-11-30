@@ -1605,38 +1605,11 @@ impl SheetApp {
         let cur_sel = self.sel;
         let pal = crate::theme::palette();
 
-        egui::SidePanel::right("comments_sidebar_panel")
-            .resizable(true)
-            .show_separator_line(false)
-            .default_width(344.0)
-            .width_range(288.0..=480.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(pal.page_bg)
-                    .inner_margin(egui::Margin {
-                        left: 0,
-                        right: 8,
-                        top: 4,
-                        bottom: 4,
-                    }),
-            )
-            .show(ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(pal.card_bg)
-                    .stroke(Stroke::new(1.0_f32, pal.card_border))
-                    .corner_radius(ui_kit::CARD_R)
-                    .shadow(egui::epaint::Shadow {
-                        offset: [0, 2],
-                        blur: 8,
-                        spread: 0,
-                        color: pal.shadow_color(),
-                    })
-                    .inner_margin(egui::Margin::same(0))
-                    .show(ui, |ui| {
-                        let inner_rect = ui.max_rect();
-                        ui.set_min_size(inner_rect.size());
-                        ui.set_max_size(inner_rect.size());
-
+        ui_kit::side_panel_card("comments_sidebar_panel", 344.0, 288.0..=480.0)
+            .inner_margin(egui::Margin::same(0))
+            .with_shadow(true)
+            .lock_height(true)
+            .show(ctx, |ui, _inner_w| {
                         // 顶部标题条
                         egui::Frame::NONE
                             .fill(pal.surface_subtle())
@@ -2148,7 +2121,6 @@ impl SheetApp {
                                         }
                                     });
                             });
-                    });
             });
 
         for act in actions {

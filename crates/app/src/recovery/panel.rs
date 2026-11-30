@@ -369,6 +369,7 @@ impl SheetApp {
                 ui.add_space(10.0);
                 egui::ScrollArea::vertical()
                     .max_height(260.0)
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
                         for (idx, item) in self.recovery_orphans.iter().enumerate() {
                             egui::Frame::NONE

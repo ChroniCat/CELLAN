@@ -92,13 +92,16 @@ impl SheetApp {
                 ui.label("用于判断重复的列：");
                 let row_height = ui.spacing().interact_size.y;
                 let columns = dlg.cols.len();
-                egui::ScrollArea::vertical().max_height(240.0).show_rows(
+                egui::ScrollArea::vertical()
+                    .max_height(240.0)
+                    .auto_shrink([false, true])
+                    .show_rows(
                     ui, row_height, columns.div_ceil(2), |ui, visible| {
                         for row in visible {
                             ui.horizontal(|ui| {
                                 for i in row * 2..(row * 2 + 2).min(columns) {
                                     let col = c1 + i as u32;
-                                    let name = self.wb.sheet(self.sheet_idx).value(dlg.rect.0, col).display();
+                                    let name = self.wb.display_cell(self.sheet_idx, dlg.rect.0, col);
                                     let label = if dlg.header && !name.is_empty() {
                                         format!("{} 列（{}）", col_label(col), name)
                                     } else {
@@ -640,11 +643,7 @@ impl SheetApp {
             .map(|f| f.range);
         let col_name = match filter_range {
             Some((r1, _, _, _)) => {
-                let sh = self.wb.sheet(self.sheet_idx);
-                let h = sh
-                    .get(r1, col)
-                    .map(|c| c.value.display())
-                    .unwrap_or_default();
+                let h = self.wb.display_cell(self.sheet_idx, r1, col);
                 if h.is_empty() {
                     cell_name(r1, col)
                 } else {
@@ -1037,7 +1036,15 @@ impl SheetApp {
                         if st.date_mode && has_dates {
                             let dates = st.meta.as_ref().map(|m| m.dates.clone()).unwrap_or_default();
                             let query = st.search.trim().to_lowercase();
-                            egui::ScrollArea::vertical().max_height(list_h - 4.0).show(&mut child, |ui| {
+                            ui_kit::style_list_scrollbar(&mut child);
+                            egui::ScrollArea::vertical()
+                                .id_salt("filter_date_tree")
+                                .max_height(list_h - 4.0)
+                                .auto_shrink([false, false])
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                                )
+                                .show(&mut child, |ui| {
                                 let total_days: usize = dates
                                     .values()
                                     .flat_map(|ms| ms.values())

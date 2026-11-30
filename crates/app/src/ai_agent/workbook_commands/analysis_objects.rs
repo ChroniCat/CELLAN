@@ -503,8 +503,8 @@ fn pivot_plan(
             after: format!(
                 "在 {} 按「{}」分组，对「{}」执行{}。结果预览 {}",
                 describe(area),
-                sh.value(rect.0, group).display(),
-                sh.value(rect.0, value).display(),
+                sheetcore::style::format_cell_display(sh, &wb.styles, wb.date_system, rect.0, group),
+                sheetcore::style::format_cell_display(sh, &wb.styles, wb.date_system, rect.0, value),
                 agg.label(),
                 sample_pivot(&computed)
             ),

@@ -2181,7 +2181,10 @@ impl SheetApp {
                         if history.is_empty() {
                             ui.label(RichText::new("当前详细窗口内无逐格变动明细（早期修改已归档折叠，但上方 Blame 仍保留最后修改人）。").size(11.0).weak());
                         } else {
-                            egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(200.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
                                 for h in &history {
                                     ui.horizontal(|ui| {
                                         ui.label(RichText::new(format!("#{}", h.seq)).strong().color(pal.accent));

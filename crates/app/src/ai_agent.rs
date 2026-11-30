@@ -1397,20 +1397,12 @@ impl SheetApp {
             1.0_f32
         };
 
-        egui::SidePanel::right("wps_ai_panel")
-            .resizable(true)
-            .show_separator_line(false)
-            .default_width(376.0)
-            .width_range(316.0..=520.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(pal.dialog_bg)
-                    .inner_margin(egui::Margin::ZERO),
-            )
-            .show(ctx, |ui| {
+        ui_kit::side_panel_card("wps_ai_panel", 376.0, 316.0..=520.0)
+            .flush(egui::Margin::ZERO)
+            .fill(pal.dialog_bg)
+            .lock_height(true)
+            .show(ctx, |ui, _inner_w| {
                 let panel_rect = ui.max_rect();
-                ui.set_min_size(panel_rect.size());
-                ui.set_max_size(panel_rect.size());
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
 
                 let clicked_in_ai = ctx.input(|i| {
@@ -1784,6 +1776,7 @@ impl SheetApp {
                                     egui::ScrollArea::vertical()
                                         .id_salt("ai_tool_approval")
                                         .max_height(88.0)
+                                        .auto_shrink([false, true])
                                         .show(ui, |ui| {
                                             ui.add(
                                                 egui::Label::new(
@@ -1807,6 +1800,7 @@ impl SheetApp {
                                         egui::ScrollArea::both()
                                             .id_salt("ai_diff_table")
                                             .max_height(156.0)
+                                            .auto_shrink([false, true])
                                             .show_rows(ui, 20.0, diff.cells.len() + 1, |ui, rows| {
                                                 egui::Grid::new("ai_diff_rows")
                                                     .striped(true)

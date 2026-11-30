@@ -2663,7 +2663,10 @@ impl SheetApp {
                 if !self.wb.names.is_empty() {
                     ui.add_space(6.0);
                     ui.label(RichText::new("工作簿名称:").size(12.0).color(pal.text_weak));
-                    egui::ScrollArea::vertical().max_height(110.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(110.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
                         for (name, _, refers) in &self.wb.names {
                             let label = format!("{name}  ({refers})");
                             if ui.selectable_label(st.target_ref == *name, label).clicked() {
@@ -2760,7 +2763,18 @@ impl SheetApp {
 
     pub(crate) fn open_cf_rule_dlg(&mut self, op: CfRuleOp) {
         let (r, c) = self.sel;
-        let cur_txt = self.wb.sheet(self.sheet_idx).value(r, c).display();
+        let is_text_op = matches!(
+            op,
+            CfRuleOp::TextContains
+                | CfRuleOp::TextNotContains
+                | CfRuleOp::TextBeginsWith
+                | CfRuleOp::TextEndsWith
+        );
+        let cur_txt = if is_text_op {
+            self.wb.display_cell(self.sheet_idx, r, c)
+        } else {
+            self.wb.sheet(self.sheet_idx).value(r, c).display()
+        };
         let v1 = if cur_txt.is_empty() {
             match op {
                 CfRuleOp::TextContains
