@@ -283,12 +283,19 @@ impl FValue {
                 if t.is_empty() {
                     return Err(ErrKind::Value);
                 }
-                let n = t.parse::<f64>().map_err(|_| ErrKind::Value)?;
-                if n.is_finite() {
-                    Ok(n)
-                } else {
-                    Err(ErrKind::Value)
+                if let Ok(n) = t.parse::<f64>() {
+                    return if n.is_finite() { Ok(n) } else { Err(ErrKind::Value) };
                 }
+                if t.bytes()
+                    .any(|b| matches!(b, b'-' | b'/' | b':' | b' ' | b'\t') || b >= 0x80)
+                    && let Some(serial) = super::extra::parse_excel_datetime_str(
+                        t,
+                        super::functions::current_date_system().is_1904(),
+                    )
+                {
+                    return Ok(serial);
+                }
+                Err(ErrKind::Value)
             }
             FValue::Error(e) => Err(*e),
             FValue::Lambda(_) => Err(ErrKind::Value),
