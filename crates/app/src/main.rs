@@ -1100,6 +1100,40 @@ struct FilterPopup {
     use_cascading: bool,
 }
 
+pub(crate) fn axis_has_zero_in_range(axis: &sheetcore::layout::Axis, lo: u32, hi: u32) -> bool {
+    if lo > hi {
+        return false;
+    }
+    let spans = axis.spans();
+    let k = spans.partition_point(|s| s.end < lo);
+    if axis.default_size() > 0.0 {
+        for s in &spans[k..] {
+            if s.start > hi {
+                break;
+            }
+            if s.size <= 0.0 {
+                return true;
+            }
+        }
+        false
+    } else {
+        let mut cur = lo;
+        for s in &spans[k..] {
+            if s.start > hi {
+                break;
+            }
+            if s.start > cur || s.size <= 0.0 {
+                return true;
+            }
+            if s.end >= hi {
+                return false;
+            }
+            cur = s.end.saturating_add(1);
+        }
+        cur <= hi
+    }
+}
+
 #[derive(Clone, Debug)]
 struct AxisDrag {
     anchor: u32,
@@ -1107,6 +1141,8 @@ struct AxisDrag {
     preview: Option<(f32, std::sync::Arc<sheetcore::layout::Axis>)>,
     start_pos: f32,
     start_size: f32,
+    /// True when dragging a hidden header double-line open to unhide & expand `anchor`.
+    unhiding: bool,
 }
 
 /// SC_SEL_STEP="1500:0,0;1,1;2,2"：启动 1.5s 后每 1.5s 移到下一个单元格，
@@ -20454,60 +20490,169 @@ fn clear_selection(&mut self) {
             }
             self.status = format!("已隐藏 {} 行", r2 - r1 + 1);
         } else {
-            let mut removed_rows: Vec<u32> = Vec::new();
             let layout_ok_before = {
                 let sh = self.wb.sheet(si);
                 !sh.layout_dirty || self.sheet_layout_is_synced(sh)
             };
-            {
+            let (removed_rows, restored_heights, fallback_h, total) = {
                 let sh = self.wb.sheet_mut(si);
-                for r in sh.hidden_rows_user.iter().copied() {
-                    if r >= r1 && r <= r2 {
-                        removed_rows.push(r);
+                let fallback_h = if sh.rows.default_size() > 0.0 {
+                    sh.rows.default_size()
+                } else {
+                    sheetcore::layout::DEFAULT_ROW_H
+                };
+                let count_in = |lo: u32, hi: u32, sh: &sheetcore::Sheet| -> (usize, usize) {
+                    let mut hid_n = 0usize;
+                    for &(a, b) in sh.hidden_rows_user.intervals() {
+                        if b < lo {
+                            continue;
+                        }
+                        if a > hi {
+                            break;
+                        }
+                        hid_n += (b.min(hi) - a.max(lo)) as usize + 1;
                     }
-                }
-                if removed_rows.is_empty() && r1 == r2 {
+                    let mut zero_n = 0usize;
+                    for sp in sh.rows.spans() {
+                        if sp.size > 0.0 || sp.end < lo {
+                            continue;
+                        }
+                        if sp.start > hi {
+                            break;
+                        }
+                        let s = sp.start.max(lo);
+                        let e = sp.end.min(hi);
+                        for (c_lo, c_hi) in sh.hidden_rows.complement_in(s, e) {
+                            zero_n += (c_hi - c_lo) as usize + 1;
+                        }
+                    }
+                    (hid_n, zero_n)
+                };
+                let mut ranges: Vec<(u32, u32)> = Vec::new();
+                let (h0, z0) = count_in(r1, r2, sh);
+                if h0 > 0 || z0 > 0 {
+                    ranges.push((r1, r2));
+                } else {
+                    let is_manual_or_zero = |r: u32| -> bool {
+                        sh.hidden_rows_user.contains(&r)
+                            || (sh.rows.size(r) <= 0.0 && !sh.hidden_rows.contains(&r))
+                    };
                     let mut rr = r1;
-                    while rr > 0 && sh.hidden_rows_user.contains(&(rr - 1)) {
+                    while rr > 0 && is_manual_or_zero(rr - 1) {
                         rr -= 1;
-                        removed_rows.push(rr);
+                    }
+                    if rr < r1 {
+                        ranges.push((rr, r1 - 1));
                     }
                     let mut rr2 = r2;
-                    while rr2 < 1_048_575 && sh.hidden_rows_user.contains(&(rr2 + 1)) {
+                    while rr2 < 1_048_575 && is_manual_or_zero(rr2 + 1) {
                         rr2 += 1;
-                        removed_rows.push(rr2);
+                    }
+                    if rr2 > r2 {
+                        ranges.push((r2 + 1, rr2));
                     }
                 }
-                if removed_rows.is_empty() {
+                let mut total_hid = 0usize;
+                let mut total_zero = 0usize;
+                for &(lo, hi) in &ranges {
+                    let (h, z) = count_in(lo, hi, sh);
+                    total_hid += h;
+                    total_zero += z;
+                }
+                if total_hid == 0 && total_zero == 0 {
                     self.status = "所选区域没有隐藏行".into();
                     return;
                 }
-                if self.net.is_some() && removed_rows.len() > 100_000 {
+                let est_total = total_hid.saturating_add(total_zero);
+                if self.net.is_some() && est_total > 100_000 {
                     self.status = "协作模式下单次最多取消隐藏 100,000 行，请缩小选区后分批操作".into();
                     return;
                 }
-                for &r in &removed_rows {
-                    sh.hidden_rows_user.remove(&r);
+                let mut hid_rows: Vec<u32> = Vec::new();
+                let mut zero_rows: Vec<u32> = Vec::new();
+                let track_detail = est_total <= 200_000;
+                for &(lo, hi) in &ranges {
+                    if track_detail {
+                        for &(a, b) in sh.hidden_rows_user.intervals() {
+                            if b < lo {
+                                continue;
+                            }
+                            if a > hi {
+                                break;
+                            }
+                            hid_rows.extend(a.max(lo)..=b.min(hi));
+                        }
+                    }
+                    for sp in sh.rows.spans() {
+                        if sp.size > 0.0 || sp.end < lo {
+                            continue;
+                        }
+                        if sp.start > hi {
+                            break;
+                        }
+                        let s = sp.start.max(lo);
+                        let e = sp.end.min(hi);
+                        for (c_lo, c_hi) in sh.hidden_rows.complement_in(s, e) {
+                            zero_rows.extend(c_lo..=c_hi);
+                        }
+                    }
+                }
+                for &(lo, hi) in &ranges {
+                    sh.hidden_rows_user.remove_range(lo, hi);
+                }
+                zero_rows.sort_unstable();
+                zero_rows.dedup();
+                let mut restored_heights: Vec<(u32, Option<f32>, Option<f32>)> = Vec::new();
+                for &r in &zero_rows {
+                    let cur = sh.rows.size(r);
+                    if cur <= 0.0 {
+                        restored_heights.push((r, Some(cur), Some(fallback_h)));
+                    }
+                }
+                if !restored_heights.is_empty() {
+                    sh.rows
+                        .set_many(restored_heights.iter().map(|&(r, _, _)| (r, fallback_h)));
                 }
                 sh.layout_dirty = true;
-            }
+                let total = if track_detail {
+                    let mut uniq: Vec<u32> =
+                        hid_rows.iter().copied().chain(zero_rows.iter().copied()).collect();
+                    uniq.sort_unstable();
+                    uniq.dedup();
+                    uniq.len()
+                } else {
+                    total_hid.max(total_zero)
+                };
+                (hid_rows, restored_heights, fallback_h, total)
+            };
             if let Some(net) = self.net.as_ref() {
-                let synced = net.broadcast_sheet_meta(
-                    si,
-                    sheetcore::sync::SheetMetaKind::HiddenRows(
-                        removed_rows.iter().map(|&r| (r, false)).collect(),
-                    ),
-                );
-                self.mark_sheet_layout_synced(si, synced && layout_ok_before);
+                let mut synced = layout_ok_before;
+                if !removed_rows.is_empty() {
+                    synced &= net.broadcast_sheet_meta(
+                        si,
+                        sheetcore::sync::SheetMetaKind::HiddenRows(
+                            removed_rows.iter().map(|&r| (r, false)).collect(),
+                        ),
+                    );
+                }
+                if !restored_heights.is_empty() {
+                    synced &= net.broadcast_sheet_meta(
+                        si,
+                        sheetcore::sync::SheetMetaKind::RowHeights(
+                            restored_heights.iter().map(|&(r, _, _)| (r, fallback_h)).collect(),
+                        ),
+                    );
+                }
+                self.mark_sheet_layout_synced(si, synced);
             }
-            let n = removed_rows.len();
-            if n <= 200_000 {
+            if total <= 200_000 && (!removed_rows.is_empty() || !restored_heights.is_empty()) {
                 self.commit_meta_tx(
                     "取消隐藏行",
                     (si, self.sel.0, self.sel.1),
                     sheetcore::undo::MetaEdit {
                         sheet: si,
                         hidden_rows_user: removed_rows.into_iter().map(|r| (r, true, false)).collect(),
+                        row_heights: restored_heights,
                         ..Default::default()
                     },
                     sheetcore::tx::RecalcScope::None,
@@ -20522,7 +20667,7 @@ fn clear_selection(&mut self) {
             if was_shared_only && self.is_delegated_collab_client() {
                 self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
             }
-            self.status = format!("已取消隐藏 {n} 行");
+            self.status = format!("已取消隐藏 {total} 行");
         }
     }
 
@@ -20604,55 +20749,120 @@ fn clear_selection(&mut self) {
             }
             self.status = format!("已隐藏 {} 列", c2 - c1 + 1);
         } else {
-            let mut removed_cols: Vec<u32> = Vec::new();
             let layout_ok_before = {
                 let sh = self.wb.sheet(si);
                 !sh.layout_dirty || self.sheet_layout_is_synced(sh)
             };
-            {
+            let (removed_cols, restored_widths, fallback_w, total) = {
                 let sh = self.wb.sheet_mut(si);
-                for c in sh.hidden_cols.iter().copied() {
-                    if c >= c1 && c <= c2 {
-                        removed_cols.push(c);
+                let fallback_w = if sh.cols.default_size() > 0.0 {
+                    sh.cols.default_size()
+                } else {
+                    sheetcore::layout::DEFAULT_COL_W
+                };
+                let collect_in = |lo: u32, hi: u32, sh: &sheetcore::Sheet| -> (Vec<u32>, Vec<u32>) {
+                    let mut hid = Vec::new();
+                    for &(a, b) in sh.hidden_cols.intervals() {
+                        if b < lo {
+                            continue;
+                        }
+                        if a > hi {
+                            break;
+                        }
+                        hid.extend(a.max(lo)..=b.min(hi));
                     }
-                }
-                if removed_cols.is_empty() && c1 == c2 {
+                    let mut zeros = Vec::new();
+                    for sp in sh.cols.spans() {
+                        if sp.size > 0.0 || sp.end < lo {
+                            continue;
+                        }
+                        if sp.start > hi {
+                            break;
+                        }
+                        zeros.extend(sp.start.max(lo)..=sp.end.min(hi));
+                    }
+                    (hid, zeros)
+                };
+                let (mut hid_cols, mut zero_cols) = collect_in(c1, c2, sh);
+                if hid_cols.is_empty() && zero_cols.is_empty() {
+                    let is_hidden_or_zero =
+                        |c: u32| -> bool { sh.hidden_cols.contains(&c) || sh.cols.size(c) <= 0.0 };
                     let mut cc = c1;
-                    while cc > 0 && sh.hidden_cols.contains(&(cc - 1)) {
+                    while cc > 0 && is_hidden_or_zero(cc - 1) {
                         cc -= 1;
-                        removed_cols.push(cc);
+                    }
+                    if cc < c1 {
+                        let (h, z) = collect_in(cc, c1 - 1, sh);
+                        hid_cols.extend(h);
+                        zero_cols.extend(z);
                     }
                     let mut cc2 = c2;
-                    while cc2 < 16_383 && sh.hidden_cols.contains(&(cc2 + 1)) {
+                    while cc2 < 16_383 && is_hidden_or_zero(cc2 + 1) {
                         cc2 += 1;
-                        removed_cols.push(cc2);
+                    }
+                    if cc2 > c2 {
+                        let (h, z) = collect_in(c2 + 1, cc2, sh);
+                        hid_cols.extend(h);
+                        zero_cols.extend(z);
                     }
                 }
-                if removed_cols.is_empty() {
+                if hid_cols.is_empty() && zero_cols.is_empty() {
                     self.status = "所选区域没有隐藏列".into();
                     return;
                 }
-                for &c in &removed_cols {
-                    sh.hidden_cols.remove(&c);
+                let mut all_unhidden: Vec<u32> =
+                    hid_cols.iter().copied().chain(zero_cols.iter().copied()).collect();
+                all_unhidden.sort_unstable();
+                all_unhidden.dedup();
+                for &(lo, hi) in &[(c1, c2)] {
+                    sh.hidden_cols.remove_range(lo, hi);
+                }
+                if hid_cols.iter().any(|&c| c < c1 || c > c2) {
+                    let lo = hid_cols.iter().copied().min().unwrap_or(c1);
+                    let hi = hid_cols.iter().copied().max().unwrap_or(c2);
+                    sh.hidden_cols.remove_range(lo, hi);
+                }
+                let mut restored_widths: Vec<(u32, Option<f32>, Option<f32>)> = Vec::new();
+                for &c in &all_unhidden {
+                    let cur = sh.cols.size(c);
+                    if cur <= 0.0 {
+                        restored_widths.push((c, Some(cur), Some(fallback_w)));
+                    }
+                }
+                if !restored_widths.is_empty() {
+                    sh.cols
+                        .set_many(restored_widths.iter().map(|&(c, _, _)| (c, fallback_w)));
                 }
                 sh.layout_dirty = true;
-            }
+                (hid_cols, restored_widths, fallback_w, all_unhidden.len())
+            };
             if let Some(net) = self.net.as_ref() {
-                let synced = net.broadcast_sheet_meta(
-                    si,
-                    sheetcore::sync::SheetMetaKind::HiddenCols(
-                        removed_cols.iter().map(|&c| (c, false)).collect(),
-                    ),
-                );
-                self.mark_sheet_layout_synced(si, synced && layout_ok_before);
+                let mut synced = layout_ok_before;
+                if !removed_cols.is_empty() {
+                    synced &= net.broadcast_sheet_meta(
+                        si,
+                        sheetcore::sync::SheetMetaKind::HiddenCols(
+                            removed_cols.iter().map(|&c| (c, false)).collect(),
+                        ),
+                    );
+                }
+                if !restored_widths.is_empty() {
+                    synced &= net.broadcast_sheet_meta(
+                        si,
+                        sheetcore::sync::SheetMetaKind::ColWidths(
+                            restored_widths.iter().map(|&(c, _, _)| (c, fallback_w)).collect(),
+                        ),
+                    );
+                }
+                self.mark_sheet_layout_synced(si, synced);
             }
-            let n = removed_cols.len();
             self.commit_meta_tx(
                 "取消隐藏列",
                 (si, self.sel.0, self.sel.1),
                 sheetcore::undo::MetaEdit {
                     sheet: si,
                     hidden_cols: removed_cols.into_iter().map(|c| (c, true, false)).collect(),
+                    col_widths: restored_widths,
                     ..Default::default()
                 },
                 sheetcore::tx::RecalcScope::None,
@@ -20662,7 +20872,31 @@ fn clear_selection(&mut self) {
             if was_shared_only && self.is_delegated_collab_client() {
                 self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
             }
-            self.status = format!("已取消隐藏 {n} 列");
+            self.status = format!("已取消隐藏 {total} 列");
+        }
+    }
+
+    /// 双击表头隐藏双线标记：一键展开该隐藏区间内的所有手动隐藏/零尺寸行列（筛选隐藏行保持不变并给出明确提示）。
+    pub(crate) fn unhide_header_gap(&mut self, columns: bool, start: u32, end: u32) {
+        if start > end {
+            return;
+        }
+        if columns {
+            self.set_cols_hidden_undoable(start, end, false);
+        } else {
+            let si = self.sheet_idx;
+            let has_manual_or_zero = {
+                let sh = self.wb.sheet(si);
+                sh.hidden_rows_user.intersects_range(start, end)
+                    || axis_has_zero_in_range(&sh.rows, start, end)
+            };
+            if !has_manual_or_zero {
+                if self.wb.sheet(si).hidden_rows.intersects_range(start, end) {
+                    self.status = "这些行由筛选隐藏，请通过筛选按钮恢复".into();
+                }
+                return;
+            }
+            self.set_rows_hidden_undoable(start, end, false);
         }
     }
 
@@ -24314,7 +24548,7 @@ fn clear_selection(&mut self) {
         ui_kit::window(ctx, title, 260.0).open(&mut open).show(ctx, |ui| {
             ui.add_space(4.0);
             ui_kit::field(ui, "像素", |ui| {
-                let (lo, hi) = if is_col { (8.0, 1500.0) } else { (4.0, 409.0) };
+                let (lo, hi) = if is_col { (0.0, 1500.0) } else { (0.0, 409.0) };
                 let mut vv = value as f64;
                 if ui_kit::spin(ui, &mut vv, lo, hi, 1.0, 72.0) {
                     value = vv as f32;
@@ -24331,6 +24565,15 @@ fn clear_selection(&mut self) {
         });
         if apply {
             let (r1, c1, r2, c2) = self.sel_rect();
+            if value <= 0.0 {
+                if is_col {
+                    self.set_cols_hidden_undoable(c1, c2, true);
+                } else {
+                    self.set_rows_hidden_undoable(r1, r2, true);
+                }
+                self.size_dlg = None;
+                return;
+            }
             let si = self.sheet_idx;
             let was_shared_only = self.only_shared_cell_edits();
             let layout_ok_before = {
@@ -24339,6 +24582,7 @@ fn clear_selection(&mut self) {
             };
             if is_col {
                 let mut diffs = Vec::new();
+                let mut unhide_cols = Vec::new();
                 if c2.saturating_sub(c1) <= 16_384 {
                     let sh = self.wb.sheet(si);
                     for c in c1..=c2 {
@@ -24346,20 +24590,37 @@ fn clear_selection(&mut self) {
                         if (old - value).abs() > 0.01 {
                             diffs.push((c, Some(old), Some(value)));
                         }
+                        if sh.hidden_cols.contains(&c) {
+                            unhide_cols.push((c, true, false));
+                        }
                     }
                 }
                 let sh = self.wb.sheet_mut(si);
                 sh.cols.set_many((c1..=c2).map(|c| (c, value)));
+                if !unhide_cols.is_empty() {
+                    sh.hidden_cols.remove_range(c1, c2);
+                }
                 sh.layout_dirty = true;
-                if !diffs.is_empty() {
+                if !diffs.is_empty() || !unhide_cols.is_empty() {
                     if let Some(net) = self.net.as_ref() {
-                        let synced = net.broadcast_sheet_meta(
-                            si,
-                            sheetcore::sync::SheetMetaKind::ColWidths(
-                                diffs.iter().map(|&(c, _, _)| (c, value)).collect(),
-                            ),
-                        );
-                        self.mark_sheet_layout_synced(si, synced && layout_ok_before);
+                        let mut synced = layout_ok_before;
+                        if !unhide_cols.is_empty() {
+                            synced &= net.broadcast_sheet_meta(
+                                si,
+                                sheetcore::sync::SheetMetaKind::HiddenCols(
+                                    unhide_cols.iter().map(|&(c, _, _)| (c, false)).collect(),
+                                ),
+                            );
+                        }
+                        if !diffs.is_empty() {
+                            synced &= net.broadcast_sheet_meta(
+                                si,
+                                sheetcore::sync::SheetMetaKind::ColWidths(
+                                    diffs.iter().map(|&(c, _, _)| (c, value)).collect(),
+                                ),
+                            );
+                        }
+                        self.mark_sheet_layout_synced(si, synced);
                     }
                     self.commit_meta_tx(
                         "调整列宽",
@@ -24367,6 +24628,7 @@ fn clear_selection(&mut self) {
                         sheetcore::undo::MetaEdit {
                             sheet: si,
                             col_widths: diffs,
+                            hidden_cols: unhide_cols,
                             ..Default::default()
                         },
                         sheetcore::tx::RecalcScope::None,
@@ -24381,6 +24643,7 @@ fn clear_selection(&mut self) {
             } else {
                 const MAX_COLLAB_ROW_META: usize = 100_000;
                 let mut diffs = Vec::new();
+                let mut unhide_rows = Vec::new();
                 if self.net.is_some() {
                     let sh = self.wb.sheet(si);
                     for r in r1..=r2 {
@@ -24393,6 +24656,14 @@ fn clear_selection(&mut self) {
                             }
                             diffs.push((r, Some(old), Some(value)));
                         }
+                        if sh.hidden_rows_user.contains(&r) {
+                            if unhide_rows.len() >= MAX_COLLAB_ROW_META {
+                                self.status = "协作模式下单次最多取消隐藏 100,000 行，请缩小选区后分批操作".into();
+                                self.size_dlg = None;
+                                return;
+                            }
+                            unhide_rows.push((r, true, false));
+                        }
                     }
                 } else if r2.saturating_sub(r1) <= 200_000 {
                     let sh = self.wb.sheet(si);
@@ -24401,20 +24672,37 @@ fn clear_selection(&mut self) {
                         if (old - value).abs() > 0.01 {
                             diffs.push((r, Some(old), Some(value)));
                         }
+                        if sh.hidden_rows_user.contains(&r) {
+                            unhide_rows.push((r, true, false));
+                        }
                     }
                 }
                 let sh = self.wb.sheet_mut(si);
                 sh.rows.set_many((r1..=r2).map(|r| (r, value)));
+                if !unhide_rows.is_empty() || r2.saturating_sub(r1) > 200_000 {
+                    sh.hidden_rows_user.remove_range(r1, r2);
+                }
                 sh.layout_dirty = true;
-                if !diffs.is_empty() {
+                if !diffs.is_empty() || !unhide_rows.is_empty() {
                     if let Some(net) = self.net.as_ref() {
-                        let synced = net.broadcast_sheet_meta(
-                            si,
-                            sheetcore::sync::SheetMetaKind::RowHeights(
-                                diffs.iter().map(|&(r, _, _)| (r, value)).collect(),
-                            ),
-                        );
-                        self.mark_sheet_layout_synced(si, synced && layout_ok_before);
+                        let mut synced = layout_ok_before;
+                        if !unhide_rows.is_empty() {
+                            synced &= net.broadcast_sheet_meta(
+                                si,
+                                sheetcore::sync::SheetMetaKind::HiddenRows(
+                                    unhide_rows.iter().map(|&(r, _, _)| (r, false)).collect(),
+                                ),
+                            );
+                        }
+                        if !diffs.is_empty() {
+                            synced &= net.broadcast_sheet_meta(
+                                si,
+                                sheetcore::sync::SheetMetaKind::RowHeights(
+                                    diffs.iter().map(|&(r, _, _)| (r, value)).collect(),
+                                ),
+                            );
+                        }
+                        self.mark_sheet_layout_synced(si, synced);
                     }
                     self.commit_meta_tx(
                         "调整行高",
@@ -24422,6 +24710,7 @@ fn clear_selection(&mut self) {
                         sheetcore::undo::MetaEdit {
                             sheet: si,
                             row_heights: diffs,
+                            hidden_rows_user: unhide_rows,
                             ..Default::default()
                         },
                         sheetcore::tx::RecalcScope::None,
@@ -29092,17 +29381,17 @@ impl SheetApp {
             !blocked && (r2 - r1 + 1) < 1_048_576 && sh.hidden_rows_user.len() + (r2 - r1 + 1) as usize <= 1_048_575
         };
         let can_unhide = if is_col {
+            let lo = c1.saturating_sub(1);
+            let hi = c2.saturating_add(1).min(16_383);
             !blocked
-                && sh
-                    .hidden_cols
-                    .iter()
-                    .any(|&c| c >= c1.saturating_sub(1) && c <= c2.saturating_add(1))
+                && (sh.hidden_cols.intersects_range(lo, hi)
+                    || axis_has_zero_in_range(&sh.cols, lo, hi))
         } else {
+            let lo = r1.saturating_sub(1);
+            let hi = r2.saturating_add(1).min(1_048_575);
             !blocked
-                && sh
-                    .hidden_rows_user
-                    .iter()
-                    .any(|&r| r >= r1.saturating_sub(1) && r <= r2.saturating_add(1))
+                && (sh.hidden_rows_user.intersects_range(lo, hi)
+                    || axis_has_zero_in_range(&sh.rows, lo, hi))
         };
 
         let mut rows = ctx_head_rows(is_col);

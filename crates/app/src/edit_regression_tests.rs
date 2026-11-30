@@ -1414,6 +1414,219 @@ fn hidden_rows_and_columns_collapse_to_zero_in_the_view() {
 }
 
 #[test]
+fn dragging_header_border_to_minimum_hides_and_supports_undo() {
+    let _env = crate::test_env::TestEnv::new("drag_header_to_zero_hides");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let orig_w = app.wb.sheet(0).cols.size(1);
+    let orig_h = app.wb.sheet(0).rows.size(1);
+    let button = |p: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: p,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    };
+
+    // 将 B 列右边界一直向左拉到 A 列右边界（宽度 <= 1px）→ 自动隐藏 B 列并保留原列宽
+    let start_x = HEAD_W + app.wb.sheet(0).cols.pos(2);
+    let y = HEAD_H / 2.0;
+    let p0 = egui::pos2(start_x, y);
+    let p1 = egui::pos2(HEAD_W + app.wb.sheet(0).cols.pos(1), y);
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(p0)]);
+    run_grid_frame(&mut app, &ctx, vec![button(p0, true)]);
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(p1)]);
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(p1), button(p1, false)]);
+    assert!(app.wb.sheet(0).hidden_cols.contains(&1), "拉到最小应隐藏 B 列");
+    assert!((app.wb.sheet(0).cols.size(1) - orig_w).abs() < 0.1, "隐藏后应保留原列宽以便恢复");
+    assert_eq!(app.view_axes().0.size(1), 0.0);
+
+    app.do_undo(false);
+    assert!(!app.wb.sheet(0).hidden_cols.contains(&1), "Ctrl+Z 应撤销拖拉隐藏列");
+
+    // 将第 2 行下边界一直向上拉到第 1 行下边界 → 自动隐藏第 2 行并保留原行高
+    let x = HEAD_W / 2.0;
+    let start_y = HEAD_H + app.wb.sheet(0).rows.pos(2);
+    let rp0 = egui::pos2(x, start_y);
+    let rp1 = egui::pos2(x, HEAD_H + app.wb.sheet(0).rows.pos(1));
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(rp0)]);
+    run_grid_frame(&mut app, &ctx, vec![button(rp0, true)]);
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(rp1)]);
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(rp1), button(rp1, false)]);
+    assert!(app.wb.sheet(0).hidden_rows_user.contains(&1), "拉到最小应隐藏第 2 行");
+    assert!((app.wb.sheet(0).rows.size(1) - orig_h).abs() < 0.1, "隐藏后应保留原行高");
+    assert_eq!(app.view_axes().1.size(1), 0.0);
+
+    app.do_undo(false);
+    assert!(!app.wb.sheet(0).hidden_rows_user.contains(&1), "Ctrl+Z 应撤销拖拉隐藏行");
+}
+
+#[test]
+fn dragging_hidden_header_double_line_expands_leading_middle_and_multi_gaps() {
+    let _env = crate::test_env::TestEnv::new("drag_hidden_double_line_expand");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let button = |p: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: p,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    };
+
+    // 1. 隐藏首列 A，在最左双线标记向右拉出 A 列
+    app.wb.sheet_mut(0).hidden_cols.insert(0);
+    let p0 = egui::pos2(HEAD_W + 2.0, HEAD_H / 2.0);
+    let p1 = egui::pos2(HEAD_W + 2.0 + 56.0, HEAD_H / 2.0);
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(p0)]);
+    run_grid_frame(&mut app, &ctx, vec![button(p0, true)]);
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(p1)]);
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(p1), button(p1, false)]);
+    assert!(!app.wb.sheet(0).hidden_cols.contains(&0), "首列 A 应被拖出取消隐藏");
+    assert!((app.wb.sheet(0).cols.size(0) - 56.0).abs() < 3.0);
+
+    // 2. 隐藏 B–D（1..=3），从双线向右拖拉应先展开最右侧隐藏列 D（3），并保留 B–C 隐藏
+    app.wb.sheet_mut(0).hidden_cols.insert_range(1, 3);
+    let edge = HEAD_W + app.wb.sheet(0).cols.size(0);
+    let mp0 = egui::pos2(edge + 1.5, HEAD_H / 2.0);
+    let mp1 = egui::pos2(edge + 1.5 + 48.0, HEAD_H / 2.0);
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(mp0)]);
+    run_grid_frame(&mut app, &ctx, vec![button(mp0, true)]);
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(mp1)]);
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(mp1), button(mp1, false)]);
+    assert!(!app.wb.sheet(0).hidden_cols.contains(&3), "应先展开 D 列");
+    assert!(app.wb.sheet(0).hidden_cols.contains(&1) && app.wb.sheet(0).hidden_cols.contains(&2));
+    assert!((app.wb.sheet(0).cols.size(3) - 48.0).abs() < 3.0);
+
+    app.do_undo(false);
+    assert!(app.wb.sheet(0).hidden_cols.contains(&3), "撤销应重新隐藏 D 列");
+
+    // 3. 隐藏第 2 行（1），从行号双线向下拉出第 2 行
+    app.wb.sheet_mut(0).hidden_rows_user.insert(1);
+    let r_edge = HEAD_H + app.wb.sheet(0).rows.size(0);
+    let rp0 = egui::pos2(HEAD_W / 2.0, r_edge + 1.5);
+    let rp1 = egui::pos2(HEAD_W / 2.0, r_edge + 1.5 + 32.0);
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(rp0)]);
+    run_grid_frame(&mut app, &ctx, vec![button(rp0, true)]);
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(rp1)]);
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(rp1), button(rp1, false)]);
+    assert!(!app.wb.sheet(0).hidden_rows_user.contains(&1), "第 2 行应被拖出取消隐藏");
+    assert!((app.wb.sheet(0).rows.size(1) - 32.0).abs() < 3.0);
+}
+
+#[test]
+fn double_clicking_hidden_header_double_line_unhides_gap_and_restores_zero_size() {
+    let _env = crate::test_env::TestEnv::new("dblclick_hidden_double_line");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.hidden_cols.insert_range(1, 3);
+        sh.cols.set(2, 0.0); // 模拟旧文件或 0 宽列
+        sh.hidden_rows.insert(1); // 第 2 行由筛选隐藏
+        sh.hidden_rows_user.insert(2); // 第 3 行手动隐藏
+        sh.rows.set(2, 0.0);
+    }
+
+    let mut clock = 1.0_f64;
+    let mut double_click_at = |app: &mut SheetApp, ctx: &egui::Context, pos: egui::Pos2| {
+        clock += 1.0;
+        for step in 0..4 {
+            let pressed = step % 2 == 0;
+            let mut input = egui::RawInput {
+                time: Some(clock),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                ..Default::default()
+            };
+            input.events.push(egui::Event::PointerMoved(pos));
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            });
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+            });
+            clock += 0.05;
+        }
+    };
+
+    // 双击列标双线展开 B–D（并恢复 0 宽的 C 列为默认宽度）
+    let col_gap_pos = egui::pos2(HEAD_W + app.wb.sheet(0).cols.size(0) + 1.5, HEAD_H / 2.0);
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(col_gap_pos)]);
+    double_click_at(&mut app, &ctx, col_gap_pos);
+    assert!(app.wb.sheet(0).hidden_cols.is_empty(), "双击双线应展开整个隐藏列区间");
+    assert!(app.wb.sheet(0).cols.size(2) > 0.0, "原本 0 宽的列展开后应恢复为正宽度");
+
+    // 右键菜单对纯 0 宽列也应允许「取消隐藏」并恢复默认宽度
+    app.wb.sheet_mut(0).cols.set(4, 0.0);
+    app.sel = (0, 3);
+    app.sel_end = (1_048_575, 3);
+    let col_menu = app.head_ctx_menu_rows(true);
+    assert!(
+        col_menu
+            .iter()
+            .any(|r| r.act == Some(CtxAct::UnhideCols) && r.enabled),
+        "紧邻 0 宽列时右键「取消隐藏」应可用"
+    );
+    app.ctx_menu_run(CtxAct::UnhideCols, 3, &ctx);
+    assert!(app.wb.sheet(0).cols.size(4) > 0.0, "取消隐藏应恢复 0 宽列");
+
+    // 双击行号双线展开手动隐藏的第 3 行（恢复 0 行高），但不误清筛选隐藏的第 2 行
+    let row_gap_pos = egui::pos2(HEAD_W / 2.0, HEAD_H + app.wb.sheet(0).rows.size(0) + 1.5);
+    double_click_at(&mut app, &ctx, row_gap_pos);
+    assert!(!app.wb.sheet(0).hidden_rows_user.contains(&2), "手动隐藏的第 3 行应展开");
+    assert!(app.wb.sheet(0).rows.size(2) > 0.0, "原本 0 行高的行应恢复为正行高");
+    assert!(app.wb.sheet(0).hidden_rows.contains(&1), "筛选隐藏的第 2 行不应被误清");
+}
+
+#[test]
+fn hovering_hidden_gap_sets_resize_cursor_while_left_side_resizes_visible_column() {
+    let _env = crate::test_env::TestEnv::new("hover_hidden_gap_and_left_resize");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let orig_a = app.wb.sheet(0).cols.size(0);
+    app.wb.sheet_mut(0).hidden_cols.insert(1);
+    let edge = HEAD_W + orig_a;
+
+    // 悬停在隐藏列 B 的双线位置：先渲染一帧注册画布区域，再检查光标应切换为横向调整
+    let gap_pos = egui::pos2(edge + 1.5, HEAD_H / 2.0);
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(gap_pos)]);
+    let mut raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+        ..Default::default()
+    };
+    raw.events.push(egui::Event::PointerMoved(gap_pos));
+    let out = ctx.run(raw, |ctx| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+    });
+    assert_eq!(out.platform_output.cursor_icon, egui::CursorIcon::ResizeHorizontal);
+
+    // 悬停并拖动双线左侧（A 列右边界外侧偏左 3px）：应调整 A 列宽度，而不误展开 B 列
+    let button = |p: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: p,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    };
+    let left_pos = egui::pos2(edge - 3.0, HEAD_H / 2.0);
+    let left_to = egui::pos2(edge - 3.0 + 30.0, HEAD_H / 2.0);
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(left_pos)]);
+    run_grid_frame(&mut app, &ctx, vec![button(left_pos, true)]);
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(left_to)]);
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(left_to), button(left_to, false)]);
+    assert!(app.wb.sheet(0).hidden_cols.contains(&1), "拖动双线左侧不应误展开隐藏列 B");
+    assert!(
+        (app.wb.sheet(0).cols.size(0) - (orig_a + 30.0)).abs() < 3.0,
+        "拖动双线左侧应正常调整 A 列宽度：实际 {}",
+        app.wb.sheet(0).cols.size(0)
+    );
+}
+
+#[test]
 fn table_design_tab_is_offered_inside_a_table_range() {
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);

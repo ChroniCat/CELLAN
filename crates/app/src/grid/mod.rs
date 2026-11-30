@@ -634,7 +634,7 @@ impl SheetApp {
         let grid_stroke = if self.show_gridlines { Stroke::new(pixel, grid_line) } else { Stroke::NONE };
         let lines = GridLines {painter: &painter, pixel};
         let visible = VisibleCells { body_rows: &body_rows, body_cols: &body_cols, frozen_rows: &frozen_rows, frozen_cols: &frozen_cols };
-        let (sr1,sc1,sr2,sc2) = self.draw_grid_headers(ui, ctx, &surface, visible, &outline, &lines, grid_line, header_line, dumping, &mut dump);
+        let ((sr1, sc1, sr2, sc2), hidden_gaps) = self.draw_grid_headers(ui, ctx, &surface, visible, &outline, &lines, grid_line, header_line, dumping, &mut dump);
         // 条件格式叠加：精确收敛到当前可视行列（含冻结区）并按 (doc_gen, 视口边界) 缓存，
         // 大表统计量通过 `refresh_responsive` 后台异步刷新，单格编辑不再整屏清空条件格式与排版缓存。
         let si = self.sheet_idx;
@@ -1903,7 +1903,7 @@ impl SheetApp {
         let grid_input_enabled = !readonly && !resizing_reference && !dragging_page_break;
         let Some(header_ref_done) = self.handle_reference_and_selection_drag(ui, ctx, &surface, grid_input_enabled, grid_content_rect) else { return; };
         if self.handle_grid_headers(ui, ctx, &surface, grid_input_enabled, header_ref_done,
-            secondary_in_head, (&base_cols, &base_rows)) { return; }
+            secondary_in_head, (&base_cols, &base_rows), &hidden_gaps) { return; }
         self.handle_cell_pointer(ui, ctx, &surface, grid_input_enabled, chart_ui_consumed, &tb_rects, (sx,sy,sw,sh));
 
         self.draw_validation_list(ctx, &surface, (sx, sy, sw, sh), dumping, &mut dump);

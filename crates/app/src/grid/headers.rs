@@ -5,6 +5,279 @@ pub(super) struct GridLines<'a> {
     pub(super) pixel: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct HiddenHeaderGap {
+    /// Screen x (for columns) or screen y (for rows) of the hidden boundary.
+    pub(super) pos: f32,
+    /// First hidden 0-based index (inclusive).
+    pub(super) start: u32,
+    /// Last hidden 0-based index (inclusive).
+    pub(super) end: u32,
+    /// True when the gap sits at the leading edge of its clip strip (e.g. col A / row 1 hidden).
+    pub(super) leading: bool,
+    /// True when the gap sits strictly after the last visible item in its clip strip.
+    pub(super) trailing: bool,
+    /// True when a trailing gap sits flush with its clip strip's trailing edge (e.g. hidden last frozen col/row)
+    /// and its double-line is shifted inward to remain visible inside the clip strip.
+    pub(super) trailing_clamped: bool,
+    /// Visual size (px) of the visible item immediately preceding the gap (0.0 if leading).
+    pub(super) prev_size: f32,
+    /// Visual size (px) of the visible item immediately following the gap (0.0 if trailing).
+    pub(super) next_size: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct HiddenHeaderGaps {
+    pub(super) frozen_cols: Vec<HiddenHeaderGap>,
+    pub(super) body_cols: Vec<HiddenHeaderGap>,
+    pub(super) frozen_rows: Vec<HiddenHeaderGap>,
+    pub(super) body_rows: Vec<HiddenHeaderGap>,
+}
+
+impl HiddenHeaderGaps {
+    pub(super) fn col_gaps_at(&self, view: &GridViewport<'_>, x: f32) -> &[HiddenHeaderGap] {
+        if view.x.frozen_index > 0 && x < view.x.body_start {
+            &self.frozen_cols
+        } else {
+            &self.body_cols
+        }
+    }
+
+    pub(super) fn row_gaps_at(&self, view: &GridViewport<'_>, y: f32) -> &[HiddenHeaderGap] {
+        if view.y.frozen_index > 0 && y < view.y.body_start {
+            &self.frozen_rows
+        } else {
+            &self.body_rows
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum HeaderDividerHit {
+    ResizeVisible { index: u32, edge: f32 },
+    HiddenGap(HiddenHeaderGap),
+}
+
+pub(super) fn collect_hidden_header_gaps(
+    axis: &sheetcore::layout::Axis,
+    visible: &[u32],
+    pos_fn: impl Fn(u32) -> f32,
+    clip_min: f32,
+    clip_max: f32,
+    pane_min_idx: u32,
+    pane_max_idx: u32,
+    size_scale: f32,
+) -> Vec<HiddenHeaderGap> {
+    let mut gaps = Vec::new();
+    if clip_max <= clip_min || pane_min_idx > pane_max_idx {
+        return gaps;
+    }
+    for &idx in visible {
+        if idx > pane_min_idx && axis.size(idx - 1) <= 0.0 {
+            let x = pos_fn(idx);
+            if x >= clip_min - 1.0 && x <= clip_max + 1.0 {
+                let end = idx - 1;
+                let prev_vis = axis.prev_visible(end);
+                let start = prev_vis
+                    .map_or(pane_min_idx, |p| p.saturating_add(1).max(pane_min_idx));
+                if start <= end {
+                    let leading = x <= clip_min + 1.5;
+                    let prev_size = if leading {
+                        0.0
+                    } else {
+                        prev_vis
+                            .filter(|&p| p >= pane_min_idx)
+                            .map_or(0.0, |p| axis.size(p) * size_scale)
+                    };
+                    gaps.push(HiddenHeaderGap {
+                        pos: x,
+                        start,
+                        end,
+                        leading,
+                        trailing: false,
+                        trailing_clamped: false,
+                        prev_size,
+                        next_size: axis.size(idx) * size_scale,
+                    });
+                }
+            }
+        }
+    }
+    if let Some(&last) = visible.last() {
+        if last < pane_max_idx && axis.size(last + 1) <= 0.0 {
+            let last_size = axis.size(last) * size_scale;
+            let x = pos_fn(last) + last_size;
+            if x >= clip_min - 1.0 && x <= clip_max + 1.0 {
+                let start = last + 1;
+                let end = axis
+                    .next_visible(start)
+                    .map_or(pane_max_idx, |n| n.saturating_sub(1).min(pane_max_idx));
+                if start <= end {
+                    gaps.push(HiddenHeaderGap {
+                        pos: x,
+                        start,
+                        end,
+                        leading: false,
+                        trailing: true,
+                        trailing_clamped: x + 2.0 > clip_max,
+                        prev_size: last_size,
+                        next_size: 0.0,
+                    });
+                }
+            }
+        }
+    }
+    gaps
+}
+
+pub(super) fn gap_hit_range(gap: HiddenHeaderGap) -> (f32, f32) {
+    if gap.leading {
+        let right_reach = if gap.next_size > 0.0 {
+            7.0_f32.min((gap.next_size * 0.45).max(3.5))
+        } else {
+            7.0
+        };
+        (gap.pos - 1.0, gap.pos + right_reach)
+    } else if gap.trailing_clamped {
+        let left_reach = if gap.prev_size > 0.0 {
+            5.0_f32.min((gap.prev_size * 0.45).max(3.5))
+        } else {
+            5.0
+        };
+        (gap.pos - left_reach, gap.pos + 1.0)
+    } else {
+        let right_reach = if gap.next_size > 0.0 {
+            5.5_f32.min((gap.next_size * 0.45).max(2.5))
+        } else {
+            6.0
+        };
+        (gap.pos - 1.0, gap.pos + right_reach)
+    }
+}
+
+pub(super) fn hit_header_divider(
+    p_coord: f32,
+    gaps: &[HiddenHeaderGap],
+    view_axis: &geometry::PaneAxis<'_>,
+    header_start: f32,
+    edge_zone: f32,
+) -> Option<HeaderDividerHit> {
+    for &gap in gaps {
+        let (lo, hi) = gap_hit_range(gap);
+        if p_coord >= lo && p_coord <= hi {
+            return Some(HeaderDividerHit::HiddenGap(gap));
+        }
+    }
+    let idx = view_axis.index_at((p_coord - 1.0).max(header_start));
+    let edge = view_axis.position(idx) + view_axis.axis.size(idx);
+    if (p_coord - edge).abs() <= edge_zone {
+        return Some(HeaderDividerHit::ResizeVisible { index: idx, edge });
+    }
+    None
+}
+
+/// Pick the single hidden column/row index to expand when dragging a hidden header double-line open.
+/// Returns `None` if all rows in the gap are hidden strictly by AutoFilter.
+pub(super) fn expand_drag_target_in_gap(
+    sh: &sheetcore::Sheet,
+    columns: bool,
+    gap: HiddenHeaderGap,
+) -> Option<u32> {
+    if gap.start > gap.end {
+        return None;
+    }
+    if columns {
+        return Some(if gap.trailing { gap.start } else { gap.end });
+    }
+    let non_filter = sh.hidden_rows.complement_in(gap.start, gap.end);
+    if non_filter.is_empty() {
+        return None;
+    }
+    if gap.trailing {
+        non_filter.first().map(|&(lo, _)| lo)
+    } else {
+        non_filter.last().map(|&(_, hi)| hi)
+    }
+}
+
+pub(super) fn format_hidden_gap_tooltip(
+    sh: &sheetcore::Sheet,
+    columns: bool,
+    gap: HiddenHeaderGap,
+) -> String {
+    let count = (gap.end - gap.start) as u64 + 1;
+    if columns {
+        if gap.start == gap.end {
+            format!("已隐藏 {} 列（向右拖动或双击展开）", col_label(gap.start))
+        } else {
+            format!(
+                "已隐藏 {}–{} 列（共 {} 列，向右拖动或双击展开）",
+                col_label(gap.start),
+                col_label(gap.end),
+                count
+            )
+        }
+    } else {
+        let has_manual_or_zero = sh.hidden_rows_user.intersects_range(gap.start, gap.end)
+            || crate::axis_has_zero_in_range(&sh.rows, gap.start, gap.end);
+        let has_filter = sh.hidden_rows.intersects_range(gap.start, gap.end);
+        let filter_only = !has_manual_or_zero && has_filter;
+        if filter_only {
+            if gap.start == gap.end {
+                format!("筛选隐藏第 {} 行（可通过筛选器恢复）", gap.start + 1)
+            } else {
+                format!(
+                    "筛选隐藏第 {}–{} 行（共 {} 行，可通过筛选器恢复）",
+                    gap.start + 1,
+                    gap.end + 1,
+                    count
+                )
+            }
+        } else if has_filter {
+            if gap.start == gap.end {
+                format!("已隐藏第 {} 行（含筛选隐藏）", gap.start + 1)
+            } else {
+                format!(
+                    "已隐藏第 {}–{} 行（共 {} 行，含筛选隐藏，向下拖动或双击展开）",
+                    gap.start + 1,
+                    gap.end + 1,
+                    count
+                )
+            }
+        } else if gap.start == gap.end {
+            format!("已隐藏第 {} 行（向下拖动或双击展开）", gap.start + 1)
+        } else {
+            format!(
+                "已隐藏第 {}–{} 行（共 {} 行，向下拖动或双击展开）",
+                gap.start + 1,
+                gap.end + 1,
+                count
+            )
+        }
+    }
+}
+
+pub(super) fn paint_header_tooltip_pill(ctx: &egui::Context, id_salt: &'static str, anchor: egui::Pos2, text: &str) {
+    let screen = ctx.screen_rect().shrink(6.0);
+    let pos = egui::pos2(
+        anchor.x.clamp(screen.left(), (screen.right() - 240.0).max(screen.left())),
+        anchor.y.clamp(screen.top(), (screen.bottom() - 32.0).max(screen.top())),
+    );
+    egui::Area::new(egui::Id::new(id_salt))
+        .order(egui::Order::Tooltip)
+        .interactable(false)
+        .movable(false)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            let pal = theme::palette();
+            ui_kit::popup_frame(ui.style())
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(text).size(11.5).color(pal.text));
+                });
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -34,6 +307,160 @@ mod tests {
         });
         app.toggle_outline_group(true, 1, 2);
         assert!(!app.wb.sheet(0).hidden_rows_user.contains(&1));
+    }
+
+    #[test]
+    fn hidden_header_gaps_cover_leading_middle_trailing_and_scrolled() {
+        let mut cols = sheetcore::layout::Axis::new(72.0);
+        cols.hide_many([0, 2, 3, 4]);
+        cols.hide_ranges(&[(6, 16_383)]);
+        let visible: Vec<u32> = cols.visible_indices(0..16_384).collect();
+        assert_eq!(visible, vec![1, 5]);
+        let gaps = collect_hidden_header_gaps(
+            &cols,
+            &visible,
+            |c| 29.0 + cols.pos(c),
+            29.0,
+            800.0,
+            0,
+            16_383,
+            1.0,
+        );
+        assert_eq!(gaps.len(), 3, "应检出首列、中间区间、末尾区间 3 处隐藏缝隙：{gaps:?}");
+        assert_eq!((gaps[0].start, gaps[0].end, gaps[0].leading, gaps[0].trailing), (0, 0, true, false));
+        assert!((gaps[0].pos - 29.0).abs() < 0.01);
+        assert_eq!((gaps[1].start, gaps[1].end, gaps[1].leading, gaps[1].trailing), (2, 4, false, false));
+        assert!((gaps[1].pos - 101.0).abs() < 0.01);
+        assert_eq!((gaps[2].start, gaps[2].end, gaps[2].leading, gaps[2].trailing), (6, 16_383, false, true));
+        assert!((gaps[2].pos - 173.0).abs() < 0.01);
+
+        // 滚过中间隐藏缝隙（第 5 列向左滚出 20px），不应在视口内误画隐藏标记
+        let scrolled = collect_hidden_header_gaps(
+            &cols,
+            &[5],
+            |c| 29.0 + cols.pos(c) - 92.0,
+            29.0,
+            800.0,
+            0,
+            16_383,
+            1.0,
+        );
+        assert_eq!(scrolled.len(), 1);
+        assert_eq!((scrolled[0].start, scrolled[0].end, scrolled[0].trailing), (6, 16_383, true));
+    }
+
+    #[test]
+    fn hidden_header_hit_test_separates_left_resize_from_hidden_gap_and_narrow_neighbors() {
+        let mut cols = sheetcore::layout::Axis::new(72.0);
+        cols.hide_many([1]);
+        cols.set(2, 6.0);
+        let rows = sheetcore::layout::Axis::new(18.0);
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let view = GridViewport::new(
+            rect,
+            egui::vec2(29.0, 19.0),
+            egui::pos2(29.0, 19.0),
+            (&cols, &rows),
+            (0, 0),
+            egui::vec2(0.0, 0.0),
+            egui::vec2(0.0, 0.0),
+            false,
+            None,
+            1.0,
+        );
+        let visible: Vec<u32> = cols.visible_indices(0..10).collect();
+        let gaps = collect_hidden_header_gaps(
+            &cols,
+            &visible,
+            |c| view.x.body(c),
+            29.0,
+            800.0,
+            0,
+            16_383,
+            1.0,
+        );
+        assert_eq!(gaps.len(), 1);
+        let edge = 29.0 + 72.0; // 101.0
+        assert_eq!(
+            hit_header_divider(edge - 3.0, &gaps, &view.x, 29.0, 3.5),
+            Some(HeaderDividerHit::ResizeVisible { index: 0, edge })
+        );
+        assert_eq!(
+            hit_header_divider(edge + 1.0, &gaps, &view.x, 29.0, 3.5),
+            Some(HeaderDividerHit::HiddenGap(gaps[0]))
+        );
+        // 紧邻 6px 窄列 C 的右边界（107.0）不能被左侧隐藏双线吞掉
+        assert_eq!(
+            hit_header_divider(edge + 6.0, &gaps, &view.x, 29.0, 3.5),
+            Some(HeaderDividerHit::ResizeVisible {
+                index: 2,
+                edge: edge + 6.0,
+            })
+        );
+
+        // 冻结 A、B 两列且隐藏 B 列时，冻结区末尾双线贴着 clip_max（body_x）向内偏移，仍可精准命中
+        let frozen_gaps = collect_hidden_header_gaps(
+            &cols,
+            &[0],
+            |c| 29.0 + cols.pos(c),
+            29.0,
+            edge,
+            0,
+            1,
+            1.0,
+        );
+        assert_eq!(frozen_gaps.len(), 1);
+        assert!(frozen_gaps[0].trailing_clamped);
+        assert_eq!(
+            hit_header_divider(edge - 2.5, &frozen_gaps, &view.x, 29.0, 3.5),
+            Some(HeaderDividerHit::HiddenGap(frozen_gaps[0]))
+        );
+    }
+
+    #[test]
+    fn hidden_header_gap_tooltip_and_drag_target_distinguish_manual_and_filter_rows() {
+        let mut sh = sheetcore::Sheet::new("Sheet1");
+        sh.hidden_cols.insert_range(1, 3);
+        let col_gap = HiddenHeaderGap {
+            pos: 101.0,
+            start: 1,
+            end: 3,
+            leading: false,
+            trailing: false,
+            trailing_clamped: false,
+            prev_size: 72.0,
+            next_size: 72.0,
+        };
+        assert_eq!(
+            format_hidden_gap_tooltip(&sh, true, col_gap),
+            "已隐藏 B–D 列（共 3 列，向右拖动或双击展开）"
+        );
+        assert_eq!(expand_drag_target_in_gap(&sh, true, col_gap), Some(3));
+        let trailing_col_gap = HiddenHeaderGap { trailing: true, ..col_gap };
+        assert_eq!(expand_drag_target_in_gap(&sh, true, trailing_col_gap), Some(1));
+
+        sh.hidden_rows.insert_range(2, 4);
+        let row_gap = HiddenHeaderGap {
+            pos: 55.0,
+            start: 2,
+            end: 4,
+            leading: false,
+            trailing: false,
+            trailing_clamped: false,
+            prev_size: 18.0,
+            next_size: 18.0,
+        };
+        assert_eq!(
+            format_hidden_gap_tooltip(&sh, false, row_gap),
+            "筛选隐藏第 3–5 行（共 3 行，可通过筛选器恢复）"
+        );
+        assert_eq!(expand_drag_target_in_gap(&sh, false, row_gap), None);
+
+        sh.hidden_rows.remove(&4);
+        sh.hidden_rows_user.insert(4);
+        let mixed_tip = format_hidden_gap_tooltip(&sh, false, row_gap);
+        assert!(mixed_tip.contains("含筛选隐藏"), "混合隐藏提示应标注筛选：{mixed_tip}");
+        assert_eq!(expand_drag_target_in_gap(&sh, false, row_gap), Some(4));
     }
 }
 
@@ -216,7 +643,7 @@ impl SheetApp {
         header_line: Color32,
         dumping: bool,
         dump: &mut Vec<String>,
-    ) -> (u32, u32, u32, u32) {
+    ) -> ((u32, u32, u32, u32), HiddenHeaderGaps) {
         let view = surface.view;
         let origin = view.rect.min;
         let avail = view.rect.size();
@@ -290,6 +717,14 @@ impl SheetApp {
             (sr1..=sr2).contains(&r)
                 || extra_sel.iter().any(|&(er1, _, er2, _)| (er1..=er2).contains(&r))
         };
+        let col_range_selected = |lo: u32, hi: u32| -> bool {
+            (sc1 <= hi && sc2 >= lo)
+                || extra_sel.iter().any(|&(_, ec1, _, ec2)| ec1 <= hi && ec2 >= lo)
+        };
+        let row_range_selected = |lo: u32, hi: u32| -> bool {
+            (sr1 <= hi && sr2 >= lo)
+                || extra_sel.iter().any(|&(er1, _, er2, _)| er1 <= hi && er2 >= lo)
+        };
         painter.rect_filled(
             Rect::from_min_size(origin, Vec2::new(avail.x, hh)),
             0.0,
@@ -317,17 +752,28 @@ impl SheetApp {
                 );
             }
             if self.show_headings {
-                frozen_colhead.text(
-                    egui::pos2(x + w / 2.0, origin.y + (hh - col_depth * 11.0) / 2.0),
-                    Align2::CENTER_CENTER,
-                    col_label(c),
-                    head_font.clone(),
-                    if is_col_sel {
-                        selected_head_fg
+                if w >= 6.0 {
+                    let label_painter = if w < 32.0 {
+                        frozen_colhead.with_clip_rect(
+                            frozen_colhead
+                                .clip_rect()
+                                .intersect(Rect::from_min_size(egui::pos2(x, origin.y), Vec2::new(w, hh))),
+                        )
                     } else {
-                        head_fg
-                    },
-                );
+                        frozen_colhead.clone()
+                    };
+                    label_painter.text(
+                        egui::pos2(x + w / 2.0, origin.y + (hh - col_depth * 11.0) / 2.0),
+                        Align2::CENTER_CENTER,
+                        col_label(c),
+                        head_font.clone(),
+                        if is_col_sel {
+                            selected_head_fg
+                        } else {
+                            head_fg
+                        },
+                    );
+                }
                 col_outline_button(
                     ui,
                     &frozen_colhead,
@@ -392,17 +838,28 @@ impl SheetApp {
                     );
                 }
                 if self.show_headings {
-                    colhead.text(
-                        egui::pos2(x + w / 2.0, origin.y + (hh - col_depth * 11.0) / 2.0),
-                        Align2::CENTER_CENTER,
-                        col_label(c),
-                        FontId::new(12.0, family_named("latin")),
-                        if is_col_sel {
-                            selected_head_fg
+                    if w >= 6.0 {
+                        let label_painter = if w < 32.0 {
+                            colhead.with_clip_rect(
+                                colhead
+                                    .clip_rect()
+                                    .intersect(Rect::from_min_size(egui::pos2(x, origin.y), Vec2::new(w, hh))),
+                            )
                         } else {
-                            head_fg
-                        },
-                    );
+                            colhead.clone()
+                        };
+                        label_painter.text(
+                            egui::pos2(x + w / 2.0, origin.y + (hh - col_depth * 11.0) / 2.0),
+                            Align2::CENTER_CENTER,
+                            col_label(c),
+                            FontId::new(12.0, family_named("latin")),
+                            if is_col_sel {
+                                selected_head_fg
+                            } else {
+                                head_fg
+                            },
+                        );
+                    }
                     col_outline_button(
                         ui,
                         &colhead,
@@ -440,7 +897,7 @@ impl SheetApp {
         for &r in frozen_rows {
             let y = view.y.frozen(r);
             let h = rows.size(r);
-            if h < 1.0 || y + h <= origin.y + hh || y >= body_y {
+            if h <= 0.0 || y + h <= origin.y + hh || y >= body_y {
                 continue;
             }
             let is_row_sel = row_selected(r);
@@ -451,8 +908,17 @@ impl SheetApp {
                     head_sel,
                 );
             }
-            if self.show_headings {
-                frozen_rowhead.text(
+            if self.show_headings && h >= 8.0 {
+                let label_painter = if h < 14.0 {
+                    frozen_rowhead.with_clip_rect(
+                        frozen_rowhead
+                            .clip_rect()
+                            .intersect(Rect::from_min_size(egui::pos2(origin.x, y), Vec2::new(head_w, h))),
+                    )
+                } else {
+                    frozen_rowhead.clone()
+                };
+                label_painter.text(
                     egui::pos2(origin.x + (head_w - row_depth * 11.0) / 2.0, y + h / 2.0),
                     Align2::CENTER_CENTER,
                     (r + 1).to_string(),
@@ -577,7 +1043,7 @@ impl SheetApp {
                     row_sel,
                 );
             }
-            if h < 1.0 {
+            if h <= 0.0 {
                 continue;
             }
             if y + h > origin.y + hh + frozen_h {
@@ -589,13 +1055,24 @@ impl SheetApp {
                     );
                 }
                 if self.show_headings {
-                    gutter.text(
-                        egui::pos2(origin.x + (head_w - row_depth * 11.0) / 2.0, y + h / 2.0),
-                        Align2::CENTER_CENTER,
-                        (r + 1).to_string(),
-                        FontId::new(12.0, family_named("latin")),
-                        row_num_fg(r, is_row_sel),
-                    );
+                    if h >= 8.0 {
+                        let label_painter = if h < 14.0 {
+                            gutter.with_clip_rect(
+                                gutter
+                                    .clip_rect()
+                                    .intersect(Rect::from_min_size(egui::pos2(origin.x, y), Vec2::new(head_w, h))),
+                            )
+                        } else {
+                            gutter.clone()
+                        };
+                        label_painter.text(
+                            egui::pos2(origin.x + (head_w - row_depth * 11.0) / 2.0, y + h / 2.0),
+                            Align2::CENTER_CENTER,
+                            (r + 1).to_string(),
+                            FontId::new(12.0, family_named("latin")),
+                            row_num_fg(r, is_row_sel),
+                        );
+                    }
                     // 分级显示：明细在下方时按钮画在组最后一行下面那行，在上方时画在上面那行
                     let (sum_below, symbols_on) = {
                         let sh = self.wb.sheet(self.sheet_idx);
@@ -690,6 +1167,328 @@ impl SheetApp {
             painter.add(egui::Shape::mesh(grid_mesh));
         }
 
+        // 隐藏行/列的表头双线与微箭头标记（WPS/Excel 视觉识别与悬停提示）
+        let mut hidden_gaps = HiddenHeaderGaps::default();
+        if self.show_headings {
+            let fx = view.x.frozen_index;
+            let fy = view.y.frozen_index;
+            let is_split = view.split;
+            let size_scale = if view.page.is_some() { self.paint_scale } else { 1.0 };
+            if fx > 0 && frozen_colhead_clip.width() > 0.0 {
+                let pane_max = if is_split { 16_383 } else { fx - 1 };
+                hidden_gaps.frozen_cols = collect_hidden_header_gaps(
+                    cols,
+                    frozen_cols,
+                    |c| view.x.frozen(c),
+                    frozen_colhead_clip.left(),
+                    frozen_colhead_clip.right(),
+                    0,
+                    pane_max,
+                    size_scale,
+                );
+            }
+            let body_col_min = if !is_split && fx > 0 && !frozen_cols.is_empty() {
+                fx
+            } else {
+                0
+            };
+            hidden_gaps.body_cols = collect_hidden_header_gaps(
+                cols,
+                body_cols,
+                |c| view.x.body(c),
+                colhead_clip.left(),
+                colhead_clip.right(),
+                body_col_min,
+                16_383,
+                size_scale,
+            );
+            if fy > 0 && frozen_rowhead_clip.height() > 0.0 {
+                let pane_max = if is_split { 1_048_575 } else { fy - 1 };
+                hidden_gaps.frozen_rows = collect_hidden_header_gaps(
+                    rows,
+                    frozen_rows,
+                    |r| view.y.frozen(r),
+                    frozen_rowhead_clip.top(),
+                    frozen_rowhead_clip.bottom(),
+                    0,
+                    pane_max,
+                    size_scale,
+                );
+            }
+            let body_row_min = if !is_split && fy > 0 && !frozen_rows.is_empty() {
+                fy
+            } else {
+                0
+            };
+            hidden_gaps.body_rows = collect_hidden_header_gaps(
+                rows,
+                body_rows,
+                |r| view.y.body(r),
+                gutter_clip.top(),
+                gutter_clip.bottom(),
+                body_row_min,
+                1_048_575,
+                size_scale,
+            );
+
+            let can_hover_tip = !dumping
+                && !self.dialog_modal
+                && !self.palette_open
+                && !self.file_menu_open
+                && self.ctx_menu.is_none()
+                && self.col_drag.is_none()
+                && self.row_drag.is_none()
+                && self.header_sel_drag.is_none()
+                && self.header_move.is_none()
+                && resp.hovered();
+            let hover_pos = can_hover_tip
+                .then(|| ui.ctx().pointer_interact_pos())
+                .flatten()
+                .filter(|&p| {
+                    !self.ctx_rects.iter().any(|r| r.contains(p))
+                        && !ui_kit::pointer_over_floating_window(ctx, p)
+                });
+            let mut hovered_col_gap: Option<HiddenHeaderGap> = None;
+            let mut hovered_row_gap: Option<HiddenHeaderGap> = None;
+            let mut header_tooltip: Option<(egui::Pos2, String)> = None;
+            let sh = self.wb.sheet(self.sheet_idx);
+            if let Some(p) = hover_pos {
+                let in_col_head = p.y >= origin.y
+                    && p.y < origin.y + hh
+                    && p.x >= origin.x + head_w
+                    && p.x <= resp.rect.max.x;
+                let in_row_head = p.x >= origin.x
+                    && p.x < origin.x + head_w
+                    && p.y >= origin.y + hh
+                    && p.y <= resp.rect.max.y;
+                if in_col_head {
+                    let gaps = hidden_gaps.col_gaps_at(view, p.x);
+                    match hit_header_divider(p.x, gaps, &view.x, origin.x + head_w, 3.5) {
+                        Some(HeaderDividerHit::HiddenGap(gap)) => {
+                            hovered_col_gap = Some(gap);
+                            header_tooltip = Some((
+                                egui::pos2(p.x + 8.0, origin.y + hh + 4.0),
+                                format_hidden_gap_tooltip(sh, true, gap),
+                            ));
+                        }
+                        None => {
+                            let c = view.x.index_at(p.x);
+                            let w = cols.size(c);
+                            if w > 0.0 && w < 16.0 {
+                                header_tooltip = Some((
+                                    egui::pos2(p.x + 8.0, origin.y + hh + 4.0),
+                                    format!("列 {}（列宽 {:.0} 像素）", col_label(c), sh.cols.size(c)),
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if in_row_head {
+                    let gaps = hidden_gaps.row_gaps_at(view, p.y);
+                    match hit_header_divider(p.y, gaps, &view.y, origin.y + hh, 3.5) {
+                        Some(HeaderDividerHit::HiddenGap(gap)) => {
+                            hovered_row_gap = Some(gap);
+                            header_tooltip = Some((
+                                egui::pos2(origin.x + head_w + 6.0, p.y - 10.0),
+                                format_hidden_gap_tooltip(sh, false, gap),
+                            ));
+                        }
+                        None => {
+                            let r = view.y.index_at(p.y);
+                            let h = rows.size(r);
+                            if h > 0.0 && h < 12.0 {
+                                header_tooltip = Some((
+                                    egui::pos2(origin.x + head_w + 6.0, p.y - 10.0),
+                                    format!("第 {} 行（行高 {:.0} 像素）", r + 1, sh.rows.size(r)),
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let base_hidden_line = match grid_pal.theme {
+                theme::AppTheme::HighContrast => grid_pal.accent,
+                theme::AppTheme::Dark => grid_pal.header_bg.lerp_to_gamma(grid_pal.header_text, 0.72),
+                _ => grid_pal.header_bg.lerp_to_gamma(grid_pal.header_text, 0.65),
+            };
+            let paint_col_gap = |p_hdr: &egui::Painter, clip: Rect, gap: HiddenHeaderGap| {
+                let hovered = hovered_col_gap == Some(gap);
+                let selected = col_range_selected(gap.start, gap.end);
+                let line_col = if hovered || selected {
+                    grid_pal.accent
+                } else {
+                    base_hidden_line
+                };
+                let slit_fill = if hovered {
+                    grid_pal.accent_tint
+                } else {
+                    grid_pal.grid_bg
+                };
+                let (raw_l, raw_r) = if gap.leading {
+                    (clip.left() + 1.0, clip.left() + 4.0)
+                } else if gap.trailing && gap.pos + 2.0 > clip.right() {
+                    (clip.right() - 4.0, clip.right() - 1.0)
+                } else {
+                    (gap.pos - 1.5, gap.pos + 1.5)
+                };
+                let ppp = p_hdr.pixels_per_point();
+                let x_l = (raw_l * ppp).round() / ppp;
+                let x_r = ((raw_r * ppp).round() / ppp)
+                    .max(x_l + 2.5_f32.max(lines.pixel * 2.0));
+                p_hdr.rect_filled(
+                    Rect::from_min_max(egui::pos2(x_l, origin.y), egui::pos2(x_r, origin.y + hh)),
+                    0.0,
+                    slit_fill,
+                );
+                let stroke = Stroke::new(lines.pixel, line_col);
+                p_hdr.line_segment([egui::pos2(x_l, origin.y), egui::pos2(x_l, origin.y + hh)], stroke);
+                p_hdr.line_segment([egui::pos2(x_r, origin.y), egui::pos2(x_r, origin.y + hh)], stroke);
+                let band_h = (hh - col_depth * 11.0).max(12.0);
+                let cy = origin.y + band_h * 0.5;
+                let arrow_h = 2.5;
+                let arrow_w = 2.5;
+                if !gap.leading
+                    && x_l - 4.5 >= clip.left()
+                    && (gap.prev_size >= 18.0 || gap.prev_size <= 0.0 || hovered)
+                {
+                    p_hdr.add(egui::Shape::convex_polygon(
+                        vec![
+                            egui::pos2(x_l - 1.0, cy - arrow_h),
+                            egui::pos2(x_l - 1.0, cy + arrow_h),
+                            egui::pos2(x_l - 1.0 - arrow_w, cy),
+                        ],
+                        line_col,
+                        Stroke::NONE,
+                    ));
+                }
+                if (!gap.trailing || x_r + 4.5 <= clip.right())
+                    && (gap.next_size >= 18.0 || gap.next_size <= 0.0 || hovered)
+                {
+                    p_hdr.add(egui::Shape::convex_polygon(
+                        vec![
+                            egui::pos2(x_r + 1.0, cy - arrow_h),
+                            egui::pos2(x_r + 1.0, cy + arrow_h),
+                            egui::pos2(x_r + 1.0 + arrow_w, cy),
+                        ],
+                        line_col,
+                        Stroke::NONE,
+                    ));
+                }
+            };
+            let paint_row_gap = |p_hdr: &egui::Painter, clip: Rect, gap: HiddenHeaderGap| {
+                let hovered = hovered_row_gap == Some(gap);
+                let selected = row_range_selected(gap.start, gap.end);
+                let has_manual_or_zero = sh.hidden_rows_user.intersects_range(gap.start, gap.end)
+                    || crate::axis_has_zero_in_range(&sh.rows, gap.start, gap.end);
+                let filter_only = !has_manual_or_zero && sh.hidden_rows.intersects_range(gap.start, gap.end);
+                let line_col = if hovered {
+                    if filter_only { grid_pal.info_fg } else { grid_pal.accent }
+                } else if filter_only {
+                    grid_pal.info_fg
+                } else if selected {
+                    grid_pal.accent
+                } else {
+                    base_hidden_line
+                };
+                let slit_fill = if hovered {
+                    if filter_only { grid_pal.info_bg } else { grid_pal.accent_tint }
+                } else {
+                    grid_pal.grid_bg
+                };
+                let (raw_t, raw_b) = if gap.leading {
+                    (clip.top() + 1.0, clip.top() + 4.0)
+                } else if gap.trailing && gap.pos + 2.0 > clip.bottom() {
+                    (clip.bottom() - 4.0, clip.bottom() - 1.0)
+                } else {
+                    (gap.pos - 1.5, gap.pos + 1.5)
+                };
+                let ppp = p_hdr.pixels_per_point();
+                let y_t = (raw_t * ppp).round() / ppp;
+                let y_b = ((raw_b * ppp).round() / ppp)
+                    .max(y_t + 2.5_f32.max(lines.pixel * 2.0));
+                p_hdr.rect_filled(
+                    Rect::from_min_max(egui::pos2(origin.x, y_t), egui::pos2(origin.x + head_w, y_b)),
+                    0.0,
+                    slit_fill,
+                );
+                let stroke = Stroke::new(lines.pixel, line_col);
+                p_hdr.line_segment([egui::pos2(origin.x, y_t), egui::pos2(origin.x + head_w, y_t)], stroke);
+                p_hdr.line_segment([egui::pos2(origin.x, y_b), egui::pos2(origin.x + head_w, y_b)], stroke);
+                let cx = origin.x + 4.5;
+                let arrow_w = 2.5;
+                let arrow_h = 2.5;
+                if !gap.leading
+                    && y_t - 4.0 >= clip.top()
+                    && (gap.prev_size >= 12.0 || gap.prev_size <= 0.0 || hovered)
+                {
+                    p_hdr.add(egui::Shape::convex_polygon(
+                        vec![
+                            egui::pos2(cx - arrow_w, y_t - 1.0),
+                            egui::pos2(cx + arrow_w, y_t - 1.0),
+                            egui::pos2(cx, y_t - 1.0 - arrow_h),
+                        ],
+                        line_col,
+                        Stroke::NONE,
+                    ));
+                }
+                if (!gap.trailing || y_b + 4.0 <= clip.bottom())
+                    && (gap.next_size >= 12.0 || gap.next_size <= 0.0 || hovered)
+                {
+                    p_hdr.add(egui::Shape::convex_polygon(
+                        vec![
+                            egui::pos2(cx - arrow_w, y_b + 1.0),
+                            egui::pos2(cx + arrow_w, y_b + 1.0),
+                            egui::pos2(cx, y_b + 1.0 + arrow_h),
+                        ],
+                        line_col,
+                        Stroke::NONE,
+                    ));
+                }
+            };
+
+            for &gap in &hidden_gaps.frozen_cols {
+                paint_col_gap(&frozen_colhead, frozen_colhead_clip, gap);
+                if dumping {
+                    dump.push(format!(
+                        "hidden-col-gap start={} end={} x={:.1} leading={} trailing={}",
+                        gap.start, gap.end, gap.pos, gap.leading, gap.trailing
+                    ));
+                }
+            }
+            for &gap in &hidden_gaps.body_cols {
+                paint_col_gap(&colhead, colhead_clip, gap);
+                if dumping {
+                    dump.push(format!(
+                        "hidden-col-gap start={} end={} x={:.1} leading={} trailing={}",
+                        gap.start, gap.end, gap.pos, gap.leading, gap.trailing
+                    ));
+                }
+            }
+            for &gap in &hidden_gaps.frozen_rows {
+                paint_row_gap(&frozen_rowhead, frozen_rowhead_clip, gap);
+                if dumping {
+                    dump.push(format!(
+                        "hidden-row-gap start={} end={} y={:.1} leading={} trailing={}",
+                        gap.start, gap.end, gap.pos, gap.leading, gap.trailing
+                    ));
+                }
+            }
+            for &gap in &hidden_gaps.body_rows {
+                paint_row_gap(&gutter, gutter_clip, gap);
+                if dumping {
+                    dump.push(format!(
+                        "hidden-row-gap start={} end={} y={:.1} leading={} trailing={}",
+                        gap.start, gap.end, gap.pos, gap.leading, gap.trailing
+                    ));
+                }
+            }
+            if let Some((anchor, tip)) = header_tooltip {
+                paint_header_tooltip_pill(ctx, "header_hidden_gap_tooltip", anchor, &tip);
+            }
+        }
+
         if !readonly {
             for (start, end) in pending_col_toggle {
                 self.toggle_outline_group(false, start, end);
@@ -701,6 +1500,6 @@ impl SheetApp {
         if dumping {
             dump.push(format!("head_sel cols={sc1}..{sc2} rows={sr1}..{sr2}"));
         }
-        (sr1, sc1, sr2, sc2)
+        ((sr1, sc1, sr2, sc2), hidden_gaps)
     }
 }

@@ -420,23 +420,20 @@ impl SheetApp {
         &mut self, ui: &mut egui::Ui, ctx: &egui::Context, surface: &GridSurface,
         grid_input_enabled: bool, header_ref_done: bool, secondary_in_head: bool,
         axes: (&std::sync::Arc<sheetcore::layout::Axis>, &std::sync::Arc<sheetcore::layout::Axis>),
+        hidden_gaps: &headers::HiddenHeaderGaps,
     ) -> bool {
         let view = surface.view;
         let resp = surface.response;
         let origin = surface.view.rect.min;
         let head_w = surface.view.header.x;
         let hh = surface.view.header.y;
-        let off_x = surface.view.x.scroll;
-        let off_y = surface.view.y.scroll;
-        let cols = surface.view.x.axis;
-        let rows = surface.view.y.axis;
         let (base_cols, base_rows) = axes;
         let editing_formula = self.wiz_pick.is_none()
             && self
                 .editing
                 .as_ref()
                 .is_some_and(|ed| ed.buf.starts_with('='));
-        // 表头边界拖拽：列宽 / 行高；表头本体：点选 / Shift+点连续多选 / Ctrl+点追加 / 拖选 / Shift+拖已选整行整列移动
+        // 表头边界拖拽：列宽 / 行高（含隐藏双线展开与拉到最小隐藏）；表头本体：点选 / Shift+点连续多选 / Ctrl+点追加 / 拖选 / Shift+拖已选整行整列移动
         if grid_input_enabled {
             let edge_zone = 3.5;
             let (cur_sr1, cur_sc1, cur_sr2, cur_sc2) = self.sel_rect();
@@ -448,27 +445,56 @@ impl SheetApp {
                     let in_row_head = p.x < origin.x + head_w && p.y >= origin.y + hh;
                     let shift_held = ui.ctx().input(|i| i.modifiers.shift);
                     if in_col_head {
-                        // 边界属于「左边界所在的列」：指针正好在 x=边界 时要取左边那列
-                        let c = view.x.index_at((p.x - 1.0).max(origin.x + head_w));
                         if editing_formula {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        } else if (p.x - (view.x.position(c) + cols.size(c))).abs() <= edge_zone {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                        } else if shift_held && whole_cols_sel && c >= cur_sc1 && c <= cur_sc2 {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                         } else {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            let gaps = hidden_gaps.col_gaps_at(view, p.x);
+                            match headers::hit_header_divider(p.x, gaps, &view.x, origin.x + head_w, edge_zone) {
+                                Some(headers::HeaderDividerHit::HiddenGap(_))
+                                | Some(headers::HeaderDividerHit::ResizeVisible { .. }) => {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                                }
+                                None => {
+                                    let c = view.x.index_at((p.x - 1.0).max(origin.x + head_w));
+                                    if shift_held && whole_cols_sel && c >= cur_sc1 && c <= cur_sc2 {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                                    } else {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                }
+                            }
                         }
                     } else if in_row_head {
-                        let r = view.y.index_at((p.y - 1.0).max(origin.y + hh));
                         if editing_formula {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        } else if (p.y - (view.y.position(r) + rows.size(r))).abs() <= edge_zone {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-                        } else if shift_held && whole_rows_sel && r >= cur_sr1 && r <= cur_sr2 {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                         } else {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            let gaps = hidden_gaps.row_gaps_at(view, p.y);
+                            match headers::hit_header_divider(p.y, gaps, &view.y, origin.y + hh, edge_zone) {
+                                Some(headers::HeaderDividerHit::HiddenGap(gap)) => {
+                                    if headers::expand_drag_target_in_gap(
+                                        self.wb.sheet(self.sheet_idx),
+                                        false,
+                                        gap,
+                                    )
+                                    .is_some()
+                                    {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                                    } else {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+                                    }
+                                }
+                                Some(headers::HeaderDividerHit::ResizeVisible { .. }) => {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                                }
+                                None => {
+                                    let r = view.y.index_at((p.y - 1.0).max(origin.y + hh));
+                                    if shift_held && whole_rows_sel && r >= cur_sr1 && r <= cur_sr2 {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                                    } else {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -490,65 +516,124 @@ impl SheetApp {
                     let in_col_head = p.y < origin.y + hh && p.x >= origin.x + head_w;
                     let in_row_head = p.x < origin.x + head_w && p.y >= origin.y + hh;
                     if in_col_head {
-                        let c = view.x.index_at((p.x - 1.0).max(origin.x + head_w));
-                        if (p.x - (view.x.position(c) + cols.size(c))).abs() <= edge_zone + 2.0 {
-                            // 记模型宽度；若当前选中了包含 c 的连续多整列，保持多列选区并同步拖动全部选中列宽
-                            let raw_w = self.wb.sheet(self.sheet_idx).cols.size(c);
-                            let Some(targets) = self.axis_drag_targets(c, true) else { return true };
-                            self.bind_layout_drag();
-                            self.col_drag = Some(AxisDrag {
-                                preview: None,
-                                anchor: c,
-                                targets,
-                                start_pos: p.x,
-                                start_size: raw_w,
-                            });
-                        } else if shift_held && !ctrl_held && whole_cols_sel && c >= cur_sc1 && c <= cur_sc2 {
-                            // Shift+拖动已选整列列标：整列移动
-                            self.header_move = Some((false, cur_sc1, cur_sc2 - cur_sc1 + 1));
-                        } else if shift_held {
-                            // Shift+按下未选列标并拖动：以原锚点连续扩选多列（防止手抖误触发移列）
-                            let anchor = self.sel.1;
-                            if self.select_axis_header(c, true, ctrl_held, true) {
-                                self.header_sel_drag = Some((false, anchor));
+                        let gaps = hidden_gaps.col_gaps_at(view, p.x);
+                        match headers::hit_header_divider(p.x, gaps, &view.x, origin.x + head_w, edge_zone + 2.0) {
+                            Some(headers::HeaderDividerHit::HiddenGap(gap)) => {
+                                if !self.edit_blocked()
+                                    && !self.prot_denied(sheetcore::protection::ProtOp::FormatColumns, "调整列宽")
+                                    && let Some(target_c) = headers::expand_drag_target_in_gap(
+                                        self.wb.sheet(self.sheet_idx),
+                                        true,
+                                        gap,
+                                    )
+                                {
+                                    let stored_w = self.wb.sheet(self.sheet_idx).cols.size(target_c);
+                                    self.bind_layout_drag();
+                                    self.col_drag = Some(AxisDrag {
+                                        preview: None,
+                                        anchor: target_c,
+                                        targets: std::sync::Arc::from([(target_c, stored_w)]),
+                                        start_pos: p.x,
+                                        start_size: 0.0,
+                                        unhiding: true,
+                                    });
+                                }
                             }
-                        } else {
-                            // WPS/Excel 默认：列头拖选连续多列（按住 Ctrl 时保留已有选区）
-                            if self.select_axis_header(c, true, ctrl_held, false) {
-                                self.header_sel_drag = Some((false, c));
-                                if self.wiz_pick.is_some() {
-                                    self.wiz_pick_armed = true;
+                            Some(headers::HeaderDividerHit::ResizeVisible { index: c, .. }) => {
+                                // 记模型宽度；若当前选中了包含 c 的连续多整列，保持多列选区并同步拖动全部选中列宽
+                                let raw_w = self.wb.sheet(self.sheet_idx).cols.size(c);
+                                let Some(targets) = self.axis_drag_targets(c, true) else { return true };
+                                self.bind_layout_drag();
+                                self.col_drag = Some(AxisDrag {
+                                    preview: None,
+                                    anchor: c,
+                                    targets,
+                                    start_pos: p.x,
+                                    start_size: raw_w,
+                                    unhiding: false,
+                                });
+                            }
+                            None => {
+                                let c = view.x.index_at((p.x - 1.0).max(origin.x + head_w));
+                                if shift_held && !ctrl_held && whole_cols_sel && c >= cur_sc1 && c <= cur_sc2 {
+                                    // Shift+拖动已选整列列标：整列移动
+                                    self.header_move = Some((false, cur_sc1, cur_sc2 - cur_sc1 + 1));
+                                } else if shift_held {
+                                    // Shift+按下未选列标并拖动：以原锚点连续扩选多列（防止手抖误触发移列）
+                                    let anchor = self.sel.1;
+                                    if self.select_axis_header(c, true, ctrl_held, true) {
+                                        self.header_sel_drag = Some((false, anchor));
+                                    }
+                                } else {
+                                    // WPS/Excel 默认：列头拖选连续多列（按住 Ctrl 时保留已有选区）
+                                    if self.select_axis_header(c, true, ctrl_held, false) {
+                                        self.header_sel_drag = Some((false, c));
+                                        if self.wiz_pick.is_some() {
+                                            self.wiz_pick_armed = true;
+                                        }
+                                    }
                                 }
                             }
                         }
                     } else if in_row_head {
-                        let r = view.y.index_at((p.y - 1.0).max(origin.y + hh));
-                        if (p.y - (view.y.position(r) + rows.size(r))).abs() <= edge_zone + 2.0 {
-                            let raw_h = self.wb.sheet(self.sheet_idx).rows.size(r);
-                            let Some(targets) = self.axis_drag_targets(r, false) else { return true };
-                            self.bind_layout_drag();
-                            self.row_drag = Some(AxisDrag {
-                                preview: None,
-                                anchor: r,
-                                targets,
-                                start_pos: p.y,
-                                start_size: raw_h,
-                            });
-                        } else if shift_held && !ctrl_held && whole_rows_sel && r >= cur_sr1 && r <= cur_sr2 {
-                            // Shift+拖动已选整行行号：整行移动
-                            self.header_move = Some((true, cur_sr1, cur_sr2 - cur_sr1 + 1));
-                        } else if shift_held {
-                            // Shift+按下未选行号并拖动：以原锚点连续扩选多行（防止手抖误触发移行）
-                            let anchor = self.sel.0;
-                            if self.select_axis_header(r, false, ctrl_held, true) {
-                                self.header_sel_drag = Some((true, anchor));
+                        let gaps = hidden_gaps.row_gaps_at(view, p.y);
+                        match headers::hit_header_divider(p.y, gaps, &view.y, origin.y + hh, edge_zone + 2.0) {
+                            Some(headers::HeaderDividerHit::HiddenGap(gap)) => {
+                                if !self.edit_blocked()
+                                    && !self.prot_denied(sheetcore::protection::ProtOp::FormatRows, "调整行高")
+                                {
+                                    if let Some(target_r) = headers::expand_drag_target_in_gap(
+                                        self.wb.sheet(self.sheet_idx),
+                                        false,
+                                        gap,
+                                    ) {
+                                        let stored_h = self.wb.sheet(self.sheet_idx).rows.size(target_r);
+                                        self.bind_layout_drag();
+                                        self.row_drag = Some(AxisDrag {
+                                            preview: None,
+                                            anchor: target_r,
+                                            targets: std::sync::Arc::from([(target_r, stored_h)]),
+                                            start_pos: p.y,
+                                            start_size: 0.0,
+                                            unhiding: true,
+                                        });
+                                    } else {
+                                        self.status = "这些行由筛选隐藏，请通过筛选按钮恢复".into();
+                                    }
+                                }
                             }
-                        } else {
-                            // WPS/Excel 默认：行头拖选连续多行（按住 Ctrl 时保留已有选区）
-                            if self.select_axis_header(r, false, ctrl_held, false) {
-                                self.header_sel_drag = Some((true, r));
-                                if self.wiz_pick.is_some() {
-                                    self.wiz_pick_armed = true;
+                            Some(headers::HeaderDividerHit::ResizeVisible { index: r, .. }) => {
+                                let raw_h = self.wb.sheet(self.sheet_idx).rows.size(r);
+                                let Some(targets) = self.axis_drag_targets(r, false) else { return true };
+                                self.bind_layout_drag();
+                                self.row_drag = Some(AxisDrag {
+                                    preview: None,
+                                    anchor: r,
+                                    targets,
+                                    start_pos: p.y,
+                                    start_size: raw_h,
+                                    unhiding: false,
+                                });
+                            }
+                            None => {
+                                let r = view.y.index_at((p.y - 1.0).max(origin.y + hh));
+                                if shift_held && !ctrl_held && whole_rows_sel && r >= cur_sr1 && r <= cur_sr2 {
+                                    // Shift+拖动已选整行行号：整行移动
+                                    self.header_move = Some((true, cur_sr1, cur_sr2 - cur_sr1 + 1));
+                                } else if shift_held {
+                                    // Shift+按下未选行号并拖动：以原锚点连续扩选多行（防止手抖误触发移行）
+                                    let anchor = self.sel.0;
+                                    if self.select_axis_header(r, false, ctrl_held, true) {
+                                        self.header_sel_drag = Some((true, anchor));
+                                    }
+                                } else {
+                                    // WPS/Excel 默认：行头拖选连续多行（按住 Ctrl 时保留已有选区）
+                                    if self.select_axis_header(r, false, ctrl_held, false) {
+                                        self.header_sel_drag = Some((true, r));
+                                        if self.wiz_pick.is_some() {
+                                            self.wiz_pick_armed = true;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -614,16 +699,36 @@ impl SheetApp {
             }
             if self.col_drag.is_some() || self.row_drag.is_some() {
                 let columns = self.col_drag.is_some();
+                ui.ctx().set_cursor_icon(if columns {
+                    egui::CursorIcon::ResizeHorizontal
+                } else {
+                    egui::CursorIcon::ResizeVertical
+                });
                 let base = if columns { &base_cols } else { &base_rows };
-                self.preview_axis_drag(columns, base, ctx.pointer_interact_pos());
-                if !ctx.input(|i| i.pointer.any_down()) {
+                let pointer = ctx.pointer_interact_pos();
+                self.preview_axis_drag(columns, base, pointer);
+                if ctx.input(|i| i.pointer.any_down()) {
+                    if let Some(p) = pointer {
+                        let tip_anchor = if columns {
+                            egui::pos2(p.x + 8.0, origin.y + hh + 4.0)
+                        } else {
+                            egui::pos2(origin.x + head_w + 6.0, p.y - 10.0)
+                        };
+                        headers::paint_header_tooltip_pill(
+                            ctx,
+                            "header_drag_size_tooltip",
+                            tip_anchor,
+                            &self.status,
+                        );
+                    }
+                } else {
                     self.finish_axis_drag(columns);
                 }
             }
         }
 
         // 点表头：整列 / 整行 / 全选（支持 Shift 连续多选、Ctrl 追加多选、Ctrl+Shift 组合；编辑公式时点表头用于插入引用，绝不篡改 self.sel）
-        if grid_input_enabled && resp.clicked() && !header_ref_done && !editing_formula {
+        if grid_input_enabled && (resp.clicked() || resp.double_clicked()) && !header_ref_done && !editing_formula {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let in_head_x = pos.x < origin.x + head_w;
                 let in_head_y = pos.y < origin.y + hh;
@@ -639,58 +744,77 @@ impl SheetApp {
                         self.status = "已选中全表".into();
                     }
                 } else if in_head_y {
-                    let c = view.x.index_at((pos.x - 1.0).max(origin.x + head_w));
-                    // 双击列右边界 = 自适应列宽
-                    let edge = view.x.position(c) + cols.size(c);
-                    if debug_flags::hit_log() {
-                        eprintln!(
-                            "[head] 双击? dbl={} pos=({:.0},{:.0}) c={} edge={:.0} dist={:.1}",
-                            resp.double_clicked(),
-                            pos.x,
-                            pos.y,
-                            c,
-                            edge,
-                            (pos.x - edge).abs()
-                        );
-                    }
-                    if (pos.x - edge).abs() < 5.0 {
-                        if resp.double_clicked() {
-                            let (sr1, sc1, sr2, sc2) = self.sel_rect();
-                            if sc2 > sc1 && c >= sc1 && c <= sc2 && sr1 == 0 && sr2 >= 1_000_000 {
-                                self.autofit_sel_cols(ui.ctx());
-                            } else {
-                                self.autofit_col(ui.ctx(), c);
+                    let gaps = hidden_gaps.col_gaps_at(view, pos.x);
+                    match headers::hit_header_divider(pos.x, gaps, &view.x, origin.x + head_w, 5.0) {
+                        Some(headers::HeaderDividerHit::HiddenGap(gap)) => {
+                            if resp.double_clicked() {
+                                self.unhide_header_gap(true, gap.start, gap.end);
                             }
+                            return true;
                         }
-                        return true;
+                        Some(headers::HeaderDividerHit::ResizeVisible { index: c, edge }) => {
+                            if debug_flags::hit_log() {
+                                eprintln!(
+                                    "[head] 双击? dbl={} pos=({:.0},{:.0}) c={} edge={:.0} dist={:.1}",
+                                    resp.double_clicked(),
+                                    pos.x,
+                                    pos.y,
+                                    c,
+                                    edge,
+                                    (pos.x - edge).abs()
+                                );
+                            }
+                            if resp.double_clicked() {
+                                let (sr1, sc1, sr2, sc2) = self.sel_rect();
+                                if sc2 > sc1 && c >= sc1 && c <= sc2 && sr1 == 0 && sr2 >= 1_000_000 {
+                                    self.autofit_sel_cols(ui.ctx());
+                                } else {
+                                    self.autofit_col(ui.ctx(), c);
+                                }
+                            }
+                            return true;
+                        }
+                        None => {
+                            let c = view.x.index_at((pos.x - 1.0).max(origin.x + head_w));
+                            self.select_axis_header(c, true, ctrl, shift);
+                        }
                     }
-                    self.select_axis_header(c, true, ctrl, shift);
                 } else if in_head_x {
-                    let r = view.y.index_at(pos.y);
-                    let edge = view.y.position(r) + rows.size(r);
-                    if debug_flags::hit_log() {
-                        eprintln!(
-                            "[head] 双击? dbl={} pos=({:.0},{:.0}) r={} edge={:.0} dist={:.1}",
-                            resp.double_clicked(),
-                            pos.x,
-                            pos.y,
-                            r,
-                            edge,
-                            (pos.y - edge).abs()
-                        );
-                    }
-                    if (pos.y - edge).abs() < 5.0 {
-                        if resp.double_clicked() {
-                            let (sr1, sc1, sr2, sc2) = self.sel_rect();
-                            if sr2 > sr1 && r >= sr1 && r <= sr2 && sc1 == 0 && sc2 >= 16_383 {
-                                self.autofit_sel_rows(ui.ctx());
-                            } else {
-                                self.autofit_row(ui.ctx(), r);
+                    let gaps = hidden_gaps.row_gaps_at(view, pos.y);
+                    match headers::hit_header_divider(pos.y, gaps, &view.y, origin.y + hh, 5.0) {
+                        Some(headers::HeaderDividerHit::HiddenGap(gap)) => {
+                            if resp.double_clicked() {
+                                self.unhide_header_gap(false, gap.start, gap.end);
                             }
+                            return true;
                         }
-                        return true;
+                        Some(headers::HeaderDividerHit::ResizeVisible { index: r, edge }) => {
+                            if debug_flags::hit_log() {
+                                eprintln!(
+                                    "[head] 双击? dbl={} pos=({:.0},{:.0}) r={} edge={:.0} dist={:.1}",
+                                    resp.double_clicked(),
+                                    pos.x,
+                                    pos.y,
+                                    r,
+                                    edge,
+                                    (pos.y - edge).abs()
+                                );
+                            }
+                            if resp.double_clicked() {
+                                let (sr1, sc1, sr2, sc2) = self.sel_rect();
+                                if sr2 > sr1 && r >= sr1 && r <= sr2 && sc1 == 0 && sc2 >= 16_383 {
+                                    self.autofit_sel_rows(ui.ctx());
+                                } else {
+                                    self.autofit_row(ui.ctx(), r);
+                                }
+                            }
+                            return true;
+                        }
+                        None => {
+                            let r = view.y.index_at((pos.y - 1.0).max(origin.y + hh));
+                            self.select_axis_header(r, false, ctrl, shift);
+                        }
                     }
-                    self.select_axis_header(r, false, ctrl, shift);
                 }
             }
         }

@@ -100,23 +100,56 @@ impl SheetApp {
             &mut self.row_drag
         };
         let Some(d) = drag else { return };
-        let size = if columns {
-            (d.start_size + (pos.x - d.start_pos) / self.zoom).clamp(8., 1500.)
+        let raw = if columns {
+            d.start_size + (pos.x - d.start_pos) / self.zoom
         } else {
-            (d.start_size + (pos.y - d.start_pos) / self.zoom).clamp(4., 600.)
+            d.start_size + (pos.y - d.start_pos) / self.zoom
+        };
+        // Dragging past 1 model px collapses the column/row to 0 (hidden), matching Excel/WPS.
+        let size = if raw <= 1.0 {
+            0.0
+        } else if columns {
+            raw.clamp(2.0, 1500.0)
+        } else {
+            raw.clamp(2.0, 600.0)
         };
         if d.preview.as_ref().is_some_and(|(old, _)| *old == size) {
             return;
         }
         let mut preview = base.as_ref().clone();
+        let unhiding = d.unhiding;
         preview.set_many(
             d.targets
                 .iter()
-                .filter(|(i, _)| base.size(*i) > 0.)
+                .filter(|(i, _)| unhiding || base.size(*i) > 0.)
                 .map(|&(i, _)| (i, size * self.zoom)),
         );
         d.preview = Some((size, Arc::new(preview)));
-        self.status = if columns {
+        self.status = if size <= 0.0 {
+            if unhiding {
+                if columns {
+                    format!("列宽 0 像素（保持 {} 列隐藏）", super::col_label(d.anchor))
+                } else {
+                    format!("行高 0 像素（保持第 {} 行隐藏）", d.anchor + 1)
+                }
+            } else if d.targets.len() == 1 {
+                if columns {
+                    format!("列宽 0 像素（松开隐藏 {} 列）", super::col_label(d.anchor))
+                } else {
+                    format!("行高 0 像素（松开隐藏第 {} 行）", d.anchor + 1)
+                }
+            } else if columns {
+                format!("列宽 0 像素（松开隐藏 {} 列）", d.targets.len())
+            } else {
+                format!("行高 0 像素（松开隐藏 {} 行）", d.targets.len())
+            }
+        } else if unhiding {
+            if columns {
+                format!("展开 {} 列：列宽 {:.0} 像素", super::col_label(d.anchor), size)
+            } else {
+                format!("展开第 {} 行：行高 {:.0} 像素", d.anchor + 1, size)
+            }
+        } else if columns {
             format!("列宽 {:.0} 像素（共 {} 列）", size, d.targets.len())
         } else {
             format!("行高 {:.0} 像素（共 {} 行）", size, d.targets.len())
@@ -136,6 +169,7 @@ impl SheetApp {
             targets,
             anchor,
             preview: Some((size, _)),
+            unhiding,
             ..
         }) = drag
         else {
@@ -155,45 +189,214 @@ impl SheetApp {
         }
         let was_shared_only = self.only_shared_cell_edits();
         let si = self.sheet_idx;
-        let sh = self.wb.sheet_mut(si);
-        let axis = if columns { &mut sh.cols } else { &mut sh.rows };
-        if targets.iter().any(|&(index, old)| axis.size(index) != old) {
-            self.status = "行高或列宽已发生变化，请重新拖动".into();
-            return;
-        }
-        let diffs: Vec<_> = targets
-            .iter()
-            .filter(|(_, old)| (*old - size).abs() > 0.3)
-            .map(|&(i, old)| (i, Some(old), Some(size)))
-            .collect();
-        if diffs.is_empty() {
-            return;
-        }
-        axis.set_many(diffs.iter().map(|&(i, _, _)| (i, size)));
-        sh.layout_dirty = true;
-        if let Some(net) = &self.net {
-            let sizes = diffs.iter().map(|&(i, _, _)| (i, size)).collect();
-            let kind = if columns {
-                SheetMetaKind::ColWidths(sizes)
+        if size <= 0.0 {
+            if unhiding {
+                return;
+            }
+            let total_limit = if columns {
+                sheetcore::sync::MAX_COLS as usize
             } else {
-                SheetMetaKind::RowHeights(sizes)
+                sheetcore::sync::MAX_ROWS as usize
             };
-            let synced = net.broadcast_sheet_meta(si, kind);
+            let layout_ok_before = {
+                let sh = self.wb.sheet(si);
+                !sh.layout_dirty || self.sheet_layout_is_synced(sh)
+            };
+            let to_hide: Vec<u32> = {
+                let sh = self.wb.sheet(si);
+                let axis = if columns { &sh.cols } else { &sh.rows };
+                if targets.iter().any(|&(index, old)| axis.size(index) != old) {
+                    self.status = "行高或列宽已发生变化，请重新拖动".into();
+                    return;
+                }
+                let hidden = if columns {
+                    &sh.hidden_cols
+                } else {
+                    &sh.hidden_rows_user
+                };
+                targets
+                    .iter()
+                    .map(|&(i, _)| i)
+                    .filter(|i| {
+                        !hidden.contains(i)
+                            && (columns || !sh.hidden_rows.contains(i))
+                            && axis.size(*i) > 0.0
+                    })
+                    .collect()
+            };
+            if to_hide.is_empty() {
+                return;
+            }
+            if self.net.is_some() && to_hide.len() > 100_000 {
+                self.status = if columns {
+                    "协作模式下单次最多隐藏 100,000 列，请缩小选区后分批操作".into()
+                } else {
+                    "协作模式下单次最多隐藏 100,000 行，请缩小选区后分批操作".into()
+                };
+                return;
+            }
+            let existing_hidden_len = {
+                let sh = self.wb.sheet(si);
+                if columns {
+                    sh.hidden_cols.len()
+                } else {
+                    sh.hidden_rows_user.len()
+                }
+            };
+            if existing_hidden_len + to_hide.len() >= total_limit {
+                self.status = if columns {
+                    "不能隐藏工作表中的所有列".into()
+                } else {
+                    "不能隐藏工作表中的所有行".into()
+                };
+                return;
+            }
+            {
+                let sh = self.wb.sheet_mut(si);
+                let hidden = if columns {
+                    &mut sh.hidden_cols
+                } else {
+                    &mut sh.hidden_rows_user
+                };
+                for &i in &to_hide {
+                    hidden.insert(i);
+                }
+                sh.layout_dirty = true;
+            }
+            if let Some(net) = &self.net {
+                let changes = to_hide.iter().map(|&i| (i, true)).collect();
+                let kind = if columns {
+                    SheetMetaKind::HiddenCols(changes)
+                } else {
+                    SheetMetaKind::HiddenRows(changes)
+                };
+                let synced = net.broadcast_sheet_meta(si, kind);
+                self.mark_sheet_layout_synced(si, synced && layout_ok_before);
+            }
+            let mut edit = MetaEdit {
+                sheet: si,
+                ..Default::default()
+            };
+            let hide_diffs: Vec<(u32, bool, bool)> = to_hide.iter().map(|&i| (i, false, true)).collect();
+            let (tx_label, focus) = if columns {
+                edit.hidden_cols = hide_diffs;
+                ("隐藏列", (si, self.sel.0, anchor))
+            } else {
+                edit.hidden_rows_user = hide_diffs;
+                ("隐藏行", (si, anchor, self.sel.1))
+            };
+            self.commit_meta_tx(
+                tx_label,
+                focus,
+                edit,
+                sheetcore::tx::RecalcScope::None,
+                false,
+                vec![],
+            );
+            if was_shared_only && self.is_delegated_collab_client() {
+                self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+            }
+            self.status = if to_hide.len() == 1 {
+                if columns {
+                    format!(
+                        "已隐藏 {} 列（可通过列标双线标记拖动或双击展开）",
+                        super::col_label(to_hide[0])
+                    )
+                } else {
+                    format!(
+                        "已隐藏第 {} 行（可通过行号双线标记拖动或双击展开）",
+                        to_hide[0] + 1
+                    )
+                }
+            } else if columns {
+                format!("已隐藏 {} 列（可通过列标双线标记拖动或双击展开）", to_hide.len())
+            } else {
+                format!("已隐藏 {} 行（可通过行号双线标记拖动或双击展开）", to_hide.len())
+            };
+            return;
+        }
+
+        let layout_ok_before = {
+            let sh = self.wb.sheet(si);
+            !sh.layout_dirty || self.sheet_layout_is_synced(sh)
+        };
+        let (diffs, unhide_diffs) = {
+            let sh = self.wb.sheet_mut(si);
+            let axis = if columns { &mut sh.cols } else { &mut sh.rows };
+            if targets.iter().any(|&(index, old)| axis.size(index) != old) {
+                self.status = "行高或列宽已发生变化，请重新拖动".into();
+                return;
+            }
+            let diffs: Vec<_> = targets
+                .iter()
+                .filter(|(_, old)| (*old - size).abs() > 0.3)
+                .map(|&(i, old)| (i, Some(old), Some(size)))
+                .collect();
+            let mut unhide_diffs = Vec::new();
+            if unhiding {
+                let hidden = if columns {
+                    &mut sh.hidden_cols
+                } else {
+                    &mut sh.hidden_rows_user
+                };
+                for &(i, _) in targets.iter() {
+                    if hidden.remove(&i) {
+                        unhide_diffs.push((i, true, false));
+                    }
+                }
+            }
+            if diffs.is_empty() && unhide_diffs.is_empty() {
+                return;
+            }
+            if !diffs.is_empty() {
+                axis.set_many(diffs.iter().map(|&(i, _, _)| (i, size)));
+            }
+            sh.layout_dirty = true;
+            (diffs, unhide_diffs)
+        };
+        if let Some(net) = &self.net {
+            let mut synced = layout_ok_before;
+            if !unhide_diffs.is_empty() {
+                let changes = unhide_diffs.iter().map(|&(i, _, _)| (i, false)).collect();
+                let kind = if columns {
+                    SheetMetaKind::HiddenCols(changes)
+                } else {
+                    SheetMetaKind::HiddenRows(changes)
+                };
+                synced &= net.broadcast_sheet_meta(si, kind);
+            }
+            if !diffs.is_empty() {
+                let sizes = diffs.iter().map(|&(i, _, _)| (i, size)).collect();
+                let kind = if columns {
+                    SheetMetaKind::ColWidths(sizes)
+                } else {
+                    SheetMetaKind::RowHeights(sizes)
+                };
+                synced &= net.broadcast_sheet_meta(si, kind);
+            }
             self.mark_sheet_layout_synced(si, synced);
         }
         let mut edit = MetaEdit {
             sheet: si,
             ..Default::default()
         };
-        let focus = if columns {
+        let (tx_label, focus) = if columns {
             edit.col_widths = diffs;
-            (si, self.sel.0, anchor)
+            edit.hidden_cols = unhide_diffs;
+            (
+                if unhiding { "取消隐藏列" } else { label },
+                (si, self.sel.0, anchor),
+            )
         } else {
             edit.row_heights = diffs;
-            (si, anchor, self.sel.1)
+            edit.hidden_rows_user = unhide_diffs;
+            (
+                if unhiding { "取消隐藏行" } else { label },
+                (si, anchor, self.sel.1),
+            )
         };
         self.commit_meta_tx(
-            label,
+            tx_label,
             focus,
             edit,
             sheetcore::tx::RecalcScope::None,
@@ -202,6 +405,13 @@ impl SheetApp {
         );
         if was_shared_only && self.is_delegated_collab_client() {
             self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+        }
+        if unhiding {
+            self.status = if columns {
+                format!("已展开 {} 列（列宽 {:.0} 像素）", super::col_label(anchor), size)
+            } else {
+                format!("已展开第 {} 行（行高 {:.0} 像素）", anchor + 1, size)
+            };
         }
     }
 }
