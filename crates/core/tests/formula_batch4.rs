@@ -399,3 +399,20 @@ fn forecast_ets_detects_cycles_independently_of_scale_and_rejects_sparse_grids()
         assert_eq!(formula::eval_formula(&wb, 0, f).display(), "#NUM!", "{f}");
     }
 }
+
+#[test]
+fn forecast_ets_interpolates_numeric_and_calendar_timelines() {
+    let wb = Workbook::new_blank();
+    let y = "{10,12,14,16,18,20,22,24,26,28,30,32}";
+    let yearly = "{1,366,731,1096,1461,1826,2191,2556,2921,3286,3651,4016}";
+    // The three calendar intervals following this anchor span 1,096 days.
+    close(num(&wb, &format!("=FORECAST.ETS(5111,{y},{yearly},0)")), 38.0 - 2.0 / 365.0, 1e-12);
+    close(num(&wb, "=FORECAST.ETS(11.5,{1,3,5,7,9},{2,4,6,8,10},0)"), 10.5, 1e-12);
+    close(num(&wb, "=FORECAST.ETS(5,{1,3,5,7,9},{2,4,6,8,10},0)"), 4.0, 1e-12);
+    assert_eq!(formula::eval_formula(&wb, 0, "=FORECAST.ETS(1,{1,3,5,7,9},{2,4,6,8,10},0)").display(), "#NUM!");
+
+    // Seasonality affects each of the two neighboring forecasts before interpolation.
+    let periodic = "{1,1,-1,-1,1,1,-1,-1,1,1,-1,-1,1,1,-1,-1}";
+    let grid = "{0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}";
+    close(num(&wb, &format!("=FORECAST.ETS(15.25,{periodic},{grid},4)")), -0.5, 1e-12);
+}

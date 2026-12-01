@@ -4009,7 +4009,20 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
 
             if name == "FORECAST.ETS" {
                 let target = num(args, 0)?;
-                let h = ((target - times[times.len() - 1]) / step).round().max(0.0) as usize;
+                if target < times[0] { return Err(ErrKind::Num); }
+                let last = times[times.len() - 1];
+                // Subtracting rounded date serials can produce slightly different
+                // intervals on a regular grid. Irregular timelines still use their
+                // separately inferred discrete step.
+                let magnitude = times[0].abs().max(last.abs());
+                let regular = times.len() == gaps.len() + 1
+                    && gaps[gaps.len() - 1] - gaps[0] <= 4.0 * f64::EPSILON * magnitude;
+                let raw = (target - last) / step;
+                let h = if regular {
+                    ets_annual_horizon(sys, times[0], last, step, target).unwrap_or(raw)
+                } else {
+                    raw.round().max(0.0)
+                };
                 return Ok(FValue::number(ets_predict(&fit, period, h)));
             }
 
@@ -5135,15 +5148,43 @@ fn ets_fit(vals: &[f64], period: usize) -> Result<EtsFit, ErrKind> {
     Ok(EtsFit { alpha, beta, gamma, level, trend, season, mae, rmse, mase, smape, n: vals.len() })
 }
 
-fn ets_predict(fit: &EtsFit, period: usize, h: usize) -> f64 {
-    let m = period.max(1);
-    let s = if m > 1 {
-        // 观测索引是 0..n-1，第 h 步对应索引 n-1+h
-        fit.season[(fit.n + h - 1) % m]
+/// Excel recognizes regularly spaced observations close to whole years as a
+/// calendar timeline. Reported STAT step sizes remain in days.
+fn ets_annual_horizon(sys: DateSystem, first: f64, last: f64, step: f64, target: f64) -> Option<f64> {
+    let years = (step / 365.25).round() as i32;
+    if !(1..=100).contains(&years) || first < 0.0 { return None; }
+    // The inclusive recognition band was verified against Excel 2021 at both
+    // ends, including the powers-of-two transitions and the 100-year limit.
+    let nominal_days = (365.25 * years as f64).floor();
+    let radius = (2 + years.ilog2()) as f64;
+    if (step - nominal_days).abs() > radius { return None; }
+    let (y, m, d) = serial_to_date_in(sys, last)?;
+    let (target_year, _, _) = serial_to_date_in(sys, target)?;
+    // Adding years to a leap day rolls over to March 1 in a non-leap year.
+    let anniversary = |periods| {
+        date_to_serial_in(sys, y + periods * years, m, 1)
+            .map(|month_start| month_start + (d - 1) as f64 + last.fract())
+    };
+    let mut periods = (target_year - y).div_euclid(years);
+    let mut lower = anniversary(periods)?;
+    if target < lower {
+        periods -= 1;
+        lower = anniversary(periods)?;
+    }
+    let upper = anniversary(periods + 1)?;
+    Some(periods as f64 + (target - lower) / (upper - lower))
+}
+
+fn ets_predict(fit: &EtsFit, period: usize, h: f64) -> f64 {
+    let s = if period > 1 {
+        let phase = (h.floor() % period as f64) as i64;
+        let index = ((fit.n % period) as i64 - 1 + phase).rem_euclid(period as i64) as usize;
+        let fraction = h - h.floor();
+        fit.season[index] * (1.0 - fraction) + fit.season[(index + 1) % period] * fraction
     } else {
         0.0
     };
-    fit.level + (h as f64) * fit.trend + s
+    fit.level + h * fit.trend + s
 }
 
 // ---------------------------------------------------------------- 回归辅助
