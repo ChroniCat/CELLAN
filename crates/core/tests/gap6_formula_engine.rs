@@ -179,7 +179,7 @@ fn sort_multikey_text_regex_date_ols_dbcs_numberstring_accrint_and_dsum_formula(
     // TEXTSPLIT with ignore_empty & pad_with
     set_f(&mut wb, 0, 1, 0, "=TEXTSPLIT(\"a,,b;c\", \",\", \";\", TRUE, 0, \"N/A\")");
     // REGEXEXTRACT return_mode=1 (all matches) & REGEXREPLACE occurrence=-1
-    set_f(&mut wb, 0, 4, 0, "=REGEXEXTRACT(\"id12 id34 id56\", \"[0-9]+\", 1)");
+    set_f(&mut wb, 0, 4, 5, "=REGEXEXTRACT(\"id12 id34 id56\", \"[0-9]+\", 1)");
     set_f(&mut wb, 0, 5, 0, "=REGEXREPLACE(\"a1 b2 c3\", \"[0-9]\", \"X\", -1)");
     // NETWORKDAYS with holiday & WORKDAY with holiday & WEEKDAY type 12 & WEEKNUM ISO 21
     set_f(&mut wb, 0, 6, 0, "=NETWORKDAYS(DATE(2026,1,1), DATE(2026,1,7), DATE(2026,1,1))");
@@ -237,9 +237,9 @@ fn sort_multikey_text_regex_date_ols_dbcs_numberstring_accrint_and_dsum_formula(
     assert_eq!(txt_at(&wb, 0, 1, 1), "b");
     assert_eq!(txt_at(&wb, 0, 2, 0), "c");
     assert_eq!(txt_at(&wb, 0, 2, 1), "N/A");
-    assert_eq!(txt_at(&wb, 0, 4, 0), "12");
-    assert_eq!(txt_at(&wb, 0, 4, 1), "34");
-    assert_eq!(txt_at(&wb, 0, 4, 2), "56");
+    assert_eq!(txt_at(&wb, 0, 4, 5), "12");
+    assert_eq!(txt_at(&wb, 0, 5, 5), "34");
+    assert_eq!(txt_at(&wb, 0, 6, 5), "56");
     assert_eq!(txt_at(&wb, 0, 5, 0), "a1 b2 cX");
     assert_eq!(num_at(&wb, 0, 6, 0), 4.0); // Jan 1..7 2026: Thu 1(hol), Fri 2, Mon 5, Tue 6, Wed 7 => 4
     // Jan 1 2026 (Thu) + 1 workday skipping Fri Jan 2 => Mon Jan 5 (46027)
