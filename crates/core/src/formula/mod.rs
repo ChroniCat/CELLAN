@@ -4,6 +4,8 @@
 //!   比较(= <> < > <= >=) < 连接(&) < 加减 < 乘除 < 乘方 < 一元负号 < 百分号 < 区间(:)
 
 mod ansi;
+mod byte_text;
+mod casing;
 mod number_text;
 mod text_positions;
 pub mod array;

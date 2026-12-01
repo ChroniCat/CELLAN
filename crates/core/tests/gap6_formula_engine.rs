@@ -187,7 +187,7 @@ fn sort_multikey_text_regex_date_ols_dbcs_numberstring_accrint_and_dsum_formula(
     set_f(&mut wb, 0, 6, 2, "=WEEKDAY(DATE(2026,1,6), 12)"); // Tue=1
     set_f(&mut wb, 0, 6, 3, "=WEEKNUM(DATE(2026,1,1), 21)"); // ISO week 1
     // DBCS & NUMBERSTRING & ACCRINTM
-    set_f(&mut wb, 0, 7, 0, "=LENB(\"AB中文\")"); // 2 + 4 = 6
+    set_f(&mut wb, 0, 7, 0, "=LENB(\"AB中文\")");
     set_f(&mut wb, 0, 7, 1, "=LEFTB(\"中文AB\", 4)"); // "中文"
     set_f(&mut wb, 0, 7, 2, "=NUMBERSTRING(1234, 2)");
     set_f(&mut wb, 0, 7, 3, "=ACCRINTM(DATE(2026,1,1), DATE(2026,7,1), 0.1, 1000, 0)");
@@ -247,7 +247,15 @@ fn sort_multikey_text_regex_date_ols_dbcs_numberstring_accrint_and_dsum_formula(
     assert_eq!(num_at(&wb, 0, 6, 1), jan5);
     assert_eq!(num_at(&wb, 0, 6, 2), 1.0);
     assert_eq!(num_at(&wb, 0, 6, 3), 1.0);
-    assert_eq!(num_at(&wb, 0, 7, 0), 6.0);
+    #[cfg(windows)]
+    let han_bytes = {
+        use windows_sys::Win32::Globalization::{GetACP, WideCharToMultiByte};
+        unsafe { WideCharToMultiByte(GetACP(), 0, &('中' as u16), 1,
+            std::ptr::null_mut(), 0, std::ptr::null(), std::ptr::null_mut()) as f64 }
+    };
+    #[cfg(not(windows))]
+    let han_bytes = 2.0;
+    assert_eq!(num_at(&wb, 0, 7, 0), 2.0 + 2.0 * han_bytes);
     assert_eq!(txt_at(&wb, 0, 7, 1), "中文");
     assert_eq!(txt_at(&wb, 0, 7, 2), "壹仟贰佰叁拾肆");
     assert!((num_at(&wb, 0, 7, 3) - 50.0).abs() < 1e-6);
@@ -273,9 +281,9 @@ fn sort_multikey_text_regex_date_ols_dbcs_numberstring_accrint_and_dsum_formula(
 
     // 2D scalar lift of LENB
     assert_eq!(num_at(&wb, 0, 38, 0), 1.0);
-    assert_eq!(num_at(&wb, 0, 38, 1), 2.0);
+    assert_eq!(num_at(&wb, 0, 38, 1), han_bytes);
     assert_eq!(num_at(&wb, 0, 39, 0), 2.0);
-    assert_eq!(num_at(&wb, 0, 39, 1), 4.0);
+    assert_eq!(num_at(&wb, 0, 39, 1), 2.0 * han_bytes);
 }
 
 #[test]
