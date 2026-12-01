@@ -208,7 +208,7 @@ pub fn parse_table_xml(xml: &str) -> Option<Table> {
             if let Some(formula) = column.children().find(|n| n.has_tag_name("calculatedColumnFormula"))
                 .and_then(|n| n.text())
             {
-                table.calculated_columns.insert(name.into(), crate::strip_fn_prefixes(formula.trim_start_matches('=')));
+                table.calculated_columns.insert(name.into(), crate::formula_from_ooxml(formula.trim_start_matches('=')));
             }
         }
     }

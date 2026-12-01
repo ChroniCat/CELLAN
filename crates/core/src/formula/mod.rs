@@ -4359,7 +4359,7 @@ impl<'a> Calc<'a> {
                     let formula = self.wb.sheets[idx].formula_of(r1 as u32, c1 as u32);
                     match formula {
                         Some(f) if id == FuncId::FormulaText => {
-                            FValue::Text(format!("={}", f.trim_start_matches('=')).into())
+                            FValue::Text(format!("={}", crate::normalize_formula(f.trim_start_matches('='))).into())
                         }
                         Some(_) => FValue::Bool(true),
                         None if id == FuncId::FormulaText => FValue::Error(ErrKind::Na),
@@ -4377,7 +4377,7 @@ impl<'a> Calc<'a> {
                             let formula = self.wb.sheets[idx].formula_of(r as u32, c as u32);
                             out.push(match formula {
                                 Some(f) if id == FuncId::FormulaText => {
-                                    FValue::Text(format!("={}", f.trim_start_matches('=')).into())
+                                    FValue::Text(format!("={}", crate::normalize_formula(f.trim_start_matches('='))).into())
                                 }
                                 Some(_) => FValue::Bool(true),
                                 None if id == FuncId::FormulaText => FValue::Error(ErrKind::Na),

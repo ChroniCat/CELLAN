@@ -238,7 +238,7 @@ fn load_legacy_sheet(
                 } else {
                     format!("={}", f.trim_start_matches('='))
                 };
-                cell.formula = Some(crate::normalize_formula(&converted).into());
+                cell.formula = Some(crate::formula_from_ooxml(&converted).into());
                 sheet.set(r, c, cell);
             }
         }
@@ -281,7 +281,7 @@ fn load_xlsx_cells(
             other => data_to_value(&other.into(), sys),
         };
         let formula = formula.filter(|f| !f.is_empty()).map(|f| {
-            crate::normalize_formula(&format!("={}", f.trim_start_matches('='))).into()
+            crate::formula_from_ooxml(&format!("={}", f.trim_start_matches('='))).into()
         });
         let cell = Cell { value, formula };
         if !cell.is_blank() { sheet.set(row, col, cell); }
@@ -290,7 +290,7 @@ fn load_xlsx_cells(
         let ((r, c), master) = masters.get(&index).context("共享公式缺少主单元格")?;
         let translated = crate::refs::translate(master, i64::from(row) - i64::from(*r), i64::from(col) - i64::from(*c), &sheet.name);
         let mut cell = sheet.get(row, col).map(|c| c.into_owned()).unwrap_or_default();
-        cell.formula = Some(crate::normalize_formula(&format!("={translated}")).into());
+        cell.formula = Some(crate::formula_from_ooxml(&format!("={translated}")).into());
         sheet.set(row, col, cell);
     }
     Ok(())

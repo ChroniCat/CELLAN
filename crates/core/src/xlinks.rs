@@ -518,7 +518,7 @@ impl BookFilter {
             if let Some((_, def_slot, refers)) = found {
                 let body = refers.trim().trim_start_matches('=');
                 if !body.is_empty() {
-                    let norm = crate::normalize_formula(body);
+                    let norm = crate::formula_from_ooxml(body);
                     if let Ok(mut node) = crate::formula::parse(&norm) {
                         let default_sh = scope_sh
                             .as_deref()

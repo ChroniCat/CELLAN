@@ -1935,7 +1935,7 @@ fn translate_shared_child(
     let mut with_eq = String::with_capacity(body.len() + 1);
     with_eq.push('=');
     with_eq.push_str(body);
-    Ok(crate::normalize_formula(&with_eq).into())
+    Ok(crate::formula_from_ooxml(&with_eq).into())
 }
 
 fn typed_scalar(typ: &str, raw: &str, table: &Strings, sheet: &mut Sheet, pos: (u32, u32)) -> Result<Value> {
@@ -2125,7 +2125,7 @@ fn cell(
                             let mut with_eq = String::with_capacity(body.len() + 1);
                             with_eq.push('=');
                             with_eq.push_str(body);
-                            formula = Some(crate::normalize_formula(&with_eq).into());
+                            formula = Some(crate::formula_from_ooxml(&with_eq).into());
                         }
                     }
                     _ if !empty => {

@@ -5,8 +5,66 @@
 //! `XLOOKUP(...)` 当成未知名称，打开就是 `#NAME?`。umya 写盘不会自动加，
 //! 所以任何被整表重写的工作表都会把新函数写坏——这里锁住它。
 
-use sheetcore::{add_fn_prefixes, normalize_formula, Cell, Value, Workbook};
+use sheetcore::{add_fn_prefixes, formula_from_ooxml, normalize_formula, Cell, Value, Workbook};
 use std::io::Read;
+
+#[test]
+fn local_callbacks_with_builtin_names_roundtrip_their_binding() {
+    use sheetcore::formula::{eval_formula, FValue};
+    let wb = Workbook::new_blank();
+    let composed = "LET(compose,LAMBDA(first,second,LAMBDA(item,first(second(item)))),f,compose(LAMBDA(x,x+1),LAMBDA(x,x*3)),f(4))";
+    let composed_file = "_xlfn.LET(_xlpm.compose,_xlfn.LAMBDA(_xlpm.first,_xlpm.second,_xlfn.LAMBDA(_xlpm.item,_xlpm.first(_xlpm.second(_xlpm.item)))),_xlpm.f,_xlpm.compose(_xlfn.LAMBDA(_xlpm.x,_xlpm.x+1),_xlfn.LAMBDA(_xlpm.x,_xlpm.x*3)),_xlpm.f(4))";
+    assert_eq!(add_fn_prefixes(composed), composed_file);
+    assert_eq!(normalize_formula(composed_file), composed);
+    assert_eq!(eval_formula(&wb, 0, composed), FValue::Number(13.0));
+    for (file, expected) in [
+        ("_xlfn.LAMBDA(_xlpm.second,_xlpm.second(4))(_xlfn.LAMBDA(_xlpm.x,_xlpm.x*3))", 12.0),
+        ("_xlfn.LAMBDA(_xlpm.second,SECOND(4))(_xlfn.LAMBDA(_xlpm.x,_xlpm.x*3))", 0.0),
+        ("_xlfn.LAMBDA(_xlpm.second,_xlpm.second(4)+SECOND(4))(_xlfn.LAMBDA(_xlpm.x,_xlpm.x*3))", 12.0),
+        ("_xlfn.LAMBDA(_xlpm.max,MAX(_xlpm.max,20))(10)", 20.0),
+    ] {
+        let model = formula_from_ooxml(file);
+        assert_eq!(add_fn_prefixes(&model), file);
+        assert_eq!(formula_from_ooxml(&model), model);
+        assert_eq!(eval_formula(&wb, 0, &model), FValue::Number(expected), "{model}");
+    }
+    // The callable comes from outside this definition. Its file binding is
+    // authoritative even though there is no call site from which to infer it.
+    let named = "_xlfn.LAMBDA(_xlpm.second,_xlpm.second(4))";
+    let model = formula_from_ooxml(named);
+    assert_eq!(add_fn_prefixes(&model), named);
+    let mut wb = wb;
+    wb.names.push(("ApplyCallback".into(), None, model.into()));
+    assert_eq!(eval_formula(&wb, 0, "ApplyCallback(LAMBDA(x,x*3))"), FValue::Number(12.0));
+    let builtin = "_xlfn.LAMBDA(_xlpm.second,SECOND(4))";
+    let model = formula_from_ooxml(builtin);
+    assert_eq!(add_fn_prefixes(&model), builtin);
+    wb.names.push(("ApplyBuiltin".into(), None, model.into()));
+    assert_eq!(eval_formula(&wb, 0, "ApplyBuiltin(LAMBDA(x,x*3))"), FValue::Number(0.0));
+
+    let escaped_column = "_xlfn.LAMBDA(_xlpm.second,SUM(Table1[a']b])+_xlpm.second(4))(_xlfn.LAMBDA(_xlpm.x,_xlpm.x*3))";
+    assert_eq!(add_fn_prefixes(&formula_from_ooxml(escaped_column)), escaped_column);
+    let table = "LET(sales,1,SUM(sales[Amount])+sales)";
+    assert_eq!(add_fn_prefixes(table), "_xlfn.LET(_xlpm.sales,1,SUM(sales[Amount])+_xlpm.sales)");
+    let stored = "=_xlfn.LAMBDA(_xlpm.second,_xlpm.second(4)+SECOND(4))(_xlfn.LAMBDA(_xlpm.x,_xlpm.x*3))";
+    wb.sheets[0].set(0, 0, Cell { value: Value::Number(12.0), formula: Some(formula_from_ooxml(stored).into()) });
+    let readable = "=LAMBDA(second,second(4)+SECOND(4))(LAMBDA(x,x*3))";
+    assert_eq!(eval_formula(&wb, 0, "FORMULATEXT(A1)"), FValue::Text(readable.into()));
+    let dir = std::env::temp_dir().join(format!("sheetcore-callback-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bindings.xlsx");
+    sheetcore::xlsx::save(&path, &wb).unwrap();
+    let back = sheetcore::xlsx::load(&path).unwrap();
+    let cell = back.sheets[0].formula_of(0, 0).unwrap();
+    assert_eq!(add_fn_prefixes(&cell), stored);
+    assert_eq!(eval_formula(&back, 0, &cell), FValue::Number(12.0));
+    assert_eq!(eval_formula(&back, 0, "ApplyBuiltin(LAMBDA(x,x*3))"), FValue::Number(0.0));
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+    let qualified = "_xLfn.LET(_xlpm.x,1,_xlpm.second!A1+_xlpm.sales[Amount]+_xlpm.x)";
+    assert_eq!(formula_from_ooxml(qualified), "LET(x,1,_xlpm.second!A1+_xlpm.sales[Amount]+x)");
+
+}
 
 #[test]
 fn new_functions_get_their_file_prefixes_back() {
