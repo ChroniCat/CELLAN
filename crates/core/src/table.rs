@@ -1188,18 +1188,19 @@ pub fn expand_structured_at(
     // `'Sales'!A1` 里的 `Sales` 是工作表名，也不能当表格展开。
     let mut out = String::with_capacity(body.len() + 16);
     let mut changed = false;
-    for (in_quote, seg) in split_quoted_structured(body) {
-        if in_quote {
-            out.push_str(seg);
-            continue;
-        }
-        match expand_segment_at(wb, si, cur_row, cur_col, seg) {
-            Some(s) => {
-                out.push_str(&s);
+    let mut start = 0;
+    let optional = crate::lambda_optional::bracket_ranges(body);
+    for decl in optional.into_iter().chain(std::iter::once(body.len()..body.len())) {
+        for (in_quote, seg) in split_quoted_structured(&body[start..decl.start]) {
+            if !in_quote && let Some(expanded) = expand_segment_at(wb, si, cur_row, cur_col, seg) {
+                out.push_str(&expanded);
                 changed = true;
+            } else {
+                out.push_str(seg);
             }
-            None => out.push_str(seg),
         }
+        out.push_str(&body[decl.clone()]);
+        start = decl.end;
     }
     if changed { Some(out) } else { None }
 }

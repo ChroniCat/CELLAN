@@ -200,6 +200,9 @@ impl EnvFrame {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LambdaVal {
     pub params: Vec<std::sync::Arc<str>>,
+    /// Only a contiguous suffix of the declared parameters can be optional.
+    pub(super) required: usize,
+    pub(super) env_extra: Vec<super::EnvExtra>,
     pub body: crate::formula::Node,
     /// 定义时捕获的环境（词法闭包：内层 LAMBDA 要能看见外层的参数）
     pub env: Vec<std::sync::Arc<EnvFrame>>,
