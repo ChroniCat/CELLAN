@@ -429,6 +429,9 @@ impl SheetApp {
                     ui.make_persistent_id(("cross_trace_icon", idx)),
                     Sense::click(),
                 );
+                if ir.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
                 if ir
                     .on_hover_text(format!(
                         "跨表关联 {} 处引用（点击查看并跳转）",

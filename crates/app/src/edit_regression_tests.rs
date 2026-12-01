@@ -17021,3 +17021,241 @@ fn docx_p2_8_formula_help_variadic_paired_param_highlight() {
     assert_eq!(active_signature_part_index(&xlk, 5), Some(5));
     assert_eq!(active_signature_part_index(&xlk, 6), None);
 }
+
+fn run_grid_frame_with_cursor(
+    app: &mut SheetApp,
+    ctx: &egui::Context,
+    events: Vec<egui::Event>,
+) -> egui::CursorIcon {
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(800.0, 600.0),
+        )),
+        ..Default::default()
+    };
+    input.events = events;
+    let out = ctx.run(input, |ctx| {
+        app.handle_keys(ctx);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+    });
+    out.platform_output.cursor_icon
+}
+
+#[test]
+fn excel_cursor_states_cover_cell_border_fill_handle_headers_and_editor() {
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.sel = (1, 1);
+    app.sel_end = (1, 1);
+    run_grid_frame_with_cursor(&mut app, &ctx, Vec::new());
+
+    let (cols, rows) = app.view_axes();
+    let x0 = HEAD_W + cols.pos(1);
+    let y0 = HEAD_H + rows.pos(1);
+    let w = cols.size(1);
+    let h = rows.size(1);
+
+    // 1. Plain cell interior (both selected B2 and unselected C3) shows Excel cell cross cursor
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(x0 + w * 0.5, y0 + h * 0.5))]),
+        egui::CursorIcon::Cell
+    );
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(x0 + w + 25.0, y0 + h + 9.0))]),
+        egui::CursorIcon::Cell
+    );
+
+    // 2. Selection border shows 4-way move cursor (Grab), while 3px outside into neighbor stays Cell
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(x0 + w * 0.5, y0 + h - 0.5))]),
+        egui::CursorIcon::Grab
+    );
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(x0 + w * 0.5, y0 + h + 1.5))]),
+        egui::CursorIcon::Grab
+    );
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(x0 + w * 0.5, y0 + h + 3.0))]),
+        egui::CursorIcon::Cell
+    );
+
+    // 3. Fill handle shows Crosshair, while 5.5px outside corner into diagonal neighbor stays Cell
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(x0 + w, y0 + h))]),
+        egui::CursorIcon::Crosshair
+    );
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(x0 + w + 5.5, y0 + h + 5.5))]),
+        egui::CursorIcon::Cell
+    );
+
+    // 4. Column header shows PointingHand (never Cell)
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(x0 + w * 0.5, HEAD_H * 0.5))]),
+        egui::CursorIcon::PointingHand
+    );
+
+    // 5. Inline cell editor shows Text cursor, not Cell
+    app.begin_edit(Some("hello".into()));
+    run_grid_frame_with_cursor(&mut app, &ctx, Vec::new());
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(x0 + 12.0, y0 + h * 0.5))]),
+        egui::CursorIcon::Text
+    );
+    app.cancel_edit();
+
+    // 6. Modal dialog suppresses grid Cell cursor
+    app.dialog_modal = true;
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(x0 + w + 25.0, y0 + h + 9.0))]),
+        egui::CursorIcon::Default
+    );
+}
+
+#[test]
+fn excel_border_drag_blocks_fast_micro_slip_and_allows_deliberate_move() {
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheets[0].set(1, 1, text("重要数据"));
+    app.wb.sheets[0].set(2, 1, text("相邻数据"));
+    app.sel = (1, 1);
+    app.sel_end = (1, 1);
+    run_grid_frame_with_cursor(&mut app, &ctx, Vec::new());
+
+    let (cols, rows) = app.view_axes();
+    let x0 = HEAD_W + cols.pos(1);
+    let y0 = HEAD_H + rows.pos(1);
+    let w = cols.size(1);
+    let h = rows.size(1);
+    let primary = |p: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: p,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    };
+
+    // Fast accidental 7.5px hand slip across bottom border (> egui 6px drag threshold, < 10px commit threshold)
+    let start = egui::pos2(x0 + w * 0.5, y0 + h - 0.5);
+    let slip = egui::pos2(start.x, start.y + 7.5);
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(start)]);
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![primary(start, true)]);
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(slip)]);
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(slip), primary(slip, false)]);
+    assert_eq!(app.wb.sheets[0].value(1, 1).display(), "重要数据");
+    assert_eq!(app.wb.sheets[0].value(2, 1).display(), "相邻数据");
+
+    // Deliberate 15px drag into B3 moves the cell cleanly
+    let dest = egui::pos2(start.x, start.y + 15.0);
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(start)]);
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![primary(start, true)]);
+    let drag_cursor = run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(dest)]);
+    assert_eq!(drag_cursor, egui::CursorIcon::Grabbing);
+    assert!(app.cell_move.is_some());
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(dest), primary(dest, false)]);
+    assert!(app.cell_move.is_none());
+    assert_eq!(app.wb.sheets[0].value(1, 1), Value::Empty);
+    assert_eq!(app.wb.sheets[0].value(2, 1).display(), "重要数据");
+}
+
+#[test]
+fn excel_border_drag_and_fill_drag_cancel_cleanly_on_escape() {
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheets[0].set(1, 1, text("保底值"));
+    app.wb.sheets[0].set(2, 1, text("原邻值"));
+    app.sel = (1, 1);
+    app.sel_end = (1, 1);
+    run_grid_frame_with_cursor(&mut app, &ctx, Vec::new());
+
+    let (cols, rows) = app.view_axes();
+    let x0 = HEAD_W + cols.pos(1);
+    let y0 = HEAD_H + rows.pos(1);
+    let w = cols.size(1);
+    let h = rows.size(1);
+    let primary = |p: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: p,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    };
+    let esc_key = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+
+    // 1) Cancel active cell_move with Esc while primary button is still down
+    let border_pt = egui::pos2(x0 + w * 0.5, y0 + h - 0.5);
+    let drag_to = egui::pos2(border_pt.x, border_pt.y + 18.0);
+    let further = egui::pos2(border_pt.x, border_pt.y + 40.0);
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(border_pt)]);
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![primary(border_pt, true)]);
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(drag_to)]);
+    assert!(app.cell_move.is_some());
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![esc_key.clone()]);
+    assert!(app.cell_move.is_none());
+    assert!(app.drag_cancelled_until_release);
+    // Moving further before release must NOT hijack into range drag-selection
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(further)]);
+    assert_eq!((app.sel, app.sel_end), ((1, 1), (1, 1)));
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(further), primary(further, false)]);
+    assert!(!app.drag_cancelled_until_release);
+    assert_eq!(app.wb.sheets[0].value(1, 1).display(), "保底值");
+    assert_eq!(app.wb.sheets[0].value(2, 1).display(), "原邻值");
+
+    // 2) Cancel active fill_drag with Esc while primary button is still down
+    app.wb.sheets[0].set(1, 1, number(100.0));
+    app.wb.sheets[0].remove(2, 1);
+    app.wb.sheets[0].remove(3, 1);
+    let handle_pt = egui::pos2(x0 + w, y0 + h);
+    let fill_to = egui::pos2(handle_pt.x, handle_pt.y + 30.0);
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(handle_pt)]);
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![primary(handle_pt, true)]);
+    let fill_cursor = run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(fill_to)]);
+    assert_eq!(fill_cursor, egui::CursorIcon::Crosshair);
+    assert!(app.fill_drag.is_some());
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![esc_key]);
+    assert!(app.fill_drag.is_none());
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(fill_to), primary(fill_to, false)]);
+    assert_eq!(app.wb.sheets[0].value(2, 1), Value::Empty);
+    assert_eq!(app.wb.sheets[0].value(3, 1), Value::Empty);
+}
+
+#[test]
+fn excel_merged_cell_border_and_fill_handle_match_visual_bounds() {
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheets[0].merges.push((1, 1, 2, 2));
+    app.sel = (1, 1);
+    app.sel_end = (1, 1);
+    run_grid_frame_with_cursor(&mut app, &ctx, Vec::new());
+
+    let (cols, rows) = app.view_axes();
+    let mx0 = HEAD_W + cols.pos(1);
+    let mx1 = HEAD_W + cols.pos(3);
+    let my0 = HEAD_H + rows.pos(1);
+    let my_mid = HEAD_H + rows.pos(2);
+    let my1 = HEAD_H + rows.pos(3);
+
+    // Internal row seam inside merged block B2:C3 must stay Cell, NOT Grab
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2((mx0 + mx1) * 0.5, my_mid))]),
+        egui::CursorIcon::Cell
+    );
+    // True outer bottom border of merged block shows Grab
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2((mx0 + mx1) * 0.5, my1 - 0.5))]),
+        egui::CursorIcon::Grab
+    );
+    // True outer bottom-right corner of merged block shows Crosshair
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(mx1, my1))]),
+        egui::CursorIcon::Crosshair
+    );
+    let _ = my0;
+}

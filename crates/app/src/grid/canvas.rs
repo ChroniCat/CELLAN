@@ -788,6 +788,35 @@ impl SheetApp {
                     self.finish_picture_drag(d);
                 }
             }
+            let handle_cursor = |mode: u8| match mode {
+                0 => egui::CursorIcon::Grabbing,
+                1 | 5 => egui::CursorIcon::ResizeNwSe,
+                3 | 7 => egui::CursorIcon::ResizeNeSw,
+                2 | 6 => egui::CursorIcon::ResizeVertical,
+                _ => egui::CursorIcon::ResizeHorizontal,
+            };
+            if let Some(d) = &self.chart_drag {
+                ctx.set_cursor_icon(handle_cursor(d.mode));
+            } else if let Some(d) = &self.pic_drag {
+                ctx.set_cursor_icon(handle_cursor(d.mode));
+            } else if self.tb_drag.is_some() {
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            } else if resp.hovered() && !self.dialog_modal {
+                if let Some(pos) = resp.hover_pos() {
+                    let sh = self.wb.sheet(self.sheet_idx);
+                    if let Some(ci) = self.chart_sel
+                        && let Some(ch) = sh.charts.get(ci)
+                        && let Some(m) = chart_handle_at(view.chart_rect(ch), pos)
+                    {
+                        ctx.set_cursor_icon(handle_cursor(m));
+                    } else if let Some(pi) = self.pic_sel
+                        && let Some(pic) = sh.pictures.get(pi)
+                        && let Some(m) = chart_handle_at(view.picture_rect(pic), pos)
+                    {
+                        ctx.set_cursor_icon(handle_cursor(m));
+                    }
+                }
+            }
         }
 
         chart_ui_consumed

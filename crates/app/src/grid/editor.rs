@@ -437,6 +437,9 @@ impl SheetApp {
                 if dumping {
                     dump.push(format!("dv-arrow ({},{}) at=({:.0},{:.0}) 选项数={}", self.sel.0, self.sel.1, btn.center().x, btn.center().y, sheetcore::dv::list_items_wb(&self.wb, self.sheet_idx, dv, self.sel.0, self.sel.1).map(|v| v.len()).unwrap_or(0)));
                 }
+                if !readonly && !self.dialog_modal && resp.hover_pos().is_some_and(|p| btn.contains(p)) {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
                 if !readonly && resp.clicked() {
                     if let Some(pos) = resp.interact_pointer_pos() {
                         if btn.contains(pos) {

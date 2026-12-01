@@ -493,8 +493,16 @@ impl SheetApp {
     pub(super) fn handle_filter_arrow(&mut self, ctx: &egui::Context, surface: &GridSurface,
         range: Option<(u32,u32,u32,u32)>) {
         let Some((header, first, _, last)) = range else { return };
-        if surface.readonly || self.dialog_modal || !surface.response.clicked() { return; }
-        let Some(pos) = surface.response.interact_pointer_pos() else { return };
+        if surface.readonly || self.dialog_modal { return; }
+        let clicked = surface.response.clicked();
+        let pos = if clicked {
+            surface.response.interact_pointer_pos()
+        } else if surface.response.hovered() {
+            surface.response.hover_pos()
+        } else {
+            None
+        };
+        let Some(pos) = pos else { return };
         let view = surface.view;
         if pos.x < view.x.header_end || pos.y < view.y.header_end { return; }
         let (r,c) = (view.y.index_at(pos.y),view.x.index_at(pos.x));
@@ -516,10 +524,13 @@ impl SheetApp {
         );
         let button = Self::filter_button(rect);
         if button.contains(pos) {
-            self.filter_popup = FilterPopup::open_with_styles(
-                self.wb.sheet(self.sheet_idx), &self.wb.styles, self.wb.date_system,self.doc_gen,
-                c1,egui::pos2(button.left(),button.bottom()+1.),Some(ctx.clone()),
-            );
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            if clicked {
+                self.filter_popup = FilterPopup::open_with_styles(
+                    self.wb.sheet(self.sheet_idx), &self.wb.styles, self.wb.date_system,self.doc_gen,
+                    c1,egui::pos2(button.left(),button.bottom()+1.),Some(ctx.clone()),
+                );
+            }
         }
     }
 

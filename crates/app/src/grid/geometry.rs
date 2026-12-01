@@ -65,6 +65,89 @@ mod tests {
         assert!(scrolled.y.end_position(0) > scrolled.y.position(0));
         assert_eq!(scrolled.y.end_position(0), scrolled.y.position(0) + rows.size(0));
     }
+
+    #[test]
+    fn selection_hit_zones_prevent_blind_spots_and_keep_cell_center_safe() {
+        let clip = Rect::from_min_max(pos2(35., 20.), pos2(800., 600.));
+        // Standard 72x18 cell at A1
+        let sel = Rect::from_min_size(pos2(35., 20.), vec2(72., 18.));
+        let zones = SelectionHitZones::new(sel, clip);
+
+        // Center of cell is safe interior (neither fill handle nor border)
+        assert!(!zones.hit_fill_handle(sel.center()));
+        assert!(!zones.hit_selection_border(sel.center()));
+        // Safe vertical interior is at least 12px out of 18px (y in (23..35))
+        assert!(!zones.hit_selection_border(pos2(71., 23.5)));
+        assert!(!zones.hit_selection_border(pos2(71., 34.5)));
+
+        // Border band: 3px inward and 2px outward around the 2px inside border stroke
+        assert!(zones.hit_selection_border(pos2(71., 37.5))); // 0.5px inside bottom edge
+        assert!(zones.hit_selection_border(pos2(71., 39.5))); // 1.5px outward into row below
+        assert!(!zones.hit_selection_border(pos2(71., 40.5))); // 2.5px outward belongs to neighbor cell!
+        assert!(zones.hit_selection_border(pos2(108.5, 29.))); // 1.5px outward right edge
+        assert!(!zones.hit_selection_border(pos2(109.5, 29.))); // 2.5px outward belongs to neighbor cell!
+
+        // Fill handle corner is strictly owned by fill handle, NEVER border
+        let corner = sel.right_bottom();
+        assert!(zones.hit_fill_handle(corner));
+        assert!(!zones.hit_selection_border(corner));
+        assert!(zones.hit_fill_handle(pos2(corner.x + 4.0, corner.y + 4.0)));
+        assert!(!zones.hit_selection_border(pos2(corner.x + 4.0, corner.y + 4.0)));
+        // 5px outside the corner belongs cleanly to the neighbor cell (down from old 7px!)
+        assert!(!zones.hit_fill_handle(pos2(corner.x + 5.0, corner.y + 5.0)));
+        assert!(!zones.hit_selection_border(pos2(corner.x + 5.0, corner.y + 5.0)));
+
+        // Top/left edges outside clip (headers) cannot be hit
+        assert!(!zones.hit_selection_border(pos2(34.0, 29.0)));
+        assert!(!zones.hit_selection_border(pos2(71.0, 19.0)));
+    }
+
+    #[test]
+    fn selection_hit_zones_preserve_safe_center_on_zoomed_out_small_cells() {
+        let clip = Rect::from_min_max(pos2(35., 20.), pos2(800., 600.));
+        // 50% zoom: 36x9 cell
+        let tiny = Rect::from_min_size(pos2(100., 100.), vec2(36., 9.));
+        let zones = SelectionHitZones::new(tiny, clip);
+        assert!(!zones.hit_fill_handle(tiny.center()));
+        assert!(!zones.hit_selection_border(tiny.center()));
+        // Still keeps bottom-right fill handle usable
+        assert!(zones.hit_fill_handle(tiny.right_bottom()));
+    }
+
+    #[test]
+    fn selection_hit_zones_ignore_clipped_hidden_or_offscreen_selection() {
+        let clip = Rect::from_min_max(pos2(35., 80.), pos2(800., 600.));
+        // Selection scrolled behind frozen pane above clip.top()
+        let behind_frozen = Rect::from_min_size(pos2(35., 40.), vec2(72., 18.));
+        let zones = SelectionHitZones::new(behind_frozen, clip);
+        assert!(zones.fill_handle_hit.is_none());
+        assert!(!zones.hit_selection_border(pos2(71., 58.)));
+        assert!(!zones.hit_selection_border(pos2(71., 80.5)));
+
+        // Zero-height hidden row selection
+        let hidden = Rect::from_min_size(pos2(35., 120.), vec2(72., 0.));
+        let hzones = SelectionHitZones::new(hidden, clip);
+        assert!(hzones.fill_handle_hit.is_none());
+        assert!(!hzones.hit_selection_border(pos2(71., 120.)));
+    }
+
+    #[test]
+    fn cell_move_drag_blocks_micro_slips_and_clamps_outward_border_start() {
+        // Grabbed right border 1.5px outward (x=108.5 maps to col 1, but selection is A1=(0,0))
+        let mut drag = CellMoveDrag::begin((0, 0, 0, 0), (0, 1), pos2(108.5, 29.0), false);
+        assert_eq!(drag.start_cell, (0, 0));
+
+        // Fast 7.5px accidental hand slip into B1 does not arm or commit move
+        assert_eq!(drag.update_and_delta(pos2(116.0, 29.0), (0, 1), false), (0, 0));
+        assert!(!drag.committed);
+
+        // Deliberate 12px drag into B1 commits and snaps cleanly (even on a wide 200px column)
+        assert_eq!(drag.update_and_delta(pos2(120.5, 29.0), (0, 1), false), (0, 1));
+        assert!(drag.committed);
+
+        // Dragging back onto original cell A1 returns zero delta (safe drop = no-op)
+        assert_eq!(drag.update_and_delta(pos2(70.0, 29.0), (0, 0), false), (0, 0));
+    }
 }
 
 pub(super) struct PaneAxis<'a> {
@@ -264,5 +347,150 @@ impl<'a> GridViewport<'a> {
             .filter(|(_, p)| self.picture_rect(p).contains(pos))
             .map(|(i, _)| ((i, 1, i), (false, i)));
         cp.chain(pp).max_by_key(|o| o.0).map(|o| o.1)
+    }
+}
+
+/// 框选防微抖死区（像素）：按下单元格后移动不足 3px 不触发跨格框选，避免快速点按时闪出两格选区。
+pub(super) const GRID_DRAG_SELECT_DEADZONE_PX: f32 = 3.0;
+
+/// 边框拖动移动单元格的最小确认位移（像素）：防止快速点选相邻格时 6~9px 轻微手滑误把原格内容拖走。
+pub(crate) const CELL_MOVE_COMMIT_DIST_PX: f32 = 10.0;
+
+/// 选区边框与填充柄的统一命中几何：悬停光标、按下拦截、拖拽触发共用同一套判定，
+/// 消除“光标未变却触发拖动”的盲带，并收紧对外侵占以防高速操作误拖。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SelectionHitZones {
+    pub(super) valid: bool,
+    pub(super) clip: Rect,
+    pub(super) fill_handle_visual: Option<Rect>,
+    pub(super) fill_handle_hit: Option<Rect>,
+    border_outer: Rect,
+    border_inner: Rect,
+}
+
+impl SelectionHitZones {
+    const FILL_HANDLE_VISUAL_HALF: f32 = 3.0;
+    const FILL_HANDLE_HIT_OUTWARD: f32 = 4.5;
+    const FILL_HANDLE_HIT_INWARD_MAX: f32 = 4.5;
+    const BORDER_OUTWARD: f32 = 2.0;
+    const BORDER_INWARD_MAX: f32 = 3.0;
+
+    pub(super) fn new(sel_rect: Rect, clip: Rect) -> Self {
+        let valid = sel_rect.width() >= 1.0
+            && sel_rect.height() >= 1.0
+            && clip.width() >= 1.0
+            && clip.height() >= 1.0
+            && sel_rect.expand(Self::BORDER_OUTWARD).intersects(clip);
+        if !valid {
+            return Self {
+                valid: false,
+                clip,
+                fill_handle_visual: None,
+                fill_handle_hit: None,
+                border_outer: Rect::NOTHING,
+                border_inner: Rect::NOTHING,
+            };
+        }
+
+        let hx = sel_rect.right();
+        let hy = sel_rect.bottom();
+        let corner_visible = hx > clip.left()
+            && hy > clip.top()
+            && hx <= clip.right() + Self::FILL_HANDLE_VISUAL_HALF
+            && hy <= clip.bottom() + Self::FILL_HANDLE_VISUAL_HALF;
+        let (fill_handle_visual, fill_handle_hit) = if corner_visible {
+            let visual = Rect::from_center_size(
+                egui::pos2(hx, hy),
+                egui::Vec2::splat(Self::FILL_HANDLE_VISUAL_HALF * 2.0),
+            );
+            let inward_x = Self::FILL_HANDLE_HIT_INWARD_MAX.min(sel_rect.width() * 0.35);
+            let inward_y = Self::FILL_HANDLE_HIT_INWARD_MAX.min(sel_rect.height() * 0.35);
+            let raw_hit = Rect::from_min_max(
+                egui::pos2(hx - inward_x, hy - inward_y),
+                egui::pos2(hx + Self::FILL_HANDLE_HIT_OUTWARD, hy + Self::FILL_HANDLE_HIT_OUTWARD),
+            );
+            let clipped = raw_hit.intersect(clip);
+            let hit = (clipped.width() >= 1.0 && clipped.height() >= 1.0).then_some(clipped);
+            (Some(visual), hit)
+        } else {
+            (None, None)
+        };
+
+        let inward_x = Self::BORDER_INWARD_MAX.min(sel_rect.width() * 0.25);
+        let inward_y = Self::BORDER_INWARD_MAX.min(sel_rect.height() * 0.25);
+        let border_outer = sel_rect.expand(Self::BORDER_OUTWARD);
+        let border_inner = Rect::from_min_max(
+            egui::pos2(sel_rect.left() + inward_x, sel_rect.top() + inward_y),
+            egui::pos2(sel_rect.right() - inward_x, sel_rect.bottom() - inward_y),
+        );
+
+        Self {
+            valid: true,
+            clip,
+            fill_handle_visual,
+            fill_handle_hit,
+            border_outer,
+            border_inner,
+        }
+    }
+
+    pub(super) fn hit_fill_handle(&self, p: Pos2) -> bool {
+        self.valid && self.fill_handle_hit.is_some_and(|r| r.contains(p))
+    }
+
+    pub(super) fn hit_selection_border(&self, p: Pos2) -> bool {
+        self.valid
+            && self.clip.contains(p)
+            && !self.hit_fill_handle(p)
+            && self.border_outer.contains(p)
+            && !self.border_inner.contains(p)
+    }
+}
+
+/// 拖动选区边框移动/复制/插入单元格的进行态。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CellMoveDrag {
+    pub(crate) origin_rect: (u32, u32, u32, u32),
+    pub(crate) start_cell: (u32, u32),
+    pub(crate) press_pos: Pos2,
+    pub(crate) copy: bool,
+    pub(crate) committed: bool,
+}
+
+impl CellMoveDrag {
+    pub(crate) fn begin(
+        origin_rect: (u32, u32, u32, u32),
+        raw_start_cell: (u32, u32),
+        press_pos: Pos2,
+        copy: bool,
+    ) -> Self {
+        let (r1, c1, r2, c2) = origin_rect;
+        // 即使落点在边框外侧 2px 处，起点格仍钳位到源选区内，避免跨边误判偏移 ±1。
+        let start_cell = (raw_start_cell.0.clamp(r1, r2), raw_start_cell.1.clamp(c1, c2));
+        Self {
+            origin_rect,
+            start_cell,
+            press_pos,
+            copy,
+            committed: false,
+        }
+    }
+
+    pub(crate) fn update_and_delta(
+        &mut self,
+        pointer: Pos2,
+        target_cell: (u32, u32),
+        autoscrolled: bool,
+    ) -> (i64, i64) {
+        if !self.committed && (autoscrolled || pointer.distance(self.press_pos) >= CELL_MOVE_COMMIT_DIST_PX) {
+            self.committed = true;
+        }
+        if !self.committed {
+            return (0, 0);
+        }
+        (
+            target_cell.0 as i64 - self.start_cell.0 as i64,
+            target_cell.1 as i64 - self.start_cell.1 as i64,
+        )
     }
 }
