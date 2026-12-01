@@ -684,39 +684,6 @@ fn format_value_to_text(v: &FValue, strict: bool) -> String {
     }
 }
 
-pub(super) fn replaceb(args: &[Arg]) -> Result<FValue, ErrKind> {
-    let old_text = text(args, 0)?;
-    let start = int_arg(args, 1)?;
-    let count = int_arg(args, 2)?;
-    let new_text = text(args, 3)?;
-    if start < 1 || count < 0 {
-        return Err(ErrKind::Value);
-    }
-    let start_b = (start - 1) as usize;
-    let end_b = start_b.saturating_add(count as usize);
-    let mut prefix = String::new();
-    let mut suffix = String::new();
-    let mut pos = 0usize;
-    for ch in old_text.chars() {
-        let w = dbcs_char_bytes(ch);
-        let next = pos + w;
-        if next <= start_b {
-            prefix.push(ch);
-        } else if pos >= end_b {
-            suffix.push(ch);
-        } else {
-            // 字符与替换区间 [start_b, end_b) 相交
-            if pos < start_b {
-                prefix.push(' ');
-            }
-            if next > end_b {
-                suffix.push(' ');
-            }
-        }
-        pos = next;
-    }
-    Ok(FValue::Text(format!("{prefix}{new_text}{suffix}").into()))
-}
 
 pub(super) fn dbcs(args: &[Arg]) -> Result<FValue, ErrKind> {
     let s = text(args, 0)?;
@@ -3814,120 +3781,38 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
 
         // ============================ DBCS 双字节文本函数（中文财务常用）
         "LENB" => r(|| {
-            let s = text(args, 0)?;
-            let n: usize = s.chars().map(dbcs_char_bytes).sum();
+            let n = super::ansi::byte_length(&arg(args, 0).cell_text()?);
             Ok(FValue::number(n as f64))
         }),
-        "LEFTB" => r(|| {
-            let s = text(args, 0)?;
-            let n = match args.get(1) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 1)?,
-                _ => 1,
-            };
-            if n < 0 {
-                return Err(ErrKind::Value);
-            }
-            let mut budget = n as usize;
-            let mut out = String::new();
-            for ch in s.chars() {
-                let w = dbcs_char_bytes(ch);
-                if w > budget {
-                    break;
-                }
-                out.push(ch);
-                budget -= w;
-            }
-            Ok(FValue::Text(out.into()))
+        "LEFTB" | "RIGHTB" => r(|| {
+            let count = opt_num(args, 1, 1.0)?.trunc() as i64;
+            if count < 0 { return Err(ErrKind::Value); }
+            let text = arg(args, 0).cell_text()?;
+            let positions = super::byte_text::ByteText::new(&text);
+            Ok(FValue::Text(positions.edge(count as usize, name == "RIGHTB")))
         }),
-        "RIGHTB" => r(|| {
-            let s = text(args, 0)?;
-            let n = match args.get(1) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 1)?,
-                _ => 1,
-            };
-            if n < 0 {
-                return Err(ErrKind::Value);
-            }
-            let mut budget = n as usize;
-            let mut rev = Vec::new();
-            for ch in s.chars().rev() {
-                let w = dbcs_char_bytes(ch);
-                if w > budget {
-                    break;
-                }
-                rev.push(ch);
-                budget -= w;
-            }
-            rev.reverse();
-            Ok(FValue::Text(rev.into_iter().collect::<String>().into()))
-        }),
-        "MIDB" => r(|| {
-            let s = text(args, 0)?;
-            let start = int_arg(args, 1)?;
+        "MIDB" | "REPLACEB" => r(|| {
+            let text = arg(args, 0).cell_text()?;
+            let at = int_arg(args, 1)?;
             let count = int_arg(args, 2)?;
-            if start < 1 || count < 0 {
-                return Err(ErrKind::Value);
-            }
-            let start_b = (start - 1) as usize;
-            let end_b = start_b.saturating_add(count as usize);
-            let mut pos = 0usize;
-            let mut out = String::new();
-            for ch in s.chars() {
-                let w = dbcs_char_bytes(ch);
-                let next = pos + w;
-                if pos >= start_b && next <= end_b {
-                    out.push(ch);
-                } else if pos < start_b && next > start_b && end_b > start_b {
-                    // 半个双字节字符起始：Excel 补一个空格
-                    out.push(' ');
-                } else if pos >= start_b && pos < end_b && next > end_b {
-                    // 半个双字节字符结尾：Excel 补一个空格
-                    out.push(' ');
-                }
-                pos = next;
-                if pos >= end_b {
-                    break;
-                }
-            }
-            Ok(FValue::Text(out.into()))
-        }),
-        "REPLACEB" => r(|| replaceb(args)),
-        "FINDB" | "SEARCHB" => r(|| {
-            let needle = text(args, 0)?;
-            let hay = text(args, 1)?;
-            let start = match args.get(2) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 2)?,
-                _ => 1,
-            };
-            if start < 1 {
-                return Err(ErrKind::Value);
-            }
-            let start_b = (start - 1) as usize;
-            let mut pos_b = 0usize;
-            let mut byte_idx = hay.len();
-            for (bi, ch) in hay.char_indices() {
-                if pos_b >= start_b {
-                    byte_idx = bi;
-                    break;
-                }
-                pos_b += dbcs_char_bytes(ch);
-            }
-            if pos_b < start_b {
-                return Err(ErrKind::Value);
-            }
-            let sub = &hay[byte_idx..];
-            let found_rel = if name == "FINDB" {
-                sub.find(&needle)
+            if at < 1 || count < 0 { return Err(ErrKind::Value); }
+            let positions = super::byte_text::ByteText::new(&text);
+            let start = (at - 1) as usize;
+            let result = if name == "MIDB" {
+                positions.slice(start, count as usize)
             } else {
-                find_ci_wildcard(sub, &needle)
+                positions.replace(start, count as usize, &arg(args, 3).cell_text()?)
             };
-            match found_rel {
-                Some(rel) => {
-                    let prefix_b: usize = hay[..byte_idx + rel].chars().map(dbcs_char_bytes).sum();
-                    Ok(FValue::number((prefix_b + 1) as f64))
-                }
-                None => Err(ErrKind::Value),
-            }
+            Ok(FValue::Text(result))
+        }),
+        "FINDB" | "SEARCHB" => r(|| {
+            let needle = arg(args, 0).cell_text()?;
+            let hay = arg(args, 1).cell_text()?;
+            let at = opt_num(args, 2, 1.0)?.trunc() as i64;
+            if at < 1 { return Err(ErrKind::Value); }
+            let positions = super::byte_text::ByteText::new(&hay);
+            let found = positions.find(&needle, (at-1) as usize, name == "SEARCHB").ok_or(ErrKind::Value)?;
+            Ok(FValue::number((found+1) as f64))
         }),
 
         // ============================ 中文数字转换（财务常用 NUMBERSTRING）
@@ -5657,48 +5542,6 @@ fn find_delim_matches(s: &str, delims: &[String], ci: bool) -> Vec<(usize, usize
     out
 }
 
-#[inline]
-fn dbcs_char_bytes(c: char) -> usize {
-    if (c as u32) <= 0x7F { 1 } else { 2 }
-}
-
-fn find_ci_wildcard(hay: &str, needle: &str) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-    let h_chars: Vec<(usize, char)> = hay.char_indices().collect();
-    let n_low: Vec<char> = needle.to_lowercase().chars().collect();
-    if !needle.contains('*') && !needle.contains('?') && !needle.contains('~') {
-        let h_low: Vec<char> = h_chars
-            .iter()
-            .map(|(_, c)| c.to_lowercase().next().unwrap_or(*c))
-            .collect();
-        if n_low.len() > h_low.len() {
-            return None;
-        }
-        for i in 0..=h_low.len() - n_low.len() {
-            if h_low[i..i + n_low.len()] == n_low[..] {
-                return Some(h_chars[i].0);
-            }
-        }
-        return None;
-    }
-    // 通配符匹配：从每个起始字符尝试；若尾部有奇数个 `~`，先补 `~` 避免吞掉附加的 `*`
-    let trailing_tildes = needle.chars().rev().take_while(|&c| c == '~').count();
-    let pat_any = if trailing_tildes % 2 == 1 {
-        format!("{needle}~*")
-    } else {
-        format!("{needle}*")
-    };
-    for i in 0..=h_chars.len() {
-        let bi = h_chars.get(i).map_or(hay.len(), |(b, _)| *b);
-        let suffix = &hay[bi..];
-        if super::functions::wildcard_match_ci(&pat_any, suffix) {
-            return Some(bi);
-        }
-    }
-    None
-}
 
 fn format_cn_digits(n: u64) -> String {
     const DIG: [char; 10] = ['〇', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
