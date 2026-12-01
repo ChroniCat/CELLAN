@@ -444,7 +444,7 @@ fn tdf11_tdf12_tdf14_tdf20_tdf22_tdf25_text_date_and_dbcs() {
     assert_num_near(&wb, "=DATEVALUE(\"2024-01-15 12:30:00\")", 45306.0, 1e-12);
     assert_num_near(&wb, "=DATEVALUE(\"15-Jan-2024\")", 45306.0, 1e-12);
     assert_num_near(&wb, "=DATEVALUE(\"Jan 15, 2024\")", 45306.0, 1e-12);
-    assert_num_near(&wb, "=DATEVALUE(\"01/15/2024\")", 45306.0, 1e-12);
+    assert_num_near(&wb, "=DATEVALUE(\"2024/01/15\")", 45306.0, 1e-12);
     assert_num_near(&wb, "=DATEVALUE(\"2024年1月15日\")", 45306.0, 1e-12);
     assert_err(&wb, "=DATEVALUE(\"1899-12-15\")", ErrKind::Value);
     assert_num_near(&wb, "=TIMEVALUE(\"2024-01-15 14:30:00\")", 14.5 / 24.0, 1e-12);

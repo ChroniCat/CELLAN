@@ -83,7 +83,7 @@ fn numeric_binary(
     dc: i64,
 ) -> Option<Result<f64, super::ErrKind>> {
     let Node::Binary(
-        op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Pow),
+        op @ (BinOp::Add | BinOp::FinalAdd | BinOp::Sub | BinOp::FinalSub | BinOp::Mul | BinOp::Div | BinOp::Pow),
         lhs,
         rhs,
     ) = node

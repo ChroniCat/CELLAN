@@ -177,7 +177,7 @@ fn ca10_and_ca25_exact_float_and_tilde_wildcards() {
     assert_num(eval_formula(&wb, 0, r#"=COUNTIF(A1:A1,"<>0")"#), 1.0, "1E-17 <> 0");
     assert_num(eval_formula(&wb, 0, "=COUNTIF(A1:A2,0)"), 1.0, "only exact 0 matches");
 
-    // 1.0 + f64::EPSILON != 1.0
+    // Excel 16 counts both values at 15-digit criteria precision.
     let eps_range = Arg::Range {
         values: std::sync::Arc::new(vec![
             FValue::Number(1.0),
@@ -188,8 +188,8 @@ fn ca10_and_ca25_exact_float_and_tilde_wildcards() {
     };
     assert_num(
         functions::call("COUNTIF", &[eps_range, Arg::Val(FValue::Number(1.0))]),
-        1.0,
-        "1+EPS != 1",
+        2.0,
+        "COUNTIF(1+EPS,1)",
     );
 
     // P1-15 (Excel 16): COUNTIF wildcard mode activates ONLY when `*` or `?` is present;

@@ -170,8 +170,8 @@ fn source_expression(wb: &Workbook, si: usize, expr: &crate::formula::Node) -> R
         Node::DynRange(a, b) => format!("{}:{}", emit(a)?, emit(b)?),
         Node::Binary(op, a, b) => {
             let token = match op {
-                BinOp::Add => "+",
-                BinOp::Sub => "-",
+                BinOp::Add | BinOp::FinalAdd => "+",
+                BinOp::Sub | BinOp::FinalSub => "-",
                 BinOp::Mul => "*",
                 BinOp::Div => "/",
                 BinOp::Pow => "^",
@@ -183,7 +183,8 @@ fn source_expression(wb: &Workbook, si: usize, expr: &crate::formula::Node) -> R
                 BinOp::Gt => ">",
                 BinOp::Ge => ">=",
             };
-            format!("({}{}{})", emit(a)?, token, emit(b)?)
+            let expr = format!("{}{}{}", emit(a)?, token, emit(b)?);
+            if matches!(op, BinOp::FinalAdd | BinOp::FinalSub) { expr } else { format!("({expr})") }
         }
         Node::Unary(negative, n) => format!("({}{})", if *negative { "-" } else { "+" }, emit(n)?),
         Node::Func(name, args) => {

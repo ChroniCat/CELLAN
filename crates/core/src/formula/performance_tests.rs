@@ -280,7 +280,7 @@ fn grouped_conditional_aggregates_match_the_scan_across_distinct_keys() {
     }
     assert!(calc.grouped_criteria.iter().all(|g| g.built_ranges() == 1));
     drop(calc);
-    // Exact IEEE-754 numeric equality (`CA-10`): 1.0 + EPSILON != 1.0, so BuiltGroups builds safely and matches scan.
+    // The grouped index and the scan must both compare 15 significant decimal digits.
     number(&mut wb, 0, 0, 1.0 + f64::EPSILON);
     let mut calc = Calc::new(&wb);
     for k in [0, 1, 2] {

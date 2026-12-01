@@ -4,7 +4,7 @@
 //! - PIU-4 (`deps.rs`): Bare Excel Table refs (`Table1`) record static `#Data` dependencies
 //! - CA-1 / CA-2 / CA-10 / CA-25 (`criteria_ranges.rs`, `conditional_index.rs`, `lookup_cache.rs`):
 //!   array criteria lifting, finite numeric parsing, untrimmed criteria, `=`/`<>`/`""`, blank crit -> 0,
-//!   typed Bool/Error criteria, exact IEEE equality (`1E-17 != 0`, `1+EPS != 1`), and `~` wildcard escaping.
+//!   typed Bool/Error criteria, 15-digit criteria equality (`1E-17 != 0`, `1+EPS = 1`), and `~` wildcard escaping.
 
 use sheetcore::formula::{self, deps::{Deps, Rect, refs_of}, FValue};
 use sheetcore::model::{Cell, Sheet, Value, Workbook};
@@ -236,7 +236,7 @@ fn ca1_ca2_ca10_ca25_sparse_computed_criteria_semantics() {
     assert_eq!(formula::eval_formula(&wb6, 0, "=COUNTIF(OFFSET(A3,0,0,2,1),TRUE)"), FValue::number(1.0));
     assert_eq!(formula::eval_formula(&wb6, 0, r#"=COUNTIF(OFFSET(A3,0,0,2,1),"TRUE")"#), FValue::number(1.0));
 
-    // CA-10 exact IEEE (1E-17 != 0, 1 + EPS != 1) & CA-25 `~` escape on non-wildcard char
+    // CA-10 criteria precision (1E-17 != 0, 1 + EPS = 1) & CA-25 `~` escape on non-wildcard char
     let mut wb7 = Workbook::new_blank();
     set_num(&mut wb7, 0, 0, 0, 1e-17);
     set_num(&mut wb7, 0, 1, 0, 0.0);
@@ -245,12 +245,12 @@ fn ca1_ca2_ca10_ca25_sparse_computed_criteria_semantics() {
     set_txt(&mut wb7, 0, 4, 0, "ab");
     assert_eq!(formula::eval_formula(&wb7, 0, "=COUNTIF(OFFSET(A1,0,0,2,1),0)"), FValue::number(1.0));
     assert_eq!(formula::eval_formula(&wb7, 0, r#"=COUNTIF(OFFSET(A1,0,0,2,1),"<>0")"#), FValue::number(1.0));
-    assert_eq!(formula::eval_formula(&wb7, 0, "=COUNTIF(OFFSET(A1,0,0,3,1),1)"), FValue::number(0.0));
+    assert_eq!(formula::eval_formula(&wb7, 0, "=COUNTIF(OFFSET(A1,0,0,3,1),1)"), FValue::number(1.0));
     assert_eq!(formula::eval_formula(&wb7, 0, r#"=COUNTIF(OFFSET(A4,0,0,2,1),"a~b")"#), FValue::number(1.0));
 }
 
 #[test]
-fn ca10_indexed_ordered_and_match_criteria_reject_1e17_as_zero_and_1_plus_eps_as_1() {
+fn ca10_indexed_ordered_and_match_criteria_use_15_decimal_digits() {
     let mut wb = Workbook::new_blank();
     for r in 0..300u32 {
         let k = match r {
@@ -267,6 +267,6 @@ fn ca10_indexed_ordered_and_match_criteria_reject_1e17_as_zero_and_1_plus_eps_as
     assert_eq!(formula::eval_formula(&wb, 0, r#"=COUNTIFS(A1:A300,"=0")"#), FValue::number(1.0));
     assert_eq!(formula::eval_formula(&wb, 0, r#"=COUNTIFS(A1:A300,"<>0")"#), FValue::number(299.0));
     assert_eq!(formula::eval_formula(&wb, 0, r#"=SUMIFS(B1:B300,A1:A300,"<>0")"#), FValue::number(299.0));
-    assert_eq!(formula::eval_formula(&wb, 0, r#"=COUNTIFS(A1:A300,"=1")"#), FValue::number(1.0));
-    assert_eq!(formula::eval_formula(&wb, 0, r#"=SUMIFS(B1:B300,A1:A300,"<>1")"#), FValue::number(299.0));
+    assert_eq!(formula::eval_formula(&wb, 0, r#"=COUNTIFS(A1:A300,"=1")"#), FValue::number(2.0));
+    assert_eq!(formula::eval_formula(&wb, 0, r#"=SUMIFS(B1:B300,A1:A300,"<>1")"#), FValue::number(298.0));
 }

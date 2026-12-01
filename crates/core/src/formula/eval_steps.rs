@@ -423,8 +423,8 @@ fn render_plain(node: &Node) -> String {
         Node::Percent(x) => format!("{}%", render_plain(x)),
         Node::Binary(op, l, r) => {
             let op_s = match op {
-                crate::formula::BinOp::Add => "+",
-                crate::formula::BinOp::Sub => "-",
+                crate::formula::BinOp::Add | crate::formula::BinOp::FinalAdd => "+",
+                crate::formula::BinOp::Sub | crate::formula::BinOp::FinalSub => "-",
                 crate::formula::BinOp::Mul => "*",
                 crate::formula::BinOp::Div => "/",
                 crate::formula::BinOp::Pow => "^",
@@ -485,6 +485,18 @@ fn find_next_redex(
         Some(path)
     } else {
         None
+    }
+}
+
+// Reducing one of these expressions to a displayed literal would erase the
+// reference before its enclosing aggregation can apply cell coercion rules.
+fn can_return_reference(node: &Node) -> bool {
+    match node {
+        Node::Ref(_) | Node::Range(..) | Node::Spill(_) | Node::DynRange(..) | Node::Intersect(..)
+        | Node::Name(_) | Node::ScopedName { .. } | Node::Implicit(_) => true,
+        Node::Func(f, _) => matches!(f.as_str(), "IF" | "IFS" | "SWITCH" | "CHOOSE" | "LET"
+            | "INDEX" | "INDIRECT" | "OFFSET" | "XLOOKUP"),
+        _ => false,
     }
 }
 
@@ -598,7 +610,7 @@ fn find_redex_inner(
                         val_node,
                         Node::Range(a, b) if range_cell_count(a, b) > MAX_EVAL_INLINE_RANGE_CELLS
                     );
-                    if is_lambda_node(val_node) || huge_range {
+                    if is_lambda_node(val_node) || huge_range || can_return_reference(val_node) {
                         has_deferred_binding = true;
                     } else {
                         path.push(i + 1);
@@ -762,6 +774,9 @@ fn find_redex_inner(
                     "BYROW" | "BYCOL" | "MAP" | "REDUCE" | "SCAN" | "MAKEARRAY"
                 );
             for (i, a) in args.iter().enumerate() {
+                if name.id().preserves_scalar_reference() && can_return_reference(a) {
+                    continue;
+                }
                 if group_reducer_idx == Some(i) {
                     if matches!(a, Node::Name(raw) if is_eta_builtin_name(raw, true, wb, sheet, env))
                         || matches!(
@@ -965,8 +980,8 @@ fn render_node(
         }
         Node::Binary(op, l, r) => {
             let op_s = match op {
-                crate::formula::BinOp::Add => "+",
-                crate::formula::BinOp::Sub => "-",
+                crate::formula::BinOp::Add | crate::formula::BinOp::FinalAdd => "+",
+                crate::formula::BinOp::Sub | crate::formula::BinOp::FinalSub => "-",
                 crate::formula::BinOp::Mul => "*",
                 crate::formula::BinOp::Div => "/",
                 crate::formula::BinOp::Pow => "^",
@@ -1073,6 +1088,21 @@ mod tests {
         let done = ev.current(&wb);
         assert!(done.done);
         assert_eq!(done.expr, "15");
+    }
+
+    #[test]
+    fn stepping_preserves_reference_coercion_in_aggregates() {
+        let mut wb = Workbook::new_blank();
+        wb.sheet_mut(0).set(0, 0, Cell { value: Value::Text("2".into()), formula: None });
+        for (expr, expected) in [
+            ("=SUM(A1)", "0"), ("=SUM(IF(TRUE,INDEX(A1:A2,1),0))", "0"),
+            ("=LET(x,A1,SUM(x))", "0"), ("=PRODUCT(A1,3)", "3"),
+            ("=SUM(IF(TRUE,\"2\",A1))", "2"),
+        ] {
+            let mut ev = FormulaEvaluator::new(&wb, 0, 0, 2, expr);
+            while ev.step(&wb) {}
+            assert_eq!(ev.current(&wb).expr, expected, "{expr}");
+        }
     }
 
     #[test]

@@ -1406,10 +1406,9 @@ impl NumberSection {
         })
     }
 
-    fn render(&self, val: f64) -> String {
-        use std::fmt::Write;
+    fn rounded_abs(&self, val: f64) -> f64 {
         let raw_a = (val * self.scale).abs();
-        let a = if self.dec <= 15 {
+        if self.dec <= 15 {
             let p = 10f64.powi(self.dec as i32);
             let scaled = raw_a * p;
             if scaled.is_finite() && scaled < 1e15 {
@@ -1419,12 +1418,22 @@ impl NumberSection {
             }
         } else {
             raw_a
-        };
+        }
+    }
+
+    fn render(&self, val: f64) -> String {
+        use std::fmt::Write;
+        let a = self.rounded_abs(val);
         let mut out = String::with_capacity(self.prefix.len() + self.suffix.len() + 24);
         out.push_str(&self.prefix);
         let mut stack = StackFmt::<64>::new();
         let owned;
-        let raw = if write!(stack, "{:.*}", self.dec, a).is_ok() {
+        let raw = if a.is_finite() && a > 0.0 && a.log10().floor() + self.dec as f64 >= 15.0 {
+            // Fixed-point rendering would expose the exact binary approximation
+            // after the fifteenth significant decimal digit (e.g. a long ledger ID).
+            owned = fixed_excel_digits(a, self.dec);
+            &owned
+        } else if write!(stack, "{:.*}", self.dec, a).is_ok() {
             stack.as_str()
         } else {
             owned = format!("{:.*}", self.dec, a);
@@ -1470,6 +1479,27 @@ impl NumberSection {
         out.push_str(&self.suffix);
         out
     }
+}
+
+fn fixed_excel_digits(value: f64, decimals: usize) -> String {
+    let scientific = format!("{value:.14e}");
+    let (mantissa, exponent) = scientific.split_once('e').unwrap();
+    let point = exponent.parse::<i32>().unwrap() + 1;
+    let digits: Vec<u8> = mantissa.bytes().filter(u8::is_ascii_digit).collect();
+    let digit_at = |index: i32| -> char {
+        usize::try_from(index).ok().and_then(|i| digits.get(i)).copied().unwrap_or(b'0') as char
+    };
+    let mut out = String::new();
+    if point <= 0 {
+        out.push('0');
+    } else {
+        out.extend((0..point).map(digit_at));
+    }
+    if decimals > 0 {
+        out.push('.');
+        out.extend((0..decimals).map(|i| digit_at(point + i as i32)));
+    }
+    out
 }
 
 fn append_formatted_frac(out: &mut String, frac: &str, slots: &[char]) {
@@ -1704,144 +1734,6 @@ fn has_unquoted_at(sec: &str) -> bool {
     false
 }
 
-/// Strictly parses an Excel-formatted numeric string for `TEXT()` coercion:
-/// optional outer accounting parens `(...)`, optional sign `+`/`-`, optional single properly-placed
-/// currency symbol (`$`, `¥`, `￥`), strict 3-digit comma grouping (`1,234.56`), optional trailing `%`,
-/// or scientific notation (`1.5E3`). Rejects invalid comma grouping (`1,23,456`, `,123`, `1.23,45`),
-/// duplicate/embedded currency (`$$100`, `1$2`), signs inside parens (`(-123)`), and non-finite values.
-fn parse_excel_formatted_number_for_text(s: &str) -> Option<f64> {
-    let raw = s.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let (neg_parens, inner) =
-        if raw.starts_with('(') && raw.ends_with(')') && raw.len() >= 2 {
-            (true, raw[1..raw.len() - 1].trim())
-        } else {
-            (false, raw)
-        };
-    if inner.is_empty() {
-        return None;
-    }
-    let (rest, is_pct) = if let Some(b) = inner.strip_suffix('%') {
-        (b.trim_end(), true)
-    } else {
-        (inner, false)
-    };
-    let mut rest = rest;
-    let mut sign: Option<i8> = None;
-    let mut has_currency = false;
-    for _ in 0..2 {
-        let Some(first) = rest.chars().next() else {
-            return None;
-        };
-        if sign.is_none() && (first == '+' || first == '-') {
-            if neg_parens {
-                return None;
-            }
-            sign = Some(if first == '-' { -1 } else { 1 });
-            rest = &rest[1..];
-        } else if !has_currency && matches!(first, '$' | '¥' | '￥') {
-            has_currency = true;
-            rest = rest[first.len_utf8()..].trim_start();
-        } else {
-            break;
-        }
-    }
-    if rest.is_empty() || (has_currency && is_pct) {
-        return None;
-    }
-    // Split optional scientific exponent (`e`/`E`).
-    let (mant, exp_opt) = match rest.find(['e', 'E']) {
-        Some(pos) => (&rest[..pos], Some(&rest[pos + 1..])),
-        None => (rest, None),
-    };
-    if let Some(exp) = exp_opt {
-        if mant.contains(',') {
-            return None;
-        }
-        let exp_digits = exp
-            .strip_prefix('+')
-            .or_else(|| exp.strip_prefix('-'))
-            .unwrap_or(exp);
-        if exp_digits.is_empty() || !exp_digits.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-    }
-    if mant.is_empty() {
-        return None;
-    }
-    let (int_part, frac_opt) = match mant.split_once('.') {
-        Some((i, f)) => {
-            if f.contains('.') {
-                return None;
-            }
-            (i, Some(f))
-        }
-        None => (mant, None),
-    };
-    let has_int_digits = int_part.bytes().any(|b| b.is_ascii_digit());
-    let has_frac_digits = frac_opt.is_some_and(|f| !f.is_empty());
-    if !has_int_digits && !has_frac_digits {
-        return None;
-    }
-    if let Some(frac) = frac_opt
-        && !frac.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let clean_int: std::borrow::Cow<'_, str> = if int_part.contains(',') {
-        let mut groups = int_part.split(',');
-        let first_g = groups.next()?;
-        if first_g.is_empty()
-            || first_g.len() > 3
-            || !first_g.bytes().all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-        let mut buf = String::with_capacity(int_part.len());
-        buf.push_str(first_g);
-        for g in groups {
-            if g.len() != 3 || !g.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            buf.push_str(g);
-        }
-        std::borrow::Cow::Owned(buf)
-    } else {
-        if !int_part.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        std::borrow::Cow::Borrowed(int_part)
-    };
-    let n: f64 = if matches!(clean_int, std::borrow::Cow::Borrowed(_)) {
-        rest.parse::<f64>().ok()?
-    } else {
-        let mut buf = String::with_capacity(rest.len());
-        buf.push_str(&clean_int);
-        if let Some(frac) = frac_opt {
-            buf.push('.');
-            buf.push_str(frac);
-        }
-        if let Some(exp) = exp_opt {
-            buf.push('e');
-            buf.push_str(exp);
-        }
-        buf.parse::<f64>().ok()?
-    };
-    if !n.is_finite() {
-        return None;
-    }
-    let mut val = if is_pct { n / 100.0 } else { n };
-    if neg_parens || sign == Some(-1) {
-        val = -val;
-    }
-    if !val.is_finite() {
-        return None;
-    }
-    Some(if val == 0.0 { 0.0 } else { val })
-}
-
 pub fn format_value(v: &crate::model::Value, fmt: &str) -> String {
     format_value_core(v, fmt, true, false).unwrap_or_else(|()| "###".to_string())
 }
@@ -1864,11 +1756,11 @@ fn format_value_core(
         }
         if fmt.eq_ignore_ascii_case("general") {
             return Ok(match v {
-                Value::Number(n) => general_number(*n),
+                Value::Number(n) => text_general_number(*n),
                 Value::Empty => "0".to_string(),
                 Value::Text(t) => {
-                    if let Some(n) = parse_excel_formatted_number_for_text(t) {
-                        general_number(n)
+                    if let Some(n) = crate::formula::value::parse_excel_formatted_number(t) {
+                        text_general_number(n)
                     } else {
                         t.to_string()
                     }
@@ -1894,7 +1786,7 @@ fn format_value_core(
     let coerced: Option<Value> = if text_fn_mode {
         match v {
             Value::Empty => Some(Value::Number(0.0)),
-            Value::Text(t) => parse_excel_formatted_number_for_text(t).map(Value::Number),
+            Value::Text(t) => crate::formula::value::parse_excel_formatted_number(t).map(Value::Number),
             _ => None,
         }
     } else {
@@ -1916,6 +1808,7 @@ fn format_value_core(
                     general_display(*n, 11)
                 });
             }
+            let mut need_minus = need_minus;
             let mut out = match &sec.kind {
                 SectionKind::Hidden => String::new(),
                 SectionKind::General => general_number(val),
@@ -1991,6 +1884,9 @@ fn format_value_core(
                     }
                 }
                 SectionKind::Number(pattern) => {
+                    if need_minus && pattern.rounded_abs(val) == 0.0 {
+                        need_minus = false;
+                    }
                     let s = pattern.render(val);
                     match sec.dbnum {
                         Some(kind) => crate::dbnum::map_digits_for_number(&s, kind),
@@ -2522,6 +2418,33 @@ fn render_section_numeric(val: f64, raw: &str) -> String {
     } else {
         render_literals(&cleaned)
     }
+}
+
+/// General in TEXT uses an eleven-character numeric body regardless of cell width.
+fn text_general_number(v: f64) -> String {
+    let n = v.abs();
+    let mut body = if n > 0.0 && n < 0.0001 {
+        let fixed = trim_zeros(format!("{n:.9}"));
+        if fixed.parse::<f64>().ok() == Some(n) {
+            fixed
+        } else {
+            let mut buf = StackFmt::<48>::new();
+            let exp = n.log10().floor() as i32;
+            write_sci_into(&mut buf, n, exp, 5);
+            buf.as_str().to_owned()
+        }
+    } else {
+        let body = general_display(n, 11);
+        if body.len() > 11 && n < 1e11 && n.round() >= 1e11 {
+            "1E+11".to_owned()
+        } else {
+            body
+        }
+    };
+    if v < 0.0 {
+        body.insert(0, '-');
+    }
+    body
 }
 
 fn general_number(v: f64) -> String {

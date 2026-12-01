@@ -202,14 +202,15 @@ fn p0_18_financial_math_array_lookup_fixes() {
     assert!((num(eval_cell(&mut wb, 0, 4, "=DOLLARDE(1.02,16)")) - 1.125).abs() < 1e-9);
     assert!((num(eval_cell(&mut wb, 0, 5, "=DOLLARFR(1.125,16)")) - 1.02).abs() < 1e-9);
 
-    // Floating-point exact lookup: 0.1+0.2 matches 0.3
+    // Excel exact lookup compares stored values; criteria functions have a different precision rule.
     wb.sheets[0].set(2, 0, Cell { value: Value::Number(0.3), formula: None });
     wb.sheets[0].set(2, 1, Cell { value: Value::Text("ok".into()), formula: None });
-    assert_eq!(num(eval_cell(&mut wb, 2, 2, "=MATCH(0.1+0.2,A3:A3,0)")), 1.0);
+    assert_eq!(eval_cell(&mut wb, 2, 2, "=MATCH(0.1+0.2,A3:A3,0)"), Value::Error(ErrKind::Na));
     assert_eq!(
         eval_cell(&mut wb, 2, 3, "=XLOOKUP(0.1+0.2,A3:A3,B3:B3)"),
-        Value::Text("ok".into())
+        Value::Error(ErrKind::Na)
     );
+    assert_eq!(eval_cell(&mut wb, 2, 5, "=XLOOKUP(0.3,A3:A3,B3:B3)"), Value::Text("ok".into()));
     assert_eq!(
         eval_cell(&mut wb, 2, 4, "=XLOOKUP(999,A3:A3,B3:B3,\"缺失\")"),
         Value::Text("缺失".into())

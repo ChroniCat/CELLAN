@@ -356,18 +356,11 @@ fn p1_4_and_p1_5b_grouped_criteria_precision_and_text_guard() {
 
     recalc_all_force(&mut wb);
 
-    assert_eq!(wb.sheet(0).value(0, 3), Value::Number(100.0));
-    assert_eq!(
-        wb.sheet(0).value(1, 3),
-        Value::Number(200.0),
-        "1e15+1 must not collide with 1e15 in GroupedCriteria"
-    );
-    assert_eq!(wb.sheet(0).value(2, 3), Value::Number(300.0));
-    assert_eq!(
-        wb.sheet(0).value(3, 3),
-        Value::Number(400.0),
-        "1+EPSILON must not collide with 1 in GroupedCriteria"
-    );
+    // Excel 16 groups both spellings of each key at 15 significant decimal digits.
+    assert_eq!(wb.sheet(0).value(0, 3), Value::Number(300.0));
+    assert_eq!(wb.sheet(0).value(1, 3), Value::Number(300.0));
+    assert_eq!(wb.sheet(0).value(2, 3), Value::Number(700.0));
+    assert_eq!(wb.sheet(0).value(3, 3), Value::Number(700.0));
     assert_eq!(wb.sheet(0).value(4, 3), wb.sheet(0).value(5, 3));
     assert_eq!(wb.sheet(0).value(6, 3), wb.sheet(0).value(7, 3));
     // Warm GroupedCriteria pass must agree 100% with cold single-shot evaluation

@@ -356,17 +356,59 @@ impl FValue {
     }
 }
 
-/// Preserve Unicode lowercase ordering (including context-sensitive final sigma).
-/// The common ASCII path compares borrowed bytes with no temporary strings.
+/// Worksheet comparison follows the same Chinese collation as the grid's default sort.
 pub(super) fn compare_text(a: &str, b: &str) -> std::cmp::Ordering {
-    if a.is_ascii() && b.is_ascii() {
-        a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
-    } else if a.contains('Σ') || b.contains('Σ') {
-        // Rust's string-level casing handles contextual Greek final sigma.
-        a.to_lowercase().cmp(&b.to_lowercase())
-    } else {
-        a.chars().flat_map(char::to_lowercase).cmp(b.chars().flat_map(char::to_lowercase))
+    if a.eq_ignore_ascii_case(b) {
+        return std::cmp::Ordering::Equal;
     }
+    if a.bytes().all(|c| c.is_ascii_alphanumeric()) && b.bytes().all(|c| c.is_ascii_alphanumeric()) {
+        return a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()));
+    }
+    crate::collate::formula_text_key(a, false).cmp(&crate::collate::formula_text_key(b, false))
+}
+
+/// Discard excess mantissa digits before converting to binary so they cannot
+/// round the fifteenth significant digit of long identifiers and amounts.
+pub(super) fn parse_excel_decimal(s: &str) -> Option<f64> {
+    let mut normalized;
+    let mut input = s;
+    if s.len() > 15 {
+        let mantissa = s.split(['e', 'E']).next()?;
+        let mut digits = mantissa.bytes().enumerate()
+            .filter(|(_, b)| b.is_ascii_digit())
+            .skip_while(|(_, b)| *b == b'0');
+        if let Some((first_extra, _)) = digits.nth(15) {
+            normalized = s.as_bytes().to_vec();
+            for b in &mut normalized[first_extra..mantissa.len()] {
+                if b.is_ascii_digit() {
+                    *b = b'0';
+                }
+            }
+            input = std::str::from_utf8(&normalized).ok()?;
+        }
+    }
+    input.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+fn unsigned_mixed_fraction(s: &str) -> Option<f64> {
+    let (whole, fraction) = s.split_once(' ')?;
+    let (num, den) = fraction.split_once('/')?;
+    let unsigned = |part: &str| {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        parse_excel_decimal(part)
+    };
+    // Excel accepts up to five numerator/denominator digits, each at most 32767.
+    if num.len() > 5 || den.len() > 5 {
+        return None;
+    }
+    let numerator = unsigned(num)?;
+    let denominator = unsigned(den)?;
+    if numerator > i16::MAX as f64 || denominator == 0.0 || denominator > i16::MAX as f64 {
+        return None;
+    }
+    Some(unsigned(whole)? + numerator / denominator)
 }
 
 /// Strict Excel formatted-number parser shared by `FValue::to_number()` (`--`/arithmetic),
@@ -383,7 +425,17 @@ pub(super) fn compare_text(a: &str, b: &str) -> std::cmp::Ordering {
 /// - Scientific notation (`1.5E3`, without commas)
 /// - Finite `f64` results only (rejects `"INF"`, `"NaN"`, `"1e309"`)
 pub(crate) fn parse_excel_formatted_number(s: &str) -> Option<f64> {
+    let folded;
     let raw = s.trim();
+    let raw = if !raw.is_ascii() && raw.chars().any(|c| ('！'..='～').contains(&c)) {
+        folded = raw.chars().map(|c| match c {
+            '！'..='～' => char::from_u32(c as u32 - 0xfee0).unwrap(),
+            _ => c,
+        }).collect::<String>();
+        folded.as_str()
+    } else {
+        raw
+    };
     if raw.is_empty() {
         return None;
     }
@@ -392,10 +444,7 @@ pub(crate) fn parse_excel_formatted_number(s: &str) -> Option<f64> {
         .bytes()
         .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'-' | b'e' | b'E'))
     {
-        return raw
-            .parse::<f64>()
-            .ok()
-            .filter(|n| n.is_finite())
+        return parse_excel_decimal(raw)
             .map(|n| if n == 0.0 { 0.0 } else { n });
     }
 
@@ -465,6 +514,12 @@ pub(crate) fn parse_excel_formatted_number(s: &str) -> Option<f64> {
     };
     if rest.is_empty() || !rest.is_ascii() {
         return None;
+    }
+
+    if rest.contains('/') {
+        let fraction = unsigned_mixed_fraction(rest)?;
+        let val = if is_percent { fraction / 100.0 } else { fraction };
+        return val.is_finite().then_some(if neg || neg_parens { -val } else { val });
     }
 
     // Optional scientific notation exponent (e.g. 1.5E3, 1e-4)
@@ -538,9 +593,9 @@ pub(crate) fn parse_excel_formatted_number(s: &str) -> Option<f64> {
             cleaned.push('e');
             cleaned.push_str(e);
         }
-        cleaned.parse::<f64>().ok()?
+        parse_excel_decimal(&cleaned)?
     } else {
-        rest.parse::<f64>().ok()?
+        parse_excel_decimal(rest)?
     };
 
     if !n.is_finite() {

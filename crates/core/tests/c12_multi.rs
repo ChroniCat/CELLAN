@@ -129,8 +129,9 @@ fn no_row_field_degrades_to_grand_total_only() {
     let (_, c) = run(&s, sp);
     let g = &c.grid;
     assert_eq!(g.headers[0].len(), 7, "没有行字段：1 个标签列 + 两个产品 × 两个值 + 两个总计列");
-    let last = g.rows.last().expect("至少一行");
-    assert_eq!(last[0], Value::Text("总计".into()));
+    assert_eq!(g.rows.len(), 1, "无行字段时只输出一次汇总");
+    let last = &g.rows[0];
+    assert_eq!(last[0], Value::Text("汇总".into()));
     assert_eq!(last[1], Value::Number(150.0), "最后一行的甲销售额是全部合计");
 }
 

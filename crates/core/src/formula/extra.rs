@@ -304,26 +304,80 @@ fn validated_date_serial(sys: DateSystem, y: i32, m: u32, d: u32) -> Option<f64>
     Some(serial)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DateOrder {
+    MonthDayYear,
+    DayMonthYear,
+    YearMonthDay,
+}
+
+fn local_date_order() -> DateOrder {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::{GetLocaleInfoEx, LOCALE_IDATE};
+        let mut buf = [0u16; 2];
+        // A null locale name selects the user's current Windows regional settings.
+        if unsafe { GetLocaleInfoEx(std::ptr::null(), LOCALE_IDATE, buf.as_mut_ptr(), 2) } == 2 {
+            match char::from_u32(u32::from(buf[0])) {
+                Some('1') => return DateOrder::DayMonthYear,
+                Some('2') => return DateOrder::YearMonthDay,
+                _ => {}
+            }
+        }
+    }
+    DateOrder::MonthDayYear
+}
+
+fn local_year(sys: DateSystem) -> Option<i32> {
+    let serial = super::functions::now_snapshot()
+        .unwrap_or_else(|| super::functions::now_serial_uncached_in(sys));
+    serial_to_date_in(sys, serial).map(|(y, _, _)| y)
+}
+
+fn numeric_date(parts: &[&str], sys: DateSystem, order: DateOrder) -> Option<f64> {
+    if parts.iter().any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let [first, second, tail @ ..] = parts else { return None };
+    let a = first.parse::<u32>().ok()?;
+    let b = second.parse::<u32>().ok()?;
+    match tail {
+        [] => {
+            let (m, d) = if order == DateOrder::DayMonthYear { (b, a) } else { (a, b) };
+            if let Some(date) = validated_date_serial(sys, local_year(sys)?, m, d) {
+                return Some(date);
+            }
+            // If not a month/day pair, Excel tries month/year, e.g. 02/2024.
+            validated_date_serial(sys, expand_two_digit_year(second, i32::try_from(b).ok()?), a, 1)
+        }
+        [last] => {
+            let c = last.parse::<u32>().ok()?;
+            if first.len() == 4 || (order == DateOrder::YearMonthDay && last.len() <= 2) {
+                return validated_date_serial(sys, expand_two_digit_year(first, i32::try_from(a).ok()?), b, c);
+            }
+            let (m, d) = if order == DateOrder::DayMonthYear { (b, a) } else { (a, b) };
+            validated_date_serial(sys, expand_two_digit_year(last, i32::try_from(c).ok()?), m, d)
+        }
+        _ => None,
+    }
+}
+
 fn parse_date_only(s: &str, sys: DateSystem) -> Option<f64> {
     let t = s.trim();
     if t.is_empty() {
         return None;
     }
-    // 中文日期：YYYY年M月D日 / YYYY年M月D
-    if t.contains('年') && t.contains('月') {
-        let rest = t.strip_suffix('日').unwrap_or(t);
-        let (ys, after_y) = rest.split_once('年')?;
-        let (ms, ds) = after_y.split_once('月')?;
-        let ys = ys.trim();
-        let ms = ms.trim();
-        let ds = ds.trim();
-        if ys.is_empty() || ms.is_empty() || ds.is_empty() {
-            return None;
-        }
-        let y = ys.parse::<i32>().ok()?;
-        let m = ms.parse::<u32>().ok()?;
-        let d = ds.parse::<u32>().ok()?;
-        return validated_date_serial(sys, y, m, d);
+    if let Some((prefix, day)) = t.split_once('月') {
+        let (year, month) = match prefix.split_once('年') {
+            Some((year, month)) => (year.trim().parse::<i32>().ok()?, month),
+            None if day.ends_with('日') => (local_year(sys)?, prefix),
+            None => return None,
+        };
+        let m = month.trim().parse::<u32>().ok()?;
+        let d = if day.is_empty() { 1 } else {
+            day.strip_suffix('日').unwrap_or(day).trim().parse::<u32>().ok()?
+        };
+        return validated_date_serial(sys, year, m, d);
     }
 
     // 英文月份格式：15-Jan-2024 / Jan 15, 2024 / January 15 2024 / 2024-Jan-15
@@ -332,6 +386,21 @@ fn parse_date_only(s: &str, sys: DateSystem) -> Option<f64> {
             .split(|c: char| c == '-' || c == '/' || c == ',' || c.is_ascii_whitespace())
             .filter(|p| !p.is_empty())
             .collect();
+        if let [first, second] = tokens.as_slice() {
+            let (month, n, month_first) = if let Some(m) = parse_en_month(first) {
+                (m, *second, true)
+            } else {
+                (parse_en_month(second)?, *first, false)
+            };
+            if !n.bytes().all(|b| b.is_ascii_digit()) { return None; }
+            let val = n.parse::<u32>().ok()?;
+            if let Some(date) = validated_date_serial(sys, local_year(sys)?, month, val) {
+                return Some(date);
+            }
+            return if month_first {
+                validated_date_serial(sys, expand_two_digit_year(n, i32::try_from(val).ok()?), month, 1)
+            } else { None };
+        }
         if tokens.len() != 3 {
             return None;
         }
@@ -381,23 +450,7 @@ fn parse_date_only(s: &str, sys: DateSystem) -> Option<f64> {
         return None;
     };
     let parts: Vec<&str> = t.split(sep).collect();
-    if parts.len() != 3 || parts.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
-        return None;
-    }
-    let a = parts[0].parse::<i32>().ok()?;
-    let b = parts[1].parse::<u32>().ok()?;
-    let c = parts[2].parse::<i32>().ok()?;
-    let (y, m, d) = if parts[0].len() == 4 || a > 31 {
-        // ISO YYYY-MM-DD / YYYY/MM/DD
-        (a, b, u32::try_from(c).ok()?)
-    } else if parts[2].len() == 4 || parts[2].len() == 2 {
-        // Excel 美式 M/D/Y
-        let y = expand_two_digit_year(parts[2], c);
-        (y, u32::try_from(a).ok()?, b)
-    } else {
-        return None;
-    };
-    validated_date_serial(sys, y, m, d)
+    numeric_date(&parts, sys, local_date_order())
 }
 
 fn parse_time_only(s: &str) -> Option<f64> {
@@ -3309,8 +3362,15 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 Some(fp) => format!("{int_clean}.{fp}"),
                 None => int_clean,
             };
-            match norm.parse::<f64>() {
-                Ok(v) if v.is_finite() => {
+            // Excel processes the requested separators before interpreting CJK
+            // fullwidth digits and punctuation with its standard numeric rules.
+            let value = if norm.is_ascii() {
+                super::value::parse_excel_decimal(&norm)
+            } else {
+                super::value::parse_excel_formatted_number(&norm)
+            };
+            match value {
+                Some(v) => {
                     let mut scaled = if pct_count > 0 {
                         v / 100.0f64.powi(pct_count as i32)
                     } else {
@@ -5827,4 +5887,23 @@ fn ols_fit(ys: &[f64], xs_rows: &[Vec<f64>], k: usize, with_const: bool) -> Resu
         ss_reg,
         ss_resid,
     })
+}
+
+#[cfg(test)]
+mod regional_date_tests {
+    use super::{DateOrder, DateSystem, date_to_serial_in, numeric_date};
+
+    #[test]
+    fn numeric_dates_follow_regional_order_and_preserve_explicit_iso_years() {
+        let sys = DateSystem::D1900;
+        let parts = ["02", "03", "2024"];
+        assert_eq!(numeric_date(&parts, sys, DateOrder::MonthDayYear), date_to_serial_in(sys, 2024, 2, 3));
+        assert_eq!(numeric_date(&parts, sys, DateOrder::DayMonthYear), date_to_serial_in(sys, 2024, 3, 2));
+        assert_eq!(numeric_date(&["28", "02", "2024"], sys, DateOrder::MonthDayYear), None);
+        assert_eq!(numeric_date(&["01", "15", "2024"], sys, DateOrder::DayMonthYear), None);
+        assert_eq!(numeric_date(&["24", "02", "03"], sys, DateOrder::YearMonthDay), date_to_serial_in(sys, 2024, 2, 3));
+        for order in [DateOrder::MonthDayYear, DateOrder::DayMonthYear, DateOrder::YearMonthDay] {
+            assert_eq!(numeric_date(&["2024", "02", "03"], sys, order), date_to_serial_in(sys, 2024, 2, 3));
+        }
+    }
 }

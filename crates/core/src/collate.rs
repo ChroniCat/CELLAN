@@ -41,7 +41,7 @@ pub fn sort_key(s: &str) -> Vec<u8> {
     }
     #[cfg(windows)]
     {
-        if let Some(k) = win_sort_key(s) {
+        if let Some(k) = win_sort_key(s, 0) {
             return k;
         }
     }
@@ -49,7 +49,7 @@ pub fn sort_key(s: &str) -> Vec<u8> {
 }
 
 #[cfg(windows)]
-fn win_sort_key(s: &str) -> Option<Vec<u8>> {
+fn win_sort_key(s: &str, flags: u32) -> Option<Vec<u8>> {
     use windows_sys::Win32::Globalization::{LCMapStringEx, LCMAP_SORTKEY};
     const ZH_CN_LOCALE: [u16; 6] = [
         b'z' as u16,
@@ -82,7 +82,7 @@ fn win_sort_key(s: &str) -> Option<Vec<u8>> {
         let mut stack_out = [0u8; 256];
         let got = LCMapStringEx(
             ZH_CN_LOCALE.as_ptr(),
-            LCMAP_SORTKEY,
+            LCMAP_SORTKEY | flags,
             wide.as_ptr(),
             wide.len() as i32,
             stack_out.as_mut_ptr() as *mut u16,
@@ -98,7 +98,7 @@ fn win_sort_key(s: &str) -> Option<Vec<u8>> {
         // Fallback for very long strings exceeding the 256-byte stack buffer.
         let need = LCMapStringEx(
             ZH_CN_LOCALE.as_ptr(),
-            LCMAP_SORTKEY,
+            LCMAP_SORTKEY | flags,
             wide.as_ptr(),
             wide.len() as i32,
             std::ptr::null_mut(),
@@ -113,7 +113,7 @@ fn win_sort_key(s: &str) -> Option<Vec<u8>> {
         let mut buf = vec![0u8; need as usize];
         let got2 = LCMapStringEx(
             ZH_CN_LOCALE.as_ptr(),
-            LCMAP_SORTKEY,
+            LCMAP_SORTKEY | flags,
             wide.as_ptr(),
             wide.len() as i32,
             buf.as_mut_ptr() as *mut u16,
@@ -128,6 +128,26 @@ fn win_sort_key(s: &str) -> Option<Vec<u8>> {
         buf.truncate(got2 as usize);
         Some(buf)
     }
+}
+
+/// Formula comparison uses case-insensitive collation. Modern exact lookup additionally
+/// ignores character width, whereas worksheet comparisons and criteria preserve width.
+pub(crate) fn formula_text_key(s: &str, ignore_width: bool) -> Vec<u8> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::{NORM_IGNORECASE, NORM_IGNOREWIDTH};
+        let flags = NORM_IGNORECASE | if ignore_width { NORM_IGNOREWIDTH } else { 0 };
+        if let Some(key) = win_sort_key(s, flags) { return key; }
+    }
+    s.chars().map(|c| {
+        if ignore_width {
+            match c {
+                '　' => ' ',
+                '！'..='～' => char::from_u32(c as u32 - 0xfee0).unwrap(),
+                _ => c,
+            }
+        } else { c }
+    }).flat_map(char::to_lowercase).collect::<String>().into_bytes()
 }
 
 /// 中文按拼音序比较

@@ -1,10 +1,10 @@
 #[cfg(test)]
 use super::Arg;
 use super::fxhash::{FxBuildHasher, FxHashMap};
-use super::lookup_cache::{CondKey, SharedCondColumn, TextDict, TypedTextDict, lowercase_arc, lowercase_str};
+use super::lookup_cache::{CollatedRows, CondKey, SharedCondColumn, TextDict, TypedTextDict, lowercase_arc, lowercase_str};
 use super::{
     CriteriaKey, ErrKind, FValue, MAX_ARRAY_CELLS, RangeKey, checked_array_len,
-    functions::{Crit, range_cell_len},
+    functions::{Crit, criteria_number, range_cell_len},
 };
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -17,8 +17,7 @@ use std::sync::Arc;
 /// - Parses formatted numeric strings (`"1,000"`, `"12.5%"`, `"(100)"`, `"$1,000"`, `"¥1,000"`,
 ///   `"￥1,000"`) and Excel date/time strings (`"2024-01-15"`) as numbers.
 /// - Requires `n.is_finite()` when parsing numeric criteria (`"INF"`, `"NaN"`, `"1e309"` are text).
-/// - Exact IEEE-754 numeric equality (no absolute `f64::EPSILON`, so `1E-17 != 0` and `1+EPS != 1`;
-///   `-0.0` normalizes to `0.0`).
+/// - Numeric comparisons use 15 significant decimal digits, with no absolute epsilon near zero.
 /// - Distinguishes `"="` (`EmptyOnly`), `"<>"` (`NonEmpty`, including `""`), and `""` (`BlankOrEmptyStr`).
 /// - Blank cell criterion (`FValue::Empty`) coerces to numeric `= 0.0`.
 /// - Typed `Bool` and `Error` criteria match ONLY `Bool`/`Error` cells, never text `"TRUE"`/`"#N/A"`.
@@ -39,6 +38,7 @@ pub(super) enum CondCritKind {
     ExactError { op: &'static str, err: ErrKind },
     Text { op: &'static str, lower: Arc<str>, wild: bool },
     Never,
+    TooLong,
 }
 
 fn parse_error_kind(s: &str) -> Option<ErrKind> {
@@ -72,7 +72,7 @@ impl CondCrit {
                     Self {
                         kind: CondCritKind::Number {
                             op: "=",
-                            val: if *n == 0.0 { 0.0 } else { *n },
+                            val: criteria_number(*n),
                         },
                     }
                 } else {
@@ -95,7 +95,14 @@ impl CondCrit {
         }
     }
 
+    pub(super) fn too_long(&self) -> bool {
+        self.kind == CondCritKind::TooLong
+    }
+
     pub(super) fn parse_str(crit: &str) -> Self {
+        if super::functions::legacy_text_too_long(crit) {
+            return Self { kind: CondCritKind::TooLong };
+        }
         if crit.is_empty() {
             return Self {
                 kind: CondCritKind::BlankOrEmptyStr,
@@ -127,6 +134,7 @@ impl CondCrit {
                     kind: CondCritKind::NonEmpty,
                 };
             }
+            return Self { kind: CondCritKind::Never };
         }
         if rest.eq_ignore_ascii_case("true") {
             return Self {
@@ -147,7 +155,7 @@ impl CondCrit {
             return Self {
                 kind: CondCritKind::Number {
                     op,
-                    val: if n == 0.0 { 0.0 } else { n },
+                    val: criteria_number(n),
                 },
             };
         }
@@ -208,7 +216,7 @@ impl CondCrit {
             CondCritKind::BlankOrEmptyStr => {
                 matches!(v, FValue::Empty) || matches!(v, FValue::Text(s) if s.is_empty())
             }
-            CondCritKind::Never => false,
+            CondCritKind::Never | CondCritKind::TooLong => false,
             CondCritKind::Number { op, val } => {
                 let n = match v {
                     FValue::Number(x) => *x,
@@ -220,6 +228,7 @@ impl CondCrit {
                     }
                     _ => return *op == "<>",
                 };
+                let n = criteria_number(n);
                 match *op {
                     ">=" => n >= *val,
                     "<=" => n <= *val,
@@ -429,7 +438,7 @@ impl Sorted {
                     if !value.is_finite() {
                         return None;
                     }
-                    rows.push((*value, amount, has_num));
+                    rows.push((criteria_number(*value), amount, has_num));
                 }
                 FValue::Text(s) if super::value::parse_excel_criteria_number(s).is_some() => {
                     // Numeric/date text strings match `=`/`<>` differently from `<`/`<=`/`>`/`>=` in Excel.
@@ -862,7 +871,7 @@ impl MinMaxOrdered {
                     if !k.is_finite() {
                         return None;
                     }
-                    rows.push((*k, val));
+                    rows.push((criteria_number(*k), val));
                 }
                 FValue::Text(s) if super::value::parse_excel_criteria_number(s).is_some() => {
                     return None
@@ -1032,10 +1041,11 @@ impl PagedOrdered {
                         if !k.is_finite() {
                             return None;
                         }
-                        min_key = min_key.min(*k);
-                        max_key = max_key.max(*k);
+                        let k = criteria_number(*k);
+                        min_key = min_key.min(k);
+                        max_key = max_key.max(k);
                         any_num_key = true;
-                        key_nums.push(*k);
+                        key_nums.push(k);
                     }
                     FValue::Text(s) if super::value::parse_excel_criteria_number(s).is_some() => {
                     return None
@@ -1092,6 +1102,7 @@ impl PagedOrdered {
             for row in chunk_start..chunk_end {
                 match cond.strict_number_opt_at(row) {
                     Some(k) => {
+                        let k = criteria_number(k);
                         min_key = min_key.min(k);
                         max_key = max_key.max(k);
                         any_num_key = true;
@@ -1590,7 +1601,8 @@ pub(crate) struct ColumnIndex {
     pub(crate) range: RangeKey,
     pub(crate) len: usize,
     pub(crate) numbers: Option<Arc<Vec<(f64, u32)>>>,
-    pub(crate) text: Option<Arc<TextDict>>,
+    pub(crate) text: Option<Arc<CollatedRows<u32>>>,
+    collated_typed_rows: Arc<std::sync::OnceLock<CollatedRows<u32>>>,
     #[allow(dead_code)]
     pub(crate) typed_text: Option<Arc<TypedTextDict>>,
     pub(crate) tried_numbers: bool,
@@ -1608,6 +1620,7 @@ impl ColumnIndex {
             len,
             numbers: None,
             text: None,
+            collated_typed_rows: Default::default(),
             typed_text: None,
             tried_numbers: false,
             tried_text: false,
@@ -1624,6 +1637,7 @@ impl ColumnIndex {
             len: sc.len,
             numbers: None,
             text: None,
+            collated_typed_rows: Default::default(),
             typed_text: None,
             tried_numbers: false,
             tried_text: false,
@@ -1659,7 +1673,7 @@ impl ColumnIndex {
                 {
                     for &row in rows.iter() {
                         if sc.coerced_number_at(row as usize).is_none() {
-                            extra.push((val, row));
+                            extra.push((criteria_number(val), row));
                         }
                     }
                 }
@@ -1690,7 +1704,9 @@ impl ColumnIndex {
         }
         if let Some(sc) = &self.shared_col {
             self.tried_text = true;
-            self.text = sc.text_dict();
+            self.text = sc.text_dict().map(|dict| Arc::new(CollatedRows::new(
+                dict.iter().map(|(text, rows)| (text, rows.clone())),
+            )));
             return self.text.is_some();
         }
         false
@@ -1726,12 +1742,12 @@ impl ColumnIndex {
                         finite = false;
                         break;
                     }
-                    sorted.push((*v, i as u32));
+                    sorted.push((criteria_number(*v), i as u32));
                 }
                 FValue::Text(s) => {
                     if let Some(v) = super::value::parse_excel_criteria_number(s) {
                         self.has_numeric_text = true;
-                        sorted.push((v, i as u32));
+                        sorted.push((criteria_number(v), i as u32));
                     }
                 }
                 _ => {}
@@ -1817,8 +1833,21 @@ impl ColumnIndex {
             for (k, v) in raw {
                 dictionary.insert(k, Arc::new(v));
             }
-            self.text = Some(Arc::new(dictionary));
+            self.text = Some(Arc::new(CollatedRows::new(dictionary)));
         }
+    }
+
+    fn typed_rows_for_text(&self, text: &str) -> Option<&Vec<u32>> {
+        if let Some(shared) = &self.shared_col {
+            return shared.collated_text_rows()?.get(text);
+        }
+        let dictionary = self.typed_text.as_ref()?;
+        self.collated_typed_rows.get_or_init(|| CollatedRows::new(
+            dictionary.iter().filter_map(|(key, rows)| match key {
+                CondKey::Text(s) => Some((s, rows.clone())),
+                _ => None,
+            })
+        )).get(text)
     }
 
     fn exact_rows_count(&self, crit: &Crit) -> Option<usize> {
@@ -1910,8 +1939,8 @@ impl ColumnIndex {
                 lower,
                 wild: false,
             } => {
-                let dict = self.typed_text.as_ref()?;
-                Some(dict.get(&CondKey::Text(lower.clone())).map_or(0, |v| v.len()))
+                self.typed_text.as_ref()?;
+                Some(self.typed_rows_for_text(lower).map_or(0, |v| v.len()))
             }
             _ => None,
         }
@@ -1997,8 +2026,8 @@ impl ColumnIndex {
                 lower,
                 wild: false,
             } => {
-                let dict = self.typed_text.as_ref()?;
-                let Some(list) = dict.get(&CondKey::Text(lower.clone())) else {
+                self.typed_text.as_ref()?;
+                let Some(list) = self.typed_rows_for_text(lower) else {
                     return Some(Vec::new());
                 };
                 let end = list.partition_point(|&r| (r as usize) < max_row);
@@ -2227,10 +2256,8 @@ impl ColumnIndex {
                 wild: false,
             } if matches!(*op, "=" | "<>") => {
                 self.ensure_typed_text_from_shared();
-                let Some(dict) = &self.typed_text else {
-                    return false;
-                };
-                if let Some(rows) = dict.get(&CondKey::Text(lower.clone())) {
+                if self.typed_text.is_none() { return false; }
+                if let Some(rows) = self.typed_rows_for_text(lower) {
                     for &row in rows.iter() {
                         set(row);
                     }
@@ -2278,7 +2305,7 @@ impl ColumnIndex {
             let exact = CondCrit {
                 kind: CondCritKind::Number {
                     op,
-                    val: if val == 0.0 { 0.0 } else { val },
+                    val: criteria_number(val),
                 },
             };
             for (i, v) in input.iter().enumerate() {
@@ -2960,6 +2987,10 @@ impl MatchIndexes {
                 out.push(FValue::Error(ErrKind::Na));
                 continue;
             };
+            if crits.iter().any(CondCrit::too_long) {
+                out.push(FValue::Error(ErrKind::Value));
+                continue;
+            }
             let val = self.lookup_typed_lazy_inner(
                 function,
                 val_range,
@@ -3247,8 +3278,8 @@ mod tests {
         // CA-10: exact IEEE numeric equality (no absolute f64::EPSILON)
         assert!(!CondCrit::parse_str("0").matches(&FValue::Number(1e-17)));
         assert!(CondCrit::parse_str("<>0").matches(&FValue::Number(1e-17)));
-        assert!(!CondCrit::parse_str("1").matches(&FValue::Number(1.0 + f64::EPSILON)));
-        assert!(CondCrit::parse_str("<>1").matches(&FValue::Number(1.0 + f64::EPSILON)));
+        assert!(CondCrit::parse_str("1").matches(&FValue::Number(1.0 + f64::EPSILON)));
+        assert!(!CondCrit::parse_str("<>1").matches(&FValue::Number(1.0 + f64::EPSILON)));
         assert!(CondCrit::parse_str("0").matches(&FValue::Number(-0.0)));
 
         // P1-15: in COUNTIF/SUMIF/*IFS, wildcard mode activates ONLY when `*` or `?` is present;

@@ -70,10 +70,7 @@ fn refuses_to_hide_every_sheet() {
         s.hidden_dirty = true;
     }
     let out = tmp("all.xlsx");
-    // 保存本身成功（写回那步会报错并打日志），但文件里至少要留一张可见表
-    let _ = sheetcore::xlsx::save(&out, &wb);
-    let xml = workbook_xml(&out);
-    let hidden = xml.matches("state=\"hidden\"").count();
-    assert!(hidden < 2, "不能两张都隐藏：{xml}");
-    let _ = std::fs::remove_file(&out);
+    let err = sheetcore::xlsx::save(&out, &wb).expect_err("全隐藏的工作簿不能发布");
+    assert!(format!("{err:#}").contains("不能把全部工作表都隐藏"), "{err:#}");
+    assert!(!out.exists(), "失败的保存不能发布一个不完整的文件");
 }

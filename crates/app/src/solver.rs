@@ -231,8 +231,8 @@ impl Compiler<'_> {
                 let a = self.scalar(si, a)?;
                 let b = self.scalar(si, b)?;
                 match op {
-                    BinOp::Add => Ok(a.add(&b, 1.)),
-                    BinOp::Sub => Ok(a.add(&b, -1.)),
+                    BinOp::Add | BinOp::FinalAdd => Ok(a.add(&b, 1.)),
+                    BinOp::Sub | BinOp::FinalSub => Ok(a.add(&b, -1.)),
                     BinOp::Mul => a.mul(b),
                     BinOp::Div if b.terms.is_empty() && b.offset != 0. => {
                         Ok(a.scaled(1. / b.offset))

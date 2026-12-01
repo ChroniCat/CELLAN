@@ -329,7 +329,7 @@ impl Axis {
         }
         for (i, key) in leaves.iter().enumerate() {
             let subtotal = (1..self.levels).filter(|&n| {
-                count >= 2
+                n < count
                     && (!auto_depth || child_counts.get(&key[..n]).copied().unwrap_or(0) > 1)
             });
             if depth < 0 {
@@ -661,12 +661,8 @@ impl Calc<'_> {
         let input_header = matches!(headers, 1 | 3)
             || headers == -1
                 && height > 1
-                && (0..nv).all(|c| !matches!(values.slice()[c], FValue::Number(_) | FValue::Bool(_)))
-                && (0..nv).any(|c| {
-                    matches!(values.slice()[c], FValue::Text(_))
-                        && (1..height)
-                            .any(|r| matches!(values.slice()[r * nv + c], FValue::Number(_) | FValue::Bool(_)))
-                });
+                && matches!(values.slice()[0], FValue::Text(_))
+                && matches!(values.slice()[nv], FValue::Number(_));
         let show_header = matches!(headers, 2 | 3) || headers == -1 && input_header && (nr > 1 || nc > 1);
         let table = if pivot {
             false
@@ -681,16 +677,14 @@ impl Calc<'_> {
             nodes,
             4 + offset,
             si,
-            if table { 1 } else { nr.min(2) as i32 },
+            if table { 1 } else { nr as i32 },
         )?;
         let cd = if pivot {
-            self.grouped_integer(nodes, 7, si, nc.min(2) as i32)?
+            self.grouped_integer(nodes, 7, si, nc as i32)?
         } else {
             0
         };
-        if rd.abs() > 2
-            || cd.abs() > 2
-            || rd.unsigned_abs() as usize > nr
+        if rd.unsigned_abs() as usize > nr
             || cd.unsigned_abs() as usize > nc
             || table && rd.abs() > 1
         {

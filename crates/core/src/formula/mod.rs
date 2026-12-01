@@ -3,7 +3,9 @@
 //! 语法优先级（低 → 高），与 Excel 一致：
 //!   比较(= <> < > <= >=) < 连接(&) < 加减 < 乘除 < 乘方 < 一元负号 < 百分号 < 区间(:)
 
+mod ansi;
 pub mod array;
+mod array_prefix;
 pub(crate) mod compiled;
 mod scalar_batch;
 mod dependency_batch;
@@ -55,6 +57,9 @@ pub struct RefExpr {
 pub enum BinOp {
     Add,
     Sub,
+    /// A final, unparenthesized addition or subtraction applies Excel's cancellation rule.
+    FinalAdd,
+    FinalSub,
     Mul,
     Div,
     Pow,
@@ -574,6 +579,7 @@ impl Parser {
     }
 
     fn parse_add(&mut self) -> Result<Node, ErrKind> {
+        let starts_formula = self.pos == 0;
         let mut left = self.parse_mul()?;
         let mut chain = 0usize;
         loop {
@@ -588,6 +594,11 @@ impl Parser {
             }
             self.pos += 1;
             let right = self.parse_mul()?;
+            let op = if starts_formula && self.depth == 1 && self.pos == self.toks.len() {
+                if op == BinOp::Add { BinOp::FinalAdd } else { BinOp::FinalSub }
+            } else {
+                op
+            };
             left = Node::Binary(op, Box::new(left), Box::new(right));
         }
         Ok(left)
@@ -1183,6 +1194,11 @@ struct XLookupBlockSource {
     approx_pos: Option<Option<Vec<usize>>>,
 }
 
+enum LookupInput<'n> {
+    Reference(ResolvedRange<'n>),
+    Value(Arg),
+}
+
 enum XLookupSource<'n> {
     Range(XLookupRangeSource<'n>),
     Block(XLookupBlockSource),
@@ -1354,7 +1370,7 @@ impl Iterator for RangeRemainder {
     }
 }
 type PrefixKey = (usize, i64, i64, bool);
-type SumPrefixes = Vec<Result<f64, ErrKind>>;
+type SumPrefixes = Vec<Result<ExcelSum, ErrKind>>;
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub(crate) struct CriteriaKey {
@@ -1634,25 +1650,46 @@ impl SharedCalcCaches {
     }
 }
 
+/// Excel suppresses cancellation noise in the last addition, but not in an
+/// intermediate expression. Eight units in the last place is an open boundary.
 #[inline]
-pub(super) fn sum_f64_8way(slice: &[f64]) -> f64 {
-    let mut acc = [0.0f64; 8];
-    let mut chunks = slice.chunks_exact(8);
-    for c in &mut chunks {
-        acc[0] += c[0];
-        acc[1] += c[1];
-        acc[2] += c[2];
-        acc[3] += c[3];
-        acc[4] += c[4];
-        acc[5] += c[5];
-        acc[6] += c[6];
-        acc[7] += c[7];
+fn final_add(a: f64, b: f64) -> f64 {
+    let result = a + b;
+    if a.is_sign_negative() != b.is_sign_negative() && !(a.fract() == 0.0 && b.fract() == 0.0) {
+        let exponent = a.abs().max(b.abs()).to_bits() & 0x7ff0_0000_0000_0000;
+        let tolerance = f64::from_bits(exponent) * (8.0 * f64::EPSILON);
+        if result.abs() < tolerance {
+            return 0.0;
+        }
     }
-    let mut rem = 0.0f64;
-    for &x in chunks.remainder() {
-        rem += x;
+    result
+}
+
+/// Keep the last numeric addend separate: a cached prefix may later be
+/// extended, and an explicit trailing zero differs from an empty cell.
+#[derive(Clone, Copy, Default)]
+struct ExcelSum {
+    subtotal: f64,
+    last: f64,
+}
+
+impl ExcelSum {
+    #[inline]
+    fn push(&mut self, value: f64) {
+        self.subtotal += self.last;
+        self.last = value;
     }
-    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + ((acc[6] + acc[7]) + rem))
+
+    fn extend(&mut self, values: &[f64]) {
+        if let Some((&last, rest)) = values.split_last() {
+            self.subtotal = rest.iter().fold(self.subtotal + self.last, |sum, x| sum + x);
+            self.last = last;
+        }
+    }
+
+    fn finish(self) -> f64 {
+        final_add(self.subtotal, self.last)
+    }
 }
 
 #[inline]
@@ -1756,25 +1793,46 @@ impl<'a> BatchResults<'a> {
     }
 }
 
+/// A single evaluation can return a value, a local rectangle, or a reference
+/// to another workbook/3-D area that cannot be used as a local rectangle.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum ReturnedRef {
+    #[default]
+    Value,
+    Local(RangeKey),
+    OtherReference,
+}
+
+impl ReturnedRef {
+    fn from_rect(rect: Option<RangeKey>) -> Self {
+        rect.map_or(Self::OtherReference, Self::Local)
+    }
+
+    fn rect(self) -> Option<RangeKey> {
+        match self { Self::Local(rect) => Some(rect), _ => None }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct EnvExtra {
-    refs: Vec<(String, (usize, i64, i64, i64, i64))>,
+    refs: Vec<(String, ReturnedRef)>,
     omitted: Vec<String>,
 }
 
 impl EnvExtra {
-    fn get_ref(&self, name: &str) -> Option<(usize, i64, i64, i64, i64)> {
-        self.refs
-            .iter()
-            .rev()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, rect)| *rect)
+    fn reference(&self, name: &str) -> ReturnedRef {
+        self.refs.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map_or(ReturnedRef::Value, |(_, result)| *result)
     }
 
-    fn set_ref(&mut self, name: &str, rect: Option<(usize, i64, i64, i64, i64)>) {
+    fn get_ref(&self, name: &str) -> Option<RangeKey> {
+        self.reference(name).rect()
+    }
+
+    fn set_ref(&mut self, name: &str, result: ReturnedRef) {
         self.refs.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
-        if let Some(r) = rect {
-            self.refs.push((name.to_ascii_uppercase(), r));
+        if result != ReturnedRef::Value {
+            self.refs.push((name.to_ascii_uppercase(), result));
         }
     }
 
@@ -2526,14 +2584,15 @@ impl<'a> Calc<'a> {
         }
     }
 
-    fn eval_defined_name(&mut self, name: &str, si: usize, scoped: bool) -> FValue {
+    fn eval_defined_name(&mut self, name: &str, si: usize, scoped: bool, reference: Option<&mut ReturnedRef>) -> FValue {
         if let Some(index) = self.defined_name_index(name, si, scoped) {
-            return self.eval_definition(index, si);
+            return self.eval_definition(index, si, reference);
         }
         if !scoped
             && self.has_tables
             && let Some((t_si, (r1, c1, r2, c2))) = crate::table::find_table_data_range(self.wb, name)
         {
+            if let Some(marker) = reference { *marker = ReturnedRef::Local((t_si, r1.into(), c1.into(), r2.into(), c2.into())); }
             return match self.range_values_coords(t_si, r1 as i64, c1 as i64, r2 as i64, c2 as i64) {
                 Ok(Arg::Range { values, rows, cols }) => {
                     if rows == 1 && cols == 1 {
@@ -2551,7 +2610,7 @@ impl<'a> Calc<'a> {
         FValue::Error(ErrKind::Name)
     }
 
-    fn eval_definition(&mut self, index: usize, si: usize) -> FValue {
+    fn eval_definition(&mut self, index: usize, si: usize, reference: Option<&mut ReturnedRef>) -> FValue {
         let key = (index, (self.cur_sheet, self.cur.0, self.cur.1), si);
         if self.active_names.len() >= 32 || !self.active_names.insert(key) { return FValue::Error(ErrKind::Name); }
         let body = self.wb.names[index].2.trim_start_matches('=');
@@ -2566,7 +2625,8 @@ impl<'a> Calc<'a> {
         let prev_off = self.ref_offset;
         self.ref_offset = (0, 0);
         let value = compiled::with_shifted(expanded.as_deref().unwrap_or(body), self.cur.0, self.cur.1, |node, dr, dc| {
-            self.eval_node_shifted(node, si, dr, dc)
+            self.ref_offset = (dr, dc);
+            self.eval_return_node(node, si, reference)
         }).unwrap_or(FValue::Error(ErrKind::Name));
         self.ref_offset = prev_off;
         self.env_stack = saved_env;
@@ -2608,7 +2668,7 @@ impl<'a> Calc<'a> {
         let caller = std::mem::take(&mut self.env_stack);
         let caller_extra = std::mem::take(&mut self.env_extra);
         let result = stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || {
-            match self.eval_definition(index, si) {
+            match self.eval_definition(index, si, None) {
                 FValue::Lambda(lambda) => {
                     self.apply_lambda_val_extra(&lambda, values, omitted, &[], si)
                 }
@@ -2628,6 +2688,7 @@ impl<'a> Calc<'a> {
         sheet: Option<&str>,
         name: &str,
         si: usize,
+        reference: Option<&mut ReturnedRef>,
     ) -> FValue {
         if self.depth >= 200 {
             return FValue::Error(ErrKind::Ref);
@@ -2674,7 +2735,7 @@ impl<'a> Calc<'a> {
         let prev_off = self.ref_offset;
         self.ref_offset = (0, 0);
         self.depth += 1;
-        let out = self.eval_node(&node, si);
+        let out = self.eval_return_node(&node, si, reference);
         self.depth -= 1;
         self.ref_offset = prev_off;
         out
@@ -3005,15 +3066,30 @@ impl<'a> Calc<'a> {
         }
     }
 
-    fn implicit_value(&mut self, n: &Node, si: usize) -> FValue {
+    fn implicit_value(&mut self, n: &Node, si: usize, reference: Option<&mut ReturnedRef>) -> FValue {
         if let Node::Range(a, b) = n
             && (a.book.is_some() || b.book.is_some())
         {
+            if let Some(marker) = reference { *marker = ReturnedRef::OtherReference; }
             return match self.range_values(a, b, si) {
                 Ok(Arg::Range { values, .. }) => values.first().cloned().unwrap_or(FValue::Empty),
                 Ok(Arg::Val(v)) => v.scalar(),
                 Err(e) => FValue::Error(e),
             };
+        }
+        let static_area = matches!(n, Node::Ref(_) | Node::Range(..) | Node::Spill(_) | Node::DynRange(..) | Node::Intersect(..))
+            || self.resolve_range_node(n, si).is_some();
+        if !static_area {
+            let mut origin = ReturnedRef::Value;
+            let v = self.eval_return_node(n, si, Some(&mut origin));
+            if let ReturnedRef::Local((idx,r1,c1,r2,c2)) = origin {
+                if let Some(dw) = self.deps_watch {
+                    dw.record_dynamic_watch((self.cur_sheet, self.cur.0, self.cur.1), idx, r1, c1, r2, c2);
+                }
+                return self.implicit_rect(idx,r1,c1,r2,c2,reference);
+            }
+            if let Some(marker) = reference { *marker = origin; }
+            return v.scalar();
         }
         match self.resolve_node_rect(n, si) {
             Ok((idx, r1, c1, r2, c2)) => {
@@ -3022,25 +3098,13 @@ impl<'a> Calc<'a> {
                 {
                     dw.record_dynamic_watch((self.cur_sheet, self.cur.0, self.cur.1), idx, r1, c1, r2, c2);
                 }
-                self.implicit_rect(idx, r1, c1, r2, c2)
+                self.implicit_rect(idx, r1, c1, r2, c2, reference)
             }
-            Err(e)
-                if matches!(
-                    n,
-                    Node::Ref(_)
-                        | Node::Range(..)
-                        | Node::Spill(_)
-                        | Node::DynRange(..)
-                        | Node::Intersect(..)
-                ) =>
-            {
-                FValue::Error(e)
-            }
-            Err(_) => self.eval_node(n, si).scalar(),
+            Err(e) => FValue::Error(e),
         }
     }
 
-    fn implicit_rect(&mut self, idx: usize, r1: i64, c1: i64, r2: i64, c2: i64) -> FValue {
+    fn implicit_rect(&mut self, idx: usize, r1: i64, c1: i64, r2: i64, c2: i64, reference: Option<&mut ReturnedRef>) -> FValue {
         if r1 < 0 || c1 < 0 || r1 > r2 || c1 > c2 || r2 > 1_048_575 || c2 > 16_383 {
             return FValue::Error(ErrKind::Value);
         }
@@ -3065,7 +3129,10 @@ impl<'a> Calc<'a> {
             None
         };
         match target {
-            Some((r, c)) => self.cell_value(idx, r, c).scalar(),
+            Some((r, c)) => {
+                if let Some(marker) = reference { *marker = ReturnedRef::Local((idx, r.into(), c.into(), r.into(), c.into())); }
+                self.cell_value(idx, r, c).scalar()
+            }
             None => FValue::Error(ErrKind::Value),
         }
     }
@@ -3391,6 +3458,13 @@ impl<'a> Calc<'a> {
                 let rd = self.node_uncropped_dims(r, si)?;
                 broadcast_dims(ld, rd)
             }
+            Node::Func(f, args) if f.id() == FuncId::If && (2..=3).contains(&args.len()) => {
+                let cond = self.node_uncropped_dims(&args[0], si)?;
+                if cond == (1, 1) { return None; }
+                args[1..].iter().try_fold(cond, |shape, branch| {
+                    broadcast_dims(shape, self.node_uncropped_dims(branch, si)?)
+                })
+            }
             Node::Func(f, args)
                 if supports_scalar_array_lift(f.id())
                     || supports_extra_scalar_array_lift(f.as_str()) =>
@@ -3685,30 +3759,45 @@ impl<'a> Calc<'a> {
     }
 
     pub fn eval_node(&mut self, node: &Node, si: usize) -> FValue {
+        self.eval_return_node(node, si, None)
+    }
+
+    /// Some aggregations coerce a literal but ignore the same text or boolean in a reference.
+    /// Carry that distinction through the selected branch without evaluating it a second time.
+    fn eval_return_node(&mut self, node: &Node, si: usize, mut reference: Option<&mut ReturnedRef>) -> FValue {
+        if let Some(marker) = reference.as_deref_mut() {
+            *marker = match node {
+                Node::Ref(_) | Node::Range(..) => ReturnedRef::from_rect(self.resolve_node_rect(node, si).ok()),
+                _ => ReturnedRef::Value,
+            };
+        }
         if self.requested.is_some() { return FValue::Error(ErrKind::Ref); }
         match node {
             Node::Empty => FValue::Empty,
             Node::Name(n) => {
-                if !self.env_stack.is_empty()
-                    && let Some(v) = self.env_stack.iter().rev().find_map(|m| m.get(n).cloned())
+                if let Some((frame, value)) = self.env_stack.iter().enumerate().rev()
+                    .find_map(|(i, env)| env.get(n).map(|value| (i, value)))
                 {
-                    return v;
+                    if let Some(marker) = reference {
+                        *marker = self.env_extra.get(frame).map_or(ReturnedRef::Value, |env| env.reference(n));
+                    }
+                    return value.clone();
                 }
-                self.eval_defined_name(n, si, false)
+                self.eval_defined_name(n, si, false, reference)
             }
             Node::ScopedName { book, sheet, name } => {
                 if let Some(bk) = book.as_deref() {
                     let Some(li) = crate::xlinks::resolve_book(self.wb, bk) else {
                         return FValue::Error(ErrKind::Ref);
                     };
-                    return self.eval_ext_defined_name(li, sheet.as_deref(), name, si);
+                    return self.eval_ext_defined_name(li, sheet.as_deref(), name, si, reference);
                 }
                 if let Some(sh) = sheet.as_deref() {
                     if let Ok(si2) = self.sheet_index(Some(sh), si) {
-                        return self.eval_defined_name(name, si2, true);
+                        return self.eval_defined_name(name, si2, true, reference);
                     }
                     if let Some(li) = crate::xlinks::resolve_book(self.wb, sh) {
-                        return self.eval_ext_defined_name(li, None, name, si);
+                        return self.eval_ext_defined_name(li, None, name, si, reference);
                     }
                 }
                 FValue::Error(ErrKind::Name)
@@ -3717,7 +3806,7 @@ impl<'a> Calc<'a> {
             Node::Text(s) => FValue::Text(s.clone()),
             Node::Bool(b) => FValue::Bool(*b),
             Node::Err(e) => FValue::Error(*e),
-            Node::Implicit(e) => self.implicit_value(e, si),
+            Node::Implicit(e) => self.implicit_value(e, si, reference),
             Node::Ref(r) => {
                 if r.sheet2.is_some() {
                     if r.book.is_some() {
@@ -3755,7 +3844,16 @@ impl<'a> Calc<'a> {
                 let col = self.r_col(r);
                 match self.sheet_index(r.sheet.as_deref(), si) {
                     Ok(idx) if row >= 0 && col >= 0 => {
-                        self.spill_value(idx, row as u32, col as u32)
+                        let v = self.spill_value(idx, row as u32, col as u32);
+                        if let Some(marker) = reference {
+                            let (rows, cols) = match &v {
+                                FValue::Array(a) => (a.rows, a.cols),
+                                FValue::Error(_) => return v,
+                                _ => (1, 1),
+                            };
+                            *marker = ReturnedRef::Local((idx, row, col, row + rows as i64 - 1, col + cols as i64 - 1));
+                        }
+                        v
                     }
                     _ => FValue::Error(ErrKind::Ref),
                 }
@@ -3839,6 +3937,7 @@ impl<'a> Calc<'a> {
                     Ok(v) => v,
                     Err(e) => return FValue::Error(e),
                 };
+                if let Some(marker) = reference { *marker = ReturnedRef::Local((idx, r1, c1, r2, c2)); }
                 if let Some(dw) = self.deps_watch {
                     dw.record_dynamic_watch((self.cur_sheet, self.cur.0, self.cur.1), idx, r1, c1, r2, c2);
                 }
@@ -3860,6 +3959,7 @@ impl<'a> Calc<'a> {
                     Ok(v) => v,
                     Err(e) => return FValue::Error(e),
                 };
+                if let Some(marker) = reference { *marker = ReturnedRef::Local((idx, r1, c1, r2, c2)); }
                 if let Some(dw) = self.deps_watch {
                     dw.record_dynamic_watch((self.cur_sheet, self.cur.0, self.cur.1), idx, r1, c1, r2, c2);
                 }
@@ -3887,11 +3987,22 @@ impl<'a> Calc<'a> {
             Node::Array(rows, cols, data) => {
                 FValue::Array(std::sync::Arc::new(value::Array::new(*rows, *cols, data.iter().map(to_fvalue).collect())))
             }
-            Node::Func(name, nodes) => self.eval_func(name, nodes, si),
+            Node::Func(name, nodes) => self.eval_func(name, nodes, si, reference),
         }
     }
 
-    fn eval_func(&mut self, name: &FuncName, nodes: &[Node], si: usize) -> FValue {
+    fn bind_let_value(&mut self, name: &str, input: &Node, si: usize) {
+        let mut reference = ReturnedRef::Value;
+        let value = self.eval_return_node(input, si, Some(&mut reference));
+        // LET retains the shape of an explicit one-cell area.
+        let value = if matches!(input, Node::Range(..)) && !matches!(value, FValue::Array(_)) && reference.rect().is_some() {
+            FValue::Array(std::sync::Arc::new(value::Array::new(1, 1, vec![value])))
+        } else { value };
+        std::sync::Arc::make_mut(self.env_stack.last_mut().unwrap()).insert(name, value);
+        self.env_extra.last_mut().unwrap().set_ref(name, reference);
+    }
+
+    fn eval_func(&mut self, name: &FuncName, nodes: &[Node], si: usize, reference: Option<&mut ReturnedRef>) -> FValue {
         // LET / LAMBDA 局部绑定为 LAMBDA 时，优先遮蔽所有内置函数（含 special forms，`DA-30`）
         if !self.env_stack.is_empty()
             && let Some(FValue::Lambda(lam)) = self
@@ -3911,11 +4022,12 @@ impl<'a> Calc<'a> {
                     None | Some(Node::Empty) => {
                         vals.push(FValue::Empty);
                         omitted.push(true);
-                        refs.push(None);
+                        refs.push(ReturnedRef::Value);
                     }
                     Some(n) => {
-                        refs.push(self.resolve_node_rect(n, si).ok());
-                        vals.push(self.eval_node(n, si));
+                        let mut origin = ReturnedRef::Value;
+                        vals.push(self.eval_return_node(n, si, Some(&mut origin)));
+                        refs.push(origin);
                         omitted.push(false);
                     }
                 }
@@ -3986,6 +4098,29 @@ impl<'a> Calc<'a> {
                 }
             }
             "FILTER" | "SORTBY" if nodes.len() >= 2 => {
+                if name.as_str() == "FILTER" && nodes.len() <= 3
+                    && !self.env_stack.iter().any(|env| env.contains_key("FILTER"))
+                {
+                    if let Some(value) = self.filter_large_reference(id, nodes, si) {
+                        return value;
+                    }
+                    if let Some((mut args, dims)) = self.compact_array_args(id, &nodes[..2], si) {
+                        args.extend(self.function_args(id, &nodes[2..], si));
+                        if self.requested.is_some() { return FValue::Error(ErrKind::Ref); }
+                        return array::filter(&args, dims[0], dims[1]).unwrap_or_else(FValue::Error);
+                    }
+                }
+
+                if name.as_str() == "FILTER" {
+                    let (row_crop, col_crop, _, _) = self.collect_cropped_axis_bounds(&nodes[..2], si);
+                    if row_crop || col_crop {
+                        // A layout-dependent or shape-changing input cannot be extrapolated.
+                        let floor = self.crop_floor.replace((1_048_575, 16_383));
+                        let out = self.eval_func_generic(name, nodes, si);
+                        self.crop_floor = floor;
+                        return out;
+                    }
+                }
                 if let Some((fr, fc)) = self.collect_full_axis_bounds(nodes, si) {
                     let prev = self.crop_floor;
                     self.crop_floor = Some(match prev {
@@ -4040,8 +4175,8 @@ impl<'a> Calc<'a> {
                         let Some((rows, cols)) = broadcast_dims((r1, c1), (fr, fc)) else {
                             return FValue::Error(ErrKind::Value);
                         };
-                        if rows.saturating_mul(cols) > 1_000_000 {
-                            return FValue::Error(ErrKind::Value);
+                        if let Err(e) = checked_array_len(rows, cols, MAX_ARRAY_CELLS) {
+                            return FValue::Error(e);
                         }
                         let ts = tv.slice();
                         let fs = fv.slice();
@@ -4062,10 +4197,10 @@ impl<'a> Calc<'a> {
                         )));
                     }
                     match cond.scalar().to_bool() {
-                        Ok(true) => self.eval_node(&nodes[1], si),
+                        Ok(true) => self.eval_return_node(&nodes[1], si, reference),
                         Ok(false) => {
                             if nodes.len() >= 3 {
-                                self.eval_node(&nodes[2], si)
+                                self.eval_return_node(&nodes[2], si, reference)
                             } else {
                                 FValue::Bool(false)
                             }
@@ -4130,20 +4265,7 @@ impl<'a> Calc<'a> {
                 let mut valid = true;
                 while i + 2 < nodes.len() {
                     if let Node::Name(nm) = &nodes[i] {
-                        let rect = self.resolve_node_rect(&nodes[i + 1], si).ok();
-                        let v = match &nodes[i + 1] {
-                            Node::Range(a, b) => match self.range_values(a, b, si) {
-                                Ok(Arg::Range { values, rows, cols }) => FValue::Array(
-                                    std::sync::Arc::new(value::Array::from_shared(rows, cols, values)),
-                                ),
-                                Ok(Arg::Val(v)) => v,
-                                Err(e) => FValue::Error(e),
-                            },
-                            other => self.eval_node(other, si),
-                        };
-                        std::sync::Arc::make_mut(self.env_stack.last_mut().unwrap())
-                            .insert(nm.as_str(), v);
-                        self.env_extra.last_mut().unwrap().set_ref(nm.as_str(), rect);
+                        self.bind_let_value(nm.as_str(), &nodes[i + 1], si);
                     } else {
                         valid = false;
                         break;
@@ -4151,7 +4273,7 @@ impl<'a> Calc<'a> {
                     i += 2;
                 }
                 let out = if valid {
-                    self.eval_node(nodes.last().unwrap(), si)
+                    self.eval_return_node(nodes.last().unwrap(), si, reference)
                 } else {
                     FValue::Error(ErrKind::Value)
                 };
@@ -4733,11 +4855,12 @@ impl<'a> Calc<'a> {
                                 None | Some(Node::Empty) => {
                                     vals.push(FValue::Empty);
                                     omitted.push(true);
-                                    refs.push(None);
+                                    refs.push(ReturnedRef::Value);
                                 }
                                 Some(n) => {
-                                    refs.push(self.resolve_node_rect(n, si).ok());
-                                    vals.push(self.eval_node(n, si));
+                                    let mut origin = ReturnedRef::Value;
+                                    vals.push(self.eval_return_node(n, si, Some(&mut origin)));
+                                    refs.push(origin);
                                     omitted.push(false);
                                 }
                             }
@@ -5069,6 +5192,7 @@ impl<'a> Calc<'a> {
                 let explicit_range = txt.contains(':');
                 match self.resolve_indirect_rect(&txt, a1_style, si) {
                     Ok((idx, r1, c1, r2, c2)) => {
+                        if let Some(r) = reference { *r = ReturnedRef::Local((idx, r1, c1, r2, c2)); }
                         if let Some(dw) = self.deps_watch {
                             dw.record_dynamic_watch((self.cur_sheet, self.cur.0, self.cur.1), idx, r1, c1, r2, c2);
                         }
@@ -5154,6 +5278,7 @@ impl<'a> Calc<'a> {
                 if r1 < 0 || c1 < 0 || r2 > 1_048_575 || c2 > 16_383 {
                     return FValue::Error(ErrKind::Ref);
                 }
+                if let Some(r) = reference { *r = ReturnedRef::Local((idx, r1, c1, r2, c2)); }
                 if let Some(dw) = self.deps_watch {
                     dw.record_dynamic_watch((self.cur_sheet, self.cur.0, self.cur.1), idx, r1, c1, r2, c2);
                 }
@@ -5400,7 +5525,7 @@ impl<'a> Calc<'a> {
                         return FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, out)));
                     }
                     match cv.scalar().to_bool() {
-                        Ok(true) => return self.eval_node(&nodes[i + 1], si),
+                        Ok(true) => return self.eval_return_node(&nodes[i + 1], si, reference),
                         Ok(false) => i += 2,
                         Err(e) => return FValue::Error(e),
                     }
@@ -5432,7 +5557,7 @@ impl<'a> Calc<'a> {
                             break;
                         }
                         if let Ok(std::cmp::Ordering::Equal) = target.compare(&case_v.scalar()) {
-                            return self.eval_node(&nodes[i + 1], si);
+                            return self.eval_return_node(&nodes[i + 1], si, reference);
                         }
                         i += 2;
                     }
@@ -5509,7 +5634,7 @@ impl<'a> Calc<'a> {
                         return FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, out)));
                     }
                     return if has_default {
-                        self.eval_node(nodes.last().unwrap(), si)
+                        self.eval_return_node(nodes.last().unwrap(), si, reference)
                     } else {
                         FValue::Error(ErrKind::Na)
                     };
@@ -5645,7 +5770,7 @@ impl<'a> Calc<'a> {
                     Ok(k) => k,
                     Err(e) => return FValue::Error(e),
                 };
-                self.eval_node(&nodes[k], si)
+                self.eval_return_node(&nodes[k], si, reference)
             }
             // ============ INDEX O(1) / 单行单列 / 多区联合 area_num 快速路径
             FuncId::Index => {
@@ -5683,45 +5808,20 @@ impl<'a> Calc<'a> {
                 if is_3d_ref_node(chosen) {
                     return FValue::Error(ErrKind::Value);
                 }
-                if let Some(rr) = self.resolve_range_node(chosen, si) {
-                    return self.eval_index_fast(&rr, &nodes[..nodes.len().min(3)], si);
-                }
-                if let Ok((idx, r1, c1, r2, c2)) = self.resolve_node_rect(chosen, si) {
-                    if !matches!(chosen, Node::Ref(_) | Node::Range(..))
-                        && let Some(dw) = self.deps_watch
-                    {
-                        dw.record_dynamic_watch(
-                            (self.cur_sheet, self.cur.0, self.cur.1),
-                            idx,
-                            r1,
-                            c1,
-                            r2,
-                            c2,
-                        );
+                match self.lookup_input(chosen, si) {
+                    Err(e) => FValue::Error(e),
+                    Ok(LookupInput::Reference(rr)) => {
+                        self.eval_index_fast(&rr, &nodes[..nodes.len().min(3)], si, reference)
                     }
-                    let sh_name = self.wb.sheets.get(idx).map(|s| Cow::Owned(s.name.clone()));
-                    let rr = ResolvedRange {
-                        book: None,
-                        sheet: sh_name,
-                        sheet2: None,
-                        a_row: r1,
-                        a_col: c1,
-                        b_row: r2,
-                        b_col: c2,
-                        a_row_abs: true,
-                        a_col_abs: true,
-                        b_row_abs: true,
-                        b_col_abs: true,
-                    };
-                    return self.eval_index_fast(&rr, &nodes[..nodes.len().min(3)], si);
+                    Ok(LookupInput::Value(value)) => {
+                        let mut args = vec![value];
+                        args.extend(self.function_args(id, &nodes[1..nodes.len().min(3)], si));
+                        functions::call_id_in(self.ctx, id, name.as_str(), &args)
+                    }
                 }
-                let mut sub_nodes = Vec::with_capacity(nodes.len().min(3));
-                sub_nodes.push(chosen.clone());
-                sub_nodes.extend_from_slice(&nodes[1..nodes.len().min(3)]);
-                self.call_generic_id(id, name.as_str(), &sub_nodes, si)
             }
             // ============ XLOOKUP / XMATCH 统一引擎（支持标量/数组键、全序近似、整列空尾、惰性 if_not_found 与 O(1) 缓存）
-            FuncId::XLookup => self.eval_xlookup(nodes, si),
+            FuncId::XLookup => self.eval_xlookup(nodes, si, reference),
             FuncId::XMatch => self.eval_xmatch(nodes, si),
             // ============ 查找函数快速路径：零 `RefExpr`/`String` 克隆（支持数组提升与精确空白语义）
             FuncId::VLookup | FuncId::HLookup | FuncId::Match if nodes.len() >= 2 => {
@@ -5812,7 +5912,17 @@ impl<'a> Calc<'a> {
                             None => (fr, fc),
                         });
                     }
-                    let args = self.function_args(id, nodes, si);
+                    let args = if has_row_crop || has_col_crop {
+                        if let Some((args, _)) = self.compact_array_args(id, nodes, si) {
+                            args
+                        } else {
+                            // Element values or shape may depend on position: evaluate the actual extent.
+                            self.crop_floor = Some((1_048_575, 16_383));
+                            self.function_args(id, nodes, si)
+                        }
+                    } else {
+                        self.function_args(id, nodes, si)
+                    };
                     if self.requested.is_some() {
                         FValue::Error(ErrKind::Ref)
                     } else if let Some(err) = args.iter().find_map(|a| match a {
@@ -6168,6 +6278,7 @@ impl<'a> Calc<'a> {
         crit_val: &FValue,
     ) -> FValue {
         let range_tuple = (si2, rr.r1(), rr.c1(), rr.r2(), rr.c2());
+        if let Err(e) = functions::check_legacy_key(crit_val) { return FValue::Error(e); }
         let crit_key = if id == FuncId::CountBlank {
             "\x00T:".to_string()
         } else {
@@ -6485,7 +6596,7 @@ impl<'a> Calc<'a> {
         out
     }
 
-    fn eval_index_fast(&mut self, rr: &ResolvedRange<'_>, nodes: &[Node], si: usize) -> FValue {
+    fn eval_index_fast(&mut self, rr: &ResolvedRange<'_>, nodes: &[Node], si: usize, reference: Option<&mut ReturnedRef>) -> FValue {
         let r1 = rr.r1();
         let c1 = rr.c1();
         let r2 = rr.r2();
@@ -6671,61 +6782,40 @@ impl<'a> Calc<'a> {
             }
         };
 
-        // 1-row horizontal vector with 2 arguments: INDEX(A1:Z1, k) indexes column k-1
-        if !has_col && raw_rows == 1 && raw_cols > 1 {
-            if row == 0 {
-                return match self.range_values_resolved(rr, si) {
-                    Ok(Arg::Range { values, rows, cols }) => FValue::Array(std::sync::Arc::new(
-                        value::Array::from_shared(rows, cols, values),
-                    )),
-                    Ok(Arg::Val(v)) => v,
-                    Err(e) => FValue::Error(e),
-                };
+        let horizontal_vector = !has_col && raw_rows == 1 && raw_cols > 1;
+        let whole_vector = horizontal_vector && row == 0;
+        let (row, col) = if horizontal_vector {
+            (1, row)
+        } else {
+            (row, if has_col { col } else { 1 })
+        };
+        if row > raw_rows || col > raw_cols { return FValue::Error(ErrKind::Ref); }
+        let span = |first, last, index: usize| {
+            if index == 0 { (first, last) } else {
+                let at = first + (index - 1) as i64;
+                (at, at)
             }
-            if row > raw_cols {
-                return FValue::Error(ErrKind::Ref);
-            }
-            return read_single(self, r1, c1 + (row - 1) as i64);
+        };
+        let (sr1, sr2) = span(r1, r2, row);
+        let (sc1, sc2) = span(c1, c2, col);
+        if let Some(marker) = reference {
+            *marker = ReturnedRef::from_rect(if book.is_none() {
+                self.sheet_index(sheet, si).ok().map(|idx| (idx, sr1, sc1, sr2, sc2))
+            } else { None });
         }
-
-        // Entire column (row == 0) or entire area (row == 0 && col == 0)
-        if row == 0 {
-            if has_col && col == 0 {
-                return read_slice(self, r1, c1, r2, c2);
+        if sr1 == sr2 && sc1 == sc2 {
+            read_single(self, sr1, sc1)
+        } else if whole_vector {
+            match self.range_values_resolved(rr, si) {
+                Ok(Arg::Range { values, rows, cols }) => FValue::Array(std::sync::Arc::new(
+                    value::Array::from_shared(rows, cols, values),
+                )),
+                Ok(Arg::Val(v)) => v,
+                Err(e) => FValue::Error(e),
             }
-            let target_c = if has_col {
-                if col > raw_cols {
-                    return FValue::Error(ErrKind::Ref);
-                }
-                col - 1
-            } else {
-                0
-            };
-            if raw_rows == 1 {
-                return read_single(self, r1, c1 + target_c as i64);
-            }
-            let tc = c1 + target_c as i64;
-            return read_slice(self, r1, tc, r2, tc);
+        } else {
+            read_slice(self, sr1, sc1, sr2, sc2)
         }
-
-        // Entire row (has_col && col == 0)
-        if has_col && col == 0 {
-            if row > raw_rows {
-                return FValue::Error(ErrKind::Ref);
-            }
-            if raw_cols == 1 {
-                return read_single(self, r1 + (row - 1) as i64, c1);
-            }
-            let tr = r1 + (row - 1) as i64;
-            return read_slice(self, tr, c1, tr, c2);
-        }
-
-        // Standard O(1) single-cell INDEX(range, row, [col]) — zero range materialization!
-        let target_c = if has_col { col - 1 } else { 0 };
-        if row > raw_rows || target_c >= raw_cols {
-            return FValue::Error(ErrKind::Ref);
-        }
-        read_single(self, r1 + (row - 1) as i64, c1 + target_c as i64)
     }
 
     fn eval_lookup_fast(
@@ -6816,6 +6906,7 @@ impl<'a> Calc<'a> {
             let mut search_grid: Option<(usize, usize, std::sync::Arc<Vec<FValue>>)> = None;
 
             let mut run_one = |this: &mut Self, k: &FValue, ci_v: &FValue, ap_v: &FValue| -> FValue {
+                if let Err(e) = functions::check_legacy_key(k) { return FValue::Error(e); }
                 if let FValue::Error(e) = k {
                     return FValue::Error(*e);
                 }
@@ -7031,6 +7122,7 @@ impl<'a> Calc<'a> {
         let mut search_grid: Option<(usize, usize, std::sync::Arc<Vec<FValue>>)> = None;
 
         let mut run_match = |this: &mut Self, k: &FValue, mv: &FValue| -> FValue {
+            if let Err(e) = functions::check_legacy_key(k) { return FValue::Error(e); }
             if let FValue::Error(e) = k {
                 return FValue::Error(*e);
             }
@@ -7183,6 +7275,38 @@ impl<'a> Calc<'a> {
         Ok((match_mode, search_mode))
     }
 
+    /// Evaluate a lookup input exactly once. Resolving a computed expression
+    /// speculatively and then evaluating it as a value would reroll RAND in IF.
+    fn lookup_input<'n>(&mut self, node: &'n Node, si: usize) -> Result<LookupInput<'n>, ErrKind> {
+        if let Some(range) = self.resolve_range_node(node, si) {
+            return Ok(LookupInput::Reference(range));
+        }
+        let rect = match node {
+            Node::Spill(_) | Node::DynRange(..) | Node::Intersect(..) => self.resolve_node_rect(node, si)?,
+            Node::Func(f, _) if matches!(f.id(), FuncId::Offset | FuncId::Indirect)
+                && !self.env_stack.iter().any(|env| env.contains_key(f.as_str())) => {
+                self.resolve_node_rect(node, si)?
+            }
+            _ => {
+                let mut origin = ReturnedRef::Value;
+                let value = self.eval_return_node(node, si, Some(&mut origin));
+                let Some(rect) = origin.rect() else {
+                    return Ok(LookupInput::Value(Arg::Val(value)));
+                };
+                rect
+            }
+        };
+        let (idx, r1, c1, r2, c2) = rect;
+        if let Some(dw) = self.deps_watch {
+            dw.record_dynamic_watch((self.cur_sheet, self.cur.0, self.cur.1), idx, r1, c1, r2, c2);
+        }
+        Ok(LookupInput::Reference(ResolvedRange {
+            book: None, sheet: self.wb.sheets.get(idx).map(|s| Cow::Owned(s.name.clone())), sheet2: None,
+            a_row: r1, a_col: c1, b_row: r2, b_col: c2,
+            a_row_abs: true, a_col_abs: true, b_row_abs: true, b_col_abs: true,
+        }))
+    }
+
     fn prepare_xlookup_source<'n>(
         &mut self,
         node: &'n Node,
@@ -7194,29 +7318,8 @@ impl<'a> Calc<'a> {
         if is_3d_ref_node(node) {
             return Err(ErrKind::Value);
         }
-        let resolved_opt = self.resolve_range_node(node, si).or_else(|| {
-            let (idx, r1, c1, r2, c2) = self.resolve_node_rect(node, si).ok()?;
-            if !matches!(node, Node::Ref(_) | Node::Range(..))
-                && let Some(dw) = self.deps_watch
-            {
-                dw.record_dynamic_watch((self.cur_sheet, self.cur.0, self.cur.1), idx, r1, c1, r2, c2);
-            }
-            let sh = self.wb.sheets.get(idx).map(|s| Cow::Owned(s.name.clone()));
-            Some(ResolvedRange {
-                book: None,
-                sheet: sh,
-                sheet2: None,
-                a_row: r1,
-                a_col: c1,
-                b_row: r2,
-                b_col: c2,
-                a_row_abs: true,
-                a_col_abs: true,
-                b_row_abs: true,
-                b_col_abs: true,
-            })
-        });
-        if let Some(lr) = resolved_opt {
+        let input = self.lookup_input(node, si)?;
+        if let LookupInput::Reference(lr) = input {
             let is_ext = lr.is_ext();
             let ext_target = if is_ext {
                 let book = lr.book.as_deref().unwrap_or("");
@@ -7313,7 +7416,7 @@ impl<'a> Calc<'a> {
             }));
         }
 
-        let blk = self.operand_block(node, si);
+        let LookupInput::Value(blk) = input else { unreachable!() };
         if let Arg::Val(FValue::Error(e)) = blk {
             return Err(e);
         }
@@ -7670,7 +7773,7 @@ impl<'a> Calc<'a> {
         }
     }
 
-    fn eval_xlookup(&mut self, nodes: &[Node], si: usize) -> FValue {
+    fn eval_xlookup(&mut self, nodes: &[Node], si: usize, reference: Option<&mut ReturnedRef>) -> FValue {
         if !(3..=6).contains(&nodes.len()) {
             return FValue::Error(ErrKind::Value);
         }
@@ -7733,29 +7836,11 @@ impl<'a> Calc<'a> {
             })
         };
 
-        let ret_resolved = self.resolve_range_node(&nodes[2], si).or_else(|| {
-            let (idx, r1, c1, r2, c2) = self.resolve_node_rect(&nodes[2], si).ok()?;
-            if !matches!(&nodes[2], Node::Ref(_) | Node::Range(..))
-                && let Some(dw) = self.deps_watch
-            {
-                dw.record_dynamic_watch((self.cur_sheet, self.cur.0, self.cur.1), idx, r1, c1, r2, c2);
-            }
-            let sh = self.wb.sheets.get(idx).map(|s| Cow::Owned(s.name.clone()));
-            Some(ResolvedRange {
-                book: None,
-                sheet: sh,
-                sheet2: None,
-                a_row: r1,
-                a_col: c1,
-                b_row: r2,
-                b_col: c2,
-                a_row_abs: true,
-                a_col_abs: true,
-                b_row_abs: true,
-                b_col_abs: true,
-            })
-        });
-        let mut ret_dyn: Option<Arg> = None;
+        let (ret_resolved, ret_dyn) = match self.lookup_input(&nodes[2], si) {
+            Ok(LookupInput::Reference(rr)) => (Some(rr), None),
+            Ok(LookupInput::Value(arg)) => (None, Some(arg)),
+            Err(e) => return FValue::Error(e),
+        };
         let mut ret_dyn_full_axis = false;
         let vertical_ret = if let Some(ref ret_r) = ret_resolved {
             let (rr1, rc1, rr2, rc2) = (ret_r.r1(), ret_r.c1(), ret_r.r2(), ret_r.c2());
@@ -7775,11 +7860,11 @@ impl<'a> Calc<'a> {
                 }
             }
         } else {
-            let blk = self.operand_block(&nodes[2], si);
+            let blk = ret_dyn.as_ref().unwrap();
             if let Arg::Val(FValue::Error(e)) = blk {
-                return FValue::Error(e);
+                return FValue::Error(*e);
             }
-            let (ret_rows, ret_cols) = functions::range_dims(&blk);
+            let (ret_rows, ret_cols) = functions::range_dims(blk);
             let v = if lookup_full_col && self.node_has_full_axis(&nodes[2], true) {
                 ret_dyn_full_axis = true;
                 true
@@ -7792,7 +7877,6 @@ impl<'a> Calc<'a> {
                     Err(e) => return FValue::Error(e),
                 }
             };
-            ret_dyn = Some(blk);
             v
         };
 
@@ -7886,7 +7970,7 @@ impl<'a> Calc<'a> {
         };
         let Some(i) = hit else {
             return match nodes.get(3) {
-                Some(n) if !matches!(n, Node::Empty) => self.eval_node(n, si),
+                Some(n) if !matches!(n, Node::Empty) => self.eval_return_node(n, si, reference),
                 _ => FValue::Error(ErrKind::Na),
             };
         };
@@ -7894,6 +7978,14 @@ impl<'a> Calc<'a> {
         if let Some(ret_r) = ret_resolved {
             let (rr1, rc1, rr2, rc2) = (ret_r.r1(), ret_r.c1(), ret_r.r2(), ret_r.c2());
             let ret_ext = ret_r.is_ext();
+            if let Some(marker) = reference {
+                *marker = ReturnedRef::from_rect(if ret_ext { None } else {
+                    self.sheet_index(ret_r.sheet.as_deref(), si).ok().map(|idx| {
+                        if vertical_ret { (idx, rr1 + i as i64, rc1, rr1 + i as i64, rc2) }
+                        else { (idx, rr1, rc1 + i as i64, rr2, rc1 + i as i64) }
+                    })
+                });
+            }
             if vertical_ret {
                 let tr = rr1 + i as i64;
                 if tr > rr2 {
@@ -8126,7 +8218,7 @@ impl<'a> Calc<'a> {
         c1: u32,
         r2: u32,
         c2: u32,
-        sum: &mut f64,
+        sum: &mut ExcelSum,
         num_count: &mut usize,
         non_empty: &mut usize,
         min_v: &mut f64,
@@ -8138,6 +8230,29 @@ impl<'a> Calc<'a> {
             return false;
         };
         let ignore_err = matches!(id, FuncId::Count | FuncId::CountA);
+        // Excel sums a rectangle in row order. Column batching can change both
+        // the running total and which number gets the final cancellation rule.
+        if c1 != c2 && matches!(id, FuncId::Sum | FuncId::Average) {
+            for (i, (pos, view)) in sheet.iter_rect_views((r1, c1, r2, c2)).enumerate() {
+                if i % 8192 == 8191 && self.check_abort() {
+                    return false;
+                }
+                let value = match view {
+                    crate::store::CellView::Number(n) => FValue::Number(n),
+                    crate::store::CellView::Value(v) => to_fvalue(v),
+                    crate::store::CellView::Cell(cell) if cell.formula.is_none() => to_fvalue(&cell.value),
+                    _ => self.cell_value(si, pos.row, pos.col).scalar(),
+                };
+                if self.requested.is_some() { return false; }
+                match value {
+                    FValue::Number(n) => { sum.push(n); *num_count += 1; }
+                    FValue::Error(e) => { *earliest_err = Some(((pos.row, pos.col), e)); break; }
+                    _ => {}
+                }
+            }
+            *reads += ((r2 - r1 + 1) as usize) * ((c2 - c1 + 1) as usize);
+            return true;
+        }
         let rows_per_col = (r2 - r1 + 1) as usize;
         for col in c1..=c2 {
             let pages = sheet.cf_pages((r1, col, r2, col));
@@ -8185,7 +8300,7 @@ impl<'a> Calc<'a> {
                             let slice = &ns.values[p.start..p.end];
                             match id {
                                 FuncId::Sum | FuncId::Average => {
-                                    *sum += sum_f64_8way(slice);
+                                    sum.extend(slice);
                                 }
                                 FuncId::Max => {
                                     *max_v = (*max_v).max(max_f64_4way(slice));
@@ -8200,7 +8315,7 @@ impl<'a> Calc<'a> {
                                     let n = ns.values[ro];
                                     *non_empty += 1;
                                     *num_count += 1;
-                                    *sum += n;
+                                    sum.push(n);
                                     *min_v = (*min_v).min(n);
                                     *max_v = (*max_v).max(n);
                                 }
@@ -8214,7 +8329,7 @@ impl<'a> Calc<'a> {
                                 crate::Value::Number(n) => {
                                     *non_empty += 1;
                                     *num_count += 1;
-                                    *sum += *n;
+                                    sum.push(*n);
                                     *min_v = (*min_v).min(*n);
                                     *max_v = (*max_v).max(*n);
                                 }
@@ -8247,7 +8362,7 @@ impl<'a> Calc<'a> {
                                     crate::Value::Number(n) => {
                                         *non_empty += 1;
                                         *num_count += 1;
-                                        *sum += *n;
+                                        sum.push(*n);
                                         *min_v = (*min_v).min(*n);
                                         *max_v = (*max_v).max(*n);
                                     }
@@ -8281,7 +8396,7 @@ impl<'a> Calc<'a> {
                                     FValue::Number(n) => {
                                         *non_empty += 1;
                                         *num_count += 1;
-                                        *sum += n;
+                                        sum.push(n);
                                         *min_v = (*min_v).min(n);
                                         *max_v = (*max_v).max(n);
                                     }
@@ -8311,7 +8426,7 @@ impl<'a> Calc<'a> {
 
     fn finish_streamed_agg(
         id: FuncId,
-        sum: f64,
+        sum: ExcelSum,
         num_count: usize,
         non_empty: usize,
         min_v: f64,
@@ -8322,14 +8437,14 @@ impl<'a> Calc<'a> {
             return FValue::Error(e);
         }
         match id {
-            FuncId::Sum => FValue::number(sum),
+            FuncId::Sum => FValue::number(sum.finish()),
             FuncId::Count => FValue::number(num_count as f64),
             FuncId::CountA => FValue::number(non_empty as f64),
             FuncId::Average => {
                 if num_count == 0 {
                     FValue::Error(ErrKind::Div0)
                 } else {
-                    FValue::number(sum / num_count as f64)
+                    FValue::number(sum.finish() / num_count as f64)
                 }
             }
             FuncId::Max => FValue::number(if num_count > 0 { max_v } else { 0.0 }),
@@ -8364,7 +8479,7 @@ impl<'a> Calc<'a> {
         {
             return None;
         }
-        let mut sum = 0.0f64;
+        let mut sum = ExcelSum::default();
         let mut num_count = 0usize;
         let mut non_empty = 0usize;
         let mut min_v = f64::INFINITY;
@@ -8406,10 +8521,15 @@ impl<'a> Calc<'a> {
         nodes: &[Node],
         si: usize,
     ) -> Option<FValue> {
-        if self.requested.is_some() {
+        // Evaluating arbitrary expressions speculatively would lose reference
+        // identity and might execute a volatile branch twice on fallback.
+        if self.requested.is_some() || nodes.iter().any(|n| !matches!(n,
+            Node::Range(..) | Node::Ref(_) | Node::Number(_) | Node::Text(_) |
+            Node::Bool(_) | Node::Err(_) | Node::Empty
+        )) {
             return None;
         }
-        let mut sum = 0.0f64;
+        let mut sum = ExcelSum::default();
         let mut num_count = 0usize;
         let mut non_empty = 0usize;
         let mut min_v = f64::INFINITY;
@@ -8459,6 +8579,10 @@ impl<'a> Calc<'a> {
                 // Only accept scalar literal/expression arguments when at least one range arg exists;
                 // bail to generic on arrays/lambdas so semantics stay 100% identical.
                 if matches!(node, Node::Empty) {
+                    if matches!(id, FuncId::Sum | FuncId::Average) {
+                        sum.push(0.0);
+                        num_count += 1;
+                    }
                     if id == FuncId::CountA {
                         non_empty += 1;
                     }
@@ -8480,7 +8604,7 @@ impl<'a> Calc<'a> {
                     FValue::Number(n) => {
                         non_empty += 1;
                         num_count += 1;
-                        sum += n;
+                        sum.push(n);
                         min_v = min_v.min(n);
                         max_v = max_v.max(n);
                     }
@@ -8494,7 +8618,7 @@ impl<'a> Calc<'a> {
                         ) {
                             let n = if b { 1.0 } else { 0.0 };
                             num_count += 1;
-                            sum += n;
+                            sum.push(n);
                             min_v = min_v.min(n);
                             max_v = max_v.max(n);
                         }
@@ -8512,7 +8636,7 @@ impl<'a> Calc<'a> {
                             match v.to_number() {
                                 Ok(n) => {
                                     num_count += 1;
-                                    sum += n;
+                                    sum.push(n);
                                     min_v = min_v.min(n);
                                     max_v = max_v.max(n);
                                 }
@@ -8833,7 +8957,7 @@ impl<'a> Calc<'a> {
             }
         }
 
-        // 2. Exact numeric equality via O(log N + K) sorted_nums (exact IEEE-754 equality, `CA-10`)
+        // 2. Exact numeric equality via O(log N + K) sorted_nums (15 significant decimal digits)
         // Cross-bucket #99 (`P0-2`): bail to CountIndex when non-numeric text cells exist so formatted
         // numeric/date text (`"1,000"`, `"12.5%"`, `"2024-01-15"`) still matches numeric `=` criteria.
         if let conditional_index::CondCritKind::Number { op: "=", val: target } = crit.kind
@@ -8881,7 +9005,11 @@ impl<'a> Calc<'a> {
                 return Some(FValue::number(0.0));
             }
             if let Some(dict) = cond_sc.typed_dict() {
-                let Some(rows) = dict.get(&ck) else {
+                let rows = match &ck {
+                    lookup_cache::CondKey::Text(text) => cond_sc.collated_text_rows()?.get(text),
+                    _ => dict.get(&ck).map(std::sync::Arc::as_ref),
+                };
+                let Some(rows) = rows else {
                     return Some(FValue::number(0.0));
                 };
                 let mut sum = 0.0f64;
@@ -9638,6 +9766,9 @@ impl<'a> Calc<'a> {
         }
 
         let scalar_criteria: Vec<FValue> = raw_criteria.into_iter().map(|v| v.scalar()).collect();
+        if scalar_criteria.iter().any(|v| functions::check_legacy_key(v).is_err()) {
+            return Some(FValue::Error(ErrKind::Value));
+        }
         let crits: Vec<conditional_index::CondCrit> = scalar_criteria
             .iter()
             .map(conditional_index::CondCrit::from_fvalue)
@@ -10121,7 +10252,7 @@ impl<'a> Calc<'a> {
         let length = (end - start + 1) as usize;
         let mut prefix = self.sum_prefixes.remove(&key).unwrap_or_default();
         self.prefix_values -= prefix.len();
-        let mut sum = prefix.last().copied().unwrap_or(Ok(0.0));
+        let mut sum = prefix.last().copied().unwrap_or(Ok(ExcelSum::default()));
         let mut cells = RangeRemainder { range, offsets: prefix.len()..length };
         while let Some((si,r,c)) = cells.next() {
             self.range_reads += 1;
@@ -10130,10 +10261,12 @@ impl<'a> Calc<'a> {
                 self.range_remainder = Some(cells);
                 return FValue::Error(ErrKind::Ref);
             }
-            if let Ok(n) = sum {
-                sum = match value {
-                    FValue::Number(v) => Ok(n + v), FValue::Error(e) => Err(e), _ => Ok(n),
-                };
+            if let Ok(ref mut total) = sum {
+                match value {
+                    FValue::Number(v) => total.push(v),
+                    FValue::Error(e) => sum = Err(e),
+                    _ => {}
+                }
             }
             prefix.push(sum);
         }
@@ -10146,7 +10279,7 @@ impl<'a> Calc<'a> {
             self.prefix_values -= nested.len();
         }
         self.prefix_values += self.sum_prefixes[&key].len();
-        result.map(FValue::number).unwrap_or_else(FValue::Error)
+        result.map(|s| FValue::number(s.finish())).unwrap_or_else(FValue::Error)
     }
 
     /// 表的实际使用范围（通过 Store 页索引 O(pages) 获取，避免全表逐格遍历或 A:A 展开 104 万格）
@@ -10592,25 +10725,10 @@ impl<'a> Calc<'a> {
                 continue;
             }
             if id == FuncId::Aggregate && i == 3 && matches!(n, Node::Ref(_) | Node::Range(_, _)) {
-                let k = self.implicit_value(n, si);
+                let k = self.implicit_value(n, si, None);
                 args.push(Arg::Val(if k.is_error() { FValue::Error(ErrKind::Value) } else { k }));
                 continue;
             }
-            let preserve_cell_ref = matches!(
-                id,
-                FuncId::Sum
-                    | FuncId::Average
-                    | FuncId::AverageA
-                    | FuncId::Max
-                    | FuncId::MaxA
-                    | FuncId::Min
-                    | FuncId::MinA
-                    | FuncId::Count
-                    | FuncId::CountA
-                    | FuncId::And
-                    | FuncId::Or
-                    | FuncId::Xor
-            );
             if matches!(n, Node::Union(_))
                 && id != FuncId::Areas
                 && id != FuncId::Index
@@ -10653,20 +10771,13 @@ impl<'a> Calc<'a> {
             }
             if let Node::Range(a, b) = n && a.sheet2.is_none() && b.sheet2.is_none() {
                 args.push(self.range_values(a, b, si).unwrap_or_else(|e| Arg::Val(FValue::Error(e))));
-            } else if preserve_cell_ref
-                && (matches!(n, Node::Ref(_) | Node::Spill(_))
-                    || (matches!(n, Node::Name(_) | Node::ScopedName { .. })
-                        && self.resolve_range_node(n, si).is_some()))
-            {
-                let v = self.eval_node(n, si);
-                if matches!(v, FValue::Array(_)) {
-                    args.push(Arg::Val(v));
+            } else if id.preserves_scalar_reference() {
+                let mut reference = ReturnedRef::Value;
+                let value = self.eval_return_node(n, si, Some(&mut reference));
+                if reference != ReturnedRef::Value && !matches!(value, FValue::Array(_)) {
+                    args.push(Arg::Range { values: vec![value].into(), rows: 1, cols: 1 });
                 } else {
-                    args.push(Arg::Range {
-                        values: std::sync::Arc::new(vec![v]),
-                        rows: 1,
-                        cols: 1,
-                    });
+                    args.push(Arg::Val(value));
                 }
             } else {
                 args.push(Arg::Val(self.eval_node(n, si)));
@@ -10764,7 +10875,7 @@ impl<'a> Calc<'a> {
         lam: &crate::formula::value::LambdaVal,
         vals: Vec<FValue>,
         omitted_flags: &[bool],
-        ref_rects: &[Option<(usize, i64, i64, i64, i64)>],
+        arg_refs: &[ReturnedRef],
         si: usize,
     ) -> FValue {
         if vals.len() > lam.params.len() {
@@ -10784,8 +10895,8 @@ impl<'a> Calc<'a> {
             frame.insert_arc(p.clone(), v);
             if is_omitted {
                 extra.omitted.push(p.to_ascii_uppercase());
-            } else if let Some(Some(rect)) = ref_rects.get(i) {
-                extra.set_ref(p, Some(*rect));
+            } else if let Some(reference) = arg_refs.get(i) {
+                extra.set_ref(p, *reference);
             }
         }
         let mut next_env = Vec::with_capacity(lam.env.len() + 1);
@@ -11530,20 +11641,7 @@ impl<'a> Calc<'a> {
                     let mut ok = true;
                     while i + 2 < fargs.len() {
                         if let Node::Name(nm) = &fargs[i] {
-                            let rect = self.resolve_node_rect(&fargs[i + 1], si).ok();
-                            let v = match &fargs[i + 1] {
-                                Node::Range(a, b) => match self.range_values(a, b, si) {
-                                    Ok(Arg::Range { values, rows, cols }) => FValue::Array(
-                                        std::sync::Arc::new(value::Array::from_shared(rows, cols, values)),
-                                    ),
-                                    Ok(Arg::Val(v)) => v,
-                                    Err(e) => FValue::Error(e),
-                                },
-                                other => self.eval_node(other, si),
-                            };
-                            std::sync::Arc::make_mut(self.env_stack.last_mut().unwrap())
-                                .insert(nm.as_str(), v);
-                            self.env_extra.last_mut().unwrap().set_ref(nm.as_str(), rect);
+                            self.bind_let_value(nm.as_str(), &fargs[i + 1], si);
                         } else {
                             ok = false;
                             break;
@@ -12465,34 +12563,10 @@ fn bin_scalar(op: BinOp, lv: &FValue, rv: &FValue) -> FValue {
                 Err(e) => return FValue::Error(e),
             };
             match op {
-                BinOp::Add => {
-                    let s = a + b;
-                    let scale = a.abs().max(b.abs());
-                    let both_exact_int = a.fract() == 0.0 && b.fract() == 0.0;
-                    if s == 0.0
-                        || (!both_exact_int
-                            && scale > 0.0
-                            && s.abs() <= scale * (2.0 * f64::EPSILON))
-                    {
-                        FValue::number(0.0)
-                    } else {
-                        FValue::number(s)
-                    }
-                }
-                BinOp::Sub => {
-                    let s = a - b;
-                    let scale = a.abs().max(b.abs());
-                    let both_exact_int = a.fract() == 0.0 && b.fract() == 0.0;
-                    if s == 0.0
-                        || (!both_exact_int
-                            && scale > 0.0
-                            && s.abs() <= scale * (2.0 * f64::EPSILON))
-                    {
-                        FValue::number(0.0)
-                    } else {
-                        FValue::number(s)
-                    }
-                }
+                BinOp::Add => FValue::number(a + b),
+                BinOp::Sub => FValue::number(a - b),
+                BinOp::FinalAdd => FValue::number(final_add(a, b)),
+                BinOp::FinalSub => FValue::number(final_add(a, -b)),
                 BinOp::Mul => FValue::number(a * b),
                 BinOp::Div => {
                     if b == 0.0 {

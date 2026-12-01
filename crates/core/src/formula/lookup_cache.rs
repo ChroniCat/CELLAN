@@ -154,21 +154,45 @@ impl Positions {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct LookupMap(FxHashMap<LookupKey, Positions>);
+pub(crate) struct LookupMap {
+    positions: FxHashMap<LookupKey, Positions>,
+    has_non_ascii: bool,
+    // Built only for modern lookups that need linguistic equivalence. Retaining both
+    // ends preserves first/last-match order across differently spelled source keys.
+    modern_text: OnceLock<Arc<FxHashMap<Vec<u8>, (usize, usize)>>>,
+}
 
 impl LookupMap {
     pub(crate) fn with_capacity(cap: usize) -> Self {
-        Self(FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher))
+        Self { positions: FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher), ..Self::default() }
+    }
+
+    fn modern_text_positions(&self, key: &LookupKey) -> Option<(usize, usize)> {
+        let LookupKey::Text(text) = key else { return None; };
+        if !self.has_non_ascii && text.is_ascii() { return None; }
+        let normalized = self.modern_text.get_or_init(|| {
+            let mut map = FxHashMap::default();
+            for (key, rows) in &self.positions {
+                if let LookupKey::Text(value) = key {
+                    let bounds = map.entry(crate::collate::formula_text_key(value, true))
+                        .or_insert((rows.first(), rows.last()));
+                    bounds.0 = bounds.0.min(rows.first());
+                    bounds.1 = bounds.1.max(rows.last());
+                }
+            }
+            Arc::new(map)
+        });
+        normalized.get(&crate::collate::formula_text_key(text, true)).copied()
     }
 
     #[inline]
     pub(crate) fn get_first(&self, key: &LookupKey) -> Option<usize> {
-        self.0.get(key).map(Positions::first)
+        self.modern_text_positions(key).map(|p| p.0).or_else(|| self.positions.get(key).map(Positions::first))
     }
 
     #[inline]
     pub(crate) fn get_last(&self, key: &LookupKey) -> Option<usize> {
-        self.0.get(key).map(Positions::last)
+        self.modern_text_positions(key).map(|p| p.1).or_else(|| self.positions.get(key).map(Positions::last))
     }
 
     /// Legacy exact lookup (`VLOOKUP` / `HLOOKUP` / `MATCH`): coerces `FValue::Empty` key to `0.0`
@@ -177,7 +201,7 @@ impl LookupMap {
     pub(crate) fn get_first_legacy(&self, v: &FValue) -> Option<usize> {
         let key = LookupKey::from_fvalue_legacy(v);
         debug_assert!(!matches!(key, LookupKey::Empty));
-        self.0.get(&key).map(Positions::first)
+        self.positions.get(&key).map(Positions::first)
     }
 
     /// Legacy reverse exact lookup (`VLOOKUP` / `HLOOKUP` / `MATCH`): coerces `FValue::Empty` key
@@ -186,33 +210,42 @@ impl LookupMap {
     pub(crate) fn get_last_legacy(&self, v: &FValue) -> Option<usize> {
         let key = LookupKey::from_fvalue_legacy(v);
         debug_assert!(!matches!(key, LookupKey::Empty));
-        self.0.get(&key).map(Positions::last)
+        self.positions.get(&key).map(Positions::last)
     }
 
     #[inline]
     pub(crate) fn insert_next(&mut self, key: LookupKey, pos: u32) {
-        match self.0.get_mut(&key) {
+        if let LookupKey::Text(text) = &key {
+            self.has_non_ascii |= !text.is_ascii();
+            self.modern_text.take();
+        }
+        match self.positions.get_mut(&key) {
             Some(existing) => existing.push_sorted(pos),
             None => {
-                self.0.insert(key, Positions::One(pos));
+                self.positions.insert(key, Positions::One(pos));
             }
         }
     }
 
     fn remove_pos(&mut self, key: &LookupKey, pos: u32) {
-        let empty = match self.0.get_mut(key) {
+        if matches!(key, LookupKey::Text(_)) { self.modern_text.take(); }
+        let empty = match self.positions.get_mut(key) {
             Some(existing) => existing.remove_pos(pos),
             None => false,
         };
         if empty {
-            self.0.remove(key);
+            self.positions.remove(key);
         }
     }
 
     fn heap_bytes(&self) -> usize {
-        self.0.capacity() * (std::mem::size_of::<(LookupKey, Positions)>() + 2)
+        let modern_bytes = self.modern_text.get().map_or(0, |m| {
+            m.capacity() * (std::mem::size_of::<(Vec<u8>, (usize, usize))>() + 2)
+                + m.keys().map(Vec::capacity).sum::<usize>()
+        });
+        modern_bytes + self.positions.capacity() * (std::mem::size_of::<(LookupKey, Positions)>() + 2)
             + self
-                .0
+                .positions
                 .iter()
                 .map(|(k, v)| {
                     let kb = match k {
@@ -222,6 +255,33 @@ impl LookupMap {
                     kb + v.extra_heap_bytes()
                 })
                 .sum::<usize>()
+    }
+}
+
+/// Group lowercased spellings by the same collation used by streamed comparisons.
+/// Most lists can be shared with the source dictionary; only equivalent spellings merge.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CollatedRows<R>(FxHashMap<Vec<u8>, Arc<Vec<R>>>);
+
+impl<R: Copy + Ord> CollatedRows<R> {
+    pub(crate) fn new<S: AsRef<str>>(entries: impl IntoIterator<Item = (S, Arc<Vec<R>>)>) -> Self {
+        use std::collections::hash_map::Entry;
+        let mut map = FxHashMap::default();
+        for (text, rows) in entries {
+            match map.entry(crate::collate::formula_text_key(text.as_ref(), false)) {
+                Entry::Vacant(v) => { v.insert(rows); }
+                Entry::Occupied(mut o) => {
+                    let list = Arc::make_mut(o.get_mut());
+                    list.extend_from_slice(&rows);
+                    list.sort_unstable();
+                }
+            }
+        }
+        Self(map)
+    }
+
+    pub(crate) fn get(&self, s: &str) -> Option<&Vec<R>> {
+        self.0.get(&crate::collate::formula_text_key(s, false)).map(Arc::as_ref)
     }
 }
 
@@ -1031,7 +1091,7 @@ fn build_cond_page(
                         num_count += 1;
                         min_num = min_num.min(n);
                         max_num = max_num.max(n);
-                        sorted_nums.push((n, idx as u16));
+                        sorted_nums.push((super::functions::criteria_number(n), idx as u16));
                         if all_exact_int {
                             if n.fract() != 0.0 || n.abs() > EXACT as f64 {
                                 all_exact_int = false;
@@ -1062,7 +1122,7 @@ fn build_cond_page(
                             num_count += 1;
                             min_num = min_num.min(n);
                             max_num = max_num.max(n);
-                            sorted_nums.push((n, idx as u16));
+                            sorted_nums.push((super::functions::criteria_number(n), idx as u16));
                             if all_exact_int {
                                 if n.fract() != 0.0 || n.abs() > EXACT as f64 {
                                     all_exact_int = false;
@@ -1116,7 +1176,7 @@ fn build_cond_page(
                                 coerced_nums[idx] = n;
                                 coerced_ok[word] |= bit;
                                 if n.is_finite() {
-                                    sorted_nums.push((n, idx as u16));
+                                    sorted_nums.push((super::functions::criteria_number(n), idx as u16));
                                     if is_strict {
                                         num_count += 1;
                                         min_num = min_num.min(n);
@@ -1189,7 +1249,7 @@ fn build_cond_page(
                                 coerced_nums[idx] = n;
                                 coerced_ok[word] |= bit;
                                 if n.is_finite() {
-                                    sorted_nums.push((n, idx as u16));
+                                    sorted_nums.push((super::functions::criteria_number(n), idx as u16));
                                     if is_strict {
                                         num_count += 1;
                                         min_num = min_num.min(n);
@@ -1355,7 +1415,7 @@ fn build_cond_page_overlay(
                     coerced_nums[idx] = n;
                     coerced_ok[word] |= bit;
                     if n.is_finite() {
-                        sorted_nums.push((n, idx as u16));
+                        sorted_nums.push((super::functions::criteria_number(n), idx as u16));
                         if is_strict {
                             num_count += 1;
                             min_num = min_num.min(n);
@@ -1444,6 +1504,7 @@ pub(crate) struct SharedCondColumn {
     text_dict: OnceLock<Option<Arc<TextDict>>>,
     /// Lazily materialized or incrementally patched typed non-numeric dictionary (`Empty`/`Text`/`Bool`/`Error`)
     typed_dict: OnceLock<Option<Arc<TypedTextDict>>>,
+    collated_text: OnceLock<Option<Arc<CollatedRows<u32>>>>,
 }
 
 impl SharedCondColumn {
@@ -1845,6 +1906,16 @@ impl SharedCondColumn {
         self.typed_dict
             .get_or_init(|| Self::build_typed_dict_full(&self.pages, &self.page_offsets))
             .clone()
+    }
+
+    pub(crate) fn collated_text_rows(&self) -> Option<&CollatedRows<u32>> {
+        self.collated_text.get_or_init(|| {
+            let raw = self.typed_dict()?;
+            Some(Arc::new(CollatedRows::new(raw.iter().filter_map(|(k, rows)| match k {
+                CondKey::Text(s) => Some((s, rows.clone())),
+                _ => None,
+            }))))
+        }).as_deref()
     }
 
     #[inline]
@@ -2448,7 +2519,7 @@ impl SharedLookup {
                     let has_formula = new_pages.iter().any(|p| p.has_formula);
                     if !has_formula || is_scoped {
                         let empty_pos = first_blank_offset(&new_pages, r2 - r1 + 1);
-                        patched_map.0.remove(&LookupKey::Empty);
+                        patched_map.positions.remove(&LookupKey::Empty);
                         if let Some((first_b, last_b)) = empty_pos {
                             patched_map.insert_next(LookupKey::Empty, first_b);
                             if last_b != first_b {
@@ -2805,6 +2876,7 @@ impl SharedLookup {
             sorted_nums: sorted_nums_cell,
             text_dict: text_dict_cell,
             typed_dict: typed_dict_cell,
+            collated_text: OnceLock::new(),
         });
         if !has_dirty_in_range {
             let bytes = built.approx_bytes();

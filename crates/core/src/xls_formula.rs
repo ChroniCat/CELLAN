@@ -419,15 +419,20 @@ enum TokenClass {
 
 impl Compiler<'_> {
     pub fn compile(&mut self, node: &Node) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        self.emit_ctx(node, TokenClass::Value, &mut out)?;
-        Ok(out)
+        self.compile_root(node, TokenClass::Value)
     }
 
-    /// 编译定义名称公式（顶层区域/单元格采用 Reference 类记号 `0x24`/`0x25`）。
+    /// 编译定义名称公式（顶层区域/单元格采用 Reference 类记号 0x24/0x25）。
     pub fn compile_name(&mut self, node: &Node) -> Result<Vec<u8>> {
+        self.compile_root(node, TokenClass::Ref)
+    }
+
+    fn compile_root(&mut self, node: &Node, ctx: TokenClass) -> Result<Vec<u8>> {
         let mut out = Vec::new();
-        self.emit_ctx(node, TokenClass::Ref, &mut out)?;
+        self.emit_ctx(node, ctx, &mut out)?;
+        if matches!(node, Node::Binary(BinOp::Add | BinOp::Sub, ..)) {
+            out.push(0x15); // A parenthesized root keeps the intermediate IEEE result.
+        }
         Ok(out)
     }
 
@@ -1025,7 +1030,7 @@ fn binop_prec(op: BinOp) -> u8 {
     match op {
         BinOp::Lt | BinOp::Le | BinOp::Eq | BinOp::Ge | BinOp::Gt | BinOp::Ne => 1,
         BinOp::Concat => 2,
-        BinOp::Add | BinOp::Sub => 3,
+        BinOp::Add | BinOp::FinalAdd | BinOp::Sub | BinOp::FinalSub => 3,
         BinOp::Mul | BinOp::Div => 4,
         BinOp::Pow => 5,
     }
@@ -1047,7 +1052,7 @@ fn rhs_needs_paren(parent: BinOp, rhs: &Node) -> bool {
     rp == pp
         && matches!(
             parent,
-            BinOp::Sub
+            BinOp::Sub | BinOp::FinalSub
                 | BinOp::Div
                 | BinOp::Pow
                 | BinOp::Lt
@@ -1061,8 +1066,8 @@ fn rhs_needs_paren(parent: BinOp, rhs: &Node) -> bool {
 
 fn binop_code(op: BinOp) -> u8 {
     match op {
-        BinOp::Add => 0x03,
-        BinOp::Sub => 0x04,
+        BinOp::Add | BinOp::FinalAdd => 0x03,
+        BinOp::Sub | BinOp::FinalSub => 0x04,
         BinOp::Mul => 0x05,
         BinOp::Div => 0x06,
         BinOp::Pow => 0x07,

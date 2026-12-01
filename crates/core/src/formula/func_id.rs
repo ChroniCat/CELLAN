@@ -152,6 +152,15 @@ define_func_ids! {
     SumProduct => "SUMPRODUCT",
 
     // Statistics
+    Skew => "SKEW",
+    SkewP => "SKEW.P",
+    Kurt => "KURT",
+    ModeSngl => "MODE.SNGL",
+    ModeMult => "MODE.MULT",
+    StdevA => "STDEVA",
+    StdevPA => "STDEVPA",
+    VarA => "VARA",
+    VarPA => "VARPA",
     Median => "MEDIAN",
     Mode => "MODE",
     Large => "LARGE",
@@ -259,6 +268,33 @@ define_func_ids! {
 }
 
 impl FuncId {
+    /// A referenced cell and the same literal can have different coercion rules.
+    pub(super) fn preserves_scalar_reference(self) -> bool {
+        matches!(
+            self,
+            Self::Product | Self::SumSq | Self::Median | Self::Mode
+                | Self::ModeSngl | Self::ModeMult
+                | Self::Stdev | Self::StdevS | Self::StdevP | Self::StdevDotP
+                | Self::StdevA | Self::StdevPA
+                | Self::Var | Self::VarS | Self::VarP | Self::VarDotP
+                | Self::VarA | Self::VarPA
+                | Self::AveDev | Self::DevSq | Self::GeoMean | Self::HarMean
+                | Self::Skew | Self::SkewP | Self::Kurt
+                | Self::Sum
+                | Self::Average
+                | Self::AverageA
+                | Self::Max
+                | Self::MaxA
+                | Self::Min
+                | Self::MinA
+                | Self::Count
+                | Self::CountA
+                | Self::And
+                | Self::Or
+                | Self::Xor
+        )
+    }
+
     #[inline]
     pub(crate) fn is_volatile(self) -> bool {
         matches!(

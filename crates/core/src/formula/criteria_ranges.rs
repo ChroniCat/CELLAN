@@ -195,6 +195,7 @@ impl Calc<'_> {
                 arr.rows, arr.cols, results,
             ))));
         }
+        if let Err(e) = super::functions::check_legacy_key(&cv) { return Some(FValue::Error(e)); }
         let crit = CondCrit::from_fvalue(&cv);
         self.scan_single_if_typed(id, condition, amounts, &crit)
     }
@@ -388,6 +389,7 @@ impl Calc<'_> {
         let mut accs: Vec<Acc> = crit_tuples
             .iter()
             .map(|t| match t {
+                Some(cs) if cs.iter().any(CondCrit::too_long) => Acc::Err(ErrKind::Value),
                 Some(_) => Acc::Ok {
                     hits: 0,
                     total: 0.0,

@@ -89,6 +89,64 @@ fn filter_if_empty(args: &[Arg]) -> Result<FValue, ErrKind> {
     }
 }
 
+/// The last materialized position represents the unused tail only when the caller
+/// has supplied a proven pointwise prefix. Ordinary arrays use their actual size.
+pub(super) fn filter(
+    args: &[Arg], (rows, cols): (usize, usize), (ir, ic): (usize, usize),
+) -> Result<FValue, ErrKind> {
+    let source = args.first().ok_or(ErrKind::Value)?;
+    if let Arg::Val(FValue::Error(e)) = source { return Err(*e); }
+    let (mr, mc, data) = source.grid_slice();
+    if mr == 0 || mc == 0 || mr > rows || mc > cols { return Err(ErrKind::Value); }
+    let result = select_filter_cells((rows, cols), (ir, ic), args.get(1).ok_or(ErrKind::Value)?,
+        |r, c| data[r.min(mr - 1) * mc + c.min(mc - 1)].clone())?;
+    match result {
+        Some(value) => Ok(value),
+        None => filter_if_empty(args),
+    }
+}
+
+/// Validate the declared shape before expanding a compact mask. Read only the
+/// selected source cells, so even a full-sheet input can produce a small spill.
+pub(super) fn select_filter_cells(
+    (rows, cols): (usize, usize),
+    (ir, ic): (usize, usize),
+    mask: &Arg,
+    mut read: impl FnMut(usize, usize) -> FValue,
+) -> Result<Option<FValue>, ErrKind> {
+    if let Arg::Val(FValue::Error(e)) = mask { return Err(*e); }
+    let include = mask.slice();
+    let by_row = ic == 1 && ir == rows;
+    if !by_row && !(ir == 1 && ic == cols) { return Err(ErrKind::Value); }
+    let length = if by_row { rows } else { cols };
+    if include.is_empty() || include.len() > length { return Err(ErrKind::Value); }
+    let mut keep = Vec::new();
+    for (index, value) in include.iter().enumerate() {
+        if value.to_bool()? { keep.push(index); }
+    }
+    let tail = if keep.last() == Some(&(include.len() - 1)) {
+        include.len()..length
+    } else {
+        length..length
+    };
+    let count = keep.len() + tail.len();
+    if count == 0 { return Ok(None); }
+    let (out_rows, out_cols) = if by_row { (count, cols) } else { (rows, count) };
+    let total = super::checked_array_len(out_rows, out_cols, super::MAX_ARRAY_CELLS)?;
+    let mut out = Vec::with_capacity(total);
+    let indices = keep.iter().copied().chain(tail);
+    if by_row {
+        for row in indices {
+            out.extend((0..cols).map(|col| read(row, col)));
+        }
+    } else {
+        for row in 0..rows {
+            out.extend(indices.clone().map(|col| read(row, col)));
+        }
+    }
+    Ok(Some(arr(Array::new(out_rows, out_cols, out))))
+}
+
 pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
     let v = match name {
         "SEQUENCE" => r(|| {
@@ -438,61 +496,9 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
             }
         }),
         "FILTER" => r(|| {
-            let first_arg = args.first().ok_or(ErrKind::Value)?;
-            if let Arg::Val(FValue::Error(e)) = first_arg {
-                return Err(*e);
-            }
-            let include_arg = args.get(1).ok_or(ErrKind::Value)?;
-            if let Arg::Val(FValue::Error(e)) = include_arg {
-                return Err(*e);
-            }
-            let (rows, cols, data) = first_arg.grid_slice();
-            let (ir, ic, include) = include_arg.grid_slice();
-            if rows == 0 || cols == 0 {
-                return Err(ErrKind::Value);
-            }
-            // 列向量（rows×1）= 按行筛；行向量（1×cols）= 按列筛；
-            // 1×1 条件仅当 array 为 1×1 / 1×N / N×1 时匹配对应轴，2D array 配 1×1 条件返回 #VALUE!。
-            let by_row = ic == 1 && ir == rows;
-            let by_col = ir == 1 && ic == cols && !by_row;
-            if !by_row && !by_col {
-                return Err(ErrKind::Value);
-            }
-            if by_col {
-                let mut keep = Vec::new();
-                for c in 0..cols {
-                    if include.get(c).unwrap_or(&FValue::Empty).to_bool()? {
-                        keep.push(c);
-                    }
-                }
-                if keep.is_empty() {
-                    return filter_if_empty(args);
-                }
-                let n = keep.len();
-                let mut out = Vec::with_capacity(rows * n);
-                for i in 0..rows {
-                    for &c in &keep {
-                        out.push(data[i * cols + c].clone());
-                    }
-                }
-                Ok(arr(Array::new(rows, n, out)))
-            } else {
-                let mut keep = Vec::new();
-                for i in 0..rows {
-                    if include.get(i).unwrap_or(&FValue::Empty).to_bool()? {
-                        keep.push(i);
-                    }
-                }
-                if keep.is_empty() {
-                    return filter_if_empty(args);
-                }
-                let n = keep.len();
-                let mut out = Vec::with_capacity(n * cols);
-                for &i in &keep {
-                    out.extend_from_slice(&data[i * cols..(i + 1) * cols]);
-                }
-                Ok(arr(Array::new(n, cols, out)))
-            }
+            let source = args.first().ok_or(ErrKind::Value)?;
+            let include = args.get(1).ok_or(ErrKind::Value)?;
+            filter(args, super::functions::range_dims(source), super::functions::range_dims(include))
         }),
         "TAKE" | "DROP" => r(|| {
             let (rows, cols, data) = args.first().ok_or(ErrKind::Value)?.grid_slice();

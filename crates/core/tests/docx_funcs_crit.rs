@@ -3,7 +3,7 @@
 //! - P0-2 & P1-5a: Date/formatted-number/trimmed-operator criteria in `COUNTIF`/`SUMIF`/`SUMIFS`/`COUNTIFS`
 //!   (both `<256` and `>=256` rows, including cell-side formatted numeric/date equality)
 //! - P1-15: Exact Excel 16 wildcard `~` rules in `VLOOKUP`, `MATCH`, `SEARCH`, `XLOOKUP(...,2)`, and `COUNTIF`/`SUMIF`
-//! - P2-1: `CHAR(128..=159)` Windows-1252 glyphs & `CHAR(160)` NBSP
+//! - P2-1: portable ASCII CHAR/CODE and Unicode NBSP (ANSI-page cases live in formula::ansi)
 //! - P2-2: `TEXT()` date-string coercion before `format_for_text_fn` (including `"@"` & `"日期: @"`)
 //! - P2-5a/b: Exact `TRUE`/`FALSE` without `.trim()` in `FValue::to_bool()` (`IF`/`NOT`) & `AND`/`OR`/`XOR`
 //! - P2-6b: Reject `(1,1)` scalar broadcast in `SUMPRODUCT` fallback
@@ -404,14 +404,10 @@ fn p1_15_excel16_wildcard_tilde_rules() {
 fn p2_1_p2_2_p2_5_p2_6b_p2_7c_misc_fixes() {
     let wb = Workbook::new_blank();
 
-    // P2-1: CHAR(128..=159) Windows-1252 printable glyphs & CHAR(160) NBSP
-    assert_text(eval_formula(&wb, 0, "=CHAR(128)"), "€", "CHAR(128)");
-    assert_text(eval_formula(&wb, 0, "=CHAR(133)"), "…", "CHAR(133)");
-    assert_text(eval_formula(&wb, 0, "=CHAR(147)"), "“", "CHAR(147)");
-    assert_text(eval_formula(&wb, 0, "=CHAR(148)"), "”", "CHAR(148)");
-    assert_text(eval_formula(&wb, 0, "=CHAR(151)"), "—", "CHAR(151)");
-    assert_text(eval_formula(&wb, 0, "=CHAR(153)"), "™", "CHAR(153)");
-    assert_text(eval_formula(&wb, 0, "=CHAR(160)"), "\u{00A0}", "CHAR(160) NBSP");
+    assert_text(eval_formula(&wb, 0, "=CHAR(65)"), "A", "CHAR ASCII");
+    assert_num(eval_formula(&wb, 0, r#"=CODE("A")"#), 65.0, "CODE ASCII");
+    assert_text(eval_formula(&wb, 0, "=UNICHAR(160)"), "\u{00A0}", "Unicode NBSP");
+
 
     // P2-2: TEXT() parses date strings to numeric serial even for "@" / "日期: @" formats
     assert_eq!(

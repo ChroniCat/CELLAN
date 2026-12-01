@@ -75,15 +75,16 @@ fn an_explicit_chart_type_change_is_not_reverted_by_save() {
     let _ = std::fs::remove_file(&work);
     std::fs::copy(&src, &work).unwrap();
     let mut wb = sheetcore::xlsx::load(&work).expect("加载");
-    let ch = wb.sheets[0].charts[0].clone();
-    let mut nc = ch.clone();
+    // Match the chart editor: stage the change in memory and publish it through save.
+    let nc = &mut wb.sheets[0].charts[0];
     nc.kind = sheetcore::charts::ChartKind::Column;
     nc.series.iter_mut().for_each(|s| {
         s.kind = None;
         s.secondary = false;
     });
-    sheetcore::chart_write::replace_chart(&work, &ch.part, &nc).expect("改写图表");
-    wb.chart_edits.push(ch.part.clone());
+    nc.content_dirty = true;
+    wb.sheets[0].charts_dirty = true;
+    wb.dirty = true;
     sheetcore::xlsx::save(&work, &wb).expect("保存");
     let f = std::fs::File::open(&work).unwrap();
     let mut z = zip::ZipArchive::new(f).unwrap();

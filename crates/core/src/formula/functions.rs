@@ -629,6 +629,31 @@ pub(crate) fn now_serial() -> f64 {
 
 // ---------------------------------------------------------------- 条件匹配
 
+/// Conditional aggregates compare 15 significant decimal digits, including indexed keys.
+/// Amounts being summed and exact VLOOKUP/MATCH keys retain their original precision.
+#[inline]
+pub(super) fn criteria_number(n: f64) -> f64 {
+    if n == 0.0 { return 0.0; }
+    if n.fract() == 0.0 && n.abs() < 1e15 { return n; }
+    if n.abs() < 1e-285 || n.abs() > 1e300 {
+        return format!("{n:.14e}").parse().unwrap_or(n);
+    }
+    round_sig15(n)
+}
+
+/// Excel's legacy criteria and lookup limits are measured in UTF-16 code units.
+pub(super) fn check_legacy_key(v: &FValue) -> Result<(), ErrKind> {
+    if matches!(v, FValue::Text(s) if legacy_text_too_long(s)) {
+        Err(ErrKind::Value)
+    } else {
+        Ok(())
+    }
+}
+
+pub(super) fn legacy_text_too_long(s: &str) -> bool {
+    s.len() > 255 && s.encode_utf16().nth(255).is_some()
+}
+
 /// Excel 的通配符与比较条件（"">10"、"<>x"、"a*" 等）
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -654,13 +679,20 @@ pub(crate) struct Crit {
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(crate) enum GroupValue {
     Number(u64),
-    Text(std::sync::Arc<str>),
+    Text(std::sync::Arc<[u8]>),
+}
+
+fn cached_group_text(
+    cache: &mut FxHashMap<std::sync::Arc<str>, std::sync::Arc<[u8]>>,
+    s: std::sync::Arc<str>,
+) -> std::sync::Arc<[u8]> {
+    cache.entry(s).or_insert_with_key(|s| crate::collate::formula_text_key(s, false).into()).clone()
 }
 
 impl GroupValue {
     #[inline]
     fn canonical_bits(n: f64) -> u64 {
-        if n == 0.0 { 0 } else { n.to_bits() }
+        criteria_number(n).to_bits()
     }
 }
 
@@ -710,6 +742,7 @@ impl BuiltGroups {
 
         let empty_arc: std::sync::Arc<str> = "".into();
         let mut map: FxHashMap<Vec<GroupValue>, GroupStats> = FxHashMap::default();
+        let mut text_keys = FxHashMap::default();
         let mut key = Vec::with_capacity(cond_cols.len());
         'row: for row in 0..rows {
             if (row & 8191) == 0
@@ -742,7 +775,7 @@ impl BuiltGroups {
                     let Some(t) = col.lower_text_opt_at(row, &empty_arc) else {
                         continue 'row;
                     };
-                    GroupValue::Text(t)
+                    GroupValue::Text(cached_group_text(&mut text_keys, t))
                 });
             }
             let (add_sum, add_min, add_max, add_cnt) = match val_col {
@@ -794,7 +827,7 @@ impl BuiltGroups {
                 }
                 query.push(GroupValue::Number(GroupValue::canonical_bits(n)));
             } else {
-                query.push(GroupValue::Text(crit.text.as_str().into()));
+                query.push(GroupValue::Text(crate::collate::formula_text_key(&crit.text, false).into()));
             }
         }
         let Some(stats) = self.map.get(&query) else {
@@ -1001,6 +1034,7 @@ impl GroupedRange {
         let distinct_nums: Vec<Option<Vec<f64>>> = vec![None; columns.len()];
 
         let mut map: FxHashMap<Vec<GroupValue>, GroupStats> = FxHashMap::default();
+        let mut text_keys = FxHashMap::default();
         let mut key = Vec::with_capacity(columns.len());
         'row: for row in 0..rows {
             key.clear();
@@ -1018,7 +1052,7 @@ impl GroupedRange {
                         FValue::Number(_) | FValue::Bool(_) | FValue::Error(_) => continue 'row,
                         other => other.display().to_lowercase().into(),
                     };
-                    GroupValue::Text(text)
+                    GroupValue::Text(cached_group_text(&mut text_keys, text))
                 });
             }
             let (add_sum, add_min, add_max, add_cnt) = match amounts {
@@ -1064,7 +1098,7 @@ impl GroupedRange {
 pub(super) struct CountIndex {
     numbers: Vec<(f64, usize)>,
     numbers_ready: bool,
-    text: FxHashMap<String, Vec<usize>>,
+    text: super::lookup_cache::CollatedRows<usize>,
     empty_only_count: usize,
     empty_rows_indexed: bool,
     text_ready: bool,
@@ -1104,10 +1138,10 @@ impl CountIndex {
         }
         for (row, value) in data.iter().enumerate() {
             match value {
-                FValue::Number(n) if n.is_finite() => self.numbers.push((*n, row)),
+                FValue::Number(n) if n.is_finite() => self.numbers.push((criteria_number(*n), row)),
                 FValue::Text(s) => {
                     if let Some(n) = super::value::parse_excel_criteria_number(s) {
-                        self.numbers.push((n, row));
+                        self.numbers.push((criteria_number(n), row));
                     }
                 }
                 _ => {}
@@ -1122,7 +1156,7 @@ impl CountIndex {
         if self.text_ready && self.empty_rows_indexed {
             return;
         }
-        self.text.clear();
+        let mut raw: FxHashMap<String, Vec<usize>> = FxHashMap::default();
         self.empty_only_count = 0;
         for (row, value) in data.iter().enumerate() {
             let text = match value {
@@ -1137,8 +1171,9 @@ impl CountIndex {
                 // Number/Bool/Error never match plain indexable text criteria.
                 _ => continue,
             };
-            self.text.entry(text).or_default().push(row);
+            raw.entry(text).or_default().push(row);
         }
+        self.text = super::lookup_cache::CollatedRows::new(raw.into_iter().map(|(k, v)| (k, v.into())));
         self.empty_rows_indexed = true;
         self.text_ready = true;
     }
@@ -1150,7 +1185,7 @@ impl CountIndex {
         Self {
             numbers: Vec::new(),
             numbers_ready: false,
-            text,
+            text: super::lookup_cache::CollatedRows::new(text.into_iter().map(|(k, v)| (k, v.into()))),
             empty_only_count,
             empty_rows_indexed: empty_only_count == 0,
             text_ready: true,
@@ -1292,7 +1327,7 @@ impl Crit {
             },
             FValue::Number(n) => {
                 if n.is_finite() {
-                    let n = if *n == 0.0 { 0.0 } else { *n };
+                    let n = criteria_number(*n);
                     Crit {
                         op: "=",
                         num: Some(n),
@@ -1365,7 +1400,7 @@ impl Crit {
             let kind = match op {
                 "=" => CritKind::EmptyOnly,
                 "<>" => CritKind::NonEmpty,
-                _ => CritKind::Standard,
+                _ => CritKind::NeverMatch,
             };
             return Crit {
                 op,
@@ -1376,7 +1411,7 @@ impl Crit {
             };
         }
         if let Some(n) = super::value::parse_excel_criteria_number(rest) {
-            let n = if n == 0.0 { 0.0 } else { n };
+            let n = criteria_number(n);
             return Crit {
                 op,
                 num: Some(n),
@@ -1426,6 +1461,7 @@ impl Crit {
 
     #[inline]
     fn cmp_num(&self, n: f64, t: f64) -> bool {
+        let n = criteria_number(n);
         match self.op {
             ">=" => n >= t,
             "<=" => n <= t,
@@ -1795,7 +1831,11 @@ pub(super) fn criteria_pairs(args: &[Arg], shape: (usize, usize)) -> Result<Vec<
     }
     let pairs = args
         .chunks_exact(2)
-        .map(|pair| Ok((pair[0].slice(), Crit::from_fvalue(&pair[1].first()))))
+        .map(|pair| {
+            let v = pair[1].first();
+            check_legacy_key(&v)?;
+            Ok((pair[0].slice(), Crit::from_fvalue(&v)))
+        })
         .collect::<Result<Vec<_>, ErrKind>>()?;
     if args.chunks_exact(2).any(|pair| range_dims(&pair[0]) != shape) {
         return Err(ErrKind::Value);
@@ -1899,6 +1939,14 @@ pub(super) fn xlookup_cmp(a: &FValue, b: &FValue) -> Result<std::cmp::Ordering, 
     use std::cmp::Ordering;
     match (a, b) {
         (FValue::Error(e), _) | (_, FValue::Error(e)) => Err(*e),
+        (FValue::Number(a), FValue::Number(b)) => Ok(a.partial_cmp(b).unwrap_or(Ordering::Equal)),
+        (FValue::Text(a), FValue::Text(b)) => {
+            if a.is_ascii() && b.is_ascii() {
+                Ok(super::value::compare_text(a,b))
+            } else {
+                Ok(crate::collate::formula_text_key(a, true).cmp(&crate::collate::formula_text_key(b, true)))
+            }
+        }
         (FValue::Empty, FValue::Empty) => Ok(Ordering::Equal),
         (FValue::Empty, _) => Ok(Ordering::Greater),
         (_, FValue::Empty) => Ok(Ordering::Less),
@@ -2201,35 +2249,33 @@ pub(super) fn call_by_id_in(
     match id {
         // ---------------- 数学 / 三角
         FuncId::Sum => r(|| {
-            let mut s = 0.0;
+            let mut sum = super::ExcelSum::default();
             for a in args {
                 match a {
                     Arg::Val(FValue::Array(arr)) => {
                         for v in arr.data.iter() {
                             match v {
-                                FValue::Number(n) => s += n,
+                                FValue::Number(n) => sum.push(*n),
                                 FValue::Error(e) => return Err(*e),
                                 _ => {}
                             }
                         }
                     }
                     Arg::Val(v) => match v {
-                        FValue::Number(n) => s += *n,
+                        FValue::Number(n) => sum.push(*n),
                         FValue::Bool(b) => {
-                            if *b {
-                                s += 1.0;
-                            }
+                            sum.push(f64::from(*b));
                         }
-                        FValue::Text(_) => s += v.to_number()?,
+                        FValue::Text(_) => sum.push(v.to_number()?),
                         FValue::Error(e) => return Err(*e),
-                        FValue::Empty => {}
+                        FValue::Empty => sum.push(0.0),
                         FValue::Lambda(_) => return Err(ErrKind::Value),
                         FValue::Array(_) => unreachable!(),
                     },
                     Arg::Range { values, .. } => {
                         for v in values.iter() {
                             match v {
-                                FValue::Number(n) => s += n,
+                                FValue::Number(n) => sum.push(*n),
                                 FValue::Error(e) => return Err(*e),
                                 _ => {}
                             }
@@ -2237,7 +2283,7 @@ pub(super) fn call_by_id_in(
                     }
                 }
             }
-            Ok(FValue::number(s))
+            Ok(FValue::number(sum.finish()))
         }),
         FuncId::Product => r(|| {
             let v = numbers(args, 0)?;
@@ -2572,6 +2618,7 @@ pub(super) fn call_by_id_in(
             let sum_range = args.get(2).map(|a| a.slice()).unwrap_or(target);
             let crit_arg = args.get(1).ok_or(ErrKind::Value)?;
             let eval_one = |cv: &FValue| -> Result<FValue, ErrKind> {
+                check_legacy_key(cv)?;
                 let crit = Crit::from_fvalue(cv);
                 let mut s = 0.0;
                 for (i, v) in target.iter().enumerate() {
@@ -2613,6 +2660,7 @@ pub(super) fn call_by_id_in(
             }
             let sum_range = amounts.slice();
             lift_broadcast(&crit_args, |cvals| {
+                for cv in cvals { check_legacy_key(cv)?; }
                 let crits: Vec<Crit> = cvals.iter().map(|cv| Crit::from_fvalue(cv)).collect();
                 let mut s = 0.0;
                 for (i, v) in sum_range.iter().enumerate() {
@@ -2656,7 +2704,7 @@ pub(super) fn call_by_id_in(
 
         // ---------------- 统计
         FuncId::Average => r(|| {
-            let mut s = 0.0;
+            let mut sum = super::ExcelSum::default();
             let mut n = 0usize;
             for a in args {
                 match a {
@@ -2664,7 +2712,7 @@ pub(super) fn call_by_id_in(
                         for v in values.iter() {
                             match v {
                                 FValue::Number(x) => {
-                                    s += x;
+                                    sum.push(*x);
                                     n += 1;
                                 }
                                 FValue::Error(e) => return Err(*e),
@@ -2676,7 +2724,7 @@ pub(super) fn call_by_id_in(
                         for v in arr.data.iter() {
                             match v {
                                 FValue::Number(x) => {
-                                    s += x;
+                                    sum.push(*x);
                                     n += 1;
                                 }
                                 FValue::Error(e) => return Err(*e),
@@ -2686,20 +2734,19 @@ pub(super) fn call_by_id_in(
                     }
                     Arg::Val(v) => match v {
                         FValue::Number(x) => {
-                            s += *x;
+                            sum.push(*x);
                             n += 1;
                         }
                         FValue::Bool(b) => {
-                            if *b {
-                                s += 1.0;
-                            }
+                            sum.push(f64::from(*b));
                             n += 1;
                         }
                         FValue::Text(_) => {
-                            s += v.to_number()?;
+                            sum.push(v.to_number()?);
                             n += 1;
                         }
                         FValue::Empty => {
+                            sum.push(0.0);
                             n += 1;
                         }
                         FValue::Error(e) => return Err(*e),
@@ -2711,87 +2758,30 @@ pub(super) fn call_by_id_in(
             if n == 0 {
                 return Err(ErrKind::Div0);
             }
-            Ok(FValue::number(s / n as f64))
+            Ok(FValue::number(sum.finish() / n as f64))
         }),
         FuncId::AverageA => r(|| {
-            let mut s = 0.0;
+            let mut sum = super::ExcelSum::default();
             let mut count = 0usize;
-            for a in args {
-                match a {
-                    Arg::Range { values, .. } => {
-                        for v in values.iter() {
-                            match v {
-                                FValue::Error(e) => return Err(*e),
-                                FValue::Empty => {}
-                                FValue::Number(n) => {
-                                    s += *n;
-                                    count += 1;
-                                }
-                                FValue::Bool(b) => {
-                                    if *b {
-                                        s += 1.0;
-                                    }
-                                    count += 1;
-                                }
-                                FValue::Text(_) => {
-                                    count += 1;
-                                }
-                                FValue::Lambda(_) => return Err(ErrKind::Value),
-                                FValue::Array(_) => {}
-                            }
-                        }
-                    }
-                    Arg::Val(FValue::Array(arr)) => {
-                        for v in arr.data.iter() {
-                            match v {
-                                FValue::Error(e) => return Err(*e),
-                                FValue::Empty => {}
-                                FValue::Number(n) => {
-                                    s += *n;
-                                    count += 1;
-                                }
-                                FValue::Bool(b) => {
-                                    if *b {
-                                        s += 1.0;
-                                    }
-                                    count += 1;
-                                }
-                                FValue::Text(_) => {
-                                    count += 1;
-                                }
-                                FValue::Lambda(_) => return Err(ErrKind::Value),
-                                FValue::Array(_) => {}
-                            }
-                        }
-                    }
-                    Arg::Val(v) => match v {
+            for arg in args {
+                let direct = matches!(arg, Arg::Val(v) if !matches!(v, FValue::Array(_)));
+                for v in arg.slice() {
+                    let n = match v {
+                        FValue::Number(n) => *n,
+                        FValue::Bool(b) => f64::from(*b),
+                        FValue::Text(_) if direct => v.to_number()?,
+                        FValue::Text(_) => 0.0,
+                        FValue::Empty if direct => 0.0,
+                        FValue::Empty | FValue::Array(_) => continue,
                         FValue::Error(e) => return Err(*e),
-                        FValue::Empty => {
-                            count += 1;
-                        }
-                        FValue::Number(n) => {
-                            s += *n;
-                            count += 1;
-                        }
-                        FValue::Bool(b) => {
-                            if *b {
-                                s += 1.0;
-                            }
-                            count += 1;
-                        }
-                        FValue::Text(_) => {
-                            s += v.to_number()?;
-                            count += 1;
-                        }
                         FValue::Lambda(_) => return Err(ErrKind::Value),
-                        FValue::Array(_) => unreachable!(),
-                    },
+                    };
+                    sum.push(n);
+                    count += 1;
                 }
             }
-            if count == 0 {
-                return Err(ErrKind::Div0);
-            }
-            Ok(FValue::number(s / count as f64))
+            if count == 0 { return Err(ErrKind::Div0); }
+            Ok(FValue::number(sum.finish() / count as f64))
         }),
         FuncId::Count => r(|| {
             let mut n = 0usize;
@@ -2857,6 +2847,7 @@ pub(super) fn call_by_id_in(
             let target = args.first().map(|a| a.slice()).unwrap_or(&[]);
             let crit_arg = args.get(1).ok_or(ErrKind::Value)?;
             lift_broadcast(&[crit_arg], |vals| {
+                check_legacy_key(vals[0])?;
                 let crit = Crit::from_fvalue(vals[0]);
                 let mut n = 0usize;
                 for v in target {
@@ -2884,6 +2875,7 @@ pub(super) fn call_by_id_in(
             }
             let len = first.slice().len();
             lift_broadcast(&crit_args, |cvals| {
+                for cv in cvals { check_legacy_key(cv)?; }
                 let crits: Vec<Crit> = cvals.iter().map(|cv| Crit::from_fvalue(cv)).collect();
                 let mut count = 0usize;
                 for i in 0..len {
@@ -2908,6 +2900,7 @@ pub(super) fn call_by_id_in(
             let vals = args.get(2).map(|a| a.slice()).unwrap_or(target);
             let crit_arg = args.get(1).ok_or(ErrKind::Value)?;
             lift_broadcast(&[crit_arg], |cvals| {
+                check_legacy_key(cvals[0])?;
                 let crit = Crit::from_fvalue(cvals[0]);
                 let mut s = 0.0;
                 let mut n = 0.0;
@@ -3357,9 +3350,10 @@ pub(super) fn call_by_id_in(
         })),
         FuncId::Concat => r(|| {
             let mut out = String::new();
+            let mut units = 0;
             for a in args {
                 for v in a.slice() {
-                    out.push_str(&v.to_text()?);
+                    append_join_text(&mut out, &mut units, &v.to_text()?)?;
                 }
             }
             Ok(FValue::Text(out.into()))
@@ -3386,6 +3380,7 @@ pub(super) fn call_by_id_in(
             let ignore_empty = args.get(1).ok_or(ErrKind::Value)?.first().to_bool()?;
             let mut out = String::new();
             let mut first = true;
+            let mut units = 0;
             let mut sep_idx = 0usize;
             for a in args.iter().skip(2) {
                 for v in a.slice() {
@@ -3394,10 +3389,10 @@ pub(super) fn call_by_id_in(
                         continue;
                     }
                     if !first {
-                        out.push_str(&seps[sep_idx % seps.len()]);
+                        append_join_text(&mut out, &mut units, &seps[sep_idx % seps.len()])?;
                         sep_idx += 1;
                     }
-                    out.push_str(&s);
+                    append_join_text(&mut out, &mut units, &s)?;
                     first = false;
                 }
             }
@@ -3497,7 +3492,7 @@ pub(super) fn call_by_id_in(
             }
             let start = start_f.trunc() as usize;
             let hay_len = hay.chars().count();
-            if start > hay_len + 1 {
+            if start > hay_len + 1 || (id == FuncId::Search && start > hay_len) {
                 return Err(ErrKind::Value);
             }
             let byte_off = hay
@@ -3523,28 +3518,14 @@ pub(super) fn call_by_id_in(
             Ok(FValue::Bool(a == b))
         })),
         FuncId::Char => r(|| {
-            const WIN1252_80_9F: [char; 32] = [
-                '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
-                '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}',
-                '\u{017D}', '\u{008F}', '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
-                '\u{2022}', '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}',
-                '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
-            ];
-            let n = int_arg(args, 0)?;
-            if !(1..=255).contains(&n) {
-                return Err(ErrKind::Value);
-            }
-            let ch = if (128..=159).contains(&n) {
-                WIN1252_80_9F[(n - 128) as usize]
-            } else {
-                (n as u8) as char
-            };
+            let code = int_arg(args, 0)?;
+            let ch = super::ansi::character(code).ok_or(ErrKind::Value)?;
             Ok(FValue::Text(ch.to_string().into()))
         }),
         FuncId::Code => r(|| {
             let s = text(args, 0)?;
-            let c = s.chars().next().ok_or(ErrKind::Value)?;
-            Ok(FValue::number(c as u32 as f64))
+            let first = s.encode_utf16().next().ok_or(ErrKind::Value)?;
+            Ok(FValue::number(f64::from(super::ansi::code(first))))
         }),
         FuncId::Value => r(|| lift_unary(args, |v| match v {
             FValue::Error(e) => Err(*e),
@@ -3843,6 +3824,7 @@ pub(super) fn call_by_id_in(
             }
             lift_broadcast(&lift_vec, |vals| {
                 let needle = vals[0];
+                check_legacy_key(needle)?;
                 if let FValue::Error(e) = needle {
                     return Err(*e);
                 }
@@ -3890,6 +3872,7 @@ pub(super) fn call_by_id_in(
             }
             lift_broadcast(&lift_vec, |vals| {
                 let needle = vals[0];
+                check_legacy_key(needle)?;
                 if let FValue::Error(e) = needle {
                     return Err(*e);
                 }
@@ -4866,7 +4849,7 @@ pub(super) fn legacy_exact_eq(cell: &FValue, needle: &FValue) -> bool {
     };
     match (cell, key) {
         (FValue::Text(a), FValue::Text(b)) if is_wildcard(b) => wildcard_match_ci(b, a),
-        (FValue::Text(a), FValue::Text(b)) => super::value::compare_text(a, b).is_eq(),
+        (FValue::Text(a), FValue::Text(b)) => super::lookup_cache::lowercase_arc(a) == super::lookup_cache::lowercase_arc(b),
         (FValue::Number(_), FValue::Number(_)) => {
             matches!(cell.compare(key), Ok(std::cmp::Ordering::Equal))
         }
@@ -4938,6 +4921,17 @@ fn ipmt_calc(rate: f64, per: f64, p: f64, pv_: f64, t: f64) -> f64 {
     } else {
         fv(rate, per - 1.0, p, pv_, 0.0) * rate
     }
+}
+
+/// The Excel CONCAT/TEXTJOIN result must fit a cell's 32,767 UTF-16 code units.
+fn append_join_text(out: &mut String, units: &mut usize, text: &str) -> Result<(), ErrKind> {
+    let len = text.encode_utf16().count();
+    if len > 32_767 - *units {
+        return Err(ErrKind::Calc);
+    }
+    out.push_str(text);
+    *units += len;
+    Ok(())
 }
 
 fn search_wildcard_char_pos(hay: &str, pat: &str) -> Option<usize> {

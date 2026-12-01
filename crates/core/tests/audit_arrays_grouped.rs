@@ -627,7 +627,7 @@ fn da23_groupby_and_pivotby_fixes() {
     assert_eq!((&d[6], &d[7], &d[8]), (&FValue::text("West"), &FValue::text("B"), &FValue::Number(30.0)));
     assert_eq!((&d[9], &d[10], &d[11]), (&FValue::text("West"), &FValue::text("A"), &FValue::Number(5.0)));
 
-    // (b) 3-level GROUPBY: total_depth=2 emits BOTH level-2 and level-1 subtotals; total_depth=3 -> #VALUE!
+    // (b) Each extra level of depth adds a level of subtotals.
     let mut wb3 = Workbook::new_blank();
     let sh3 = wb3.sheet_mut(0);
     for (r, (reg, cat, item, amt)) in [
@@ -644,11 +644,10 @@ fn da23_groupby_and_pivotby_fixes() {
         sh3.set(r as u32, 2, text(item));
         sh3.set(r as u32, 3, num(amt));
     }
-    assert_eq!(
-        eval(&wb3, "=GROUPBY(A1:C4,D1:D4,SUM,0,3)"),
-        FValue::Error(ErrKind::Value)
-    );
-    let (r, c, d) = as_arr(eval(&wb3, "=GROUPBY(A1:C4,D1:D4,SUM,0,2)"));
+    let (r_two, _, two) = as_arr(eval(&wb3, "=GROUPBY(A1:C4,D1:D4,SUM,0,2)"));
+    assert!((0..r_two).all(|i| !(two[i * 4 + 1] == FValue::text("Tech")
+        && two[i * 4 + 2] == FValue::text(""))));
+    let (r, c, d) = as_arr(eval(&wb3, "=GROUPBY(A1:C4,D1:D4,SUM,0,3)"));
     assert_eq!(c, 4);
     // Expect: Office/Pen, Office subtotal (5), Tech/Laptop, Tech/Phone, Tech subtotal (30),
     // East subtotal (35), West/Office/Chair, West/Office subtotal (40), West subtotal (40), Grand Total (75)
@@ -669,7 +668,7 @@ fn da23_groupby_and_pivotby_fixes() {
     assert_eq!(d[(r - 1) * 4], FValue::text("总计"));
     assert_eq!(d[(r - 1) * 4 + 3], FValue::Number(75.0));
 
-    // Omitted total_depth on 3 row fields succeeds (defaults to 2, not invalid 3!)
+    // Automatic totals include useful hierarchy levels.
     let (r_auto, c_auto, _) = as_arr(eval(&wb3, "=GROUPBY(A1:C4,D1:D4,SUM,0)"));
     assert_eq!(c_auto, 4);
     assert!(r_auto >= 6);
@@ -684,11 +683,11 @@ fn da23_groupby_and_pivotby_fixes() {
     sh4.set(2, 0, text("West"));
     sh4.set(2, 1, num(20.0));
     let (r, c, d) = as_arr(eval(&wb4, "=GROUPBY(A1:A3,B1:B3,SUM,,0)"));
-    assert_eq!((r, c), (2, 2));
-    // Header "Dept" must NOT appear as a data group!
-    assert_eq!(d[0], FValue::text("East"));
-    assert_eq!(d[2], FValue::text("West"));
-    assert_eq!(d[3], FValue::Number(20.0));
+    assert_eq!((r, c), (3, 2));
+    assert_eq!(d[0], FValue::text("Dept"));
+    assert_eq!(d[2], FValue::text("East"));
+    assert_eq!(d[4], FValue::text("West"));
+    assert_eq!(d[5], FValue::Number(20.0));
 
     // (d) Error value (#N/A) in row_fields forms its own group instead of aborting
     let mut wb5 = Workbook::new_blank();
