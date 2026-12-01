@@ -1,6 +1,9 @@
 //! CHAR/CODE operate on Windows character codes. UNICHAR/UNICODE use scalar values.
 use std::sync::LazyLock;
 
+#[cfg(windows)]
+mod zh_sg_width;
+
 struct CodePages {
     ansi: u32,
     legacy: u32,
@@ -211,13 +214,29 @@ pub(super) fn position_width(unit: u16) -> usize {
         let cached = &WIDTHS[usize::from(unit)];
         let width = cached.load(Relaxed);
         if width != 0 { return usize::from(width); }
-        let width = if legacy_wide(unit) { 2 } else { 1 };
+        let wide = if *MEASURED_ZH_SG {
+            zh_sg_width::wide(unit)
+        } else {
+            legacy_wide(unit)
+        };
+        let width = if wide { 2 } else { 1 };
         cached.store(width, Relaxed);
         usize::from(width)
     }
     #[cfg(not(windows))]
     { 2 }
 }
+
+#[cfg(windows)]
+static MEASURED_ZH_SG: LazyLock<bool> = LazyLock::new(|| {
+    use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
+    if SYSTEM_PAGES.ansi != 65001 || SYSTEM_PAGES.legacy != 936 {
+        return false;
+    }
+    let mut locale = [0u16; 85];
+    let n = unsafe { GetUserDefaultLocaleName(locale.as_mut_ptr(), locale.len() as i32) };
+    n > 1 && String::from_utf16_lossy(&locale[..n as usize - 1]).eq_ignore_ascii_case("zh-SG")
+});
 
 #[cfg(windows)]
 fn legacy_wide(unit: u16) -> bool {
