@@ -27262,15 +27262,15 @@ impl SheetApp {
         {
             return;
         }
-        // 已在这个筛选区域内：再点一次就关闭筛选（Excel 的“筛选”是开关）
+        // 已在这个筛选区域内（含纵向合并跨入表头行的列头如 A1:A2）：再点一次就关闭筛选（Excel 的“筛选”是开关）
         let inside = {
             let sh = self.wb.sheet(self.sheet_idx);
-            let (r, c) = self.sel;
+            let (sr1, sc1, sr2, sc2) = self.sel_rect();
             sh.filter
                 .as_ref()
                 .map(|f| {
                     let (fr1, fc1, fr2, fc2) = f.range;
-                    r >= fr1 && r <= fr2 && c >= fc1 && c <= fc2
+                    sr2 >= fr1 && sr1 <= fr2 && sc2 >= fc1 && sc1 <= fc2
                 })
                 .unwrap_or(false)
         };
@@ -27283,7 +27283,14 @@ impl SheetApp {
             self.status = "数据透视表自带表内 ▾ 筛选箭头，无需再启用普通自动筛选".into();
             return;
         }
-        let (r1, c1, r2, c2) = Self::current_region_fast(self.wb.sheet(self.sheet_idx), r, c);
+        let Some((r1, c1, r2, c2)) = sheetcore::sort_filter::infer_autofilter_range(
+            self.wb.sheet(self.sheet_idx),
+            self.sel,
+            self.sel_end,
+        ) else {
+            self.status = "区域太小，无法筛选".into();
+            return;
+        };
         if self.rect_overlaps_any_pivot(self.sheet_idx, (r1, c1, r2, c2)) {
             self.status = "数据透视表自带表内 ▾ 筛选箭头，无需再启用普通自动筛选".into();
             return;

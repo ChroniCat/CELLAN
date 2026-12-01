@@ -160,11 +160,10 @@ impl SheetApp {
         };
         let sh = self.wb.sheet_mut(self.sheet_idx);
         if sh.filter.is_none() {
-            let reg = Self::current_region_fast(sh, r, c);
-            if reg.2 <= reg.0 {
+            let Some(reg) = sheetcore::sort_filter::infer_autofilter_range(sh, (r, c), (r, c)) else {
                 self.status = "数据区域太小，无法按值筛选".into();
                 return;
-            }
+            };
             sh.filter = Some(sheetcore::sort_filter::Filter::new(reg.0, reg.1, reg.2, reg.3));
         }
         if let Some(f) = sh.filter.as_mut() {

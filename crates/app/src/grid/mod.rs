@@ -1059,6 +1059,19 @@ impl SheetApp {
                             .then(|| self.wb.sheet(si).notes.get(&sheetcore::model::CellRef::new(mr1, mc1)))
                             .flatten();
                         self.paint_cell(&body_painter, rect, mr1, mc1, cell_note, cf_map.get(&(mr1, mc1)), true, &mut dump);
+                        if (mc1 < first_col || cols.size(mc1) == 0.0)
+                            && let Some((fr1, fc1, _, fc2)) = filter_range
+                            && (mr1..=mr2).contains(&fr1)
+                            && (fc1..=fc2).contains(&mc1)
+                        {
+                            let arrow_rect = if mr1 < fr1 {
+                                Rect::from_min_size(egui::pos2(x, view.y.body(fr1)), Vec2::new(w, rows.size(fr1)))
+                            } else {
+                                rect
+                            };
+                            Self::draw_filter_funnel(&painter, arrow_rect);
+                            dump.push(format!("filter-arrow ({},{})", fr1, mc1));
+                        }
                     }
                 }
             }
@@ -1077,6 +1090,15 @@ impl SheetApp {
                     let mut rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(cw, rh));
                     if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(r, c) {
                         if (r, c) != (mr1, mc1) {
+                            if c == mc1
+                                && let Some((fr1, fc1, _, fc2)) = filter_range
+                                && r == fr1
+                                && (fc1..=fc2).contains(&c)
+                            {
+                                let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(cw);
+                                Self::draw_filter_funnel(&painter, Rect::from_min_size(egui::pos2(x, y), Vec2::new(mw, rh)));
+                                dump.push(format!("filter-arrow ({},{})", r, c));
+                            }
                             continue;
                         }
                         rect.set_width((cols.pos(mc2 + 1) - cols.pos(mc1)).max(cw));
@@ -1162,6 +1184,18 @@ impl SheetApp {
                                 &mut extra_sparks,
                                 &mut extra_icons,
                             );
+                            if (mc1 < first_col || cols.size(mc1) == 0.0)
+                                && let Some((fr1, fc1, _, fc2)) = filter_range
+                                && (mr1..=mr2).contains(&fr1)
+                                && (fc1..=fc2).contains(&mc1)
+                            {
+                                let arrow_rect = if mr1 < fr1 {
+                                    Rect::from_min_size(egui::pos2(x, view.y.body(fr1)), Vec2::new(w, rows.size(fr1)))
+                                } else {
+                                    rect
+                                };
+                                Self::record_filter_funnel(&mut text_rec, painter.clip_rect(), arrow_rect);
+                            }
                         }
                     }
                 }
@@ -1180,6 +1214,18 @@ impl SheetApp {
                         let mut rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(cw, rh));
                         if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(r, c) {
                             if (r, c) != (mr1, mc1) {
+                                if c == mc1
+                                    && let Some((fr1, fc1, _, fc2)) = filter_range
+                                    && r == fr1
+                                    && (fc1..=fc2).contains(&c)
+                                {
+                                    let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(cw);
+                                    Self::record_filter_funnel(
+                                        &mut text_rec,
+                                        painter.clip_rect(),
+                                        Rect::from_min_size(egui::pos2(x, y), Vec2::new(mw, rh)),
+                                    );
+                                }
                                 continue;
                             }
                             rect.set_width((cols.pos(mc2 + 1) - cols.pos(mc1)).max(cw));

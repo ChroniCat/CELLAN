@@ -282,6 +282,18 @@ impl SheetApp {
                                 if mw >= 1.0 && mh >= 1.0 && my + mh > body_y {
                                     let rect = Rect::from_min_size(egui::pos2(mx, my), Vec2::new(mw, mh));
                                     Self::record_quadrant_cell(&rc, &mut self.cf_inputs, clip_left, clip_left, rect, mr1, mc1, &mut fills, &mut texts, &mut bds, &mut f_sparks, &mut f_icons);
+                                    if ((is_split && mc1 < first_split_col) || cols.size(mc1) == 0.0)
+                                        && let Some((fr1, fc1, _, fc2)) = filter_range
+                                        && (mr1..=mr2).contains(&fr1)
+                                        && (fc1..=fc2).contains(&mc1)
+                                    {
+                                        let arrow_rect = if mr1 < fr1 {
+                                            Rect::from_min_size(egui::pos2(mx, view.y.body(fr1)), Vec2::new(mw, rows.size(fr1)))
+                                        } else {
+                                            rect
+                                        };
+                                        Self::record_filter_funnel(&mut texts, clip_left, arrow_rect);
+                                    }
                                 }
                             }
                         }
@@ -292,11 +304,26 @@ impl SheetApp {
                                 for &cc in frozen_cols {
                                     let mut rect = Rect::from_min_size(egui::pos2(view.x.frozen(cc), y), Vec2::new(cols.size(cc), h));
                                     if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(rr, cc) {
-                                        if (rr, cc) != (mr1, mc1) { continue; }
+                                        if (rr, cc) != (mr1, mc1) {
+                                            if cc == mc1
+                                                && let Some((fr1, fc1, _, fc2)) = filter_range
+                                                && rr == fr1
+                                                && (fc1..=fc2).contains(&cc)
+                                            {
+                                                let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(rect.width());
+                                                Self::record_filter_funnel(&mut texts, clip_left, Rect::from_min_size(egui::pos2(view.x.frozen(cc), y), Vec2::new(mw, h)));
+                                            }
+                                            continue;
+                                        }
                                         rect.set_width((cols.pos(mc2 + 1) - cols.pos(mc1)).max(rect.width()));
                                         rect.set_height((rows.pos(mr2 + 1) - rows.pos(mr1)).max(rect.height()));
                                     }
                                     Self::record_quadrant_cell(&rc, &mut self.cf_inputs, clip_left, clip_left, rect, rr, cc, &mut fills, &mut texts, &mut bds, &mut f_sparks, &mut f_icons);
+                                    if let Some((fr1, fc1, _, fc2)) = filter_range {
+                                        if rr == fr1 && cc >= fc1 && cc <= fc2 {
+                                            Self::record_filter_funnel(&mut texts, clip_left, rect);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -345,6 +372,18 @@ impl SheetApp {
                                 if mw >= 1.0 && mh >= 1.0 && mx + mw > body_x {
                                     let rect = Rect::from_min_size(egui::pos2(mx, my), Vec2::new(mw, mh));
                                     Self::record_quadrant_cell(&rc, &mut self.cf_inputs, clip_top, clip_top, rect, mr1, mc1, &mut fills, &mut texts, &mut bds, &mut f_sparks, &mut f_icons);
+                                    if (mc1 < first_col || cols.size(mc1) == 0.0)
+                                        && let Some((fr1, fc1, _, fc2)) = filter_range
+                                        && (mr1..=mr2).contains(&fr1)
+                                        && (fc1..=fc2).contains(&mc1)
+                                    {
+                                        let arrow_rect = if mr1 < fr1 {
+                                            Rect::from_min_size(egui::pos2(mx, view.y.frozen(fr1)), Vec2::new(mw, rows.size(fr1)))
+                                        } else {
+                                            rect
+                                        };
+                                        Self::record_filter_funnel(&mut texts, clip_top, arrow_rect);
+                                    }
                                 }
                             }
                         }
@@ -355,7 +394,17 @@ impl SheetApp {
                                 for &rr in frozen_rows {
                                     let mut rect = Rect::from_min_size(egui::pos2(x, view.y.frozen(rr)), Vec2::new(w, rows.size(rr)));
                                     if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(rr, cc) {
-                                        if (rr, cc) != (mr1, mc1) { continue; }
+                                        if (rr, cc) != (mr1, mc1) {
+                                            if cc == mc1
+                                                && let Some((fr1, fc1, _, fc2)) = filter_range
+                                                && rr == fr1
+                                                && (fc1..=fc2).contains(&cc)
+                                            {
+                                                let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(w);
+                                                Self::record_filter_funnel(&mut texts, clip_top, Rect::from_min_size(egui::pos2(x, view.y.frozen(rr)), Vec2::new(mw, rows.size(rr))));
+                                            }
+                                            continue;
+                                        }
                                         rect.set_width((cols.pos(mc2 + 1) - cols.pos(mc1)).max(w));
                                         rect.set_height((rows.pos(mr2 + 1) - rows.pos(mr1)).max(rect.height()));
                                     }
@@ -401,6 +450,18 @@ impl SheetApp {
                                     if (is_split && (mr1 < first_split_row || mc1 < first_split_col)) || rows.size(mr1) == 0.0 || cols.size(mc1) == 0.0 {
                                         let qclip = if is_split || mc2 >= fx { clip_corner } else { clip_corner_spill };
                                         Self::record_quadrant_cell(&rc, &mut self.cf_inputs, qclip, qclip, rect, mr1, mc1, &mut fills, &mut texts, &mut bds, &mut f_sparks, &mut f_icons);
+                                        if ((is_split && mc1 < first_split_col) || cols.size(mc1) == 0.0)
+                                            && let Some((fr1, fc1, _, fc2)) = filter_range
+                                            && (mr1..=mr2).contains(&fr1)
+                                            && (fc1..=fc2).contains(&mc1)
+                                        {
+                                            let arrow_rect = if mr1 < fr1 {
+                                                Rect::from_min_size(egui::pos2(mx, view.y.frozen(fr1)), Vec2::new(mw, rows.size(fr1)))
+                                            } else {
+                                                rect
+                                            };
+                                            Self::record_filter_funnel(&mut texts, clip_corner, arrow_rect);
+                                        }
                                     }
                                 }
                             }
@@ -410,7 +471,17 @@ impl SheetApp {
                                 let mut rect = Rect::from_min_size(egui::pos2(view.x.frozen(cc), view.y.frozen(rr)), Vec2::new(cols.size(cc), rows.size(rr)));
                                 let mut spans_right_freeze = is_split;
                                 if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(rr, cc) {
-                                    if (rr, cc) != (mr1, mc1) { continue; }
+                                    if (rr, cc) != (mr1, mc1) {
+                                        if cc == mc1
+                                            && let Some((fr1, fc1, _, fc2)) = filter_range
+                                            && rr == fr1
+                                            && (fc1..=fc2).contains(&cc)
+                                        {
+                                            let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(rect.width());
+                                            Self::record_filter_funnel(&mut texts, clip_corner, Rect::from_min_size(egui::pos2(view.x.frozen(cc), view.y.frozen(rr)), Vec2::new(mw, rows.size(rr))));
+                                        }
+                                        continue;
+                                    }
                                     spans_right_freeze = is_split || mc2 >= fx;
                                     rect.set_width((cols.pos(mc2 + 1) - cols.pos(mc1)).max(rect.width()));
                                     rect.set_height((rows.pos(mr2 + 1) - rows.pos(mr1)).max(rect.height()));

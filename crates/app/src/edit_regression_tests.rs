@@ -1925,6 +1925,75 @@ fn merged_filter_arrow_opens_the_anchor_column_in_both_panes() {
 }
 
 #[test]
+fn start_filter_from_e2_under_banner_places_arrows_on_row2_and_vertical_merge_is_clickable() {
+    let _env = crate::test_env::TestEnv::new("filter_from_e2_banner");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    {
+        let sh = app.wb.sheet_mut(0);
+        // 钉钉日统计典型结构：A1:A2 纵向合并「姓名」、B1:F1 水平合并「基本信息」、第 2 行 B2..F2 列头（E2=性别）
+        sh.set(0, 0, text("姓名"));
+        sh.merge_range(0, 0, 1, 0);
+        sh.set(0, 1, text("基本信息"));
+        sh.merge_range(0, 1, 0, 5);
+        for (c, name) in [(1, "考勤组"), (2, "部门"), (3, "组织架构"), (4, "性别"), (5, "职务")] {
+            sh.set(1, c, text(name));
+        }
+        for r in 2..=5u32 {
+            sh.set(r, 0, text(if r % 2 == 0 { "张三" } else { "李四" }));
+            sh.set(r, 1, text("设计组"));
+            sh.set(r, 2, text("设计部"));
+            sh.set(r, 3, text("卡是纺科技"));
+            sh.set(r, 4, text(if r % 2 == 0 { "女" } else { "男" }));
+            sh.set(r, 5, text("花型设计师"));
+        }
+    }
+
+    // 1. 选中 E2（r=1, c=4）点筛选：必须落在第 2 行（r1=1），绝不能跑到 A1（r1=0）
+    app.sel = (1, 4);
+    app.sel_end = (1, 4);
+    app.start_filter();
+    assert_eq!(
+        app.wb.sheet(0).filter.as_ref().map(|f| f.range),
+        Some((1, 0, 5, 5)),
+        "在 E2 点筛选必须落在第 2 行表头而非 A1 横幅"
+    );
+
+    // 2. 点击 E2 与纵向合并格 A1:A2 在第 2 行的筛选箭头，均可弹出对应列筛选菜单
+    run_grid_frame(&mut app, &ctx, vec![]);
+    let (cols, rows) = app.view_axes();
+    let row2_y = HEAD_H + rows.pos(1) + rows.size(1) / 2.0;
+    let e2_arrow = egui::pos2(HEAD_W + cols.pos(5) - 8.0, row2_y);
+    click_grid(&mut app, &ctx, e2_arrow);
+    assert_eq!(app.filter_popup.as_ref().map(|f| f.col), Some(4), "E2 箭头应打开 E 列筛选");
+
+    app.filter_popup = None;
+    let a2_arrow = egui::pos2(HEAD_W + cols.pos(1) - 8.0, row2_y);
+    click_grid(&mut app, &ctx, a2_arrow);
+    assert_eq!(
+        app.filter_popup.as_ref().map(|f| f.col),
+        Some(0),
+        "纵向合并格 A1:A2 在第 2 行的箭头应可点击并打开 A 列筛选"
+    );
+
+    // 3. 在纵向合并列头 A1:A2 再点一次筛选应正常关闭；关闭后在 E3（女）使用「按所选单元格的值筛选」：表头行第 2 行绝不可被当成数据隐藏
+    app.filter_popup = None;
+    app.sel = (0, 0);
+    app.sel_end = (1, 0);
+    app.start_filter();
+    assert!(app.wb.sheet(0).filter.is_none());
+
+    app.sel = (2, 4);
+    app.sel_end = (2, 4);
+    app.filter_by_cell_value();
+    let sh = app.wb.sheet(0);
+    assert_eq!(sh.filter.as_ref().map(|f| f.range), Some((1, 0, 5, 5)));
+    assert!(!sh.hidden_rows.contains(&1), "第 2 行列头绝不可被按值筛选误隐藏");
+    assert!(!sh.hidden_rows.contains(&2), "匹配「女」的第 3 行应保留");
+    assert!(sh.hidden_rows.contains(&3), "不匹配「女」的第 4 行应隐藏");
+}
+
+#[test]
 fn making_a_table_enables_filter_and_second_click_clears_it() {
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);

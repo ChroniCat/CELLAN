@@ -499,14 +499,21 @@ impl SheetApp {
         if pos.x < view.x.header_end || pos.y < view.y.header_end { return; }
         let (r,c) = (view.y.index_at(pos.y),view.x.index_at(pos.x));
         let (r1,c1,r2,c2) = self.cf_inputs.merges.at(r,c).unwrap_or((r,c,r,c));
-        if r1!=header || !(first..=last).contains(&c1) { return; }
+        if !(r1..=r2).contains(&header) || !(first..=last).contains(&c1) { return; }
         // Use the anchor visible in the hit pane. Split panes can display the
         // same column twice at different scroll offsets.
         let start = |axis:&geometry::PaneAxis<'_>, index, pixel| {
             if axis.frozen_index > 0 && pixel < axis.body_start { axis.frozen(index) } else { axis.body(index) }
         };
-        let rect = Rect::from_min_size(egui::pos2(start(&view.x,c1,pos.x),start(&view.y,r1,pos.y)),
-            egui::vec2(view.x.axis.pos(c2+1)-view.x.axis.pos(c1),view.y.axis.pos(r2+1)-view.y.axis.pos(r1)));
+        let (arrow_y, arrow_h) = if r1 < header {
+            (start(&view.y, header, pos.y), view.y.axis.size(header))
+        } else {
+            (start(&view.y, r1, pos.y), view.y.axis.pos(r2 + 1) - view.y.axis.pos(r1))
+        };
+        let rect = Rect::from_min_size(
+            egui::pos2(start(&view.x, c1, pos.x), arrow_y),
+            egui::vec2(view.x.axis.pos(c2 + 1) - view.x.axis.pos(c1), arrow_h),
+        );
         let button = Self::filter_button(rect);
         if button.contains(pos) {
             self.filter_popup = FilterPopup::open_with_styles(

@@ -652,6 +652,359 @@ pub fn current_region(sheet: &Sheet, r: u32, c: u32) -> (u32, u32, u32, u32) {
     (r1, c1, r2, c2)
 }
 
+/// 为自动筛选（`Ctrl+Shift+L` / 工具栏「筛选」/ 按所选单元格的值筛选）推断筛选区域 `(header_row, c1, r2, c2)`。
+///
+/// 与 Excel / WPS 体验对齐：
+/// - 选中多格时：
+///   - 选中单行局部区域（如 `D2:I2`）：表头固定在所选行，列固定为所选列，向下连续扩展至数据末尾；
+///   - 选中整行（如 `2:2`）：表头固定在所选行（绝不向上串到第 1 行标题），横向覆盖该行及下方连续数据列，向下连续扩展；
+///   - 选中多行局部区域（如 `A2:I50`）：直接使用所选区域（整行/整列选择自动收窄到实际有效数据边界）；
+/// - 选中单格（或单个合并格）时：
+///   - 以 `current_region` 为基底，若用户点击在顶行之下（例如在 `E2` 点筛选，而第 1 行是整行合并大标题、
+///     仅 `A1` 有文字的标题行、或多级分组表头如「基本信息」/「考勤统计」），自动跳过上方的横幅/分组父表头，
+///     将筛选箭头准确落在真实列头行（如第 2 行）而非误跑到 `A1`。
+pub fn infer_autofilter_range(
+    sheet: &Sheet,
+    sel_start: (u32, u32),
+    sel_end: (u32, u32),
+) -> Option<(u32, u32, u32, u32)> {
+    const MAX_ROW_IDX: u32 = crate::sync::MAX_ROWS - 1;
+    const MAX_COL_IDX: u32 = crate::sync::MAX_COLS - 1;
+
+    let sr1 = sel_start.0.min(sel_end.0);
+    let sc1 = sel_start.1.min(sel_end.1);
+    let sr2 = sel_start.0.max(sel_end.0);
+    let sc2 = sel_start.1.max(sel_end.1);
+
+    let single_merged = sheet
+        .merges
+        .iter()
+        .any(|&(mr1, mc1, mr2, mc2)| mr1 == sr1 && mc1 == sc1 && mr2 == sr2 && mc2 == sc2);
+    let is_single_cell = (sr1 == sr2 && sc1 == sc2) || single_merged;
+
+    if !is_single_cell {
+        let full_rows = sc1 == 0 && sc2 >= MAX_COL_IDX;
+        let full_cols = sr1 == 0 && sr2 >= MAX_ROW_IDX;
+
+        if full_rows && full_cols {
+            let (r1, c1, r2, c2) = sheet.used_bounds()?;
+            if r2 <= r1 {
+                return None;
+            }
+            let r1 = refine_autofilter_header_row(
+                sheet,
+                r1,
+                c1,
+                r2,
+                c2,
+                sel_start.0,
+                sel_start.1,
+            );
+            return (r2 > r1).then_some((r1, c1, r2, c2));
+        }
+
+        if full_rows {
+            // 整行选择（如点行标 2 选 2:2）：表头严格钉在 sr1，绝不向上跨到标题行
+            let (c1, c2) = row_span_col_bounds(sheet, sr1, sr2)?;
+            if sr1 == sr2 {
+                let (c1, r2, c2) = expand_region_from_fixed_top(sheet, sr1, c1, c2);
+                return (r2 > sr1).then_some((sr1, c1, r2, c2));
+            }
+            return (sr2 > sr1).then_some((sr1, c1, sr2, c2));
+        }
+
+        if full_cols {
+            // 整列选择（如点列标 E 或 D:I）：列严格锁定为 sc1..=sc2，行收窄到该列区非空边界
+            let (r1, r2) = col_span_row_bounds(sheet, sc1, sc2)?;
+            if r2 <= r1 {
+                return None;
+            }
+            let r1 = refine_autofilter_header_row(
+                sheet,
+                r1,
+                sc1,
+                r2,
+                sc2,
+                sel_start.0,
+                sel_start.1,
+            );
+            return (r2 > r1).then_some((r1, sc1, r2, sc2));
+        }
+
+        if sr1 == sr2 {
+            // 单行局部选择（如 A2:I2 或 D2:I2）：表头钉在 sr1，列钉在 sc1..=sc2，向下连续扩展数据行
+            let r2 = expand_down_contiguous(sheet, sr1, sc1, sc2);
+            return (r2 > sr1).then_some((sr1, sc1, r2, sc2));
+        }
+
+        // 多行局部选择（如 A2:I50）：严格尊重用户框选
+        return Some((sr1, sc1, sr2, sc2));
+    }
+
+    let sel_r = if single_merged && sc1 == sc2 { sr2 } else { sr1 };
+    let sel_c = sc1;
+    let (r1, c1, r2, c2) = current_region(sheet, sel_r, sel_c);
+    if r2 <= r1 {
+        return None;
+    }
+    let r1 = refine_autofilter_header_row(sheet, r1, c1, r2, c2, sel_r, sel_c);
+    (r2 > r1).then_some((r1, c1, r2, c2))
+}
+
+fn cell_is_nonempty(sheet: &Sheet, r: u32, c: u32) -> bool {
+    sheet.get_view(r, c).is_some_and(|v| {
+        v.formula().is_some()
+            || match v.value().as_ref() {
+                Value::Empty => false,
+                Value::Text(s) => !s.trim().is_empty(),
+                _ => true,
+            }
+    })
+}
+
+fn expand_down_contiguous(sheet: &Sheet, top_r: u32, c1: u32, c2: u32) -> u32 {
+    let Some((_, _, ur2, _)) = sheet.used_bounds() else {
+        return top_r;
+    };
+    let cells = sheet.cells();
+    let mut r2 = top_r;
+    while r2 < ur2 && cells.row_has_any_in(r2 + 1, c1, c2) {
+        r2 += 1;
+    }
+    r2
+}
+
+fn expand_region_from_fixed_top(
+    sheet: &Sheet,
+    top_r: u32,
+    mut c1: u32,
+    mut c2: u32,
+) -> (u32, u32, u32) {
+    let Some((_, uc1, ur2, uc2)) = sheet.used_bounds() else {
+        return (c1, top_r, c2);
+    };
+    let min_c = uc1.min(c1);
+    let max_c = uc2.max(c2);
+    let max_r = ur2.max(top_r);
+    let cells = sheet.cells();
+    let mut r2 = top_r;
+    loop {
+        let mut changed = false;
+        let c_lo = c1.saturating_sub(1).max(min_c);
+        let c_hi = c2.saturating_add(1).min(max_c);
+        while r2 < max_r && cells.row_has_any_in(r2 + 1, c_lo, c_hi) {
+            r2 += 1;
+            changed = true;
+        }
+        let r_hi = r2.saturating_add(1).min(max_r);
+        while c1 > min_c && cells.col_has_any_in(c1 - 1, top_r, r_hi) {
+            c1 -= 1;
+            changed = true;
+        }
+        while c2 < max_c && cells.col_has_any_in(c2 + 1, top_r, r_hi) {
+            c2 += 1;
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
+    }
+    (c1, r2, c2)
+}
+
+fn row_span_col_bounds(sheet: &Sheet, r1: u32, r2: u32) -> Option<(u32, u32)> {
+    let (ur1, uc1, ur2, uc2) = sheet.used_bounds()?;
+    let lo_r = r1.max(ur1);
+    let hi_r = r2.min(ur2);
+    if lo_r > hi_r {
+        return None;
+    }
+    let cells = sheet.cells();
+    let mut first = (uc1..=uc2).find(|&c| cells.col_has_any_in(c, lo_r, hi_r));
+    let mut last = (uc1..=uc2).rev().find(|&c| cells.col_has_any_in(c, lo_r, hi_r));
+    for &(mr1, mc1, mr2, mc2) in &sheet.merges {
+        if mr1 <= hi_r && mr2 >= lo_r && cell_is_nonempty(sheet, mr1, mc1) {
+            first = Some(first.map_or(mc1, |v| v.min(mc1)));
+            last = Some(last.map_or(mc2, |v| v.max(mc2)));
+        }
+    }
+    Some((first?, last?))
+}
+
+fn col_span_row_bounds(sheet: &Sheet, c1: u32, c2: u32) -> Option<(u32, u32)> {
+    let (ur1, uc1, ur2, uc2) = sheet.used_bounds()?;
+    let lo_c = c1.max(uc1);
+    let hi_c = c2.min(uc2);
+    if lo_c > hi_c {
+        return None;
+    }
+    let cells = sheet.cells();
+    let first = (ur1..=ur2).find(|&r| cells.row_has_any_in(r, lo_c, hi_c))?;
+    let last = (ur1..=ur2).rev().find(|&r| cells.row_has_any_in(r, lo_c, hi_c))?;
+    Some((first, last))
+}
+
+fn row_header_metrics(
+    sheet: &Sheet,
+    merges: &[(u32, u32, u32, u32)],
+    r: u32,
+    c1: u32,
+    c2: u32,
+) -> (usize, usize) {
+    let mut slots = 0usize;
+    let mut horiz_merged_cols = 0usize;
+    for c in c1..=c2 {
+        if let Some(&(mr1, mc1, _mr2, mc2)) = merges
+            .iter()
+            .find(|&&(mr1, mc1, mr2, mc2)| r >= mr1 && r <= mr2 && c >= mc1 && c <= mc2)
+        {
+            if mc2 > mc1 {
+                horiz_merged_cols += 1;
+                if c == mc1.max(c1) && cell_is_nonempty(sheet, mr1, mc1) {
+                    slots += 1;
+                }
+            } else if cell_is_nonempty(sheet, mr1, mc1) {
+                slots += 1;
+            }
+        } else if cell_is_nonempty(sheet, r, c) {
+            slots += 1;
+        }
+    }
+    (slots, horiz_merged_cols)
+}
+
+fn cell_is_blank_or_non_anchor_horiz_merge(
+    sheet: &Sheet,
+    merges: &[(u32, u32, u32, u32)],
+    r: u32,
+    c: u32,
+) -> bool {
+    if let Some(&(_mr1, mc1, _mr2, mc2)) = merges
+        .iter()
+        .find(|&&(mr1, mc1, mr2, mc2)| r >= mr1 && r <= mr2 && c >= mc1 && c <= mc2)
+    {
+        return mc2 > mc1 && c > mc1;
+    }
+    !cell_is_nonempty(sheet, r, c)
+}
+
+fn row_looks_like_column_header(
+    sheet: &Sheet,
+    merges: &[(u32, u32, u32, u32)],
+    row: u32,
+    c1: u32,
+    c2: u32,
+    r2: u32,
+) -> bool {
+    if row >= r2 {
+        return false;
+    }
+    let data_r = row + 1;
+    let mut total = 0usize;
+    let mut text_count = 0usize;
+    let mut num_count = 0usize;
+    let mut data_num_count = 0usize;
+    let mut style_diff_count = 0usize;
+
+    for c in c1..=c2 {
+        let (src_r, src_c) = merges
+            .iter()
+            .find(|&&(mr1, mc1, mr2, mc2)| row >= mr1 && row <= mr2 && c >= mc1 && c <= mc2)
+            .map(|&(mr1, mc1, _, _)| (mr1, mc1))
+            .unwrap_or((row, c));
+        if let Some(view) = sheet.get_view(src_r, src_c) {
+            let is_nonempty = view.formula().is_some()
+                || match view.value().as_ref() {
+                    Value::Empty => false,
+                    Value::Text(s) => !s.trim().is_empty(),
+                    _ => true,
+                };
+            if is_nonempty {
+                total += 1;
+                if view.formula().is_none() && matches!(view.value().as_ref(), Value::Text(_)) {
+                    text_count += 1;
+                } else if matches!(view.value().as_ref(), Value::Number(_)) {
+                    num_count += 1;
+                }
+                if sheet.style_of(row, c) != sheet.style_of(data_r, c) {
+                    style_diff_count += 1;
+                }
+            }
+        }
+        if let Some(dv) = sheet.get_view(data_r, c) {
+            if matches!(dv.value().as_ref(), Value::Number(_)) {
+                data_num_count += 1;
+            }
+        }
+    }
+
+    if total < 2 {
+        return false;
+    }
+    text_count == total
+        || style_diff_count.saturating_mul(2) >= total
+        || (text_count.saturating_mul(2) >= total && data_num_count > num_count)
+        || (num_count > 0 && data_num_count == 0)
+}
+
+fn refine_autofilter_header_row(
+    sheet: &Sheet,
+    mut r1: u32,
+    c1: u32,
+    r2: u32,
+    c2: u32,
+    sel_r: u32,
+    sel_c: u32,
+) -> u32 {
+    if c2 <= c1 || sel_r <= r1 || r2 <= r1 + 1 {
+        return r1;
+    }
+    let top_merges: Vec<(u32, u32, u32, u32)> = sheet
+        .merges
+        .iter()
+        .copied()
+        .filter(|&(mr1, mc1, mr2, mc2)| {
+            mr1 <= sel_r && mr2 >= r1 && mc1 <= c2 && mc2 >= c1
+        })
+        .collect();
+
+    while r1 < sel_r && r1 + 1 < r2 {
+        let next_r = r1 + 1;
+        let (slots_r, horiz_merged_r) = row_header_metrics(sheet, &top_merges, r1, c1, c2);
+        let (slots_next, _horiz_merged_next) =
+            row_header_metrics(sheet, &top_merges, next_r, c1, c2);
+
+        if slots_next < 2 {
+            break;
+        }
+
+        // 情况 A：顶行是单格大标题或整行合并横幅（如 A1:Z1 合并或仅 A1 有文字，B1..Z1 为空）
+        let is_single_title_banner = slots_r <= 1 && slots_next >= 2;
+
+        // 情况 B：顶行是含水平合并的多级分组父表头（如「基本信息」/「考勤统计」），下一行展开为各列明细表头
+        let above_sel_blank_or_horiz_sub =
+            cell_is_blank_or_non_anchor_horiz_merge(sheet, &top_merges, r1, sel_c);
+        let is_grouped_super_header = horiz_merged_r > 0
+            && slots_next > slots_r
+            && row_looks_like_column_header(sheet, &top_merges, next_r, c1, c2, r2);
+
+        // 情况 C：顶行是未合并的稀疏元信息/分组行（如仅 A1、J1 有分组名，其余留空），
+        // 且用户所点列在顶行为空、下一行具备明显列头特征
+        let is_sparse_metadata_row = horiz_merged_r == 0
+            && slots_r >= 2
+            && slots_r.saturating_mul(2) <= slots_next
+            && above_sel_blank_or_horiz_sub
+            && row_looks_like_column_header(sheet, &top_merges, next_r, c1, c2, r2);
+
+        if is_single_title_banner || is_grouped_super_header || is_sparse_metadata_row {
+            r1 = next_r;
+        } else {
+            break;
+        }
+    }
+    r1
+}
+
 /// 比价方式：
 /// - 文本类：Contains/NotContains/Begins/Ends
 /// - 数值类：Eq/Ne/Gt/Ge/Lt/Le/Between（两边都能转成数字就按数字比，否则按文本比）
@@ -2391,5 +2744,153 @@ mod tests {
         let (empty_f_choices, empty_f_numeric) = FilterColumn::new(&s, (0, 0, 600, 2), 2).choices();
         assert!(!empty_f_numeric);
         assert_eq!(empty_f_choices, vec![String::new()]);
+    }
+
+    #[test]
+    fn infer_autofilter_skips_banner_and_grouped_superheader_rows_from_e2() {
+        let txt = |s: &str| crate::model::Cell {
+            value: Value::Text(s.into()),
+            formula: None,
+        };
+        let num = |n: f64| crate::model::Cell {
+            value: Value::Number(n),
+            formula: None,
+        };
+        let fill_headers_and_data = |sh: &mut Sheet, header_row: u32, cols: usize| {
+            let headers = [
+                "姓名", "考勤组", "部门", "组织架构", "性别", "职务", "人员类型", "员工状态",
+                "合同公司", "工号", "入职日期", "离职日期",
+            ];
+            for (c, &h) in headers.iter().take(cols).enumerate() {
+                sh.set(header_row, c as u32, txt(h));
+            }
+            for r in (header_row + 1)..=(header_row + 4) {
+                sh.set(r, 0, txt("张三"));
+                sh.set(r, 1, txt("设计组"));
+                sh.set(r, 2, txt("设计部"));
+                sh.set(r, 3, txt("卡是纺科技"));
+                sh.set(r, 4, txt("女"));
+                sh.set(r, 5, txt("花型设计师"));
+                if cols > 6 {
+                    sh.set(r, 6, txt("正式"));
+                }
+                if cols > 7 {
+                    sh.set(r, 7, txt("在职"));
+                }
+                if cols > 8 {
+                    sh.set(r, 8, txt("响飞"));
+                }
+                if cols > 9 {
+                    sh.set(r, 9, txt("-"));
+                }
+                if cols > 10 {
+                    sh.set(r, 10, txt("2026-11-02"));
+                }
+                if cols > 11 {
+                    sh.set(r, 11, txt("-"));
+                }
+            }
+        };
+
+        // 1. 整行合并大标题横幅（A1:I1 合并）+ 第 2 行列头：在 E2 或数据格 E4 点筛选都应落在第 2 行
+        let mut s_banner = Sheet::new("Banner");
+        s_banner.set(0, 0, txt("日统计_20261101_20261130"));
+        s_banner.merge_range(0, 0, 0, 8);
+        fill_headers_and_data(&mut s_banner, 1, 9);
+        assert_eq!(infer_autofilter_range(&s_banner, (1, 4), (1, 4)), Some((1, 0, 5, 8)));
+        assert_eq!(infer_autofilter_range(&s_banner, (3, 4), (3, 4)), Some((1, 0, 5, 8)));
+
+        // 2. 钉钉式二级分组表头（A1:A2 纵向合并 + C1:I1 水平合并「基本信息」+ J1:L1「考勤统计」）
+        let mut s_grouped = Sheet::new("DingTalk");
+        fill_headers_and_data(&mut s_grouped, 1, 12);
+        s_grouped.set(0, 0, txt("姓名"));
+        s_grouped.set(1, 0, crate::model::Cell::default());
+        s_grouped.merge_range(0, 0, 1, 0);
+        s_grouped.set(0, 1, txt("考勤组"));
+        s_grouped.set(1, 1, crate::model::Cell::default());
+        s_grouped.merge_range(0, 1, 1, 1);
+        s_grouped.set(0, 2, txt("基本信息"));
+        s_grouped.merge_range(0, 2, 0, 8);
+        s_grouped.set(0, 9, txt("考勤统计"));
+        s_grouped.merge_range(0, 9, 0, 11);
+        assert_eq!(infer_autofilter_range(&s_grouped, (1, 4), (1, 4)), Some((1, 0, 5, 11)));
+        assert_eq!(infer_autofilter_range(&s_grouped, (3, 4), (3, 4)), Some((1, 0, 5, 11)));
+        // 点击纵向合并列头 A1:A2（「姓名」）同样落在第 2 行
+        assert_eq!(infer_autofilter_range(&s_grouped, (0, 0), (1, 0)), Some((1, 0, 5, 11)));
+
+        // 3. 未合并的单格标题行（仅 A1 有标题，B1:I1 空白）
+        let mut s_unmerged_title = Sheet::new("UnmergedTitle");
+        s_unmerged_title.set(0, 0, txt("考勤统计总表"));
+        fill_headers_and_data(&mut s_unmerged_title, 1, 9);
+        assert_eq!(infer_autofilter_range(&s_unmerged_title, (1, 4), (1, 4)), Some((1, 0, 5, 8)));
+
+        // 4. 双层横幅 + 分组表头（第 1 行合并大标题，第 2 行合并分组头，第 3 行真实列头）
+        let mut s_two_level = Sheet::new("TwoLevel");
+        s_two_level.set(0, 0, txt("公司考勤日报"));
+        s_two_level.merge_range(0, 0, 0, 8);
+        s_two_level.set(1, 0, txt("组织信息"));
+        s_two_level.merge_range(1, 0, 1, 4);
+        s_two_level.set(1, 5, txt("任职信息"));
+        s_two_level.merge_range(1, 5, 1, 8);
+        fill_headers_and_data(&mut s_two_level, 2, 9);
+        assert_eq!(infer_autofilter_range(&s_two_level, (2, 4), (2, 4)), Some((2, 0, 6, 8)));
+
+        // 5. 未合并稀疏分组提示行（仅 A1、F1 有字，E1 为空）+ 第 2 行纯文本列头
+        let mut s_sparse_meta = Sheet::new("SparseMeta");
+        s_sparse_meta.set(0, 0, txt("基本信息"));
+        s_sparse_meta.set(0, 5, txt("岗位信息"));
+        fill_headers_and_data(&mut s_sparse_meta, 1, 9);
+        assert_eq!(infer_autofilter_range(&s_sparse_meta, (1, 4), (1, 4)), Some((1, 0, 5, 8)));
+
+        // 6. 显式多选：整行 2:2、单行局部 D2:I2、多行局部 D2:I4、整列 E:E 均须精确生效
+        assert_eq!(
+            infer_autofilter_range(&s_banner, (1, 0), (1, crate::sync::MAX_COLS - 1)),
+            Some((1, 0, 5, 8))
+        );
+        assert_eq!(
+            infer_autofilter_range(&s_banner, (1, 3), (1, 8)),
+            Some((1, 3, 5, 8))
+        );
+        assert_eq!(
+            infer_autofilter_range(&s_banner, (1, 3), (3, 8)),
+            Some((1, 3, 3, 8))
+        );
+        assert_eq!(
+            infer_autofilter_range(&s_unmerged_title, (0, 4), (crate::sync::MAX_ROWS - 1, 4)),
+            Some((1, 4, 5, 4))
+        );
+
+        // 7. 普通首行表头（无横幅）：在任意数据格或表头格点筛选均应保持第 1 行
+        let mut s_plain = Sheet::new("Plain");
+        fill_headers_and_data(&mut s_plain, 0, 6);
+        assert_eq!(infer_autofilter_range(&s_plain, (0, 0), (0, 0)), Some((0, 0, 4, 5)));
+        assert_eq!(infer_autofilter_range(&s_plain, (1, 4), (1, 4)), Some((0, 0, 4, 5)));
+        assert_eq!(infer_autofilter_range(&s_plain, (3, 4), (3, 4)), Some((0, 0, 4, 5)));
+
+        // 8. 正常带局部合并的第 1 行表头 + 第 2 行即数值数据（样式相同）：不得误跳过第 1 行
+        let mut s_data_row2 = Sheet::new("DataRow2");
+        s_data_row2.set(0, 0, txt("金额"));
+        s_data_row2.merge_range(0, 0, 0, 1);
+        s_data_row2.set(0, 2, txt("日期"));
+        for r in 1..=4u32 {
+            s_data_row2.set(r, 0, num(f64::from(r) * 100.0));
+            s_data_row2.set(r, 1, txt("CNY"));
+            s_data_row2.set(r, 2, num(46000.0 + f64::from(r)));
+        }
+        assert_eq!(infer_autofilter_range(&s_data_row2, (0, 0), (0, 0)), Some((0, 0, 4, 2)));
+        assert_eq!(infer_autofilter_range(&s_data_row2, (1, 0), (1, 0)), Some((0, 0, 4, 2)));
+        assert_eq!(infer_autofilter_range(&s_data_row2, (1, 1), (1, 1)), Some((0, 0, 4, 2)));
+        assert_eq!(infer_autofilter_range(&s_data_row2, (3, 2), (3, 2)), Some((0, 0, 4, 2)));
+
+        // 9. 仅带底色样式/空白字符的空合并横幅行 + 第 2 行列头
+        let mut s_styled_blank_banner = Sheet::new("StyledBlankBanner");
+        s_styled_blank_banner.set(0, 0, txt("   "));
+        s_styled_blank_banner.set_style(0, 0, 1);
+        s_styled_blank_banner.merge_range(0, 0, 0, 8);
+        fill_headers_and_data(&mut s_styled_blank_banner, 1, 9);
+        assert_eq!(
+            infer_autofilter_range(&s_styled_blank_banner, (1, 4), (1, 4)),
+            Some((1, 0, 5, 8))
+        );
     }
 }
