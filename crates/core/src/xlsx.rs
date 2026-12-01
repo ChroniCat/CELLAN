@@ -121,12 +121,31 @@ pub struct LoadProblem {
     pub fatal: bool,
 }
 
+/// Calculation state reported by the OOXML producer. A cached value alone does
+/// not say whether the calculation that produced it ever finished.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OpenFormulaCache {
+    /// The workbook declares a completed calculation. `Workbook::calc_pending`
+    /// and these per-cell exceptions take precedence over this declaration.
+    pub declared_current: bool,
+    /// Worksheet formula cells explicitly marked for the next calculation.
+    pub dirty_formulas: Vec<crate::formula::deps::CellKey>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LoadDiag {
     pub problems: Vec<LoadProblem>,
+    pub open_formula_cache: OpenFormulaCache,
 }
 
 impl LoadDiag {
+    fn take_sheet_diagnostics(&mut self, sheet: usize, part: &mut sheets::Loaded) {
+        self.problems.append(&mut part.diag.problems);
+        self.open_formula_cache.dirty_formulas.extend(
+            part.dirty_formulas.drain(..).map(|(row, col)| (sheet, row, col)),
+        );
+    }
+
     pub fn push(&mut self, sheet: Option<&str>, part: &str, what: &str, detail: String, fatal: bool) {
         self.problems.push(LoadProblem {
             sheet: sheet.map(|s| s.to_string()),
@@ -798,7 +817,11 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
         }
     }
     let states = crate::patch::sheet_visibility_xml(&workbook_xml);
-    let recalc_on_load = requires_open_recalc(&workbook_xml);
+    let declaration = cache_declaration(&workbook_xml);
+    let mut recalc_on_load = declaration == CacheDeclaration::Recalculate;
+    // The fallback reader does not expose per-formula calculation flags.
+    diag.open_formula_cache.declared_current =
+        header.is_some() && declaration == CacheDeclaration::Current;
     drop(workbook_xml);
     let mut clean_fast_meta_outer: std::collections::HashMap<
         String,
@@ -830,6 +853,8 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
         style_ids = ids_back;
         let loaded = loaded_res?;
         for mut part in loaded {
+            recalc_on_load |= part.full_calc_on_load;
+            diag.take_sheet_diagnostics(wb.sheets.len(), &mut part);
             if part.clean_shell.is_some() {
                 clean_fast_meta_outer.insert(
                     part.sheet.name.clone(),
@@ -846,7 +871,6 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
             }
             part.sheet.loading = false;
             part.sheet.edited = false;
-            diag.problems.extend(part.diag.problems);
             wb.sheets.push(part.sheet);
         }
     } else if let Some(reader) = &mut reader {
@@ -1342,19 +1366,37 @@ fn clip_intervals(a: &[(u32, u32)], lo: u32, hi: u32) -> Vec<(u32, u32)> {
     out
 }
 
-/// Cached numbers can be placeholders even when every formula has a <v> element.
-fn requires_open_recalc(workbook_xml: &str) -> bool {
-    roxmltree::Document::parse(workbook_xml).ok().is_some_and(|doc| {
-        let root = doc.root_element();
-        root.children().find(|n| n.is_element() && n.tag_name().name() == "calcPr"
-            && n.tag_name().namespace() == root.tag_name().namespace())
-            .is_some_and(|p| {
-                ["fullCalcOnLoad", "forceFullCalc"].iter()
-                    .any(|attr| matches!(p.attribute(*attr), Some("1" | "true")))
-                    || matches!(p.attribute("calcCompleted"), Some("0" | "false"))
-                    || p.attribute("calcId") == Some("0")
-            })
-    })
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CacheDeclaration {
+    Unknown,
+    Current,
+    Recalculate,
+}
+
+fn cache_declaration(workbook_xml: &str) -> CacheDeclaration {
+    let Ok(doc) = roxmltree::Document::parse(workbook_xml) else {
+        return CacheDeclaration::Unknown;
+    };
+    let root = doc.root_element();
+    let mut properties = root.children().filter(|n| {
+        n.is_element() && n.tag_name().name() == "calcPr"
+            && n.tag_name().namespace() == root.tag_name().namespace()
+    });
+    let Some(calc) = properties.next() else { return CacheDeclaration::Unknown };
+    let attr = |key| calc.attribute(key).map(str::trim);
+    if properties.next().is_some()
+        || ["fullCalcOnLoad", "forceFullCalc"].iter()
+            .any(|key| !matches!(attr(*key), None | Some("false" | "0")))
+        || !matches!(attr("calcCompleted"), None | Some("true" | "1"))
+    {
+        return CacheDeclaration::Recalculate;
+    }
+    match attr("calcId").map(str::parse::<u32>) {
+        Some(Ok(0)) => CacheDeclaration::Recalculate,
+        Some(Ok(_)) => CacheDeclaration::Current,
+        None if attr("calcCompleted").is_some() => CacheDeclaration::Current,
+        _ => CacheDeclaration::Unknown,
+    }
 }
 
 fn mark_uncalculated_import(wb: &mut Workbook, full: bool) {
@@ -3496,7 +3538,9 @@ fn try_load_ooxml_from_memory(
         }
     }
     let states = crate::patch::sheet_visibility_xml(&workbook_xml);
-    let recalc_on_load = requires_open_recalc(&workbook_xml);
+    let declaration = cache_declaration(&workbook_xml);
+    let mut recalc_on_load = declaration == CacheDeclaration::Recalculate;
+    diag.open_formula_cache.declared_current = declaration == CacheDeclaration::Current;
     drop(workbook_xml);
 
     let style_lookup = sheets::StyleLookup::new(
@@ -3530,6 +3574,8 @@ fn try_load_ooxml_from_memory(
     > = std::collections::HashMap::new();
     let mut layouts = std::collections::HashMap::new();
     for mut part in loaded {
+        recalc_on_load |= part.full_calc_on_load;
+        diag.take_sheet_diagnostics(wb.sheets.len(), &mut part);
         if part.clean_shell.is_some() {
             clean_fast_meta_outer.insert(
                 part.sheet.name.clone(),
@@ -3546,7 +3592,6 @@ fn try_load_ooxml_from_memory(
         }
         part.sheet.loading = false;
         part.sheet.edited = false;
-        diag.problems.extend(part.diag.problems);
         wb.sheets.push(part.sheet);
     }
     if wb.sheets.is_empty() {
@@ -5285,18 +5330,112 @@ mod tests {
         let doc = roxmltree::Document::parse(&workbook).unwrap();
         let calc_pr = doc.root_element().children()
             .find(|n| n.is_element() && n.tag_name().name() == "calcPr").unwrap().range();
-        for (attrs, pending) in [
-            ("calcId='191029' fullCalcOnLoad='0'", false),
-            ("calcId='191029' calcMode='manual' fullCalcOnLoad='1'", false),
-            ("calcId='191029' forceFullCalc='true'", true),
-            ("calcId='191029' calcCompleted='false'", true),
-            ("calcId='0'", true),
+        for (attrs, pending, current) in [
+            ("calcId='191029' fullCalcOnLoad='0'", false, true),
+            ("calcCompleted='true'", false, true),
+            ("calcId='191029' calcMode='manual' fullCalcOnLoad='1'", false, false),
+            ("calcId='191029' forceFullCalc='true'", true, false),
+            ("calcId='191029' calcCompleted='false'", true, false),
+            ("calcId='0' calcCompleted='1'", true, false),
+            ("calcId='invalid'", false, false),
+            ("", false, false),
         ] {
             let mut xml = workbook.clone();
             xml.replace_range(calc_pr.clone(), &format!("<calcPr {attrs}/>"));
             crate::patch::append_entry(&path, "xl/workbook.xml", xml.as_bytes()).unwrap();
-            assert_eq!(load(&path).unwrap().calc_pending, pending, "{attrs}");
+            let (wb, diag) = load_diag(&path).unwrap();
+            assert_eq!(wb.calc_pending, pending, "{attrs}");
+            assert_eq!(diag.open_formula_cache.declared_current, current, "{attrs}");
         }
+    }
+
+    #[test]
+    fn open_formula_cache_flags_survive_disk_and_decrypted_memory_loaders() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.xlsx");
+        std::fs::write(&path, include_bytes!("../tests/fixtures/release-192/uncalculated.xlsx")).unwrap();
+        let book = String::from_utf8(read_part(&path, "xl/workbook.xml").unwrap()).unwrap()
+            .replace("fullCalcOnLoad=\"1\"", "fullCalcOnLoad=\"0\"");
+        let ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        for (cell_type, formula, cache, sheet_pr, dirty, full) in [
+            ("", "<f ca='true'>1+2</f>", "<v>1</v>", "", true, false),
+            (" t='str'", "<f ca='0'>\"\"</f>", "<v/>", "", false, false),
+            (" t='str'", "<f>\"\"</f>", "", "", false, true),
+            (" t='n'", "<f>1</f>", "<v/>", "", false, true),
+            (" t='b'", "<f>TRUE()</f>", "<v></v>", "", false, true),
+            ("", "<f>1</f>", "<v>bad-number</v>", "", false, true),
+            (" t='n'", "<f>1</f>", "<v>bad-number</v>", "", false, true),
+            (" t='b'", "<f>1</f>", "<v>bad-boolean</v>", "", false, true),
+            (" t='e'", "<f>1</f>", "<v>bad-error</v>", "", false, true),
+            (" t='d'", "<f>1</f>", "<v>bad-date</v>", "", false, true),
+            (" t='s'", "<f>1</f>", "<v>bad-index</v>", "", false, true),
+            (" t='s'", "<f>1</f>", "<v>999999</v>", "", false, true),
+            ("", "<f>1</f>", "<v>1</v>", "<s:sheetCalcPr fullCalcOnLoad='true'/>", false, true),
+            ("", "<f t='array' ref='A1:B1' aca='1'>1</f>", "<v>1</v>", "", false, true),
+        ] {
+            let sheet = format!(
+                "<worksheet xmlns='{ns}' xmlns:s='{ns}'><sheetData><row r='1'><c r='A1'{cell_type}>{formula}{cache}</c></row><row r='2'><c r='C2'><v>42</v></c></row></sheetData>{sheet_pr}</worksheet>"
+            );
+            crate::fixups::write_parts(&path, &[
+                ("xl/workbook.xml".into(), book.as_bytes().to_vec()),
+                ("xl/worksheets/sheet1.xml".into(), sheet.into_bytes()),
+            ]).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            for (wb, diag) in [
+                load_diag(&path).unwrap(),
+                try_load_ooxml_from_memory(&path, &bytes, None).unwrap().unwrap(),
+            ] {
+                assert!(diag.is_complete(), "{:?}", diag.problems);
+                assert!(diag.open_formula_cache.declared_current);
+                assert_eq!(wb.calc_pending, full, "{formula} {cache} {sheet_pr}");
+                assert!(wb.sheet(0).formula_of(0, 0).is_some());
+                assert_eq!(wb.sheet(0).value(1, 2), Value::Number(42.0));
+                let cells: &[(usize, u32, u32)] = if dirty { &[(0, 0, 0)] } else { &[] };
+                assert_eq!(diag.open_formula_cache.dirty_formulas, cells, "{formula}");
+            }
+        }
+    }
+
+    #[test]
+    fn open_formula_cache_checks_fixed_and_dynamic_array_tails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("array.xlsx");
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 1, Cell { formula: Some("=SEQUENCE(2)".into()), value: Value::Empty });
+        crate::formula::recalc_all(&mut wb);
+        save_atomic(&path, &wb).unwrap();
+        let ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        for cm in ["", " cm='1'"] {
+            for (tail, pending) in [
+                ("", true),
+                ("<c r='B2'/>", true),
+                ("<c r='B2' t='str'><v/></c>", false),
+                ("<c r='B2'><v>2</v></c>", false),
+            ] {
+                let xml = format!(
+                    "<worksheet xmlns='{ns}'><sheetData><row r='1'><c r='B1'{cm}><f t='array' ref='B1:B2'>SEQUENCE(2)</f><v>1</v></c></row><row r='2'>{tail}</row></sheetData></worksheet>"
+                );
+                crate::fixups::write_parts(&path, &[("xl/worksheets/sheet1.xml".into(), xml.into_bytes())]).unwrap();
+                let (mut imported, diag) = load_diag(&path).unwrap();
+                assert!(diag.is_complete() && diag.open_formula_cache.declared_current);
+                let sheet = imported.sheet(0);
+                assert_eq!(sheet.arrays.len(), usize::from(cm.is_empty()));
+                assert_eq!(sheet.spill_shapes.len(), usize::from(!cm.is_empty()));
+                assert_eq!(imported.calc_pending, pending, "{cm} {tail}");
+                if pending {
+                    crate::formula::recalc_all(&mut imported);
+                    assert_eq!(imported.sheet(0).value(1, 1), Value::Number(2.0));
+                }
+            }
+        }
+        // A blocked spill declares no materialized tails, even if the next cell is occupied.
+        let blocked = format!(
+            "<worksheet xmlns='{ns}'><sheetData><row r='1'><c r='B1' cm='1' t='e'><f t='array' ref='B1'>SEQUENCE(2)</f><v>#SPILL!</v></c></row><row r='2'><c r='B2'><v>10</v></c></row></sheetData></worksheet>"
+        );
+        crate::fixups::write_parts(&path, &[("xl/worksheets/sheet1.xml".into(), blocked.into_bytes())]).unwrap();
+        let (imported, _) = load_diag(&path).unwrap();
+        assert_eq!(imported.sheet(0).spill_shapes.get(&CellRef::new(0, 1)), Some(&(0, 0)));
+        assert!(!imported.calc_pending);
     }
 
     #[test]

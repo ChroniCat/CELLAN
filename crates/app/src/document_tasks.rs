@@ -68,6 +68,8 @@ pub(crate) struct AuditSaveReceipt {
 #[derive(Default)]
 pub(crate) struct DocumentTasks {
     pub open_rx: Option<Receiver<OpenMsg>>,
+    /// The first visible caches are still being checked by this document's open worker.
+    pub checking_open_formulas: bool,
     pub reorder: Option<super::data_reorder::Pending>,
     pub busy: bool,
     pub needs_full: bool,
@@ -506,7 +508,7 @@ impl DocumentTasks {
     }
 
     pub fn recalc_pending(&self) -> bool {
-        self.needs_full || !self.dirty_recalc_seeds.is_empty()
+        self.checking_open_formulas || self.needs_full || !self.dirty_recalc_seeds.is_empty()
     }
 
     pub fn start_save(&mut self, wb: &mut Workbook, target: PathBuf) {
@@ -539,7 +541,8 @@ impl DocumentTasks {
         debug_assert!(self.saving.is_none());
         let mut snapshot = wb.clone();
         let (tx, rx) = mpsc::channel();
-        let used_dirty_graph = deps.is_some() && !self.needs_full && !snapshot.calc_iterate;
+        let use_graph = !self.checking_open_formulas && !self.needs_full && !snapshot.calc_iterate;
+        let used_dirty_graph = deps.is_some() && use_graph;
         let started = Instant::now();
         self.saving = Some(PendingSave {
             target: target.clone(),
@@ -558,8 +561,8 @@ impl DocumentTasks {
             snapshot.calc_pending = true;
         }
         let structure = self.structural_recalc.as_ref()
-            .filter(|s| recalc && self.needs_full && Some(s.generation) == generation).cloned();
-        let incremental = deps.filter(|_| recalc && !self.needs_full && !snapshot.calc_iterate && !snapshot.precision_as_displayed)
+            .filter(|s| recalc && !self.checking_open_formulas && self.needs_full && Some(s.generation) == generation).cloned();
+        let incremental = deps.filter(|_| recalc && use_graph && !snapshot.precision_as_displayed)
             .map(|graph| (graph, self.dirty_recalc_seeds.iter().copied().collect::<Vec<_>>()));
         let audit_ctx = self.next_audit_ctx.take();
         let history_root = self.history_root.take();

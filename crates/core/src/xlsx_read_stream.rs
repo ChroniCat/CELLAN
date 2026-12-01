@@ -1452,6 +1452,7 @@ fn try_fast_decode_row(
             _ if v_bytes.is_empty() => crate::model::Value::Empty,
             b"" => match fast_parse_f64_bytes(v_bytes) {
                 Some(n) => crate::model::Value::Number(n),
+                None if formula.is_some() => return FastRow::FallbackRow,
                 None => match std::str::from_utf8(v_bytes) {
                     Ok(s) => crate::model::Value::Text(s.into()),
                     Err(_) => return FastRow::FallbackRow,
@@ -1694,6 +1695,8 @@ impl Rows {
 
     fn append(self, out: &mut Loaded, formulas: &mut Formulas, shell: &mut String) -> Result<()> {
         out.all_rows_clean &= self.all_rows_clean;
+        out.full_calc_on_load |= self.local.full_calc_on_load;
+        out.dirty_formulas.extend(self.local.dirty_formulas);
         out.sheet.source_needs_dom_repair |= self.local.sheet.source_needs_dom_repair;
         for ((r, c), cell) in self.cells {
             out.sheet.set(r, c, cell);
