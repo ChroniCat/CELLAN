@@ -583,8 +583,13 @@ impl AuditSnap {
         match v {
             Value::Empty => Self::Empty,
             Value::Number(n) => {
-                let norm = if *n == 0.0 { 0.0 } else { *n };
-                Self::Num(norm)
+                if !n.is_finite() {
+                    // 与 xlsx_fresh 落盘规则保持一致：NaN / ±Infinity 落盘为错误单元格 #NUM!
+                    Self::Err("#NUM!".into())
+                } else {
+                    let norm = if *n == 0.0 { 0.0 } else { *n };
+                    Self::Num(norm)
+                }
             }
             Value::Bool(b) => Self::Bool(*b),
             Value::Error(e) => Self::Err(e.text().to_string()),
@@ -1085,11 +1090,21 @@ fn write_cell_view_canonical(v: CellView<'_>, h: &mut Sha256) -> bool {
     match v.value().as_ref() {
         Value::Empty => false,
         Value::Number(n) => {
-            let norm = if *n == 0.0 { 0.0 } else { *n };
-            h.update(b"N:");
-            h.update(canonical_f64_bits(norm).to_le_bytes());
-            h.update(b";");
-            true
+            if !n.is_finite() {
+                // 与 xlsx_fresh 写盘保持一致：非有限浮点落盘为 #NUM! 错误格
+                let txt = "#NUM!";
+                h.update(b"X:");
+                h.update((txt.len() as u32).to_le_bytes());
+                h.update(txt.as_bytes());
+                h.update(b";");
+                true
+            } else {
+                let norm = if *n == 0.0 { 0.0 } else { *n };
+                h.update(b"N:");
+                h.update(canonical_f64_bits(norm).to_le_bytes());
+                h.update(b";");
+                true
+            }
         }
         Value::Bool(b) => {
             h.update(if *b { b"B:1;" } else { b"B:0;" });
@@ -1132,9 +1147,18 @@ fn cells_audit_equal(a: CellView<'_>, b: CellView<'_>) -> bool {
         (None, None) => match (a.value().as_ref(), b.value().as_ref()) {
             (Value::Empty, Value::Empty) => true,
             (Value::Number(na), Value::Number(nb)) => {
-                let na = if *na == 0.0 { 0.0 } else { *na };
-                let nb = if *nb == 0.0 { 0.0 } else { *nb };
-                canonical_f64_bits(na) == canonical_f64_bits(nb)
+                if !na.is_finite() && !nb.is_finite() {
+                    true
+                } else if !na.is_finite() || !nb.is_finite() {
+                    false
+                } else {
+                    let na = if *na == 0.0 { 0.0 } else { *na };
+                    let nb = if *nb == 0.0 { 0.0 } else { *nb };
+                    canonical_f64_bits(na) == canonical_f64_bits(nb)
+                }
+            }
+            (Value::Number(n), Value::Error(e)) | (Value::Error(e), Value::Number(n)) => {
+                !n.is_finite() && e.text() == "#NUM!"
             }
             (Value::Bool(ba), Value::Bool(bb)) => ba == bb,
             (Value::Error(ea), Value::Error(eb)) => ea.text() == eb.text(),
@@ -1252,7 +1276,13 @@ fn audit_snap_from_cell_view_v1_legacy(v: CellView<'_>) -> AuditSnap {
     }
     match v.value().as_ref() {
         Value::Empty => AuditSnap::Empty,
-        Value::Number(n) => AuditSnap::Num(if *n == 0.0 { 0.0 } else { *n }),
+        Value::Number(n) => {
+            if !n.is_finite() {
+                AuditSnap::Err("#NUM!".into())
+            } else {
+                AuditSnap::Num(if *n == 0.0 { 0.0 } else { *n })
+            }
+        }
         Value::Bool(b) => AuditSnap::Bool(*b),
         Value::Error(e) => AuditSnap::Err(e.text().to_string()),
         Value::Text(s) => {
@@ -2733,14 +2763,23 @@ impl AuditLog {
                     summary: format!("归档包内提交 #{} 哈希链断裂", c.seq),
                 };
             }
-            let digest = c.compute_hash(&archive.doc_id);
+            let mut digest = c.compute_hash(&archive.doc_id);
             if hex_encode(&digest) != c.commit_hash {
-                return ColdArchiveVerifyResult {
-                    valid: false,
-                    matched_rollup_idx: Some(rollup_idx),
-                    commit_count: archive.commits.len(),
-                    summary: format!("归档包内提交 #{} 内容哈希被篡改", c.seq),
-                };
+                let mut repaired = c.clone();
+                if repair_legacy_float_drift_commit(
+                    &archive.doc_id,
+                    &archive.author_dict,
+                    &mut repaired,
+                ) {
+                    digest = repaired.compute_hash(&archive.doc_id);
+                } else {
+                    return ColdArchiveVerifyResult {
+                        valid: false,
+                        matched_rollup_idx: Some(rollup_idx),
+                        commit_count: archive.commits.len(),
+                        summary: format!("归档包内提交 #{} 内容哈希被篡改", c.seq),
+                    };
+                }
             }
             let sig_ok = archive
                 .author_dict
@@ -2941,7 +2980,7 @@ impl AuditLog {
         anyhow::ensure!(plain.len() >= blame_off + 4 + blame_len, "审计溯源段长度越界");
         let blame = decode_blame_varint(&plain[blame_off + 4..blame_off + 4 + blame_len])?;
 
-        Ok(Self {
+        let mut log = Self {
             version: header.version,
             doc_id: header.doc_id,
             created_ts_ms: header.created_ts_ms,
@@ -2955,7 +2994,23 @@ impl AuditLog {
             commits: header.commits,
             blame,
             last_compacted: None,
-        })
+        };
+        // 对旧版未开启 serde_json/float_roundtrip 时因重开再保存写入磁盘的 ±1~2 ULP 浮点漂移，
+        // 仅在能够完整还原出匹配原始 256-bit commit_hash 且通过作者 ECDSA 验签的精确位模式时自动无损修复。
+        log.repair_legacy_float_drift();
+        Ok(log)
+    }
+
+    fn repair_legacy_float_drift(&mut self) {
+        let doc_id = self.doc_id.clone();
+        for c in &mut self.commits {
+            if c.cells
+                .iter()
+                .any(|ch| matches!(ch.before, AuditSnap::Num(_)) || matches!(ch.after, AuditSnap::Num(_)))
+            {
+                let _ = repair_legacy_float_drift_commit(&doc_id, &self.author_dict, c);
+            }
+        }
     }
 
     pub fn encode_base64(&self) -> Result<String> {
@@ -3336,12 +3391,339 @@ fn canonical_f64_bits(n: f64) -> u64 {
 }
 
 fn normalize_formula_for_audit(f: &str) -> String {
-    let t = f.trim();
+    let norm = normalize_text_for_audit(f);
+    let t = norm.trim();
     if t.starts_with('=') {
         t.to_string()
     } else {
         format!("={t}")
     }
+}
+
+/// 复现旧版未开启 `serde_json/float_roundtrip` 时的近似浮点反序列化路径（`significand as f64 * / POW10[|exp|]`），
+/// 仅用于识别已被旧版重开再保存写回磁盘的 ±1~2 ULP 漂移浮点数并做密码学精确还原。
+fn legacy_serde_json_parse_f64(s: &str) -> Option<f64> {
+    static POW10: std::sync::OnceLock<[f64; 309]> = std::sync::OnceLock::new();
+    let pow10 = POW10.get_or_init(|| {
+        let mut arr = [0.0f64; 309];
+        for (i, slot) in arr.iter_mut().enumerate() {
+            *slot = format!("1e{i}").parse::<f64>().unwrap_or(f64::INFINITY);
+        }
+        arr
+    });
+
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    let positive = if bytes[i] == b'-' {
+        i += 1;
+        false
+    } else {
+        true
+    };
+    if i >= bytes.len() || !bytes[i].is_ascii_digit() {
+        return None;
+    }
+
+    let mut significand: u64 = 0;
+    let mut exponent: i32 = 0;
+    let mut overflowed = false;
+
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        let d = (bytes[i] - b'0') as u64;
+        if !overflowed {
+            if let Some(next) = significand.checked_mul(10).and_then(|v| v.checked_add(d)) {
+                significand = next;
+            } else {
+                overflowed = true;
+                exponent = exponent.saturating_add(1);
+            }
+        } else {
+            exponent = exponent.saturating_add(1);
+        }
+        i += 1;
+    }
+
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            let d = (bytes[i] - b'0') as u64;
+            if !overflowed {
+                if let Some(next) = significand.checked_mul(10).and_then(|v| v.checked_add(d)) {
+                    significand = next;
+                    exponent = exponent.saturating_sub(1);
+                } else {
+                    overflowed = true;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        let exp_pos = if i < bytes.len() && bytes[i] == b'-' {
+            i += 1;
+            false
+        } else {
+            if i < bytes.len() && bytes[i] == b'+' {
+                i += 1;
+            }
+            true
+        };
+        if i >= bytes.len() || !bytes[i].is_ascii_digit() {
+            return None;
+        }
+        let mut parsed_exp: i32 = 0;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            let d = (bytes[i] - b'0') as i32;
+            parsed_exp = parsed_exp.saturating_mul(10).saturating_add(d);
+            i += 1;
+        }
+        exponent = if exp_pos {
+            exponent.saturating_add(parsed_exp)
+        } else {
+            exponent.saturating_sub(parsed_exp)
+        };
+    }
+
+    if i != bytes.len() {
+        return None;
+    }
+
+    let mut f = significand as f64;
+    loop {
+        if let Some(&pow) = pow10.get(exponent.unsigned_abs() as usize) {
+            if exponent >= 0 {
+                f *= pow;
+                if f.is_infinite() {
+                    return None;
+                }
+            } else {
+                f /= pow;
+            }
+            break;
+        }
+        if f == 0.0 {
+            break;
+        }
+        if exponent >= 0 {
+            return None;
+        }
+        f /= 1e308;
+        exponent += 308;
+    }
+    Some(if positive { f } else { -f })
+}
+
+fn legacy_serde_json_roundtrip_f64(v: f64) -> Option<f64> {
+    if !v.is_finite() {
+        return None;
+    }
+    let s = serde_json::to_string(&v).ok()?;
+    legacy_serde_json_parse_f64(&s)
+}
+
+fn step_f64_ulp(v: f64, delta: i64) -> Option<f64> {
+    if !v.is_finite() || v == 0.0 {
+        return None;
+    }
+    if v < 0.0 {
+        return step_f64_ulp(-v, -delta).map(|x| -x);
+    }
+    let next_bits = v.to_bits().checked_add_signed(delta)?;
+    let out = f64::from_bits(next_bits);
+    (out.is_finite() && out > 0.0).then_some(out)
+}
+
+fn legacy_float_drift_preimages(stored: f64) -> Vec<f64> {
+    let mut out = Vec::new();
+    let stored_bits = canonical_f64_bits(stored);
+    // 优先尝试 ±1 ULP（单次旧版重开再保存最常见），再尝试 ±2 ULP（连续两次旧版保存或大指数）
+    for delta in [-1i64, 1, -2, 2] {
+        let Some(cand) = step_f64_ulp(stored, delta) else {
+            continue;
+        };
+        let Some(step1) = legacy_serde_json_roundtrip_f64(cand) else {
+            continue;
+        };
+        let reaches = canonical_f64_bits(step1) == stored_bits
+            || (delta.abs() == 2
+                && legacy_serde_json_roundtrip_f64(step1)
+                    .is_some_and(|step2| canonical_f64_bits(step2) == stored_bits));
+        if reaches {
+            out.push(cand);
+        }
+    }
+    out
+}
+
+fn is_high_precision_float(v: f64) -> bool {
+    let Ok(s) = serde_json::to_string(&v) else {
+        return false;
+    };
+    let digits = s.bytes().filter(|b| b.is_ascii_digit()).count();
+    digits >= 14 || s.contains('e') || s.contains('E')
+}
+
+/// 严格密码学验证下的旧版浮点 ±1~2 ULP 漂移自愈：
+/// 仅当还原后的完整 `AuditCommit` 同时满足
+/// 1) 256-bit SHA-256 `compute_hash` 与 `commit.commit_hash` 逐字节相等，且
+/// 2) 原作者公钥对 `commit.sig_hex` 的 ECDSA P-256 验签通过
+/// 时才写回原始精确位模式；任何人为篡改均绝对无法通过。
+fn repair_legacy_float_drift_commit(
+    doc_id: &str,
+    authors: &[AuditAuthor],
+    commit: &mut AuditCommit,
+) -> bool {
+    if commit.cells.is_empty() || commit.commit_hash.len() != 64 {
+        return false;
+    }
+    let cur_digest = commit.compute_hash(doc_id);
+    if hex_encode(&cur_digest) == commit.commit_hash {
+        return false;
+    }
+    let Some(author) = authors.get(commit.committer_idx as usize) else {
+        return false;
+    };
+    if author.pubkey_hex.is_empty() {
+        return false;
+    }
+
+    struct DriftSlot {
+        cell_idx: usize,
+        is_after: bool,
+        stored: f64,
+        preimages: Vec<f64>,
+    }
+
+    let mut high_slots = Vec::new();
+    let mut low_slots = Vec::new();
+    for (cell_idx, ch) in commit.cells.iter().enumerate() {
+        for (is_after, snap) in [(false, &ch.before), (true, &ch.after)] {
+            if let AuditSnap::Num(y) = *snap {
+                if !y.is_finite() || y == 0.0 {
+                    continue;
+                }
+                let preimages = legacy_float_drift_preimages(y);
+                if preimages.is_empty() {
+                    continue;
+                }
+                let slot = DriftSlot {
+                    cell_idx,
+                    is_after,
+                    stored: y,
+                    preimages,
+                };
+                if is_high_precision_float(y) {
+                    high_slots.push(slot);
+                } else {
+                    low_slots.push(slot);
+                }
+            }
+        }
+    }
+    if high_slots.is_empty() && low_slots.is_empty() {
+        return false;
+    }
+
+    let set_slot = |cells: &mut [AuditCellChange], slot: &DriftSlot, val: f64| {
+        if slot.is_after {
+            cells[slot.cell_idx].after = AuditSnap::Num(val);
+        } else {
+            cells[slot.cell_idx].before = AuditSnap::Num(val);
+        }
+    };
+    let matches_signed = |c: &AuditCommit| -> bool {
+        let digest = c.compute_hash(doc_id);
+        hex_encode(&digest) == c.commit_hash
+            && verify_digest_hex(&author.pubkey_hex, &digest, &c.sig_hex)
+    };
+
+    let mut cand = commit.clone();
+    let mut budget: usize = 8192;
+
+    // 阶段 0：若全部高精度槽位同时发生了 1 步漂移（例如批量粘贴的一批高精小数），一次尝试直达
+    if high_slots.len() > 1 {
+        for slot in &high_slots {
+            set_slot(&mut cand.cells, slot, slot.preimages[0]);
+        }
+        budget = budget.saturating_sub(1);
+        if matches_signed(&cand) {
+            commit.cells = cand.cells;
+            return true;
+        }
+        for slot in &high_slots {
+            set_slot(&mut cand.cells, slot, slot.stored);
+        }
+    }
+
+    // 阶段 1：任意单个数值槽位漂移（覆盖全部高精与普通数值）
+    for slot in high_slots.iter().chain(low_slots.iter()) {
+        for &p in &slot.preimages {
+            if budget == 0 {
+                return false;
+            }
+            set_slot(&mut cand.cells, slot, p);
+            budget -= 1;
+            if matches_signed(&cand) {
+                commit.cells = cand.cells;
+                return true;
+            }
+        }
+        set_slot(&mut cand.cells, slot, slot.stored);
+    }
+
+    // 阶段 2：在高精度槽位中做有界多槽组合搜索（2..=8 个同时漂移的高精浮点，总哈希预算封顶）
+    fn dfs_combos(
+        start: usize,
+        remaining_k: usize,
+        slots: &[DriftSlot],
+        cand: &mut AuditCommit,
+        budget: &mut usize,
+        set_slot: &dyn Fn(&mut [AuditCellChange], &DriftSlot, f64),
+        matches_signed: &dyn Fn(&AuditCommit) -> bool,
+    ) -> bool {
+        if remaining_k == 0 {
+            if *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+            return matches_signed(cand);
+        }
+        if start + remaining_k > slots.len() || *budget == 0 {
+            return false;
+        }
+        for i in start..=(slots.len() - remaining_k) {
+            let slot = &slots[i];
+            for &p in &slot.preimages {
+                if *budget == 0 {
+                    break;
+                }
+                set_slot(&mut cand.cells, slot, p);
+                if dfs_combos(i + 1, remaining_k - 1, slots, cand, budget, set_slot, matches_signed) {
+                    return true;
+                }
+            }
+            set_slot(&mut cand.cells, slot, slot.stored);
+        }
+        false
+    }
+
+    let max_k = high_slots.len().min(8);
+    for k in 2..=max_k {
+        if budget == 0 {
+            break;
+        }
+        if dfs_combos(0, k, &high_slots, &mut cand, &mut budget, &set_slot, &matches_signed) {
+            commit.cells = cand.cells;
+            return true;
+        }
+    }
+
+    false
 }
 
 fn normalize_text_for_audit(s: &str) -> String {
@@ -4424,5 +4806,232 @@ mod tests {
         let b_fallback = log.lookup_blame("Sheet1", 2000, 5).expect("Blame 裁剪后应从近期明细回退命中");
         assert_eq!(b_fallback.seq, 2);
         assert_eq!(b_fallback.author.pubkey_hex, bob.pubkey_hex);
+    }
+
+    #[test]
+    fn high_precision_float_commit_roundtrip_never_false_tamper() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("float_roundtrip.xlsx");
+        let kp = generate_keypair().unwrap();
+        let alice = make_author("财务张三", &kp);
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(100.0), formula: None });
+        let mut log = AuditLog::enable(&wb, alice.clone(), &kp, 1_700_000_000_000).unwrap();
+        log.bind_workbook_sheets(&mut wb);
+        wb.audit.log = Some(Arc::new(log.clone()));
+
+        // #2: 普通修改
+        let base1 = wb.clone();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(200.0), formula: None });
+        let d2 = compute_net_diff(&base1, &wb, &alice, &HashMap::new(), &[]);
+        log.append_commit(&wb, alice.clone(), &kp, "保存修改", &d2, &[], None, 1_700_000_060_000)
+            .unwrap();
+        log.bind_workbook_sheets(&mut wb);
+        wb.audit.log = Some(Arc::new(log.clone()));
+
+        // #3: 写入常见 16-17 位高精度浮点数（日期时间序列、税率小数、公式值）
+        let base2 = wb.clone();
+        let floats = [
+            51.248178375505404_f64,
+            -93.31137037688033_f64,
+            97.45365320034685_f64,
+            45000.0 + 12.0 / 86400.0, // 45000.000138888892（Excel 日期时间）
+            100.0 / 1.13,
+            2.0030397744267762e-253_f64,
+        ];
+        for (i, &val) in floats.iter().enumerate() {
+            wb.sheets[0].set((i + 1) as u32, 0, Cell { value: Value::Number(val), formula: None });
+        }
+        let d3 = compute_net_diff(&base2, &wb, &alice, &HashMap::new(), &[]);
+        log.append_commit(&wb, alice, &kp, "保存修改", &d3, &[], None, 1_700_000_120_000)
+            .unwrap();
+        wb.audit.log = Some(Arc::new(log));
+
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+        let reopened = crate::xlsx::load(&path).unwrap();
+        let ver = verify_workbook_audit(&reopened).expect("应读取到完整审计日志");
+        assert_eq!(
+            ver.severity,
+            AuditSeverity::Verified,
+            "高精度浮点数落盘重开绝不能误报篡改: {:?}",
+            ver.issues
+        );
+    }
+
+    #[test]
+    fn non_finite_float_and_crlf_formula_roundtrip_never_false_tamper() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nonfinite_crlf.xlsx");
+        let kp = generate_keypair().unwrap();
+        let alice = make_author("财务张三", &kp);
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(100.0), formula: None });
+        let mut log = AuditLog::enable(&wb, alice.clone(), &kp, 1_700_000_000_000).unwrap();
+        log.bind_workbook_sheets(&mut wb);
+        wb.audit.log = Some(Arc::new(log.clone()));
+
+        let base = wb.clone();
+        wb.sheets[0].set(1, 0, Cell { value: Value::Number(f64::NAN), formula: None });
+        wb.sheets[0].set(2, 0, Cell { value: Value::Number(f64::INFINITY), formula: None });
+        wb.sheets[0].set(
+            3,
+            0,
+            Cell {
+                value: Value::Number(101.0),
+                formula: Some("=A1\r\n+1".into()),
+            },
+        );
+        let d2 = compute_net_diff(&base, &wb, &alice, &HashMap::new(), &[]);
+        log.append_commit(&wb, alice, &kp, "保存修改", &d2, &[], None, 1_700_000_060_000)
+            .unwrap();
+        wb.audit.log = Some(Arc::new(log));
+
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+        let reopened = crate::xlsx::load(&path).unwrap();
+        let ver = verify_workbook_audit(&reopened).expect("应读取到完整审计日志");
+        assert_eq!(
+            ver.severity,
+            AuditSeverity::Verified,
+            "非有限浮点数与含 CRLF 多行公式落盘重开绝不能误报篡改: {:?}",
+            ver.issues
+        );
+    }
+
+    #[test]
+    fn legacy_resaved_1ulp_drifted_commit_self_heals_and_rejects_real_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy_drifted_resaved.xlsx");
+        let kp = generate_keypair().unwrap();
+        let alice = make_author("财务张三", &kp);
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(100.0), formula: None });
+        let mut log = AuditLog::enable(&wb, alice.clone(), &kp, 1_700_000_000_000).unwrap();
+        log.bind_workbook_sheets(&mut wb);
+
+        let base = wb.clone();
+        let exact_floats = [
+            51.248178375505404_f64,
+            -93.31137037688033_f64,
+            97.45365320034685_f64,
+            45000.0 + 12.0 / 86400.0,
+            2.0030397744267762e-253_f64,
+        ];
+        for (i, &v) in exact_floats.iter().enumerate() {
+            wb.sheets[0].set((i + 1) as u32, 0, Cell { value: Value::Number(v), formula: None });
+        }
+        let d2 = compute_net_diff(&base, &wb, &alice, &HashMap::new(), &[]);
+        log.append_commit(&wb, alice, &kp, "保存修改", &d2, &[], None, 1_700_000_060_000)
+            .unwrap();
+
+        // 模拟旧版未开启 float_roundtrip 时重开再保存：把提交 #2 的浮点按旧解析器劣化后落盘
+        let mut drifted_log = log.clone();
+        let mut drifted_count = 0usize;
+        for ch in &mut drifted_log.commits[1].cells {
+            if let AuditSnap::Num(v) = ch.after {
+                let legacy = legacy_serde_json_roundtrip_f64(v).unwrap();
+                if legacy.to_bits() != v.to_bits() {
+                    drifted_count += 1;
+                }
+                ch.after = AuditSnap::Num(legacy);
+            }
+        }
+        assert!(drifted_count >= 3, "测试用例应实际触发旧版浮点漂移，实际漂移数={drifted_count}");
+        assert_ne!(
+            hex_encode(&drifted_log.commits[1].compute_hash(&drifted_log.doc_id)),
+            drifted_log.commits[1].commit_hash,
+            "漂移后的原始提交哈希必须失配"
+        );
+
+        // 1. 写入 .xlsx 并重新打开：必须自动还原精确位模式并通过完整核验
+        wb.audit.log = Some(Arc::new(drifted_log.clone()));
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+        let reopened = crate::xlsx::load(&path).unwrap();
+        let ver = verify_workbook_audit(&reopened).expect("应加载到审计日志");
+        assert_eq!(
+            ver.severity,
+            AuditSeverity::Verified,
+            "旧版 1-ULP 浮点漂移重存文件打开时必须自动密码学自愈: {:?}",
+            ver.issues
+        );
+        let healed_log = reopened.audit.log.as_ref().unwrap();
+        for (orig, healed) in log.commits[1].cells.iter().zip(&healed_log.commits[1].cells) {
+            assert_eq!(orig, healed, "自愈后的每个单元格值必须与原签名完全按位一致");
+        }
+
+        // 2. 真实篡改（哪怕仅改小数点后几位，或签名无效）必须 100% 拦截，绝不可被自愈逻辑放过
+        let mut tampered = log.clone();
+        tampered.commits[1].cells[0].after = AuditSnap::Num(51.2481783755_f64);
+        let tampered_bytes = tampered.encode_compact_bytes().unwrap();
+        let tampered_dec = AuditLog::decode_compact_bytes(&tampered_bytes).unwrap();
+        let tv = tampered_dec.verify_against_workbook(&wb);
+        assert_eq!(tv.severity, AuditSeverity::Tampered);
+        assert!(tv.issues.iter().any(|i| i.kind == AuditIssueKind::BrokenHashChain));
+
+        let mut bad_sig = drifted_log;
+        bad_sig.commits[1].sig_hex = "00".repeat(64);
+        let bad_sig_bytes = bad_sig.encode_compact_bytes().unwrap();
+        let bad_sig_dec = AuditLog::decode_compact_bytes(&bad_sig_bytes).unwrap();
+        let bsv = bad_sig_dec.verify_against_workbook(&wb);
+        assert_eq!(bsv.severity, AuditSeverity::Tampered);
+        assert!(bsv.issues.iter().any(|i| i.kind == AuditIssueKind::BrokenHashChain));
+    }
+
+    #[test]
+    fn cold_archive_high_precision_float_and_legacy_drift_verification() {
+        let kp = generate_keypair().unwrap();
+        let alice = make_author("张三", &kp);
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        let mut log = AuditLog::enable(&wb, alice.clone(), &kp, 1_700_000_000_000).unwrap();
+        log.max_detailed_commits = 4;
+        log.max_embedded_bytes = 2500;
+
+        let samples = [
+            51.248178375505404_f64,
+            -93.31137037688033_f64,
+            97.45365320034685_f64,
+            45000.0 + 12.0 / 86400.0,
+            100.0 / 1.13,
+            2.0030397744267762e-253_f64,
+        ];
+        for (i, &val) in samples.iter().enumerate() {
+            let base = wb.clone();
+            wb.sheets[0].set((i + 1) as u32, 0, Cell { value: Value::Number(val), formula: None });
+            let diff = compute_net_diff(&base, &wb, &alice, &HashMap::new(), &[]);
+            log.append_commit(
+                &wb,
+                alice.clone(),
+                &kp,
+                "保存修改",
+                &diff,
+                &[],
+                None,
+                1_700_000_000_000 + (i as u64 + 1) * 60_000,
+            )
+            .unwrap();
+        }
+
+        let archive = log.last_compacted.clone().expect("应产生冷归档包");
+        // JSON 往返必须保持浮点按位一致
+        let json = serde_json::to_vec_pretty(&archive).unwrap();
+        let decoded_archive: AuditColdArchive = serde_json::from_slice(&json).unwrap();
+        let res = log.verify_cold_archive(&decoded_archive);
+        assert!(res.valid, "{}", res.summary);
+
+        // 模拟旧版导出的 1-ULP 漂移冷归档包也可密码学自愈验真
+        let mut legacy_archive = decoded_archive;
+        for c in &mut legacy_archive.commits {
+            for ch in &mut c.cells {
+                if let AuditSnap::Num(v) = ch.after {
+                    ch.after = AuditSnap::Num(legacy_serde_json_roundtrip_f64(v).unwrap());
+                }
+            }
+        }
+        let legacy_res = log.verify_cold_archive(&legacy_archive);
+        assert!(legacy_res.valid, "{}", legacy_res.summary);
     }
 }

@@ -6024,6 +6024,12 @@ impl SheetApp {
                             tag: Some("audit_xls_loss"),
                             target_doc_uid: Some(self.doc_uid),
                         });
+                    } else {
+                        audit_ui::sync_audit_notice_for(
+                            &mut self.notice,
+                            self.audit_state.verification.as_ref(),
+                            self.doc_uid,
+                        );
                     }
                     if !quiet {
                         self.status = if let Some(note) = audit_note {
@@ -6105,6 +6111,12 @@ impl SheetApp {
                                 tag: Some("audit_xls_loss"),
                                 target_doc_uid: Some(doc.doc_uid),
                             });
+                        } else {
+                            audit_ui::sync_audit_notice_for(
+                                &mut doc.notice,
+                                doc.audit_state.verification.as_ref(),
+                                doc.doc_uid,
+                            );
                         }
                     }
                     Err(error) => {

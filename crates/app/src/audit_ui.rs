@@ -263,6 +263,30 @@ pub(crate) fn init_audit_state_for_loaded(
     (state, banner)
 }
 
+/// 根据最新防篡改核验结果同步清除已过期的高危/提醒顶部横幅（避免保存或重新核验已恢复正常后红条仍残留）
+pub(crate) fn sync_audit_notice_for(
+    notice: &mut Option<NoticeBanner>,
+    verification: Option<&AuditVerification>,
+    doc_uid: u64,
+) {
+    let Some(cur) = notice.as_ref() else {
+        return;
+    };
+    if cur.target_doc_uid != Some(doc_uid) {
+        return;
+    }
+    let should_clear = match verification.map(|v| v.severity) {
+        None | Some(AuditSeverity::Verified) => {
+            matches!(cur.tag, Some("audit_tamper") | Some("audit_warn"))
+        }
+        Some(AuditSeverity::Warning) => cur.tag == Some("audit_tamper"),
+        Some(AuditSeverity::Tampered) => false,
+    };
+    if should_clear {
+        *notice = None;
+    }
+}
+
 impl SheetApp {
     /// 懒加载或首次生成本机 DPAPI 保护的 ECDSA P-256 签名密钥对
     pub(crate) fn ensure_audit_keypair(&mut self) -> Result<sheetcore::audit::AuditKeyPair, String> {
@@ -408,6 +432,11 @@ impl SheetApp {
             let path = self.wb.path.clone();
             self.audit_state.verification =
                 audit_store::verify_workbook_full(path.as_deref(), &self.wb, my_pk.as_deref());
+            sync_audit_notice_for(
+                &mut self.notice,
+                self.audit_state.verification.as_ref(),
+                self.doc_uid,
+            );
         }
     }
 
@@ -1098,6 +1127,11 @@ impl SheetApp {
         audit_store::record_verified_watermark(self.wb.path.as_deref(), &arc);
         self.audit_state.verification =
             audit_store::verify_workbook_full(self.wb.path.as_deref(), &self.wb, my_pk.as_deref());
+        sync_audit_notice_for(
+            &mut self.notice,
+            self.audit_state.verification.as_ref(),
+            self.doc_uid,
+        );
         if !self.wb.dirty {
             self.audit_state.rev_count_at_last_save = self.rev.len();
         }
@@ -3261,6 +3295,113 @@ mod tests {
         assert_eq!(
             format_user_filter_option("Administrator@设计部-柳保华", 136),
             "Administrator@设计部-柳保华 (136条)"
+        );
+    }
+
+    #[test]
+    fn high_precision_float_reopen_has_no_banner_and_save_clears_stale_tamper_banner() {
+        let env = crate::test_env::TestEnv::new("audit-float-and-banner-sync");
+        let file = env.root().join("ledger_float.xlsx");
+
+        let wait_open = |app: &mut SheetApp| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.tasks.open_rx.is_some() && Instant::now() < deadline {
+                app.poll_open();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(app.tasks.open_rx.is_none(), "打开工作簿超时");
+        };
+        let wait_save = |app: &mut SheetApp| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.has_pending_save() && Instant::now() < deadline {
+                app.poll_save();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!app.has_pending_save(), "保存工作簿超时");
+        };
+
+        // 1. 通过真实 SheetApp 保存包含高精度浮点（日期时间、税率小数等）与多行公式的多次提交
+        let mut init_wb = Workbook::new_blank();
+        init_wb.sheets[0].set(0, 0, Cell { value: Value::Number(100.0), formula: None });
+        sheetcore::xlsx::save_atomic(&file, &init_wb).unwrap();
+
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.my_name = "王财务".into();
+        app.open_path(file.clone());
+        wait_open(&mut app);
+
+        app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(200.0), formula: None });
+        app.wb.dirty = true;
+        app.save(false);
+        wait_save(&mut app);
+        assert_eq!(app.wb.audit.log.as_ref().unwrap().head_seq(), 2);
+
+        // #3 提交写入易触发旧版 serde_json 1-ULP 漂移的浮点与含 CRLF 公式
+        app.wb.sheets[0].set(
+            1,
+            0,
+            Cell {
+                value: Value::Number(51.248178375505404_f64),
+                formula: None,
+            },
+        );
+        app.wb.sheets[0].set(
+            2,
+            0,
+            Cell {
+                value: Value::Number(45000.0 + 12.0 / 86400.0),
+                formula: None,
+            },
+        );
+        app.wb.sheets[0].set(
+            3,
+            0,
+            Cell {
+                value: Value::Number(201.0),
+                formula: Some("=A1\r\n+1".into()),
+            },
+        );
+        app.wb.dirty = true;
+        app.save(false);
+        wait_save(&mut app);
+        assert_eq!(app.wb.audit.log.as_ref().unwrap().head_seq(), 3);
+
+        // 2. 新 SheetApp 重开：必须 Verified 且绝不弹出防篡改异常红条
+        let mut app2 = SheetApp::new_with_context(&egui::Context::default(), None);
+        app2.my_name = "王财务".into();
+        app2.open_path(file.clone());
+        wait_open(&mut app2);
+        let ver2 = app2.audit_state.verification.as_ref().expect("应有核验结论");
+        assert_eq!(ver2.severity, AuditSeverity::Verified, "{:?}", ver2.issues);
+        assert!(app2.notice.is_none(), "正常高精度浮点文件重开绝不能弹告警横幅: {:?}", app2.notice);
+
+        // 3. 若外部修改触发了红条，后续在 CELLAN 合规保存后必须自动清除过期的 audit_tamper 红条
+        let mut ext_wb = sheetcore::xlsx::load(&file).unwrap();
+        ext_wb.sheets[0].set(0, 0, Cell { value: Value::Number(7777.0), formula: None });
+        sheetcore::xlsx::save_atomic(&file, &ext_wb).unwrap();
+
+        let mut app3 = SheetApp::new_with_context(&egui::Context::default(), None);
+        app3.my_name = "王财务".into();
+        app3.open_path(file.clone());
+        wait_open(&mut app3);
+        assert_eq!(
+            app3.notice.as_ref().and_then(|n| n.tag),
+            Some("audit_tamper"),
+            "外部改数打开时必须先亮红条"
+        );
+
+        app3.wb.sheets[0].set(0, 1, Cell { value: Value::Number(1.0), formula: None });
+        app3.wb.dirty = true;
+        app3.save(false);
+        wait_save(&mut app3);
+        assert_eq!(
+            app3.audit_state.verification.as_ref().map(|v| v.severity),
+            Some(AuditSeverity::Warning)
+        );
+        assert!(
+            app3.notice.as_ref().and_then(|n| n.tag) != Some("audit_tamper"),
+            "合规保存将状态降级为历史提醒后必须清除过期的 audit_tamper 红条: {:?}",
+            app3.notice
         );
     }
 }
