@@ -2356,7 +2356,7 @@ impl SharedLookup {
         let (r1, r2, col) = (r1_i as u32, r2_i as u32, c1_i as u32);
         let is_scoped = eval_scope.is_scoped();
         let has_dirty_in_range = is_scoped && eval_scope.col_range_has_dirty(si, r1, r2, col);
-        let allow_formulas = is_scoped && !has_dirty_in_range;
+        let allow_formulas = is_scoped && !has_dirty_in_range && !eval_scope.overlay_all_formulas;
         let full_key: Key = (range, true);
 
         // 1. Fast lock check for exact CellVersion hit or zero-change slab hit (when no dirty overlay needed)
@@ -2719,7 +2719,7 @@ impl SharedLookup {
         }
         let is_scoped = eval_scope.is_scoped();
         let has_dirty_in_range = is_scoped && eval_scope.col_range_has_dirty(si, r1, r2, col);
-        let allow_formulas = is_scoped && !has_dirty_in_range;
+        let allow_formulas = is_scoped && !has_dirty_in_range && !eval_scope.overlay_all_formulas;
 
         // Fast exact CellVersion check without taking build_mu
         if !has_dirty_in_range && let Ok(guard) = self.0.caches.lock() {

@@ -67,6 +67,7 @@ pub(super) struct ParallelColCursor<'a> {
     pv: ParallelValues<'a>,
     si: usize,
     col: u32,
+    start: usize,
     pos: usize,
     end: usize,
 }
@@ -74,17 +75,22 @@ pub(super) struct ParallelColCursor<'a> {
 impl<'a> ParallelColCursor<'a> {
     #[inline]
     pub(super) fn get(&mut self, row: u32) -> Option<&'a FValue> {
-        if self.pos >= self.end {
+        if self.start >= self.end {
             return None;
         }
         let target = (self.si, row, self.col);
         let keys = self.pv.keys;
-        if keys[self.pos] > target {
-            // Non-monotonic call fallback
-            return self.pv.get(target);
-        }
-        // Fast galloping advance from `self.pos` (typically 1..20 entries away in row-major order!)
-        if keys[self.pos] < target {
+        if self.pos >= self.end {
+            if target > keys[self.end - 1] {
+                return None;
+            }
+            // Non-monotonic rewind after reaching end (e.g. incremental patch fallback restarting at page 0)
+            self.pos = self.start + keys[self.start..self.end].partition_point(|k| *k < target);
+        } else if keys[self.pos] > target {
+            // Non-monotonic rewind inside slice: reposition cursor so subsequent ascending reads stay O(1)
+            self.pos = self.start + keys[self.start..self.pos].partition_point(|k| *k < target);
+        } else if keys[self.pos] < target {
+            // Fast galloping advance from `self.pos` (typically 1..20 entries away in row-major order!)
             let mut step = 1usize;
             let mut hi = self.pos + 1;
             while hi < self.end && keys[hi] < target {
@@ -160,6 +166,7 @@ impl<'a> ParallelValues<'a> {
             pv: *self,
             si,
             col,
+            start: s,
             pos,
             end: e,
         }
@@ -1056,6 +1063,10 @@ pub(super) fn dirty<'a>(
 }
 
 struct DagQueue {
+    /// Virtual-range-unlocked consumers (e.g. SUMPRODUCT / SUMIFS / VLOOKUP waves):
+    /// popped with small chunks (`clamp(1, 8)`) ahead of cheap scalar work so a single
+    /// worker draining a large `ready` stack never swallows an entire heavy range wave.
+    heavy: Vec<usize>,
     ready: Vec<usize>,
     active: usize,
 }
@@ -1117,6 +1128,7 @@ fn evaluate_with_workers<'a>(
     let completed_total = AtomicUsize::new(initial_completed);
     let waiting_workers = AtomicUsize::new(0);
     let queue_mu = Mutex::new(DagQueue {
+        heavy: Vec::new(),
         ready: plan.ready,
         active: 0,
     });
@@ -1129,6 +1141,8 @@ fn evaluate_with_workers<'a>(
     let fast_scope = scope.map(super::FastScope::from_std);
     let fast_scope_ref = fast_scope.as_ref();
     let has_tables = wb.sheets.iter().any(|s| !s.tables.is_empty());
+    let sheet_ix_owned = shared_ref.sheet_index_for(wb);
+    let sheet_ix = sheet_ix_owned.as_deref();
 
     pool::run_parallel(effective_workers, |_| {
         super::functions::with_date_system(ctx.date_system, || {
@@ -1140,6 +1154,7 @@ fn evaluate_with_workers<'a>(
 
         let mut local_work: Vec<usize> = Vec::with_capacity(WORK_CHUNK);
         let mut newly_ready: Vec<usize> = Vec::new();
+        let mut newly_heavy: Vec<usize> = Vec::new();
         let mut is_active = false;
         let mut local_done = 0usize;
 
@@ -1162,6 +1177,14 @@ fn evaluate_with_workers<'a>(
                     if cancelled(cancel) {
                         queue_cv.notify_all();
                         return;
+                    }
+                    if !q.heavy.is_empty() {
+                        let take = (q.heavy.len() / effective_workers).clamp(1, 8);
+                        let split = q.heavy.len() - take;
+                        local_work.extend(q.heavy.drain(split..));
+                        q.active += 1;
+                        is_active = true;
+                        break;
                     }
                     if !q.ready.is_empty() {
                         let take = (q.ready.len() / effective_workers).clamp(1, WORK_CHUNK);
@@ -1228,10 +1251,13 @@ fn evaluate_with_workers<'a>(
                     compiled::ScalarKind::CrossSheet => {
                         compiled::eval_projected_scalar(node, dr, dc, &mut |sh_opt, rr, cc| {
                             let target_si = match sh_opt {
-                                Some(name) => wb
-                                    .sheets
-                                    .iter()
-                                    .position(|s| s.name.eq_ignore_ascii_case(name))?,
+                                Some(name) => match sheet_ix {
+                                    Some(ix) => ix.find(name)?,
+                                    None => wb
+                                        .sheets
+                                        .iter()
+                                        .position(|s| s.name.eq_ignore_ascii_case(name))?,
+                                },
                                 None => si,
                             };
                             for &in_slot in inputs {
@@ -1308,44 +1334,67 @@ fn evaluate_with_workers<'a>(
                 local_done = 0;
             }
 
-            // Decrement consumers' atomic indegree; collect newly unlocked real nodes
+            // Decrement consumers' atomic indegree; collect newly unlocked real nodes.
+            // Virtual range node consumers (SUMPRODUCT / SUMIFS / VLOOKUP waves) go into
+            // `newly_heavy` so they are dispatched through `q.heavy` with fine-grained chunking.
             newly_ready.clear();
+            newly_heavy.clear();
             for &consumer in plan.consumers.get(slot) {
                 if plan.waiting[consumer].fetch_sub(1, Ordering::AcqRel) == 1 {
                     if consumer < n_real {
                         newly_ready.push(consumer);
                     } else {
-                        // Virtual range node unlocked -> decrement its real consumers
                         for &real_consumer in plan.consumers.get(consumer) {
                             if plan.waiting[real_consumer].fetch_sub(1, Ordering::AcqRel) == 1 {
-                                newly_ready.push(real_consumer);
+                                newly_heavy.push(real_consumer);
                             }
                         }
                     }
                 }
             }
 
-            if newly_ready.is_empty() {
+            if newly_ready.is_empty() && newly_heavy.is_empty() {
                 continue;
             }
 
-            // Fast zero-lock chain continuation when 1 node unlocks or no other worker is idle
-            if newly_ready.len() == 1 && local_work.is_empty() {
-                local_work.push(newly_ready[0]);
-            } else if waiting_workers.load(Ordering::Relaxed) == 0
-                && local_work.len() + newly_ready.len() <= WORK_CHUNK
-            {
-                local_work.extend_from_slice(&newly_ready);
+            if newly_heavy.is_empty() {
+                // Fast zero-lock continuation for single-consumer chains and tiny fan-outs (<= 8)
+                if newly_ready.len() == 1 && local_work.is_empty() {
+                    local_work.push(newly_ready[0]);
+                } else if newly_ready.len() <= 8
+                    && waiting_workers.load(Ordering::Relaxed) == 0
+                    && local_work.len() + newly_ready.len() <= WORK_CHUNK
+                {
+                    local_work.extend_from_slice(&newly_ready);
+                } else {
+                    if local_work.is_empty()
+                        && let Some(first) = newly_ready.pop()
+                    {
+                        local_work.push(first);
+                    }
+                    if !newly_ready.is_empty() {
+                        let mut q = queue_mu.lock().unwrap();
+                        let pushed = newly_ready.len();
+                        q.ready.extend_from_slice(&newly_ready);
+                        if pushed == 1 {
+                            queue_cv.notify_one();
+                        } else {
+                            queue_cv.notify_all();
+                        }
+                    }
+                }
+            } else if newly_heavy.len() == 1 && newly_ready.is_empty() && local_work.is_empty() {
+                local_work.push(newly_heavy[0]);
             } else {
-                // Keep 1 locally if our stack is empty; share the rest globally to wake idle workers
                 if local_work.is_empty()
-                    && let Some(first) = newly_ready.pop()
+                    && let Some(first) = newly_heavy.pop().or_else(|| newly_ready.pop())
                 {
                     local_work.push(first);
                 }
-                if !newly_ready.is_empty() {
+                let pushed = newly_heavy.len() + newly_ready.len();
+                if pushed > 0 {
                     let mut q = queue_mu.lock().unwrap();
-                    let pushed = newly_ready.len();
+                    q.heavy.extend_from_slice(&newly_heavy);
                     q.ready.extend_from_slice(&newly_ready);
                     if pushed == 1 {
                         queue_cv.notify_one();
@@ -1579,5 +1628,46 @@ mod tests {
             let slot = keys.binary_search(&(0, depth - 1, c)).unwrap();
             assert_eq!(batch.values[slot].3, FValue::Number(depth as f64));
         }
+    }
+
+    #[test]
+    fn parallel_col_cursor_handles_non_monotonic_rewind_after_reaching_end() {
+        // Simulates `get_or_build_vertical` Step 2 advancing the cursor past `end` and
+        // falling back to Step 3 restarting at row 0.
+        let keys: Vec<CellKey> = vec![
+            (0, 1, 0),
+            (0, 5, 0),
+            (0, 10, 0),
+            (0, 10, 1),
+            (0, 20, 0),
+            (1, 0, 0),
+        ];
+        let states: Vec<AtomicU8> = (0..keys.len()).map(|_| AtomicU8::new(2)).collect();
+        let slots: Vec<ParallelSlot> = (0..keys.len())
+            .map(|i| ParallelSlot::new(Some(FValue::Number((i + 1) as f64 * 10.0))))
+            .collect();
+        let sheet_ranges = ParallelValues::build_sheet_ranges(&keys, 2);
+        let pv = ParallelValues::new(&keys, &states, &slots, &sheet_ranges);
+
+        let mut cur = pv.col_cursor(0, 0, 0);
+        // Advance monotonically all the way past the end of sheet 0
+        assert_eq!(cur.get(1), Some(&FValue::Number(10.0)));
+        assert_eq!(cur.get(20), Some(&FValue::Number(50.0)));
+        assert_eq!(cur.get(99), None); // pos == end now
+
+        // Rewind to earlier rows (non-monotonic after reaching end)
+        assert_eq!(cur.get(1), Some(&FValue::Number(10.0)));
+        assert_eq!(cur.get(5), Some(&FValue::Number(20.0)));
+        assert_eq!(cur.get(7), None);
+        assert_eq!(cur.get(10), Some(&FValue::Number(30.0)));
+        assert_eq!(cur.get(20), Some(&FValue::Number(50.0)));
+
+        // Rewind mid-slice as well
+        assert_eq!(cur.get(5), Some(&FValue::Number(20.0)));
+        assert_eq!(cur.get(10), Some(&FValue::Number(30.0)));
+
+        // Empty sheet slice still returns None cleanly
+        let mut empty_cur = pv.col_cursor(2, 0, 0);
+        assert_eq!(empty_cur.get(0), None);
     }
 }

@@ -1760,3 +1760,55 @@ fn perf_30mb_p1_countif_rank_mode_prefix_deps_csr_and_compiled_err_template() {
     let gb_val = Calc::new(&wb).eval_node(&gb_node, 0);
     assert!(matches!(gb_val, FValue::Array(ref a) if a.rows >= 2 && a.cols == 2));
 }
+
+#[test]
+fn perf_30mb_verifier_regressions_crit_lambda_and_rank_error_priority() {
+    let mut wb = Workbook::new_blank();
+    {
+        let sh = wb.sheet_mut(0);
+        for r in 0..100u32 {
+            sh.set(r, 0, Cell { value: Value::Number((r + 1) as f64), formula: None });
+            sh.set(r, 1, Cell { value: Value::Number((r + 1) as f64), formula: None });
+        }
+        // Col C: B1-equivalent with #DIV/0! error at row 0 and numbers 2..=100 below
+        sh.set(0, 2, Cell { value: Value::Error(ErrKind::Div0), formula: None });
+        for r in 1..100u32 {
+            sh.set(r, 2, Cell { value: Value::Number((r + 1) as f64), formula: None });
+        }
+    }
+
+    // 1. CritCacheKey::from_fvalue must not stack-overflow on FValue::Lambda(_)
+    let mut calc = Calc::new(&wb);
+    for src in [
+        "COUNTIF(A1:A10,LAMBDA(x,x))",
+        "SUMIF(A1:A10,LAMBDA(x,x))",
+        "SUMIF(A1:A10,LAMBDA(x,x),B1:B10)",
+    ] {
+        let node = parse(src).unwrap();
+        let Node::Func(ref fname, ref fargs) = node else { unreachable!() };
+        let got = calc.eval_node(&node, 0);
+        let want = Calc::new(&wb).call_generic(fname.as_str(), fargs, 0);
+        assert_eq!(got, want, "Lambda criteria mismatch for {src}");
+    }
+
+    // 2. RANK / RANK.EQ / RANK.AVG error precedence on >=64-cell ranges:
+    //    (1) ref range errors, (2) x error/coercion, (3) order error/coercion.
+    for src in [
+        "RANK(50,C1:C100,\"bad\")",
+        "RANK.EQ(50,C1:C100,\"bad\")",
+        "RANK.AVG(50,C1:C100,\"bad\")",
+        "RANK(#N/A,B1:B100,#DIV/0!)",
+        "RANK.EQ(#N/A,B1:B100,#DIV/0!)",
+        "RANK.AVG(\"abc\",B1:B100,#DIV/0!)",
+        "RANK(\"abc\",B1:B100,#DIV/0!)",
+    ] {
+        let node = parse(src).unwrap();
+        let Node::Func(ref fname, ref fargs) = node else { unreachable!() };
+        let got = calc.eval_node(&node, 0);
+        let want = Calc::new(&wb).call_generic(fname.as_str(), fargs, 0);
+        assert_eq!(got, want, "RANK error priority mismatch for {src}");
+    }
+    assert_eq!(calc.eval_node(&parse("RANK(50,C1:C100,\"bad\")").unwrap(), 0), FValue::Error(ErrKind::Div0));
+    assert_eq!(calc.eval_node(&parse("RANK(#N/A,B1:B100,#DIV/0!)").unwrap(), 0), FValue::Error(ErrKind::Na));
+    assert_eq!(calc.eval_node(&parse("RANK.AVG(\"abc\",B1:B100,#DIV/0!)").unwrap(), 0), FValue::Error(ErrKind::Value));
+}

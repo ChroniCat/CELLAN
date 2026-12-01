@@ -1313,6 +1313,7 @@ enum CritCacheKey {
     Bool(bool),
     Err(ErrKind),
     Text(crate::CellText),
+    Other,
 }
 
 impl CritCacheKey {
@@ -1324,7 +1325,15 @@ impl CritCacheKey {
             FValue::Bool(b) => Self::Bool(*b),
             FValue::Error(e) => Self::Err(*e),
             FValue::Text(s) => Self::Text(s.clone()),
-            other => Self::from_fvalue(&other.scalar()),
+            FValue::Array(_) => match v.scalar() {
+                FValue::Empty => Self::Empty,
+                FValue::Number(n) => Self::Num((if n == 0.0 { 0.0 } else { n }).to_bits()),
+                FValue::Bool(b) => Self::Bool(b),
+                FValue::Error(e) => Self::Err(e),
+                FValue::Text(s) => Self::Text(s),
+                FValue::Array(_) | FValue::Lambda(_) => Self::Other,
+            },
+            FValue::Lambda(_) => Self::Other,
         }
     }
 }
@@ -1515,6 +1524,8 @@ pub(crate) struct SharedCalcCaches {
     cond_build_mu: [std::sync::Mutex<()>; SHARED_SHARDS],
     grouped_build_mu: [std::sync::Mutex<()>; SHARED_SHARDS],
     ordered_cond_mu: [std::sync::Mutex<()>; SHARED_SHARDS],
+    lookup_build_mu: [std::sync::Mutex<()>; SHARED_SHARDS],
+    range_build_mu: [std::sync::Mutex<()>; SHARED_SHARDS],
     /// Lazily built once per recalculation pass and shared across all worker threads.
     sheet_index: std::sync::OnceLock<Option<std::sync::Arc<SheetNameIndex>>>,
     name_index: std::sync::OnceLock<Option<std::sync::Arc<NameIndex>>>,
@@ -1528,6 +1539,8 @@ impl Default for SharedCalcCaches {
             cond_build_mu: std::array::from_fn(|_| std::sync::Mutex::new(())),
             grouped_build_mu: std::array::from_fn(|_| std::sync::Mutex::new(())),
             ordered_cond_mu: std::array::from_fn(|_| std::sync::Mutex::new(())),
+            lookup_build_mu: std::array::from_fn(|_| std::sync::Mutex::new(())),
+            range_build_mu: std::array::from_fn(|_| std::sync::Mutex::new(())),
             sheet_index: std::sync::OnceLock::new(),
             name_index: std::sync::OnceLock::new(),
         }
@@ -3434,14 +3447,35 @@ impl<'a> Calc<'a> {
         {
             return Ok(self.cache_put(key, values));
         }
-        if length >= 64
-            && let Some(values) = self.materialize_single_col_pages(key, length)
-        {
-            let arc = std::sync::Arc::new(values);
-            if let Some(shared) = self.shared {
-                shared.put_range(key, &arc);
+        if length >= 64 && key.2 == key.4 {
+            // Leaf-only single-flight lock for large single-column materializations (`>= 256` rows)
+            // prevents 24 workers evaluating `SUMPRODUCT` / array formulas over the same column
+            // from simultaneously allocating and populating duplicate `Vec<FValue>` buffers.
+            // `materialize_single_col_pages` never calls `cell_value` or other `*_build_mu` locks.
+            let _sf = if length >= 256 {
+                self.shared.map(|s| {
+                    s.range_build_mu[SharedCalcCaches::shard_idx(&key)]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                })
+            } else {
+                None
+            };
+            if _sf.is_some()
+                && let Some(shared) = self.shared
+                && let Some(values) = shared.get_range(key)
+            {
+                drop(_sf);
+                return Ok(self.cache_put(key, values));
             }
-            return Ok(self.cache_put(key, arc));
+            if let Some(values) = self.materialize_single_col_pages(key, length) {
+                let arc = std::sync::Arc::new(values);
+                if let Some(shared) = self.shared {
+                    shared.put_range(key, &arc);
+                }
+                drop(_sf);
+                return Ok(self.cache_put(key, arc));
+            }
         }
         if self.aborted {
             return Err(ErrKind::Value);
@@ -9312,7 +9346,7 @@ impl<'a> Calc<'a> {
                 if !val.is_finite() || cond_sc.has_coerced_non_strict {
                     return None;
                 }
-                if *op == "=" && cond_sc.has_non_num && cond_sc.has_non_coerced_text {
+                if matches!(*op, "=" | "<>") && cond_sc.has_non_num && cond_sc.has_non_coerced_text {
                     return None;
                 }
                 let sorted = cond_sc.sorted_nums()?;
@@ -9490,7 +9524,7 @@ impl<'a> Calc<'a> {
             if matches!(x_val, FValue::Array(_)) {
                 return None;
             }
-            let asc = if let Some(ord_node) = nodes.get(2) {
+            let ord_val = if let Some(ord_node) = nodes.get(2) {
                 let ov = self.eval_node(ord_node, si);
                 if self.requested.is_some() {
                     return Some(FValue::Error(ErrKind::Ref));
@@ -9498,16 +9532,12 @@ impl<'a> Calc<'a> {
                 if matches!(ov, FValue::Array(_)) {
                     return None;
                 }
-                match ov {
-                    FValue::Empty => false,
-                    other => match other.to_number() {
-                        Ok(n) => n != 0.0,
-                        Err(e) => return Some(FValue::Error(e)),
-                    },
-                }
+                Some(ov)
             } else {
-                false
+                None
             };
+            // Match `functions::rank` / `extra::rank_avg` error priority strictly:
+            // (1) ref range errors, (2) x error/coercion, (3) order error/coercion.
             let Some(sorted) = self.get_or_build_sorted_nums(gk) else {
                 return if self.requested.is_some() {
                     Some(FValue::Error(ErrKind::Ref))
@@ -9518,6 +9548,13 @@ impl<'a> Calc<'a> {
             let x = match x_val.to_number() {
                 Ok(n) => n,
                 Err(e) => return Some(FValue::Error(e)),
+            };
+            let asc = match ord_val {
+                None | Some(FValue::Empty) => false,
+                Some(other) => match other.to_number() {
+                    Ok(n) => n != 0.0,
+                    Err(e) => return Some(FValue::Error(e)),
+                },
             };
             let n = sorted.len();
             if is_rank_avg {
@@ -10123,7 +10160,8 @@ impl<'a> Calc<'a> {
         let has_scope = self.scope.is_some() || self.fast_scope.is_some();
         let has_stable_overlay_src =
             has_scope || self.parallel_values.is_some() || self.batch_results.is_some();
-        let has_overlay_src = has_stable_overlay_src || !self.memo.is_empty();
+        let has_overlay_src =
+            has_stable_overlay_src || !self.memo.is_empty() || !self.memo_overflow.is_empty();
         let overlay_all_formulas = !has_scope && has_overlay_src;
         let cursor = std::cell::RefCell::new(
             self.parallel_values
@@ -11160,10 +11198,27 @@ impl<'a> Calc<'a> {
         let sheet = &self.wb.sheets[si];
         let span = if vertical { key.3 - key.1 } else { key.4 - key.2 };
         if vertical && key.2 == key.4 && span >= 255 {
+            // Pass-local sharded single-flight lock: prevents all N worker threads from
+            // serially rebuilding the same transient formula-column vertical lookup overlay.
+            // Released BEFORE any `cached_grid_coords` fallback to keep the lock DAG strictly acyclic.
+            let _sf = self.shared.map(|s| {
+                s.lookup_build_mu[SharedCalcCaches::shard_idx(&local)]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+            });
+            if let Some(shared) = self.shared
+                && let Some(ix) = shared.get_lookup(local)
+            {
+                self.lookup_index.insert(local, ix.clone());
+                return ix;
+            }
             let col_u32 = key.2 as u32;
             let has_scope = self.scope.is_some() || self.fast_scope.is_some();
-            let has_overlay_src =
-                has_scope || self.parallel_values.is_some() || self.batch_results.is_some() || !self.memo.is_empty();
+            let has_overlay_src = has_scope
+                || self.parallel_values.is_some()
+                || self.batch_results.is_some()
+                || !self.memo.is_empty()
+                || !self.memo_overflow.is_empty();
             let overlay_all_formulas = !has_scope && has_overlay_src;
             let cursor = std::cell::RefCell::new(
                 self.parallel_values
