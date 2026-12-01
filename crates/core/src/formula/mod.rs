@@ -5309,9 +5309,6 @@ impl<'a> Calc<'a> {
                         },
                         None => 1,
                     };
-                    if !(1..=4).contains(&abs) {
-                        return FValue::Error(ErrKind::Value);
-                    }
                     let a1_style = match a1_v {
                         Some(v) => match v.to_bool() {
                             Ok(b) => b,
@@ -5326,6 +5323,9 @@ impl<'a> Calc<'a> {
                         },
                         None => String::new(),
                     };
+                    if !(1..=4).contains(&abs) {
+                        return FValue::Error(ErrKind::Value);
+                    }
                     let row_abs = matches!(abs, 1 | 2);
                     let col_abs = matches!(abs, 1 | 3);
                     let valid = |v: f64, max: u32, absolute: bool| {

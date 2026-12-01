@@ -485,7 +485,7 @@ pub(super) fn parse_formatted_number(
     // A region can put its minus sign between the number and the suffix, or after both.
     let explicit_negative = locale.and_then(|fmt| fmt.negative_currency_body(raw));
     let (neg_parens, mut rest) = if let Some(body) = explicit_negative {
-        (true, body)
+        (true, body.trim_matches(' '))
     } else if raw.starts_with('(') && raw.ends_with(')') && raw.len() >= 2 {
         (true, raw[1..raw.len() - 1].trim())
     } else {
@@ -503,25 +503,25 @@ pub(super) fn parse_formatted_number(
         if let Some(after) = rest.strip_prefix('-') {
             neg = true;
             has_sign = true;
-            rest = after;
+            rest = if locale.is_some() { after.trim_start_matches(' ') } else { after };
         } else if let Some(after) = rest.strip_prefix('+') {
             has_sign = true;
-            rest = after;
+            rest = if locale.is_some() { after.trim_start_matches(' ') } else { after };
         }
     }
 
-    let maybe_curr = if has_sign { rest.trim_start() } else { rest };
+    let maybe_curr = if has_sign && locale.is_none() { rest.trim_start() } else { rest };
     if !has_currency && let Some(after_curr) = strip_currency(maybe_curr, locale) {
         has_currency = true;
-        rest = after_curr.trim_start();
+        rest = if locale.is_some() { after_curr.trim_start_matches(' ') } else { after_curr.trim_start() };
     }
 
     if !neg_parens && !has_sign && has_currency {
         if let Some(after) = rest.strip_prefix('-') {
             neg = true;
-            rest = after;
+            rest = if locale.is_some() { after.trim_start_matches(' ') } else { after };
         } else if let Some(after) = rest.strip_prefix('+') {
-            rest = after;
+            rest = if locale.is_some() { after.trim_start_matches(' ') } else { after };
         }
     }
 

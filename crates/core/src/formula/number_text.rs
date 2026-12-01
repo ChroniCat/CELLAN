@@ -192,13 +192,49 @@ pub(super) static CURRENCY: LazyLock<Locale> = LazyLock::new(|| system(true));
 pub(super) static NUMBER: LazyLock<Locale> = LazyLock::new(|| system(false));
 static RMB: LazyLock<Locale> = LazyLock::new(|| Locale::invariant("¥"));
 
-// Round at the requested decimal position using Excel's 15 significant digits.
-// Keeping powers of ten as text avoids floating-point overflow and binary tails.
+// At the 15-significant-digit conversion, Excel formats exact decimal midpoints
+// toward zero; rounding later at the requested decimal place is half away.
+fn significant_digits(value: f64) -> (u64, i32) {
+    fn parts(scientific: &str) -> (u64, i32) {
+        let (mantissa, exponent) = scientific.split_once('e').unwrap();
+        (
+            mantissa.replace('.', "").parse().unwrap(),
+            exponent.parse().unwrap(),
+        )
+    }
+    let (digits, exponent) = parts(&format!("{value:.15e}"));
+    if digits % 10 != 5 {
+        return ((digits + 5) / 10, exponent);
+    }
+
+    // A midpoint for the quantum 10^q equals (2k+1) * 2^(q-1) * 5^q.
+    // Check the exact IEEE significand, since printing an extra digit can
+    // make a neighboring float look like a midpoint too.
+    let bits = value.to_bits();
+    let biased = (bits >> 52) as i32;
+    let fraction = bits & ((1u64 << 52) - 1);
+    let significand = if biased == 0 {
+        fraction
+    } else {
+        fraction | (1u64 << 52)
+    };
+    let twos = significand.trailing_zeros();
+    let q = exponent - 14;
+    if biased.max(1) - 1023 - 52 + twos as i32 == q - 1
+        && (q <= 0
+            || 5u64
+                .checked_pow(q as u32)
+                .is_some_and(|f| (significand >> twos) % f == 0))
+    {
+        return (digits / 10, exponent);
+    }
+    parts(&format!("{value:.14e}"))
+}
+
+// Keeping the decimal point separate avoids both overflow and binary tails.
 fn fixed_digits(value: f64, decimals: i32) -> (String, usize, bool) {
-    let scientific = format!("{:.14e}", value.abs());
-    let (mantissa, exponent) = scientific.split_once('e').unwrap();
-    let coefficient: u64 = mantissa.replace('.', "").parse().unwrap();
-    let power = exponent.parse::<i32>().unwrap() - 14 + decimals;
+    let (coefficient, exponent) = significant_digits(value.abs());
+    let power = exponent - 14 + decimals;
     let units = if power >= 0 {
         coefficient
     } else if power < -15 {
@@ -266,6 +302,13 @@ mod tests {
 
     #[test]
     fn numeric_text_rounds_in_decimal_and_bounds_output() {
+        for (n, expected) in [
+            (4_503_599_627_370_494.0, "¥4,503,599,627,370,490"),
+            (4_503_599_627_370_495.0, "¥4,503,599,627,370,490"),
+            (4_503_599_627_370_496.0, "¥4,503,599,627,370,500"),
+        ] {
+            assert_eq!(format("RMB", n, 0, false).unwrap(), expected);
+        }
         assert_eq!(format("RMB", 2.675, 2, false).unwrap(), "¥2.68");
         assert_eq!(
             format("RMB", 0.01, 30, false).unwrap(),

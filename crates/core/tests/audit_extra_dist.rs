@@ -650,6 +650,8 @@ fn bit_operands_and_outputs_are_unsigned_48_bit_integers() {
     for f in ["=BITLSHIFT(2^40,8)", "=BITRSHIFT(2^40,-8)", "=BITLSHIFT(1,-1E100)"] {
         assert_err(&wb, f, ErrKind::Num);
     }
+    assert_num_near(&wb, "=BITLSHIFT(0,1E100)", 0.0, 0.0);
+    assert_err(&wb, "=BITRSHIFT(0,NA())", ErrKind::Na);
     assert_num_near(&wb, "=BITLSHIFT(1,47)", (1u64 << 47) as f64, 0.0);
     assert_num_near(&wb, "=BITRSHIFT(2^48-1,47)", 1.0, 0.0);
     assert_num_near(&wb, "=BITRSHIFT(8,-1.9)", 16.0, 0.0);
@@ -686,6 +688,7 @@ fn address_r1c1_accepts_signed_relative_offsets() {
     ] {
         assert_text(&wb, expr, expected);
     }
+    assert_err(&wb, "=ADDRESS(1,1,10,TRUE,NA())", ErrKind::Na);
     for expr in ["=ADDRESS(0,1,2,FALSE)", "=ADDRESS(2,-1,3,FALSE)", "=ADDRESS(0,0,4,TRUE)",
                  "=ADDRESS(-1048576,0,4,FALSE)", "=ADDRESS(1,16384,4,FALSE)"] {
         assert_err(&wb, expr, ErrKind::Value);

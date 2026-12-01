@@ -1393,6 +1393,10 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let a = num(args, 0)?;
             let shift = int_arg(args, 1)?;
             let a = bit_operand(a)?;
+            // Both native engines short-circuit zero after coercing the shift.
+            if a == 0 {
+                return Ok(FValue::Number(0.0));
+            }
             let count = shift.unsigned_abs();
             if count > 53 {
                 return Err(ErrKind::Num);
