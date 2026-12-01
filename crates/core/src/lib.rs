@@ -2,6 +2,7 @@ mod cell_text;
 pub mod font_subset;
 pub mod formula;
 mod formula_callable;
+mod lambda_optional;
 pub mod dbnum;
 pub mod wps_data;
 pub mod mem;
@@ -748,6 +749,7 @@ pub fn add_fn_prefixes(text: &str) -> String {
 /// 与 `add_fn_prefixes` 相同，额外把工作簿内裸表名（如 `SUM(Table1)`）规范为 OOXML 要求的
 /// `Table1[]`（Excel 16 对不带 `[]` 的裸表名会直接报 `#NAME?`）。
 pub(crate) fn add_fn_prefixes_with_tables(text: &str, table_names: &[String]) -> String {
+    let text = lambda_optional::encode(text);
     let chars: Vec<char> = text.chars().collect();
     let mask = formula_code_mask(&chars);
     let at_boundary = |i: usize| {
@@ -774,6 +776,7 @@ pub(crate) fn add_fn_prefixes_with_tables(text: &str, table_names: &[String]) ->
     let mut named_lambdas = Vec::new();
     let mut named_calls = Vec::new();
     let mut callback_params = Vec::new();
+    let mut protected_optionals = std::collections::HashSet::new();
     let mut group_reducers = std::collections::HashSet::new();
     let mut i = 0;
     while i < chars.len() {
@@ -799,7 +802,14 @@ pub(crate) fn add_fn_prefixes_with_tables(text: &str, table_names: &[String]) ->
                     if !is_param {
                         continue;
                     }
-                    let p: String = chars[*s..*e].iter().collect::<String>().trim().to_string();
+                    let decl = chars[*s..*e].iter().collect::<String>();
+                    let decl = decl.trim();
+                    let p = if function == "LAMBDA" {
+                        if lambda_optional::unprefix(decl, "_xlop._xlpm.").is_some() {
+                            protected_optionals.insert(next_non_space(*s));
+                        }
+                        lambda_optional::unprefix(decl, "_xlop.").unwrap_or(decl)
+                    } else { decl }.to_owned();
                     let valid = p.chars().next().is_some_and(formula_id_start)
                         && p.chars().all(formula_id_char)
                         && !p.to_ascii_lowercase().starts_with("_xlpm.");
@@ -889,7 +899,14 @@ pub(crate) fn add_fn_prefixes_with_tables(text: &str, table_names: &[String]) ->
                 None => false,
             };
             let mut qualify_bare_table = false;
-            if upper.starts_with("_XL") {
+            if protected_optionals.contains(&i) {
+                let name = &name["_xlop._xlpm.".len()..];
+                // A loaded optional callback can retain an explicit local binding.
+                out.push_str("_xlop.");
+                out.push_str(name);
+                i = j;
+                continue;
+            } else if upper.starts_with("_XL") {
                 // 已经是文件形式
             } else if is_param {
                 out.push_str("_xlpm.");
@@ -1140,7 +1157,10 @@ pub(crate) fn expand_whole_rows_cow(text: &str) -> std::borrow::Cow<'_, str> {
 
 /// Excel's user-facing formula text, with file-format qualifiers removed.
 pub fn normalize_formula(text: &str) -> String {
-    normalize_formula_impl(text, false).into_owned()
+    let canonical = if text.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"[_xlpm.")) {
+        lambda_optional::encode(text)
+    } else { std::borrow::Cow::Borrowed(text) };
+    normalize_formula_impl(&canonical, false).into_owned()
 }
 
 /// Decode an OOXML formula for calculation and subsequent serialization.
@@ -1171,7 +1191,10 @@ fn strip_file_qualifiers(text: &str, preserve_bindings: bool) -> std::borrow::Co
     let chars: Vec<char> = text.chars().collect();
     let mask = formula_code_mask(&chars);
     let track_callees = preserve_bindings
-        && text.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"_xlpm."));
+        && text.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"_xlpm.") || w.eq_ignore_ascii_case(b"_xlop."));
+    let optionals = if text.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"_xlop.")) {
+        lambda_optional::declarations(&chars, &mask)
+    } else { Vec::new() };
     let mut calls = std::collections::HashSet::new();
     let mut prefixes = Vec::new();
     let mut i = 0;
@@ -1195,6 +1218,11 @@ fn strip_file_qualifiers(text: &str, preserve_bindings: bool) -> std::borrow::Co
             continue;
         }
         let token = chars[start..i].iter().collect::<String>().to_ascii_uppercase();
+        if token.starts_with("_XLOP.") && optionals.binary_search(&(start, i)).is_ok() {
+            let prefix = if token.starts_with("_XLOP._XLPM.") { 12 } else { 6 };
+            prefixes.push((start, start + prefix, Some(token[prefix..].to_owned()), Some(i)));
+            continue;
+        }
         let local = token.strip_prefix("_XLPM.");
         let eta = token.strip_prefix("_XLETA.");
         let mut name = local.or(eta).unwrap_or(&token);
@@ -1214,7 +1242,7 @@ fn strip_file_qualifiers(text: &str, preserve_bindings: bool) -> std::borrow::Co
         }
         if token.len() != name.len() && (local.is_some() || eta.is_some() || is_call) {
             // All removed prefixes are ASCII, so their byte and character lengths agree.
-            prefixes.push((start, start + token.len() - name.len(), local.map(str::to_owned)));
+            prefixes.push((start, start + token.len() - name.len(), local.map(str::to_owned), None));
         }
     }
     if prefixes.is_empty() {
@@ -1222,7 +1250,16 @@ fn strip_file_qualifiers(text: &str, preserve_bindings: bool) -> std::borrow::Co
     }
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
-    for (start, end, local) in prefixes {
+    for (start, end, local, optional_end) in prefixes {
+        if let Some(last) = optional_end {
+            out.extend(&chars[copied..start]);
+            out.push('[');
+            if local.as_ref().is_some_and(|name| calls.contains(name)) { out.push_str("_xlpm."); }
+            out.extend(&chars[end..last]);
+            out.push(']');
+            copied = last;
+            continue;
+        }
         // Retain the declaration and every explicitly local use of a colliding
         // name, including definitions whose eventual callers are in other cells.
         if local.as_ref().is_some_and(|name| calls.contains(name)) {

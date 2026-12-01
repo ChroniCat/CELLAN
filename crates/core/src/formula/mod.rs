@@ -1823,7 +1823,7 @@ impl ReturnedRef {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct EnvExtra {
     refs: Vec<(String, ReturnedRef)>,
     omitted: Vec<String>,
@@ -4817,18 +4817,30 @@ impl<'a> Calc<'a> {
                 }
             }
             FuncId::Lambda => {
-                if nodes.is_empty() {
+                if nodes.is_empty() || nodes.len() > 254 {
                     return FValue::Error(ErrKind::Value);
                 }
                 let mut params: Vec<std::sync::Arc<str>> = Vec::with_capacity(nodes.len() - 1);
+                let mut required = 0;
                 for p in &nodes[..nodes.len() - 1] {
                     let Node::Name(n) = p else {
                         return FValue::Error(ErrKind::Value);
                     };
-                    if params.iter().any(|prev| prev.eq_ignore_ascii_case(n)) {
+                    let name = if let Some(name) = crate::lambda_optional::unprefix(n, "_xlop.") {
+                        let plain = crate::lambda_optional::unprefix(name, "_xlpm.").unwrap_or(name);
+                        if plain.is_empty() || plain.contains('.') || plain.eq_ignore_ascii_case("TRUE")
+                            || plain.eq_ignore_ascii_case("FALSE") || parse_a1(plain).is_some()
+                        { return FValue::Error(ErrKind::Value); }
+                        name
+                    } else {
+                        if required != params.len() { return FValue::Error(ErrKind::Value); }
+                        required += 1;
+                        n.as_str()
+                    };
+                    if params.iter().any(|prev| prev.eq_ignore_ascii_case(name)) {
                         return FValue::Error(ErrKind::Value);
                     }
-                    params.push(n.as_str().into());
+                    params.push(name.into());
                 }
                 let mut body = nodes[nodes.len() - 1].clone();
                 if self.ref_offset != (0, 0) {
@@ -4836,6 +4848,8 @@ impl<'a> Calc<'a> {
                 }
                 FValue::Lambda(std::sync::Arc::new(crate::formula::value::LambdaVal {
                     params,
+                    required,
+                    env_extra: self.env_extra.clone(),
                     body,
                     env: self.env_stack.clone(),
                 }))
@@ -6435,11 +6449,7 @@ impl<'a> Calc<'a> {
                 .find_map(|m| m.get(name.as_str()).cloned())
         };
         if let Some(FValue::Lambda(lam)) = bound {
-            let mut vals = Vec::with_capacity(nodes.len());
-            for n in nodes.iter() {
-                vals.push(self.eval_node(n, si));
-            }
-            return self.apply_lambda_val(&lam, vals, si);
+            return self.call_lambda_nodes(&lam, nodes, si);
         }
         if bound.is_none()
             && matches!(
@@ -10853,11 +10863,13 @@ impl<'a> Calc<'a> {
         vals: Vec<FValue>,
         si: usize,
     ) -> FValue {
+        // MAP/BYROW/REDUCE and the other helpers require their exact callback signature.
+        if vals.len() != lam.params.len() { return FValue::Error(ErrKind::Value); }
         self.apply_lambda_val_extra(lam, vals, &[], &[], si)
     }
 
     fn call_lambda_nodes(&mut self, lam: &value::LambdaVal, nodes: &[Node], si: usize) -> FValue {
-        if nodes.len() != lam.params.len() {
+        if !(lam.required..=lam.params.len()).contains(&nodes.len()) {
             return FValue::Error(ErrKind::Value);
         }
         let mut vals = Vec::with_capacity(nodes.len());
@@ -10882,7 +10894,7 @@ impl<'a> Calc<'a> {
         arg_refs: &[ReturnedRef],
         si: usize,
     ) -> FValue {
-        if vals.len() != lam.params.len() {
+        if !(lam.required..=lam.params.len()).contains(&vals.len()) {
             return FValue::Error(ErrKind::Value);
         }
         let needed = lam.params.len().saturating_add(2);
@@ -10891,9 +10903,11 @@ impl<'a> Calc<'a> {
         }
         let mut frame = value::EnvFrame::with_capacity(lam.params.len());
         let mut extra = EnvExtra::default();
-        for (i, (p, v)) in lam.params.iter().zip(vals).enumerate() {
-            frame.insert_arc(p.clone(), v);
-            if omitted_flags.get(i).copied().unwrap_or(false) {
+        let passed = vals.len();
+        let mut vals = vals.into_iter();
+        for (i, p) in lam.params.iter().enumerate() {
+            frame.insert_arc(p.clone(), vals.next().unwrap_or(FValue::Empty));
+            if i >= passed || omitted_flags.get(i).copied().unwrap_or(false) {
                 extra.omitted.push(p.to_ascii_uppercase());
             } else if let Some(reference) = arg_refs.get(i) {
                 extra.set_ref(p, *reference);
@@ -10902,7 +10916,7 @@ impl<'a> Calc<'a> {
         let mut next_env = Vec::with_capacity(lam.env.len() + 1);
         next_env.extend(lam.env.iter().cloned());
         next_env.push(std::sync::Arc::new(frame));
-        let mut next_extra = vec![EnvExtra::default(); lam.env.len()];
+        let mut next_extra = lam.env_extra.clone();
         next_extra.push(extra);
         let saved_env = std::mem::replace(&mut self.env_stack, next_env);
         let saved_extra = std::mem::replace(&mut self.env_extra, next_extra);
@@ -10921,36 +10935,12 @@ impl<'a> Calc<'a> {
 
     /// 应用 LAMBDA：把实参绑定到形参后求值函数体（也支持 eta-reduced 内置函数名，如 `BYROW(A1:B2, SUM)`）
     fn apply_lambda(&mut self, lam: &Node, vals: Vec<FValue>, si: usize) -> FValue {
-        if let Node::Func(n, parts) = lam {
-            if n.id() == FuncId::Lambda && !parts.is_empty() {
-                let params = &parts[..parts.len() - 1];
-                if vals.len() != params.len()
-                    || params.iter().any(|p| !matches!(p, Node::Name(_)))
-                {
-                    return FValue::Error(ErrKind::Value);
-                }
-                let needed = params.len().saturating_add(2);
-                if self.lambda_slots.saturating_add(needed) > MAX_LAMBDA_SLOTS {
-                    return FValue::Error(ErrKind::Num);
-                }
-                let body = &parts[parts.len() - 1];
-                let mut frame = value::EnvFrame::with_capacity(params.len());
-                for (p, v) in params.iter().zip(vals) {
-                    if let Node::Name(pn) = p {
-                        frame.insert(pn.as_str(), v);
-                    }
-                }
-                self.env_stack.push(std::sync::Arc::new(frame));
-                self.env_extra.push(EnvExtra::default());
-                self.lambda_slots += needed;
-                let out = stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || {
-                    self.eval_node(body, si)
-                });
-                self.lambda_slots -= needed;
-                self.env_stack.pop();
-                self.env_extra.pop();
-                return out;
-            }
+        if let Node::Func(n, _) = lam && n.id() == FuncId::Lambda {
+            return match self.eval_node(lam, si) {
+                FValue::Lambda(function) => self.apply_lambda_val(&function, vals, si),
+                error @ FValue::Error(_) => error,
+                _ => FValue::Error(ErrKind::Value),
+            };
         }
         // Eta-reduced 内置函数支持（如 `BYROW(A1:B2, SUM)`、`SCAN(0, A1:A3, SUM)`，`DA-28`）
         if let Node::Name(fn_raw) = lam {
@@ -12690,7 +12680,9 @@ pub fn parse(src: &str) -> Result<Node, ErrKind> {
 }
 
 pub(crate) fn parse_normalized(src: &str) -> Result<Node, ErrKind> {
-    let toks = lex(src)?;
+    if src.len() > MAX_FORMULA_BYTES { return Err(ErrKind::Value); }
+    let source = crate::lambda_optional::encode(src);
+    let toks = lex(&source)?;
     let mut p = Parser {
         toks,
         pos: 0,
