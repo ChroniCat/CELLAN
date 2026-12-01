@@ -242,11 +242,38 @@ impl SheetApp {
         {
             return;
         }
-        let interval =
+        let active_cells: usize = self.wb.sheets.iter().map(|s| s.len()).sum();
+        let mut interval =
             std::time::Duration::from_secs(u64::from(self.prefs.autorecover_secs.clamp(10, 3600)));
+        if active_cells >= 100_000 {
+            // Large workbooks (e.g. 30MB / 100k+ cells) take multiple seconds to zip and clone
+            // heavily; enforce a sensible 3-minute floor so AutoRecover never causes 1-minute stalls.
+            interval = interval.max(std::time::Duration::from_secs(180));
+        }
         let remaining = interval.saturating_sub(self.recovery_last_tick.elapsed());
         if !remaining.is_zero() {
             ctx.request_repaint_after(remaining);
+            return;
+        }
+        // Defer AutoRecover snapshots while the user is actively typing, dragging, or running a
+        // background recalc (and for large workbooks, while a manual save or open is already active)
+        // so `Workbook::clone()` + ZIP serialization never contends with interactive frames.
+        let user_busy = self.editing.is_some()
+            || self
+                .tasks
+                .last_edit
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3))
+            || self.bg_recalc_rx.is_some()
+            || ctx.input(|i| i.pointer.any_down())
+            || self.col_drag.is_some()
+            || self.row_drag.is_some()
+            || self.fill_drag.is_some()
+            || self.chart_drag.is_some()
+            || self.pic_drag.is_some()
+            || (active_cells >= 50_000
+                && (self.tasks.saving.is_some() || self.tasks.open_rx.is_some()));
+        if user_busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(1500));
             return;
         }
         self.recovery_last_tick = std::time::Instant::now();

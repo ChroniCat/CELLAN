@@ -2042,11 +2042,51 @@ impl SheetApp {
                 let content_right = left_rect.right() - 32.0;
                 let tab_space = (content_right - content_left).max(1.0);
                 let label_limit = tab_space.min(192.0);
+                // Cache shaped sheet-tab galleys across frames so 30–100 sheet workbooks avoid
+                // re-shaping every tab label on every pointer move / frame.
+                #[derive(Clone, Default)]
+                struct SheetTabGalleyCache {
+                    ppp_bits: u32,
+                    theme: crate::theme::AppTheme,
+                    entries: std::collections::HashMap<(u64, bool, u32), (String, std::sync::Arc<egui::Galley>)>,
+                }
+                let tab_galley_cache_id = egui::Id::new("wps_sheet_tab_galley_cache");
+                let ppp_bits = ctx.pixels_per_point().to_bits();
+                let theme_now = pal.theme;
+                let cached_tab_label = |ui: &egui::Ui, sheet_id: u64, name: &str, active: bool, max_w: f32| -> std::sync::Arc<egui::Galley> {
+                    let key = (sheet_id, active, max_w.to_bits());
+                    let hit = ui.ctx().data_mut(|d| {
+                        let cache = d.get_temp_mut_or_default::<SheetTabGalleyCache>(tab_galley_cache_id);
+                        if cache.ppp_bits != ppp_bits || cache.theme != theme_now {
+                            cache.ppp_bits = ppp_bits;
+                            cache.theme = theme_now;
+                            cache.entries.clear();
+                            return None;
+                        }
+                        cache
+                            .entries
+                            .get(&key)
+                            .filter(|(cached_name, _)| cached_name == name)
+                            .map(|(_, g)| std::sync::Arc::clone(g))
+                    });
+                    if let Some(galley) = hit {
+                        return galley;
+                    }
+                    let galley = ui_kit::sheet_tab_label(ui, name, active, max_w);
+                    ui.ctx().data_mut(|d| {
+                        let cache = d.get_temp_mut_or_default::<SheetTabGalleyCache>(tab_galley_cache_id);
+                        if cache.entries.len() > 256 {
+                            cache.entries.clear();
+                        }
+                        cache.entries.insert(key, (name.to_owned(), std::sync::Arc::clone(&galley)));
+                    });
+                    galley
+                };
                 let mut sheet_tabs: Vec<_> = self.wb.sheets.iter().enumerate()
                     .filter(|(_, sheet)| !sheet.hidden)
                     .map(|(index, sheet)| SheetTabLayout {
                         index,
-                        label: ui_kit::sheet_tab_label(ui, &sheet.name, index == self.sheet_idx, label_limit),
+                        label: cached_tab_label(ui, sheet.identity, &sheet.name, index == self.sheet_idx, label_limit),
                         start: 0.0,
                     })
                     .collect();
@@ -2062,7 +2102,7 @@ impl SheetApp {
                     let sheet = &self.wb.sheets[tab.index];
                     let active = tab.index == self.sheet_idx;
                     if tab.width() > scroll_rect.width() {
-                        tab.label = ui_kit::sheet_tab_label(ui, &sheet.name, active, scroll_rect.width());
+                        tab.label = cached_tab_label(ui, sheet.identity, &sheet.name, active, scroll_rect.width());
                     }
                     tab.start = tab_end;
                     tab_end += tab.width();
@@ -2095,9 +2135,17 @@ impl SheetApp {
                         ..Default::default()
                     };
                 }
-                sheet_anim
-                    .offsets
-                    .retain(|id, _| self.wb.sheets.iter().any(|s| s.identity == *id));
+                if !sheet_anim.offsets.is_empty() {
+                    if self.wb.sheets.len() <= 8 {
+                        sheet_anim
+                            .offsets
+                            .retain(|id, _| self.wb.sheets.iter().any(|s| s.identity == *id));
+                    } else {
+                        let live_ids: std::collections::HashSet<u64> =
+                            self.wb.sheets.iter().map(|s| s.identity).collect();
+                        sheet_anim.offsets.retain(|id, _| live_ids.contains(id));
+                    }
+                }
 
                 let (pointer_pos, press_origin, dt) = ctx.input(|i| {
                     (

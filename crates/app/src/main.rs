@@ -728,7 +728,7 @@ fn edge_autoscroll(pos: egui::Pos2, content: Rect, dt: f32) -> Vec2 {
 fn col_outline_button(
     ui: &mut egui::Ui,
     painter: &egui::Painter,
-    groups: &[(u32, u32, u8)],
+    outline: &OutlineGroups,
     c: u32,
     x: f32,
     w: f32,
@@ -739,29 +739,27 @@ fn col_outline_button(
     si: usize,
     pending: &mut Vec<(u32, u32)>,
 ) {
-    let (sum_right, symbols_on) = {
-        let sh = wb.sheet(si);
-        (sh.outline_summary_right, sh.outline_symbols)
-    };
-    if !symbols_on {
+    if outline.cols.is_empty() {
         return;
     }
-    for (gs, ge, glv) in groups.iter() {
-        let target_col = if sum_right { *ge + 1 } else { gs.saturating_sub(1) };
-        if target_col != c {
-            continue;
-        }
-        let sheet = wb.sheet(si);
-        let hidden = (*gs..=*ge).all(|x| sheet.hidden_cols.contains(&x));
+    let sheet = wb.sheet(si);
+    if !sheet.outline_symbols {
+        return;
+    }
+    let Some(groups) = outline.col_buttons_for(c, sheet.outline_summary_right) else {
+        return;
+    };
+    for &(gs, ge, glv) in groups {
+        let hidden = (gs..=ge).all(|x| sheet.hidden_cols.contains(&x));
         let bw = 9.0;
         let bx = x + w / 2.0 - bw / 2.0;
-        let by = origin_y + hh - 10.0 - (*glv as f32 - 1.0) * 11.0;
+        let by = origin_y + hh - 10.0 - (glv as f32 - 1.0) * 11.0;
         let _ = depth;
         let brect =
             egui::Rect::from_min_size(egui::pos2(bx, by), Vec2::new(bw, bw));
         let br = ui.interact(
             brect,
-            egui::Id::new(("col_outline_btn", *gs, *ge)),
+            egui::Id::new(("col_outline_btn", gs, ge)),
             egui::Sense::click(),
         );
         painter.rect_filled(brect, 1.0, Color32::WHITE);
@@ -789,7 +787,7 @@ fn col_outline_button(
             );
         }
         if br.clicked() {
-            pending.push((*gs, *ge));
+            pending.push((gs, ge));
         }
     }
 }
@@ -1028,9 +1026,54 @@ struct PicDrag {
 struct OutlineGroups {
     rows: Vec<(u32, u32, u8)>,
     cols: Vec<(u32, u32, u8)>,
+    row_buttons_below: std::collections::HashMap<u32, Vec<(u32, u32, u8)>>,
+    row_buttons_above: std::collections::HashMap<u32, Vec<(u32, u32, u8)>>,
+    col_buttons_right: std::collections::HashMap<u32, Vec<(u32, u32, u8)>>,
+    col_buttons_left: std::collections::HashMap<u32, Vec<(u32, u32, u8)>>,
 }
 
 impl OutlineGroups {
+    fn from_sheet(sheet: &sheetcore::model::Sheet) -> Self {
+        let rows = Self::axis(&sheet.row_levels);
+        let cols = Self::axis(&sheet.col_levels);
+        let mut row_buttons_below: std::collections::HashMap<u32, Vec<(u32, u32, u8)>> =
+            std::collections::HashMap::new();
+        let mut row_buttons_above: std::collections::HashMap<u32, Vec<(u32, u32, u8)>> =
+            std::collections::HashMap::new();
+        for &(gs, ge, glv) in &rows {
+            row_buttons_below.entry(ge.saturating_add(1)).or_default().push((gs, ge, glv));
+            row_buttons_above.entry(gs.saturating_sub(1)).or_default().push((gs, ge, glv));
+        }
+        let mut col_buttons_right: std::collections::HashMap<u32, Vec<(u32, u32, u8)>> =
+            std::collections::HashMap::new();
+        let mut col_buttons_left: std::collections::HashMap<u32, Vec<(u32, u32, u8)>> =
+            std::collections::HashMap::new();
+        for &(gs, ge, glv) in &cols {
+            col_buttons_right.entry(ge.saturating_add(1)).or_default().push((gs, ge, glv));
+            col_buttons_left.entry(gs.saturating_sub(1)).or_default().push((gs, ge, glv));
+        }
+        Self {
+            rows,
+            cols,
+            row_buttons_below,
+            row_buttons_above,
+            col_buttons_right,
+            col_buttons_left,
+        }
+    }
+
+    #[inline]
+    fn row_buttons_for(&self, r: u32, summary_below: bool) -> Option<&[(u32, u32, u8)]> {
+        let map = if summary_below { &self.row_buttons_below } else { &self.row_buttons_above };
+        map.get(&r).map(Vec::as_slice)
+    }
+
+    #[inline]
+    fn col_buttons_for(&self, c: u32, summary_right: bool) -> Option<&[(u32, u32, u8)]> {
+        let map = if summary_right { &self.col_buttons_right } else { &self.col_buttons_left };
+        map.get(&c).map(Vec::as_slice)
+    }
+
     fn axis(levels: &std::collections::HashMap<u32, u8>) -> Vec<(u32, u32, u8)> {
         let mut occupied: Vec<_> = levels.iter().map(|(&i, &depth)| (i, depth)).collect();
         occupied.sort_unstable();
@@ -1049,6 +1092,25 @@ impl OutlineGroups {
         groups
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PageScaleCacheKey {
+    pub sheet_identity: u64,
+    pub cell_rev: u64,
+    pub rows_rev: u64,
+    pub cols_rev: u64,
+    pub hidden_rows_rev: u64,
+    pub hidden_rows_user_rev: u64,
+    pub hidden_cols_rev: u64,
+    pub landscape: bool,
+    pub paper: u16,
+    pub fit_width: u16,
+    pub fit_height: u16,
+    pub margins_bits: [u32; 4],
+    pub print_area: Option<(u32, u32, u32, u32)>,
+}
+
+type NameBoxMatchKey = (u64, u64, u64, usize, (u32, u32, u32, u32), usize);
 
 /// 页面布局视图的几何：页纸尺寸、页间距、内容原点
 #[derive(Clone)]
@@ -1538,6 +1600,8 @@ struct SheetApp {
     proof_only_sel: bool,
     /// 绿三角缓存（按 doc_gen 失效）
     error_marks: std::collections::HashSet<(u32, u32)>,
+    /// 单调递增修订号（用于 ViewportCacheKey O(1) 指纹，消除每帧最多 4096 项 HashSet 扫描）
+    error_marks_rev: u64,
     /// 循环引用的格子（当前表），状态栏提示用
     cycles: Vec<(u32, u32)>,
     /// 是否已有用户实际打开/创建的工作簿会话（区分冷启动占位空表与已打开文档）
@@ -1605,7 +1669,10 @@ struct SheetApp {
     /// 工作表保护对话框
     protect_dlg: Option<ProtectDlg>,
     range_grants: Vec<(u64, u64, sheetcore::protection::ProtectedRange)>,
-    charts_refresh_sig: (u64, u64, usize),
+    /// Per-selection memoization for Name Box defined-name matching (avoids O(N) scan + parsing every frame).
+    name_box_match_cache: std::cell::RefCell<Option<(NameBoxMatchKey, Option<String>)>>,
+    /// Per-sheet memoization for Page Layout `PageScale` (`fit_to_page` scans up to 20k rows + 2k cols).
+    page_scale_cache: std::cell::RefCell<Option<(PageScaleCacheKey, i32)>>,
     /// 打开加密工作簿的口令框：(路径, 口令, 错误)
     pw_prompt: Option<(PathBuf, String, String)>,
     modify_password_prompt: Option<(u64,String,bool)>,
@@ -1711,6 +1778,20 @@ struct SheetApp {
     audit_keypair: Option<sheetcore::audit::AuditKeyPair>,
     /// 当前活动文档的防篡改审计运行态
     audit_state: audit_ui::DocAuditState,
+    /// 异步审计核验回传通道（避免大工作簿打开审计面板或收到 AuditSync 时阻塞 UI 线程）
+    audit_verify_rx: Option<std::sync::mpsc::Receiver<(u64, u64, u64, Option<sheetcore::audit::AuditVerification>)>>,
+    audit_sync_rx: Option<
+        std::sync::mpsc::Receiver<(
+            u64,
+            u64,
+            Option<(
+                std::sync::Arc<sheetcore::audit::AuditLog>,
+                Option<sheetcore::audit::AuditVerification>,
+            )>,
+        )>,
+    >,
+    /// 单元格编辑修订日志的专用异步落盘队列（消除每次 Enter 提交的同步文件 I/O，reload/Drop 时自动刷盘）
+    revision_writer: RevisionLogWriter,
     /// 单元格修改溯源（Blame）弹窗目标：(sheet_name, row, col)
     audit_blame_popup: Option<(String, u32, u32)>,
     /// 审计面板操作回显消息：(是否成功, 文案)
@@ -1959,6 +2040,12 @@ struct SheetApp {
     theme_applied: Option<u8>,
     /// 后台重算期间发生的并发编辑单元集合，供部分采纳（不丢弃无关区域重算结果）
     bg_recalc_concurrent_edits: Vec<(usize, u32, u32)>,
+    /// 当后台线程仍持有 `Arc<Deps>`（`strong_count > 1`）时，延迟入队的增量依赖更新，
+    /// 彻底避免 UI 线程调用 `Arc::make_mut(&mut self.deps)` 深拷/CoW 复制大型依赖图。
+    pending_dep_updates: Vec<sheetcore::formula::deps::CellKey>,
+    /// 打开大文件后台构建 `Deps` 期间用户提前编辑过的单元格坐标（供 `DepsReady`/`Recalced` 增量套用）
+    open_edited_keys: Vec<sheetcore::formula::deps::CellKey>,
+    open_edited_keys_overflow: bool,
     /// 后台重算连续编辑防饥饿起点
     bg_recalc_first_dirty: Option<std::time::Instant>,
     /// 异步打印/打印机枚举/单变量求解/透视表/大剪贴板解析结果回传通道
@@ -2132,6 +2219,80 @@ struct XlinkWatchResult {
 enum TabSlot {
     Active,
     Parked(Box<ParkedDoc>),
+}
+
+enum RevisionWriteCmd {
+    Append {
+        path: PathBuf,
+        entry: sheetcore::revision::Entry,
+        legacy: bool,
+    },
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
+/// Dedicated single-thread background writer for per-edit revision logs (`add_revision`).
+/// Keeps single-cell Enter/Tab commits free of synchronous disk I/O while guaranteeing
+/// linearizability via `flush()` before `reload_revisions()` or `Drop`.
+#[derive(Default)]
+struct RevisionLogWriter {
+    tx: Option<std::sync::mpsc::Sender<RevisionWriteCmd>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RevisionLogWriter {
+    fn enqueue(&mut self, path: PathBuf, entry: sheetcore::revision::Entry, legacy: bool) {
+        if self.tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<RevisionWriteCmd>();
+            let handle = std::thread::spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        RevisionWriteCmd::Append { path, entry, legacy } => {
+                            if legacy {
+                                let _ = sheetcore::revision::append(&path, &entry);
+                            } else {
+                                let _ = sheetcore::revision::append_audit(&path, &entry);
+                            }
+                        }
+                        RevisionWriteCmd::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            });
+            self.tx = Some(tx);
+            self.handle = Some(handle);
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(RevisionWriteCmd::Append { path, entry, legacy });
+        }
+    }
+
+    fn flush(&self) {
+        if let Some(tx) = &self.tx {
+            let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(0);
+            if tx.send(RevisionWriteCmd::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv();
+            }
+        }
+    }
+}
+
+impl Drop for RevisionLogWriter {
+    fn drop(&mut self) {
+        self.tx = None;
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Precomputed auxiliary metadata produced in parallel by the open worker after `OpenMsg::Loaded`.
+pub(crate) struct OpenAuxData {
+    pub(crate) audit_verification: Option<sheetcore::audit::AuditVerification>,
+    pub(crate) revisions: Vec<sheetcore::revision::Entry>,
+    pub(crate) views: Vec<ui_prefs::SavedView>,
+    pub(crate) recent_paths: Option<Vec<PathBuf>>,
+    pub(crate) device_pubkey: Option<String>,
 }
 
 enum OpenMsg {
@@ -2817,6 +2978,7 @@ impl SheetApp {
             proof_rules: sheetcore::proof::ProofRules::default(),
             proof_only_sel: false,
             error_marks: std::collections::HashSet::new(),
+            error_marks_rev: 0,
             cycles: Vec::new(),
             has_open_workbook: cfg!(test),
             pending_home_join_doc: None,
@@ -2851,7 +3013,8 @@ impl SheetApp {
             csv_export_dlg: None,
             protect_dlg: None,
             range_grants: Vec::new(),
-            charts_refresh_sig: (u64::MAX, u64::MAX, usize::MAX),
+            name_box_match_cache: std::cell::RefCell::new(None),
+            page_scale_cache: std::cell::RefCell::new(None),
             pw_prompt: None,
             modify_password_prompt: None,
             resign_dialog: None,
@@ -2940,6 +3103,9 @@ impl SheetApp {
             rev_filter_kw: String::new(),
             audit_keypair: None,
             audit_state: initial_audit_state,
+            audit_verify_rx: None,
+            audit_sync_rx: None,
+            revision_writer: RevisionLogWriter::default(),
             audit_blame_popup: None,
             audit_archive_msg: None,
             tree_open: false,
@@ -3073,6 +3239,9 @@ impl SheetApp {
             options_dlg_tab: 0,
             theme_applied: None,
             bg_recalc_concurrent_edits: Vec::new(),
+            pending_dep_updates: Vec::new(),
+            open_edited_keys: Vec::new(),
+            open_edited_keys_overflow: false,
             bg_recalc_first_dirty: None,
             bg_print_rx: None,
             bg_printers_rx: None,
@@ -3556,7 +3725,17 @@ impl SheetApp {
         let ctrl = std::sync::Arc::new(sheetcore::xlsx::LoadControl::new());
         let ctrl_bg = ctrl.clone();
         let wait_hash_for_share = self.auto_share;
+        let use_async_aux = !debug_flags::is_set("SC_REV_REVERT");
+        let cached_pubkey = self.audit_keypair.as_ref().map(|k| k.pubkey_hex.clone());
+        let aux_tx = if use_async_aux {
+            let (atx, arx) = std::sync::mpsc::channel();
+            self.tasks.open_aux_rx = Some(arx);
+            Some(atx)
+        } else {
+            None
+        };
         self.tasks.open_rx = Some(rx);
+        self.tasks.open_aux_pending = use_async_aux;
         self.tasks.base_hash_rx = Some(hash_rx);
         self.tasks.busy = true;
         self.tasks.open_label = Some(path.display().to_string());
@@ -3601,7 +3780,22 @@ impl SheetApp {
                         String::new()
                     };
                     let base_hash = resolve_hash(wait_hash_for_share, hash_job, &path, hash_tx);
-                    open_formulas::finish_open(&tx, wb, diag, base_hash);
+                    let aux = aux_tx.map(|aux_tx| {
+                        let wb_path = wb.path.clone().or_else(|| Some(path.clone()));
+                        let views_key = wb_path
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        open_formulas::OpenAuxConfig {
+                            aux_tx,
+                            path: wb_path,
+                            my_pubkey: cached_pubkey.clone(),
+                            protected: wb.encryption.is_some() || wb.source_encryption.is_some(),
+                            views_key,
+                            legacy_rev: false,
+                        }
+                    });
+                    open_formulas::finish_open_with_aux(&tx, wb, diag, base_hash, aux);
                 }
                 Err(e) => {
                     let _ = tx.send(OpenMsg::Failed(format!("打开失败: {e:#}")));
@@ -3634,7 +3828,17 @@ impl SheetApp {
         let (tx, rx) = std::sync::mpsc::channel();
         let ctrl = std::sync::Arc::new(sheetcore::xlsx::LoadControl::new());
         let ctrl_bg = ctrl.clone();
+        let use_async_aux = !debug_flags::is_set("SC_REV_REVERT");
+        let cached_pubkey = self.audit_keypair.as_ref().map(|k| k.pubkey_hex.clone());
+        let aux_tx = if use_async_aux {
+            let (atx, arx) = std::sync::mpsc::channel();
+            self.tasks.open_aux_rx = Some(arx);
+            Some(atx)
+        } else {
+            None
+        };
         self.tasks.open_rx = Some(rx);
+        self.tasks.open_aux_pending = use_async_aux;
         self.tasks.busy = true;
         self.tasks.open_label = Some(path.display().to_string());
         self.tasks.open_started = Some(std::time::Instant::now());
@@ -3652,7 +3856,22 @@ impl SheetApp {
                     } else {
                         String::new()
                     };
-                    open_formulas::finish_open(&tx, wb, diag, base_hash);
+                    let aux = aux_tx.map(|aux_tx| {
+                        let wb_path = wb.path.clone().or_else(|| Some(path.clone()));
+                        let views_key = wb_path
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        open_formulas::OpenAuxConfig {
+                            aux_tx,
+                            path: wb_path,
+                            my_pubkey: cached_pubkey.clone(),
+                            protected: wb.encryption.is_some() || wb.source_encryption.is_some(),
+                            views_key,
+                            legacy_rev: false,
+                        }
+                    });
+                    open_formulas::finish_open_with_aux(&tx, wb, diag, base_hash, aux);
                 }
                 Err(e) => {
                     if reprompt_on_err {
@@ -4051,7 +4270,10 @@ impl SheetApp {
                     self.tasks.checking_open_formulas = checking_formulas;
                     self.wb_epoch += 1;
                     self.doc_uid = next_doc_uid();
-                    self.deps = sheetcore::formula::deps::Deps::empty().into();
+                    replace_deps(&mut self.deps, sheetcore::formula::deps::Deps::empty().into());
+                    self.pending_dep_updates.clear();
+                    self.open_edited_keys.clear();
+                    self.open_edited_keys_overflow = false;
                     self.sheet_idx = self.wb.sheets.iter().position(|s|!s.hidden).unwrap_or(0);
                     // 调试：SC_SEL=r,c 时保留启动时的选区，便于无界面验证
                     if std::env::var("SC_SEL").is_err() && std::env::var("SC_SEL_STEP").is_err() {
@@ -4062,21 +4284,34 @@ impl SheetApp {
                     self.scroll = Vec2::ZERO;
                     self.cancel_edit();
                     self.doc_gen = 0;
+                    self.audit_archive_msg = None;
+                    self.rev.clear();
+                    self.views.clear();
+                    self.view_active = None;
                     if let Some(p) = self.wb.path.clone() {
-                        recent::touch(&p);
-                        self.recent_cache = None;
-                        self.tree.set_recent(recent::load());
+                        if !self.tasks.open_aux_pending {
+                            recent::touch(&p);
+                            self.recent_cache = None;
+                            self.tree.set_recent(recent::load());
+                        }
                         // 命令行可能给的是相对路径，文件树要用绝对路径才能挂到盘符下面
                         let abs = plain_path(&p);
                         self.tree.set_current(Some(abs.clone()));
                         self.tree.locate(&abs);
                     }
-                    self.rev.clear();
-                    self.reload_revisions();
-                    self.on_workbook_loaded_audit();
-                    // 工作表视图（存在本机，按文件路径分）
-                    self.views = ui_prefs::load_views(&self.views_key());
-                    self.view_active = None;
+                    if self.tasks.open_aux_pending {
+                        let p = self.wb.path.clone();
+                        let fast_state = audit_ui::init_audit_state_fast(&mut self.wb, p.as_deref());
+                        if let Some(old_base) = self.audit_state.baseline.take() {
+                            drop_large_workbook_and_collect(*old_base);
+                        }
+                        self.audit_state = fast_state;
+                    } else {
+                        self.reload_revisions();
+                        self.on_workbook_loaded_audit();
+                        // 工作表视图（存在本机，按文件路径分）
+                        self.views = ui_prefs::load_views(&self.views_key());
+                    }
                     let n: usize = self.wb.sheets.iter().map(|s| s.len()).sum();
                     self.status = if self.manual_calc {
                         format!("已打开（{n} 个非空格，手动计算：按 F9 重算）")
@@ -4130,6 +4365,7 @@ impl SheetApp {
                         "[open] 已显示缓存值 {n} 格，距启动 {}ms",
                         self.t0.elapsed().as_millis()
                     );
+                    if debug_flags::has_any_sc() {
                     // 无界面验收钩子：SC_FONT=字体名 把字体套到当前选区（走真实的 apply_style，
                     // 含样式去重、撤销事务、协作广播），SC_SAVE=路径 立刻另存一份
                     // 无界面验收：SC_XLINK_REFRESH=1 打开后立刻更新外部链接并重算
@@ -5047,6 +5283,7 @@ impl SheetApp {
                             Err(e) => eprintln!("[save] 测试钩子失败 {e:#}"),
                         }
                     }
+                    }
                     if self.tasks.pending_host {
                         self.tasks.pending_host = false;
                         self.start_host();
@@ -5114,7 +5351,8 @@ impl SheetApp {
                         self.manual_calc = self.wb.calc_manual;
                         self.wb_epoch += 1;
                         self.history_last_epoch = self.wb_epoch;
-                        self.deps = deps.into();
+                        replace_deps(&mut self.deps, deps.into());
+                        self.pending_dep_updates.clear();
                         self.deps_built = true;
                         self.cf_stats_gen = u64::MAX;
                         self.doc_gen = self.doc_gen.wrapping_add(1);
@@ -5130,22 +5368,68 @@ impl SheetApp {
                     finished = true;
                     continue;
                 }
-                OpenMsg::DepsReady(deps, links) => {
+                OpenMsg::DepsReady(mut deps, links) => {
                     self.deps_pending = false;
                     self.tasks.busy = false;
+                    let open_edits = std::mem::take(&mut self.open_edited_keys);
+                    let open_overflow = std::mem::take(&mut self.open_edited_keys_overflow);
                     if !self.joined_doc && !self.in_snapshot {
                         if self.doc_gen == 0 {
                             self.wb.links = links;
-                            self.deps = deps.into();
+                            replace_deps(&mut self.deps, deps.into());
+                            self.pending_dep_updates.clear();
                             self.deps_built = true;
                             self.wb.mark_recalc_synced();
                             if !self.manual_calc && self.wb.sheets.iter().any(|sh| sh.has_formulas()) {
                                 self.status = "已打开，已复用公式缓存".into();
                             }
-                        } else if !self.manual_calc {
-                            // The graph describes the file as loaded, before the user's edits.
-                            self.request_silent_bg_recalc();
+                        } else {
+                            let same_sheet_count =
+                                self.tasks.open_recalc_revs.len() == self.wb.sheets.len();
+                            let no_cell_changes = same_sheet_count
+                                && self
+                                    .wb
+                                    .sheets
+                                    .iter()
+                                    .zip(&self.tasks.open_recalc_revs)
+                                    .all(|(sh, &rev)| sh.cell_revision() == rev);
+                            if no_cell_changes {
+                                // Only styles/layout changed during open — reuse deps & caches!
+                                self.wb.links = links;
+                                replace_deps(&mut self.deps, deps.into());
+                                self.pending_dep_updates.clear();
+                                self.deps_built = true;
+                                self.wb.mark_recalc_synced();
+                            } else if !open_overflow
+                                && same_sheet_count
+                                && !open_edits.is_empty()
+                                && !deps.requires_full_recalc()
+                            {
+                                // Incrementally update loaded deps for the few user edits made during open
+                                // instead of discarding the entire graph and restarting full recalc.
+                                for &k in &open_edits {
+                                    if deps.cell_needs_update(&self.wb, k) {
+                                        deps.update_cell(&self.wb, k);
+                                    }
+                                }
+                                self.wb.links = links;
+                                replace_deps(&mut self.deps, deps.into());
+                                self.pending_dep_updates.clear();
+                                self.deps_built = true;
+                                if !self.manual_calc {
+                                    self.tasks.needs_full = false;
+                                    self.tasks.dirty_recalc_seeds.extend(open_edits);
+                                }
+                            } else {
+                                drop_large_deps_and_collect(deps.into());
+                                if !self.manual_calc {
+                                    // The graph describes the file as loaded, before structural/bulk edits.
+                                    self.request_silent_bg_recalc();
+                                }
+                            }
                         }
+                    } else {
+                        drop_large_deps_and_collect(deps.into());
                     }
                     self.maybe_show_untrusted_xlink_banner();
                     finished = true;
@@ -5153,13 +5437,18 @@ impl SheetApp {
                 }
                 OpenMsg::Recalced(wb, deps) => {
                     let revs = std::mem::take(&mut self.tasks.open_recalc_revs);
+                    let open_edits = std::mem::take(&mut self.open_edited_keys);
+                    let open_overflow = std::mem::take(&mut self.open_edited_keys_overflow);
                     self.deps_pending = false;
                     if self.in_snapshot || self.joined_doc {
                         // The room snapshot owns the values, graph and pending edits.
+                        drop_large_workbook_and_collect(*wb);
+                        drop_large_deps_and_collect(deps.into());
                         self.tasks.busy = false;
                         finished = true;
                         continue;
                     }
+                    let mut deps_slot = Some(deps);
                     self.wb_epoch += 1;
                     self.cf_stats_gen = u64::MAX;
                     let xlinks_auto_updated: Vec<String> = wb
@@ -5168,25 +5457,61 @@ impl SheetApp {
                         .filter(|l| l.refreshed)
                         .map(sheetcore::xlinks::label)
                         .collect();
+                    let mut adopted_partial_edits = false;
                     if self.doc_gen != 0 {
-                        let applied = !revs.is_empty()
-                            && CalculatedSnapshot {
+                        let outcome = if !revs.is_empty() {
+                            CalculatedSnapshot {
                                 revisions: revs,
                                 workbook: wb,
                             }
-                            .apply(&mut self.wb);
-                        if !applied {
-                            self.request_silent_bg_recalc();
-                            self.tasks.busy = false;
-                            self.deps_built = false;
-                            self.status = if self.manual_calc {
-                                "已打开（手动计算：按 F9 重算）"
-                            } else {
-                                "已打开，正在更新公式…"
-                            }.into();
-                            eprintln!("[open] 丢弃后台结果（期间有值编辑），等空闲补算");
-                            finished = true;
-                            continue;
+                            .apply_with_deps_and_edits(
+                                &mut self.wb,
+                                (!open_overflow)
+                                    .then(|| deps_slot.as_deref())
+                                    .flatten(),
+                                &open_edits,
+                            )
+                        } else {
+                            drop_large_workbook_and_collect(*wb);
+                            document_tasks::ApplyOutcome::NeedsFullRecalc
+                        };
+                        match outcome {
+                            document_tasks::ApplyOutcome::FullySynced => {}
+                            document_tasks::ApplyOutcome::PartialUntaintedAdopted
+                                if !open_overflow && !open_edits.is_empty() =>
+                            {
+                                if let Some(mut d) = deps_slot.take() {
+                                    for &k in &open_edits {
+                                        if d.cell_needs_update(&self.wb, k) {
+                                            d.update_cell(&self.wb, k);
+                                        }
+                                    }
+                                    replace_deps(&mut self.deps, d.into());
+                                }
+                                self.pending_dep_updates.clear();
+                                self.deps_built = true;
+                                self.tasks.needs_full = false;
+                                self.tasks.dirty_recalc_seeds.extend(open_edits);
+                                self.wb.calc_pending = !self.tasks.dirty_recalc_seeds.is_empty();
+                                self.tasks.busy = false;
+                                adopted_partial_edits = true;
+                            }
+                            _ => {
+                                if let Some(d) = deps_slot.take() {
+                                    drop_large_deps_and_collect(d.into());
+                                }
+                                self.request_silent_bg_recalc();
+                                self.tasks.busy = false;
+                                self.deps_built = false;
+                                self.status = if self.manual_calc {
+                                    "已打开（手动计算：按 F9 重算）"
+                                } else {
+                                    "已打开，正在更新公式…"
+                                }.into();
+                                eprintln!("[open] 丢弃后台结果（期间有值编辑），等空闲补算");
+                                finished = true;
+                                continue;
+                            }
                         }
                     } else {
                         Self::apply_recalculated_workbook(&mut self.wb, *wb);
@@ -5194,17 +5519,25 @@ impl SheetApp {
                             log.bind_workbook_sheets(&mut self.wb);
                         }
                         if !self.wb.dirty {
-                            self.audit_state.baseline = Some(Box::new(self.wb.clone()));
+                            audit_ui::replace_audit_baseline(
+                                &mut self.audit_state.baseline,
+                                Some(Box::new(self.wb.clone())),
+                            );
                         }
                     }
-                    self.wb.mark_recalc_synced();
+                    if !adopted_partial_edits {
+                        self.wb.mark_recalc_synced();
+                        if let Some(d) = deps_slot.take() {
+                            replace_deps(&mut self.deps, d.into());
+                        }
+                        self.pending_dep_updates.clear();
+                        self.deps_built = true;
+                        self.tasks.needs_full = false;
+                    }
                     self.xlink_last_check = None;
                     self.maybe_show_untrusted_xlink_banner();
                     self.manual_calc = self.wb.calc_manual;
-                    self.deps = deps.into();
-                    self.deps_built = true;
                     self.tasks.busy = false;
-                    self.tasks.needs_full = false;
                     finished = true;
                     let n: usize = self.wb.sheets.iter().map(|s| s.len()).sum();
                     self.status = if self.load_diag.as_ref().is_some_and(|d| d.has_fatal()) {
@@ -5258,6 +5591,57 @@ impl SheetApp {
                 }
             }
         }
+        // Drain parallel post-open auxiliary data (audit verification, revision log, recent list,
+        // saved views) once `OpenMsg::Loaded` has installed the new workbook (`open_label.is_none()`).
+        if self.tasks.open_label.is_none()
+            && let Some(rx) = &self.tasks.open_aux_rx
+        {
+            match rx.try_recv() {
+                Ok(aux) => {
+                    self.tasks.open_aux_rx = None;
+                    self.tasks.open_aux_pending = false;
+                    if let Some(paths) = aux.recent_paths {
+                        self.recent_cache = None;
+                        self.tree.set_recent(paths);
+                    }
+                    if !aux.revisions.is_empty() {
+                        let live_new = std::mem::take(&mut self.rev);
+                        let mut merged = aux.revisions;
+                        merged.extend(live_new);
+                        if merged.len() > 500 {
+                            let overflow = merged.len() - 500;
+                            merged.drain(0..overflow);
+                        }
+                        self.rev = merged;
+                    }
+                    if self.views.is_empty() && !aux.views.is_empty() {
+                        self.views = aux.views;
+                    }
+                    let path = self.wb.path.clone();
+                    let banner = audit_ui::apply_loaded_audit_verification(
+                        &mut self.audit_state,
+                        &self.wb,
+                        path.as_deref(),
+                        aux.audit_verification,
+                        self.doc_uid,
+                    );
+                    if let Some(b) = banner {
+                        self.set_notice(b);
+                    }
+                    self.audit_state.rev_count_at_last_save = if self.wb.audit.log.is_some() {
+                        self.rev.len()
+                    } else {
+                        0
+                    };
+                    let _ = aux.device_pubkey;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.tasks.open_aux_rx = None;
+                    self.tasks.open_aux_pending = false;
+                }
+            }
+        }
         if finished || disconnected {
             if disconnected && !finished {
                 if self.tasks.checking_open_formulas && !self.joined_doc && !self.in_snapshot {
@@ -5272,6 +5656,8 @@ impl SheetApp {
                 }
             }
             self.tasks.open_rx = None;
+            self.tasks.open_aux_rx = None;
+            self.tasks.open_aux_pending = false;
             self.tasks.checking_open_formulas = false;
             self.tasks.open_label = None;
             self.tasks.open_started = None;
@@ -5280,10 +5666,10 @@ impl SheetApp {
             self.tasks.open_recalc_revs.clear();
         }
         // 轮询后台挂起标签的打开/重算进度，避免切去别的标签页时加载停滞
-        let parked_has_open_msgs = self.tabs.iter().any(|t| {
-            matches!(t, TabSlot::Parked(doc) if doc.tasks.open_rx.is_some())
+        let parked_needs_sync_audit_pk = self.tabs.iter().any(|t| {
+            matches!(t, TabSlot::Parked(doc) if doc.tasks.open_rx.is_some() && !doc.tasks.open_aux_pending)
         });
-        let parked_audit_pk = if parked_has_open_msgs {
+        let parked_audit_pk = if parked_needs_sync_audit_pk {
             self.ensure_audit_keypair().ok().map(|k| k.pubkey_hex)
         } else {
             None
@@ -5304,7 +5690,7 @@ impl SheetApp {
                     }
                 }
             }
-            if parked_msgs.is_empty() && !parked_disconnected {
+            if parked_msgs.is_empty() && !parked_disconnected && doc.tasks.open_aux_rx.is_none() {
                 continue;
             }
             let mut parked_done = false;
@@ -5315,7 +5701,8 @@ impl SheetApp {
                         doc.tasks.open_label = None;
                         doc.wb_base_hash = base_hash;
                         doc.load_diag = if diag.is_complete() { None } else { Some(*diag) };
-                        doc.wb = *wb;
+                        let old_wb = std::mem::replace(&mut doc.wb, *wb);
+                        drop_large_workbook_and_collect(old_wb);
                         doc.sheet_idx = doc.wb.sheets.iter().position(|s|!s.hidden).unwrap_or(0);
                         doc.deps_built = false;
                         doc.tasks.checking_open_formulas = checking_formulas;
@@ -5329,23 +5716,33 @@ impl SheetApp {
                             .map(|s| s.to_string_lossy().into_owned())
                             .unwrap_or_else(|| "未命名".into());
                         let p_path = doc.wb.path.clone();
-                        if let Some(p) = p_path.as_deref() {
-                            recent::touch(p);
-                        }
-                        let (audit_st, audit_banner) = audit_ui::init_audit_state_for_loaded(
-                            &mut doc.wb,
-                            p_path.as_deref(),
-                            parked_audit_pk.as_deref(),
-                            doc.doc_uid,
-                        );
-                        doc.audit_state = audit_st;
-                        doc.audit_state.rev_count_at_last_save = if doc.wb.audit.log.is_some() {
-                            doc.revisions.len()
+                        if doc.tasks.open_aux_pending {
+                            if let Some(old_base) = doc.audit_state.baseline.take() {
+                                drop_large_workbook_and_collect(*old_base);
+                            }
+                            doc.audit_state = audit_ui::init_audit_state_fast(&mut doc.wb, p_path.as_deref());
                         } else {
-                            0
-                        };
-                        if let Some(b) = audit_banner {
-                            doc.notice = Some(b);
+                            if let Some(p) = p_path.as_deref() {
+                                recent::touch(p);
+                            }
+                            let (audit_st, audit_banner) = audit_ui::init_audit_state_for_loaded(
+                                &mut doc.wb,
+                                p_path.as_deref(),
+                                parked_audit_pk.as_deref(),
+                                doc.doc_uid,
+                            );
+                            if let Some(old_base) = doc.audit_state.baseline.take() {
+                                drop_large_workbook_and_collect(*old_base);
+                            }
+                            doc.audit_state = audit_st;
+                            doc.audit_state.rev_count_at_last_save = if doc.wb.audit.log.is_some() {
+                                doc.revisions.len()
+                            } else {
+                                0
+                            };
+                            if let Some(b) = audit_banner {
+                                doc.notice = Some(b);
+                            }
                         }
                     }
                     OpenMsg::DepsReady(deps, links) => {
@@ -5374,7 +5771,10 @@ impl SheetApp {
                                 log.bind_workbook_sheets(&mut doc.wb);
                             }
                             if doc.audit_state.baseline.is_some() {
-                                doc.audit_state.baseline = Some(Box::new(doc.wb.clone()));
+                                audit_ui::replace_audit_baseline(
+                                    &mut doc.audit_state.baseline,
+                                    Some(Box::new(doc.wb.clone())),
+                                );
                             } else {
                                 let p_path = doc.wb.path.clone();
                                 let (audit_st, audit_banner) = audit_ui::init_audit_state_for_loaded(
@@ -5445,12 +5845,59 @@ impl SheetApp {
                     }
                 }
             }
+            if doc.tasks.open_label.is_none()
+                && let Some(rx) = &doc.tasks.open_aux_rx
+            {
+                match rx.try_recv() {
+                    Ok(aux) => {
+                        doc.tasks.open_aux_rx = None;
+                        doc.tasks.open_aux_pending = false;
+                        if let Some(paths) = aux.recent_paths {
+                            self.recent_cache = None;
+                            self.tree.set_recent(paths);
+                        }
+                        if !aux.revisions.is_empty() {
+                            let live_new = std::mem::take(&mut doc.revisions);
+                            let mut merged = aux.revisions;
+                            merged.extend(live_new);
+                            if merged.len() > 500 {
+                                let overflow = merged.len() - 500;
+                                merged.drain(0..overflow);
+                            }
+                            doc.revisions = merged;
+                        }
+                        let p_path = doc.wb.path.clone();
+                        let banner = audit_ui::apply_loaded_audit_verification(
+                            &mut doc.audit_state,
+                            &doc.wb,
+                            p_path.as_deref(),
+                            aux.audit_verification,
+                            doc.doc_uid,
+                        );
+                        doc.audit_state.rev_count_at_last_save = if doc.wb.audit.log.is_some() {
+                            doc.revisions.len()
+                        } else {
+                            0
+                        };
+                        if let Some(b) = banner {
+                            doc.notice = Some(b);
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        doc.tasks.open_aux_rx = None;
+                        doc.tasks.open_aux_pending = false;
+                    }
+                }
+            }
             if parked_done || parked_disconnected {
                 if !parked_done && doc.tasks.checking_open_formulas && !doc.joined_doc && !doc.in_snapshot {
                     doc.tasks.needs_full = true;
                 }
                 doc.tasks.busy = false;
                 doc.tasks.open_rx = None;
+                doc.tasks.open_aux_rx = None;
+                doc.tasks.open_aux_pending = false;
                 doc.tasks.checking_open_formulas = false;
                 doc.tasks.recalc_cancel = None;
                 doc.tasks.recalc_done = None;
@@ -5934,7 +6381,6 @@ impl SheetApp {
                         if let Some(source) = previous_host_path.as_deref() {
                             self.leave_session_at(Some(source));
                         }
-                        recent::touch(&path);
                         self.recent_cache = None;
                     }
                     // 另存成功后新文件是按当前已知内容完整写出的；诊断清掉，
@@ -6022,7 +6468,6 @@ impl SheetApp {
                 match result {
                     Ok((path, applied)) => {
                         if new_path {
-                            recent::touch(&path);
                             self.recent_cache = None;
                         }
                         if applied {
@@ -7865,11 +8310,12 @@ impl SheetApp {
     }
 
     fn reload_revisions(&mut self) {
+        self.revision_writer.flush();
         if self.protected_workbook() {
             return;
         }
         if let Some(path) = &self.wb.path {
-            if std::env::var("SC_REV_REVERT").is_ok() {
+            if debug_flags::is_set("SC_REV_REVERT") {
                 self.rev = sheetcore::revision::load(path, 200);
             } else {
                 // 从 %LOCALAPPDATA%\CELLAN\audit\ 读取持久化审计日志（绝不污染工作簿原目录）
@@ -7880,11 +8326,9 @@ impl SheetApp {
 
     fn add_revision(&mut self, path: &std::path::Path, entry: sheetcore::revision::Entry) {
         if !self.protected_workbook() {
-            if !entry.remote && std::env::var("SC_REV_REVERT").is_ok() {
-                let _ = sheetcore::revision::append(path, &entry);
-            } else {
-                let _ = sheetcore::revision::append_audit(path, &entry);
-            }
+            let legacy = !entry.remote && debug_flags::is_set("SC_REV_REVERT");
+            self.revision_writer
+                .enqueue(path.to_path_buf(), entry.clone(), legacy);
         }
         self.rev.push(entry);
         if self.rev.len() > 500 {
@@ -8055,6 +8499,11 @@ impl SheetApp {
         if self.deps_built {
             return;
         }
+        // The open worker is already building the dependency graph in the background;
+        // never spawn a second redundant full-workbook `Deps::build` competing for CPU/RAM.
+        if self.tasks.open_rx.is_some() && !self.joined_doc && !self.in_snapshot {
+            return;
+        }
         let has_any_formula = self
             .wb
             .sheets
@@ -8088,9 +8537,50 @@ impl SheetApp {
     }
 
     fn update_dependency(&mut self, key: sheetcore::formula::deps::CellKey) {
-        if self.deps.cell_needs_update(&self.wb, key) {
+        if !self.deps.cell_needs_update(&self.wb, key) {
+            return;
+        }
+        if std::sync::Arc::strong_count(&self.deps) > 1 {
+            self.pending_dep_updates.push(key);
+        } else {
             std::sync::Arc::make_mut(&mut self.deps).update_cell(&self.wb, key);
         }
+    }
+
+    /// Flush queued incremental dependency updates once no background worker shares `Arc<Deps>`.
+    /// Returns `true` when `self.deps` is fully up to date (or empty), `false` if a worker still holds it.
+    fn flush_pending_dep_updates(&mut self) -> bool {
+        if self.pending_dep_updates.is_empty() {
+            return true;
+        }
+        if !self.deps_built {
+            self.pending_dep_updates.clear();
+            return true;
+        }
+        if std::sync::Arc::strong_count(&self.deps) > 1 {
+            return false;
+        }
+        let mut pending = std::mem::take(&mut self.pending_dep_updates);
+        pending.sort_unstable();
+        pending.dedup();
+        let deps = std::sync::Arc::make_mut(&mut self.deps);
+        for key in pending {
+            if deps.cell_needs_update(&self.wb, key) {
+                deps.update_cell(&self.wb, key);
+            }
+            let has_spill = self
+                .wb
+                .sheets
+                .get(key.0)
+                .is_some_and(|sh| {
+                    sh.spill_shapes
+                        .contains_key(&sheetcore::model::CellRef::new(key.1, key.2))
+                });
+            if has_spill || deps.tracks_spill(key) {
+                deps.refresh_spill_watch(&self.wb, key);
+            }
+        }
+        true
     }
 
     fn cancel_silent_recalc(&mut self) {
@@ -8101,6 +8591,7 @@ impl SheetApp {
     }
 
     fn poll_silent_recalc(&mut self) {
+        self.flush_pending_dep_updates();
         if self.tasks.saving.is_some() && self.tasks.recalc_pending() {
             self.cancel_silent_recalc();
         }
@@ -8114,8 +8605,15 @@ impl SheetApp {
                                 deps.update_cell(&self.wb, k);
                             }
                         }
-                        self.deps = deps.into();
+                        for k in std::mem::take(&mut self.pending_dep_updates) {
+                            if deps.cell_needs_update(&self.wb, k) {
+                                deps.update_cell(&self.wb, k);
+                            }
+                        }
+                        replace_deps(&mut self.deps, deps.into());
                         self.deps_built = true;
+                    } else {
+                        drop_large_deps_and_collect(deps.into());
                     }
                     self.bg_deps_rx = None;
                 }
@@ -8145,8 +8643,15 @@ impl SheetApp {
                                     d.update_cell(&self.wb, k);
                                 }
                             }
-                            self.deps = d.into();
+                            for k in std::mem::take(&mut self.pending_dep_updates) {
+                                if d.cell_needs_update(&self.wb, k) {
+                                    d.update_cell(&self.wb, k);
+                                }
+                            }
+                            replace_deps(&mut self.deps, d.into());
                             self.deps_built = true;
+                        } else {
+                            self.flush_pending_dep_updates();
                         }
                         match outcome {
                             document_tasks::ApplyOutcome::FullySynced => {
@@ -8165,13 +8670,17 @@ impl SheetApp {
                             document_tasks::ApplyOutcome::PartialUntaintedAdopted
                                 if !concurrent.is_empty() && self.deps_built =>
                             {
-                                // 其余工作表与无关单元格已完成写回，仅对并发编辑过的种子做增量补算；
-                                // 闭包 <= 2000 格时直接微秒级收尾并同步 recalc 修订号。
+                                // 其余工作表与无关单元格已完成写回，仅对并发编辑过的种子在受限闭包内
+                                // (`<= 2_000` 个受影响公式格) 增量补算；超大闭包交由后台增量线程，杜绝 UI 卡顿。
                                 let mut seeds = concurrent;
                                 seeds.extend(self.tasks.dirty_recalc_seeds.iter().copied());
                                 seeds.sort_unstable();
                                 seeds.dedup();
-                                if self.deps.edit_closure(&seeds).len() <= 2_000 {
+                                let deps_fresh = self.flush_pending_dep_updates();
+                                if deps_fresh
+                                    && !self.deps.requires_full_recalc()
+                                    && self.deps.edit_closure_limited(&seeds, 2_000).is_some()
+                                {
                                     sheetcore::formula::recalc_dirty(&mut self.wb, &self.deps, &seeds);
                                     self.tasks.needs_full = false;
                                     self.tasks.structural_recalc = None;
@@ -8181,7 +8690,7 @@ impl SheetApp {
                                     self.wb.calc_pending_sheets.clear();
                                     self.wb.mark_recalc_synced();
                                 } else {
-                                    self.tasks.needs_full = false;
+                                    self.tasks.needs_full = self.deps.requires_full_recalc();
                                     self.tasks.structural_recalc = None;
                                     self.tasks.dirty_recalc_seeds.extend(seeds);
                                     self.wb.calc_pending = true;
@@ -8203,6 +8712,11 @@ impl SheetApp {
                                 self.cf_stats_gen = u64::MAX;
                                 self.doc_gen = self.doc_gen.wrapping_add(1);
                             }
+                        }
+                    } else {
+                        drop_large_workbook_and_collect(*calculated.workbook);
+                        if let Some(d) = d {
+                            drop_large_deps_and_collect(d.into());
                         }
                     }
                 }
@@ -8248,6 +8762,12 @@ impl SheetApp {
             && self.tasks.saving.is_none()
             && debounce_ready
         {
+            if !self.tasks.needs_full && self.deps_built && !self.flush_pending_dep_updates() {
+                // Previous cancelled worker is still unwinding its `Arc<Deps>`; wait briefly so
+                // pending incremental updates apply in-place without cloning `Deps` on UI thread.
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                return;
+            }
             self.bg_recalc_concurrent_edits.clear();
             self.bg_recalc_first_dirty = None;
             let wb_now = self.wb.clone();
@@ -8306,6 +8826,17 @@ impl SheetApp {
         if keys.is_empty() {
             return;
         }
+        if self.tasks.open_rx.is_some() && !self.deps_built && !self.joined_doc && !self.in_snapshot {
+            if !self.open_edited_keys_overflow {
+                if self.open_edited_keys.len().saturating_add(keys.len()) > 2_048 {
+                    self.open_edited_keys.clear();
+                    self.open_edited_keys_overflow = true;
+                } else {
+                    self.open_edited_keys.extend(keys.iter().copied());
+                }
+            }
+        }
+        self.flush_pending_dep_updates();
         // Bulk edits (> 2,000 cells): batch-update dependencies and dispatch incremental dirty recalc
         // instead of throwing away the graph and degrading to a full-workbook recalculation.
         if keys.len() > 2_000 {
@@ -8322,13 +8853,8 @@ impl SheetApp {
                 self.wb.calc_manual |= self.manual_calc;
                 self.recalc_all_and_deps_adaptive();
             } else {
-                if keys.iter().any(|&k| self.deps.cell_needs_update(&self.wb, k)) {
-                    let deps = std::sync::Arc::make_mut(&mut self.deps);
-                    for &k in keys {
-                        if deps.cell_needs_update(&self.wb, k) {
-                            deps.update_cell(&self.wb, k);
-                        }
-                    }
+                for &k in keys {
+                    self.update_dependency(k);
                 }
                 if !self.deps.is_empty() && !self.tasks.needs_full {
                     self.tasks.dirty_recalc_seeds.extend(keys.iter().copied());
@@ -8345,13 +8871,25 @@ impl SheetApp {
         }
         if self.manual_calc {
             self.wb.calc_manual = true;
-            if self.deps_built {
+            if self.deps_built && self.pending_dep_updates.is_empty() {
                 sheetcore::formula::mark_pending(&mut self.wb, &self.deps, keys);
             } else {
                 self.wb.calc_pending = true;
                 self.wb.calc_pending_sheets.extend(0..self.wb.sheets.len());
             }
             self.status = "手动计算：已标记待计算（按 F9 或“开始计算”重算）".into();
+            return;
+        }
+        // If a background worker still holds `Arc<Deps>` and formula dependencies are queued in
+        // `pending_dep_updates`, avoid mutating/cloning `Deps` on UI thread: defer to incremental BG dirty recalc.
+        if !self.pending_dep_updates.is_empty() {
+            if self.bg_recalc_rx.is_some() && keys.len() <= 64 {
+                self.bg_recalc_concurrent_edits.extend(keys.iter().copied());
+            }
+            if !self.tasks.needs_full {
+                self.tasks.dirty_recalc_seeds.extend(keys.iter().copied());
+                self.wb.calc_pending = true;
+            }
             return;
         }
         // Guard UI thread when pasting many complex formula seeds into a large workbook:
@@ -12257,7 +12795,11 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                     .get(key.0)
                     .is_some_and(|sh| sh.spill_shapes.contains_key(&sheetcore::model::CellRef::new(key.1, key.2)));
                 if has_spill || self.deps.tracks_spill(key) {
-                    std::sync::Arc::make_mut(&mut self.deps).refresh_spill_watch(&self.wb, key);
+                    if std::sync::Arc::strong_count(&self.deps) > 1 {
+                        self.pending_dep_updates.push(key);
+                    } else {
+                        std::sync::Arc::make_mut(&mut self.deps).refresh_spill_watch(&self.wb, key);
+                    }
                 }
             }
             self.wb.mark_recalc_synced();
@@ -12271,13 +12813,14 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         self.tasks.structural_recalc = None;
         self.cancel_silent_recalc();
         self.bg_deps_rx = None;
+        self.pending_dep_updates.clear();
         self.tasks.dirty_recalc_seeds.clear();
         self.tasks.needs_full = false;
         if self.wb.sheets.iter().all(|s| !s.has_formulas() && s.arrays.is_empty()
             && s.spilled.is_empty() && s.spill_shapes.is_empty()) {
             self.wb.calc_pending = false;
             self.wb.calc_pending_sheets.clear();
-            self.deps = Default::default();
+            replace_deps(&mut self.deps, Default::default());
             self.deps_built = true;
             return;
         }
@@ -13561,7 +14104,21 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             return None;
         }
         let cur = self.sel_rect();
+        let cache_key: NameBoxMatchKey = (
+            self.doc_uid,
+            self.wb_epoch,
+            self.doc_gen,
+            self.sheet_idx,
+            cur,
+            self.wb.names.len(),
+        );
+        if let Some((k, cached)) = self.name_box_match_cache.borrow().as_ref() {
+            if *k == cache_key {
+                return cached.clone();
+            }
+        }
         let mut global_hit: Option<String> = None;
+        let mut local_hit: Option<String> = None;
         for (n, sh, body) in &self.wb.names {
             let scope_ok = match *sh {
                 Some(si) => si == self.sheet_idx,
@@ -13580,14 +14137,17 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             let rect = (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1));
             if rect == cur {
                 if sh.is_some() {
-                    return Some(n.clone());
+                    local_hit = Some(n.clone());
+                    break;
                 }
                 if global_hit.is_none() {
                     global_hit = Some(n.clone());
                 }
             }
         }
-        global_hit
+        let hit = local_hit.or(global_hit);
+        *self.name_box_match_cache.borrow_mut() = Some((cache_key, hit.clone()));
+        hit
     }
 
     /// 名称框：支持 `$A$1`、`$A$1:$B$2`、`Sheet2!A1`、`A:C`、`1:5`、已有定义名称，
@@ -20309,7 +20869,9 @@ fn clear_selection(&mut self) {
                     Vec::new(),
                 );
             }
-            self.error_marks.remove(&(r, c));
+            if self.error_marks.remove(&(r, c)) {
+                self.error_marks_rev = self.error_marks_rev.wrapping_add(1);
+            }
             self.error_list = self.scan_issues();
             self.status = format!("已忽略 {} 的错误", sheetcore::model::cell_name(r, c));
         }
@@ -20346,7 +20908,10 @@ fn clear_selection(&mut self) {
                 self.doc_gen = self.doc_gen.wrapping_add(1);
             }
             let n = all.len();
-            self.error_marks.clear();
+            if !self.error_marks.is_empty() {
+                self.error_marks.clear();
+                self.error_marks_rev = self.error_marks_rev.wrapping_add(1);
+            }
             self.error_list.clear();
             self.status = format!("已忽略 {n} 处错误");
         }
@@ -20486,7 +21051,9 @@ fn clear_selection(&mut self) {
                 self.wb.sheet_mut(si).set_style(r, c, new_sid);
                 style_wire.push((r, c, st));
             }
-            self.error_marks.remove(&(r, c));
+            if self.error_marks.remove(&(r, c)) {
+                self.error_marks_rev = self.error_marks_rev.wrapping_add(1);
+            }
             converted.push((si, r, c));
         }
         if converted.is_empty() {
@@ -20604,7 +21171,9 @@ fn clear_selection(&mut self) {
                                 if self.wb.sheet_mut(si).ignored_errors.insert((r, c)) {
                                     diffs.push(((r, c), false, true));
                                 }
-                                self.error_marks.remove(&(r, c));
+                                if self.error_marks.remove(&(r, c)) {
+                                    self.error_marks_rev = self.error_marks_rev.wrapping_add(1);
+                                }
                             }
                         }
                     }
@@ -29239,10 +29808,7 @@ impl SheetApp {
         if let Some((_, groups)) = self.outline_cache.as_ref().filter(|(k, _)| *k == key) {
             return groups.clone();
         }
-        let groups = std::sync::Arc::new(OutlineGroups {
-            rows: OutlineGroups::axis(&sheet.row_levels),
-            cols: OutlineGroups::axis(&sheet.col_levels),
-        });
+        let groups = std::sync::Arc::new(OutlineGroups::from_sheet(sheet));
         self.outline_cache = Some((key, groups.clone()));
         groups
     }
@@ -32151,6 +32717,13 @@ fn elide(s: &str, max_chars: usize) -> String {
             c.store(true, Ordering::Relaxed);
         }
         self.bg_recalc_rx = None;
+        if !self.pending_dep_updates.is_empty() && !self.flush_pending_dep_updates() {
+            self.pending_dep_updates.clear();
+            self.deps_built = false;
+            self.tasks.needs_full = true;
+        }
+        self.open_edited_keys.clear();
+        self.open_edited_keys_overflow = false;
     }
 
     fn switch_tab(&mut self, idx: usize) {
@@ -33770,6 +34343,7 @@ impl eframe::App for SheetApp {
         self.sync_history();
         self.sync_coord_epoch_side_effects();
         self.poll_save();
+        self.poll_audit_async();
         self.tick_autosave(Some(ctx));
         self.poll_auto_xlinks(ctx);
         self.poll_bg_import_and_macro(ctx);
@@ -35670,6 +36244,9 @@ impl eframe::App for SheetApp {
             || self.bg_print_rx.is_some()
             || self.bg_printers_rx.is_some()
             || self.pivot_ui.bg_rx.is_some()
+            || self.audit_verify_rx.is_some()
+            || self.audit_sync_rx.is_some()
+            || self.tasks.open_aux_rx.is_some()
             || self.ai.busy;
         let ants_animating = !self.show_start
             && !self.backstage
@@ -36275,6 +36852,30 @@ pub(crate) fn drop_large_workbook_and_collect(wb: Workbook) {
     } else {
         drop(wb);
     }
+}
+
+#[inline]
+pub(crate) fn drop_large_deps_and_collect(deps: std::sync::Arc<sheetcore::formula::deps::Deps>) {
+    if std::sync::Arc::strong_count(&deps) == 1 && !deps.is_empty() {
+        std::thread::spawn(move || {
+            drop(deps);
+            #[cfg(all(windows, not(debug_assertions)))]
+            unsafe {
+                mi_collect(true);
+            }
+        });
+    } else {
+        drop(deps);
+    }
+}
+
+#[inline]
+pub(crate) fn replace_deps(
+    slot: &mut std::sync::Arc<sheetcore::formula::deps::Deps>,
+    next: std::sync::Arc<sheetcore::formula::deps::Deps>,
+) {
+    let old = std::mem::replace(slot, next);
+    drop_large_deps_and_collect(old);
 }
 
 /// O(log K + K_hit) 计算 `[r1..=r2]` 内未被自动筛选隐藏的可见行闭区间。
@@ -37807,6 +38408,8 @@ mod wave5_ui_tests {
             width_bits: 0,
             height_bits: 0,
             verified_rev: 0,
+            style_id: 0,
+            cf_overlay: None,
             cell_snap: None,
             has_link: false,
             has_rich: false,
@@ -37857,6 +38460,94 @@ mod wave5_ui_tests {
         app.ribbon_action("Undo", &ctx);
         assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
         assert_eq!(app.wb.sheet(0).value(4_999, 0), Value::Number(88.0));
+    }
+
+    #[test]
+    fn pending_dep_updates_defer_without_cloning_deps_and_flush_in_place() {
+        let _env = crate::test_env::TestEnv::new("pending-dep-updates-no-clone");
+        let (mut app, _ctx) = new_test_app();
+        app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        app.wb.sheet_mut(0).set(
+            1,
+            0,
+            Cell {
+                value: Value::Number(10.0),
+                formula: Some("=A1".into()),
+            },
+        );
+        app.deps = sheetcore::formula::deps::Deps::build(&app.wb).into();
+        app.deps_built = true;
+
+        // Simulate a background recalc worker holding an Arc reference to `Deps`.
+        let held_worker_ref = std::sync::Arc::clone(&app.deps);
+        assert_eq!(std::sync::Arc::strong_count(&app.deps), 2);
+
+        // Edit B1 to depend on A1 + A2 while the worker still holds `held_worker_ref`.
+        app.wb.sheet_mut(0).set(0, 1, Cell { value: Value::Number(5.0), formula: None });
+        app.wb.sheet_mut(0).set(
+            1,
+            0,
+            Cell {
+                value: Value::Number(0.0),
+                formula: Some("=A1+B1".into()),
+            },
+        );
+        app.update_dependency((0, 1, 0));
+
+        // Must NOT have cloned `Deps` synchronously on the UI thread!
+        assert!(
+            std::sync::Arc::ptr_eq(&held_worker_ref, &app.deps),
+            "update_dependency must queue instead of calling Arc::make_mut while strong_count > 1"
+        );
+        assert!(app.pending_dep_updates.contains(&(0, 1, 0)));
+        assert!(!app.flush_pending_dep_updates(), "cannot flush while worker holds Arc");
+
+        // Once the worker finishes and drops its Arc, flush applies the queued dep update in-place.
+        drop(held_worker_ref);
+        assert!(app.flush_pending_dep_updates());
+        assert!(app.pending_dep_updates.is_empty());
+
+        // Now mutating B1 (0, 1) must propagate through the updated `Deps` to A2 (1, 0).
+        app.wb.sheet_mut(0).set(0, 1, Cell { value: Value::Number(25.0), formula: None });
+        sheetcore::formula::recalc_dirty(&mut app.wb, &app.deps, &[(0, 0, 1)]);
+        assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(35.0));
+    }
+
+    #[test]
+    fn open_aux_side_channel_verifies_audit_without_blocking_loaded() {
+        let env = crate::test_env::TestEnv::new("open-aux-side-channel-audit");
+        let path = env.path("audited.xlsx");
+        let (mut app, _ctx) = new_test_app();
+        app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(42.0), formula: None });
+        app.wb.dirty = true;
+        app.wb.path = Some(path.clone());
+        app.save(false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while app.has_pending_save() && std::time::Instant::now() < deadline {
+            app.poll_save();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!app.has_pending_save());
+        assert!(app.audit_state.verification.is_some(), "save worker must precompute audit verification");
+
+        // Reopen in a fresh app and confirm `open_aux_rx` completes verification cleanly.
+        let (mut reader, _ctx2) = new_test_app();
+        reader.open_path_plain(path.clone());
+        assert!(reader.tasks.open_aux_rx.is_some(), "open must wire parallel open_aux_rx side channel");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while (reader.tasks.open_rx.is_some() || reader.tasks.open_aux_rx.is_some())
+            && std::time::Instant::now() < deadline
+        {
+            reader.poll_open();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(reader.tasks.open_rx.is_none());
+        assert!(reader.tasks.open_aux_rx.is_none());
+        assert_eq!(reader.wb.sheet(0).value(0, 0), Value::Number(42.0));
+        assert!(
+            reader.audit_state.verification.is_some(),
+            "parallel open_aux_rx must deliver audit verification"
+        );
     }
 
     #[test]

@@ -718,8 +718,8 @@ impl SheetApp {
                         if !changed_coords.is_empty() {
                             let map_mut = std::sync::Arc::make_mut(cached);
                             let mut row_rules: Option<sheetcore::cf::RowRules<'_>> = None;
-                            let mut calc = sheetcore::formula::Calc::new(&self.wb);
-                            let mut formulas = sheetcore::formula::RuleFormulas::default();
+                            let mut calc: Option<sheetcore::formula::Calc<'_>> = None;
+                            let formulas = &mut self.cf_inputs.cf_rule_formulas;
                             for &(r, c) in &changed_coords {
                                 let rules = match &mut row_rules {
                                     Some(rules) if rules.row == r => rules,
@@ -731,6 +731,7 @@ impl SheetApp {
                                     c,
                                     |f, r0, c0| {
                                         formulas.shifted(f, r0, c0).ok().map(|node| {
+                                            let calc = calc.get_or_insert_with(|| sheetcore::formula::Calc::new(&self.wb));
                                             match calc.eval_node_at(&node, si, (r, c)) {
                                                 sheetcore::formula::FValue::Number(n) => sheetcore::Value::Number(n),
                                                 sheetcore::formula::FValue::Text(t) => sheetcore::Value::Text(t.into()),
@@ -781,8 +782,13 @@ impl SheetApp {
                     let mut evaluated = std::collections::HashSet::new();
                     let mut row_rules: Option<sheetcore::cf::RowRules<'_>> = None;
                     let sheet = self.wb.sheet(si);
-                    let mut calc = sheetcore::formula::Calc::new(&self.wb);
-                    let mut formulas = sheetcore::formula::RuleFormulas::default();
+                    let mut calc: Option<sheetcore::formula::Calc<'_>> = None;
+                    let formulas = &mut self.cf_inputs.cf_rule_formulas;
+                    let cf_budget_deadline = (!dumping).then(|| {
+                        std::time::Instant::now() + std::time::Duration::from_millis(8)
+                    });
+                    let mut cf_timed_out = false;
+                    let mut newly_evaluated = 0u32;
                     let cells = frozen_rows.iter().chain(&body_rows).flat_map(|&r| {
                         frozen_cols.iter().chain(&body_cols).map(move |&c| (r, c))
                     });
@@ -792,11 +798,23 @@ impl SheetApp {
                             || (body_cols.binary_search(c).is_err() && frozen_cols.binary_search(c).is_err())
                     });
                     for (r, c) in cells.chain(extra_anchors) {
-                        if !evaluated.insert((r, c)) { continue; }
+                        if evaluated.contains(&(r, c)) { continue; }
                         if let Some((_, values, _)) = previous.as_ref().filter(|(_, _, seen)| seen.contains(&(r, c))) {
+                            evaluated.insert((r, c));
                             if let Some(ov) = values.get(&(r, c)) { overlays.insert((r, c), ov.clone()); }
                             continue;
                         }
+                        if cf_timed_out {
+                            continue;
+                        }
+                        if let Some(deadline) = cf_budget_deadline {
+                            if newly_evaluated > 0 && newly_evaluated.is_multiple_of(32) && std::time::Instant::now() >= deadline {
+                                cf_timed_out = true;
+                                continue;
+                            }
+                        }
+                        evaluated.insert((r, c));
+                        newly_evaluated += 1;
                         let rules = match &mut row_rules {
                             Some(rules) if rules.row == r => rules,
                             slot => slot.insert(self.cf_inputs.index.row(&sheet.cf, r)),
@@ -807,6 +825,9 @@ impl SheetApp {
                             c,
                             |f, r0, c0| {
                                 formulas.shifted(f, r0, c0).ok().map(|node| {
+                                    let calc = calc.get_or_insert_with(|| {
+                                        sheetcore::formula::Calc::new(&self.wb)
+                                    });
                                     match calc.eval_node_at(&node, si, (r, c)) {
                                         sheetcore::formula::FValue::Number(n) => sheetcore::Value::Number(n),
                                         sheetcore::formula::FValue::Text(t) => sheetcore::Value::Text(t.into()),
@@ -830,7 +851,17 @@ impl SheetApp {
                         }
                     }
                     let arc = std::sync::Arc::new(overlays);
-                    self.cf_cache = Some((cf_key, arc.clone(), evaluated));
+                    // When budgeted scroll CF timed out mid-viewport, store a partial cache key
+                    // (last body col sentinel = Some(u32::MAX)) so the next frame inherits all
+                    // evaluated cells via `previous` and finishes the remaining strip smoothly.
+                    let store_key = if cf_timed_out {
+                        self.cf_inputs.grid.invalidate_viewport();
+                        ctx.request_repaint();
+                        (cf_key.0, cf_key.1, cf_key.2, cf_key.3, cf_key.4, cf_key.5, Some(u32::MAX), cf_key.7, cf_key.8, cf_key.9, cf_key.10)
+                    } else {
+                        cf_key
+                    };
+                    self.cf_cache = Some((store_key, arc.clone(), evaluated));
                     arc
                 }
             };
@@ -978,6 +1009,12 @@ impl SheetApp {
         } else {
             None
         };
+        let pivots_fp = self.cf_inputs.pivots_fp_cached(
+            &self.wb.pivots,
+            si,
+            self.doc_gen,
+            self.wb_epoch,
+        );
         let cell_epoch = {
             let sh = self.wb.sheet(si);
             grid_render_cache::CellCacheEpoch {
@@ -1000,7 +1037,7 @@ impl SheetApp {
                 fonts_gen,
                 font_atlas: grid_render_cache::FontAtlasId::current(ctx),
                 tables_fp: grid_render_cache::tables_fingerprint(&sh.tables),
-                pivots_fp: grid_render_cache::pivots_fingerprint(&self.wb.pivots, si),
+                pivots_fp,
                 sparklines_len: sh.sparklines.len(),
             }
         };
@@ -1028,7 +1065,7 @@ impl SheetApp {
                 ec_background: self.ec.background,
                 ec_color: self.ec.color,
                 error_marks_fp: if self.ec.background {
-                    grid_render_cache::error_marks_fingerprint(&self.error_marks)
+                    (self.error_marks.len(), self.error_marks_rev)
                 } else {
                     (0, 0)
                 },
@@ -1330,7 +1367,7 @@ impl SheetApp {
             }
         }
 
-        let chart_ui_consumed = self.draw_canvas_objects(ctx, &surface, visible, &tb_rects, dumping, &mut dump);
+        let chart_ui_consumed = self.draw_canvas_objects(ctx, &surface, visible, &tb_rects, viewport_hit, dumping, &mut dump);
 
         let dragging_page_break = if (self.show_pages && !page_mode) || self.view_mode == 2 {
             let sh = self.wb.sheet(self.sheet_idx);

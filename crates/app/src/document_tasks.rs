@@ -63,11 +63,20 @@ pub(crate) struct AuditSaveReceipt {
     pub consumed_external_gap: bool,
     pub cleared_for_xls: bool,
     pub committed_rev_len: usize,
+    /// Pre-verified audit result computed on the background save worker (including watermark/trust
+    /// persistence) so the UI thread never runs full-workbook SHA-256 / ECDSA / JSON I/O on save.
+    pub precomputed_verification: Option<Option<sheetcore::audit::AuditVerification>>,
 }
 
 #[derive(Default)]
 pub(crate) struct DocumentTasks {
     pub open_rx: Option<Receiver<OpenMsg>>,
+    /// Dedicated side channel for parallel post-open audit verification, revision log, recent list,
+    /// and saved views so `open_rx` keeps its exact `Loaded -> DepsReady/Recalced` protocol.
+    pub open_aux_rx: Option<Receiver<super::OpenAuxData>>,
+    /// When `true`, the open worker delivers `OpenAuxData` on `open_aux_rx` in parallel with
+    /// dependency building so `OpenMsg::Loaded` does zero sync disk I/O or full-workbook hashing.
+    pub open_aux_pending: bool,
     /// The first visible caches are still being checked by this document's open worker.
     pub checking_open_formulas: bool,
     pub reorder: Option<super::data_reorder::Pending>,
@@ -565,6 +574,10 @@ impl DocumentTasks {
         let incremental = deps.filter(|_| recalc && use_graph && !snapshot.precision_as_displayed)
             .map(|graph| (graph, self.dirty_recalc_seeds.iter().copied().collect::<Vec<_>>()));
         let audit_ctx = self.next_audit_ctx.take();
+        let audit_my_pubkey: Option<String> = audit_ctx
+            .as_ref()
+            .map(|c| c.keypair.pubkey_hex.clone());
+        let touch_recent_on_save = snapshot.path.as_deref() != Some(target.as_path());
         let history_root = self.history_root.take();
         let automatic_history_save = self.automatic_history_save;
         let (history_tx, history_rx) = mpsc::channel();
@@ -616,6 +629,7 @@ impl DocumentTasks {
                         consumed_external_gap: ctx.had_external_gap,
                         cleared_for_xls: true,
                         committed_rev_len: ctx.committed_rev_len,
+                        precomputed_verification: None,
                     });
                 }
             } else if let Some(ctx) = audit_ctx
@@ -727,6 +741,7 @@ impl DocumentTasks {
                         consumed_external_gap: ctx.had_external_gap,
                         cleared_for_xls: false,
                         committed_rev_len: ctx.committed_rev_len,
+                        precomputed_verification: None,
                     });
                 }
             }
@@ -762,12 +777,26 @@ impl DocumentTasks {
                 None => sheetcore::xlsx::save_snapshot_to_target(&approved, snapshot),
             }.map(|(receipt, snapshot)| {
                     let workbook_time = preparation_time + write_started.elapsed();
+                    if touch_recent_on_save {
+                        crate::recent::touch(&target);
+                    }
                     if let Some(root) = &history_root
                         && let Err(error) = sheetcore::backup::timeline::capture(root, &target)
                     {
                         let _ = history_tx.send(format!("工作簿已保存，本地版本历史提示：{error:#}"));
                     }
-                    if let (Some(atx), Some(audit_rcpt)) = (audit_base_tx, audit_saved_receipt) {
+                    if let (Some(atx), Some(mut audit_rcpt)) = (audit_base_tx, audit_saved_receipt) {
+                        if !audit_rcpt.cleared_for_xls && snapshot.audit.log.is_some() {
+                            if let Some(log) = snapshot.audit.log.as_ref() {
+                                crate::audit_store::record_verified_watermark(Some(&target), log);
+                            }
+                            let ver = crate::audit_store::verify_workbook_full(
+                                Some(&target),
+                                &snapshot,
+                                audit_my_pubkey.as_deref(),
+                            );
+                            audit_rcpt.precomputed_verification = Some(ver);
+                        }
                         let _ = atx.send(audit_rcpt);
                     }
                     (receipt, revisions.map(|revisions| CalculatedSnapshot {
@@ -798,7 +827,14 @@ impl DocumentTasks {
                     self.autosave_after_detach = None;
                 }
                 let calculated_on_save = calculated.is_some();
-                let applied = !wb.dirty && calculated.is_some_and(|result| result.apply_all(wb));
+                let applied = match calculated {
+                    Some(result) if !wb.dirty => result.apply_all(wb),
+                    Some(result) => {
+                        crate::drop_large_workbook_and_collect(*result.workbook);
+                        false
+                    }
+                    None => false,
+                };
                 if applied {
                     self.structural_recalc = None;
                     self.needs_full = false;

@@ -274,6 +274,56 @@ mod tests {
             app.wb.coord_epoch()
         );
     }
+
+    #[test]
+    fn diagnostic_lru_reuses_sheet_cache_across_switches_and_runs_formulas_async() {
+        let _env = crate::test_env::TestEnv::new("diagnostic-lru-sheet-switch");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets.push(Sheet::new("Sheet2"));
+        // Even a small sheet with a formula must scan asynchronously so UI never runs find_cycles inline.
+        app.wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(0.0),
+                formula: Some("=A1".into()),
+            },
+        );
+        app.ec.background = true;
+        app.ec.check_text = true;
+
+        app.refresh_diagnostics(&ctx);
+        assert!(
+            app.diagnostics.worker.as_ref().is_some_and(|w| w.active.is_some()),
+            "formula sheet must run diagnostics asynchronously"
+        );
+        settle(&mut app, &ctx);
+        assert_eq!(app.cycles, [(0, 0)]);
+
+        // Switch to Sheet2 (plain small sheet -> immediate), stashing Sheet0 into LRU.
+        app.sheet_idx = 1;
+        app.wb.sheets[1].set(
+            1,
+            0,
+            Cell {
+                value: Value::Number(5.0),
+                formula: None,
+            },
+        );
+        app.refresh_diagnostics(&ctx);
+        assert!(app.cycles.is_empty());
+        assert_eq!(app.diagnostics.lru.len(), 1);
+
+        // Switch back to Sheet0: must restore directly from LRU with ZERO worker scan!
+        app.sheet_idx = 0;
+        app.refresh_diagnostics(&ctx);
+        assert_eq!(app.cycles, [(0, 0)]);
+        assert!(
+            app.diagnostics.worker.as_ref().is_none_or(|w| w.active.is_none()),
+            "returning to cached sheet must hit LRU in O(1) without spawning a background scan"
+        );
+    }
 }
 
 #[derive(PartialEq)]
@@ -320,7 +370,8 @@ impl Marks {
     }
 }
 
-const SYNC_LIMIT: usize = 1_500;
+const SYNC_LIMIT: usize = 256;
+const DIAG_LRU_CAP: usize = 16;
 
 #[derive(Default)]
 struct Results {
@@ -427,6 +478,9 @@ pub(super) struct Diagnostics {
     seen: Option<Observed>,
     marks: Option<Marks>,
     cycles: Option<Cycles>,
+    /// Per-sheet LRU cache (keyed by `sheet.identity`, bounded to `DIAG_LRU_CAP`) so switching
+    /// back and forth across sheets reuses verified diagnostics in O(1) without rescanning.
+    lru: Vec<(u64, Results)>,
     pending: Option<(SheetCells, std::time::Instant)>,
     worker: Option<Worker>,
 }
@@ -442,6 +496,7 @@ impl SheetApp {
         let gate = crate::bg_gate::CoordGate::sheet(self.doc_uid, &self.wb, self.sheet_idx)
             .unwrap_or_else(|| crate::bg_gate::CoordGate::workbook(self.doc_uid, &self.wb));
         let sheet: &Sheet = self.wb.sheet(self.sheet_idx);
+        let sheet_id = sheet.identity;
         let source = SheetCells {
             gate,
             cells: sheet.cell_version().clone(),
@@ -459,23 +514,39 @@ impl SheetApp {
         if self.diagnostics.seen.as_ref() == Some(&observed) {
             return;
         }
-        if self
+        let stale = self
             .diagnostics
             .marks
             .as_ref()
-            .is_some_and(|m| {
-                m.source.gate.is_stale(self.doc_uid, &self.wb)
-                    || m.source.gate.sheet_idx != Some(self.sheet_idx)
-            })
-            || self.diagnostics.cycles.as_ref().is_some_and(|c| {
-                c.source.gate.is_stale(self.doc_uid, &self.wb)
-                    || c.source.gate.sheet_idx != Some(self.sheet_idx)
-            })
-        {
+            .is_some_and(|m| m.source.gate.is_stale(self.doc_uid, &self.wb))
+            || self
+                .diagnostics
+                .cycles
+                .as_ref()
+                .is_some_and(|c| c.source.gate.is_stale(self.doc_uid, &self.wb));
+        let switched = self
+            .diagnostics
+            .marks
+            .as_ref()
+            .is_some_and(|m| m.source.gate.sheet_idx != Some(self.sheet_idx))
+            || self
+                .diagnostics
+                .cycles
+                .as_ref()
+                .is_some_and(|c| c.source.gate.sheet_idx != Some(self.sheet_idx));
+        if stale {
             self.retire_diagnostics();
+            self.purge_stale_diagnostic_lru();
+        } else if switched {
+            self.stash_active_diagnostics_to_lru();
+        }
+        // Try O(1) LRU restoration when entering a sheet whose diagnostics were previously cached.
+        if self.diagnostics.marks.is_none() && self.diagnostics.cycles.is_none() {
+            self.restore_diagnostics_from_lru(sheet_id, &observed, &source);
         }
         let sheet = self.wb.sheet(self.sheet_idx);
-        let async_scan = sheet.len() > SYNC_LIMIT
+        let async_scan = sheet.has_formulas()
+            || sheet.len() > SYNC_LIMIT
             || sheet.ignored_errors.len() > SYNC_LIMIT
             || self.wb.names.len() > SYNC_LIMIT;
         // Completion wakes the UI. Its result is checked against live metadata,
@@ -494,6 +565,11 @@ impl SheetApp {
             .cycles
             .as_ref()
             .is_none_or(|c| !c.matches(&source, &self.wb));
+        if !need_marks && !need_cycles {
+            self.diagnostics.seen = Some(observed);
+            self.diagnostics.pending = None;
+            return;
+        }
         let recent_edit = self
             .tasks
             .last_edit
@@ -575,6 +651,7 @@ impl SheetApp {
                 &AtomicBool::new(false),
             );
             old.marks = std::mem::replace(&mut self.error_marks, positions);
+            self.error_marks_rev = self.error_marks_rev.wrapping_add(1);
             old.mark_key = self.diagnostics.marks.replace(Marks {
                 source: source.clone(),
                 styles,
@@ -629,6 +706,7 @@ impl SheetApp {
                     && m.matches(observed, self.wb.sheet(self.sheet_idx))
             }) {
                 std::mem::swap(&mut out.marks, &mut self.error_marks);
+                self.error_marks_rev = self.error_marks_rev.wrapping_add(1);
                 std::mem::swap(&mut out.mark_key, &mut self.diagnostics.marks);
             }
             if out.cycle_key.as_ref().is_some_and(|c| {
@@ -644,13 +722,126 @@ impl SheetApp {
         let _ = worker.input.send(Task::Dispose(out));
     }
 
+    fn stash_active_diagnostics_to_lru(&mut self) {
+        let old_sheet_id = self
+            .diagnostics
+            .marks
+            .as_ref()
+            .and_then(|m| m.source.gate.sheet_identity)
+            .or_else(|| {
+                self.diagnostics
+                    .cycles
+                    .as_ref()
+                    .and_then(|c| c.source.gate.sheet_identity)
+            });
+        let had_marks = !self.error_marks.is_empty();
+        let stashed = Results {
+            marks: std::mem::take(&mut self.error_marks),
+            cycles: std::mem::take(&mut self.cycles),
+            mark_key: self.diagnostics.marks.take(),
+            cycle_key: self.diagnostics.cycles.take(),
+        };
+        if had_marks {
+            self.error_marks_rev = self.error_marks_rev.wrapping_add(1);
+        }
+        self.diagnostics.seen = None;
+        let Some(sid) = old_sheet_id else {
+            self.dispose_large_diagnostics(stashed);
+            return;
+        };
+        if let Some(pos) = self.diagnostics.lru.iter().position(|(id, _)| *id == sid) {
+            let (_, replaced) = self.diagnostics.lru.remove(pos);
+            self.dispose_large_diagnostics(replaced);
+        }
+        self.diagnostics.lru.push((sid, stashed));
+        while self.diagnostics.lru.len() > DIAG_LRU_CAP {
+            let (_, evicted) = self.diagnostics.lru.remove(0);
+            self.dispose_large_diagnostics(evicted);
+        }
+    }
+
+    fn restore_diagnostics_from_lru(
+        &mut self,
+        sheet_id: u64,
+        observed: &Observed,
+        source: &SheetCells,
+    ) {
+        let Some(pos) = self
+            .diagnostics
+            .lru
+            .iter()
+            .position(|(id, _)| *id == sheet_id)
+        else {
+            return;
+        };
+        let (_, mut cached) = self.diagnostics.lru.remove(pos);
+        let entry_stale = cached
+            .mark_key
+            .as_ref()
+            .is_some_and(|m| m.source.gate.is_stale(self.doc_uid, &self.wb))
+            || cached
+                .cycle_key
+                .as_ref()
+                .is_some_and(|c| c.source.gate.is_stale(self.doc_uid, &self.wb));
+        if !entry_stale {
+            let sheet = self.wb.sheet(self.sheet_idx);
+            if self.ec.background
+                && cached
+                    .mark_key
+                    .as_ref()
+                    .is_some_and(|m| m.matches(observed, sheet))
+            {
+                let will_have = !cached.marks.is_empty() || !self.error_marks.is_empty();
+                std::mem::swap(&mut cached.marks, &mut self.error_marks);
+                if will_have {
+                    self.error_marks_rev = self.error_marks_rev.wrapping_add(1);
+                }
+                self.diagnostics.marks = cached.mark_key.take();
+            }
+            if cached
+                .cycle_key
+                .as_ref()
+                .is_some_and(|c| c.matches(source, &self.wb))
+            {
+                std::mem::swap(&mut cached.cycles, &mut self.cycles);
+                self.diagnostics.cycles = cached.cycle_key.take();
+            }
+        }
+        self.dispose_large_diagnostics(cached);
+    }
+
+    fn purge_stale_diagnostic_lru(&mut self) {
+        let mut kept = Vec::with_capacity(self.diagnostics.lru.len());
+        let drained = std::mem::take(&mut self.diagnostics.lru);
+        for (sid, entry) in drained {
+            let stale = entry
+                .mark_key
+                .as_ref()
+                .is_some_and(|m| m.source.gate.is_stale(self.doc_uid, &self.wb))
+                || entry
+                    .cycle_key
+                    .as_ref()
+                    .is_some_and(|c| c.source.gate.is_stale(self.doc_uid, &self.wb));
+            if stale {
+                self.dispose_large_diagnostics(entry);
+            } else {
+                kept.push((sid, entry));
+            }
+        }
+        self.diagnostics.lru = kept;
+    }
+
     fn retire_diagnostics(&mut self) {
+        let had_marks = !self.error_marks.is_empty();
         let old = Results {
             marks: std::mem::take(&mut self.error_marks),
             cycles: std::mem::take(&mut self.cycles),
             mark_key: self.diagnostics.marks.take(),
             cycle_key: self.diagnostics.cycles.take(),
         };
+        if had_marks {
+            self.error_marks_rev = self.error_marks_rev.wrapping_add(1);
+        }
         self.dispose_large_diagnostics(old);
         self.diagnostics.seen = None;
     }

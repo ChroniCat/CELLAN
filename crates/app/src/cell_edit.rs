@@ -797,12 +797,26 @@ impl SheetApp {
             else if !is_cse {
                 if seed_ok || self.wb.sheets.iter().map(|s| s.len()).sum::<usize>() <= 1_200 {
                     self.fast_recalc_cells(&touched_keys);
-                } else if self.deps_built {
+                } else if self.deps_built
+                    && !self.deps.requires_full_recalc()
+                    && !self.tasks.needs_full
+                {
                     for &tk in &touched_keys {
                         self.update_dependency(tk);
                     }
-                }
-                if !seed_ok {
+                    self.tasks.dirty_recalc_seeds.extend(touched_keys.iter().copied());
+                    self.wb.calc_pending = true;
+                    if self.bg_recalc_rx.is_some() && touched_keys.len() <= 64 {
+                        self.bg_recalc_concurrent_edits.extend(touched_keys.iter().copied());
+                    } else {
+                        self.cancel_silent_recalc();
+                    }
+                } else {
+                    if self.deps_built {
+                        for &tk in &touched_keys {
+                            self.update_dependency(tk);
+                        }
+                    }
                     self.request_silent_bg_recalc();
                 }
             }
@@ -941,13 +955,25 @@ impl SheetApp {
                     );
                 }
             }
-            if !formula_seeds.is_empty()
-                && !sheetcore::formula::eval_formula_seeds_immediate(&mut preview_wb, &formula_seeds)
-            {
-                sheetcore::formula::recalc_all(&mut preview_wb);
+            if !formula_seeds.is_empty() {
+                let total_cells: usize = preview_wb.sheets.iter().map(|s| s.len()).sum();
+                if total_cells <= 4_096 {
+                    if !sheetcore::formula::eval_formula_seeds_immediate(&mut preview_wb, &formula_seeds) {
+                        sheetcore::formula::recalc_all(&mut preview_wb);
+                    }
+                } else if !sheetcore::formula::eval_formula_seeds_budgeted(
+                    &mut preview_wb,
+                    &formula_seeds,
+                    std::time::Duration::from_millis(50),
+                ) && self.deps_built
+                    && self.deps.edit_closure_limited(&formula_seeds, 128).is_some()
+                {
+                    sheetcore::formula::recalc_dirty(&mut preview_wb, &self.deps, &formula_seeds);
+                }
             }
             let mut first_alert: Option<DvAlert> = None;
             let mut status_note: Option<String> = None;
+            let mut rejected_msg: Option<String> = None;
             for &(r, c) in &dv_targets {
                 let cell_input = preview_inputs
                     .get(&(r, c))
@@ -965,9 +991,8 @@ impl SheetApp {
                     &mut status_note,
                 ) {
                     if let Some(msg) = rejected {
-                        self.status = msg;
-                        self.editing = Some(ed);
-                        return false;
+                        rejected_msg = Some(msg);
+                        break;
                     }
                     if !force && first_alert.is_none() {
                         if let Some(mut alert) = pending_alert {
@@ -977,6 +1002,12 @@ impl SheetApp {
                         }
                     }
                 }
+            }
+            crate::drop_large_workbook_and_collect(preview_wb);
+            if let Some(msg) = rejected_msg {
+                self.status = msg;
+                self.editing = Some(ed);
+                return false;
             }
             if let Some(note) = status_note {
                 self.status = note;
