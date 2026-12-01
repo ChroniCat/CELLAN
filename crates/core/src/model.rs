@@ -1,4 +1,4 @@
-use crate::store::{CellView, ColSlab, ColSlice, Store};
+use crate::store::{CellStyles, CellView, ColSlab, ColSlice, Store};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -827,6 +827,20 @@ impl<'a, K, V> IntoIterator for &'a CellMetadata<K, V> {
     fn into_iter(self) -> Self::IntoIter { self.0.iter() }
 }
 
+pub(crate) struct RemappedRows {
+    cells: Store,
+    styles: CellStyles,
+    cleared: CellJournal,
+}
+
+impl RemappedRows {
+    pub(crate) fn apply(self, sheet: &mut Sheet) {
+        sheet.cells = self.cells;
+        sheet.cleared = self.cleared;
+        sheet.finish_axis_remap(self.styles);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Sheet {
     pub name: String,
@@ -1423,11 +1437,30 @@ impl Sheet {
         self.cells.formula_cells()
     }
 
+    /// Row workers rebuild from shared pages. Keep the live sheet intact until all workers finish.
+    pub(crate) fn prepare_row_remap(&self, at: u32, map: impl Fn(u32) -> Option<u32> + Copy) -> RemappedRows {
+        let mut cells = self.cells.clone();
+        let mut cleared = self.cleared.clone();
+        cells.remap_axis(true, at, map, &mut cleared);
+        let mut styles = self.styles.clone();
+        styles.remap_axis(true, at, map);
+        RemappedRows { cells, styles, cleared }
+    }
+
     pub(crate) fn remap_cell_axis(&mut self, rows: bool, at: u32, map: impl Fn(u32) -> Option<u32> + Copy) {
-        self.cells.remap_axis(rows, at, map, &mut self.cleared);
-        let old_styles = self.styles.clone();
-        self.styles.remap_axis(rows, at, map);
-        old_styles.diff_into_journal(&self.styles, &mut self.style_edits);
+        if rows {
+            self.prepare_row_remap(at, map).apply(self);
+            return;
+        }
+        self.cells.remap_axis(false, at, map, &mut self.cleared);
+        let mut styles = self.styles.clone();
+        styles.remap_axis(false, at, map);
+        self.finish_axis_remap(styles);
+    }
+
+    fn finish_axis_remap(&mut self, styles: CellStyles) {
+        self.styles.diff_into_journal(&styles, &mut self.style_edits);
+        self.styles = styles;
         // Removing an old cell on disk also removes its format. Reapply any
         // explicitly styled blank which now occupies that same position.
         self.styles.intersect_journal_into(&self.cleared, &mut self.style_edits);

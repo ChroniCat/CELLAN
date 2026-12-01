@@ -37067,7 +37067,7 @@ fn install_crash_hook() {
             );
         } else if let Ok(mut slot) = BG_PANIC_NOTICE.lock() {
             *slot = Some(format!(
-                "后台任务发生异常：{payload}（{loc}）。诊断日志已写入 {log_hint}，当前工作簿未受破坏，建议及时保存。"
+                "请用“另存备份”保存到新文件，再与原文件或历史版本核对。{payload}（{loc}）。诊断日志已写入 {log_hint}。"
             ));
         }
     }));
