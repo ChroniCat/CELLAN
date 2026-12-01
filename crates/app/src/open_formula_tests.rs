@@ -10,6 +10,8 @@ const COMPLETED: &str = r#"<calcPr calcId="191029"/>"#;
 const FORCE_FULL: &str = r#"<calcPr calcId="191029" fullCalcOnLoad="1"/>"#;
 const MANUAL: &str = r#"<calcPr calcMode="manual" calcId="191029" fullCalcOnLoad="1"/>"#;
 const TIMES_TWO: &str = "<f>A1*2</f>";
+const LEGACY_TEXT: &str = "legacy cache";
+const RECALCULATED_TEXT: &str = "new";
 
 fn write_fixture(
     path: &Path,
@@ -31,8 +33,8 @@ fn write_fixture(
     assert!(workbook.contains(original_calc_pr));
     let workbook = workbook.replace(original_calc_pr, calc_pr);
     let cached_value = b_cache.map(|n| format!("<v>{n}</v>")).unwrap_or_default();
-    // D1 has a valid US Excel cache. CELLAN's own DOLLAR calculation formats it with ¥,
-    // so this independent branch makes actual reuse observable even when B1/C1 are current.
+    // Excel 2021 lacks TEXTBEFORE, so IFERROR legitimately caches the fallback.
+    // On recalculation CELLAN returns the prefix, independent of the Windows currency settings.
     let mut sheet = format!(
         r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
           <dimension ref="A1:D{rows}"/>
@@ -41,7 +43,7 @@ fn write_fixture(
               <c r="A1"><v>20123</v></c>
               <c r="B1">{formula}{cached_value}</c>
               <c r="C1"><f>B1+1</f><v>{c_cache}</v></c>
-              <c r="D1" t="str"><f>DOLLAR(12.5,2)</f><v>$12.50</v></c>
+              <c r="D1" t="str"><f>IFERROR(_xlfn.TEXTBEFORE("new result"," "),"{LEGACY_TEXT}")</f><v>{LEGACY_TEXT}</v></c>
             </row>"#
     );
     for row in 2..=rows {
@@ -141,10 +143,10 @@ fn deliver_calculation(
     deliver.send(result).unwrap();
 }
 
-fn check_row(app: &SheetApp, b: &str, c: &str, currency: &str) {
+fn check_row(app: &SheetApp, b: &str, c: &str, witness: &str) {
     assert_eq!(app.wb.display_cell(0, 0, 1), b, "B1");
     assert_eq!(app.wb.display_cell(0, 0, 2), c, "C1");
-    assert_eq!(app.wb.display_cell(0, 0, 3), currency, "D1");
+    assert_eq!(app.wb.display_cell(0, 0, 3), witness, "D1");
 }
 
 #[test]
@@ -154,8 +156,8 @@ fn completed_xlsx_reuses_cached_results() {
     write_fixture(&path, COMPLETED, TIMES_TWO, Some(40_246), 40_247, 1);
     let (mut app, ctx) = start_open(&path);
     let texts = settle(&mut app, &ctx, &path);
-    check_row(&app, "40246", "40247", "$12.50");
-    assert!(texts.iter().any(|s| s == "$12.50"));
+    check_row(&app, "40246", "40247", LEGACY_TEXT);
+    assert!(texts.iter().any(|s| s == LEGACY_TEXT));
     assert!(!app.wb.dirty);
 }
 
@@ -204,7 +206,7 @@ fn unchanged_local_link_keeps_independent_cache_after_refresh() {
         "后台应已读取本地来源并回写核对后的链接缓存"
     );
     assert_eq!(link.cache.get(&(0, 0, 0)), Some(&Value::Number(20_123.0)));
-    check_row(&app, "40246", "40247", "$12.50");
+    check_row(&app, "40246", "40247", LEGACY_TEXT);
     assert!(!app.wb.dirty);
 }
 
@@ -217,7 +219,7 @@ fn open_password_set_before_parking_survives_arrival_of_recalculated_xlsx() {
 
     let (worker, deliver) = hold_calculation_result(&mut app);
     app.poll_open();
-    check_row(&app, "-901", "-902", "$12.50");
+    check_row(&app, "-901", "-902", LEGACY_TEXT);
     app.set_workbook_open_password("for-owner-tab".into());
     app.open_in_new_tab(PathBuf::new());
 
@@ -237,7 +239,7 @@ fn open_password_set_before_parking_survives_arrival_of_recalculated_xlsx() {
             .is_some_and(|e| e.password == "for-owner-tab")
     );
     assert!(app.wb.dirty, "设置密码后仍须保存");
-    check_row(&app, "40246", "40247", "¥12.50");
+    check_row(&app, "40246", "40247", RECALCULATED_TEXT);
 }
 
 #[test]
@@ -254,7 +256,7 @@ fn xlsx_calculate_cell_updates_just_the_dirty_formula_and_its_downstream() {
     );
     let (mut app, ctx) = start_open(&path);
     let texts = settle(&mut app, &ctx, &path);
-    check_row(&app, "40246", "40247", "$12.50");
+    check_row(&app, "40246", "40247", LEGACY_TEXT);
     assert!(texts.iter().any(|s| s == "40247"));
 }
 
@@ -286,7 +288,7 @@ fn yesterday_today_cache_and_its_downstream_refresh_on_open() {
     // The window can cross local midnight while the asynchronous worker runs.
     assert!(result == before_open as f64 || result == today() as f64);
     assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(result + 1.0));
-    assert_eq!(app.wb.display_cell(0, 0, 3), "$12.50");
+    assert_eq!(app.wb.display_cell(0, 0, 3), LEGACY_TEXT);
     assert!(texts.iter().any(|s| s == &app.wb.display_cell(0, 0, 2)));
 }
 
@@ -302,7 +304,7 @@ fn missing_cache_force_full_and_unknown_provenance_refresh_all_xlsx_formulas() {
         write_fixture(&path, calc_pr, TIMES_TWO, cache, -902, 1);
         let (mut app, ctx) = start_open(&path);
         settle(&mut app, &ctx, &path);
-        check_row(&app, "40246", "40247", "¥12.50");
+        check_row(&app, "40246", "40247", RECALCULATED_TEXT);
     }
 }
 
@@ -314,7 +316,7 @@ fn manual_xlsx_retains_cached_values_until_keyboard_f9() {
     let (mut app, ctx) = start_open(&path);
     let texts = settle(&mut app, &ctx, &path);
     assert!(app.manual_calc && app.wb.calc_manual);
-    check_row(&app, "-901", "-902", "$12.50");
+    check_row(&app, "-901", "-902", LEGACY_TEXT);
     assert!(texts.iter().any(|s| s == "-902"));
     frame(
         &mut app,
@@ -328,7 +330,7 @@ fn manual_xlsx_retains_cached_values_until_keyboard_f9() {
         }],
     );
     let texts = settle(&mut app, &ctx, &path);
-    check_row(&app, "40246", "40247", "¥12.50");
+    check_row(&app, "40246", "40247", RECALCULATED_TEXT);
     assert!(texts.iter().any(|s| s == "40247"));
     assert!(app.manual_calc && app.wb.calc_manual);
 }
@@ -348,7 +350,7 @@ fn large_xlsx_shows_updating_then_correct_grid_values_without_keyboard_input() {
     deliver_calculation(worker, deliver);
     let texts = settle(&mut app, &ctx, &path);
     assert_eq!(sheetcore::xlsx::workbook_formula_count(&app.wb), 30_002);
-    check_row(&app, "40246", "40247", "¥12.50");
+    check_row(&app, "40246", "40247", RECALCULATED_TEXT);
     assert_eq!(app.wb.display_cell(0, 29_999, 0), "11");
     assert!(
         texts.iter().any(|s| s == "40247"),
