@@ -32,6 +32,41 @@ fn item_key(item: &[u8]) -> Result<ItemKey> {
     if xml.contains("<r>") || xml.contains("<rPh") {
         return Ok(raw());
     }
+    // Fast path for standard plain `<si xmlns="..."><t ...>...</t>[<phoneticPr fontId="1"/>]</si>`
+    // with no XML entities or nested markup.
+    if let Some(rest) = xml
+        .strip_prefix("<si xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">")
+        .or_else(|| {
+            xml.strip_prefix(
+                "<si xmlns=\"http://purl.oclc.org/ooxml/spreadsheetml/main\">",
+            )
+        })
+        && let Some(inner) = rest.strip_suffix("</si>")
+    {
+        let inner = inner
+            .strip_suffix("<phoneticPr fontId=\"1\"/>")
+            .unwrap_or(inner);
+        let fast_t = if let Some(b) = inner.strip_prefix("<t>") {
+            b.strip_suffix("</t>").map(|t| (t, false))
+        } else if let Some(b) = inner.strip_prefix("<t xml:space=\"preserve\">") {
+            b.strip_suffix("</t>").map(|t| (t, true))
+        } else if inner == "<t/>" || inner == "<t xml:space=\"preserve\"/>" {
+            Some(("", false))
+        } else {
+            None
+        };
+        if let Some((text, preserve_attr)) = fast_t
+            && !text.as_bytes().iter().any(|&b| b == b'<' || b == b'&' || b == b'\r')
+        {
+            let preserve = preserve_attr
+                && (text.starts_with([' ', '\r', '\n', '\t'])
+                    || text.ends_with([' ', '\r', '\n', '\t']));
+            return Ok(ItemKey::Plain {
+                preserve,
+                text: text.into(),
+            });
+        }
+    }
     let plain = (|| -> Option<(String, bool)> {
         let mut reader = NsReader::from_str(xml);
         let mut si_ns = String::new();
@@ -243,7 +278,7 @@ fn write_item(item: &[u8], target: &str, out: &mut dyn Write) -> Result<()> {
 pub(in crate::xlsx) fn compression() -> SimpleFileOptions {
     SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
-        .compression_level(Some(1))
+        .compression_level(Some(3))
 }
 
 pub(in crate::xlsx) struct Merge {
@@ -615,5 +650,18 @@ mod tests {
             assert_eq!(indices(&targets["Sheet1"]), [0]);
             assert_eq!(indices(&targets["Edited"]), [2, 3]);
         }
+    }
+
+    #[test]
+    fn item_key_normalizes_crlf_like_xml_parser() {
+        let crlf = b"<si xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><t>line1\r\nline2</t></si>";
+        let cr = b"<si xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><t>line1\rline2</t></si>";
+        let lf = b"<si xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><t>line1\nline2</t></si>";
+        assert!(item_key(crlf).unwrap() == item_key(lf).unwrap());
+        assert!(item_key(cr).unwrap() == item_key(lf).unwrap());
+
+        let lead_cr = b"<si xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><t xml:space=\"preserve\">\r\nfoo</t></si>";
+        let lead_lf = b"<si xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><t xml:space=\"preserve\">\nfoo</t></si>";
+        assert!(item_key(lead_cr).unwrap() == item_key(lead_lf).unwrap());
     }
 }

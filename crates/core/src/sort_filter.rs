@@ -1845,29 +1845,30 @@ impl Filter {
             self.hidden_row_intervals_skip(sheet, Some(&or_cols))
         };
 
-        // 预计算 Top-N 阈值与 Above/Below Average 均值
+        // 预计算 Top-N 阈值与 Above/Below Average 均值（仅扫描非空格 + O(N) select_nth_unstable_by）
         let mut top_thresh: HashMap<u32, Option<(bool, f64)>> = HashMap::new();
         for (&col, tf) in &self.top_filters {
             if col < c1 || col > c2 {
                 continue;
             }
             let mut vals: Vec<f64> = Vec::new();
-            for r in (r1 + 1)..=r2 {
-                if let Value::Number(v) = sheet.value_ref(r, col).as_ref()
-                    && v.is_finite()
+            for (_, cell) in sheet.iter_rect_views((r1 + 1, col, r2, col)) {
+                let v = cell.value();
+                if let Value::Number(n) = v.as_ref()
+                    && n.is_finite()
                 {
-                    vals.push(*v);
+                    vals.push(*n);
                 }
             }
             if !vals.is_empty() {
-                vals.sort_unstable_by(|a, b| a.total_cmp(b));
                 let k = if tf.percent {
                     ((vals.len() as f64) * (tf.count.max(1) as f64) / 100.0).ceil().max(1.0) as usize
                 } else {
                     (tf.count as usize).max(1)
                 }
                 .min(vals.len());
-                let thr = if tf.top { vals[vals.len() - k] } else { vals[k - 1] };
+                let idx = if tf.top { vals.len() - k } else { k - 1 };
+                let (_, &mut thr, _) = vals.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
                 top_thresh.insert(col, Some((tf.top, thr)));
             } else {
                 top_thresh.insert(col, None);
@@ -1888,11 +1889,12 @@ impl Filter {
             }
             let mut sum = 0.0;
             let mut cnt = 0usize;
-            for r in (r1 + 1)..=r2 {
-                if let Value::Number(v) = sheet.value_ref(r, col).as_ref()
-                    && v.is_finite()
+            for (_, cell) in sheet.iter_rect_views((r1 + 1, col, r2, col)) {
+                let v = cell.value();
+                if let Value::Number(n) = v.as_ref()
+                    && n.is_finite()
                 {
-                    sum += *v;
+                    sum += *n;
                     cnt += 1;
                 }
             }
@@ -1901,7 +1903,12 @@ impl Filter {
             }
         }
 
-        let mut extra_hidden: Vec<u32> = Vec::new();
+        let mut is_date_style_cache: Vec<Option<bool>> = if self.date_groups.is_empty() {
+            Vec::new()
+        } else {
+            vec![None; styles.len().max(1)]
+        };
+        let mut extra_intervals: Vec<(u32, u32)> = Vec::new();
         for r in (r1 + 1)..=r2 {
             if hidden.contains(&r) {
                 continue;
@@ -1913,9 +1920,17 @@ impl Filter {
                 }
                 let val_cow = sheet.value_ref(r, col);
                 let val = val_cow.as_ref();
-                let st = styles.get(sheet.style_of(r, col));
+                let sid = sheet.style_of(r, col);
+                let is_date_fmt = {
+                    let idx = usize::from(sid);
+                    if idx >= is_date_style_cache.len() {
+                        is_date_style_cache.resize(idx + 1, None);
+                    }
+                    *is_date_style_cache[idx]
+                        .get_or_insert_with(|| crate::style::is_date_format(&styles.get(sid).format))
+                };
                 let date_matched = match val {
-                    Value::Number(n) if crate::style::is_date_format(&st.format) => {
+                    Value::Number(n) if is_date_fmt => {
                         crate::formula::functions::serial_to_date_in(sys, *n)
                             .is_some_and(|(y, m, d)| groups.iter().any(|g| g.matches(y, m, d)))
                     }
@@ -1981,11 +1996,25 @@ impl Filter {
                 }
             }
             if !keep {
-                extra_hidden.push(r);
+                if let Some(last) = extra_intervals.last_mut()
+                    && r == last.1.saturating_add(1)
+                {
+                    last.1 = r;
+                } else {
+                    extra_intervals.push((r, r));
+                }
             }
         }
-        for r in extra_hidden {
-            hidden.insert(r);
+        if !extra_intervals.is_empty() {
+            if hidden.is_empty() {
+                hidden = crate::layout::HiddenIndices::from_intervals(extra_intervals);
+            } else {
+                let mut merged =
+                    Vec::with_capacity(hidden.intervals().len() + extra_intervals.len());
+                merged.extend_from_slice(hidden.intervals());
+                merged.extend(extra_intervals);
+                hidden = crate::layout::HiddenIndices::from_intervals(merged);
+            }
         }
         hidden
     }
@@ -2252,15 +2281,21 @@ pub fn advanced_filter(
             copied_range: Some((dr, dc, end_r, end_c)),
         })
     } else {
-        // 原地筛选：隐藏未命中的行
+        // 原地筛选：隐藏未命中的行（O(N) 合并闭区间，避免逐行 O(K) 插入）
         let kept: HashSet<u32> = matched_rows.iter().copied().collect();
-        let mut hidden = crate::layout::HiddenIndices::default();
+        let mut ivs: Vec<(u32, u32)> = Vec::new();
         for r in (lr1 + 1)..=lr2 {
             if !kept.contains(&r) {
-                hidden.insert(r);
+                if let Some(last) = ivs.last_mut()
+                    && r == last.1.saturating_add(1)
+                {
+                    last.1 = r;
+                } else {
+                    ivs.push((r, r));
+                }
             }
         }
-        sheet.hidden_rows = hidden;
+        sheet.hidden_rows = crate::layout::HiddenIndices::from_intervals(ivs);
         sheet.filter_dirty = true;
         Ok(AdvFilterReport {
             matched: matched_rows.len(),
@@ -2289,6 +2324,7 @@ pub fn collect_column_dates_and_colors(
     }
     let mut seen_fills: HashSet<Option<[u8; 3]>> = HashSet::new();
     let mut seen_fonts: HashSet<[u8; 3]> = HashSet::new();
+    let mut is_date_cache: Vec<Option<bool>> = vec![None; styles.len().max(1)];
     let cap_rows = (r2 - r1).min(200_000);
     for r in (r1 + 1)..=(r1 + cap_rows) {
         let sid = sheet.style_of(r, col);
@@ -2299,7 +2335,13 @@ pub fn collect_column_dates_and_colors(
         if seen_fonts.insert(st.color) {
             meta.font_colors.push(st.color);
         }
-        if crate::style::is_date_format(&st.format)
+        let idx = usize::from(sid);
+        if idx >= is_date_cache.len() {
+            is_date_cache.resize(idx + 1, None);
+        }
+        let is_date = *is_date_cache[idx]
+            .get_or_insert_with(|| crate::style::is_date_format(&st.format));
+        if is_date
             && let Value::Number(n) = sheet.value_ref(r, col).as_ref()
             && let Some((y, m, d)) = crate::formula::functions::serial_to_date_in(sys, *n)
         {

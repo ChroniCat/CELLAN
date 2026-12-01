@@ -46,8 +46,14 @@ pub fn current_author(display_name: &str, kp: &AuditKeyPair) -> AuditAuthor {
     }
 }
 
+/// Process-wide lock serializing all read-modify-write access to `audit_identity.dpapi`,
+/// `audit_watermarks.json`, and `audit_trust.json` across UI, save, open-aux, and sync threads.
+static AUDIT_STORE_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static AUDIT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// 加载或首次自动生成本机 ECDSA P-256 签名密钥对（私钥经 DPAPI 加密绑定当前 Windows 用户）
 pub fn load_or_create_device_keypair() -> Result<AuditKeyPair> {
+    let _guard = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = audit_path(IDENTITY_FILE);
     if path.is_file() {
         let raw = std::fs::read(&path)
@@ -275,6 +281,8 @@ fn normalized_path_hash(path: &Path) -> String {
 
 /// 推进本机防回滚水印（仅在保存成功或通过验签的正常打开/协作同步时调用）
 pub fn record_verified_watermark(path: Option<&Path>, log: &AuditLog) {
+    let path_hash = path.map(normalized_path_hash).unwrap_or_default();
+    let _guard = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = WatermarkStore::load();
     let seq = log.head_seq();
     let head_hash = log.head_hash().to_string();
@@ -284,7 +292,6 @@ pub fn record_verified_watermark(path: Option<&Path>, log: &AuditLog) {
         .and_then(|c| log.author_of(c.committer_idx))
         .map(|a| a.short_label())
         .unwrap_or_default();
-    let path_hash = path.map(normalized_path_hash).unwrap_or_default();
 
     let should_update = store
         .by_doc_id
@@ -450,7 +457,10 @@ pub fn trust_badge_for_author(author: &AuditAuthor, my_pubkey: Option<&str>) -> 
     if my_pubkey.is_some_and(|pk| !pk.is_empty() && pk.eq_ignore_ascii_case(&author.pubkey_hex)) {
         return AuthorTrustBadge::SelfDevice;
     }
-    let store = TrustStore::load();
+    let store = {
+        let _guard = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        TrustStore::load()
+    };
     let keys = TrustStore::identity_keys(author);
     let mut saw_known = false;
     for k in &keys {
@@ -480,38 +490,47 @@ pub fn verify_workbook_full(
     wb: &Workbook,
     my_pubkey: Option<&str>,
 ) -> Option<AuditVerification> {
-    let mut wm_store = WatermarkStore::load();
+    // Perform expensive CPU verification and path hashing outside the local-store I/O lock
+    // so concurrent tabs verify in parallel while JSON watermark/trust read-modify-writes stay serialized.
     let path_hash = path.map(normalized_path_hash);
+    let core_verification = sheetcore::audit::verify_workbook_audit(wb);
+    let stripped_prev = if core_verification.is_none() {
+        let _guard = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let wm_store = WatermarkStore::load();
+        path_hash
+            .as_deref()
+            .and_then(|ph| wm_store.by_path_hash.get(ph).cloned())
+    } else {
+        None
+    };
 
-    let Some(mut verification) = sheetcore::audit::verify_workbook_audit(wb) else {
+    let Some(mut verification) = core_verification else {
         // 文件当前没有任何审计日志，但检查本机路径水印：
         // 若此路径曾经是启用防篡改审计的文件，说明被外部工具彻底剥离了或被无审计旧备份覆盖！
-        if let Some(ph) = path_hash.as_deref() {
-            if let Some(prev) = wm_store.by_path_hash.get(ph) {
-                let mut v = AuditVerification {
-                    severity: AuditSeverity::Tampered,
-                    doc_id: Some(prev.doc_id.clone()),
-                    head_seq: 0,
-                    head_hash: String::new(),
-                    current_state_hash: sheetcore::audit::workbook_state_hash(wb),
-                    expected_state_hash: None,
-                    embedded_bytes: 0,
-                    detailed_commit_count: 0,
-                    rolled_up_commit_count: 0,
-                    blame_count: 0,
-                    issues: Vec::new(),
-                };
-                v.push_issue(AuditIssue {
-                    severity: AuditSeverity::Tampered,
-                    kind: AuditIssueKind::RollbackDetected,
-                    seq: None,
-                    message: format!(
-                        "高危告警：此路径文件曾启用防篡改审计（本机记录至第 #{} 版），但当前文件不含任何审计记录！可能被外部软件清除了审计数据，或被启用审计前的旧备份覆盖。",
-                        prev.max_seq
-                    ),
-                });
-                return Some(v);
-            }
+        if let Some(prev) = stripped_prev {
+            let mut v = AuditVerification {
+                severity: AuditSeverity::Tampered,
+                doc_id: Some(prev.doc_id),
+                head_seq: 0,
+                head_hash: String::new(),
+                current_state_hash: sheetcore::audit::workbook_state_hash(wb),
+                expected_state_hash: None,
+                embedded_bytes: 0,
+                detailed_commit_count: 0,
+                rolled_up_commit_count: 0,
+                blame_count: 0,
+                issues: Vec::new(),
+            };
+            v.push_issue(AuditIssue {
+                severity: AuditSeverity::Tampered,
+                kind: AuditIssueKind::RollbackDetected,
+                seq: None,
+                message: format!(
+                    "高危告警：此路径文件曾启用防篡改审计（本机记录至第 #{} 版），但当前文件不含任何审计记录！可能被外部软件清除了审计数据，或被启用审计前的旧备份覆盖。",
+                    prev.max_seq
+                ),
+            });
+            return Some(v);
         }
         return None;
     };
@@ -519,6 +538,9 @@ pub fn verify_workbook_full(
     let Some(log) = wb.audit.log.as_ref() else {
         return Some(verification);
     };
+
+    let _guard = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut wm_store = WatermarkStore::load();
 
     // 1. 去中心化防回滚 / 分叉水印核验
     let seq = log.head_seq();
@@ -654,11 +676,36 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let seq = AUDIT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
     std::fs::write(&tmp, bytes)?;
     if std::fs::rename(&tmp, path).is_err() {
-        std::fs::write(path, bytes)?;
-        let _ = std::fs::remove_file(&tmp);
+        let replaced = {
+            #[cfg(windows)]
+            {
+                use std::os::windows::ffi::OsStrExt;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+                };
+                let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                let dst_w: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                unsafe {
+                    MoveFileExW(
+                        src_w.as_ptr(),
+                        dst_w.as_ptr(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                    ) != 0
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                false
+            }
+        };
+        if !replaced {
+            std::fs::write(path, bytes)?;
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
     Ok(())
 }

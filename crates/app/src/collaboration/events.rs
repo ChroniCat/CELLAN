@@ -668,7 +668,13 @@ impl SheetApp {
                             for k in &seeds {
                                 self.update_dependency(*k);
                             }
-                            sheetcore::formula::recalc_dirty(&mut self.wb, &self.deps, &seeds);
+                            if self.deps_built && self.flush_pending_dep_updates() {
+                                sheetcore::formula::recalc_dirty(&mut self.wb, &self.deps, &seeds);
+                            } else {
+                                self.tasks.dirty_recalc_seeds.extend(seeds.iter().copied());
+                                self.wb.calc_pending = true;
+                                self.cancel_silent_recalc();
+                            }
                         }
                         for (r, c, auth_style) in revert_styles {
                             let sid = match auth_style {
@@ -969,13 +975,13 @@ impl SheetApp {
                             .map(|s| s.formula_count())
                             .sum();
                         if total_formulas == 0 {
-                            self.deps = sheetcore::formula::deps::Deps::empty().into();
+                            self.set_deps(sheetcore::formula::deps::Deps::empty().into());
                             self.deps_built = true;
                             self.bg_deps_rx = None;
                         } else if self.manual_calc || self.wb.calc_manual {
                             // 宿主处于手动计算模式：保留快照中宿主已缓存的公式结果，严禁入房私自重算导致房主与访客金额不一致
                             if total_cells <= 1_200 && total_formulas <= 600 {
-                                self.deps = sheetcore::formula::deps::Deps::build(&self.wb).into();
+                                self.set_deps(sheetcore::formula::deps::Deps::build(&self.wb).into());
                                 self.deps_built = true;
                                 self.bg_deps_rx = None;
                             } else {
@@ -984,7 +990,7 @@ impl SheetApp {
                             }
                         } else if total_cells <= 1_200 && total_formulas <= 600 {
                             sheetcore::formula::recalc_all(&mut self.wb);
-                            self.deps = sheetcore::formula::deps::Deps::build_after_recalc(&self.wb).into();
+                            self.set_deps(sheetcore::formula::deps::Deps::build_after_recalc(&self.wb).into());
                             self.deps_built = true;
                             self.bg_deps_rx = None;
                         } else {
@@ -1225,10 +1231,10 @@ impl SheetApp {
                                 peer.apply_all_to_workbook(&mut self.wb);
                             }
                             if self.manual_calc || self.wb.calc_manual {
-                                self.deps = sheetcore::formula::deps::Deps::build(&self.wb).into();
+                                self.set_deps(sheetcore::formula::deps::Deps::build(&self.wb).into());
                             } else {
                                 sheetcore::formula::recalc_all(&mut self.wb);
-                                self.deps = sheetcore::formula::deps::Deps::build_after_recalc(&self.wb).into();
+                                self.set_deps(sheetcore::formula::deps::Deps::build_after_recalc(&self.wb).into());
                             }
                             self.doc_gen = self.doc_gen.wrapping_add(1);
                         }
@@ -1368,13 +1374,15 @@ impl SheetApp {
                                 &mut self.audit_keypair,
                                 self.rev.len(),
                             );
+                            let deps_for_save = self.fresh_deps_for_worker();
+                            self.revision_writer.flush();
                             match Self::start_document_save(
                                 &mut self.wb,
                                 &mut self.tasks,
                                 self.load_diag.as_ref(),
                                 false,
                                 &other_paths,
-                                host, self.doc_gen, self.deps_built.then(|| self.deps.clone()),
+                                host, self.doc_gen, deps_for_save,
                             ) {
                                 Ok(_) => {
                                     if let Some(pending) = &mut self.tasks.saving {

@@ -298,7 +298,38 @@ impl SheetApp {
                 let sh = self.wb.sheet(self.sheet_idx);
                 let p = &sh.page;
                 let pct = if p.fit_to_page {
-                    (p.scale_factor(sh) * 100.0).round() as i32
+                    let key = crate::PageScaleCacheKey {
+                        sheet_identity: sh.identity,
+                        cell_rev: sh.cell_revision(),
+                        rows_rev: sh.rows.revision(),
+                        cols_rev: sh.cols.revision(),
+                        hidden_rows_rev: sh.hidden_rows.revision(),
+                        hidden_rows_user_rev: sh.hidden_rows_user.revision(),
+                        hidden_cols_rev: sh.hidden_cols.revision(),
+                        landscape: p.landscape,
+                        paper: p.paper,
+                        fit_width: p.fit_width,
+                        fit_height: p.fit_height,
+                        margins_bits: [
+                            p.margins[0].to_bits(),
+                            p.margins[1].to_bits(),
+                            p.margins[2].to_bits(),
+                            p.margins[3].to_bits(),
+                        ],
+                        print_area: p.print_area,
+                    };
+                    let cached = self
+                        .page_scale_cache
+                        .borrow()
+                        .as_ref()
+                        .and_then(|(k, v)| (*k == key).then_some(*v));
+                    if let Some(v) = cached {
+                        v
+                    } else {
+                        let v = (p.scale_factor(sh) * 100.0).round() as i32;
+                        *self.page_scale_cache.borrow_mut() = Some((key, v));
+                        v
+                    }
                 } else {
                     p.scale as i32
                 };

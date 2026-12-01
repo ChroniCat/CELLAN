@@ -757,7 +757,7 @@ impl SheetApp {
                 }
                 self.xlink_stamps.remove(&(uid, link_idx));
                 self.xlink_resolved.remove(&(uid, link_idx));
-                self.deps = sheetcore::formula::deps::Deps::build(&self.wb).into();
+                self.set_deps(sheetcore::formula::deps::Deps::build(&self.wb).into());
                 self.deps_built = true;
                 self.wb.dirty = true;
                 self.doc_gen = self.doc_gen.wrapping_add(1);

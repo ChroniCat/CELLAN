@@ -82,10 +82,9 @@ pub fn is_signed(path: &Path) -> Result<bool> {
     Ok(false)
 }
 
-fn digest(path: &Path) -> Result<[u8; 32]> {
-    let mut reader = File::open(path)?;
+fn digest_reader(reader: &mut impl Read) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
-    let mut buf = [0u8; 65536];
+    let mut buf = vec![0u8; 256 * 1024];
     loop {
         let n = reader.read(&mut buf)?;
         if n == 0 {
@@ -94,6 +93,11 @@ fn digest(path: &Path) -> Result<[u8; 32]> {
         hash.update(&buf[..n]);
     }
     Ok(hash.finalize().into())
+}
+
+fn digest(path: &Path) -> Result<[u8; 32]> {
+    let mut reader = File::open(path)?;
+    digest_reader(&mut reader)
 }
 
 #[cfg(windows)]
@@ -166,17 +170,30 @@ fn replace_verified_using(
     // another editor concurrently renames a different file into this path.
     static COMMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _commit = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
-    let _locked = File::options()
+    let mut locked = File::options()
         .read(true)
         .share_mode(1 | 4)
         .open(original)?;
     ensure!(
-        digest(original)? == expected,
+        digest_reader(&mut locked)? == expected,
         "原文件已被其他进程修改，请重新打开或另存副本"
     );
     let operation = replace(original, pending, &previous);
-    let matches_new = digest(original).ok() == Some(replacement_digest);
-    if operation.is_ok() && matches_new && digest(&previous).ok() == Some(expected) {
+    let (matches_new, matches_prev) = if operation.is_ok()
+        && std::fs::metadata(original).is_ok_and(|m| m.len() >= 1024 * 1024)
+    {
+        std::thread::scope(|s| {
+            let h_prev = s.spawn(|| digest(&previous).ok() == Some(expected));
+            let new_ok = digest(original).ok() == Some(replacement_digest);
+            let prev_ok = h_prev.join().unwrap_or(false);
+            (new_ok, prev_ok)
+        })
+    } else {
+        let new_ok = digest(original).ok() == Some(replacement_digest);
+        let prev_ok = operation.is_ok() && new_ok && digest(&previous).ok() == Some(expected);
+        (new_ok, prev_ok)
+    };
+    if operation.is_ok() && matches_new && matches_prev {
         return Ok(());
     }
     if !matches!(previous.try_exists(), Ok(false)) {

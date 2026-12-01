@@ -21,7 +21,7 @@ use sheetcore::pivot_engine::{
     distinct_field_items_with_styles, distinct_field_values, drill_down_row_indices, next_pivot_id,
     pivot_item_matches_query, profile_source_fields, suggest_presets, write_table_styled,
     AxisFieldExt, ComputedPivot, DistinctFieldItem, FieldKind, FieldProfile, FieldSortMode,
-    PivotFilterTarget, PivotPreset, PivotRowKind, PivotSlicerSpec, PivotStyleTheme,
+    PivotFilterTarget, PivotGridMeta, PivotPreset, PivotRowKind, PivotSlicerSpec, PivotStyleTheme,
     PivotTableModel, ReportLayout, SubtotalPos, TopNFilter, TopNKind, ValueFieldExt,
 };
 use sheetcore::pivot_multi::{AxisField, FilterField, PivotLayout, PivotSpec2, ShowAs, ValueField};
@@ -2900,6 +2900,30 @@ impl SheetApp {
         }
     }
 
+    /// Lightweight clone of a pivot table for per-frame sidebar/slicer UI without
+    /// duplicating large `last_meta` vectors (`row_kinds`, `collapse_buttons`, `cell_contexts`).
+    fn clone_pivot_light(src: &PivotTableModel) -> PivotTableModel {
+        let mut light_meta = PivotGridMeta::default();
+        light_meta.matched_row_count = src.last_meta.matched_row_count;
+        PivotTableModel {
+            id: src.id,
+            name: src.name.clone(),
+            source_sheet: src.source_sheet.clone(),
+            source_sheet_id: src.source_sheet_id,
+            target_sheet: src.target_sheet,
+            anchor: src.anchor,
+            rect: src.rect,
+            spec: src.spec.clone(),
+            options: src.options.clone(),
+            last_source_rev: src.last_source_rev,
+            imported_part: src.imported_part.clone(),
+            imported_cache: src.imported_cache.clone(),
+            source_name: src.source_name.clone(),
+            modified: src.modified,
+            last_meta: light_meta,
+        }
+    }
+
     pub(crate) fn draw_pivot_sidebar(&mut self, ctx: &egui::Context) {
         if self.draw_external_pivot(ctx) { return }
         self.sync_pivot_sidebar_selection();
@@ -2909,13 +2933,13 @@ impl SheetApp {
         let Some(pidx) = self.active_pivot_index() else {
             return;
         };
-        let model = self.wb.pivots[pidx].clone();
-        let pid = model.id;
-        let profiles = self.profiles_for_pivot(&model);
+        let mut edit_model = Self::clone_pivot_light(&self.wb.pivots[pidx]);
+        let pid = edit_model.id;
+        let profiles = self.profiles_for_pivot(&edit_model);
         let pal = theme::palette();
 
         let mut close_clicked = false;
-        let mut dirty_spec: Option<(PivotTableModel, String)> = None;
+        let mut dirty_label: Option<String> = None;
         let mut manual_refresh = false;
         let mut open_change_source = false;
         let mut open_options = false;
@@ -2939,7 +2963,6 @@ impl SheetApp {
             |ui, inner_w| {
                         // 侧边栏支持拖拽字段到四宫格，禁用 Label 文字划选防止拖动时误选整片字段名（搜索框 TextEdit 不受影响）
                         ui.style_mut().interaction.selectable_labels = false;
-                        let mut edit_model = model.clone();
                         let mut changed_label: Option<String> = None;
 
                         // ---- 顶部标题栏 ----
@@ -3643,10 +3666,11 @@ impl SheetApp {
                         });
 
                         if let Some(lbl) = changed_label {
-                            dirty_spec = Some((edit_model, lbl));
+                            dirty_label = Some(lbl);
                         }
             },
         );
+        let dirty_spec = dirty_label.map(|lbl| (edit_model, lbl));
 
         if close_clicked {
             self.pivot_ui.sidebar_open = false;
@@ -3706,6 +3730,8 @@ impl SheetApp {
                 updated.ensure_ext_synced();
                 let defer = updated.options.defer_layout_update;
                 if let Some(slot) = self.wb.pivots.iter_mut().find(|p| p.id == pid) {
+                    // Preserve full `last_meta` without cloning it every frame (needed when `defer` is on).
+                    updated.last_meta = std::mem::take(&mut slot.last_meta);
                     *slot = updated;
                 }
                 if !defer {
@@ -5280,6 +5306,67 @@ impl SheetApp {
                 continue;
             }
 
+            // Compute visible frozen + scrolled row ranges once per pivot (O(log R) via binary search
+            // on monotonic `gy(r)` for body rows) instead of scanning all 10k-50k pivot rows per frame.
+            let frozen_row_range = if frozen_rows > 0 && pr1 < frozen_rows {
+                pr1..=pr2.min(frozen_rows - 1)
+            } else {
+                1..=0
+            };
+            let body_lo = pr1.max(frozen_rows);
+            let body_row_range = if body_lo <= pr2 {
+                let body_vis_top = if frozen_rows > 0 {
+                    body_start_y.max(grid_vis.top())
+                } else {
+                    grid_vis.top()
+                };
+                let body_vis_bot = grid_vis.bottom();
+                if body_vis_bot < body_vis_top {
+                    1..=0
+                } else {
+                    // Smallest `r` in `body_lo..=pr2` with `gy(r) >= body_vis_top` (or `pr2 + 1`).
+                    let mut lo = body_lo;
+                    let mut hi = pr2.saturating_add(1);
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        if gy(mid) < body_vis_top {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    let vis_start = if lo <= pr2 {
+                        lo.saturating_sub(1).max(body_lo)
+                    } else if gy(pr2) + rows.size(pr2) * scale >= body_vis_top {
+                        pr2
+                    } else {
+                        pr2.saturating_add(1)
+                    };
+                    if vis_start > pr2 {
+                        1..=0
+                    } else {
+                        // Smallest `r` in `vis_start..=pr2` with `gy(r) > body_vis_bot` (or `pr2 + 1`).
+                        let mut lo2 = vis_start;
+                        let mut hi2 = pr2.saturating_add(1);
+                        while lo2 < hi2 {
+                            let mid = lo2 + (hi2 - lo2) / 2;
+                            if gy(mid) <= body_vis_bot {
+                                lo2 = mid + 1;
+                            } else {
+                                hi2 = mid;
+                            }
+                        }
+                        if lo2 <= vis_start {
+                            1..=0
+                        } else {
+                            vis_start..=(lo2 - 1)
+                        }
+                    }
+                }
+            } else {
+                1..=0
+            };
+
             // 1. 格内数据条（Sparkbar）与 Top10%/负值异常微底高亮
             if !meta.value_col_stats.is_empty() {
                 let sh = self.wb.sheet(sheet_idx);
@@ -5296,7 +5383,7 @@ impl SheetApp {
                     if x0 + w < grid_vis.left() || x0 > grid_vis.right() {
                         continue;
                     }
-                    for r in pr1..=pr2 {
+                    for r in frozen_row_range.clone().chain(body_row_range.clone()) {
                         if meta.row_kind(r) != Some(PivotRowKind::Detail) {
                             continue;
                         }
@@ -5358,8 +5445,23 @@ impl SheetApp {
                 }
             }
 
-            // 2. 多级展开/折叠 [+]/[-] 交互按钮
-            for (bi, cb) in meta.collapse_buttons.iter().enumerate() {
+            // 2. 多级展开/折叠 [+]/[-] 交互按钮（collapse_buttons 按 row 非降序生成，二分只遍历可见行）
+            let cb_frozen_end = if frozen_rows > 0 {
+                meta.collapse_buttons.partition_point(|cb| cb.row < frozen_rows)
+            } else {
+                0
+            };
+            let cb_body_range = if !body_row_range.is_empty() {
+                let b_lo = *body_row_range.start();
+                let b_hi = *body_row_range.end();
+                let s = meta.collapse_buttons.partition_point(|cb| cb.row < b_lo).max(cb_frozen_end);
+                let e = meta.collapse_buttons.partition_point(|cb| cb.row <= b_hi).max(s);
+                s..e
+            } else {
+                0..0
+            };
+            for bi in (0..cb_frozen_end).chain(cb_body_range) {
+                let cb = &meta.collapse_buttons[bi];
                 let w = cols.size(cb.col) * scale;
                 let h = rows.size(cb.row) * scale;
                 if w < 1.0 || h < 1.0 {
@@ -6285,7 +6387,7 @@ impl SheetApp {
                 continue;
             }
             let pid = self.wb.pivots[pidx].id;
-            let model_snap = self.wb.pivots[pidx].clone();
+            let model_snap = Self::clone_pivot_light(&self.wb.pivots[pidx]);
             let slicers_snap = model_snap.options.slicers.clone();
 
             for (si, mut sl) in slicers_snap.into_iter().enumerate() {

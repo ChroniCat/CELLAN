@@ -1,5 +1,20 @@
 use super::*;
 
+/// Zero-allocation ASCII-insensitive check mirroring `sheetcore::cell_images::resolve`
+/// so visible-grid scans never allocate a `String` per formula cell on normal spreadsheets.
+#[inline]
+pub(crate) fn formula_might_be_cell_image(raw: &str) -> bool {
+    let s = raw
+        .trim_start()
+        .trim_start_matches('=')
+        .trim_start_matches('@');
+    let Some((first, _)) = s.split_once('(') else {
+        return false;
+    };
+    let name = first.trim().rsplit('.').next().unwrap_or("");
+    name.eq_ignore_ascii_case("DISPIMG") || name.eq_ignore_ascii_case("IMAGE")
+}
+
 impl SheetApp {
     pub(super) fn draw_grid_textboxes(&mut self, surface: &GridSurface, dumping: bool, dump: &mut Vec<String>) -> Vec<(usize, Rect)> {
         let view = surface.view;
@@ -201,7 +216,7 @@ impl SheetApp {
 
     pub(super) fn draw_canvas_objects(
         &mut self, ctx: &egui::Context, surface: &GridSurface,
-        visible: VisibleCells, tb_rects: &[(usize, Rect)], dumping: bool, dump: &mut Vec<String>,
+        visible: VisibleCells, tb_rects: &[(usize, Rect)], viewport_hit: bool, dumping: bool, dump: &mut Vec<String>,
     ) -> bool {
         let view = surface.view;
         let resp = surface.response;
@@ -216,45 +231,111 @@ impl SheetApp {
         let VisibleCells {body_rows, body_cols, frozen_rows, frozen_cols} = visible;
         // 图片（在单元格之上、图表之下；后台异步读 ZIP + 解码 + 64 张有界 LRU 纹理缓存）
         self.img_cache.poll(ctx);
-        if self.wb.sheet(self.sheet_idx).has_formulas() {
-            let image_painter = painter.with_clip_rect(
-                Rect::from_min_max(egui::pos2(origin.x + head_w, origin.y + hh), resp.rect.max)
-                    .intersect(painter.clip_rect()),
-            );
-            for &r in frozen_rows.iter().chain(body_rows.iter()) {
-                for &c in frozen_cols.iter().chain(body_cols.iter()) {
+        if dumping {
+            if self.wb.sheet(self.sheet_idx).has_formulas() {
+                let image_painter = painter.with_clip_rect(
+                    Rect::from_min_max(egui::pos2(origin.x + head_w, origin.y + hh), resp.rect.max)
+                        .intersect(painter.clip_rect()),
+                );
+                for &r in frozen_rows.iter().chain(body_rows.iter()) {
+                    for &c in frozen_cols.iter().chain(body_cols.iter()) {
+                        let sh = self.wb.sheet(self.sheet_idx);
+                        let Some(source) = sh.formula_of(r, c) else { continue };
+                        if !formula_might_be_cell_image(source) { continue; }
+                        let Some(spec) = sheetcore::cell_images::resolve(&self.wb, self.sheet_idx, r, c, source) else { continue };
+                        let (r1, c1, r2, c2) = sh.merge_at(r, c).unwrap_or((r, c, r, c));
+                        if (r1, c1) != (r, c) { continue; }
+                        let cell = Rect::from_min_max(
+                            egui::pos2(view.x.position(c1), view.y.position(r1)), egui::pos2(view.x.end_position(c2), view.y.end_position(r2)),
+                        );
+                        let bg = self.wb.styles.get(sh.style_of(r, c)).fill
+                            .map(|[r, g, b]| Color32::from_rgb(r, g, b)).unwrap_or(grid_pal.grid_bg);
+                        self.paint_cell_image(spec, cell, &image_painter, ctx, bg, dumping);
+                    }
+                }
+            }
+        } else {
+            if !viewport_hit {
+                self.cf_inputs.grid.viewport.cell_images.clear();
+                if self.wb.sheet(self.sheet_idx).has_formulas() {
+                    let mut found = Vec::new();
                     let sh = self.wb.sheet(self.sheet_idx);
-                    let Some(source) = sh.formula_of(r, c) else { continue };
-                    let Some(spec) = sheetcore::cell_images::resolve(&self.wb, self.sheet_idx, r, c, source) else { continue };
-                    let (r1, c1, r2, c2) = sh.merge_at(r, c).unwrap_or((r, c, r, c));
-                    if (r1, c1) != (r, c) { continue; }
-                    let cell = Rect::from_min_max(
-                        egui::pos2(view.x.position(c1), view.y.position(r1)), egui::pos2(view.x.end_position(c2), view.y.end_position(r2)),
-                    );
-                    let bg = self.wb.styles.get(sh.style_of(r, c)).fill
-                        .map(|[r, g, b]| Color32::from_rgb(r, g, b)).unwrap_or(grid_pal.grid_bg);
-                    self.paint_cell_image(spec, cell, &image_painter, ctx, bg, dumping);
+                    for &r in frozen_rows.iter().chain(body_rows.iter()) {
+                        for &c in frozen_cols.iter().chain(body_cols.iter()) {
+                            let Some(source) = sh.formula_of(r, c) else { continue };
+                            if !formula_might_be_cell_image(source) { continue; }
+                            let Some(spec) = sheetcore::cell_images::resolve(&self.wb, self.sheet_idx, r, c, source) else { continue };
+                            let (r1, c1, r2, c2) = sh.merge_at(r, c).unwrap_or((r, c, r, c));
+                            if (r1, c1) != (r, c) { continue; }
+                            let cell = Rect::from_min_max(
+                                egui::pos2(view.x.position(c1), view.y.position(r1)), egui::pos2(view.x.end_position(c2), view.y.end_position(r2)),
+                            );
+                            let bg_rgb = self.wb.styles.get(sh.style_of(r, c)).fill;
+                            found.push((spec, cell, bg_rgb));
+                        }
+                    }
+                    self.cf_inputs.grid.viewport.cell_images = found;
+                }
+            }
+            if !self.cf_inputs.grid.viewport.cell_images.is_empty() {
+                let image_painter = painter.with_clip_rect(
+                    Rect::from_min_max(egui::pos2(origin.x + head_w, origin.y + hh), resp.rect.max)
+                        .intersect(painter.clip_rect()),
+                );
+                let img_count = self.cf_inputs.grid.viewport.cell_images.len();
+                for i in 0..img_count {
+                    let (spec, cell, bg_rgb) = self.cf_inputs.grid.viewport.cell_images[i].clone();
+                    let bg = bg_rgb
+                        .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+                        .unwrap_or(grid_pal.grid_bg);
+                    self.paint_cell_image(spec, cell, &image_painter, ctx, bg, false);
                 }
             }
         }
 
-        let mut pics = self.wb.sheet(self.sheet_idx).pictures.clone();
-        if let Some(drag) = &self.pic_drag
-            && let Some((rect, off)) = drag.preview
-            && let Some(pic) = pics.get_mut(drag.idx)
-        {
-            pic.rect = rect;
-            pic.off = off;
-        }
-        let paint_picture = |app: &mut Self, pic: &sheetcore::pic::Picture, dump: &mut Vec<String>| {
-            let rect = view.picture_rect(pic);
+        let pic_count = self.wb.sheet(self.sheet_idx).pictures.len();
+        let pic_preview = self
+            .pic_drag
+            .as_ref()
+            .and_then(|d| d.preview.map(|p| (d.idx, p)));
+        let pic_rect_for = |sh: &sheetcore::Sheet, pic_idx: usize| -> Option<Rect> {
+            let pic = sh.pictures.get(pic_idx)?;
+            if let Some((di, (pr, poff))) = pic_preview
+                && di == pic_idx
+            {
+                let mut tmp = pic.clone();
+                tmp.rect = pr;
+                tmp.off = poff;
+                Some(view.picture_rect(&tmp))
+            } else {
+                Some(view.picture_rect(pic))
+            }
+        };
+        let paint_picture_idx = |app: &mut Self, pic_idx: usize, dump: &mut Vec<String>| {
             let clip = egui::Rect::from_min_max(
                 egui::pos2(origin.x + head_w, origin.y + hh),
                 egui::pos2(origin.x + avail.x, origin.y + avail.y),
             );
-            if !rect.intersects(clip) {
-                return;
-            }
+            let (rect, part, data, crop, rot_deg, pic_rect_coords) = {
+                let sh = app.wb.sheet(app.sheet_idx);
+                let Some(pic) = sh.pictures.get(pic_idx) else {
+                    return;
+                };
+                let Some(effective_rect) = pic_rect_for(sh, pic_idx) else {
+                    return;
+                };
+                if !effective_rect.intersects(clip) {
+                    return;
+                }
+                (
+                    effective_rect,
+                    pic.part.clone(),
+                    pic.data.clone(),
+                    pic.crop,
+                    pic.rot_deg,
+                    pic.rect,
+                )
+            };
             let max_dim = ImgCache::bucket_dim(
                 rect.width().max(rect.height()) * ctx.pixels_per_point(),
             );
@@ -264,24 +345,24 @@ impl SheetApp {
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let key = match pic.data.as_ref() {
-                Some(d) => format!("mem#{}#{}@{max_dim}", pic.part, d.len()),
-                None => format!("{wb_tag}#{}@{max_dim}", pic.part),
+            let key = match data.as_ref() {
+                Some(d) => format!("mem#{}#{}@{max_dim}", part, d.len()),
+                None => format!("{wb_tag}#{}@{max_dim}", part),
             };
-            let tex = match pic.data.as_ref() {
+            let tex = match data.as_ref() {
                 Some(d) => app.mem_texture_state(&key, d, max_dim, dumping, ctx),
-                None => app.img_texture_state(&key, &pic.part, max_dim, dumping, ctx),
+                None => app.img_texture_state(&key, &part, max_dim, dumping, ctx),
             };
             let p2 = painter.with_clip_rect(clip);
             match tex {
                 ImgTexState::Ready(t) => {
-                    let u0 = pic.crop[0].clamp(0.0, 0.9);
-                    let v0 = pic.crop[1].clamp(0.0, 0.9);
-                    let u1 = (1.0 - pic.crop[2]).clamp(u0 + 0.02, 1.0);
-                    let v1 = (1.0 - pic.crop[3]).clamp(v0 + 0.02, 1.0);
+                    let u0 = crop[0].clamp(0.0, 0.9);
+                    let v0 = crop[1].clamp(0.0, 0.9);
+                    let u1 = (1.0 - crop[2]).clamp(u0 + 0.02, 1.0);
+                    let v1 = (1.0 - crop[3]).clamp(v0 + 0.02, 1.0);
                     let uv = egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1));
-                    if pic.rot_deg.abs() > 0.01 {
-                        let rad = pic.rot_deg.to_radians();
+                    if rot_deg.abs() > 0.01 {
+                        let rad = rot_deg.to_radians();
                         let (sin_a, cos_a) = rad.sin_cos();
                         let c = rect.center();
                         let rot = |pt: egui::Pos2| -> egui::Pos2 {
@@ -301,7 +382,7 @@ impl SheetApp {
                         p2.image(t.id(), rect, uv, egui::Color32::WHITE);
                     }
                     if dumping {
-                        dump.push(format!("pic {} at=({},{},{},{})", pic.part, pic.rect.0, pic.rect.1, pic.rect.2, pic.rect.3));
+                        dump.push(format!("pic {} at=({},{},{},{})", part, pic_rect_coords.0, pic_rect_coords.1, pic_rect_coords.2, pic_rect_coords.3));
                     }
                 }
                 ImgTexState::Loading => {
@@ -321,7 +402,7 @@ impl SheetApp {
                         egui::StrokeKind::Inside,
                     );
                     if dumping {
-                        dump.push(format!("pic-broken {} at=({},{},{},{})", pic.part, pic.rect.0, pic.rect.1, pic.rect.2, pic.rect.3));
+                        dump.push(format!("pic-broken {} at=({},{},{},{})", part, pic_rect_coords.0, pic_rect_coords.1, pic_rect_coords.2, pic_rect_coords.3));
                     }
                 }
             }
@@ -332,22 +413,6 @@ impl SheetApp {
         let mut chart_ui_consumed = false;
         let mut pending_chart_interaction: Option<(usize, chart_view::ChartInteractionOut)> = None;
         if !self.wb.sheet(self.sheet_idx).charts.is_empty() {
-            let sig = (self.wb_epoch, self.doc_gen, self.sheet_idx);
-            if self.charts_refresh_sig != sig {
-                let si = self.sheet_idx;
-                let mut charts = std::mem::take(&mut self.wb.sheets[si].charts);
-                for ch in &mut charts {
-                    sheetcore::charts::refresh_chart_from_sheets(
-                        ch,
-                        &self.wb.sheets,
-                        si,
-                        Some(&self.wb.styles),
-                        self.wb.date_system,
-                    );
-                }
-                self.wb.sheets[si].charts = charts;
-                self.charts_refresh_sig = sig;
-            }
             let clip = egui::Rect::from_min_max(
                 egui::pos2(origin.x + head_w, origin.y + hh),
                 egui::pos2(origin.x + avail.x, origin.y + avail.y),
@@ -367,12 +432,12 @@ impl SheetApp {
             let chart_len = self.wb.sheet(self.sheet_idx).charts.len();
             let sh = self.wb.sheet(self.sheet_idx);
             let mut chart_order: Vec<_> = (0..chart_len).collect();
-            chart_order.sort_by_key(|&i| sh.charts[i].picture_depth.min(pics.len()));
+            chart_order.sort_by_key(|&i| sh.charts[i].picture_depth.min(pic_count));
             let hovered_object = ptr_pos.and_then(|p| view.top_object(sh,p));
             for ci in chart_order {
-                let depth = self.wb.sheet(self.sheet_idx).charts[ci].picture_depth.min(pics.len());
+                let depth = self.wb.sheet(self.sheet_idx).charts[ci].picture_depth.min(pic_count);
                 while painted_pictures < depth {
-                    paint_picture(self,&pics[painted_pictures],dump);
+                    paint_picture_idx(self, painted_pictures, dump);
                     painted_pictures += 1;
                 }
                 let chart = &self.wb.sheet(self.sheet_idx).charts[ci];
@@ -466,12 +531,11 @@ impl SheetApp {
                 }
             }
         }
-        for pic in &pics[painted_pictures..] { paint_picture(self,pic,dump); }
+        for pi in painted_pictures..pic_count { paint_picture_idx(self, pi, dump); }
         // 选中的图片：8 向缩放手柄 + 悬浮快捷工具条（旋转/裁剪/置顶/置底/复制/删除）
         let mut pic_bar_act: Option<(usize, u8)> = None;
         if let Some(i) = self.pic_sel {
-            if let Some(pic) = pics.get(i) {
-                let rect = view.picture_rect(pic);
+            if let Some(rect) = pic_rect_for(self.wb.sheet(self.sheet_idx), i) {
                 let accent = Color32::from_rgb(64, 132, 214);
                 painter.rect_stroke(rect, 0.0, Stroke::new(1.5, accent), egui::StrokeKind::Inside);
                 for pt in [
@@ -820,5 +884,23 @@ impl SheetApp {
         }
 
         chart_ui_consumed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::formula_might_be_cell_image;
+
+    #[test]
+    fn cell_image_formula_zero_alloc_filter_matches_only_image_and_dispimg() {
+        assert!(formula_might_be_cell_image("=IMAGE(\"https://example.com/a.png\")"));
+        assert!(formula_might_be_cell_image("=_xlfn.DISPIMG(\"ID_123\",1)"));
+        assert!(formula_might_be_cell_image("=@_xlfn._xlws.image(B1)"));
+        assert!(formula_might_be_cell_image("=dispimg(\"id_1\", 1)"));
+        assert!(!formula_might_be_cell_image("=IF(A1>0, image(B1), \"\")"));
+        assert!(!formula_might_be_cell_image("=SUM(A1:A1000)"));
+        assert!(!formula_might_be_cell_image("=VLOOKUP(A1,Sheet2!A:D,3,FALSE)"));
+        assert!(!formula_might_be_cell_image("=A1+B1"));
+        assert!(!formula_might_be_cell_image(""));
     }
 }

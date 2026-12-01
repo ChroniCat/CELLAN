@@ -146,6 +146,11 @@ pub(super) fn strip_plan(path: &Path, session: &str, extra_removed_tables: &[Str
     let mut plan = StripPlan::default();
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
     let names: Vec<String> = zip.file_names().map(str::to_owned).collect();
+    if extra_removed_tables.is_empty()
+        && !names.iter().any(|n| n.contains("pivotCacheDefinition"))
+    {
+        return Ok(plan);
+    }
     let mut parts = HashMap::new();
     // Read small metadata parts only. Worksheets are opened below only if a
     // removed relationship requires editing a legacy pivotTableParts element.

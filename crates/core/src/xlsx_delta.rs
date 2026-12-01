@@ -672,10 +672,25 @@ fn coordinates(
             formula_changed |= !same_opt_str(bf, sf);
         }
         if track_text && !any_text_changed {
-            any_text_changed = matches!(sheet.value(key.row, key.col), crate::model::Value::Text(_))
-                || base
-                    .get(key.row, key.col)
-                    .is_some_and(|v| matches!(v.value, crate::model::Value::Text(_)));
+            any_text_changed = matches!(
+                sheet.get_view(key.row, key.col),
+                Some(
+                    crate::store::CellView::Value(Value::Text(_))
+                        | crate::store::CellView::Cell(Cell {
+                            value: Value::Text(_),
+                            ..
+                        })
+                )
+            ) || matches!(
+                base.get_view(key.row, key.col),
+                Some(
+                    crate::store::CellView::Value(Value::Text(_))
+                        | crate::store::CellView::Cell(Cell {
+                            value: Value::Text(_),
+                            ..
+                        })
+                )
+            );
         }
         if can_bulk_fast && raw_keys.len() > 4_096 {
             if bulk_dirty_count == 0 {
@@ -697,9 +712,16 @@ fn coordinates(
     {
         formula_changed |= base.formula_of(key.row, key.col).is_some();
         if track_text && !any_text_changed {
-            any_text_changed = base
-                .get(key.row, key.col)
-                .is_some_and(|v| matches!(v.value, crate::model::Value::Text(_)));
+            any_text_changed = matches!(
+                base.get_view(key.row, key.col),
+                Some(
+                    crate::store::CellView::Value(Value::Text(_))
+                        | crate::store::CellView::Cell(Cell {
+                            value: Value::Text(_),
+                            ..
+                        })
+                )
+            );
         }
         if bulk_dirty_count > 0 {
             bulk_dirty_count += 1;
@@ -931,6 +953,14 @@ fn replacement(
     let mut definition: Option<std::borrow::Cow<'_, str>> = None;
     let mut saw_formula_tag = false;
     let body_bytes = body.as_bytes();
+    let v_tail_ok = |after_f: &[u8]| -> bool {
+        after_f.is_empty()
+            || (after_f.starts_with(b"<v>")
+                && after_f.ends_with(b"</v>")
+                && after_f.len() >= 7
+                && super::sheets::stream::simd_memchr(b'<', &after_f[3..after_f.len() - 4])
+                    .is_none())
+    };
     let fast_body_ok = if body_bytes.is_empty() {
         true
     } else if body_bytes.starts_with(b"<v>") && body_bytes.ends_with(b"</v>") && body_bytes.len() >= 7 {
@@ -938,26 +968,87 @@ fn replacement(
     } else if body_bytes.starts_with(b"<f>") && shapes.is_none() {
         if let Some(rel) = super::sheets::stream::simd_memchr(b'<', &body_bytes[3..]) {
             let f_close = 3 + rel;
-            if body_bytes[f_close..].starts_with(b"</f>") {
-                let after_f = &body_bytes[f_close + 4..];
-                let v_ok = after_f.is_empty()
-                    || (after_f.starts_with(b"<v>")
-                        && after_f.ends_with(b"</v>")
-                        && after_f.len() >= 7
-                        && super::sheets::stream::simd_memchr(
-                            b'<',
-                            &after_f[3..after_f.len() - 4],
-                        )
-                        .is_none());
-                if v_ok {
-                    if old.and_then(|c| c.formula.as_ref()).is_none() {
-                        return None;
-                    }
-                    saw_formula_tag = true;
-                    if same_formula {
+            if body_bytes[f_close..].starts_with(b"</f>") && v_tail_ok(&body_bytes[f_close + 4..]) {
+                if old.and_then(|c| c.formula.as_ref()).is_none() {
+                    return None;
+                }
+                saw_formula_tag = true;
+                if same_formula {
+                    definition = Some(std::borrow::Cow::Borrowed(&body[..f_close + 4]));
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else if body_bytes.starts_with(b"<f t=\"shared\" si=\"")
+        && shapes.is_none()
+        && !shared_state.promote_master.contains_key(&key)
+        && !shared_state.unshare.contains(&key)
+    {
+        let prefix_len = b"<f t=\"shared\" si=\"".len();
+        let mut p = prefix_len;
+        while p < body_bytes.len() && body_bytes[p].is_ascii_digit() {
+            p += 1;
+        }
+        if p > prefix_len
+            && body_bytes[p..].starts_with(b"\"/>")
+            && std::str::from_utf8(&body_bytes[prefix_len..p])
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .is_some()
+            && v_tail_ok(&body_bytes[p + 3..])
+        {
+            if old.and_then(|c| c.formula.as_ref()).is_none() {
+                return None;
+            }
+            saw_formula_tag = true;
+            if same_formula {
+                definition = Some(std::borrow::Cow::Borrowed(&body[..p + 3]));
+            }
+            true
+        } else {
+            false
+        }
+    } else if same_formula
+        && body_bytes.starts_with(b"<f t=\"shared\" ref=\"")
+        && shapes.is_none()
+        && !shared_state.promote_master.contains_key(&key)
+        && !shared_state.unshare.contains(&key)
+    {
+        let ref_start = b"<f t=\"shared\" ref=\"".len();
+        if let Some(q_rel) = super::sheets::stream::simd_memchr(b'"', &body_bytes[ref_start..]) {
+            let after_ref = ref_start + q_rel + 1;
+            if body_bytes[after_ref..].starts_with(b" si=\"") {
+                let si_start = after_ref + b" si=\"".len();
+                let mut p = si_start;
+                while p < body_bytes.len() && body_bytes[p].is_ascii_digit() {
+                    p += 1;
+                }
+                if p > si_start
+                    && body_bytes[p..].starts_with(b"\">")
+                    && std::str::from_utf8(&body_bytes[si_start..p])
+                        .ok()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .is_some()
+                    && let Some(lt_rel) =
+                        super::sheets::stream::simd_memchr(b'<', &body_bytes[p + 2..])
+                {
+                    let f_close = p + 2 + lt_rel;
+                    if body_bytes[f_close..].starts_with(b"</f>")
+                        && v_tail_ok(&body_bytes[f_close + 4..])
+                    {
+                        if old.and_then(|c| c.formula.as_ref()).is_none() {
+                            return None;
+                        }
+                        saw_formula_tag = true;
                         definition = Some(std::borrow::Cow::Borrowed(&body[..f_close + 4]));
+                        true
+                    } else {
+                        false
                     }
-                    true
                 } else {
                     false
                 }
@@ -1065,7 +1156,7 @@ fn replacement(
                                     return None;
                                 }
                                 let formula = new?.formula.as_deref()?;
-                                let f = crate::add_fn_prefixes_with_tables(
+                                let f = crate::add_fn_prefixes_with_tables_cow(
                                     formula.strip_prefix('=').unwrap_or(formula),
                                     &styles.table_names,
                                 );
@@ -1126,7 +1217,7 @@ fn replacement(
         if let Some(rect) = new {
             out.push_str(&format!(" cm=\"{}\"", styles.dynamic_index?));
             let formula = cell.formula.as_deref()?;
-            let f = crate::add_fn_prefixes_with_tables(
+            let f = crate::add_fn_prefixes_with_tables_cow(
                 formula.strip_prefix('=').unwrap_or(formula),
                 &styles.table_names,
             );
@@ -1199,7 +1290,7 @@ pub(super) fn model_cell_xml(
             }
             out.push_str(definition);
         } else {
-            let f = crate::add_fn_prefixes_with_tables(f.strip_prefix('=').unwrap_or(f), table_names);
+            let f = crate::add_fn_prefixes_with_tables_cow(f.strip_prefix('=').unwrap_or(f), table_names);
             let esc = xml_text(&f)?;
             out.push_str("<f>");
             out.push_str(&esc);
@@ -1951,6 +2042,8 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
     sheet: &Sheet,
     changes: &Changes,
     sst_exists: bool,
+    table_names: &[String],
+    max_bands: usize,
 ) -> Result<Option<(Vec<u8>, Option<(u32, u64)>, bool)>> {
     if wb.load_incomplete
         || sheet.source_needs_dom_repair
@@ -1991,12 +2084,21 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
         }
         direct_xf.resize(wb.styles.len().max(1), None);
         direct_xf[0] = Some(0);
+        let mut any_ambiguous = false;
         for (&sid, &opt) in &map.xfs {
             let Some(xf) = opt else {
-                return Ok(None);
+                if sid == 0 {
+                    return Ok(None);
+                }
+                any_ambiguous = true;
+                continue;
             };
             if map.xf(sid, &wb.styles) != Some(xf) {
-                return Ok(None);
+                if sid == 0 {
+                    return Ok(None);
+                }
+                any_ambiguous = true;
+                continue;
             }
             let idx = usize::from(sid);
             if idx >= direct_xf.len() {
@@ -2007,7 +2109,43 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
         if direct_xf[0] != Some(0) {
             return Ok(None);
         }
+        if any_ambiguous || map.xfs.len() < wb.styles.len() {
+            // Only decline if THIS sheet actually references an ambiguous/unmapped style ID.
+            for &sid in sheet.row_styles.values().chain(sheet.col_styles.values()) {
+                if direct_xf.get(usize::from(sid)).copied().flatten().is_none() {
+                    return Ok(None);
+                }
+            }
+            for (_, &sid) in sheet.styles.iter() {
+                if direct_xf.get(usize::from(sid)).copied().flatten().is_none() {
+                    return Ok(None);
+                }
+            }
+        }
     }
+
+    // Build SST reverse-lookup once when `source.sst_arcs` is available so both the
+    // zero-decompression `clean_shell` path and the decompressed fallback path keep
+    // unchanged text cells as compact `<c t="s"><v>idx</v></c>` instead of bloating
+    // into `<is><t>...</t></is>`.
+    let mut str_map: HashMap<&str, u32> = HashMap::new();
+    let mut ptr_map: HashMap<(usize, usize), u32> = HashMap::new();
+    let sst_arcs = sheet
+        .source_cells
+        .as_ref()
+        .and_then(|s| s.sst_arcs.as_deref());
+    let sst_lookup = if let Some(arcs) = sst_arcs {
+        str_map.reserve(arcs.len());
+        ptr_map.reserve(arcs.len());
+        for (idx, arc) in arcs.iter().enumerate() {
+            let id = idx as u32;
+            ptr_map.insert((arc.as_ptr() as usize, arc.len()), id);
+            str_map.entry(arc.as_ref()).or_insert(id);
+        }
+        Some(super::fresh::SheetSstLookup::from_maps(&str_map, &ptr_map))
+    } else {
+        None
+    };
 
     // Zero-decompression fast path when `load_diag` captured a verified clean `<worksheet>` shell!
     if let Some(source) = sheet.source_cells.as_ref()
@@ -2026,29 +2164,21 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
         shell.push_str("<sheetData/>");
         shell.push_str(footer);
 
-        let mut str_map: HashMap<&str, u32> = HashMap::new();
-        let mut ptr_map: HashMap<(usize, usize), u32> = HashMap::new();
-        let sst_lookup = if let Some(arcs) = source.sst_arcs.as_deref() {
-            str_map.reserve(arcs.len());
-            ptr_map.reserve(arcs.len());
-            for (idx, arc) in arcs.iter().enumerate() {
-                let id = idx as u32;
-                ptr_map.insert((arc.as_ptr() as usize, arc.len()), id);
-                str_map.entry(arc.as_ref()).or_insert(id);
-            }
-            Some(super::fresh::SheetSstLookup::from_maps(&str_map, &ptr_map))
-        } else {
-            None
-        };
         let used_sst_before = sst_exists
-            && if source.sst_arcs.is_some() {
+            && if sst_arcs.is_some() {
                 changes.any_text_changed
             } else {
                 true
             };
-        let table_names = crate::collect_table_names(wb);
-        let Some((mini, sig)) =
-            super::fresh::write_sheet_parallel_zip(part, &shell, sheet, sst_lookup, &direct_xf, &table_names)?
+        let Some((mini, sig)) = super::fresh::write_sheet_parallel_zip_bands(
+            part,
+            &shell,
+            sheet,
+            sst_lookup,
+            &direct_xf,
+            table_names,
+            max_bands,
+        )?
         else {
             return Ok(None);
         };
@@ -2130,7 +2260,12 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
         return Ok(None);
     }
 
-    let used_sst_before = sst_exists && contains_subslice_fast(data_inner, b"t=\"s\"");
+    let used_sst_before = sst_exists
+        && if sst_arcs.is_some() {
+            changes.any_text_changed || contains_subslice_fast(data_inner, b"inlineStr")
+        } else {
+            contains_subslice_fast(data_inner, b"t=\"s\"")
+        };
     let updated_header = super::fresh::update_dimension_in_header(
         header,
         "worksheet",
@@ -2141,9 +2276,15 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
     shell.push_str("<sheetData/>");
     shell.push_str(footer);
 
-    let table_names = crate::collect_table_names(wb);
-    let Some((mini, sig)) =
-        super::fresh::write_sheet_parallel_zip(part, &shell, sheet, None, &direct_xf, &table_names)?
+    let Some((mini, sig)) = super::fresh::write_sheet_parallel_zip_bands(
+        part,
+        &shell,
+        sheet,
+        sst_lookup,
+        &direct_xf,
+        table_names,
+        max_bands,
+    )?
     else {
         return Ok(None);
     };
@@ -2462,11 +2603,14 @@ pub(super) fn write_with_style_receipt(
             };
             jobs.push((part, idx, sheet, store, changes));
         }
-        let workers = std::thread::available_parallelism()
+        let avail = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(2)
-            .min(8)
-            .min(jobs.len());
+            .min(8);
+        let job_count = jobs.len();
+        let workers = avail.min(job_count);
+        let inner_bands = (avail / job_count).max(1);
+        let table_names_ref = table_names.as_slice();
         let job_queue = std::sync::Mutex::new(jobs.into_iter());
         let results: std::sync::Mutex<
             Vec<Result<Option<(String, ParallelDeltaPart, bool, Option<(u32, u64)>)>>>,
@@ -2493,6 +2637,8 @@ pub(super) fn write_with_style_receipt(
                                     sheet,
                                     &changes,
                                     sst_exists,
+                                    table_names_ref,
+                                    inner_bands,
                                 )?
                             {
                                 return Ok(Some((
@@ -2503,36 +2649,66 @@ pub(super) fn write_with_style_receipt(
                                 )));
                             }
                             changes.ensure_keys_populated(sheet, store);
-                            let (f, tp) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
-                            let mut zw = ZipWriter::new(BufWriter::with_capacity(128 * 1024, f));
-                            zw.start_file(
-                                part.as_str(),
-                                SimpleFileOptions::default()
-                                    .compression_method(zip::CompressionMethod::Deflated)
-                                    .compression_level(Some(1)),
-                            )?;
-                            let mut local_sst = false;
-                            let mut vw = super::fresh::VerifiedXmlWriter::new(&mut zw);
-                            let supported = stream_supported(stream::xml_input(
-                                z.by_index(idx)?,
-                                &part,
-                                |input| {
-                                    stream::worksheet(
-                                        input,
-                                        &mut vw,
-                                        sheet,
-                                        store,
-                                        changes,
-                                        &mut local_sst,
-                                    )
-                                },
-                            ))?;
-                            if !supported {
-                                return Ok(None);
+                            // Avoid zlib-rs level 1 (`deflate_quick` fixed Huffman, +50% XML size bloat);
+                            // level 3 (`deflate_medium`) matches Excel/zlib size while keeping parallel speed.
+                            let deflate_opts = SimpleFileOptions::default()
+                                .compression_method(zip::CompressionMethod::Deflated)
+                                .compression_level(Some(3));
+                            let raw_uncomp = z.by_index_raw(idx)?.size();
+                            if raw_uncomp <= 64 * 1024 * 1024 {
+                                let mut zw = ZipWriter::new(std::io::Cursor::new(Vec::with_capacity(
+                                    (raw_uncomp as usize / 6).max(64 * 1024),
+                                )));
+                                zw.start_file(part.as_str(), deflate_opts)?;
+                                let mut local_sst = false;
+                                let mut vw = super::fresh::VerifiedXmlWriter::new(&mut zw);
+                                let supported = stream_supported(stream::xml_input(
+                                    z.by_index(idx)?,
+                                    &part,
+                                    |input| {
+                                        stream::worksheet(
+                                            input,
+                                            &mut vw,
+                                            sheet,
+                                            store,
+                                            changes,
+                                            &mut local_sst,
+                                        )
+                                    },
+                                ))?;
+                                if !supported {
+                                    return Ok(None);
+                                }
+                                let sig = vw.finish(Some("worksheet"))?;
+                                let mini = zw.finish()?.into_inner();
+                                Ok(Some((part, ParallelDeltaPart::Mini(mini), local_sst, sig)))
+                            } else {
+                                let (f, tp) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
+                                let mut zw = ZipWriter::new(BufWriter::with_capacity(128 * 1024, f));
+                                zw.start_file(part.as_str(), deflate_opts)?;
+                                let mut local_sst = false;
+                                let mut vw = super::fresh::VerifiedXmlWriter::new(&mut zw);
+                                let supported = stream_supported(stream::xml_input(
+                                    z.by_index(idx)?,
+                                    &part,
+                                    |input| {
+                                        stream::worksheet(
+                                            input,
+                                            &mut vw,
+                                            sheet,
+                                            store,
+                                            changes,
+                                            &mut local_sst,
+                                        )
+                                    },
+                                ))?;
+                                if !supported {
+                                    return Ok(None);
+                                }
+                                let sig = vw.finish(Some("worksheet"))?;
+                                zw.finish()?.flush()?;
+                                Ok(Some((part, ParallelDeltaPart::Temp(tp), local_sst, sig)))
                             }
-                            let sig = vw.finish(Some("worksheet"))?;
-                            zw.finish()?.flush()?;
-                            Ok(Some((part, ParallelDeltaPart::Temp(tp), local_sst, sig)))
                         })();
                         res.lock().unwrap().push(one);
                     }
@@ -2567,7 +2743,7 @@ pub(super) fn write_with_style_receipt(
                 &part,
                 SimpleFileOptions::default()
                     .compression_method(zip::CompressionMethod::Deflated)
-                    .compression_level(Some(1)),
+                    .compression_level(Some(3)),
             )?;
             out.write_all(&data)?;
         } else if let Some(pp) = parallel_sheets.remove(&part) {
@@ -2582,9 +2758,16 @@ pub(super) fn write_with_style_receipt(
                 }
             }
         } else if let Some((sheet, store, mut changes)) = sheets.remove(&part) {
-            if let Some((mini, sig, used_sst_before)) =
-                try_parallel_high_dirty_sheet(&mut zip, &part, wb, sheet, &changes, sst_exists)?
-            {
+            if let Some((mini, sig, used_sst_before)) = try_parallel_high_dirty_sheet(
+                &mut zip,
+                &part,
+                wb,
+                sheet,
+                &changes,
+                sst_exists,
+                &table_names,
+                8,
+            )? {
                 changed_sst |= used_sst_before;
                 let mut mini_zip = ZipArchive::new(std::io::Cursor::new(mini))?;
                 out.raw_copy_file(mini_zip.by_index_raw(0)?)?;
@@ -2597,7 +2780,7 @@ pub(super) fn write_with_style_receipt(
                 let Some(sig_opt) = super::fresh::write_parallel_deflate_entry(
                     &mut out,
                     &part,
-                    1,
+                    3,
                     Some("worksheet"),
                     |mut w| {
                         stream_supported(stream::xml_input(entry, &part, |input| {
@@ -2623,7 +2806,7 @@ pub(super) fn write_with_style_receipt(
                 &part,
                 SimpleFileOptions::default()
                     .compression_method(zip::CompressionMethod::Deflated)
-                    .compression_level(Some(1)),
+                    .compression_level(Some(3)),
             )?;
             if let Some(s) = super::fresh::write_plain_new_sheet(sheet, &table_names, &mut out)? {
                 trusted_parts.insert(part, s);
@@ -2644,7 +2827,7 @@ pub(super) fn write_with_style_receipt(
             super::dynamic::PART,
             SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated)
-                .compression_level(Some(1)),
+                .compression_level(Some(3)),
         )?;
         out.write_all(super::dynamic::METADATA.as_bytes())?;
     }
@@ -2666,7 +2849,7 @@ pub(super) fn write_with_style_receipt(
                 let Some(sig_opt) = super::fresh::write_parallel_deflate_entry(
                     &mut out,
                     "xl/sharedStrings.xml",
-                    1,
+                    3,
                     Some("sst"),
                     |mut w| {
                         stream_supported(stream::xml_input(entry, "xl/sharedStrings.xml", |input| {
@@ -2685,7 +2868,7 @@ pub(super) fn write_with_style_receipt(
                     "xl/sharedStrings.xml",
                     SimpleFileOptions::default()
                         .compression_method(zip::CompressionMethod::Deflated)
-                        .compression_level(Some(1)),
+                        .compression_level(Some(3)),
                 )?;
                 let mut vw = super::fresh::VerifiedXmlWriter::new(&mut out);
                 if !stream_supported(stream::xml_input(
@@ -3886,5 +4069,243 @@ mod tests {
         assert_eq!(back.sheets[0].value(0, 0), Value::Number(100.0));
         assert_eq!(back.sheets[0].value(19_999, 0), Value::Number(20_099.0));
         assert_eq!(back.sheets[1].value(0, 0), Value::Text("保留不变".into()));
+    }
+
+    #[test]
+    fn high_dirty_shared_formula_sheet_preserves_sst_and_clean_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared-sst-high-dirty.xlsx");
+        let mut wb = Workbook::new_blank();
+        for r in 0..20_000u32 {
+            let row1 = r + 1;
+            wb.sheets[0].set(r, 0, num(f64::from(row1)));
+            wb.sheets[0].set(
+                r,
+                1,
+                Cell {
+                    value: Value::Text(format!("部门-{:03}", r % 100).into()),
+                    formula: None,
+                },
+            );
+            wb.sheets[0].set(
+                r,
+                2,
+                Cell {
+                    value: Value::Text(if row1 > 10 { "A&B<C" } else { "ok" }.into()),
+                    formula: Some(format!("=IF(A{row1}>10,\"A&B<C\",\"ok\")").into()),
+                },
+            );
+        }
+        save(&path, &wb).unwrap();
+
+        let (mut loaded, diag) = load_diag(&path).unwrap();
+        assert!(diag.is_complete());
+        assert!(
+            loaded.sheets[0]
+                .source_cells
+                .as_ref()
+                .is_some_and(|sc| sc.clean_shell.is_some()),
+            "shared-formula sheet with clean rows should retain clean_shell"
+        );
+        assert!(
+            loaded.sheets[0]
+                .source_cells
+                .as_ref()
+                .is_some_and(|sc| sc.sst_arcs.is_some()),
+            "sheet with clean SST should retain sst_arcs"
+        );
+
+        // Mutate >= 16,384 numeric cells without touching any text cells.
+        for r in 0..17_000u32 {
+            loaded.sheets[0].set(r, 0, num(f64::from(r + 100)));
+        }
+
+        let out = dir.path().join("shared-sst-high-dirty-out.xlsx");
+        let receipt = save_atomic_with_receipt(&out, &loaded).unwrap();
+        assert!(receipt.used_cell_delta);
+
+        let s1_part = crate::patch::sheet_targets(&out).unwrap()["Sheet1"].clone();
+        let saved_s1 = String::from_utf8(read_part(&out, &s1_part).unwrap()).unwrap();
+        assert!(
+            saved_s1.contains("t=\"s\""),
+            "high-dirty rewrite must emit SST indices (t=\"s\") instead of inlineStr"
+        );
+        assert!(
+            !saved_s1.contains("inlineStr"),
+            "high-dirty numeric edit must not bloat text cells into inlineStr"
+        );
+        assert_eq!(
+            read_part(&out, "xl/sharedStrings.xml"),
+            read_part(&path, "xl/sharedStrings.xml"),
+            "untouched sharedStrings.xml should be raw-copied without rewrite"
+        );
+
+        let (back, diag2) = load_diag(&out).unwrap();
+        assert!(diag2.is_complete());
+        assert_eq!(back.sheets[0].value(0, 0), Value::Number(100.0));
+        assert_eq!(back.sheets[0].value(16_999, 0), Value::Number(17_099.0));
+        assert_eq!(back.sheets[0].value(19_999, 0), Value::Number(20_000.0));
+        assert_eq!(back.sheets[0].value(42, 1), Value::Text("部门-042".into()));
+        assert_eq!(
+            back.sheets[0].get(4, 2).unwrap().formula.as_deref(),
+            Some("=IF(A5>10,\"A&B<C\",\"ok\")")
+        );
+        assert_eq!(
+            back.sheets[0].get(19_999, 2).unwrap().formula.as_deref(),
+            Some("=IF(A20000>10,\"A&B<C\",\"ok\")")
+        );
+    }
+
+    #[test]
+    fn uncustom_row_height_fast_decodes_and_disables_clean_shell() {
+        let rows = r#"<row r="1" ht="18"><c r="A1"><v>42</v></c></row>"#;
+        let (_dir, path, _part) = fixture(rows, "");
+        let (wb, diag) = load_diag(&path).unwrap();
+        assert!(diag.is_complete());
+        assert_eq!(wb.sheets[0].value(0, 0), Value::Number(42.0));
+        assert!(
+            wb.sheets[0]
+                .source_cells
+                .as_ref()
+                .is_none_or(|sc| sc.clean_shell.is_none()),
+            "uncustom ht attribute must keep clean_shell disabled for OOXML fidelity"
+        );
+    }
+
+    #[test]
+    fn patch_dirty_preserves_shared_formulas_and_compact_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared-dirty.xlsx");
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, num(2.0));
+        for r in 0..6_000u32 {
+            let row1 = r + 1;
+            wb.sheets[0].set(r, 1, num(f64::from(row1)));
+            wb.sheets[0].set(
+                r,
+                2,
+                Cell {
+                    value: Value::Number(f64::from(row1) * 2.0),
+                    formula: Some(format!("=B{row1}*$A$1+1").into()),
+                },
+            );
+        }
+        save(&path, &wb).unwrap();
+        let orig_size = std::fs::metadata(&path).unwrap().len();
+
+        // Path 1: high-dirty patch_dirty (triggers try_parallel_high_dirty_sheet -> SharedFormulaPlan).
+        let (mut loaded, diag) = load_diag(&path).unwrap();
+        assert!(diag.is_complete());
+        loaded.sheets[0].set(0, 0, num(5.0));
+        for r in 0..6_000u32 {
+            loaded.sheets[0].set_formula_cache(r, 2, Value::Number(f64::from(r + 1) * 5.0 + 1.0));
+        }
+        let out_high = dir.path().join("shared-dirty-high.xlsx");
+        let receipt_high = save_atomic_with_receipt(&out_high, &loaded).unwrap();
+        assert!(receipt_high.used_cell_delta);
+        let s1_part = crate::patch::sheet_targets(&out_high).unwrap()["Sheet1"].clone();
+        let xml_high = String::from_utf8(read_part(&out_high, &s1_part).unwrap()).unwrap();
+        assert!(
+            xml_high.contains("t=\"shared\""),
+            "high-dirty patch_dirty must preserve <f t=\"shared\"> groups"
+        );
+        let high_size = std::fs::metadata(&out_high).unwrap().len();
+        assert!(
+            high_size <= orig_size + orig_size / 4 + 8192,
+            "high-dirty patch_dirty must not bloat size: orig={orig_size}, high={high_size}"
+        );
+        let (back_high, diag_high) = load_diag(&out_high).unwrap();
+        assert!(diag_high.is_complete());
+        assert_eq!(back_high.sheets[0].value(5_999, 2), Value::Number(30_001.0));
+        assert_eq!(back_high.sheets[0].formula_of(5_999, 2), Some("=B6000*$A$1+1"));
+
+        // Path 2: medium-dirty stream::worksheet delta patch (below parallel rewrite threshold).
+        let (mut loaded_med, diag_m) = load_diag(&path).unwrap();
+        assert!(diag_m.is_complete());
+        for r in 0..300u32 {
+            loaded_med.sheets[0].set_formula_cache(r, 2, Value::Number(f64::from(r + 1) * 3.0 + 1.0));
+        }
+        let out_med = dir.path().join("shared-dirty-med.xlsx");
+        let receipt_med = save_atomic_with_receipt(&out_med, &loaded_med).unwrap();
+        assert!(receipt_med.used_cell_delta);
+        let xml_med = String::from_utf8(read_part(&out_med, &s1_part).unwrap()).unwrap();
+        assert!(
+            xml_med.contains("t=\"shared\" si=\""),
+            "stream delta patch must keep <f t=\"shared\" si=\"...\"/> intact"
+        );
+        let med_size = std::fs::metadata(&out_med).unwrap().len();
+        assert!(
+            med_size <= orig_size + orig_size / 4 + 8192,
+            "stream delta patch must not bloat size via fixed Huffman: orig={orig_size}, med={med_size}"
+        );
+
+        // Path 3: rebuild_from_base (write_rebuilt_sheet) must also emit shared formulas.
+        let (mut loaded_reb, diag_r) = load_diag(&path).unwrap();
+        assert!(diag_r.is_complete());
+        loaded_reb.sheets[0].merges.push((0, 4, 0, 5));
+        loaded_reb.sheets[0].merges_dirty = true;
+        loaded_reb.sheets[0].set(0, 0, num(7.0));
+        for r in 0..6_000u32 {
+            loaded_reb.sheets[0].set_formula_cache(r, 2, Value::Number(f64::from(r + 1) * 7.0 + 1.0));
+        }
+        let out_reb = dir.path().join("shared-dirty-rebuild.xlsx");
+        save_atomic_with_receipt(&out_reb, &loaded_reb).unwrap();
+        let xml_reb = String::from_utf8(read_part(&out_reb, &s1_part).unwrap()).unwrap();
+        assert!(
+            xml_reb.contains("t=\"shared\""),
+            "rebuilt sheet must emit <f t=\"shared\"> instead of expanding every formula"
+        );
+        let (back_reb, diag_rb) = load_diag(&out_reb).unwrap();
+        assert!(diag_rb.is_complete());
+        assert_eq!(back_reb.sheets[0].value(5_999, 2), Value::Number(42_001.0));
+        assert_eq!(back_reb.sheets[0].formula_of(5_999, 2), Some("=B6000*$A$1+1"));
+    }
+
+    #[test]
+    fn high_dirty_parallel_declines_ambiguous_default_style_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ambiguous-s0.xlsx");
+        let mut wb = Workbook::new_blank();
+        let bold_sid = wb.styles.intern(crate::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        wb.sheets[0].set_style(0, 1, bold_sid);
+        for r in 0..5_000u32 {
+            wb.sheets[0].set(r, 0, num(f64::from(r)));
+        }
+        save(&path, &wb).unwrap();
+
+        let (mut loaded, diag) = load_diag(&path).unwrap();
+        assert!(diag.is_complete());
+        // Simulate two distinct raw XFs mapping to sid=0 (map.xfs[0] = None).
+        if let Some(sc) = loaded.sheets[0].source_cells.as_mut() {
+            if let Some(sm) = sc.style_map.as_mut() {
+                std::sync::Arc::make_mut(sm).xfs.insert(0, None);
+            }
+        }
+        for r in 0..5_000u32 {
+            loaded.sheets[0].set(r, 0, num(f64::from(r + 10)));
+        }
+        let mut zip = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        let s1_part = crate::patch::sheet_targets(&path).unwrap()["Sheet1"].clone();
+        let source = loaded.sheets[0].source_cells.as_ref().unwrap();
+        let changes = coordinates(&loaded.sheets[0], source, &loaded.styles, None, |_, _, _| None)
+            .unwrap();
+        let parallel = try_parallel_high_dirty_sheet(
+            &mut zip,
+            &s1_part,
+            &loaded,
+            &loaded.sheets[0],
+            &changes,
+            false,
+            &[],
+            4,
+        )
+        .unwrap();
+        assert!(
+            parallel.is_none(),
+            "ambiguous sid=0 must decline parallel high-dirty rewrite so raw XFs are preserved"
+        );
     }
 }

@@ -5493,6 +5493,9 @@ pub struct Store {
     page_bits: Vec<u64>,
     far_pages: Option<Box<BTreeMap<u32, Arc<Page>>>>,
     pub(crate) version: CellVersion,
+    /// Advances on every user/structural mutation (cell value, formula text, insertion/deletion),
+    /// but NOT when `set_formula_cache` updates a formula cell's cached result.
+    pub(crate) input_version: CellVersion,
     len: usize,
     formula_count: OnceLock<usize>,
     // Valid for this snapshot. Removing a boundary cell invalidates it until the next read.
@@ -5506,6 +5509,7 @@ impl Default for Store {
             page_bits: Vec::new(),
             far_pages: None,
             version: CellVersion::default(),
+            input_version: CellVersion::default(),
             len: 0,
             formula_count: OnceLock::from(0usize),
             bounds: OnceLock::new(),
@@ -5819,8 +5823,14 @@ impl Store {
         self.len == 0
     }
 
-    pub fn clear(&mut self) {
+    #[inline]
+    fn bump_input_and_version(&mut self) {
         self.version.advance();
+        self.input_version.advance();
+    }
+
+    pub fn clear(&mut self) {
+        self.bump_input_and_version();
         self.pages.clear();
         self.page_bits.clear();
         self.far_pages = None;
@@ -5897,7 +5907,7 @@ impl Store {
         // A caller holding &mut Cell may mutate formula or turn a boundary cell into blank.
         self.formula_count.take();
         Self::invalidate_boundary(&mut self.bounds, r, c);
-        self.version.advance();
+        self.bump_input_and_version();
         let page = self.page_mut_existing(pi)?;
         page.may_have_qualified_formula = true;
         page.may_have_formula = true;
@@ -5935,6 +5945,7 @@ impl Store {
         if !slot.contains(ro) {
             return;
         }
+        let is_formula = slot.formula_of(ro).is_some();
         let became_blank = Arc::make_mut(slot).set_formula_cache(ro, value);
         if became_blank {
             if slot.is_empty() {
@@ -5943,7 +5954,15 @@ impl Store {
                     self.remove_page(pi);
                 }
             }
+            self.len = self.len.saturating_sub(1);
+            if self.len == 0 {
+                self.clear();
+                return;
+            }
             Self::invalidate_boundary(&mut self.bounds, r, c);
+        }
+        if became_blank || !is_formula {
+            self.input_version.advance();
         }
         self.version.advance();
     }
@@ -5964,7 +5983,7 @@ impl Store {
         if added && let Some(fc) = self.formula_count.get_mut() {
             *fc += 1;
         }
-        self.version.advance();
+        self.bump_input_and_version();
         true
     }
 
@@ -6122,7 +6141,7 @@ impl Store {
                 }
                 self.bounds.take();
             }
-            self.version.advance();
+            self.bump_input_and_version();
         }
         stripped
     }
@@ -6168,11 +6187,11 @@ impl Store {
     pub fn set(&mut self, r: u32, c: u32, cell: Cell) {
         if cell.is_blank() {
             if self.remove(r, c).is_none() {
-                self.version.advance();
+                self.bump_input_and_version();
             }
             return;
         }
-        self.version.advance();
+        self.bump_input_and_version();
         let (pi, ro) = Self::split(r);
         let new_has_formula = cell.formula.is_some();
         let new_has_qual = new_has_formula
@@ -6220,7 +6239,7 @@ impl Store {
         if page.is_empty() {
             self.remove_page(pi);
         }
-        self.version.advance();
+        self.bump_input_and_version();
         if old.formula.is_some()
             && let Some(fc) = self.formula_count.get_mut()
         {
@@ -6650,7 +6669,7 @@ impl Store {
         let mut occupied = Vec::<(u32, u32, [u64; 4])>::new();
         self.bounds.take();
         self.formula_count.take();
-        self.version.advance();
+        self.bump_input_and_version();
 
         let first_pi = if rows { at / PAGE_ROWS } else { 0 };
         let mut source_pages: Vec<(u32, Arc<Page>)> = Vec::new();
@@ -7059,7 +7078,7 @@ impl Store {
         }
         self.bounds.take();
         self.formula_count.take();
-        self.version.advance();
+        self.bump_input_and_version();
 
         if !rows {
             let page_ids: Vec<u32> = self
@@ -7549,7 +7568,7 @@ impl Store {
         }
         if removed > 0 {
             self.len -= removed;
-            self.version.advance();
+            self.bump_input_and_version();
             self.formula_count.take();
             if self.len == 0 {
                 self.clear();
@@ -7586,7 +7605,7 @@ impl Store {
 
         self.bounds.take();
         self.formula_count.take();
-        self.version.advance();
+        self.bump_input_and_version();
 
         let map_row = |r: u32| -> Option<u32> {
             if delete {
@@ -7867,7 +7886,7 @@ impl Store {
         for (pi, page) in updates {
             self.insert_page_arc(pi, page);
         }
-        self.version.advance();
+        self.bump_input_and_version();
         true
     }
 
@@ -8022,7 +8041,7 @@ impl Store {
         self.len = (self.len as isize + net_delta).max(0) as usize;
         self.bounds.take();
         self.formula_count.take();
-        self.version.advance();
+        self.bump_input_and_version();
     }
 
     /// Parallel columnar gather of rows `r1..=r2` across columns `c1..=c2` using `order`

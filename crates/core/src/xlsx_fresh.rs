@@ -119,7 +119,8 @@ fn decode_xstring(s: &str) -> Cow<'_, str> {
 }
 
 fn encode_formula_xml(raw: &str, table_names: &[String]) -> String {
-    let formula = crate::add_fn_prefixes_with_tables(raw.strip_prefix('=').unwrap_or(raw), table_names);
+    let formula =
+        crate::add_fn_prefixes_with_tables_cow(raw.strip_prefix('=').unwrap_or(raw), table_names);
     let mut out = String::with_capacity(formula.len() + 8);
     for ch in formula.chars() {
         match ch {
@@ -612,7 +613,7 @@ fn build_fresh_package_xmls(
             if name == crate::patch::MANUAL_HIDDEN_NAME {
                 continue;
             }
-            let body = crate::add_fn_prefixes_with_tables(text.trim_start_matches('='), &table_names);
+            let body = crate::add_fn_prefixes_with_tables_cow(text.trim_start_matches('='), &table_names);
             match local {
                 Some(i) => {
                     let _ = write!(
@@ -3243,22 +3244,27 @@ impl SharedFormulaPlan {
         if !sheet.has_formulas() {
             return None;
         }
-        let mut by_col_cells: HashMap<u32, Vec<(u32, std::sync::Arc<str>)>> = HashMap::new();
+        let mut by_col_cells: HashMap<u32, Vec<(u32, &str)>> = HashMap::new();
         for (key, cell) in sheet.formula_cells() {
             if !arrays.is_empty() && arrays.contains_key(&key) {
                 continue;
             }
-            if sheet.spill_shapes.contains_key(&key) || sheet.declared_dynamic_formulas.contains(&key) {
+            if !sheet.spill_shapes.is_empty() && sheet.spill_shapes.contains_key(&key) {
                 continue;
             }
-            if let Some(f) = cell.formula.as_ref() {
-                if f.as_bytes().contains(&b'[') || crate::formula_needs_dynamic_meta(f.as_ref()) {
+            if !sheet.declared_dynamic_formulas.is_empty()
+                && sheet.declared_dynamic_formulas.contains(&key)
+            {
+                continue;
+            }
+            if let Some(f) = cell.formula.as_deref() {
+                if f.as_bytes().contains(&b'[')
+                    || crate::formula::is_table_formula(f)
+                    || crate::formula_needs_dynamic_meta(f)
+                {
                     continue;
                 }
-                by_col_cells
-                    .entry(key.col)
-                    .or_default()
-                    .push((key.row, std::sync::Arc::clone(f)));
+                by_col_cells.entry(key.col).or_default().push((key.row, f));
             }
         }
         if by_col_cells.is_empty() {
@@ -3349,14 +3355,14 @@ impl SharedFormulaPlan {
 }
 
 #[inline]
-fn push_scalar_formula_tag(
+fn push_scalar_formula_tag_resolved(
     buf: &mut Vec<u8>,
     key: CellRef,
     f_raw: &str,
-    shared: Option<&SharedFormulaPlan>,
+    shared_cell: Option<SharedCell>,
     table_names: &[String],
 ) {
-    match shared.and_then(|sp| sp.lookup(key)) {
+    match shared_cell {
         Some(SharedCell::Master { r_end, si }) => {
             buf.extend_from_slice(b"<f t=\"shared\" ref=\"");
             push_a1(buf, key.row, key.col);
@@ -3382,7 +3388,8 @@ fn push_scalar_formula_tag(
 }
 
 fn push_formula_xml_bytes(buf: &mut Vec<u8>, raw: &str, table_names: &[String]) {
-    let formula = crate::add_fn_prefixes_with_tables(raw.strip_prefix('=').unwrap_or(raw), table_names);
+    let formula =
+        crate::add_fn_prefixes_with_tables_cow(raw.strip_prefix('=').unwrap_or(raw), table_names);
     if formula
         .bytes()
         .all(|b| b >= 0x20 && !matches!(b, b'&' | b'<' | b'>'))
@@ -3547,59 +3554,64 @@ fn write_value_buf(
         && !crate::formula::is_table_formula(f_raw)
         && (arrays.is_empty() || !arrays.contains_key(&key))
         && (sheet.spill_shapes.is_empty() || !sheet.spill_shapes.contains_key(&key))
-        && !sheet.declared_dynamic_formulas.contains(&key)
-        && !(cm_index.is_some() && crate::formula_needs_dynamic_meta(f_raw))
+        && (sheet.declared_dynamic_formulas.is_empty()
+            || !sheet.declared_dynamic_formulas.contains(&key))
     {
-        buf.extend_from_slice(b"<c r=\"");
-        push_a1(buf, key.row, key.col);
-        if let Some(xf) = xf {
-            buf.extend_from_slice(b"\" s=\"");
-            push_u16(buf, xf);
-        }
-        match &cell_ref.value {
-            Value::Empty => {
-                buf.extend_from_slice(b"\">");
-                push_scalar_formula_tag(buf, key, f_raw, shared, table_names);
-                buf.extend_from_slice(b"</c>");
+        let shared_cell = shared.and_then(|sp| sp.lookup(key));
+        if shared_cell.is_some()
+            || !(cm_index.is_some() && crate::formula_needs_dynamic_meta(f_raw))
+        {
+            buf.extend_from_slice(b"<c r=\"");
+            push_a1(buf, key.row, key.col);
+            if let Some(xf) = xf {
+                buf.extend_from_slice(b"\" s=\"");
+                push_u16(buf, xf);
             }
-            Value::Number(n) => {
-                if n.is_finite() {
+            match &cell_ref.value {
+                Value::Empty => {
                     buf.extend_from_slice(b"\">");
-                    push_scalar_formula_tag(buf, key, f_raw, shared, table_names);
-                    buf.extend_from_slice(b"<v>");
-                    push_f64_xml(buf, *n);
-                    buf.extend_from_slice(b"</v></c>");
-                } else {
+                    push_scalar_formula_tag_resolved(buf, key, f_raw, shared_cell, table_names);
+                    buf.extend_from_slice(b"</c>");
+                }
+                Value::Number(n) => {
+                    if n.is_finite() {
+                        buf.extend_from_slice(b"\">");
+                        push_scalar_formula_tag_resolved(buf, key, f_raw, shared_cell, table_names);
+                        buf.extend_from_slice(b"<v>");
+                        push_f64_xml(buf, *n);
+                        buf.extend_from_slice(b"</v></c>");
+                    } else {
+                        buf.extend_from_slice(b"\" t=\"e\">");
+                        push_scalar_formula_tag_resolved(buf, key, f_raw, shared_cell, table_names);
+                        buf.extend_from_slice(b"<v>#NUM!</v></c>");
+                    }
+                }
+                Value::Bool(b) => {
+                    buf.extend_from_slice(b"\" t=\"b\">");
+                    push_scalar_formula_tag_resolved(buf, key, f_raw, shared_cell, table_names);
+                    buf.extend_from_slice(if *b {
+                        b"<v>1</v></c>"
+                    } else {
+                        b"<v>0</v></c>"
+                    });
+                }
+                Value::Error(e) => {
                     buf.extend_from_slice(b"\" t=\"e\">");
-                    push_scalar_formula_tag(buf, key, f_raw, shared, table_names);
-                    buf.extend_from_slice(b"<v>#NUM!</v></c>");
+                    push_scalar_formula_tag_resolved(buf, key, f_raw, shared_cell, table_names);
+                    buf.extend_from_slice(b"<v>");
+                    buf.extend_from_slice(e.text().as_bytes());
+                    buf.extend_from_slice(b"</v></c>");
+                }
+                Value::Text(s) => {
+                    buf.extend_from_slice(b"\" t=\"str\">");
+                    push_scalar_formula_tag_resolved(buf, key, f_raw, shared_cell, table_names);
+                    buf.extend_from_slice(b"<v>");
+                    buf.extend_from_slice(encode_cell_text_xml(s).as_bytes());
+                    buf.extend_from_slice(b"</v></c>");
                 }
             }
-            Value::Bool(b) => {
-                buf.extend_from_slice(b"\" t=\"b\">");
-                push_scalar_formula_tag(buf, key, f_raw, shared, table_names);
-                buf.extend_from_slice(if *b {
-                    b"<v>1</v></c>"
-                } else {
-                    b"<v>0</v></c>"
-                });
-            }
-            Value::Error(e) => {
-                buf.extend_from_slice(b"\" t=\"e\">");
-                push_scalar_formula_tag(buf, key, f_raw, shared, table_names);
-                buf.extend_from_slice(b"<v>");
-                buf.extend_from_slice(e.text().as_bytes());
-                buf.extend_from_slice(b"</v></c>");
-            }
-            Value::Text(s) => {
-                buf.extend_from_slice(b"\" t=\"str\">");
-                push_scalar_formula_tag(buf, key, f_raw, shared, table_names);
-                buf.extend_from_slice(b"<v>");
-                buf.extend_from_slice(encode_cell_text_xml(s).as_bytes());
-                buf.extend_from_slice(b"</v></c>");
-            }
+            return Ok(());
         }
-        return Ok(());
     }
 
     let cell_cow = cell.to_cow();
@@ -3739,7 +3751,15 @@ fn write_value_buf(
             format!("<{prefix}f>{f_xml}</{prefix}f>")
         }
     } else {
-        format!("<{prefix}f>{f_xml}</{prefix}f>")
+        match shared.and_then(|sp| sp.lookup(key)) {
+            Some(SharedCell::Master { r_end, si }) => format!(
+                "<{prefix}f t=\"shared\" ref=\"{}:{}\" si=\"{si}\">{f_xml}</{prefix}f>",
+                crate::model::cell_name(key.row, key.col),
+                crate::model::cell_name(r_end, key.col),
+            ),
+            Some(SharedCell::Child { si }) => format!("<{prefix}f t=\"shared\" si=\"{si}\"/>"),
+            None => format!("<{prefix}f>{f_xml}</{prefix}f>"),
+        }
     };
 
     buf.extend_from_slice(start.as_bytes());
@@ -4705,6 +4725,18 @@ pub(super) fn write_sheet_parallel_zip(
     direct_xf: &[Option<u16>],
     table_names: &[String],
 ) -> Result<Option<(Vec<u8>, Option<(u32, u64)>)>> {
+    write_sheet_parallel_zip_bands(part, shell, sheet, sst, direct_xf, table_names, 8)
+}
+
+pub(super) fn write_sheet_parallel_zip_bands(
+    part: &str,
+    shell: &str,
+    sheet: &Sheet,
+    sst: Option<SheetSstLookup<'_>>,
+    direct_xf: &[Option<u16>],
+    table_names: &[String],
+    max_bands: usize,
+) -> Result<Option<(Vec<u8>, Option<(u32, u64)>)>> {
     let est_work = sheet_estimated_work(sheet);
     if est_work < 32_768 {
         return Ok(None);
@@ -4780,7 +4812,43 @@ pub(super) fn write_sheet_parallel_zip(
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2)
-        .clamp(2, 8);
+        .min(max_bands.max(1))
+        .clamp(1, 8);
+    let (row_xfs, row_levels) = prepare_row_meta_vecs(sheet, direct_xf)?;
+    let row_xfs_ref = row_xfs.as_slice();
+    let row_levels_ref = row_levels.as_slice();
+    let header_ref = header.as_str();
+    let arrays_ref = &arrays;
+    let shared_plan = SharedFormulaPlan::build(sheet, arrays_ref);
+    let shared_ref = shared_plan.as_ref();
+
+    if workers == 1 {
+        let mut band = DeflatedSheetBand::new();
+        band.append(header_ref.as_bytes())?;
+        band.append(b"<sheetData>")?;
+        let mut buf = Vec::with_capacity(256 * 1024);
+        write_band_rows_streaming(
+            &mut buf,
+            Some(&mut band),
+            sheet,
+            arrays_ref,
+            sst,
+            direct_xf,
+            row_xfs_ref,
+            row_levels_ref,
+            top,
+            bottom,
+            shared_ref,
+            table_names,
+        )?;
+        band.write_all(&buf)?;
+        band.append(b"</sheetData>")?;
+        band.append(footer.as_bytes())?;
+        let (comp, crc, raw_len, frag_ok) = band.finish(true)?;
+        let mini = build_single_entry_zip(part, crc, raw_len, &[comp])?;
+        return Ok(Some((mini, (shell_ok && frag_ok).then_some((crc, raw_len)))));
+    }
+
     let first_page_row = (top / crate::store::PAGE_ROWS) * crate::store::PAGE_ROWS;
     let row_span = bottom.saturating_sub(first_page_row).saturating_add(1);
     let raw_per = row_span.div_ceil(workers as u32);
@@ -4797,17 +4865,33 @@ pub(super) fn write_sheet_parallel_zip(
         cur = end_r + 1;
     }
     if bands.len() < 2 {
-        return Ok(None);
+        let mut band = DeflatedSheetBand::new();
+        band.append(header_ref.as_bytes())?;
+        band.append(b"<sheetData>")?;
+        let mut buf = Vec::with_capacity(256 * 1024);
+        write_band_rows_streaming(
+            &mut buf,
+            Some(&mut band),
+            sheet,
+            arrays_ref,
+            sst,
+            direct_xf,
+            row_xfs_ref,
+            row_levels_ref,
+            top,
+            bottom,
+            shared_ref,
+            table_names,
+        )?;
+        band.write_all(&buf)?;
+        band.append(b"</sheetData>")?;
+        band.append(footer.as_bytes())?;
+        let (comp, crc, raw_len, frag_ok) = band.finish(true)?;
+        let mini = build_single_entry_zip(part, crc, raw_len, &[comp])?;
+        return Ok(Some((mini, (shell_ok && frag_ok).then_some((crc, raw_len)))));
     }
 
-    let (row_xfs, row_levels) = prepare_row_meta_vecs(sheet, direct_xf)?;
-    let row_xfs_ref = row_xfs.as_slice();
-    let row_levels_ref = row_levels.as_slice();
     let num_bands = bands.len();
-    let header_ref = header.as_str();
-    let arrays_ref = &arrays;
-    let shared_plan = SharedFormulaPlan::build(sheet, arrays_ref);
-    let shared_ref = shared_plan.as_ref();
     let results: std::sync::Mutex<Vec<Result<(usize, Vec<u8>, u32, u64, bool)>>> =
         std::sync::Mutex::new(Vec::with_capacity(num_bands));
 
@@ -4995,21 +5079,78 @@ pub(super) fn write_direct(path: &Path, wb: &Workbook) -> Result<FreshResult> {
 
     let mut parallel_minis: HashMap<String, Vec<u8>> = HashMap::new();
     let mut parallel_parts: HashMap<String, tempfile::TempPath> = HashMap::new();
+    let mut large_jobs: Vec<(String, &str, &Sheet, usize)> = Vec::new();
     let mut small_jobs: Vec<(String, &str, &Sheet)> = Vec::new();
     for ((part, sheet), shell) in ordered_sheets.iter().copied().zip(shells.iter()) {
-        if sheet_estimated_work(sheet) >= 32_768 {
-            let sheet_sst = fresh_sst.as_ref().map(|s| s.map_for(sheet));
-            if let Some((mini, sig)) =
-                write_sheet_parallel_zip(part, shell, sheet, sheet_sst, direct_xf, table_names_ref)?
-            {
+        let est = sheet_estimated_work(sheet);
+        if est >= 32_768 {
+            large_jobs.push((part.to_owned(), shell.as_str(), sheet, est));
+        } else {
+            small_jobs.push((part.to_owned(), shell.as_str(), sheet));
+        }
+    }
+    if large_jobs.len() >= 2 {
+        large_jobs.sort_unstable_by(|a, b| b.3.cmp(&a.3));
+        let avail = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .min(8);
+        let workers = avail.min(large_jobs.len());
+        let inner_bands = (avail / large_jobs.len()).max(1);
+        let next_job = std::sync::atomic::AtomicUsize::new(0);
+        let sst_ref = fresh_sst.as_ref();
+        let results: std::sync::Mutex<
+            Vec<Result<(usize, Option<(Vec<u8>, Option<(u32, u64)>)>)>>,
+        > = std::sync::Mutex::new(Vec::with_capacity(large_jobs.len()));
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let jobs_ref = &large_jobs;
+                let next_ref = &next_job;
+                let res_ref = &results;
+                scope.spawn(move || loop {
+                    let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((part, shell, sheet, _)) = jobs_ref.get(idx) else {
+                        break;
+                    };
+                    let sheet_sst = sst_ref.map(|s| s.map_for(sheet));
+                    let one = write_sheet_parallel_zip_bands(
+                        part,
+                        shell,
+                        sheet,
+                        sheet_sst,
+                        direct_xf,
+                        table_names_ref,
+                        inner_bands,
+                    )
+                    .map(|opt| (idx, opt));
+                    res_ref.lock().unwrap().push(one);
+                });
+            }
+        });
+        for item in results.into_inner().unwrap() {
+            let (idx, opt) = item?;
+            let (part, shell, sheet, _) = &large_jobs[idx];
+            if let Some((mini, sig)) = opt {
                 if let Some(s) = sig {
-                    trusted_parts.insert(part.to_owned(), s);
+                    trusted_parts.insert(part.clone(), s);
                 }
-                parallel_minis.insert(part.to_owned(), mini);
-                continue;
+                parallel_minis.insert(part.clone(), mini);
+            } else {
+                small_jobs.push((part.clone(), *shell, *sheet));
             }
         }
-        small_jobs.push((part.to_owned(), shell.as_str(), sheet));
+    } else if let Some((part, shell, sheet, _)) = large_jobs.pop() {
+        let sheet_sst = fresh_sst.as_ref().map(|s| s.map_for(sheet));
+        if let Some((mini, sig)) =
+            write_sheet_parallel_zip(&part, shell, sheet, sheet_sst, direct_xf, table_names_ref)?
+        {
+            if let Some(s) = sig {
+                trusted_parts.insert(part.clone(), s);
+            }
+            parallel_minis.insert(part, mini);
+        } else {
+            small_jobs.push((part, shell, sheet));
+        }
     }
 
     if small_jobs.len() >= 2 {
@@ -5182,20 +5323,85 @@ pub(super) fn write(
     let mut parallel_parts: HashMap<String, tempfile::TempPath> = HashMap::new();
     let mut small_jobs: Vec<(String, String, &Sheet)> = Vec::new();
     if ordered_sheets.len() >= 2 {
+        let mut large_jobs: Vec<(String, String, &Sheet, usize)> = Vec::new();
         for &(part, sheet) in &ordered_sheets {
             let shell = super::read_zip_text(&mut zip, part)?;
-            if let Some(dxf) = direct_xf
-                && sheet_estimated_work(sheet) >= 32_768
-                && let Some((mini, sig)) =
-                    write_sheet_parallel_zip(part, &shell, sheet, sst_ref.map(|s| s.map_for(sheet)), dxf, table_names_ref)?
-            {
-                if let Some(s) = sig {
-                    trusted_parts.insert(part.to_owned(), s);
-                }
-                parallel_minis.insert(part.to_owned(), mini);
-                continue;
+            let est = sheet_estimated_work(sheet);
+            if direct_xf.is_some() && est >= 32_768 {
+                large_jobs.push((part.to_owned(), shell, sheet, est));
+            } else {
+                small_jobs.push((part.to_owned(), shell, sheet));
             }
-            small_jobs.push((part.to_owned(), shell, sheet));
+        }
+        if let Some(dxf) = direct_xf {
+            if large_jobs.len() >= 2 {
+                large_jobs.sort_unstable_by(|a, b| b.3.cmp(&a.3));
+                let avail = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(2)
+                    .min(8);
+                let workers = avail.min(large_jobs.len());
+                let inner_bands = (avail / large_jobs.len()).max(1);
+                let next_job = std::sync::atomic::AtomicUsize::new(0);
+                let results: std::sync::Mutex<
+                    Vec<Result<(usize, Option<(Vec<u8>, Option<(u32, u64)>)>)>>,
+                > = std::sync::Mutex::new(Vec::with_capacity(large_jobs.len()));
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        let jobs_ref = &large_jobs;
+                        let next_ref = &next_job;
+                        let res_ref = &results;
+                        scope.spawn(move || loop {
+                            let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((part, shell, sheet, _)) = jobs_ref.get(idx) else {
+                                break;
+                            };
+                            let one = write_sheet_parallel_zip_bands(
+                                part,
+                                shell,
+                                sheet,
+                                sst_ref.map(|s| s.map_for(sheet)),
+                                dxf,
+                                table_names_ref,
+                                inner_bands,
+                            )
+                            .map(|opt| (idx, opt));
+                            res_ref.lock().unwrap().push(one);
+                        });
+                    }
+                });
+                let mut outcomes = vec![None; large_jobs.len()];
+                for item in results.into_inner().unwrap() {
+                    let (idx, opt) = item?;
+                    outcomes[idx] = opt;
+                }
+                for ((part, shell, sheet, _), opt) in large_jobs.into_iter().zip(outcomes) {
+                    if let Some((mini, sig)) = opt {
+                        if let Some(s) = sig {
+                            trusted_parts.insert(part.clone(), s);
+                        }
+                        parallel_minis.insert(part, mini);
+                    } else {
+                        small_jobs.push((part, shell, sheet));
+                    }
+                }
+            } else if let Some((part, shell, sheet, _)) = large_jobs.pop() {
+                if let Some((mini, sig)) = write_sheet_parallel_zip(
+                    &part,
+                    &shell,
+                    sheet,
+                    sst_ref.map(|s| s.map_for(sheet)),
+                    dxf,
+                    table_names_ref,
+                )? {
+                    if let Some(s) = sig {
+                        trusted_parts.insert(part.clone(), s);
+                    }
+                    parallel_minis.insert(part, mini);
+                } else {
+                    small_jobs.push((part, shell, sheet));
+                }
+            }
         }
     }
     if small_jobs.len() >= 2 {
@@ -5755,6 +5961,7 @@ fn write_rebuilt_sheet(
     }
 
     let arrays = valid_arrays_map(sheet);
+    let shared_plan = SharedFormulaPlan::build(sheet, &arrays);
     let skip_spilled = cm_index.is_none() && !sheet.spilled.is_empty();
 
     const FLUSH_AT: usize = 128 * 1024;
@@ -5884,7 +6091,7 @@ fn write_rebuilt_sheet(
                 }
                 let xf = resolve_cell_xf(explicit, &mut resolve_new_xf)?;
                 write_value_buf(
-                    &mut buf, sheet, &arrays, sst, key, cell, xf, prefix, cm_index, None, &table_names,
+                    &mut buf, sheet, &arrays, sst, key, cell, xf, prefix, cm_index, shared_plan.as_ref(), &table_names,
                 )?;
             } else if let Some(sid) = explicit {
                 let keep_raw_blank = !sheet.style_edits.contains(&key)

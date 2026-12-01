@@ -2426,7 +2426,8 @@ impl CowBatchAction {
             && self.excluded.is_empty()
             && self.row_style_deltas.is_empty()
             && self.col_style_deltas.is_empty()
-            && (self.cell_mask.is_empty() || sheet.cells().version == exp_cells.version)
+            && (self.cell_mask.is_empty()
+                || sheet.cells().version == exp_cells.version)
             && (self.style_mask.is_empty()
                 || (sheet.styles.version == exp_styles.version
                     && sheet.row_styles == *exp_row_styles
@@ -5377,5 +5378,58 @@ mod array_edit_tests {
         assert_eq!(wb.sheet(0).arrays.len(), 1);
         assert_eq!(wb.sheet(0).value(0, 0), Value::Number(2.0));
         assert_eq!(wb.sheet(0).value(1, 0), Value::Number(2.0));
+    }
+
+    #[test]
+    fn set_formula_cache_and_cow_batch_undo_preserve_concurrent_cache_updates() {
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+            sh.set(0, 1, Cell { value: Value::Number(2.0), formula: Some("=1+1".into()) });
+            sh.set(1, 1, Cell { value: Value::Number(5.0), formula: None }); // MixedSlab non-formula cell
+            sh.set(0, 2, Cell { value: Value::Text("hi".into()), formula: None }); // ValuesSlab non-formula cell
+        }
+        // Non-formula set_formula_cache must advance input_version across Numbers/Mixed/Values slabs.
+        let iv_before = wb.sheet(0).cells().input_version.clone();
+        wb.sheet_mut(0).cells_mut().set_formula_cache(0, 0, Value::Number(11.0));
+        assert_ne!(wb.sheet(0).cells().input_version, iv_before);
+
+        let iv_mixed = wb.sheet(0).cells().input_version.clone();
+        wb.sheet_mut(0).cells_mut().set_formula_cache(1, 1, Value::Number(6.0));
+        assert_ne!(wb.sheet(0).cells().input_version, iv_mixed);
+
+        let iv_text = wb.sheet(0).cells().input_version.clone();
+        wb.sheet_mut(0).cells_mut().set_formula_cache(0, 2, Value::Text("bye".into()));
+        assert_ne!(wb.sheet(0).cells().input_version, iv_text);
+
+        // Clearing a non-formula cell via set_formula_cache(Empty) must decrement len and advance input_version.
+        let len_before = wb.sheet(0).cells().len();
+        let iv_blank = wb.sheet(0).cells().input_version.clone();
+        wb.sheet_mut(0).cells_mut().set_formula_cache(0, 2, Value::Empty);
+        assert_eq!(wb.sheet(0).cells().len(), len_before - 1);
+        assert_ne!(wb.sheet(0).cells().input_version, iv_blank);
+
+        // Record a snapshot-backed CowBatchAction editing only (0, 0).
+        let before = wb.sheets[0].clone();
+        wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(20.0), formula: None });
+        let mut undo = UndoStack::new();
+        undo.push_cow_batch("edit", 0, &before, &wb.sheets[0], (0, 0, 0));
+
+        // Update unrelated formula cell (0, 1)'s cached value before undo.
+        let iv_mid = wb.sheet(0).cells().input_version.clone();
+        wb.sheet_mut(0).cells_mut().set_formula_cache(0, 1, Value::Number(99.0));
+        assert_eq!(wb.sheet(0).cells().input_version, iv_mid);
+
+        // Undo must revert (0, 0) to 11.0 WITHOUT clobbering (0, 1)'s updated cache 99.0.
+        assert!(undo.undo(&mut wb.sheets, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheet(0).value(0, 0), Value::Number(11.0));
+        assert_eq!(wb.sheet(0).value(0, 1), Value::Number(99.0));
+
+        // Update unrelated formula cell (0, 1)'s cached value again before redo.
+        wb.sheet_mut(0).cells_mut().set_formula_cache(0, 1, Value::Number(123.0));
+        assert!(undo.redo(&mut wb.sheets, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheet(0).value(0, 0), Value::Number(20.0));
+        assert_eq!(wb.sheet(0).value(0, 1), Value::Number(123.0));
     }
 }

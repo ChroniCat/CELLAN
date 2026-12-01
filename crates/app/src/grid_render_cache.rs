@@ -391,13 +391,12 @@ pub(crate) struct CellCacheEpoch {
 }
 
 impl CellCacheEpoch {
-    /// 结构/布局/样式/缩放/条件格式等全局前提是否一致（允许 `doc_gen` / `cells` 内容变化走增量失效）。
+    /// 结构/布局/缩放等全局前提是否一致（允许 `doc_gen` / `cells` / `style_rev` / `cf_gen`
+    /// 变化走逐格增量校验：未受影响的单元格直接保留已有 `PreparedCell` 与 `Arc<Galley>`）。
     #[inline]
     pub fn same_layout(&self, other: &Self) -> bool {
         self.sheet_id == other.sheet_id
             && self.wb_epoch == other.wb_epoch
-            && self.style_rev == other.style_rev
-            && self.cf_gen == other.cf_gen
             && self.cols_rev == other.cols_rev
             && self.rows_rev == other.rows_rev
             && self.hidden_cols_rev == other.hidden_cols_rev
@@ -413,6 +412,32 @@ impl CellCacheEpoch {
             && self.tables_fp == other.tables_fp
             && self.pivots_fp == other.pivots_fp
             && self.sparklines_len == other.sparklines_len
+    }
+}
+
+#[inline]
+pub(crate) fn cf_overlay_eq(a: &cf::Overlay, b: &cf::Overlay) -> bool {
+    a.fill == b.fill
+        && a.color == b.color
+        && a.bold == b.bold
+        && a.italic == b.italic
+        && a.font == b.font
+        && match (a.bar, b.bar) {
+            (None, None) => true,
+            (Some((fa, ca)), Some((fb, cb))) => fa.to_bits() == fb.to_bits() && ca == cb,
+            _ => false,
+        }
+        && a.bar_ext == b.bar_ext
+        && a.icon == b.icon
+        && a.border == b.border
+}
+
+#[inline]
+pub(crate) fn cf_overlay_opt_eq(a: Option<&cf::Overlay>, b: Option<&cf::Overlay>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => cf_overlay_eq(x, y),
+        _ => false,
     }
 }
 
@@ -515,6 +540,8 @@ pub(crate) struct PreparedCell {
     pub width_bits: u32,
     pub height_bits: u32,
     pub verified_rev: u64,
+    pub style_id: u16,
+    pub cf_overlay: Option<cf::Overlay>,
     pub cell_snap: Option<sheetcore::Cell>,
     pub has_link: bool,
     pub has_rich: bool,
@@ -566,6 +593,9 @@ pub(crate) struct RetainedViewport {
     pub frozen_batches: Vec<(Rect, Vec<Shape>)>,
     pub extra_sparks: Vec<(Rect, Rect, usize)>,
     pub extra_icons: Vec<(Rect, Rect, cf::IconMark)>,
+    /// Cached visible in-cell `IMAGE`/`DISPIMG` resolutions for the current viewport so
+    /// Tier-2 `viewport_hit` frames do zero grid scans and zero `cell_images::resolve` calls.
+    pub cell_images: Vec<(sheetcore::cell_images::ImageSpec, Rect, Option<[u8; 3]>)>,
 }
 
 /// 录制象限绘制输出：
@@ -791,6 +821,7 @@ impl RetainedGridCache {
         self.viewport.frozen_batches.clear();
         self.viewport.extra_sparks.clear();
         self.viewport.extra_icons.clear();
+        self.viewport.cell_images.clear();
     }
 
     /// 局部淘汰单格/小批量脏格及其同行依赖溢出的邻格，保留其余未改动单元格的 `Galley`。
@@ -986,6 +1017,11 @@ fn cf_stat_area(cf_sheet: &cf::CfSheet) -> u64 {
 
 fn expr_may_cross_sheet(formula: &str) -> bool {
     formula.contains('!')
+        || formula.contains('[')
+        || formula
+            .as_bytes()
+            .windows(8)
+            .any(|w| w.eq_ignore_ascii_case(b"indirect"))
 }
 
 fn cf_rule_formulas(rule: &cf::CfRule, mut f: impl FnMut(&str)) {
@@ -1042,6 +1078,7 @@ fn cf_sheet_expression_flags(cf_sheet: &cf::CfSheet) -> (bool, bool) {
 pub(super) struct Rules {
     pub index: cf::RuleIndex,
     pub generation: u64,
+    pub(crate) cf_rule_formulas: sheetcore::formula::RuleFormulas,
     sheet: Option<(u64, CellVersion, DateSystem)>,
     observed: (u64, u64),
     definitions: cf::CfSheet,
@@ -1049,13 +1086,14 @@ pub(super) struct Rules {
     cross_expressions: bool,
     stat_area: u64,
     cf_worker: Option<CfStatsWorker>,
+    pivots_fp_cache: Option<((u64, u64, usize, usize, u64), u64)>,
     // 挂接在 `self.cf_inputs` 下的保留式网格渲染缓存（`draw_compare_pane` 切换时自动隔离主/副窗格缓存）
     pub(crate) merges: MergeCache,
     pub(crate) sparks: SparkCache,
     pub(crate) grid: RetainedGridCache,
-    /// 图表局部坐标系 `(0, 0, w, h)` 形状缓存，键为 `(chart_idx, [w_bits, h_bits])`，滚动时 100% 命中。
-    pub(crate) charts: HashMap<(usize, [u32; 2]), Arc<[Shape]>>,
-    pub(crate) charts_epoch: Option<(u64, u64, u64, u64, FontAtlasId)>,
+    /// 图表局部坐标系 `(0, 0, w, h)` 形状缓存，键为 `(chart_idx, [w_bits, h_bits])`，存 `(single_chart_fp, Arc<[Shape]>)`。
+    pub(crate) charts: HashMap<(usize, [u32; 2]), (u64, Arc<[Shape]>)>,
+    pub(crate) charts_epoch: Option<(u64, u64, u64, DateSystem, FontAtlasId)>,
 }
 
 /// Result of `Rules::refresh_responsive`: distinguishes a full cache wipe (definitions,
@@ -1153,16 +1191,24 @@ impl Rules {
                 CfRefreshOutcome::Unchanged
             };
         }
-        let definitions_changed = self.definitions != sh.cf;
+        let definitions_changed =
+            (!sh.cf.blocks.is_empty() || !self.definitions.blocks.is_empty())
+                && self.definitions != sh.cf;
         if definitions_changed {
             self.definitions = sh.cf.clone();
             self.index = cf::RuleIndex::new(&sh.cf);
+            self.cf_rule_formulas = Default::default();
             let (expressions, cross_expressions) = cf_sheet_expression_flags(&sh.cf);
             self.expressions = expressions;
             self.cross_expressions = cross_expressions;
             self.stat_area = cf_stat_area(&sh.cf);
         }
         let has_rules = !sh.cf.blocks.is_empty();
+        if !has_rules && !definitions_changed {
+            self.sheet = Some((sh.identity, sh.cell_version().clone(), dates));
+            self.observed = observed;
+            return CfRefreshOutcome::Unchanged;
+        }
         let ext_expr = self.cross_expressions || (self.expressions && has_wb_names);
         let mut stats_changed = false;
         if has_rules && (local_changed || definitions_changed || forced) && self.stat_area > 0 {
@@ -1190,9 +1236,12 @@ impl Rules {
             }
         }
         let full_dirty = definitions_changed
-            || forced
             || async_applied
-            || (has_rules && (stats_changed || self.expressions || ext_expr));
+            || (has_rules
+                && (forced
+                    || stats_changed
+                    || (self.expressions && local_changed)
+                    || ext_expr));
         if full_dirty {
             self.generation = self.generation.wrapping_add(1);
         }
@@ -1243,18 +1292,17 @@ impl Rules {
         ch: &sheetcore::charts::Chart,
         date_system: DateSystem,
     ) -> Arc<[Shape]> {
-        let mut fp = charts_fingerprint(&sh.charts);
-        if date_system == DateSystem::D1904 {
-            fp ^= 0x9e37_79b9_7f4a_7c15;
-        }
-        let epoch = (sh.identity, wb_epoch, fonts_gen, fp, FontAtlasId::current(painter.ctx()));
+        let epoch = (sh.identity, wb_epoch, fonts_gen, date_system, FontAtlasId::current(painter.ctx()));
         if self.charts_epoch.as_ref() != Some(&epoch) {
             self.charts.clear();
             self.charts_epoch = Some(epoch);
         }
+        let ch_fp = single_chart_fingerprint(ch);
         let rkey = [rect.width().to_bits(), rect.height().to_bits()];
-        if let Some(cached) = self.charts.get(&(ci, rkey)) {
-            return cached.clone();
+        if let Some((cached_fp, cached)) = self.charts.get(&(ci, rkey)) {
+            if *cached_fp == ch_fp {
+                return cached.clone();
+            }
         }
         let local_rect = Rect::from_min_size(Pos2::ZERO, rect.size());
         let built: Arc<[Shape]> =
@@ -1262,8 +1310,54 @@ impl Rules {
         if self.charts.len() > 256 {
             self.charts.clear();
         }
-        self.charts.insert((ci, rkey), built.clone());
+        self.charts.insert((ci, rkey), (ch_fp, built.clone()));
         built
+    }
+
+    /// O(number of pivots on sheet) fast fingerprint avoiding O(total pivot rows) hashing every frame.
+    pub(crate) fn pivots_fp_cached(
+        &mut self,
+        pivots: &[sheetcore::pivot_engine::PivotTableModel],
+        sheet_idx: usize,
+        doc_gen: u64,
+        wb_epoch: u64,
+    ) -> u64 {
+        if pivots.is_empty() {
+            self.pivots_fp_cache = None;
+            return 0;
+        }
+        use std::hash::{Hash, Hasher};
+        let mut quick_h = std::collections::hash_map::DefaultHasher::new();
+        let mut any = false;
+        for p in pivots {
+            if p.target_sheet != sheet_idx {
+                continue;
+            }
+            any = true;
+            p.id.hash(&mut quick_h);
+            p.rect.hash(&mut quick_h);
+            (p.last_meta.row_kinds.as_ptr() as usize).hash(&mut quick_h);
+            p.last_meta.row_kinds.len().hash(&mut quick_h);
+            (p.options.style_theme as u8).hash(&mut quick_h);
+            p.options.style_name.hash(&mut quick_h);
+            p.options.show_row_headers.hash(&mut quick_h);
+            p.options.show_col_headers.hash(&mut quick_h);
+            p.options.show_last_column.hash(&mut quick_h);
+            p.options.banded_rows.hash(&mut quick_h);
+            p.options.banded_cols.hash(&mut quick_h);
+        }
+        if !any {
+            return 0;
+        }
+        let key = (doc_gen, wb_epoch, sheet_idx, pivots.len(), quick_h.finish());
+        if let Some((cached_key, cached_fp)) = self.pivots_fp_cache {
+            if cached_key == key {
+                return cached_fp;
+            }
+        }
+        let fp = pivots_fingerprint(pivots, sheet_idx);
+        self.pivots_fp_cache = Some((key, fp));
+        fp
     }
 }
 
@@ -1382,6 +1476,10 @@ pub(crate) fn filter_fingerprint(
         acc ^= x;
     }
     Some((f.range, acc))
+}
+
+pub(crate) fn single_chart_fingerprint(ch: &sheetcore::charts::Chart) -> u64 {
+    charts_fingerprint(std::slice::from_ref(ch))
 }
 
 pub(crate) fn charts_fingerprint(charts: &[sheetcore::charts::Chart]) -> u64 {
@@ -1525,6 +1623,7 @@ pub(crate) fn charts_fingerprint(charts: &[sheetcore::charts::Chart]) -> u64 {
 }
 
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn error_marks_fingerprint(marks: &std::collections::HashSet<(u32, u32)>) -> (usize, u64) {
     if marks.is_empty() {
         return (0, 0);
@@ -2140,7 +2239,7 @@ mod tests {
             .charts
             .values()
             .next()
-            .map(|a| Arc::as_ptr(a) as *const Shape as usize)
+            .map(|(_, a)| Arc::as_ptr(a) as *const Shape as usize)
             .expect("chart shapes cached");
         app.sel = (4, 4);
         run_frame(&mut app);
@@ -2149,7 +2248,7 @@ mod tests {
             .charts
             .values()
             .next()
-            .map(|a| Arc::as_ptr(a) as *const Shape as usize)
+            .map(|(_, a)| Arc::as_ptr(a) as *const Shape as usize)
             .expect("chart shapes still cached");
         assert_eq!(ptr1, ptr2, "chart shape Arc must be reused on hover/selection frames");
 
@@ -2436,6 +2535,8 @@ mod tests {
             width_bits: 64.0_f32.to_bits(),
             height_bits: 20.0_f32.to_bits(),
             verified_rev: rev,
+            style_id: 0,
+            cf_overlay: None,
             cell_snap: Some(Cell { value: Value::Number(1.0), formula: None }),
             has_link: false,
             has_rich: false,
@@ -2529,5 +2630,76 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("second cf stats job must finish");
         assert_eq!(done2.stats.ranges.get(&0), Some(&(1.0, 40.0)));
+    }
+
+    #[test]
+    fn galley_cache_retains_unaffected_cells_across_recalc_and_single_cell_style_edit() {
+        let _env = crate::test_env::TestEnv::new("galley-retention-style-and-recalc");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        for r in 0..10u32 {
+            app.wb.sheet_mut(0).set(
+                r,
+                0,
+                Cell {
+                    value: Value::Number((r + 1) as f64),
+                    formula: None,
+                },
+            );
+        }
+        let run_frame = |app: &mut crate::SheetApp| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 500.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+            });
+        };
+        run_frame(&mut app);
+        let before_count = app.cf_inputs.grid.cells.len();
+        assert!(before_count >= 10, "expected prepared cells cached");
+        let a1_galley_ptr = match &app.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
+            PreparedText::Single { galley: g, .. } => Arc::as_ptr(g) as usize,
+            _ => panic!("expected single galley for A1"),
+        };
+
+        // 1. Simulate a background recalc tick (`cf_stats_gen = u64::MAX`) on a sheet with no CF rules.
+        app.cf_stats_gen = u64::MAX;
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        run_frame(&mut app);
+        let after_recalc_ptr = match &app.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
+            PreparedText::Single { galley: g, .. } => Arc::as_ptr(g) as usize,
+            _ => panic!("expected A1 galley retained after no-CF recalc"),
+        };
+        assert_eq!(
+            a1_galley_ptr, after_recalc_ptr,
+            "recalc on no-CF sheet must not wipe unaffected PreparedCell galleys"
+        );
+
+        // 2. Apply a style change to cell B2 (1, 1) only: A1's galley must remain untouched while B2 updates!
+        let mut bold_style = app.wb.styles.get(0).clone();
+        bold_style.bold = true;
+        let sid = app.wb.styles.intern(bold_style);
+        app.wb.sheet_mut(0).set_style(1, 1, sid);
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        run_frame(&mut app);
+        let after_style_ptr = match &app.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
+            PreparedText::Single { galley: g, .. } => Arc::as_ptr(g) as usize,
+            _ => panic!("expected A1 galley retained after B2 style edit"),
+        };
+        assert_eq!(
+            a1_galley_ptr, after_style_ptr,
+            "1-cell format edit must retain unaffected PreparedCell galleys"
+        );
+        assert_eq!(
+            app.cf_inputs.grid.cells.get(&(1, 1)).unwrap().style_id,
+            sid,
+            "re-styled cell must rebuild with new style_id"
+        );
     }
 }

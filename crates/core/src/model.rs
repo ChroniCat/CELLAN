@@ -1950,7 +1950,32 @@ impl Sheet {
     /// An existing OOXML value cell with no s uses cellXfs[0]. An absent cell
     /// at the same address would inherit the row or column style on entry.
     pub(crate) fn apply_loaded_xf_zero(&mut self, xf_zero: u16) {
-        for (key, _) in self.cells.iter() {
+        if self.row_styles.is_empty() && self.col_styles.is_empty() {
+            return;
+        }
+        if self.row_styles.is_empty() && self.col_styles.len() <= 32 {
+            let cols: Vec<u32> = self.col_styles.keys().copied().collect();
+            for col in cols {
+                for (key, _) in self.cells.iter_rect_views((0, col, u32::MAX, col)) {
+                    if self.styles.get(&key).is_none() {
+                        self.styles.insert(key, xf_zero);
+                    }
+                }
+            }
+            return;
+        }
+        if self.col_styles.is_empty() && self.row_styles.len() <= 256 {
+            let rows: Vec<u32> = self.row_styles.keys().copied().collect();
+            for row in rows {
+                for (key, _) in self.cells.iter_rect_views((row, 0, row, u32::MAX)) {
+                    if self.styles.get(&key).is_none() {
+                        self.styles.insert(key, xf_zero);
+                    }
+                }
+            }
+            return;
+        }
+        for (key, _) in self.cells.iter_views() {
             if (self.row_styles.contains_key(&key.row) || self.col_styles.contains_key(&key.col))
                 && self.styles.get(&key).is_none()
             {
@@ -2296,23 +2321,84 @@ impl DateSystem {
 /// 通过 `Arc` 在主线程工作簿与后台保存/自动恢复快照之间共享；当最后一个引用释放且
 /// `owned_temp` 为真时，自动清理其占用的私有临时副本与宿主临时目录。
 #[derive(Debug)]
+struct AsyncBaseWrite {
+    state: std::sync::Mutex<(bool, bool)>,
+    cvar: std::sync::Condvar,
+    cancelled: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Debug)]
 pub struct BasePackage {
     pub path: PathBuf,
     owned_temp: bool,
+    pending_write: Option<std::sync::Arc<AsyncBaseWrite>>,
 }
 
 impl BasePackage {
     pub fn retained_temp(path: PathBuf) -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self { path, owned_temp: true })
+        std::sync::Arc::new(Self { path, owned_temp: true, pending_write: None })
+    }
+
+    pub(crate) fn retained_temp_async(path: PathBuf, bytes: Vec<u8>) -> std::sync::Arc<Self> {
+        let signal = std::sync::Arc::new(AsyncBaseWrite {
+            state: std::sync::Mutex::new((false, false)),
+            cvar: std::sync::Condvar::new(),
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+        });
+        let signal_bg = std::sync::Arc::clone(&signal);
+        let dst = path.clone();
+        std::thread::spawn(move || {
+            let ok = if signal_bg.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                false
+            } else {
+                let write_ok = std::fs::write(&dst, &bytes).is_ok();
+                if !write_ok || signal_bg.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    let _ = std::fs::remove_file(&dst);
+                    false
+                } else {
+                    true
+                }
+            };
+            let mut guard = signal_bg.state.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = (true, ok);
+            signal_bg.cvar.notify_all();
+        });
+        std::sync::Arc::new(Self {
+            path,
+            owned_temp: true,
+            pending_write: Some(signal),
+        })
     }
 
     pub fn borrowed(path: PathBuf) -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self { path, owned_temp: false })
+        std::sync::Arc::new(Self { path, owned_temp: false, pending_write: None })
+    }
+
+    #[inline]
+    pub(crate) fn wait_ready(&self) -> bool {
+        if let Some(signal) = &self.pending_write {
+            let mut guard = signal.state.lock().unwrap_or_else(|e| e.into_inner());
+            while !guard.0 {
+                guard = signal.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            guard.1
+        } else {
+            true
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ready_path(&self) -> Option<PathBuf> {
+        (self.wait_ready() && self.path.is_file()).then(|| self.path.clone())
     }
 }
 
 impl Drop for BasePackage {
     fn drop(&mut self) {
+        if let Some(signal) = &self.pending_write {
+            signal.cancelled.store(true, std::sync::atomic::Ordering::Release);
+        }
+        let _ = self.wait_ready();
         if self.owned_temp {
             let _ = std::fs::remove_file(&self.path);
             if let Some(parent) = self.path.parent() {
