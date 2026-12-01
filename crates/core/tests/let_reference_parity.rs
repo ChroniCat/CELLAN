@@ -1,5 +1,5 @@
-use sheetcore::formula::{FValue, eval_formula, recalc_all_force};
-use sheetcore::{Cell, Value, Workbook};
+use sheetcore::formula::{ErrKind, FValue, eval_cell, eval_formula, recalc_all_force};
+use sheetcore::{Cell, Sheet, Value, Workbook};
 
 fn with_text() -> Workbook {
     let mut book = Workbook::new_blank();
@@ -63,6 +63,7 @@ fn let_preserves_the_selected_address_for_reference_functions() {
         r#"CHOOSE(2,A1,A2)"#,
         r#"IF(TRUE,A2,"3")"#,
         r#"@A2"#,
+        r#"_xlfn.SINGLE(A2)"#,
     ] {
         let formula = format!("=LET(x,{expr},ROW(x)*10+SUM(x))");
         assert_eq!(
@@ -79,4 +80,46 @@ fn let_preserves_the_selected_address_for_reference_functions() {
             "{f}"
         );
     }
+}
+
+#[test]
+fn implicit_intersection_keeps_the_selected_address_for_both_formula_spellings() {
+    let mut book = Workbook::new_blank();
+    book.sheet_mut(0).name = "Inputs".into();
+    book.sheet_mut(0).set(2, 9, Cell { value: Value::Text("3".into()), formula: None });
+    book.sheet_mut(0).set(2, 4, Cell { value: Value::Number(7.0), formula: None });
+    book.sheets.push(Sheet::new("Report"));
+
+    // The formula is entered at E3. A one-dimensional intersection can select
+    // a different column or row, while a two-dimensional area must contain E3.
+    let number = FValue::Number;
+    let error = FValue::Error(ErrKind::Value);
+    for (input, is_ref, row, col, sum) in [
+        ("Inputs!$J$3", true, number(3.0), number(10.0), number(0.0)),
+        ("Inputs!$J$1:$J$8", true, number(3.0), number(10.0), number(0.0)),
+        ("Inputs!$C$3:$J$3", true, number(3.0), number(5.0), number(7.0)),
+        ("Inputs!$C$1:$J$8", true, number(3.0), number(5.0), number(7.0)),
+        ("Inputs!$J$8:$J$9", false, error.clone(), error.clone(), error.clone()),
+        ("{2,9}", false, error.clone(), error.clone(), number(2.0)),
+        ("3", false, error.clone(), error.clone(), number(3.0)),
+    ] {
+        for expression in [format!("@{input}"), format!("_xlfn.SINGLE({input})")] {
+            for (consumer, expected) in [
+                ("ROW", &row), ("COLUMN", &col), ("SUM", &sum), ("ISREF", &FValue::Bool(is_ref)),
+            ] {
+                for source in [
+                    format!("={consumer}({expression})"),
+                    format!("=_xlfn.LET(_xlpm.alpha,{expression},{consumer}(_xlpm.alpha))"),
+                ] {
+                    book.sheet_mut(1).set(2, 4, Cell { value: Value::Empty, formula: Some(source.clone().into()) });
+                    assert_eq!(&eval_cell(&book, 1, 2, 4), expected, "{source}");
+                }
+            }
+        }
+    }
+    let source = "=_xlfn.LET(_xlpm.alpha,_xlfn.SINGLE('Inputs'!$J$3),ROW(_xlpm.alpha)*10+SUM(_xlpm.alpha))";
+    book.sheet_mut(1).set(45, 3, Cell { value: Value::Empty, formula: Some(source.into()) });
+    recalc_all_force(&mut book);
+    assert_eq!(book.sheet(1).value(45, 3), Value::Number(30.0));
+    assert_eq!(eval_formula(&book, 1, "=LET(single,LAMBDA(x,7),ISREF(single(Inputs!J3)))"), FValue::Bool(false));
 }
