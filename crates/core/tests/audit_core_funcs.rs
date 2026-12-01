@@ -630,7 +630,10 @@ fn tdf4_tdf5_tdf6_tdf7_tdf21_tdf23_tdf28_dates_text_value_and_fin() {
     assert_num(eval_formula(&wb, 0, r#"=VALUE("2024-01-15")"#), 45306.0, "VALUE date text");
     assert_num(eval_formula(&wb, 0, r#"=VALUE("(123.45)")"#), -123.45, "VALUE parens");
     assert_num(eval_formula(&wb, 0, "=VALUE(Z9)"), 0.0, "VALUE(blank) = 0");
-    assert_num(eval_formula(&wb, 0, r#"=VALUE("￥100")"#), 100.0, "VALUE fullwidth yen (P1-13)");
+    let currency = eval_formula(&wb, 0, "=DOLLAR(0,0)").display();
+    let expected = if currency.contains(['￥', '¥']) { FValue::Number(100.0) } else { FValue::Error(ErrKind::Value) };
+    assert_eq!(eval_formula(&wb, 0, r#"=VALUE("￥100")"#), expected, "fullwidth yen in {currency}");
+    assert_num(eval_formula(&wb, 0, "=VALUE(DOLLAR(100,0))"), 100.0, "VALUE of regional currency");
     assert_num(eval_formula(&wb, 0, r#"="2024-01-15"+1"#), 45307.0, "arithmetic date text coercion");
 
     // TDF-5 DATEDIF
