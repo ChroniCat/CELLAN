@@ -308,7 +308,7 @@ pub(super) fn evaluate(
         keys,
         None,
         None,
-        EvalCtx::for_workbook(wb.date_system),
+        EvalCtx::from_workbook(wb),
         cancel,
         done,
     )
@@ -521,7 +521,7 @@ mod tests {
                 formula: None,
             },
         );
-        let ctx = EvalCtx::for_workbook(wb.date_system);
+        let ctx = EvalCtx::from_workbook(&wb);
         for source in [
             "=IF(A1>0,ROUND((A1+2)*1.5,0),0)",
             "=SUM(Data!A1:B1)*2",

@@ -106,6 +106,64 @@ fn financial_advanced() {
 }
 
 #[test]
+fn engineering_radix_width_and_domains() {
+    eq("=BASE(31,16,6)", "00001F");
+    eq("=BASE(31.9,16.7,1)", "1F");
+    eq("=BASE(-0.5,2)", "#NUM!");
+    eq("=BASE(2^53,2)", "#NUM!");
+    eq("=BASE(0,2,256)", "#NUM!");
+    eq("=DEC2HEX(0,5)", "00000");
+    eq("=BIN2HEX(\"1000000000\",1)", "FFFFFFFE00");
+    eq("=OCT2HEX(\"4000000000\")", "FFE0000000");
+    eq("=HEX2OCT(\"FFDFFFFFFF\")", "#NUM!");
+    eq("=HEX2BIN(\"200\")", "#NUM!");
+    eq("=BIN2HEX(\"11\",4.9)", "0003");
+    eq("=HEX2DEC(\"00000000001\")", "#NUM!");
+    eq("=DEC2BIN(8,2)", "#NUM!");
+    eq("=DEC2HEX(-1,0)", "#NUM!");
+    eq("=DEC2HEX(TRUE,0)", "#NUM!");
+    eq("=BIN2HEX(\" 2\",TRUE)", "#VALUE!");
+    eq("=DEC2BIN(3,TRUE)", "#VALUE!");
+}
+
+#[test]
+fn engineering_time_and_information_prefixes() {
+    close("=CONVERT(1,\"hr\",\"mn\")", 60.0, 0.0);
+    close("=CONVERT(1,\"mn\",\"ms\")", 60_000.0, 0.0);
+    close("=CONVERT(3,\"kbyte\",\"bit\")", 24_000.0, 0.0);
+    close("=CONVERT(3,\"Mibyte\",\"kibit\")", 24_576.0, 0.0);
+    eq("=CONVERT(1,\"Kibyte\",\"byte\")", "#N/A");
+    eq("=CONVERT(1,\"bit\",\"s\")", "#N/A");
+    eq("=CONVERT(1,\"unknown\",\"unknown\")", "#N/A");
+}
+
+#[test]
+fn engineering_complex_units_and_exponents() {
+    eq("=COMPLEX(2,-1,\"j\")", "2-j");
+    eq("=IMCONJUGATE(\"-j\")", "j");
+    eq("=COMPLEX(1,2,\"k\")", "#VALUE!");
+    eq("=IMSUM(\"i\",\"j\")", "#VALUE!");
+    eq("=IMREAL(\"ii\")", "#NUM!");
+    eq("=IMREAL(\" + j\")", "#NUM!");
+    eq("=COMPLEX(1E16,-1E-13,\"j\")", "10000000000000000-0.0000000000001j");
+    close("=IMREAL(\"-3E-12+4E-5j\")", -3e-12, 1e-25);
+    close("=IMAGINARY(\"-3E-12+4E-5j\")", 4e-5, 1e-18);
+    close("=IMREAL(IMPOWER(\"i\",2))", -1.0, 1e-13);
+    close("=IMAGINARY(IMPOWER(\"-2\",3))", 0.0, 1e-13);
+    eq("=IMPOWER(0,-1)", "#NUM!");
+}
+
+#[test]
+fn engineering_complex_polar_text() {
+    eq("=IMSQRT(\"j\")", "0.707106781186548+0.707106781186547j");
+    eq("=IMPOWER(-1,-2)", "1+2.45029690981724E-16i");
+    eq("=IMPOWER(\"1E150+1E150i\",-2)", "-5E-301i");
+    eq("=IMPOWER(\"0.25+0.75j\",128)", "-8.1320464869497E-14+2.90744342096151E-14j");
+    eq("=IMPOWER(\"2E-145+2E-145i\",1.5)", "5.75648199770042E-218+1.38973769104049E-217i");
+    eq("=IMPOWER(\"i\",134217728)", "#NUM!");
+}
+
+#[test]
 fn database_functions() {
     use sheetcore::Sheet;
     let mut wb = Workbook::new_blank();

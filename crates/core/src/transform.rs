@@ -281,6 +281,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
         base_package,
         decrypted,
         date_system,
+        compatibility_version,
         calc_manual,
         precision_as_displayed,
         calc_iterate,
@@ -333,6 +334,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
     assert_field_policy(base_package, FieldCoordPolicy::CoordFree);
     assert_field_policy(decrypted, FieldCoordPolicy::CoordFree);
     assert_field_policy(date_system, FieldCoordPolicy::CoordFree);
+    assert_field_policy(compatibility_version, FieldCoordPolicy::CoordFree);
     assert_field_policy(precision_as_displayed, FieldCoordPolicy::CoordFree);
     assert_field_policy(calc_manual, FieldCoordPolicy::CoordFree);
     assert_field_policy(calc_iterate, FieldCoordPolicy::CoordFree);

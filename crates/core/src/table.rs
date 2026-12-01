@@ -171,14 +171,6 @@ pub fn parse_a1(s: &str) -> Option<(u32, u32, u32, u32)> {
     Some((r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
 }
 
-fn unescape(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
-}
-
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -188,88 +180,42 @@ fn esc(s: &str) -> String {
 
 /// 从一段 tableDefinition XML 里抠出字段
 pub fn parse_table_xml(xml: &str) -> Option<Table> {
-    let attr = |key: &str| -> Option<String> {
-        let pat = format!("{key}=\"");
-        let i = xml.find(&pat)? + pat.len();
-        let rest = &xml[i..];
-        let end = rest.find('"')?;
-        Some(unescape(&rest[..end]))
-    };
-    let style_name = xml
-        .find("<tableStyleInfo")
-        .and_then(|pos| {
-            let sub = &xml[pos..];
-            let end = sub.find('>')?;
-            let tag = &sub[..end];
-            let npos = tag.find(" name=\"")?;
-            let v = &tag[npos + 7..];
-            let q = v.find('"')?;
-            Some(unescape(&v[..q]))
-        })
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "TableStyleMedium2".to_string());
-    let mut t = Table {
-        name: attr("name").unwrap_or_default(),
-        display: attr("displayName").unwrap_or_default(),
-        range: parse_a1(&attr("ref")?)?,
-        columns: Vec::new(),
-        column_ids: Vec::new(),
-        header_row: attr("headerRowCount").map(|v| v != "0").unwrap_or(true),
-        totals_row: attr("totalsRowCount").map(|v| v != "0").unwrap_or(false),
-        style_name,
-        totals_fns: Vec::new(),
-        calculated_columns: Default::default(),
-    };
-    if t.display.is_empty() {
-        t.display = t.name.clone();
-    }
-    // 列名：<tableColumn ... name="xxx" totalsRowFunction="..."/>
-    let mut rest = xml;
-    while let Some(pos) = rest.find("<tableColumn") {
-        let tag_end = rest[pos..].find('>')?;
-        let tag = &rest[pos..pos + tag_end];
-        rest = &rest[pos + tag_end..];
-        if tag.starts_with("<tableColumns") {
-            continue;
-        }
-        if let Some(npos) = tag.find(" name=\"") {
-            let v = &tag[npos + 7..];
-            if let Some(q) = v.find('"') {
-                t.columns.push(unescape(&v[..q]));
-            }
-        }
-        if let Some(ipos) = tag.find(" id=\"") {
-            let v = &tag[ipos + 5..];
-            if let Some(q) = v.find('"') {
-                let id = v[..q].parse::<u32>().unwrap_or(0);
-                t.column_ids.push(id);
-            }
-        }
-        let tf = tag
-            .find(" totalsRowFunction=\"")
-            .and_then(|fpos| {
-                let v = &tag[fpos + 20..];
-                let q = v.find('"')?;
-                Some(unescape(&v[..q]))
-            })
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "none".to_string());
-        t.totals_fns.push(tf);
-    }
-    if t.totals_fns.iter().all(|s| s == "none") && !t.totals_row {
-        t.totals_fns.clear();
-    }
     let document = roxmltree::Document::parse(xml).ok()?;
-    for col in document.descendants().filter(|n| n.has_tag_name("tableColumn")) {
-        if let (Some(name), Some(formula)) = (col.attribute("name"), col.children()
-                .find(|n| n.has_tag_name("calculatedColumnFormula")).and_then(|n| n.text())) {
-            t.calculated_columns.insert(
-                name.into(),
-                crate::strip_fn_prefixes(formula.trim_start_matches('=')),
-            );
+    let root = document.root_element();
+    if !root.has_tag_name("table") {
+        return None;
+    }
+    let name = root.attribute("name").unwrap_or_default();
+    let mut table = Table {
+        name: name.into(),
+        display: root.attribute("displayName").filter(|v| !v.is_empty()).unwrap_or(name).into(),
+        range: parse_a1(root.attribute("ref")?)?,
+        header_row: root.attribute("headerRowCount") != Some("0"),
+        totals_row: root.attribute("totalsRowCount").is_some_and(|v| v != "0"),
+        ..Table::default()
+    };
+    if let Some(style) = root.children().find(|n| n.has_tag_name("tableStyleInfo"))
+        .and_then(|n| n.attribute("name")).filter(|v| !v.is_empty())
+    {
+        table.style_name = style.into();
+    }
+    if let Some(columns) = root.children().find(|n| n.has_tag_name("tableColumns")) {
+        for column in columns.children().filter(|n| n.has_tag_name("tableColumn")) {
+            let name = column.attribute("name")?;
+            table.columns.push(name.into());
+            table.column_ids.push(column.attribute("id").and_then(|v| v.parse().ok()).unwrap_or(0));
+            table.totals_fns.push(column.attribute("totalsRowFunction").unwrap_or("none").into());
+            if let Some(formula) = column.children().find(|n| n.has_tag_name("calculatedColumnFormula"))
+                .and_then(|n| n.text())
+            {
+                table.calculated_columns.insert(name.into(), crate::strip_fn_prefixes(formula.trim_start_matches('=')));
+            }
         }
     }
-    Some(t)
+    if !table.totals_row && table.totals_fns.iter().all(|v| v == "none") {
+        table.totals_fns.clear();
+    }
+    Some(table)
 }
 
 /// 读整本文件：表名 → 该表上的表格对象
@@ -313,29 +259,20 @@ pub fn load(path: &Path) -> HashMap<String, Vec<Table>> {
                 continue;
             }
         }
-        let mut rest = xml.as_str();
-        while let Some(pos) = rest.find("<Relationship ") {
-            let end = rest[pos..].find("/>").map(|e| pos + e).unwrap_or(rest.len());
-            let tag = &rest[pos..end];
-            if tag.contains("/table\"") {
-                if let Some(tpos) = tag.find("Target=\"") {
-                    let v = &tag[tpos + 8..];
-                    if let Some(q) = v.find('"') {
-                        let target = v[..q].to_string();
-                        let base_dir = part.rsplit_once('/').map(|(d, _)| d).unwrap_or("xl/worksheets");
-                        let full = resolve_rel(base_dir, &target);
-                        if let Ok(mut tf) = zip.by_name(&full) {
-                            let mut tx = String::new();
-                            if tf.read_to_string(&mut tx).is_ok() {
-                                if let Some(t) = parse_table_xml(&tx) {
-                                    out.entry(sheet_name.clone()).or_default().push(t);
-                                }
-                            }
-                        }
-                    }
-                }
+        let Ok(relationships) = roxmltree::Document::parse(&xml) else { continue };
+        let base_dir = part.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("xl/worksheets");
+        for rel in relationships.root_element().children().filter(|n| n.has_tag_name("Relationship")) {
+            if !rel.attribute("Type").is_some_and(|ty| ty.ends_with("/table"))
+                || rel.attribute("TargetMode") == Some("External")
+            {
+                continue;
             }
-            rest = &rest[end.min(rest.len())..];
+            let Some(target) = rel.attribute("Target") else { continue };
+            let Ok(mut file) = zip.by_name(&resolve_rel(base_dir, target)) else { continue };
+            let mut definition = String::new();
+            if file.read_to_string(&mut definition).is_ok() && let Some(table) = parse_table_xml(&definition) {
+                out.entry(sheet_name.clone()).or_default().push(table);
+            }
         }
     }
     out
@@ -1718,6 +1655,25 @@ mod tests {
     fn a1_roundtrip() {
         assert_eq!(a1((0, 0, 3, 2)), "A1:C4");
         assert_eq!(parse_a1("A1:C4"), Some((0, 0, 3, 2)));
+    }
+
+    #[test]
+    fn prefixed_table_columns_preserve_names_ids_calculations_and_totals() {
+        let xml = r#"<x:table xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+            displayName="Sales" name="Sales" ref="B2:C8" totalsRowCount="1">
+            <x:tableColumns count="2">
+                <x:tableColumn id="3" name="A&amp;B"/>
+                <x:tableColumn id="7" name="Net" totalsRowFunction="sum">
+                    <x:calculatedColumnFormula>[@[A&amp;B]]*2</x:calculatedColumnFormula>
+                </x:tableColumn>
+            </x:tableColumns><x:tableStyleInfo name="TableStyleDark3"/>
+        </x:table>"#;
+        let table = parse_table_xml(xml).unwrap();
+        assert_eq!(table.columns, ["A&B", "Net"]);
+        assert_eq!(table.column_ids, [3, 7]);
+        assert_eq!(table.totals_fns, ["none", "sum"]);
+        assert_eq!(table.calculated_columns["Net"], "[@[A&B]]*2");
+        assert_eq!(table.style_name, "TableStyleDark3");
     }
 }
 

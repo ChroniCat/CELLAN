@@ -2,6 +2,7 @@
 //! 由 `functions::call` 在未命中时转入，命中返回 Some。
 
 use super::dist;
+mod bessel;
 use super::functions::{
     arg, current_date_system, date_to_serial_in, first_numbers, int_arg, match_criteria, num,
     numbers, opt_num, r, range_dims, range_get, serial_to_date_in, text,
@@ -266,6 +267,33 @@ fn binom_pmf_safe(k: f64, n: f64, p: f64) -> f64 {
     (ln_c + k * p.ln() + (n - k) * (1.0 - p).ln()).exp()
 }
 
+/// Evaluate the short binomial tails directly. Working in log-odds form keeps
+/// the endpoint mass representable for the small integer-trial recurrence.
+fn binom_cdf(k: f64, n: f64, p: f64) -> f64 {
+    if k >= n || p == 0.0 { return 1.0; }
+    if p == 1.0 { return 0.0; }
+    if k == 0.0 { return (n * (-p).ln_1p()).exp(); }
+    if n > 256.0 {
+        return dist::binomial_beta_cdf(k, n, p);
+    }
+    let upper = k + 0.5 > n * p;
+    let (last, log_p, log_q) = if upper {
+        ((n - k - 1.0) as usize, (-p).ln_1p(), p.ln())
+    } else {
+        (k as usize, p.ln(), (-p).ln_1p())
+    };
+    let base = n * log_q;
+    let log_odds = log_p - log_q;
+    let mut log_choose = 0.0;
+    let mut tail = base.exp();
+    for j in 1..=last {
+        let j = j as f64;
+        log_choose += (n - j + 1.0).ln() - j.ln();
+        tail += (log_choose + base + j * log_odds).exp();
+    }
+    if upper { 1.0 - tail } else { tail }.clamp(0.0, 1.0)
+}
+
 fn parse_en_month(tok: &str) -> Option<u32> {
     match tok.to_ascii_lowercase().as_str() {
         "jan" | "january" => Some(1),
@@ -343,6 +371,9 @@ fn numeric_date(parts: &[&str], sys: DateSystem, order: DateOrder) -> Option<f64
     let b = second.parse::<u32>().ok()?;
     match tail {
         [] => {
+            if a == 0 || b == 0 {
+                return None;
+            }
             let (m, d) = if order == DateOrder::DayMonthYear { (b, a) } else { (a, b) };
             if let Some(date) = validated_date_serial(sys, local_year(sys)?, m, d) {
                 return Some(date);
@@ -890,51 +921,51 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             }
             let cumulative = cum(args, 3)?;
             if cumulative {
-                let cdf = if k == n || p == 0.0 {
-                    1.0
-                } else if p == 1.0 {
-                    0.0
-                } else {
-                    dist::ibeta(n - k, k + 1.0, 1.0 - p)
-                };
-                Ok(FValue::number(cdf))
+                Ok(FValue::number(binom_cdf(k, n, p)))
+            } else if p == 1.0 && k == 0.0 && n > 0.0 {
+                // Excel's single-outcome mass at this endpoint returns #NUM!.
+                // BINOM.DIST.RANGE and the cumulative distribution both return zero.
+                Err(ErrKind::Num)
             } else {
                 Ok(FValue::number(binom_pmf_safe(k, n, p)))
             }
         }),
         "BINOM.INV" | "CRITBINOM" => r(|| {
             let n = num(args, 0)?.floor();
-            let p = check_p(num(args, 1)?)?;
+            let p = check_p_open(num(args, 1)?)?;
             let alpha = check_p_open(num(args, 2)?)?;
             if n < 0.0 {
                 return Err(ErrKind::Num);
             }
-            let mut k = 0.0;
-            while k <= n {
-                let cdf = if k == n || p == 0.0 {
-                    1.0
-                } else if p == 1.0 {
-                    0.0
-                } else {
-                    dist::ibeta(n - k, k + 1.0, 1.0 - p)
-                };
-                if cdf >= alpha {
-                    return Ok(FValue::number(k));
-                }
-                k += 1.0;
+            // Excel treats the zero-success endpoint strictly. Interior
+            // quantiles use the inclusive comparison against their CDF.
+            if n == 0.0 || alpha < binom_cdf(0.0, n, p) {
+                return Ok(FValue::number(0.0));
             }
-            Ok(FValue::number(n))
+            let (mut lo, mut hi) = (1.0, n);
+            while lo < hi {
+                let mid = (lo + (hi - lo) / 2.0).floor();
+                if mid >= hi { break; }
+                if binom_cdf(mid, n, p) >= alpha {
+                    hi = mid;
+                } else {
+                    let next = mid + 1.0;
+                    if next == mid { return Err(ErrKind::Num); }
+                    lo = next;
+                }
+            }
+            Ok(FValue::number(hi))
         }),
         "NEGBINOM.DIST" | "NEGBINOMDIST" => r(|| {
             let f = num(args, 0)?.floor();
             let s = num(args, 1)?.floor();
-            let p = check_p(num(args, 2)?)?;
+            let p = check_p_open(num(args, 2)?)?;
             if f < 0.0 || s < 1.0 {
                 return Err(ErrKind::Num);
             }
             let ln_c = dist::gamma_ln(f + s) - dist::gamma_ln(f + 1.0) - dist::gamma_ln(s);
             let pmf = (ln_c + s * p.ln() + f * (1.0 - p).ln()).exp();
-            Ok(FValue::number(if cum(args, 3)? {
+            Ok(FValue::number(if name == "NEGBINOM.DIST" && cum(args, 3)? {
                 dist::ibeta(s, f + 1.0, p)
             } else {
                 pmf
@@ -950,7 +981,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             }
             let ln_c = |a: f64, b: f64| dist::gamma_ln(a + 1.0) - dist::gamma_ln(b + 1.0) - dist::gamma_ln(a - b + 1.0);
             let pmf = (ln_c(k, x) + ln_c(big - k, n - x) - ln_c(big, n)).exp();
-            if !cum(args, 4)? {
+            if name == "HYPGEOMDIST" || !cum(args, 4)? {
                 return Ok(FValue::number(pmf));
             }
             let mut s = 0.0;
@@ -1458,12 +1489,16 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             r(|| complex_fn(name, args))
         }
         "BASE" => r(|| {
-            let n = num(args, 0)?.floor() as u64;
+            let n = num(args, 0)?;
             let radix = int_arg(args, 1)?;
-            if !(2..=36).contains(&radix) {
+            let min_length = opt_num(args, 2, 0.0)?;
+            if !(0.0..(1_u64 << 53) as f64).contains(&n) || !(2..=36).contains(&radix)
+                || !(0.0..256.0).contains(&min_length)
+            {
                 return Err(ErrKind::Num);
             }
-            Ok(FValue::Text(to_radix(n, radix as u32).into()))
+            let digits = to_radix(n as u64, radix as u32);
+            Ok(FValue::Text(format!("{digits:0>width$}", width = min_length as usize).into()))
         }),
         "DECIMAL" => r(|| {
             let s = text(args, 0)?;
@@ -1483,6 +1518,10 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if !has_pos || !has_neg {
                 return Err(ErrKind::Num);
             }
+            // Shifting all flows equally leaves IRR unchanged. Align the
+            // residual check to the first payment for leading zero periods.
+            let first = flows.iter().position(|&value| value != 0.0).ok_or(ErrKind::Num)?;
+            let flows = &flows[first..];
             let scale = flows.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
             if scale == 0.0 || !scale.is_finite() {
                 return Err(ErrKind::Num);
@@ -1503,7 +1542,23 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                     .map(|(i, v)| -(i as f64) * v / (1.0 + rate).powi(i as i32 + 1))
                     .sum()
             };
-            solve_financial_root(f, df, guess).map(FValue::number)
+            let mut rate = solve_financial_root(f, df, guess)?;
+            // Check the residual in the original cash-flow units. At large
+            // magnitudes the nearest representable rate can still miss zero.
+            for _ in 0..20 {
+                let residual: f64 = flows.iter().enumerate()
+                    .map(|(i, value)| value / (1.0 + rate).powi(i as i32))
+                    .sum();
+                if residual.abs() <= 1e-4 {
+                    return Ok(FValue::number(rate));
+                }
+                let next = rate - residual / (scale * df(rate));
+                if next == rate || !next.is_finite() || next <= -1.0 {
+                    break;
+                }
+                rate = next;
+            }
+            Err(ErrKind::Num)
         }),
         "MIRR" => r(|| {
             let flows = args.first().ok_or(ErrKind::Value)?.numbers()?;
@@ -1531,7 +1586,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let rate = num(args, 0)?;
             let flows = args.get(1).ok_or(ErrKind::Value)?.numbers()?;
             let dates = date_series(sys, args.get(2).ok_or(ErrKind::Value)?)?;
-            if flows.len() != dates.len() || flows.is_empty() || rate <= -1.0 {
+            if flows.len() != dates.len() || flows.is_empty() || rate <= 0.0 {
                 return Err(ErrKind::Num);
             }
             let d0 = dates[0].floor();
@@ -1606,11 +1661,11 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             }
             let (pv_s, pmt_s, fv_s) = (pv / scale, pmt_v / scale, fv_ / scale);
             let f = |rate: f64| -> f64 {
-                if rate.abs() < 1e-12 {
+                if rate == 0.0 {
                     return pv_s + pmt_s * nper + fv_s;
                 }
-                let p = (1.0 + rate).powf(nper);
-                pv_s * p + pmt_s * (1.0 + rate * t) * (p - 1.0) / rate + fv_s
+                let growth = (nper * rate.ln_1p()).exp_m1();
+                pv_s * (1.0 + growth) + pmt_s * (1.0 + rate * t) * growth / rate + fv_s
             };
             let df = |rate: f64| -> f64 {
                 let h = 1e-7 * (1.0 + rate.abs());
@@ -2028,8 +2083,13 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "UNICHAR" => r(|| {
             let n = int_arg(args, 0)?;
-            if !(1..=0x10FFFF).contains(&n) {
+            if !(1..=i64::from(i32::MAX)).contains(&n) {
                 return Err(ErrKind::Value);
+            }
+            // Excel classifies surrogate code points and Unicode noncharacters
+            // as #N/A before checking the upper bound of the Unicode range.
+            if matches!(n, 0xD800..=0xDFFF | 0xFDD0..=0xFDEF) || n & 0xFFFF >= 0xFFFE {
+                return Err(ErrKind::Na);
             }
             let c = char::from_u32(n as u32).ok_or(ErrKind::Value)?;
             Ok(FValue::Text(c.to_string().into()))
@@ -2238,9 +2298,21 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if n < 3 {
                 return Err(ErrKind::Div0);
             }
-            let (m, b) = linfit(&x, &y)?;
-            let ss: f64 = (0..n).map(|i| (y[i] - (m * x[i] + b)).powi(2)).sum();
-            Ok(FValue::number((ss / (n as f64 - 2.0)).sqrt()))
+            let mx = x.iter().sum::<f64>() / n as f64;
+            let my = y.iter().sum::<f64>() / n as f64;
+            let (mut xx, mut yy, mut xy) = (0.0, 0.0, 0.0);
+            for (x, y) in x.iter().zip(&y) {
+                let dx = x - mx;
+                let dy = y - my;
+                xx += dx * dx;
+                yy += dy * dy;
+                xy += dx * dy;
+            }
+            if xx == 0.0 {
+                return Err(ErrKind::Div0);
+            }
+            // Excel uses centered sums, including #NUM! when roundoff makes the radicand negative.
+            Ok(FValue::number(((yy - xy * xy / xx) / (n - 2) as f64).sqrt()))
         }),
         "TREND" | "GROWTH" => r(|| {
             let log_mode = name == "GROWTH";
@@ -2458,7 +2530,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
 
         // ============================ 单位换算
         "CONVERT" => r(|| {
-            let v = num(args, 0)?;
+            let v = engineering_number(&arg(args, 0))?;
             let from = text(args, 1)?;
             let to = text(args, 2)?;
             convert_unit(v, &from, &to)
@@ -2584,37 +2656,62 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             }
             Ok(FValue::number(365.0 * discount / (360.0 - discount * days)))
         }),
-        "AMORLINC" => r(|| {
+        "AMORLINC" | "AMORDEGRC" => r(|| {
             let cost = num(args, 0)?;
+            let purchased = date_num(sys, args, 1)?.floor();
+            let first_end = date_num(sys, args, 2)?.floor();
             let salvage = num(args, 3)?;
-            let period = num(args, 4)?;
+            let period = int_arg(args, 4)?;
             let rate = num(args, 5)?;
-            let first = cost * rate;
-            if period == 0.0 {
-                return Ok(FValue::number(first));
+            let basis = opt_num(args, 6, 0.0)?.trunc() as i32;
+            if cost < 0.0 || salvage < 0.0 || salvage > cost || period < 0
+                || rate <= 0.0 || first_end < purchased || !matches!(basis, 0 | 1 | 3 | 4) {
+                return Err(ErrKind::Num);
             }
-            let depreciable = cost - salvage - first;
-            let per_period = cost * rate;
-            let n = (depreciable / per_period).ceil();
-            Ok(FValue::number(if period <= n { per_period.min(cost - salvage) } else { 0.0 }))
-        }),
-        "AMORDEGRC" => r(|| {
-            let cost = num(args, 0)?;
-            let salvage = num(args, 3)?;
-            let period = num(args, 4)?;
-            let rate = num(args, 5)?;
-            let life = 1.0 / rate;
-            let coeff = if life < 3.0 { 1.0 } else if life < 5.0 { 1.5 } else if life <= 6.0 { 2.0 } else { 2.5 };
-            let mut book = cost;
-            let mut dep = 0.0;
-            for p in 0..=(period as i64) {
-                dep = (book * rate * coeff).min(book - salvage).max(0.0);
-                if p as f64 == period {
-                    break;
-                }
-                book -= dep;
+            let life = (1.0 / rate).ceil();
+            let declining = name == "AMORDEGRC";
+            if declining && life < 3.0 {
+                return Err(ErrKind::Num);
             }
-            Ok(FValue::number(dep))
+            let coeff = if !declining { 1.0 } else if life <= 4.0 { 1.5 }
+                else if life <= 6.0 { 2.0 } else { 2.5 };
+            let annual_rate = rate * coeff;
+            let (purchase_year, _, _) = serial_to_date_in(sys, purchased).ok_or(ErrKind::Num)?;
+            let first_fraction = if matches!(basis, 1 | 3) {
+                // The fiscal fraction uses the purchase year's length. Both
+                // fiscal endpoints treat leap day as 28 February.
+                let fiscal_date = |serial: f64| -> Result<f64, ErrKind> {
+                    let (_, month, day) = serial_to_date_in(sys, serial).ok_or(ErrKind::Num)?;
+                    Ok(if (month, day) == (2, 29) { serial - 1.0 } else { serial })
+                };
+                let denominator = if basis == 1 && days_in_month(purchase_year, 2) == 29 { 366.0 } else { 365.0 };
+                (fiscal_date(first_end)? - fiscal_date(purchased)?) / denominator
+            } else {
+                super::functions::year_fraction_in(sys, purchased, first_end, basis)?
+            };
+            let full_first = first_fraction == 0.0;
+            let first_fraction = if full_first { 1.0 } else { first_fraction };
+            let available = cost - salvage;
+            let first = (cost * annual_rate * first_fraction).min(available);
+            if !declining {
+                let dep = if period == 0 { first } else {
+                    let annual = cost * rate;
+                    (available - first - (period - 1) as f64 * annual).clamp(0.0, annual)
+                };
+                return Ok(FValue::number(dep));
+            }
+            let first = first.round();
+            if period == 0 { return Ok(FValue::number(first)); }
+            // The final two periods split the remaining book value evenly.
+            let split = life - if full_first { 3.0 } else { 2.0 };
+            let p = period as f64;
+            if p > life || (split > 0.0 && p > split + 1.0) { return Ok(FValue::number(0.0)); }
+            let full_periods = if split <= 0.0 { p - 1.0 } else { (p - 1.0).min(split - 1.0) };
+            let mut book = (cost - first) * ((-annual_rate).ln_1p() * full_periods).exp();
+            if p == split + 1.0 && split >= 1.0 { book *= 0.5; }
+            let fraction = if p == split { 0.5 } else if split > 0.0 && p > split { 1.0 } else { annual_rate };
+            let dep = if book < salvage { 0.0 } else { book * fraction };
+            Ok(FValue::number(dep.round()))
         }),
 
 
@@ -3010,7 +3107,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             };
             Ok(FValue::number(v))
         }),
-        "GAUSS" => r(|| Ok(FValue::number(super::dist::norm_cdf(num(args, 0)?) - 0.5))),
+        "GAUSS" => r(|| Ok(FValue::number(0.5 * dist::erf(num(args, 0)? / std::f64::consts::SQRT_2)))),
         "PHI" => r(|| {
             let z = num(args, 0)?;
             Ok(FValue::number((-z * z / 2.0).exp() / (2.0 * std::f64::consts::PI).sqrt()))
@@ -3227,7 +3324,11 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         // ============================ 文本补充
         "CLEAN" => r(|| {
             let s = text(args, 0)?;
-            Ok(FValue::Text(s.chars().filter(|c| (*c as u32) > 31).collect::<String>().into()))
+            // Excel retains DEL (U+007F) but removes the C0 and C1 controls.
+            let cleaned: String = s.chars()
+                .filter(|c| !matches!(*c, '\u{0000}'..='\u{001F}' | '\u{0080}'..='\u{009F}'))
+                .collect();
+            Ok(FValue::Text(cleaned.into()))
         }),
         "ASC" => r(|| {
             let s = text(args, 0)?;
@@ -3539,75 +3640,60 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         "DISC" | "INTRATE" | "RECEIVED" | "PRICEDISC" | "YIELDDISC" => r(|| {
             let settlement = date_num(sys, args, 0)?.floor();
             let maturity = date_num(sys, args, 1)?.floor();
-            let days = maturity - settlement;
-            if days <= 0.0 {
+            let basis = opt_num(args, 4, 0.0)?.trunc() as i32;
+            let amount = num(args, 2)?;
+            let quote = num(args, 3)?;
+            if settlement >= maturity || amount <= 0.0 || quote <= 0.0 {
                 return Err(ErrKind::Num);
             }
-            match name {
-                "DISC" => {
-                    let pr = num(args, 2)?;
-                    let red = num(args, 3)?;
-                    if red == 0.0 {
-                        return Err(ErrKind::Div0);
-                    }
-                    Ok(FValue::number((red - pr) / red * 360.0 / days))
-                }
-                "INTRATE" => {
-                    let inv = num(args, 2)?;
-                    let red = num(args, 3)?;
-                    if inv == 0.0 {
-                        return Err(ErrKind::Div0);
-                    }
-                    Ok(FValue::number((red - inv) / inv * 360.0 / days))
-                }
+            let years = super::functions::year_fraction_in(sys, settlement, maturity, basis)?;
+            let result = match name {
+                "DISC" => (quote - amount) / quote / years,
+                "INTRATE" | "YIELDDISC" => (quote - amount) / amount / years,
                 "RECEIVED" => {
-                    let inv = num(args, 2)?;
-                    let disc = num(args, 3)?;
-                    let denom = 1.0 - disc * days / 360.0;
+                    let denom = 1.0 - quote * years;
                     if denom <= 0.0 {
                         return Err(ErrKind::Num);
                     }
-                    Ok(FValue::number(inv / denom))
+                    amount / denom
                 }
-                "PRICEDISC" => {
-                    let red = num(args, 3)?;
-                    let disc = num(args, 2)?;
-                    Ok(FValue::number(red - disc * red * days / 360.0))
-                }
-                _ => {
-                    // YIELDDISC(settlement, maturity, pr, redemption)
-                    let pr = num(args, 2)?;
-                    let red = num(args, 3)?;
-                    if pr == 0.0 {
-                        return Err(ErrKind::Div0);
-                    }
-                    Ok(FValue::number((red - pr) / pr * 360.0 / days))
-                }
-            }
+                _ => quote * (1.0 - amount * years), // PRICEDISC
+            };
+            Ok(FValue::number(result))
         }),
         "PRICEMAT" | "YIELDMAT" => r(|| {
             let settlement = date_num(sys, args, 0)?.floor();
             let maturity = date_num(sys, args, 1)?.floor();
             let issue = date_num(sys, args, 2)?.floor();
             let rate = num(args, 3)?;
-            let dsm = maturity - settlement;
-            let dim = maturity - issue;
-            let a = settlement - issue;
-            if dsm <= 0.0 || dim <= 0.0 || a < 0.0 {
+            let basis = opt_num(args, 5, 0.0)?.trunc() as i32;
+            if maturity <= settlement || settlement <= issue || !(0..=4).contains(&basis) || rate < 0.0 {
                 return Err(ErrKind::Num);
             }
+            // The same year length B applies to all three intervals. For
+            // actual/actual Excel obtains B over the issue-to-settlement span.
+            let a = super::functions::year_fraction_in(sys, issue, settlement, basis)?;
+            let year_days = match basis {
+                1 => (settlement - issue) / a,
+                3 => 365.0,
+                _ => 360.0,
+            };
+            let dim = bond_days(sys, issue, maturity, basis)? / year_days;
+            let dsm = dim - a;
             if name == "PRICEMAT" {
                 let yld = num(args, 4)?;
-                let price = (100.0 + dim * rate * 100.0 / 360.0) / (1.0 + dsm * yld / 360.0);
-                Ok(FValue::number(price - a * rate * 100.0 / 360.0))
+                if yld < 0.0 { return Err(ErrKind::Num); }
+                let price = (100.0 + dim * rate * 100.0) / (1.0 + dsm * yld);
+                Ok(FValue::number(price - a * rate * 100.0))
             } else {
                 let price = num(args, 4)?;
-                let num_ = (100.0 + dim * rate * 100.0 / 360.0) - (price + a * rate * 100.0 / 360.0);
-                let den = price + a * rate * 100.0 / 360.0;
+                if price <= 0.0 { return Err(ErrKind::Num); }
+                let num_ = (100.0 + dim * rate * 100.0) - (price + a * rate * 100.0);
+                let den = price + a * rate * 100.0;
                 if den == 0.0 {
                     return Err(ErrKind::Div0);
                 }
-                Ok(FValue::number(num_ / den * 360.0 / dsm))
+                Ok(FValue::number(num_ / den / dsm))
             }
         }),
 
@@ -3912,7 +3998,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 4)? as i32,
                 _ => 0,
             };
-            if rate <= 0.0 || par <= 0.0 || !(0..=4).contains(&basis) || issue >= settlement {
+            if rate <= 0.0 || par <= 0.0 || !(0..=4).contains(&basis) || issue > settlement {
                 return Err(ErrKind::Num);
             }
             let yf = super::functions::year_fraction_in(sys, issue, settlement, basis)?;
@@ -4004,76 +4090,68 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         "ODDFPRICE" | "ODDFYIELD" | "ODDLPRICE" | "ODDLYIELD" => r(|| {
             let settlement = date_num(sys, args, 0)?.floor();
             let maturity = date_num(sys, args, 1)?.floor();
-            if settlement >= maturity {
+            let anchor = date_num(sys, args, 2)?.floor();
+            let first = name.starts_with("ODDF");
+            let index = if first { 4 } else { 3 };
+            let rate = num(args, index)?;
+            let price_or_yield = num(args, index + 1)?;
+            let redemption = num(args, index + 2)?;
+            let freq = int_arg(args, index + 3)?;
+            let basis = opt_num(args, index + 4, 0.0)?.trunc() as i32;
+            let pricing = name.ends_with("PRICE");
+            if !(anchor < settlement && settlement < maturity) || !matches!(freq, 1 | 2 | 4)
+                || !(0..=4).contains(&basis) || rate < 0.0 || redemption <= 0.0
+                || price_or_yield < 0.0 || (!pricing && price_or_yield == 0.0) {
                 return Err(ErrKind::Num);
             }
-            let odd_first = name.starts_with("ODDF");
-            // 参数位置：ODDF 是 (s,m,issue,first_coupon,rate,y|pr,red,freq)，
-            //           ODDL 是 (s,m,last_interest,rate,y|pr,red,freq)
-            let rate = if odd_first { num(args, 4)? } else { num(args, 3)? };
-            let y_or_price = if odd_first { num(args, 5)? } else { num(args, 4)? };
-            let redemption = if odd_first { num(args, 6)? } else { num(args, 5)? };
-            let freq = if odd_first { int_arg(args, 7)? } else { int_arg(args, 6)? }.max(1);
-            let anchor = date_num(sys, args, 2)?.floor(); // issue 或 last_interest
-
-            let flows = odd_cashflows(sys, settlement, maturity, anchor, rate, freq, odd_first)?;
-            if flows.items.is_empty() {
+            let coupon = 100.0 * rate / freq as f64;
+            if !first {
+                let (full, accrued, remaining) =
+                    odd_last_periods(sys, anchor, settlement, maturity, freq, basis)?;
+                let payment = redemption + coupon * full;
+                let interest = coupon * accrued;
+                let result = if pricing {
+                    payment / (1.0 + price_or_yield * remaining / freq as f64) - interest
+                } else {
+                    (payment / (price_or_yield + interest) - 1.0) * freq as f64 / remaining
+                };
+                return Ok(FValue::number(result));
+            }
+            let first_coupon = date_num(sys, args, 3)?.floor();
+            if !(settlement < first_coupon && first_coupon < maturity) {
                 return Err(ErrKind::Num);
             }
-            let accrued = flows.accrued;
-            let price_at = |yld: f64| -> f64 {
-                let y = yld / freq as f64;
-                let mut pv = 0.0;
-                for (t, cf) in &flows.items {
-                    pv += cf / (1.0 + y).powf(*t);
+            let (regular_count, first_amount, accrued, first_time) =
+                odd_first_periods(sys, anchor, settlement, first_coupon, maturity, freq, basis)?;
+            let price = |yield_rate: f64| {
+                let factor = 1.0 + yield_rate / freq as f64;
+                // Start at maturity and discount backwards by whole coupons.
+                let mut future = redemption;
+                for _ in 0..regular_count {
+                    future = (future + coupon) / factor;
                 }
-                pv + redemption / (1.0 + y).powf(flows.last_t) - accrued
+                (future + coupon * first_amount) / factor.powf(first_time) - coupon * accrued
             };
-
-            if name.ends_with("PRICE") {
-                Ok(FValue::number(price_at(y_or_price)))
+            if pricing {
+                Ok(FValue::number(price(price_or_yield)))
             } else {
-                let target = y_or_price;
-                let mut lo = -0.5;
-                let mut hi = 5.0;
-                let mut flo = price_at(lo) - target;
-                let fhi = price_at(hi) - target;
-                if flo * fhi > 0.0 {
-                    return Err(ErrKind::Num);
-                }
-                for _ in 0..200 {
-                    let mid = (lo + hi) / 2.0;
-                    let fm = price_at(mid) - target;
-                    if fm == 0.0 {
-                        break;
-                    }
-                    if flo * fm < 0.0 {
-                        hi = mid;
-                    } else {
-                        lo = mid;
-                        flo = fm;
-                    }
-                }
-                Ok(FValue::number((lo + hi) / 2.0))
+                let f = |y: f64| price(y) - price_or_yield;
+                let df = |y: f64| {
+                    let h = (1.0 + y.abs()) * 1e-6;
+                    (price(y + h) - price(y - h)) / (2.0 * h)
+                };
+                solve_financial_root(f, df, rate).map(FValue::number)
             }
         }),
 
         // ============================ 贝塞尔函数
-        "BESSELJ" | "BESSELI" => r(|| {
-            let n = int_arg(args, 0)?;
-            let x = num(args, 1)?;
-            if n < 0 {
+        "BESSELJ" | "BESSELI" | "BESSELK" | "BESSELY" => r(|| {
+            let x = num(args, 0)?;
+            let order = num(args, 1)?;
+            if order < 0.0 || order > i32::MAX as f64 {
                 return Err(ErrKind::Num);
             }
-            Ok(FValue::number(bessel_ji(n as u32, x, name == "BESSELI")))
-        }),
-        "BESSELK" | "BESSELY" => r(|| {
-            let n = int_arg(args, 0)?;
-            let x = num(args, 1)?;
-            if n < 0 || x <= 0.0 {
-                return Err(ErrKind::Num);
-            }
-            Ok(FValue::number(bessel_ky(n as u32, x, name == "BESSELK")?))
+            Ok(FValue::number(bessel::evaluate(name, x, order as u32)?))
         }),
 
         // ============================ FORECAST.ETS 家族
@@ -4091,34 +4169,62 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 });
                 (v, t)
             };
-            if vals.len() < 4 || times.len() != vals.len() {
+            if times.len() != vals.len() {
+                return Err(ErrKind::Na);
+            }
+            if times.len() < 2 {
+                return Err(ErrKind::Div0);
+            }
+            let mut observations: Vec<_> = times.into_iter().zip(vals).collect();
+            observations.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let (times, vals): (Vec<_>, Vec<_>) = observations.into_iter().unzip();
+            let mut gaps: Vec<_> = times.windows(2).map(|w| w[1] - w[0]).filter(|gap| *gap > 0.0).collect();
+            if gaps.is_empty() {
                 return Err(ErrKind::Num);
             }
-            let step = if times.len() > 1 {
-                let mut diffs: Vec<f64> = times.windows(2).map(|w| w[1] - w[0]).collect();
-                diffs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                diffs[diffs.len() / 2].max(1e-9)
-            } else {
-                1.0
-            };
+            gaps.sort_by(f64::total_cmp);
+            let step = gaps[(gaps.len() - 1) / 2];
             let season_arg = match name {
-                "FORECAST.ETS.SEASONALITY" => 0.0,
-                "FORECAST.ETS.CONFINT" => match args.get(4) {
-                    Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => a.first().to_number()?,
-                    _ => 0.0,
-                },
-                "FORECAST.ETS.STAT" => match args.get(3) {
-                    Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => a.first().to_number()?,
-                    _ => 0.0,
-                },
-                _ => match args.get(3) {
-                    Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => a.first().to_number()?,
-                    _ => 0.0,
-                },
+                "FORECAST.ETS.SEASONALITY" => 1.0,
+                "FORECAST.ETS.CONFINT" => opt_num(args, 4, 1.0)?,
+                _ => opt_num(args, 3, 1.0)?,
             };
+            if season_arg.fract() != 0.0 || !(0.0..=8784.0).contains(&season_arg) {
+                return Err(ErrKind::Num);
+            }
+            if name == "FORECAST.ETS.STAT" && num(args, 2)? == 8.0 {
+                let completion = opt_num(args, 4, 1.0)?;
+                let aggregation = opt_num(args, 5, 1.0)?;
+                if !matches!(completion, 0.0 | 1.0) || aggregation.fract() != 0.0
+                    || !(1.0..=7.0).contains(&aggregation) {
+                    return Err(ErrKind::Num);
+                }
+                // The reported time step must be supported by a majority of
+                // observed, nonduplicate intervals. Excel also groups close
+                // intervals (a pair at a ratio of 1.12 is already distinct).
+                let half = gaps.len() / 2;
+                let mut candidates = gaps.windows(half + 1).filter(|window| {
+                    window[half] - window[0] < 0.12 * window[0] || window[half] == window[0]
+                });
+                let first = candidates.next().ok_or(ErrKind::Num)?[0];
+                let last = candidates.last().map_or(first, |window| window[0]);
+                let step = if gaps.partition_point(|&g| g <= step) - gaps.partition_point(|&g| g < step) > half {
+                    step
+                } else if gaps[gaps.len() - 1] - gaps[0] < 0.12 * gaps[0] {
+                    gaps[0]
+                } else {
+                    step.clamp(first, last)
+                };
+                let span = times[times.len() - 1] - times[0];
+                let expected_points = (span / step).round() + 1.0;
+                if ((gaps.len() + 1) as f64) < 0.7 * expected_points {
+                    return Err(ErrKind::Num);
+                }
+                return Ok(FValue::number(step));
+            }
             let period = if season_arg >= 2.0 {
                 season_arg as usize
-            } else if season_arg == 1.0 {
+            } else if season_arg == 0.0 {
                 1
             } else {
                 detect_seasonality(&vals)
@@ -4189,72 +4295,68 @@ fn from_radix(s: &str, radix: u32) -> Result<u64, ErrKind> {
     let mut v: u64 = 0;
     for c in s.trim().chars() {
         let d = c.to_digit(radix).ok_or(ErrKind::Num)?;
-        v = v.checked_mul(radix as u64).ok_or(ErrKind::Num)? + d as u64;
+        v = v.checked_mul(radix as u64).and_then(|n| n.checked_add(d as u64)).ok_or(ErrKind::Num)?;
     }
     Ok(v)
 }
 
-fn base_convert(name: &str, args: &[Arg]) -> Result<FValue, ErrKind> {
-    // Excel 限制：BIN 10 位、OCT 10 位、HEX 10 位，负数用补码
-    let (from_radix_n, bits_of, to_radix_n): (u32, u32, u32) = match name {
-        "BIN2DEC" => (2, 10, 10),
-        "BIN2HEX" => (2, 10, 16),
-        "BIN2OCT" => (2, 10, 8),
-        "OCT2DEC" => (8, 30, 10),
-        "OCT2HEX" => (8, 30, 16),
-        "OCT2BIN" => (8, 30, 2),
-        "HEX2DEC" => (16, 40, 10),
-        "HEX2BIN" => (16, 40, 2),
-        "HEX2OCT" => (16, 40, 8),
-        "DEC2BIN" => (10, 0, 2),
-        "DEC2HEX" => (10, 0, 16),
-        "DEC2OCT" => (10, 0, 8),
-        _ => return Err(ErrKind::Name),
-    };
+fn engineering_number(value: &FValue) -> Result<f64, ErrKind> {
+    match value {
+        FValue::Bool(_) => Err(ErrKind::Value),
+        _ => value.to_number(),
+    }
+}
 
-    if name.starts_with("DEC2") {
-        let n = num(args, 0)?.trunc() as i64;
-        let target_bits = match to_radix_n {
-            2 => 10,
-            8 => 30,
-            _ => 40,
-        };
-        let max_pos = (1i64 << (target_bits - 1)) - 1;
-        let min_neg = -(1i64 << (target_bits - 1));
-        if n > max_pos || n < min_neg {
+fn base_convert(name: &str, args: &[Arg]) -> Result<FValue, ErrKind> {
+    // Each engineering radix uses a signed ten-digit representation.
+    let radix = |label| match label {
+        "BIN" => Ok(2_u32),
+        "OCT" => Ok(8),
+        "DEC" => Ok(10),
+        "HEX" => Ok(16),
+        _ => Err(ErrKind::Name),
+    };
+    let (source, target) = name.split_once('2').ok_or(ErrKind::Name)?;
+    let source = radix(source)?;
+    let target = radix(target)?;
+    let places = match args.get(1).map(Arg::first) {
+        None | Some(FValue::Empty) => None,
+        Some(value) => {
+            let width = engineering_number(&value)?.trunc();
+            if !(1.0..=10.0).contains(&width) {
+                return Err(ErrKind::Num);
+            }
+            Some(width as usize)
+        }
+    };
+    let input = arg(args, 0);
+    let signed = if source == 10 {
+        engineering_number(&input)?.trunc() as i64
+    } else {
+        if matches!(input, FValue::Bool(_)) { return Err(ErrKind::Value); }
+        let digits = input.to_text()?;
+        if digits.len() > 10 || digits.trim() != digits {
             return Err(ErrKind::Num);
         }
-        let v = if n < 0 {
-            ((1i64 << target_bits) + n) as u64
-        } else {
-            n as u64
-        };
-        let s = to_radix(v, to_radix_n);
-        return Ok(if n == 0 { FValue::Text("0".into()) } else { FValue::Text(s.into()) });
-    }
-
-    let s = text(args, 0)?;
-    let raw = from_radix(&s, from_radix_n)?;
-    let negative = (raw >> (bits_of - 1)) & 1 == 1 && s.trim().len() as u32 >= bits_of / 4;
-    let signed = if negative {
-        raw as i64 - (1i64 << bits_of)
-    } else {
-        raw as i64
+        let raw = from_radix(&digits, source)? as i64;
+        let modulus = i64::from(source).pow(10);
+        if raw >= modulus / 2 { raw - modulus } else { raw }
     };
-
-    if to_radix_n == 10 {
+    if target == 10 {
         return Ok(FValue::number(signed as f64));
     }
-    let bits_out = if to_radix_n == 2 { 10 } else { 30 };
-    if signed < 0 && (-signed) > (1i64 << (bits_out - 1)) {
+    let modulus = i64::from(target).pow(10);
+    if !(-modulus / 2..modulus / 2).contains(&signed) {
         return Err(ErrKind::Num);
     }
-    let v = if signed < 0 {
-        ((1i64 << bits_out) + signed) as u64
-    } else {
-        signed as u64
-    };
-    Ok(FValue::Text(to_radix(v, to_radix_n).into()))
+    let digits = to_radix(signed.rem_euclid(modulus) as u64, target);
+    if let Some(width) = places.filter(|_| signed >= 0) {
+        if width < digits.len() {
+            return Err(ErrKind::Num);
+        }
+        return Ok(FValue::Text(format!("{digits:0>width$}").into()));
+    }
+    Ok(FValue::Text(digits.into()))
 }
 
 // ---------------------------------------------------------------- 复数
@@ -4265,68 +4367,198 @@ struct Complex {
     im: f64,
 }
 
-fn parse_complex(s: &str) -> Result<Complex, ErrKind> {
-    let t: String = s.trim().replace(' ', "");
-    if t.is_empty() {
+fn parse_complex(value: &FValue, suffix: &mut Option<char>) -> Result<Complex, ErrKind> {
+    if matches!(value, FValue::Bool(_)) {
+        return Err(ErrKind::Value);
+    }
+    if matches!(value, FValue::Empty) {
         return Ok(Complex { re: 0.0, im: 0.0 });
     }
-    if !t.contains('i') && !t.contains('j') {
-        return Ok(Complex { re: t.parse().map_err(|_| ErrKind::Num)?, im: 0.0 });
+    if let FValue::Number(re) = value {
+        return Ok(Complex { re: *re, im: 0.0 });
     }
-    let body = t.trim_end_matches(['i', 'j']);
-    // 找中间的分隔符（跳过开头的正负号）
-    let chars: Vec<char> = body.chars().collect();
-    let mut split = None;
-    for i in (1..chars.len()).rev() {
-        if chars[i] == '+' || chars[i] == '-' {
-            split = Some(i);
-            break;
-        }
-    }
-    let (re_s, im_s) = match split {
-        Some(i) => (chars[..i].iter().collect::<String>(), chars[i..].iter().collect::<String>()),
-        None => ("0".to_string(), body.to_string()),
+    let text = value.to_text()?;
+    let text = text.trim();
+    let number = |s: &str| {
+        let s = s.trim();
+        let (sign, magnitude) = if let Some(rest) = s.strip_prefix('-') {
+            (-1.0, rest.trim_start())
+        } else { (1.0, s.strip_prefix('+').unwrap_or(s).trim_start()) };
+        if magnitude.starts_with(['+', '-']) { return Err(ErrKind::Num); }
+        magnitude.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| sign * v).ok_or(ErrKind::Num)
     };
-    let re = if re_s.is_empty() || re_s == "+" { 0.0 } else { re_s.parse().map_err(|_| ErrKind::Num)? };
-    let im = match im_s.as_str() {
+    let Some(unit) = text.chars().last().filter(|&c| c == 'i' || c == 'j') else {
+        return Ok(Complex { re: number(text)?, im: 0.0 });
+    };
+    let body = &text[..text.len() - 1];
+    // A sign in an exponent belongs to that component, e.g. 1E-3-2E-4i.
+    let split = body.as_bytes().windows(2).position(|pair| {
+        !matches!(pair[0], b'e' | b'E') && matches!(pair[1], b'+' | b'-')
+    });
+    let (real, imag) = split.map_or(("0", body), |n| body.split_at(n + 1));
+    let re = number(real)?;
+    let im = match imag {
         "" | "+" => 1.0,
         "-" => -1.0,
-        _ => im_s.parse().map_err(|_| ErrKind::Num)?,
+        _ => number(imag)?,
     };
+    if suffix.is_some_and(|prev| prev != unit) {
+        return Err(ErrKind::Value);
+    }
+    *suffix = Some(unit);
     Ok(Complex { re, im })
 }
 
-fn fmt_complex(c: Complex) -> String {
-    let n = |x: f64| crate::model::format_number(x);
-    if c.im == 0.0 {
-        return n(c.re);
+fn fmt_complex(c: Complex, suffix: Option<char>) -> Result<FValue, ErrKind> {
+    if !c.re.is_finite() || !c.im.is_finite() {
+        return Err(ErrKind::Num);
     }
-    if c.re == 0.0 {
-        return format!("{}i", n(c.im));
+    // Excel emits up to 15 significant digits, choosing fixed notation when the
+    // unsigned component fits in 21 characters (including its decimal point).
+    let number = |n: f64| {
+        if n == 0.0 { return "0".to_owned(); }
+        let scientific = format!("{:.14e}", n.abs());
+        let (mantissa, exp) = scientific.split_once('e').unwrap();
+        let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+        let digits = mantissa.replace('.', "");
+        let exponent: i32 = exp.parse().unwrap();
+        let decimal = exponent + 1;
+        let width = if decimal <= 0 { 2 - decimal + digits.len() as i32 }
+            else if decimal < digits.len() as i32 { digits.len() as i32 + 1 } else { decimal };
+        let mut result = if n < 0.0 { "-".to_owned() } else { String::new() };
+        if width > 21 {
+            result.push_str(&format!("{mantissa}E{exponent:+03}"));
+        } else if decimal <= 0 {
+            result.push_str("0.");
+            result.extend(std::iter::repeat_n('0', (-decimal) as usize));
+            result.push_str(&digits);
+        } else if decimal as usize >= digits.len() {
+            result.push_str(&digits);
+            result.extend(std::iter::repeat_n('0', decimal as usize - digits.len()));
+        } else {
+            let (whole, fraction) = digits.split_at(decimal as usize);
+            result.push_str(whole);
+            result.push('.');
+            result.push_str(fraction);
+        }
+        result
+    };
+    let mut text = if c.re != 0.0 || c.im == 0.0 { number(c.re) } else { String::new() };
+    if c.im != 0.0 {
+        if c.im < 0.0 { text.push('-'); } else if !text.is_empty() { text.push('+'); }
+        if c.im.abs() != 1.0 { text.push_str(&number(c.im.abs())); }
+        text.push(suffix.unwrap_or('i'));
     }
-    if c.im > 0.0 {
-        format!("{}+{}i", n(c.re), n(c.im))
-    } else {
-        format!("{}{}i", n(c.re), n(c.im))
+    Ok(FValue::Text(text.into()))
+}
+
+// Excel's engineering functions reduce angles against the 64-bit-significand
+// approximation of pi used by extended precision arithmetic. Its residual at
+// the coordinate axes is visible in the 15-digit complex result string.
+fn complex_polar(radius: f64, angle: f64) -> Result<Complex, ErrKind> {
+    use std::f64::consts::FRAC_PI_2;
+    if angle.abs() >= (1u32 << 27) as f64 || !angle.is_finite() {
+        return Err(ErrKind::Num);
     }
+    let quadrant = (angle / FRAC_PI_2).round_ties_even();
+    let high = (-quadrant).mul_add(FRAC_PI_2, angle);
+    // Extended pi/2 has significand 0xc90fdaa22168c235. Its trailing
+    // 0x235 bits are lost when represented by binary64 FRAC_PI_2.
+    const FRAC_PI_2_TAIL: f64 = 0x235 as f64 / (1u64 << 63) as f64;
+    let low = -quadrant * FRAC_PI_2_TAIL;
+    let x = high + low;
+    let tail = (high - x) + low;
+
+    // Taylor series on [-pi/4, pi/4]. Compensate the leading cosine terms
+    // and the reduction tail before rounding each component to binary64.
+    let z = x * x;
+    let sin_coefficients = [
+        -1.0 / 121645100408832000.0, 1.0 / 355687428096000.0,
+        -1.0 / 1307674368000.0, 1.0 / 6227020800.0, -1.0 / 39916800.0,
+        1.0 / 362880.0, -1.0 / 5040.0, 1.0 / 120.0, -1.0 / 6.0,
+    ];
+    let cos_coefficients = [
+        1.0 / 2432902008176640000.0, -1.0 / 6402373705728000.0,
+        1.0 / 20922789888000.0, -1.0 / 87178291200.0, 1.0 / 479001600.0,
+        -1.0 / 3628800.0, 1.0 / 40320.0, -1.0 / 720.0, 1.0 / 24.0,
+    ];
+    let sine = sin_coefficients.into_iter().fold(0.0_f64, |v, c| v.mul_add(z, c));
+    let cosine = cos_coefficients.into_iter().fold(0.0_f64, |v, c| v.mul_add(z, c));
+    let leading = 1.0 - 0.5 * z;
+    let remainder = ((1.0 - leading) - 0.5 * z) - 0.5 * x.mul_add(x, -z);
+    let cos = leading + ((z * z).mul_add(cosine, remainder) - x * tail);
+    let sin = x + (x * z).mul_add(sine, tail * cos);
+    let (re, im) = match (quadrant as i32).rem_euclid(4) {
+        0 => (cos, sin),
+        1 => (-sin, cos),
+        2 => (-cos, -sin),
+        _ => (sin, -cos),
+    };
+    // Excel flushes subnormal numeric results before assembling the text.
+    let scale = |v: f64| {
+        let product = radius * v;
+        if product.is_subnormal() { 0.0 } else { product }
+    };
+    Ok(Complex { re: scale(re), im: scale(im) })
+}
+
+fn complex_radius_power(radius: f64, exponent: f64) -> f64 {
+    if exponent.abs() == 0.5 {
+        let root = radius.sqrt();
+        return if exponent < 0.0 { root.recip() } else { root };
+    }
+    if exponent.fract() != 0.0 {
+        return (exponent * radius.ln()).exp();
+    }
+    if exponent.abs() >= u64::MAX as f64 {
+        return radius.powf(exponent);
+    }
+    // At a binary64 midpoint, rounding to the extended 64-bit significand
+    // first can change the binary64 product. Exponentiation by squaring
+    // amplifies that one-bit difference even for ordinary inputs.
+    let multiply = |a: f64, b: f64| {
+        let product = a * b;
+        if product.is_normal() && product.to_bits() & 1 != 0 {
+            let residual = a.mul_add(b, -product);
+            let adjacent = if residual < 0.0 { product.next_down() } else { product.next_up() };
+            let half_ulp = (product - adjacent).abs() * 0.5;
+            if half_ulp.is_normal() && residual.abs() >= half_ulp * (1.0 - 1.0 / 2048.0) {
+                return adjacent;
+            }
+        }
+        product
+    };
+    let mut n = exponent.abs() as u64;
+    let mut base = radius;
+    let mut power = 1.0;
+    while n > 0 {
+        if n & 1 != 0 { power = multiply(power, base); }
+        n >>= 1;
+        if n != 0 { base = multiply(base, base); }
+    }
+    if exponent < 0.0 { power.recip() } else { power }
 }
 
 fn complex_fn(name: &str, args: &[Arg]) -> Result<FValue, ErrKind> {
-    let get = |i: usize| -> Result<Complex, ErrKind> { parse_complex(&text(args, i)?) };
+    let mut suffix = None;
+    let mut get = |i: usize| parse_complex(&arg(args, i), &mut suffix);
     let out = match name {
         "COMPLEX" => {
-            let re = num(args, 0)?;
-            let im = num(args, 1)?;
-            let suffix = args.get(2).map(|a| a.first().to_text().unwrap_or_default()).unwrap_or_default();
-            let mut s = fmt_complex(Complex { re, im });
-            if suffix == "j" {
-                s = s.replace('i', "j");
-            }
-            return Ok(FValue::Text(s.into()));
+            suffix = match text(args, 2)?.as_str() {
+                "" | "i" => Some('i'),
+                "j" => Some('j'),
+                _ => return Err(ErrKind::Value),
+            };
+            let re = engineering_number(&arg(args, 0))?;
+            let im = engineering_number(&arg(args, 1))?;
+            fmt_complex(Complex { re, im }, suffix)?
         }
         "IMREAL" => FValue::number(get(0)?.re),
         "IMAGINARY" => FValue::number(get(0)?.im),
-        "IMABS" => FValue::number(get(0)?.re.hypot(get(0)?.im)),
+        "IMABS" => {
+            let c = get(0)?;
+            FValue::number(c.re.hypot(c.im))
+        }
         "IMARGUMENT" => {
             let c = get(0)?;
             if c.re == 0.0 && c.im == 0.0 {
@@ -4336,7 +4568,7 @@ fn complex_fn(name: &str, args: &[Arg]) -> Result<FValue, ErrKind> {
         }
         "IMCONJUGATE" => {
             let c = get(0)?;
-            FValue::Text(fmt_complex(Complex { re: c.re, im: -c.im }).into())
+            fmt_complex(Complex { re: c.re, im: -c.im }, suffix)?
         }
         "IMADD" | "IMSUB" | "IMMUL" | "IMDIV" => {
             let a = get(0)?;
@@ -4359,29 +4591,28 @@ fn complex_fn(name: &str, args: &[Arg]) -> Result<FValue, ErrKind> {
                     }
                 }
             };
-            FValue::Text(fmt_complex(r).into())
+            fmt_complex(r, suffix)?
         }
         "IMPOWER" => {
             let a = get(0)?;
-            let n = num(args, 1)?;
+            let n = engineering_number(&arg(args, 1))?;
             let r = a.re.hypot(a.im);
+            if r == 0.0 && n <= 0.0 {
+                return Err(ErrKind::Num);
+            }
             let theta = a.im.atan2(a.re);
-            let rn = r.powf(n);
-            FValue::Text(fmt_complex(Complex {
-                re: rn * (n * theta).cos(),
-                im: rn * (n * theta).sin(),
-            }).into())
+            fmt_complex(complex_polar(complex_radius_power(r, n), n * theta)?, suffix)?
         }
         "IMSQRT" => {
             let a = get(0)?;
             let r = a.re.hypot(a.im).sqrt();
             let theta = a.im.atan2(a.re) / 2.0;
-            FValue::Text(fmt_complex(Complex { re: r * theta.cos(), im: r * theta.sin() }).into())
+            fmt_complex(complex_polar(r, theta)?, suffix)?
         }
         "IMEXP" => {
             let a = get(0)?;
             let e = a.re.exp();
-            FValue::Text(fmt_complex(Complex { re: e * a.im.cos(), im: e * a.im.sin() }).into())
+            fmt_complex(Complex { re: e * a.im.cos(), im: e * a.im.sin() }, suffix)?
         }
         "IMLN" | "IMLOG10" | "IMLOG2" => {
             let a = get(0)?;
@@ -4394,10 +4625,10 @@ fn complex_fn(name: &str, args: &[Arg]) -> Result<FValue, ErrKind> {
                 "IMLOG2" => 2f64.ln(),
                 _ => 1.0,
             };
-            FValue::Text(fmt_complex(Complex {
+            fmt_complex(Complex {
                 re: r.ln() / base,
                 im: a.im.atan2(a.re) / base,
-            }).into())
+            }, suffix)?
         }
         "IMSIN" | "IMCOS" | "IMTAN" => {
             let a = get(0)?;
@@ -4417,7 +4648,7 @@ fn complex_fn(name: &str, args: &[Arg]) -> Result<FValue, ErrKind> {
                     im: (s_im * c_re - s_re * c_im) / d,
                 }
             };
-            FValue::Text(fmt_complex(r).into())
+            fmt_complex(r, suffix)?
         }
         "IMSUM" | "IMPRODUCT" => {
             let mut acc = if name == "IMSUM" {
@@ -4427,7 +4658,7 @@ fn complex_fn(name: &str, args: &[Arg]) -> Result<FValue, ErrKind> {
             };
             for a in args.iter() {
                 for v in a.slice() {
-                    let c = parse_complex(&v.display())?;
+                    let c = parse_complex(v, &mut suffix)?;
                     acc = if name == "IMSUM" {
                         Complex { re: acc.re + c.re, im: acc.im + c.im }
                     } else {
@@ -4438,7 +4669,7 @@ fn complex_fn(name: &str, args: &[Arg]) -> Result<FValue, ErrKind> {
                     };
                 }
             }
-            FValue::Text(fmt_complex(acc).into())
+            fmt_complex(acc, suffix)?
         }
         _ => return Err(ErrKind::Name),
     };
@@ -4753,14 +4984,7 @@ fn coupon_days(
     Ok((pcd, ncd, n, e_len, a_days, dsc))
 }
 
-/// 往前推 n 个月，日取不超过原日的最小值
-fn months_back(y: i32, m: u32, d: u32, n: u32) -> (i32, u32, u32) {
-    let total = (y as i64) * 12 + (m as i64 - 1) - n as i64;
-    let ny = total.div_euclid(12) as i32;
-    let nm = (total.rem_euclid(12) + 1) as u32;
-    let maxd = days_in_month(ny, nm);
-    (ny, nm, d.min(maxd))
-}
+
 
 /// 按月偏移（正数向后、负数向前），若原日期是月末则保持月末（Excel 债券准付息日规则）
 fn shift_months_eom(y: i32, m: u32, d: u32, delta_months: i64, eom: bool) -> (i32, u32, u32) {
@@ -4878,186 +5102,65 @@ fn days_in_month(y: i32, m: u32) -> u32 {
 
 // ---------------------------------------------------------------- 不规则票息
 
-struct Cashflows {
-    /// (距今期数, 现金流)
-    items: Vec<(f64, f64)>,
-    /// 最后一笔本金的折现期数
-    last_t: f64,
-    /// 应计利息
-    accrued: f64,
+fn bond_days(sys: DateSystem, from: f64, to: f64, basis: i32) -> Result<f64, ErrKind> {
+    if to <= from { return Ok(0.0); }
+    match basis {
+        0 | 4 => Ok(days360_count(sys, from, to, basis == 4)? as f64),
+        1..=3 => Ok(to - from),
+        _ => Err(ErrKind::Num),
+    }
 }
 
-/// 生成现金流。odd_first=true 表示首个付息期不规则（issue → first_coupon），
-/// 否则表示最后一个付息期不规则（last_interest → maturity）。
-fn odd_cashflows(
-    sys: DateSystem,
-    settlement: f64,
-    maturity: f64,
-    anchor: f64,
-    rate: f64,
-    freq: i64,
-    odd_first: bool,
-) -> Result<Cashflows, ErrKind> {
-    let step = (12 / freq.max(1)) as u32;
-    if step == 0 {
+// Total coupon, accrued coupon and settlement-to-maturity discount periods,
+// measured against each quasi-coupon period from the last interest date.
+fn odd_last_periods(
+    sys: DateSystem, last: f64, settlement: f64, maturity: f64, freq: i64, basis: i32,
+) -> Result<(f64, f64, f64), ErrKind> {
+    let (y, m, d) = serial_to_date_in(sys, last).ok_or(ErrKind::Num)?;
+    let mut previous = last;
+    let (mut full, mut accrued, mut remaining) = (0.0, 0.0, 0.0);
+    let mut index = 0;
+    while previous < maturity {
+        index += 1;
+        let (ny, nm, nd) = shift_months_eom(y, m, d, index * (12 / freq), false);
+        let next = date_to_serial_in(sys, ny, nm, nd).ok_or(ErrKind::Num)?;
+        let end = next.min(maturity);
+        let length = bond_days(sys, previous, next, basis)?;
+        full += bond_days(sys, previous, end, basis)? / length;
+        accrued += bond_days(sys, previous, end.min(settlement), basis)? / length;
+        remaining += bond_days(sys, previous.max(settlement), end, basis)? / length;
+        previous = next;
+    }
+    Ok((full, accrued, remaining))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn odd_first_periods(
+    sys: DateSystem, issue: f64, settlement: f64, first: f64,
+    maturity: f64, freq: i64, basis: i32,
+) -> Result<(usize, f64, f64, f64), ErrKind> {
+    let (prior, _, _, regular_count) = coupon_frame(sys, first, maturity, freq)?;
+    if prior != first { return Err(ErrKind::Num); }
+    let (_, _, time_periods, length, _, dsc) = coupon_days(sys, settlement, first, freq, basis)?;
+    let first_days = bond_days(sys, issue, first, basis)?;
+    if first_days == length {
+        // Excel's odd-first-period function rejects this exact boundary.
         return Err(ErrKind::Num);
     }
-    let (ay, am, ad) = serial_to_date_in(sys, anchor).ok_or(ErrKind::Num)?;
-    let date_at = |j: i64| -> Option<f64> {
-        let (y, m, d) = if j >= 0 {
-            months_fwd(ay, am, ad, (j as u32) * step)
-        } else {
-            months_back(ay, am, ad, ((-j) as u32) * step)
-        };
-        date_to_serial_in(sys, y, m, d)
-    };
-
-    // 常规期长度（按锚点后一个周期算）
-    let normal = date_at(1).ok_or(ErrKind::Num)? - anchor;
-    if normal <= 0.0 {
-        return Err(ErrKind::Num);
+    if first_days < length {
+        return Ok((regular_count, first_days / length,
+            bond_days(sys, issue, settlement, basis)? / length,
+            bond_days(sys, settlement, first, basis)? / length));
     }
-
-    let mut dates: Vec<f64> = Vec::new();
-    if odd_first {
-        // 付息日从 first_coupon 起算，一直排到到期
-        let mut j = 0i64;
-        loop {
-            let d = date_at(j).ok_or(ErrKind::Num)?;
-            if d > maturity + 0.5 {
-                break;
-            }
-            if d >= maturity - 0.5 {
-                dates.push(maturity);
-                break;
-            }
-            dates.push(d);
-            j += 1;
-            if j > 2000 {
-                return Err(ErrKind::Num);
-            }
-        }
-    } else {
-        // 常规票息排到 last_interest，再补一个到期日（末期不规则）
-        let mut back = 0i64;
-        while date_at(-back).map(|d| d > settlement).unwrap_or(false) {
-            back += 1;
-            if back > 2000 {
-                return Err(ErrKind::Num);
-            }
-        }
-        // 结算日之后的票息日：从 -back+1 到 0
-        let mut j = -(back - 1);
-        while j <= 0 {
-            if let Some(d) = date_at(j) {
-                if d > settlement + 0.5 {
-                    dates.push(d);
-                }
-            }
-            j += 1;
-        }
-        dates.push(maturity);
-    }
-
-    let mut items = Vec::new();
-    let mut accrued = 0.0;
-    let mut t_acc = 0.0;
-    let mut prev = if odd_first { anchor } else { settlement };
-    for (i, d) in dates.iter().enumerate() {
-        let period_days = d - prev;
-        // 与标准期等长（±3 天）时按整期计，避免天数取整造成的漂移
-        let frac = if (period_days - normal).abs() <= 3.0 {
-            1.0
-        } else {
-            period_days / normal
-        };
-        t_acc += frac;
-        let coupon = 100.0 * rate / freq as f64 * frac;
-        if odd_first && i == 0 && settlement < *d {
-            accrued = coupon * ((settlement - anchor).max(0.0) / period_days.max(1.0));
-        }
-        items.push((t_acc, coupon));
-        prev = *d;
-    }
-
-    let last_t = t_acc;
-    Ok(Cashflows { items, last_t, accrued })
+    // Complete quasi-periods following the earliest one earn one coupon
+    // apiece even under actual/360 or actual/365.
+    let (_, next, count, issue_length, _, _) = coupon_days(sys, issue, first, freq, basis)?;
+    let full = (count - 1) as f64 + bond_days(sys, issue, next, basis)? / issue_length;
+    let accrued = accrint_excel(sys, issue, first, settlement, freq as f64, 1.0, freq, basis, true)?;
+    let time = (time_periods - 1) as f64 + dsc / length;
+    Ok((regular_count, full, accrued, time))
 }
 
-fn months_fwd(y: i32, m: u32, d: u32, n: u32) -> (i32, u32, u32) {
-    let total = (y as i64) * 12 + (m as i64 - 1) + n as i64;
-    let ny = total.div_euclid(12) as i32;
-    let nm = (total.rem_euclid(12) + 1) as u32;
-    let maxd = days_in_month(ny, nm);
-    (ny, nm, d.min(maxd))
-}
-
-// ---------------------------------------------------------------- 贝塞尔
-
-/// I_n / J_n：级数展开
-fn bessel_ji(n: u32, x: f64, is_i: bool) -> f64 {
-    let half = x / 2.0;
-    let mut term = 1.0f64;
-    for k in 1..=n {
-        term *= half / k as f64;
-    }
-    let mut sum = term;
-    let mut k = 0u32;
-    loop {
-        k += 1;
-        term *= half * half / ((k as f64) * (k + n) as f64);
-        let add = if is_i || k % 2 == 0 { term } else { -term };
-        sum += add;
-        if term.abs() < 1e-17 * sum.abs().max(1e-300) || k > 500 {
-            break;
-        }
-    }
-    sum
-}
-
-/// K_n / Y_n：用积分表示，Simpson 求积
-/// K_n(x) = ∫₀^∞ e^{-x·cosh t}·cosh(n t) dt
-/// Y_n(x) = (1/π)∫₀^π sin(x·sinθ − nθ)dθ − (1/π)∫₀^∞ [e^{nt} + (−1)^n e^{-nt}]·e^{-x·sinh t} dt
-fn bessel_ky(n: u32, x: f64, is_k: bool) -> Result<f64, ErrKind> {
-    let nn = n as f64;
-    if is_k {
-        let f = |t: f64| -> f64 {
-            let ch = t.cosh();
-            (-x * ch).exp() * (nn * t).cosh()
-        };
-        // 找到积分上限：被积函数足够小
-        let mut tmax = 2.0;
-        while f(tmax) > 1e-15 && tmax < 40.0 {
-            tmax += 0.5;
-        }
-        Ok(simpson(&f, 0.0, tmax, 4000))
-    } else {
-        let f1 = |theta: f64| -> f64 { (x * theta.sin() - nn * theta).sin() };
-        let i1 = simpson(&f1, 0.0, std::f64::consts::PI, 4000);
-        let sign = if n % 2 == 0 { 1.0 } else { -1.0 };
-        let f2 = |t: f64| -> f64 {
-            let e = (nn * t).exp() + sign * (-nn * t).exp();
-            e * (-x * t.sinh()).exp()
-        };
-        let mut tmax = 2.0;
-        while (f2(tmax) > 1e-15 || !f2(tmax).is_finite()) && tmax < 30.0 {
-            tmax += 0.5;
-        }
-        let i2 = simpson(&f2, 0.0, tmax, 4000);
-        Ok((i1 - i2) / std::f64::consts::PI)
-    }
-}
-
-fn simpson<F: Fn(f64) -> f64>(f: &F, a: f64, b: f64, n: usize) -> f64 {
-    let n = if n % 2 == 0 { n } else { n + 1 };
-    let h = (b - a) / n as f64;
-    let mut s = f(a) + f(b);
-    for i in 1..n {
-        let x = a + h * i as f64;
-        s += if i % 2 == 0 { 2.0 * f(x) } else { 4.0 * f(x) };
-    }
-    s * h / 3.0
-}
 
 
 // ---------------------------------------------------------------- ETS
@@ -5130,9 +5233,10 @@ fn ets_run(vals: &[f64], period: usize, alpha: f64, beta: f64, gamma: f64) -> (V
     } else {
         0.0
     };
+    let midpoint = (m - 1) as f64 / 2.0;
     let mut season = vec![0.0; m];
     if m > 1 {
-        // 按整周期去均值初始化，避免把趋势混进季节项
+        // Remove the cycle mean and the trend within each cycle.
         let mut acc = vec![0.0; m];
         let mut cnt = vec![0.0; m];
         let cycles = n / m;
@@ -5144,7 +5248,7 @@ fn ets_run(vals: &[f64], period: usize, alpha: f64, beta: f64, gamma: f64) -> (V
             }
             let cm = vals[lo..hi].iter().sum::<f64>() / (hi - lo) as f64;
             for i in lo..hi {
-                acc[i % m] += vals[i] - cm;
+                acc[i % m] += vals[i] - cm - (i as f64 - lo as f64 - midpoint) * init_trend;
                 cnt[i % m] += 1.0;
             }
         }
@@ -5157,18 +5261,20 @@ fn ets_run(vals: &[f64], period: usize, alpha: f64, beta: f64, gamma: f64) -> (V
             *x -= sm;
         }
     }
-    let mut level = init_level;
+    // The first cycle mean is at its midpoint. The initial level precedes t=0.
+    let mut level = init_level - (midpoint + 1.0) * init_trend;
     let mut trend = init_trend;
     let mut fitted = Vec::with_capacity(n);
     for t in 0..n {
         let s = if m > 1 { season[t % m] } else { 0.0 };
         let pred = level + trend + s;
         fitted.push(pred);
-        let err = vals[t] - pred;
-        let new_level = alpha * (vals[t] - s) + (1.0 - alpha) * (level + trend);
-        let new_trend = beta * (new_level - level) + (1.0 - beta) * trend;
+        let innovation = vals[t] - pred;
+        let correction = alpha * innovation;
+        let new_level = level + trend + correction;
+        let new_trend = trend + beta * correction;
         if m > 1 {
-            season[t % m] = gamma * (vals[t] - new_level) + (1.0 - gamma) * s;
+            season[t % m] = s + gamma * (innovation - correction);
         }
         level = new_level;
         trend = new_trend;
@@ -5276,12 +5382,24 @@ fn linfit(x: &[f64], y: &[f64]) -> Result<(f64, f64), ErrKind> {
 
 // ---------------------------------------------------------------- 单位换算
 
-fn convert_unit(v: f64, from: &str, to: &str) -> Result<FValue, ErrKind> {
-    let f = from.trim();
-    let t = to.trim();
-    if f == t {
-        return Ok(FValue::number(v));
+fn unit_prefix(prefix: &str, binary_allowed: bool) -> Option<f64> {
+    if binary_allowed && let Some(p) = prefix.strip_suffix('i') {
+        let power = match p {
+            "k" => 1, "M" => 2, "G" => 3, "T" => 4, "P" => 5, "E" => 6, "Z" => 7, "Y" => 8,
+            _ => return None,
+        };
+        return Some(1024_f64.powi(power));
     }
+    let power = match prefix {
+        "" => 0, "Y" => 24, "Z" => 21, "E" => 18, "P" => 15, "T" => 12, "G" => 9, "M" => 6,
+        "k" => 3, "h" => 2, "da" | "e" => 1, "d" => -1, "c" => -2, "m" => -3, "u" => -6,
+        "n" => -9, "p" => -12, "f" => -15, "a" => -18, "z" => -21, "y" => -24,
+        _ => return None,
+    };
+    Some(10_f64.powi(power))
+}
+
+fn convert_unit(v: f64, from: &str, to: &str) -> Result<FValue, ErrKind> {
     let temp = |u: &str| -> Option<char> {
         match u {
             "C" | "cel" => Some('C'),
@@ -5290,7 +5408,8 @@ fn convert_unit(v: f64, from: &str, to: &str) -> Result<FValue, ErrKind> {
             _ => None,
         }
     };
-    if let (Some(a), Some(b)) = (temp(f), temp(t)) {
+    if let (Some(a), Some(b)) = (temp(from), temp(to)) {
+        if a == b { return Ok(FValue::number(v)); }
         let celsius = match a {
             'C' => v,
             'F' => (v - 32.0) * 5.0 / 9.0,
@@ -5309,30 +5428,26 @@ fn convert_unit(v: f64, from: &str, to: &str) -> Result<FValue, ErrKind> {
         Time,
         Volume,
         Area,
+        Information,
     }
     let ratio = |u: &str| -> Option<(Dim, f64)> {
         Some(match u {
             "m" => (Dim::Length, 1.0),
-            "km" => (Dim::Length, 1000.0),
-            "cm" => (Dim::Length, 0.01),
-            "mm" => (Dim::Length, 0.001),
             "mi" => (Dim::Length, 1609.344),
             "yd" => (Dim::Length, 0.9144),
             "ft" => (Dim::Length, 0.3048),
             "in" => (Dim::Length, 0.0254),
             "Nmi" => (Dim::Length, 1852.0),
             "g" => (Dim::Mass, 0.001),
-            "kg" => (Dim::Mass, 1.0),
             "lbm" => (Dim::Mass, 0.45359237),
             "ozm" => (Dim::Mass, 0.028349523125),
             "ton" => (Dim::Mass, 907.18474),
             "sec" | "s" => (Dim::Time, 1.0),
-            "min" => (Dim::Time, 60.0),
+            "min" | "mn" => (Dim::Time, 60.0),
             "hr" => (Dim::Time, 3600.0),
-            "day" => (Dim::Time, 86400.0),
+            "day" | "d" => (Dim::Time, 86400.0),
             "yr" => (Dim::Time, 31_557_600.0),
             "l" | "L" => (Dim::Volume, 1.0),
-            "ml" => (Dim::Volume, 0.001),
             "gal" => (Dim::Volume, 3.785411784),
             "qt" => (Dim::Volume, 0.946352946),
             "pt" => (Dim::Volume, 0.473176473),
@@ -5340,15 +5455,24 @@ fn convert_unit(v: f64, from: &str, to: &str) -> Result<FValue, ErrKind> {
             "tsp" => (Dim::Volume, 0.00492892159),
             "tbs" => (Dim::Volume, 0.0147867648),
             "m2" => (Dim::Area, 1.0),
-            "km2" => (Dim::Area, 1_000_000.0),
             "ha" => (Dim::Area, 10_000.0),
             "ft2" => (Dim::Area, 0.09290304),
             "in2" => (Dim::Area, 0.00064516),
-            _ => return None,
+            _ => {
+                let units = [("byte", Dim::Information, 8.0, 1), ("bit", Dim::Information, 1.0, 1),
+                    ("sec", Dim::Time, 1.0, 1), ("s", Dim::Time, 1.0, 1),
+                    ("m2", Dim::Area, 1.0, 2), ("m^2", Dim::Area, 1.0, 2),
+                    ("m", Dim::Length, 1.0, 1), ("g", Dim::Mass, 0.001, 1),
+                    ("l", Dim::Volume, 1.0, 1), ("L", Dim::Volume, 1.0, 1)];
+                return units.iter().find_map(|&(unit, dim, factor, power)| {
+                    let prefix = u.strip_suffix(unit)?;
+                    Some((dim, factor * unit_prefix(prefix, dim == Dim::Information)?.powi(power)))
+                });
+            }
         })
     };
-    match (ratio(f), ratio(t)) {
-        (Some((da, a)), Some((db, b))) if da == db => Ok(FValue::number(v * a / b)),
+    match (ratio(from), ratio(to)) {
+        (Some((da, a)), Some((db, b))) if da == db => Ok(FValue::number(v * (a / b))),
         _ => Err(ErrKind::Na),
     }
 }

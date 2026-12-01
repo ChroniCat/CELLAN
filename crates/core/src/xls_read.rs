@@ -538,6 +538,7 @@ pub fn load_from_stream(path: &Path, stream: &[u8]) -> Result<Workbook> {
     let calc_manual = read_calc_manual_stream(stream);
 
     let mut wb = Workbook::new_blank();
+    wb.compatibility_version = 1;
     wb.calc_manual = calc_manual;
     wb.precision_as_displayed = precision_as_displayed(stream);
     if date1904 {

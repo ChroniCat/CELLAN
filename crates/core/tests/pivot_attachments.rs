@@ -193,7 +193,17 @@ fn nonstandard_worksheet_paths_and_empty_prefixed_registries_are_supported() {
             return String::from_utf8(bytes).unwrap().replace(sheet.trim_start_matches("xl/"), "../custom/sheets/report.xml").into_bytes();
         }
         if part == "xl/workbook.xml" {
-            return String::from_utf8(bytes).unwrap().replace("</workbook>", "<x:pivotCaches xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"/><extLst><ext uri=\"marker\"/></extLst></workbook>").into_bytes();
+            let mut workbook = String::from_utf8(bytes).unwrap();
+            let caches = r#"<x:pivotCaches xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>"#;
+            // Keep a single, last extLst when the fresh workbook already carries
+            // a compatibility-version extension.
+            if let Some(pos) = workbook.find("<extLst") {
+                workbook.insert_str(pos, caches);
+                workbook = workbook.replacen("</extLst>", r#"<ext uri="marker"/></extLst>"#, 1);
+            } else {
+                workbook = workbook.replace("</workbook>", &format!(r#"{caches}<extLst><ext uri="marker"/></extLst></workbook>"#));
+            }
+            return workbook.into_bytes();
         }
         bytes
     }).unwrap();
@@ -202,6 +212,7 @@ fn nonstandard_worksheet_paths_and_empty_prefixed_registries_are_supported() {
     assert_eq!(rels.iter().filter(|r| r["Type"].ends_with("/pivotTable")).count(), 2);
     for rel in rels { assert!(!xml(&path, &resolve(renamed, &rel["Target"])).is_empty()); }
     let workbook = xml(&path, "xl/workbook.xml");
+    assert_eq!(tags(&workbook, "extLst").len(), 1);
     assert_eq!(tags(&workbook, "pivotCaches").len(), 1);
     assert_eq!(tags(&workbook, "pivotCache").len(), 2);
     let workbook = String::from_utf8(workbook).unwrap();

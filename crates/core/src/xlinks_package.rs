@@ -1,5 +1,6 @@
 use super::{ExternalBook, ResolvedFilter, defined_names_xml, sheet_data_xml_filtered, xml_escape};
-use anyhow::{Context, Result};
+use crate::patch::append_to_node;
+use anyhow::Result;
 use roxmltree::{Document, Node};
 
 pub(super) fn main_child(n: Node<'_, '_>, p: Node<'_, '_>, name: &str) -> bool {
@@ -17,23 +18,6 @@ fn tag_namespace(parent: Node<'_, '_>, tag: &str, markup: &str) -> String {
         result.insert_str(tag.len() + 1, &format!(r#" xmlns="{}""#, xml_escape(ns)));
     }
     result
-}
-
-fn append_to_node(xml: &str, parent: Node<'_, '_>, markup: &str) -> Result<String> {
-    let bounds = parent.range();
-    let original = &xml[bounds.clone()];
-    let mut result = xml.to_owned();
-    if original.ends_with("/>") {
-        let name = original[1..]
-            .split(|c: char| c.is_whitespace() || c == '/' || c == '>')
-            .next()
-            .unwrap_or("");
-        result.replace_range(bounds.end - 2..bounds.end, &format!(">{markup}</{name}>"));
-    } else {
-        let close = original.rfind("</").context("XML 元素缺少结束标记")?;
-        result.insert_str(bounds.start + close, markup);
-    }
-    Ok(result)
 }
 
 pub(super) fn append_package_child(xml: &mut String, tag: &str, markup: &str) -> Result<()> {

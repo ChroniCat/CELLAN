@@ -302,6 +302,7 @@ fn clock_now() -> (i64, i32) {
 #[derive(Clone, Copy, Debug)]
 pub struct EvalCtx {
     pub date_system: DateSystem,
+    pub compatibility_version: u32,
     pub now_snapshot: Option<f64>,
 }
 
@@ -310,6 +311,7 @@ impl EvalCtx {
     pub fn from_ambient() -> Self {
         Self {
             date_system: current_date_system(),
+            compatibility_version: 2,
             now_snapshot: now_snapshot(),
         }
     }
@@ -318,6 +320,7 @@ impl EvalCtx {
     pub fn for_workbook(sys: DateSystem) -> Self {
         Self {
             date_system: sys,
+            compatibility_version: 2,
             now_snapshot: Some(now_snapshot().unwrap_or_else(|| now_serial_uncached_in(sys))),
         }
     }
@@ -325,6 +328,10 @@ impl EvalCtx {
     #[inline]
     pub fn now_serial(self) -> f64 {
         self.now_snapshot.unwrap_or_else(|| now_serial_uncached_in(self.date_system))
+    }
+
+    pub(crate) fn from_workbook(wb: &crate::Workbook) -> Self {
+        Self { compatibility_version: wb.compatibility_version, ..Self::for_workbook(wb.date_system) }
     }
 }
 
@@ -3269,7 +3276,11 @@ pub(super) fn call_by_id_in(
         }),
 
         // ---------------- 文本
-        FuncId::Len => r(|| lift_unary(args, |v| Ok(FValue::number(v.to_text()?.chars().count() as f64)))),
+        FuncId::Len => r(|| lift_unary(args, |v| {
+            let text = v.to_text()?;
+            let length = if ctx.compatibility_version >= 2 { text.chars().count() } else { text.encode_utf16().count() };
+            Ok(FValue::number(length as f64))
+        })),
         FuncId::Left => r(|| lift_args(args, 2, |v| {
             let s = v.first().copied().unwrap_or(&FValue::Empty).to_text()?;
             let nf = match v.get(1) {
@@ -3443,24 +3454,20 @@ pub(super) fn call_by_id_in(
                     if nth > s.len() as f64 + 1.0 {
                         return Ok(FValue::Text(s.into()));
                     }
-                    let nth = nth as usize;
-                    let mut count = 0;
-                    let mut out = String::new();
-                    let mut rest = s.as_str();
-                    while let Some(pos) = rest.find(&old) {
-                        count += 1;
-                        out.push_str(&rest[..pos]);
-                        if count == nth {
-                            out.push_str(&new);
-                            rest = &rest[pos + old.len()..];
-                            out.push_str(rest);
+                    // With instance_num Excel counts overlapping matches.
+                    let step = old.chars().next().unwrap().len_utf8();
+                    let mut start = 0;
+                    for occurrence in 1..=nth as usize {
+                        let Some(pos) = s[start..].find(&old) else { break };
+                        let pos = start + pos;
+                        if occurrence == nth as usize {
+                            let mut out = s;
+                            out.replace_range(pos..pos + old.len(), &new);
                             return Ok(FValue::Text(out.into()));
                         }
-                        out.push_str(&old);
-                        rest = &rest[pos + old.len()..];
+                        start = pos + step;
                     }
-                    out.push_str(rest);
-                    Ok(FValue::Text(out.into()))
+                    Ok(FValue::Text(s.into()))
                 }
             }
         })),
@@ -4520,10 +4527,10 @@ pub(super) fn call_by_id_in(
         FuncId::Npv => r(|| {
             let rate = num(args, 0)?;
             let flows = numbers(args, 1)?;
-            let mut v = 0.0;
-            for (i, f) in flows.iter().enumerate() {
-                v += f / (1.0 + rate).powi(i as i32 + 1);
+            if rate == -1.0 && !flows.is_empty() {
+                return Err(ErrKind::Div0);
             }
+            let v = flows.iter().rev().fold(0.0, |pv, cash| (pv + cash) / (1.0 + rate));
             Ok(FValue::number(v))
         }),
         FuncId::Sln => r(|| {

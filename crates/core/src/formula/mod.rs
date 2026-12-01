@@ -2034,6 +2034,7 @@ impl<'a> Calc<'a> {
         };
         let ctx = functions::EvalCtx {
             date_system: wb.date_system,
+            compatibility_version: wb.compatibility_version,
             now_snapshot: Some(snap),
         };
         Self::with_ctx(wb, ctx, true, prev_system, prev_now, None, None)
@@ -12814,7 +12815,7 @@ pub(crate) fn probe_blocked_spill_shape(wb: &Workbook, key: deps::CellKey) -> Sp
     let body = expanded.as_deref().unwrap_or(raw);
     let mut anchor_scope = HashSet::with_capacity(1);
     anchor_scope.insert(key);
-    let ctx = functions::EvalCtx::for_workbook(wb.date_system);
+    let ctx = functions::EvalCtx::from_workbook(wb);
     let mut calc = Calc::new_worker(wb, ctx, Some(&anchor_scope), None);
     calc.cur_sheet = si;
     calc.cur = (r, c);
@@ -13295,7 +13296,7 @@ fn recalc_dirty_impl(
     }
     order.dedup();
     let prev_now = functions::ensure_now_snapshot_in(wb.date_system);
-    let eval_ctx = functions::EvalCtx::for_workbook(wb.date_system);
+    let eval_ctx = functions::EvalCtx::from_workbook(wb);
 
     // Ultra-fast path for width-1 sequential chains (`chain 1M`): skips building both 32 MB
     // `HashSet<CellKey>` AND `Plan::build` CSR structures completely!
@@ -13885,7 +13886,7 @@ fn recalc_selected(
     normalize_displayed_inputs(wb);
     if profile_enabled() { prof_reset(); }
     let prev_now = functions::ensure_now_snapshot_in(wb.date_system);
-    let eval_ctx = functions::EvalCtx::for_workbook(wb.date_system);
+    let eval_ctx = functions::EvalCtx::from_workbook(wb);
     // 重算不是用户编辑：记下 edited，写回后再恢复。否则未改过的表
     // （尤其是动态数组表）会被当成 dirty，保存时整表重写，_xlfn 前缀
     // 和溢出缓存都会丢，Excel 打不开/结果不对。

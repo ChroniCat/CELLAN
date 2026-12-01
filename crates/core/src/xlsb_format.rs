@@ -223,8 +223,9 @@ fn sheet(data: impl Read, sh: &mut Sheet, ids: &[u16]) -> Result<()> {
 
 pub(super) fn apply(path: &Path, wb: &mut Workbook) -> Result<()> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
-    let (sheets, style_part, precision_as_displayed) = parts(&mut zip)?;
+    let (sheets, style_part, precision_as_displayed, compatibility_version) = parts(&mut zip)?;
     wb.precision_as_displayed = precision_as_displayed;
+    wb.compatibility_version = compatibility_version;
     let palette = crate::style_theme::load(path, &[]).palette;
     let ids = if let Some(part) = style_part {
         styles(zip.by_name(&part)?, &palette, wb)?
@@ -240,7 +241,7 @@ pub(super) fn apply(path: &Path, wb: &mut Workbook) -> Result<()> {
 
 pub(super) fn parts(
     zip: &mut zip::ZipArchive<std::fs::File>,
-) -> Result<(HashMap<String, String>, Option<String>, bool)> {
+) -> Result<(HashMap<String, String>, Option<String>, bool, u32)> {
     let mut rels = String::new();
     zip.by_name("xl/_rels/workbook.bin.rels")?
         .read_to_string(&mut rels)?;
@@ -272,8 +273,12 @@ pub(super) fn parts(
     }
     let mut sheets = HashMap::new();
     let mut precision_as_displayed = false;
+    let mut compatibility_version = 1;
     records(zip.by_name("xl/workbook.bin")?, |id, b| {
-        if id == 0x9d && b.len() >= 26 {
+        if id == 5135 && b.len() >= 12 {
+            // BrtWorkbookCompatibilityVersion contains FRTHeader, dwWarnBelowVersion, dwSetVersion.
+            compatibility_version = dword(b, 8);
+        } else if id == 0x9d && b.len() >= 26 {
             // BrtCalcProp.fFullPrec is bit 3 of the flags word after cConcurrentCalc.
             precision_as_displayed = word(b, 24) & 0x0008 == 0;
         } else if id == 0x9c
@@ -284,11 +289,27 @@ pub(super) fn parts(
             sheets.insert(name, part.clone());
         }
     })?;
-    Ok((sheets, style_part, precision_as_displayed))
+    Ok((sheets, style_part, precision_as_displayed, compatibility_version))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn workbook_compatibility_version_from_biff12_record() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/office-compat/real.xlsb");
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("compatibility.xlsb");
+        std::fs::copy(&fixture, &path).unwrap();
+        let mut body = crate::fixups::read_part_file(&path, "xl/workbook.bin").unwrap();
+        assert!(body.ends_with(&[0x84, 0x01, 0])); // BrtEndBook
+        let record = [0x8f, 0x28, 12, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0];
+        body.splice(body.len()-3..body.len()-3, record);
+        crate::patch::append_entry(&path, "xl/workbook.bin", &body).unwrap();
+        let (wb, _) = super::super::load_xlsb(&path, false, None).unwrap();
+        assert_eq!(wb.compatibility_version, 2);
+        assert_eq!(crate::formula::eval_formula(&wb, 0, "=LEN(\"😀\")"), crate::formula::FValue::Number(1.0));
+    }
+
     #[test]
     fn native_xlsb_import_reads_brt_calc_prop_full_precision() {
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

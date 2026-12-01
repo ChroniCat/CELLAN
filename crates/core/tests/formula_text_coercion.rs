@@ -2,6 +2,32 @@ use sheetcore::formula::{ErrKind, FValue, eval_formula};
 use sheetcore::{Cell, Value, Workbook};
 
 #[test]
+fn excel_text_controls_unicode_errors_and_overlapping_substitutions() {
+    let wb = Workbook::new_blank();
+    for (expr, result) in [
+        (r#"=SUBSTITUTE("abababa","aba","X",2)"#, "abXba"),
+        (r#"=SUBSTITUTE("abababa","aba","X")"#, "XbX"),
+        (r#"=SUBSTITUTE("🍎🍎🍎","🍎🍎","X",2)"#, "🍎X"),
+        (r#"=CLEAN(UNICHAR(127)&UNICHAR(128)&UNICHAR(159)&UNICHAR(160))"#, "\u{7f}\u{a0}"),
+        ("=UNICHAR(128512)", "😀"),
+    ] {
+        assert_eq!(eval_formula(&wb, 0, expr), FValue::Text(result.into()), "{expr}");
+    }
+    for (expr, error) in [
+        ("=UNICHAR(55296)", ErrKind::Na),
+        ("=UNICHAR(64976)", ErrKind::Na),
+        ("=UNICHAR(131071)", ErrKind::Na),
+        ("=UNICHAR(2147483647)", ErrKind::Na),
+        ("=UNICHAR(2147483648)", ErrKind::Value),
+        ("=UNICHAR(1114112)", ErrKind::Value),
+        (r#"=VALUE("12/00")"#, ErrKind::Value),
+        (r#"=DATEVALUE("1/0")"#, ErrKind::Value),
+    ] {
+        assert_eq!(eval_formula(&wb, 0, expr), FValue::Error(error), "{expr}");
+    }
+}
+
+#[test]
 fn numeric_text_uses_excel_input_precision_and_common_finance_formats() {
     let mut wb = Workbook::new_blank();
     wb.sheets[0].set(

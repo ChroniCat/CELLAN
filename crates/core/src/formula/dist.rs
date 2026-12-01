@@ -1,45 +1,30 @@
 //! 特殊函数与分布数值实现（不依赖第三方库）
 
-/// 互补误差函数（Numerical Recipes erfcc，相对误差 < 1.2e-7）
-pub fn erfc(x: f64) -> f64 {
-    if x == 0.0 {
-        return 1.0;
-    }
-    // 小 |x| 用级数，精度比 NR 近似高得多
-    if x.abs() < 2.0 {
-        let mut term = x;
-        let mut sum = x;
-        let x2 = x * x;
-        let mut n = 0u32;
-        while term.abs() > 1e-18 && n < 200 {
-            n += 1;
-            term *= -x2 / n as f64;
-            sum += term / (2 * n + 1) as f64;
+// Sum erf directly near zero; in the tails erfc(x) = Q(1/2, x²) avoids cancellation.
+fn erf_series(x: f64) -> f64 {
+    let mut term = x;
+    let mut sum = x;
+    for k in 1..100 {
+        term *= -x * x / k as f64;
+        let add = term / (2 * k + 1) as f64;
+        sum += add;
+        if add.abs() <= sum.abs() * f64::EPSILON {
+            break;
         }
-        return 1.0 - 2.0 / std::f64::consts::PI.sqrt() * sum;
     }
-    let z = x.abs();
-    let t = 1.0 / (1.0 + 0.5 * z);
-    let ans = t
-        * (-z * z - 1.26551223
-            + t * (1.00002368
-                + t * (0.37409196
-                    + t * (0.09678418
-                        + t * (-0.18628806
-                            + t * (0.27886807
-                                + t * (-1.13520398
-                                    + t * (1.48851587
-                                        + t * (-0.82215223 + t * 0.17087277)))))))))
-        .exp();
-    if x >= 0.0 {
-        ans
-    } else {
-        2.0 - ans
+    std::f64::consts::FRAC_2_SQRT_PI * sum
+}
+
+pub fn erfc(x: f64) -> f64 {
+    if x.abs() < 1.5 {
+        return 1.0 - erf_series(x);
     }
+    let tail = if x.abs() > 28.0 { 0.0 } else { gamma_q_cf(0.5, x * x) };
+    if x < 0.0 { 2.0 - tail } else { tail }
 }
 
 pub fn erf(x: f64) -> f64 {
-    1.0 - erfc(x)
+    if x.abs() < 1.5 { erf_series(x) } else { (1.0 - erfc(x.abs())).copysign(x) }
 }
 
 /// 标准正态密度
@@ -263,6 +248,85 @@ pub fn ibeta(a: f64, b: f64, x: f64) -> f64 {
     } else {
         1.0 - bt * betacf(b, a, 1.0 - x) / b
     }
+}
+
+// Stirling remainder for log Γ(n), at positive integer n. Small n use exact
+// factorials. Above 8 the first omitted Bernoulli term is below 4e-15.
+fn factorial_stirling_error(n: f64) -> f64 {
+    if n < 8.0 {
+        let factorial = (1..n as u32).fold(1.0_f64, |f, i| f * i as f64);
+        return factorial.ln() + n - ((n - 0.5) * n.ln() + 0.5 * std::f64::consts::TAU.ln());
+    }
+    let inv = 1.0 / n;
+    let t = inv * inv;
+    inv * (1.0/12.0 + t * (-1.0/360.0 + t * (1.0/1260.0 + t * (-1.0/1680.0
+        + t * (1.0/1188.0 - t * (691.0/360360.0 - t/156.0))))))
+}
+
+/// log(1+u) - u for the binomial deviance near its mean.
+fn log1pmx(u: f64) -> f64 {
+    if u.abs() > 0.125 {
+        return u.ln_1p() - u;
+    }
+    let mut power = -u * u;
+    let mut sum = power * 0.5;
+    for k in 3..40 {
+        power *= -u;
+        let term = power / k as f64;
+        sum += term;
+        if term.abs() <= f64::EPSILON * sum.abs() { break; }
+    }
+    sum
+}
+
+// DiDonato–Morris continued fraction for I_x(a,b), evaluated by modified
+// Lentz iteration. delta = a - (a+b)x is nonnegative on this tail.
+fn binomial_beta_fraction(a: f64, b: f64, x: f64, y: f64, delta: f64) -> f64 {
+    let mut denom = (1.0 + delta) / (1.0 + 1.0 / a);
+    let mut upper = denom;
+    let mut lower = 0.0;
+    for i in 1..=100_000 {
+        let j = i as f64;
+        let s = a + 2.0 * j - 1.0;
+        let p = 1.0 + (j - 1.0) / a;
+        let w = j * x * (b - j);
+        let u = (p * (p + b / a)) * (a / s).powi(2) * (w * x);
+        let v = w / s + j + ((a + j) / (a + 1.0 + 2.0 * j)) * (1.0 + delta + j * (1.0 + y));
+        upper = v + u / upper;
+        lower = 1.0 / (v + u * lower);
+        let step = upper * lower;
+        denom *= step;
+        if (step - 1.0).abs() <= 3.0 * f64::EPSILON { break; }
+    }
+    1.0 / denom
+}
+
+/// Binomial CDF for interior k and p. Evaluate the incomplete beta prefactor
+/// around its mode, avoiding subtraction of large, close log-gamma values.
+pub(super) fn binomial_beta_cdf(k: f64, n: f64, p: f64) -> f64 {
+    let a = n - k;
+    let b = k + 1.0;
+    // I_{1/2}(a,a) is exactly one half by symmetry.
+    if a == b && p == 0.5 { return 0.5; }
+    let total = n + 1.0;
+    let q = 1.0 - p;
+    let delta = if p < 0.5 { total.mul_add(p, -b) } else { (-total).mul_add(q, a) };
+    let dev = |shape: f64, probability: f64, u: f64| {
+        shape * if u < -0.5 {
+            ((total / shape) * probability).ln() - u
+        } else { log1pmx(u) }
+    };
+    let deviance = dev(a, q, -delta/a) + dev(b, p, delta/b);
+    let correction = factorial_stirling_error(total) - factorial_stirling_error(a) - factorial_stirling_error(b);
+    let scale = (a * (b / total) / std::f64::consts::TAU).sqrt() * (deviance + correction).exp();
+    if scale == 0.0 {
+        return if delta >= 0.0 { 0.0 } else { 1.0 };
+    }
+    if delta >= 0.0 {
+        scale * binomial_beta_fraction(a, b, q, p, delta)
+    } else {
+        1.0 - scale * binomial_beta_fraction(b, a, p, q, -delta)
+    }.clamp(0.0, 1.0)
 }
 
 /// 单调函数求逆（动态上下界外扩 + 相对误差二分）

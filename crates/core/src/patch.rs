@@ -11,6 +11,83 @@ use std::path::Path;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
+pub(crate) fn append_to_node(xml: &str, parent: roxmltree::Node<'_, '_>, markup: &str) -> Result<String> {
+    let bounds = parent.range();
+    let original = &xml[bounds.clone()];
+    let mut result = xml.to_owned();
+    if original.ends_with("/>") {
+        let name = original[1..]
+            .split(|c: char| c.is_whitespace() || c == '/' || c == '>')
+            .next()
+            .unwrap_or("");
+        result.replace_range(bounds.end - 2..bounds.end, &format!(">{markup}</{name}>"));
+    } else {
+        let close = original.rfind("</").context("XML 元素缺少结束标记")?;
+        result.insert_str(bounds.start + close, markup);
+    }
+    Ok(result)
+}
+
+const COMPAT_VERSION_NS: &str = "http://schemas.microsoft.com/office/spreadsheetml/2024/workbookCompatibilityVersion";
+const COMPAT_EXTENSION: &str = "{D14903EA-33C4-47F7-8F05-3474C54BE107}";
+
+fn compat_extension<'a>(list: roxmltree::Node<'a, 'a>) -> Option<roxmltree::Node<'a, 'a>> {
+    list.children().find(|n| n.has_tag_name("ext")
+        && n.tag_name().namespace() == list.tag_name().namespace()
+        && n.attribute("uri").is_some_and(|uri| uri.eq_ignore_ascii_case(COMPAT_EXTENSION)))
+}
+
+fn compat_list<'a>(root: roxmltree::Node<'a, 'a>) -> Option<roxmltree::Node<'a, 'a>> {
+    root.children().find(|n| n.has_tag_name("extLst") && n.tag_name().namespace() == root.tag_name().namespace())
+}
+
+pub(crate) fn compatibility_version_xml(xml: &str) -> u32 {
+    if !xml.contains(COMPAT_VERSION_NS) { return 1; }
+    let Ok(doc) = roxmltree::Document::parse(xml) else { return 1 };
+    compat_list(doc.root_element()).and_then(compat_extension)
+        .and_then(|ext| ext.children().find(|n| n.has_tag_name((COMPAT_VERSION_NS, "version"))))
+        .and_then(|version| version.attribute("setVersion")).and_then(|v| v.parse().ok()).unwrap_or(1)
+}
+
+pub(crate) fn set_compatibility_version(xml: &mut String, version: u32) -> Result<()> {
+    let version = version.max(1);
+    if compatibility_version_xml(xml).max(1) == version { return Ok(()); }
+    let doc = roxmltree::Document::parse(xml)?;
+    let root = doc.root_element();
+    let list = compat_list(root);
+    let extension = list.and_then(compat_extension);
+    let element = extension.and_then(|ext| ext.children().find(|n| n.has_tag_name((COMPAT_VERSION_NS, "version"))));
+    if let Some(node) = element && let Some(attr) = node.attribute_node("setVersion") {
+        // An overlay may lower the version. In that case also lower a now-invalid warning threshold.
+        let mut fields = vec![attr.range_value()];
+        if let Some(warn) = node.attribute_node("warnBelowVersion")
+            && warn.value().parse::<u32>().is_ok_and(|w| w > version)
+        {
+            fields.push(warn.range_value());
+        }
+        fields.sort_by_key(|range| std::cmp::Reverse(range.start));
+        let value = version.to_string();
+        for range in fields { xml.replace_range(range, &value); }
+        return Ok(());
+    }
+    let markup = format!(r#"<cv:version xmlns:cv="{COMPAT_VERSION_NS}" setVersion="{version}"/>"#);
+    if let Some(node) = element {
+        xml.replace_range(node.range(), &markup);
+    } else if let Some(ext) = extension {
+        *xml = append_to_node(xml, ext, &markup)?;
+    } else {
+        // Bind the main namespace locally even when the workbook uses a named prefix.
+        let ns = crate::model::xml_escape(root.tag_name().namespace().unwrap_or(""));
+        let ext = format!(r#"<ext xmlns="{ns}" uri="{COMPAT_EXTENSION}">{markup}</ext>"#);
+        if let Some(list) = list {
+            *xml = append_to_node(xml, list, &ext)?;
+        } else {
+            *xml = append_to_node(xml, root, &format!(r#"<extLst xmlns="{ns}">{ext}</extLst>"#))?;
+        }
+    }
+    Ok(())
+}
+
 /// workbookPr/@date1904：true/1 都算（Excel 写 "1"，有些工具写 "true"）
 pub fn read_date1904(path: &Path) -> bool {
     workbook_xml(path).is_some_and(|xml| date1904_xml(&xml))
@@ -3867,6 +3944,21 @@ pub fn set_calc_mode(xml: &str, manual: bool) -> String {
 
 #[cfg(test)]
 mod calc_mode_tests {
+    #[test]
+    fn compatibility_version_preserves_sibling_extensions_and_downgrades_warning() {
+        use super::{COMPAT_EXTENSION, COMPAT_VERSION_NS, compatibility_version_xml, set_compatibility_version};
+        let sibling = r#"<m:ext uri="test"><other:version xmlns:other="other" setVersion="9"/></m:ext>"#;
+        let mut xml = format!(r#"<m:workbook xmlns:m="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><m:extLst>{sibling}</m:extLst></m:workbook>"#);
+        assert_eq!(compatibility_version_xml(&xml), 1);
+        set_compatibility_version(&mut xml, 4).unwrap();
+        assert_eq!(compatibility_version_xml(&xml), 4);
+        assert!(xml.contains(sibling) && xml.contains(COMPAT_EXTENSION) && xml.contains(COMPAT_VERSION_NS));
+        let mut xml = xml.replace("setVersion=\"4\"", "warnBelowVersion=\"3\" setVersion=\"4\"");
+        set_compatibility_version(&mut xml, 2).unwrap();
+        assert_eq!(compatibility_version_xml(&xml), 2);
+        assert!(xml.contains(sibling) && xml.contains("warnBelowVersion=\"2\""));
+    }
+
     use super::set_calc_mode;
 
     #[test]

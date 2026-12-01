@@ -2126,6 +2126,7 @@ pub fn calc_snapshot_workbook(wb: &crate::model::Workbook) -> crate::model::Work
     out.styles = wb.styles.clone();
     out.path = wb.path.clone();
     out.date_system = wb.date_system;
+    out.compatibility_version = wb.compatibility_version;
     out.calc_manual = wb.calc_manual;
     out.precision_as_displayed = wb.precision_as_displayed;
     out.calc_iterate = wb.calc_iterate;

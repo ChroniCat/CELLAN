@@ -235,8 +235,9 @@ fn bonds_and_regex() {
     // 2026-01-15 → 2031-01-15，票面 5%，半年付息
     let s = 46037.0;
     let m = 47863.0;
-    close(num(&wb, &format!("=DISC({s},{m},96,100)")), 0.007886089813800658, 1e-12);
-    close(num(&wb, &format!("=PRICEDISC({s},{m},0.04,100)")), 79.71111111111111, 1e-9);
+    close(num(&wb, &format!("=DISC({s},{m},96,100)")), 0.008, 1e-12);
+    close(num(&wb, &format!("=PRICEDISC({s},{m},0.04,100)")), 80.0, 1e-9);
+    close(num(&wb, "=PRICEDISC(45306,45671,0.05,100,3)"), 95.0, 1e-12);
     // 半年付息、5 年、票面 5%、收益率 6% → 95.73489858
     close(num(&wb, &format!("=PRICE({s},{m},0.05,0.06,100,2)")), 95.73489858161207, 1e-9);
     // 从价格反解收益率，必须回到 6%
@@ -244,8 +245,8 @@ fn bonds_and_regex() {
     close(num(&wb, &format!("=COUPNUM({s},{m},2)")), 10.0, 1e-12);
     close(num(&wb, &format!("=COUPNCD({s},{m},2)")), 46218.0, 1e-12);
     close(num(&wb, &format!("=COUPPCD({s},{m},2)")), 46037.0, 1e-12);
-    close(num(&wb, &format!("=INTRATE({s},{m},95,100)")), 0.010376434, 1e-9);
-    close(num(&wb, &format!("=RECEIVED({s},{m},95,0.05)")), 127.2794938593, 1e-9);
+    close(num(&wb, &format!("=INTRATE({s},{m},95,100)")), (100.0 - 95.0) / (95.0 * 5.0), 1e-9);
+    close(num(&wb, &format!("=RECEIVED({s},{m},95,0.05)")), 95.0 / 0.75, 1e-9);
 
     assert_eq!(formula::eval_formula(&wb, 0, r#"=REGEXTEST("报价单2026.xlsx","\d{4}")"#).display(), "TRUE");
     assert_eq!(formula::eval_formula(&wb, 0, r#"=REGEXEXTRACT("订单号 A-1234","[A-Z]-\d+")"#).display(), "A-1234");
@@ -258,38 +259,61 @@ fn bonds_and_regex() {
 #[test]
 fn bessel_and_odd_bonds() {
     let wb = Workbook::new_blank();
-    // 参考值来自标准数学表（Abramowitz & Stegun）
-    close(num(&wb, "=BESSELJ(0,1)"), 0.7651976865579666, 1e-9);
+    // Excel takes the continuous argument first and truncates the nonnegative order.
+    close(num(&wb, "=BESSELJ(1,0)"), 0.7651976837548592, 1e-9);
     close(num(&wb, "=BESSELJ(1,1)"), 0.4400505857449335, 1e-9);
-    close(num(&wb, "=BESSELJ(0,2.5)"), -0.04838377646819761, 1e-9);
-    close(num(&wb, "=BESSELI(0,1)"), 1.2660658777520082, 1e-9);
-    close(num(&wb, "=BESSELI(1,1)"), 0.5651591039924851, 1e-9);
-    close(num(&wb, "=BESSELY(0,1)"), 0.0882569642156769, 1e-7);
+    close(num(&wb, "=BESSELJ(2.5,0)"), -0.04838377646819761, 1e-8);
+    close(num(&wb, "=BESSELI(1,0)"), 1.2660658480342601, 1e-9);
+    close(num(&wb, "=BESSELI(1,1)"), 0.5651590975819435, 1e-9);
+    close(num(&wb, "=BESSELY(1,0)"), 0.0882569642156769, 1e-7);
     close(num(&wb, "=BESSELY(1,1)"), -0.7812128213002887, 1e-7);
-    close(num(&wb, "=BESSELK(0,1)"), 0.4210244382407083, 1e-7);
+    close(num(&wb, "=BESSELK(1,0)"), 0.4210244382407083, 1e-7);
     close(num(&wb, "=BESSELK(1,1)"), 0.6019072301972346, 1e-7);
 
-    // 不规则首末期：当不规则期恰好等于常规期时，必须与 PRICE 完全一致
-    let s = 46037.0; // 2026-01-15
-    let m = 47863.0; // 2031-01-15
-    let regular = num(&wb, &format!("=PRICE({s},{m},0.05,0.06,100,2)"));
-    close(num(&wb, &format!("=ODDFPRICE({s},{m},46037,46218,0.05,0.06,100,2)")), regular, 1e-9);
-    close(num(&wb, &format!("=ODDLPRICE({s},{m},47679,0.05,0.06,100,2)")), regular, 1e-9);
+    // Excel requires the issue / last interest date before settlement.
+    for f in [
+        "=ODDFPRICE(46037,47863,46037,46218,0.05,0.06,100,2)",
+        "=ODDLPRICE(46037,47863,47679,0.05,0.06,100,2)",
+        "=ODDFPRICE(45397,46583,45306,45488,0.05,0.06,100,2)",
+    ] {
+        assert_eq!(formula::eval_formula(&wb, 0, f).display(), "#NUM!");
+    }
+    let odd_price = num(&wb, "=ODDFPRICE(45397,46583,45337,45488,0.05,0.06,100,2)");
+    close(odd_price, 97.0835051450678, 1e-10);
+    close(num(&wb, &format!("=ODDFYIELD(45397,46583,45337,45488,0.05,{odd_price},100,2)")), 0.06, 1e-9);
+    let odd_last = num(&wb, "=ODDLPRICE(45337,45366,45306,0.05,0.06,100,2)");
+    close(odd_last, 99.915008291874, 1e-10);
+    close(num(&wb, &format!("=ODDLYIELD(45337,45366,45306,0.05,{odd_last},100,2)")), 0.06, 1e-9);
+}
 
-    // 真正不规则（首期 3 个月）：价格变化，且收益率必须能反解回来
-    let odd_price = num(&wb, &format!("=ODDFPRICE({s},{m},46127,46218,0.05,0.06,100,2)"));
-    assert!((odd_price - regular).abs() > 0.1, "不规则首期应产生不同价格");
-    close(
-        num(&wb, &format!("=ODDFYIELD({s},{m},46127,46218,0.05,{odd_price},100,2)")),
-        0.06,
-        1e-9,
-    );
-    let odd_last = num(&wb, &format!("=ODDLPRICE({s},{m},47771,0.05,0.06,100,2)"));
-    close(
-        num(&wb, &format!("=ODDLYIELD({s},{m},47771,0.05,{odd_last},100,2)")),
-        0.06,
-        1e-9,
-    );
+#[test]
+fn financial_day_counts_depreciation_and_cashflow_boundaries() {
+    let wb = Workbook::new_blank();
+    for (f, expected, tolerance) in [
+        ("=PRICEMAT(45397,46583,45178,0.03,0.05,1)", 94.1724703487991, 1e-10),
+        ("=PRICEMAT(45900,46900,44000,0.03,0.05,0)", 93.30200138447755, 1e-10),
+        ("=RATE(2,-625,1000,250,1,0.01)", 0.0, 1e-9),
+        ("=NPV(0.1,{-100,110})", -1.2918958832001821e-14, 1e-18),
+        ("=ACCRINTM(45306,45306,0.05,1000,0)", 0.0, 0.0),
+        ("=AMORLINC(12000,45306,45672,2000,8,0.1)", 400.0, 0.0),
+        ("=AMORLINC(2400,45351,45715,300,0,0.15,1)", 360.0 * 365.0 / 366.0, 1e-12),
+        ("=AMORDEGRC(2400,39679,39813,300,1,0.15,1)", 776.0, 0.0),
+        ("=AMORDEGRC(2400,45306,45672,300,1,0.36)", 552.0, 0.0),
+        ("=AMORDEGRC(2400,45306,45306,300,1,0.4)", 576.0, 0.0),
+        ("=IRR({0,-1000000000000,600000000000,600000000000})", 0.1306623862918075, 1e-12),
+        ("=ODDFPRICE(45397,46583,45305,45488,0.02,0.03,100,2,2)", 96.909795, 1e-6),
+    ] {
+        close(num(&wb, f), expected, tolerance);
+    }
+    for f in [
+        "=PRICEDISC(45306,45672,0.05,100,5)",
+        "=XNPV(0,{-100,110},{45292,45389})",
+        "=IRR({0,0,0})",
+        "=IRR({-1000000000000,0,1278397431775.09},0.130662386291808)",
+        "=AMORDEGRC(2400,45306,45672,300,1,0.5)",
+    ] {
+        assert_eq!(formula::eval_formula(&wb, 0, f).display(), "#NUM!");
+    }
 }
 
 #[test]
@@ -302,6 +326,18 @@ fn forecast_ets() {
         wb.sheets[0].set(i, 1, Cell { value: Value::Number(v), formula: None });
     }
     assert_eq!(num(&wb, "=FORECAST.ETS.SEASONALITY(B1:B36,A1:A36)"), 12.0);
+    assert_eq!(num(&wb, "=FORECAST.ETS.STAT({8,4,6,2},{7,3,5,1},8,0)"), 2.0);
+    close(num(&wb, "=FORECAST.ETS.STAT({1,2,3},{0,100,211.9},8,0)"), 100.0, 1e-10);
+    close(num(&wb, "=FORECAST.ETS.STAT({1,2,3,4},{1,2,3.01,4},8,0)"), 0.99, 1e-12);
+    assert_eq!(num(&wb, "=FORECAST.ETS.STAT({1,2,3,4},{1,1,2,3},8,0,1,7)"), 1.0);
+    for f in [
+        "=FORECAST.ETS.STAT({1,2,3},{0,100,212},8,0)",
+        "=FORECAST.ETS.STAT({1,2,3,4,5},{1,2,3,5,7},8,0)",
+        "=FORECAST.ETS.STAT({1,2,3,4,5},{1,2,3,4,8},8,0)",
+    ] {
+        assert_eq!(formula::eval_formula(&wb, 0, f).display(), "#NUM!");
+    }
+    close(num(&wb, "=FORECAST.ETS(11,{8,4,6,2},{7,3,5,1},0)"), 12.0, 1e-12);
     // 第 37 个点落在周期起点，应回到 +10
     close(num(&wb, "=FORECAST.ETS(37,B1:B36,A1:A36,12)"), 110.0, 1e-6);
     // 无噪声数据应完美拟合

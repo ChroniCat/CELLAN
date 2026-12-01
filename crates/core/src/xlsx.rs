@@ -668,6 +668,7 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
         pivot_cache_base: Default::default(),
         pivot_session: Default::default(),
         has_vba: zip_has_vba || biff_vba,
+        compatibility_version: crate::patch::compatibility_version_xml(&workbook_xml),
         date_system: if crate::patch::date1904_xml(&workbook_xml) {
             crate::model::DateSystem::D1904
         } else {
@@ -3446,6 +3447,7 @@ fn try_load_ooxml_from_memory(
         pivot_cache_base: Default::default(),
         pivot_session: Default::default(),
         has_vba: zip_has_vba,
+        compatibility_version: crate::patch::compatibility_version_xml(&workbook_xml),
         date_system: if crate::patch::date1904_xml(&workbook_xml) {
             crate::model::DateSystem::D1904
         } else {
@@ -4723,6 +4725,7 @@ fn save_plain_at(
                 wb.calc_max_change,
             );
             crate::patch::set_displayed_precision(&mut next_xml, wb.precision_as_displayed)?;
+            crate::patch::set_compatibility_version(&mut next_xml, wb.compatibility_version)?;
             if delta_summary.handled_page {
                 for (idx, sheet) in wb.sheets.iter().enumerate() {
                     if sheet.page_dirty {

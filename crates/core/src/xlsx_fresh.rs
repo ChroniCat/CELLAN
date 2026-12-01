@@ -642,6 +642,7 @@ fn build_fresh_package_xmls(
     }
     wb_xml.push_str("/>");
     wb_xml.push_str("</workbook>");
+    crate::patch::set_compatibility_version(&mut wb_xml, wb.compatibility_version)?;
 
     if include_direct_workbook_meta {
         for (idx, sheet) in wb.sheets.iter().enumerate() {

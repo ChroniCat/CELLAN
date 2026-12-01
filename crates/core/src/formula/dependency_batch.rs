@@ -1312,7 +1312,7 @@ mod tests {
             .collect();
         keys.sort_unstable();
         let progress = AtomicUsize::new(0);
-        let ctx = EvalCtx::for_workbook(wb.date_system);
+        let ctx = EvalCtx::from_workbook(&wb);
         let batch =
             evaluate_with_workers(&wb, &keys, None, None, None, ctx, None, Some(&progress), 4)
                 .unwrap();
@@ -1375,7 +1375,7 @@ mod tests {
         let mut keys: Vec<_> = dirty.iter().copied().collect();
         keys.sort_unstable();
         assert!(!dirty.contains(&(0, 0, 7)));
-        let ctx = EvalCtx::for_workbook(wb.date_system);
+        let ctx = EvalCtx::from_workbook(&wb);
         let batch =
             evaluate_with_workers(&wb, &keys, None, Some(&dirty), None, ctx, None, None, 4)
                 .unwrap();
@@ -1425,7 +1425,7 @@ mod tests {
             .map(|(k, _)| (0, k.row, k.col))
             .collect();
         keys.sort_unstable();
-        let ctx = EvalCtx::for_workbook(wb.date_system);
+        let ctx = EvalCtx::from_workbook(&wb);
         let batch = evaluate_with_workers(&wb, &keys, None, None, None, ctx, None, None, 4).unwrap();
         assert!(batch.pending.is_empty(), "all narrow chain nodes should complete in parallel");
         for c in 0..chains {

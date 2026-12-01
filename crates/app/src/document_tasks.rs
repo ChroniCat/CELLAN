@@ -176,6 +176,7 @@ impl CalculatedSnapshot {
     fn workbook_invariants_match(&self, live: &Workbook) -> bool {
         let calc = &self.workbook;
         live.date_system == calc.date_system
+            && live.compatibility_version == calc.compatibility_version
             && live.names == calc.names
             && live.calc_manual == calc.calc_manual
             && live.precision_as_displayed == calc.precision_as_displayed

@@ -73,7 +73,8 @@ fn ca6_paired_stats_align_pairs_and_validate_lengths() {
     assert_num_near(&wb, "=RSQ(B1:B4, A1:A4)", 1.0, 1e-12);
     assert_num_near(&wb, "=FORECAST(5, B1:B4, A1:A4)", 50.0, 1e-12);
     assert_num_near(&wb, "=FORECAST.LINEAR(5, B1:B4, A1:A4)", 50.0, 1e-12);
-    assert_num_near(&wb, "=STEYX(B1:B4, A1:A4)", 0.0, 1e-12);
+    // After the text row is skipped, Excel 2021's centered residual rounds negative.
+    assert_err(&wb, "=STEYX(B1:B4, A1:A4)", ErrKind::Num);
     assert_num_near(&wb, "=COVARIANCE.P(A1:A4, B1:B4)", 140.0 / 9.0, 1e-11);
     assert_num_near(&wb, "=COVAR(A1:A4, B1:B4)", 140.0 / 9.0, 1e-11);
     assert_num_near(&wb, "=COVARIANCE.S(A1:A4, B1:B4)", 70.0 / 3.0, 1e-11);
@@ -313,16 +314,13 @@ fn ca14_ca15_ca19_ca20_ca22_ca23_stats_and_regression() {
         let seasonal = [10.0, 20.0, 30.0, 40.0][(i % 4) as usize] + i as f64;
         set_num(&mut wb, i, 6, seasonal);
     }
-    let ci_s4 = eval(&wb, "=FORECAST.ETS.CONFINT(13, G1:G12, F1:F12, 0.95, 4)")
-        .to_number()
-        .unwrap();
-    let ci_s1 = eval(&wb, "=FORECAST.ETS.CONFINT(13, G1:G12, F1:F12, 0.95, 1)")
-        .to_number()
-        .unwrap();
-    assert!(
-        ci_s4 < ci_s1,
-        "seasonality=4 ({ci_s4}) should have tighter CI than seasonality=1 ({ci_s1})"
-    );
+    // Excel detects period four automatically. Both seasonal models fit this
+    // trend exactly, while disabling seasonality leaves a positive interval.
+    for seasonality in [1, 4] {
+        assert_num_near(&wb, &format!("=FORECAST.ETS.CONFINT(13,G1:G12,F1:F12,0.95,{seasonality})"), 0.0, 1e-12);
+        assert_num_near(&wb, &format!("=FORECAST.ETS(13,G1:G12,F1:F12,{seasonality})"), 22.0, 1e-12);
+    }
+    assert!(eval(&wb, "=FORECAST.ETS.CONFINT(13,G1:G12,F1:F12,0.95,0)").to_number().unwrap() > 0.0);
 }
 
 #[test]
@@ -596,4 +594,41 @@ fn tdf8_tdf9_tdf23_bonds_depreciation_and_financial_solvers() {
     assert_err(&wb, "=DDB(1000, 100, 5, 6)", ErrKind::Num);
     assert_err(&wb, "=DDB(-1000, 100, 5, 1)", ErrKind::Num);
     assert_err(&wb, "=DDB(1000, 100, 5, 1, 0)", ErrKind::Num);
+}
+
+#[test]
+fn excel_2021_engineering_functions_and_discrete_quantiles() {
+    let wb = Workbook::new_blank();
+    // Lower-tail probabilities and complements need more than seven significant digits.
+    assert_num_near(&wb, "=ERFC(3)", 2.209049699858544e-5, 2e-17);
+    assert_num_near(&wb, "=NORM.S.DIST(-4,TRUE)", 3.16712418331199e-5, 2e-17);
+    assert_num_near(&wb, "=GAUSS(1E-12)", 3.989422804014327e-13, 1e-27);
+    assert_num_near(&wb, "=HYPGEOMDIST(1,5,8,20)", 0.2554179566563468, 2e-12);
+    assert_num_near(&wb, "=NEGBINOMDIST(1,1,0.1)", 0.09, 1e-13);
+    assert_err(&wb, "=NEGBINOM.DIST(3,1,0,TRUE)", ErrKind::Num);
+    assert_err(&wb, "=NEGBINOMDIST(3,1,1)", ErrKind::Num);
+    assert_err(&wb, "=BINOM.DIST(0,4,1,FALSE)", ErrKind::Num);
+    assert_num_near(&wb, "=BINOM.DIST(0,0,1,FALSE)", 1.0, 0.0);
+    assert_num_near(&wb, "=BINOM.DIST.RANGE(4,1,0)", 0.0, 0.0);
+
+    assert_num_near(&wb, "=BESSELJ(10,1)", 0.04347224965225415, 1e-13);
+    assert_num_near(&wb, "=BESSELJ(-3,3)", -0.3090628647675683, 1e-13);
+    assert_num_near(&wb, "=BESSELY(3,2.7)", -0.16040039923070398, 1e-13);
+    assert_num_near(&wb, "=BESSELI(10,2)", 2281.518997169878, 5e-10);
+    assert_err(&wb, "=BESSELJ(2,-0.1)", ErrKind::Num);
+    assert_err(&wb, "=BESSELK(0,1)", ErrKind::Num);
+    assert_err(&wb, "=BESSELI(710,0)", ErrKind::Num);
+    assert_err(&wb, "=BESSELJ(1E-50,9)", ErrKind::Num);
+
+    for (n, median) in [(3, 1.0), (5, 3.0), (7, 4.0), (9, 4.0), (11, 5.0)] {
+        for name in ["BINOM.INV", "CRITBINOM"] {
+            assert_num_near(&wb, &format!("={name}({n},0.5,0.5)"), median, 0.0);
+            assert_num_near(&wb, &format!("={name}({n},0.5,0.5-1E-12)"), (n/2) as f64, 0.0);
+            assert_num_near(&wb, &format!("={name}({n},0.5,0.5+1E-12)"), (n/2+1) as f64, 0.0);
+        }
+    }
+    assert_num_near(&wb, "=BINOM.INV(4,0.5,BINOM.DIST(0,4,0.5,TRUE))", 1.0, 0.0);
+    assert_num_near(&wb, "=BINOM.INV(4,0.5,BINOM.DIST(1,4,0.5,TRUE))", 1.0, 0.0);
+    assert_num_near(&wb, "=BINOM.INV(1025,0.5,0.5-1E-12)", 512.0, 0.0);
+    assert_num_near(&wb, "=BINOM.INV(1025,0.5,0.5+1E-12)", 513.0, 0.0);
 }

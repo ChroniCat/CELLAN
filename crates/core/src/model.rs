@@ -2294,6 +2294,8 @@ pub struct Workbook {
     pub decrypted: Option<PathBuf>,
     /// 日期体系（workbookPr/@date1904）
     pub date_system: DateSystem,
+    /// Excel workbook compatibility version. Unmarked files use version 1.
+    pub compatibility_version: u32,
     /// Excel calculates with each cell’s displayed precision when fullPrecision is false.
     pub precision_as_displayed: bool,
     /// 手动计算模式（workbook.xml calcPr/@calcMode="manual"）
@@ -2373,6 +2375,7 @@ impl Workbook {
             protection_dirty: false,
             file_sharing: None,
             date_system: DateSystem::D1900,
+            compatibility_version: 2,
             calc_manual: false,
             precision_as_displayed: false,
             calc_iterate: false,

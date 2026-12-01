@@ -1052,6 +1052,8 @@ pub struct CellShiftOverlay {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     date_system_1904: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    compatibility_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     calc_manual: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     precision_as_displayed: Option<bool>,
@@ -1546,6 +1548,7 @@ impl CellShiftOverlay {
             pivots: Vec::new(),
             pivot_shifts: Vec::new(),
             date_system_1904: (wb.date_system == crate::model::DateSystem::D1904).then_some(true),
+            compatibility_version: Some(wb.compatibility_version),
             // 始终显式携带布尔/数值（Some(false)/Some(true)），以便与省略这些字段的旧版 1.90 宿主（None）严格区分
             calc_manual: Some(wb.calc_manual),
             precision_as_displayed: Some(wb.precision_as_displayed),
@@ -1937,6 +1940,9 @@ impl CellShiftOverlay {
             wb.calc_manual = manual;
         } else if adopt_sheets {
             wb.calc_manual = false;
+        }
+        if let Some(version) = self.compatibility_version {
+            wb.compatibility_version = version;
         }
         if let Some(displayed) = self.precision_as_displayed {
             wb.precision_as_displayed = displayed;
