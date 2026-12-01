@@ -2021,7 +2021,8 @@ pub fn sheet_slot(link: &ExternalBook, name: Option<&str>) -> Option<usize> {
 
 /// 给人看的公式：`[1]` → `[预算.xlsx]`
 pub fn display_formula(wb: &Workbook, f: &str) -> String {
-    map_books(f, |tok| {
+    let readable = crate::normalize_formula_impl(f, false);
+    map_books(&readable, |tok| {
         if let Ok(i) = tok.parse::<usize>() {
             if let Some(l) = wb.links.get(i.saturating_sub(1)) {
                 return label(l);

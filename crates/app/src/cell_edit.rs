@@ -3,6 +3,19 @@
 use super::*;
 
 impl SheetApp {
+    fn formula_input_at(&self, row: u32, col: u32, draft: &str) -> Option<String> {
+        let input = sheetcore::input_parse::normalize_formula_input(draft)?;
+        // The editor shows Excel's readable spelling. Accepting that same text
+        // must keep the imported distinction between a callback and a built-in.
+        if let Some(original) = self.wb.sheet(self.sheet_idx).formula_of(row, col)
+            && original.as_bytes().windows(6).any(|p| p.eq_ignore_ascii_case(b"_xlpm."))
+            && input == sheetcore::xlinks::display_formula(&self.wb, original)
+        {
+            return Some(original.to_owned());
+        }
+        Some(input)
+    }
+
     pub(crate) fn begin_edit(&mut self, initial: Option<String>) {
         self.begin_edit_at(initial, EditSpot::Grid);
     }
@@ -405,7 +418,7 @@ impl SheetApp {
             let normalized_formula = if is_text_fmt {
                 None
             } else {
-                sheetcore::input_parse::normalize_formula_input(&ed.buf)
+                self.formula_input_at(r, c, &ed.buf)
             };
             let is_cse = !is_text_fmt && cse_requested && normalized_formula.is_some();
             let (cse_r1, cse_c1, cse_r2, cse_c2) = self.sel_rect();
@@ -859,7 +872,7 @@ impl SheetApp {
         let normalized_formula = if anchor_is_text {
             None
         } else {
-            sheetcore::input_parse::normalize_formula_input(&ed.buf)
+            self.formula_input_at(ar, ac, &ed.buf)
         };
         if ed.rich_format_changed && self.prot_denied(sheetcore::protection::ProtOp::FormatCells, "设置文字格式") {
             self.editing = Some(ed);
