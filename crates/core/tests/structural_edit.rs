@@ -45,6 +45,79 @@ fn dense_shift_journals_only_real_style_changes_and_vacancies() {
     assert_eq!(sheet.get(1022, 3).unwrap().value, Value::Number(1023.0));
 }
 
+fn check_sparse_ledger_row_edits(pages: u32, odd_page_entry: Cell) {
+    use sheetcore::{Workbook, store::PAGE_ROWS, structural::apply_structural_wb, style::CellStyle, xlsx};
+
+    let mut original = Workbook::new_blank();
+    let bold = original.styles.intern(CellStyle { bold: true, ..Default::default() });
+    let sheet = original.sheet_mut(0);
+    let text = |s: &str| Cell { value: Value::text(s), formula: None };
+    sheet.set(0, 1, text("账本"));
+    for page in 0..pages {
+        let row = page * PAGE_ROWS + 64;
+        let amount = if page % 2 == 0 {
+            Cell { value: Value::Number(f64::from(page)), formula: None }
+        } else {
+            odd_page_entry.clone()
+        };
+        sheet.set(row, 0, amount);
+        sheet.set_style(row, 0, bold);
+        sheet.set_style(row + 1, 0, bold); // A styled blank below the entry.
+        sheet.set((page + 1) * PAGE_ROWS - 1, 1, text(&format!("小计 {page}")));
+    }
+
+    // The first 17 rows below the header are empty. Verify every entry, including
+    // zeroes and formula caches, and every explicit style after they move.
+    let check = |wb: &Workbook, removed_rows: u32| {
+        let source = original.sheet(0);
+        let actual = wb.sheet(0);
+        assert_eq!(actual.len(), source.len());
+        assert_eq!(actual.styles.len(), source.styles.len());
+        for (pos, cell, style) in source.iter_with_styles() {
+            let row = if pos.row == 0 { 0 } else { pos.row - removed_rows };
+            assert_eq!(
+                actual.get(row, pos.col).map(|cell| cell.into_owned()),
+                cell.map(|cell| cell.to_cell()),
+                "cell at ({row}, {})", pos.col
+            );
+            assert_eq!(
+                wb.styles.get(actual.style_of(row, pos.col)).bold,
+                original.styles.get(style.unwrap_or(0)).bold,
+                "style at ({row}, {})", pos.col
+            );
+        }
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let baseline = dir.path().join("ledger.xlsx");
+    let edited = dir.path().join("ledger-edited.xlsx");
+    xlsx::save_atomic(&baseline, &original).unwrap();
+    let mut wb = xlsx::load(&baseline).unwrap();
+    check(&wb, 0);
+    apply_structural_wb(&mut wb, 0, &Structural::DeleteRows { at: 1, n: 17 });
+    check(&wb, 17);
+    xlsx::save_atomic(&edited, &wb).unwrap();
+    let mut reopened = xlsx::load(&edited).unwrap();
+    check(&reopened, 17);
+    apply_structural_wb(&mut reopened, 0, &Structural::InsertRows { at: 1, n: 17 });
+    check(&reopened, 0);
+}
+
+#[test]
+fn sparse_numeric_ledger_row_edits_preserve_zeroes_and_gaps() {
+    check_sparse_ledger_row_edits(3, Cell { value: Value::Number(7.0), formula: None });
+}
+
+#[test]
+fn parallel_sparse_ledger_row_edits_preserve_text_and_formulas() {
+    for entry in [
+        Cell { value: Value::text("待核"), formula: None },
+        Cell { value: Value::Number(12.0), formula: Some("=3*4".into()) },
+    ] {
+        check_sparse_ledger_row_edits(18, entry);
+    }
+}
+
 #[test]
 fn delete_row_removes_and_pulls_up() {
     let mut s = sheet_with_data();

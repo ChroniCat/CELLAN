@@ -52,6 +52,30 @@ fn highest_bit_plus_one(mask: &[u64; 4]) -> usize {
     0
 }
 
+/// Build every destination before returning any pages to the row edit.
+fn build_remapped_pages<P: Sync, T: Send>(
+    plan: &[P],
+    build: impl Fn(&P) -> Option<T> + Sync,
+) -> Vec<T> {
+    if plan.len() < 16 {
+        return plan.iter().filter_map(build).collect();
+    }
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+    let build = &build;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in plan.chunks(plan.len().div_ceil(workers)) {
+            handles.push(scope.spawn(move || chunk.iter().filter_map(build).collect::<Vec<_>>()));
+        }
+        let mut pages = Vec::with_capacity(plan.len());
+        for handle in handles {
+            let chunk = handle.join().unwrap_or_else(|err| std::panic::resume_unwind(err));
+            pages.extend(chunk);
+        }
+        pages
+    })
+}
+
 #[inline]
 fn grow_slab_vec<T: Clone>(v: &mut Vec<T>, needed: usize, fill: T) {
     debug_assert!(needed <= PAGE_ROWS as usize);
@@ -2256,41 +2280,7 @@ impl CellStyles {
             (page_total > 0).then(|| (dpi, Arc::new(StylePage { cols: page_cols }), page_total))
         };
 
-        let built: Vec<(u32, Arc<StylePage>, usize)> = if dest_plan.len() >= 16 {
-            let n_threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .min(8)
-                .min(dest_plan.len());
-            let chunk_size = dest_plan.len().div_ceil(n_threads);
-            let mut out = Vec::with_capacity(dest_plan.len());
-            std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(n_threads);
-                for chunk in dest_plan.chunks(chunk_size) {
-                    let b_ref = &build_dest;
-                    handles.push(s.spawn(move || {
-                        let mut local = Vec::with_capacity(chunk.len());
-                        for (dpi, parts) in chunk {
-                            if let Some(res) = b_ref(*dpi, parts) {
-                                local.push(res);
-                            }
-                        }
-                        local
-                    }));
-                }
-                for h in handles {
-                    if let Ok(local) = h.join() {
-                        out.extend(local);
-                    }
-                }
-            });
-            out
-        } else {
-            dest_plan
-                .iter()
-                .filter_map(|(dpi, parts)| build_dest(*dpi, parts))
-                .collect()
-        };
+        let built = build_remapped_pages(&dest_plan, |(dpi, parts)| build_dest(*dpi, parts));
 
         for (dpi, page_arc, cnt) in built {
             self.insert_page_arc(dpi, page_arc);
@@ -6873,6 +6863,7 @@ impl Store {
                 let mut page_n_rows = 0u32;
                 let mut page_cells = 0usize;
                 let mut actual_mixed = false;
+                let mut contributions = Vec::new();
 
                 for col in cols_set {
                     // Single full-slab identity copy fast path
@@ -6899,12 +6890,13 @@ impl Store {
                     let mut all_numbers = true;
                     let mut any_mixed_src = false;
                     let mut max_dst_end = 0usize;
-                    let mut any_hit = false;
+                    // The target type, its length and the copy must use the same occupied spans.
+                    contributions.clear();
                     for &(src_idx, ref sr, dst_off) in parts {
                         if let Some(slab) = split_sources[src_idx].1.cols.get(col) {
                             let end = sr.end.min(slab.len());
                             if sr.start < end && slab.has_any_in(sr.start, end) {
-                                any_hit = true;
+                                contributions.push((slab.as_ref(), sr.start, end, dst_off));
                                 max_dst_end = max_dst_end.max(dst_off + (end - sr.start));
                                 match slab.as_ref() {
                                     ColSlab::Numbers(_) => {}
@@ -6917,34 +6909,27 @@ impl Store {
                             }
                         }
                     }
-                    if !any_hit {
+                    if contributions.is_empty() {
                         continue;
                     }
 
                     let built_slab = if all_numbers {
                         let mut values = vec![0.0; max_dst_end];
                         let mut present = [0u64; 4];
-                        for &(src_idx, ref sr, dst_off) in parts {
-                            let Some(slab) = split_sources[src_idx].1.cols.get(col) else {
-                                continue;
+                        for &(slab, start, end, dst_off) in &contributions {
+                            let ColSlab::Numbers(ns) = slab else {
+                                unreachable!("all contributing spans were classified as numeric")
                             };
-                            let ColSlab::Numbers(ns) = slab.as_ref() else {
-                                unreachable!()
-                            };
-                            let end = sr.end.min(ns.values.len());
-                            if sr.start >= end {
-                                continue;
-                            }
-                            let span = end - sr.start;
+                            let span = end - start;
                             values[dst_off..dst_off + span]
-                                .copy_from_slice(&ns.values[sr.start..end]);
-                            let m = row_range_mask(sr.start as u32, (end - 1) as u32);
-                            for w in (sr.start / 64)..=((end - 1) / 64) {
+                                .copy_from_slice(&ns.values[start..end]);
+                            let m = row_range_mask(start as u32, (end - 1) as u32);
+                            for w in (start / 64)..=((end - 1) / 64) {
                                 let mut bits = ns.present[w] & m[w];
                                 while bits != 0 {
                                     let tz = bits.trailing_zeros() as usize;
                                     bits &= bits - 1;
-                                    let dr = dst_off + (w * 64 + tz - sr.start);
+                                    let dr = dst_off + (w * 64 + tz - start);
                                     present[dr / 64] |= 1u64 << (dr % 64);
                                 }
                             }
@@ -6953,23 +6938,16 @@ impl Store {
                         ColSlab::Numbers(NumberSlab { present, values })
                     } else if !any_mixed_src {
                         let mut out_vals = vec![Value::Empty; max_dst_end];
-                        for &(src_idx, ref sr, dst_off) in parts {
-                            let Some(slab) = split_sources[src_idx].1.cols.get(col) else {
-                                continue;
-                            };
-                            let end = sr.end.min(slab.len());
-                            if sr.start >= end {
-                                continue;
-                            }
+                        for &(slab, start, end, dst_off) in &contributions {
                             let sm = slab.row_mask();
-                            let m = row_range_mask(sr.start as u32, (end - 1) as u32);
-                            for w in (sr.start / 64)..=((end - 1) / 64) {
+                            let m = row_range_mask(start as u32, (end - 1) as u32);
+                            for w in (start / 64)..=((end - 1) / 64) {
                                 let mut bits = sm[w] & m[w];
                                 while bits != 0 {
                                     let tz = bits.trailing_zeros() as usize;
                                     bits &= bits - 1;
                                     let r = w * 64 + tz;
-                                    let dr = dst_off + (r - sr.start);
+                                    let dr = dst_off + (r - start);
                                     out_vals[dr] = slab.value(r as u32);
                                 }
                             }
@@ -6979,23 +6957,16 @@ impl Store {
                         s
                     } else {
                         let mut out_cells = vec![Cell::default(); max_dst_end];
-                        for &(src_idx, ref sr, dst_off) in parts {
-                            let Some(slab) = split_sources[src_idx].1.cols.get(col) else {
-                                continue;
-                            };
-                            let end = sr.end.min(slab.len());
-                            if sr.start >= end {
-                                continue;
-                            }
+                        for &(slab, start, end, dst_off) in &contributions {
                             let sm = slab.row_mask();
-                            let m = row_range_mask(sr.start as u32, (end - 1) as u32);
-                            for w in (sr.start / 64)..=((end - 1) / 64) {
+                            let m = row_range_mask(start as u32, (end - 1) as u32);
+                            for w in (start / 64)..=((end - 1) / 64) {
                                 let mut bits = sm[w] & m[w];
                                 while bits != 0 {
                                     let tz = bits.trailing_zeros() as usize;
                                     bits &= bits - 1;
                                     let r = w * 64 + tz;
-                                    let dr = dst_off + (r - sr.start);
+                                    let dr = dst_off + (r - start);
                                     if let Some(view) = slab.get_view(r as u32) {
                                         out_cells[dr] = view.to_cell();
                                     }
@@ -7035,41 +7006,7 @@ impl Store {
                 })
             };
 
-            let built: Vec<(u32, Arc<Page>, usize)> = if dest_plan.len() >= 16 {
-                let n_threads = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
-                    .min(8)
-                    .min(dest_plan.len());
-                let chunk_size = dest_plan.len().div_ceil(n_threads);
-                let mut out = Vec::with_capacity(dest_plan.len());
-                std::thread::scope(|s| {
-                    let mut handles = Vec::with_capacity(n_threads);
-                    for chunk in dest_plan.chunks(chunk_size) {
-                        let b_ref = &build_dest;
-                        handles.push(s.spawn(move || {
-                            let mut local = Vec::with_capacity(chunk.len());
-                            for (dpi, parts) in chunk {
-                                if let Some(res) = b_ref(*dpi, parts) {
-                                    local.push(res);
-                                }
-                            }
-                            local
-                        }));
-                    }
-                    for h in handles {
-                        if let Ok(local) = h.join() {
-                            out.extend(local);
-                        }
-                    }
-                });
-                out
-            } else {
-                dest_plan
-                    .iter()
-                    .filter_map(|(dpi, parts)| build_dest(*dpi, parts))
-                    .collect()
-            };
+            let built = build_remapped_pages(&dest_plan, |(dpi, parts)| build_dest(*dpi, parts));
 
             for (dpi, page_arc, cnt) in built {
                 self.insert_page_arc(dpi, page_arc);
@@ -9514,6 +9451,40 @@ mod tests {
 #[cfg(test)]
 mod wave5_storage_tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "injected page build failure")]
+    fn parallel_row_remap_propagates_a_worker_failure() {
+        let pages: Vec<_> = (0..16).collect();
+        build_remapped_pages(&pages, |&page| {
+            assert_ne!(page, 9, "injected page build failure");
+            Some(page)
+        });
+    }
+
+    #[test]
+    fn failed_row_remap_preserves_cells_styles_and_journals() {
+        let mut sheet = crate::model::Sheet::new("Ledger");
+        sheet.set(1, 0, Cell { value: Value::Number(12.0), formula: None });
+        sheet.set_style(PAGE_ROWS, 0, 1);
+        sheet.cleared.insert(CellRef::new(3, 0));
+        let before = sheet.clone();
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            sheet.remap_cell_axis(true, 0, |row| {
+                // Only the style remap reaches this page, after all value pages are ready.
+                assert_ne!(row, PAGE_ROWS, "injected style remap failure");
+                Some(row + 1)
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(sheet.cell_version(), before.cell_version());
+        assert_eq!(sheet.len(), 1);
+        assert_eq!(sheet.value(1, 0), Value::Number(12.0));
+        assert_eq!(sheet.styles, before.styles);
+        assert_eq!(sheet.cleared, before.cleared);
+        assert_eq!(sheet.style_edits, before.style_edits);
+    }
 
     #[test]
     fn sparse_and_dict_text_slabs_bound_memory_and_demote_mixed_after_formula_removal() {
