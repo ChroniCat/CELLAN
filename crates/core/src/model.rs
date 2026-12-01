@@ -15,12 +15,14 @@ impl CellRef {
     }
 }
 
+pub use crate::cell_text::CellText;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Value {
     #[default]
     Empty,
     Number(f64),
-    Text(std::sync::Arc<str>),
+    Text(CellText),
     Bool(bool),
     /// 真正的错误值（`=1/0` 算出来的），与「用户输入的文本 `#DIV/0!`」是两回事。
     Error(crate::formula::ErrKind),
@@ -242,7 +244,7 @@ impl Value {
     }
 
     #[inline]
-    pub fn text(s: impl Into<std::sync::Arc<str>>) -> Self {
+    pub fn text(s: impl Into<CellText>) -> Self {
         Value::Text(s.into())
     }
 

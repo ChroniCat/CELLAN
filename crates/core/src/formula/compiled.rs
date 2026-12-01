@@ -743,7 +743,7 @@ pub(super) fn eval_projected_scalar(
     Some(match node {
         Node::Number(v) => FValue::number(*v),
         Node::Bool(b) => FValue::Bool(*b),
-        Node::Text(s) => FValue::Text(s.clone()),
+        Node::Text(s) => FValue::text(s.clone()),
         Node::Err(e) => FValue::Error(*e),
         Node::Empty => FValue::Empty,
         Node::Ref(r) => {

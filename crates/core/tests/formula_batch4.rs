@@ -287,6 +287,36 @@ fn bessel_and_odd_bonds() {
 }
 
 #[test]
+fn amordegrc_salvage_across_the_asset_life() {
+    let wb = book();
+    // Excel 2021 (16.0.20326) results, including the split final periods.
+    for (salvage, expected) in [
+        (0.0, [900, 563, 352, 220, 137, 114, 114, 0, 0]),
+        (300.0, [900, 563, 352, 220, 137, 0, 0, 0, 0]),
+        (2399.0, [1, 900, 0, 0, 0, 0, 0, 0, 0]),
+        (2400.0, [0; 9]),
+    ] {
+        for (period, result) in expected.into_iter().enumerate() {
+            let f = format!("=AMORDEGRC(2400,45306,45672,{salvage},{period},0.15,0)");
+            assert_eq!(formula::eval_formula(&wb, 0, &f), FValue::number(result as f64), "{f}");
+        }
+    }
+    for (salvage, result) in [(1500.0, 563.0), (2399.9, 900.0)] {
+        let f = format!("=AMORDEGRC(2400,45306,45672,{salvage},1,0.15,0)");
+        assert_eq!(formula::eval_formula(&wb, 0, &f), FValue::number(result), "{f}");
+    }
+    for f in [
+        "=AMORDEGRC(0,45306,45672,0,1,0.15,0)",
+        "=AMORLINC(0,45306,45672,0,1,0.15,0)",
+        "=AMORDEGRC(2400,45306,45672,2400,1,0.5,0)",
+        "=AMORDEGRC(2400,45306,45305,2400,1,0.15,0)",
+        "=AMORDEGRC(2400,45306,45672,2400,1,0.15,2)",
+    ] {
+        assert_eq!(formula::eval_formula(&wb, 0, f), FValue::Error(formula::ErrKind::Num), "{f}");
+    }
+}
+
+#[test]
 fn financial_day_counts_depreciation_and_cashflow_boundaries() {
     let wb = Workbook::new_blank();
     for (f, expected, tolerance) in [

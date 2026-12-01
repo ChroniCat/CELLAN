@@ -46,10 +46,59 @@ mod opt_arc_str_serde {
 pub enum ValueWire {
     Empty,
     Number(f64),
-    Text(#[serde(with = "arc_str_serde")] Arc<str>),
+    Text(crate::model::CellText),
     Bool(bool),
     /// 错误值单独一类：不能被当成文本同步过去
     Error(#[serde(with = "arc_str_serde")] Arc<str>),
+}
+
+impl ValueWire {
+    pub fn text_payload_len(&self) -> usize {
+        match self {
+            Self::Text(s) => s.unpaired_units().map_or_else(|| s.len(), std::mem::size_of_val),
+            Self::Error(s) => s.len(),
+            _ => 0,
+        }
+    }
+}
+
+// Legacy JSON peers read the usual Text field and ignore the optional exact
+// code units. The compact protocol already supports these same JSON messages.
+pub(crate) mod value_fields {
+    use super::ValueWire;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize)]
+    struct Fields<'a> {
+        value: &'a ValueWire,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        utf16: Option<&'a [u16]>,
+    }
+
+    pub fn serialize<S: Serializer>(value: &ValueWire, serializer: S) -> Result<S::Ok, S::Error> {
+        if let ValueWire::Text(s) = value && let Some(units) = s.unpaired_units() {
+            let display = ValueWire::Text(std::sync::Arc::clone(s).into());
+            return Fields { value: &display, utf16: Some(units) }.serialize(serializer);
+        }
+        Fields { value, utf16: None }.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ValueWire, D::Error> {
+        #[derive(Deserialize)]
+        struct Fields { value: ValueWire, utf16: Option<Vec<u16>> }
+        let Fields { value, utf16 } = Fields::deserialize(deserializer)?;
+        if let Some(units) = utf16 {
+            if units.len() > super::MAX_COMPACT_TEXT_BYTES / 2 {
+                return Err(serde::de::Error::custom("UTF-16 text exceeds the cell payload limit"));
+            }
+            let exact = crate::model::CellText::from_utf16(units);
+            if !matches!(value, ValueWire::Text(ref s) if s.as_ref() == exact.as_ref()) {
+                return Err(serde::de::Error::custom("UTF-16 text disagrees with its display value"));
+            }
+            return Ok(ValueWire::Text(exact));
+        }
+        Ok(value)
+    }
 }
 
 impl From<&Value> for ValueWire {
@@ -57,7 +106,7 @@ impl From<&Value> for ValueWire {
         match v {
             Value::Empty => ValueWire::Empty,
             Value::Number(n) => ValueWire::Number(*n),
-            Value::Text(s) => ValueWire::Text(Arc::clone(s)),
+            Value::Text(s) => ValueWire::Text(s.clone()),
             Value::Bool(b) => ValueWire::Bool(*b),
             Value::Error(e) => ValueWire::Error(Arc::from(e.text())),
         }
@@ -69,11 +118,11 @@ impl From<&ValueWire> for Value {
         match v {
             ValueWire::Empty => Value::Empty,
             ValueWire::Number(n) => Value::Number(*n),
-            ValueWire::Text(s) => Value::Text(Arc::clone(s)),
+            ValueWire::Text(s) => Value::Text(s.clone()),
             ValueWire::Bool(b) => Value::Bool(*b),
             ValueWire::Error(t) => crate::formula::ErrKind::from_text(t)
                 .map(Value::Error)
-                .unwrap_or_else(|| Value::Text(Arc::clone(t))),
+                .unwrap_or_else(|| Value::text(Arc::clone(t))),
         }
     }
 }
@@ -86,6 +135,7 @@ pub struct Op {
     pub sheet: usize,
     pub row: u32,
     pub col: u32,
+    #[serde(flatten, with = "value_fields")]
     pub value: ValueWire,
     #[serde(default, with = "opt_arc_str_serde")]
     pub formula: Option<Arc<str>>,
@@ -94,6 +144,10 @@ pub struct Op {
 }
 
 impl Op {
+    fn needs_utf16_text(&self) -> bool {
+        matches!(self.value, ValueWire::Text(ref s) if s.unpaired_units().is_some())
+    }
+
     /// 全序比较：(ts, site)
     fn newer_than(&self, other: &Op) -> bool {
         (self.ts, self.site) > (other.ts, other.site)
@@ -1680,7 +1734,7 @@ fn read_compact_op(cur: &mut &[u8]) -> Option<Op> {
         }
         2 => ValueWire::Bool(false),
         3 => ValueWire::Bool(true),
-        4 => ValueWire::Text(Arc::from(read_str(cur, MAX_COMPACT_TEXT_BYTES)?)),
+        4 => ValueWire::Text(read_str(cur, MAX_COMPACT_TEXT_BYTES)?.into()),
         5 => ValueWire::Error(Arc::from(read_str(cur, MAX_SHORT_TEXT)?)),
         _ => return None,
     };
@@ -1700,8 +1754,17 @@ fn read_compact_op(cur: &mut &[u8]) -> Option<Op> {
     })
 }
 
+fn write_compact_json(out: &mut Vec<u8>, msg: &Msg) {
+    out.clear();
+    out.push(COMPACT_TAG_JSON);
+    serde_json::to_writer(out, msg).expect("serializing a worksheet message into memory");
+}
+
 /// 零深拷贝直接从 `&[&Op]` 生成 `SnapshotChunk` 紧凑二进制帧负载
 pub fn encode_snapshot_chunk_ref_compact(ops: &[&Op], last: bool) -> Vec<u8> {
+    if ops.iter().any(|op| op.needs_utf16_text()) {
+        return encode_msg_compact(&Msg::SnapshotChunk { ops: ops.iter().map(|op| (*op).clone()).collect(), last });
+    }
     let mut out = Vec::with_capacity(6 + ops.len() * 34);
     out.push(COMPACT_TAG_SNAPSHOT_CHUNK);
     out.push(u8::from(last));
@@ -1714,6 +1777,9 @@ pub fn encode_snapshot_chunk_ref_compact(ops: &[&Op], last: bool) -> Vec<u8> {
 
 /// 零深拷贝直接从 `&[&Op]` 生成 `Snapshot` 紧凑二进制帧负载
 pub fn encode_snapshot_ref_compact(ops: &[&Op]) -> Vec<u8> {
+    if ops.iter().any(|op| op.needs_utf16_text()) {
+        return encode_msg_compact(&Msg::Snapshot { ops: ops.iter().map(|op| (*op).clone()).collect() });
+    }
     let mut out = Vec::with_capacity(5 + ops.len() * 34);
     out.push(COMPACT_TAG_SNAPSHOT);
     out.extend_from_slice(&(ops.len() as u32).to_le_bytes());
@@ -1725,6 +1791,11 @@ pub fn encode_snapshot_ref_compact(ops: &[&Op]) -> Vec<u8> {
 
 /// 零深拷贝直接从 `&[Arc<Op>]` 生成 `Ops`（或单条 `Op`）紧凑二进制帧负载
 pub fn encode_arc_ops_compact(ops: &[Arc<Op>]) -> Vec<u8> {
+    if ops.iter().any(|op| op.needs_utf16_text()) {
+        return if ops.len() == 1 { encode_msg_compact(&Msg::Op((*ops[0]).clone())) } else {
+            encode_msg_compact(&Msg::Ops { ops: ops.iter().map(|op| (**op).clone()).collect() })
+        };
+    }
     if ops.len() == 1 {
         let mut out = Vec::with_capacity(40);
         out.push(COMPACT_TAG_OP);
@@ -1781,6 +1852,9 @@ pub fn peek_compact_update_slice_target(bytes: &[u8]) -> Option<(u32, u32)> {
 pub fn encode_msg_compact_into(msg: &Msg, out: &mut Vec<u8>) {
     out.clear();
     match msg {
+        Msg::Op(op) if op.needs_utf16_text() => write_compact_json(out, msg),
+        Msg::Ops { ops } | Msg::Snapshot { ops } | Msg::SnapshotChunk { ops, .. }
+            if ops.iter().any(Op::needs_utf16_text) => write_compact_json(out, msg),
         Msg::Op(op) => {
             out.reserve(40);
             out.push(COMPACT_TAG_OP);

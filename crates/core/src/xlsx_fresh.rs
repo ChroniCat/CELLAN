@@ -60,6 +60,27 @@ pub(super) fn encode_xstring_xml(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Preserve unpaired surrogates as native ST_Xstring escapes. Normal text,
+/// including literal strings such as "_xD83D_", is escaped separately.
+pub(super) fn encode_cell_text_xml(text: &crate::model::CellText) -> Cow<'_, str> {
+    let Some(units) = text.unpaired_units() else { return encode_xstring_xml(text); };
+    use std::fmt::Write as _;
+    let mut xml = String::new();
+    let mut valid = String::new();
+    for unit in char::decode_utf16(units.iter().copied()) {
+        match unit {
+            Ok(c) => valid.push(c),
+            Err(err) => {
+                xml.push_str(&encode_xstring_xml(&valid));
+                valid.clear();
+                write!(xml, "_x{:04X}_", err.unpaired_surrogate()).unwrap();
+            }
+        }
+    }
+    xml.push_str(&encode_xstring_xml(&valid));
+    Cow::Owned(xml)
+}
+
 /// Decode OOXML `ST_Xstring` `_xHHHH_` escapes (matching `xlsx_load::office_text`).
 fn decode_xstring(s: &str) -> Cow<'_, str> {
     if !s.contains("_x") {
@@ -1971,7 +1992,8 @@ impl<'a> FreshSst<'a> {
             let is_small = sheet.len() < 16_384;
             let has_spilled = !sheet.spilled.is_empty();
             let has_rich = !sheet.rich.is_empty();
-            let mut record_arc = |s: &'a std::sync::Arc<str>| {
+            let mut record_arc = |s: &'a crate::model::CellText| {
+                if s.unpaired_units().is_some() { return; }
                 let text: &'a str = s.as_ref();
                 let pkey = (text.as_ptr() as usize, text.len());
                 if is_small {
@@ -3501,7 +3523,7 @@ fn write_value_buf(
                     return Ok(());
                 }
                 Value::Text(s) => {
-                    if let Some(sst_idx) = sst.and_then(|m| m.get_arc(s)) {
+                    if s.unpaired_units().is_none() && let Some(sst_idx) = sst.and_then(|m| m.get_arc(s)) {
                         buf.extend_from_slice(b"<c r=\"");
                         push_a1(buf, key.row, key.col);
                         if let Some(xf) = xf {
@@ -3572,7 +3594,7 @@ fn write_value_buf(
                 buf.extend_from_slice(b"\" t=\"str\">");
                 push_scalar_formula_tag(buf, key, f_raw, shared, table_names);
                 buf.extend_from_slice(b"<v>");
-                buf.extend_from_slice(encode_xstring_xml(s.as_ref()).as_bytes());
+                buf.extend_from_slice(encode_cell_text_xml(s).as_bytes());
                 buf.extend_from_slice(b"</v></c>");
             }
         }
@@ -3645,7 +3667,10 @@ fn write_value_buf(
             }
             Value::Text(s) => {
                 let text: &str = s.as_ref();
-                if let Some(sst_idx) = sst.and_then(|m| m.get_arc(s).or_else(|| m.get_str(text))) {
+                if s.unpaired_units().is_some() {
+                    buf.extend_from_slice(start.as_bytes());
+                    write!(buf, " t=\"str\"><{prefix}v>{}</{prefix}v></{prefix}c>", encode_cell_text_xml(s))?;
+                } else if let Some(sst_idx) = sst.and_then(|m| m.get_arc(s).or_else(|| m.get_str(text))) {
                     buf.extend_from_slice(start.as_bytes());
                     write!(buf, " t=\"s\"><{prefix}v>{sst_idx}</{prefix}v></{prefix}c>")?;
                 } else {
@@ -3758,7 +3783,7 @@ fn write_value_buf(
             write!(
                 buf,
                 " t=\"str\">{f_tag}<{prefix}v>{}</{prefix}v></{prefix}c>",
-                encode_xstring_xml(s.as_ref())
+                encode_cell_text_xml(s)
             )?;
         }
     }

@@ -4,6 +4,7 @@
 //!   比较(= <> < > <= >=) < 连接(&) < 加减 < 乘除 < 乘方 < 一元负号 < 百分号 < 区间(:)
 
 mod ansi;
+mod text_positions;
 pub mod array;
 mod array_prefix;
 pub(crate) mod compiled;
@@ -3804,7 +3805,7 @@ impl<'a> Calc<'a> {
                 FValue::Error(ErrKind::Name)
             }
             Node::Number(n) => FValue::number(*n),
-            Node::Text(s) => FValue::Text(s.clone()),
+            Node::Text(s) => FValue::text(s.clone()),
             Node::Bool(b) => FValue::Bool(*b),
             Node::Err(e) => FValue::Error(*e),
             Node::Implicit(e) => self.implicit_value(e, si, reference),
@@ -12526,17 +12527,10 @@ fn bin_scalar(op: BinOp, lv: &FValue, rv: &FValue) -> FValue {
 
     match op {
         BinOp::Concat => {
-            let a = match lv.to_text() {
-                Ok(s) => s,
-                Err(e) => return FValue::Error(e),
-            };
-            let b = match rv.to_text() {
-                Ok(s) => s,
-                Err(e) => return FValue::Error(e),
-            };
-            let mut out = a;
-            out.push_str(&b);
-            FValue::Text(out.into())
+            match (lv.cell_text(), rv.cell_text()) {
+                (Ok(a), Ok(b)) => FValue::Text(a.concat(&b)),
+                (Err(e), _) | (_, Err(e)) => FValue::Error(e),
+            }
         }
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
             use std::cmp::Ordering::*;
@@ -12600,7 +12594,7 @@ pub fn to_fvalue(v: &crate::model::Value) -> FValue {
     match v {
         V::Empty => FValue::Empty,
         V::Number(n) => FValue::Number(*n),
-        V::Text(s) => FValue::Text(std::sync::Arc::clone(s)),
+        V::Text(s) => FValue::Text(s.clone()),
         V::Bool(b) => FValue::Bool(*b),
         V::Error(e) => FValue::Error(*e),
     }
@@ -12611,7 +12605,7 @@ pub fn from_fvalue(v: &FValue) -> crate::model::Value {
     match v {
         FValue::Empty => V::Empty,
         FValue::Number(n) => V::Number(*n),
-        FValue::Text(s) => V::Text(std::sync::Arc::clone(s)),
+        FValue::Text(s) => V::Text(s.clone()),
         FValue::Bool(b) => V::Bool(*b),
         FValue::Error(e) => V::Error(*e),
         FValue::Array(a) => from_fvalue(&a.get(0, 0)),

@@ -205,7 +205,7 @@ fn fvalue_to_node(v: &FValue) -> Node {
     match v {
         FValue::Empty => Node::Empty,
         FValue::Number(n) => Node::Number(*n),
-        FValue::Text(s) => Node::Text(s.clone()),
+        FValue::Text(s) => Node::Text(std::sync::Arc::clone(s)),
         FValue::Bool(b) => Node::Bool(*b),
         FValue::Error(e) => Node::Err(*e),
         FValue::Array(a) => {

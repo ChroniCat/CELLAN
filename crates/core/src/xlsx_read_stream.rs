@@ -1,7 +1,7 @@
 //! Shared strings and worksheet rows are sliced directly on raw UTF-8 bytes
 //! without a pre-pass XML lexer, and decoded by a persistent worker pool.
 use super::{
-    Formulas, Loaded, RowLayout, SharedMasters, Strings, StyleLookup, expand_shared, office_text,
+    Formulas, Loaded, RowLayout, SharedMasters, Strings, StyleLookup, expand_shared, office_cell_text,
     parse_section, string_item,
 };
 use anyhow::{Context, Result, ensure};
@@ -578,9 +578,9 @@ fn empty_shared_arc() -> &'static std::sync::Arc<str> {
 fn try_fast_si_arc(
     si_bytes: &[u8],
     empty_arc: &std::sync::Arc<str>,
-) -> Result<Option<std::sync::Arc<str>>> {
+) -> Result<Option<crate::model::CellText>> {
     if si_bytes == b"<si/>" || si_bytes == b"<si></si>" {
-        return Ok(Some(std::sync::Arc::clone(empty_arc)));
+        return Ok(Some(std::sync::Arc::clone(empty_arc).into()));
     }
     let Some(body) = si_bytes
         .strip_prefix(b"<si>")
@@ -590,7 +590,7 @@ fn try_fast_si_arc(
     };
     let body = trim_ascii_ws(body);
     if body == b"<t/>" || body == b"<t></t>" {
-        return Ok(Some(std::sync::Arc::clone(empty_arc)));
+        return Ok(Some(std::sync::Arc::clone(empty_arc).into()));
     }
     let (inner, preserve) = if let Some(rest) = body.strip_prefix(b"<t>") {
         let Some(inner) = rest.strip_suffix(b"</t>") else {
@@ -620,16 +620,15 @@ fn try_fast_si_arc(
         raw.trim_matches([' ', '\t', '\r', '\n'])
     };
     if trimmed.is_empty() {
-        return Ok(Some(std::sync::Arc::clone(empty_arc)));
+        return Ok(Some(std::sync::Arc::clone(empty_arc).into()));
     }
-    let decoded = office_text(trimmed);
-    Ok(Some(std::sync::Arc::from(decoded.as_ref())))
+    Ok(Some(office_cell_text(trimmed)))
 }
 
 fn decode_si_slice(
     si_bytes: &[u8],
     empty_arc: &std::sync::Arc<str>,
-) -> Result<(std::sync::Arc<str>, Vec<crate::richtext::RichRun>)> {
+) -> Result<(crate::model::CellText, Vec<crate::richtext::RichRun>)> {
     if let Some(arc) = try_fast_si_arc(si_bytes, empty_arc)? {
         return Ok((arc, Vec::new()));
     }
@@ -637,13 +636,13 @@ fn decode_si_slice(
     let mut one = Reader::from_str(xml);
     let (text, runs) = match one.read_event()? {
         Event::Start(_) => string_item(&mut one)?,
-        Event::Empty(_) => Default::default(),
+        Event::Empty(_) => (std::sync::Arc::clone(empty_arc).into(), Vec::new()),
         _ => anyhow::bail!("无效共享字符串条目"),
     };
     let arc = if text.is_empty() {
-        std::sync::Arc::clone(empty_arc)
+        std::sync::Arc::clone(empty_arc).into()
     } else {
-        std::sync::Arc::from(text)
+        text
     };
     Ok((arc, runs))
 }
@@ -673,7 +672,7 @@ fn flush_si_batch(
             if !runs.is_empty() {
                 table.rich.insert(table.text.len(), runs);
             }
-            table.text.push_arc(arc);
+            table.text.push_text(arc);
         }
         si_ranges.clear();
         return Ok(());
@@ -682,7 +681,7 @@ fn flush_si_batch(
     let chunk_len = count.div_ceil(workers);
     let base_idx = table.text.len();
     type PartOut = Result<(
-        Vec<std::sync::Arc<str>>,
+        Vec<crate::model::CellText>,
         Vec<(usize, Vec<crate::richtext::RichRun>)>,
     )>;
     let parts: Vec<PartOut> = std::thread::scope(|pool| {
@@ -714,7 +713,7 @@ fn flush_si_batch(
     table.text.reserve(count);
     for part in parts {
         let (arcs, rich) = part?;
-        table.text.extend_arcs(arcs);
+        for text in arcs { table.text.push_text(text); }
         for (idx, runs) in rich {
             table.rich.insert(idx, runs);
         }
@@ -1427,16 +1426,14 @@ fn try_fast_decode_row(
                 if table.rich.contains_key(&id) {
                     return FastRow::FallbackRow;
                 }
-                let Some(arc) = table.text.get_arc(id) else {
-                    return FastRow::FallbackRow;
-                };
-                crate::model::Value::Text(std::sync::Arc::clone(arc))
+                let Some(value) = table.text.value(id) else { return FastRow::FallbackRow; };
+                value
             }
             b"str" => {
                 let Ok(s) = std::str::from_utf8(v_bytes) else {
                     return FastRow::FallbackRow;
                 };
-                crate::model::Value::Text(office_text(s).as_ref().into())
+                crate::model::Value::Text(office_cell_text(s))
             }
             b"e" if !v_bytes.is_empty() => match v_bytes {
                 b"#N/A" => crate::model::Value::Error(crate::formula::ErrKind::Na),

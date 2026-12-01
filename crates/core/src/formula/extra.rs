@@ -2095,9 +2095,18 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             Ok(FValue::Text(c.to_string().into()))
         }),
         "UNICODE" => r(|| {
-            let s = text(args, 0)?;
-            let c = s.chars().next().ok_or(ErrKind::Value)?;
-            Ok(FValue::number(c as u32 as f64))
+            let s = arg(args, 0).cell_text()?;
+            let code = if let Some(units) = s.unpaired_units() {
+                let first = char::decode_utf16(units.iter().copied()).next().ok_or(ErrKind::Value)?;
+                match first {
+                    Ok(c) => c as u32,
+                    Err(e) if e.unpaired_surrogate() >= 0xdc00 => u32::from(e.unpaired_surrogate()),
+                    Err(_) => return Err(ErrKind::Value),
+                }
+            } else {
+                s.chars().next().ok_or(ErrKind::Value)? as u32
+            };
+            Ok(FValue::number(code as f64))
         }),
         "VALUETOTEXT" => r(|| {
             let val_arg = args.first().ok_or(ErrKind::Value)?;
@@ -2664,7 +2673,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let period = int_arg(args, 4)?;
             let rate = num(args, 5)?;
             let basis = opt_num(args, 6, 0.0)?.trunc() as i32;
-            if cost < 0.0 || salvage < 0.0 || salvage > cost || period < 0
+            if cost <= 0.0 || salvage < 0.0 || salvage > cost || period < 0
                 || rate <= 0.0 || first_end < purchased || !matches!(basis, 0 | 1 | 3 | 4) {
                 return Err(ErrKind::Num);
             }
@@ -2700,6 +2709,9 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 };
                 return Ok(FValue::number(dep));
             }
+            // Excel permits a later period when the book value reaches salvage,
+            // but an asset acquired at its residual value never depreciates.
+            if cost == salvage { return Ok(FValue::number(0.0)); }
             let first = first.round();
             if period == 0 { return Ok(FValue::number(first)); }
             // The final two periods split the remaining book value evenly.
@@ -4700,10 +4712,10 @@ pub(super) fn match_db_criteria(target: &FValue, cond: &FValue) -> bool {
             if s.is_empty() {
                 return true;
             }
-            if &**s == "=" {
+            if s.as_ref() == "=" {
                 return matches!(target, FValue::Empty);
             }
-            if &**s == "<>" {
+            if s.as_ref() == "<>" {
                 return !matches!(target, FValue::Empty);
             }
             if s.starts_with("<>")

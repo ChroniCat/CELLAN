@@ -2345,7 +2345,7 @@ mod tests {
         let p = parse_link_part(xml);
         assert_eq!(p.sheets, vec!["预算", "明细"]);
         assert!(matches!(p.cache.get(&(0, 0, 0)), Some(Value::Number(n)) if *n == 10.0));
-        assert!(matches!(p.cache.get(&(0, 0, 1)), Some(Value::Text(t)) if &**t == "预算"));
+        assert!(matches!(p.cache.get(&(0, 0, 1)), Some(Value::Text(t)) if t.as_ref() == "预算"));
         assert!(matches!(p.cache.get(&(1, 2, 2)), Some(Value::Bool(true))));
     }
 

@@ -1,5 +1,6 @@
 //! 函数库。所有函数经由 `call()` 分发，新增函数只需在 match 里加一行。
 
+use super::text_positions::TextPositions;
 use super::func_id::FuncId;
 use super::fxhash::FxHashMap;
 use super::{Arg, ErrKind, FValue};
@@ -3277,8 +3278,8 @@ pub(super) fn call_by_id_in(
 
         // ---------------- 文本
         FuncId::Len => r(|| lift_unary(args, |v| {
-            let text = v.to_text()?;
-            let length = if ctx.compatibility_version >= 2 { text.chars().count() } else { text.encode_utf16().count() };
+            let text = v.cell_text()?;
+            let length = TextPositions::new(ctx.compatibility_version).len(&text);
             Ok(FValue::number(length as f64))
         })),
         FuncId::Left => r(|| lift_args(args, 2, |v| {
@@ -3308,15 +3309,14 @@ pub(super) fn call_by_id_in(
             Ok(FValue::Text(s.chars().skip(skip).collect::<String>().into()))
         })),
         FuncId::Mid => r(|| lift_args(args, 3, |v| {
-            let s = v.first().copied().unwrap_or(&FValue::Empty).to_text()?;
+            let s = v.first().copied().unwrap_or(&FValue::Empty).cell_text()?;
             let start_f = v.get(1).copied().unwrap_or(&FValue::Empty).to_number()?;
             let n_f = v.get(2).copied().unwrap_or(&FValue::Empty).to_number()?;
             if !start_f.is_finite() || start_f < 1.0 || !n_f.is_finite() || n_f < 0.0 {
                 return Err(ErrKind::Value);
             }
-            let start = start_f.trunc().min((s.len() + 2) as f64) as usize;
-            let n = n_f.trunc().min(s.len() as f64) as usize;
-            Ok(FValue::Text(s.chars().skip(start - 1).take(n).collect::<String>().into()))
+            let positions = TextPositions::new(ctx.compatibility_version);
+            Ok(FValue::Text(positions.mid(&s, start_f as usize - 1, n_f as usize)))
         })),
         FuncId::Lower => r(|| lift_unary(args, |v| Ok(FValue::Text(v.to_text()?.to_lowercase().into())))),
         FuncId::Upper => r(|| lift_unary(args, |v| Ok(FValue::Text(v.to_text()?.to_uppercase().into())))),
@@ -3360,42 +3360,42 @@ pub(super) fn call_by_id_in(
             Ok(FValue::Text(out.into()))
         })),
         FuncId::Concat => r(|| {
-            let mut out = String::new();
+            let mut out = crate::cell_text::CellTextBuffer::default();
             let mut units = 0;
             for a in args {
                 for v in a.slice() {
-                    append_join_text(&mut out, &mut units, &v.to_text()?)?;
+                    append_join_text(&mut out, &mut units, &v.cell_text()?)?;
                 }
             }
-            Ok(FValue::Text(out.into()))
+            Ok(FValue::Text(out.finish()))
         }),
         FuncId::Concatenate => r(|| {
             let arg_refs: Vec<&Arg> = args.iter().collect();
             lift_broadcast(&arg_refs, |vals| {
-                let mut out = String::new();
+                let mut out = crate::cell_text::CellTextBuffer::default();
                 for v in vals {
-                    out.push_str(&v.to_text()?);
+                    out.push(&v.cell_text()?);
                 }
-                Ok(FValue::Text(out.into()))
+                Ok(FValue::Text(out.finish()))
             })
         }),
         FuncId::TextJoin => r(|| {
             let sep_arg = args.first().ok_or(ErrKind::Value)?;
             let mut seps = Vec::with_capacity(sep_arg.slice().len().max(1));
             for v in sep_arg.slice() {
-                seps.push(v.to_text()?);
+                seps.push(v.cell_text()?);
             }
             if seps.is_empty() {
-                seps.push(String::new());
+                seps.push("".into());
             }
             let ignore_empty = args.get(1).ok_or(ErrKind::Value)?.first().to_bool()?;
-            let mut out = String::new();
+            let mut out = crate::cell_text::CellTextBuffer::default();
             let mut first = true;
             let mut units = 0;
             let mut sep_idx = 0usize;
             for a in args.iter().skip(2) {
                 for v in a.slice() {
-                    let s = v.to_text()?;
+                    let s = v.cell_text()?;
                     if ignore_empty && s.is_empty() {
                         continue;
                     }
@@ -3407,7 +3407,7 @@ pub(super) fn call_by_id_in(
                     first = false;
                 }
             }
-            Ok(FValue::Text(out.into()))
+            Ok(FValue::Text(out.finish()))
         }),
         FuncId::Rept => r(|| {
             let s = text(args, 0)?;
@@ -3472,24 +3472,19 @@ pub(super) fn call_by_id_in(
             }
         })),
         FuncId::Replace => r(|| lift_args(args, 4, |v| {
-            let s = v.first().copied().unwrap_or(&FValue::Empty).to_text()?;
+            let s = v.first().copied().unwrap_or(&FValue::Empty).cell_text()?;
             let start_f = v.get(1).copied().unwrap_or(&FValue::Empty).to_number()?;
             let count_f = v.get(2).copied().unwrap_or(&FValue::Empty).to_number()?;
             if !start_f.is_finite() || start_f < 1.0 || !count_f.is_finite() || count_f < 0.0 {
                 return Err(ErrKind::Value);
             }
-            let new = v.get(3).copied().unwrap_or(&FValue::Empty).to_text()?;
-            let chars: Vec<char> = s.chars().collect();
-            let start = start_f.trunc().min((chars.len() + 2) as f64) as usize;
-            let count = count_f.trunc().min(chars.len() as f64) as usize;
-            let mut out: String = chars.iter().take(start - 1).collect();
-            out.push_str(&new);
-            out.extend(chars.iter().skip((start - 1).saturating_add(count).min(chars.len())));
-            Ok(FValue::Text(out.into()))
+            let new = v.get(3).copied().unwrap_or(&FValue::Empty).cell_text()?;
+            let positions = TextPositions::new(ctx.compatibility_version);
+            Ok(FValue::Text(positions.replace(&s, start_f as usize - 1, count_f as usize, &new)))
         })),
         FuncId::Find | FuncId::Search => r(|| lift_args(args, 3, |v| {
-            let needle = v.first().copied().unwrap_or(&FValue::Empty).to_text()?;
-            let hay = v.get(1).copied().unwrap_or(&FValue::Empty).to_text()?;
+            let needle = v.first().copied().unwrap_or(&FValue::Empty).cell_text()?;
+            let hay = v.get(1).copied().unwrap_or(&FValue::Empty).cell_text()?;
             let start_f = match v.get(2) {
                 None => 1.0,
                 Some(x) => x.to_number()?,
@@ -3497,31 +3492,14 @@ pub(super) fn call_by_id_in(
             if !start_f.is_finite() || start_f < 1.0 {
                 return Err(ErrKind::Value);
             }
-            let start = start_f.trunc() as usize;
-            let hay_len = hay.chars().count();
-            if start > hay_len + 1 || (id == FuncId::Search && start > hay_len) {
-                return Err(ErrKind::Value);
-            }
-            let byte_off = hay
-                .char_indices()
-                .nth(start - 1)
-                .map_or(hay.len(), |(idx, _)| idx);
-            let hay_part = &hay[byte_off..];
-            let found_chars = if name == "FIND" {
-                hay_part
-                    .find(&needle)
-                    .map(|byte_pos| hay_part[..byte_pos].chars().count())
-            } else {
-                search_wildcard_char_pos(hay_part, &needle)
-            };
-            match found_chars {
-                Some(prefix_chars) => Ok(FValue::number((start + prefix_chars) as f64)),
-                None => Err(ErrKind::Value),
-            }
+            let positions = TextPositions::new(ctx.compatibility_version);
+            let offset = start_f as usize - 1;
+            let pos = positions.find(&hay, &needle, offset, id == FuncId::Search).ok_or(ErrKind::Value)?;
+            Ok(FValue::number((pos + 1) as f64))
         })),
         FuncId::Exact => r(|| lift_args(args, 2, |v| {
-            let a = v.first().copied().unwrap_or(&FValue::Empty).to_text()?;
-            let b = v.get(1).copied().unwrap_or(&FValue::Empty).to_text()?;
+            let a = v.first().copied().unwrap_or(&FValue::Empty).cell_text()?;
+            let b = v.get(1).copied().unwrap_or(&FValue::Empty).cell_text()?;
             Ok(FValue::Bool(a == b))
         })),
         FuncId::Char => r(|| {
@@ -4931,119 +4909,14 @@ fn ipmt_calc(rate: f64, per: f64, p: f64, pv_: f64, t: f64) -> f64 {
 }
 
 /// The Excel CONCAT/TEXTJOIN result must fit a cell's 32,767 UTF-16 code units.
-fn append_join_text(out: &mut String, units: &mut usize, text: &str) -> Result<(), ErrKind> {
-    let len = text.encode_utf16().count();
+fn append_join_text(out: &mut crate::cell_text::CellTextBuffer, units: &mut usize, text: &crate::model::CellText) -> Result<(), ErrKind> {
+    let len = text.unpaired_units().map_or_else(|| text.encode_utf16().count(), |u| u.len());
     if len > 32_767 - *units {
         return Err(ErrKind::Calc);
     }
-    out.push_str(text);
+    out.push(text);
     *units += len;
     Ok(())
-}
-
-fn search_wildcard_char_pos(hay: &str, pat: &str) -> Option<usize> {
-    if pat.is_empty() {
-        return Some(0);
-    }
-    #[derive(Clone, Copy)]
-    enum Tok {
-        Star,
-        Any,
-        Lit(char),
-    }
-    let mut toks: Vec<Tok> = Vec::new();
-    let mut chars = pat.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '*' => {
-                if !matches!(toks.last(), Some(Tok::Star)) {
-                    toks.push(Tok::Star);
-                }
-            }
-            '?' => toks.push(Tok::Any),
-            '~' => {
-                if let Some(esc) = chars.next() {
-                    for lc in esc.to_lowercase() {
-                        toks.push(Tok::Lit(lc));
-                    }
-                }
-            }
-            other => {
-                for lc in other.to_lowercase() {
-                    toks.push(Tok::Lit(lc));
-                }
-            }
-        }
-    }
-    if toks.is_empty() || matches!(toks.as_slice(), [Tok::Star]) {
-        return Some(0);
-    }
-    // Map each lowercased char in `hay` back to its 0-based original char index in `hay`.
-    let mut hay_lc: Vec<char> = Vec::with_capacity(hay.len());
-    let mut orig_start: Vec<usize> = Vec::with_capacity(hay.len());
-    for (ci, ch) in hay.chars().enumerate() {
-        for lc in ch.to_lowercase() {
-            hay_lc.push(lc);
-            orig_start.push(ci);
-        }
-    }
-    let match_prefix = |slice: &[char]| -> bool {
-        let (mut ti, mut pi) = (0usize, 0usize);
-        let mut star_pi: Option<usize> = None;
-        let mut star_ti: usize = 0;
-        loop {
-            if pi == toks.len() {
-                return true;
-            }
-            match toks[pi] {
-                Tok::Star => {
-                    pi += 1;
-                    if pi == toks.len() {
-                        return true;
-                    }
-                    star_pi = Some(pi);
-                    star_ti = ti;
-                    continue;
-                }
-                Tok::Any if ti < slice.len() => {
-                    ti += 1;
-                    pi += 1;
-                    continue;
-                }
-                Tok::Lit(pc) if ti < slice.len() && slice[ti] == pc => {
-                    ti += 1;
-                    pi += 1;
-                    continue;
-                }
-                _ => {}
-            }
-            if let Some(sp) = star_pi
-                && star_ti < slice.len()
-            {
-                star_ti += 1;
-                ti = star_ti;
-                pi = sp;
-            } else {
-                return false;
-            }
-        }
-    };
-    let mut ci_idx = 0usize;
-    while ci_idx <= hay_lc.len() {
-        // Only start matching at original character boundaries
-        let at_boundary = ci_idx == 0
-            || ci_idx == hay_lc.len()
-            || orig_start[ci_idx] != orig_start[ci_idx - 1];
-        if at_boundary && match_prefix(&hay_lc[ci_idx..]) {
-            return Some(if ci_idx < orig_start.len() {
-                orig_start[ci_idx]
-            } else {
-                hay.chars().count()
-            });
-        }
-        ci_idx += 1;
-    }
-    None
 }
 
 fn format_value_in(sys: DateSystem, v: &FValue, fmt: &str) -> Result<String, ErrKind> {

@@ -1030,7 +1030,7 @@ fn parse_csv_slice_chunk<'a>(
     let mut pool = crate::model::StringPool::with_capacity(1024);
     let mut text_value = |s: &str| -> Value {
         if s.len() <= 64 && pool.len() < 16_384 {
-            Value::Text(pool.intern(s))
+            Value::text(pool.intern(s))
         } else {
             Value::Text(s.into())
         }

@@ -49,12 +49,12 @@ pub fn parse_cell_input_with_year(
         if raw.is_empty() {
             return ParsedInput::plain(Value::Empty);
         }
-        return ParsedInput::plain(Value::Text(intern_short_str(raw)));
+        return ParsedInput::plain(Value::text(intern_short_str(raw)));
     }
 
     if let Some(rest) = raw.strip_prefix('\'') {
         return ParsedInput {
-            value: Value::Text(intern_short_str(rest)),
+            value: Value::text(intern_short_str(rest)),
             auto_format: None,
             quote_prefix: true,
         };
@@ -113,7 +113,7 @@ pub fn parse_cell_input_with_year(
         return parsed;
     }
 
-    ParsedInput::plain(Value::Text(intern_short_str(raw)))
+    ParsedInput::plain(Value::text(intern_short_str(raw)))
 }
 
 fn current_local_year() -> i32 {

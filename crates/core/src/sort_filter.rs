@@ -2711,7 +2711,7 @@ mod tests {
                     r,
                     0,
                     crate::model::Cell {
-                        value: Value::Text(items[(r as usize) % 3].clone()),
+                        value: Value::text(items[(r as usize) % 3].clone()),
                         formula: None,
                     },
                 );

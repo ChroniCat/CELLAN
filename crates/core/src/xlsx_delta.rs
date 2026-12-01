@@ -1164,7 +1164,7 @@ pub(super) fn model_cell_xml(
         Value::Bool(_) => out.push_str(" t=\"b\""),
         Value::Error(crate::formula::ErrKind::Spill) => return None,
         Value::Error(_) => out.push_str(" t=\"e\""),
-        Value::Text(s) if cell.formula.is_some() => {
+        Value::Text(s) if cell.formula.is_some() || s.unpaired_units().is_some() => {
             if !safe_xml_text(s) {
                 return None;
             }
@@ -1208,14 +1208,14 @@ pub(super) fn model_cell_xml(
             out.push_str(e.text());
             out.push_str("</v>");
         }
-        Value::Text(s) if cell.formula.is_some() => {
+        Value::Text(s) if cell.formula.is_some() || s.unpaired_units().is_some() => {
             out.push_str("<v>");
-            out.push_str(&quick_xml::escape::escape(s.as_ref()));
+            out.push_str(&super::fresh::encode_cell_text_xml(s));
             out.push_str("</v>");
         }
         Value::Text(s) => {
             out.push_str("<is><t xml:space=\"preserve\">");
-            out.push_str(&quick_xml::escape::escape(s.as_ref()));
+            out.push_str(&super::fresh::encode_cell_text_xml(s));
             out.push_str("</t></is>");
         }
     }

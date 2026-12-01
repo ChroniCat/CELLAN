@@ -1056,7 +1056,7 @@ mod wave5_search_tests {
                 r,
                 0,
                 Cell {
-                    value: Value::Text(cats[(r as usize) % 4].clone()),
+                    value: Value::text(cats[(r as usize) % 4].clone()),
                     formula: None,
                 },
             );

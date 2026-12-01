@@ -2125,14 +2125,14 @@ pub fn apply_borrowed_sparse_to_sheet<'a>(
                     Some(n) => crate::model::Value::Number(n),
                     None if c.text.trim().is_empty() => crate::model::Value::Empty,
                     None if formula.is_some() => crate::model::Value::Empty,
-                    None => crate::model::Value::Text(intern_cow(&c.text)),
+                    None => crate::model::Value::text(intern_cow(&c.text)),
                 }
             }
             Kind::Text => {
                 if c.text.is_empty() {
                     crate::model::Value::Empty
                 } else {
-                    crate::model::Value::Text(intern_cow(&c.text))
+                    crate::model::Value::text(intern_cow(&c.text))
                 }
             }
             Kind::Bool => {
@@ -2161,7 +2161,7 @@ pub fn apply_borrowed_sparse_to_sheet<'a>(
                             }
                             crate::model::Value::Number(serial)
                         }
-                        None => crate::model::Value::Text(intern_cow(&c.text)),
+                        None => crate::model::Value::text(intern_cow(&c.text)),
                     }
                 }
             }
@@ -2172,7 +2172,7 @@ pub fn apply_borrowed_sparse_to_sheet<'a>(
                 } else {
                     match crate::formula::ErrKind::from_text(t) {
                         Some(ek) => crate::model::Value::Error(ek),
-                        None => crate::model::Value::Text(intern_cow(&c.text)),
+                        None => crate::model::Value::text(intern_cow(&c.text)),
                     }
                 }
             }

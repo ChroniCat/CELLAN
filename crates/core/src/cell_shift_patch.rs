@@ -68,6 +68,7 @@ fn valid_changes<T>(
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ShiftValue {
+    #[serde(flatten, with = "crate::sync::value_fields")]
     pub value: ValueWire,
     pub formula: Option<String>,
 }

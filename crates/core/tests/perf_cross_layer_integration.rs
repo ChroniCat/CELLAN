@@ -51,7 +51,7 @@ fn cross_layer_1_arc_str_zero_copy_across_io_storage_formula_and_collab() {
         "SST cells sharing a string must share the exact same Arc<str> allocation"
     );
 
-    let fv = formula::to_fvalue(&Value::Text(Arc::clone(a0)));
+    let fv = formula::to_fvalue(&Value::text(Arc::clone(a0)));
     let FValue::Text(ref f_arc) = fv else {
         panic!("expected FValue::Text");
     };
