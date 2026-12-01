@@ -646,24 +646,14 @@ fn days360_count(sys: DateSystem, start: f64, end: f64, european: bool) -> Resul
     Ok((y2 as i64 - y1 as i64) * 360 + (m2 as i64 - m1 as i64) * 30 + (dd2 - dd1))
 }
 
-fn round_half_away(x: f64, dec: i32) -> f64 {
-    if !x.is_finite() || x == 0.0 {
-        return 0.0;
-    }
-    let out = if dec >= 0 {
-        if dec > 300 {
-            x
-        } else {
-            let f = 10f64.powi(dec);
-            super::functions::round_sig15(x * f).round() / f
-        }
-    } else if dec < -308 {
-        0.0
+const MAX_BIT_OPERAND: u64 = (1 << 48) - 1;
+
+fn bit_operand(n: f64) -> Result<u64, ErrKind> {
+    if (0.0..=MAX_BIT_OPERAND as f64).contains(&n) && n.fract() == 0.0 {
+        Ok(n as u64)
     } else {
-        let f = 10f64.powi(-dec);
-        super::functions::round_sig15(x / f).round() * f
-    };
-    if out == 0.0 { 0.0 } else { out }
+        Err(ErrKind::Num)
+    }
 }
 
 fn format_value_to_text(v: &FValue, strict: bool) -> String {
@@ -676,7 +666,7 @@ fn format_value_to_text(v: &FValue, strict: bool) -> String {
         FValue::Lambda(_) => "#CALC!".into(),
         FValue::Text(s) => {
             if strict {
-                format!("\"{s}\"")
+                format!("\"{}\"", s.replace('"', "\"\""))
             } else {
                 s.to_string()
             }
@@ -1414,53 +1404,35 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         | "HEX2BIN" | "HEX2OCT" | "DEC2BIN" | "DEC2HEX" | "DEC2OCT" => {
             r(|| base_convert(name, args))
         }
-        "BITAND" => r(|| {
-            let a = num(args, 0)? as i64;
-            let b = num(args, 1)? as i64;
-            if a < 0 || b < 0 {
-                return Err(ErrKind::Num);
-            }
-            Ok(FValue::number((a & b) as f64))
+        "BITAND" | "BITOR" | "BITXOR" => r(|| {
+            let a = num(args, 0)?;
+            let b = num(args, 1)?;
+            let (a, b) = (bit_operand(a)?, bit_operand(b)?);
+            let value = match name {
+                "BITAND" => a & b,
+                "BITOR" => a | b,
+                _ => a ^ b,
+            };
+            Ok(FValue::Number(value as f64))
         }),
-        "BITOR" => r(|| {
-            let a = num(args, 0)? as i64;
-            let b = num(args, 1)? as i64;
-            if a < 0 || b < 0 {
+        "BITLSHIFT" | "BITRSHIFT" => r(|| {
+            let a = num(args, 0)?;
+            let shift = int_arg(args, 1)?;
+            let a = bit_operand(a)?;
+            let count = shift.unsigned_abs();
+            if count > 53 {
                 return Err(ErrKind::Num);
             }
-            Ok(FValue::number((a | b) as f64))
-        }),
-        "BITXOR" => r(|| {
-            let a = num(args, 0)? as i64;
-            let b = num(args, 1)? as i64;
-            if a < 0 || b < 0 {
-                return Err(ErrKind::Num);
-            }
-            Ok(FValue::number((a ^ b) as f64))
-        }),
-        "BITLSHIFT" => r(|| {
-            let a = num(args, 0)? as i64;
-            let s = int_arg(args, 1)?;
-            if a < 0 || s.abs() > 53 {
-                return Err(ErrKind::Num);
-            }
-            Ok(FValue::number(if s >= 0 {
-                (a << s) as f64
+            let left = (name == "BITLSHIFT") == (shift >= 0);
+            let value = if left {
+                if a > MAX_BIT_OPERAND >> count {
+                    return Err(ErrKind::Num);
+                }
+                a << count
             } else {
-                (a >> (-s)) as f64
-            }))
-        }),
-        "BITRSHIFT" => r(|| {
-            let a = num(args, 0)? as i64;
-            let s = int_arg(args, 1)?;
-            if a < 0 || s.abs() > 53 {
-                return Err(ErrKind::Num);
-            }
-            Ok(FValue::number(if s >= 0 {
-                (a >> s) as f64
-            } else {
-                (a << (-s)) as f64
-            }))
+                a >> count
+            };
+            Ok(FValue::Number(value as f64))
         }),
         "DELTA" => r(|| {
             let a = num(args, 0)?;
@@ -1896,10 +1868,25 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let x = num(args, 0)?;
             let n = num(args, 1)?;
             let m = num(args, 2)?;
-            let coeffs = args.get(3).ok_or(ErrKind::Value)?.numbers()?;
+            let coeffs = args.get(3).ok_or(ErrKind::Value)?;
+            let values = coeffs.slice();
+            let scalar = !matches!(coeffs, Arg::Val(FValue::Array(_))) && values.len() == 1;
+            let mut term = 0usize;
             let mut s = 0.0;
-            for (i, a) in coeffs.iter().enumerate() {
-                s += a * x.powf(n + i as f64 * m);
+            for value in values {
+                let a = match value {
+                    FValue::Number(a) => *a,
+                    FValue::Empty if !scalar => continue,
+                    FValue::Empty | FValue::Text(_) if scalar => value.to_number()?,
+                    FValue::Error(e) => return Err(*e),
+                    _ => return Err(ErrKind::Value),
+                };
+                let exponent = n + term as f64 * m;
+                if x == 0.0 && exponent <= 0.0 {
+                    return Err(ErrKind::Num);
+                }
+                s += a * x.powf(exponent);
+                term += 1;
             }
             Ok(FValue::number(s))
         }),
@@ -2919,7 +2906,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let mut out = String::new();
             for b in s.bytes() {
                 match b {
-                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
                         out.push(b as char)
                     }
                     _ => out.push_str(&format!("%{b:02X}")),
@@ -3364,7 +3351,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         "DOLLAR" | "RMB" | "FIXED" => r(|| {
             let v = num(args, 0)?;
             let dec = match args.get(1) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 1)? as i32,
+                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 1)?,
                 _ => 2,
             };
             let no_commas = if name == "FIXED" {
@@ -3375,34 +3362,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             } else {
                 false
             };
-            let rounded = round_half_away(v, dec);
-            let is_neg = rounded < 0.0;
-            let body = format!("{:.*}", dec.max(0) as usize, rounded.abs());
-            let (int_part, frac) = match body.split_once('.') {
-                Some((i, f)) => (i.to_string(), Some(f.to_string())),
-                None => (body.clone(), None),
-            };
-            let mut grouped = String::new();
-            let chars: Vec<char> = int_part.chars().collect();
-            for (i, ch) in chars.iter().enumerate() {
-                if i > 0 && !no_commas && (chars.len() - i) % 3 == 0 {
-                    grouped.push(',');
-                }
-                grouped.push(*ch);
-            }
-            let mut out = String::new();
-            if is_neg {
-                out.push('-');
-            }
-            if matches!(name, "DOLLAR" | "RMB") {
-                out.push('¥');
-            }
-            out.push_str(&grouped);
-            if let Some(f) = frac {
-                out.push('.');
-                out.push_str(&f);
-            }
-            Ok(FValue::Text(out.as_str().into()))
+            Ok(FValue::Text(super::number_text::format(name, v, dec, no_commas)?.into()))
         }),
         "NUMBERVALUE" => r(|| {
             let s = text(args, 0)?;

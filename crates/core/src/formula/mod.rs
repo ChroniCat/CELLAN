@@ -4,6 +4,7 @@
 //!   比较(= <> < > <= >=) < 连接(&) < 加减 < 乘除 < 乘方 < 一元负号 < 百分号 < 区间(:)
 
 mod ansi;
+mod number_text;
 mod text_positions;
 pub mod array;
 mod array_prefix;
@@ -4032,28 +4033,7 @@ impl<'a> Calc<'a> {
                 .rev()
                 .find_map(|m| m.get(name.as_str()).cloned())
         {
-            if nodes.len() > lam.params.len() {
-                return FValue::Error(ErrKind::Value);
-            }
-            let mut vals = Vec::with_capacity(lam.params.len());
-            let mut omitted = Vec::with_capacity(lam.params.len());
-            let mut refs = Vec::with_capacity(lam.params.len());
-            for i in 0..lam.params.len() {
-                match nodes.get(i) {
-                    None | Some(Node::Empty) => {
-                        vals.push(FValue::Empty);
-                        omitted.push(true);
-                        refs.push(ReturnedRef::Value);
-                    }
-                    Some(n) => {
-                        let mut origin = ReturnedRef::Value;
-                        vals.push(self.eval_return_node(n, si, Some(&mut origin)));
-                        refs.push(origin);
-                        omitted.push(false);
-                    }
-                }
-            }
-            return self.apply_lambda_val_extra(&lam, vals, &omitted, &refs, si);
+            return self.call_lambda_nodes(&lam, nodes, si);
         }
         if matches!(name.as_str(), "IMAGE" | "DISPIMG") {
             let args = nodes.iter().map(|n| self.eval_node(n, si)).collect::<Vec<_>>();
@@ -4868,31 +4848,7 @@ impl<'a> Calc<'a> {
                 }
                 let target = self.eval_node(&nodes[0], si);
                 match target {
-                    FValue::Lambda(l) => {
-                        let call_args = &nodes[1..];
-                        if call_args.len() > l.params.len() {
-                            return FValue::Error(ErrKind::Value);
-                        }
-                        let mut vals = Vec::with_capacity(l.params.len());
-                        let mut omitted = Vec::with_capacity(l.params.len());
-                        let mut refs = Vec::with_capacity(l.params.len());
-                        for i in 0..l.params.len() {
-                            match call_args.get(i) {
-                                None | Some(Node::Empty) => {
-                                    vals.push(FValue::Empty);
-                                    omitted.push(true);
-                                    refs.push(ReturnedRef::Value);
-                                }
-                                Some(n) => {
-                                    let mut origin = ReturnedRef::Value;
-                                    vals.push(self.eval_return_node(n, si, Some(&mut origin)));
-                                    refs.push(origin);
-                                    omitted.push(false);
-                                }
-                            }
-                        }
-                        self.apply_lambda_val_extra(&l, vals, &omitted, &refs, si)
-                    }
+                    FValue::Lambda(l) => self.call_lambda_nodes(&l, &nodes[1..], si),
                     _ => FValue::Error(ErrKind::Value),
                 }
             }
@@ -5345,17 +5301,6 @@ impl<'a> Calc<'a> {
                         Ok(v) => v.trunc(),
                         Err(e) => return FValue::Error(e),
                     };
-                    if !row_f.is_finite()
-                        || !col_f.is_finite()
-                        || row_f < 1.0
-                        || row_f > 1_048_576.0
-                        || col_f < 1.0
-                        || col_f > 16_384.0
-                    {
-                        return FValue::Error(ErrKind::Value);
-                    }
-                    let row = row_f as u32;
-                    let col = col_f as u32;
                     let abs = match abs_v {
                         Some(v) => match v.to_number() {
                             Ok(n) if n.is_finite() => n.trunc() as i32,
@@ -5381,28 +5326,33 @@ impl<'a> Calc<'a> {
                         },
                         None => String::new(),
                     };
-                    let body = if a1_style {
-                        let col_part = crate::model::col_label(col - 1);
-                        let (c_abs, r_abs) = match abs {
-                            1 => (true, true),
-                            2 => (false, true),
-                            3 => (true, false),
-                            _ => (false, false),
-                        };
-                        format!(
-                            "{}{}{}{}",
-                            if c_abs { "$" } else { "" },
-                            col_part,
-                            if r_abs { "$" } else { "" },
-                            row
-                        )
-                    } else {
-                        match abs {
-                            1 => format!("R{row}C{col}"),
-                            2 => format!("R{row}C[{col}]"),
-                            3 => format!("R[{row}]C{col}"),
-                            _ => format!("R[{row}]C[{col}]"),
+                    let row_abs = matches!(abs, 1 | 2);
+                    let col_abs = matches!(abs, 1 | 3);
+                    let valid = |v: f64, max: u32, absolute: bool| {
+                        let limit = f64::from(max);
+                        if a1_style || absolute {
+                            (1.0..=limit).contains(&v)
+                        } else {
+                            (-limit < v) && (v < limit)
                         }
+                    };
+                    if !valid(row_f, 1_048_576, row_abs) || !valid(col_f, 16_384, col_abs) {
+                        return FValue::Error(ErrKind::Value);
+                    }
+                    let row = row_f as i32;
+                    let col = col_f as i32;
+                    let body = if a1_style {
+                        let label = crate::model::col_label(col as u32 - 1);
+                        let c = if col_abs { "$" } else { "" };
+                        let r = if row_abs { "$" } else { "" };
+                        format!("{c}{label}{r}{row}")
+                    } else {
+                        let component = |axis, value, absolute| {
+                            if absolute { format!("{axis}{value}") }
+                            else if value == 0 { format!("{axis}") }
+                            else { format!("{axis}[{value}]") }
+                        };
+                        format!("{}{}", component('R', row, row_abs), component('C', col, col_abs))
                     };
                     FValue::Text(if sheet.is_empty() {
                         body.into()
@@ -10904,6 +10854,24 @@ impl<'a> Calc<'a> {
         self.apply_lambda_val_extra(lam, vals, &[], &[], si)
     }
 
+    fn call_lambda_nodes(&mut self, lam: &value::LambdaVal, nodes: &[Node], si: usize) -> FValue {
+        if nodes.len() != lam.params.len() {
+            return FValue::Error(ErrKind::Value);
+        }
+        let mut vals = Vec::with_capacity(nodes.len());
+        let mut omitted = Vec::with_capacity(nodes.len());
+        let mut refs = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let mut origin = ReturnedRef::Value;
+            let empty = matches!(node, Node::Empty);
+            let value = if empty { FValue::Empty } else { self.eval_return_node(node, si, Some(&mut origin)) };
+            vals.push(value);
+            omitted.push(empty);
+            refs.push(origin);
+        }
+        self.apply_lambda_val_extra(lam, vals, &omitted, &refs, si)
+    }
+
     fn apply_lambda_val_extra(
         &mut self,
         lam: &crate::formula::value::LambdaVal,
@@ -10912,7 +10880,7 @@ impl<'a> Calc<'a> {
         arg_refs: &[ReturnedRef],
         si: usize,
     ) -> FValue {
-        if vals.len() > lam.params.len() {
+        if vals.len() != lam.params.len() {
             return FValue::Error(ErrKind::Value);
         }
         let needed = lam.params.len().saturating_add(2);
@@ -10921,13 +10889,9 @@ impl<'a> Calc<'a> {
         }
         let mut frame = value::EnvFrame::with_capacity(lam.params.len());
         let mut extra = EnvExtra::default();
-        let passed = vals.len();
-        let mut vals_it = vals.into_iter();
-        for (i, p) in lam.params.iter().enumerate() {
-            let is_omitted = i >= passed || omitted_flags.get(i).copied().unwrap_or(false);
-            let v = vals_it.next().unwrap_or(FValue::Empty);
+        for (i, (p, v)) in lam.params.iter().zip(vals).enumerate() {
             frame.insert_arc(p.clone(), v);
-            if is_omitted {
+            if omitted_flags.get(i).copied().unwrap_or(false) {
                 extra.omitted.push(p.to_ascii_uppercase());
             } else if let Some(reference) = arg_refs.get(i) {
                 extra.set_ref(p, *reference);
@@ -10958,7 +10922,7 @@ impl<'a> Calc<'a> {
         if let Node::Func(n, parts) = lam {
             if n.id() == FuncId::Lambda && !parts.is_empty() {
                 let params = &parts[..parts.len() - 1];
-                if vals.len() > params.len()
+                if vals.len() != params.len()
                     || params.iter().any(|p| !matches!(p, Node::Name(_)))
                 {
                     return FValue::Error(ErrKind::Value);
@@ -10969,20 +10933,13 @@ impl<'a> Calc<'a> {
                 }
                 let body = &parts[parts.len() - 1];
                 let mut frame = value::EnvFrame::with_capacity(params.len());
-                let mut extra = EnvExtra::default();
-                let passed = vals.len();
-                let mut vals_it = vals.into_iter();
-                for (i, p) in params.iter().enumerate() {
-                    let v = vals_it.next().unwrap_or(FValue::Empty);
+                for (p, v) in params.iter().zip(vals) {
                     if let Node::Name(pn) = p {
                         frame.insert(pn.as_str(), v);
-                        if i >= passed {
-                            extra.omitted.push(pn.to_ascii_uppercase());
-                        }
                     }
                 }
                 self.env_stack.push(std::sync::Arc::new(frame));
-                self.env_extra.push(extra);
+                self.env_extra.push(EnvExtra::default());
                 self.lambda_slots += needed;
                 let out = stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || {
                     self.eval_node(body, si)

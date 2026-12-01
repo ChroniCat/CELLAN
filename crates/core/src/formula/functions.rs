@@ -3517,7 +3517,7 @@ pub(super) fn call_by_id_in(
             FValue::Empty => Ok(FValue::number(0.0)),
             FValue::Number(n) => Ok(FValue::number(*n)),
             FValue::Text(s) => {
-                if let Some(n) = super::value::parse_excel_formatted_number(s) {
+                if let Some(n) = super::value::parse_value_number(s) {
                     return Ok(FValue::number(n));
                 }
                 let raw = s.trim();

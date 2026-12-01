@@ -421,8 +421,8 @@ fn unsigned_mixed_fraction(s: &str) -> Option<f64> {
     Some(unsigned(whole)? + numerator / denominator)
 }
 
-/// Strict Excel formatted-number parser shared by `FValue::to_number()` (`--`/arithmetic),
-/// `VALUE()`, and conditional criteria (`Crit::parse` / `CondCrit::parse_str`).
+/// Formatted-number parser shared by `FValue::to_number()` (`--`/arithmetic)
+/// and conditional criteria (`Crit::parse` / `CondCrit::parse_str`).
 ///
 /// Accepts:
 /// - Optional leading/trailing whitespace
@@ -435,6 +435,18 @@ fn unsigned_mixed_fraction(s: &str) -> Option<f64> {
 /// - Scientific notation (`1.5E3`, without commas)
 /// - Finite `f64` results only (rejects `"INF"`, `"NaN"`, `"1e309"`)
 pub(crate) fn parse_excel_formatted_number(s: &str) -> Option<f64> {
+    parse_formatted_number(s, None)
+}
+
+pub(super) fn parse_value_number(s: &str) -> Option<f64> {
+    parse_formatted_number(s, Some((&super::number_text::CURRENCY, &super::number_text::NUMBER)))
+}
+
+pub(super) fn parse_formatted_number(
+    s: &str,
+    formats: Option<(&super::number_text::Locale, &super::number_text::Locale)>,
+) -> Option<f64> {
+    let locale = formats.map(|(currency, _)| currency);
     let folded;
     let raw = s.trim();
     let raw = if !raw.is_ascii() && raw.chars().any(|c| ('！'..='～').contains(&c)) {
@@ -450,7 +462,7 @@ pub(crate) fn parse_excel_formatted_number(s: &str) -> Option<f64> {
         return None;
     }
     // Fast zero-allocation path for plain ASCII numbers (no commas, parens, currency, or %).
-    if raw
+    if formats.is_none_or(|(_, number)| number.ascii_decimal()) && raw
         .bytes()
         .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'-' | b'e' | b'E'))
     {
@@ -458,14 +470,23 @@ pub(crate) fn parse_excel_formatted_number(s: &str) -> Option<f64> {
             .map(|n| if n == 0.0 { 0.0 } else { n });
     }
 
-    #[inline]
-    fn strip_currency(s: &str) -> Option<&str> {
-        s.strip_prefix('$')
-            .or_else(|| s.strip_prefix('¥'))
-            .or_else(|| s.strip_prefix('￥'))
+    fn strip_currency<'a>(s: &'a str, locale: Option<&super::number_text::Locale>) -> Option<&'a str> {
+        let Some(locale) = locale else {
+            return s.strip_prefix('$').or_else(|| s.strip_prefix('¥')).or_else(|| s.strip_prefix('￥'));
+        };
+        if matches!(locale.symbol.as_str(), "¥" | "￥") {
+            if let Some(after) = s.strip_prefix(['¥', '￥']) { return Some(after); }
+        }
+        s.strip_prefix('€').or_else(|| {
+            if locale.symbol.is_empty() { None } else { s.strip_prefix(&locale.symbol) }
+        })
     }
 
-    let (neg_parens, mut rest) = if raw.starts_with('(') && raw.ends_with(')') && raw.len() >= 2 {
+    // A region can put its minus sign between the number and the suffix, or after both.
+    let explicit_negative = locale.and_then(|fmt| fmt.negative_currency_body(raw));
+    let (neg_parens, mut rest) = if let Some(body) = explicit_negative {
+        (true, body)
+    } else if raw.starts_with('(') && raw.ends_with(')') && raw.len() >= 2 {
         (true, raw[1..raw.len() - 1].trim())
     } else {
         (false, raw)
@@ -476,7 +497,7 @@ pub(crate) fn parse_excel_formatted_number(s: &str) -> Option<f64> {
 
     let mut neg = false;
     let mut has_sign = false;
-    let mut has_currency = false;
+    let mut has_currency = explicit_negative.is_some();
 
     if !neg_parens {
         if let Some(after) = rest.strip_prefix('-') {
@@ -490,7 +511,7 @@ pub(crate) fn parse_excel_formatted_number(s: &str) -> Option<f64> {
     }
 
     let maybe_curr = if has_sign { rest.trim_start() } else { rest };
-    if let Some(after_curr) = strip_currency(maybe_curr) {
+    if !has_currency && let Some(after_curr) = strip_currency(maybe_curr, locale) {
         has_currency = true;
         rest = after_curr.trim_start();
     }
@@ -504,11 +525,24 @@ pub(crate) fn parse_excel_formatted_number(s: &str) -> Option<f64> {
         }
     }
 
+    if let Some(locale) = locale {
+        let suffix = rest.strip_suffix('€').or_else(|| {
+            if locale.suffix_symbol() && !locale.symbol.is_empty() {
+                rest.strip_suffix(&locale.symbol)
+            } else { None }
+        });
+        if let Some(before) = suffix {
+            if has_currency { return None; }
+            has_currency = true;
+            rest = before.trim_end();
+        }
+    }
+
     if rest.is_empty()
         || rest.starts_with(char::is_whitespace)
         || rest.starts_with('+')
         || rest.starts_with('-')
-        || strip_currency(rest).is_some()
+        || strip_currency(rest, locale).is_some()
     {
         return None;
     }
@@ -522,6 +556,12 @@ pub(crate) fn parse_excel_formatted_number(s: &str) -> Option<f64> {
     } else {
         false
     };
+    let normalized;
+    if let Some((currency, number)) = formats {
+        let format = if has_currency { currency } else { number };
+        normalized = format.normalize(rest)?;
+        rest = &normalized;
+    }
     if rest.is_empty() || !rest.is_ascii() {
         return None;
     }

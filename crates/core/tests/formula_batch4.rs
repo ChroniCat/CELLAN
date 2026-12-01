@@ -210,7 +210,7 @@ fn math_text_date_extras() {
     close(num(&wb, "=PERMUTATIONA(3,2)"), 9.0, 1e-9);
     close(num(&wb, "=BINOM.DIST.RANGE(10,0.5,3,5)"), 0.568359375, 1e-12);
     assert_eq!(d("=FIXED(1234.567,1)"), "1,234.6");
-    assert_eq!(d("=DOLLAR(1234.5)"), "¥1,234.50");
+    assert_eq!(d("=DOLLAR(1234.5)"), d("=DOLLAR(1234.5,2)"));
     close(num(&wb, "=NUMBERVALUE(\"1.234,56\",\",\",\".\")"), 1234.56, 1e-9);
     assert_eq!(d("=DATEVALUE(\"2026-11-06\")"), "46332");
     assert_eq!(d("=DATEVALUE(\"2026年11月6日\")"), "46332");

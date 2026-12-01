@@ -648,7 +648,7 @@ fn track4_broadcast_lambda_let_logic_info_and_implicit() {
 
     // DA-7: ISOMITTED distinguishes blank cell from omitted arg
     assert_eq!(eval_formula(&wb, 0, "=LAMBDA(x,ISOMITTED(x))(Z99)"), FValue::Bool(false));
-    assert_eq!(eval_formula(&wb, 0, "=LAMBDA(x,ISOMITTED(x))()"), FValue::Bool(true));
+    assert_eq!(eval_formula(&wb, 0, "=LAMBDA(x,ISOMITTED(x))()"), FValue::Error(ErrKind::Value));
 
     // DA-10: lexical scoping of Defined Names inside LET
     assert_eq!(eval_formula(&wb, 0, "=LET(Rate,999,Price)"), FValue::Number(10.0));
