@@ -232,7 +232,7 @@ fn cell_frames(ops: impl IntoIterator<Item = Op>, to_host: bool, batch: bool, mu
         send(serde_json::to_string(&msg).unwrap());
     };
     for op in ops {
-        let text_len = match &op.value { ValueWire::Text(s) | ValueWire::Error(s) => s.len(), _ => 0 };
+        let text_len = op.value.text_payload_len();
         let size = text_len + op.formula.as_deref().map_or(0, str::len) + 128;
         if !pending.is_empty() && (!batch || pending.len() == sheetcore::sync::LIVE_OP_BATCH || bytes + size > 256 * 1024) {
             flush(std::mem::take(&mut pending));
@@ -259,7 +259,7 @@ fn cell_frames_msg(ops: impl IntoIterator<Item = Op>, to_host: bool, batch: bool
         send(msg);
     };
     for op in ops {
-        let text_len = match &op.value { ValueWire::Text(s) | ValueWire::Error(s) => s.len(), _ => 0 };
+        let text_len = op.value.text_payload_len();
         let size = text_len + op.formula.as_deref().map_or(0, str::len) + 96;
         if !pending.is_empty() && (!batch || pending.len() == sheetcore::sync::LIVE_OP_BATCH || bytes + size > 256 * 1024) {
             flush(std::mem::take(&mut pending));
@@ -319,7 +319,7 @@ fn shared_cell_frames_to_peers(ops: &[Arc<Op>], peers: &[LiveSender]) {
         }
     };
     for (idx, op) in ops.iter().enumerate() {
-        let text_len = match &op.value { ValueWire::Text(s) | ValueWire::Error(s) => s.len(), _ => 0 };
+        let text_len = op.value.text_payload_len();
         let size = text_len + op.formula.as_deref().map_or(0, str::len) + 96;
         if idx > start && (idx - start >= sheetcore::sync::LIVE_OP_BATCH || bytes + size > 256 * 1024) {
             flush_slice(&ops[start..idx]);
@@ -3627,12 +3627,7 @@ fn stream_snapshot_ops(
                     ts: 1,
                     site: base.site,
                 };
-                let text_len = match &op.value {
-                    sheetcore::sync::ValueWire::Text(s) | sheetcore::sync::ValueWire::Error(s) => {
-                        s.len()
-                    }
-                    _ => 0,
-                };
+                let text_len = op.value.text_payload_len();
                 let size = text_len + op.formula.as_deref().map_or(0, str::len) + 64;
                 if !chunk.is_empty() && (chunk.len() >= chunk_cap || bytes + size > byte_cap) {
                     if !flush_owned(&chunk) {
@@ -3655,10 +3650,7 @@ fn stream_snapshot_ops(
         let mut bytes = 0usize;
         for (_, op_arc) in overlay.range(..) {
             let op = op_arc.as_ref();
-            let text_len = match &op.value {
-                sheetcore::sync::ValueWire::Text(s) | sheetcore::sync::ValueWire::Error(s) => s.len(),
-                _ => 0,
-            };
+            let text_len = op.value.text_payload_len();
             let size = text_len + op.formula.as_deref().map_or(0, str::len) + 64;
             if !refs.is_empty() && (refs.len() >= chunk_cap || bytes + size > byte_cap) {
                 if !send_snapshot_chunk_refs(&refs, compact_v3, tx) {
@@ -8652,10 +8644,7 @@ fn send_guest_shared_ops<W: Write>(gs: &mut GuestSend, w: &mut W, ops: &[Arc<Op>
         let mut start = 0usize;
         let mut bytes = 0usize;
         for (idx, op) in ops.iter().enumerate() {
-            let text_len = match &op.value {
-                ValueWire::Text(s) | ValueWire::Error(s) => s.len(),
-                _ => 0,
-            };
+            let text_len = op.value.text_payload_len();
             let size = text_len + op.formula.as_deref().map_or(0, str::len) + 96;
             if idx > start
                 && (idx - start >= sheetcore::sync::LIVE_OP_BATCH || bytes + size > 256 * 1024)

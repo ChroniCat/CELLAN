@@ -1413,7 +1413,7 @@ mod tests {
         let sh = &back.sheets[0];
         assert_eq!(sh.name, "发票");
         match &sh.get(0, 0).unwrap().value {
-            Value::Text(t) => assert_eq!(&**t, "标题"),
+            Value::Text(t) => assert_eq!(t.as_ref(), "标题"),
             v => panic!("A1 应为文本，得到 {v:?}"),
         }
         let st = back.styles.get(sh.style_of(0, 0));

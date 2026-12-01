@@ -124,7 +124,7 @@ fn style_parts(
 fn valid_input(value: &ShiftValue, moving_record: bool) -> bool {
     let value_ok = match &value.value {
         ValueWire::Number(n) => n.is_finite(),
-        ValueWire::Text(s) => s.len() <= crate::sync::MAX_COMPACT_TEXT_BYTES,
+        ValueWire::Text(_) => value.value.text_payload_len() <= crate::sync::MAX_COMPACT_TEXT_BYTES,
         ValueWire::Error(e) => e.len() <= crate::sync::MAX_SHORT_TEXT,
         _ => true,
     };

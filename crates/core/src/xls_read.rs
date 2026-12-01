@@ -281,7 +281,7 @@ pub fn read_stream(stream: &[u8]) -> Result<Vec<SheetData>> {
                     let c = u16le(body, 2).unwrap() as u32;
                     let idx = u32le(body, 6).unwrap() as usize;
                     if let Some(s) = sst.get(idx) {
-                        push(r, c, Value::Text(std::sync::Arc::clone(s)));
+                        push(r, c, Value::text(std::sync::Arc::clone(s)));
                     }
                 }
                 STRING if body.len() >= 2 => {

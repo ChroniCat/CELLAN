@@ -2397,11 +2397,11 @@ pub fn split_fields(line: &str, opts: &SplitOpts) -> Vec<String> {
 fn detect_value(text: &str, opts: &SplitOpts) -> (Value, bool) {
     let t = text.trim();
     if !opts.detect_types || t.is_empty() {
-        return (Value::Text(crate::model::intern_short_str(text)), false);
+        return (Value::text(crate::model::intern_short_str(text)), false);
     }
     // 前导零（00123、007）当文本，避免变成 123
     if t.len() > 1 && t.starts_with('0') && t.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-        return (Value::Text(crate::model::intern_short_str(text)), false);
+        return (Value::text(crate::model::intern_short_str(text)), false);
     }
     if let Ok(n) = t.parse::<f64>() {
         return (Value::Number(n), false);
@@ -2430,7 +2430,7 @@ fn detect_value(text: &str, opts: &SplitOpts) -> (Value, bool) {
             }
         }
     }
-    (Value::Text(crate::model::intern_short_str(text)), false)
+    (Value::text(crate::model::intern_short_str(text)), false)
 }
 
 /// 分列：把区域每一行按分隔符拆开写回，右边原有的内容整体右移。
@@ -2514,13 +2514,13 @@ pub fn text_to_columns_ex(
                 continue;
             }
             let (v, is_date) = match mode {
-                ColMode::Text => (Value::Text(crate::model::intern_short_str(f)), false),
+                ColMode::Text => (Value::text(crate::model::intern_short_str(f)), false),
                 ColMode::Date => {
                     let (v, d) = detect_value(f, opts);
                     if d {
                         (v, true)
                     } else {
-                        (Value::Text(crate::model::intern_short_str(f)), false)
+                        (Value::text(crate::model::intern_short_str(f)), false)
                     }
                 }
                 _ => detect_value(f, opts),

@@ -425,7 +425,7 @@ fn parse_sheet_xml_impl(
                     "s" => {
                         let idx: usize = text.trim().parse().unwrap_or(usize::MAX);
                         match get_shared(idx, &mut pool) {
-                            Some(Some(s)) => Value::Text(s),
+                            Some(Some(s)) => Value::text(s),
                             Some(None) => Value::Empty,
                             None => {
                                 bad_shared += 1;
@@ -438,7 +438,7 @@ fn parse_sheet_xml_impl(
                         if text.is_empty() {
                             Value::Empty
                         } else {
-                            Value::Text(pool.intern_owned(text))
+                            Value::text(pool.intern_owned(text))
                         }
                     }
                     _ => {
@@ -448,7 +448,7 @@ fn parse_sheet_xml_impl(
                         } else {
                             match trimmed.parse::<f64>() {
                                 Ok(n) => Value::Number(n),
-                                Err(_) => Value::Text(pool.intern_owned(text)),
+                                Err(_) => Value::text(pool.intern_owned(text)),
                             }
                         }
                     }

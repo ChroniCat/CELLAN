@@ -818,7 +818,7 @@ impl CondPage {
         }
         match self.typed_key_at(local) {
             None | Some(CondKey::Empty) => FValue::Empty,
-            Some(CondKey::Text(s)) => FValue::Text(s),
+            Some(CondKey::Text(s)) => FValue::text(s),
             Some(CondKey::Bool(b)) => FValue::Bool(b),
             Some(CondKey::Error(e)) => FValue::Error(e),
         }

@@ -72,7 +72,7 @@ fn xls_input_loads_and_saves_as_xlsx() {
     let a2 = wb.sheets[0].get(1, 0).map(|c| c.value.clone());
     let b2 = wb.sheets[0].get(1, 1).map(|c| c.value.clone());
     assert!(
-        matches!(a2, Some(sheetcore::Value::Text(ref t)) if &**t == "甲"),
+        matches!(a2, Some(sheetcore::Value::Text(ref t)) if t.as_ref() == "甲"),
         "A2 应该是文本「甲」，实际 {a2:?}"
     );
     assert!(

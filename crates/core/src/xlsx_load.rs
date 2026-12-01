@@ -22,12 +22,6 @@ use std::{
     },
 };
 
-/// Cross-layer-1 bridge: `Value::Text(Arc::clone(s))` makes every `t="s"` SST cell O(1) zero-heap-allocation.
-#[inline]
-fn shared_text_value(s: &Arc<str>) -> Value {
-    Value::Text(Arc::clone(s))
-}
-
 /// Fast-path parser for `<= 15`-sig-digit ASCII numbers/decimals (exact Clinger IEEE-754 `f64`),
 /// falling back to `core::num::dec2flt` (`str::parse::<f64>()`) for >15 digits or exponents.
 #[inline]
@@ -1607,6 +1601,7 @@ struct Strings {
 #[derive(Default)]
 struct TextPool {
     items: Vec<Arc<str>>,
+    unpaired: HashMap<usize, crate::model::CellText>,
 }
 
 impl TextPool {
@@ -1623,12 +1618,18 @@ impl TextPool {
         self.items.push(Arc::from(text));
     }
 
-    fn push_arc(&mut self, arc: Arc<str>) {
-        self.items.push(arc);
+    fn push_text(&mut self, text: crate::model::CellText) {
+        self.items.push(Arc::clone(&text));
+        if text.unpaired_units().is_some() {
+            self.unpaired.insert(self.items.len() - 1, text);
+        }
     }
 
-    fn extend_arcs(&mut self, iter: impl IntoIterator<Item = Arc<str>>) {
-        self.items.extend(iter);
+    fn value(&self, id: usize) -> Option<Value> {
+        if !self.unpaired.is_empty() && let Some(text) = self.unpaired.get(&id) {
+            return Some(Value::Text(text.clone()));
+        }
+        self.items.get(id).map(|s| Value::text(Arc::clone(s)))
     }
 
     fn prepare_shared(&mut self) {}
@@ -1636,10 +1637,6 @@ impl TextPool {
     #[cfg(test)]
     fn get(&self, id: usize) -> Option<&str> {
         self.items.get(id).map(AsRef::as_ref)
-    }
-
-    fn get_arc(&self, id: usize) -> Option<&Arc<str>> {
-        self.items.get(id)
     }
 }
 
@@ -1650,42 +1647,28 @@ fn attr<'a>(e: &'a BytesStart<'a>, name: &str) -> Option<Cow<'a, str>> {
         .map(|a| a.value)
 }
 
-// ST_Xstring uses UTF-16 code-unit escapes; _x005F_x0041_ denotes the
-// literal string "_x0041_". Decode once, including adjacent surrogate pairs.
-fn office_text(s: &str) -> Cow<'_, str> {
-    if stream::simd_memchr(b'_', s.as_bytes()).is_none() || !s.contains("_x") {
-        return Cow::Borrowed(s);
-    }
-    let mut out = String::with_capacity(s.len());
+// _x005F_x0041_ is the literal text "_x0041_". Decode escapes exactly once.
+fn office_cell_text(s: &str) -> crate::model::CellText {
+    if !s.contains("_x") { return s.into(); }
+    let mut out = Vec::with_capacity(s.len());
     let mut rest = s;
-    let unit = |s: &str| {
-        s.as_bytes()
-            .get(..7)
-            .filter(|b| b.starts_with(b"_x") && b[6] == b'_')
-            .and_then(|b| std::str::from_utf8(&b[2..6]).ok())
-            .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .and_then(|s| u16::from_str_radix(s, 16).ok())
-    };
     while let Some(pos) = rest.find("_x") {
-        out.push_str(&rest[..pos]);
+        out.extend(rest[..pos].encode_utf16());
         rest = &rest[pos..];
-        if let Some(u) = unit(rest) {
+        let escaped = rest.as_bytes().get(..7).filter(|b| b[6] == b'_')
+            .and_then(|b| std::str::from_utf8(&b[2..6]).ok())
+            .filter(|s| s.bytes().all(|c| c.is_ascii_hexdigit()))
+            .and_then(|s| u16::from_str_radix(s, 16).ok());
+        if let Some(unit) = escaped {
+            out.push(unit);
             rest = &rest[7..];
-            let mut value = u32::from(u);
-            if (0xd800..=0xdbff).contains(&u) {
-                if let Some(low @ 0xdc00..=0xdfff) = unit(rest) {
-                    value = 0x10000 + (value - 0xd800) * 1024 + u32::from(low) - 0xdc00;
-                    rest = &rest[7..];
-                }
-            }
-            out.push(char::from_u32(value).unwrap_or(char::REPLACEMENT_CHARACTER));
         } else {
-            out.push('_');
+            out.push(u16::from(b'_'));
             rest = &rest[1..];
         }
     }
-    out.push_str(rest);
-    Cow::Owned(out)
+    out.extend(rest.encode_utf16());
+    crate::model::CellText::from_utf16(out)
 }
 
 fn content<'a>(r: &mut Reader<&'a [u8]>) -> Result<Cow<'a, str>> {
@@ -1713,8 +1696,8 @@ fn content<'a>(r: &mut Reader<&'a [u8]>) -> Result<Cow<'a, str>> {
     }
 }
 
-fn string_item(r: &mut Reader<&[u8]>) -> Result<(String, Vec<RichRun>)> {
-    let mut text = String::new();
+fn string_item(r: &mut Reader<&[u8]>) -> Result<(crate::model::CellText, Vec<RichRun>)> {
+    let mut text = crate::cell_text::CellTextBuffer::default();
     let mut runs = Vec::new();
     let mut run: Option<RichRun> = None;
     let mut in_props = false;
@@ -1733,12 +1716,12 @@ fn string_item(r: &mut Reader<&[u8]>) -> Result<(String, Vec<RichRun>)> {
                     "t" if !empty => {
                         let value = content(r)?;
                         let preserve = attr(e, "xml:space").as_deref() == Some("preserve");
-                        let value = office_text(if preserve {
+                        let value = office_cell_text(if preserve {
                             &value
                         } else {
                             value.trim_matches([' ', '\t', '\r', '\n'])
                         });
-                        text.push_str(&value);
+                        text.push(&value);
                         if let Some(run) = &mut run {
                             run.text.push_str(&value);
                         }
@@ -1783,7 +1766,7 @@ fn string_item(r: &mut Reader<&[u8]>) -> Result<(String, Vec<RichRun>)> {
                     if runs.iter().all(RichRun::is_plain) {
                         runs.clear();
                     }
-                    return Ok((text, runs));
+                    return Ok((text.finish(), runs));
                 }
                 "r" => {
                     if let Some(run) = run.take() {
@@ -1961,11 +1944,11 @@ fn typed_scalar(typ: &str, raw: &str, table: &Strings, sheet: &mut Sheet, pos: (
         "d" => Ok(super::iso_date_value(raw, table.date_system)),
         "s" => {
             let id = raw.trim().parse().context("无效共享字符串序号")?;
-            let text = table.text.get_arc(id).context("缺少共享字符串")?;
+            let value = table.text.value(id).context("缺少共享字符串")?;
             if let Some(runs) = table.rich.get(&id) {
                 sheet.rich.insert(pos, runs.clone());
             }
-            Ok(shared_text_value(text))
+            Ok(value)
         }
         "b" => match raw.trim() {
             "" => Ok(Value::Empty),
@@ -2014,7 +1997,7 @@ fn cell(
                         saw_cached_value = typ == "str" || !v.trim().is_empty();
                         value = match typ {
                             "inlineStr" | "is" => continue,
-                            "str" => Value::Text(office_text(&v).as_ref().into()),
+                            "str" => Value::Text(office_cell_text(&v)),
                             _ if v.is_empty() => Value::Empty,
                             "b" | "d" | "e" | "n" | "s" => typed_scalar(typ, &v, table, &mut dst.sheet, pos)
                                 .unwrap_or_else(|error| {
@@ -2033,7 +2016,7 @@ fn cell(
                         } else {
                             string_item(r)?
                         };
-                        value = Value::Text(text.into());
+                        value = Value::Text(text);
                         if !runs.is_empty() {
                             dst.sheet.rich.insert(pos, runs);
                         }
@@ -2719,6 +2702,7 @@ pub(super) fn worksheets<'a>(
     })?;
     if out_sheets.iter().any(|s| s.clean_shell.is_some())
         && shared.rich.is_empty()
+        && shared.text.unpaired.is_empty()
         && !shared.text.items.is_empty()
     {
         let sst_arcs: Arc<[Arc<str>]> = Arc::from(shared.text.items);

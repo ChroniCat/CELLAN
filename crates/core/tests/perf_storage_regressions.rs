@@ -26,7 +26,7 @@ fn num(n: f64) -> Cell {
 
 fn txt(s: &str) -> Cell {
     Cell {
-        value: Value::Text(Arc::from(s)),
+        value: Value::text(s),
         formula: None,
     }
 }
@@ -47,7 +47,7 @@ fn arc_text_sharing_string_pool_and_value_ref() {
     assert_eq!(pool.len(), 1);
 
     let mut sh = Sheet::new("Pool");
-    sh.set(0, 0, Cell { value: Value::Text(a.clone()), formula: None });
+    sh.set(0, 0, Cell { value: Value::text(a.clone()), formula: None });
     let cloned = sh.clone();
     match (sh.value_ref(0, 0).as_ref(), cloned.value_ref(0, 0).as_ref()) {
         (Value::Text(x), Value::Text(y)) => assert!(Arc::ptr_eq(x, y)),
@@ -366,20 +366,20 @@ fn current_region_filter_sort_cf_dv_search_and_dedup_end_to_end() {
 
     let dv_idx = DvIndex::new(&wb.sheets[0].dv);
     let found = dv_idx.find(&wb.sheets[0].dv, 50, 0).unwrap().clone();
-    assert!(dv::validate_wb(&wb, 0, &found, &Value::Text(Arc::from("研发")), 50, 0, |_, _, _| formula::FValue::Empty));
-    assert!(!dv::validate_wb(&wb, 0, &found, &Value::Text(Arc::from("财务")), 50, 0, |_, _, _| formula::FValue::Empty));
+    assert!(dv::validate_wb(&wb, 0, &found, &Value::text("研发"), 50, 0, |_, _, _| formula::FValue::Empty));
+    assert!(!dv::validate_wb(&wb, 0, &found, &Value::text("财务"), 50, 0, |_, _, _| formula::FValue::Empty));
     // Mutating the referenced range invalidates the cached set via CellVersion (including across Undo/fork with equal revision!)
     let baseline_sheet = wb.sheets[0].clone();
     let baseline_rev = baseline_sheet.cell_revision();
     wb.sheets[0].set(3, 0, txt("财务"));
     assert_eq!(wb.sheets[0].cell_revision(), baseline_rev + 1);
-    assert!(dv::validate_wb(&wb, 0, &found, &Value::Text(Arc::from("财务")), 50, 0, |_, _, _| formula::FValue::Empty));
+    assert!(dv::validate_wb(&wb, 0, &found, &Value::text("财务"), 50, 0, |_, _, _| formula::FValue::Empty));
     // Simulate Undo restoring `baseline_sheet` (forking lineage at `baseline_rev`), then editing to a new value at the SAME `baseline_rev + 1`!
     wb.sheets[0] = baseline_sheet;
     wb.sheets[0].set(3, 0, txt("法务"));
     assert_eq!(wb.sheets[0].cell_revision(), baseline_rev + 1);
-    assert!(!dv::validate_wb(&wb, 0, &found, &Value::Text(Arc::from("财务")), 50, 0, |_, _, _| formula::FValue::Empty));
-    assert!(dv::validate_wb(&wb, 0, &found, &Value::Text(Arc::from("法务")), 50, 0, |_, _, _| formula::FValue::Empty));
+    assert!(!dv::validate_wb(&wb, 0, &found, &Value::text("财务"), 50, 0, |_, _, _| formula::FValue::Empty));
+    assert!(dv::validate_wb(&wb, 0, &found, &Value::text("法务"), 50, 0, |_, _, _| formula::FValue::Empty));
 
     // Case-insensitive cross-sheet list validation (`=sheet1!$A$2:$A$4`)
     wb.sheets.push(Sheet::new("Entry"));
@@ -389,7 +389,7 @@ fn current_region_filter_sort_cf_dv_search_and_dedup_end_to_end() {
         f1: "=sheet1!$A$2:$A$4".into(),
         ..Default::default()
     };
-    assert!(dv::validate_wb(&wb, 1, &cross_rule, &Value::Text(Arc::from("法务")), 0, 0, |_, _, _| formula::FValue::Empty));
+    assert!(dv::validate_wb(&wb, 1, &cross_rule, &Value::text("法务"), 0, 0, |_, _, _| formula::FValue::Empty));
 
     // 7) Zero-alloc & parallel search (including >32,768 cells path)
     let mut big_wb = Workbook::new_blank();

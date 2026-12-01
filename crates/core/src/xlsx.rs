@@ -1256,7 +1256,7 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
                                 .iter()
                                 .filter_map(|(cref, cell)| {
                                     if let crate::model::Value::Text(t) = &cell.value {
-                                        map.get(&**t)
+                                        map.get(t.as_ref())
                                             .map(|r| (cref.row, cref.col, r.clone()))
                                     } else {
                                         None

@@ -209,7 +209,7 @@ pub struct LambdaVal {
 pub enum FValue {
     Empty,
     Number(f64),
-    Text(std::sync::Arc<str>),
+    Text(crate::model::CellText),
     Bool(bool),
     Error(ErrKind),
     Array(std::sync::Arc<Array>),
@@ -223,7 +223,7 @@ const _: fn() = || {
 
 impl FValue {
     #[inline]
-    pub fn text(s: impl Into<std::sync::Arc<str>>) -> Self {
+    pub fn text(s: impl Into<crate::model::CellText>) -> Self {
         FValue::Text(s.into())
     }
 
@@ -281,6 +281,15 @@ impl FValue {
             FValue::Text(s) => parse_excel_criteria_number(s).ok_or(ErrKind::Value),
             FValue::Error(e) => Err(*e),
             FValue::Lambda(_) => Err(ErrKind::Value),
+        }
+    }
+
+    pub(crate) fn cell_text(&self) -> Result<crate::model::CellText, ErrKind> {
+        match self {
+            FValue::Array(a) => a.get(0, 0).cell_text(),
+            FValue::Text(text) => Ok(text.clone()),
+            FValue::Error(e) => Err(*e),
+            other => Ok(other.display().into()),
         }
     }
 
@@ -344,6 +353,7 @@ impl FValue {
                     x.partial_cmp(y).unwrap_or(Ordering::Equal)
                 }
             }
+            (FValue::Text(x), FValue::Text(y)) if x.unpaired_units().is_some() || y.unpaired_units().is_some() => x.utf16().cmp(&y.utf16()),
             (FValue::Text(x), FValue::Text(y)) => compare_text(x, y),
             (FValue::Bool(x), FValue::Bool(y)) => x.cmp(y),
             (FValue::Empty, FValue::Number(n)) => 0.0_f64.partial_cmp(n).unwrap_or(Ordering::Equal),

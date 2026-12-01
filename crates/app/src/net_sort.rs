@@ -191,8 +191,14 @@ fn digest(ops: &[Arc<Op>], styles: &[StyleItem]) -> [u8; 32] {
                 hash.update(n.to_bits().to_le_bytes());
             }
             ValueWire::Text(s) => {
-                hash.update([2]);
-                bytes(&mut hash, s.as_bytes());
+                if let Some(units) = s.unpaired_units() {
+                    hash.update([5]);
+                    hash.update((units.len() as u64).to_le_bytes());
+                    for unit in units { hash.update(unit.to_le_bytes()); }
+                } else {
+                    hash.update([2]);
+                    bytes(&mut hash, s.as_bytes());
+                }
             }
             ValueWire::Bool(b) => hash.update([3, *b as u8]),
             ValueWire::Error(s) => {

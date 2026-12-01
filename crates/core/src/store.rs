@@ -3007,7 +3007,7 @@ fn mask_from_offset(present: &[u64; 4], begin: usize) -> [u64; 4] {
 }
 
 #[inline]
-fn dict_lookup_or_insert(dict: &mut Vec<Value>, text: &Arc<str>) -> Option<u8> {
+fn dict_lookup_or_insert(dict: &mut Vec<Value>, text: &crate::model::CellText) -> Option<u8> {
     // Fast 1-slot MRU check on the most recently inserted dictionary entry.
     if dict.len() > 1
         && let Value::Text(last) = &dict[dict.len() - 1]
@@ -3026,7 +3026,7 @@ fn dict_lookup_or_insert(dict: &mut Vec<Value>, text: &Arc<str>) -> Option<u8> {
     // Content equality fallback.
     for (idx, item) in dict.iter().enumerate().skip(1) {
         if let Value::Text(existing) = item
-            && existing.as_ref() == text.as_ref()
+            && existing == text
         {
             return Some(idx as u8);
         }
@@ -3035,7 +3035,7 @@ fn dict_lookup_or_insert(dict: &mut Vec<Value>, text: &Arc<str>) -> Option<u8> {
         return None;
     }
     let code = dict.len() as u8;
-    dict.push(Value::Text(Arc::clone(text)));
+    dict.push(Value::Text(text.clone()));
     Some(code)
 }
 
@@ -9418,7 +9418,7 @@ mod tests {
             } else {
                 Arc::clone(&shared_b)
             };
-            store.set(r, 1, Cell { value: Value::Text(txt), formula: None });
+            store.set(r, 1, Cell { value: Value::text(txt), formula: None });
             store.set(
                 r,
                 2,
@@ -9476,7 +9476,7 @@ mod tests {
     fn wave3_arc_text_zero_copy_across_values_upgrade_and_reads() {
         let mut store = Store::default();
         let shared: Arc<str> = Arc::from("零拷贝共享文本");
-        store.set(0, 0, Cell { value: Value::Text(Arc::clone(&shared)), formula: None });
+        store.set(0, 0, Cell { value: Value::text(Arc::clone(&shared)), formula: None });
         assert!(matches!(
             store.page(0).unwrap().cols.get(0).unwrap().as_ref(),
             ColSlab::Values(_)
@@ -9544,7 +9544,7 @@ mod wave5_storage_tests {
                 r,
                 1,
                 Cell {
-                    value: Value::Text(cats[(r as usize) % 4].clone()),
+                    value: Value::text(cats[(r as usize) % 4].clone()),
                     formula: None,
                 },
             );
@@ -9597,7 +9597,7 @@ mod wave5_storage_tests {
                 r,
                 1,
                 Cell {
-                    value: Value::Text(cats[(r as usize) % 3].clone()),
+                    value: Value::text(cats[(r as usize) % 3].clone()),
                     formula: None,
                 },
             );
@@ -9630,7 +9630,7 @@ mod wave5_storage_tests {
         assert_eq!(store.get_f64(6_004, 0), Some(5_999.0));
         assert_eq!(
             store.value_ref(6_004, 1).as_ref(),
-            &Value::Text(cats[5_999 % 3].clone())
+            &Value::text(cats[5_999 % 3].clone())
         );
         assert_eq!(styles.get(&CellRef::new(255, 0)), Some(&7)); // 255 = 15 * 17
         assert_eq!(styles.get(&CellRef::new(272 + 5, 0)), Some(&7)); // 272 = 16 * 17
