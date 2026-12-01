@@ -1297,6 +1297,7 @@ pub(super) fn parse_styles_from_zip<R: Read + Seek>(
 
 pub(super) struct Header {
     date_system: crate::DateSystem,
+    rich_errors: HashMap<u32, crate::formula::ErrKind>,
     dynamic: std::collections::HashSet<u32>,
     pub names: Vec<String>,
     types: Vec<calamine::SheetType>,
@@ -1328,13 +1329,13 @@ pub(super) fn workbook_metadata<R: Read + Seek>(
         .as_deref()
         .map(|b| decode_xml_part(b.to_vec(), "xl/_rels/workbook.xml.rels").unwrap_or_default());
     let targets = crate::patch::sheet_targets_xml(Some(&xml), rels_text.as_deref());
-    let header = header(src, &targets, &xml, rels_text.as_deref(), rels.as_deref())?;
+    let header = header(src, &targets, &xml, rels_text.as_deref())?;
     Ok(WorkbookMetadata { xml, targets, header })
 }
 
 fn dynamic_indices_generic<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
-    rels: &[u8],
+    rels: &str,
 ) -> Result<std::collections::HashSet<u32>> {
     const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     const XDA: &str = "http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray";
@@ -1343,7 +1344,7 @@ fn dynamic_indices_generic<R: Read + Seek>(
     const RELS: &str = "xl/_rels/workbook.xml.rels";
 
     let mut result = std::collections::HashSet::new();
-    let relationships = roxmltree::Document::parse(std::str::from_utf8(rels)?)?;
+    let relationships = roxmltree::Document::parse(rels)?;
     let Some(target) = relationships
         .root_element()
         .children()
@@ -1405,7 +1406,6 @@ pub(super) fn header<R: Read + Seek>(
     targets: &HashMap<String, String>,
     workbook: &str,
     rels_text: Option<&str>,
-    rels_raw: Option<&[u8]>,
 ) -> Result<Option<Header>> {
     if targets.is_empty() || !targets.values().any(|p| src.index_for_name(p).is_some()) {
         return Ok(None);
@@ -1502,15 +1502,13 @@ pub(super) fn header<R: Read + Seek>(
 
     let parsed_styles = parse_styles_from_zip(src)?;
     let dynamic = if rels_str.contains("sheetMetadata") {
-        if let Some(raw) = rels_raw {
-            dynamic_indices_generic(src, raw)?
-        } else {
-            Default::default()
-        }
+        dynamic_indices_generic(src, rels_str)?
     } else {
         Default::default()
     };
+    let rich_errors = super::rich_errors::read_indices(src, rels_str)?;
     Ok(Some(Header {
+        rich_errors,
         date_system: if crate::patch::date1904_xml(workbook) { crate::DateSystem::D1904 } else { crate::DateSystem::D1900 },
         dynamic,
         names,
@@ -1591,6 +1589,7 @@ impl<'a> StyleLookup<'a> {
 #[derive(Default)]
 struct Strings {
     date_system: crate::DateSystem,
+    rich_errors: HashMap<u32, crate::formula::ErrKind>,
     dynamic: std::collections::HashSet<u32>,
     text: TextPool,
     rich: HashMap<usize, Vec<RichRun>>,
@@ -1935,7 +1934,7 @@ fn translate_shared_child(
     let mut with_eq = String::with_capacity(body.len() + 1);
     with_eq.push('=');
     with_eq.push_str(body);
-    Ok(crate::normalize_formula(&with_eq).into())
+    Ok(crate::formula_from_ooxml(&with_eq).into())
 }
 
 fn typed_scalar(typ: &str, raw: &str, table: &Strings, sheet: &mut Sheet, pos: (u32, u32)) -> Result<Value> {
@@ -1956,7 +1955,7 @@ fn typed_scalar(typ: &str, raw: &str, table: &Strings, sheet: &mut Sheet, pos: (
             v if v == "0" || v.eq_ignore_ascii_case("false") => Ok(Value::Bool(false)),
             _ => anyhow::bail!("无效布尔值 {raw}"),
         },
-        "e" if raw == "#SPILL!" => Ok(Value::Error(crate::formula::ErrKind::Spill)),
+        "e" if let Some(kind) = crate::formula::ErrKind::from_text(raw) => Ok(Value::Error(kind)),
         "e" => {
             let error = raw.parse().map_err(|_| anyhow::anyhow!("无效错误值 {raw}"))?;
             Ok(super::data_to_value(&calamine::Data::Error(error), table.date_system))
@@ -2088,6 +2087,7 @@ fn cell(
                                 let anchor = CellRef::new(pos.0, pos.1);
                                 if dynamic {
                                     ensure!((rect.0, rect.1) == pos, "动态数组锚点与范围不一致");
+                                    dst.sheet.declared_dynamic_formulas.insert(anchor);
                                     dst.sheet
                                         .spill_shapes
                                         .insert(anchor, (rect.2 - rect.0 + 1, rect.3 - rect.1 + 1));
@@ -2125,7 +2125,7 @@ fn cell(
                             let mut with_eq = String::with_capacity(body.len() + 1);
                             with_eq.push('=');
                             with_eq.push_str(body);
-                            formula = Some(crate::normalize_formula(&with_eq).into());
+                            formula = Some(crate::formula_from_ooxml(&with_eq).into());
                         }
                     }
                     _ if !empty => {
@@ -2315,6 +2315,7 @@ fn parse_section(
                         let mut typ = Cow::Borrowed("");
                         let mut xf = None;
                         let mut dynamic = false;
+                        let mut vm = None;
                         let mut here = pos;
                         let mut explicit_cell = false;
                         for a in e.attributes() {
@@ -2327,6 +2328,7 @@ fn parse_section(
                                 }
                                 "s" => xf = Some(a.value.parse::<u16>()?),
                                 "cm" => dynamic = table.dynamic.contains(&a.value.parse::<u32>()?),
+                                "vm" => vm = a.value.parse::<u32>().ok(),
                                 "t" => typ = a.value,
                                 _ => {}
                             }
@@ -2360,7 +2362,7 @@ fn parse_section(
                             }
                         }
                         if !empty {
-                            let cell = cell(
+                            let mut cell = cell(
                                 &mut r,
                                 dst,
                                 table,
@@ -2370,6 +2372,9 @@ fn parse_section(
                                 &typ,
                                 dynamic,
                             )?;
+                            if typ == "e" && let Some(kind) = vm.and_then(|v| table.rich_errors.get(&v)) {
+                                cell.value = Value::Error(*kind);
+                            }
                             if !cell.is_blank() {
                                 if let Some((ref mut cells, _)) = batch_out {
                                     cells.push((here, cell));
@@ -2497,6 +2502,7 @@ pub(super) fn worksheets<'a>(
     let names = &header.names;
     let mut shared = strings(zip).context("读取 xl/sharedStrings.xml 失败")?;
     shared.dynamic.clone_from(&header.dynamic);
+    shared.rich_errors.clone_from(&header.rich_errors);
     shared.date_system = header.date_system;
     let signatures: Vec<_> = names
         .iter()

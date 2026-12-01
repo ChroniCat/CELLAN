@@ -7715,6 +7715,7 @@ fn build_rect_deltas(
             let a_st = after_sh.style_of(r, c);
             if !b_cell.same_input(&a_cell) || b_st != a_st {
                 deltas.push(CellDelta {
+                    dynamic: None,
                     sheet: sheet_idx,
                     row: r,
                     col: c,

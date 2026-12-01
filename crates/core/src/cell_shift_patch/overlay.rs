@@ -1009,6 +1009,9 @@ struct SheetOverlay {
     spilled: Vec<(u32, u32)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     spill_shapes: Vec<((u32, u32), (u32, u32))>,
+    // Older peers omitted declarations; absence must not erase the file's metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    declared_dynamic_formulas: Option<Vec<(u32, u32)>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     scenarios: Vec<OverlayScenario>,
     #[serde(default, skip_serializing_if = "is_default_scenario_settings")]
@@ -1266,6 +1269,7 @@ impl CellShiftOverlay {
                 .saturating_add(s.arrays.len())
                 .saturating_add(s.spilled.len())
                 .saturating_add(s.spill_shapes.len())
+                .saturating_add(s.declared_dynamic_formulas.as_ref().map_or(0, Vec::len))
                 .saturating_add(
                     s.scenarios
                         .iter()
@@ -1348,6 +1352,7 @@ impl CellShiftOverlay {
                         .iter()
                         .all(|((r, c), rect)| valid_point(*r, *c) && valid_rect(rect))
                     && s.spilled.iter().all(|&(r, c)| valid_point(r, c))
+                    && s.declared_dynamic_formulas.iter().flatten().all(|&(r, c)| valid_point(r, c))
                     && s.spill_shapes.iter().all(|&((r, c), (h, w))| {
                         valid_point(r, c)
                             && (h == 0 || r.checked_add(h - 1).is_some_and(|e| e < crate::sync::MAX_ROWS))
@@ -1523,6 +1528,7 @@ impl CellShiftOverlay {
                         arrays: Vec::new(),
                         spilled: Vec::new(),
                         spill_shapes: Vec::new(),
+                        declared_dynamic_formulas: None,
                         scenarios: Vec::new(),
                         scenario_settings: OverlayScenarioSettings::default(),
                         protection: s
@@ -1742,6 +1748,10 @@ impl CellShiftOverlay {
                         .collect();
                     sp.sort_unstable();
                     dst.spilled = sp;
+                    let mut declarations: Vec<_> = s.declared_dynamic_formulas.iter()
+                        .map(|k| (k.row, k.col)).collect();
+                    declarations.sort_unstable();
+                    dst.declared_dynamic_formulas = Some(declarations);
                     dst.spill_shapes = entries(&s.spill_shapes)
                         .into_iter()
                         .filter(|&((r, c), (h, w))| {
@@ -2102,6 +2112,12 @@ impl CellShiftOverlay {
             }
             P::ArraysAndSpills => {
                 for (overlay, sh) in self.sheets.iter().zip(&mut wb.sheets) {
+                    if let Some(declarations) = &overlay.declared_dynamic_formulas {
+                        let declared = declarations.iter().map(|&(r, c)| CellRef::new(r, c)).collect();
+                        if sh.declared_dynamic_formulas != declared {
+                            sh.declared_dynamic_formulas = declared;
+                        }
+                    }
                     let has_any = !overlay.arrays.is_empty()
                         || !overlay.spilled.is_empty()
                         || !overlay.spill_shapes.is_empty();

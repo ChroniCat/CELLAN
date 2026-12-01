@@ -1,0 +1,906 @@
+//! Modern SpreadsheetML errors store a legacy fallback plus a value-metadata index.
+//! Append to existing tables: their indexes also belong to images and linked data.
+use crate::formula::ErrKind;
+use anyhow::{Context, Result, ensure};
+use roxmltree::{Document, Node};
+use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Seek};
+use std::path::Path;
+
+const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+const RICH: &str = "http://schemas.microsoft.com/office/spreadsheetml/2017/richdata";
+const PKG: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+const CONTENT: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+const META_REL: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata";
+const VALUE_REL: &str = "http://schemas.microsoft.com/office/2017/06/relationships/rdRichValue";
+const STRUCT_REL: &str =
+    "http://schemas.microsoft.com/office/2017/06/relationships/rdRichValueStructure";
+const TYPES_REL: &str =
+    "http://schemas.microsoft.com/office/2017/06/relationships/rdRichValueTypes";
+const EXT: &str = "{3e2802c4-a4d2-4d8b-9148-e3be6c30e623}";
+const RELS: &str = super::dynamic::RELS;
+const TYPES: &str = super::dynamic::TYPES;
+const PARTS: [(&str, &str, &str); 4] = [
+    (
+        META_REL,
+        "xl/metadata.xml",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml",
+    ),
+    (
+        VALUE_REL,
+        "xl/richData/rdrichvalue.xml",
+        "application/vnd.ms-excel.rdrichvalue+xml",
+    ),
+    (
+        STRUCT_REL,
+        "xl/richData/rdrichvaluestructure.xml",
+        "application/vnd.ms-excel.rdrichvaluestructure+xml",
+    ),
+    (
+        TYPES_REL,
+        "xl/richData/rdRichValueTypes.xml",
+        "application/vnd.ms-excel.rdrichvaluetypes+xml",
+    ),
+];
+
+fn part_paths(rels: &str) -> Result<[Option<String>; 4]> {
+    let doc = Document::parse(rels)?;
+    Ok(PARTS.map(|(rel, _, _)| {
+        doc.root_element()
+            .children()
+            .find(|n| {
+                n.has_tag_name((PKG, "Relationship"))
+                    && n.attribute("Type") == Some(rel)
+                    && n.attribute("TargetMode") != Some("External")
+            })
+            .and_then(|n| n.attribute("Target"))
+            .map(|target| crate::fixups::resolve_target(RELS, target))
+    }))
+}
+
+fn part<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str) -> Result<String> {
+    let mut entry = zip.by_name(name)?;
+    let bytes =
+        crate::fixups::read_zip_entry_limited(&mut entry, crate::fixups::MAX_META_PART_BYTES)
+            .with_context(|| format!("读取富值部件 {name}"))?;
+    super::sheets::decode_xml_part(bytes, name)
+}
+
+fn integer(n: Node<'_, '_>, attr: &str) -> Option<usize> {
+    n.attribute(attr)?.parse().ok()
+}
+fn children<'a>(
+    node: Node<'a, 'a>,
+    ns: &'a str,
+    tag: &'a str,
+) -> impl Iterator<Item = Node<'a, 'a>> + Clone {
+    node.children().filter(move |n| n.has_tag_name((ns, tag)))
+}
+
+#[derive(Default)]
+struct Indices {
+    known: HashMap<u32, ErrKind>,
+    generic: HashMap<ErrKind, u32>,
+}
+
+fn decode(meta: &str, values: &str, structures: &str) -> Result<Indices> {
+    let (m, v, s) = (
+        Document::parse(meta)?,
+        Document::parse(values)?,
+        Document::parse(structures)?,
+    );
+    let root = m.root_element();
+    let mut out = Indices::default();
+    let Some(types) = children(root, MAIN, "metadataTypes").next() else {
+        return Ok(out);
+    };
+    let Some(t) = children(types, MAIN, "metadataType").position(|n| {
+        n.attribute("name") == Some("XLRICHVALUE") && n.attribute("cellMeta") != Some("1")
+    }) else {
+        return Ok(out);
+    };
+    let Some(future) =
+        children(root, MAIN, "futureMetadata").find(|n| n.attribute("name") == Some("XLRICHVALUE"))
+    else {
+        return Ok(out);
+    };
+    let Some(blocks) = children(root, MAIN, "valueMetadata").next() else {
+        return Ok(out);
+    };
+    let futures: Vec<_> = children(future, MAIN, "bk").collect();
+    let vals: Vec<_> = children(v.root_element(), RICH, "rv").collect();
+    let structs: Vec<_> = children(s.root_element(), RICH, "s").collect();
+    for (offset, block) in children(blocks, MAIN, "bk").enumerate() {
+        let mut records = children(block, MAIN, "rc").filter(|n| integer(*n, "t") == Some(t + 1));
+        let Some(record) = records.next() else {
+            continue;
+        };
+        if records.next().is_some() {
+            continue;
+        }
+        let Some(f) = integer(record, "v").and_then(|i| futures.get(i)) else {
+            continue;
+        };
+        let Some(pointer) = f.descendants().find(|n| {
+            n.has_tag_name((RICH, "rvb"))
+                && n.parent_element().is_some_and(|p| {
+                    p.has_tag_name((MAIN, "ext"))
+                        && p.attribute("uri")
+                            .is_some_and(|v| v.eq_ignore_ascii_case(EXT))
+                })
+        }) else {
+            continue;
+        };
+        let Some(rv) = integer(pointer, "i").and_then(|i| vals.get(i)) else {
+            continue;
+        };
+        let Some(structure) = integer(*rv, "s").and_then(|i| structs.get(i)) else {
+            continue;
+        };
+        if structure.attribute("t") != Some("_error") {
+            continue;
+        }
+        let keys = children(*structure, RICH, "k");
+        let values = children(*rv, RICH, "v");
+        if keys.clone().count() != values.clone().count() {
+            continue;
+        }
+        let mut fields = HashMap::new();
+        let mut unique = true;
+        for (k, v) in keys.zip(values) {
+            unique &= fields
+                .insert(
+                    k.attribute("n").unwrap_or(""),
+                    (k.attribute("t").unwrap_or("d"), v.text().unwrap_or("")),
+                )
+                .is_none();
+        }
+        if !unique {
+            continue;
+        }
+        let kind = match fields.get("errorType") {
+            Some(&("i", "13")) => ErrKind::Calc,
+            Some(&("i", "8"))
+                if ["colOffset", "rwOffset"].iter().all(|k| {
+                    fields
+                        .get(k)
+                        .is_some_and(|(t, v)| *t == "i" && v.parse::<u32>().is_ok())
+                }) =>
+            {
+                ErrKind::Spill
+            }
+            Some(&("i", "12")) if fields.get("field").is_some_and(|(t, _)| *t == "s") => {
+                ErrKind::Field
+            }
+            _ => continue,
+        };
+        let index = u32::try_from(offset + 1)?;
+        out.known.insert(index, kind);
+        // An unrelated additional metadata record, subtype, field name or spill extent
+        // belongs to its original cell. Do not reuse it for a newly computed error.
+        if children(block, MAIN, "rc").count() == 1
+            && match kind {
+                ErrKind::Calc => fields.len() == 1,
+                ErrKind::Spill => {
+                    fields.len() == 3 && fields["colOffset"].1 == "0" && fields["rwOffset"].1 == "0"
+                }
+                ErrKind::Field => fields.len() == 2 && fields["field"].1.is_empty(),
+                _ => false,
+            }
+        {
+            out.generic.entry(kind).or_insert(index);
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn read_indices<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    rels: &str,
+) -> Result<HashMap<u32, ErrKind>> {
+    if !rels.contains(VALUE_REL) {
+        return Ok(HashMap::new());
+    }
+    let [Some(meta), Some(rv), Some(s), _] = part_paths(rels)? else {
+        return Ok(HashMap::new());
+    };
+    Ok(decode(&part(zip, &meta)?, &part(zip, &rv)?, &part(zip, &s)?)?.known)
+}
+
+type Edit = (std::ops::Range<usize>, String);
+fn apply(xml: &mut String, mut edits: Vec<Edit>) {
+    edits.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));
+    for (range, text) in edits {
+        xml.replace_range(range, &text);
+    }
+}
+
+/// Insert an element without serializing its siblings (extension namespaces and
+/// unknown records are kept verbatim). Self-closing table elements are legal.
+fn insert(
+    xml: &str,
+    node: Node<'_, '_>,
+    before: Option<usize>,
+    fragment: String,
+    count: Option<usize>,
+) -> Vec<Edit> {
+    let range = node.range();
+    let raw = &xml[range.clone()];
+    let name = &raw[1..raw.find([' ', '\t', '\r', '\n', '/', '>']).unwrap()];
+    let mut edits = Vec::new();
+    if raw.ends_with("/>") {
+        edits.push((range.end - 2..range.end, format!(">{fragment}</{name}>")));
+    } else {
+        let at = before.unwrap_or_else(|| range.start + raw.rfind("</").unwrap());
+        edits.push((at..at, fragment));
+    }
+    if let Some(count) = count {
+        if let Some(a) = node.attribute_node("count") {
+            edits.push((a.range_value(), count.to_string()));
+        } else {
+            let at = range.start + 1 + name.len();
+            edits.push((at..at, format!(" count=\"{count}\"")));
+        }
+    }
+    edits
+}
+
+/// Append to a counted table, creating a Metadata child in schema order if needed.
+fn append_record(
+    xml: &mut String,
+    ns: &str,
+    container: &str,
+    group: Option<&str>,
+    entry: &str,
+    fragment: String,
+) -> Result<usize> {
+    let doc = Document::parse(xml)?;
+    let root = doc.root_element();
+    let node = if root.has_tag_name((ns, container)) {
+        Some(root)
+    } else {
+        root.children().find(|n| {
+            n.has_tag_name((ns, container)) && group.is_none_or(|g| n.attribute("name") == Some(g))
+        })
+    };
+    let (index, edits) = if let Some(node) = node {
+        let len = node
+            .children()
+            .filter(|n| n.has_tag_name((ns, entry)))
+            .count();
+        let before = node
+            .children()
+            .find(|n| n.has_tag_name((ns, "extLst")))
+            .map(|n| n.range().start);
+        (len, insert(xml, node, before, fragment, Some(len + 1)))
+    } else {
+        ensure!(
+            root.has_tag_name((MAIN, "metadata")),
+            "缺少富值容器 {container}"
+        );
+        let order = [
+            "metadataTypes",
+            "metadataStrings",
+            "mdxMetadata",
+            "futureMetadata",
+            "cellMetadata",
+            "valueMetadata",
+            "extLst",
+        ];
+        let rank = |n: &str| order.iter().position(|&t| t == n).unwrap_or(order.len());
+        let before = root
+            .children()
+            .filter(|n| n.is_element())
+            .find(|n| rank(n.tag_name().name()) > rank(container))
+            .map(|n| n.range().start);
+        let name = group.map(|g| format!(" name=\"{g}\"")).unwrap_or_default();
+        let fragment =
+            format!("<{container} xmlns=\"{ns}\"{name} count=\"1\">{fragment}</{container}>");
+        (0, insert(xml, root, before, fragment, None))
+    };
+    apply(xml, edits);
+    Ok(index)
+}
+
+struct Tables {
+    meta: String,
+    values: String,
+    structures: String,
+    indices: Indices,
+}
+impl Tables {
+    fn vm(&mut self, kind: ErrKind) -> Result<u32> {
+        if let Some(&vm) = self.indices.generic.get(&kind) {
+            return Ok(vm);
+        }
+        let (code, fields): (&str, &[(&str, &str, &str)]) = match kind {
+            ErrKind::Calc => ("13", &[]),
+            ErrKind::Spill => ("8", &[("colOffset", "i", "0"), ("rwOffset", "i", "0")]),
+            ErrKind::Field => ("12", &[("field", "s", "")]),
+            _ => anyhow::bail!("普通错误不需要富值记录"),
+        };
+        let document = Document::parse(&self.meta)?;
+        let existing_type = document
+            .root_element()
+            .children()
+            .find(|n| n.has_tag_name((MAIN, "metadataTypes")))
+            .and_then(|n| {
+                n.children()
+                    .filter(|c| c.has_tag_name((MAIN, "metadataType")))
+                    .position(|n| n.attribute("name") == Some("XLRICHVALUE"))
+            });
+        let t = match existing_type {
+            Some(i) => i + 1,
+            None => {
+                append_record(
+                    &mut self.meta,
+                    MAIN,
+                    "metadataTypes",
+                    None,
+                    "metadataType",
+                    format!(
+                        r#"<metadataType xmlns="{MAIN}" name="XLRICHVALUE" minSupportedVersion="120000" copy="1" pasteAll="1" pasteValues="1" merge="1" splitFirst="1" rowColShift="1" clearFormats="1" clearComments="1" assign="1" coerce="1"/>"#
+                    ),
+                )? + 1
+            }
+        };
+        let keys: Vec<_> = std::iter::once(("errorType", "i"))
+            .chain(fields.iter().map(|(k, t, _)| (*k, *t)))
+            .collect();
+        let structures = Document::parse(&self.structures)?;
+        let existing = children(structures.root_element(), RICH, "s").position(|n| {
+            n.attribute("t") == Some("_error")
+                && children(n, RICH, "k")
+                    .map(|k| {
+                        (
+                            k.attribute("n").unwrap_or(""),
+                            k.attribute("t").unwrap_or("d"),
+                        )
+                    })
+                    .eq(keys.iter().copied())
+        });
+        let s = match existing {
+            Some(i) => i,
+            None => {
+                let entries = keys
+                    .iter()
+                    .map(|(k, t)| format!(r#"<k n="{k}" t="{t}"/>"#))
+                    .collect::<String>();
+                append_record(
+                    &mut self.structures,
+                    RICH,
+                    "rvStructures",
+                    None,
+                    "s",
+                    format!(r#"<s xmlns="{RICH}" t="_error">{entries}</s>"#),
+                )?
+            }
+        };
+        let fields = fields
+            .iter()
+            .map(|(_, _, value)| format!("<v>{value}</v>"))
+            .collect::<String>();
+        let i = append_record(
+            &mut self.values,
+            RICH,
+            "rvData",
+            None,
+            "rv",
+            format!(r#"<rv xmlns="{RICH}" s="{s}"><v>{code}</v>{fields}</rv>"#),
+        )?;
+        let f = append_record(
+            &mut self.meta,
+            MAIN,
+            "futureMetadata",
+            Some("XLRICHVALUE"),
+            "bk",
+            format!(
+                r#"<bk xmlns="{MAIN}"><extLst><ext uri="{EXT}"><rvb xmlns="{RICH}" i="{i}"/></ext></extLst></bk>"#
+            ),
+        )?;
+        let vm = u32::try_from(
+            append_record(
+                &mut self.meta,
+                MAIN,
+                "valueMetadata",
+                None,
+                "bk",
+                format!(r#"<bk xmlns="{MAIN}"><rc t="{t}" v="{f}"/></bk>"#),
+            )? + 1,
+        )?;
+        self.indices.generic.insert(kind, vm);
+        self.indices.known.insert(vm, kind);
+        Ok(vm)
+    }
+}
+
+fn register(
+    rels: &mut String,
+    types: &mut String,
+    existing: &[Option<String>; 4],
+    paths: &[String; 4],
+) -> Result<()> {
+    for (i, (rel, _, ct)) in PARTS.iter().enumerate() {
+        let path = &paths[i];
+        let quoted = quick_xml::escape::escape(path);
+        if existing[i].is_none() {
+            let doc = Document::parse(rels)?;
+            let root = doc.root_element();
+            let id = (1..)
+                .map(|i| format!("rId{i}"))
+                .find(|id| !root.children().any(|r| r.attribute("Id") == Some(id)))
+                .unwrap();
+            let edits = insert(
+                rels,
+                root,
+                None,
+                format!(
+                    r#"<Relationship xmlns="{PKG}" Id="{id}" Type="{rel}" Target="/{quoted}"/>"#
+                ),
+                None,
+            );
+            apply(rels, edits);
+        }
+        let doc = Document::parse(types)?;
+        let root = doc.root_element();
+        if let Some(old) = children(root, CONTENT, "Override").find(|n| {
+            n.attribute("PartName")
+                .is_some_and(|n| n.strip_prefix('/') == Some(path))
+        }) {
+            ensure!(
+                old.attribute("ContentType") == Some(*ct),
+                "富值内容类型冲突 {path}"
+            );
+        } else {
+            let edits = insert(
+                types,
+                root,
+                None,
+                format!(r#"<Override xmlns="{CONTENT}" PartName="/{quoted}" ContentType="{ct}"/>"#),
+                None,
+            );
+            apply(types, edits);
+        }
+    }
+    Ok(())
+}
+
+fn modern(kind: ErrKind) -> bool {
+    matches!(kind, ErrKind::Calc | ErrKind::Spill | ErrKind::Field)
+}
+
+fn worksheet_cells<'a>(doc: &'a Document<'a>) -> impl Iterator<Item = Node<'a, 'a>> {
+    children(doc.root_element(), MAIN, "sheetData")
+        .flat_map(|data| children(data, MAIN, "row"))
+        .flat_map(|row| children(row, MAIN, "c"))
+}
+
+fn rich_cells(xml: &str) -> Result<HashMap<crate::CellRef, u32>> {
+    if !xml.contains("vm") {
+        return Ok(HashMap::new());
+    }
+    let doc = Document::parse(xml)?;
+    Ok(worksheet_cells(&doc)
+        .filter_map(|n| {
+            let vm = n.attribute("vm")?.parse().ok()?;
+            let (r, c) = crate::sparse::parse_ref(n.attribute("r")?)?;
+            Some((crate::CellRef::new(r, c), vm))
+        })
+        .collect())
+}
+
+fn patch_cells(
+    xml: &str,
+    sheet: &crate::Sheet,
+    previous: &HashMap<crate::CellRef, u32>,
+    tables: &mut Tables,
+) -> Result<Option<String>> {
+    let doc = Document::parse(xml)?;
+    let mut edits = Vec::new();
+    for cell in worksheet_cells(&doc) {
+        let Some((r, c)) = cell.attribute("r").and_then(crate::sparse::parse_ref) else {
+            continue;
+        };
+        let key = crate::CellRef::new(r, c);
+        let current = sheet.get_view(r, c);
+        let desired = current.and_then(|v| match v.value().as_ref() {
+            crate::Value::Error(k) if modern(*k) => Some(*k),
+            _ => None,
+        });
+        let attr = cell.attribute_node("vm");
+        let present = attr.and_then(|a| a.value().parse::<u32>().ok());
+        let original = previous.get(&key).copied();
+        let unchanged = original.is_some()
+            && sheet
+                .source_cells
+                .as_ref()
+                .is_some_and(|s| s.same_cell(sheet, key));
+        let vm = match desired {
+            Some(kind) => {
+                let preserved =
+                    original.filter(|i| unchanged && tables.indices.known.get(i) == Some(&kind));
+                Some(match preserved {
+                    Some(i) => i,
+                    None => tables.vm(kind)?,
+                })
+            }
+            None if unchanged => original,
+            None if original.is_some() => None,
+            None => present.filter(|i| !tables.indices.known.contains_key(i)),
+        };
+        if vm != present {
+            if let Some(a) = attr {
+                edits.push(match vm {
+                    Some(i) => (a.range_value(), i.to_string()),
+                    None => (a.range(), String::new()),
+                });
+            } else if let Some(i) = vm {
+                let at = cell.attribute_node("r").unwrap().range().end;
+                edits.push((at..at, format!(" vm=\"{i}\"")));
+            }
+        }
+        if desired.is_some() {
+            // Legacy readers may only consume a member of ST_Error. Modern Excel
+            // takes the logical error from vm (including when no formula is present).
+            let t = cell.attribute_node("t").context("现代错误单元格缺少类型")?;
+            if t.value() != "e" {
+                edits.push((t.range_value(), "e".into()));
+            }
+            let v = children(cell, MAIN, "v")
+                .next()
+                .context("现代错误单元格缺少缓存")?;
+            if v.text() != Some("#VALUE!") {
+                let range = v.first_child().context("现代错误缓存为空")?.range();
+                edits.push((range, "#VALUE!".into()));
+            }
+        }
+    }
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    let mut xml = xml.to_owned();
+    apply(&mut xml, edits);
+    Ok(Some(xml))
+}
+
+fn optional_part(zip: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Result<Option<String>> {
+    if zip.index_for_name(name).is_some() {
+        Ok(Some(part(zip, name)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn signature(zip: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Option<(u64, u32)> {
+    let entry = zip.by_name(name).ok()?;
+    Some((entry.size(), entry.crc32()))
+}
+
+pub(super) fn sync(
+    path: &Path,
+    wb: &crate::Workbook,
+    source: Option<&Path>,
+) -> Result<Vec<String>> {
+    let has_modern: Vec<bool> = wb
+        .sheets
+        .iter()
+        .map(|s| {
+            // Numeric slabs cannot contain errors. In a large numeric workbook
+            // the ordinary save path only inspects one tag per allocated slab.
+            s.cells.iter_pages().any(|(_, page)| {
+                page.cols.iter_entries().any(|(_, slab)| {
+                    !matches!(slab.as_ref(), crate::store::ColSlab::Numbers(_))
+                        && (0..slab.len()).any(|i| {
+                            slab.get_view(i as u32).is_some_and(|v|
+                        matches!(v.value().as_ref(),crate::Value::Error(k) if modern(*k)))
+                        })
+                })
+            })
+        })
+        .collect();
+    let mut base = source
+        .filter(|p| *p != path)
+        .and_then(|p| std::fs::File::open(p).ok())
+        .and_then(|f| zip::ZipArchive::new(f).ok());
+    let mut src_parts = [None, None, None, None];
+    if let Some(b) = base.as_mut()
+        && b.index_for_name(RELS).is_some()
+    {
+        src_parts = part_paths(&part(b, RELS)?)?;
+    }
+    let has_base_rich = src_parts[1].is_some();
+    if !has_base_rich && !has_modern.iter().any(|v| *v) {
+        return Ok(Vec::new());
+    }
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+    let original_rels = part(&mut zip, RELS)?;
+    let mut rels = original_rels.clone();
+    let existing = part_paths(&rels)?;
+    let paths: [String; 4] = std::array::from_fn(|i| {
+        existing[i]
+            .clone()
+            .or_else(|| src_parts[i].clone())
+            .unwrap_or_else(|| PARTS[i].1.into())
+    });
+    let mut files = Vec::new();
+    for (i, name) in paths.iter().enumerate() {
+        let output = optional_part(&mut zip, name)?;
+        let mut value = output.clone();
+        if has_base_rich
+            && (value.is_none() || (i == 0 && !value.as_deref().unwrap().contains("XLRICHVALUE")))
+            && let (Some(src), Some(part_name)) = (&mut base, &src_parts[i])
+        {
+            value = Some(part(src, part_name)?);
+        }
+        let default=match i {
+            0=>format!(r#"<metadata xmlns="{MAIN}"/>"#),
+            1=>format!(r#"<rvData xmlns="{RICH}" count="0"/>"#),
+            2=>format!(r#"<rvStructures xmlns="{RICH}" count="0"/>"#),
+            _=>r#"<rvTypesInfo xmlns="http://schemas.microsoft.com/office/spreadsheetml/2017/richdata2"/>"#.to_owned()
+        };
+        files.push((output, value.unwrap_or(default)));
+    }
+    let mut tables = Tables {
+        indices: decode(&files[0].1, &files[1].1, &files[2].1)?,
+        meta: std::mem::take(&mut files[0].1),
+        values: std::mem::take(&mut files[1].1),
+        structures: std::mem::take(&mut files[2].1),
+    };
+    let targets =
+        crate::patch::sheet_targets_xml(Some(&part(&mut zip, "xl/workbook.xml")?), Some(&rels));
+    let mut changes = BTreeMap::new();
+    for (sheet, has_modern) in wb.sheets.iter().zip(has_modern) {
+        if !has_modern && !has_base_rich {
+            continue;
+        }
+        let name = targets.get(&sheet.name).context("无法定位富值工作表")?;
+        if !has_modern
+            && let (Some(src), Some(p)) = (&mut base, &sheet.source_part)
+            && let Some(before) = signature(src, p)
+            && Some(before) == signature(&mut zip, name)
+        {
+            continue;
+        }
+        let previous = if has_base_rich
+            && let (Some(src), Some(p)) = (&mut base, sheet.source_part.as_ref())
+            && src.index_for_name(p).is_some()
+        {
+            rich_cells(&super::read_zip_text(src, p)?)?
+        } else {
+            HashMap::new()
+        };
+        if !has_modern && previous.is_empty() {
+            continue;
+        }
+        let xml = super::read_zip_text(&mut zip, name)?;
+        if let Some(patched) = patch_cells(&xml, sheet, &previous, &mut tables)? {
+            changes.insert(name.clone(), patched.into_bytes());
+        }
+    }
+    let original_types = part(&mut zip, TYPES)?;
+    let mut types = original_types.clone();
+    register(&mut rels, &mut types, &existing, &paths)?;
+    files[0].1 = tables.meta;
+    files[1].1 = tables.values;
+    files[2].1 = tables.structures;
+    for (p, (old, new)) in paths.into_iter().zip(files) {
+        if old.as_ref() != Some(&new) {
+            changes.insert(p, new.into_bytes());
+        }
+    }
+    if original_rels != rels {
+        changes.insert(RELS.into(), rels.into_bytes());
+    }
+    if original_types != types {
+        changes.insert(TYPES.into(), types.into_bytes());
+    }
+    drop(zip);
+    let keys = changes.keys().cloned().collect();
+    if !changes.is_empty() {
+        crate::fixups::write_parts(path, &changes.into_iter().collect::<Vec<_>>())?;
+    }
+    Ok(keys)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cell, Value, Workbook};
+
+    fn set(book: &mut Workbook, col: u32, value: Value, f: Option<&str>) {
+        book.sheet_mut(0).set(
+            0,
+            col,
+            Cell {
+                value,
+                formula: f.map(Into::into),
+            },
+        );
+    }
+
+    #[test]
+    fn incremental_cache_change_to_and_from_calc() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delta.xlsx");
+        let next = dir.path().join("changed.xlsx");
+        let last = dir.path().join("again.xlsx");
+        let mut book = Workbook::new_blank();
+        set(&mut book, 0, Value::Number(1.0), Some("=A2"));
+        super::super::save_atomic(&path, &book).unwrap();
+        let mut book = super::super::load(&path).unwrap();
+        book.sheet_mut(0)
+            .set_formula_cache(0, 0, Value::Error(ErrKind::Calc));
+        let saved = super::super::save_atomic_with_receipt(&next, &book).unwrap();
+        assert!(saved.used_cell_delta);
+        let mut book = super::super::load(&next).unwrap();
+        assert_eq!(book.sheet(0).value(0, 0), Value::Error(ErrKind::Calc));
+        book.sheet_mut(0)
+            .set_formula_cache(0, 0, Value::Error(ErrKind::Value));
+        let saved = super::super::save_atomic_with_receipt(&last, &book).unwrap();
+        assert!(saved.used_cell_delta);
+        let xml = String::from_utf8(
+            crate::fixups::read_part_file(&last, "xl/worksheets/sheet1.xml").unwrap(),
+        )
+        .unwrap();
+        assert!(rich_cells(&xml).unwrap().is_empty());
+        assert_eq!(
+            super::super::load(&last).unwrap().sheet(0).value(0, 0),
+            Value::Error(ErrKind::Value)
+        );
+    }
+
+    #[test]
+    fn fresh_and_edited_modern_errors_have_legacy_fallback_and_typed_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("fresh.xlsx");
+        let b = dir.path().join("edited.xlsx");
+        let mut book = Workbook::new_blank();
+        set(
+            &mut book,
+            0,
+            Value::Error(ErrKind::Calc),
+            Some("=FILTER({1;2},{FALSE;FALSE})"),
+        );
+        set(&mut book, 1, Value::Error(ErrKind::Div0), Some("=1/0"));
+        set(&mut book, 2, Value::Error(ErrKind::Field), None);
+        set(&mut book, 3, Value::Error(ErrKind::Spill), None);
+        set(&mut book, 4, Value::Text("#CALC!".into()), None);
+        super::super::save_atomic(&a, &book).unwrap();
+        let mut reopened = super::super::load(&a).unwrap();
+        for col in 0..5 {
+            assert_eq!(reopened.sheet(0).value(0, col), book.sheet(0).value(0, col));
+        }
+        let xml = crate::fixups::read_part_file(&a, "xl/worksheets/sheet1.xml").unwrap();
+        let doc = Document::parse(std::str::from_utf8(&xml).unwrap()).unwrap();
+        for addr in ["A1", "C1", "D1"] {
+            let cell = doc
+                .descendants()
+                .find(|n| n.attribute("r") == Some(addr))
+                .unwrap();
+            assert!(cell.attribute("vm").is_some());
+            assert_eq!(
+                children(cell, MAIN, "v").next().unwrap().text(),
+                Some("#VALUE!")
+            );
+        }
+        assert!(
+            doc.descendants()
+                .find(|n| n.attribute("r") == Some("B1"))
+                .unwrap()
+                .attribute("vm")
+                .is_none()
+        );
+        set(&mut reopened, 0, Value::Number(2.0), Some("=1+1"));
+        set(
+            &mut reopened,
+            1,
+            Value::Error(ErrKind::Calc),
+            Some("=FILTER(1,FALSE)"),
+        );
+        super::super::save_atomic(&b, &reopened).unwrap();
+        let reread = super::super::load(&b).unwrap();
+        assert_eq!(reread.sheet(0).value(0, 0), Value::Number(2.0));
+        assert_eq!(reread.sheet(0).value(0, 1), Value::Error(ErrKind::Calc));
+        let xml = crate::fixups::read_part_file(&b, "xl/worksheets/sheet1.xml").unwrap();
+        let doc = Document::parse(std::str::from_utf8(&xml).unwrap()).unwrap();
+        assert!(
+            doc.descendants()
+                .find(|n| n.attribute("r") == Some("A1"))
+                .unwrap()
+                .attribute("vm")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn native_filter_error_and_unknown_rich_types_survive_unrelated_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("excel.xlsx");
+        let copy = dir.path().join("edited.xlsx");
+        std::fs::write(
+            &source,
+            include_bytes!("../tests/fixtures/excel2021_filter_empty.xlsx"),
+        )
+        .unwrap();
+        let mut book = super::super::load(&source).unwrap();
+        assert_eq!(book.sheet(0).value(0, 0), Value::Error(ErrKind::Calc));
+        assert_eq!(book.sheet(0).value(0, 1), Value::Number(14.0));
+        set(&mut book, 5, Value::Number(7.0), None);
+        super::super::save_atomic(&copy, &book).unwrap();
+        assert_eq!(
+            crate::fixups::read_part_file(&source, PARTS[1].1),
+            crate::fixups::read_part_file(&copy, PARTS[1].1)
+        );
+        assert_eq!(
+            super::super::load(&copy).unwrap().sheet(0).value(0, 0),
+            Value::Error(ErrKind::Calc)
+        );
+        let unknown = dir.path().join("unknown.xlsx");
+        std::fs::copy(&source, &unknown).unwrap();
+        let rich = String::from_utf8(crate::fixups::read_part_file(&unknown, PARTS[1].1).unwrap())
+            .unwrap()
+            .replace("<v>13</v>", "<v>81</v>");
+        crate::fixups::write_parts(&unknown, &[(PARTS[1].1.into(), rich.as_bytes().to_vec())])
+            .unwrap();
+        let mut book = super::super::load(&unknown).unwrap();
+        assert_eq!(book.sheet(0).value(0, 0), Value::Error(ErrKind::Value));
+        set(&mut book, 5, Value::Error(ErrKind::Calc), None);
+        let mixed = dir.path().join("mixed.xlsx");
+        super::super::save_atomic(&mixed, &book).unwrap();
+        let xml =
+            String::from_utf8(crate::fixups::read_part_file(&mixed, PARTS[1].1).unwrap()).unwrap();
+        assert!(xml.contains("<v>81</v>"));
+        let sheet = String::from_utf8(
+            crate::fixups::read_part_file(&mixed, "xl/worksheets/sheet1.xml").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rich_cells(&sheet).unwrap()[&crate::CellRef::new(0, 0)], 1);
+        let mixed = super::super::load(&mixed).unwrap();
+        assert_eq!(mixed.sheet(0).value(0, 0), Value::Error(ErrKind::Value));
+        assert_eq!(mixed.sheet(0).value(0, 5), Value::Error(ErrKind::Calc));
+    }
+
+    #[test]
+    fn utf16_rich_data_and_whitespace_around_vm_preserve_native_subtype() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("utf16.xlsx");
+        std::fs::write(
+            &source,
+            include_bytes!("../tests/fixtures/excel2021_filter_empty.xlsx"),
+        )
+        .unwrap();
+        let worksheet = "xl/worksheets/sheet1.xml";
+        let xml =
+            String::from_utf8(crate::fixups::read_part_file(&source, worksheet).unwrap()).unwrap();
+        let mut parts = vec![(
+            worksheet.to_owned(),
+            xml.replace("vm=\"1\"", "vm = \"1\"").into_bytes(),
+        )];
+        for key in [PARTS[0].1, PARTS[1].1, PARTS[2].1] {
+            let xml =
+                String::from_utf8(crate::fixups::read_part_file(&source, key).unwrap()).unwrap();
+            let mut bytes = vec![0xff, 0xfe];
+            bytes.extend(
+                xml.replace("encoding=\"UTF-8\"", "encoding=\"UTF-16\"")
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes),
+            );
+            parts.push((key.to_owned(), bytes));
+        }
+        crate::fixups::write_parts(&source, &parts).unwrap();
+        let mut book = super::super::load(&source).unwrap();
+        assert_eq!(book.sheet(0).value(0, 0), Value::Error(ErrKind::Calc));
+        set(&mut book, 5, Value::Error(ErrKind::Calc), None);
+        let output = dir.path().join("export.xlsx");
+        super::super::save_atomic(&output, &book).unwrap();
+        let xml =
+            String::from_utf8(crate::fixups::read_part_file(&output, worksheet).unwrap()).unwrap();
+        assert_eq!(rich_cells(&xml).unwrap()[&crate::CellRef::new(0, 0)], 1);
+        assert_ne!(rich_cells(&xml).unwrap()[&crate::CellRef::new(0, 5)], 1);
+        assert_eq!(
+            super::super::load(&output).unwrap().sheet(0).value(0, 5),
+            Value::Error(ErrKind::Calc)
+        );
+    }
+}

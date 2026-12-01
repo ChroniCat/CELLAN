@@ -136,7 +136,26 @@ impl Clip {
 }
 
 #[derive(Clone)]
+pub(crate) struct PasteDeclarations {
+    anchors: sheetcore::model::CellSet<(u32, u32)>,
+    tile: (u32, u32),
+}
+
+impl PasteDeclarations {
+    pub(crate) fn new(app: &SheetApp, internal: bool, tile: (u32, u32)) -> Self {
+        Self { anchors: if internal { app.clip_dynamic.clone() } else { Default::default() }, tile }
+    }
+
+    pub(crate) fn at(&self, row: usize, col: usize) -> bool {
+        !self.anchors.is_empty()
+            && self.anchors.contains(&(row as u32 % self.tile.0, col as u32 % self.tile.1))
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct LastPasteState {
+    pub(crate) declarations: PasteDeclarations,
+    pub(crate) before_declarations: sheetcore::model::CellSet<sheetcore::model::CellRef>,
     pub(crate) original_rows: PasteRows,
     pub(crate) target: crate::sheet_edit_target::SheetEditTarget,
     pub(crate) rect: (u32, u32, u32, u32),
@@ -229,6 +248,7 @@ impl SheetApp {
         self.clip_threads.clear();
         self.clip_notes_captured = false;
         self.clip_cf = Default::default();
+        self.clip_dynamic = Default::default();
         self.eager_cut_source = None;
     }
 
@@ -342,6 +362,7 @@ impl SheetApp {
         self.clip_threads.clear();
         self.clip_notes_captured = false;
         self.clip_cf = Default::default();
+        self.clip_dynamic = Default::default();
         self.eager_cut_source = None;
     }
 

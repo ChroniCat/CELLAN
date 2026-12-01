@@ -1804,6 +1804,12 @@ enum ReturnedRef {
     OtherReference,
 }
 
+/// Reference consumers inspect the selected address without reading that cell.
+enum ImplicitOperand {
+    Cell(usize, u32, u32),
+    Value(FValue, ReturnedRef),
+}
+
 impl ReturnedRef {
     fn from_rect(rect: Option<RangeKey>) -> Self {
         rect.map_or(Self::OtherReference, Self::Local)
@@ -3069,15 +3075,35 @@ impl<'a> Calc<'a> {
     }
 
     fn implicit_value(&mut self, n: &Node, si: usize, reference: Option<&mut ReturnedRef>) -> FValue {
+        let (value, origin) = match self.implicit_operand(n, si) {
+            Ok(ImplicitOperand::Cell(sheet, row, col)) => (
+                self.cell_value(sheet, row, col).scalar(),
+                ReturnedRef::Local((sheet, row.into(), col.into(), row.into(), col.into())),
+            ),
+            Ok(ImplicitOperand::Value(value, origin)) => (value, origin),
+            Err(error) => return FValue::Error(error),
+        };
+        if let Some(marker) = reference { *marker = origin; }
+        value
+    }
+
+    fn implicit_reference(&mut self, n: &Node, si: usize) -> Result<RangeKey, ErrKind> {
+        match self.implicit_operand(n, si)? {
+            ImplicitOperand::Cell(sheet, row, col) => Ok((sheet, row.into(), col.into(), row.into(), col.into())),
+            ImplicitOperand::Value(..) => Err(ErrKind::Value),
+        }
+    }
+
+    fn implicit_operand(&mut self, n: &Node, si: usize) -> Result<ImplicitOperand, ErrKind> {
         if let Node::Range(a, b) = n
             && (a.book.is_some() || b.book.is_some())
         {
-            if let Some(marker) = reference { *marker = ReturnedRef::OtherReference; }
-            return match self.range_values(a, b, si) {
+            let value = match self.range_values(a, b, si) {
                 Ok(Arg::Range { values, .. }) => values.first().cloned().unwrap_or(FValue::Empty),
                 Ok(Arg::Val(v)) => v.scalar(),
                 Err(e) => FValue::Error(e),
             };
+            return Ok(ImplicitOperand::Value(value, ReturnedRef::OtherReference));
         }
         let static_area = matches!(n, Node::Ref(_) | Node::Range(..) | Node::Spill(_) | Node::DynRange(..) | Node::Intersect(..))
             || self.resolve_range_node(n, si).is_some();
@@ -3088,10 +3114,9 @@ impl<'a> Calc<'a> {
                 if let Some(dw) = self.deps_watch {
                     dw.record_dynamic_watch((self.cur_sheet, self.cur.0, self.cur.1), idx, r1, c1, r2, c2);
                 }
-                return self.implicit_rect(idx,r1,c1,r2,c2,reference);
+                return self.implicit_rect(idx,r1,c1,r2,c2);
             }
-            if let Some(marker) = reference { *marker = origin; }
-            return v.scalar();
+            return Ok(ImplicitOperand::Value(v.scalar(), origin));
         }
         match self.resolve_node_rect(n, si) {
             Ok((idx, r1, c1, r2, c2)) => {
@@ -3100,15 +3125,15 @@ impl<'a> Calc<'a> {
                 {
                     dw.record_dynamic_watch((self.cur_sheet, self.cur.0, self.cur.1), idx, r1, c1, r2, c2);
                 }
-                self.implicit_rect(idx, r1, c1, r2, c2, reference)
+                self.implicit_rect(idx, r1, c1, r2, c2)
             }
-            Err(e) => FValue::Error(e),
+            Err(e) => Err(e),
         }
     }
 
-    fn implicit_rect(&mut self, idx: usize, r1: i64, c1: i64, r2: i64, c2: i64, reference: Option<&mut ReturnedRef>) -> FValue {
+    fn implicit_rect(&self, idx: usize, r1: i64, c1: i64, r2: i64, c2: i64) -> Result<ImplicitOperand, ErrKind> {
         if r1 < 0 || c1 < 0 || r1 > r2 || c1 > c2 || r2 > 1_048_575 || c2 > 16_383 {
-            return FValue::Error(ErrKind::Value);
+            return Err(ErrKind::Value);
         }
         let (fr, fc) = (self.cur.0 as i64, self.cur.1 as i64);
         let target = if r1 == r2 && c1 == c2 {
@@ -3130,13 +3155,7 @@ impl<'a> Calc<'a> {
         } else {
             None
         };
-        match target {
-            Some((r, c)) => {
-                if let Some(marker) = reference { *marker = ReturnedRef::Local((idx, r.into(), c.into(), r.into(), c.into())); }
-                self.cell_value(idx, r, c).scalar()
-            }
-            None => FValue::Error(ErrKind::Value),
-        }
+        target.map(|(r, c)| ImplicitOperand::Cell(idx, r, c)).ok_or(ErrKind::Value)
     }
 
     fn materialize_single_col_pages(&mut self, key: RangeKey, length: usize) -> Option<Vec<FValue>> {
@@ -4256,6 +4275,11 @@ impl<'a> Calc<'a> {
                 }
                 FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, out)))
             }
+            // Excel serializes the explicit @ operator as _xlfn.SINGLE.
+            FuncId::Single => match nodes {
+                [arg] => self.implicit_value(arg, si, reference),
+                _ => FValue::Error(ErrKind::Value),
+            },
             // LET(x, 1, y, x+1, y*2)：使用内联小帧（<= 4 绑定零堆分配），校验奇数参数与合法名，保留引用身份（`DA-21`）
             FuncId::Let => {
                 if nodes.len() < 3 || nodes.len().is_multiple_of(2) {
@@ -4359,7 +4383,7 @@ impl<'a> Calc<'a> {
                     let formula = self.wb.sheets[idx].formula_of(r1 as u32, c1 as u32);
                     match formula {
                         Some(f) if id == FuncId::FormulaText => {
-                            FValue::Text(format!("={}", f.trim_start_matches('=')).into())
+                            FValue::Text(format!("={}", crate::normalize_formula(f.trim_start_matches('='))).into())
                         }
                         Some(_) => FValue::Bool(true),
                         None if id == FuncId::FormulaText => FValue::Error(ErrKind::Na),
@@ -4377,7 +4401,7 @@ impl<'a> Calc<'a> {
                             let formula = self.wb.sheets[idx].formula_of(r as u32, c as u32);
                             out.push(match formula {
                                 Some(f) if id == FuncId::FormulaText => {
-                                    FValue::Text(format!("={}", f.trim_start_matches('=')).into())
+                                    FValue::Text(format!("={}", crate::normalize_formula(f.trim_start_matches('='))).into())
                                 }
                                 Some(_) => FValue::Bool(true),
                                 None if id == FuncId::FormulaText => FValue::Error(ErrKind::Na),
@@ -5097,6 +5121,14 @@ impl<'a> Calc<'a> {
                                     );
                                 }
                                 emit_axis(r1, c1, r2, c2)
+                            }
+                            // A LET/LAMBDA binding can contain an ordinary value. ROW and
+                            // COLUMN reject that value just as they reject a scalar literal.
+                            Err(ErrKind::Ref) if matches!(n, Node::Name(name)
+                                if self.env_stack.iter().rposition(|env| env.contains_key(name))
+                                    .and_then(|i| self.env_extra.get(i))
+                                    .is_some_and(|env| env.reference(name) == ReturnedRef::Value)) => {
+                                FValue::Error(ErrKind::Value)
                             }
                             Err(e) => FValue::Error(e),
                         }
@@ -11281,6 +11313,19 @@ impl<'a> Calc<'a> {
         si: usize,
     ) -> Result<(usize, i64, i64, i64, i64), ErrKind> {
         match node {
+            Node::Implicit(arg) => self.implicit_reference(arg, si),
+            Node::Func(f, args) if f.id() == FuncId::Single => {
+                // Locally bound functions take precedence in eval_func as well.
+                if matches!(self.env_stack.iter().rev().find_map(|env| env.get(f.as_str())), Some(FValue::Lambda(_))) {
+                    let mut origin = ReturnedRef::Value;
+                    self.eval_return_node(node, si, Some(&mut origin));
+                    return origin.rect().ok_or(ErrKind::Value);
+                }
+                match args.as_slice() {
+                    [arg] => self.implicit_reference(arg, si),
+                    _ => Err(ErrKind::Value),
+                }
+            }
             Node::Ref(re) if re.book.is_none() && re.sheet2.is_none() => {
                 let idx = self.sheet_index(re.sheet.as_deref(), si)?;
                 let r = self.r_row(re);

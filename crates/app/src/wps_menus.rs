@@ -1110,6 +1110,8 @@ impl SheetApp {
             && self.clip_cf.touches(&self.wb.sheet(si).cf,c0,(rows,cols),(rows,cols),|i|dst_rows.at(i),false,None);
         if !self.can_paste_rules(carry_cf) { return; }
         let mut last_rules = self.last_paste_rules(coords.is_some(),(rows,cols));
+        let declarations = crate::clipboard::PasteDeclarations::new(self, coords.is_some(), (rows,cols));
+        let before_declarations = self.wb.sheet(si).dynamic_formula_declarations().clone();
         let room_original = self.room_paste_original(carry_cf);
         let cf_before = carry_cf.then(|| self.wb.sheet(self.sheet_idx).clone());
         let txn = self.txn_begin(&keys);
@@ -1182,7 +1184,7 @@ impl SheetApp {
                 }
 
                 if write_cell {
-                    self.wb.sheet_mut(si).set(r, c, cell);
+                    self.wb.sheet_mut(si).set_with_dynamic_declaration(r, c, cell, declarations.at(i, j));
                     touched_cells.push((si, r, c));
                 }
                 if let Some(nsid) = new_style_id {
@@ -1229,6 +1231,8 @@ impl SheetApp {
             rules.expected = std::sync::Arc::new(self.wb.sheet(si).cf.clone());
         }
         let badge = Some(LastPasteState {
+            declarations,
+            before_declarations,
             cf: last_rules,
             target: crate::sheet_edit_target::SheetEditTarget::current(self, (r0,c0)),
             rect: (dst_rows.at(0), c0, last_row, c0 + cols - 1),
@@ -1513,6 +1517,7 @@ impl SheetApp {
                                     let before = sh.get(r, c).map(|x| x.into_owned()).unwrap_or_default();
                                     let before_style = sh.style_of(r, c);
                                     sample.push(sheetcore::undo::CellDelta {
+                                        dynamic: None,
                                         sheet: si,
                                         row: r,
                                         col: c,
@@ -1535,6 +1540,7 @@ impl SheetApp {
                                         let before = sh.get(r, c).map(|x| x.into_owned()).unwrap_or_default();
                                         let before_style = sh.style_of(r, c);
                                         sample.push(sheetcore::undo::CellDelta {
+                                            dynamic: None,
                                             sheet: si,
                                             row: r,
                                             col: c,
@@ -1675,6 +1681,7 @@ impl SheetApp {
                                     let before = sh.get(r, c).map(|x| x.into_owned()).unwrap_or_default();
                                     let before_style = sh.style_of(r, c);
                                     sample.push(sheetcore::undo::CellDelta {
+                                        dynamic: None,
                                         sheet: si,
                                         row: r,
                                         col: c,
@@ -1694,6 +1701,7 @@ impl SheetApp {
                                         let before = sh.get(r, c).map(|x| x.into_owned()).unwrap_or_default();
                                         let before_style = sh.style_of(r, c);
                                         sample.push(sheetcore::undo::CellDelta {
+                                            dynamic: None,
                                             sheet: si,
                                             row: r,
                                             col: c,
@@ -2028,6 +2036,7 @@ impl SheetApp {
                                     let before = sh.get(r, c).map(|x| x.into_owned()).unwrap_or_default();
                                     let before_style = sh.style_of(r, c);
                                     sample.push(sheetcore::undo::CellDelta {
+                                        dynamic: None,
                                         sheet: si,
                                         row: r,
                                         col: c,
@@ -2083,6 +2092,7 @@ impl SheetApp {
                                     let before = sh.get(r, c).map(|x| x.into_owned()).unwrap_or_default();
                                     let before_style = sh.style_of(r, c);
                                     sample.push(sheetcore::undo::CellDelta {
+                                        dynamic: None,
                                         sheet: si,
                                         row: r,
                                         col: c,

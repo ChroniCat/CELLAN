@@ -561,7 +561,7 @@ fn parse_sheet_xml_impl(
                             if let Some((text, anchor)) = masters.get(&si) {
                                 let dr = r as i64 - anchor.0 as i64;
                                 let dc = c as i64 - anchor.1 as i64;
-                                formula = Some(crate::normalize_formula(&format!("={}", shift_refs(text, dr, dc))));
+                                formula = Some(crate::formula_from_ooxml(&format!("={}", shift_refs(text, dr, dc))));
                             }
                         }
                     }
@@ -583,14 +583,14 @@ fn parse_sheet_xml_impl(
                                 masters.insert(si.clone(), (body.clone(), pos));
                             }
                             if let Some(f) = formula.as_mut() {
-                                *f = crate::normalize_formula(&format!("={body}"));
+                                *f = crate::formula_from_ooxml(&format!("={body}"));
                             }
                         } else {
                             let derived = here
                                 .and_then(|pos| masters.get(&si).map(|(t, a)| {
                                     let dr = pos.0 as i64 - a.0 as i64;
                                     let dc = pos.1 as i64 - a.1 as i64;
-                                    crate::normalize_formula(&format!("={}", shift_refs(t, dr, dc)))
+                                    crate::formula_from_ooxml(&format!("={}", shift_refs(t, dr, dc)))
                                 }))
                                 .unwrap_or_default();
                             formula = Some(derived);
@@ -598,7 +598,7 @@ fn parse_sheet_xml_impl(
                     } else if let Some(f) = formula.as_mut() {
                         let t = unescape(f.trim());
                         if !t.is_empty() {
-                            *f = crate::normalize_formula(&format!("={t}"));
+                            *f = crate::formula_from_ooxml(&format!("={t}"));
                         }
                     }
                 }

@@ -1295,6 +1295,7 @@ struct SheetApp {
     clip_threads: Vec<(u32, u32, sheetcore::notes::ThreadedComment)>,
     clip_notes_captured: bool,
     clip_cf: clipboard::CopiedRules,
+    clip_dynamic: sheetcore::model::CellSet<(u32, u32)>,
     eager_cut_source: Option<Box<office_clipboard::delayed::Range>>,
     /// 右侧批注管理侧边栏与财务常用语模板状态
     comments_panel: comments_panel::CommentsPanelState,
@@ -2653,6 +2654,7 @@ impl SheetApp {
             clip_threads: Vec::new(),
             clip_notes_captured: false,
             clip_cf: Default::default(),
+            clip_dynamic: Default::default(),
             eager_cut_source: None,
             comments_panel: comments_panel::CommentsPanelState::default(),
             link_dlg: None,
@@ -7335,6 +7337,7 @@ impl SheetApp {
             pictures: None,
             shapes: None,
             deltas: vec![sheetcore::undo::CellDelta {
+                dynamic: None,
                 sheet: self.sheet_idx,
                 row: r,
                 col: c,
@@ -8725,6 +8728,7 @@ impl SheetApp {
                                     let before_style = sh.style_of(row, col);
                                     if sample.len() < sheetcore::revision::MAX_CELLS {
                                         sample.push(sheetcore::undo::CellDelta {
+                                            dynamic: None,
                                             sheet: si,
                                             row,
                                             col,
@@ -8761,6 +8765,7 @@ impl SheetApp {
                                 if sample.len() < sheetcore::revision::MAX_CELLS {
                                     let before = sh.get(row, col).map(|c| c.into_owned()).unwrap_or_default();
                                     sample.push(sheetcore::undo::CellDelta {
+                                        dynamic: None,
                                         sheet: si,
                                         row,
                                         col,
@@ -8803,6 +8808,7 @@ impl SheetApp {
                                 let before_style = sh.style_of(row, col);
                                 if sample.len() < sheetcore::revision::MAX_CELLS {
                                     sample.push(sheetcore::undo::CellDelta {
+                                        dynamic: None,
                                         sheet: si,
                                         row,
                                         col,
@@ -8839,6 +8845,7 @@ impl SheetApp {
                             if sample.len() < sheetcore::revision::MAX_CELLS {
                                 let before = sh.get(row, col).map(|c| c.into_owned()).unwrap_or_default();
                                 sample.push(sheetcore::undo::CellDelta {
+                                    dynamic: None,
                                     sheet: si,
                                     row,
                                     col,
@@ -8939,6 +8946,7 @@ impl SheetApp {
                     style_wire.push((row, col, src_sid));
                 }
                 changes.push(sheetcore::undo::CellDelta {
+                    dynamic: None,
                     sheet: si,
                     row,
                     col,
@@ -19201,6 +19209,7 @@ fn clear_selection(&mut self) {
                 if before_style != sid {
                     let value = sheet.get(row, col).map(|c| c.into_owned()).unwrap_or_default();
                     changes.push(sheetcore::undo::CellDelta {
+                        dynamic: None,
                         sheet: si,
                         row,
                         col,
@@ -21574,6 +21583,7 @@ fn clear_selection(&mut self) {
                 let after = self.wb.sheet(si).get(vr, vc).map(|c| c.into_owned()).unwrap_or_default();
                 let st_id = self.wb.sheet(si).style_of(vr, vc);
                 let delta = sheetcore::undo::CellDelta {
+                    dynamic: None,
                     sheet: si,
                     row: vr,
                     col: vc,

@@ -21,6 +21,8 @@ mod structure_refs;
 /// 一格的前后状态
 #[derive(Clone, Debug)]
 pub struct CellDelta {
+    /// Input declarations captured alongside formula text. Some operations only track formatting.
+    pub dynamic: Option<(bool, bool)>,
     pub sheet: usize,
     pub row: u32,
     pub col: u32,
@@ -38,6 +40,9 @@ impl CellDelta {
         let current = current.as_deref().unwrap_or(&blank);
         let (expected, style) = if redo { (&self.before,self.before_style) } else { (&self.after,self.after_style) };
         current.same_input(expected)
+            && self.dynamic.is_none_or(|(before, after)| {
+                sheet.is_declared_dynamic_formula(self.row, self.col) == if redo { before } else { after }
+            })
             && (self.before_style == self.after_style || sheet.style_of(self.row,self.col) == style)
             && guard(self.sheet,self.row,self.col,current)
     }
@@ -50,6 +55,9 @@ impl CellDelta {
             sheet.set_style(self.row,self.col,if redo { self.after_style } else { self.before_style });
             style_changes.push((self.sheet,self.row,self.col));
         }
+        if let Some((before,after)) = self.dynamic {
+            sheet.set_dynamic_formula_declaration(self.row,self.col,if redo { after } else { before });
+        }
     }
 }
 
@@ -58,6 +66,7 @@ impl CellDelta {
 pub struct SheetSnapshot {
     pub sheet: usize,
     pub cells: Vec<(u32, u32, Cell, u16)>,
+    declared_dynamic_formulas: crate::model::CellSet<CellRef>,
     pub merges: Vec<(u32, u32, u32, u32)>,
     pub notes: Vec<((u32, u32), crate::notes::Note)>,
     pub threads: Vec<((u32, u32), crate::notes::ThreadedComment)>,
@@ -66,6 +75,7 @@ pub struct SheetSnapshot {
 pub fn snapshot_sheet(sheet: &Sheet, idx: usize) -> SheetSnapshot {
     SheetSnapshot {
         sheet: idx,
+        declared_dynamic_formulas: sheet.declared_dynamic_formulas.clone(),
         cells: sheet
             .iter_views()
             .map(|(k, c)| {
@@ -100,6 +110,7 @@ pub fn restore_sheet(sheet: &mut Sheet, snap: &SheetSnapshot) {
         }
     }
     sheet.merges = snap.merges.clone().into();
+    sheet.declared_dynamic_formulas = snap.declared_dynamic_formulas.clone();
     sheet.merges_dirty = true;
     sheet.notes.clear();
     for &((r, c), ref n) in &snap.notes {
@@ -2018,6 +2029,8 @@ impl PreparedCowBatch {
 }
 
 struct CowBatchAction {
+    before_dynamic: crate::model::CellSet<CellRef>,
+    after_dynamic: crate::model::CellSet<CellRef>,
     sheet: usize,
     from_snapshots: bool,
     before_cells: crate::store::Store,
@@ -2076,13 +2089,24 @@ impl CowBatchAction {
         let mut cell_mask = crate::model::CellJournal::default();
         let mut style_mask = crate::model::CellJournal::default();
         let mut heap_text_bytes = 0usize;
+        let mut before_dynamic = crate::model::CellSet::default();
+        let mut after_dynamic = crate::model::CellSet::default();
 
         // Replay in forward order so duplicate coordinates in `deltas` keep first `before` and last `after`.
         let mut seen = crate::model::CellJournal::default();
         for d in &action.deltas {
             let key = CellRef::new(d.row, d.col);
             let first_visit = seen.insert(key);
-            if !d.before.same_input(&d.after) || cell_mask.contains(&key) {
+            let (old_dynamic, new_dynamic) = d.dynamic.unwrap_or_default();
+            if first_visit && old_dynamic {
+                before_dynamic.insert(key);
+            }
+            if new_dynamic {
+                after_dynamic.insert(key);
+            } else {
+                after_dynamic.remove_if_present(&key);
+            }
+            if old_dynamic != new_dynamic || !d.before.same_input(&d.after) || cell_mask.contains(&key) {
                 if first_visit && !d.before.is_blank() {
                     heap_text_bytes += cell_heap_bytes(&d.before);
                     before_cells.set(d.row, d.col, d.before.clone());
@@ -2111,6 +2135,7 @@ impl CowBatchAction {
         let notes_bytes = notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes);
         let payload = before_cells.unique_payload_bytes()
             + after_cells.unique_payload_bytes()
+            + (before_dynamic.capacity() + after_dynamic.capacity()) * std::mem::size_of::<CellRef>()
             + before_styles.payload_bytes()
             + after_styles.payload_bytes()
             + cell_mask.payload_bytes()
@@ -2122,6 +2147,8 @@ impl CowBatchAction {
             Self {
                 sheet,
                 from_snapshots: false,
+                before_dynamic,
+                after_dynamic,
                 before_cells,
                 after_cells,
                 before_styles,
@@ -2162,6 +2189,9 @@ impl CowBatchAction {
         let (forked_cell_bytes, diff_heap) = before
             .cells()
             .diff_into_journal(after.cells(), &mut cell_mask);
+        if before.declared_dynamic_formulas != after.declared_dynamic_formulas {
+            cell_mask.extend(before.declared_dynamic_formulas.symmetric_difference(&after.declared_dynamic_formulas).copied());
+        }
         let mut style_mask = crate::model::CellJournal::default();
         before.styles.diff_into_journal(&after.styles, &mut style_mask);
 
@@ -2269,7 +2299,14 @@ impl CowBatchAction {
                 + b.iter().chain(a).map(|(s, _, _)| s.capacity()).sum::<usize>()
         });
         let notes_bytes = notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes);
+        let dynamic_bytes = if before.declared_dynamic_formulas.ptr_eq(&after.declared_dynamic_formulas) {
+            0
+        } else {
+            (before.declared_dynamic_formulas.capacity() + after.declared_dynamic_formulas.capacity())
+                * std::mem::size_of::<CellRef>()
+        };
         let payload = forked_cell_bytes
+            + dynamic_bytes
             + diff_heap
             + forked_style_bytes
             + (row_style_deltas.capacity() + col_style_deltas.capacity())
@@ -2284,6 +2321,8 @@ impl CowBatchAction {
             Self {
                 sheet: sheet_idx,
                 from_snapshots: true,
+                before_dynamic: before.declared_dynamic_formulas.clone(),
+                after_dynamic: after.declared_dynamic_formulas.clone(),
                 before_cells,
                 after_cells,
                 before_styles,
@@ -2372,9 +2411,18 @@ impl CowBatchAction {
 
         // True O(1) CoW snapshot swap in offline single-user mode (`site == 0 && self.by_site == 0`)
         // when neither cells nor styles have diverged since the snapshot was recorded.
+        let (expected_dynamic, target_dynamic) = if redo {
+            (&self.before_dynamic, &self.after_dynamic)
+        } else {
+            (&self.after_dynamic, &self.before_dynamic)
+        };
+        let tracks_declaration = |k: &CellRef| {
+            self.from_snapshots || expected_dynamic.contains(k) || target_dynamic.contains(k)
+        };
         let offline_untouched = site == 0
             && self.by_site == 0
             && self.from_snapshots
+            && sheet.dynamic_formula_declarations() == expected_dynamic
             && self.excluded.is_empty()
             && self.row_style_deltas.is_empty()
             && self.col_style_deltas.is_empty()
@@ -2395,6 +2443,7 @@ impl CowBatchAction {
                 return (applied, false, Vec::new());
             };
             if !self.cell_mask.is_empty() {
+                sheet.declared_dynamic_formulas = target_dynamic.clone();
                 *sheet.cells_mut() = tgt_cells.clone();
                 let had_cleared = !sheet.cleared.is_empty();
                 for (&(pi, col), &change_mask) in self.cell_mask.page_masks() {
@@ -2486,6 +2535,8 @@ impl CowBatchAction {
                 let expected = exp_cells.get(k.row, k.col);
                 let expected = expected.as_deref().unwrap_or(&blank);
                 current.same_input(expected)
+                    && (!tracks_declaration(&k)
+                        || sheet.is_declared_dynamic_formula(k.row, k.col) == expected_dynamic.contains(&k))
             };
             let ok_style = !has_style || {
                 let expected_st =
@@ -2656,6 +2707,9 @@ impl CowBatchAction {
                 } else {
                     sheet.remove(k.row, k.col);
                 }
+            }
+            if has_cell && tracks_declaration(&k) {
+                sheet.set_dynamic_formula_declaration(k.row, k.col, target_dynamic.contains(&k));
             }
             if has_style {
                 if !can_fast_styles && restore_explicit {
@@ -3093,6 +3147,7 @@ fn sheet_styles_match(a: &Sheet, b: &Sheet) -> bool {
 
 fn target_matches(a: &Sheet, b: &Sheet) -> bool {
     a.identity == b.identity && a.name == b.name && a.arrays == b.arrays
+        && a.declared_dynamic_formulas == b.declared_dynamic_formulas
         && a.tables == b.tables && a.pictures == b.pictures && a.merges == b.merges
         && a.cols == b.cols && a.rows == b.rows
         && a.col_styles == b.col_styles && a.row_styles == b.row_styles
@@ -4868,6 +4923,7 @@ impl UndoStack {
 pub fn capture(sheet: &Sheet, sheet_idx: usize, keys: &[(u32, u32)]) -> Vec<CellDelta> {
     keys.iter()
         .map(|(r, c)| CellDelta {
+            dynamic: sheet.is_declared_dynamic_formula(*r,*c).then_some((true,false)),
             sheet: sheet_idx,
             row: *r,
             col: *c,
@@ -4910,6 +4966,7 @@ mod tests {
             pictures: None,
             shapes: None,
             deltas: vec![CellDelta {
+                dynamic: None,
                 sheet: 0,
                 row: r,
                 col: c,
@@ -5027,6 +5084,7 @@ mod tests {
         // 一次改两格
         let mut act = edit(&mut wb, 0, 0, 10.0);
         act.deltas.push(CellDelta {
+            dynamic: None,
             sheet: 0,
             row: 0,
             col: 1,
@@ -5219,7 +5277,11 @@ pub fn finish(mut deltas: Vec<CellDelta>, sheet: &Sheet) -> Vec<CellDelta> {
         });
         d.after = cur;
         d.after_style = sheet.style_of(d.row, d.col);
+        let before = d.dynamic.is_some_and(|(before,_)| before);
+        let after = sheet.is_declared_dynamic_formula(d.row,d.col);
+        d.dynamic = (before || after).then_some((before,after));
         !undo_values_eq(&d.before.value, &d.after.value)
+            || before != after
             || d.before.formula != d.after.formula
             || d.before_style != d.after_style
     });

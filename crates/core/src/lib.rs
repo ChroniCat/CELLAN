@@ -1,6 +1,7 @@
 mod cell_text;
 pub mod font_subset;
 pub mod formula;
+mod formula_callable;
 pub mod dbnum;
 pub mod wps_data;
 pub mod mem;
@@ -278,7 +279,7 @@ fn is_known_builtin_func(upper: &str) -> bool {
     BUILTINS.contains(upper)
 }
 
-fn init_expr_is_lambda(chars: &[char], range: (usize, usize)) -> bool {
+fn lambda_literal(chars: &[char], mask: &[bool], range: (usize, usize)) -> Option<usize> {
     let mut s = range.0;
     let mut e = range.1;
     while s < e && chars[s].is_whitespace() {
@@ -302,7 +303,7 @@ fn init_expr_is_lambda(chars: &[char], range: (usize, usize)) -> bool {
         j += 1;
     }
     if j == s {
-        return false;
+        return None;
     }
     let head: String = chars[s..j].iter().collect::<String>().to_ascii_uppercase();
     let head = head.strip_prefix("_XLFN.").unwrap_or(&head);
@@ -310,7 +311,11 @@ fn init_expr_is_lambda(chars: &[char], range: (usize, usize)) -> bool {
     while k < e && chars[k].is_whitespace() {
         k += 1;
     }
-    head == "LAMBDA" && k < e && chars[k] == '('
+    if head != "LAMBDA" || k >= e || chars[k] != '(' {
+        return None;
+    }
+    let args = formula_call_args(chars, mask, k);
+    (args.last()?.1 + 1 == e && chars[e - 1] == ')').then_some(s)
 }
 
 fn mark_group_reducers(
@@ -765,6 +770,10 @@ pub(crate) fn add_fn_prefixes_with_tables(text: &str, table_names: &[String]) ->
 
     // 1. 收集 LET / LAMBDA 的参数名：(name, scope, is_callable_lambda)
     let mut params: Vec<(String, std::ops::Range<usize>, bool)> = Vec::new();
+    // A LET-bound function can itself receive another function as an argument.
+    let mut named_lambdas = Vec::new();
+    let mut named_calls = Vec::new();
+    let mut callback_params = Vec::new();
     let mut group_reducers = std::collections::HashSet::new();
     let mut i = 0;
     while i < chars.len() {
@@ -773,6 +782,9 @@ pub(crate) fn add_fn_prefixes_with_tables(text: &str, table_names: &[String]) ->
             let name: String = chars[i..j].iter().collect::<String>().to_ascii_uppercase();
             let k = next_non_space(j);
             let function = name.strip_prefix("_XLFN.").unwrap_or(&name);
+            if chars.get(k) == Some(&'(') && !named_lambdas.is_empty() {
+                named_calls.push((i, k, name.clone()));
+            }
             if k < chars.len() && chars[k] == '(' && matches!(function, "GROUPBY" | "PIVOTBY") {
                 let args = formula_call_args(&chars, &mask, k);
                 if let Some(&arg) = args.get(if function == "GROUPBY" { 2 } else { 3 }) {
@@ -792,17 +804,22 @@ pub(crate) fn add_fn_prefixes_with_tables(text: &str, table_names: &[String]) ->
                         && p.chars().all(formula_id_char)
                         && !p.to_ascii_lowercase().starts_with("_xlpm.");
                     if valid {
-                        let callable = if function == "LET" {
-                            args.get(idx + 1)
-                                .is_some_and(|&init| init_expr_is_lambda(&chars, init))
-                        } else {
-                            false
-                        };
+                        let initializer = (function == "LET")
+                            .then(|| lambda_literal(&chars, &mask, args[idx + 1])).flatten();
+                        let callable = function == "LET" && (initializer.is_some()
+                            || formula_callable::expression_is_callable(&chars, &mask, args[idx + 1], &params));
                         params.push((p.clone(), *s..*e, callable));
                         // LET binds after evaluating the initializer. A LAMBDA parameter
                         // is in scope in the body, and neither binding escapes the call.
                         let first_use = if function == "LET" { idx + 2 } else { n - 1 };
                         if let (Some(first), Some(last)) = (args.get(first_use), args.last()) {
+                            let binding = params.len();
+                            if let Some(lambda) = initializer {
+                                named_lambdas.push((lambda, binding));
+                            }
+                            if function == "LAMBDA" && is_known_builtin_func(&p.to_ascii_uppercase()) {
+                                callback_params.push((i, next_non_space(last.1 + 1), idx, binding));
+                            }
                             params.push((p, first.0..last.1, callable));
                         }
                     }
@@ -812,6 +829,27 @@ pub(crate) fn add_fn_prefixes_with_tables(text: &str, table_names: &[String]) ->
             continue;
         }
         i += 1;
+    }
+
+    for (lambda, after_lambda, arg_index, binding) in callback_params {
+        let direct = (chars.get(after_lambda) == Some(&'(')).then_some(after_lambda);
+        let named = named_lambdas.iter().find(|(start, _)| *start == lambda);
+        let observed = named_calls.iter().filter_map(|(pos, open, name)| {
+            let (_, owner) = named?;
+            let param = &params[*owner];
+            if !param.0.eq_ignore_ascii_case(name) || !param.1.contains(pos) {
+                return None;
+            }
+            let nearest = params.iter().rposition(|(p, scope, _)| scope.contains(pos) && p.eq_ignore_ascii_case(name));
+            (nearest == Some(*owner)).then_some(*open)
+        });
+        let mut sites = direct.into_iter().chain(observed).peekable();
+        let callable = sites.peek().is_some() && sites.all(|open| {
+            let args = formula_call_args(&chars, &mask, open);
+            let Some(&arg) = args.get(arg_index) else { return false; };
+            formula_callable::expression_is_callable(&chars, &mask, arg, &params)
+        });
+        params[binding].2 = callable;
     }
 
     // 2. 重写
@@ -829,7 +867,7 @@ pub(crate) fn add_fn_prefixes_with_tables(text: &str, table_names: &[String]) ->
             let before_sheet_bang = chars.get(j) == Some(&'!');
             let after_sheet_bang = i > 0 && chars[i - 1] == '!';
             let in_col_range = chars.get(j) == Some(&':') || (i > 0 && chars[i - 1] == ':');
-            let matched_param = if !before_sheet_bang && !after_sheet_bang && !in_col_range {
+            let matched_param = if !has_brackets && !before_sheet_bang && !after_sheet_bang && !in_col_range {
                 params
                     .iter()
                     .rev()
@@ -1100,27 +1138,26 @@ pub(crate) fn expand_whole_rows_cow(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Excel's user-facing formula text, with file-format qualifiers removed.
 pub fn normalize_formula(text: &str) -> String {
+    normalize_formula_impl(text, false).into_owned()
+}
+
+/// Decode an OOXML formula for calculation and subsequent serialization.
+/// A qualified callback and a worksheet function can share the same spelling.
+pub fn formula_from_ooxml(text: &str) -> String {
     normalize_formula_cow(text).into_owned()
 }
 
 pub(crate) fn normalize_formula_cow(text: &str) -> std::borrow::Cow<'_, str> {
-    // 整行引用（1:3）和整列引用（A:C）都保留原文，避免加载时把相对 A:A 锁成绝对 $A$1:$A$1048576
-    // 或破坏复制/插列语义；求值与依赖解析时再由 `expand_whole_rows_cow` / `expand_whole_cols_cow` 临时展开。
-    let has_xl = text.contains("_xl") || text.contains("_XL");
-    if !has_xl && !has_anchorarray_call(text) {
-        return std::borrow::Cow::Borrowed(text);
-    }
+    normalize_formula_impl(text, true)
+}
+
+fn normalize_formula_impl(text: &str, preserve_bindings: bool) -> std::borrow::Cow<'_, str> {
+    let has_xl = text.as_bytes().contains(&b'_')
+        && text.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"_xl"));
     let stripped = if has_xl {
-        let mut out = String::with_capacity(text.len());
-        for (in_quote, seg) in split_quoted(text) {
-            if in_quote || (!seg.contains("_xl") && !seg.contains("_XL")) {
-                out.push_str(seg);
-            } else {
-                out.push_str(&strip_fn_prefixes(seg));
-            }
-        }
-        std::borrow::Cow::Owned(out)
+        strip_file_qualifiers(text, preserve_bindings)
     } else {
         std::borrow::Cow::Borrowed(text)
     };
@@ -1130,95 +1167,75 @@ pub(crate) fn normalize_formula_cow(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// 剥掉 `_xlfn.` / `_xlfn._xlws.` / `_xludf.` / `_xlpm.` / `_xleta.` / `_xleta._xlfn.` 前缀。
-pub(crate) fn strip_fn_prefixes(seg: &str) -> String {
-    const FN_PREFIXES: [&[u8]; 3] = [b"_xlfn.", b"_xlws.", b"_xludf."];
-    let bytes = seg.as_bytes();
-    let mut out = String::with_capacity(seg.len());
-    let mut copied = 0usize;
-    let mut i = 0usize;
-    let mut bracket_depth = 0usize;
-    let id_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b >= 0x80;
-    let id_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b >= 0x80;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'[' {
-            bracket_depth += 1;
-        } else if b == b']' {
-            bracket_depth = bracket_depth.saturating_sub(1);
+fn strip_file_qualifiers(text: &str, preserve_bindings: bool) -> std::borrow::Cow<'_, str> {
+    let chars: Vec<char> = text.chars().collect();
+    let mask = formula_code_mask(&chars);
+    let track_callees = preserve_bindings
+        && text.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"_xlpm."));
+    let mut calls = std::collections::HashSet::new();
+    let mut prefixes = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if !mask[i] || !formula_id_start(chars[i])
+            || (i > 0 && (formula_id_char(chars[i - 1]) || chars[i - 1] == '$'))
+        {
+            i += 1;
+            continue;
         }
-        let boundary = bracket_depth == 0
-            && (i == 0
-                || !(bytes[i - 1].is_ascii_alphanumeric()
-                    || matches!(bytes[i - 1], b'_' | b'.' | b'$')
-                    || bytes[i - 1] >= 0x80));
-        if boundary && b == b'_' {
-            if bytes[i..].len() > 6 && bytes[i..i + 6].eq_ignore_ascii_case(b"_xlpm.") {
-                let name_start = i + 6;
-                let mut j = name_start;
-                while j < bytes.len() && id_byte(bytes[j]) {
-                    j += 1;
-                }
-                if j > name_start && id_start(bytes[name_start]) {
-                    out.push_str(&seg[copied..i]);
-                    out.push_str(&seg[name_start..j]);
-                    copied = j;
-                    i = j;
-                    continue;
-                }
-            }
-            // `_xleta.` / `_xleta._xlfn.` / `_xleta._xlfn._xlws.` (GROUPBY/PIVOTBY eta-reduced functions, no trailing `(`)
-            if bytes[i..].len() > 7 && bytes[i..i + 7].eq_ignore_ascii_case(b"_xleta.") {
-                let mut j = i + 7;
-                while let Some(p) = FN_PREFIXES
-                    .iter()
-                    .find(|p| bytes[j..].len() >= p.len() && bytes[j..j + p.len()].eq_ignore_ascii_case(p))
-                {
-                    j += p.len();
-                }
-                let name_start = j;
-                while j < bytes.len() && id_byte(bytes[j]) {
-                    j += 1;
-                }
-                if j > name_start && id_start(bytes[name_start]) {
-                    out.push_str(&seg[copied..i]);
-                    out.push_str(&seg[name_start..j]);
-                    copied = j;
-                    i = j;
-                    continue;
-                }
-            }
-            let mut j = i;
-            let mut matched = false;
-            while let Some(p) = FN_PREFIXES
-                .iter()
-                .find(|p| bytes[j..].len() >= p.len() && bytes[j..j + p.len()].eq_ignore_ascii_case(p))
+        let start = i;
+        while i < chars.len() && mask[i] && formula_id_char(chars[i]) {
+            i += 1;
+        }
+        let next = chars[i..].iter().find(|c| !c.is_whitespace());
+        if matches!(next, Some('!' | '[')) || (start > 0 && chars[start - 1] == '!') {
+            continue;
+        }
+        let is_call = next == Some(&'(');
+        if chars[start] != '_' && !(track_callees && is_call) {
+            continue;
+        }
+        let token = chars[start..i].iter().collect::<String>().to_ascii_uppercase();
+        let local = token.strip_prefix("_XLPM.");
+        let eta = token.strip_prefix("_XLETA.");
+        let mut name = local.or(eta).unwrap_or(&token);
+        if local.is_none() {
+            while let Some(inner) = name.strip_prefix("_XLFN.")
+                .or_else(|| name.strip_prefix("_XLWS."))
+                .or_else(|| name.strip_prefix("_XLUDF."))
             {
-                j += p.len();
-                matched = true;
-            }
-            if matched {
-                let name_start = j;
-                while j < bytes.len() && id_byte(bytes[j]) {
-                    j += 1;
-                }
-                let mut k = j;
-                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-                    k += 1;
-                }
-                if j > name_start && id_start(bytes[name_start]) && bytes.get(k) == Some(&b'(') {
-                    out.push_str(&seg[copied..i]);
-                    out.push_str(&seg[name_start..j]);
-                    copied = j;
-                    i = j;
-                    continue;
-                }
+                name = inner;
             }
         }
-        i += 1;
+        if !name.chars().next().is_some_and(formula_id_start) {
+            continue;
+        }
+        if track_callees && is_call && is_known_builtin_func(name) {
+            calls.insert(name.to_owned());
+        }
+        if token.len() != name.len() && (local.is_some() || eta.is_some() || is_call) {
+            // All removed prefixes are ASCII, so their byte and character lengths agree.
+            prefixes.push((start, start + token.len() - name.len(), local.map(str::to_owned)));
+        }
     }
-    out.push_str(&seg[copied..]);
-    out
+    if prefixes.is_empty() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (start, end, local) in prefixes {
+        // Retain the declaration and every explicitly local use of a colliding
+        // name, including definitions whose eventual callers are in other cells.
+        if local.as_ref().is_some_and(|name| calls.contains(name)) {
+            continue;
+        }
+        out.extend(&chars[copied..start]);
+        copied = end;
+    }
+    if copied == 0 {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    out.extend(&chars[copied..]);
+    std::borrow::Cow::Owned(out)
 }
 
 /// Replace structured table references with shape-equivalent A1 placeholders (`A1` for `@`/`#This Row`,

@@ -1705,6 +1705,7 @@ impl Rows {
         out.row_layout.extend(self.row_layout);
         out.sheet.rich.extend(self.local.sheet.rich);
         out.sheet.arrays.extend(self.local.sheet.arrays);
+        out.sheet.declared_dynamic_formulas.extend(self.local.sheet.declared_dynamic_formulas);
         out.sheet.spill_shapes.extend(self.local.sheet.spill_shapes);
         for p in self.local.diag.problems {
             if !out.diag.problems.iter().any(|old| old.what == p.what) {

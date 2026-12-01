@@ -65,6 +65,8 @@ mod delta;
 mod fresh;
 #[path = "xlsx_dynamic.rs"]
 mod dynamic;
+#[path = "xlsx_rich_errors.rs"]
+mod rich_errors;
 pub(crate) use delta::SourceCells;
 #[path = "xlsx_structure.rs"]
 mod structure;
@@ -238,7 +240,7 @@ fn load_legacy_sheet(
                 } else {
                     format!("={}", f.trim_start_matches('='))
                 };
-                cell.formula = Some(crate::normalize_formula(&converted).into());
+                cell.formula = Some(crate::formula_from_ooxml(&converted).into());
                 sheet.set(r, c, cell);
             }
         }
@@ -281,7 +283,7 @@ fn load_xlsx_cells(
             other => data_to_value(&other.into(), sys),
         };
         let formula = formula.filter(|f| !f.is_empty()).map(|f| {
-            crate::normalize_formula(&format!("={}", f.trim_start_matches('='))).into()
+            crate::formula_from_ooxml(&format!("={}", f.trim_start_matches('='))).into()
         });
         let cell = Cell { value, formula };
         if !cell.is_blank() { sheet.set(row, col, cell); }
@@ -290,7 +292,7 @@ fn load_xlsx_cells(
         let ((r, c), master) = masters.get(&index).context("共享公式缺少主单元格")?;
         let translated = crate::refs::translate(master, i64::from(row) - i64::from(*r), i64::from(col) - i64::from(*c), &sheet.name);
         let mut cell = sheet.get(row, col).map(|c| c.into_owned()).unwrap_or_default();
-        cell.formula = Some(crate::normalize_formula(&format!("={translated}")).into());
+        cell.formula = Some(crate::formula_from_ooxml(&format!("={translated}")).into());
         sheet.set(row, col, cell);
     }
     Ok(())
@@ -1508,6 +1510,7 @@ pub fn formula_skeleton(wb: &Workbook) -> Workbook {
         }
         s.spilled = sh.spilled.clone();
         s.spill_shapes = sh.spill_shapes.clone();
+        s.declared_dynamic_formulas = sh.declared_dynamic_formulas.clone();
         s.arrays = sh.arrays.clone();
         s.tables = sh.tables.clone();
         sk.sheets.push(s);
@@ -4210,14 +4213,30 @@ fn save_plain_base(
         Cow::Borrowed(book) => Some(book),
         Cow::Owned(_) => None,
     };
+    let source = if input.load_incomplete {
+        None
+    } else {
+        base_override.filter(|p| p.exists()).map(Path::to_path_buf)
+            .or_else(|| input.office_source.as_ref().map(|s| s.normalized.clone()).filter(|p| p.exists()))
+            .or_else(|| input.decrypted.as_ref().filter(|p| p.exists()).cloned())
+            .or_else(|| input.package_revision.template(input.path.as_deref())
+                .map(|s| s.preserved.path.clone()))
+            .or_else(|| input.path.as_ref()
+                .filter(|p| p.exists() && input.package_revision.expected(p).is_none()).cloned())
+            .or_else(|| input.base_package.as_ref().map(|b| b.path.clone()).filter(|p| p.exists()))
+    };
     let mut flags = Vec::new();
-    let result = save_plain_at(path, input, base_override, &mut flags);
+    let result = save_plain_at(path, input, source.as_deref(), &mut flags);
     if let Some(book) = borrowed {
         *input = Cow::Borrowed(book);
     } else if let Cow::Owned(book) = input {
         restore_sheet_flags(book, &mut flags);
     }
-    result
+    let mut write = result?;
+    for part in rich_errors::sync(path, input, source.as_deref())? {
+        write.trusted_parts.remove(&part);
+    }
+    Ok(write)
 }
 
 fn save_plain_at(
@@ -4247,33 +4266,12 @@ fn save_plain_at(
             );
         }
     }
-    // 不完整时也不能拿任何「原文件派生」的包当基准（decrypted / base_override 都是）
-    let usable_base = !wb.load_incomplete;
-
     let prof = std::env::var("SC_SAVE_PROF").is_ok();
     let fail_step_active = std::env::var("SC_FAIL_SAVE_STEP").is_ok();
     let t_read = std::time::Instant::now();
     // 基准文件必须用「打开时的原文件」，不能用另存的目标路径：
     // 否则另存出来的文件会丢掉合并单元格、样式、数据验证、图片等未重建的部件。
-    let original_base = match base_override
-        .filter(|p| p.exists() && usable_base)
-        .map(|p| p.to_path_buf())
-        .or_else(|| wb.office_source.as_ref().map(|s|s.normalized.clone()).filter(|p|p.exists() && usable_base))
-        .or_else(|| wb.decrypted.as_ref().filter(|p| p.exists() && usable_base).cloned())
-        .or_else(|| wb.package_revision.template(wb.path.as_deref()).filter(|_| usable_base)
-            .map(|s| s.preserved.path.clone()))
-        .or_else(|| wb.path.as_ref().filter(|p| p.exists() && usable_base && wb.package_revision.expected(p).is_none()).cloned())
-        .or_else(|| {
-            wb.base_package
-                .as_ref()
-                .map(|b| &b.path)
-                .filter(|p| p.exists() && usable_base)
-                .cloned()
-        })
-    {
-        Some(p) => p,
-        None => path.to_path_buf(),
-    };
+    let original_base = base_override.unwrap_or(path).to_path_buf();
     if wb.has_vba && crate::crypto::has_magic(&original_base, &[0xD0, 0xCF, 0x11, 0xE0]) {
         anyhow::bail!("无法转换旧版 .xls 的 VBA 工程。请先在 Excel 中将原文件另存为 .xlsm，再用 CELLAN 编辑");
     }
@@ -5394,6 +5392,84 @@ mod tests {
                 assert_eq!(diag.open_formula_cache.dirty_formulas, cells, "{formula}");
             }
         }
+    }
+
+    #[test]
+    fn declared_dynamic_formulas_survive_scalar_results_and_save_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.xlsx");
+        let a = CellRef::new(0, 0);
+        let b = CellRef::new(0, 1);
+        let c = CellRef::new(0, 2);
+        let mut seed = Workbook::new_blank();
+        let sheet = &mut seed.sheets[0];
+        let let_formula = "=LET(alpha,{-2,0,3},SUM(IF(alpha>0,alpha^2,-alpha)))";
+        for (key, formula, value) in [(a, let_formula, 11.0), (b, "=1+1", 2.0), (c, "=1+1", 2.0)] {
+            sheet.set(key.row, key.col, Cell { formula: Some(formula.into()), value: Value::Number(value) });
+        }
+        sheet.spill_shapes.insert(a, (1, 1));
+        sheet.spill_shapes.insert(b, (1, 1));
+        save_atomic(&original, &seed).unwrap();
+        let check = |path: &Path, expected: &[CellRef]| {
+            let (book, diag) = load_diag(path).unwrap();
+            assert!(diag.is_complete(), "{:?}", diag.problems);
+            let sheet = book.sheet(0);
+            assert_eq!(sheet.declared_dynamic_formulas.len(), expected.len(), "{path:?}");
+            for key in expected {
+                assert!(sheet.declared_dynamic_formulas.contains(key), "{key:?}");
+                assert_eq!(sheet.spill_shapes.get(key), Some(&(1, 1)));
+            }
+            book
+        };
+        let mut book = check(&original, &[a, b]);
+        let untouched = dir.path().join("untouched.xlsx");
+        save_atomic(&untouched, &book).unwrap();
+        check(&untouched, &[a, b]);
+        crate::formula::recalc_all_force(&mut book);
+        assert_eq!(book.sheet(0).value(0, 0), Value::Number(11.0));
+        assert!(!book.sheet(0).spill_shapes.contains_key(&a));
+        book.sheets[0].set(3, 4, Cell { value: Value::Number(8.0), formula: None });
+        let copy = dir.path().join("delta.xlsx");
+        assert!(save_atomic_with_receipt(&copy, &book).unwrap().used_cell_delta);
+        check(&copy, &[a, b]);
+        let fresh = dir.path().join("fresh.xlsx");
+        fresh::write_direct(&fresh, &book).unwrap();
+        check(&fresh, &[a, b]);
+
+        book.sheets[0].insert_rows(0, 2);
+        let moved = dir.path().join("moved.xlsx");
+        save_atomic(&moved, &book).unwrap();
+        check(&moved, &[CellRef::new(2, 0), CellRef::new(2, 1)]);
+        crate::cells::insert(&mut book.sheets[0], (2, 0, 2, 0), crate::cells::Shift::Horizontal, 1);
+        assert!(book.sheet(0).declared_dynamic_formulas.contains(&CellRef::new(2, 2)));
+        crate::cells::delete(&mut book.sheets[0], (2, 1, 2, 1), crate::cells::Shift::Vertical, 1);
+        assert_eq!(book.sheet(0).declared_dynamic_formulas.len(), 1);
+        let mut book = check(&copy, &[a, b]);
+        book.sheets[0].set(0, 0, Cell { value: Value::Number(2.0), formula: Some("=1+1".into()) });
+        book.sheets[0].clear_cells_rect(0, 1, 0, 1);
+        book.sheets[0].set(0, 1, Cell { value: Value::Number(2.0), formula: Some("=1+1".into()) });
+        let edited = dir.path().join("edited.xlsx");
+        assert!(save_atomic_with_receipt(&edited, &book).unwrap().used_cell_delta);
+        check(&edited, &[]);
+    }
+
+    #[test]
+    fn replacing_declared_dynamic_formula_releases_only_owned_spill_cells() {
+        let mut book = Workbook::new_blank();
+        let sheet = &mut book.sheets[0];
+        let formula = |text: &str| Cell { value: Value::Empty, formula: Some(text.into()) };
+        sheet.set(0, 0, formula("=SEQUENCE(3)"));
+        let anchor = CellRef::new(0, 0);
+        sheet.declared_dynamic_formulas.insert(anchor);
+        crate::formula::recalc_all_force(&mut book);
+        let sheet = &mut book.sheets[0];
+        assert_eq!(sheet.spill_shapes[&anchor], (3, 1));
+        sheet.set(1, 0, Cell { value: Value::Number(99.0), formula: None });
+        sheet.set(0, 0, formula("=2+3"));
+        assert!(!sheet.declared_dynamic_formulas.contains(&anchor));
+        assert!(!sheet.spill_shapes.contains_key(&anchor));
+        assert_eq!(sheet.value(1, 0), Value::Number(99.0));
+        assert_eq!(sheet.value(2, 0), Value::Empty);
     }
 
     #[test]

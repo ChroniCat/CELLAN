@@ -2218,6 +2218,7 @@ pub fn calc_snapshot_workbook(wb: &crate::model::Workbook) -> crate::model::Work
             snap.cleared = sh.cleared.clone();
             snap.spilled = sh.spilled.clone();
             snap.spill_shapes = sh.spill_shapes.clone();
+            snap.declared_dynamic_formulas = sh.declared_dynamic_formulas.clone();
             snap.arrays = sh.arrays.clone();
             snap.tables = sh.tables.clone();
             snap.merges = sh.merges.clone();
@@ -2247,15 +2248,27 @@ pub fn install_guest_snapshot_into_workbook(
     merge_ops: &[(usize, u32, u32, u32, u32, bool)],
 ) {
     let mut prior_state = Vec::with_capacity(wb.sheets.len());
-    for dst in &mut wb.sheets {
+    for (si, dst) in wb.sheets.iter_mut().enumerate() {
         let had_cells = !dst.is_empty();
         let old_styles = std::mem::take(&mut dst.styles);
         let old_row_styles = std::mem::take(&mut dst.row_styles);
         let old_col_styles = std::mem::take(&mut dst.col_styles);
         prior_state.push((had_cells, old_styles, old_row_styles, old_col_styles));
+        // Older peers send only cell inputs here. Retain the workbook's
+        // declaration exactly when the incoming snapshot still has that formula.
+        let declarations = src_sheets.get(si).map_or_else(Default::default, |src| {
+            let mut keep = src.declared_dynamic_formulas.clone();
+            for k in &dst.declared_dynamic_formulas {
+                if src.formula_of(k.row, k.col).is_some_and(|f| Some(f) == dst.formula_of(k.row, k.col)) {
+                    keep.insert(*k);
+                }
+            }
+            keep
+        });
         dst.clear();
         dst.spilled.clear();
         dst.spill_shapes.clear();
+        dst.declared_dynamic_formulas = declarations;
         dst.shared_lookup = Default::default();
         dst.coordinates_shifted();
     }
@@ -2306,6 +2319,7 @@ pub fn install_guest_snapshot_into_workbook(
         for (si, src) in src_sheets.into_iter().enumerate() {
             if si >= wb.sheets.len() {
                 let mut extra = Sheet::new(src.name.clone());
+                extra.declared_dynamic_formulas = src.declared_dynamic_formulas.clone();
                 extra.loading = false;
                 wb.sheets.push(extra);
             }

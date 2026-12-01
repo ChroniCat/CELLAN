@@ -54,6 +54,13 @@ fn shift_ray_metadata(
     map_coord: impl Fn(u32, u32) -> Option<(u32, u32)>,
 ) {
     let (r1, c1, r2, c2) = ray;
+    if !sheet.declared_dynamic_formulas.is_empty() {
+        sheet.declared_dynamic_formulas = sheet.declared_dynamic_formulas.iter().filter_map(|k| {
+            if (r1..=r2).contains(&k.row) && (c1..=c2).contains(&k.col) {
+                map_coord(k.row, k.col).map(|(r, c)| CellRef::new(r, c))
+            } else { Some(*k) }
+        }).collect();
+    }
     if r1 > r2 || c1 > c2 {
         return;
     }
@@ -213,6 +220,7 @@ fn shift_sparse_ray(
     // Ordinary cell writes invalidate rich text. Keep runs with their old
     // coordinates until the metadata pass remaps them along with the cells.
     let rich = std::mem::take(&mut sheet.rich);
+    let declarations = std::mem::take(&mut sheet.declared_dynamic_formulas);
     for (k, _) in &cells {
         sheet.remove(k.row, k.col);
     }
@@ -223,6 +231,7 @@ fn shift_sparse_ray(
     }
 
     sheet.rich = rich;
+    sheet.declared_dynamic_formulas = declarations;
     let styles: Vec<(CellRef, u16)> = sheet.styles.iter_rect(ray).collect();
     if !styles.is_empty() {
         for &(k, _) in &styles {

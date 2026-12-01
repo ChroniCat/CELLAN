@@ -37,7 +37,8 @@ impl SheetApp {
         self.clip_notes_captured = true;
         let sh = self.wb.sheet(si);
         self.clip_cf = super::CopiedRules::capture(sh, rect, source_rows, source_cols);
-        if sh.notes.is_empty() && sh.threads.is_empty() {
+        self.clip_dynamic = Default::default();
+        if sh.notes.is_empty() && sh.threads.is_empty() && sh.dynamic_formula_declarations().is_empty() {
             return;
         }
         let (r1, c1, r2, c2) = rect;
@@ -74,6 +75,8 @@ impl SheetApp {
             };
             Some((ri, ci))
         };
+        self.clip_dynamic = sh.dynamic_formula_declarations().iter()
+            .filter_map(|k| map_coord(k.row, k.col)).collect();
         for (&k, n) in &sh.notes {
             if let Some((ri, ci)) = map_coord(k.row, k.col) {
                 self.clip_notes.push((ri, ci, n.clone()));

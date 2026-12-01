@@ -104,6 +104,7 @@ pub(crate) fn verify_sheet_field_coverage(sheet: &Sheet) {
         cells,
         spilled,
         spill_shapes,
+        declared_dynamic_formulas,
         arrays,
         tables,
         pictures,
@@ -199,6 +200,8 @@ pub(crate) fn verify_sheet_field_coverage(sheet: &Sheet) {
     assert_field_participant(spilled, CoordParticipant::ArraysAndSpills);
     assert_field_policy(spill_shapes, FieldCoordPolicy::CoordBound);
     assert_field_participant(spill_shapes, CoordParticipant::ArraysAndSpills);
+    assert_field_policy(declared_dynamic_formulas, FieldCoordPolicy::CoordBound);
+    assert_field_participant(declared_dynamic_formulas, CoordParticipant::ArraysAndSpills);
     assert_field_policy(arrays, FieldCoordPolicy::CoordBound);
     assert_field_participant(arrays, CoordParticipant::ArraysAndSpills);
     assert_field_policy(tables, FieldCoordPolicy::CoordBound);

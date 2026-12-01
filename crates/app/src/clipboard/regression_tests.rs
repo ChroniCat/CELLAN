@@ -37,6 +37,111 @@ fn paste(
 }
 
 #[test]
+fn clipboard_dynamic_formula_survives_copy_save_and_undo() {
+    let env = TestEnv::new("clipboard-single-cell-array");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let expression = "=LET(alpha,{-2,0,3},SUM(IF(alpha>0,alpha^2,-alpha)))";
+    let source = app.wb.sheet_mut(0);
+    source.set(0,6,formula(expression));
+    source.set_dynamic_formula_declaration(0,6,true);
+    source.set(0,7,formula(expression)); // Identical ordinary formula.
+    app.wb.sheets.push(Sheet::new("Dest"));
+    app.recalc_all_and_deps_adaptive();
+
+    // Change the source after Ctrl+C. Ctrl+V must use the original snapshot.
+    crate::clear_test_clipboard();
+    app.sel = (0,6);
+    app.sel_end = (0,7);
+    app.clip_copy(false,&ctx);
+    let text = app.clip_stamp.clone();
+    app.wb.sheet_mut(0).set_dynamic_formula_declaration(0,6,false);
+    app.switch_sheet_view(1);
+    app.sel = (0,11);
+    app.sel_end = (1,12);
+    app.clip_paste(false,text.clone());
+    let check = |app: &SheetApp, row, col, declared| {
+        let sh = app.wb.sheet(1);
+        assert_eq!(sh.is_declared_dynamic_formula(row,col), declared, "row={row} col={col}");
+        assert_eq!(sh.value(row,col), Value::Number(11.0));
+    };
+    check(&app,0,11,true);
+    check(&app,1,11,true);
+    check(&app,1,12,false);
+    let path = env.path("copied.xlsx");
+    sheetcore::xlsx::save_atomic(&path,&app.wb).unwrap();
+    let saved = sheetcore::xlsx::load(&path).unwrap();
+    assert!(saved.sheet(1).is_declared_dynamic_formula(0,11));
+    assert!(!saved.sheet(1).is_declared_dynamic_formula(0,12));
+    app.reapply_last_paste(1);
+    assert!(app.wb.sheet(1).formula_of(0,11).is_none());
+    check(&app,0,11,false);
+    app.reapply_last_paste(2);
+    check(&app,0,11,true);
+    app.sel = (0,11);
+    app.sel_end = app.sel;
+    app.clip_paste(true,text);
+    assert!(app.wb.sheet(1).formula_of(0,11).is_none());
+    check(&app,0,11,false);
+    app.do_undo(false);
+    check(&app,0,11,true);
+    // Overwriting with the same formula text changes only its declaration.
+    paste(&mut app,(0,12,0,12),1,(0,11),false);
+    check(&app,0,11,false);
+    app.do_undo(false);
+    check(&app,0,11,true);
+    app.do_undo(true);
+    check(&app,0,11,false);
+}
+
+#[test]
+fn clipboard_dynamic_formula_preserves_cut_and_transposed_formula_paste() {
+    let _env = TestEnv::new("clipboard-dynamic-cut-and-transpose");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let sh = app.wb.sheet_mut(0);
+    sh.set(0, 0, formula("=D1+1"));
+    sh.set(0, 1, formula("=D1+1"));
+    sh.set_dynamic_formula_declaration(0, 1, true);
+    crate::clear_test_clipboard();
+    app.sel = (0, 0);
+    app.sel_end = (0, 1);
+    app.clip_copy(false, &ctx);
+    app.sel = (2, 0);
+    app.sel_end = app.sel;
+    app.ps_transpose = true;
+    app.ps_kind = 2;
+    app.paste_special_apply_text(&ctx, app.clip_stamp.clone());
+    assert!(!app.wb.sheet(0).is_declared_dynamic_formula(2, 0));
+    assert!(app.wb.sheet(0).is_declared_dynamic_formula(3, 0));
+    assert_eq!(app.wb.sheet(0).formula_of(3, 0), Some("=C4+1"));
+    paste(&mut app, (3, 0, 3, 0), 0, (3, 3), true);
+    assert!(!app.wb.sheet(0).is_declared_dynamic_formula(3, 0));
+    assert!(app.wb.sheet(0).is_declared_dynamic_formula(3, 3));
+    app.do_undo(false);
+    assert!(app.wb.sheet(0).is_declared_dynamic_formula(3, 0));
+    assert!(!app.wb.sheet(0).is_declared_dynamic_formula(3, 3));
+}
+
+#[test]
+fn clipboard_dynamic_formula_survives_sparse_and_full_column_paste() {
+    let _env = TestEnv::new("clipboard-sparse-single-cell-array");
+    for height in [4097, 16_385, sheetcore::sync::MAX_ROWS] {
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.wb.sheets.push(Sheet::new("Dest"));
+        let sh = app.wb.sheet_mut(0);
+        sh.set(2,0,formula("=1+1"));
+        sh.set_dynamic_formula_declaration(2,0,true);
+        paste(&mut app,(0,0,height-1,0),1,(0,2),false);
+        assert!(app.wb.sheet(1).is_declared_dynamic_formula(2,2), "{height}: {}", app.status);
+        app.do_undo(false);
+        assert!(!app.wb.sheet(1).is_declared_dynamic_formula(2,2));
+        app.do_undo(true);
+        assert!(app.wb.sheet(1).is_declared_dynamic_formula(2,2));
+    }
+}
+
+#[test]
 fn sparse_and_dense_pastes_preserve_filtered_values_and_styles_with_one_undo() {
     let _env = TestEnv::new("sparse-paste-filtered-dest");
     for height in [4096, 4097, 16_385] {

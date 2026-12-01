@@ -329,6 +329,12 @@ pub(super) fn verify_note_sources(path: &Path, wb: &Workbook) -> Result<()> {
 }
 
 impl SourceCells {
+    pub(super) fn same_cell(&self, sheet: &Sheet, key: CellRef) -> bool {
+        self.store.get_view(key.row, key.col)
+            .zip(sheet.get_view(key.row, key.col))
+            .is_some_and(|(old, new)| old.same_cell(&new))
+    }
+
     pub(super) fn reusable_grid(
         &self,
         zip: &mut ZipArchive<File>,
@@ -338,7 +344,7 @@ impl SourceCells {
         self.styles == sheet.styles
             && self.rich == sheet.rich
             && self.arrays.as_ref() == &sheet.arrays
-            && self.spill_shapes == sheet.spill_shapes
+            && self.spill_shapes == sheet.saved_spill_shapes()
             && self.spilled == sheet.spilled
             && signature(zip, part) == Some(self.signature)
             && signature(zip, "xl/styles.xml") == self.style_part
@@ -473,7 +479,7 @@ impl SourceCells {
             col_styles: sheet.col_styles.clone(),
             rich: sheet.rich.clone(),
             arrays: Arc::new(sheet.arrays.clone()),
-            spill_shapes: sheet.spill_shapes.clone(),
+            spill_shapes: sheet.saved_spill_shapes(),
             spilled: sheet.spilled.clone(),
             clean_shell: keep_shell,
             sst_arcs: keep_sst_arcs,
@@ -572,14 +578,15 @@ fn rich_changed(sheet: &Sheet, key: CellRef) -> bool {
 /// over the same address removes that ownership, even for an equal number.
 fn cache_only_arrays(sheet: &Sheet, source: &SourceCells, keys: &BTreeSet<CellRef>, editable_dynamic: bool) -> bool {
     if sheet.arrays != *source.arrays { return false; }
+    let shapes = sheet.saved_spill_shapes();
     if sheet.arrays.is_empty() && (editable_dynamic || (sheet.spilled.is_empty() && source.spilled.is_empty()
-        && sheet.spill_shapes.is_empty() && source.spill_shapes.is_empty())) { return true; }
+        && shapes.is_empty() && source.spill_shapes.is_empty())) { return true; }
     let mut restricted = BTreeSet::new();
     if !editable_dynamic {
         restricted.extend(sheet.spilled.symmetric_difference(&source.spilled).copied());
-        restricted.extend(keys.iter().filter(|k| sheet.spilled.contains(k) || sheet.spill_shapes.contains_key(k)).copied());
-        for key in sheet.spill_shapes.keys().chain(source.spill_shapes.keys()) {
-            if sheet.spill_shapes.get(key) != source.spill_shapes.get(key) { restricted.insert(*key); }
+        restricted.extend(keys.iter().filter(|k| sheet.spilled.contains(k) || shapes.contains_key(k)).copied());
+        for key in shapes.keys().chain(source.spill_shapes.keys()) {
+            if shapes.get(key) != source.spill_shapes.get(key) { restricted.insert(*key); }
         }
     }
     for &(anchor,(top,left,bottom,right)) in &sheet.arrays {
@@ -598,7 +605,7 @@ fn cache_only_arrays(sheet: &Sheet, source: &SourceCells, keys: &BTreeSet<CellRe
         let mut changed = keys.range(rows.clone()).filter(inside).peekable();
         let ownership: Vec<_> = restricted.range(rows).filter(inside).copied().collect();
         let old_shape = source.spill_shapes.get(&anchor);
-        let shape = sheet.spill_shapes.get(&anchor);
+        let shape = shapes.get(&anchor);
         if changed.peek().is_none() && ownership.is_empty() && old_shape == shape { continue; }
         let expected = (bottom-top+1,right-left+1);
         if old_shape.is_some_and(|s| *s != expected) || shape.is_some_and(|s| *s != expected)
@@ -646,6 +653,7 @@ fn coordinates(
         && !sheet.page_dirty
         && sheet.arrays.is_empty()
         && source.arrays.is_empty()
+        && sheet.declared_dynamic_formulas.is_empty()
         && sheet.spill_shapes.is_empty()
         && source.spill_shapes.is_empty()
         && sheet.spilled.is_empty()
@@ -814,11 +822,12 @@ fn coordinates(
         }
     }
     if editable_dynamic {
+        let shapes = sheet.saved_spill_shapes();
         let fixed: HashSet<_> = sheet.arrays.iter().map(|(k, _)| *k).collect();
         let mut dyn_candidates: BTreeSet<CellRef> = source
             .spill_shapes
             .keys()
-            .chain(sheet.spill_shapes.keys())
+            .chain(shapes.keys())
             .copied()
             .collect();
         for &k in &keys {
@@ -835,7 +844,7 @@ fn coordinates(
                 continue;
             }
             let before = source.spill_shapes.get(&key).copied();
-            let after = sheet.spill_shapes.get(&key).copied().or_else(|| {
+            let after = shapes.get(&key).copied().or_else(|| {
                 sheet
                     .formula_of(key.row, key.col)
                     .filter(|f| crate::formula_needs_dynamic_meta(f))
@@ -905,6 +914,11 @@ fn replacement(
             "r" | "t" => {}
             "s" => style = Some(a.value.parse::<u32>().ok()?),
             "cm" => cm = Some(a.value.parse::<u32>().ok()?),
+            // Value metadata is reconciled against the edited value and source
+            // record after the package writer finishes.
+            "vm" => {
+                a.value.parse::<u32>().ok()?;
+            }
             _ => return None,
         }
     }
@@ -1790,7 +1804,8 @@ fn filter_xml_for_sheet(sheet: &Sheet) -> String {
 }
 
 fn plain_new_sheet_supported(sheet: &Sheet) -> bool {
-    sheet.styles.is_empty()
+    sheet.declared_dynamic_formulas.is_empty()
+        && sheet.styles.is_empty()
         && sheet.row_styles.is_empty()
         && sheet.col_styles.is_empty()
         && sheet.merges.is_empty()
@@ -1951,6 +1966,7 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
         || changes.filter_xml.is_some()
         || changes.page_edit
         || !sheet.arrays.is_empty()
+        || !sheet.declared_dynamic_formulas.is_empty()
         || !sheet.spill_shapes.is_empty()
         || !sheet.spilled.is_empty()
         || !sheet.rich.is_empty()

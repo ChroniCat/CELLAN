@@ -4100,6 +4100,21 @@ fn f2_keeps_existing_formula_and_escape_restores_nothing() {
 }
 
 #[test]
+fn formula_bar_preserves_unchanged_imported_callback_bindings() {
+    let _env = crate::test_env::TestEnv::new("formula-bar-callback-binding");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let file = "=_xlfn.LAMBDA(_xlpm.second,SECOND(4)+_xlpm.second(4))(_xlfn.LAMBDA(_xlpm.x,_xlpm.x*3))";
+    let model = sheetcore::formula_from_ooxml(file);
+    app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(12.0), formula: Some(model.as_str().into()) });
+    app.begin_edit_at(None, EditSpot::FormulaBar);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=LAMBDA(second,SECOND(4)+second(4))(LAMBDA(x,x*3))");
+    assert!(app.commit_edit(None));
+    assert_eq!(app.wb.sheet(0).formula_of(0, 0), Some(model.as_str()));
+    assert_eq!(sheetcore::add_fn_prefixes(app.wb.sheet(0).formula_of(0, 0).unwrap()), file);
+}
+
+#[test]
 fn formula_bar_edit_uses_same_buffer_and_commits() {
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);

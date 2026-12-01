@@ -46,6 +46,7 @@ define_func_ids! {
     Ifs => "IFS",
     Switch => "SWITCH",
     Let => "LET",
+    Single => "SINGLE",
     Lambda => "LAMBDA",
     InternalCall => "__CALL__",
     IsOmitted => "ISOMITTED",
@@ -326,6 +327,7 @@ impl FuncId {
         matches!(
             self,
             Self::Row
+                | Self::Single
                 | Self::Column
                 | Self::Rows
                 | Self::Columns

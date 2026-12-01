@@ -203,6 +203,7 @@ fn move_rows_sparse_cell_shift_and_cow_batch_undo() {
         wb.sheets[0].set(r, 0, num(r as f64));
         wb.sheets[0].set_style(r, 0, 3);
         deltas.push(CellDelta {
+            dynamic: None,
             sheet: 0,
             row: r,
             col: 0,

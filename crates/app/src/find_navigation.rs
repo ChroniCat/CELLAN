@@ -194,7 +194,7 @@ impl ReplacementPlan {
             prepared.set(row,col,after.clone());
             keys.push((row,col));
             let style = live.style_of(row,col);
-            deltas.push(sheetcore::undo::CellDelta { sheet: si, row, col, before: cell.into_owned(), after,
+            deltas.push(sheetcore::undo::CellDelta { dynamic: None, sheet: si, row, col, before: cell.into_owned(), after,
                 before_style: style, after_style: style });
         }
         for (_, keys) in result.sheets.values_mut() {
