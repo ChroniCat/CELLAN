@@ -540,13 +540,18 @@ impl Sheet {
         }
     }
 
-    fn shift_cells(&mut self, rows: bool, at: u32, n: u32, delete: bool) {
-        let limit = if rows {
-            crate::sync::MAX_ROWS
-        } else {
-            crate::sync::MAX_COLS
-        };
-        self.remap_cell_axis(rows, at, |pos| shift_axis(pos, at, n, delete, limit));
+    fn shift_row_cells_and_ranges(&mut self, shift: &MappedShift, move_cells: bool) {
+        let remapped = move_cells.then(|| self.prepare_row_remap(shift.at, |row| shift.map_bounded(row)));
+        // Spill tails must be identified in the old cell coordinates.
+        let orphans = self.shift_array_and_hyperlink_ranges(shift);
+        if let Some(remapped) = remapped {
+            remapped.apply(self);
+        }
+        self.clear_orphan_spill_tails(&orphans);
+    }
+
+    fn shift_column_cells(&mut self, at: u32, n: u32, delete: bool) {
+        self.remap_cell_axis(false, at, |col| shift_axis(col, at, n, delete, crate::sync::MAX_COLS));
     }
 
     /// 把 [from, from+n) 这段整行移动到 `to`（`to` 是「删掉源行之后」的插入位置，
@@ -1456,11 +1461,7 @@ impl Sheet {
     }
 
     fn insert_mapped_rows_inner(&mut self, shift: &MappedShift, move_cells: bool) {
-        let orphans = self.shift_array_and_hyperlink_ranges(shift);
-        if move_cells {
-            self.remap_cell_axis(true, shift.at, |row| shift.map_bounded(row));
-        }
-        self.clear_orphan_spill_tails(&orphans);
+        self.shift_row_cells_and_ranges(shift, move_cells);
         self.merges = self
             .merges
             .iter()
@@ -1510,11 +1511,7 @@ impl Sheet {
         }
         let shift = (Structural::DeleteRows { at, n }).reference_shift();
         let shift = MappedShift { shift: &shift, insertions: &[] };
-        let orphans = self.shift_array_and_hyperlink_ranges(&shift);
-        if move_cells {
-            self.shift_cells(true, at, n, true);
-        }
-        self.clear_orphan_spill_tails(&orphans);
+        self.shift_row_cells_and_ranges(&shift, move_cells);
         self.merges = self
             .merges
             .iter()
@@ -1554,7 +1551,7 @@ impl Sheet {
         let shift = MappedShift { shift: &shift, insertions: &[] };
         let orphans = self.shift_array_and_hyperlink_ranges(&shift);
         if move_cells {
-            self.shift_cells(false, at, n, false);
+            self.shift_column_cells(at, n, false);
         }
         self.clear_orphan_spill_tails(&orphans);
         self.merges = self
@@ -1597,7 +1594,7 @@ impl Sheet {
         let shift = MappedShift { shift: &shift, insertions: &[] };
         let orphans = self.shift_array_and_hyperlink_ranges(&shift);
         if move_cells {
-            self.shift_cells(false, at, n, true);
+            self.shift_column_cells(at, n, true);
         }
         self.clear_orphan_spill_tails(&orphans);
         self.merges = self
@@ -2754,6 +2751,7 @@ impl Sheet {
             return;
         }
         let min_at = del_map.min_at();
+        let remapped = self.prepare_row_remap(min_at, |r| del_map.map(r));
         self.coordinates_shifted();
         if !self.declared_dynamic_formulas.is_empty() {
             self.declared_dynamic_formulas = self.declared_dynamic_formulas.iter()
@@ -2877,8 +2875,7 @@ impl Sheet {
                 .collect();
         }
 
-        // Single-pass cell & style page compaction across all K intervals!
-        self.remap_cell_axis(true, min_at, |r| del_map.map(r));
+        remapped.apply(self);
         self.clear_orphan_spill_tails(&orphan_tails);
 
         self.merges = self

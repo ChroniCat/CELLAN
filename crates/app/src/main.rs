@@ -968,6 +968,18 @@ struct FlashDlg {
     msg: String,
 }
 
+/// 最近一次 Ctrl+E 智能填充会话：记录示例行与本次写入行，
+/// 当用户修改任一已填充结果并再次按 Ctrl+E 时自动合并为多示例重新推断并更新其余行。
+#[derive(Clone, Debug)]
+struct FlashFillSession {
+    sheet_id: u64,
+    dst_col: u32,
+    r1: u32,
+    r2: u32,
+    example_rows: Vec<u32>,
+    filled_rows: Vec<(u32, String)>,
+}
+
 /// 合并计算对话框
 #[derive(Clone)]
 struct ConsDlg {
@@ -1920,6 +1932,7 @@ struct SheetApp {
     ps_skip_blanks: bool,
     clip_pic: Option<(u32, u32, Vec<u8>)>,
     goto_dlg: Option<wps_menus::GotoDlgState>,
+    last_flash_fill: Option<FlashFillSession>,
     fill_series_dlg: Option<wps_menus::FillSeriesDlgState>,
     cf_rule_dlg: Option<wps_menus::CfRuleDlgState>,
     /// 顶部可关闭分级消息条（一般 / 警告 / 错误，替代状态栏脆弱关键词匹配）
@@ -3041,6 +3054,7 @@ impl SheetApp {
             ps_skip_blanks: false,
             clip_pic: None,
             goto_dlg: None,
+            last_flash_fill: None,
             fill_series_dlg: None,
             cf_rule_dlg: None,
             notice: None,
@@ -13298,7 +13312,28 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         extra.is_none() && a.is_some() && b.is_some()
     }
 
-    /// 解析名称框或定义名称目标：`Sheet2!$A$1:$C$5`、`'My Sheet'!B2`、`$A$1`、`A:C`、`1:5`。
+    /// 解析 R1C1 绝对单元格引用（如 `R5C3` -> `(4, 2)`，大小写不敏感）。
+    fn parse_r1c1_ref(tok: &str) -> Option<(u32, u32)> {
+        let up = tok.trim().to_ascii_uppercase();
+        let rest = up.strip_prefix('R')?;
+        let (r_str, c_str) = rest.split_once('C')?;
+        if r_str.is_empty()
+            || c_str.is_empty()
+            || !r_str.bytes().all(|b| b.is_ascii_digit())
+            || !c_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let r1: u32 = r_str.parse().ok()?;
+        let c1: u32 = c_str.parse().ok()?;
+        if (1..=1_048_576).contains(&r1) && (1..=16_384).contains(&c1) {
+            Some((r1 - 1, c1 - 1))
+        } else {
+            None
+        }
+    }
+
+    /// 解析名称框或定义名称目标：`Sheet2!$A$1:$C$5`、`'My Sheet'!B2`、`$A$1`、`A:C`、`1:5`、`R5C3:R8C6`。
     fn parse_goto_target(&self, raw: &str) -> Option<(Option<usize>, (u32, u32), (u32, u32))> {
         let body = raw.trim().trim_start_matches('=').trim();
         if body.is_empty() {
@@ -13341,13 +13376,13 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             let r1: u32 = tok.parse().ok()?;
             (1..=1_048_576).contains(&r1).then_some(r1 - 1)
         };
+        let parse_cell = |tok: &str| -> Option<(u32, u32)> {
+            sheetcore::sparse::parse_ref(tok).or_else(|| Self::parse_r1c1_ref(tok))
+        };
         let up = clean.to_ascii_uppercase();
         let parts: Vec<&str> = up.split(':').collect();
         if parts.len() == 2 {
-            if let (Some(a), Some(b)) = (
-                sheetcore::sparse::parse_ref(parts[0]),
-                sheetcore::sparse::parse_ref(parts[1]),
-            ) {
+            if let (Some(a), Some(b)) = (parse_cell(parts[0]), parse_cell(parts[1])) {
                 return Some((sheet_idx, a, b));
             }
             if let (Some(c1), Some(c2)) = (parse_col_only(parts[0]), parse_col_only(parts[1])) {
@@ -13359,11 +13394,171 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             return None;
         }
         if parts.len() == 1 {
-            if let Some(a) = sheetcore::sparse::parse_ref(parts[0]) {
+            if let Some(a) = parse_cell(parts[0]) {
                 return Some((sheet_idx, a, a));
             }
         }
         None
+    }
+
+    /// 拆解逗号（中/英文）分隔的多区域引用，例如 `A1:B5,D1:E5` 或 `'表 1'!A1,'表 1'!C3`。
+    fn split_goto_segments(raw: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut in_quote = false;
+        let mut start = 0usize;
+        for (idx, ch) in raw.char_indices() {
+            if ch == '\'' {
+                in_quote = !in_quote;
+            } else if !in_quote && matches!(ch, ',' | '，') {
+                let seg = raw[start..idx].trim();
+                if !seg.is_empty() {
+                    out.push(seg);
+                }
+                start = idx + ch.len_utf8();
+            }
+        }
+        let tail = raw[start..].trim();
+        if !tail.is_empty() {
+            out.push(tail);
+        }
+        out
+    }
+
+    /// 解析单区域或逗号分隔的多重区域引用，全部落到同一目标工作表时返回 `(Option<sheet_idx>, Vec<((r1,c1),(r2,c2))>)`。
+    fn parse_goto_targets(
+        &self,
+        raw: &str,
+    ) -> Option<(Option<usize>, Vec<((u32, u32), (u32, u32))>)> {
+        let body = raw.trim().trim_start_matches('=').trim();
+        if body.is_empty() {
+            return None;
+        }
+        let segs = Self::split_goto_segments(body);
+        if segs.is_empty() {
+            return None;
+        }
+        let mut target_sheet: Option<usize> = None;
+        let mut ranges = Vec::with_capacity(segs.len());
+        for seg in segs {
+            let (sh, a, b) = self.parse_goto_target(seg)?;
+            if let Some(s) = sh {
+                if let Some(prev) = target_sheet {
+                    if prev != s {
+                        return None;
+                    }
+                } else {
+                    target_sheet = Some(s);
+                }
+            }
+            ranges.push((a, b));
+        }
+        Some((target_sheet, ranges))
+    }
+
+    /// 记录一次跳转前的位置到 `goto_history`，供 `F5 / Ctrl+G` 回车返回原位。
+    pub(crate) fn push_goto_history(&mut self, si: usize, r: u32, c: u32) {
+        if self.goto_history.last() == Some(&(si, r, c)) {
+            return;
+        }
+        self.goto_history.push((si, r, c));
+        if self.goto_history.len() > 32 {
+            self.goto_history.remove(0);
+        }
+    }
+
+    /// 应用一组定位目标区域（支持跨表与多重选区），跳转前写入 `goto_history`。
+    fn apply_goto_ranges(
+        &mut self,
+        sheet_opt: Option<usize>,
+        ranges: &[((u32, u32), (u32, u32))],
+    ) -> Result<(), String> {
+        let Some(&(first_a, first_b)) = ranges.first() else {
+            return Err("引用位置为空".into());
+        };
+        let prev = (self.sheet_idx, self.sel.0, self.sel.1);
+        if let Some(idx) = sheet_opt {
+            if idx != self.sheet_idx && !self.switch_sheet_view(idx) {
+                return Err("目标工作表已隐藏或不可访问".into());
+            }
+        }
+        self.commit_edit(None);
+        for &(a, b) in ranges {
+            if self.rect_sel_blocked(a, b) {
+                self.block_selection();
+                return Err(self.status.clone());
+            }
+        }
+        if prev != (self.sheet_idx, first_a.0, first_a.1) {
+            self.push_goto_history(prev.0, prev.1, prev.2);
+        }
+        self.sel = first_a;
+        self.sel_end = first_b;
+        self.extra_sel = ranges
+            .iter()
+            .skip(1)
+            .map(|&(a, b)| (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)))
+            .collect();
+        self.ensure_visible();
+        Ok(())
+    }
+
+    /// 定位对话框专属跳转：支持单格/区域/多区域（逗号分隔）/R1C1/跨表/已定义名称/表格名；
+    /// 不会把拼写错误静默当成“新建定义名称”。
+    pub(crate) fn goto_ref_from_dialog(&mut self, raw: &str) -> Result<(), String> {
+        let text = raw.trim().to_string();
+        if text.is_empty() {
+            return Err("请输入引用位置、名称或表名".into());
+        }
+        self.nav_rect = None;
+        if !self.finish_pending_edit() {
+            return Err("当前单元格编辑尚未完成".into());
+        }
+        if let Some((sheet_opt, ranges)) = self.parse_goto_targets(&text) {
+            self.apply_goto_ranges(sheet_opt, &ranges)?;
+            self.status = if ranges.len() > 1 {
+                format!("已定位到 {} 块区域（{}）", ranges.len(), text)
+            } else {
+                format!("已定位到 {text}")
+            };
+            return Ok(());
+        }
+        // 已定义名称（本表局部优先，其次工作簿全局）
+        let mut local = None;
+        let mut global = None;
+        for (n, sh, body) in self.wb.names.iter() {
+            if !n.eq_ignore_ascii_case(&text) {
+                continue;
+            }
+            match *sh {
+                Some(si) if si == self.sheet_idx => {
+                    local = Some((*sh, body.clone()));
+                    break;
+                }
+                Some(_) => {}
+                None => global = Some((*sh, body.clone())),
+            }
+        }
+        if let Some((_sh, body)) = local.or(global) {
+            if let Some((sheet_opt, ranges)) = self.parse_goto_targets(&body) {
+                self.apply_goto_ranges(sheet_opt, &ranges)?;
+                self.status = format!("已定位到名称「{text}」");
+                return Ok(());
+            }
+            return Err(format!("名称「{text}」指向常量或公式（{body}），无法直接定位区域"));
+        }
+        // 工作簿表格对象名（ListObject，如 Table1 / 表1）
+        let table_hit = self.wb.sheets.iter().enumerate().find_map(|(si, sh)| {
+            sh.tables
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(&text) || t.display.eq_ignore_ascii_case(&text))
+                .map(|tb| (si, tb.range, tb.name.clone()))
+        });
+        if let Some((si, (r1, c1, r2, c2), tname)) = table_hit {
+            self.apply_goto_ranges(Some(si), &[((r1, c1), (r2, c2))])?;
+            self.status = format!("已定位到表格「{tname}」");
+            return Ok(());
+        }
+        Err(format!("引用位置无效或找不到名称「{text}」"))
     }
 
     /// 若当前选区恰好等于某个已定义名称（本表局部优先于工作簿全局），返回该名称供名称框反显。
@@ -13412,21 +13607,8 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         if !self.finish_pending_edit() {
             return;
         }
-        if let Some((sheet_opt, a, b)) = self.parse_goto_target(&text) {
-            if let Some(idx) = sheet_opt {
-                if idx != self.sheet_idx && !self.switch_sheet_view(idx) {
-                    return;
-                }
-            }
-            self.commit_edit(None);
-            if self.rect_sel_blocked(a, b) {
-                self.block_selection();
-                return;
-            }
-            self.sel = a;
-            self.sel_end = b;
-            self.extra_sel.clear();
-            self.ensure_visible();
+        if let Some((sheet_opt, ranges)) = self.parse_goto_targets(&text) {
+            let _ = self.apply_goto_ranges(sheet_opt, &ranges);
             return;
         }
         // 同名时当前表的局部名称优先，其次工作簿名称
@@ -13447,25 +13629,23 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         }
         let hit = local.or(global);
         if let Some((_sh, body)) = hit {
-            if let Some((sheet_opt, a, b)) = self.parse_goto_target(&body) {
-                if let Some(idx) = sheet_opt {
-                    if idx != self.sheet_idx && !self.switch_sheet_view(idx) {
-                        return;
-                    }
-                }
-                self.commit_edit(None);
-                if self.rect_sel_blocked(a, b) {
-                    self.block_selection();
-                    return;
-                }
-                self.sel = a;
-                self.sel_end = b;
-                self.extra_sel.clear();
-                self.ensure_visible();
+            if let Some((sheet_opt, ranges)) = self.parse_goto_targets(&body) {
+                let _ = self.apply_goto_ranges(sheet_opt, &ranges);
                 return;
             }
             // 同作用域内已存在同名常量/公式定义：不得跌落到新建分支追加重名区域覆盖原定义
             self.status = format!("名称「{text}」已定义为常量或公式（{body}），请使用名称管理器修改");
+            return;
+        }
+        // 表格名定位（优先于新建定义名称，与 Excel/WPS 名称框一致）
+        let table_hit = self.wb.sheets.iter().enumerate().find_map(|(si, sh)| {
+            sh.tables
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(&text) || t.display.eq_ignore_ascii_case(&text))
+                .map(|tb| (si, tb.range))
+        });
+        if let Some((si, (r1, c1, r2, c2))) = table_hit {
+            let _ = self.apply_goto_ranges(Some(si), &[((r1, c1), (r2, c2))]);
             return;
         }
         // 非法引用但属于合法新定义名称标识符：按 Excel 习惯直接为当前选区新建工作簿名称（可撤销）
@@ -13696,17 +13876,48 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         (r1, c1, r2, c2)
     }
 
-    /// Ctrl+[ / Ctrl+]（含 Ctrl+Shift+[ / ]）：跳转并选中当前单元格的引用/从属单元格（支持跨表并写入返回栈）。
+    /// Ctrl+[ / Ctrl+]（含 Ctrl+Shift+[ / ]）及定位条件「引用/从属单元格」：
+    /// 支持单格或多格选区，追踪直接或所有级别引用/从属（支持跨表并写入返回栈）。
     pub(crate) fn jump_precedents_or_dependents(&mut self, precedents: bool, all_levels: bool) {
-        let (r, c) = self.sel;
         let si = self.sheet_idx;
+        let (ar, ac) = self.sel;
+        // 收集当前选区内所有种子单元格（单格时即 self.sel，多格时上限 4096 格防整列卡死）
+        let mut seeds: Vec<(u32, u32)> = Vec::new();
+        let rects = self.sel_rects();
+        let sh_used = self.wb.sheet(si).used_bounds();
+        'seed_loop: for (mut r1, mut c1, mut r2, mut c2) in rects {
+            if (r1 == 0 && r2 >= 1_048_000) || (c1 == 0 && c2 >= 16_000) {
+                if let Some((ur1, uc1, ur2, uc2)) = sh_used {
+                    r1 = r1.max(ur1);
+                    c1 = c1.max(uc1);
+                    r2 = r2.min(ur2);
+                    c2 = c2.min(uc2);
+                    if r1 > r2 || c1 > c2 {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
+            for r in r1..=r2 {
+                for c in c1..=c2 {
+                    seeds.push((r, c));
+                    if seeds.len() >= 4096 {
+                        break 'seed_loop;
+                    }
+                }
+            }
+        }
+        if seeds.is_empty() {
+            seeds.push((ar, ac));
+        }
         let mut targets: Vec<(usize, u32, u32, u32, u32)> = Vec::new();
         if precedents {
-            let Some(f) = self.wb.sheet(si).get(r, c).and_then(|x| x.formula.clone()) else {
-                self.status = "当前单元格没有公式".into();
-                return;
-            };
-            let push_refs = |wb: &Workbook, src_si: usize, formula: &str, out: &mut Vec<(usize, u32, u32, u32, u32)>| {
+            let mut formulas_found = 0usize;
+            let push_refs = |wb: &Workbook,
+                             src_si: usize,
+                             formula: &str,
+                             out: &mut Vec<(usize, u32, u32, u32, u32)>| {
                 for rr in sheetcore::formula::deps::refs_of(wb, src_si, formula) {
                     if rr.r1 < 0 || rr.c1 < 0 {
                         continue;
@@ -13723,7 +13934,19 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                     }
                 }
             };
-            push_refs(&self.wb, si, &f, &mut targets);
+            for &(sr, sc) in &seeds {
+                if let Some(f) = self.wb.sheet(si).get(sr, sc).and_then(|x| x.formula.clone()) {
+                    formulas_found += 1;
+                    push_refs(&self.wb, si, &f, &mut targets);
+                    if targets.len() > 4096 {
+                        break;
+                    }
+                }
+            }
+            if formulas_found == 0 {
+                self.status = "选中单元格没有公式".into();
+                return;
+            }
             if all_levels {
                 let mut seen: std::collections::HashSet<(usize, u32, u32)> =
                     std::collections::HashSet::new();
@@ -13772,9 +13995,12 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                 self.deps = sheetcore::formula::deps::Deps::build(&self.wb).into();
                 self.deps_built = true;
             }
-            let dep_cells = self.deps.edit_closure(&[(si, r, c)]);
+            let seed_keys: Vec<(usize, u32, u32)> = seeds.iter().map(|&(r, c)| (si, r, c)).collect();
+            let seed_set: std::collections::HashSet<(usize, u32, u32)> =
+                seed_keys.iter().copied().collect();
+            let dep_cells = self.deps.edit_closure(&seed_keys);
             for (tsi, tr, tc) in dep_cells {
-                if (tsi, tr, tc) == (si, r, c) {
+                if seed_set.contains(&(tsi, tr, tc)) {
                     continue;
                 }
                 if !all_levels {
@@ -13785,33 +14011,37 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                         .and_then(|s| s.get(tr, tc))
                         .and_then(|x| x.formula.clone())
                         .is_some_and(|f| {
-                            sheetcore::formula::deps::refs_of(&self.wb, tsi, &f).iter().any(|rr| {
-                                rr.sheet == si
-                                    && rr.r1 <= r as i64
-                                    && rr.r2 >= r as i64
-                                    && rr.c1 <= c as i64
-                                    && rr.c2 >= c as i64
-                            })
+                            sheetcore::formula::deps::refs_of(&self.wb, tsi, &f)
+                                .iter()
+                                .any(|rr| {
+                                    rr.sheet == si
+                                        && seeds.iter().any(|&(sr, sc)| {
+                                            rr.r1 <= sr as i64
+                                                && rr.r2 >= sr as i64
+                                                && rr.c1 <= sc as i64
+                                                && rr.c2 >= sc as i64
+                                        })
+                                })
                         });
                     if !is_direct {
                         continue;
                     }
                 }
                 targets.push((tsi, tr, tc, tr, tc));
+                if targets.len() > 4096 {
+                    break;
+                }
             }
         }
         if targets.is_empty() {
             self.status = if precedents {
-                "当前单元格未引用其他单元格".into()
+                "选中的单元格未引用其他单元格".into()
             } else {
-                "没有其他单元格引用此单元格".into()
+                "没有其他单元格引用选中的单元格".into()
             };
             return;
         }
-        self.goto_history.push((si, r, c));
-        if self.goto_history.len() > 32 {
-            self.goto_history.remove(0);
-        }
+        self.push_goto_history(si, ar, ac);
         let target_sheet = targets
             .iter()
             .find(|t| t.0 == si)
@@ -13832,7 +14062,8 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         self.nav_rect = None;
         self.ensure_visible();
         self.status = format!(
-            "已跳转到{} {}（按 F5 回车可返回原位）",
+            "已跳转到{}{} {}（按 Ctrl+G / F5 回车可返回原位）",
+            if all_levels { "所有级别" } else { "直接" },
             if precedents { "引用单元格" } else { "从属单元格" },
             cell_name(first.0, first.1)
         );
@@ -14657,6 +14888,26 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                 && !self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx))
             {
                 self.cancel_edit();
+            } else if ctx.input(|i| {
+                i.modifiers.command
+                    && !i.modifiers.shift
+                    && !i.modifiers.alt
+                    && i.key_pressed(Key::E)
+            }) && !self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx))
+            {
+                ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::COMMAND, Key::E);
+                    i.consume_key(egui::Modifiers::CTRL, Key::E);
+                });
+                self.commit_edit(None);
+                for id in [egui::Id::new("grid_edit"), egui::Id::new("fx_edit")] {
+                    if ctx.memory(|m| m.has_focus(id)) {
+                        ctx.memory_mut(|m| m.surrender_focus(id));
+                    }
+                }
+                if self.editing.is_none() && self.dv_alert.is_none() {
+                    self.flash_fill_from_shortcut();
+                }
             }
             return;
         }
@@ -15271,7 +15522,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             return;
         }
         if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(Key::E)) {
-            self.ribbon_action("FlashFill", ctx);
+            self.flash_fill_from_shortcut();
             return;
         }
         let (mut dr, mut dc) = (0i64, 0i64);
@@ -24301,7 +24552,40 @@ fn clear_selection(&mut self) {
         Ok(self.status.clone())
     }
 
-    /// 快速填充
+    /// 将快速填充规划应用到工作表（零整表克隆、单步撤销、保留数值/日期格式、触发重算与协作广播）
+    fn apply_flash_fill_plan(
+        &mut self,
+        si: usize,
+        plan: &sheetcore::flashfill::FlashFillPlan,
+        label: &str,
+    ) -> Result<usize, String> {
+        let coords: Vec<(u32, u32)> = plan.writes.iter().map(|w| (w.row, w.col)).collect();
+        if coords.is_empty() {
+            return Ok(0);
+        }
+        if !self.write_preflight(&coords, label) {
+            return Err(self.status.clone());
+        }
+        let txn = self.txn_begin(&coords);
+        for w in &plan.writes {
+            self.wb.sheet_mut(si).set(w.row, w.col, w.cell.clone());
+            if let Some(fmt) = &w.auto_format {
+                let cur_sid = self.wb.sheet(si).style_of(w.row, w.col);
+                let mut st = self.wb.styles.get(cur_sid).clone();
+                st.format = fmt.clone();
+                let new_sid = self.wb.styles.intern(st) as u16;
+                self.wb.sheet_mut(si).set_style(w.row, w.col, new_sid);
+            }
+        }
+        self.txn_end(label, txn);
+        self.wb.dirty = true;
+        self.doc_gen = self.doc_gen.wrapping_add(1);
+        let touched: Vec<(usize, u32, u32)> = coords.into_iter().map(|(r, c)| (si, r, c)).collect();
+        self.recalc_and_broadcast(&touched);
+        Ok(plan.writes.len())
+    }
+
+    /// 快速填充（显式区域与源/目标列，用于对话框与自动化探针）
     fn flashfill_run(
         &mut self,
         range: &str,
@@ -24330,83 +24614,191 @@ fn clear_selection(&mut self) {
         } else {
             Some(Self::parse_col(aux).ok_or_else(|| format!("辅助列「{aux}」看不懂"))?)
         };
-        let keys: Vec<(u32, u32)> = (rect.0..=rect.2).map(|r| (r, dst_col)).collect();
-        if !self.write_preflight(&keys, "快速填充") {
-            return Err(self.status.clone());
-        }
-        let txn = self.txn_begin(&keys);
-        let out = match sheetcore::flashfill::flash_fill(
-            self.wb.sheet_mut(self.sheet_idx),
+        let si = self.sheet_idx;
+        let plan = sheetcore::flashfill::plan_flash_fill_in_workbook(
+            &self.wb,
+            si,
             src_col,
             dst_col,
             rect.0,
             rect.2,
             aux_col,
-        ) {
-            Ok(out) => out,
-            Err(e) => {
-                self.txn_end("快速填充", txn);
-                return Err(e);
-            }
-        };
-        self.txn_end("快速填充", txn);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        let si = self.sheet_idx;
-        let touched: Vec<(usize, u32, u32)> = keys.into_iter().map(|(r, c)| (si, r, c)).collect();
-        self.recalc_and_broadcast(&touched);
-        self.status = format!("规则快速填充：{}（填了 {} 格；按已识别规则，不是通用程序合成）", out.rule.label(), out.filled);
+        )?;
+        let filled = self.apply_flash_fill_plan(si, &plan, "快速填充")?;
+        self.last_flash_fill = Some(FlashFillSession {
+            sheet_id: self.wb.sheet(si).identity,
+            dst_col: plan.dst_col,
+            r1: plan.r1,
+            r2: plan.r2,
+            example_rows: plan.example_rows,
+            filled_rows: plan.writes.iter().map(|w| (w.row, w.text.clone())).collect(),
+        });
+        self.status = format!("智能快速填充：{}（填充 {} 格）", plan.rule.label(), filled);
         Ok(self.status.clone())
     }
 
-    /// Ctrl+E / Ribbon 快速填充一键触发：自动探测相邻列与连续数据区直接填充（含撤销、保护与重算）；
-    /// 无示例或规律不明确时自动打开参数弹窗让用户指定源列/目标列。
+    /// 快捷键 `Ctrl+E`：纯即时执行，绝不弹出干扰打字的手动填列窗口（与 WPS / Excel 一致）。
+    pub(crate) fn flash_fill_from_shortcut(&mut self) {
+        self.flash_fill_exec(false);
+    }
+
+    /// Ribbon「快速填充」：优先一键智能填充；仅在周围完全没有相邻源列时弹出参数对话框以便手工指定非相邻列。
     pub(crate) fn flash_fill_instant_or_dialog(&mut self) {
+        self.flash_fill_exec(true);
+    }
+
+    fn flash_fill_exec(&mut self, allow_dialog_fallback: bool) {
         if self.edit_blocked() {
             return;
         }
         self.commit_edit(None);
-        let (r1, c1, mut r2, mut c2) = self.sel_rect();
+        let sel_rect = self.sel_rect();
+        let anchor = self.sel;
         let si = self.sheet_idx;
-        let dst_col = self.sel.1;
-        let anchor_row = self.sel.0;
-        let mut probe = self.wb.sheet(si).clone();
-        if let Ok((preview, coords)) = sheetcore::flashfill::auto_flash_fill(&mut probe, dst_col, anchor_row) {
-            if !coords.is_empty() {
-                if !self.write_preflight(&coords, "快速填充") {
+        let sheet_id = self.wb.sheet(si).identity;
+
+        // 1) 二次修正迭代：若用户改了上一次 Ctrl+E 填充出的某个单元格再按 Ctrl+E，
+        //    自动把“原示例 + 用户修正格”合并为多示例重新推断，覆盖其余自动填充格。
+        if let Some(sess) = self.last_flash_fill.clone() {
+            if sess.sheet_id == sheet_id
+                && sess.dst_col == anchor.1
+                && anchor.0 >= sess.r1
+                && anchor.0 <= sess.r2
+            {
+                let mut corrected_rows: Vec<u32> = Vec::new();
+                let mut overwrite_rows: std::collections::HashSet<u32> =
+                    std::collections::HashSet::new();
+                {
+                    let sh = self.wb.sheet(si);
+                    for (r, written_txt) in &sess.filled_rows {
+                        let cur = sh
+                            .get(*r, sess.dst_col)
+                            .map(|cell| {
+                                sheetcore::style::format_cell_value_display(
+                                    &cell.value,
+                                    sh.style_of(*r, sess.dst_col),
+                                    &self.wb.styles,
+                                    self.wb.date_system,
+                                )
+                            })
+                            .unwrap_or_default();
+                        if !cur.trim().is_empty() && cur != *written_txt {
+                            corrected_rows.push(*r);
+                        } else {
+                            overwrite_rows.insert(*r);
+                        }
+                    }
+                }
+                if !corrected_rows.is_empty() {
+                    let mut refined_examples = sess.example_rows.clone();
+                    refined_examples.extend_from_slice(&corrected_rows);
+                    refined_examples.sort_unstable();
+                    refined_examples.dedup();
+                    if let Ok(plan) = sheetcore::flashfill::plan_auto_flash_fill_in_workbook(
+                        &self.wb,
+                        si,
+                        (sess.r1, sess.dst_col, sess.r2, sess.dst_col),
+                        anchor,
+                        Some(&refined_examples),
+                        Some(&overwrite_rows),
+                    ) {
+                        if !plan.writes.is_empty() {
+                            if let Ok(n) = self.apply_flash_fill_plan(si, &plan, "快速填充修正") {
+                                let mut merged_filled: std::collections::HashMap<u32, String> =
+                                    sess.filled_rows.into_iter().collect();
+                                for r in &corrected_rows {
+                                    merged_filled.remove(r);
+                                }
+                                for w in &plan.writes {
+                                    merged_filled.insert(w.row, w.text.clone());
+                                }
+                                self.last_flash_fill = Some(FlashFillSession {
+                                    sheet_id,
+                                    dst_col: plan.dst_col,
+                                    r1: plan.r1,
+                                    r2: plan.r2,
+                                    example_rows: refined_examples,
+                                    filled_rows: merged_filled.into_iter().collect(),
+                                });
+                                self.status = format!(
+                                    "快速填充已按修正示例更新：{}（更新 {} 格）",
+                                    plan.rule.label(),
+                                    n
+                                );
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) 标准一键智能填充（零整表克隆）
+        match sheetcore::flashfill::plan_auto_flash_fill_in_workbook(
+            &self.wb, si, sel_rect, anchor, None, None,
+        ) {
+            Ok(plan) => {
+                if plan.writes.is_empty() {
+                    self.status =
+                        "目标列已全部填充，无需重复操作（修改任一已填格后重按 Ctrl+E 可修正）"
+                            .into();
                     return;
                 }
-                let txn = self.txn_begin(&coords);
-                if let Ok((out, written)) = sheetcore::flashfill::auto_flash_fill(self.wb.sheet_mut(si), dst_col, anchor_row) {
-                    self.txn_end("快速填充", txn);
-                    self.wb.dirty = true;
-                    self.doc_gen = self.doc_gen.wrapping_add(1);
-                    let touched: Vec<(usize, u32, u32)> = written.into_iter().map(|(r, c)| (si, r, c)).collect();
-                    self.recalc_and_broadcast(&touched);
-                    self.status = format!("快速填充完成：{}（填充 {} 格）", out.rule.label(), out.filled);
-                    return;
+                if let Ok(n) = self.apply_flash_fill_plan(si, &plan, "快速填充") {
+                    self.last_flash_fill = Some(FlashFillSession {
+                        sheet_id,
+                        dst_col: plan.dst_col,
+                        r1: plan.r1,
+                        r2: plan.r2,
+                        example_rows: plan.example_rows,
+                        filled_rows: plan
+                            .writes
+                            .iter()
+                            .map(|w| (w.row, w.text.clone()))
+                            .collect(),
+                    });
+                    self.status = format!(
+                        "快速填充完成：{}（填充 {} 格）",
+                        plan.rule.label(),
+                        n
+                    );
+                }
+            }
+            Err(err) => {
+                if allow_dialog_fallback && err.contains("相邻列没有") {
+                    let (r1, c1, mut r2, mut c2) = sel_rect;
+                    if (r2 - r1 + 1) as u64 > 200_000 {
+                        if let Some((_, _, ur2, uc2)) = self.wb.sheet(si).used_bounds() {
+                            r2 = r2.min(ur2.max(r1));
+                            c2 = c2.min(uc2.max(c1));
+                        }
+                    }
+                    self.ff_dlg = Some(FlashDlg {
+                        range: format!(
+                            "{}:{}",
+                            sheetcore::model::cell_name(r1, c1),
+                            sheetcore::model::cell_name(r2, c2)
+                        ),
+                        src_col: sheetcore::model::col_label(
+                            c1.saturating_sub(if c1 == c2 && c1 > 0 { 1 } else { 0 }),
+                        ),
+                        dst_col: sheetcore::model::col_label(if c1 == c2 && c1 > 0 {
+                            c1
+                        } else {
+                            c1 + 1
+                        }),
+                        aux_col: if c2 > c1 + 1 {
+                            sheetcore::model::col_label(c2)
+                        } else {
+                            String::new()
+                        },
+                        msg: "未检测到相邻数据列，请指定源列与目标列后点击「填充」".into(),
+                    });
                 } else {
-                    self.txn_end("快速填充", txn);
+                    self.status = err;
                 }
-            } else {
-                let _ = preview;
-                self.status = "目标列已全部填充，无需重复操作".into();
-                return;
             }
         }
-        if (r2 - r1 + 1) as u64 > 200_000 {
-            if let Some((_, _, ur2, uc2)) = self.wb.sheet(si).used_bounds() {
-                r2 = r2.min(ur2.max(r1));
-                c2 = c2.min(uc2.max(c1));
-            }
-        }
-        self.ff_dlg = Some(FlashDlg {
-            range: format!("{}:{}", sheetcore::model::cell_name(r1, c1), sheetcore::model::cell_name(r2, c2)),
-            src_col: sheetcore::model::col_label(c1.saturating_sub(if c1 == c2 && c1 > 0 { 1 } else { 0 })),
-            dst_col: sheetcore::model::col_label(if c1 == c2 && c1 > 0 { c1 } else { c1 + 1 }),
-            aux_col: if c2 > c1 + 1 { sheetcore::model::col_label(c2) } else { String::new() },
-            msg: "未自动检测到相邻列示例，请确认源列与目标列后点击「填充」".into(),
-        });
     }
 
     /// 合并计算
@@ -33003,6 +33395,8 @@ impl eframe::App for SheetApp {
             || self.csv_export_dlg.is_some()
             || self.pic_crop_dlg.is_some()
             || (self.fn_wizard.is_some() && self.wiz_pick.is_none())
+            || self.goto_dlg.is_some()
+            || self.ff_dlg.is_some()
             || self.pivot_ui.field_settings.is_some()
             || self.pivot_ui.options_pivot_id.is_some()
             || self.pivot_ui.slicer_picker_pivot_id.is_some()
@@ -36733,7 +37127,7 @@ fn install_crash_hook() {
             );
         } else if let Ok(mut slot) = BG_PANIC_NOTICE.lock() {
             *slot = Some(format!(
-                "后台任务发生异常：{payload}（{loc}）。诊断日志已写入 {log_hint}，当前工作簿未受破坏，建议及时保存。"
+                "请用“另存备份”保存到新文件，再与原文件或历史版本核对。{payload}（{loc}）。诊断日志已写入 {log_hint}。"
             ));
         }
     }));

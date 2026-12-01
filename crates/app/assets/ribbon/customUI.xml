@@ -472,9 +472,11 @@
             <button id="GotoItem" label="转到…" onAction="GotoOpen"/>
             <button id="GotoSpecialItem" label="定位条件…" imageMso="NameTag" onAction="GotoSpecialOpen"/>
             <menu id="SelectSpecialMenu" label="快速定位">
+              <button id="SelectBlanks" label="定位空值" onAction="SelectBlanks"/>
+              <button id="SelectVisibleCells" label="定位可见单元格" onAction="SelectVisibleCells"/>
+              <button id="SelectMergedCells" label="定位合并单元格" onAction="SelectMergedCells"/>
               <button id="SelectFormulas" label="定位公式" imageMso="Fx" onAction="SelectFormulas"/>
               <button id="SelectConstants" label="定位常量" onAction="SelectConstants"/>
-              <button id="SelectBlanks" label="定位空值" onAction="SelectBlanks"/>
               <button id="SelectErrors" label="定位错误值" imageMso="ErrorCheck" onAction="SelectErrors"/>
               <button id="SelectComments" label="定位批注" imageMso="Comment" onAction="SelectComments"/>
               <button id="SelectCondFormats" label="定位条件格式" imageMso="Cf" onAction="SelectCondFormats"/>

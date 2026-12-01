@@ -52,11 +52,11 @@ impl CopyOutline {
         };
         for &rect in rects {
             if let Some(last) = outline.areas.last_mut() {
-                if by_row && rect.0 <= last.2 + 1 {
+                if by_row && rect.1 == last.1 && rect.3 == last.3 && rect.0 <= last.2 + 1 {
                     last.2 = last.2.max(rect.2);
                     continue;
                 }
-                if !by_row && rect.1 <= last.3 + 1 {
+                if !by_row && rect.0 == last.0 && rect.2 == last.2 && rect.1 <= last.3 + 1 {
                     last.3 = last.3.max(rect.3);
                     continue;
                 }

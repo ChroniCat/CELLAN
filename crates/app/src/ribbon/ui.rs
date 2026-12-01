@@ -1476,6 +1476,7 @@ fn menu_shortcut(action: &str) -> &'static str {
         "FindOpen" => "Ctrl+F",
         "ReplaceOpen" => "Ctrl+H",
         "GotoOpen" => "Ctrl+G",
+        "SelectVisibleCells" => "Alt+;",
         "FormatCellsDialog" => "Ctrl+1",
         "Filter" => "Ctrl+Shift+L",
         "AutoSum" => "Alt+=",
