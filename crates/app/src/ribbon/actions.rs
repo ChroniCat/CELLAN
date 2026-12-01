@@ -973,6 +973,8 @@ impl SheetApp {
             "SelectFormulas" => self.select_special(crate::wps_menus::SpecialTarget::Formulas),
             "SelectConstants" => self.select_special(crate::wps_menus::SpecialTarget::Constants),
             "SelectBlanks" => self.select_special(crate::wps_menus::SpecialTarget::Blanks),
+            "SelectVisibleCells" => self.select_special(crate::wps_menus::SpecialTarget::VisibleCells),
+            "SelectMergedCells" => self.select_special(crate::wps_menus::SpecialTarget::MergedCells),
             "SelectErrors" => self.select_special(crate::wps_menus::SpecialTarget::Errors),
             "SelectComments" => self.select_special(crate::wps_menus::SpecialTarget::Comments),
             "SelectCondFormats" => self.select_special(crate::wps_menus::SpecialTarget::CondFormats),

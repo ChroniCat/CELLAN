@@ -287,82 +287,84 @@ impl SheetApp {
             return;
         }
         self.clip_generation=self.clip_generation.wrapping_add(1);
-        // 多区域复制（Excel 语义：多个非连续区域若同行或同列对齐，自动拼接成连续矩形复制）
+        // 多区域复制（Excel / WPS 语义：同行、同列或行列同时隐藏形成的笛卡尔网格可见块，均自动压紧为连续矩形复制）
         if !self.extra_sel.is_empty() {
             if cut {
                 self.status = "不支持对多个不连续区域同时剪切".into();
                 return;
             }
             let mut rects = self.sel_rects();
-            let same_cols = rects.iter().all(|r| r.1 == rects[0].1 && r.3 == rects[0].3);
-            let same_rows = rects.iter().all(|r| r.0 == rects[0].0 && r.2 == rects[0].2);
-            if !same_cols && !same_rows {
-                self.status = "多重选区仅支持同行或同列对齐的区域复制".into();
+            rects.sort_unstable();
+            rects.dedup();
+            let mut row_bands: Vec<(u32, u32)> = rects.iter().map(|r| (r.0, r.2)).collect();
+            row_bands.sort_unstable();
+            row_bands.dedup();
+            let mut col_bands: Vec<(u32, u32)> = rects.iter().map(|r| (r.1, r.3)).collect();
+            col_bands.sort_unstable();
+            col_bands.dedup();
+            let rows_disjoint = row_bands.windows(2).all(|w| w[0].1 < w[1].0);
+            let cols_disjoint = col_bands.windows(2).all(|w| w[0].1 < w[1].0);
+            let is_cartesian = rows_disjoint
+                && cols_disjoint
+                && rects.len() == row_bands.len().saturating_mul(col_bands.len())
+                && row_bands.iter().all(|&(ra, rb)| {
+                    col_bands
+                        .iter()
+                        .all(|&(ca, cb)| rects.binary_search(&(ra, ca, rb, cb)).is_ok())
+                });
+            let same_cols = col_bands.len() == 1 && rows_disjoint;
+            let same_rows = row_bands.len() == 1 && cols_disjoint;
+            if !same_cols && !same_rows && !is_cartesian {
+                self.status = "多重选区仅支持同行、同列或规则网格对齐的区域复制".into();
                 return;
             }
-            let total_cells: u64 = rects
-                .iter()
-                .map(|&(a, b, c, d)| u64::from(c - a + 1) * u64::from(d - b + 1))
-                .sum();
-            if total_cells > 200_000 {
+            let total_rows: u64 = row_bands.iter().map(|&(a, b)| u64::from(b - a + 1)).sum();
+            let total_cols: u64 = col_bands.iter().map(|&(a, b)| u64::from(b - a + 1)).sum();
+            if total_rows.saturating_mul(total_cols) > 200_000 {
                 self.status = "多重选区复制范围过大（上限 20 万格）".into();
                 return;
             }
+            let mut cols_list: Vec<u32> = Vec::with_capacity(total_cols as usize);
+            for &(ca, cb) in &col_bands {
+                for col in ca..=cb {
+                    cols_list.push(col);
+                }
+            }
             let mut cells: Vec<Vec<(sheetcore::model::Cell, u16)>> = Vec::new();
             let mut source_rows: Vec<u32> = Vec::new();
-            let mut source_cols: Option<Vec<u32>> = None;
             let mut tsv = String::new();
             let filter_hidden = &self.wb.sheet(si).hidden_rows;
-            if same_cols {
-                rects.sort_by_key(|r| r.0);
-                let (c1, c2) = (rects[0].1, rects[0].3);
-                for (a, _, c, _) in &rects {
-                    for r in *a..=*c {
-                        if filter_hidden.contains(&r) {
-                            continue;
-                        }
-                        let mut row = Vec::with_capacity((c2 - c1 + 1) as usize);
-                        for col in c1..=c2 {
-                            let cell = self.wb.sheet(si).get(r, col).map(|x| x.into_owned()).unwrap_or_default();
-                            let st = self.wb.sheet(si).style_of(r, col);
-                            let style = self.wb.styles.get(st);
-                            if col != c1 { tsv.push('\t'); }
-                            tsv.push_str(&sheetcore::style::format_value_in(self.wb.date_system, &cell.value, &style.format));
-                            row.push((cell, st));
-                        }
-                        tsv.push('\n');
-                        source_rows.push(r);
-                        cells.push(row);
-                    }
-                }
-            } else {
-                rects.sort_by_key(|r| r.1);
-                let (r1, r2) = (rects[0].0, rects[0].2);
-                let mut cols_list: Vec<u32> = Vec::new();
-                for &(_, b, _, d) in &rects {
-                    for col in b..=d {
-                        cols_list.push(col);
-                    }
-                }
-                for r in r1..=r2 {
+            for &(ra, rb) in &row_bands {
+                for r in ra..=rb {
                     if filter_hidden.contains(&r) {
                         continue;
                     }
                     let mut row = Vec::with_capacity(cols_list.len());
                     for (ci, &col) in cols_list.iter().enumerate() {
-                        let cell = self.wb.sheet(si).get(r, col).map(|x| x.into_owned()).unwrap_or_default();
+                        let cell = self
+                            .wb
+                            .sheet(si)
+                            .get(r, col)
+                            .map(|x| x.into_owned())
+                            .unwrap_or_default();
                         let st = self.wb.sheet(si).style_of(r, col);
                         let style = self.wb.styles.get(st);
-                        if ci > 0 { tsv.push('\t'); }
-                        tsv.push_str(&sheetcore::style::format_value_in(self.wb.date_system, &cell.value, &style.format));
+                        if ci > 0 {
+                            tsv.push('\t');
+                        }
+                        tsv.push_str(&sheetcore::style::format_value_in(
+                            self.wb.date_system,
+                            &cell.value,
+                            &style.format,
+                        ));
                         row.push((cell, st));
                     }
                     tsv.push('\n');
                     source_rows.push(r);
                     cells.push(row);
                 }
-                source_cols = Some(cols_list);
             }
+            let source_cols = (col_bands.len() > 1).then_some(cols_list);
             if cells.is_empty() {
                 self.status = "多重选区内没有可复制的可见单元格".into();
                 return;

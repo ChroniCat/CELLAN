@@ -47,6 +47,7 @@ pub(crate) enum SpecialTarget {
     Constants,
     Blanks,
     Errors,
+    MergedCells,
     Comments,
     CondFormats,
     DataValidation,
@@ -68,6 +69,7 @@ impl SpecialTarget {
             SpecialTarget::Constants => "常量",
             SpecialTarget::Blanks => "空值",
             SpecialTarget::Errors => "错误值",
+            SpecialTarget::MergedCells => "合并单元格",
             SpecialTarget::Comments => "批注",
             SpecialTarget::CondFormats => "条件格式",
             SpecialTarget::DataValidation => "数据验证",
@@ -84,9 +86,36 @@ impl SpecialTarget {
     }
 }
 
+/// 定位条件的细分过滤选项（对应 WPS / Excel 的子复选框与级别/相同单选）
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct SpecialOptions {
+    pub numbers: bool,
+    pub text: bool,
+    pub bools: bool,
+    pub errors: bool,
+    /// 引用/从属单元格：false = 仅直接，true = 所有级别
+    pub all_levels: bool,
+    /// 条件格式/数据验证：false = 全部，true = 与当前单元格相同
+    pub same_only: bool,
+}
+
+impl Default for SpecialOptions {
+    fn default() -> Self {
+        Self {
+            numbers: true,
+            text: true,
+            bools: true,
+            errors: true,
+            all_levels: false,
+            same_only: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct GotoDlgState {
-    pub tab: u8, // 0 = 定位，1 = 定位条件
+    /// 0 = 按引用位置定位，1 = 按定位条件定位（一体化 WPS 窗口中两者同屏可见，点击即切）
+    pub tab: u8,
     pub target_ref: String,
     pub special: SpecialTarget,
     /// 公式/常量子类型过滤（数字/文本/逻辑值/错误值）
@@ -94,6 +123,14 @@ pub(crate) struct GotoDlgState {
     pub sub_text: bool,
     pub sub_bools: bool,
     pub sub_errors: bool,
+    /// 引用/从属单元格级别：false = 仅直接，true = 所有级别
+    pub all_levels: bool,
+    /// 条件格式/数据验证范围：false = 全部，true = 相同
+    pub same_only: bool,
+    /// 弹窗首帧自动聚焦并全选「引用位置」输入框
+    pub focus_ref: bool,
+    /// 内联错误提示（引用无效时不静默关窗、也不误建定义名称）
+    pub err: String,
 }
 
 #[derive(Clone, Debug)]
@@ -2299,29 +2336,85 @@ impl SheetApp {
     }
 
     // ========================================================================
-    //  定位 / 定位条件
+    //  定位 / 定位条件（WPS 一体化体验：引用 + 历史/名称/表格 + 全部 17 项条件同屏直达）
     // ========================================================================
 
+    fn format_goto_history_ref(&self, si: usize, r: u32, c: u32) -> Option<String> {
+        let sh = self.wb.sheets.get(si)?;
+        let addr = cell_name(r, c);
+        if si == self.sheet_idx {
+            Some(addr)
+        } else {
+            let needs_quote = sh.name.chars().any(|ch| {
+                ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        '\'' | '!' | ',' | '，' | ':' | ';' | '[' | ']' | '(' | ')' | '+' | '-' | '*' | '/'
+                    )
+            });
+            if needs_quote {
+                let escaped = sh.name.replace('\'', "''");
+                Some(format!("'{escaped}'!{addr}"))
+            } else {
+                Some(format!("{}!{addr}", sh.name))
+            }
+        }
+    }
+
     pub(crate) fn open_goto_dlg(&mut self, tab: u8) {
+        // 优先预填最近一次跳转前位置（goto_history 栈顶），使 F5 / Ctrl+G 直接回车可返回原位
+        let default_ref = self
+            .goto_history
+            .iter()
+            .rev()
+            .find_map(|&(hsi, hr, hc)| {
+                if (hsi, hr, hc) != (self.sheet_idx, self.sel.0, self.sel.1) {
+                    self.format_goto_history_ref(hsi, hr, hc)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| cell_name(self.sel.0, self.sel.1));
         self.goto_dlg = Some(GotoDlgState {
             tab,
-            target_ref: cell_name(self.sel.0, self.sel.1),
+            target_ref: default_ref,
             special: SpecialTarget::Blanks,
             sub_numbers: true,
             sub_text: true,
             sub_bools: true,
             sub_errors: true,
+            all_levels: false,
+            same_only: false,
+            focus_ref: tab == 0,
+            err: String::new(),
         });
     }
 
     pub(crate) fn select_special(&mut self, target: SpecialTarget) {
-        self.select_special_with_subtypes(target, (true, true, true, true));
+        self.select_special_with_options(target, SpecialOptions::default());
     }
 
     pub(crate) fn select_special_with_subtypes(
         &mut self,
         target: SpecialTarget,
         subs: (bool, bool, bool, bool),
+    ) {
+        self.select_special_with_options(
+            target,
+            SpecialOptions {
+                numbers: subs.0,
+                text: subs.1,
+                bools: subs.2,
+                errors: subs.3,
+                ..SpecialOptions::default()
+            },
+        );
+    }
+
+    pub(crate) fn select_special_with_options(
+        &mut self,
+        target: SpecialTarget,
+        opts: SpecialOptions,
     ) {
         self.commit_edit(None);
         self.nav_rect = None;
@@ -2330,6 +2423,7 @@ impl SheetApp {
         match target {
             SpecialTarget::CurrentRegion => {
                 let (r1, c1, r2, c2) = self.current_region_rect(self.sel.0, self.sel.1);
+                self.push_goto_history(si, self.sel.0, self.sel.1);
                 self.sel = (r1, c1);
                 self.sel_end = (r2, c2);
                 self.extra_sel.clear();
@@ -2338,7 +2432,17 @@ impl SheetApp {
                 return;
             }
             SpecialTarget::LastCell => {
-                let (mr, mc) = self.used_end();
+                let sh = self.wb.sheet(si);
+                let (mut mr, mut mc) = self.used_end();
+                for &(_, _, er, ec) in sh.merges.iter() {
+                    mr = mr.max(er);
+                    mc = mc.max(ec);
+                }
+                for k in sh.notes.keys() {
+                    mr = mr.max(k.row);
+                    mc = mc.max(k.col);
+                }
+                self.push_goto_history(si, self.sel.0, self.sel.1);
                 self.sel = (mr, mc);
                 self.sel_end = (mr, mc);
                 self.extra_sel.clear();
@@ -2364,6 +2468,7 @@ impl SheetApp {
                         })
                     });
                 if let Some((r1, c1, r2, c2)) = found {
+                    self.push_goto_history(si, ar, ac);
                     self.sel = (r1, c1);
                     self.sel_end = (r2, c2);
                     self.extra_sel.clear();
@@ -2375,29 +2480,52 @@ impl SheetApp {
                 return;
             }
             SpecialTarget::Objects => {
-                let sh = self.wb.sheet(si);
-                if !sh.pictures.is_empty() {
-                    self.pic_sel = Some(0);
-                    self.status = format!("已选中图片对象（共 {} 个）", sh.pictures.len());
-                } else if !sh.textboxes.is_empty() {
-                    self.tb_sel = Some(0);
-                    self.status = format!("已选中文本框对象（共 {} 个）", sh.textboxes.len());
-                } else if !sh.charts.is_empty() {
-                    self.status = format!("本表有 {} 个图表对象", sh.charts.len());
-                } else {
-                    self.status = "未找到任何对象".into();
+                let (np, nt, nc) = {
+                    let sh = self.wb.sheet(si);
+                    (sh.pictures.len(), sh.textboxes.len(), sh.charts.len())
+                };
+                let total = np + nt + nc;
+                if total == 0 {
+                    self.status = "当前工作表未找到任何对象".into();
+                    return;
                 }
+                self.pic_sel = None;
+                self.tb_sel = None;
+                self.chart_sel = None;
+                let picked = if np > 0 {
+                    self.pic_sel = Some(0);
+                    "图片"
+                } else if nt > 0 {
+                    self.tb_sel = Some(0);
+                    "文本框"
+                } else {
+                    self.chart_sel = Some(0);
+                    "图表"
+                };
+                self.status = format!(
+                    "已选中{picked}对象（本表共 {total} 个对象：图片 {np}、文本框 {nt}、图表 {nc}）"
+                );
                 return;
             }
             SpecialTarget::Precedents => {
-                self.jump_precedents_or_dependents(true, false);
+                self.jump_precedents_or_dependents(true, opts.all_levels);
                 return;
             }
             SpecialTarget::Dependents => {
-                self.jump_precedents_or_dependents(false, false);
+                self.jump_precedents_or_dependents(false, opts.all_levels);
                 return;
             }
             _ => {}
+        }
+
+        if matches!(target, SpecialTarget::Formulas | SpecialTarget::Constants)
+            && !opts.numbers
+            && !opts.text
+            && !opts.bools
+            && !opts.errors
+        {
+            self.status = format!("定位「{}」时请至少勾选一个子类型", target.label());
+            return;
         }
 
         let sh = self.wb.sheet(si);
@@ -2406,30 +2534,57 @@ impl SheetApp {
             || sel_rects
                 .first()
                 .is_some_and(|&(r1, c1, r2, c2)| r1 != r2 || c1 != c2);
-        let search_rects: Vec<(u32, u32, u32, u32)> = if multi {
+        let (mut used_mr, mut used_mc) = self.used_end();
+        for &(_, _, er, ec) in sh.merges.iter() {
+            used_mr = used_mr.max(er);
+            used_mc = used_mc.max(ec);
+        }
+        let mut search_rects: Vec<(u32, u32, u32, u32)> = if multi {
             sel_rects
         } else {
-            let (mut mr, mut mc) = self.used_end();
+            let (mut mr, mut mc) = (used_mr, used_mc);
             for k in sh.notes.keys() {
                 mr = mr.max(k.row);
                 mc = mc.max(k.col);
             }
             for blk in &sh.cf.blocks {
-                for &(a, b, cc, d) in &blk.ranges {
+                for &(_, _, cc, d) in &blk.ranges {
                     mr = mr.max(cc.min(2000));
                     mc = mc.max(d.min(200));
-                    let _ = (a, b);
                 }
             }
             for dv in &sh.dv {
-                for &(a, b, cc, d) in &dv.ranges {
+                for &(_, _, cc, d) in &dv.ranges {
                     mr = mr.max(cc.min(2000));
                     mc = mc.max(d.min(200));
-                    let _ = (a, b);
                 }
             }
             vec![(0, 0, mr, mc)]
         };
+
+        // 对「空值 / 行差异 / 列差异」，若用户点了整列（如 A:A）或整行（如 1:1），
+        // 按 Excel/WPS 惯例自动裁剪到工作表已用边界，避免 104 万行直接超限报错。
+        if multi
+            && matches!(
+                target,
+                SpecialTarget::Blanks
+                    | SpecialTarget::RowDifferences
+                    | SpecialTarget::ColDifferences
+            )
+        {
+            let mut clipped = Vec::with_capacity(search_rects.len());
+            for (r1, c1, r2, c2) in search_rects {
+                let full_col = r1 == 0 && r2 >= 1_048_000;
+                let full_row = c1 == 0 && c2 >= 16_000;
+                let nr2 = if full_col { r2.min(used_mr) } else { r2 };
+                let nc2 = if full_row { c2.min(used_mc) } else { c2 };
+                if r1 <= nr2 && c1 <= nc2 {
+                    clipped.push((r1, c1, nr2, nc2));
+                }
+            }
+            search_rects = clipped;
+        }
+
         let total_area: u64 = search_rects
             .iter()
             .map(|&(r1, c1, r2, c2)| u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1))
@@ -2440,6 +2595,7 @@ impl SheetApp {
                 | SpecialTarget::Formulas
                 | SpecialTarget::Constants
                 | SpecialTarget::Errors
+                | SpecialTarget::MergedCells
                 | SpecialTarget::Comments
                 | SpecialTarget::CondFormats
                 | SpecialTarget::DataValidation
@@ -2453,30 +2609,14 @@ impl SheetApp {
                 .iter()
                 .any(|&(r1, c1, r2, c2)| r >= r1 && r <= r2 && c >= c1 && c <= c2)
         };
-        let (sub_num, sub_txt, sub_bool, sub_err) = subs;
         let matches_sub = |v: &Value| -> bool {
             match v {
-                Value::Number(_) => sub_num,
-                Value::Text(_) => sub_txt,
-                Value::Bool(_) => sub_bool,
-                Value::Error(_) => sub_err,
-                Value::Empty => sub_num && sub_txt && sub_bool && sub_err,
+                Value::Number(_) => opts.numbers,
+                Value::Text(_) => opts.text,
+                Value::Bool(_) => opts.bools,
+                Value::Error(_) => opts.errors,
+                Value::Empty => opts.numbers,
             }
-        };
-
-        let in_cf = |r: u32, c: u32| -> bool {
-            sh.cf.blocks.iter().any(|blk| {
-                blk.ranges
-                    .iter()
-                    .any(|&(a, b, cc, d)| r >= a && r <= cc && c >= b && c <= d)
-            })
-        };
-        let in_dv = |r: u32, c: u32| -> bool {
-            sh.dv.iter().any(|dv| {
-                dv.ranges
-                    .iter()
-                    .any(|&(a, b, cc, d)| r >= a && r <= cc && c >= b && c <= d)
-            })
         };
         let active_r = self.sel.0;
         let active_c = self.sel.1;
@@ -2496,14 +2636,47 @@ impl SheetApp {
                 out.push((r, c, r, c));
             }
         };
-        if target == SpecialTarget::VisibleCells {
+
+        if target == SpecialTarget::MergedCells {
+            for &(mr1, mc1, mr2, mc2) in sh.merges.iter() {
+                let hit = !multi
+                    || search_rects.iter().any(|&(sr1, sc1, sr2, sc2)| {
+                        mr1 <= sr2 && mr2 >= sr1 && mc1 <= sc2 && mc2 >= sc1
+                    });
+                if hit {
+                    rects.push((mr1, mc1, mr2, mc2));
+                }
+            }
+            rects.sort_unstable();
+            rects.dedup();
+            if rects.is_empty() {
+                self.status = "未找到任何「合并单元格」".into();
+                return;
+            }
+            let merge_cnt = rects.len();
+            self.push_goto_history(si, active_r, active_c);
+            let first = rects.remove(0);
+            self.sel = (first.0, first.1);
+            self.sel_end = (first.2, first.3);
+            self.extra_sel = rects;
+            self.ensure_visible();
+            self.status = format!("已选中 {merge_cnt} 个「合并单元格」区域");
+            return;
+        } else if target == SpecialTarget::VisibleCells {
             let hidden_rows = sheetcore::layout::HiddenIndices::from_intervals(
-                sh.hidden_rows.intervals().iter().chain(sh.hidden_rows_user.intervals()).copied()
+                sh.hidden_rows
+                    .intervals()
+                    .iter()
+                    .chain(sh.hidden_rows_user.intervals())
+                    .copied(),
             );
             for &(r1, c1, r2, c2) in &search_rects {
                 let vis_cols = sh.hidden_cols.complement_in(c1, c2);
                 let vis_rows = hidden_rows.complement_in(r1, r2);
-                if rects.try_reserve(vis_cols.len().saturating_mul(vis_rows.len())).is_err() {
+                if rects
+                    .try_reserve(vis_cols.len().saturating_mul(vis_rows.len()))
+                    .is_err()
+                {
                     self.status = "内存不足以选中全部可见区域，请缩小定位范围".into();
                     return;
                 }
@@ -2562,12 +2735,50 @@ impl SheetApp {
             count = pts.len();
             pack_points(&mut pts, &mut rects);
         } else if matches!(target, SpecialTarget::CondFormats | SpecialTarget::DataValidation) {
-            let mut raw_rects: Vec<(u32, u32, u32, u32)> = Vec::new();
             let iter_rects: Vec<(u32, u32, u32, u32)> = if target == SpecialTarget::CondFormats {
-                sh.cf
-                    .blocks
+                if opts.same_only {
+                    let active_blocks: Vec<&sheetcore::cf::CfBlock> = sh
+                        .cf
+                        .blocks
+                        .iter()
+                        .filter(|b| {
+                            b.ranges.iter().any(|&(a, b1, c, d)| {
+                                active_r >= a && active_r <= c && active_c >= b1 && active_c <= d
+                            })
+                        })
+                        .collect();
+                    if active_blocks.is_empty() {
+                        self.status = "当前单元格没有条件格式".into();
+                        return;
+                    }
+                    sh.cf
+                        .blocks
+                        .iter()
+                        .filter(|blk| active_blocks.iter().any(|ab| ab.rules == blk.rules))
+                        .flat_map(|b| b.ranges.iter().copied())
+                        .collect()
+                } else {
+                    sh.cf
+                        .blocks
+                        .iter()
+                        .flat_map(|b| b.ranges.iter().copied())
+                        .collect()
+                }
+            } else if opts.same_only {
+                let Some(active_dv) = sheetcore::dv::find(&sh.dv, active_r, active_c) else {
+                    self.status = "当前单元格没有数据验证".into();
+                    return;
+                };
+                sh.dv
                     .iter()
-                    .flat_map(|b| b.ranges.iter().copied())
+                    .filter(|d| {
+                        d.kind == active_dv.kind
+                            && d.op == active_dv.op
+                            && d.f1 == active_dv.f1
+                            && d.f2 == active_dv.f2
+                            && d.allow_blank == active_dv.allow_blank
+                    })
+                    .flat_map(|d| d.ranges.iter().copied())
                     .collect()
             } else {
                 sh.dv
@@ -2575,6 +2786,7 @@ impl SheetApp {
                     .flat_map(|d| d.ranges.iter().copied())
                     .collect()
             };
+            let mut raw_rects: Vec<(u32, u32, u32, u32)> = Vec::new();
             for (a1, b1, a2, b2) in iter_rects {
                 for &(sr1, sc1, sr2, sc2) in &search_rects {
                     let ir1 = a1.max(sr1);
@@ -2591,25 +2803,77 @@ impl SheetApp {
             }
             rects = raw_rects;
         } else {
-            let _ = (&in_cf, &in_dv);
+            let has_merges = !sh.merges.is_empty();
+            let mut fill_formulas = sheetcore::refs::FillFormulas::default();
+            let norm_formula = |f: &str| -> String {
+                f.chars()
+                    .filter(|c| !c.is_whitespace())
+                    .map(|c| c.to_ascii_uppercase())
+                    .collect()
+            };
+            let cells_same = |r: u32,
+                              c: u32,
+                              br: u32,
+                              bc: u32,
+                              ff: &mut sheetcore::refs::FillFormulas|
+             -> bool {
+                let ca = sh.get(r, c);
+                let cb = sh.get(br, bc);
+                match (
+                    ca.as_ref().and_then(|x| x.formula.as_deref()),
+                    cb.as_ref().and_then(|x| x.formula.as_deref()),
+                ) {
+                    (Some(fa), Some(fb)) => {
+                        let shifted = ff.translate(fa, i64::from(br) - i64::from(r), i64::from(bc) - i64::from(c));
+                        norm_formula(&shifted) == norm_formula(fb)
+                    }
+                    (Some(_), None) | (None, Some(_)) => false,
+                    (None, None) => {
+                        let va = sh.value(r, c);
+                        let vb = sh.value(br, bc);
+                        match (&va, &vb) {
+                            (Value::Text(a), Value::Text(b)) => a.eq_ignore_ascii_case(b),
+                            _ => va == vb,
+                        }
+                    }
+                }
+            };
+
             for &(r1, c1, r2, c2) in &search_rects {
+                let cmp_c = if active_c >= c1 && active_c <= c2 {
+                    active_c
+                } else {
+                    c1
+                };
+                let cmp_r = if active_r >= r1 && active_r <= r2 {
+                    active_r
+                } else {
+                    r1
+                };
                 for r in r1..=r2 {
                     let mut run_start: Option<u32> = None;
                     for c in c1..=c2 {
-                        let cell = sh.get(r, c);
-                        let hit = match target {
-                            SpecialTarget::Blanks => cell.is_none_or(|x| {
-                                x.formula.is_none() && matches!(x.value, Value::Empty)
-                            }),
-                            SpecialTarget::RowDifferences => {
-                                let base = sh.value(r, active_c);
-                                sh.value(r, c) != base
+                        let is_merge_interior = has_merges
+                            && sh
+                                .merges
+                                .at(r, c)
+                                .is_some_and(|(mr1, mc1, _, _)| (r, c) != (mr1, mc1));
+                        let hit = if is_merge_interior {
+                            false
+                        } else {
+                            let cell = sh.get(r, c);
+                            match target {
+                                SpecialTarget::Blanks => cell.is_none_or(|x| {
+                                    x.formula.is_none() && matches!(x.value, Value::Empty)
+                                }),
+                                SpecialTarget::RowDifferences => {
+                                    c != cmp_c && !cells_same(r, c, r, cmp_c, &mut fill_formulas)
+                                }
+                                SpecialTarget::ColDifferences => {
+                                    r != cmp_r && !cells_same(r, c, cmp_r, c, &mut fill_formulas)
+                                }
+                                _ => false,
                             }
-                            SpecialTarget::ColDifferences => {
-                                let base = sh.value(active_r, c);
-                                sh.value(r, c) != base
-                            }
-                            _ => false,
                         };
                         if hit {
                             count += 1;
@@ -2631,18 +2895,24 @@ impl SheetApp {
             self.status = format!("未找到任何「{}」单元格", target.label());
             return;
         }
-        rects.dedup_by(|next, prev| {
-            if prev.1 == next.1 && prev.3 == next.3 && prev.2 + 1 == next.0 {
-                prev.2 = next.2;
-                true
-            } else {
-                false
+        // 按同列区段垂直合并相邻矩形，大幅减少多选区碎片；再按行列顺序排好使活动格落在最左上命中处
+        rects.sort_unstable_by_key(|&(r1, c1, r2, c2)| (c1, c2, r1, r2));
+        let mut merged: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(rects.len());
+        for rect in rects {
+            if let Some(last) = merged.last_mut() {
+                if last.1 == rect.1 && last.3 == rect.3 && last.2.saturating_add(1) >= rect.0 {
+                    last.2 = last.2.max(rect.2);
+                    continue;
+                }
             }
-        });
-        let first = rects.remove(0);
+            merged.push(rect);
+        }
+        merged.sort_unstable_by_key(|&(r1, c1, r2, c2)| (r1, c1, r2, c2));
+        self.push_goto_history(si, active_r, active_c);
+        let first = merged.remove(0);
         self.sel = (first.0, first.1);
         self.sel_end = (first.2, first.3);
-        self.extra_sel = rects;
+        self.extra_sel = merged;
         self.ensure_visible();
         self.status = format!("已选中 {count} 个「{}」单元格", target.label());
     }
@@ -2653,70 +2923,175 @@ impl SheetApp {
         let mut close = false;
         let mut exec_ref = false;
         let mut exec_special: Option<SpecialTarget> = None;
+
+        // 统一键盘控制：Esc 立即关闭，Enter 按当前模式（引用位置 / 定位条件）立即执行，防止穿透到底层网格
+        let ref_id = egui::Id::new("goto_dlg_ref_input");
+        let release_dlg_focus = |ctx: &egui::Context| {
+            if ctx.memory(|m| m.has_focus(ref_id)) {
+                ctx.memory_mut(|m| m.surrender_focus(ref_id));
+            }
+            ctx.memory_mut(|m| m.stop_text_input());
+        };
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            release_dlg_focus(ctx);
+            return;
+        }
+        let enter_pressed = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+
+        // 收集历史记录、已定义名称与表格名供一键点击/双击定位
+        let mut quick_items: Vec<(String, String)> = Vec::new();
+        for &(hsi, hr, hc) in self.goto_history.iter().rev().take(8) {
+            if let Some(rtxt) = self.format_goto_history_ref(hsi, hr, hc) {
+                if !quick_items.iter().any(|(v, _)| v == &rtxt) {
+                    quick_items.push((rtxt.clone(), format!("[历史] {rtxt}")));
+                }
+            }
+        }
+        for (name, _, refers) in &self.wb.names {
+            quick_items.push((name.clone(), format!("[名称] {name}  ({refers})")));
+        }
+        for sh in &self.wb.sheets {
+            for tb in &sh.tables {
+                quick_items.push((
+                    tb.name.clone(),
+                    format!(
+                        "[表格] {}  ({}!{}:{})",
+                        tb.name,
+                        sh.name,
+                        cell_name(tb.range.0, tb.range.1),
+                        cell_name(tb.range.2, tb.range.3)
+                    ),
+                ));
+            }
+        }
+
         let pal = crate::theme::palette();
-        ui_kit::window(ctx, "定位", 380.0).open(&mut open).show(ctx, |ui| {
-            ui.set_width(350.0);
-            ui_kit::dialog_tabs(ui, &mut st.tab, &["定位引用", "定位条件"]);
-            ui.add_space(6.0);
-            if st.tab == 0 {
-                ui.horizontal(|ui| {
-                    ui.label("引用位置:");
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut st.target_ref)
-                            .desired_width(240.0)
-                            .hint_text("如 B12、A1:D20 或已定义名称"),
-                    );
-                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        exec_ref = true;
+        ui_kit::window(ctx, "定位", 460.0).open(&mut open).show(ctx, |ui| {
+            ui.set_width(430.0);
+
+            // 1) 引用位置输入区（首帧自动聚焦并全选，打字即覆盖，回车直接跳转）
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("引用位置:").size(12.5).strong());
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut st.target_ref)
+                        .id(ref_id)
+                        .desired_width(340.0)
+                        .hint_text("如 B12、A1:D20,F1:F20、Sheet2!A1、R5C3 或名称/表名"),
+                );
+                if st.focus_ref {
+                    resp.request_focus();
+                    let char_len = st.target_ref.chars().count();
+                    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), ref_id) {
+                        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            egui::text::CCursor::new(char_len),
+                        )));
+                        egui::TextEdit::store_state(ui.ctx(), ref_id, state);
                     }
-                });
-                if !self.wb.names.is_empty() {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("工作簿名称:").size(12.0).color(pal.text_weak));
-                    egui::ScrollArea::vertical()
-                        .max_height(110.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                        for (name, _, refers) in &self.wb.names {
-                            let label = format!("{name}  ({refers})");
-                            if ui.selectable_label(st.target_ref == *name, label).clicked() {
-                                st.target_ref = name.clone();
+                    st.focus_ref = false;
+                }
+                if resp.changed() {
+                    st.tab = 0;
+                    st.err.clear();
+                } else if resp.gained_focus() {
+                    st.tab = 0;
+                }
+            });
+
+            if !quick_items.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("定位历史 / 名称 / 表格（单击填入，双击直接跳转）:")
+                        .size(11.5)
+                        .color(pal.text_weak),
+                );
+                egui::ScrollArea::vertical()
+                    .id_salt("goto_quick_list")
+                    .max_height(84.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for (val, label) in &quick_items {
+                            let selected = st.tab == 0 && st.target_ref == *val;
+                            let r = ui.selectable_label(selected, label);
+                            if r.clicked() {
+                                st.target_ref = val.clone();
+                                st.tab = 0;
+                                st.err.clear();
+                            }
+                            if r.double_clicked() {
+                                st.target_ref = val.clone();
+                                st.tab = 0;
+                                exec_ref = true;
                             }
                         }
                     });
+            }
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+
+            // 2) WPS 风格同屏「定位条件」：无需切页签，单击选中、双击直接定位
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("定位条件").size(12.5).strong());
+                let hint = if st.tab == 1 {
+                    format!("当前回车将定位「{}」（双击条件可直接定位）", st.special.label())
+                } else {
+                    "单击条件立即切换，双击直接定位".into()
+                };
+                ui.label(RichText::new(hint).size(11.0).color(pal.text_weak));
+            });
+            ui.add_space(4.0);
+
+            let mut draw_radio = |ui: &mut egui::Ui, t: SpecialTarget, text: &str| {
+                let checked = st.tab == 1 && st.special == t;
+                let r = ui.radio(checked, text);
+                if r.clicked() {
+                    st.special = t;
+                    st.tab = 1;
+                    st.err.clear();
+                    ui.ctx().memory_mut(|m| m.surrender_focus(ref_id));
                 }
-            } else {
-                ui.label(RichText::new("选择符合以下条件的单元格:").size(12.0));
-                ui.add_space(4.0);
-                ui.columns(2, |cols| {
-                    for t in [
-                        SpecialTarget::Formulas,
-                        SpecialTarget::Constants,
-                        SpecialTarget::Blanks,
-                        SpecialTarget::Errors,
-                        SpecialTarget::VisibleCells,
-                        SpecialTarget::CurrentRegion,
-                        SpecialTarget::CurrentArray,
-                        SpecialTarget::LastCell,
-                    ] {
-                        cols[0].radio_value(&mut st.special, t, t.label());
-                    }
-                    for t in [
-                        SpecialTarget::RowDifferences,
-                        SpecialTarget::ColDifferences,
-                        SpecialTarget::Precedents,
-                        SpecialTarget::Dependents,
-                        SpecialTarget::Comments,
-                        SpecialTarget::CondFormats,
-                        SpecialTarget::DataValidation,
-                        SpecialTarget::Objects,
-                    ] {
-                        cols[1].radio_value(&mut st.special, t, t.label());
-                    }
-                });
+                if r.double_clicked() {
+                    st.special = t;
+                    st.tab = 1;
+                    ui.ctx().memory_mut(|m| m.surrender_focus(ref_id));
+                    exec_special = Some(t);
+                }
+            };
+
+            ui.columns(2, |cols| {
+                for (t, txt) in [
+                    (SpecialTarget::Blanks, "空值"),
+                    (SpecialTarget::Constants, "常量"),
+                    (SpecialTarget::Formulas, "公式"),
+                    (SpecialTarget::Errors, "错误值"),
+                    (SpecialTarget::MergedCells, "合并单元格"),
+                    (SpecialTarget::VisibleCells, "可见单元格 (Alt+;)"),
+                    (SpecialTarget::Comments, "批注"),
+                    (SpecialTarget::LastCell, "最后一个单元格"),
+                    (SpecialTarget::CurrentRegion, "当前区域"),
+                ] {
+                    draw_radio(&mut cols[0], t, txt);
+                }
+                for (t, txt) in [
+                    (SpecialTarget::CurrentArray, "当前数组"),
+                    (SpecialTarget::Objects, "对象"),
+                    (SpecialTarget::RowDifferences, "行内容差异单元格"),
+                    (SpecialTarget::ColDifferences, "列内容差异单元格"),
+                    (SpecialTarget::Precedents, "引用单元格"),
+                    (SpecialTarget::Dependents, "从属单元格"),
+                    (SpecialTarget::CondFormats, "条件格式"),
+                    (SpecialTarget::DataValidation, "数据验证"),
+                ] {
+                    draw_radio(&mut cols[1], t, txt);
+                }
+            });
+
+            // 3) 细分选项条（按所选条件动态展示）
+            if st.tab == 1 {
                 if matches!(st.special, SpecialTarget::Formulas | SpecialTarget::Constants) {
                     ui.add_space(4.0);
-                    ui.separator();
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("子类型:").size(12.0).color(pal.text_weak));
                         ui.checkbox(&mut st.sub_numbers, "数字");
@@ -2724,10 +3099,37 @@ impl SheetApp {
                         ui.checkbox(&mut st.sub_bools, "逻辑值");
                         ui.checkbox(&mut st.sub_errors, "错误值");
                     });
+                } else if matches!(st.special, SpecialTarget::Precedents | SpecialTarget::Dependents) {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("追踪级别:").size(12.0).color(pal.text_weak));
+                        ui.radio_value(&mut st.all_levels, false, "仅直接");
+                        ui.radio_value(&mut st.all_levels, true, "所有级别");
+                    });
+                } else if matches!(
+                    st.special,
+                    SpecialTarget::CondFormats | SpecialTarget::DataValidation
+                ) {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("匹配范围:").size(12.0).color(pal.text_weak));
+                        ui.radio_value(&mut st.same_only, false, "全部");
+                        ui.radio_value(&mut st.same_only, true, "与当前单元格相同");
+                    });
                 }
             }
+
+            if !st.err.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(&st.err)
+                        .size(11.5)
+                        .color(Color32::from_rgb(192, 0, 0)),
+                );
+            }
+
             ui_kit::footer(ui, |ui| {
-                if ui_kit::primary_button(ui, "确定").clicked() {
+                if ui_kit::primary_button(ui, "定位").clicked() {
                     if st.tab == 0 {
                         exec_ref = true;
                     } else {
@@ -2740,19 +3142,40 @@ impl SheetApp {
             });
         });
 
+        if enter_pressed && !exec_ref && exec_special.is_none() {
+            if st.tab == 0 {
+                exec_ref = true;
+            } else {
+                exec_special = Some(st.special);
+            }
+        }
+
         if exec_ref {
-            self.name_buf = st.target_ref.trim().to_string();
-            self.goto_name();
-            close = true;
+            match self.goto_ref_from_dialog(&st.target_ref) {
+                Ok(()) => close = true,
+                Err(msg) => {
+                    st.err = msg;
+                    st.focus_ref = true;
+                }
+            }
         } else if let Some(sp) = exec_special {
-            self.select_special_with_subtypes(
+            self.select_special_with_options(
                 sp,
-                (st.sub_numbers, st.sub_text, st.sub_bools, st.sub_errors),
+                SpecialOptions {
+                    numbers: st.sub_numbers,
+                    text: st.sub_text,
+                    bools: st.sub_bools,
+                    errors: st.sub_errors,
+                    all_levels: st.all_levels,
+                    same_only: st.same_only,
+                },
             );
             close = true;
         }
         if open && !close {
             self.goto_dlg = Some(st);
+        } else {
+            release_dlg_focus(ctx);
         }
     }
 

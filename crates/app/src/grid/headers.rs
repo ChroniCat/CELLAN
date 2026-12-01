@@ -726,22 +726,53 @@ impl SheetApp {
                 sc2 = mc2;
             }
         }
-        let extra_sel = self.extra_sel.clone();
+        // 合并 extra_sel 的行/列区间再二分查询，避免 Ctrl+G 定位出数万碎片区域时每帧 O(表头数 × N) 卡顿
+        let merge_intervals = |mut raw: Vec<(u32, u32)>| -> Vec<(u32, u32)> {
+            if raw.len() <= 1 {
+                return raw;
+            }
+            raw.sort_unstable();
+            let mut out: Vec<(u32, u32)> = Vec::with_capacity(raw.len().min(256));
+            for (a, b) in raw {
+                if let Some(last) = out.last_mut() {
+                    if a <= last.1.saturating_add(1) {
+                        last.1 = last.1.max(b);
+                        continue;
+                    }
+                }
+                out.push((a, b));
+            }
+            out
+        };
+        let extra_col_intervals: Vec<(u32, u32)> = if self.extra_sel.is_empty() {
+            Vec::new()
+        } else {
+            merge_intervals(self.extra_sel.iter().map(|&(_, c1, _, c2)| (c1, c2)).collect())
+        };
+        let extra_row_intervals: Vec<(u32, u32)> = if self.extra_sel.is_empty() {
+            Vec::new()
+        } else {
+            merge_intervals(self.extra_sel.iter().map(|&(r1, _, r2, _)| (r1, r2)).collect())
+        };
+        let interval_contains = |ivs: &[(u32, u32)], x: u32| -> bool {
+            let idx = ivs.partition_point(|&(a, _)| a <= x);
+            idx > 0 && x <= ivs[idx - 1].1
+        };
+        let interval_overlaps = |ivs: &[(u32, u32)], lo: u32, hi: u32| -> bool {
+            let idx = ivs.partition_point(|&(_, b)| b < lo);
+            idx < ivs.len() && ivs[idx].0 <= hi
+        };
         let col_selected = |c: u32| -> bool {
-            (sc1..=sc2).contains(&c)
-                || extra_sel.iter().any(|&(_, ec1, _, ec2)| (ec1..=ec2).contains(&c))
+            (sc1..=sc2).contains(&c) || interval_contains(&extra_col_intervals, c)
         };
         let row_selected = |r: u32| -> bool {
-            (sr1..=sr2).contains(&r)
-                || extra_sel.iter().any(|&(er1, _, er2, _)| (er1..=er2).contains(&r))
+            (sr1..=sr2).contains(&r) || interval_contains(&extra_row_intervals, r)
         };
         let col_range_selected = |lo: u32, hi: u32| -> bool {
-            (sc1 <= hi && sc2 >= lo)
-                || extra_sel.iter().any(|&(_, ec1, _, ec2)| ec1 <= hi && ec2 >= lo)
+            (sc1 <= hi && sc2 >= lo) || interval_overlaps(&extra_col_intervals, lo, hi)
         };
         let row_range_selected = |lo: u32, hi: u32| -> bool {
-            (sr1 <= hi && sr2 >= lo)
-                || extra_sel.iter().any(|&(er1, _, er2, _)| er1 <= hi && er2 >= lo)
+            (sr1 <= hi && sr2 >= lo) || interval_overlaps(&extra_row_intervals, lo, hi)
         };
         painter.rect_filled(
             Rect::from_min_size(origin, Vec2::new(avail.x, hh)),

@@ -3630,3 +3630,346 @@ fn shell_geometry_and_focus_anchors_align_across_themes_and_sizes() {
         }
     }
 }
+
+#[test]
+fn wps_ctrl_e_edit_commit_formatted_dates_numeric_and_refinement() {
+    let _env = crate::test_env::TestEnv::new("wps-ctrl-e-full");
+    let ctx = egui::Context::default();
+    let mut app = wps_app(&ctx);
+
+    let date_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+        format: "yyyy-mm-dd".into(),
+        ..Default::default()
+    }) as u16;
+    let bold_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+        bold: true,
+        ..Default::default()
+    }) as u16;
+    {
+        let sh = app.wb.sheet_mut(0);
+        // 第 0 行加粗表头（B1 为空，Ctrl+E 不得污染 B1）
+        sh.set(0, 0, Cell { value: Value::Text("日期".into()), formula: None });
+        sh.set_style(0, 0, bold_sid);
+        // 45731 = 2025-03-15, 45767 = 2025-04-20, 45798 = 2025-05-21
+        sh.set(1, 0, Cell { value: Value::Number(45731.0), formula: None });
+        sh.set_style(1, 0, date_sid);
+        sh.set(2, 0, Cell { value: Value::Number(45767.0), formula: None });
+        sh.set_style(2, 0, date_sid);
+        sh.set(3, 0, Cell { value: Value::Number(45798.0), formula: None });
+        sh.set_style(3, 0, date_sid);
+    }
+
+    // 1) 在编辑态未按回车直接按 Ctrl+E：应先提交当前格再自动填充整列，且不覆盖空白表头 B1
+    app.sel = (1, 1);
+    app.sel_end = (1, 1);
+    app.begin_edit(Some("2025年03月".into()));
+    let ctrl_e = egui::Event::Key {
+        key: egui::Key::E,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    };
+    wps_frame(&mut app, &ctx, vec![ctrl_e.clone()], egui::Modifiers::COMMAND);
+    assert!(app.editing.is_none(), "Ctrl+E 应自动提交当前编辑");
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty, "空白表头格 B1 不得被误填");
+    let disp = |app: &SheetApp, r: u32, c: u32| {
+        let sh = app.wb.sheet(0);
+        sheetcore::style::format_cell_value_display(
+            &sh.value(r, c),
+            sh.style_of(r, c),
+            &app.wb.styles,
+            app.wb.date_system,
+        )
+    };
+    assert_eq!(disp(&app, 1, 1), "2025年3月");
+    assert_eq!(disp(&app, 2, 1), "2025年4月");
+    assert_eq!(disp(&app, 3, 1), "2025年5月");
+    assert!(matches!(app.wb.sheet(0).value(2, 1), Value::Number(_)), "日期示例填充结果应保留日期数值类型");
+    assert!(app.ff_dlg.is_none(), "快捷键 Ctrl+E 不应弹出手工填列窗口");
+
+    // 2) 数值提取保持 Value::Number，可被 SUM 直接汇总
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 4, Cell { value: Value::Text("商品A金额125.50元".into()), formula: None });
+        sh.set(1, 4, Cell { value: Value::Text("商品B金额9.8元".into()), formula: None });
+        sh.set(2, 4, Cell { value: Value::Text("商品C金额40元".into()), formula: None });
+        sh.set(0, 5, Cell { value: Value::Number(125.5), formula: None });
+    }
+    app.sel = (1, 5);
+    app.sel_end = (1, 5);
+    app.flash_fill_from_shortcut();
+    assert_eq!(app.wb.sheet(0).value(1, 5), Value::Number(9.8));
+    assert_eq!(app.wb.sheet(0).value(2, 5), Value::Number(40.0));
+
+    // 3) 二次修正迭代：先单示例填错，再改其中一格重按 Ctrl+E，应结合多示例刷新其余已填格且一步撤销
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(10, 0, Cell { value: Value::Text("A1-10-X".into()), formula: None });
+        sh.set(11, 0, Cell { value: Value::Text("B22-20-Y".into()), formula: None });
+        sh.set(12, 0, Cell { value: Value::Text("C333-30-Z".into()), formula: None });
+        sh.set(10, 1, Cell { value: Value::Text("A1-10".into()), formula: None });
+    }
+    app.sel = (11, 1);
+    app.sel_end = (11, 1);
+    app.flash_fill_from_shortcut();
+    // 人工模拟用户把第 12 行修正为 "B22-20" 并把第 13 行置为旧值，再次 Ctrl+E 应自动修正第 13 行
+    app.wb.sheet_mut(0).set(11, 1, Cell { value: Value::Text("B22-20".into()), formula: None });
+    app.wb.sheet_mut(0).set(12, 1, Cell { value: Value::Text("旧错误值".into()), formula: None });
+    if let Some(sess) = app.last_flash_fill.as_mut() {
+        sess.filled_rows = vec![(11, "旧错误11".into()), (12, "旧错误值".into())];
+    }
+    app.sel = (11, 1);
+    app.sel_end = (11, 1);
+    app.flash_fill_from_shortcut();
+    assert_eq!(app.wb.sheet(0).value(12, 1), Value::Text("C333-30".into()));
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).value(12, 1), Value::Text("旧错误值".into()));
+
+    // 4) 无示例按快捷键 Ctrl+E：给出明确状态提示，不弹手工对话框打断输入
+    app.sel = (30, 8);
+    app.sel_end = (30, 8);
+    app.flash_fill_from_shortcut();
+    assert!(app.ff_dlg.is_none());
+    assert!(!app.status.is_empty());
+}
+
+#[test]
+fn wps_ctrl_g_dialog_keyboard_history_multirange_tables_and_validation() {
+    let _env = crate::test_env::TestEnv::new("wps-ctrl-g-dialog");
+    let ctx = egui::Context::default();
+    let mut app = wps_app(&ctx);
+    app.wb.sheets.push(sheetcore::Sheet::new("汇总表"));
+    app.wb.sheet_mut(1).tables.push(sheetcore::table::Table {
+        name: "销售明细".into(),
+        display: "销售明细".into(),
+        range: (1, 0, 5, 3),
+        columns: vec!["日期".into(), "品名".into(), "数量".into(), "金额".into()],
+        ..Default::default()
+    });
+
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    let ctrl_g = egui::Event::Key {
+        key: egui::Key::G,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    };
+    let key_enter = egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let key_esc = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+
+    // 1) Ctrl+G 打开一体化定位窗并自动请求聚焦；输入 D5 回车直接跳转并记录返回历史 A1
+    wps_frame(&mut app, &ctx, vec![ctrl_g.clone()], egui::Modifiers::COMMAND);
+    assert!(app.goto_dlg.is_some());
+    wps_frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
+    if let Some(st) = app.goto_dlg.as_mut() {
+        st.target_ref = "D5".into();
+        st.tab = 0;
+    }
+    wps_frame(&mut app, &ctx, vec![key_enter.clone()], egui::Modifiers::NONE);
+    assert!(app.goto_dlg.is_none());
+    assert_eq!(app.sel, (4, 3), "应定位到 D5");
+    assert_eq!(app.goto_history.last(), Some(&(0, 0, 0)), "应记录跳转前原位 A1");
+
+    // 2) 再按 F5 直接回车：应通过预填历史一键返回 A1！
+    let key_f5 = egui::Event::Key {
+        key: egui::Key::F5,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    wps_frame(&mut app, &ctx, vec![key_f5], egui::Modifiers::NONE);
+    assert_eq!(app.goto_dlg.as_ref().map(|d| d.target_ref.as_str()), Some("A1"));
+    wps_frame(&mut app, &ctx, vec![key_enter.clone()], egui::Modifiers::NONE);
+    assert_eq!(app.sel, (0, 0), "F5 + Enter 应返回原位 A1");
+
+    // 3) 多重区域（含中文逗号）、R1C1 与跨表表格名定位
+    app.goto_ref_from_dialog("A1:B2，D4:E5").unwrap();
+    assert_eq!(app.sel_rect(), (0, 0, 1, 1));
+    assert_eq!(app.extra_sel, vec![(3, 3, 4, 4)]);
+
+    app.goto_ref_from_dialog("R3C4").unwrap();
+    assert_eq!(app.sel, (2, 3));
+
+    app.goto_ref_from_dialog("销售明细").unwrap();
+    assert_eq!(app.sheet_idx, 1);
+    assert_eq!(app.sel_rect(), (1, 0, 5, 3));
+
+    // 4) 定位框里输入无效名称：保留弹窗提示错误，绝不静默新建定义名称；按 Esc 干净关闭不漏给网格
+    let names_before = app.wb.names.len();
+    app.open_goto_dlg(0);
+    app.goto_dlg.as_mut().unwrap().target_ref = "NotARefName".into();
+    wps_frame(&mut app, &ctx, vec![key_enter], egui::Modifiers::NONE);
+    assert!(app.goto_dlg.is_some(), "无效引用不应关闭定位窗");
+    assert!(!app.goto_dlg.as_ref().unwrap().err.is_empty());
+    assert_eq!(app.wb.names.len(), names_before, "Ctrl+G 绝不能误建定义名称");
+
+    let sel_before_esc = app.sel;
+    wps_frame(&mut app, &ctx, vec![key_esc], egui::Modifiers::NONE);
+    assert!(app.goto_dlg.is_none(), "Esc 应立即关闭定位窗");
+    assert_eq!(app.sel, sel_before_esc);
+}
+
+#[test]
+fn wps_ctrl_g_special_merged_blanks_diffs_levels_same_rules_and_2d_visible_copy() {
+    let _env = crate::test_env::TestEnv::new("wps-ctrl-g-special");
+    let ctx = egui::Context::default();
+    let mut app = wps_app(&ctx);
+
+    // 1) 合并单元格定位 & 合并区感知空值定位 + 整列选区自动裁剪到已用边界
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::Text("华东".into()), formula: None });
+        sh.merges.push((0, 0, 2, 0)); // A1:A3 合并（A2、A3 为内部隐藏格，绝不是空值！）
+        // A4 (row 3) 真正为空
+        sh.set(4, 0, Cell { value: Value::Text("华南".into()), formula: None });
+        sh.merges.push((4, 0, 5, 0)); // A5:A6 合并
+    }
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.select_special(crate::wps_menus::SpecialTarget::MergedCells);
+    assert_eq!(app.sel_rect(), (0, 0, 2, 0));
+    assert_eq!(app.extra_sel, vec![(4, 0, 5, 0)]);
+
+    // 点击整列 A:A 定位空值：自动裁剪到已用边界并跳过合并区内部格，仅选中 A4！
+    app.sel = (0, 0);
+    app.sel_end = (1_048_575, 0);
+    app.extra_sel.clear();
+    app.select_special(crate::wps_menus::SpecialTarget::Blanks);
+    assert_eq!(app.sel, (3, 0), "整列定位空值应跳过合并内部格，仅命中 A4");
+    assert_eq!(app.sel_end, (3, 0));
+    assert!(app.extra_sel.is_empty());
+
+    // 2) 行内容差异单元格：识别相对公式等价（=A1*2 与 =B1*2 结构一致不算差异，=C1*3 算差异）
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(8, 0, Cell { value: Value::Number(1.0), formula: None });
+        sh.set(8, 1, Cell { value: Value::Number(2.0), formula: Some("=A9*2".into()) });
+        sh.set(8, 2, Cell { value: Value::Number(4.0), formula: Some("=B9*2".into()) });
+        sh.set(8, 3, Cell { value: Value::Number(12.0), formula: Some("=C9*3".into()) });
+    }
+    app.sel = (8, 1);
+    app.sel_end = (8, 3);
+    app.extra_sel.clear();
+    app.select_special(crate::wps_menus::SpecialTarget::RowDifferences);
+    assert_eq!(app.sel, (8, 3), "仅 D9 公式结构不同应被选中");
+    assert!(app.extra_sel.is_empty());
+
+    // 3) 引用/从属单元格：区分「仅直接」与「所有级别」
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(10, 0, Cell { value: Value::Number(5.0), formula: None });
+        sh.set(10, 1, Cell { value: Value::Number(10.0), formula: Some("=A11*2".into()) });
+        sh.set(10, 2, Cell { value: Value::Number(20.0), formula: Some("=B11*2".into()) });
+    }
+    app.sel = (10, 2);
+    app.sel_end = (10, 2);
+    app.extra_sel.clear();
+    app.select_special_with_options(
+        crate::wps_menus::SpecialTarget::Precedents,
+        crate::wps_menus::SpecialOptions {
+            all_levels: false,
+            ..Default::default()
+        },
+    );
+    assert_eq!(app.sel, (10, 1), "仅直接引用应只选中 B11");
+    assert!(app.extra_sel.is_empty());
+
+    app.sel = (10, 2);
+    app.sel_end = (10, 2);
+    app.extra_sel.clear();
+    app.select_special_with_options(
+        crate::wps_menus::SpecialTarget::Precedents,
+        crate::wps_menus::SpecialOptions {
+            all_levels: true,
+            ..Default::default()
+        },
+    );
+    let prec_rects = app.sel_rects();
+    assert!(prec_rects.contains(&(10, 1, 10, 1)) && prec_rects.contains(&(10, 0, 10, 0)),
+        "所有级别引用应同时选中 B11 与 A11，实际={prec_rects:?}");
+
+    // 4) 条件格式「全部」vs「与当前单元格相同」
+    {
+        use sheetcore::cf::{CfBlock, CfKind, CfRule};
+        let sh = app.wb.sheet_mut(0);
+        sh.cf.blocks.push(CfBlock {
+            ranges: vec![(12, 0, 12, 1)],
+            rules: vec![CfRule {
+                kind: CfKind::Expr { formula: "A13>10".into(), dxf: 0 },
+                stop: false,
+                priority: 1,
+            }],
+        });
+        sh.cf.blocks.push(CfBlock {
+            ranges: vec![(13, 0, 13, 1)],
+            rules: vec![CfRule {
+                kind: CfKind::Expr { formula: "A14<0".into(), dxf: 0 },
+                stop: false,
+                priority: 2,
+            }],
+        });
+    }
+    app.sel = (12, 0);
+    app.sel_end = (12, 0);
+    app.extra_sel.clear();
+    app.select_special_with_options(
+        crate::wps_menus::SpecialTarget::CondFormats,
+        crate::wps_menus::SpecialOptions {
+            same_only: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(app.sel_rect(), (12, 0, 12, 1), "相同条件格式只应选中第 13 行对应规则块");
+    assert!(app.extra_sel.is_empty());
+
+    // 5) 同时隐藏行 + 隐藏列：定位可见单元格 (Alt+;) -> Ctrl+C -> Ctrl+V 必须完整成功！
+    {
+        let sh = app.wb.sheet_mut(0);
+        for r in 20..=22 {
+            for c in 0..=2 {
+                sh.set(
+                    r,
+                    c,
+                    Cell {
+                        value: Value::Text(format!("R{}C{}", r - 20, c).into()),
+                        formula: None,
+                    },
+                );
+            }
+        }
+        sh.hidden_rows_user.insert(21);
+        sh.hidden_cols.insert(1);
+    }
+    app.sel = (20, 0);
+    app.sel_end = (22, 2);
+    app.extra_sel.clear();
+    app.select_special(crate::wps_menus::SpecialTarget::VisibleCells);
+    assert_eq!(app.sel_rects().len(), 4, "2 个可见行带 × 2 个可见列带 = 4 块可见选区");
+    app.clip_copy(false, &ctx);
+    assert!(app.clip.is_some(), "行列同时隐藏时的可见单元格复制不得失败：{}", app.status);
+    let stamp = app.clip_stamp.clone();
+    app.sel = (30, 0);
+    app.sel_end = (30, 0);
+    app.extra_sel.clear();
+    app.clip_paste(false, stamp);
+    assert_eq!(app.wb.sheet(0).value(30, 0), Value::Text("R0C0".into()));
+    assert_eq!(app.wb.sheet(0).value(30, 1), Value::Text("R0C2".into()));
+    assert_eq!(app.wb.sheet(0).value(31, 0), Value::Text("R2C0".into()));
+    assert_eq!(app.wb.sheet(0).value(31, 1), Value::Text("R2C2".into()));
+}

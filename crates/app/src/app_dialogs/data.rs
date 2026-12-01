@@ -310,7 +310,14 @@ impl SheetApp {
         let Some(mut d) = self.ff_dlg.clone() else { return };
         let mut open = true;
         let mut ok = false;
-        ui_kit::window(ctx, "规则快速填充", 430.0)
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.ff_dlg = None;
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+            ok = true;
+        }
+        ui_kit::window(ctx, "智能快速填充", 430.0)
             .open(&mut open)
             .resizable(false)
             .show(ctx, |ui| {
@@ -337,7 +344,7 @@ impl SheetApp {
                     });
                 });
                 ui.label(
-                    egui::RichText::new("先在目标列写一个示例；推不出规则会直接报错，不猜")
+                    egui::RichText::new("支持提取、拆分、脱敏、日期重组与多列拼接；相邻列可直接按 Ctrl+E 一键填充")
                         .size(11.0)
                         .weak(),
                 );
