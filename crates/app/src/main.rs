@@ -5493,7 +5493,7 @@ impl SheetApp {
                     let mut adopted_partial_edits = false;
                     if self.doc_gen != 0 {
                         let can_patch_open_edits = invariants_ok && tracked_revs_ok && !open_overflow;
-                        let outcome = if !revs.is_empty() {
+                        let outcome = if invariants_ok && !revs.is_empty() {
                             CalculatedSnapshot {
                                 revisions: revs,
                                 workbook: wb,
@@ -5747,6 +5747,9 @@ impl SheetApp {
                         doc.tasks.checking_open_formulas = checking_formulas;
                         doc.tasks.open_recalc_revs =
                             doc.wb.sheets.iter().map(|s| s.cell_revision()).collect();
+                        doc.tasks.open_tracked_revs = doc.tasks.open_recalc_revs.clone();
+                        doc.tasks.open_baseline_fp =
+                            Some(document_tasks::OpenBaselineFingerprint::capture(&doc.wb));
                         doc.title = doc
                             .wb
                             .path
@@ -5785,6 +5788,8 @@ impl SheetApp {
                         }
                     }
                     OpenMsg::DepsReady(deps, links) => {
+                        doc.tasks.open_baseline_fp = None;
+                        doc.tasks.open_tracked_revs.clear();
                         if !doc.joined_doc && !doc.in_snapshot {
                             if doc.doc_gen == 0 {
                                 doc.wb.links = links;
@@ -5799,11 +5804,18 @@ impl SheetApp {
                         parked_done = true;
                     }
                     OpenMsg::Recalced(wb, deps) => {
+                        let revs = std::mem::take(&mut doc.tasks.open_recalc_revs);
+                        let baseline_fp = doc.tasks.open_baseline_fp.take();
+                        doc.tasks.open_tracked_revs.clear();
+                        let invariants_ok = baseline_fp
+                            .as_ref()
+                            .is_some_and(|fp| fp.matches(&doc.wb));
                         if doc.joined_doc || doc.in_snapshot {
+                            drop_large_workbook_and_collect(*wb);
+                            drop_large_deps_and_collect(deps.into());
                             parked_done = true;
                             continue;
                         }
-                        let revs = std::mem::take(&mut doc.tasks.open_recalc_revs);
                         let applied = if doc.doc_gen == 0 {
                             Self::apply_recalculated_workbook(&mut doc.wb, *wb);
                             if let Some(log) = doc.wb.audit.log.clone() {
@@ -5833,13 +5845,14 @@ impl SheetApp {
                                 }
                             }
                             true
-                        } else if !revs.is_empty() {
+                        } else if invariants_ok && !revs.is_empty() {
                             (CalculatedSnapshot {
                                 revisions: revs,
                                 workbook: wb,
                             })
                             .apply(&mut doc.wb)
                         } else {
+                            drop_large_workbook_and_collect(*wb);
                             false
                         };
                         if applied {
@@ -8752,54 +8765,74 @@ impl SheetApp {
                                 seeds.sort_unstable();
                                 seeds.dedup();
                                 let deps_fresh = self.flush_pending_dep_updates();
-                                let plan = if deps_fresh {
-                                    sheetcore::formula::recalc_interactive_plan(
-                                        &mut self.wb,
-                                        &self.deps,
-                                        &seeds,
-                                        true,
-                                    )
+                                if self.manual_calc || self.wb.calc_manual {
+                                    self.wb.calc_manual = true;
+                                    self.tasks.needs_full = !deps_fresh;
+                                    self.tasks.structural_recalc = None;
+                                    self.tasks.dirty_recalc_seeds.clear();
+                                    self.bg_recalc_first_dirty = None;
+                                    if deps_fresh {
+                                        sheetcore::formula::mark_pending(
+                                            &mut self.wb,
+                                            &self.deps,
+                                            &seeds,
+                                        );
+                                    } else {
+                                        self.wb.calc_pending = true;
+                                        self.wb.calc_pending_sheets.extend(0..self.wb.sheets.len());
+                                    }
                                 } else {
-                                    sheetcore::formula::InteractiveRecalc::BackgroundDirty
-                                };
-                                match plan {
-                                    sheetcore::formula::InteractiveRecalc::Complete => {
-                                        self.tasks.needs_full = false;
-                                        self.tasks.structural_recalc = None;
-                                        self.tasks.dirty_recalc_seeds.clear();
-                                        self.bg_recalc_first_dirty = None;
-                                        self.wb.calc_pending = false;
-                                        self.wb.calc_pending_sheets.clear();
-                                        self.wb.mark_recalc_synced();
-                                    }
-                                    sheetcore::formula::InteractiveRecalc::BackgroundDirty => {
-                                        self.tasks.needs_full = false;
-                                        self.tasks.structural_recalc = None;
-                                        self.tasks.dirty_recalc_seeds.extend(seeds);
-                                        self.wb.calc_pending = true;
-                                        self.bg_recalc_first_dirty = Some(std::time::Instant::now());
-                                        if self.bg_recalc_rx.is_none()
-                                            && !self.tasks.busy
-                                            && self.tasks.saving.is_none()
-                                            && !self.wb.calc_manual
-                                            && self.flush_pending_dep_updates()
-                                        {
-                                            let wake = self.bg_recalc_wake.clone();
-                                            self.spawn_silent_recalc_worker(wake);
+                                    let plan = if deps_fresh {
+                                        sheetcore::formula::recalc_interactive_plan(
+                                            &mut self.wb,
+                                            &self.deps,
+                                            &seeds,
+                                            true,
+                                        )
+                                    } else {
+                                        sheetcore::formula::InteractiveRecalc::BackgroundDirty
+                                    };
+                                    match plan {
+                                        sheetcore::formula::InteractiveRecalc::Complete => {
+                                            self.tasks.needs_full = false;
+                                            self.tasks.structural_recalc = None;
+                                            self.tasks.dirty_recalc_seeds.clear();
+                                            self.bg_recalc_first_dirty = None;
+                                            self.wb.calc_pending = false;
+                                            self.wb.calc_pending_sheets.clear();
+                                            self.wb.mark_recalc_synced();
                                         }
-                                    }
-                                    sheetcore::formula::InteractiveRecalc::BackgroundFull => {
-                                        self.tasks.needs_full = true;
-                                        self.tasks.structural_recalc = None;
-                                        self.wb.calc_pending = true;
-                                        self.bg_recalc_first_dirty = Some(std::time::Instant::now());
-                                        if self.bg_recalc_rx.is_none()
-                                            && !self.tasks.busy
-                                            && self.tasks.saving.is_none()
-                                            && !self.wb.calc_manual
-                                        {
-                                            let wake = self.bg_recalc_wake.clone();
-                                            self.spawn_silent_recalc_worker(wake);
+                                        sheetcore::formula::InteractiveRecalc::BackgroundDirty => {
+                                            self.tasks.needs_full = false;
+                                            self.tasks.structural_recalc = None;
+                                            self.tasks.dirty_recalc_seeds.extend(seeds);
+                                            self.wb.calc_pending = true;
+                                            self.bg_recalc_first_dirty = Some(std::time::Instant::now());
+                                            if self.bg_recalc_rx.is_none()
+                                                && !self.tasks.busy
+                                                && self.tasks.saving.is_none()
+                                                && !self.manual_calc
+                                                && !self.wb.calc_manual
+                                                && self.flush_pending_dep_updates()
+                                            {
+                                                let wake = self.bg_recalc_wake.clone();
+                                                self.spawn_silent_recalc_worker(wake);
+                                            }
+                                        }
+                                        sheetcore::formula::InteractiveRecalc::BackgroundFull => {
+                                            self.tasks.needs_full = true;
+                                            self.tasks.structural_recalc = None;
+                                            self.wb.calc_pending = true;
+                                            self.bg_recalc_first_dirty = Some(std::time::Instant::now());
+                                            if self.bg_recalc_rx.is_none()
+                                                && !self.tasks.busy
+                                                && self.tasks.saving.is_none()
+                                                && !self.manual_calc
+                                                && !self.wb.calc_manual
+                                            {
+                                                let wake = self.bg_recalc_wake.clone();
+                                                self.spawn_silent_recalc_worker(wake);
+                                            }
                                         }
                                     }
                                 }
@@ -8943,7 +8976,7 @@ impl SheetApp {
             return;
         }
         // The assistant waits for this job instead of calculating its own copy.
-        let pending_recalc = !self.wb.calc_manual && self.tasks.recalc_pending();
+        let pending_recalc = !self.manual_calc && !self.wb.calc_manual && self.tasks.recalc_pending();
         if pending_recalc && self.bg_recalc_first_dirty.is_none() {
             self.bg_recalc_first_dirty = Some(std::time::Instant::now());
         }
@@ -28503,7 +28536,9 @@ impl SheetApp {
         if self.deps.is_empty() && self.wb.sheets.iter().any(|sheet| sheet.has_formulas()) {
             self.deps_built = false;
         }
-        let seeds = self.deps_built.then(|| self.deps.visibility_seeds(sheet_idx)).flatten();
+        let seeds = (self.deps_built && self.flush_pending_dep_updates())
+            .then(|| self.deps.visibility_seeds(sheet_idx))
+            .flatten();
         let Some(seeds) = seeds else {
             self.recalc_all_and_deps_adaptive();
             return;
@@ -28511,7 +28546,7 @@ impl SheetApp {
         if seeds.is_empty() {
             return;
         }
-        if self.wb.calc_manual {
+        if self.wb.calc_manual || self.manual_calc {
             sheetcore::formula::mark_pending(&mut self.wb, &self.deps, &seeds);
         } else if self.wb.sheets.iter().map(|sheet| sheet.len()).sum::<usize>() <= 2_000 {
             sheetcore::formula::recalc_dirty(&mut self.wb, &self.deps, &seeds);
@@ -32790,6 +32825,12 @@ fn elide(s: &str, max_chars: usize) -> String {
         } else {
             self.deps_built
         };
+        if self.tasks.open_rx.is_some()
+            && (!self.open_edited_keys.is_empty() || self.open_edited_keys_overflow)
+        {
+            self.tasks.open_tracked_revs.clear();
+            self.tasks.open_baseline_fp = None;
+        }
         self.open_edited_keys.clear();
         self.open_edited_keys_overflow = false;
         Box::new(ParkedDoc {
@@ -32936,6 +32977,12 @@ fn elide(s: &str, max_chars: usize) -> String {
             self.pending_dep_updates.clear();
             self.deps_built = false;
             self.tasks.needs_full = true;
+        }
+        if self.tasks.open_rx.is_some()
+            && (!self.open_edited_keys.is_empty() || self.open_edited_keys_overflow)
+        {
+            self.tasks.open_tracked_revs.clear();
+            self.tasks.open_baseline_fp = None;
         }
         self.open_edited_keys.clear();
         self.open_edited_keys_overflow = false;
@@ -38854,6 +38901,162 @@ mod wave5_ui_tests {
         app.poll_open();
         assert!(!app.deps_built, "stale DepsReady must be rejected when wb.names changed during open");
         assert!(app.tasks.needs_full, "rejected DepsReady must schedule full background recalc");
+    }
+
+    #[test]
+    fn open_recalced_rejects_invariant_change_and_park_invalidates_tracked_revs() {
+        let _env = crate::test_env::TestEnv::new("open-recalced-invariants-and-park");
+        // Part A: `OpenMsg::Recalced` must reject stale results when `wb.names` changed
+        // with `doc_gen != 0` even though `cell_revision()` is unchanged.
+        let (mut app, _ctx) = new_test_app();
+        app.wb.names.push(("Rate".into(), None, "10".into()));
+        app.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(10.0),
+                formula: Some("=Rate".into()),
+            },
+        );
+        let stale_wb = app.wb.clone();
+        let stale_deps = sheetcore::formula::deps::Deps::build(&stale_wb);
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.tasks.open_rx = Some(rx);
+        app.tasks.open_recalc_revs = app.wb.sheets.iter().map(|s| s.cell_revision()).collect();
+        app.tasks.open_tracked_revs = app.tasks.open_recalc_revs.clone();
+        app.tasks.open_baseline_fp = Some(document_tasks::OpenBaselineFingerprint::capture(&app.wb));
+        app.deps_built = false;
+
+        // Change `wb.names` and bump `doc_gen` without bumping sheet `cell_revision()`.
+        app.wb.names[0].2 = "20".into();
+        app.doc_gen = app.doc_gen.wrapping_add(1).max(1);
+        tx.send(OpenMsg::Recalced(Box::new(stale_wb), Box::new(stale_deps))).unwrap();
+        app.poll_open();
+        assert!(
+            !app.deps_built && app.tasks.needs_full,
+            "OpenMsg::Recalced must reject stale snapshot when invariants changed"
+        );
+
+        // Part B: Editing during open then parking/restoring the tab clears `open_edited_keys`;
+        // `park_active` must also clear `open_tracked_revs` / `open_baseline_fp` so a subsequent
+        // `OpenMsg::DepsReady` cannot mistake the forgotten pre-park edit for a clean baseline.
+        let (mut app2, _ctx2) = new_test_app();
+        for r in 0..1_300u32 {
+            app2.wb.sheet_mut(0).set(r, 2, Cell { value: Value::Number(r as f64), formula: None });
+        }
+        app2.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        app2.wb.sheet_mut(0).set(
+            1,
+            0,
+            Cell {
+                value: Value::Number(1.0),
+                formula: Some("=A1".into()),
+            },
+        );
+        let loaded_deps = sheetcore::formula::deps::Deps::build(&app2.wb);
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        app2.tasks.open_rx = Some(rx2);
+        app2.tasks.open_recalc_revs = app2.wb.sheets.iter().map(|s| s.cell_revision()).collect();
+        app2.tasks.open_tracked_revs = app2.tasks.open_recalc_revs.clone();
+        app2.tasks.open_baseline_fp = Some(document_tasks::OpenBaselineFingerprint::capture(&app2.wb));
+        app2.deps_built = false;
+
+        app2.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(2.0), formula: None });
+        app2.doc_gen += 1;
+        app2.fast_recalc_cells(&[(0, 0, 0)]);
+        assert!(!app2.open_edited_keys.is_empty());
+
+        app2.has_open_workbook = true;
+        app2.open_in_new_tab(std::path::PathBuf::new());
+        app2.switch_tab(0);
+        assert!(
+            app2.tasks.open_tracked_revs.is_empty() && app2.tasks.open_baseline_fp.is_none(),
+            "park_active must invalidate open tracking when dropping non-empty open_edited_keys"
+        );
+        tx2.send(OpenMsg::DepsReady(Box::new(loaded_deps), Vec::new())).unwrap();
+        app2.poll_open();
+        assert!(
+            !app2.deps_built && app2.tasks.needs_full,
+            "restored tab must reject stale DepsReady after pre-park edits were cleared"
+        );
+    }
+
+    #[test]
+    fn filter_visibility_change_flushes_pending_dep_updates_and_partial_adopt_respects_manual_calc() {
+        let _env = crate::test_env::TestEnv::new("filter-flush-and-manual-partial-adopt");
+        // Part A: `recalc_after_filter_visibility_change` must flush `pending_dep_updates`
+        // before querying `visibility_seeds`.
+        let (mut app, _ctx) = new_test_app();
+        app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        app.wb.sheet_mut(0).set(1, 0, Cell { value: Value::Number(20.0), formula: None });
+        app.set_deps(sheetcore::formula::deps::Deps::build(&app.wb).into());
+        app.deps_built = true;
+
+        let held = std::sync::Arc::clone(&app.deps);
+        app.wb.sheet_mut(0).set(
+            0,
+            1,
+            Cell {
+                value: Value::Number(30.0),
+                formula: Some("=SUBTOTAL(109,A1:A2)".into()),
+            },
+        );
+        app.update_dependency((0, 0, 1));
+        assert!(!app.pending_dep_updates.is_empty(), "SUBTOTAL dep update should be queued while Arc<Deps> is held");
+        drop(held);
+
+        app.wb.sheet_mut(0).hidden_rows.insert(1);
+        app.recalc_after_filter_visibility_change(0);
+        assert!(app.pending_dep_updates.is_empty(), "filter visibility change must flush pending_dep_updates");
+        assert_eq!(
+            app.wb.sheet(0).value(0, 1),
+            Value::Number(10.0),
+            "SUBTOTAL must recalculate after flushing pending dep update"
+        );
+
+        // Part B: `PartialUntaintedAdopted` in `poll_silent_recalc` must NOT auto-recalculate
+        // when the user toggled manual calculation mode while `bg_recalc_rx` was in flight.
+        let (mut app2, _ctx2) = new_test_app();
+        app2.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        app2.wb.sheet_mut(0).set(1, 0, Cell { value: Value::Number(0.0), formula: Some("=A1*10".into()) });
+        app2.wb.sheet_mut(0).set(0, 1, Cell { value: Value::Number(5.0), formula: None });
+        app2.wb.sheet_mut(0).set(1, 1, Cell { value: Value::Number(50.0), formula: Some("=B1*10".into()) });
+        app2.set_deps(sheetcore::formula::deps::Deps::build(&app2.wb).into());
+        app2.deps_built = true;
+
+        let base_revs: Vec<u64> = app2.wb.sheets.iter().map(|s| s.cell_revision()).collect();
+        let mut bg_wb = app2.wb.clone();
+        sheetcore::formula::recalc_all(&mut bg_wb);
+
+        // Concurrent edit to B1 while BG recalc was running, with manual calculation enabled
+        // (matching snapshot `calc_manual` so `apply_with_deps_and_edits` returns `PartialUntaintedAdopted`).
+        app2.wb.sheet_mut(0).set(0, 1, Cell { value: Value::Number(7.0), formula: None });
+        app2.bg_recalc_concurrent_edits.push((0, 0, 1));
+        app2.manual_calc = true;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        app2.bg_recalc_rx = Some(rx);
+        tx.send((
+            app2.doc_uid,
+            app2.wb_epoch,
+            app2.doc_gen,
+            CalculatedSnapshot {
+                revisions: base_revs,
+                workbook: Box::new(bg_wb),
+            },
+            None,
+        ))
+        .unwrap();
+
+        app2.poll_silent_recalc();
+        assert_eq!(app2.wb.sheet(0).value(1, 0), Value::Number(10.0), "untainted A2 adopts BG value");
+        assert_eq!(
+            app2.wb.sheet(0).value(1, 1),
+            Value::Number(50.0),
+            "manual mode must NOT auto-recalculate concurrently edited B2"
+        );
+        assert!(app2.wb.calc_pending, "manual mode must mark pending calculation");
+        assert!(app2.bg_recalc_rx.is_none(), "manual mode must NOT spawn follow-up BG recalc");
     }
 
     #[test]
