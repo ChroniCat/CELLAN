@@ -350,6 +350,12 @@ impl Sheet {
         } else {
             shift.insertions.first().copied().unwrap_or(shift.at)
         };
+        if !self.declared_dynamic_formulas.is_empty() {
+            self.declared_dynamic_formulas = self.declared_dynamic_formulas.iter().filter_map(|k| {
+                if rows { Some(CellRef::new(shift.map_bounded(k.row)?, k.col)) }
+                else { Some(CellRef::new(k.row, shift.map_bounded(k.col)?)) }
+            }).collect();
+        }
         if !self.arrays.is_empty() {
             // 刚从 OOXML 读入、尚未重算时，CSE 尾格还没有 spilled 标记。
             // 先登记旧范围；即使本次删掉了锚点，剩余的缓存尾格也能被清理。
@@ -601,6 +607,12 @@ impl Sheet {
         self.coordinates_shifted();
 
         // 1. Pre-register legacy CSE array tails and permute spilled / spill_shapes / arrays.
+        if !self.declared_dynamic_formulas.is_empty() {
+            self.declared_dynamic_formulas = self.declared_dynamic_formulas.iter().map(|k| {
+                if rows { CellRef::new(perm(k.row), k.col) }
+                else { CellRef::new(k.row, perm(k.col)) }
+            }).collect();
+        }
         let mut orphan_tails: Vec<(u32, u32, u32, u32)> = Vec::new();
         if !self.arrays.is_empty() {
             for &(anchor, (r1, c1, r2, c2)) in &self.arrays {
@@ -2743,6 +2755,10 @@ impl Sheet {
         }
         let min_at = del_map.min_at();
         self.coordinates_shifted();
+        if !self.declared_dynamic_formulas.is_empty() {
+            self.declared_dynamic_formulas = self.declared_dynamic_formulas.iter()
+                .filter_map(|k| Some(CellRef::new(del_map.map(k.row)?, k.col))).collect();
+        }
 
         if !self.arrays.is_empty() {
             for &(anchor, (r1, c1, r2, c2)) in &self.arrays {

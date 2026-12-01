@@ -861,6 +861,9 @@ pub struct Sheet {
     /// 动态数组锚点 → 本次重算写回的精确形状 (rows, cols)。1×1 也记录；
     /// 跨表只重算时用它识别可信锚点，不能靠 spilled 邻接尾格猜形状。
     pub spill_shapes: CellMetadata<CellRef, (u32, u32)>,
+    /// Dynamic formula declarations imported from OOXML, independent of the
+    /// current spill cache. A declared formula can legitimately return a scalar.
+    pub(crate) declared_dynamic_formulas: CellSet<CellRef>,
     /// 老式 CSE 数组公式：锚点 → 覆盖区域（保存时要写回 t="array" ref）
     pub arrays: Vec<(CellRef, (u32, u32, u32, u32))>,
     /// Excel 表格对象（ListObject）
@@ -1025,6 +1028,7 @@ impl Sheet {
             cleared: CellJournal::default(),
             spilled: CellSet::default(),
             spill_shapes: CellMetadata::default(),
+            declared_dynamic_formulas: CellSet::default(),
             arrays: Vec::new(),
             tables: Vec::new(),
             pictures: Vec::new(),
@@ -1203,6 +1207,41 @@ impl Sheet {
         self.cells.formula_of(r, c)
     }
 
+    pub(crate) fn saved_spill_shapes(&self) -> CellMetadata<CellRef, (u32, u32)> {
+        let mut shapes = self.spill_shapes.clone();
+        for anchor in &self.declared_dynamic_formulas {
+            if !shapes.contains_key(anchor) {
+                shapes.insert(*anchor, (1, 1));
+            }
+        }
+        shapes
+    }
+
+    fn forget_dynamic_declaration(&mut self, key: CellRef) {
+        if !self.declared_dynamic_formulas.remove_if_present(&key) { return; }
+        let Some((h, w)) = self.spill_shapes.remove(&key) else { return };
+        if h > 1 || w > 1 {
+            // Once the input formula is replaced, an immediate Save As must
+            // not serialize its old footprint. A user-overwritten tail has
+            // already lost its ownership in `spilled` and is kept.
+            let bottom = key.row.saturating_add(h.saturating_sub(1));
+            let right = key.col.saturating_add(w.saturating_sub(1));
+            let tails: Vec<_> = self.spilled.iter().copied().filter(|k|
+                (key.row..=bottom).contains(&k.row) && (key.col..=right).contains(&k.col)
+            ).collect();
+            for tail in tails {
+                self.spilled.remove_if_present(&tail);
+                if self.cells.remove(tail.row, tail.col).is_some() { self.cleared.insert(tail); }
+            }
+        }
+    }
+
+    fn forget_dynamic_rect(&mut self, r1: u32, c1: u32, r2: u32, c2: u32) {
+        let removed: Vec<_> = self.declared_dynamic_formulas.iter().copied()
+            .filter(|k| (r1..=r2).contains(&k.row) && (c1..=c2).contains(&k.col)).collect();
+        for k in removed { self.forget_dynamic_declaration(k); }
+    }
+
     #[inline]
     pub(crate) fn formula_arc_of(&self, r: u32, c: u32) -> Option<&std::sync::Arc<str>> {
         self.cells.formula_arc_of(r, c)
@@ -1226,6 +1265,7 @@ impl Sheet {
     #[allow(dead_code)]
     pub(crate) fn strip_formulas_in_rect(&mut self, r1: u32, c1: u32, r2: u32, c2: u32) -> usize {
         let cleared = self.cells.strip_formulas_in_rect(r1, c1, r2, c2, &mut self.cleared);
+        if cleared > 0 { self.forget_dynamic_rect(r1, c1, r2, c2); }
         if cleared > 0 && !self.loading {
             self.edited = true;
         }
@@ -1273,6 +1313,11 @@ impl Sheet {
             self.edited = true;
         }
         let key = CellRef::new(r, c);
+        if !self.loading && self.declared_dynamic_formulas.contains(&key)
+            && self.formula_of(r, c) != cell.formula.as_deref()
+        {
+            self.forget_dynamic_declaration(key);
+        }
         // 往溢出区里写东西 = 用户覆盖：从这个集合里摘掉，重算时才会判成 #SPILL!，
         // 而不是被 clear_spills 当成旧溢出值删掉（那会静默吞掉用户输入）。
         // 溢出写回自己是先 set 再 insert，顺序不受影响。
@@ -1308,6 +1353,7 @@ impl Sheet {
         }
         let key = CellRef::new(r, c);
         let out = self.cells.remove(r, c);
+        self.forget_dynamic_declaration(key);
         // 删掉的格子要登记，否则保存时会把基准文件里的旧值又写回去
         // （拖动移动、剪切这类「先删后写」的操作全靠这个）
         if out.is_some() {
@@ -1330,6 +1376,11 @@ impl Sheet {
     }
 
     pub fn clear(&mut self) {
+        if !self.declared_dynamic_formulas.is_empty() {
+            for key in std::mem::take(&mut self.declared_dynamic_formulas) {
+                self.spill_shapes.remove(&key);
+            }
+        }
         self.cells.clear();
     }
 
@@ -2006,6 +2057,7 @@ impl Sheet {
         let (r1, r2) = (r1.min(r2), r1.max(r2));
         let (c1, c2) = (c1.min(c2), c1.max(c2));
         let removed = self.cells.clear_rect(r1, c1, r2, c2, &mut self.cleared);
+        if removed > 0 { self.forget_dynamic_rect(r1, c1, r2, c2); }
         if removed > 0 && !self.loading {
             self.edited = true;
         }

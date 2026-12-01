@@ -2088,6 +2088,7 @@ fn cell(
                                 let anchor = CellRef::new(pos.0, pos.1);
                                 if dynamic {
                                     ensure!((rect.0, rect.1) == pos, "动态数组锚点与范围不一致");
+                                    dst.sheet.declared_dynamic_formulas.insert(anchor);
                                     dst.sheet
                                         .spill_shapes
                                         .insert(anchor, (rect.2 - rect.0 + 1, rect.3 - rect.1 + 1));

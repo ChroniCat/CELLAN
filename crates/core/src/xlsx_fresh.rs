@@ -3248,7 +3248,7 @@ impl SharedFormulaPlan {
             if !arrays.is_empty() && arrays.contains_key(&key) {
                 continue;
             }
-            if !sheet.spill_shapes.is_empty() && sheet.spill_shapes.contains_key(&key) {
+            if sheet.spill_shapes.contains_key(&key) || sheet.declared_dynamic_formulas.contains(&key) {
                 continue;
             }
             if let Some(f) = cell.formula.as_ref() {
@@ -3547,6 +3547,7 @@ fn write_value_buf(
         && !crate::formula::is_table_formula(f_raw)
         && (arrays.is_empty() || !arrays.contains_key(&key))
         && (sheet.spill_shapes.is_empty() || !sheet.spill_shapes.contains_key(&key))
+        && !sheet.declared_dynamic_formulas.contains(&key)
         && !(cm_index.is_some() && crate::formula_needs_dynamic_meta(f_raw))
     {
         buf.extend_from_slice(b"<c r=\"");
@@ -3693,6 +3694,7 @@ fn write_value_buf(
         .spill_shapes
         .get(&key)
         .copied()
+        .or_else(|| sheet.declared_dynamic_formulas.contains(&key).then_some((1, 1)))
         .or_else(|| crate::formula_needs_dynamic_meta(f_raw).then_some((1, 1)));
     let f_tag = if let Some((row,col)) = crate::formula::parse_table_formula(f_raw) {
         if let Some(&rect) = arrays.get(&key) {
@@ -4927,7 +4929,7 @@ pub(super) fn write_plain_new_sheet(
 
 pub(super) fn has_dynamic(sheet: &Sheet) -> bool {
     let fixed: std::collections::HashSet<_> = sheet.arrays.iter().map(|(k, _)| k).collect();
-    if sheet.spill_shapes.keys().any(|k| {
+    if sheet.spill_shapes.keys().chain(sheet.declared_dynamic_formulas.iter()).any(|k| {
         !fixed.contains(k) && sheet.get(k.row, k.col).is_some_and(|c| c.formula.is_some())
     }) {
         return true;

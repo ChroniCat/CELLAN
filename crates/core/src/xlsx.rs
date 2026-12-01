@@ -1508,6 +1508,7 @@ pub fn formula_skeleton(wb: &Workbook) -> Workbook {
         }
         s.spilled = sh.spilled.clone();
         s.spill_shapes = sh.spill_shapes.clone();
+        s.declared_dynamic_formulas = sh.declared_dynamic_formulas.clone();
         s.arrays = sh.arrays.clone();
         s.tables = sh.tables.clone();
         sk.sheets.push(s);
@@ -5394,6 +5395,84 @@ mod tests {
                 assert_eq!(diag.open_formula_cache.dirty_formulas, cells, "{formula}");
             }
         }
+    }
+
+    #[test]
+    fn declared_dynamic_formulas_survive_scalar_results_and_save_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.xlsx");
+        let a = CellRef::new(0, 0);
+        let b = CellRef::new(0, 1);
+        let c = CellRef::new(0, 2);
+        let mut seed = Workbook::new_blank();
+        let sheet = &mut seed.sheets[0];
+        let let_formula = "=LET(alpha,{-2,0,3},SUM(IF(alpha>0,alpha^2,-alpha)))";
+        for (key, formula, value) in [(a, let_formula, 11.0), (b, "=1+1", 2.0), (c, "=1+1", 2.0)] {
+            sheet.set(key.row, key.col, Cell { formula: Some(formula.into()), value: Value::Number(value) });
+        }
+        sheet.spill_shapes.insert(a, (1, 1));
+        sheet.spill_shapes.insert(b, (1, 1));
+        save_atomic(&original, &seed).unwrap();
+        let check = |path: &Path, expected: &[CellRef]| {
+            let (book, diag) = load_diag(path).unwrap();
+            assert!(diag.is_complete(), "{:?}", diag.problems);
+            let sheet = book.sheet(0);
+            assert_eq!(sheet.declared_dynamic_formulas.len(), expected.len(), "{path:?}");
+            for key in expected {
+                assert!(sheet.declared_dynamic_formulas.contains(key), "{key:?}");
+                assert_eq!(sheet.spill_shapes.get(key), Some(&(1, 1)));
+            }
+            book
+        };
+        let mut book = check(&original, &[a, b]);
+        let untouched = dir.path().join("untouched.xlsx");
+        save_atomic(&untouched, &book).unwrap();
+        check(&untouched, &[a, b]);
+        crate::formula::recalc_all_force(&mut book);
+        assert_eq!(book.sheet(0).value(0, 0), Value::Number(11.0));
+        assert!(!book.sheet(0).spill_shapes.contains_key(&a));
+        book.sheets[0].set(3, 4, Cell { value: Value::Number(8.0), formula: None });
+        let copy = dir.path().join("delta.xlsx");
+        assert!(save_atomic_with_receipt(&copy, &book).unwrap().used_cell_delta);
+        check(&copy, &[a, b]);
+        let fresh = dir.path().join("fresh.xlsx");
+        fresh::write_direct(&fresh, &book).unwrap();
+        check(&fresh, &[a, b]);
+
+        book.sheets[0].insert_rows(0, 2);
+        let moved = dir.path().join("moved.xlsx");
+        save_atomic(&moved, &book).unwrap();
+        check(&moved, &[CellRef::new(2, 0), CellRef::new(2, 1)]);
+        crate::cells::insert(&mut book.sheets[0], (2, 0, 2, 0), crate::cells::Shift::Horizontal, 1);
+        assert!(book.sheet(0).declared_dynamic_formulas.contains(&CellRef::new(2, 2)));
+        crate::cells::delete(&mut book.sheets[0], (2, 1, 2, 1), crate::cells::Shift::Vertical, 1);
+        assert_eq!(book.sheet(0).declared_dynamic_formulas.len(), 1);
+        let mut book = check(&copy, &[a, b]);
+        book.sheets[0].set(0, 0, Cell { value: Value::Number(2.0), formula: Some("=1+1".into()) });
+        book.sheets[0].clear_cells_rect(0, 1, 0, 1);
+        book.sheets[0].set(0, 1, Cell { value: Value::Number(2.0), formula: Some("=1+1".into()) });
+        let edited = dir.path().join("edited.xlsx");
+        assert!(save_atomic_with_receipt(&edited, &book).unwrap().used_cell_delta);
+        check(&edited, &[]);
+    }
+
+    #[test]
+    fn replacing_declared_dynamic_formula_releases_only_owned_spill_cells() {
+        let mut book = Workbook::new_blank();
+        let sheet = &mut book.sheets[0];
+        let formula = |text: &str| Cell { value: Value::Empty, formula: Some(text.into()) };
+        sheet.set(0, 0, formula("=SEQUENCE(3)"));
+        let anchor = CellRef::new(0, 0);
+        sheet.declared_dynamic_formulas.insert(anchor);
+        crate::formula::recalc_all_force(&mut book);
+        let sheet = &mut book.sheets[0];
+        assert_eq!(sheet.spill_shapes[&anchor], (3, 1));
+        sheet.set(1, 0, Cell { value: Value::Number(99.0), formula: None });
+        sheet.set(0, 0, formula("=2+3"));
+        assert!(!sheet.declared_dynamic_formulas.contains(&anchor));
+        assert!(!sheet.spill_shapes.contains_key(&anchor));
+        assert_eq!(sheet.value(1, 0), Value::Number(99.0));
+        assert_eq!(sheet.value(2, 0), Value::Empty);
     }
 
     #[test]

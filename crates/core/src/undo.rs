@@ -58,6 +58,7 @@ impl CellDelta {
 pub struct SheetSnapshot {
     pub sheet: usize,
     pub cells: Vec<(u32, u32, Cell, u16)>,
+    declared_dynamic_formulas: crate::model::CellSet<CellRef>,
     pub merges: Vec<(u32, u32, u32, u32)>,
     pub notes: Vec<((u32, u32), crate::notes::Note)>,
     pub threads: Vec<((u32, u32), crate::notes::ThreadedComment)>,
@@ -66,6 +67,7 @@ pub struct SheetSnapshot {
 pub fn snapshot_sheet(sheet: &Sheet, idx: usize) -> SheetSnapshot {
     SheetSnapshot {
         sheet: idx,
+        declared_dynamic_formulas: sheet.declared_dynamic_formulas.clone(),
         cells: sheet
             .iter_views()
             .map(|(k, c)| {
@@ -100,6 +102,7 @@ pub fn restore_sheet(sheet: &mut Sheet, snap: &SheetSnapshot) {
         }
     }
     sheet.merges = snap.merges.clone().into();
+    sheet.declared_dynamic_formulas = snap.declared_dynamic_formulas.clone();
     sheet.merges_dirty = true;
     sheet.notes.clear();
     for &((r, c), ref n) in &snap.notes {
@@ -3093,6 +3096,7 @@ fn sheet_styles_match(a: &Sheet, b: &Sheet) -> bool {
 
 fn target_matches(a: &Sheet, b: &Sheet) -> bool {
     a.identity == b.identity && a.name == b.name && a.arrays == b.arrays
+        && a.declared_dynamic_formulas == b.declared_dynamic_formulas
         && a.tables == b.tables && a.pictures == b.pictures && a.merges == b.merges
         && a.cols == b.cols && a.rows == b.rows
         && a.col_styles == b.col_styles && a.row_styles == b.row_styles
