@@ -499,7 +499,7 @@ fn pivot_plan(
             }],
             selected_preset: Some(0),
             auto_expand: false,
-            auto_refresh: false,
+            auto_refresh: true,
             error_msg: None,
             pick_target: None,
             pick_time: 0.0,

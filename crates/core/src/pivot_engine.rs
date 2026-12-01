@@ -355,7 +355,7 @@ impl Default for PivotTableOptions {
             show_data_bars: false,
             highlight_outliers: false,
             auto_expand_source: true,
-            auto_refresh: false,
+            auto_refresh: true,
             defer_layout_update: false,
             row_ext: Vec::new(),
             col_ext: Vec::new(),

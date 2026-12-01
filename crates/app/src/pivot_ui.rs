@@ -447,7 +447,8 @@ impl SheetApp {
             };
 
         let source_sheet_name = self.wb.sheet(source_sheet_idx).name.clone();
-        let default_preset = (has_source && !presets.is_empty()).then_some(0);
+        // 插入数据透视表默认创建空白透视表（由用户在右侧字段面板拖拽，也可在下方任选智能推荐视图）
+        let default_preset: Option<usize> = None;
         let (est_h, est_w) = if has_source {
             estimate_pivot_footprint(
                 &self.wb,
@@ -482,7 +483,7 @@ impl SheetApp {
             presets,
             selected_preset: default_preset,
             auto_expand: true,
-            auto_refresh: false,
+            auto_refresh: true,
             error_msg: None,
             pick_target: None,
             pick_time: 0.0,
@@ -496,11 +497,12 @@ impl SheetApp {
         });
     }
 
-    fn sync_pivot_wizard_source(&self, wiz: &mut PivotCreateWizard, keep_blank_if_blank: bool) {
+    fn sync_pivot_wizard_source(&self, wiz: &mut PivotCreateWizard, keep_preset_if_selected: bool) {
         wiz.error_msg = None;
         match parse_pivot_source_text(&self.wb, wiz.source_sheet_idx, &wiz.source_text) {
             Ok((si, rect)) => {
-                let changed = !wiz.has_source || wiz.source_sheet_idx != si || wiz.source_rect != rect;
+                let sheet_changed = wiz.source_sheet_idx != si;
+                let changed = !wiz.has_source || sheet_changed || wiz.source_rect != rect;
                 wiz.source_sheet_idx = si;
                 wiz.source_sheet_name = self.wb.sheet(si).name.clone();
                 wiz.source_rect = rect;
@@ -509,13 +511,12 @@ impl SheetApp {
                     let sh = self.wb.sheet(si);
                     wiz.profiles = profile_source_fields(sh, &self.wb.styles, rect);
                     wiz.presets = suggest_presets(rect, &wiz.profiles);
-                    wiz.selected_preset = if wiz.presets.is_empty() {
-                        None
-                    } else if keep_blank_if_blank && wiz.selected_preset.is_none() {
-                        None
-                    } else {
-                        Some(wiz.selected_preset.unwrap_or(0).min(wiz.presets.len() - 1))
-                    };
+                    wiz.selected_preset =
+                        if wiz.presets.is_empty() || !keep_preset_if_selected || sheet_changed {
+                            None
+                        } else {
+                            wiz.selected_preset.map(|i| i.min(wiz.presets.len() - 1))
+                        };
                     self.refresh_wizard_dest_if_auto(wiz);
                 }
             }
@@ -682,6 +683,7 @@ impl SheetApp {
 
         let mut deltas = Vec::new();
         let mut col_widths = Vec::new();
+        let rev_before_write = self.wb.sheets[target_sheet_idx].cell_revision();
         let rect = if inserted_sheet_idx.is_some() {
             let target_sh = &mut self.wb.sheets[target_sheet_idx];
             if model.spec.rows.is_empty()
@@ -746,11 +748,26 @@ impl SheetApp {
             out_r
         };
 
+        let rev_after_write = self.wb.sheets[target_sheet_idx].cell_revision();
         model.rect = rect;
+        model.last_source_rev = if target_sheet_idx == resolved_src_idx {
+            rev_after_write
+        } else {
+            src_rev
+        };
         model.last_meta = computed.meta;
         model.last_meta.rect = rect;
         let new_id = model.id;
         self.wb.pivots.push(model);
+        self.sync_same_sheet_pivot_revs_after_write(
+            new_id,
+            target_sheet_idx,
+            rect,
+            rev_before_write,
+            rev_after_write,
+        );
+        let post_write_digests =
+            self.capture_same_sheet_source_digests(target_sheet_idx, rev_after_write);
 
         let inserted_sheet = inserted_sheet_idx.map(|idx| (idx, self.wb.sheets[idx].clone()));
         self.commit_pivot_tx(
@@ -767,6 +784,11 @@ impl SheetApp {
                 removed_before,
                 removed_after: self.wb.pivots_removed_parts.clone(),
             },
+        );
+        self.sync_same_sheet_pivot_revs_after_recalc(
+            target_sheet_idx,
+            rev_after_write,
+            &post_write_digests,
         );
 
         if self.sheet_idx != target_sheet_idx {
@@ -1196,6 +1218,7 @@ impl SheetApp {
         let before_cells = capture_rect_cells(&self.wb.sheets[target_sheet], dirty_rect);
         let before_widths =
             capture_col_widths(&self.wb.sheets[target_sheet], dirty_rect.1, dirty_rect.3);
+        let rev_before_write = self.wb.sheets[target_sheet].cell_revision();
 
         // 清除旧透视表占用的单元格与样式
         {
@@ -1225,12 +1248,18 @@ impl SheetApp {
                 &model_clone,
             )
         };
+        let rev_after_write = self.wb.sheets[target_sheet].cell_revision();
+        let src_is_target = self.source_sheet_index_of(&self.wb.pivots[pidx]) == Some(target_sheet);
 
         let prev_theme_palette = self.wb.pivots[pidx].last_meta.theme_accent_palette;
         let model = &mut self.wb.pivots[pidx];
         model.spec.source = src_rect;
         model.rect = new_rect;
-        model.last_source_rev = src_rev;
+        model.last_source_rev = if src_is_target {
+            rev_after_write
+        } else {
+            src_rev
+        };
         model.modified = true;
         model.last_meta = computed.meta;
         model.last_meta.rect = new_rect;
@@ -1238,6 +1267,14 @@ impl SheetApp {
             model.last_meta.theme_accent_palette = prev_theme_palette;
         }
         let name = model.name.clone();
+        let full_r = union_rect(dirty_rect, new_rect);
+        self.sync_same_sheet_pivot_revs_after_write(
+            pivot_id,
+            target_sheet,
+            full_r,
+            rev_before_write,
+            rev_after_write,
+        );
         let linked: Vec<_> = self
             .wb
             .sheets
@@ -1282,13 +1319,14 @@ impl SheetApp {
             target.charts_dirty = true;
         }
 
-        let full_r = union_rect(dirty_rect, new_rect);
         let deltas = build_rect_deltas(
             target_sheet,
             &before_cells,
             &self.wb.sheets[target_sheet],
             full_r,
         );
+        let post_write_digests =
+            self.capture_same_sheet_source_digests(target_sheet, rev_after_write);
         if record_undo {
             let col_widths = build_col_width_deltas(
                 &before_widths,
@@ -1322,6 +1360,12 @@ impl SheetApp {
             };
             self.apply_tx_effects(label, &effects);
         }
+        self.sync_same_sheet_pivot_revs_after_recalc(
+            target_sheet,
+            rev_after_write,
+            &post_write_digests,
+        );
+        self.pivot_ui.last_auto_check_rev.remove(&pivot_id);
 
         self.pivot_ui.profiles_cache = None;
         self.pivot_ui.distinct_items_cache.clear();
@@ -1456,14 +1500,107 @@ impl SheetApp {
         }
     }
 
+    /// 同表透视表写回后，同步同表其它原本未过期的兄弟透视表 `last_source_rev`，
+    /// 避免写透视表自身单元格推进 `cell_revision` 后造成虚假“源数据已更新”或双透视表互相循环刷新。
+    fn sync_same_sheet_pivot_revs_after_write(
+        &mut self,
+        written_pivot_id: u64,
+        target_sheet: usize,
+        written_rect: Region,
+        rev_before_write: u64,
+        rev_after_write: u64,
+    ) {
+        if rev_after_write == rev_before_write {
+            return;
+        }
+        let target_identity = self.wb.sheets.get(target_sheet).map(|s| s.identity);
+        let target_name = self.wb.sheets.get(target_sheet).map(|s| s.name.clone());
+        for p in &mut self.wb.pivots {
+            if p.id == written_pivot_id || p.last_source_rev != rev_before_write {
+                continue;
+            }
+            let sourced_from_target = match (p.source_sheet_id, target_identity) {
+                (Some(sid), Some(tid)) => sid == tid,
+                _ => target_name
+                    .as_deref()
+                    .is_some_and(|n| p.source_sheet.eq_ignore_ascii_case(n)),
+            };
+            if sourced_from_target && !rect_overlaps(written_rect, pivot_source_watch_rect(p)) {
+                p.last_source_rev = rev_after_write;
+            }
+        }
+    }
+
+    /// 若同表存在依赖本表源区的透视表且本表含公式，在重算下游公式（如同表 `GETPIVOTDATA`）前记录各源区公式摘要。
+    fn capture_same_sheet_source_digests(
+        &self,
+        target_sheet: usize,
+        expected_rev: u64,
+    ) -> Vec<(u64, Region, u64)> {
+        let Some(sh) = self.wb.sheets.get(target_sheet) else {
+            return Vec::new();
+        };
+        if !sh.has_formulas() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for p in &self.wb.pivots {
+            if p.last_source_rev == expected_rev && self.source_sheet_index_of(p) == Some(target_sheet) {
+                let watch = pivot_source_watch_rect(p);
+                out.push((p.id, watch, source_formula_digest(sh, watch)));
+            }
+        }
+        out
+    }
+
+    /// 透视表写回后若下游公式重算仅改动了源区外的公式格（如本表 `GETPIVOTDATA`），同步推进 `last_source_rev`，
+    /// 防止触发虚假刷新提示或无限自动刷新循环。
+    fn sync_same_sheet_pivot_revs_after_recalc(
+        &mut self,
+        target_sheet: usize,
+        rev_before_recalc: u64,
+        digests: &[(u64, Region, u64)],
+    ) {
+        if digests.is_empty() {
+            return;
+        }
+        let Some(sh) = self.wb.sheets.get(target_sheet) else {
+            return;
+        };
+        let rev_after_recalc = sh.cell_revision();
+        if rev_after_recalc == rev_before_recalc {
+            return;
+        }
+        for &(pid, watch, before_digest) in digests {
+            if source_formula_digest(sh, watch) == before_digest
+                && let Some(p) = self.wb.pivots.iter_mut().find(|p| p.id == pid)
+                && p.last_source_rev == rev_before_recalc
+            {
+                p.last_source_rev = rev_after_recalc;
+            }
+        }
+    }
+
+    fn pivot_auto_refresh_blocked(&self) -> bool {
+        (self.is_collab_guest() && !self.joined_doc && !self.room_lost)
+            || self.net.as_ref().is_some_and(crate::net::Net::pending_structure)
+            || self.deps_pending
+    }
+
     /// P2：自动检测源表修改，若透视表开启了「自动刷新」则静默重算。
     pub(crate) fn tick_pivot_auto_refresh(&mut self) {
-        if self.editing.is_some() || self.pivot_ui.bg_rx.is_some() {
+        if self.editing.is_some()
+            || self.pivot_ui.bg_rx.is_some()
+            || self.pivot_auto_refresh_blocked()
+        {
             return;
         }
         let mut to_refresh = Vec::new();
         for p in &self.wb.pivots {
             if p.target_sheet != self.sheet_idx || !p.options.auto_refresh {
+                continue;
+            }
+            if self.wb.sheet(p.target_sheet).protection.is_some() {
                 continue;
             }
             if let Some(si) = self.source_sheet_index_of(p) {
@@ -2299,7 +2436,7 @@ impl SheetApp {
                             cell_name(rect.0, rect.1),
                             cell_name(rect.2, rect.3)
                         );
-                        self.sync_pivot_wizard_source(&mut wiz, false);
+                        self.sync_pivot_wizard_source(&mut wiz, true);
                         if self.sheet_idx != wiz.dest_sheet_idx
                             && wiz.dest_sheet_idx < self.wb.sheets.len()
                         {
@@ -2483,7 +2620,7 @@ impl SheetApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("2. 智能推荐视图（一键出表，创建后仍可随时拖拽调整）")
+                        egui::RichText::new("2. 初始布局（默认空白透视表，也可直接选智能推荐）")
                             .strong()
                             .size(13.0)
                             .color(pal.text),
@@ -2502,49 +2639,49 @@ impl SheetApp {
                     ui.add_space(4.0);
                 }
 
-                // 推荐卡片列表 + 空白透视表卡片
-                let card_w = ui.available_width();
-                for (i, preset) in wiz.presets.iter().enumerate() {
-                    let selected = wiz.selected_preset == Some(i);
-                    let fill = if selected {
-                        pal.accent_tint
-                    } else {
-                        pal.card_bg
-                    };
-                    let stroke = if selected {
-                        Stroke::new(1.5, pal.accent)
-                    } else {
-                        Stroke::new(1.0, pal.card_border)
-                    };
-                    let resp = egui::Frame::NONE
-                        .fill(fill)
-                        .stroke(stroke)
+                // 空白透视表卡片置顶并默认选中，智能推荐卡片排列在下方
+                ui.scope(|ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    let card_w = ui.available_width();
+
+                    let blank_sel = wiz.selected_preset.is_none();
+                    let blank_resp = egui::Frame::NONE
+                        .fill(if blank_sel { pal.accent_tint } else { pal.card_bg })
+                        .stroke(if blank_sel {
+                            Stroke::new(1.5, pal.accent)
+                        } else {
+                            Stroke::new(1.0, pal.card_border)
+                        })
                         .corner_radius(6.0)
                         .inner_margin(egui::Margin::symmetric(10, 7))
                         .show(ui, |ui| {
                             ui.set_width((card_w - 22.0).max(200.0));
                             ui.horizontal(|ui| {
                                 egui::Frame::NONE
-                                    .fill(if selected { pal.accent } else { pal.accent_tint })
+                                    .fill(if blank_sel { pal.accent } else { pal.accent_tint })
                                     .corner_radius(3.0)
                                     .inner_margin(egui::Margin::symmetric(5, 1))
                                     .show(ui, |ui| {
                                         ui.label(
-                                            egui::RichText::new("推荐")
-                                                .color(if selected { pal.on_accent() } else { pal.accent })
+                                            egui::RichText::new("默认")
+                                                .color(if blank_sel {
+                                                    pal.on_accent()
+                                                } else {
+                                                    pal.accent
+                                                })
                                                 .strong()
                                                 .size(11.0),
                                         );
                                     });
                                 ui.vertical(|ui| {
                                     ui.label(
-                                        egui::RichText::new(&preset.title)
+                                        egui::RichText::new("空白数据透视表")
                                             .strong()
                                             .size(13.0)
                                             .color(pal.text),
                                     );
                                     ui.label(
-                                        egui::RichText::new(&preset.subtitle)
+                                        egui::RichText::new("打开右侧字段面板自行拖拽布局")
                                             .size(11.0)
                                             .color(pal.text_weak),
                                     );
@@ -2553,53 +2690,90 @@ impl SheetApp {
                         })
                         .response
                         .interact(Sense::click());
-                    if resp.hovered() {
+                    if blank_resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
-                    if resp.clicked() {
-                        wiz.selected_preset = Some(i);
+                    if blank_resp.clicked() {
+                        wiz.selected_preset = None;
                         wiz.error_msg = None;
                         preset_changed = true;
                     }
-                    if resp.double_clicked() {
-                        wiz.selected_preset = Some(i);
+                    if blank_resp.double_clicked() {
+                        wiz.selected_preset = None;
                         wiz.error_msg = None;
                         confirm = true;
                     }
-                    ui.add_space(4.0);
-                }
 
-                // 空白透视表选项
-                let blank_sel = wiz.selected_preset.is_none();
-                let resp = egui::Frame::NONE
-                    .fill(if blank_sel { pal.accent_tint } else { pal.card_bg })
-                    .stroke(if blank_sel {
-                        Stroke::new(1.5, pal.accent)
-                    } else {
-                        Stroke::new(1.0, pal.card_border)
-                    })
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::symmetric(10, 7))
-                    .show(ui, |ui| {
-                        ui.set_width((card_w - 22.0).max(200.0));
-                        ui.label(
-                            egui::RichText::new("空白数据透视表（打开右侧字段面板自行拖拽布局）")
-                                .size(12.0)
-                                .color(pal.text),
-                        );
-                    })
-                    .response
-                    .interact(Sense::click());
-                if resp.clicked() {
-                    wiz.selected_preset = None;
-                    wiz.error_msg = None;
-                    preset_changed = true;
-                }
-                if resp.double_clicked() {
-                    wiz.selected_preset = None;
-                    wiz.error_msg = None;
-                    confirm = true;
-                }
+                    for (i, preset) in wiz.presets.iter().enumerate() {
+                        ui.add_space(4.0);
+                        let selected = wiz.selected_preset == Some(i);
+                        let fill = if selected {
+                            pal.accent_tint
+                        } else {
+                            pal.card_bg
+                        };
+                        let stroke = if selected {
+                            Stroke::new(1.5, pal.accent)
+                        } else {
+                            Stroke::new(1.0, pal.card_border)
+                        };
+                        let resp = egui::Frame::NONE
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.set_width((card_w - 22.0).max(200.0));
+                                ui.horizontal(|ui| {
+                                    egui::Frame::NONE
+                                        .fill(if selected { pal.accent } else { pal.accent_tint })
+                                        .corner_radius(3.0)
+                                        .inner_margin(egui::Margin::symmetric(5, 1))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new("推荐")
+                                                    .color(if selected {
+                                                        pal.on_accent()
+                                                    } else {
+                                                        pal.accent
+                                                    })
+                                                    .strong()
+                                                    .size(11.0),
+                                            );
+                                        });
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(&preset.title)
+                                                .strong()
+                                                .size(13.0)
+                                                .color(pal.text),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(&preset.subtitle)
+                                                .size(11.0)
+                                                .color(pal.text_weak),
+                                        );
+                                    });
+                                });
+                            })
+                            .response
+                            .interact(Sense::click());
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            wiz.selected_preset = Some(i);
+                            wiz.error_msg = None;
+                            preset_changed = true;
+                        }
+                        if resp.double_clicked() {
+                            wiz.selected_preset = Some(i);
+                            wiz.error_msg = None;
+                            confirm = true;
+                        }
+                    }
+                });
+                let card_w = ui.available_width();
 
                 if let Some(err) = &wiz.error_msg {
                     ui.add_space(6.0);
@@ -2763,6 +2937,8 @@ impl SheetApp {
         ui_kit::side_panel_card("pivot_field_sidebar", 326.0, 240.0..=520.0).show(
             ctx,
             |ui, inner_w| {
+                        // 侧边栏支持拖拽字段到四宫格，禁用 Label 文字划选防止拖动时误选整片字段名（搜索框 TextEdit 不受影响）
+                        ui.style_mut().interaction.selectable_labels = false;
                         let mut edit_model = model.clone();
                         let mut changed_label: Option<String> = None;
 
@@ -2937,6 +3113,7 @@ impl SheetApp {
                                                         .strong(),
                                                     )
                                                     .truncate()
+                                                    .selectable(false)
                                                     .sense(Sense::drag()),
                                                 );
                                                 if drag_lbl.hovered() {
@@ -3314,6 +3491,7 @@ impl SheetApp {
                             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                                 self.pivot_ui.drag = None;
                             } else {
+                                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                                 // 绘制跟随鼠标的悬浮拖拽芯片
                                 if let Some(pos) = pointer_pos {
                                     egui::Area::new(egui::Id::new("pivot_drag_ghost"))
@@ -3572,11 +3750,15 @@ impl SheetApp {
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
         child.set_clip_rect(inner);
-        child.label(
-            egui::RichText::new(title)
-                .strong()
-                .size(11.0)
-                .color(if hovered { pal.accent } else { pal.text_weak }),
+        child.style_mut().interaction.selectable_labels = false;
+        child.add(
+            egui::Label::new(
+                egui::RichText::new(title)
+                    .strong()
+                    .size(11.0)
+                    .color(if hovered { pal.accent } else { pal.text_weak }),
+            )
+            .selectable(false),
         );
         child.add_space(2.0);
         egui::ScrollArea::vertical()
@@ -5050,6 +5232,7 @@ impl SheetApp {
         let mut collapse_click: Option<(u64, bool, Vec<String>)> = None;
         let mut filter_click: Option<(u64, PivotFilterTarget, Pos2)> = None;
         let mut stale_refresh_id: Option<u64> = None;
+        let mut auto_refresh_ids: Vec<(u64, u64)> = Vec::new();
         let mut hit_rects: Vec<Rect> = Vec::new();
 
         // 按单元格所在冻结/滚动窗格返回精确裁剪区，避免冻结线外滚入的按钮压在冻结表头上
@@ -5327,12 +5510,13 @@ impl SheetApp {
                 }
             }
 
-            // 4. P2 源数据变动感知浮标（源表被改过或新增了连续数据行时浮现一键刷新胶囊）
+            // 4. P2 源数据变动感知：开启自动刷新时即刻触发静默更新；关闭或冲突需人工介入时显示可点击刷新胶囊
             if !readonly
                 && let Some(src_idx) = self.source_sheet_index_of(model)
             {
                 let src_sh = &self.wb.sheets[src_idx];
-                let rev_changed = src_sh.cell_revision() != model.last_source_rev;
+                let rev = src_sh.cell_revision();
+                let rev_changed = rev != model.last_source_rev;
                 let extra_rows = if model.options.auto_expand_source {
                     let excluded = self.excluded_pivot_rects_on_sheet(src_idx);
                     detect_expanded_source_excluding(src_sh, model.spec.source, &excluded)
@@ -5341,8 +5525,20 @@ impl SheetApp {
                 } else {
                     0
                 };
-                if rev_changed || extra_rows > 0 {
-                    let pill_txt = if extra_rows > 0 {
+                let can_auto_now = model.options.auto_refresh
+                    && rev_changed
+                    && self.editing.is_none()
+                    && self.pivot_ui.bg_rx.is_none()
+                    && !self.pivot_auto_refresh_blocked()
+                    && self.wb.sheet(sheet_idx).protection.is_none()
+                    && self.pivot_ui.last_auto_check_rev.get(&model.id) != Some(&rev);
+                if can_auto_now {
+                    auto_refresh_ids.push((model.id, rev));
+                } else if rev_changed || extra_rows > 0 {
+                    let bg_busy = self.pivot_ui.bg_rx.is_some();
+                    let pill_txt = if bg_busy {
+                        "↻ 正在刷新透视表…".into()
+                    } else if extra_rows > 0 {
                         format!("↻ 源表新增 {extra_rows} 行 · 点击刷新")
                     } else {
                         "↻ 源数据已更新 · 点击刷新".into()
@@ -5385,17 +5581,18 @@ impl SheetApp {
                     };
                     let pill = Rect::from_min_size(Pos2::new(px, py), Vec2::new(pill_w, pill_h));
                     hit_rects.push(pill);
+                    // 使用 click_and_drag 完整接管点击与轻微抖动拖拽，防止底层网格画布抢占指针事件
                     let resp = ui.interact(
                         pill,
                         egui::Id::new(("pivot_stale_pill", model.id)),
-                        Sense::click(),
+                        Sense::click_and_drag(),
                     );
-                    let pill_bg = if resp.hovered() {
+                    let pill_bg = if resp.hovered() && !bg_busy {
                         pal.warn_fg
                     } else {
                         pal.warn_bg
                     };
-                    let pill_fg = if resp.hovered() {
+                    let pill_fg = if resp.hovered() && !bg_busy {
                         if pal.theme.is_dark() {
                             Color32::BLACK
                         } else {
@@ -5418,10 +5615,21 @@ impl SheetApp {
                         FontId::proportional(11.0),
                         pill_fg,
                     );
-                    if resp.hovered() {
+                    if resp.hovered() && !bg_busy {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
-                    if resp.clicked() {
+                    let activated = !bg_busy
+                        && (resp.clicked()
+                            || (resp.drag_stopped()
+                                && resp
+                                    .interact_pointer_pos()
+                                    .is_some_and(|p| pill.contains(p))));
+                    let _ = resp.on_hover_text(if bg_busy {
+                        "正在后台刷新数据透视表…"
+                    } else {
+                        "点击立即刷新数据透视表"
+                    });
+                    if activated {
                         stale_refresh_id = Some(model.id);
                     }
                 }
@@ -5435,7 +5643,18 @@ impl SheetApp {
         } else if let Some((pid, target, pos)) = filter_click {
             self.open_pivot_grid_filter(pid, target, pos);
         } else if let Some(pid) = stale_refresh_id {
-            self.recompute_pivot_by_id(pid, "刷新数据透视表", true);
+            if self.editing.is_none() || self.finish_pending_edit() {
+                self.pivot_ui.last_auto_check_rev.remove(&pid);
+                self.recompute_pivot_by_id(pid, "刷新数据透视表", true);
+                ui.ctx().request_repaint();
+            }
+        }
+        if !auto_refresh_ids.is_empty() {
+            for (pid, rev) in auto_refresh_ids {
+                self.pivot_ui.last_auto_check_rev.insert(pid, rev);
+                self.recompute_pivot_by_id(pid, "源数据变动自动刷新透视表", false);
+            }
+            ui.ctx().request_repaint();
         }
     }
 
@@ -6482,6 +6701,7 @@ fn draw_zone_chip(
                                 .color(if accent_highlight { pal.accent } else { pal.text }),
                         )
                         .truncate()
+                        .selectable(false)
                         .sense(Sense::click_and_drag()),
                     );
                     if lbl.hovered() {
@@ -6744,6 +6964,54 @@ fn apply_field_drop(
 }
 
 type Region = (u32, u32, u32, u32);
+
+fn pivot_source_watch_rect(model: &PivotTableModel) -> Region {
+    let (r1, c1, r2, c2) = model.spec.source;
+    if model.options.auto_expand_source {
+        (
+            r1,
+            c1,
+            r2.saturating_add(1).min(sheetcore::sync::MAX_ROWS - 1),
+            c2,
+        )
+    } else {
+        (r1, c1, r2, c2)
+    }
+}
+
+fn source_formula_digest(sheet: &Sheet, rect: Region) -> u64 {
+    use std::hash::{Hash, Hasher};
+    if !sheet.has_formulas() {
+        return 0;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for (pos, view) in sheet.iter_rect_views(rect) {
+        if view.has_formula() {
+            pos.row.hash(&mut hasher);
+            pos.col.hash(&mut hasher);
+            match view.value().as_ref() {
+                Value::Empty => 0u8.hash(&mut hasher),
+                Value::Number(n) => {
+                    1u8.hash(&mut hasher);
+                    n.to_bits().hash(&mut hasher);
+                }
+                Value::Text(s) => {
+                    2u8.hash(&mut hasher);
+                    s.hash(&mut hasher);
+                }
+                Value::Bool(b) => {
+                    3u8.hash(&mut hasher);
+                    b.hash(&mut hasher);
+                }
+                Value::Error(e) => {
+                    4u8.hash(&mut hasher);
+                    std::mem::discriminant(e).hash(&mut hasher);
+                }
+            }
+        }
+    }
+    hasher.finish()
+}
 
 fn rect_overlaps(a: Region, b: Region) -> bool {
     a.0 <= b.2 && b.0 <= a.2 && a.1 <= b.3 && b.1 <= a.3
@@ -8660,7 +8928,8 @@ mod tests {
 
         // 在当前工作表创建透视表（位于 J1，源为 销售明细!A1:H19，默认 auto_expand_source = true）
         app.ribbon_action("InsertPivot", &ctx);
-        let wiz = app.pivot_ui.create_wizard.take().unwrap();
+        let mut wiz = app.pivot_ui.create_wizard.take().unwrap();
+        wiz.selected_preset = Some(0);
         app.create_pivot_from_wizard(wiz);
         assert_eq!(app.wb.pivots.len(), 1);
         let pid = app.wb.pivots[0].id;
@@ -8862,7 +9131,8 @@ mod tests {
 
         // 1) 创建透视表并测试文本字段拖入值区默认 Agg::Count + 同区上下精确重排
         app.open_pivot_create_wizard(None);
-        let wiz = app.pivot_ui.create_wizard.take().unwrap();
+        let mut wiz = app.pivot_ui.create_wizard.take().unwrap();
+        wiz.selected_preset = Some(0);
         app.create_pivot_from_wizard(wiz);
         let pid = app.wb.pivots[0].id;
 
@@ -9072,5 +9342,474 @@ mod tests {
         assert!(app.wb.pivots.is_empty(), "全选透视表按 Delete 应整表干净删除");
         app.do_undo(false);
         assert_eq!(app.wb.pivots.len(), 1, "Ctrl+Z 应完整恢复被删除的透视表");
+    }
+
+    #[test]
+    fn pivot_sidebar_drag_does_not_select_label_text() {
+        let _env = TestEnv::new("pivot-sidebar-drag-no-text-select");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = new_test_app(&ctx);
+        app.seed_pivot_demo_data();
+        app.open_pivot_create_wizard(None);
+        let wiz = app.pivot_ui.create_wizard.take().unwrap();
+        app.create_pivot_from_wizard(wiz);
+        app.pivot_ui.sidebar_open = true;
+        app.pivot_ui.sidebar_pinned = true;
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let run_sidebar = |app: &mut SheetApp, time: f64, events: Vec<egui::Event>| -> egui::FullOutput {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.draw_pivot_sidebar(ctx);
+                },
+            )
+        };
+
+        let find_text_rect = |out: &egui::FullOutput, pred: &dyn Fn(&str) -> bool| -> Option<Rect> {
+            fn walk(shape: &egui::Shape, pred: &dyn Fn(&str) -> bool) -> Option<Rect> {
+                match shape {
+                    egui::Shape::Text(ts) if pred(ts.galley.text()) => {
+                        Some(Rect::from_min_size(ts.pos, ts.galley.size()))
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, pred)),
+                    _ => None,
+                }
+            }
+            out.shapes.iter().find_map(|cs| walk(&cs.shape, pred))
+        };
+
+        let _ = run_sidebar(&mut app, 1.0, vec![]);
+        let out0 = run_sidebar(&mut app, 1.05, vec![]);
+        let field_rect = find_text_rect(&out0, &|t| t.contains("[Abc] 区域"))
+            .expect("应渲染第一个字段标签「[Abc] 区域」");
+        let row_zone_rect = find_text_rect(&out0, &|t| t.trim() == "行")
+            .expect("应渲染「行」投放区标题");
+        let start = field_rect.center();
+        let mid = Pos2::new(start.x, start.y + 42.0);
+        let drop_pos = Pos2::new(row_zone_rect.center().x + 20.0, row_zone_rect.bottom() + 26.0);
+
+        let _ = run_sidebar(&mut app, 1.10, vec![egui::Event::PointerMoved(start)]);
+        let _ = run_sidebar(
+            &mut app,
+            1.15,
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let _ = run_sidebar(&mut app, 1.20, vec![egui::Event::PointerMoved(mid)]);
+        assert!(app.pivot_ui.drag.is_some(), "向下拖动字段标签应进入拖拽态");
+
+        // 拖拽途中触发 Copy：若发生了 Label 文字划选，egui 会输出非空 CopyText 命令
+        let copy_out = run_sidebar(&mut app, 1.25, vec![egui::Event::Copy]);
+        let copied_any = copy_out.platform_output.commands.iter().any(|cmd| {
+            matches!(cmd, egui::OutputCommand::CopyText(s) if !s.is_empty())
+        });
+        assert!(
+            !copied_any,
+            "在透视表侧边栏拖动字段时绝不应选中任何标签文字：{:?}",
+            copy_out.platform_output.commands
+        );
+
+        let _ = run_sidebar(&mut app, 1.30, vec![egui::Event::PointerMoved(drop_pos)]);
+        let _ = run_sidebar(
+            &mut app,
+            1.35,
+            vec![egui::Event::PointerButton {
+                pos: drop_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(app.pivot_ui.drag.is_none(), "松手后应结束拖拽");
+        assert!(
+            !app.wb.pivots[0].spec.rows.is_empty(),
+            "将字段拖入「行」区域后应成功添加到行字段"
+        );
+    }
+
+    #[test]
+    fn pivot_wizard_defaults_to_blank_and_places_blank_card_at_top() {
+        let _env = TestEnv::new("pivot-wizard-blank-default-top");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = new_test_app(&ctx);
+        app.seed_pivot_demo_data();
+
+        app.ribbon_action("InsertPivot", &ctx);
+        {
+            let wiz = app.pivot_ui.create_wizard.as_ref().expect("应打开向导");
+            assert!(
+                wiz.selected_preset.is_none(),
+                "插入数据透视表默认应选中空白透视表，而非推荐预设"
+            );
+            assert!(
+                !wiz.presets.is_empty(),
+                "仍应保留智能推荐预设供用户按需点选"
+            );
+            assert!(
+                wiz.auto_refresh,
+                "插入数据透视表默认应开启源数据改动自动刷新"
+            );
+        }
+
+        // 渲染向导并验证「空白数据透视表」卡片严格位于所有「推荐」卡片上方
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let mut run_wizard = |time: f64| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.draw_pivot_create_wizard(ctx);
+                },
+            )
+        };
+        let _ = run_wizard(1.0);
+        let out = run_wizard(1.05);
+        fn collect_texts(shape: &egui::Shape, acc: &mut Vec<(f32, String)>) {
+            match shape {
+                egui::Shape::Text(ts) => acc.push((ts.pos.y, ts.galley.text().to_string())),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_texts(s, acc);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            collect_texts(&cs.shape, &mut texts);
+        }
+        let blank_y = texts
+            .iter()
+            .find(|(_, t)| t.contains("空白数据透视表"))
+            .map(|(y, _)| *y)
+            .expect("向导应渲染「空白数据透视表」选项");
+        let first_preset_title = app
+            .pivot_ui
+            .create_wizard
+            .as_ref()
+            .unwrap()
+            .presets[0]
+            .title
+            .clone();
+        let rec_y = texts
+            .iter()
+            .find(|(_, t)| t.contains(&first_preset_title))
+            .map(|(y, _)| *y)
+            .expect("向导应渲染首条智能推荐卡片");
+        assert!(
+            blank_y < rec_y,
+            "「空白数据透视表」(y={blank_y}) 应位于智能推荐卡片(y={rec_y})最上方"
+        );
+
+        // 重新同步数据源区域后仍应保持默认空白，不被强行跳回推荐预设
+        {
+            let mut wiz = app.pivot_ui.create_wizard.take().unwrap();
+            wiz.source_text = "A1:H15".into();
+            app.sync_pivot_wizard_source(&mut wiz, true);
+            assert!(
+                wiz.selected_preset.is_none(),
+                "修改数据源区域后默认空白选择不应被推荐预设覆盖"
+            );
+            app.create_pivot_from_wizard(wiz);
+        }
+        assert_eq!(app.wb.pivots.len(), 1);
+        assert!(app.wb.pivots[0].spec.rows.is_empty());
+        assert!(app.wb.pivots[0].spec.cols.is_empty());
+        assert!(app.wb.pivots[0].spec.values.is_empty());
+        assert!(app.wb.pivots[0].options.auto_refresh);
+    }
+
+    #[test]
+    fn pivot_stale_pill_click_and_same_sheet_auto_refresh() {
+        let _env = TestEnv::new("pivot-stale-pill-and-auto-refresh");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = new_test_app(&ctx);
+        app.seed_pivot_demo_data();
+
+        // 1) 同表透视表：创建并配置行列值字段后，last_source_rev 必须与源表最新 revision 对齐（不虚假标脏）
+        app.open_pivot_create_wizard(None);
+        let mut wiz = app.pivot_ui.create_wizard.take().unwrap();
+        assert!(wiz.auto_refresh, "默认开启自动刷新");
+        wiz.selected_preset = Some(0);
+        app.create_pivot_from_wizard(wiz);
+        let pid = app.wb.pivots[0].id;
+        assert_eq!(app.wb.pivots[0].target_sheet, 0);
+        assert_eq!(
+            app.wb.sheet(0).cell_revision(),
+            app.wb.pivots[0].last_source_rev,
+            "同表透视表创建后 last_source_rev 必须与当前源表 revision 同步，不能立即弹出刷新提示"
+        );
+
+        // 同表加一个引用透视表的 GETPIVOTDATA 下游公式，再编辑源数据 -> 绘制网格时应自动更新且不死循环
+        let p_anchor = app.wb.pivots[0].anchor;
+        let p_rect = app.wb.pivots[0].rect;
+        let grand_row = p_rect.2;
+        let val_col = p_anchor.1 + app.wb.pivots[0].last_meta.row_label_cols;
+        let Value::Number(orig_total) = app.wb.sheet(0).value(grand_row, val_col) else {
+            panic!("透视表总计格应为数值");
+        };
+        let formula_col = p_rect.3 + 2;
+        app.wb.sheet_mut(0).set(
+            0,
+            formula_col,
+            Cell {
+                value: Value::Empty,
+                formula: Some(format!("={}", cell_name(grand_row, val_col)).into()),
+            },
+        );
+        app.recalc_all_and_deps_adaptive();
+        app.recompute_pivot_by_id(pid, "同步同表公式", false);
+        assert_eq!(
+            app.wb.sheet(0).cell_revision(),
+            app.wb.pivots[0].last_source_rev,
+            "含同表下游公式时刷新透视表后 last_source_rev 也必须对齐，避免无限循环刷新"
+        );
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0));
+        let run_grid = |app: &mut SheetApp, time: f64, events: Vec<egui::Event>| -> egui::FullOutput {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.poll_pivot_model_bg();
+                    app.tick_pivot_auto_refresh();
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.draw_grid(ui, ctx);
+                    });
+                },
+            )
+        };
+
+        // 修改源表第 1 条数据销售额 +1000，无需手动点击，直接跑一帧即自动更新
+        let Value::Number(old_v) = app.wb.sheet(0).value(1, 5) else {
+            panic!("源表 (1,5) 应为数值");
+        };
+        app.wb.sheet_mut(0).set(
+            1,
+            5,
+            Cell {
+                value: Value::Number(old_v + 1000.0),
+                formula: None,
+            },
+        );
+        let _ = run_grid(&mut app, 1.0, vec![]);
+        assert_eq!(
+            app.wb.sheet(0).value(grand_row, val_col),
+            Value::Number(orig_total + 1000.0),
+            "检测到源数据更新后应自动刷新透视表，无需手动点击"
+        );
+        assert_eq!(
+            app.wb.sheet(0).value(0, formula_col),
+            Value::Number(orig_total + 1000.0),
+            "同表下游公式应随自动刷新同步更新"
+        );
+        let rev_after_auto = app.wb.sheet(0).cell_revision();
+        assert_eq!(
+            rev_after_auto, app.wb.pivots[0].last_source_rev,
+            "自动刷新完成后 last_source_rev 应保持最新"
+        );
+        // 再跑两帧验证不会死循环重复刷新
+        let _ = run_grid(&mut app, 1.1, vec![]);
+        let _ = run_grid(&mut app, 1.2, vec![]);
+        assert_eq!(
+            app.wb.sheet(0).cell_revision(),
+            rev_after_auto,
+            "同表透视表自动刷新后不得进入无限重算循环"
+        );
+
+        // 2) 手动模式（关闭 auto_refresh）：源数据更新后出现「↻ 源数据已更新 · 点击刷新」胶囊，
+        //    模拟真实鼠标点击（含 7px 轻微手抖）必须立刻刷新且胶囊消失、不误改底层选区！
+        app.wb.pivots[0].options.auto_refresh = false;
+        // 将透视表下移到第 3 行以测试上方胶囊位置，或先建在当前表下方的空白行
+        app.wb.sheet_mut(0).set(
+            1,
+            5,
+            Cell {
+                value: Value::Number(old_v + 2500.0),
+                formula: None,
+            },
+        );
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        let _ = run_grid(&mut app, 1.3, vec![]);
+        let _ = run_grid(&mut app, 1.35, vec![]);
+        let pill_rect = *app
+            .pivot_ui
+            .overlay_hit_rects
+            .last()
+            .expect("关闭自动刷新且源数据更新后应出现刷新胶囊命中区");
+        assert!(
+            pill_rect.width() >= 160.0,
+            "最后一个 overlay_hit_rect 应为刷新胶囊：{pill_rect:?}"
+        );
+        let press_pt = Pos2::new(pill_rect.center().x - 4.0, pill_rect.center().y);
+        let release_pt = Pos2::new(pill_rect.center().x + 4.0, pill_rect.center().y);
+        let _ = run_grid(&mut app, 1.40, vec![egui::Event::PointerMoved(press_pt)]);
+        let _ = run_grid(
+            &mut app,
+            1.45,
+            vec![egui::Event::PointerButton {
+                pos: press_pt,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let _ = run_grid(&mut app, 1.50, vec![egui::Event::PointerMoved(release_pt)]);
+        let _ = run_grid(
+            &mut app,
+            1.55,
+            vec![egui::Event::PointerButton {
+                pos: release_pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            app.wb.sheet(0).value(grand_row, val_col),
+            Value::Number(orig_total + 2500.0),
+            "点击「源数据已更新 · 点击刷新」胶囊后应立即刷新透视表"
+        );
+        assert_eq!(
+            app.wb.sheet(0).cell_revision(),
+            app.wb.pivots[0].last_source_rev,
+            "同表点击刷新胶囊后 last_source_rev 必须对齐，避免胶囊残留"
+        );
+        assert_eq!(app.sel, (0, 0), "点击刷新胶囊不应穿透改动底层单元格选区");
+
+        // 下一帧不应再显示刷新胶囊
+        let _ = run_grid(&mut app, 1.60, vec![]);
+        assert!(
+            !app.pivot_ui.overlay_hit_rects.iter().any(|r| r.width() >= 160.0),
+            "刷新完成后「源数据已更新 · 点击刷新」胶囊必须立即消失"
+        );
+
+        // 3) 同表双透视表并存 + 开启自动刷新：源表更新后两个透视表各自自动更新一次且不发生乒乓死循环
+        app.wb.pivots[0].options.auto_refresh = true;
+        app.sel = (12, 10);
+        app.sel_end = (12, 10);
+        app.open_pivot_create_wizard(Some((0, 0, 18, 7)));
+        let mut wiz2 = app.pivot_ui.create_wizard.take().unwrap();
+        wiz2.selected_preset = Some(0);
+        wiz2.dest_new_sheet = false;
+        wiz2.dest_cell_text = "K14".into();
+        app.create_pivot_from_wizard(wiz2);
+        assert_eq!(app.wb.pivots.len(), 2);
+        assert_eq!(app.wb.sheet(0).cell_revision(), app.wb.pivots[0].last_source_rev);
+        assert_eq!(app.wb.sheet(0).cell_revision(), app.wb.pivots[1].last_source_rev);
+        app.wb.sheet_mut(0).set(
+            1,
+            5,
+            Cell {
+                value: Value::Number(old_v + 3000.0),
+                formula: None,
+            },
+        );
+        let _ = run_grid(&mut app, 1.70, vec![]);
+        let _ = run_grid(&mut app, 1.75, vec![]);
+        let rev_pair_done = app.wb.sheet(0).cell_revision();
+        assert_eq!(app.wb.pivots[0].last_source_rev, rev_pair_done);
+        assert_eq!(app.wb.pivots[1].last_source_rev, rev_pair_done);
+        let _ = run_grid(&mut app, 1.80, vec![]);
+        assert_eq!(
+            app.wb.sheet(0).cell_revision(),
+            rev_pair_done,
+            "同表双透视表均开启自动刷新时不得互相触发乒乓循环"
+        );
+
+        // 4) 跨表透视表位于第 4 行（胶囊悬停在透视表正上方，对齐实际截图场景）：
+        //    关闭自动刷新时点击上方胶囊必须正常刷新并消失
+        app.wb.sheets.push(Sheet::new("纯翻单查询表"));
+        app.sheet_idx = 1;
+        app.sel = (3, 1); // B4
+        app.sel_end = (3, 1);
+        app.open_pivot_create_wizard(None);
+        let mut wiz3 = app.pivot_ui.create_wizard.take().unwrap();
+        assert_eq!(wiz3.source_sheet_idx, 0);
+        assert!(!wiz3.presets.is_empty());
+        wiz3.selected_preset = Some(0);
+        wiz3.dest_new_sheet = false;
+        wiz3.dest_sheet_idx = 1;
+        wiz3.dest_cell_text = "B4".into();
+        wiz3.auto_refresh = false;
+        app.create_pivot_from_wizard(wiz3);
+        let p3 = app.wb.pivots.last().unwrap().clone();
+        let p3_grand_r = p3.rect.2;
+        let p3_val_c = p3.anchor.1 + p3.last_meta.row_label_cols;
+        let Value::Number(p3_orig) = app.wb.sheet(1).value(p3_grand_r, p3_val_c) else {
+            panic!("跨表透视表总计格应为数值");
+        };
+        app.wb.sheet_mut(0).set(
+            1,
+            5,
+            Cell {
+                value: Value::Number(old_v + 4200.0),
+                formula: None,
+            },
+        );
+        app.sel = (3, 1);
+        app.sel_end = (3, 1);
+        let _ = run_grid(&mut app, 1.90, vec![]);
+        let _ = run_grid(&mut app, 1.95, vec![]);
+        let above_pill = *app
+            .pivot_ui
+            .overlay_hit_rects
+            .last()
+            .expect("跨表透视表上方应渲染刷新胶囊");
+        assert!(above_pill.width() >= 160.0);
+        let click_pt = above_pill.center();
+        let _ = run_grid(&mut app, 2.00, vec![egui::Event::PointerMoved(click_pt)]);
+        let _ = run_grid(
+            &mut app,
+            2.05,
+            vec![egui::Event::PointerButton {
+                pos: click_pt,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let _ = run_grid(
+            &mut app,
+            2.10,
+            vec![egui::Event::PointerButton {
+                pos: click_pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            app.wb.sheet(1).value(p3_grand_r, p3_val_c),
+            Value::Number(p3_orig + 1200.0),
+            "点击跨表透视表上方刷新胶囊后应立即更新结果"
+        );
+        let _ = run_grid(&mut app, 2.15, vec![]);
+        assert!(
+            !app.pivot_ui.overlay_hit_rects.iter().any(|r| r.width() >= 160.0),
+            "跨表透视表刷新完成后上方胶囊应消失"
+        );
     }
 }
