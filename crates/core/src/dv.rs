@@ -386,22 +386,12 @@ pub fn list_items(dv: &DataValidation, sheet: &Sheet) -> Vec<String> {
     if let Some(items) = inline_items(src) {
         return items;
     }
-    // 区域引用
+    // 区域引用（用稀疏 `iter_rect_views` 避免整列 104 万行空扫）
     let clean: String = src.chars().filter(|c| *c != '$' && *c != '=').collect();
     if let Some((a, b)) = clean.split_once(':') {
         if let (Some((r1, c1)), Some((r2, c2))) = (parse_a1(a), parse_a1(b)) {
-            let mut out = Vec::new();
-            for r in r1.min(r2)..=r1.max(r2) {
-                for c in c1.min(c2)..=c1.max(c2) {
-                    if let Some(v) = sheet.get(r, c) {
-                        let t = v.value.display();
-                        if !t.is_empty() {
-                            out.push(t);
-                        }
-                    }
-                }
-            }
-            return out;
+            let rect = (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
+            return collect_rect(sheet, rect);
         }
     }
     if let Some(items) = inline_items_unquoted(src) {
@@ -445,99 +435,98 @@ fn inline_items_unquoted(src: &str) -> Option<Vec<String>> {
 
 /// 按 `!` 拆工作表前缀：跳过单引号表名（`''` 是转义的单引号）和双引号字符串。
 /// 这样 `'预算(2026)'!$A$1:$A$2` 的括号不会被当成函数调用。
-fn split_sheet_prefix(text: &str) -> (Option<String>, String) {
-    let chars: Vec<char> = text.trim().chars().collect();
+fn split_sheet_prefix(text: &str) -> (Option<String>, &str) {
+    let t = text.trim();
+    let bytes = t.as_bytes();
+    if !bytes.contains(&b'!') {
+        return (None, t);
+    }
     let mut in_quote = false;
-    let mut last: Option<usize> = None;
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
-            '\'' => {
-                if in_quote && i + 1 < chars.len() && chars[i + 1] == '\'' {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                if in_quote && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
                     i += 2;
                     continue;
                 }
                 in_quote = !in_quote;
             }
-            '!' if !in_quote => {
-                if last.is_none() {
-                    last = Some(i);
-                }
+            b'!' if !in_quote => {
+                let head = t[..i].trim();
+                let tail = t[i + 1..].trim();
+                return (Some(unquote_sheet_name(head)), tail);
             }
             _ => {}
         }
         i += 1;
     }
-    match last {
-        Some(idx) => {
-            let head: String = chars[..idx].iter().collect();
-            let tail: String = chars[idx + 1..].iter().collect();
-            (Some(unquote_sheet_name(head.trim())), tail.trim().to_string())
-        }
-        None => (None, text.trim().to_string()),
-    }
+    (None, t)
 }
 
-/// 把一个端点拆成（列字母，行数字）。
-fn split_endpoint(s: &str) -> Option<(String, String)> {
-    let mut letters = String::new();
-    let mut digits = String::new();
-    for ch in s.chars() {
-        if ch.is_ascii_alphabetic() && digits.is_empty() {
-            letters.push(ch);
-        } else if ch.is_ascii_digit() {
-            digits.push(ch);
+/// 解析一个端点（零分配 `&str`，自动忽略 `$` 与空白）为 `(Option<col>, Option<row>)`。
+fn parse_endpoint(s: &str) -> Option<(Option<u32>, Option<u32>)> {
+    const MAXR: u32 = 1_048_575;
+    const MAXC: u32 = 16_383;
+    let mut col = 0u32;
+    let mut has_col = false;
+    let mut row = 0u32;
+    let mut has_row = false;
+    for b in s.bytes() {
+        if b == b'$' || b.is_ascii_whitespace() {
+            continue;
+        }
+        if b.is_ascii_alphabetic() {
+            if has_row {
+                return None;
+            }
+            has_col = true;
+            col = col
+                .checked_mul(26)?
+                .checked_add((b.to_ascii_uppercase() - b'A' + 1) as u32)?;
+            if col > MAXC + 1 {
+                return None;
+            }
+        } else if b.is_ascii_digit() {
+            has_row = true;
+            row = row.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+            if row > MAXR + 1 {
+                return None;
+            }
         } else {
             return None;
         }
     }
-    if letters.is_empty() && digits.is_empty() {
+    if !has_col && !has_row {
         return None;
     }
-    Some((letters, digits))
+    let c = if has_col {
+        Some(col.checked_sub(1)?)
+    } else {
+        None
+    };
+    let r = if has_row {
+        Some(row.checked_sub(1)?)
+    } else {
+        None
+    };
+    Some((c, r))
 }
 
-/// 解析 A1 / A1:B2 / A:A / 1:1 / $A$1:$B$2 → 0 基矩形。
+/// 解析 A1 / A1:B2 / A:A / 1:1 / $A$1:$B$2 → 0 基矩形（零分配）。
 fn parse_rect(text: &str) -> Option<(u32, u32, u32, u32)> {
     const MAXR: u32 = 1_048_575;
     const MAXC: u32 = 16_383;
-    let clean: String = text
-        .chars()
-        .filter(|c| *c != '$' && !c.is_whitespace())
-        .collect();
-    if clean.is_empty() {
+    let t = text.trim();
+    if t.is_empty() {
         return None;
     }
-    let (a, b) = match clean.split_once(':') {
+    let (a, b) = match t.split_once(':') {
         Some((a, b)) => (a, b),
-        None => (clean.as_str(), clean.as_str()),
+        None => (t, t),
     };
-    let (al, ad) = split_endpoint(a)?;
-    let (bl, bd) = split_endpoint(b)?;
-    let col_of = |letters: &str| -> Option<u32> {
-        if letters.is_empty() {
-            None
-        } else {
-            Some(parse_a1(&format!("{letters}1"))?.1)
-        }
-    };
-    // 行号写坏了就是非法引用：不能因为溢出退化成"整列"
-    let row_of = |digits: &str| -> Result<Option<u32>, ()> {
-        if digits.is_empty() {
-            Ok(None)
-        } else {
-            let n: u32 = digits.parse().map_err(|_| ())?;
-            let zero = n.checked_sub(1).ok_or(())?;
-            if zero > MAXR {
-                return Err(());
-            }
-            Ok(Some(zero))
-        }
-    };
-    let ac = col_of(&al);
-    let ar = row_of(&ad).ok()?;
-    let bc = col_of(&bl);
-    let br = row_of(&bd).ok()?;
+    let (ac, ar) = parse_endpoint(a)?;
+    let (bc, br) = parse_endpoint(b)?;
     // 行/列必须成对出现：A:5 这种混合端点不合法
     if ar.is_some() != br.is_some() || ac.is_some() != bc.is_some() {
         return None;
@@ -556,9 +545,9 @@ fn parse_rect(text: &str) -> Option<(u32, u32, u32, u32)> {
     Some((r1, c1, r2, c2))
 }
 
-/// 取矩形里的非空显示文本；大区域（整列）走稀疏迭代，不逐格扫一百万行。
+/// 取矩形里的非空显示文本；统一走稀疏迭代器，绝不逐格空扫。
 fn collect_rect(sheet: &Sheet, rect: (u32, u32, u32, u32)) -> Vec<String> {
-    let (r1, c1, r2, c2) = rect;
+    let (_, c1, _, c2) = rect;
     if c1 == c2 {
         sheet
             .cells()
@@ -568,19 +557,6 @@ fn collect_rect(sheet: &Sheet, rect: (u32, u32, u32, u32)) -> Vec<String> {
                 (!t.is_empty()).then_some(t)
             })
             .collect()
-    } else if (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64 <= 65_536 {
-        let mut out = Vec::new();
-        for r in r1..=r2 {
-            for c in c1..=c2 {
-                if let Some(v) = sheet.get_view(r, c) {
-                    let t = v.value().display();
-                    if !t.is_empty() {
-                        out.push(t);
-                    }
-                }
-            }
-        }
-        out
     } else {
         sheet
             .iter_rect_views(rect)
@@ -1080,6 +1056,106 @@ fn resolve_list(wb: &crate::Workbook, si: usize, expr: &str, at: (u32, u32)) -> 
         .or_else(|| inline_items_unquoted(expr))
 }
 
+/// Resolve `OFFSET(...)` or unwrapped `UNIQUE`/`SORT`/`FILTER(x, x<>"")` directly to `(Sheet, rect)`
+/// so membership checks reuse the slab-versioned `RECT_CACHE` instead of rescanning the source column per cell.
+fn dynamic_source_rect<'a>(
+    wb: &'a crate::model::Workbook,
+    si: usize,
+    expr: &str,
+    at: (u32, u32),
+) -> Option<(&'a Sheet, (u32, u32, u32, u32))> {
+    if let Some(args) = func_args(expr, "FILTER") {
+        let parts = split_args(args);
+        if parts.len() == 2 && is_nonblank_filter(&parts[0], &parts[1]) {
+            return unwrap_list_rect(wb, si, &parts[0], at);
+        }
+        return None;
+    }
+    if let Some(args) = func_args(expr, "UNIQUE") {
+        let parts = split_args(args);
+        return unwrap_list_rect(wb, si, parts.first()?, at);
+    }
+    if let Some(args) = func_args(expr, "SORT") {
+        let parts = split_args(args);
+        return unwrap_list_rect(wb, si, parts.first()?, at);
+    }
+    if let Some(args) = func_args(expr, "OFFSET") {
+        let parts = split_args(args);
+        if parts.len() < 3 {
+            return None;
+        }
+        let ctx = wb.sheet(si);
+        let (mut sheet_name, anchor_txt) = split_sheet_prefix(&parts[0]);
+        let anchor = match parse_rect(anchor_txt) {
+            Some(r) => r,
+            None => {
+                let target = lookup_name(wb, si, anchor_txt.trim())?;
+                let t = target.trim().trim_start_matches('=').trim();
+                let (name_sheet, inner) = split_sheet_prefix(t);
+                if let Some(n) = name_sheet {
+                    sheet_name = Some(n);
+                }
+                parse_rect(inner)?
+            }
+        };
+        let sheet = match sheet_name.as_deref() {
+            Some(n) if !n.is_empty() => wb.sheets.iter().find(|s| s.name == n)?,
+            _ => wb.sheet(si),
+        };
+        let (ar, ac, ar2, ac2) = anchor;
+        let def_h = ar2 as i64 - ar as i64 + 1;
+        let def_w = ac2 as i64 - ac as i64 + 1;
+        let rows = eval_int(wb, ctx, &parts[1])?;
+        let cols = eval_int(wb, ctx, &parts[2])?;
+        let h = if parts.len() > 3 && !parts[3].trim().is_empty() {
+            eval_int(wb, ctx, &parts[3])?
+        } else {
+            def_h
+        };
+        let w = if parts.len() > 4 && !parts[4].trim().is_empty() {
+            eval_int(wb, ctx, &parts[4])?
+        } else {
+            def_w
+        };
+        if h == 0 || w == 0 {
+            return None;
+        }
+        let r0 = ar as i64 + rows;
+        let c0 = ac as i64 + cols;
+        let (r1, r2) = if h > 0 { (r0, r0 + h - 1) } else { (r0 + h + 1, r0) };
+        let (c1, c2) = if w > 0 { (c0, c0 + w - 1) } else { (c0 + w + 1, c0) };
+        if r1 < 0 || c1 < 0 || r2 > 1_048_575 || c2 > 16_383 {
+            return None;
+        }
+        return Some((sheet, (r1 as u32, c1 as u32, r2 as u32, c2 as u32)));
+    }
+    None
+}
+
+fn unwrap_list_rect<'a>(
+    wb: &'a crate::model::Workbook,
+    si: usize,
+    expr: &str,
+    at: (u32, u32),
+) -> Option<(&'a Sheet, (u32, u32, u32, u32))> {
+    let mut text = expr.trim().trim_start_matches('=').trim();
+    for _ in 0..8 {
+        if text.contains('!') || text.contains(':') || text.contains('(') {
+            break;
+        }
+        if let Some(target) = lookup_name(wb, si, text) {
+            text = target.trim().trim_start_matches('=').trim();
+        } else {
+            break;
+        }
+    }
+    match list_reference(wb, si, text, at) {
+        ListSrc::Reference(sheet, rect) => Some((sheet, rect)),
+        ListSrc::Invalid => None,
+        ListSrc::NotRef => dynamic_source_rect(wb, si, text, at),
+    }
+}
+
 /// Membership for a single rule during a read-only validation pass. Compare the
 /// actual shifted expression so mixed, named and dynamic sources retain their anchors.
 pub struct ListMembership<'a> {
@@ -1087,6 +1163,8 @@ pub struct ListMembership<'a> {
     sheet: usize,
     rule: &'a DataValidation,
     expr: &'a str,
+    portable_original: Option<&'a str>,
+    shift_invariant: bool,
     last_expression: Option<String>,
     uses_indirect: bool,
     items: Option<std::sync::Arc<std::collections::HashSet<String>>>,
@@ -1094,13 +1172,27 @@ pub struct ListMembership<'a> {
 
 impl<'a> ListMembership<'a> {
     pub fn new(wb: &'a crate::Workbook, si: usize, dv: &'a DataValidation) -> Self {
+        let portable_original = portable::original(wb, si, dv);
         let expr = list_expression(wb, si, dv);
         let uses_indirect = expr.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"INDIRECT"));
-        Self { wb, sheet: si, rule: dv, expr, uses_indirect, last_expression: None, items: None }
+        let shift_invariant = portable_original.is_none()
+            && !uses_indirect
+            && crate::cf::shift_formula(expr, 1, 1) == expr;
+        Self {
+            wb,
+            sheet: si,
+            rule: dv,
+            expr,
+            portable_original,
+            shift_invariant,
+            uses_indirect,
+            last_expression: None,
+            items: None,
+        }
     }
 
     pub fn contains(&mut self, value: &Value, r: u32, c: u32) -> Option<bool> {
-        if let Some(original) = portable::original(self.wb, self.sheet, self.rule) {
+        if let Some(original) = self.portable_original {
             return portable::next_choices(self.wb, self.sheet, original, r, c)
                 .map(|choices| match value {
                     Value::Empty => self.rule.allow_blank,
@@ -1110,12 +1202,19 @@ impl<'a> ListMembership<'a> {
                     _ => choices.contains(&value.display()),
                 });
         }
-        let (ar, ac) = range_anchor(self.rule, r, c);
-        let expr = crate::cf::shift_formula(self.expr, r - ar, c - ac);
-        // INDIRECT may depend on the evaluation cell even when its text is unchanged (ROW or R1C1).
-        if self.uses_indirect || self.last_expression.as_ref() != Some(&expr) {
-            self.items = cached_list_set_for_shifted(self.wb, self.sheet, &expr, (r, c));
-            self.last_expression = Some(expr);
+        if self.shift_invariant {
+            if self.last_expression.is_none() {
+                self.items = cached_list_set_for_shifted(self.wb, self.sheet, self.expr, (r, c));
+                self.last_expression = Some(String::new());
+            }
+        } else {
+            let (ar, ac) = range_anchor(self.rule, r, c);
+            let expr = crate::cf::shift_formula(self.expr, r - ar, c - ac);
+            // INDIRECT may depend on the evaluation cell even when its text is unchanged (ROW or R1C1).
+            if self.uses_indirect || self.last_expression.as_ref() != Some(&expr) {
+                self.items = cached_list_set_for_shifted(self.wb, self.sheet, &expr, (r, c));
+                self.last_expression = Some(expr);
+            }
         }
         self.items.as_ref().map(|items| match value {
             Value::Empty => self.rule.allow_blank,
@@ -1179,6 +1278,37 @@ fn num_of(v: &Value) -> Option<f64> {
 
 fn parse_bound_in(expr: &str, sys: crate::model::DateSystem) -> Option<f64> {
     let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let is_1904 = sys.is_1904();
+    thread_local! {
+        static BOUND_CACHE: std::cell::RefCell<Vec<(bool, String, Option<f64>)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if let Some(hit) = BOUND_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        cache
+            .iter()
+            .find(|(d, k, _)| *d == is_1904 && k == trimmed)
+            .map(|(_, _, v)| *v)
+    }) {
+        return hit;
+    }
+    let result = parse_bound_in_uncached(trimmed, sys);
+    if trimmed.len() <= 128 {
+        BOUND_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.len() >= 16 {
+                cache.pop();
+            }
+            cache.insert(0, (is_1904, trimmed.to_string(), result));
+        });
+    }
+    result
+}
+
+fn parse_bound_in_uncached(trimmed: &str, sys: crate::model::DateSystem) -> Option<f64> {
     let is_formula = trimmed.starts_with('=');
     let s = trimmed.trim_start_matches('=').trim();
     if let Ok(v) = s.parse::<f64>() {
@@ -1190,11 +1320,11 @@ fn parse_bound_in(expr: &str, sys: crate::model::DateSystem) -> Option<f64> {
         && s.ends_with(')')
     {
         let inner = &s[5..s.len() - 1];
-        let p: Vec<&str> = inner.split(',').collect();
-        if p.len() == 3 {
-            let y = p[0].trim().parse::<i32>().ok()?;
-            let m = p[1].trim().parse::<u32>().ok()?;
-            let d = p[2].trim().parse::<u32>().ok()?;
+        let mut p = inner.split(',');
+        if let (Some(ys), Some(ms), Some(ds), None) = (p.next(), p.next(), p.next(), p.next()) {
+            let y = ys.trim().parse::<i32>().ok()?;
+            let m = ms.trim().parse::<u32>().ok()?;
+            let d = ds.trim().parse::<u32>().ok()?;
             return crate::formula::functions::date_to_serial_in(sys, y, m, d);
         }
     }
@@ -1204,11 +1334,11 @@ fn parse_bound_in(expr: &str, sys: crate::model::DateSystem) -> Option<f64> {
         && s.ends_with(')')
     {
         let inner = &s[5..s.len() - 1];
-        let p: Vec<&str> = inner.split(',').collect();
-        if p.len() == 3 {
-            let h = p[0].trim().parse::<f64>().ok()?;
-            let m = p[1].trim().parse::<f64>().ok()?;
-            let sec = p[2].trim().parse::<f64>().ok()?;
+        let mut p = inner.split(',');
+        if let (Some(hs), Some(ms), Some(ss), None) = (p.next(), p.next(), p.next(), p.next()) {
+            let h = hs.trim().parse::<f64>().ok()?;
+            let m = ms.trim().parse::<f64>().ok()?;
+            let sec = ss.trim().parse::<f64>().ok()?;
             let secs = h * 3600.0 + m * 60.0 + sec;
             if secs >= 0.0 {
                 return Some((secs / 86400.0).rem_euclid(1.0));
@@ -1362,7 +1492,7 @@ fn cached_list_set_for_shifted(
             }
             let set: std::sync::Arc<std::collections::HashSet<String>> =
                 std::sync::Arc::new(items.into_iter().collect());
-            if cache.len() >= 8 {
+            if cache.len() >= 64 {
                 cache.pop();
             }
             cache.insert(0, (shifted.to_string(), set.clone()));
@@ -1373,7 +1503,12 @@ fn cached_list_set_for_shifted(
     if matches!(reference, ListSrc::Invalid) {
         return None;
     }
-    if let ListSrc::Reference(sheet, rect) = reference {
+    let resolved_rect = match reference {
+        ListSrc::Reference(sheet, rect) => Some((sheet, rect)),
+        ListSrc::NotRef => dynamic_source_rect(wb, si, shifted, at),
+        ListSrc::Invalid => None,
+    };
+    if let Some((sheet, rect)) = resolved_rect {
         thread_local! {
             static RECT_CACHE: std::cell::RefCell<Vec<CachedRectEntry>> =
                 const { std::cell::RefCell::new(Vec::new()) };
@@ -1395,7 +1530,7 @@ fn cached_list_set_for_shifted(
             }
             let set = std::sync::Arc::new(collect_rect_set(sheet, rect));
             let slabs = rect_slabs(sheet, rect);
-            if cache.len() >= 8 {
+            if cache.len() >= 64 {
                 cache.pop();
             }
             cache.insert(
@@ -1506,7 +1641,7 @@ where
             matches!(formula_eval(f, r, c), crate::formula::FValue::Bool(true))
         }
         DvKind::TextLength => {
-            let len = value.display().chars().count() as f64;
+            let len = value.with_display_str(|s| s.chars().count()) as f64;
             let Some(a) = bound_value_in(&dv.f1, r, c, sys, &mut formula_eval) else { return false };
             let b = if dv.op.needs_pair() {
                 bound_value_in(&dv.f2, r, c, sys, &mut formula_eval)
@@ -1563,8 +1698,32 @@ fn validation_attribute(key: &str, raw: &str) -> String {
 }
 
 pub fn parse_validations(xml: &str) -> Vec<DataValidation> {
+    if !xml.contains("dataValidation") {
+        return Vec::new();
+    }
+    // Preserve root `<worksheet ...>` namespace declarations while skipping multi-MB `<sheetData>...</sheetData>`.
+    let trimmed_xml: std::borrow::Cow<'_, str> = if let Some(sd_end) = xml.rfind("</sheetData>") {
+        let after_sd = sd_end + "</sheetData>".len();
+        if let Some(ws_start) = xml.find("<worksheet")
+            && let Some(ws_gt_rel) = xml[ws_start..].find('>')
+        {
+            let head = &xml[ws_start..=ws_start + ws_gt_rel];
+            if head.ends_with("/>") {
+                std::borrow::Cow::Borrowed(xml)
+            } else {
+                let mut s = String::with_capacity(head.len() + xml.len() - after_sd);
+                s.push_str(head);
+                s.push_str(&xml[after_sd..]);
+                std::borrow::Cow::Owned(s)
+            }
+        } else {
+            std::borrow::Cow::Borrowed(xml)
+        }
+    } else {
+        std::borrow::Cow::Borrowed(xml)
+    };
     let mut out: Vec<DataValidation> = Vec::new();
-    let mut r = NsReader::from_str(xml);
+    let mut r = NsReader::from_str(&trimmed_xml);
     let mut cur: Option<DataValidation> = None;
     let mut has_range = false;
     let mut field: Option<String> = None;

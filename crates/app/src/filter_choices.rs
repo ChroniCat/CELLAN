@@ -46,6 +46,9 @@ pub(super) struct Choices {
     /// 百万唯一单号/数字列节省 ~32MB 独立 `String` 分配。
     folded_arena: String,
     folded_spans: Vec<(u32, u32)>,
+    /// 格式化展示文本 `labels` 的预折小写索引（与 `folded_arena` 共用内存池）：
+    /// `(u32::MAX, 0)` 表示无独立展示文本；`(u32::MAX - 1, 0)` 表示纯 ASCII 零分配匹配。
+    label_folded_spans: Vec<(u32, u32)>,
     /// 搜索词非空时的可见下标表；`all_shown == true` 时第 `k` 项即下标 `k`（省 8MB 恒等表）。
     shown: Vec<usize>,
     all_shown: bool,
@@ -100,6 +103,17 @@ impl Choices {
         };
         if raw_hit {
             return true;
+        }
+        if let Some(&(loff, llen)) = self.label_folded_spans.get(idx) {
+            if loff == u32::MAX - 1 {
+                if q_ascii && let Some(lbl) = self.labels.get(idx) {
+                    return ascii_contains_ci(lbl.as_bytes(), q_lower.as_bytes());
+                }
+            } else if loff != u32::MAX {
+                let s = &self.folded_arena[loff as usize..(loff + llen) as usize];
+                return s.contains(q_lower);
+            }
+            return false;
         }
         if let Some(lbl) = self.labels.get(idx) {
             if !lbl.is_empty() && lbl != &self.items[idx].0 {
@@ -348,40 +362,110 @@ impl FilterPopup {
             use_cascading: range.2.saturating_sub(range.0) <= 100_000,
         };
         if popup.use_cascading {
-            let (pairs, numeric) = sheetcore::sort_filter::cascading_column_choices(
+            let build_cascading = |sheet: &Sheet,
+                                   filter: &Filter,
+                                   col: u32,
+                                   styles: &sheetcore::style::StyleTable,
+                                   sys: sheetcore::model::DateSystem,
+                                   allows: Option<&HashSet<String>>,
+                                   wake: Option<egui::Context>,
+                                   cancel: &AtomicBool|
+             -> Option<Choices> {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let (pairs, numeric) = sheetcore::sort_filter::cascading_column_choices(
+                    sheet,
+                    filter,
+                    col,
+                    styles,
+                    sys,
+                );
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let mut list = Choices {
+                    numeric,
+                    items: Vec::with_capacity(pairs.len()),
+                    labels: Vec::with_capacity(pairs.len()),
+                    folded_spans: Vec::with_capacity(pairs.len()),
+                    label_folded_spans: Vec::with_capacity(pairs.len()),
+                    all_shown: true,
+                    wake,
+                    ..Choices::default()
+                };
+                for (i, (raw, lbl)) in pairs.into_iter().enumerate() {
+                    if i % 512 == 0 && cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let checked = allows.is_none_or(|a| a.contains(&raw));
+                    list.checked += usize::from(checked);
+                    if raw.is_ascii() {
+                        list.folded_spans.push((u32::MAX, 0));
+                    } else {
+                        let start = list.folded_arena.len() as u32;
+                        for ch in raw.chars().flat_map(|c| c.to_lowercase()) {
+                            list.folded_arena.push(ch);
+                        }
+                        let len = list.folded_arena.len() as u32 - start;
+                        list.folded_spans.push((start, len));
+                    }
+                    if lbl.is_empty() || lbl == raw {
+                        list.label_folded_spans.push((u32::MAX, 0));
+                    } else if lbl.is_ascii() {
+                        list.label_folded_spans.push((u32::MAX - 1, 0));
+                    } else {
+                        let start = list.folded_arena.len() as u32;
+                        for ch in lbl.chars().flat_map(|c| c.to_lowercase()) {
+                            list.folded_arena.push(ch);
+                        }
+                        let len = list.folded_arena.len() as u32 - start;
+                        list.label_folded_spans.push((start, len));
+                    }
+                    list.labels.push(lbl);
+                    list.items.push((raw, checked));
+                }
+                list.checked_total = list.checked;
+                Some(list)
+            };
+
+            if range.2.saturating_sub(range.0) > 2048 && wake.is_some() {
+                let snap_sheet = sheet.clone();
+                let snap_filter = filter.clone();
+                let snap_styles = styles.clone();
+                let allows_bg = allows.clone();
+                let cancel_bg = popup.cancel_load.clone();
+                let wake_bg = wake.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    if let Some(list) = build_cascading(
+                        &snap_sheet,
+                        &snap_filter,
+                        col,
+                        &snap_styles,
+                        sys,
+                        allows_bg.as_deref(),
+                        wake_bg.clone(),
+                        &cancel_bg,
+                    ) && tx.send(list).is_ok()
+                        && let Some(ctx) = wake_bg
+                    {
+                        ctx.request_repaint();
+                    }
+                });
+                popup.loading = Some(rx);
+            } else if let Some(list) = build_cascading(
                 sheet,
                 filter,
                 col,
                 styles,
                 sys,
-            );
-            let mut list = Choices {
-                numeric,
-                items: Vec::with_capacity(pairs.len()),
-                labels: Vec::with_capacity(pairs.len()),
-                folded_spans: Vec::with_capacity(pairs.len()),
-                all_shown: true,
+                allows.as_deref(),
                 wake,
-                ..Choices::default()
-            };
-            for (raw, lbl) in pairs {
-                let checked = allows.as_deref().is_none_or(|a| a.contains(&raw));
-                list.checked += usize::from(checked);
-                if raw.is_ascii() {
-                    list.folded_spans.push((u32::MAX, 0));
-                } else {
-                    let start = list.folded_arena.len() as u32;
-                    for ch in raw.chars().flat_map(|c| c.to_lowercase()) {
-                        list.folded_arena.push(ch);
-                    }
-                    let len = list.folded_arena.len() as u32 - start;
-                    list.folded_spans.push((start, len));
-                }
-                list.labels.push(lbl);
-                list.items.push((raw, checked));
+                &popup.cancel_load,
+            ) {
+                popup.list = list;
             }
-            list.checked_total = list.checked;
-            popup.list = list;
         } else {
             popup.prepare_choices();
         }
@@ -561,11 +645,11 @@ impl<'a> CompiledAllows<'a> {
     }
 
     #[inline]
-    pub(crate) fn matches_cell(&self, cell: Option<&sheetcore::Cell>) -> bool {
-        let Some(c) = cell else {
+    pub(crate) fn matches_value(&self, value: Option<&sheetcore::Value>) -> bool {
+        let Some(v) = value else {
             return self.allows_empty;
         };
-        match &c.value {
+        match v {
             sheetcore::Value::Empty => self.allows_empty,
             sheetcore::Value::Text(s) => self.set.contains(s.as_ref()),
             sheetcore::Value::Bool(b) => {
@@ -585,10 +669,14 @@ impl<'a> CompiledAllows<'a> {
                     let s = format_int_stack(*n as i64, &mut buf);
                     return self.set.contains(s);
                 }
-                let s = sheetcore::Value::Number(*n).display();
-                self.set.contains(s.as_str())
+                sheetcore::Value::Number(*n).with_display_str(|s| self.set.contains(s))
             }
         }
+    }
+
+    #[inline]
+    pub(crate) fn matches_cell(&self, cell: Option<&sheetcore::Cell>) -> bool {
+        self.matches_value(cell.map(|c| &c.value))
     }
 }
 
@@ -681,6 +769,34 @@ impl<'a> CompiledCriterion<'a> {
                         return self.compare_num(a, b);
                     }
                 }
+                if text.is_ascii() && self.v1_lower.is_ascii()
+                    && (self.raw.op != CmpOp::Between || self.v2_lower.is_ascii())
+                {
+                    let cmp_lower = |a: &str, b_lower: &str| -> std::cmp::Ordering {
+                        for (&ba, &bb) in a.as_bytes().iter().zip(b_lower.as_bytes().iter()) {
+                            let ord = ba.to_ascii_lowercase().cmp(&bb);
+                            if ord != std::cmp::Ordering::Equal {
+                                return ord;
+                            }
+                        }
+                        a.len().cmp(&b_lower.len())
+                    };
+                    let v = &self.v1_lower;
+                    return match self.raw.op {
+                        CmpOp::Eq => text.eq_ignore_ascii_case(v),
+                        CmpOp::Ne => !text.eq_ignore_ascii_case(v),
+                        CmpOp::Gt => cmp_lower(text, v).is_gt(),
+                        CmpOp::Ge => cmp_lower(text, v).is_ge(),
+                        CmpOp::Lt => cmp_lower(text, v).is_lt(),
+                        CmpOp::Le => cmp_lower(text, v).is_le(),
+                        CmpOp::Between => {
+                            let hi = &self.v2_lower;
+                            let (lo, hi) = if v <= hi { (v, hi) } else { (hi, v) };
+                            cmp_lower(text, lo).is_ge() && cmp_lower(text, hi).is_le()
+                        }
+                        _ => true,
+                    };
+                }
                 let t = text.to_lowercase();
                 let v = &self.v1_lower;
                 match self.raw.op {
@@ -702,11 +818,11 @@ impl<'a> CompiledCriterion<'a> {
     }
 
     #[inline]
-    pub(crate) fn matches_cell(&self, cell: Option<&sheetcore::Cell>) -> bool {
-        let Some(c) = cell else {
+    pub(crate) fn matches_value(&self, value: Option<&sheetcore::Value>) -> bool {
+        let Some(v) = value else {
             return self.empty_passes;
         };
-        match &c.value {
+        match v {
             sheetcore::Value::Empty => self.empty_passes,
             sheetcore::Value::Number(a) => {
                 if !self.raw.op.is_text() {
@@ -718,13 +834,17 @@ impl<'a> CompiledCriterion<'a> {
                     let mut buf = [0u8; 24];
                     return self.matches_str(format_int_stack(*a as i64, &mut buf));
                 }
-                let s = sheetcore::Value::Number(*a).display();
-                self.matches_str(&s)
+                sheetcore::Value::Number(*a).with_display_str(|s| self.matches_str(s))
             }
             sheetcore::Value::Text(s) => self.matches_str(s),
             sheetcore::Value::Bool(b) => self.matches_str(if *b { "TRUE" } else { "FALSE" }),
             sheetcore::Value::Error(e) => self.matches_str(e.text()),
         }
+    }
+
+    #[inline]
+    pub(crate) fn matches_cell(&self, cell: Option<&sheetcore::Cell>) -> bool {
+        self.matches_value(cell.map(|c| &c.value))
     }
 }
 
@@ -771,14 +891,14 @@ impl<'a> CompiledFilter<'a> {
             return false;
         }
         for a in &self.allows {
-            let cell = sheet.get(r, a.col);
-            if !a.matches_cell(cell.as_deref()) {
+            let val = sheet.get_view(r, a.col).map(|v| v.value());
+            if !a.matches_value(val.as_deref()) {
                 return true;
             }
         }
         for c in &self.criteria {
-            let cell = sheet.get(r, c.col);
-            if !c.matches_cell(cell.as_deref()) {
+            let val = sheet.get_view(r, c.col).map(|v| v.value());
+            if !c.matches_value(val.as_deref()) {
                 return true;
             }
         }

@@ -612,8 +612,9 @@ pub fn parse_html_checked(html: &str) -> Result<OfficeBlock, HtmlLimitKind> {
         r.iter()
             .all(|c| c.text.is_empty() && c.fill.is_none() && c.border.is_none() && c.borders.iter().all(|b| b.is_none()))
     };
-    while block.rows.first().is_some_and(row_blank) {
-        block.rows.remove(0);
+    let lead_blank = block.rows.iter().take_while(|r| row_blank(r)).count();
+    if lead_blank > 0 {
+        block.rows.drain(..lead_blank);
     }
     while block.rows.last().is_some_and(row_blank) {
         block.rows.pop();
@@ -1352,15 +1353,27 @@ pub fn build_xmlss_rows(
     };
 
     let has_col_style = (c1..=c2).any(|c| sh.col_styles.get(&c).copied().unwrap_or(0) != 0);
+    let wide_cols = (c2 - c1) >= 64;
     let area = u64::from(r2.saturating_sub(r1) + 1) * u64::from(c2.saturating_sub(c1) + 1);
-    let sparse_active_rows: Option<BTreeSet<u32>> = if !has_col_style && area > 8_192 {
+    let mut sparse_row_cols: Option<HashMap<u32, Vec<u32>>> = if !has_col_style && wide_cols {
+        Some(HashMap::new())
+    } else {
+        None
+    };
+    let sparse_active_rows: Option<BTreeSet<u32>> = if !has_col_style && (area > 8_192 || wide_cols) {
         let mut set = BTreeSet::new();
-        for (key, _) in sh.iter_rect(rect) {
+        for (key, _) in sh.iter_rect_views(rect) {
             set.insert(key.row);
+            if let Some(rc) = sparse_row_cols.as_mut() {
+                rc.entry(key.row).or_default().push(key.col);
+            }
         }
         for (key, sid) in sh.styles.iter_rect(rect) {
             if sid != 0 {
                 set.insert(key.row);
+                if let Some(rc) = sparse_row_cols.as_mut() {
+                    rc.entry(key.row).or_default().push(key.col);
+                }
             }
         }
         for (&r, &sid) in &sh.row_styles {
@@ -1368,8 +1381,17 @@ pub fn build_xmlss_rows(
                 set.insert(r);
             }
         }
-        for &(a, _, _, _) in &merges {
+        for &(a, b, _, _) in &merges {
             set.insert(a);
+            if let Some(rc) = sparse_row_cols.as_mut() {
+                rc.entry(a).or_default().push(b);
+            }
+        }
+        if let Some(rc) = sparse_row_cols.as_mut() {
+            for cols_v in rc.values_mut() {
+                cols_v.sort_unstable();
+                cols_v.dedup();
+            }
         }
         Some(set)
     } else {
@@ -1392,17 +1414,25 @@ pub fn build_xmlss_rows(
         }
         let mut row_started = false;
         let mut expected_col = c1;
-        for c in c1..=c2 {
+        let has_row_style = sh.row_styles.get(&r).copied().unwrap_or(0) != 0;
+        let row_sparse_cols = (!has_row_style)
+            .then(|| sparse_row_cols.as_ref().and_then(|m| m.get(&r)))
+            .flatten();
+        let mut emit_col = |c: u32| {
             let merge = merge_index.at(r, c);
             if merge.is_some_and(|(a, b, _, _)| (r, c) != (a, b)) {
-                continue;
+                return;
             }
-            let cell_opt = sh.get(r, c);
+            let view_opt = sh.get_view(r, c);
             let style = sh.style_of(r, c);
-            let has_formula = cell_opt.as_deref().and_then(|cell| cell.formula.as_deref()).is_some();
-            let has_value = cell_opt.as_deref().is_some_and(|cell| !matches!(cell.value, sheetcore::Value::Empty));
+            let formula_opt = view_opt.as_ref().and_then(|v| v.formula());
+            let val_cow = view_opt.as_ref().map(|v| v.value());
+            let has_formula = formula_opt.is_some();
+            let has_value = val_cow
+                .as_deref()
+                .is_some_and(|v| !matches!(v, sheetcore::Value::Empty));
             if !has_formula && !has_value && style == 0 && merge.is_none() {
-                continue;
+                return;
             }
             if !row_started {
                 if out_row == expected_out_row {
@@ -1431,14 +1461,14 @@ pub fn build_xmlss_rows(
             }
             expected_col = c + span_cols;
 
-            if let Some(f) = cell_opt.as_deref().and_then(|cell| cell.formula.as_deref()) {
+            if let Some(f) = formula_opt {
                 let r1c1 = sheetcore::clipboard_xmlss::a1_to_r1c1(f, r, c);
                 body.push_str(" ss:Formula=\"");
                 xml_escape_into(&mut body, &r1c1);
                 body.push('"');
             }
 
-            match cell_opt.as_deref().map(|cell| &cell.value) {
+            match val_cow.as_deref() {
                 None | Some(sheetcore::Value::Empty) => {
                     body.push_str("/>");
                 }
@@ -1488,6 +1518,15 @@ pub fn build_xmlss_rows(
                     xml_escape_into(&mut body, e.text());
                     body.push_str("</Data></Cell>");
                 }
+            }
+        };
+        if let Some(cols_v) = row_sparse_cols {
+            for &c in cols_v {
+                emit_col(c);
+            }
+        } else {
+            for c in c1..=c2 {
+                emit_col(c);
             }
         }
         if row_started {

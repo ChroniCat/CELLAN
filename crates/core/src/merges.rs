@@ -210,7 +210,16 @@ fn parse_layout(xml: &str) -> SheetLayout {
 }
 
 fn parse_layout_with_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> SheetLayout {
+    #[inline]
+    fn attr_cow<'a>(raw: &'a str) -> std::borrow::Cow<'a, str> {
+        if raw.as_bytes().contains(&b'&') {
+            std::borrow::Cow::Owned(crate::model::xml_unescape(raw))
+        } else {
+            std::borrow::Cow::Borrowed(raw)
+        }
+    }
     let mut out = SheetLayout::default();
+    let mut merges_vec: Vec<MergeRect> = Vec::new();
     let mut af_range: Option<(u32, u32, u32, u32)> = None;
     let mut cur_col: Option<u32> = None;
     let mut af_criteria: std::collections::HashMap<u32, crate::sort_filter::Criterion> =
@@ -235,11 +244,51 @@ fn parse_layout_with_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> SheetLayout {
             Ok(Event::Empty(e)) | Ok(Event::Start(e)) => {
                 let nm = e.name();
                 let name = nm.as_ref();
-                if name.ends_with("mergeCell") {
+                // Fast-skip 95%+ of worksheet tags (`<c>`, `<v>`, `<f>`, `<t>`, `<is>`, `<r>`).
+                if matches!(name, "c" | "v" | "f" | "t" | "is" | "r") {
+                    continue;
+                }
+                if name == "row" || name.ends_with(":row") {
+                    let mut idx = 0u32;
+                    let mut ht = 0f32;
+                    let mut custom = false;
+                    let mut hidden = false;
+                    let mut row_s = 0u32;
+                    let mut row_lv = 0u8;
+                    for a in e.attributes().flatten() {
+                        let key = a.key.as_ref();
+                        let val = attr_cow(a.value.as_ref());
+                        match key {
+                            "r" => idx = val.parse().unwrap_or(0),
+                            "ht" => ht = val.parse().unwrap_or(0.0),
+                            "customHeight" => custom = val == "1" || val == "true",
+                            "hidden" => hidden = val == "1" || val == "true",
+                            "s" => row_s = val.parse().unwrap_or(0),
+                            "outlineLevel" => row_lv = val.parse::<u8>().unwrap_or(0),
+                            _ => {}
+                        }
+                    }
+                    if row_lv > 0 && idx >= 1 {
+                        out.row_levels.push((idx - 1, row_lv));
+                    }
+                    if row_s > 0 && idx >= 1 {
+                        out.row_xfs.push((idx - 1, row_s));
+                    }
+                    if hidden && idx >= 1 {
+                        out.hidden_rows.push(idx - 1);
+                    }
+                    if idx >= 1 && ht > 0.0 && custom {
+                        let px = crate::layout::pt_to_px(ht);
+                        if (px - crate::layout::DEFAULT_ROW_H).abs() > 0.5 {
+                            out.row_heights.push((idx - 1, px));
+                        }
+                    }
+                } else if name.ends_with("mergeCell") {
                     for a in e.attributes().flatten() {
                         if a.key.as_ref().ends_with("ref") {
-                            if let Some(rect) = parse_range(&crate::model::xml_unescape(&a.value.to_string())) {
-                                out.merges.push(rect);
+                            let val = attr_cow(a.value.as_ref());
+                            if let Some(rect) = parse_range(&val) {
+                                merges_vec.push(rect);
                             }
                         }
                     }
@@ -325,7 +374,7 @@ fn parse_layout_with_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> SheetLayout {
                     let mut outline_lv = 0u8;
                     for a in e.attributes().flatten() {
                         let key = a.key.as_ref();
-                        let val = crate::model::xml_unescape(&a.value.to_string());
+                        let val = attr_cow(a.value.as_ref());
                         match key {
                             k if k.ends_with("min") => min = val.parse().unwrap_or(0),
                             k if k.ends_with("max") => max = val.parse().unwrap_or(0),
@@ -372,47 +421,12 @@ fn parse_layout_with_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> SheetLayout {
                 } else if name == "sheetFormatPr" {
                     for a in e.attributes().flatten() {
                         if a.key.as_ref().ends_with("defaultRowHeight") {
-                            let v = crate::model::xml_unescape(&a.value.to_string());
+                            let v = attr_cow(a.value.as_ref());
                             if let Ok(pt) = v.parse::<f32>() {
                                 if pt > 0.0 {
                                     out.row_default = Some(crate::layout::pt_to_px(pt));
                                 }
                             }
-                        }
-                    }
-                } else if name == "row" || name.ends_with(":row") {
-                    let mut idx = 0u32;
-                    let mut ht = 0f32;
-                    let mut custom = false;
-                    let mut hidden = false;
-                    let mut row_s = 0u32;
-                    let mut row_lv = 0u8;
-                    for a in e.attributes().flatten() {
-                        let key = a.key.as_ref();
-                        let val = crate::model::xml_unescape(&a.value.to_string());
-                        match key {
-                            "r" => idx = val.parse().unwrap_or(0),
-                            "ht" => ht = val.parse().unwrap_or(0.0),
-                            "customHeight" => custom = val == "1" || val == "true",
-                            "hidden" => hidden = val == "1" || val == "true",
-                            "s" => row_s = val.parse().unwrap_or(0),
-                            "outlineLevel" => row_lv = val.parse::<u8>().unwrap_or(0),
-                            _ => {}
-                        }
-                    }
-                    if row_lv > 0 && idx >= 1 {
-                        out.row_levels.push((idx - 1, row_lv));
-                    }
-                    if row_s > 0 && idx >= 1 {
-                        out.row_xfs.push((idx - 1, row_s));
-                    }
-                    if hidden && idx >= 1 {
-                        out.hidden_rows.push(idx - 1);
-                    }
-                    if idx >= 1 && ht > 0.0 && custom {
-                        let px = crate::layout::pt_to_px(ht);
-                        if (px - crate::layout::DEFAULT_ROW_H).abs() > 0.5 {
-                            out.row_heights.push((idx - 1, px));
                         }
                     }
                 } else if name.ends_with("ignoredError") {
@@ -731,6 +745,9 @@ fn parse_layout_with_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> SheetLayout {
             Err(_) => break,
             _ => {}
         }
+    }
+    if !merges_vec.is_empty() {
+        out.merges = merges_vec.into();
     }
     if saw_pane && (freeze_x > 0 || freeze_y > 0) {
         out.freeze = Some((freeze_y, freeze_x));
@@ -1114,7 +1131,7 @@ fn rect_contains(outer: MergeRect, inner: MergeRect) -> bool {
 /// Temporary fine-grained page-bucket conflict index for O(K + M) batch `merge_ranges`.
 #[derive(Default)]
 struct ConflictIndex {
-    buckets: HashMap<u32, Vec<MergeRect>>,
+    buckets: std::collections::BTreeMap<u32, Vec<MergeRect>>,
     tall: Vec<MergeRect>,
 }
 
@@ -1153,10 +1170,7 @@ impl ConflictIndex {
                 }
             }
         } else {
-            for (&p, list) in &self.buckets {
-                if p < p1 || p > p2 {
-                    continue;
-                }
+            for (_, list) in self.buckets.range(p1..=p2) {
                 for &o in list {
                     if rects_overlap(o, rect) {
                         return (true, rect_contains(o, rect));
@@ -1199,6 +1213,8 @@ pub(crate) fn groups_overlap(
 struct MergesInner {
     rects: Vec<MergeRect>,
     revision: u64,
+    sorted: bool,
+    max_row: Option<u32>,
     meta: std::sync::OnceLock<MergesMeta>,
 }
 
@@ -1207,6 +1223,8 @@ impl Clone for MergesInner {
         Self {
             rects: self.rects.clone(),
             revision: next_merge_revision(),
+            sorted: self.sorted,
+            max_row: self.max_row,
             meta: std::sync::OnceLock::new(),
         }
     }
@@ -1226,6 +1244,8 @@ impl Default for Merges {
                     std::sync::Arc::new(MergesInner {
                         rects: Vec::new(),
                         revision: 0,
+                        sorted: true,
+                        max_row: None,
                         meta: std::sync::OnceLock::from(MergesMeta::default()),
                     })
                 })
@@ -1242,6 +1262,8 @@ impl From<Vec<MergeRect>> for Merges {
         Self(std::sync::Arc::new(MergesInner {
             rects,
             revision: next_merge_revision(),
+            sorted: false,
+            max_row: None,
             meta: std::sync::OnceLock::new(),
         }))
     }
@@ -1304,10 +1326,35 @@ impl Merges {
         if r1 == r2 && c1 == c2 {
             return false;
         }
-        let rects: &mut Vec<MergeRect> = &mut *self;
-        rects.retain(|&(a, b, cc, d)| a > r2 || cc < r1 || b > c2 || d < c1);
-        rects.push((r1, c1, r2, c2));
-        rects.sort_unstable();
+        let rect = (r1, c1, r2, c2);
+        let inner = std::sync::Arc::make_mut(&mut self.0);
+        inner.revision = next_merge_revision();
+        inner.meta.take();
+
+        // O(1) amortized fast path for sequential non-overlapping row-order merges (e.g. 50k-row Merge Across).
+        if inner.sorted && inner.max_row.is_none_or(|mr| r1 > mr) {
+            inner.rects.push(rect);
+            inner.max_row = Some(r2);
+            return true;
+        }
+
+        if inner.sorted {
+            inner
+                .rects
+                .retain(|&(a, b, cc, d)| a > r2 || cc < r1 || b > c2 || d < c1);
+            let pos = inner.rects.partition_point(|&m| m < rect);
+            inner.rects.insert(pos, rect);
+            inner.max_row = inner.rects.iter().map(|m| m.2).max();
+            return true;
+        }
+
+        inner
+            .rects
+            .retain(|&(a, b, cc, d)| a > r2 || cc < r1 || b > c2 || d < c1);
+        inner.rects.push(rect);
+        inner.rects.sort_unstable();
+        inner.sorted = true;
+        inner.max_row = inner.rects.iter().map(|m| m.2).max();
         true
     }
 
@@ -1390,6 +1437,8 @@ impl std::ops::DerefMut for Merges {
     fn deref_mut(&mut self) -> &mut Self::Target {
         let inner = std::sync::Arc::make_mut(&mut self.0);
         inner.revision = next_merge_revision();
+        inner.sorted = false;
+        inner.max_row = None;
         inner.meta.take();
         &mut inner.rects
     }

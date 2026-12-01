@@ -2361,6 +2361,10 @@ pub fn refresh_chart_from_sheets(
         })
     };
     let vis_only = chart.style.plot_vis_only;
+    let mut cat_str_cache: std::collections::HashMap<String, Option<Vec<String>>> =
+        std::collections::HashMap::new();
+    let mut cat_num_cache: std::collections::HashMap<String, Option<Vec<f64>>> =
+        std::collections::HashMap::new();
     for s in chart.series.iter_mut() {
         if !s.name_ref.is_empty()
             && let Some(cells) = strings(&s.name_ref, false)
@@ -2369,15 +2373,29 @@ pub fn refresh_chart_from_sheets(
             s.name.clone_from(v);
         }
         if !s.cat_ref.is_empty() {
-            if let Some(cells) = strings(&s.cat_ref, vis_only) {
-                s.cats = cells.into_iter().map(|(_, v)| v).collect();
+            let cached_cats = if let Some(hit) = cat_str_cache.get(&s.cat_ref) {
+                hit.as_ref()
+            } else {
+                let parsed = strings(&s.cat_ref, vis_only)
+                    .map(|cells| cells.into_iter().map(|(_, v)| v).collect::<Vec<String>>());
+                cat_str_cache.entry(s.cat_ref.clone()).or_insert(parsed).as_ref()
+            };
+            if let Some(cats) = cached_cats {
+                s.cats.clone_from(cats);
             }
             if matches!(
                 s.kind.unwrap_or(chart.kind),
                 ChartKind::Scatter | ChartKind::Bubble
-            ) && let Some(nums) = numbers(&s.cat_ref, vis_only)
-            {
-                s.xv = nums;
+            ) {
+                let cached_xv = if let Some(hit) = cat_num_cache.get(&s.cat_ref) {
+                    hit.as_ref()
+                } else {
+                    let parsed = numbers(&s.cat_ref, vis_only);
+                    cat_num_cache.entry(s.cat_ref.clone()).or_insert(parsed).as_ref()
+                };
+                if let Some(nums) = cached_xv {
+                    s.xv.clone_from(nums);
+                }
             }
         }
         if !s.val_ref.is_empty()
@@ -2446,6 +2464,8 @@ pub fn resolve_series_in(
     styles: Option<&crate::style::StyleTable>,
     sys: crate::model::DateSystem,
 ) {
+    let mut cat_cache: std::collections::HashMap<String, Option<Vec<String>>> =
+        std::collections::HashMap::new();
     for s in chart.series.iter_mut() {
         if !s.name_ref.is_empty() && s.name.is_empty() {
             if let Some(cells) = read_ref_in_vis(sheet, &s.name_ref, styles, sys, false) {
@@ -2455,8 +2475,15 @@ pub fn resolve_series_in(
             }
         }
         if !s.cat_ref.is_empty() && s.cats.is_empty() {
-            if let Some(cells) = read_ref_in_vis(sheet, &s.cat_ref, styles, sys, false) {
-                s.cats = cells.iter().map(|(_, v)| v.clone()).collect();
+            let cached = if let Some(hit) = cat_cache.get(&s.cat_ref) {
+                hit.as_ref()
+            } else {
+                let parsed = read_ref_in_vis(sheet, &s.cat_ref, styles, sys, false)
+                    .map(|cells| cells.into_iter().map(|(_, v)| v).collect::<Vec<String>>());
+                cat_cache.entry(s.cat_ref.clone()).or_insert(parsed).as_ref()
+            };
+            if let Some(cats) = cached {
+                s.cats.clone_from(cats);
             }
         }
         if !s.val_ref.is_empty() && s.vals.is_empty() {
@@ -2491,42 +2518,38 @@ pub fn parse_ref_rect(r: &str) -> Option<(Option<String>, (u32, u32, u32, u32))>
     Some((sheet, (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2))))
 }
 
-/// "Sheet1!$B$2:$B$5" → 逐格坐标（按行优先）
-fn ref_cells(r: &str) -> Option<Vec<(u32, u32)>> {
+/// "Sheet1!$B$2:$B$5" → `(r1, c1, r2, c2, cell_count)`（上限 200,000 格，不分配临时坐标数组）
+fn ref_bounds(r: &str) -> Option<(u32, u32, u32, u32, usize)> {
     let (_, (r1, c1, r2, c2)) = parse_ref_rect(r)?;
     let count = (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64;
     if count > 200_000 {
         return None;
     }
-    let mut out = Vec::with_capacity(count as usize);
-    for rr in r1..=r2 {
-        for cc in c1..=c2 {
-            out.push((rr, cc));
-        }
-    }
-    Some(out)
+    Some((r1, c1, r2, c2, count as usize))
 }
 
 #[inline]
-fn cell_is_hidden(sheet: &Sheet, rr: u32, cc: u32) -> bool {
-    sheet.hidden_rows.contains(&rr)
-        || sheet.hidden_rows_user.contains(&rr)
-        || sheet.hidden_cols.contains(&cc)
+fn row_is_hidden(sheet: &Sheet, rr: u32) -> bool {
+    sheet.hidden_rows.contains(&rr) || sheet.hidden_rows_user.contains(&rr)
 }
 
 fn read_ref_numbers(sheet: &Sheet, r: &str) -> Option<Vec<((u32, u32), f64)>> {
-    let mut out = Vec::new();
-    for (rr, cc) in ref_cells(r)? {
-        let Some(cell) = sheet.get(rr, cc) else {
-            continue;
-        };
-        let v = match &cell.value {
-            crate::model::Value::Number(n) => Some(*n),
-            crate::model::Value::Text(t) => t.trim().parse::<f64>().ok(),
-            _ => None,
-        };
-        if let Some(v) = v {
-            out.push(((rr, cc), v));
+    let (r1, c1, r2, c2, count) = ref_bounds(r)?;
+    let mut out = Vec::with_capacity(count.min(4096));
+    for rr in r1..=r2 {
+        for cc in c1..=c2 {
+            let Some(cell) = sheet.get_view(rr, cc) else {
+                continue;
+            };
+            let val = cell.value();
+            let v = match val.as_ref() {
+                crate::model::Value::Number(n) => Some(*n),
+                crate::model::Value::Text(t) => t.trim().parse::<f64>().ok(),
+                _ => None,
+            };
+            if let Some(v) = v {
+                out.push(((rr, cc), v));
+            }
         }
     }
     Some(out)
@@ -2534,20 +2557,32 @@ fn read_ref_numbers(sheet: &Sheet, r: &str) -> Option<Vec<((u32, u32), f64)>> {
 
 /// 与分类下标一一对齐地读取数值：空格/文本/错误写入 `f64::NAN` 保持槽位对齐
 fn read_ref_numbers_aligned(sheet: &Sheet, r: &str, vis_only: bool) -> Option<Vec<f64>> {
-    let mut out = Vec::new();
-    for (rr, cc) in ref_cells(r)? {
-        if vis_only && cell_is_hidden(sheet, rr, cc) {
+    let (r1, c1, r2, c2, count) = ref_bounds(r)?;
+    let check_rows = vis_only && (!sheet.hidden_rows.is_empty() || !sheet.hidden_rows_user.is_empty());
+    let check_cols = vis_only && !sheet.hidden_cols.is_empty();
+    let mut out = Vec::with_capacity(if check_rows || check_cols {
+        count.min(4096)
+    } else {
+        count
+    });
+    for rr in r1..=r2 {
+        if check_rows && row_is_hidden(sheet, rr) {
             continue;
         }
-        let v = sheet
-            .get(rr, cc)
-            .and_then(|cell| match &cell.value {
-                crate::model::Value::Number(n) => Some(*n),
-                crate::model::Value::Text(t) => t.trim().parse::<f64>().ok(),
-                _ => None,
-            })
-            .unwrap_or(f64::NAN);
-        out.push(v);
+        for cc in c1..=c2 {
+            if check_cols && sheet.hidden_cols.contains(&cc) {
+                continue;
+            }
+            let v = sheet
+                .get_view(rr, cc)
+                .and_then(|cell| match cell.value().as_ref() {
+                    crate::model::Value::Number(n) => Some(*n),
+                    crate::model::Value::Text(t) => t.trim().parse::<f64>().ok(),
+                    _ => None,
+                })
+                .unwrap_or(f64::NAN);
+            out.push(v);
+        }
     }
     Some(out)
 }
@@ -2559,22 +2594,43 @@ fn read_ref_in_vis(
     sys: crate::model::DateSystem,
     vis_only: bool,
 ) -> Option<Vec<((u32, u32), String)>> {
-    let mut out = Vec::new();
-    for (rr, cc) in ref_cells(r)? {
-        if vis_only && cell_is_hidden(sheet, rr, cc) {
+    let (r1, c1, r2, c2, count) = ref_bounds(r)?;
+    let check_rows = vis_only && (!sheet.hidden_rows.is_empty() || !sheet.hidden_rows_user.is_empty());
+    let check_cols = vis_only && !sheet.hidden_cols.is_empty();
+    let mut out = Vec::with_capacity(if check_rows || check_cols {
+        count.min(4096)
+    } else {
+        count
+    });
+    for rr in r1..=r2 {
+        if check_rows && row_is_hidden(sheet, rr) {
             continue;
         }
-        let v = sheet
-            .get(rr, cc)
-            .map(|c| match styles {
-                Some(t) if !matches!(c.value, crate::model::Value::Empty) => {
-                    let fmt = &t.get(sheet.style_of(rr, cc)).format;
-                    crate::style::format_value_in(sys, &c.value, fmt)
-                }
-                _ => c.value.display(),
-            })
-            .unwrap_or_default();
-        out.push(((rr, cc), v));
+        for cc in c1..=c2 {
+            if check_cols && sheet.hidden_cols.contains(&cc) {
+                continue;
+            }
+            let v = sheet
+                .get_view(rr, cc)
+                .map(|c| {
+                    let val = c.value();
+                    if matches!(val.as_ref(), crate::model::Value::Empty) {
+                        return String::new();
+                    }
+                    if let Some(t) = styles {
+                        let sid = sheet.style_of(rr, cc);
+                        if sid != 0 {
+                            let fmt = &t.get(sid).format;
+                            if !fmt.is_empty() && !fmt.eq_ignore_ascii_case("General") {
+                                return crate::style::format_value_in(sys, val.as_ref(), fmt);
+                            }
+                        }
+                    }
+                    val.display()
+                })
+                .unwrap_or_default();
+            out.push(((rr, cc), v));
+        }
     }
     Some(out)
 }

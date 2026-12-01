@@ -267,7 +267,6 @@ impl SheetApp {
                 .pending_preview
                 .as_ref()
                 .filter(|p| p.sheet_idx == self.sheet_idx)
-                .cloned()
             {
                 let clip = Rect::from_min_max(
                     egui::pos2(origin.x + head_w, origin.y + hh),
@@ -307,8 +306,13 @@ impl SheetApp {
                     if clip.contains(hp) {
                         let hr = view.y.index_at(hp.y);
                         let hc = view.x.index_at(hp.x);
-                        if let Some((_, _, old_v, new_v)) =
-                            preview.cells.iter().find(|(r, c, _, _)| *r == hr && *c == hc)
+                        let in_preview_rect = preview
+                            .rects
+                            .iter()
+                            .any(|&(r1, c1, r2, c2)| hr >= r1 && hr <= r2 && hc >= c1 && hc <= c2);
+                        if in_preview_rect
+                            && let Some((_, _, old_v, new_v)) =
+                                preview.cells.iter().find(|(r, c, _, _)| *r == hr && *c == hc)
                         {
                             let old_txt = if old_v.is_empty() { "（空）" } else { old_v.as_str() };
                             let tip_txt = format!(
@@ -343,7 +347,7 @@ impl SheetApp {
         if self.trace_sheet_idx == self.sheet_idx && !self.trace_arrows.is_empty() {
             let clip = painter.clip_rect();
             let col = Color32::from_rgb(0, 102, 204);
-            for (from, to) in self.trace_arrows.clone() {
+            for &(from, to) in &self.trace_arrows {
                 let (sx0, sy0) = (view.x.body(from.1), view.y.body(from.0));
                 let (sx1, sy1) = (view.x.body(from.3 + 1), view.y.body(from.2 + 1));
                 let (tx0, ty0) = (view.x.body(to.1), view.y.body(to.0));
@@ -388,7 +392,7 @@ impl SheetApp {
             let clip = painter.clip_rect();
             let dash_col = Color32::from_rgb(35, 35, 35);
             let mut open_cross: Option<((u32, u32), Vec<(usize, u32, u32, u32, u32)>)> = None;
-            for (idx, (cell_rc, targets)) in self.cross_sheet_traces.clone().into_iter().enumerate() {
+            for (idx, &(cell_rc, ref targets)) in self.cross_sheet_traces.iter().enumerate() {
                 let cx = view.x.body(cell_rc.1) + cols.size(cell_rc.1) * 0.5;
                 let cy = view.y.body(cell_rc.0) + rows.size(cell_rc.0) * 0.5;
                 let icon_center = egui::pos2(
@@ -439,7 +443,7 @@ impl SheetApp {
                     ))
                     .clicked()
                 {
-                    open_cross = Some((cell_rc, targets));
+                    open_cross = Some((cell_rc, targets.clone()));
                 }
             }
             if let Some(entry) = open_cross {

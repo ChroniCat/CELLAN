@@ -364,12 +364,23 @@ impl Sheet {
                 if end_coord < min_at {
                     continue;
                 }
-                for r in r1..=r2 {
-                    for c in c1..=c2 {
-                        let key = CellRef::new(r, c);
-                        if key != anchor && self.get(r, c).is_none_or(|cell| cell.formula.is_none()) {
-                            self.spilled.insert(key);
+                let area = u64::from(r2.saturating_sub(r1) + 1) * u64::from(c2.saturating_sub(c1) + 1);
+                if area <= 4096 {
+                    for r in r1..=r2 {
+                        for c in c1..=c2 {
+                            let key = CellRef::new(r, c);
+                            if key != anchor && self.get_view(r, c).is_none_or(|cell| cell.formula().is_none()) {
+                                self.spilled.insert(key);
+                            }
                         }
+                    }
+                } else {
+                    let keys: Vec<CellRef> = self
+                        .iter_rect_views((r1, c1, r2, c2))
+                        .filter_map(|(k, v)| (k != anchor && v.formula().is_none()).then_some(k))
+                        .collect();
+                    for key in keys {
+                        self.spilled.insert(key);
                     }
                 }
             }
@@ -528,12 +539,30 @@ impl Sheet {
 
     /// 清理被结构性插删切断或失去锚点的旧溢出尾格（必须在单元格完成坐标搬移后调用）。
     fn clear_orphan_spill_tails(&mut self, orphan_tails: &[(u32, u32, u32, u32)]) {
+        if orphan_tails.is_empty() || self.spilled.is_empty() {
+            return;
+        }
         for &(r1, c1, r2, c2) in orphan_tails {
-            for r in r1..=r2 {
-                for c in c1..=c2 {
-                    let k = CellRef::new(r, c);
+            let area = u64::from(r2.saturating_sub(r1) + 1) * u64::from(c2.saturating_sub(c1) + 1);
+            if area <= (self.spilled.len() as u64).saturating_mul(4) {
+                for r in r1..=r2 {
+                    for c in c1..=c2 {
+                        let k = CellRef::new(r, c);
+                        if self.spilled.remove_if_present(&k) {
+                            self.remove(r, c);
+                        }
+                    }
+                }
+            } else {
+                let to_clear: Vec<CellRef> = self
+                    .spilled
+                    .iter()
+                    .copied()
+                    .filter(|k| k.row >= r1 && k.row <= r2 && k.col >= c1 && k.col <= c2)
+                    .collect();
+                for k in to_clear {
                     if self.spilled.remove_if_present(&k) {
-                        self.remove(r, c);
+                        self.remove(k.row, k.col);
                     }
                 }
             }
@@ -582,7 +611,6 @@ impl Sheet {
         let rows = axis == crate::refs::Axis::Row;
         let lo = from.min(at);
         let hi = (from + n).max(at + n);
-        let end = from + n - 1;
         let limit = if rows {
             crate::sync::MAX_ROWS
         } else {
@@ -625,13 +653,24 @@ impl Sheet {
                 if b < lo || a >= hi {
                     continue;
                 }
-                for r in r1..=r2 {
-                    for c in c1..=c2 {
-                        let key = CellRef::new(r, c);
-                        if key != anchor && self.get(r, c).is_none_or(|cell| cell.formula.is_none())
-                        {
-                            self.spilled.insert(key);
+                let area = u64::from(r2.saturating_sub(r1) + 1) * u64::from(c2.saturating_sub(c1) + 1);
+                if area <= 4096 {
+                    for r in r1..=r2 {
+                        for c in c1..=c2 {
+                            let key = CellRef::new(r, c);
+                            if key != anchor && self.get_view(r, c).is_none_or(|cell| cell.formula().is_none())
+                            {
+                                self.spilled.insert(key);
+                            }
                         }
+                    }
+                } else {
+                    let keys: Vec<CellRef> = self
+                        .iter_rect_views((r1, c1, r2, c2))
+                        .filter_map(|(k, v)| (k != anchor && v.formula().is_none()).then_some(k))
+                        .collect();
+                    for key in keys {
+                        self.spilled.insert(key);
                     }
                 }
             }
@@ -731,6 +770,8 @@ impl Sheet {
         if !self.merges.is_empty() {
             let mut changed = false;
             let mut next = Vec::with_capacity(self.merges.len());
+            let mut seen: crate::sort_filter::FxHashSet<(u32, u32, u32, u32)> =
+                Default::default();
             for &(r1, c1, r2, c2) in self.merges.iter() {
                 let mapped = if let Some(nm) = transform.map_rect((r1, c1, r2, c2)) {
                     Some(nm)
@@ -751,7 +792,7 @@ impl Sheet {
                     if m != (r1, c1, r2, c2) {
                         changed = true;
                     }
-                    if !next.contains(&m) {
+                    if seen.insert(m) {
                         next.push(m);
                     }
                 } else {
@@ -893,20 +934,26 @@ impl Sheet {
         let permute_rect_list = |ranges: &mut Vec<(u32, u32, u32, u32)>| -> bool {
             let mut changed = false;
             let mut out = Vec::with_capacity(ranges.len());
+            let mut seen: crate::sort_filter::FxHashSet<(u32, u32, u32, u32)> =
+                Default::default();
             for &(r1, c1, r2, c2) in ranges.iter() {
                 let (a, b) = if rows { (r1, r2) } else { (c1, c2) };
                 if a == 0 && b == limit - 1 {
-                    out.push((r1, c1, r2, c2));
+                    if seen.insert((r1, c1, r2, c2)) {
+                        out.push((r1, c1, r2, c2));
+                    }
                     continue;
                 }
                 let pieces = crate::transform::permute_axis_range_split(a, b, from, n, at);
                 if pieces.len() == 1 && pieces[0] == (a.min(b), a.max(b)) {
-                    out.push((r1, c1, r2, c2));
+                    if seen.insert((r1, c1, r2, c2)) {
+                        out.push((r1, c1, r2, c2));
+                    }
                 } else {
                     changed = true;
                     for (pa, pb) in pieces {
                         let nr = if rows { (pa, c1, pb, c2) } else { (r1, pa, r2, pb) };
-                        if !out.contains(&nr) {
+                        if seen.insert(nr) {
                             out.push(nr);
                         }
                     }
@@ -977,23 +1024,7 @@ impl Sheet {
         // 9. Axis layout: sizes, hidden intervals, outline levels, row/col default styles.
         {
             let ax = if rows { &mut self.rows } else { &mut self.cols };
-            let moved_sizes: Vec<(u32, f32)> = ax
-                .spans()
-                .iter()
-                .filter(|sp| sp.end >= from && sp.start <= end)
-                .flat_map(|sp| {
-                    let s = sp.start.max(from);
-                    let e = sp.end.min(end);
-                    let sz = sp.size;
-                    (s..=e).map(move |idx| (at + (idx - from), sz))
-                })
-                .collect();
-            let mut ax_changed = ax.shift_axis(from, n, true);
-            ax_changed |= ax.shift_axis(at, n, false);
-            if !moved_sizes.is_empty() {
-                ax.set_many(moved_sizes);
-                ax_changed = true;
-            }
+            let ax_changed = ax.permute_band(from, n, at);
             self.layout_dirty |= ax_changed;
         }
         let permute_hidden = |hidden: &mut crate::layout::HiddenIndices| -> bool {
@@ -1368,20 +1399,31 @@ impl Sheet {
                     &rewritten
                 };
                 let style = self.styles.get(&CellRef::new(source, col)).copied();
+                let mut shift = crate::refs::Shift {
+                    axis: crate::refs::Axis::Row,
+                    translate: Some((1, 0)),
+                    target_sheet: self.name.clone(),
+                    own_sheet: self.name.clone(),
+                    ..Default::default()
+                };
+                // Pure structured-ref formulas like `=[@单价]*[@数量]` are row-translation invariant:
+                // check once and share one `Arc<str>` across all `n` inserted rows.
+                let row_invariant = n > 1 && crate::refs::rewrite(formula, &shift) == formula;
+                let shared_invariant: Option<std::sync::Arc<str>> =
+                    row_invariant.then(|| formula.into());
                 for k in 0..n {
                     let row = at + k;
-                    let delta = row as i64 - formula_origin as i64;
-                    let shift = crate::refs::Shift {
-                        axis: crate::refs::Axis::Row,
-                        translate: Some((delta, 0)),
-                        target_sheet: self.name.clone(),
-                        own_sheet: self.name.clone(),
-                        ..Default::default()
+                    let formula_arc = if let Some(ref shared) = shared_invariant {
+                        shared.clone()
+                    } else {
+                        let delta = row as i64 - formula_origin as i64;
+                        shift.translate = Some((delta, 0));
+                        crate::refs::rewrite(formula, &shift).into()
                     };
                     out.push(TableRowFill {
                         row,
                         col,
-                        formula: crate::refs::rewrite(formula, &shift).into(),
+                        formula: formula_arc,
                         style,
                     });
                 }
@@ -1462,14 +1504,22 @@ impl Sheet {
 
     fn insert_mapped_rows_inner(&mut self, shift: &MappedShift, move_cells: bool) {
         self.shift_row_cells_and_ranges(shift, move_cells);
-        self.merges = self
-            .merges
-            .iter()
-            .filter_map(|&(r1, c1, r2, c2)| {
-                let (nr1, nr2) = shift.map_range_bounded(r1, r2)?;
-                Some((nr1, c1, nr2, c2))
-            })
-            .collect();
+        let min_at = if shift.insertions.is_empty() {
+            shift.at
+        } else {
+            shift.insertions.first().copied().unwrap_or(shift.at)
+        };
+        if !self.merges.is_empty() && self.merges.max_row().is_none_or(|mr| mr >= min_at) {
+            self.merges = self
+                .merges
+                .iter()
+                .filter_map(|&(r1, c1, r2, c2)| {
+                    let (nr1, nr2) = shift.map_range_bounded(r1, r2)?;
+                    Some((nr1, c1, nr2, c2))
+                })
+                .collect();
+            self.merges_dirty = true;
+        }
         self.shift_notes(shift);
         self.shift_cf(shift);
         self.shift_dv(shift);
@@ -1497,7 +1547,6 @@ impl Sheet {
         self.shift_filter(shift);
         self.shift_objects_and_page(shift);
         self.shift_axis_metadata(shift);
-        self.merges_dirty = true;
         self.freeze_dirty = true;
     }
 
@@ -1512,14 +1561,17 @@ impl Sheet {
         let shift = (Structural::DeleteRows { at, n }).reference_shift();
         let shift = MappedShift { shift: &shift, insertions: &[] };
         self.shift_row_cells_and_ranges(&shift, move_cells);
-        self.merges = self
-            .merges
-            .iter()
-            .filter_map(|&(r1, c1, r2, c2)| {
-                let (a, b) = shift.map_range_bounded(r1, r2)?;
-                (b > a || c2 > c1).then_some((a, c1, b, c2))
-            })
-            .collect();
+        if !self.merges.is_empty() && self.merges.max_row().is_none_or(|mr| mr >= at) {
+            self.merges = self
+                .merges
+                .iter()
+                .filter_map(|&(r1, c1, r2, c2)| {
+                    let (a, b) = shift.map_range_bounded(r1, r2)?;
+                    (b > a || c2 > c1).then_some((a, c1, b, c2))
+                })
+                .collect();
+            self.merges_dirty = true;
+        }
         self.shift_notes(&shift);
         self.shift_cf(&shift);
         self.shift_dv(&shift);
@@ -1535,7 +1587,6 @@ impl Sheet {
         self.shift_tables(&shift);
         self.shift_objects_and_page(&shift);
         self.shift_axis_metadata(&shift);
-        self.merges_dirty = true;
         self.freeze_dirty = true;
     }
 
@@ -1554,14 +1605,17 @@ impl Sheet {
             self.shift_column_cells(at, n, false);
         }
         self.clear_orphan_spill_tails(&orphans);
-        self.merges = self
-            .merges
-            .iter()
-            .filter_map(|&(r1, c1, r2, c2)| {
-                let (nc1, nc2) = shift.map_range_bounded(c1, c2)?;
-                Some((r1, nc1, r2, nc2))
-            })
-            .collect();
+        if !self.merges.is_empty() && self.merges.max_col().is_none_or(|mc| mc >= at) {
+            self.merges = self
+                .merges
+                .iter()
+                .filter_map(|&(r1, c1, r2, c2)| {
+                    let (nc1, nc2) = shift.map_range_bounded(c1, c2)?;
+                    Some((r1, nc1, r2, nc2))
+                })
+                .collect();
+            self.merges_dirty = true;
+        }
         self.shift_notes(&shift);
         self.shift_cf(&shift);
         self.shift_dv(&shift);
@@ -1578,7 +1632,6 @@ impl Sheet {
         self.shift_tables(&shift);
         self.shift_objects_and_page(&shift);
         self.shift_axis_metadata(&shift);
-        self.merges_dirty = true;
         self.freeze_dirty = true;
     }
 
@@ -1597,14 +1650,17 @@ impl Sheet {
             self.shift_column_cells(at, n, true);
         }
         self.clear_orphan_spill_tails(&orphans);
-        self.merges = self
-            .merges
-            .iter()
-            .filter_map(|&(r1, c1, r2, c2)| {
-                let (a, b) = shift.map_range_bounded(c1, c2)?;
-                (r2 > r1 || b > a).then_some((r1, a, r2, b))
-            })
-            .collect();
+        if !self.merges.is_empty() && self.merges.max_col().is_none_or(|mc| mc >= at) {
+            self.merges = self
+                .merges
+                .iter()
+                .filter_map(|&(r1, c1, r2, c2)| {
+                    let (a, b) = shift.map_range_bounded(c1, c2)?;
+                    (r2 > r1 || b > a).then_some((r1, a, r2, b))
+                })
+                .collect();
+            self.merges_dirty = true;
+        }
         self.shift_notes(&shift);
         self.shift_cf(&shift);
         self.shift_dv(&shift);
@@ -1620,7 +1676,6 @@ impl Sheet {
         self.shift_tables(&shift);
         self.shift_objects_and_page(&shift);
         self.shift_axis_metadata(&shift);
-        self.merges_dirty = true;
         self.freeze_dirty = true;
     }
 
@@ -1917,8 +1972,18 @@ impl Sheet {
             }
         }
         self.page_dirty |= page_changed;
-        // Rich text runs & ignored_errors
-        if !self.rich.is_empty() {
+        // Rich text runs & ignored_errors (guarded so edits below them skip rebuilding HashMap/HashSet).
+        let min_at = if shift.insertions.is_empty() {
+            shift.at
+        } else {
+            shift.insertions.first().copied().unwrap_or(shift.at)
+        };
+        if !self.rich.is_empty()
+            && self
+                .rich
+                .keys()
+                .any(|&(r, c)| (if rows { r } else { c }) >= min_at)
+        {
             let old = std::mem::take(&mut self.rich);
             let mut changed = false;
             let mut out = std::collections::HashMap::with_capacity(old.len());
@@ -1940,7 +2005,12 @@ impl Sheet {
             self.rich = out.into();
             self.rich_dirty |= changed;
         }
-        if !self.ignored_errors.is_empty() {
+        if !self.ignored_errors.is_empty()
+            && self
+                .ignored_errors
+                .iter()
+                .any(|&(r, c)| (if rows { r } else { c }) >= min_at)
+        {
             let old = std::mem::take(&mut self.ignored_errors);
             let mut changed = false;
             let mut out = HashSet::with_capacity(old.len());
@@ -2366,18 +2436,115 @@ impl CellShift {
     /// Positions whose formula text this edit rewrites, including references outside the moved band.
     pub fn affected_formula_positions(&self, sheet: &Sheet, target_name: &str) -> Vec<(u32, u32)> {
         let transform = crate::transform::CoordTransform::from_cell_shift(0, self);
-        let own_name = sheet.name.as_str();
-        let affected = |(key, cell): (CellRef, &Cell)| {
-            let formula = cell.formula.as_deref()?;
-            (transform.formula_may_be_affected(formula)
-                && transform.rewrite_formula(formula, target_name, own_name) != formula)
-                .then_some((key.row, key.col))
-        };
-        if sheet.name.eq_ignore_ascii_case(target_name) {
-            sheet.formula_cells().filter_map(affected).collect()
-        } else {
-            sheet.foreign_formula_cells(target_name).filter_map(affected).collect()
+        let _own_name = sheet.name.as_str();
+        let same_sheet = sheet.name.eq_ignore_ascii_case(target_name);
+        let mut hoisted_shift = self.reference_shift();
+        hoisted_shift.target_sheet = target_name.to_string();
+        hoisted_shift.own_sheet = sheet.name.clone();
+        let fast_foreign_ok = !same_sheet
+            && !target_name.contains('\'')
+            && target_name
+                .chars()
+                .all(|c| c.is_ascii() || (!c.is_uppercase() && !c.is_lowercase()));
+
+        let cand_pages: Vec<(u32, &std::sync::Arc<crate::store::Page>)> = sheet
+            .cells()
+            .iter_pages()
+            .filter(|(_, p)| p.may_have_formula && (same_sheet || p.may_have_qualified_formula))
+            .collect();
+        if cand_pages.is_empty() {
+            return Vec::new();
         }
+        let scan_page = |pi: u32, page: &crate::store::Page, out: &mut Vec<(u32, u32)>| {
+            let base = pi * crate::store::PAGE_ROWS;
+            for (col, slab) in page.cols.iter_entries() {
+                let crate::store::ColSlab::Mixed(cs) = slab.as_ref() else {
+                    continue;
+                };
+                if cs.formula_mask == [0; 4] {
+                    continue;
+                }
+                let mut check = |ro: u32, cell: &Cell| {
+                    let Some(formula) = cell.formula.as_deref() else {
+                        return;
+                    };
+                    if !same_sheet {
+                        if !formula.contains('!') {
+                            return;
+                        }
+                        if fast_foreign_ok
+                            && !formula
+                                .as_bytes()
+                                .windows(target_name.len())
+                                .any(|w| w.eq_ignore_ascii_case(target_name.as_bytes()))
+                        {
+                            return;
+                        }
+                    }
+                    if transform.formula_may_be_affected(formula)
+                        && crate::refs::rewrite(formula, &hoisted_shift) != formula
+                    {
+                        out.push((base + ro, col));
+                    }
+                };
+                match &cs.repr {
+                    crate::store::MixedSlabRepr::Sparse(items) => {
+                        let mut idx = 0usize;
+                        for w in 0..4 {
+                            let mut bits = cs.present[w];
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros();
+                                bits &= bits - 1;
+                                check((w as u32) * 64 + tz, &items[idx]);
+                                idx += 1;
+                            }
+                        }
+                    }
+                    crate::store::MixedSlabRepr::Dense(cells) => {
+                        for w in 0..4 {
+                            let mut bits = cs.present[w];
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros();
+                                bits &= bits - 1;
+                                let ro = (w as u32) * 64 + tz;
+                                check(ro, &cells[ro as usize]);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        if cand_pages.len() < 16 {
+            let mut out = Vec::new();
+            for &(pi, page) in &cand_pages {
+                scan_page(pi, page, &mut out);
+            }
+            return out;
+        }
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(cand_pages.len() / 4);
+        let chunk_size = cand_pages.len().div_ceil(workers);
+        let mut parts: Vec<Vec<(u32, u32)>> = vec![Vec::new(); workers];
+        std::thread::scope(|s| {
+            for (chunk, dst) in cand_pages.chunks(chunk_size).zip(parts.iter_mut()) {
+                let scan_ref = &scan_page;
+                s.spawn(move || {
+                    for &(pi, page) in chunk {
+                        scan_ref(pi, page, dst);
+                    }
+                });
+            }
+        });
+        let total: usize = parts.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
+        for p in parts {
+            out.extend(p);
+        }
+        out
     }
 
     /// Whether the edit would push occupied cells or their metadata outside the grid.
@@ -2614,74 +2781,57 @@ impl RowDeleteMap {
         }
     }
 
-    /// Rewrite `formula` against all deleted intervals in `O(|formula| * log K)` by coalescing
-    /// contiguous runs of intervals that do not contain any row token mentioned in `formula`.
-    pub(crate) fn rewrite_formula(&self, formula: &str, own_sheet: &str, target_sheet: &str) -> String {
-        let base_shift = crate::refs::Shift {
-            axis: crate::refs::Axis::Row,
-            at: self.min_at(),
-            n: 1,
-            delete: true,
-            own_sheet: own_sheet.to_string(),
-            target_sheet: target_sheet.to_string(),
-            ..Default::default()
-        };
-        if !formula_may_be_affected(
-            formula,
-            &MappedShift {
-                shift: &base_shift,
-                insertions: &[],
-            },
-        ) {
-            return formula.to_string();
-        }
-
-        // Extract sorted 0-based row integers appearing in `formula` (`<= |formula| / 2`, usually 1..4).
-        let bytes = formula.as_bytes();
+    /// Coalesce contiguous deleted intervals that contain no row token mentioned in `texts`
+    /// into a compact sequence of `(at, n)` shifts (`O(mentioned * log K)`).
+    fn coalesced_steps_for_texts<'a>(
+        &self,
+        texts: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<(u32, u32)> {
         let mut mentioned: Vec<u32> = Vec::new();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if bytes[i].is_ascii_digit() {
-                let mut val = 0u64;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    val = val.saturating_mul(10).saturating_add((bytes[i] - b'0') as u64);
+        for text in texts {
+            let bytes = text.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i].is_ascii_digit() {
+                    let mut val = 0u64;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        val = val.saturating_mul(10).saturating_add((bytes[i] - b'0') as u64);
+                        i += 1;
+                    }
+                    if (1..=1_048_576).contains(&val) {
+                        mentioned.push((val - 1) as u32);
+                    }
+                } else {
                     i += 1;
                 }
-                if (1..=1_048_576).contains(&val) {
-                    mentioned.push((val - 1) as u32);
-                }
-            } else {
-                i += 1;
             }
         }
         if mentioned.is_empty() {
-            return formula.to_string();
+            return Vec::new();
         }
         mentioned.sort_unstable();
         mentioned.dedup();
         let max_r = *mentioned.last().unwrap();
         let end_idx = self.intervals.partition_point(|&(lo, _)| lo <= max_r);
         if end_idx == 0 {
-            return formula.to_string();
+            return Vec::new();
         }
-
-        // Partition `self.intervals[..end_idx]` around `mentioned` in `O(mentioned.len() * log K)`.
         let mut steps: Vec<(u32, u32)> = Vec::with_capacity(mentioned.len() * 2 + 1);
         let mut cur_idx = 0usize;
         for &r in &mentioned {
             if cur_idx >= end_idx {
                 break;
             }
-            // All intervals in `cur_idx..before_r` have `hi < r` and contain NO mentioned row -> merge into 1 Shift!
-            let before_r = cur_idx + self.intervals[cur_idx..end_idx].partition_point(|&(_, hi)| hi < r);
+            let before_r =
+                cur_idx + self.intervals[cur_idx..end_idx].partition_point(|&(_, hi)| hi < r);
             if before_r > cur_idx {
                 let at = self.intervals[cur_idx].0;
                 let n = self.prefix_deleted[before_r] - self.prefix_deleted[cur_idx];
                 steps.push((at, n));
                 cur_idx = before_r;
             }
-            // If `intervals[cur_idx]` straddles/contains `r`, emit it unmerged.
-            if cur_idx < end_idx && self.intervals[cur_idx].0 <= r && r <= self.intervals[cur_idx].1 {
+            if cur_idx < end_idx && self.intervals[cur_idx].0 <= r && r <= self.intervals[cur_idx].1
+            {
                 let (lo, hi) = self.intervals[cur_idx];
                 steps.push((lo, hi - lo + 1));
                 cur_idx += 1;
@@ -2692,9 +2842,34 @@ impl RowDeleteMap {
             let n = self.prefix_deleted[end_idx] - self.prefix_deleted[cur_idx];
             steps.push((at, n));
         }
+        steps
+    }
 
+    /// Rewrite `formula` against all deleted intervals in `O(|formula| * log K)` by coalescing
+    /// contiguous runs of intervals that do not contain any row token mentioned in `formula`.
+    /// Pre-checks row bounds before allocating any `Shift` / `String`.
+    pub(crate) fn rewrite_formula(&self, formula: &str, own_sheet: &str, target_sheet: &str) -> String {
+        if !crate::transform::formula_may_be_affected_from(
+            formula,
+            crate::refs::Axis::Row,
+            self.min_at(),
+        ) {
+            return formula.to_string();
+        }
+        let steps = self.coalesced_steps_for_texts([formula]);
+        if steps.is_empty() {
+            return formula.to_string();
+        }
         let mut cur = formula.to_string();
-        let mut sh = base_shift;
+        let mut sh = crate::refs::Shift {
+            axis: crate::refs::Axis::Row,
+            at: self.min_at(),
+            n: 1,
+            delete: true,
+            own_sheet: own_sheet.to_string(),
+            target_sheet: target_sheet.to_string(),
+            ..Default::default()
+        };
         for &(at, n) in steps.iter().rev() {
             sh.at = at;
             sh.n = n;
@@ -2763,12 +2938,23 @@ impl Sheet {
                 if r2 < min_at {
                     continue;
                 }
-                for r in r1..=r2 {
-                    for c in c1..=c2 {
-                        let key = CellRef::new(r, c);
-                        if key != anchor && self.get(r, c).is_none_or(|cell| cell.formula.is_none()) {
-                            self.spilled.insert(key);
+                let area = u64::from(r2.saturating_sub(r1) + 1) * u64::from(c2.saturating_sub(c1) + 1);
+                if area <= 4096 {
+                    for r in r1..=r2 {
+                        for c in c1..=c2 {
+                            let key = CellRef::new(r, c);
+                            if key != anchor && self.get_view(r, c).is_none_or(|cell| cell.formula().is_none()) {
+                                self.spilled.insert(key);
+                            }
                         }
+                    }
+                } else {
+                    let keys: Vec<CellRef> = self
+                        .iter_rect_views((r1, c1, r2, c2))
+                        .filter_map(|(k, v)| (k != anchor && v.formula().is_none()).then_some(k))
+                        .collect();
+                    for key in keys {
+                        self.spilled.insert(key);
                     }
                 }
             }
@@ -2834,23 +3020,28 @@ impl Sheet {
                 .into_iter()
                 .filter_map(|((r, c), mut link)| {
                     if !link.location.is_empty() {
-                        let mut updated = link.location.clone();
-                        for &(lo, hi) in del_map.intervals.iter().rev() {
-                            let sh = (Structural::DeleteRows {
-                                at: lo,
-                                n: hi - lo + 1,
-                            })
-                            .reference_shift();
-                            let ms = MappedShift { shift: &sh, insertions: &[] };
-                            if let Some(next_loc) =
-                                shift_internal_link_location(&updated, &own_name, &ms, true)
-                            {
-                                updated = next_loc;
+                        let steps = del_map.coalesced_steps_for_texts([link.location.as_str()]);
+                        if !steps.is_empty() {
+                            let mut updated = link.location.clone();
+                            let mut sh = crate::refs::Shift {
+                                axis: crate::refs::Axis::Row,
+                                delete: true,
+                                ..Default::default()
+                            };
+                            for &(at, n) in steps.iter().rev() {
+                                sh.at = at;
+                                sh.n = n;
+                                let ms = MappedShift { shift: &sh, insertions: &[] };
+                                if let Some(next_loc) =
+                                    shift_internal_link_location(&updated, &own_name, &ms, true)
+                                {
+                                    updated = next_loc;
+                                }
                             }
-                        }
-                        if updated != link.location {
-                            link.location = updated;
-                            self.hyperlinks_dirty = true;
+                            if updated != link.location {
+                                link.location = updated;
+                                self.hyperlinks_dirty = true;
+                            }
                         }
                     }
                     let end = r.saturating_add(link.span.0);
@@ -2978,17 +3169,184 @@ impl Sheet {
         }
 
         self.layout_dirty |= self.rows.shift_delete_intervals(&del_map.intervals);
-        for &(lo, hi) in del_map.intervals.iter().rev() {
-            let sh = (Structural::DeleteRows {
-                at: lo,
-                n: hi - lo + 1,
-            })
-            .reference_shift();
-            let ms = MappedShift { shift: &sh, insertions: &[] };
-            crate::scenarios::shift_references(self, &ms);
-            self.shift_filter(&ms);
-            self.shift_tables(&ms);
-            self.shift_objects_and_page(&ms);
+        // Single-pass remap of scenarios, filter, tables, objects, page setup, rich, ignored_errors,
+        // and protected_ranges (eliminates O(K * objects) per-interval loop on filtered deletes).
+        if !self.scenarios.is_empty() {
+            for &(lo, hi) in del_map.intervals.iter().rev() {
+                let sh = (Structural::DeleteRows {
+                    at: lo,
+                    n: hi - lo + 1,
+                })
+                .reference_shift();
+                let ms = MappedShift { shift: &sh, insertions: &[] };
+                crate::scenarios::shift_references(self, &ms);
+            }
+        }
+        if let Some(f) = &mut self.filter {
+            if del_map.map(f.range.0).is_none() {
+                self.filter = None;
+                self.hidden_rows.clear();
+                self.filter_dirty = true;
+                self.layout_dirty = true;
+            } else if let Some(moved) = del_map.map_range(f.range.0, f.range.2) {
+                if (f.range.0, f.range.2) != moved {
+                    (f.range.0, f.range.2) = moved;
+                    self.filter_dirty = true;
+                }
+            } else {
+                self.filter = None;
+                self.hidden_rows.clear();
+                self.filter_dirty = true;
+                self.layout_dirty = true;
+            }
+        }
+        if !self.tables.is_empty() {
+            let mut changed = false;
+            self.tables.retain_mut(|t| {
+                let (r1, _, r2, _) = t.range;
+                if let Some((nr1, nr2)) = del_map.map_range(r1, r2) {
+                    if (nr1, nr2) != (r1, r2) {
+                        t.range.0 = nr1;
+                        t.range.2 = nr2;
+                        changed = true;
+                    }
+                    true
+                } else {
+                    changed = true;
+                    false
+                }
+            });
+            self.tables_dirty |= changed;
+        }
+        let max_row = crate::sync::MAX_ROWS - 1;
+        let map_anchor_point = |v: u32| del_map.map_freeze_or_clamp(v).min(max_row);
+        if !self.pictures.is_empty() {
+            let mut changed = false;
+            for pic in &mut self.pictures {
+                let (r1, c1, r2, c2) = pic.rect;
+                let nr1 = map_anchor_point(r1);
+                let nr2 = map_anchor_point(r2).max(nr1);
+                let next = (nr1, c1, nr2, c2);
+                if next != pic.rect {
+                    pic.rect = next;
+                    changed = true;
+                }
+            }
+            self.pictures_dirty |= changed;
+        }
+        if !self.textboxes.is_empty() {
+            let mut changed = false;
+            for tb in &mut self.textboxes {
+                let (c1, dx1, r1, dy1) = tb.from;
+                let (c2, dx2, r2, dy2) = tb.to;
+                let nr1 = map_anchor_point(r1);
+                let nr2 = map_anchor_point(r2).max(nr1);
+                if (nr1, nr2) != (r1, r2) {
+                    tb.from = (c1, dx1, nr1, dy1);
+                    tb.to = (c2, dx2, nr2, dy2);
+                    changed = true;
+                }
+            }
+            self.textboxes_dirty |= changed;
+        }
+        if !self.charts.is_empty() {
+            let mut changed = false;
+            for ch in &mut self.charts {
+                let (r1, c1, r2, c2) = ch.anchor;
+                let nr1 = map_anchor_point(r1);
+                let nr2 = map_anchor_point(r2).max(nr1);
+                let next = (nr1, c1, nr2, c2);
+                if next != ch.anchor {
+                    ch.anchor = next;
+                    changed = true;
+                }
+            }
+            self.charts_dirty |= changed;
+        }
+        let mut page_changed = false;
+        if let Some((r1, c1, r2, c2)) = self.page.print_area {
+            let next = del_map.map_range(r1, r2).map(|(a, b)| (a, c1, b, c2));
+            if next != self.page.print_area {
+                self.page.print_area = next;
+                page_changed = true;
+            }
+        }
+        if let Some((a, b)) = self.page.title_rows {
+            let next = del_map.map_range(a, b);
+            if next != self.page.title_rows {
+                self.page.title_rows = next;
+                page_changed = true;
+            }
+        }
+        if !self.page.row_breaks.is_empty() {
+            let next: Vec<u32> = self
+                .page
+                .row_breaks
+                .iter()
+                .filter_map(|&b| del_map.map(b))
+                .filter(|&b| b > 0)
+                .collect();
+            if next != self.page.row_breaks {
+                self.page.row_breaks = next;
+                self.page.row_breaks.sort_unstable();
+                self.page.row_breaks.dedup();
+                page_changed = true;
+            }
+        }
+        self.page_dirty |= page_changed;
+        if !self.rich.is_empty() && self.rich.keys().any(|&(r, _)| r >= min_at) {
+            let old = std::mem::take(&mut self.rich);
+            let mut changed = false;
+            let mut out = std::collections::HashMap::with_capacity(old.len());
+            for ((r, c), runs) in old {
+                if let Some(nr) = del_map.map(r) {
+                    if nr != r {
+                        changed = true;
+                    }
+                    out.insert((nr, c), runs);
+                } else {
+                    changed = true;
+                }
+            }
+            self.rich = out.into();
+            self.rich_dirty |= changed;
+        }
+        if !self.ignored_errors.is_empty() && self.ignored_errors.iter().any(|&(r, _)| r >= min_at) {
+            let old = std::mem::take(&mut self.ignored_errors);
+            let mut changed = false;
+            let mut out = HashSet::with_capacity(old.len());
+            for (r, c) in old {
+                if let Some(nr) = del_map.map(r) {
+                    if nr != r {
+                        changed = true;
+                    }
+                    out.insert((nr, c));
+                } else {
+                    changed = true;
+                }
+            }
+            self.ignored_errors = out.into();
+            self.ignored_errors_dirty |= changed;
+        }
+        if !self.protected_ranges.is_empty() {
+            let mut changed = false;
+            for pr in &mut self.protected_ranges {
+                let mut next_sq = Vec::with_capacity(pr.sqref.len());
+                for &(r1, c1, r2, c2) in &pr.sqref {
+                    if let Some((nr1, nr2)) = del_map.map_range(r1, r2) {
+                        let m = (nr1, c1, nr2, c2);
+                        if m != (r1, c1, r2, c2) {
+                            changed = true;
+                        }
+                        next_sq.push(m);
+                    } else {
+                        changed = true;
+                    }
+                }
+                pr.sqref = next_sq;
+            }
+            self.protected_ranges.retain(|pr| !pr.sqref.is_empty());
+            self.protected_ranges_dirty |= changed;
         }
         self.layout_dirty |= self.hidden_rows.shift_delete_intervals(&del_map.intervals);
         self.layout_dirty |= self.hidden_rows_user.shift_delete_intervals(&del_map.intervals);
@@ -3070,21 +3428,33 @@ pub fn delete_row_intervals_wb(
             (dv.f1, dv.f2) = (f1, f2);
         }
         if !sheet.charts.is_empty() {
-            for &(lo, hi) in del_map.intervals.iter().rev() {
-                let sh = crate::refs::Shift {
-                    axis: crate::refs::Axis::Row,
-                    at: lo,
-                    n: hi - lo + 1,
-                    delete: true,
-                    target_sheet: target_name.clone(),
-                    own_sheet: own_name.clone(),
-                    ..Default::default()
-                };
-                let ms = MappedShift {
-                    shift: &sh,
-                    insertions: &[],
-                };
-                for ch in sheet.charts.iter_mut() {
+            let mut sh = crate::refs::Shift {
+                axis: crate::refs::Axis::Row,
+                at: del_map.min_at(),
+                n: 1,
+                delete: true,
+                target_sheet: target_name.clone(),
+                own_sheet: own_name.clone(),
+                ..Default::default()
+            };
+            for ch in sheet.charts.iter_mut() {
+                let steps = del_map.coalesced_steps_for_texts(
+                    std::iter::once(ch.source_range.as_str()).chain(ch.series.iter().flat_map(|s| {
+                        [
+                            s.name_ref.as_str(),
+                            s.cat_ref.as_str(),
+                            s.val_ref.as_str(),
+                            s.size_ref.as_str(),
+                        ]
+                    })),
+                );
+                for &(at, n) in steps.iter().rev() {
+                    sh.at = at;
+                    sh.n = n;
+                    let ms = MappedShift {
+                        shift: &sh,
+                        insertions: &[],
+                    };
                     if ch.rewrite_mapped_refs(&ms) {
                         sheet.charts_dirty = true;
                     }

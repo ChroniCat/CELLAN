@@ -103,29 +103,108 @@ pub fn cut_links(
     }
     let mut touched = std::collections::BTreeMap::new();
     let mut incoming = Vec::new();
+    let src_min_r = blocks[0].0;
+    let src_max_r = blocks.last().unwrap().1;
+    let dst_min_r = blocks[0].2;
+    let dst_max_r = {
+        let &(a, b, d) = blocks.last().unwrap();
+        d + (b - a)
+    };
+    let width_m1 = c2 - c1;
     for si in [Some(from), (from != to).then_some(to)].into_iter().flatten() {
         for (&pos, link) in &wb.sheet(si).hyperlinks {
             let rect = link.rect(pos);
+            let hits_src = si == from
+                && rect.3 >= c1
+                && rect.1 <= c2
+                && rect.2 >= src_min_r
+                && rect.0 <= src_max_r;
+            let hits_dst = si == to
+                && rect.3 >= dest.1
+                && rect.1 <= dest.1 + width_m1
+                && rect.2 >= dst_min_r
+                && rect.0 <= dst_max_r;
+            if !hits_src && !hits_dst {
+                continue;
+            }
             let mut pieces = vec![rect];
-            for source_side in [true,false] {
-                if (source_side && si != from) || (!source_side && si != to) { continue; }
+            for (source_side, hits) in [(true, hits_src), (false, hits_dst)] {
+                if !hits {
+                    continue;
+                }
                 let left = if source_side { c1 } else { dest.1 };
-                let right = left + (c2-c1);
-                if rect.3 < left || right < rect.1 { continue; }
-                let first = blocks.partition_point(|&(a,b,d)| if source_side { b < rect.0 } else { d+(b-a) < rect.0 });
-                for &(a,b,d) in &blocks[first..] {
-                    let top = if source_side { a } else { d };
-                    if top > rect.2 { break; }
-                    let bottom = top+(b-a);
-                    pieces = crate::cf::subtract_rect(&pieces, (top,left,bottom,right));
-                    if source_side && !values_only {
-                        let r = d+(rect.0.max(a)-a);
-                        let c = dest.1+(rect.1.max(c1)-c1);
+                let right = left + width_m1;
+                if source_side && !values_only {
+                    let first = blocks.partition_point(|&(_, b, _)| b < rect.0);
+                    for &(a, b, d) in &blocks[first..] {
+                        if a > rect.2 {
+                            break;
+                        }
+                        let r = d + (rect.0.max(a) - a);
+                        let c = dest.1 + (rect.1.max(c1) - c1);
                         let mut moved = link.clone();
-                        moved.span = (rect.2.min(b)-rect.0.max(a),rect.3.min(c2)-rect.1.max(c1));
-                        incoming.push(((to,(r,c)),Some(moved)));
+                        moved.span = (
+                            rect.2.min(b) - rect.0.max(a),
+                            rect.3.min(c2) - rect.1.max(c1),
+                        );
+                        incoming.push(((to, (r, c)), Some(moved)));
                     }
                 }
+                // Linear O(B) 1D vertical-band sweep per disjoint piece (replaces O(B^2) repeated subtract_rect).
+                let mut next_pieces = Vec::with_capacity(pieces.len());
+                for (pr1, pc1, pr2, pc2) in pieces {
+                    if pc2 < left || right < pc1 {
+                        next_pieces.push((pr1, pc1, pr2, pc2));
+                        continue;
+                    }
+                    let first = blocks.partition_point(|&(a, b, d)| {
+                        if source_side {
+                            b < pr1
+                        } else {
+                            d + (b - a) < pr1
+                        }
+                    });
+                    let mut any_cut = false;
+                    let mid_c1 = pc1.max(left);
+                    let mid_c2 = pc2.min(right);
+                    let mut cur_r = pr1;
+                    let mut mid_bands: Vec<(u32, u32)> = Vec::new();
+                    for &(a, b, d) in &blocks[first..] {
+                        let top = if source_side { a } else { d };
+                        if top > pr2 {
+                            break;
+                        }
+                        let bottom = top + (b - a);
+                        any_cut = true;
+                        if cur_r < top {
+                            mid_bands.push((cur_r, top - 1));
+                        }
+                        match bottom.checked_add(1) {
+                            Some(n) if n <= pr2 => cur_r = cur_r.max(n),
+                            _ => {
+                                cur_r = pr2.saturating_add(1);
+                                break;
+                            }
+                        }
+                    }
+                    if !any_cut {
+                        next_pieces.push((pr1, pc1, pr2, pc2));
+                        continue;
+                    }
+                    if cur_r <= pr2 {
+                        mid_bands.push((cur_r, pr2));
+                    }
+                    if pc1 < left {
+                        next_pieces.push((pr1, pc1, pr2, left - 1));
+                    }
+                    for (br1, br2) in mid_bands {
+                        next_pieces.push((br1, mid_c1, br2, mid_c2));
+                    }
+                    if right < pc2 {
+                        next_pieces.push((pr1, right + 1, pr2, pc2));
+                    }
+                }
+                pieces = next_pieces;
             }
             if pieces.as_slice() == [rect] { continue; }
             touched.insert((si,pos),None);
@@ -200,8 +279,19 @@ pub fn parse_sheet(xml: &str) -> Vec<RawLink> {
     visit_links(xml, |_, _, tag, inherited| {
         let mut link = RawLink::default();
         let mut anchor = None;
-        let mut bindings = inherited.clone();
-        namespaces(tag, &mut bindings);
+        let has_local_xmlns = tag
+            .attributes()
+            .flatten()
+            .any(|a| a.key.as_ref().starts_with("xmlns:"));
+        let owned_bindings;
+        let bindings = if has_local_xmlns {
+            let mut b = inherited.clone();
+            namespaces(tag, &mut b);
+            owned_bindings = b;
+            &owned_bindings
+        } else {
+            inherited
+        };
         for a in tag.attributes().flatten() {
             let name = a.key.as_ref();
             let value = crate::model::xml_unescape(&a.value);
@@ -431,27 +521,40 @@ pub(crate) fn apply_after_save(
     Ok(())
 }
 
-/// 删掉旧的 `<hyperlinks>…</hyperlinks>`
+/// 删掉旧的 `<hyperlinks>…</hyperlinks>`（直接从 `</sheetData>` 之后扫描，避免 30MB 正文扫描）
 fn strip_links(xml: &str) -> String {
+    let mut start = xml
+        .rfind("</sheetData>")
+        .map_or(0, |p| p + "</sheetData>".len());
+    if !xml[start..].contains("<hyperlinks") {
+        return xml.to_string();
+    }
     let mut x = xml.to_string();
-    while let Some(i) = x.find("<hyperlinks") {
+    while let Some(rel) = x[start..].find("<hyperlinks") {
+        let i = start + rel;
         let Some(gt) = x[i..].find('>').map(|e| i + e) else {
             break;
         };
         if x[i..=gt].ends_with("/>") {
             x.replace_range(i..=gt, "");
+            start = i;
             continue;
         }
         let Some(end) = x[gt..].find("</hyperlinks>").map(|e| gt + e + "</hyperlinks>".len()) else {
             break;
         };
         x.replace_range(i..end, "");
+        start = i;
     }
     x
 }
 
 /// schema 位置：在 dataValidations 之后，printOptions/pageMargins/pageSetup 之前
 fn find_insert(xml: &str) -> usize {
+    let start = xml
+        .rfind("</sheetData>")
+        .map_or(0, |p| p + "</sheetData>".len());
+    let tail = &xml[start..];
     for tag in [
         "<printOptions",
         "<pageMargins",
@@ -464,8 +567,8 @@ fn find_insert(xml: &str) -> usize {
         "<tableParts",
         "</worksheet>",
     ] {
-        if let Some(i) = xml.find(tag) {
-            return i;
+        if let Some(i) = tail.find(tag) {
+            return start + i;
         }
     }
     xml.len()

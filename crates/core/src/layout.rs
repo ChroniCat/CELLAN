@@ -289,12 +289,73 @@ impl HiddenIndices {
                 return;
             }
         }
-        let mut raw = Vec::with_capacity(self.intervals.len() + 1);
-        raw.extend_from_slice(&self.intervals);
-        raw.push((start, end));
-        let (merged, _) = coalesce_sorted_intervals(raw);
-        self.intervals = Arc::new(merged);
-        self.refresh_meta();
+        // O(1) amortized fast path for strictly ascending / contiguous tail insertions
+        // (avoids O(K^2 log K) Vec clone + sort on sequential row-hiding loops).
+        if let Some(&(_, last_hi)) = self.intervals.last() {
+            if start > last_hi {
+                let added = (end - start) as usize + 1;
+                let ivs = Arc::make_mut(&mut self.intervals);
+                if last_hi.saturating_add(1) == start {
+                    ivs.last_mut().unwrap().1 = end;
+                } else {
+                    ivs.push((start, end));
+                }
+                self.len += added;
+                if (end as usize) >= STATIC_INDEX_CAP {
+                    self.overflow = Arc::new(build_overflow_from_intervals(&self.intervals));
+                }
+                if self.lazy_set.get().is_some() {
+                    self.lazy_set = Arc::new(OnceLock::new());
+                }
+                self.revision = layout_revision();
+                return;
+            }
+        } else {
+            let ivs = Arc::make_mut(&mut self.intervals);
+            ivs.push((start, end));
+            self.len = (end - start) as usize + 1;
+            if (end as usize) >= STATIC_INDEX_CAP {
+                self.overflow = Arc::new(build_overflow_from_intervals(&self.intervals));
+            }
+            if self.lazy_set.get().is_some() {
+                self.lazy_set = Arc::new(OnceLock::new());
+            }
+            self.revision = layout_revision();
+            return;
+        }
+
+        // General interior insert: merge only the overlapping/adjacent slice in place.
+        let first = self
+            .intervals
+            .partition_point(|&(_, hi)| hi.saturating_add(1) < start);
+        let after = first
+            + self.intervals[first..]
+                .partition_point(|&(lo, _)| lo <= end.saturating_add(1));
+        let mut m_lo = start;
+        let mut m_hi = end;
+        let mut removed_len = 0usize;
+        for &(lo, hi) in &self.intervals[first..after] {
+            m_lo = m_lo.min(lo);
+            m_hi = m_hi.max(hi);
+            removed_len += (hi - lo) as usize + 1;
+        }
+        let added_len = (m_hi - m_lo) as usize + 1;
+        let ivs = Arc::make_mut(&mut self.intervals);
+        ivs.splice(first..after, std::iter::once((m_lo, m_hi)));
+        self.len = self.len + added_len - removed_len;
+        let has_overflow = self
+            .intervals
+            .last()
+            .is_some_and(|&(_, hi)| (hi as usize) >= STATIC_INDEX_CAP);
+        if has_overflow {
+            self.overflow = Arc::new(build_overflow_from_intervals(&self.intervals));
+        } else if !self.overflow.is_empty() {
+            self.overflow = Arc::new(Vec::new());
+        }
+        if self.lazy_set.get().is_some() {
+            self.lazy_set = Arc::new(OnceLock::new());
+        }
+        self.revision = layout_revision();
     }
 
     pub fn remove(&mut self, value: &u32) -> bool {
@@ -306,24 +367,48 @@ impl HiddenIndices {
     }
 
     pub fn remove_range(&mut self, start: u32, end: u32) {
-        if start > end || !self.intersects_range(start, end) {
+        if start > end || self.intervals.is_empty() {
             return;
         }
-        let mut next = Vec::with_capacity(self.intervals.len() + 1);
-        for &(lo, hi) in self.intervals.iter() {
-            if hi < start || lo > end {
-                next.push((lo, hi));
-            } else {
-                if lo < start {
-                    next.push((lo, start - 1));
-                }
-                if hi > end {
-                    next.push((end + 1, hi));
-                }
+        let first = self.intervals.partition_point(|&(_, hi)| hi < start);
+        if first >= self.intervals.len() || self.intervals[first].0 > end {
+            return;
+        }
+        let after = first + self.intervals[first..].partition_point(|&(lo, _)| lo <= end);
+        let mut removed_len = 0usize;
+        let mut repl = [(0u32, 0u32); 2];
+        let mut repl_len = 0usize;
+        for &(lo, hi) in &self.intervals[first..after] {
+            removed_len += (hi - lo) as usize + 1;
+            if lo < start {
+                repl[repl_len] = (lo, start - 1);
+                repl_len += 1;
+            }
+            if hi > end {
+                repl[repl_len] = (end + 1, hi);
+                repl_len += 1;
             }
         }
-        self.intervals = Arc::new(next);
-        self.refresh_meta();
+        let mut kept_len = 0usize;
+        for &(lo, hi) in &repl[..repl_len] {
+            kept_len += (hi - lo) as usize + 1;
+        }
+        let ivs = Arc::make_mut(&mut self.intervals);
+        ivs.splice(first..after, repl[..repl_len].iter().copied());
+        self.len = self.len + kept_len - removed_len;
+        let has_overflow = self
+            .intervals
+            .last()
+            .is_some_and(|&(_, hi)| (hi as usize) >= STATIC_INDEX_CAP);
+        if has_overflow {
+            self.overflow = Arc::new(build_overflow_from_intervals(&self.intervals));
+        } else if !self.overflow.is_empty() {
+            self.overflow = Arc::new(Vec::new());
+        }
+        if self.lazy_set.get().is_some() {
+            self.lazy_set = Arc::new(OnceLock::new());
+        }
+        self.revision = layout_revision();
     }
 
     /// Return sorted disjoint closed intervals in `[start, end]` that are NOT in `self` (`O(intervals)`).
@@ -856,7 +941,88 @@ impl Axis {
     }
 
     pub fn set(&mut self, i: u32, size: f32) {
-        self.set_many([(i, size)]);
+        let is_def = (size - self.default).abs() < 0.01;
+        let cur = self.custom_size_at(i);
+        if is_def {
+            if cur.is_none() {
+                return;
+            }
+            self.apply_patch_runs(&[(i, i, None)]);
+            return;
+        }
+        if cur.is_some_and(|c| c.to_bits() == size.to_bits()) {
+            return;
+        }
+        // O(1) amortized tail-append fast path when setting sizes in ascending index order
+        // (for example, row-by-row autofit or OOXML parsing).
+        let can_tail_append = self.spans.last().is_none_or(|last| i > last.end);
+        if can_tail_append {
+            let zero_affected = size <= 0.0;
+            let (prev_end, prev_end_px, same_size) = match self.spans.last() {
+                Some(last) => (
+                    Some(last.end),
+                    last.end_px,
+                    i == last.end + 1 && last.size.to_bits() == size.to_bits(),
+                ),
+                None => (None, 0.0, false),
+            };
+            let spans = Arc::make_mut(&mut self.spans);
+            if same_size {
+                let last = spans.last_mut().unwrap();
+                last.end = i;
+                last.end_px += f64::from(size);
+            } else {
+                let next_idx = prev_end.map_or(0u64, |e| u64::from(e) + 1);
+                let gap = u64::from(i) - next_idx;
+                let start_px = prev_end_px + gap as f64 * f64::from(self.default);
+                spans.push(Span {
+                    start: i,
+                    end: i,
+                    size,
+                    start_px,
+                    end_px: start_px + f64::from(size),
+                });
+            }
+            self.custom_len += 1;
+            if (i as usize) >= STATIC_INDEX_CAP {
+                let ov = Arc::make_mut(&mut self.overflow_ids);
+                ov.push(i);
+            }
+            let rev = layout_revision();
+            self.revision = rev;
+            if zero_affected {
+                self.zero_size_revision = rev;
+            }
+            return;
+        }
+        self.apply_patch_runs(&[(i, i, Some(size))]);
+    }
+
+    /// Permute custom spans in `O(spans)` time when moving `[from, from+n)` to `at`,
+    /// without expanding million-row spans into per-index entries.
+    pub fn permute_band(&mut self, from: u32, n: u32, at: u32) -> bool {
+        if n == 0 || from == at || self.spans.is_empty() {
+            return false;
+        }
+        let lo = from.min(at);
+        let hi = (from + n).max(at + n);
+        let any_in_band = self.spans.iter().any(|s| s.end >= lo && s.start < hi);
+        if !any_in_band {
+            return false;
+        }
+        let mut raw: Vec<(u32, u32, f32)> = Vec::with_capacity(self.spans.len() + 4);
+        for s in self.spans.iter() {
+            if s.end < lo || s.start >= hi {
+                raw.push((s.start, s.end, s.size));
+            } else {
+                for (pa, pb) in crate::transform::permute_axis_range_split(s.start, s.end, from, n, at) {
+                    raw.push((pa, pb, s.size));
+                }
+            }
+        }
+        let prev_def_zero = self.default <= 0.0;
+        self.install_raw_spans(raw, prev_def_zero);
+        true
     }
 
     /// Apply absolute sizes in input order, then rebuild the merged span index once.

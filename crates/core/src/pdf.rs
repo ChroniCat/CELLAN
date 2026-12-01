@@ -53,6 +53,8 @@ fn bei16(b: &[u8], off: usize) -> i16 {
 }
 
 static STATIC_FONT_CACHE: OnceLock<Mutex<HashMap<(usize, usize), Font>>> = OnceLock::new();
+static FILE_FONT_CACHE: OnceLock<Mutex<HashMap<(std::path::PathBuf, u32, u64, u128), Font>>> =
+    OnceLock::new();
 
 /// 纯 Rust TrueType Collection (`.ttc`) 无损拆包：把第 `face_index` 号字体重新打包成合法单体 TTF，
 /// 供 PDF 嵌入与 `font_subset::subset` 裁剪复用。
@@ -131,10 +133,36 @@ impl Font {
         Self::load_face(path, 0)
     }
 
-    /// 从 TTF 或 TTC 文件加载指定索引的子字面
+    /// 从 TTF 或 TTC 文件加载指定索引的子字面（按路径/索引/大小/修改时间全局缓存，避免反复重读解析 15MB+ 系统字库）
     pub fn load_face(path: &Path, face_index: u32) -> Result<Font> {
+        let meta_key = std::fs::metadata(path).ok().map(|m| {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0u128, |d| d.as_nanos());
+            (path.to_path_buf(), face_index, m.len(), mtime)
+        });
+        if let Some(ref key) = meta_key {
+            let cache = FILE_FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Ok(guard) = cache.lock()
+                && let Some(cached) = guard.get(key)
+            {
+                return Ok(cached.clone());
+            }
+        }
         let data = std::fs::read(path).with_context(|| format!("读字体失败 {}", path.display()))?;
-        Self::parse_collection(data, face_index)
+        let parsed = Self::parse_collection(data, face_index)?;
+        if let Some(key) = meta_key {
+            let cache = FILE_FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Ok(mut guard) = cache.lock() {
+                if guard.len() >= 32 {
+                    guard.clear();
+                }
+                guard.insert(key, parsed.clone());
+            }
+        }
+        Ok(parsed)
     }
 
     /// 从静态内嵌 TTF 字节零拷贝解析并全局缓存，重复导出 PDF / 打印时 0 分配复用。
@@ -249,6 +277,13 @@ impl Font {
         let g = self.gid(ch) as usize;
         let w = *self.inner.widths.get(g).unwrap_or(&500) as f32;
         w / 1000.0 * size
+    }
+
+    #[inline]
+    fn gid_and_width(&self, ch: char, size: f32) -> (u16, f32) {
+        let g = self.inner.cmap.get(&ch).copied().unwrap_or(0);
+        let w = *self.inner.widths.get(g as usize).unwrap_or(&500) as f32;
+        (g, w / 1000.0 * size)
     }
 
     pub fn text_width(&self, s: &str, size: f32) -> f32 {
@@ -756,6 +791,80 @@ impl Page {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn write_text_gids(
+        &mut self,
+        slot: u8,
+        x: f32,
+        baseline: f32,
+        size: f32,
+        gids: &[u16],
+        rgb: [u8; 3],
+        synthetic_bold: bool,
+        italic: bool,
+        rotation: f32,
+        alpha: f32,
+    ) {
+        let (face, set) = match slot {
+            1 => ("F2", &mut self.used_bold),
+            2 => ("F3", &mut self.used_fb),
+            3 => ("F4", &mut self.used_fb_bold),
+            _ => ("F1", &mut self.used),
+        };
+        for &g in gids {
+            set.insert(g);
+        }
+        let rad = rotation.to_radians();
+        let (sin, cos) = (rad.sin(), rad.cos());
+        let skew = if italic { 0.21 } else { 0.0 };
+        let a = cos;
+        let b = sin;
+        let c = -sin + skew * cos;
+        let d = cos;
+        let (r0, g0, b0) = (
+            rgb[0] as f32 / 255.0,
+            rgb[1] as f32 / 255.0,
+            rgb[2] as f32 / 255.0,
+        );
+        let gs = self.alpha_state(alpha);
+        let isolated = gs.is_some() || synthetic_bold;
+        if let Some(k) = gs {
+            let _ = write!(self.ops, "q /GSa{k} gs ");
+        } else if synthetic_bold {
+            self.ops.push_str("q ");
+        }
+        let _ = write!(self.ops, "BT {r0:.3} {g0:.3} {b0:.3} rg ");
+        if synthetic_bold {
+            let _ = write!(
+                self.ops,
+                "{r0:.3} {g0:.3} {b0:.3} RG {:.3} w 2 Tr ",
+                size * 0.035
+            );
+        }
+        let _ = write!(
+            self.ops,
+            "/{face} {size:.2} Tf {a:.4} {b:.4} {c:.4} {d:.4} {x:.2} {baseline:.2} Tm <"
+        );
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        self.ops.reserve(gids.len() * 4 + 12);
+        for &gid in gids {
+            let buf = [
+                HEX[((gid >> 12) & 0xF) as usize],
+                HEX[((gid >> 8) & 0xF) as usize],
+                HEX[((gid >> 4) & 0xF) as usize],
+                HEX[(gid & 0xF) as usize],
+            ];
+            // SAFETY: `HEX` contains only valid ASCII hex digits.
+            self.ops.push_str(unsafe { std::str::from_utf8_unchecked(&buf) });
+        }
+        self.ops.push_str("> Tj ET");
+        if isolated {
+            self.ops.push_str(" Q\n");
+        } else {
+            self.ops.push('\n');
+        }
+    }
+
     pub fn image(&mut self, name: &str, x: f32, y: f32, w: f32, h: f32) {
         let _ = writeln!(self.ops, "q {w:.2} 0 0 {h:.2} {x:.2} {y:.2} cm /{name} Do Q");
     }
@@ -912,6 +1021,7 @@ pub struct Doc {
     fallback: Option<Font>,
     fallback_bold: Option<Font>,
     pub images: Vec<PdfImage>,
+    image_baked_crop: HashMap<String, bool>,
     pub meta: DocMeta,
     pub bookmarks: Vec<Bookmark>,
 }
@@ -935,6 +1045,7 @@ impl Doc {
             fallback: None,
             fallback_bold: None,
             images: Vec::new(),
+            image_baked_crop: HashMap::new(),
             meta: DocMeta {
                 creator: "CELLAN Spreadsheet Engine".into(),
                 ..Default::default()
@@ -1002,74 +1113,145 @@ impl Doc {
         if text.is_empty() {
             return;
         }
-        let has_bold = self.bold.is_some();
-        let has_fb = self.fallback.is_some();
-        let has_fb_bold = self.fallback_bold.is_some();
-
-        // 决定每个字符走哪条字体槽（0=F1, 1=F2, 2=F3, 3=F4）及是否需要描边模拟粗体
-        let mut runs: Vec<(u8, bool, String, f32)> = Vec::new();
-        for ch in text.chars() {
-            let (slot, synth_bold, adv) = if bold {
-                if has_bold && self.bold.as_ref().unwrap().has_char(ch) {
-                    (1u8, false, self.bold.as_ref().unwrap().width_of(ch, size))
-                } else if !has_bold && self.font.has_char(ch) {
-                    (0u8, true, self.font.width_of(ch, size))
-                } else if has_fb_bold && self.fallback_bold.as_ref().unwrap().has_char(ch) {
-                    (3u8, false, self.fallback_bold.as_ref().unwrap().width_of(ch, size))
-                } else if has_fb && self.fallback.as_ref().unwrap().has_char(ch) {
-                    (2u8, true, self.fallback.as_ref().unwrap().width_of(ch, size))
-                } else if has_bold {
-                    (1u8, false, self.bold.as_ref().unwrap().width_of(ch, size))
-                } else {
-                    (0u8, true, self.font.width_of(ch, size))
-                }
-            } else if self.font.has_char(ch) {
-                (0u8, false, self.font.width_of(ch, size))
-            } else if has_fb && self.fallback.as_ref().unwrap().has_char(ch) {
-                (2u8, false, self.fallback.as_ref().unwrap().width_of(ch, size))
-            } else {
-                (0u8, false, self.font.width_of(ch, size))
-            };
-            if let Some(last) = runs.last_mut()
-                && last.0 == slot
-                && last.1 == synth_bold
-            {
-                last.2.push(ch);
-                last.3 += adv;
-            } else {
-                let mut s = String::new();
-                s.push(ch);
-                runs.push((slot, synth_bold, s, adv));
-            }
-        }
-
         let rad = rotation.to_radians();
         let (dx_u, dy_u) = (rad.cos(), rad.sin());
+        let font = &self.font;
+        let bold_f = self.bold.as_ref();
+        let fb_f = self.fallback.as_ref();
+        let fb_bold_f = self.fallback_bold.as_ref();
+        let page = self.pages.last_mut().expect("先 add_page");
+
+        let mut run_gids: Vec<u16> = Vec::with_capacity(text.len().min(64));
+        let mut cur_slot = 0u8;
+        let mut cur_synth = false;
         let mut pen = 0.0f32;
-        for (slot, synth_bold, seg, adv) in runs {
-            let (face, hex) = match slot {
-                1 => ("F2", Page::glyph_hex(self.bold.as_ref().unwrap(), &seg)),
-                2 => ("F3", Page::glyph_hex(self.fallback.as_ref().unwrap(), &seg)),
-                3 => ("F4", Page::glyph_hex(self.fallback_bold.as_ref().unwrap(), &seg)),
-                _ => ("F1", Page::glyph_hex(&self.font, &seg)),
-            };
-            let rx = x + pen * dx_u;
-            let ry = baseline + pen * dy_u;
-            let page = self.pages.last_mut().expect("先 add_page");
-            if synth_bold {
-                page.text_styled_on(face, rx, ry, size, &hex, rgb, true, italic, rotation, alpha);
-            } else {
-                page.text_styled_face_alpha(face, rx, ry, size, &hex, rgb, italic, rotation, alpha);
+        let mut run_adv = 0.0f32;
+
+        let pick_bold_fb = |ch: char| -> Option<(u8, bool, u16, f32)> {
+            if let Some(fbf) = fb_bold_f {
+                let (fg, fw) = fbf.gid_and_width(ch, size);
+                if fg != 0 {
+                    return Some((3u8, false, fg, fw));
+                }
             }
-            pen += adv;
+            if let Some(fb) = fb_f {
+                let (fg, fw) = fb.gid_and_width(ch, size);
+                if fg != 0 {
+                    return Some((2u8, true, fg, fw));
+                }
+            }
+            None
+        };
+
+        for ch in text.chars() {
+            let (slot, synth_bold, gid, adv) = if bold {
+                if let Some(bf) = bold_f {
+                    let (g, w) = bf.gid_and_width(ch, size);
+                    if g != 0 {
+                        (1u8, false, g, w)
+                    } else if let Some(hit) = pick_bold_fb(ch) {
+                        hit
+                    } else {
+                        (1u8, false, g, w)
+                    }
+                } else {
+                    let (g, w) = font.gid_and_width(ch, size);
+                    if g != 0 {
+                        (0u8, true, g, w)
+                    } else if let Some(hit) = pick_bold_fb(ch) {
+                        hit
+                    } else {
+                        (0u8, true, g, w)
+                    }
+                }
+            } else {
+                let (g, w) = font.gid_and_width(ch, size);
+                if g != 0 {
+                    (0u8, false, g, w)
+                } else if let Some(fb) = fb_f {
+                    let (fg, fw) = fb.gid_and_width(ch, size);
+                    if fg != 0 {
+                        (2u8, false, fg, fw)
+                    } else {
+                        (0u8, false, g, w)
+                    }
+                } else {
+                    (0u8, false, g, w)
+                }
+            };
+
+            if run_gids.is_empty() {
+                cur_slot = slot;
+                cur_synth = synth_bold;
+                run_gids.push(gid);
+                run_adv = adv;
+            } else if cur_slot == slot && cur_synth == synth_bold {
+                run_gids.push(gid);
+                run_adv += adv;
+            } else {
+                page.write_text_gids(
+                    cur_slot,
+                    x + pen * dx_u,
+                    baseline + pen * dy_u,
+                    size,
+                    &run_gids,
+                    rgb,
+                    cur_synth,
+                    italic,
+                    rotation,
+                    alpha,
+                );
+                pen += run_adv;
+                run_gids.clear();
+                cur_slot = slot;
+                cur_synth = synth_bold;
+                run_gids.push(gid);
+                run_adv = adv;
+            }
+        }
+        if !run_gids.is_empty() {
+            page.write_text_gids(
+                cur_slot,
+                x + pen * dx_u,
+                baseline + pen * dy_u,
+                size,
+                &run_gids,
+                rgb,
+                cur_synth,
+                italic,
+                rotation,
+                alpha,
+            );
         }
     }
 
-    pub fn add_image(&mut self, img: PdfImage) -> String {
-        if self.images.iter().any(|x| x.name == img.name) {
+    pub fn has_image(&self, name: &str) -> bool {
+        self.image_baked_crop.contains_key(name) || self.images.iter().any(|x| x.name == name)
+    }
+
+    pub fn image_baked_crop(&self, name: &str) -> Option<bool> {
+        self.image_baked_crop.get(name).copied()
+    }
+
+    pub fn add_image_with_baked_crop(&mut self, img: PdfImage, baked_crop: bool) -> String {
+        if self.has_image(&img.name) {
+            self.image_baked_crop
+                .entry(img.name.clone())
+                .or_insert(baked_crop);
             return img.name;
         }
         let name = img.name.clone();
+        self.image_baked_crop.insert(name.clone(), baked_crop);
+        self.images.push(img);
+        name
+    }
+
+    pub fn add_image(&mut self, img: PdfImage) -> String {
+        if self.has_image(&img.name) {
+            return img.name;
+        }
+        let name = img.name.clone();
+        self.image_baked_crop.insert(name.clone(), false);
         self.images.push(img);
         name
     }
@@ -1280,7 +1462,7 @@ impl Doc {
             );
             obj(&mut out, &mut offsets, body.as_bytes());
             let stream = p.ops.as_bytes();
-            if stream.len() >= 32 * 1024 {
+            if stream.len() >= 2048 {
                 let (packed, ok) = compress_stream(stream);
                 if ok && packed.len() < stream.len() {
                     let mut c = format!(

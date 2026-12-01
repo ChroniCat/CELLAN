@@ -127,62 +127,34 @@ fn col_w(sheet: &Sheet, c: u32) -> f32 {
     }
 }
 
-#[inline]
-fn axis_segment_at(
-    axis: &crate::layout::Axis,
-    h1: &[(u32, u32)],
-    h2: &[(u32, u32)],
-    pos: u32,
-    max_end: u32,
-) -> (u32, f32) {
-    let k1 = h1.partition_point(|&(lo, _)| lo <= pos);
-    if k1 > 0 && pos <= h1[k1 - 1].1 {
-        return (h1[k1 - 1].1.min(max_end), 0.0);
-    }
-    let next_h1 = h1.get(k1).map_or(u32::MAX, |&(lo, _)| lo);
+use crate::page::{axis_segment_at, sum_axis_px};
 
-    let k2 = h2.partition_point(|&(lo, _)| lo <= pos);
-    if k2 > 0 && pos <= h2[k2 - 1].1 {
-        return (h2[k2 - 1].1.min(max_end), 0.0);
-    }
-    let next_h2 = h2.get(k2).map_or(u32::MAX, |&(lo, _)| lo);
-
-    let spans = axis.spans();
-    let ks = spans.partition_point(|s| s.start <= pos);
-    let (span_end, sz) = if ks > 0 && pos <= spans[ks - 1].end {
-        (spans[ks - 1].end, spans[ks - 1].size)
-    } else {
-        let next_s = spans.get(ks).map_or(u32::MAX, |s| s.start);
-        (next_s - 1, axis.size(pos))
-    };
-    let seg_end = max_end
-        .min(span_end)
-        .min(next_h1 - 1)
-        .min(next_h2 - 1);
-    (seg_end, sz)
-}
-
-fn sum_axis_px(
+/// 仅遍历区间 `[lo..=hi]` 内可见（尺寸 > 0 且未隐藏）的行列下标及未缩放像素尺寸，
+/// 自动跳过大段隐藏区间，避免 100 万行筛选表逐行空转。
+fn for_each_visible_index(
     axis: &crate::layout::Axis,
     h1: &[(u32, u32)],
     h2: &[(u32, u32)],
     lo: u32,
     hi: u32,
-) -> f32 {
+    mut f: impl FnMut(u32, f32),
+) {
     if lo > hi {
-        return 0.0;
+        return;
     }
-    let mut total = 0.0f64;
     let mut pos = lo;
     while pos <= hi {
         let (seg_end, sz) = axis_segment_at(axis, h1, h2, pos, hi);
-        total += (seg_end - pos + 1) as f64 * f64::from(sz);
+        if sz > 0.0 {
+            for idx in pos..=seg_end {
+                f(idx, sz);
+            }
+        }
         match seg_end.checked_add(1) {
             Some(next) => pos = next,
             None => break,
         }
     }
-    total as f32
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -757,6 +729,8 @@ struct PageState<'a> {
     formulas: crate::formula::RuleFormulas,
     calc: crate::formula::Calc<'a>,
     hdr_ctx: HeaderContext,
+    /// 按 `(row, col)` 排好序且过滤掉隐藏行列的批注/线程键缓存（多页打印只构建一次）。
+    comment_keys: Option<Vec<crate::model::CellRef>>,
 }
 
 impl<'a> PageState<'a> {
@@ -776,7 +750,25 @@ impl<'a> PageState<'a> {
             formulas: Default::default(),
             calc: crate::formula::Calc::new(wb),
             hdr_ctx: HeaderContext::for_workbook(wb, sheet_idx),
+            comment_keys: None,
         }
+    }
+
+    fn visible_comment_keys(&mut self, sheet: &Sheet) -> &[crate::model::CellRef] {
+        self.comment_keys.get_or_insert_with(|| {
+            let mut keys: Vec<crate::model::CellRef> =
+                Vec::with_capacity(sheet.notes.len() + sheet.threads.len());
+            keys.extend(sheet.notes.keys().copied());
+            keys.extend(sheet.threads.keys().copied());
+            keys.sort_unstable_by_key(|k| (k.row, k.col));
+            keys.dedup();
+            keys.retain(|k| {
+                !sheet.hidden_rows.contains(&k.row)
+                    && !sheet.hidden_rows_user.contains(&k.row)
+                    && !sheet.hidden_cols.contains(&k.col)
+            });
+            keys
+        })
     }
 }
 
@@ -1957,6 +1949,44 @@ const CHART_COLORS: [[u8; 3]; 6] = [
     [112, 173, 71],
 ];
 
+/// 将超大折线/面积顶点序列按分桶最小/最大包络抽稀，视觉轮廓无损同时避免 PDF 写入十万级路径指令。
+fn decimate_pdf_polyline(pts: Vec<(f32, f32)>, max_buckets: usize) -> Vec<(f32, f32)> {
+    const THRESHOLD: usize = 2000;
+    if pts.len() <= THRESHOLD || max_buckets < 2 {
+        return pts;
+    }
+    let n = pts.len();
+    let buckets = max_buckets.min(n / 2);
+    let mut out = Vec::with_capacity(buckets * 2 + 2);
+    for b in 0..buckets {
+        let lo = b * n / buckets;
+        let hi = ((b + 1) * n / buckets).min(n);
+        if lo >= hi {
+            continue;
+        }
+        let mut min_i = lo;
+        let mut max_i = lo;
+        for idx in (lo + 1)..hi {
+            if pts[idx].1 < pts[min_i].1 {
+                min_i = idx;
+            }
+            if pts[idx].1 > pts[max_i].1 {
+                max_i = idx;
+            }
+        }
+        if min_i == max_i {
+            out.push(pts[min_i]);
+        } else if min_i < max_i {
+            out.push(pts[min_i]);
+            out.push(pts[max_i]);
+        } else {
+            out.push(pts[max_i]);
+            out.push(pts[min_i]);
+        }
+    }
+    out
+}
+
 fn chart_text(out: &mut Out, x: f32, y: f32, size: f32, text: &str, color: [u8; 3]) {
     out.texts.push(TextOp::simple(
         x,
@@ -2524,8 +2554,9 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
                         })
                         .collect();
                     if !is_scatter && pts.len() >= 2 {
+                        let draw_pts = decimate_pdf_polyline(pts.clone(), 1000);
                         out.stroke_polys.push(StrokePoly {
-                            pts: pts.clone(),
+                            pts: draw_pts,
                             width: 1.5,
                             color,
                             dash: Vec::new(),
@@ -2533,7 +2564,8 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
                     }
                     if is_scatter || pts.len() <= 60 {
                         let r = if is_scatter { 2.0 } else { 1.5 };
-                        for p in &pts {
+                        let step = if pts.len() > 2000 { pts.len() / 2000 } else { 1 };
+                        for p in pts.iter().step_by(step.max(1)) {
                             out.rects.push((p.0 - r, p.1 - r, r * 2.0, r * 2.0, color));
                         }
                     }
@@ -2544,12 +2576,16 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
                     } else {
                         0.0
                     };
-                    let mut pts = vec![(px0, py0)];
+                    let mut inner = Vec::with_capacity(se.vals.len().min(2048));
                     for (i, v) in se.vals.iter().enumerate() {
                         if v.is_finite() {
-                            pts.push((px0 + step * i as f32, py0 + ph * (*v / scale) as f32));
+                            inner.push((px0 + step * i as f32, py0 + ph * (*v / scale) as f32));
                         }
                     }
+                    let inner = decimate_pdf_polyline(inner, 1000);
+                    let mut pts = Vec::with_capacity(inner.len() + 2);
+                    pts.push((px0, py0));
+                    pts.extend(inner);
                     pts.push((px0 + step * (se.vals.len().saturating_sub(1)) as f32, py0));
                     out.polys.push((pts, color));
                 }
@@ -2582,6 +2618,8 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
                         bot_pts.push((px_i, y_bot));
                     }
                     if top_pts.len() >= 2 {
+                        let mut top_pts = decimate_pdf_polyline(top_pts, 1000);
+                        let mut bot_pts = decimate_pdf_polyline(bot_pts, 1000);
                         bot_pts.reverse();
                         top_pts.extend(bot_pts);
                         out.polys.push((top_pts, color));
@@ -2623,24 +2661,68 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
                 }
                 ChartKind::Bar => {
                     let slot = clustered_bar_slots.iter().position(|i| *i == si).unwrap_or(0);
-                    for (i, &v) in se.vals.iter().enumerate().take(n) {
-                        if !v.is_finite() {
-                            continue;
+                    let cnt = se.vals.len().min(n);
+                    if cnt > 2000 {
+                        let buckets = 1000usize;
+                        for b in 0..buckets {
+                            let lo = b * cnt / buckets;
+                            let hi = ((b + 1) * cnt / buckets).min(cnt);
+                            let mut best: Option<(usize, f64)> = None;
+                            for (i, &v) in se.vals[lo..hi].iter().enumerate() {
+                                if v.is_finite()
+                                    && best.is_none_or(|(_, bv)| v.abs() > bv.abs())
+                                {
+                                    best = Some((lo + i, v));
+                                }
+                            }
+                            if let Some((i, v)) = best {
+                                let bw = pw * (v / scale) as f32;
+                                let by = py0 + ph - gh * (i as f32 + 0.15) - bh_bar_clustered * (slot as f32 + 1.0);
+                                out.rects.push((px0, by, bw, bh_bar_clustered.max(0.4), color));
+                            }
                         }
-                        let bw = pw * (v / scale) as f32;
-                        let by = py0 + ph - gh * (i as f32 + 0.15) - bh_bar_clustered * (slot as f32 + 1.0);
-                        out.rects.push((px0, by, bw, bh_bar_clustered, color));
+                    } else {
+                        for (i, &v) in se.vals.iter().enumerate().take(n) {
+                            if !v.is_finite() {
+                                continue;
+                            }
+                            let bw = pw * (v / scale) as f32;
+                            let by = py0 + ph - gh * (i as f32 + 0.15) - bh_bar_clustered * (slot as f32 + 1.0);
+                            out.rects.push((px0, by, bw, bh_bar_clustered, color));
+                        }
                     }
                 }
                 _ => {
                     let slot = clustered_col_slots.iter().position(|i| *i == si).unwrap_or(0);
-                    for (i, v) in se.vals.iter().enumerate() {
-                        if !v.is_finite() {
-                            continue;
+                    let cnt = se.vals.len();
+                    if cnt > 2000 {
+                        let buckets = 1000usize;
+                        for b in 0..buckets {
+                            let lo = b * cnt / buckets;
+                            let hi = ((b + 1) * cnt / buckets).min(cnt);
+                            let mut best: Option<(usize, f64)> = None;
+                            for (i, &v) in se.vals[lo..hi].iter().enumerate() {
+                                if v.is_finite()
+                                    && best.is_none_or(|(_, bv)| v.abs() > bv.abs())
+                                {
+                                    best = Some((lo + i, v));
+                                }
+                            }
+                            if let Some((i, v)) = best {
+                                let bh = ph * (v / scale) as f32;
+                                let bx = px0 + gw * (i as f32 + 0.15) + bw_col_clustered * slot as f32;
+                                out.rects.push((bx, py0, bw_col_clustered.max(0.4), bh, color));
+                            }
                         }
-                        let bh = ph * (*v / scale) as f32;
-                        let bx = px0 + gw * (i as f32 + 0.15) + bw_col_clustered * slot as f32;
-                        out.rects.push((bx, py0, bw_col_clustered, bh, color));
+                    } else {
+                        for (i, v) in se.vals.iter().enumerate() {
+                            if !v.is_finite() {
+                                continue;
+                            }
+                            let bh = ph * (*v / scale) as f32;
+                            let bx = px0 + gw * (i as f32 + 0.15) + bw_col_clustered * slot as f32;
+                            out.rects.push((bx, py0, bw_col_clustered, bh, color));
+                        }
                     }
                 }
             }
@@ -2852,6 +2934,7 @@ fn emit_watermarks(setup: &PageSetup, pw: f32, ph: f32, out: &mut Out) {
 fn draw_page_comment_callouts(
     sheet: &Sheet,
     setup: &PageSetup,
+    state: &mut PageState<'_>,
     span: &PageSpan,
     sx: f32,
     sy: f32,
@@ -2863,12 +2946,11 @@ fn draw_page_comment_callouts(
     if setup.print_comments != 2 || (sheet.notes.is_empty() && sheet.threads.is_empty()) {
         return;
     }
-    let mut keys: Vec<crate::model::CellRef> =
-        Vec::with_capacity(sheet.notes.len() + sheet.threads.len());
-    keys.extend(sheet.notes.keys().copied());
-    keys.extend(sheet.threads.keys().copied());
-    keys.sort_unstable();
-    keys.dedup();
+    let keys = state.visible_comment_keys(sheet);
+    let start = keys.partition_point(|k| k.row < span.rows.0);
+    if start >= keys.len() || keys[start].row > span.rows.1 {
+        return;
+    }
 
     let (ml, mr, mt, mb) = margins_pt(setup);
     let page_l = ml.max(8.0);
@@ -2878,15 +2960,12 @@ fn draw_page_comment_callouts(
     let bw = setup.black_and_white;
     let mut occupied: Vec<(f32, f32, f32, f32)> = Vec::new(); // (x, y_bottom, w, h)
 
-    for key in keys.into_iter().filter(|k| {
-        k.row >= span.rows.0
-            && k.row <= span.rows.1
-            && k.col >= span.cols.0
-            && k.col <= span.cols.1
-            && !sheet.hidden_rows.contains(&k.row)
-            && !sheet.hidden_rows_user.contains(&k.row)
-            && !sheet.hidden_cols.contains(&k.col)
-    }).take(24) {
+    for &key in keys[start..]
+        .iter()
+        .take_while(|k| k.row <= span.rows.1)
+        .filter(|k| k.col >= span.cols.0 && k.col <= span.cols.1)
+        .take(24)
+    {
         let (hdr, body, resolved) = if let Some(tc) = sheet.threads.get(&key) {
             let author = tc.root_author().trim();
             let mut h = if author.is_empty() {
@@ -3342,21 +3421,20 @@ fn render_page(
         .title_cols
         .map(|(a, b)| (a, b.min(span.cols.1).max(a)));
 
+    let hr1 = sheet.hidden_rows.intervals();
+    let hr2 = sheet.hidden_rows_user.intervals();
+    let hc = sheet.hidden_cols.intervals();
     let (hdr_w, hdr_h) = headings_reserve(setup, layout.scale);
     let title_rows_h: f32 = match title_rows {
-        Some((ta, tb)) => (ta..=tb).map(|r| row_h(sheet, r) * px).sum(),
+        Some((ta, tb)) => sum_axis_px(&sheet.rows, hr1, hr2, ta, tb) * px,
         None => 0.0,
     };
     let title_cols_w: f32 = match title_cols {
-        Some((ca, cb)) => (ca..=cb).map(|c| col_w(sheet, c) * px).sum(),
+        Some((ca, cb)) => sum_axis_px(&sheet.cols, hc, &[], ca, cb) * px,
         None => 0.0,
     };
-    let body_w: f32 = (span.cols.0..=span.cols.1)
-        .map(|c| col_w(sheet, c) * px)
-        .sum();
-    let body_h: f32 = (span.rows.0..=span.rows.1)
-        .map(|r| row_h(sheet, r) * px)
-        .sum();
+    let body_w: f32 = sum_axis_px(&sheet.cols, hc, &[], span.cols.0, span.cols.1) * px;
+    let body_h: f32 = sum_axis_px(&sheet.rows, hr1, hr2, span.rows.0, span.rows.1) * px;
 
     let total_content_w = hdr_w + title_cols_w + body_w;
     let total_content_h = hdr_h + title_rows_h + body_h;
@@ -3409,21 +3487,17 @@ fn render_page(
         };
         let mut cx = grid_x0;
         if let Some((ca, cb)) = title_cols {
-            for c in ca..=cb {
-                let w = col_w(sheet, c) * px;
-                if w > 0.0 {
-                    draw_col_hdr(cx, w, c, &mut out);
-                    cx += w;
-                }
-            }
-        }
-        for c in span.cols.0..=span.cols.1 {
-            let w = col_w(sheet, c) * px;
-            if w > 0.0 {
+            for_each_visible_index(&sheet.cols, hc, &[], ca, cb, |c, sz| {
+                let w = sz * px;
                 draw_col_hdr(cx, w, c, &mut out);
                 cx += w;
-            }
+            });
         }
+        for_each_visible_index(&sheet.cols, hc, &[], span.cols.0, span.cols.1, |c, sz| {
+            let w = sz * px;
+            draw_col_hdr(cx, w, c, &mut out);
+            cx += w;
+        });
 
         // 行号（标题行 + 正文行）
         let draw_row_hdr = |ry_top: f32, rh: f32, row_idx: u32, out: &mut Out| {
@@ -3447,97 +3521,72 @@ fn render_page(
         };
         let mut ry = grid_top;
         if let Some((ta, tb)) = title_rows {
-            for r in ta..=tb {
-                let h = row_h(sheet, r) * px;
-                if h > 0.0 {
-                    draw_row_hdr(ry, h, r, &mut out);
-                    ry -= h;
-                }
-            }
-        }
-        for r in span.rows.0..=span.rows.1 {
-            let h = row_h(sheet, r) * px;
-            if h > 0.0 {
+            for_each_visible_index(&sheet.rows, hr1, hr2, ta, tb, |r, sz| {
+                let h = sz * px;
                 draw_row_hdr(ry, h, r, &mut out);
                 ry -= h;
-            }
+            });
         }
+        for_each_visible_index(&sheet.rows, hr1, hr2, span.rows.0, span.rows.1, |r, sz| {
+            let h = sz * px;
+            draw_row_hdr(ry, h, r, &mut out);
+            ry -= h;
+        });
     }
 
     // 2. 标题行 × 标题列交叉角 + 顶端标题行
     let body_x0 = grid_x0 + title_cols_w;
     let mut y = grid_top;
     if let Some((ta, tb)) = title_rows {
-        for r in ta..=tb {
-            let h = row_h(sheet, r) * px;
-            if h <= 0.0 {
-                continue;
-            }
+        for_each_visible_index(&sheet.rows, hr1, hr2, ta, tb, |r, sz| {
+            let h = sz * px;
             if let Some((ca, cb)) = title_cols {
                 let mut x = grid_x0;
-                for c in ca..=cb {
-                    let w = col_w(sheet, c) * px;
-                    if w <= 0.0 {
-                        continue;
-                    }
+                for_each_visible_index(&sheet.cols, hc, &[], ca, cb, |c, csz| {
+                    let w = csz * px;
                     draw_cell(wb, sheet, sheet_idx, setup, state, r, c, x, y - h, w, h, px, layout.scale, &mut out);
                     x += w;
-                }
+                });
             }
             let mut x = body_x0;
-            for c in span.cols.0..=span.cols.1 {
-                let w = col_w(sheet, c) * px;
-                if w <= 0.0 {
-                    continue;
-                }
+            for_each_visible_index(&sheet.cols, hc, &[], span.cols.0, span.cols.1, |c, csz| {
+                let w = csz * px;
                 draw_cell(wb, sheet, sheet_idx, setup, state, r, c, x, y - h, w, h, px, layout.scale, &mut out);
                 x += w;
-            }
+            });
             y -= h;
-        }
+        });
     }
 
     // 3. 左侧标题列（正文行范围）
     if let Some((ca, cb)) = title_cols {
         let mut x = grid_x0;
-        for c in ca..=cb {
-            let w = col_w(sheet, c) * px;
-            if w <= 0.0 {
-                continue;
-            }
+        for_each_visible_index(&sheet.cols, hc, &[], ca, cb, |c, csz| {
+            let w = csz * px;
             let mut yy = y;
-            for r in span.rows.0..=span.rows.1 {
-                let h = row_h(sheet, r) * px;
-                if h <= 0.0 {
-                    continue;
-                }
+            for_each_visible_index(&sheet.rows, hr1, hr2, span.rows.0, span.rows.1, |r, rsz| {
+                let h = rsz * px;
                 draw_cell(wb, sheet, sheet_idx, setup, state, r, c, x, yy - h, w, h, px, layout.scale, &mut out);
                 yy -= h;
-            }
+            });
             x += w;
-        }
+        });
     }
 
     // 4. 正文区
     let mut cursor_y = y;
-    for r in span.rows.0..=span.rows.1 {
-        let h = row_h(sheet, r) * px;
-        if h <= 0.0 {
-            continue;
-        }
+    for_each_visible_index(&sheet.rows, hr1, hr2, span.rows.0, span.rows.1, |r, rsz| {
+        let h = rsz * px;
         let mut x = body_x0;
-        for c in span.cols.0..=span.cols.1 {
-            let w = col_w(sheet, c) * px;
-            if w <= 0.0 {
-                continue;
-            }
+        for_each_visible_index(&sheet.cols, hc, &[], span.cols.0, span.cols.1, |c, csz| {
+            let w = csz * px;
             draw_cell(wb, sheet, sheet_idx, setup, state, r, c, x, cursor_y - h, w, h, px, layout.scale, &mut out);
             x += w;
-        }
+        });
         cursor_y -= h;
-    }
+    });
 
-    // 5. 网格线（覆盖标题区 + 正文区）
+    // 5. 网格线（覆盖标题区 + 正文区；跳过隐藏行列，避免筛选百万行生成百万条重叠网格线）
     if setup.gridlines {
         let gl_c = if setup.black_and_white {
             [180, 180, 180]
@@ -3546,31 +3595,33 @@ fn render_page(
         };
         let full_w = title_cols_w + body_w;
         let full_h = title_rows_h + body_h;
-        let mut x = grid_x0;
-        if let Some((ca, cb)) = title_cols {
-            for c in ca..=cb {
+        if full_w > 0.0 && full_h > 0.0 {
+            let mut x = grid_x0;
+            if let Some((ca, cb)) = title_cols {
+                for_each_visible_index(&sheet.cols, hc, &[], ca, cb, |_, csz| {
+                    out.lines.push((x, grid_top - full_h, x, grid_top, 0.4, gl_c));
+                    x += csz * px;
+                });
+            }
+            for_each_visible_index(&sheet.cols, hc, &[], span.cols.0, span.cols.1, |_, csz| {
                 out.lines.push((x, grid_top - full_h, x, grid_top, 0.4, gl_c));
-                x += col_w(sheet, c) * px;
-            }
-        }
-        for c in span.cols.0..=span.cols.1 {
+                x += csz * px;
+            });
             out.lines.push((x, grid_top - full_h, x, grid_top, 0.4, gl_c));
-            x += col_w(sheet, c) * px;
-        }
-        out.lines.push((x, grid_top - full_h, x, grid_top, 0.4, gl_c));
 
-        let mut yy = grid_top;
-        if let Some((ta, tb)) = title_rows {
-            for r in ta..=tb {
-                out.lines.push((grid_x0, yy, grid_x0 + full_w, yy, 0.4, gl_c));
-                yy -= row_h(sheet, r) * px;
+            let mut yy = grid_top;
+            if let Some((ta, tb)) = title_rows {
+                for_each_visible_index(&sheet.rows, hr1, hr2, ta, tb, |_, rsz| {
+                    out.lines.push((grid_x0, yy, grid_x0 + full_w, yy, 0.4, gl_c));
+                    yy -= rsz * px;
+                });
             }
-        }
-        for r in span.rows.0..=span.rows.1 {
+            for_each_visible_index(&sheet.rows, hr1, hr2, span.rows.0, span.rows.1, |_, rsz| {
+                out.lines.push((grid_x0, yy, grid_x0 + full_w, yy, 0.4, gl_c));
+                yy -= rsz * px;
+            });
             out.lines.push((grid_x0, yy, grid_x0 + full_w, yy, 0.4, gl_c));
-            yy -= row_h(sheet, r) * px;
         }
-        out.lines.push((grid_x0, yy, grid_x0 + full_w, yy, 0.4, gl_c));
     }
 
     // 6. 页脚（遵守 margins[5] 页脚边距）
@@ -3604,7 +3655,7 @@ fn render_page(
 
     // 7. 浮动对象（跨页精准锚点）与原位批注浮签
     draw_objects(sheet, setup, span, body_x0, y, px, source, &mut out);
-    draw_page_comment_callouts(sheet, setup, span, body_x0, y, px, pw, ph, &mut out);
+    draw_page_comment_callouts(sheet, setup, state, span, body_x0, y, px, pw, ph, &mut out);
 
     // 8. 矢量水印层
     emit_watermarks(setup, pw, ph, &mut out);
@@ -3640,9 +3691,15 @@ fn emit_out_to_pdf_page(doc: &mut Doc, out: Out) {
             .copied()
             .unwrap_or(([0.0; 4], 0.0));
         let has_crop = crop.iter().any(|&v| v > 1e-4);
-        if let Some((img, baked_crop)) = crate::image_embed::make_with_crop(&name, &ext, &bytes, crop) {
+        if let Some(baked_crop) = doc.image_baked_crop(&name) {
             let pdf_crop = (has_crop && !baked_crop).then_some(crop);
-            let name = doc.add_image(img);
+            doc.page_mut()
+                .image_transformed(&name, x, y, w, h, pdf_crop, rot_deg);
+        } else if let Some((img, baked_crop)) =
+            crate::image_embed::make_with_crop(&name, &ext, &bytes, crop)
+        {
+            let pdf_crop = (has_crop && !baked_crop).then_some(crop);
+            let name = doc.add_image_with_baked_crop(img, baked_crop);
             doc.page_mut()
                 .image_transformed(&name, x, y, w, h, pdf_crop, rot_deg);
         }
@@ -3916,5 +3973,24 @@ mod wave5_print_tests {
         let fit_layout = paginate(&sh, &setup);
         assert!(t1.elapsed().as_secs_f64() * 1000.0 < 20.0);
         assert!(!fit_layout.pages.is_empty());
+    }
+
+    #[test]
+    fn render_page_skips_million_hidden_rows_and_emits_only_visible_gridlines() {
+        let mut wb = Workbook::new_blank();
+        let sh = &mut wb.sheets[0];
+        sh.set(0, 0, Cell { value: Value::Text("Header".into()), formula: None });
+        sh.set(999_999, 2, Cell { value: Value::Number(99.0), formula: None });
+        sh.hidden_rows = vec![(20, 999_989)].into();
+        sh.page.gridlines = true;
+
+        let layout = paginate(sh, &sh.page);
+        assert_eq!(layout.pages.len(), 1);
+        let t0 = std::time::Instant::now();
+        let out = page_ops(&wb, 0, &layout, 0);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(elapsed_ms < 30.0, "render_page took {elapsed_ms:.2} ms");
+        // 30 visible rows -> 31 horizontal gridlines + 3 visible cols -> 4 vertical gridlines = 35 lines
+        assert_eq!(out.lines.len(), 35, "must not emit hidden-row duplicate gridlines");
     }
 }

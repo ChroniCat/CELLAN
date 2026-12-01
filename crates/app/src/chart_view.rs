@@ -806,16 +806,29 @@ fn compute_cartesian_scales(chart: &Chart, vis: &[(usize, &Series)]) -> (AxisSca
         .max()
         .unwrap_or(0)
         .max(1);
-    let totals: Vec<f64> = (0..n)
-        .map(|i| {
-            vis.iter()
-                .filter(|(_, s)| !s.secondary)
-                .filter_map(|(_, s)| s.vals.get(i).copied().filter(|v| v.is_finite()))
-                .map(f64::abs)
-                .sum::<f64>()
-                .max(1e-12)
-        })
-        .collect();
+    let need_totals = chart.kind.is_percent_stacked()
+        || (chart.show_labels && chart.label_opts.show_pct)
+        || vis
+            .iter()
+            .any(|(_, s)| s.effective_kind(chart.kind).is_percent_stacked());
+    let totals: Vec<f64> = if need_totals {
+        let mut t = vec![0.0f64; n];
+        for (_, s) in vis.iter().filter(|(_, s)| !s.secondary) {
+            for (i, &v) in s.vals.iter().enumerate().take(n) {
+                if v.is_finite() {
+                    t[i] += v.abs();
+                }
+            }
+        }
+        for v in &mut t {
+            if *v < 1e-12 {
+                *v = 1e-12;
+            }
+        }
+        t
+    } else {
+        Vec::new()
+    };
     let (dmin1, dmax1) = if chart.kind.is_percent_stacked() {
         (0.0, 1.0)
     } else if chart.kind.is_stacked() {
@@ -932,17 +945,19 @@ fn paint_cartesian(
     // 次 Y 轴（右侧）
     paint_secondary_axis(cv, plot, chart, th, &sc2, sys);
 
-    let primary_vals: Vec<f64> = vis
-        .iter()
-        .filter(|(_, s)| !s.secondary)
-        .flat_map(|(_, s)| s.vals.iter().copied())
-        .collect();
-    let secondary_vals: Vec<f64> = vis
-        .iter()
-        .filter(|(_, s)| s.secondary)
-        .flat_map(|(_, s)| s.vals.iter().copied())
-        .collect();
-    paint_reference_lines(cv, plot, chart, &sc1, &sc2, &primary_vals, &secondary_vals);
+    if !chart.ref_lines.is_empty() {
+        let primary_vals: Vec<f64> = vis
+            .iter()
+            .filter(|(_, s)| !s.secondary)
+            .flat_map(|(_, s)| s.vals.iter().copied())
+            .collect();
+        let secondary_vals: Vec<f64> = vis
+            .iter()
+            .filter(|(_, s)| s.secondary)
+            .flat_map(|(_, s)| s.vals.iter().copied())
+            .collect();
+        paint_reference_lines(cv, plot, chart, &sc1, &sc2, &primary_vals, &secondary_vals);
+    }
 
     let xy = scatter_scales(chart, &vis);
     let bar_vis_indices: Vec<usize> = vis
@@ -995,9 +1010,23 @@ fn paint_cartesian(
                     skind,
                     ChartKind::Area | ChartKind::AreaStacked | ChartKind::AreaStacked100
                 );
-                // 百万点走降采样；中小型数据集保留精确 Gap/Zero/Span 分段与平滑/阶梯控制
-                if s.vals.len() > max_buckets * 2 && !skind.is_stacked() {
-                    let pts = decimate_line_points(&s.vals, n, sc.min, sc.max, plot);
+                // 百万点走降采样（含堆积/百分比堆积）；中小型数据集保留精确 Gap/Zero/Span 分段与平滑/阶梯控制
+                if s.vals.len() > max_buckets * 2 {
+                    let pts = if skind.is_stacked() {
+                        for (i, &raw) in s.vals.iter().enumerate().take(n) {
+                            if raw.is_finite() {
+                                let v = if skind.is_percent_stacked() {
+                                    raw / totals[i]
+                                } else {
+                                    raw
+                                };
+                                line_acc[i] += v;
+                            }
+                        }
+                        decimate_line_points(&line_acc[..s.vals.len().min(n)], n, sc.min, sc.max, plot)
+                    } else {
+                        decimate_line_points(&s.vals, n, sc.min, sc.max, plot)
+                    };
                     if is_area && pts.len() >= 2 {
                         paint_area_mesh(cv, &pts, zero_y, col);
                     }
@@ -1081,36 +1110,81 @@ fn paint_cartesian(
                 }
             } else {
                 // 柱形（簇状 / 堆积 / 百分比堆积）
-                if n > max_buckets * 2 && !skind.is_stacked() {
+                if n > max_buckets * 2 {
                     let mut mesh = egui::Mesh::default();
-                    let len = s.vals.len().max(1);
-                    let b_pos = bar_vis_indices.iter().position(|&k| k == vis_i).unwrap_or(0);
-                    let b_cnt = bar_vis_indices.len().max(1);
-                    let bslot = plot.width() / max_buckets as f32;
-                    let bw = (bslot / b_cnt as f32).max(1.0);
-                    for b in 0..max_buckets {
-                        let start = b * len / max_buckets;
-                        let end = ((b + 1) * len / max_buckets).min(len);
-                        let mut peak = 0.0f64;
-                        let mut found = false;
-                        for &v in &s.vals[start..end] {
-                            if v.is_finite() && (!found || v.abs() > peak.abs()) {
-                                peak = v;
-                                found = true;
+                    let len = s.vals.len().min(n).max(1);
+                    if skind.is_stacked() {
+                        let bslot = plot.width() / max_buckets as f32;
+                        let bw = bslot.max(1.0);
+                        for b in 0..max_buckets {
+                            let start = b * len / max_buckets;
+                            let end = ((b + 1) * len / max_buckets).min(len);
+                            let mut peak_span: Option<(f64, f64)> = None;
+                            for i in start..end {
+                                let raw = s.vals[i];
+                                if !raw.is_finite() {
+                                    continue;
+                                }
+                                let v = if skind.is_percent_stacked() {
+                                    raw / totals[i]
+                                } else {
+                                    raw
+                                };
+                                let (v0, v1) = if v >= 0.0 {
+                                    let a = pos_acc[i];
+                                    pos_acc[i] += v;
+                                    (a, pos_acc[i])
+                                } else {
+                                    let a = neg_acc[i];
+                                    neg_acc[i] += v;
+                                    (neg_acc[i], a)
+                                };
+                                if peak_span.is_none_or(|(p0, p1)| (v1 - v0).abs() > (p1 - p0).abs()) {
+                                    peak_span = Some((v0, v1));
+                                }
+                            }
+                            if let Some((v0, v1)) = peak_span {
+                                let y0 = y_of(v0);
+                                let y1 = y_of(v1);
+                                let x = plot.min.x + bslot * b as f32;
+                                mesh.add_colored_rect(
+                                    Rect::from_min_max(
+                                        Pos2::new(x, y0.min(y1)),
+                                        Pos2::new(x + bw, y0.max(y1).max(y0.min(y1) + 1.0)),
+                                    ),
+                                    col,
+                                );
                             }
                         }
-                        if !found {
-                            continue;
+                    } else {
+                        let b_pos = bar_vis_indices.iter().position(|&k| k == vis_i).unwrap_or(0);
+                        let b_cnt = bar_vis_indices.len().max(1);
+                        let bslot = plot.width() / max_buckets as f32;
+                        let bw = (bslot / b_cnt as f32).max(1.0);
+                        for b in 0..max_buckets {
+                            let start = b * len / max_buckets;
+                            let end = ((b + 1) * len / max_buckets).min(len);
+                            let mut peak = 0.0f64;
+                            let mut found = false;
+                            for &v in &s.vals[start..end] {
+                                if v.is_finite() && (!found || v.abs() > peak.abs()) {
+                                    peak = v;
+                                    found = true;
+                                }
+                            }
+                            if !found {
+                                continue;
+                            }
+                            let vy = y_of(peak);
+                            let x = plot.min.x + bslot * b as f32 + bw * b_pos as f32;
+                            mesh.add_colored_rect(
+                                Rect::from_min_size(
+                                    Pos2::new(x, zero_y.min(vy)),
+                                    Vec2::new(bw, (vy - zero_y).abs().max(1.0)),
+                                ),
+                                col,
+                            );
                         }
-                        let vy = y_of(peak);
-                        let x = plot.min.x + bslot * b as f32 + bw * b_pos as f32;
-                        mesh.add_colored_rect(
-                            Rect::from_min_size(
-                                Pos2::new(x, zero_y.min(vy)),
-                                Vec2::new(bw, (vy - zero_y).abs().max(1.0)),
-                            ),
-                            col,
-                        );
                     }
                     if !mesh.is_empty() {
                         cv.add(egui::Shape::mesh(mesh));
@@ -1201,12 +1275,13 @@ fn paint_cartesian(
                 }
             }
 
-            // 误差线
+            // 误差线（超大序列按像素步长抽稀，避免绘制数十万条重叠短线）
             if let Some(eb) = &s.error_bars {
                 let deltas = compute_error_bar_deltas(&s.vals, eb);
                 let ecol = eb.color.map(rgb).unwrap_or(rgb(th.axis_line));
                 let estroke = Stroke::new(1.2, ecol);
-                for (i, (&v, &d)) in s.vals.iter().zip(deltas.iter()).enumerate().take(n) {
+                let eb_step = (n / max_buckets).max(1);
+                for (i, (&v, &d)) in s.vals.iter().zip(deltas.iter()).enumerate().take(n).step_by(eb_step) {
                     if !v.is_finite() || d <= 0.0 {
                         continue;
                     }
@@ -1399,10 +1474,85 @@ fn paint_horizontal_bars(
             );
         }
     }
-    let mut pos_acc = vec![0.0f64; n];
-    let mut neg_acc = vec![0.0f64; n];
     let stacked = chart.kind.is_stacked();
     let pct = chart.kind.is_percent_stacked();
+    let max_h_buckets = (plot.height().ceil() as usize).clamp(64, 2048);
+    if n > max_h_buckets * 2 {
+        let mut pos_acc = if stacked { vec![0.0f64; n] } else { Vec::new() };
+        let mut neg_acc = if stacked { vec![0.0f64; n] } else { Vec::new() };
+        let bslot = plot.height() / max_h_buckets as f32;
+        for (vi, &(si, s)) in vis.iter().enumerate() {
+            let col = series_color(chart, si);
+            let len = s.vals.len().min(n).max(1);
+            let mut mesh = egui::Mesh::default();
+            for b in 0..max_h_buckets {
+                let start = b * len / max_h_buckets;
+                let end = ((b + 1) * len / max_h_buckets).min(len);
+                if stacked {
+                    let mut peak_span: Option<(f64, f64)> = None;
+                    for i in start..end {
+                        let raw = s.vals[i];
+                        if !raw.is_finite() {
+                            continue;
+                        }
+                        let v = if pct { raw / totals[i] } else { raw };
+                        let (v0, v1) = if v >= 0.0 {
+                            let a = pos_acc[i];
+                            pos_acc[i] += v;
+                            (a, pos_acc[i])
+                        } else {
+                            let a = neg_acc[i];
+                            neg_acc[i] += v;
+                            (neg_acc[i], a)
+                        };
+                        if peak_span.is_none_or(|(p0, p1)| (v1 - v0).abs() > (p1 - p0).abs()) {
+                            peak_span = Some((v0, v1));
+                        }
+                    }
+                    if let Some((v0, v1)) = peak_span {
+                        let y = plot.min.y + bslot * b as f32;
+                        let x0 = plot.min.x + plot.width() * sc.norm(v0);
+                        let x1 = plot.min.x + plot.width() * sc.norm(v1);
+                        mesh.add_colored_rect(
+                            Rect::from_min_max(
+                                Pos2::new(x0.min(x1), y),
+                                Pos2::new(x0.max(x1).max(x0.min(x1) + 1.0), y + bslot.max(1.0)),
+                            ),
+                            col,
+                        );
+                    }
+                } else {
+                    let mut peak = 0.0f64;
+                    let mut found = false;
+                    for &raw in &s.vals[start..end] {
+                        if raw.is_finite() && (!found || raw.abs() > peak.abs()) {
+                            peak = raw;
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        continue;
+                    }
+                    let bh = (bslot / vis.len().max(1) as f32).max(1.0);
+                    let y = plot.min.y + bslot * b as f32 + bh * vi as f32;
+                    let vx = plot.min.x + plot.width() * sc.norm(peak);
+                    mesh.add_colored_rect(
+                        Rect::from_min_max(
+                            Pos2::new(zero_x.min(vx), y),
+                            Pos2::new(zero_x.max(vx).max(zero_x.min(vx) + 1.0), y + bh),
+                        ),
+                        col,
+                    );
+                }
+            }
+            if !mesh.is_empty() {
+                cv.add(egui::Shape::mesh(mesh));
+            }
+        }
+        return;
+    }
+    let mut pos_acc = vec![0.0f64; n];
+    let mut neg_acc = vec![0.0f64; n];
     let cr = if chart.style.rounded_bars && !stacked { 2.5 } else { 0.0 };
     for (vi, &(si, s)) in vis.iter().enumerate() {
         let col = series_color(chart, si);
@@ -1833,28 +1983,58 @@ fn paint_xy_series(
 ) {
     let rgb_c = series_rgb(chart, si);
     let col = rgb(rgb_c);
-    let mut raw_xy = Vec::new();
+    let need_trend = !s.trendlines.is_empty();
+    let mut raw_xy = if need_trend {
+        Vec::with_capacity(s.vals.len())
+    } else {
+        Vec::new()
+    };
+    // 2D 像素网格去重位图：海量散点/气泡图（>2000 点）在同一 2x2 像素格仅绘制首个标记，避免提交十万级重复圆/多边形。
+    let dedup_grid = s.vals.len() > 2000;
+    let gw = if dedup_grid {
+        ((plot.width().ceil() as usize) / 2).clamp(1, 1024)
+    } else {
+        0
+    };
+    let gh = if dedup_grid {
+        ((plot.height().ceil() as usize) / 2).clamp(1, 1024)
+    } else {
+        0
+    };
+    let mut seen_bits = if dedup_grid {
+        vec![0u64; (gw * gh).div_ceil(64)]
+    } else {
+        Vec::new()
+    };
+    let marker_style = if s.marker == MarkerStyle::Auto {
+        MarkerStyle::Circle
+    } else {
+        s.marker
+    };
     for (i, x, y) in xy_points(s) {
-        raw_xy.push((x, y));
+        if need_trend {
+            raw_xy.push((x, y));
+        }
         let px = plot.min.x + plot.width() * xsc.norm(x);
         let py = plot.max.y - plot.height() * ysc.norm(y);
+        if dedup_grid {
+            let gx = (((px - plot.min.x) * 0.5).floor() as isize).clamp(0, gw as isize - 1) as usize;
+            let gy = (((py - plot.min.y) * 0.5).floor() as isize).clamp(0, gh as isize - 1) as usize;
+            let bit = gy * gw + gx;
+            let mask = 1u64 << (bit & 63);
+            let word = &mut seen_bits[bit >> 6];
+            if (*word & mask) != 0 {
+                continue;
+            }
+            *word |= mask;
+        }
         if is_bubble {
             let sz = s.sizes.get(i).copied().unwrap_or(10.0).max(0.1);
             let r = (4.5 + 22.0 * (sz / smax).sqrt() as f32).clamp(4.0, 26.0);
             cv.circle_filled(Pos2::new(px, py), r, rgba(rgb_c, 130));
             cv.circle_stroke(Pos2::new(px, py), r, Stroke::new(1.4, col));
         } else {
-            cv.marker(
-                Pos2::new(px, py),
-                3.8,
-                if s.marker == MarkerStyle::Auto {
-                    MarkerStyle::Circle
-                } else {
-                    s.marker
-                },
-                col,
-                col,
-            );
+            cv.marker(Pos2::new(px, py), 3.8, marker_style, col, col);
         }
     }
     for tl in &s.trendlines {
@@ -2359,6 +2539,92 @@ fn paint_chart_overlay_local(
     out
 }
 
+enum HoverCachePayload {
+    Cartesian(AxisScale, AxisScale),
+    Treemap(Vec<sheetcore::chart_engine::TreemapTile>),
+    Histogram(Vec<sheetcore::chart_engine::HistogramBin>),
+    BoxWhisker(Vec<sheetcore::chart_engine::BoxStats>),
+    Waterfall(Vec<sheetcore::chart_engine::WaterfallBar>),
+}
+
+struct HoverCacheEntry {
+    key: u64,
+    payload: HoverCachePayload,
+}
+
+thread_local! {
+    static HOVER_CACHE: std::cell::RefCell<Vec<HoverCacheEntry>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn chart_hover_fingerprint(chart: &Chart, plot: Rect, tag: u64) -> Option<u64> {
+    let total_pts: usize = chart.series.iter().map(|s| s.vals.len()).sum();
+    if total_pts <= 256 {
+        return None;
+    }
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ tag;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(&mut h, chart.uid.raw());
+    mix(&mut h, chart.kind as u64);
+    mix(&mut h, plot.min.x.to_bits() as u64);
+    mix(&mut h, plot.min.y.to_bits() as u64);
+    mix(&mut h, plot.max.x.to_bits() as u64);
+    mix(&mut h, plot.max.y.to_bits() as u64);
+    mix(&mut h, chart.analytics.hist_bins.unwrap_or(0) as u64);
+    mix(&mut h, u64::from(chart.analytics.show_pareto_line));
+    mix(&mut h, chart.analytics.waterfall_totals.len() as u64);
+    for &ti in &chart.analytics.waterfall_totals {
+        mix(&mut h, ti as u64);
+    }
+    for s in &chart.series {
+        mix(&mut h, u64::from(s.hidden) | (u64::from(s.secondary) << 1));
+        mix(&mut h, s.vals.len() as u64);
+        mix(&mut h, s.vals.as_ptr() as usize as u64);
+        mix(&mut h, s.cats.len() as u64);
+        mix(&mut h, s.cats.as_ptr() as usize as u64);
+        let len = s.vals.len();
+        if len > 0 {
+            let step = (len / 8).max(1);
+            let mut i = 0usize;
+            while i < len {
+                mix(&mut h, s.vals[i].to_bits());
+                i += step;
+            }
+            mix(&mut h, s.vals[len - 1].to_bits());
+        }
+    }
+    Some(h)
+}
+
+fn hover_cache_get_or<R>(
+    key_opt: Option<u64>,
+    build: impl FnOnce() -> HoverCachePayload,
+    read: impl FnOnce(&HoverCachePayload) -> R,
+) -> R {
+    let Some(key) = key_opt else {
+        let p = build();
+        return read(&p);
+    };
+    HOVER_CACHE.with(|cell| {
+        let mut list = cell.borrow_mut();
+        if let Some(pos) = list.iter().position(|e| e.key == key) {
+            if pos + 1 != list.len() {
+                let entry = list.remove(pos);
+                list.push(entry);
+            }
+            return read(&list.last().unwrap().payload);
+        }
+        let payload = build();
+        if list.len() >= 8 {
+            list.remove(0);
+        }
+        list.push(HoverCacheEntry { key, payload });
+        read(&list.last().unwrap().payload)
+    })
+}
+
 fn paint_hover_tooltip(
     painter: &egui::Painter,
     card: Rect,
@@ -2464,19 +2730,34 @@ fn paint_hover_tooltip(
             }
         }
         ChartKind::Treemap => {
-            let tiles = compute_treemap(vis[0].1, plot.min.x, plot.min.y, plot.width(), plot.height());
-            for (i, t) in tiles.iter().enumerate() {
-                let r = Rect::from_min_size(Pos2::new(t.x, t.y), Vec2::new(t.w, t.h));
-                if r.contains(pp) {
-                    painter.rect_stroke(r, 3.0, Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Inside);
-                    header = t.label.clone();
-                    rows.push((
-                        Some(rgb(th.palette[i % th.palette.len()])),
-                        format!("{} ({})", format_chart_number(t.value, &fmt, sys), format_percent(t.share)),
-                    ));
-                    break;
-                }
-            }
+            let key = chart_hover_fingerprint(chart, plot, 1);
+            hover_cache_get_or(
+                key,
+                || {
+                    HoverCachePayload::Treemap(compute_treemap(
+                        vis[0].1,
+                        plot.min.x,
+                        plot.min.y,
+                        plot.width(),
+                        plot.height(),
+                    ))
+                },
+                |payload| {
+                    let HoverCachePayload::Treemap(tiles) = payload else { return };
+                    for (i, t) in tiles.iter().enumerate() {
+                        let r = Rect::from_min_size(Pos2::new(t.x, t.y), Vec2::new(t.w, t.h));
+                        if r.contains(pp) {
+                            painter.rect_stroke(r, 3.0, Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Inside);
+                            header = t.label.clone();
+                            rows.push((
+                                Some(rgb(th.palette[i % th.palette.len()])),
+                                format!("{} ({})", format_chart_number(t.value, &fmt, sys), format_percent(t.share)),
+                            ));
+                            break;
+                        }
+                    }
+                },
+            );
         }
         ChartKind::Funnel => {
             let stages = compute_funnel(vis[0].1);
@@ -2501,60 +2782,92 @@ fn paint_hover_tooltip(
             }
         }
         ChartKind::Waterfall => {
-            let bars = compute_waterfall(vis[0].1, &chart.analytics.waterfall_totals);
-            if !bars.is_empty() {
-                let slot = plot.width() / bars.len() as f32;
-                let idx = ((pp.x - plot.min.x) / slot).floor().clamp(0.0, (bars.len() - 1) as f32) as usize;
-                let b = &bars[idx];
-                let cx = plot.min.x + (idx as f32 + 0.5) * slot;
-                painter.extend(egui::Shape::dashed_line(
-                    &[Pos2::new(cx, plot.min.y), Pos2::new(cx, plot.max.y)],
-                    Stroke::new(1.0, rgb(th.axis_line)),
-                    4.0,
-                    3.0,
-                ));
-                header = b.label.clone();
-                let col = match b.kind {
-                    WaterfallBarKind::Increase => th.pos_color,
-                    WaterfallBarKind::Decrease => th.neg_color,
-                    WaterfallBarKind::Total => th.total_color,
-                };
-                rows.push((
-                    Some(rgb(col)),
-                    format!("变动: {:+}", b.delta),
-                ));
-                rows.push((
-                    None,
-                    format!(
-                        "桥接: {} → {}",
-                        format_chart_number(b.y_start, &fmt, sys),
-                        format_chart_number(b.y_end, &fmt, sys)
-                    ),
-                ));
-            }
+            let key = chart_hover_fingerprint(chart, plot, 2);
+            hover_cache_get_or(
+                key,
+                || {
+                    HoverCachePayload::Waterfall(compute_waterfall(
+                        vis[0].1,
+                        &chart.analytics.waterfall_totals,
+                    ))
+                },
+                |payload| {
+                    let HoverCachePayload::Waterfall(bars) = payload else { return };
+                    if !bars.is_empty() {
+                        let slot = plot.width() / bars.len() as f32;
+                        let idx = ((pp.x - plot.min.x) / slot).floor().clamp(0.0, (bars.len() - 1) as f32) as usize;
+                        let b = &bars[idx];
+                        let cx = plot.min.x + (idx as f32 + 0.5) * slot;
+                        painter.extend(egui::Shape::dashed_line(
+                            &[Pos2::new(cx, plot.min.y), Pos2::new(cx, plot.max.y)],
+                            Stroke::new(1.0, rgb(th.axis_line)),
+                            4.0,
+                            3.0,
+                        ));
+                        header = b.label.clone();
+                        let col = match b.kind {
+                            WaterfallBarKind::Increase => th.pos_color,
+                            WaterfallBarKind::Decrease => th.neg_color,
+                            WaterfallBarKind::Total => th.total_color,
+                        };
+                        rows.push((
+                            Some(rgb(col)),
+                            format!("变动: {:+}", b.delta),
+                        ));
+                        rows.push((
+                            None,
+                            format!(
+                                "桥接: {} → {}",
+                                format_chart_number(b.y_start, &fmt, sys),
+                                format_chart_number(b.y_end, &fmt, sys)
+                            ),
+                        ));
+                    }
+                },
+            );
         }
         ChartKind::Histogram => {
-            let bins = compute_histogram(vis[0].1, chart.analytics.hist_bins, chart.analytics.show_pareto_line);
-            if !bins.is_empty() {
-                let slot = plot.width() / bins.len() as f32;
-                let idx = ((pp.x - plot.min.x) / slot).floor().clamp(0.0, (bins.len() - 1) as f32) as usize;
-                let b = &bins[idx];
-                header = format!("区间 {}", b.label);
-                rows.push((Some(series_color(chart, 0)), format!("频数: {}", b.count)));
-                rows.push((None, format!("累积占比: {}", format_percent(b.cum_pct))));
-            }
+            let key = chart_hover_fingerprint(chart, plot, 3);
+            hover_cache_get_or(
+                key,
+                || {
+                    HoverCachePayload::Histogram(compute_histogram(
+                        vis[0].1,
+                        chart.analytics.hist_bins,
+                        chart.analytics.show_pareto_line,
+                    ))
+                },
+                |payload| {
+                    let HoverCachePayload::Histogram(bins) = payload else { return };
+                    if !bins.is_empty() {
+                        let slot = plot.width() / bins.len() as f32;
+                        let idx = ((pp.x - plot.min.x) / slot).floor().clamp(0.0, (bins.len() - 1) as f32) as usize;
+                        let b = &bins[idx];
+                        header = format!("区间 {}", b.label);
+                        rows.push((Some(series_color(chart, 0)), format!("频数: {}", b.count)));
+                        rows.push((None, format!("累积占比: {}", format_percent(b.cum_pct))));
+                    }
+                },
+            );
         }
         ChartKind::BoxWhisker => {
-            let boxes = compute_box_whisker(chart);
-            if !boxes.is_empty() {
-                let slot = plot.width() / boxes.len() as f32;
-                let idx = ((pp.x - plot.min.x) / slot).floor().clamp(0.0, (boxes.len() - 1) as f32) as usize;
-                let b = &boxes[idx];
-                header = b.label.clone();
-                rows.push((None, format!("上须/Q3: {} / {}", format_chart_number(b.whisker_hi, &fmt, sys), format_chart_number(b.q3, &fmt, sys))));
-                rows.push((Some(rgb(th.palette[idx % th.palette.len()])), format!("中位/均值: {} / {}", format_chart_number(b.median, &fmt, sys), format_chart_number(b.mean, &fmt, sys))));
-                rows.push((None, format!("Q1/下须: {} / {}  (离群 {})", format_chart_number(b.q1, &fmt, sys), format_chart_number(b.whisker_lo, &fmt, sys), b.outliers.len())));
-            }
+            let key = chart_hover_fingerprint(chart, plot, 4);
+            hover_cache_get_or(
+                key,
+                || HoverCachePayload::BoxWhisker(compute_box_whisker(chart)),
+                |payload| {
+                    let HoverCachePayload::BoxWhisker(boxes) = payload else { return };
+                    if !boxes.is_empty() {
+                        let slot = plot.width() / boxes.len() as f32;
+                        let idx = ((pp.x - plot.min.x) / slot).floor().clamp(0.0, (boxes.len() - 1) as f32) as usize;
+                        let b = &boxes[idx];
+                        header = b.label.clone();
+                        rows.push((None, format!("上须/Q3: {} / {}", format_chart_number(b.whisker_hi, &fmt, sys), format_chart_number(b.q3, &fmt, sys))));
+                        rows.push((Some(rgb(th.palette[idx % th.palette.len()])), format!("中位/均值: {} / {}", format_chart_number(b.median, &fmt, sys), format_chart_number(b.mean, &fmt, sys))));
+                        rows.push((None, format!("Q1/下须: {} / {}  (离群 {})", format_chart_number(b.q1, &fmt, sys), format_chart_number(b.whisker_lo, &fmt, sys), b.outliers.len())));
+                    }
+                },
+            );
         }
         ChartKind::Scatter | ChartKind::Bubble => {}
         ChartKind::Radar => {}
@@ -2588,19 +2901,36 @@ fn paint_hover_tooltip(
                     4.0,
                     3.0,
                 ));
-                let (sc1, sc2, _) = compute_cartesian_scales(chart, &vis);
-                for &(si, s) in &vis {
-                    if !matches!(s.effective_kind(chart.kind), ChartKind::Scatter | ChartKind::Bubble)
-                        && let Some(&v) = s.vals.get(i)
-                        && v.is_finite()
-                        && !chart.kind.is_stacked()
-                    {
-                        let sc = if s.secondary { &sc2 } else { &sc1 };
-                        let py = plot.max.y - plot.height() * sc.norm(v);
-                        let c = series_color(chart, si);
-                        painter.circle_filled(Pos2::new(cx, py), 4.5, c);
-                        painter.circle_stroke(Pos2::new(cx, py), 5.5, Stroke::new(1.5, rgb(th.bg)));
-                    }
+                if !chart.kind.is_stacked() {
+                    let key = chart_hover_fingerprint(chart, plot, 5);
+                    hover_cache_get_or(
+                        key,
+                        || {
+                            let (sc1, sc2, _) = compute_cartesian_scales(chart, &vis);
+                            HoverCachePayload::Cartesian(sc1, sc2)
+                        },
+                        |payload| {
+                            let HoverCachePayload::Cartesian(sc1, sc2) = payload else { return };
+                            for &(si, s) in &vis {
+                                if !matches!(
+                                    s.effective_kind(chart.kind),
+                                    ChartKind::Scatter | ChartKind::Bubble
+                                ) && let Some(&v) = s.vals.get(i)
+                                    && v.is_finite()
+                                {
+                                    let sc = if s.secondary { sc2 } else { sc1 };
+                                    let py = plot.max.y - plot.height() * sc.norm(v);
+                                    let c = series_color(chart, si);
+                                    painter.circle_filled(Pos2::new(cx, py), 4.5, c);
+                                    painter.circle_stroke(
+                                        Pos2::new(cx, py),
+                                        5.5,
+                                        Stroke::new(1.5, rgb(th.bg)),
+                                    );
+                                }
+                            }
+                        },
+                    );
                 }
                 i
             };

@@ -382,6 +382,73 @@ mod crypto_cng {
         verify_st == 0
     }
 
+    pub struct BatchVerifier {
+        alg: Option<AlgGuard>,
+        blob_type: Vec<u16>,
+        keys: std::collections::HashMap<[u8; 64], Option<KeyGuard>>,
+    }
+
+    impl BatchVerifier {
+        pub fn new() -> Self {
+            Self {
+                alg: open_p256().ok(),
+                blob_type: wide_z("ECCPUBLICBLOB"),
+                keys: std::collections::HashMap::new(),
+            }
+        }
+
+        pub fn verify_p256_sha256(
+            &mut self,
+            pubkey_xy: &[u8; 64],
+            digest: &[u8; 32],
+            sig_rs: &[u8; 64],
+        ) -> bool {
+            let Some(alg) = &self.alg else {
+                return false;
+            };
+            let alg_h = alg.0;
+            let blob_ptr = self.blob_type.as_ptr();
+            let entry = self.keys.entry(*pubkey_xy).or_insert_with(|| {
+                let mut raw = [0u8; 8 + 64];
+                raw[0..4].copy_from_slice(&BCRYPT_ECDSA_PUBLIC_P256_MAGIC.to_le_bytes());
+                raw[4..8].copy_from_slice(&32u32.to_le_bytes());
+                raw[8..72].copy_from_slice(pubkey_xy);
+                let mut key: KeyHandle = core::ptr::null_mut();
+                let st = unsafe {
+                    BCryptImportKeyPair(
+                        alg_h,
+                        core::ptr::null_mut(),
+                        blob_ptr,
+                        &mut key,
+                        raw.as_ptr(),
+                        raw.len() as u32,
+                        0,
+                    )
+                };
+                if st != 0 || key.is_null() {
+                    None
+                } else {
+                    Some(KeyGuard(key))
+                }
+            });
+            let Some(key) = entry.as_ref() else {
+                return false;
+            };
+            let verify_st = unsafe {
+                BCryptVerifySignature(
+                    key.0,
+                    core::ptr::null(),
+                    digest.as_ptr(),
+                    digest.len() as u32,
+                    sig_rs.as_ptr(),
+                    sig_rs.len() as u32,
+                    0,
+                )
+            };
+            verify_st == 0
+        }
+    }
+
     pub fn dpapi_protect(plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>> {
         const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
         let in_blob = CryptDataBlob {
@@ -493,6 +560,23 @@ mod crypto_cng {
         h2.update(digest);
         expect[32..64].copy_from_slice(&h2.finalize());
         expect == *sig_rs
+    }
+
+    pub struct BatchVerifier;
+
+    impl BatchVerifier {
+        pub fn new() -> Self {
+            Self
+        }
+
+        pub fn verify_p256_sha256(
+            &mut self,
+            pubkey_xy: &[u8; 64],
+            digest: &[u8; 32],
+            sig_rs: &[u8; 64],
+        ) -> bool {
+            verify_p256_sha256(pubkey_xy, digest, sig_rs)
+        }
     }
 
     pub fn dpapi_protect(plaintext: &[u8], _entropy: &[u8]) -> Result<Vec<u8>> {
@@ -1078,6 +1162,7 @@ pub fn canonical_defined_name_formula(f: &str) -> &str {
 /// 所有非空单元格（含公式文本或值，不含易变的公式缓存计算结果与 UI/样式表内部索引）。
 /// 无损写入单个单元格的规范化审计字节（长文本直接哈希完整正文，绝不截断；
 /// `<= MAX_SNAP_TEXT_LEN` 的短文本与旧版 v1 字节流保持完全一致）。
+#[cfg(test)]
 fn write_cell_view_canonical(v: CellView<'_>, h: &mut Sha256) -> bool {
     if let Some(f) = v.formula() {
         let norm = normalize_formula_for_audit(f);
@@ -1139,10 +1224,74 @@ fn write_cell_view_canonical(v: CellView<'_>, h: &mut Sha256) -> bool {
     }
 }
 
+#[inline]
+fn normalize_cr_into<'a>(s: &'a str, scratch: &'a mut Vec<u8>) -> &'a str {
+    if !s.as_bytes().contains(&b'\r') {
+        return s;
+    }
+    scratch.clear();
+    scratch.reserve(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            scratch.push(b'\n');
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else {
+            scratch.push(bytes[i]);
+            i += 1;
+        }
+    }
+    // Replacing ASCII \r / \r\n with ASCII \n preserves UTF-8 validity.
+    unsafe { std::str::from_utf8_unchecked(scratch.as_slice()) }
+}
+
+#[inline]
+fn audit_text_eq(a: &str, b: &str) -> bool {
+    if !a.as_bytes().contains(&b'\r') && !b.as_bytes().contains(&b'\r') {
+        return a == b;
+    }
+    normalize_text_for_audit(a) == normalize_text_for_audit(b)
+}
+
+#[inline]
+fn audit_formula_eq(a: &str, b: &str) -> bool {
+    if !a.as_bytes().contains(&b'\r') && !b.as_bytes().contains(&b'\r') {
+        let ta = a.trim();
+        let tb = b.trim();
+        let sa = ta.strip_prefix('=').unwrap_or(ta);
+        let sb = tb.strip_prefix('=').unwrap_or(tb);
+        return sa == sb;
+    }
+    normalize_formula_for_audit(a) == normalize_formula_for_audit(b)
+}
+
+#[inline]
+fn cell_view_is_empty(v: CellView<'_>) -> bool {
+    if v.formula().is_some() {
+        return false;
+    }
+    match v.value().as_ref() {
+        Value::Empty => true,
+        Value::Text(s) => s.is_empty(),
+        _ => false,
+    }
+}
+
 /// 精确比较两个单元格视图在完整规范化语义下是否等价（不经由有损截断快照，确保长文本改动必被识别）。
 fn cells_audit_equal(a: CellView<'_>, b: CellView<'_>) -> bool {
     match (a.formula(), b.formula()) {
-        (Some(fa), Some(fb)) => normalize_formula_for_audit(fa) == normalize_formula_for_audit(fb),
+        (Some(fa), Some(fb)) => {
+            if std::ptr::eq(fa, fb) {
+                true
+            } else {
+                audit_formula_eq(fa, fb)
+            }
+        }
         (Some(_), None) | (None, Some(_)) => false,
         (None, None) => match (a.value().as_ref(), b.value().as_ref()) {
             (Value::Empty, Value::Empty) => true,
@@ -1163,17 +1312,439 @@ fn cells_audit_equal(a: CellView<'_>, b: CellView<'_>) -> bool {
             (Value::Bool(ba), Value::Bool(bb)) => ba == bb,
             (Value::Error(ea), Value::Error(eb)) => ea.text() == eb.text(),
             (Value::Text(sa), Value::Text(sb)) => {
-                normalize_text_for_audit(sa) == normalize_text_for_audit(sb)
+                Arc::ptr_eq(sa, sb) || audit_text_eq(sa, sb)
             }
-            (Value::Text(s), Value::Empty) | (Value::Empty, Value::Text(s)) => {
-                normalize_text_for_audit(s).is_empty()
-            }
+            (Value::Text(s), Value::Empty) | (Value::Empty, Value::Text(s)) => s.is_empty(),
             _ => false,
         },
     }
 }
 
+#[inline]
+fn push_formula_canonical_buf(f: &str, out: &mut Vec<u8>, scratch: &mut Vec<u8>) {
+    let norm = normalize_cr_into(f, scratch);
+    let t = norm.trim();
+    out.extend_from_slice(b"F:");
+    if t.starts_with('=') {
+        out.extend_from_slice(&(t.len() as u32).to_le_bytes());
+        out.extend_from_slice(t.as_bytes());
+    } else {
+        out.extend_from_slice(&((t.len() + 1) as u32).to_le_bytes());
+        out.push(b'=');
+        out.extend_from_slice(t.as_bytes());
+    }
+    out.push(b';');
+}
+
+#[inline]
+fn push_number_canonical_buf(n: f64, out: &mut Vec<u8>) {
+    if !n.is_finite() {
+        out.extend_from_slice(b"X:\x05\0\0\0#NUM!;");
+    } else {
+        let norm = if n == 0.0 { 0.0 } else { n };
+        let mut tmp = [0u8; 11];
+        tmp[0] = b'N';
+        tmp[1] = b':';
+        tmp[2..10].copy_from_slice(&canonical_f64_bits(norm).to_le_bytes());
+        tmp[10] = b';';
+        out.extend_from_slice(&tmp);
+    }
+}
+
+#[inline]
+fn push_value_canonical_buf(
+    val: &Value,
+    legacy_v1_lossy: bool,
+    out: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+) -> bool {
+    match val {
+        Value::Empty => false,
+        Value::Number(n) => {
+            push_number_canonical_buf(*n, out);
+            true
+        }
+        Value::Bool(b) => {
+            out.extend_from_slice(if *b { b"B:1;" } else { b"B:0;" });
+            true
+        }
+        Value::Error(e) => {
+            let txt = e.text();
+            out.extend_from_slice(b"X:");
+            out.extend_from_slice(&(txt.len() as u32).to_le_bytes());
+            out.extend_from_slice(txt.as_bytes());
+            out.push(b';');
+            true
+        }
+        Value::Text(s) => {
+            if s.is_empty() {
+                return false;
+            }
+            let norm = normalize_cr_into(s, scratch);
+            if norm.len() <= MAX_SNAP_TEXT_LEN {
+                out.extend_from_slice(b"S:");
+                out.extend_from_slice(&(norm.len() as u32).to_le_bytes());
+                out.extend_from_slice(norm.as_bytes());
+                out.push(b';');
+            } else if legacy_v1_lossy {
+                let mut end = MAX_SNAP_TEXT_LEN;
+                while end > 0 && !norm.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let d = Sha256::digest(norm.as_bytes());
+                let trunc = format!(
+                    "{}…[len={},sha={:02x}{:02x}{:02x}{:02x}]",
+                    &norm[..end],
+                    norm.len(),
+                    d[0],
+                    d[1],
+                    d[2],
+                    d[3]
+                );
+                out.extend_from_slice(b"S:");
+                out.extend_from_slice(&(trunc.len() as u32).to_le_bytes());
+                out.extend_from_slice(trunc.as_bytes());
+                out.push(b';');
+            } else {
+                out.extend_from_slice(b"L:");
+                out.extend_from_slice(&(norm.len() as u64).to_le_bytes());
+                out.extend_from_slice(norm.as_bytes());
+                out.push(b';');
+            }
+            true
+        }
+    }
+}
+
+/// Serialize one 256-row `Page` directly from column slabs in strict ascending `(row, col)` order,
+/// producing the EXACT byte stream as `sheet.iter_views()` with zero per-cell heap allocations.
+fn serialize_page_canonical(
+    pi: u32,
+    page: &crate::store::Page,
+    legacy_v1_lossy: bool,
+    out: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+) -> u64 {
+    use crate::store::{ColSlab, MixedSlabRepr, ValueSlabRepr};
+
+    enum ColState<'a> {
+        Numbers(&'a crate::store::NumberSlab),
+        ValuesDict {
+            codes: &'a [u8],
+            dict_base: usize,
+            dict_len: usize,
+        },
+        ValuesSparse {
+            items: &'a [Value],
+            idx: usize,
+        },
+        ValuesDense(&'a [Value]),
+        MixedSparse {
+            items: &'a [Cell],
+            idx: usize,
+        },
+        MixedDense(&'a [Cell]),
+    }
+
+    struct ColCursor<'a> {
+        col: u32,
+        present: [u64; 4],
+        state: ColState<'a>,
+    }
+
+    let mut dict_buf: Vec<u8> = Vec::new();
+    let mut dict_spans: Vec<(usize, usize)> = Vec::new();
+    let mut cursors: Vec<ColCursor<'_>> = Vec::with_capacity(16);
+
+    for (col, slab) in page.cols.iter_entries() {
+        match slab.as_ref() {
+            ColSlab::Numbers(ns) => {
+                cursors.push(ColCursor {
+                    col,
+                    present: ns.present,
+                    state: ColState::Numbers(ns),
+                });
+            }
+            ColSlab::Values(vs) => match &vs.repr {
+                ValueSlabRepr::Dict { codes, dict } => {
+                    let dict_base = dict_spans.len();
+                    for val in dict.iter() {
+                        let start = dict_buf.len();
+                        let wrote =
+                            push_value_canonical_buf(val, legacy_v1_lossy, &mut dict_buf, scratch);
+                        let len = if wrote { dict_buf.len() - start } else { 0 };
+                        dict_spans.push((start, len));
+                    }
+                    cursors.push(ColCursor {
+                        col,
+                        present: vs.present,
+                        state: ColState::ValuesDict {
+                            codes,
+                            dict_base,
+                            dict_len: dict.len(),
+                        },
+                    });
+                }
+                ValueSlabRepr::Sparse(items) => {
+                    cursors.push(ColCursor {
+                        col,
+                        present: vs.present,
+                        state: ColState::ValuesSparse { items, idx: 0 },
+                    });
+                }
+                ValueSlabRepr::Dense(vals) => {
+                    cursors.push(ColCursor {
+                        col,
+                        present: vs.present,
+                        state: ColState::ValuesDense(vals),
+                    });
+                }
+            },
+            ColSlab::Mixed(cs) => match &cs.repr {
+                MixedSlabRepr::Sparse(items) => {
+                    cursors.push(ColCursor {
+                        col,
+                        present: cs.present,
+                        state: ColState::MixedSparse { items, idx: 0 },
+                    });
+                }
+                MixedSlabRepr::Dense(cells) => {
+                    cursors.push(ColCursor {
+                        col,
+                        present: cs.present,
+                        state: ColState::MixedDense(cells),
+                    });
+                }
+            },
+        }
+    }
+
+    if cursors.is_empty() {
+        return 0;
+    }
+
+    let base_row = pi * PAGE_ROWS;
+    let mut count = 0u64;
+    let mut active_indices: Vec<usize> = Vec::with_capacity(cursors.len());
+
+    for w in 0..4 {
+        active_indices.clear();
+        let mut word_mask = 0u64;
+        for (ci, cur) in cursors.iter().enumerate() {
+            let pm = cur.present[w];
+            if pm != 0 {
+                word_mask |= pm;
+                active_indices.push(ci);
+            }
+        }
+        while word_mask != 0 {
+            let tz = word_mask.trailing_zeros() as usize;
+            let bit = 1u64 << tz;
+            word_mask &= word_mask - 1;
+            let ro = w * 64 + tz;
+            let row = base_row + ro as u32;
+            let row_le = row.to_le_bytes();
+
+            for &ci in &active_indices {
+                let cur = &mut cursors[ci];
+                if (cur.present[w] & bit) == 0 {
+                    continue;
+                }
+                let col_le = cur.col.to_le_bytes();
+                match &mut cur.state {
+                    ColState::Numbers(ns) => {
+                        let n = ns.values[ro];
+                        if n.is_finite() {
+                            let norm = if n == 0.0 { 0.0 } else { n };
+                            let mut rec = [0u8; 19];
+                            rec[0..4].copy_from_slice(&row_le);
+                            rec[4..8].copy_from_slice(&col_le);
+                            rec[8] = b'N';
+                            rec[9] = b':';
+                            rec[10..18].copy_from_slice(&canonical_f64_bits(norm).to_le_bytes());
+                            rec[18] = b';';
+                            out.extend_from_slice(&rec);
+                        } else {
+                            out.extend_from_slice(&row_le);
+                            out.extend_from_slice(&col_le);
+                            out.extend_from_slice(b"X:\x05\0\0\0#NUM!;");
+                        }
+                        count += 1;
+                    }
+                    ColState::ValuesDict {
+                        codes,
+                        dict_base,
+                        dict_len,
+                    } => {
+                        let code = codes[ro] as usize;
+                        if code < *dict_len {
+                            let (off, len) = dict_spans[*dict_base + code];
+                            if len != 0 {
+                                out.extend_from_slice(&row_le);
+                                out.extend_from_slice(&col_le);
+                                out.extend_from_slice(&dict_buf[off..off + len]);
+                                count += 1;
+                            }
+                        }
+                    }
+                    ColState::ValuesSparse { items, idx } => {
+                        let val = &items[*idx];
+                        *idx += 1;
+                        let is_empty = match val {
+                            Value::Empty => true,
+                            Value::Text(s) => s.is_empty(),
+                            _ => false,
+                        };
+                        if !is_empty {
+                            out.extend_from_slice(&row_le);
+                            out.extend_from_slice(&col_le);
+                            push_value_canonical_buf(val, legacy_v1_lossy, out, scratch);
+                            count += 1;
+                        }
+                    }
+                    ColState::ValuesDense(vals) => {
+                        let val = &vals[ro];
+                        let is_empty = match val {
+                            Value::Empty => true,
+                            Value::Text(s) => s.is_empty(),
+                            _ => false,
+                        };
+                        if !is_empty {
+                            out.extend_from_slice(&row_le);
+                            out.extend_from_slice(&col_le);
+                            push_value_canonical_buf(val, legacy_v1_lossy, out, scratch);
+                            count += 1;
+                        }
+                    }
+                    ColState::MixedSparse { items, idx } => {
+                        let cell = &items[*idx];
+                        *idx += 1;
+                        if let Some(f) = cell.formula.as_deref() {
+                            out.extend_from_slice(&row_le);
+                            out.extend_from_slice(&col_le);
+                            push_formula_canonical_buf(f, out, scratch);
+                            count += 1;
+                        } else {
+                            let is_empty = match &cell.value {
+                                Value::Empty => true,
+                                Value::Text(s) => s.is_empty(),
+                                _ => false,
+                            };
+                            if !is_empty {
+                                out.extend_from_slice(&row_le);
+                                out.extend_from_slice(&col_le);
+                                push_value_canonical_buf(&cell.value, legacy_v1_lossy, out, scratch);
+                                count += 1;
+                            }
+                        }
+                    }
+                    ColState::MixedDense(cells) => {
+                        let cell = &cells[ro];
+                        if let Some(f) = cell.formula.as_deref() {
+                            out.extend_from_slice(&row_le);
+                            out.extend_from_slice(&col_le);
+                            push_formula_canonical_buf(f, out, scratch);
+                            count += 1;
+                        } else {
+                            let is_empty = match &cell.value {
+                                Value::Empty => true,
+                                Value::Text(s) => s.is_empty(),
+                                _ => false,
+                            };
+                            if !is_empty {
+                                out.extend_from_slice(&row_le);
+                                out.extend_from_slice(&col_le);
+                                push_value_canonical_buf(&cell.value, legacy_v1_lossy, out, scratch);
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+type StateHashCacheKey = (bool, [u8; 32], Vec<u64>);
+
+fn state_hash_cache() -> &'static std::sync::Mutex<std::collections::VecDeque<(StateHashCacheKey, String)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::VecDeque<(StateHashCacheKey, String)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(4)))
+}
+
+fn workbook_meta_fingerprint(wb: &Workbook) -> [u8; 32] {
+    let mut mh = Sha256::new();
+    mh.update([u8::from(wb.date_system.is_1904())]);
+    match &wb.protection {
+        Some(p) => {
+            mh.update([1u8, u8::from(p.lock_structure), u8::from(p.lock_windows)]);
+            write_str(&mut mh, &p.hash);
+            mh.update(p.legacy.unwrap_or(0).to_le_bytes());
+        }
+        None => mh.update([0u8]),
+    }
+    let mut names: Vec<(&str, i32, &str)> = wb
+        .names
+        .iter()
+        .filter(|(n, _, _)| !n.starts_with("_sc_") && !n.eq_ignore_ascii_case("_xlnm._FilterDatabase"))
+        .map(|(n, scope, f)| {
+            (
+                n.as_str(),
+                scope.map(|i| i as i32).unwrap_or(-1),
+                canonical_defined_name_formula(f),
+            )
+        })
+        .collect();
+    names.sort_unstable();
+    mh.update((names.len() as u32).to_le_bytes());
+    for (n, scope, f) in names {
+        write_str(&mut mh, n);
+        mh.update(scope.to_le_bytes());
+        write_str(&mut mh, f);
+    }
+    mh.update((wb.sheets.len() as u32).to_le_bytes());
+    for sheet in &wb.sheets {
+        write_str(&mut mh, &sheet.name);
+        mh.update([u8::from(sheet.hidden), u8::from(sheet.very_hidden)]);
+        match &sheet.protection {
+            Some(sp) => {
+                mh.update([1u8]);
+                write_str(&mut mh, &sp.hash);
+                mh.update(sp.legacy.unwrap_or(0).to_le_bytes());
+            }
+            None => mh.update([0u8]),
+        }
+        let mut merges: Vec<(u32, u32, u32, u32)> = sheet.merges.iter().copied().collect();
+        merges.sort_unstable();
+        mh.update((merges.len() as u32).to_le_bytes());
+        for (r1, c1, r2, c2) in merges {
+            mh.update(r1.to_le_bytes());
+            mh.update(c1.to_le_bytes());
+            mh.update(r2.to_le_bytes());
+            mh.update(c2.to_le_bytes());
+        }
+    }
+    mh.finalize().into()
+}
+
 fn workbook_state_hash_inner(wb: &Workbook, legacy_v1_lossy: bool) -> String {
+    let sheet_versions: Vec<u64> = wb.sheets.iter().map(|s| s.cell_revision()).collect();
+    let total_pages: usize = wb.sheets.iter().map(|s| s.cells().page_count()).sum();
+    let cache_key = if total_pages >= 4 {
+        let key = (legacy_v1_lossy, workbook_meta_fingerprint(wb), sheet_versions);
+        if let Ok(guard) = state_hash_cache().lock() {
+            if let Some((_, hit)) = guard.iter().find(|(k, _)| *k == key) {
+                return hit.clone();
+            }
+        }
+        Some(key)
+    } else {
+        None
+    };
+
     let mut h = Sha256::new();
     h.update(b"CELLAN-WB-STATE-V1\n");
     h.update(if wb.date_system.is_1904() { b"D1904" } else { b"D1900" });
@@ -1209,6 +1780,18 @@ fn workbook_state_hash_inner(wb: &Workbook, legacy_v1_lossy: bool) -> String {
         write_str(&mut h, f);
     }
 
+    let n_threads = if total_pages >= 16 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+    } else {
+        1
+    };
+
+    let mut single_buf = Vec::with_capacity(64 * 1024);
+    let mut single_scratch = Vec::new();
+
     // 工作表顺序与内容
     h.update((wb.sheets.len() as u32).to_le_bytes());
     for sheet in &wb.sheets {
@@ -1234,42 +1817,74 @@ fn workbook_state_hash_inner(wb: &Workbook, legacy_v1_lossy: bool) -> String {
             h.update(c2.to_le_bytes());
         }
 
-        // 单元格（iter_views 严格按 (row, col) 升序）
+        let pages: Vec<(u32, &Arc<crate::store::Page>)> = sheet.cells().iter_pages().collect();
         let mut cell_count = 0u64;
-        for (cref, view) in sheet.iter_views() {
-            if legacy_v1_lossy {
-                let snap = audit_snap_from_cell_view_v1_legacy(view);
-                if matches!(snap, AuditSnap::Empty) {
-                    continue;
+
+        if n_threads <= 1 || pages.len() < 16 {
+            for &(pi, page) in &pages {
+                single_buf.clear();
+                cell_count += serialize_page_canonical(
+                    pi,
+                    page,
+                    legacy_v1_lossy,
+                    &mut single_buf,
+                    &mut single_scratch,
+                );
+                if !single_buf.is_empty() {
+                    h.update(&single_buf);
                 }
-                cell_count += 1;
-                h.update(cref.row.to_le_bytes());
-                h.update(cref.col.to_le_bytes());
-                snap.write_canonical(&mut h);
-            } else {
-                // 先跳过逻辑空格（避免提前写入坐标）
-                if view.formula().is_none()
-                    && match view.value().as_ref() {
-                        Value::Empty => true,
-                        Value::Text(s) => normalize_text_for_audit(s).is_empty(),
-                        _ => false,
+            }
+        } else {
+            // Wave-pipelined parallel page serialization (bounded working set) feeding SHA-256 strictly in order.
+            let workers = n_threads.min(pages.len() / 4).max(2);
+            let wave_pages = workers * 4;
+            for wave in pages.chunks(wave_pages) {
+                let mut results: Vec<(Vec<u8>, u64)> =
+                    (0..wave.len()).map(|_| (Vec::new(), 0)).collect();
+                let per_worker = wave.len().div_ceil(workers);
+                std::thread::scope(|s| {
+                    for (w_pages, w_res) in
+                        wave.chunks(per_worker).zip(results.chunks_mut(per_worker))
+                    {
+                        s.spawn(move || {
+                            let mut scratch = Vec::new();
+                            for (&(pi, page), dst) in w_pages.iter().zip(w_res.iter_mut()) {
+                                dst.0.reserve(32 * 1024);
+                                dst.1 = serialize_page_canonical(
+                                    pi,
+                                    page,
+                                    legacy_v1_lossy,
+                                    &mut dst.0,
+                                    &mut scratch,
+                                );
+                            }
+                        });
                     }
-                {
-                    continue;
+                });
+                for (buf, cnt) in results {
+                    if !buf.is_empty() {
+                        h.update(&buf);
+                    }
+                    cell_count += cnt;
                 }
-                cell_count += 1;
-                h.update(cref.row.to_le_bytes());
-                h.update(cref.col.to_le_bytes());
-                let wrote = write_cell_view_canonical(view, &mut h);
-                debug_assert!(wrote);
             }
         }
         h.update(cell_count.to_le_bytes());
     }
 
-    hex_encode(&h.finalize())
+    let digest = hex_encode(&h.finalize());
+    if let Some(key) = cache_key {
+        if let Ok(mut guard) = state_hash_cache().lock() {
+            if guard.len() >= 4 {
+                guard.pop_front();
+            }
+            guard.push_back((key, digest.clone()));
+        }
+    }
+    digest
 }
 
+#[cfg(test)]
 fn audit_snap_from_cell_view_v1_legacy(v: CellView<'_>) -> AuditSnap {
     if let Some(f) = v.formula() {
         return AuditSnap::Formula(normalize_formula_for_audit(f));
@@ -1601,103 +2216,121 @@ pub fn compute_net_diff_full(
             continue;
         };
         let last_page = max_row / PAGE_ROWS;
+        let mut page_diffs: Vec<(u32, u32, AuditSnap, AuditSnap)> = Vec::new();
         for page_idx in 0..=last_page {
             if bsh.same_page(csh, page_idx) {
                 continue;
             }
-            let r1 = page_idx * PAGE_ROWS;
-            let r2 = r1.saturating_add(PAGE_ROWS - 1);
-            let mut it_b = bsh.iter_rect_views((r1, 0, r2, u32::MAX)).peekable();
-            let mut it_c = csh.iter_rect_views((r1, 0, r2, u32::MAX)).peekable();
-            loop {
-                match (it_b.peek(), it_c.peek()) {
-                    (None, None) => break,
-                    (Some((rb, _)), Some((rc, _))) if rb == rc => {
-                        let (cref, vb) = it_b.next().unwrap();
-                        let (_, vc) = it_c.next().unwrap();
-                        if !cells_audit_equal(vb, vc) {
-                            let sb = AuditSnap::from_cell_view(Some(vb));
-                            let sc = AuditSnap::from_cell_view(Some(vc));
-                            let author = cell_attributions
-                                .get(&(csh.identity, cref.row, cref.col))
-                                .unwrap_or(default_author)
-                                .clone();
-                            delta.cells.push((csh.name.clone(), cref.row, cref.col, sb, sc, author));
+            let base_row = page_idx * PAGE_ROWS;
+            let bp = bsh.cells().page(page_idx);
+            let cp = csh.cells().page(page_idx);
+            page_diffs.clear();
+            crate::store::PageCols::for_each_union_col_in(
+                bp.map(|p| &p.cols),
+                cp.map(|p| &p.cols),
+                0,
+                u32::MAX,
+                |col, sa, sb| {
+                    if let (Some(a), Some(b)) = (sa, sb) {
+                        if Arc::ptr_eq(a, b) {
+                            return;
+                        }
+                        let ma = a.row_mask();
+                        let mb = b.row_mask();
+                        for w in 0..4 {
+                            let mut bits = ma[w] | mb[w];
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros();
+                                bits &= bits - 1;
+                                let ro = (w as u32) * 64 + tz;
+                                let row = base_row + ro;
+                                match (a.get_view(ro), b.get_view(ro)) {
+                                    (Some(vb), Some(vc)) => {
+                                        if !cells_audit_equal(vb, vc) {
+                                            page_diffs.push((
+                                                row,
+                                                col,
+                                                AuditSnap::from_cell_view(Some(vb)),
+                                                AuditSnap::from_cell_view(Some(vc)),
+                                            ));
+                                        }
+                                    }
+                                    (Some(vb), None) => {
+                                        if !cell_view_is_empty(vb) {
+                                            page_diffs.push((
+                                                row,
+                                                col,
+                                                AuditSnap::from_cell_view(Some(vb)),
+                                                AuditSnap::Empty,
+                                            ));
+                                        }
+                                    }
+                                    (None, Some(vc)) => {
+                                        if !cell_view_is_empty(vc) {
+                                            page_diffs.push((
+                                                row,
+                                                col,
+                                                AuditSnap::Empty,
+                                                AuditSnap::from_cell_view(Some(vc)),
+                                            ));
+                                        }
+                                    }
+                                    (None, None) => {}
+                                }
+                            }
+                        }
+                    } else if let Some(a) = sa {
+                        let ma = a.row_mask();
+                        for w in 0..4 {
+                            let mut bits = ma[w];
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros();
+                                bits &= bits - 1;
+                                let ro = (w as u32) * 64 + tz;
+                                if let Some(vb) = a.get_view(ro)
+                                    && !cell_view_is_empty(vb)
+                                {
+                                    page_diffs.push((
+                                        base_row + ro,
+                                        col,
+                                        AuditSnap::from_cell_view(Some(vb)),
+                                        AuditSnap::Empty,
+                                    ));
+                                }
+                            }
+                        }
+                    } else if let Some(b) = sb {
+                        let mb = b.row_mask();
+                        for w in 0..4 {
+                            let mut bits = mb[w];
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros();
+                                bits &= bits - 1;
+                                let ro = (w as u32) * 64 + tz;
+                                if let Some(vc) = b.get_view(ro)
+                                    && !cell_view_is_empty(vc)
+                                {
+                                    page_diffs.push((
+                                        base_row + ro,
+                                        col,
+                                        AuditSnap::Empty,
+                                        AuditSnap::from_cell_view(Some(vc)),
+                                    ));
+                                }
+                            }
                         }
                     }
-                    (Some((rb, _)), Some((rc, _))) if rb < rc => {
-                        let (cref, vb) = it_b.next().unwrap();
-                        let sb = AuditSnap::from_cell_view(Some(vb));
-                        if !matches!(sb, AuditSnap::Empty) {
-                            let author = cell_attributions
-                                .get(&(csh.identity, cref.row, cref.col))
-                                .unwrap_or(default_author)
-                                .clone();
-                            delta.cells.push((
-                                csh.name.clone(),
-                                cref.row,
-                                cref.col,
-                                sb,
-                                AuditSnap::Empty,
-                                author,
-                            ));
-                        }
-                    }
-                    (Some(_), Some(_)) => {
-                        let (cref, vc) = it_c.next().unwrap();
-                        let sc = AuditSnap::from_cell_view(Some(vc));
-                        if !matches!(sc, AuditSnap::Empty) {
-                            let author = cell_attributions
-                                .get(&(csh.identity, cref.row, cref.col))
-                                .unwrap_or(default_author)
-                                .clone();
-                            delta.cells.push((
-                                csh.name.clone(),
-                                cref.row,
-                                cref.col,
-                                AuditSnap::Empty,
-                                sc,
-                                author,
-                            ));
-                        }
-                    }
-                    (Some(_), None) => {
-                        let (cref, vb) = it_b.next().unwrap();
-                        let sb = AuditSnap::from_cell_view(Some(vb));
-                        if !matches!(sb, AuditSnap::Empty) {
-                            let author = cell_attributions
-                                .get(&(csh.identity, cref.row, cref.col))
-                                .unwrap_or(default_author)
-                                .clone();
-                            delta.cells.push((
-                                csh.name.clone(),
-                                cref.row,
-                                cref.col,
-                                sb,
-                                AuditSnap::Empty,
-                                author,
-                            ));
-                        }
-                    }
-                    (None, Some(_)) => {
-                        let (cref, vc) = it_c.next().unwrap();
-                        let sc = AuditSnap::from_cell_view(Some(vc));
-                        if !matches!(sc, AuditSnap::Empty) {
-                            let author = cell_attributions
-                                .get(&(csh.identity, cref.row, cref.col))
-                                .unwrap_or(default_author)
-                                .clone();
-                            delta.cells.push((
-                                csh.name.clone(),
-                                cref.row,
-                                cref.col,
-                                AuditSnap::Empty,
-                                sc,
-                                author,
-                            ));
-                        }
-                    }
-                }
+                },
+            );
+            page_diffs.sort_unstable_by_key(|&(r, c, _, _)| (r, c));
+            for (row, col, sb, sc) in page_diffs.drain(..) {
+                let author = cell_attributions
+                    .get(&(csh.identity, row, col))
+                    .unwrap_or(default_author)
+                    .clone();
+                delta
+                    .cells
+                    .push((csh.name.clone(), row, col, sb, sc, author));
             }
         }
     }
@@ -1806,7 +2439,7 @@ impl AuditLog {
         }
         'outer: for (sh, &si) in wb.sheets.iter().zip(&sheet_slots) {
             for (cref, view) in sh.iter_views() {
-                if matches!(AuditSnap::from_cell_view(Some(view)), AuditSnap::Empty) {
+                if cell_view_is_empty(view) {
                     continue;
                 }
                 blame.push(BlameRecord {
@@ -1865,6 +2498,17 @@ impl AuditLog {
         let idx = self.author_dict.len().min(u16::MAX as usize) as u16;
         if self.author_dict.len() < u16::MAX as usize {
             self.author_dict.push(author);
+        }
+        idx
+    }
+
+    fn intern_author_ref(&mut self, author: &AuditAuthor) -> u16 {
+        if let Some(pos) = self.author_dict.iter().position(|a| a == author) {
+            return pos as u16;
+        }
+        let idx = self.author_dict.len().min(u16::MAX as usize) as u16;
+        if self.author_dict.len() < u16::MAX as usize {
+            self.author_dict.push(author.clone());
         }
         idx
     }
@@ -2103,16 +2747,12 @@ impl AuditLog {
         let mut per_author_cells: HashMap<u16, Vec<(String, u32, u32, AuditSnap, AuditSnap)>> = HashMap::new();
         let mut per_author_has_bulk: HashSet<u16> = HashSet::new();
 
-        // 更新 Blame 映射（所有本次真实修改无条件写入，超限时优先淘汰最老基线 #1）
-        let mut blame_map: BTreeMap<(u16, u32, u32), (u16, u64, u64)> = self
-            .blame
-            .iter()
-            .map(|b| ((b.sheet_idx, b.row, b.col), (b.author_idx, b.seq, b.ts_ms)))
-            .collect();
+        // 收集本次真实修改的 Blame 更新（避免每保存一次就重建 10 万节点 BTreeMap）
+        let mut blame_updates: Vec<(BlameRecord, usize)> = Vec::with_capacity(delta.cells.len());
 
         for (idx, (sheet_name, row, col, before, after, author)) in delta.cells.iter().enumerate() {
             let si = resolve_slot(self, sheet_name);
-            let au = self.intern_author(author.clone());
+            let au = self.intern_author_ref(author);
             if au != committer_idx {
                 *per_author_counts.entry(au).or_insert(0) += 1;
                 per_author_cells.entry(au).or_default().push((
@@ -2123,7 +2763,17 @@ impl AuditLog {
                     after.clone(),
                 ));
             }
-            blame_map.insert((si, *row, *col), (au, seq, ts_ms));
+            blame_updates.push((
+                BlameRecord {
+                    sheet_idx: si,
+                    row: *row,
+                    col: *col,
+                    author_idx: au,
+                    seq,
+                    ts_ms,
+                },
+                idx,
+            ));
             if idx < MAX_COMMIT_CELLS {
                 kept_cells.push(AuditCellChange {
                     sheet_idx: si,
@@ -2150,7 +2800,7 @@ impl AuditLog {
         let mut bulk_ops = Vec::with_capacity(delta.bulk_ops.len() + delta.structural_ops.len() + 1);
         for (sheet_name, author, op) in &delta.structural_ops {
             let si = resolve_slot(self, sheet_name);
-            let au = self.intern_author(author.clone());
+            let au = self.intern_author_ref(author);
             if au != committer_idx {
                 per_author_counts.entry(au).or_insert(0);
                 per_author_has_bulk.insert(au);
@@ -2165,7 +2815,7 @@ impl AuditLog {
         }
         for (sheet_name, author, kind, summary, range_digest) in &delta.bulk_ops {
             let si = resolve_slot(self, sheet_name);
-            let au = self.intern_author(author.clone());
+            let au = self.intern_author_ref(author);
             if au != committer_idx {
                 per_author_counts.entry(au).or_insert(0);
                 per_author_has_bulk.insert(au);
@@ -2271,32 +2921,122 @@ impl AuditLog {
         commit.sig_hex = keypair.sign_digest(&digest)?;
         self.commits.push(commit);
 
-        // 4. 重建有序 Blame；若超过 MAX_BLAME_ENTRIES，优先淘汰最老的 (seq, ts_ms)（例如 #1 创世基线），确保最新真实修改不丢失
-        let mut next_blame: Vec<BlameRecord> = blame_map
-            .into_iter()
-            .map(|((sheet_idx, row, col), (author_idx, seq, ts_ms))| BlameRecord {
-                sheet_idx,
-                row,
-                col,
-                author_idx,
-                seq,
-                ts_ms,
-            })
-            .collect();
-        if next_blame.len() > MAX_BLAME_ENTRIES {
-            let excess = next_blame.len() - MAX_BLAME_ENTRIES;
-            let mut by_age: Vec<usize> = (0..next_blame.len()).collect();
-            by_age.sort_unstable_by_key(|&i| (next_blame[i].seq, next_blame[i].ts_ms));
-            let drop_set: HashSet<usize> = by_age.into_iter().take(excess).collect();
-            let mut kept = Vec::with_capacity(MAX_BLAME_ENTRIES);
-            for (i, rec) in next_blame.into_iter().enumerate() {
-                if !drop_set.contains(&i) {
-                    kept.push(rec);
+        // 4. 归并有序 Blame（O(N + K) 双指针归并 / 小更新原位二分更新，消除 10 万节点 BTreeMap 重建）；
+        // 若超过 MAX_BLAME_ENTRIES，使用 O(N) select_nth 淘汰最老的 (seq, ts_ms)
+        if !blame_updates.is_empty() {
+            blame_updates.sort_unstable_by_key(|(b, order)| ((b.sheet_idx, b.row, b.col), *order));
+            let mut dedup_updates: Vec<BlameRecord> = Vec::with_capacity(blame_updates.len());
+            for (rec, _) in blame_updates {
+                if let Some(last) = dedup_updates.last_mut()
+                    && (last.sheet_idx, last.row, last.col) == (rec.sheet_idx, rec.row, rec.col)
+                {
+                    *last = rec;
+                } else {
+                    dedup_updates.push(rec);
                 }
             }
-            next_blame = kept;
+            // Fast path: when updates are tiny and all hit existing keys, update in place with O(K log N).
+            let mut all_in_place = dedup_updates.len() <= 64 && !self.blame.is_empty();
+            if all_in_place {
+                let mut positions = Vec::with_capacity(dedup_updates.len());
+                for rec in &dedup_updates {
+                    match self
+                        .blame
+                        .binary_search_by_key(&(rec.sheet_idx, rec.row, rec.col), |b| {
+                            (b.sheet_idx, b.row, b.col)
+                        }) {
+                        Ok(pos) => positions.push(pos),
+                        Err(_) => {
+                            all_in_place = false;
+                            break;
+                        }
+                    }
+                }
+                if all_in_place {
+                    for (pos, rec) in positions.into_iter().zip(dedup_updates) {
+                        self.blame[pos] = rec;
+                    }
+                } else {
+                    let old = std::mem::take(&mut self.blame);
+                    let mut merged = Vec::with_capacity(old.len() + dedup_updates.len());
+                    let (mut i, mut j) = (0usize, 0usize);
+                    while i < old.len() && j < dedup_updates.len() {
+                        let ka = (old[i].sheet_idx, old[i].row, old[i].col);
+                        let kb = (
+                            dedup_updates[j].sheet_idx,
+                            dedup_updates[j].row,
+                            dedup_updates[j].col,
+                        );
+                        match ka.cmp(&kb) {
+                            std::cmp::Ordering::Less => {
+                                merged.push(old[i]);
+                                i += 1;
+                            }
+                            std::cmp::Ordering::Greater => {
+                                merged.push(dedup_updates[j]);
+                                j += 1;
+                            }
+                            std::cmp::Ordering::Equal => {
+                                merged.push(dedup_updates[j]);
+                                i += 1;
+                                j += 1;
+                            }
+                        }
+                    }
+                    merged.extend_from_slice(&old[i..]);
+                    merged.extend_from_slice(&dedup_updates[j..]);
+                    self.blame = merged;
+                }
+            } else {
+                let old = std::mem::take(&mut self.blame);
+                let mut merged = Vec::with_capacity(old.len() + dedup_updates.len());
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < old.len() && j < dedup_updates.len() {
+                    let ka = (old[i].sheet_idx, old[i].row, old[i].col);
+                    let kb = (
+                        dedup_updates[j].sheet_idx,
+                        dedup_updates[j].row,
+                        dedup_updates[j].col,
+                    );
+                    match ka.cmp(&kb) {
+                        std::cmp::Ordering::Less => {
+                            merged.push(old[i]);
+                            i += 1;
+                        }
+                        std::cmp::Ordering::Greater => {
+                            merged.push(dedup_updates[j]);
+                            j += 1;
+                        }
+                        std::cmp::Ordering::Equal => {
+                            merged.push(dedup_updates[j]);
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+                merged.extend_from_slice(&old[i..]);
+                merged.extend_from_slice(&dedup_updates[j..]);
+                self.blame = merged;
+            }
         }
-        self.blame = next_blame;
+        if self.blame.len() > MAX_BLAME_ENTRIES {
+            let excess = self.blame.len() - MAX_BLAME_ENTRIES;
+            let len = self.blame.len();
+            let mut by_age: Vec<usize> = (0..len).collect();
+            by_age.select_nth_unstable_by_key(excess - 1, |&i| {
+                (self.blame[i].seq, self.blame[i].ts_ms, i)
+            });
+            let mut drop_mask = vec![false; len];
+            for &i in &by_age[..excess] {
+                drop_mask[i] = true;
+            }
+            let mut idx = 0usize;
+            self.blame.retain(|_| {
+                let keep = !drop_mask[idx];
+                idx += 1;
+                keep
+            });
+        }
 
         // 若超限，自动执行滚动折叠（保留链条连续性，同时产生可导出冷归档包）
         self.compact_if_needed(committer_idx, keypair, ts_ms)?;
@@ -2317,7 +3057,7 @@ impl AuditLog {
 
         loop {
             let over_count = self.commits.len() > max_commits;
-            let cur_bytes = self.encode_compact_bytes()?.len();
+            let cur_bytes = self.encoded_compact_len()?;
             let over_bytes = cur_bytes > max_bytes;
             if !over_count && !over_bytes {
                 break;
@@ -2326,17 +3066,23 @@ impl AuditLog {
             if self.commits.len() <= 2 {
                 // 若 Blame 自身导致超限，按最老 ts_ms 裁剪一部分 Blame
                 if over_bytes && self.blame.len() > 256 {
-                    let target = self.blame.len() / 2;
-                    let mut by_age: Vec<usize> = (0..self.blame.len()).collect();
-                    by_age.sort_by_key(|&i| (self.blame[i].seq, self.blame[i].ts_ms));
-                    let drop_set: HashSet<usize> = by_age.into_iter().take(self.blame.len() - target).collect();
-                    let mut kept = Vec::with_capacity(target);
-                    for (i, rec) in std::mem::take(&mut self.blame).into_iter().enumerate() {
-                        if !drop_set.contains(&i) {
-                            kept.push(rec);
-                        }
+                    let len = self.blame.len();
+                    let target = len / 2;
+                    let excess = len - target;
+                    let mut by_age: Vec<usize> = (0..len).collect();
+                    by_age.select_nth_unstable_by_key(excess - 1, |&i| {
+                        (self.blame[i].seq, self.blame[i].ts_ms, i)
+                    });
+                    let mut drop_mask = vec![false; len];
+                    for &i in &by_age[..excess] {
+                        drop_mask[i] = true;
                     }
-                    self.blame = kept;
+                    let mut idx = 0usize;
+                    self.blame.retain(|_| {
+                        let keep = !drop_mask[idx];
+                        idx += 1;
+                        keep
+                    });
                     compacted_any = true;
                     continue;
                 }
@@ -2500,7 +3246,7 @@ impl AuditLog {
     /// 全量密码学校验：哈希链 + ECDSA P-256 签名 + Rollup 锚点 + 协作联署 + 时钟顺序 + 工作簿业务状态根
     pub fn verify_against_workbook(&self, wb: &Workbook) -> AuditVerification {
         let current_state_hash = workbook_state_hash(wb);
-        let embedded_bytes = self.encode_compact_bytes().map(|b| b.len()).unwrap_or(0);
+        let embedded_bytes = self.encoded_compact_len().unwrap_or(0);
         let mut res = AuditVerification {
             severity: AuditSeverity::Verified,
             doc_id: Some(self.doc_id.clone()),
@@ -2519,10 +3265,24 @@ impl AuditLog {
         let mut expected_next_seq = 1u64;
         let mut prev_ts = 0u64;
 
+        struct SigCheckJob<'a> {
+            pubkey_hex: Option<&'a str>,
+            digest: [u8; 32],
+            sig_hex: &'a str,
+            on_fail: AuditIssue,
+        }
+        enum PendingEntry {
+            Immediate(AuditIssue),
+            SigJob(usize),
+        }
+        let mut pending_entries: Vec<PendingEntry> = Vec::new();
+        let mut sig_jobs: Vec<SigCheckJob<'_>> =
+            Vec::with_capacity(self.rollups.len() + self.commits.len());
+
         // 1. 校验全部 Rollup 归档锚点
         for r in &self.rollups {
             if r.from_seq != expected_next_seq || r.to_seq < r.from_seq {
-                res.push_issue(AuditIssue {
+                pending_entries.push(PendingEntry::Immediate(AuditIssue {
                     severity: AuditSeverity::Tampered,
                     kind: AuditIssueKind::BrokenHashChain,
                     seq: Some(r.from_seq),
@@ -2530,37 +3290,39 @@ impl AuditLog {
                         "归档节点序号不连续：期望 #{expected_next_seq}，实际 #{}..#{}",
                         r.from_seq, r.to_seq
                     ),
-                });
+                }));
             }
             if r.prev_anchor_hash != expected_prev_hash {
-                res.push_issue(AuditIssue {
+                pending_entries.push(PendingEntry::Immediate(AuditIssue {
                     severity: AuditSeverity::Tampered,
                     kind: AuditIssueKind::BrokenHashChain,
                     seq: Some(r.from_seq),
                     message: format!("归档节点 #{}..#{} 前驱哈希不匹配（疑似被删改）", r.from_seq, r.to_seq),
-                });
+                }));
             }
             let digest = r.compute_hash(&self.doc_id);
             let hex_d = hex_encode(&digest);
             if hex_d != r.rollup_hash {
-                res.push_issue(AuditIssue {
+                pending_entries.push(PendingEntry::Immediate(AuditIssue {
                     severity: AuditSeverity::Tampered,
                     kind: AuditIssueKind::BrokenHashChain,
                     seq: Some(r.to_seq),
                     message: format!("归档节点 #{}..#{} 摘要被篡改", r.from_seq, r.to_seq),
-                });
+                }));
             } else {
-                let ok = self
-                    .author_of(r.compacted_by_idx)
-                    .is_some_and(|a| verify_digest_hex(&a.pubkey_hex, &digest, &r.sig_hex));
-                if !ok {
-                    res.push_issue(AuditIssue {
+                let job_idx = sig_jobs.len();
+                sig_jobs.push(SigCheckJob {
+                    pubkey_hex: self.author_of(r.compacted_by_idx).map(|a| a.pubkey_hex.as_str()),
+                    digest,
+                    sig_hex: &r.sig_hex,
+                    on_fail: AuditIssue {
                         severity: AuditSeverity::Tampered,
                         kind: AuditIssueKind::InvalidRollupSignature,
                         seq: Some(r.to_seq),
                         message: format!("归档节点 #{}..#{} ECDSA 数字签名验证失败", r.from_seq, r.to_seq),
-                    });
-                }
+                    },
+                });
+                pending_entries.push(PendingEntry::SigJob(job_idx));
             }
             expected_prev_hash = r.anchor_hash.clone();
             expected_next_seq = r.to_seq.saturating_add(1);
@@ -2569,117 +3331,174 @@ impl AuditLog {
 
         // 2. 校验每条详细提交
         if self.commits.is_empty() && self.rollups.is_empty() {
-            res.push_issue(AuditIssue {
+            pending_entries.push(PendingEntry::Immediate(AuditIssue {
                 severity: AuditSeverity::Tampered,
                 kind: AuditIssueKind::BrokenHashChain,
                 seq: None,
                 message: "审计日志为空，缺少创世提交".into(),
-            });
+            }));
         }
         for c in &self.commits {
             if c.seq != expected_next_seq {
-                res.push_issue(AuditIssue {
+                pending_entries.push(PendingEntry::Immediate(AuditIssue {
                     severity: AuditSeverity::Tampered,
                     kind: AuditIssueKind::BrokenHashChain,
                     seq: Some(c.seq),
                     message: format!("提交序号断裂：期望 #{expected_next_seq}，实际 #{}", c.seq),
-                });
+                }));
             }
             if c.prev_hash != expected_prev_hash {
-                res.push_issue(AuditIssue {
+                pending_entries.push(PendingEntry::Immediate(AuditIssue {
                     severity: AuditSeverity::Tampered,
                     kind: AuditIssueKind::BrokenHashChain,
                     seq: Some(c.seq),
                     message: format!("提交 #{} 的前驱哈希链断裂（历史记录可能被删除或篡改）", c.seq),
-                });
+                }));
             }
             let digest = c.compute_hash(&self.doc_id);
             let hex_d = hex_encode(&digest);
             if hex_d != c.commit_hash {
-                res.push_issue(AuditIssue {
+                pending_entries.push(PendingEntry::Immediate(AuditIssue {
                     severity: AuditSeverity::Tampered,
                     kind: AuditIssueKind::BrokenHashChain,
                     seq: Some(c.seq),
                     message: format!("提交 #{} 内容哈希校验失败（记录字段已被擅改）", c.seq),
-                });
+                }));
             } else {
-                let sig_ok = self
-                    .author_of(c.committer_idx)
-                    .is_some_and(|a| verify_digest_hex(&a.pubkey_hex, &digest, &c.sig_hex));
-                if !sig_ok {
-                    res.push_issue(AuditIssue {
+                let job_idx = sig_jobs.len();
+                sig_jobs.push(SigCheckJob {
+                    pubkey_hex: self.author_of(c.committer_idx).map(|a| a.pubkey_hex.as_str()),
+                    digest,
+                    sig_hex: &c.sig_hex,
+                    on_fail: AuditIssue {
                         severity: AuditSeverity::Tampered,
                         kind: AuditIssueKind::InvalidCommitSignature,
                         seq: Some(c.seq),
                         message: format!("提交 #{} 的作者 ECDSA 数字签名无效", c.seq),
-                    });
-                }
+                    },
+                });
+                pending_entries.push(PendingEntry::SigJob(job_idx));
             }
 
             // 校验联署签名
             for co in &c.co_signers {
                 if co.attested_by_peer {
                     let Some(digest_32) = hex_decode_32(&co.changes_digest) else {
-                        res.push_issue(AuditIssue {
+                        pending_entries.push(PendingEntry::Immediate(AuditIssue {
                             severity: AuditSeverity::Tampered,
                             kind: AuditIssueKind::InvalidCoSignerSignature,
                             seq: Some(c.seq),
                             message: format!("提交 #{} 的协作联署摘要格式损坏", c.seq),
-                        });
+                        }));
                         continue;
                     };
-                    let ok = self
+                    let name = self
                         .author_of(co.author_idx)
-                        .is_some_and(|a| verify_digest_hex(&a.pubkey_hex, &digest_32, &co.sig_hex));
-                    if !ok {
-                        let name = self
-                            .author_of(co.author_idx)
-                            .map(|a| a.short_label())
-                            .unwrap_or_else(|| "未知成员".into());
-                        res.push_issue(AuditIssue {
+                        .map(|a| a.short_label())
+                        .unwrap_or_else(|| "未知成员".into());
+                    let job_idx = sig_jobs.len();
+                    sig_jobs.push(SigCheckJob {
+                        pubkey_hex: self.author_of(co.author_idx).map(|a| a.pubkey_hex.as_str()),
+                        digest: digest_32,
+                        sig_hex: &co.sig_hex,
+                        on_fail: AuditIssue {
                             severity: AuditSeverity::Tampered,
                             kind: AuditIssueKind::InvalidCoSignerSignature,
                             seq: Some(c.seq),
                             message: format!("提交 #{} 中协作者「{name}」的联署签名校验失败", c.seq),
-                        });
-                    }
+                        },
+                    });
+                    pending_entries.push(PendingEntry::SigJob(job_idx));
                 } else {
                     let name = self
                         .author_of(co.author_idx)
                         .map(|a| a.short_label())
                         .unwrap_or_else(|| "未知成员".into());
-                    res.push_issue(AuditIssue {
+                    pending_entries.push(PendingEntry::Immediate(AuditIssue {
                         severity: AuditSeverity::Warning,
                         kind: AuditIssueKind::UnattestedCollabEdits,
                         seq: Some(c.seq),
                         message: format!("提交 #{} 中「{name}」的改动由保存宿主代签（无成员独立联署）", c.seq),
-                    });
+                    }));
                 }
             }
 
             // 历史外部修改缺口提醒
             if c.external_gap_hash.is_some() {
-                res.push_issue(AuditIssue {
+                pending_entries.push(PendingEntry::Immediate(AuditIssue {
                     severity: AuditSeverity::Warning,
                     kind: AuditIssueKind::HistoricalExternalGap,
                     seq: Some(c.seq),
                     message: format!("提交 #{} 之前曾检测到绕过审计的外部软件修改（已永久留痕）", c.seq),
-                });
+                }));
             }
 
             // 时钟倒退检测
             if prev_ts > 0 && c.ts_ms.saturating_add(CLOCK_SKEW_TOLERANCE_MS) < prev_ts {
-                res.push_issue(AuditIssue {
+                pending_entries.push(PendingEntry::Immediate(AuditIssue {
                     severity: AuditSeverity::Warning,
                     kind: AuditIssueKind::ClockRollback,
                     seq: Some(c.seq),
                     message: format!("提交 #{} 本机时间戳早于前一条记录（本机时钟可能异常或被回调）", c.seq),
-                });
+                }));
             }
 
             expected_prev_hash = c.commit_hash.clone();
             expected_next_seq = c.seq.saturating_add(1);
             prev_ts = c.ts_ms;
+        }
+
+        // Batch verify ECDSA signatures with per-thread cached CNG provider & imported keys.
+        let mut sig_ok_vec = vec![false; sig_jobs.len()];
+        let run_verify = |job: &SigCheckJob<'_>, verifier: &mut crypto_cng::BatchVerifier| -> bool {
+            let Some(pk_hex) = job.pubkey_hex else {
+                return false;
+            };
+            let (Some(pk), Some(sig)) = (hex_decode_64(pk_hex), hex_decode_64(job.sig_hex)) else {
+                return false;
+            };
+            verifier.verify_p256_sha256(&pk, &job.digest, &sig)
+        };
+        if sig_jobs.len() >= 16 {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(8)
+                .min(sig_jobs.len() / 4)
+                .max(1);
+            let chunk_size = sig_jobs.len().div_ceil(workers);
+            std::thread::scope(|s| {
+                for (j_chunk, r_chunk) in sig_jobs
+                    .chunks(chunk_size)
+                    .zip(sig_ok_vec.chunks_mut(chunk_size))
+                {
+                    s.spawn(move || {
+                        let mut verifier = crypto_cng::BatchVerifier::new();
+                        for (job, out) in j_chunk.iter().zip(r_chunk.iter_mut()) {
+                            *out = run_verify(job, &mut verifier);
+                        }
+                    });
+                }
+            });
+        } else if !sig_jobs.is_empty() {
+            let mut verifier = crypto_cng::BatchVerifier::new();
+            for (job, out) in sig_jobs.iter().zip(sig_ok_vec.iter_mut()) {
+                *out = run_verify(job, &mut verifier);
+            }
+        }
+        let mut sig_fail_issues: Vec<Option<AuditIssue>> =
+            sig_jobs.into_iter().map(|j| Some(j.on_fail)).collect();
+        for entry in pending_entries {
+            match entry {
+                PendingEntry::Immediate(issue) => res.push_issue(issue),
+                PendingEntry::SigJob(idx) => {
+                    if !sig_ok_vec[idx]
+                        && let Some(issue) = sig_fail_issues[idx].take()
+                    {
+                        res.push_issue(issue);
+                    }
+                }
+            }
         }
 
         // 3. 核对当前工作簿正文状态哈希与最新提交是否一致（抓出 Excel/WPS 静默改数！）
@@ -2928,34 +3747,77 @@ impl AuditLog {
     // 紧凑二进制 + DEFLATE 编解码
     // -----------------------------------------------------------------------
 
-    pub fn encode_compact_bytes(&self) -> Result<Vec<u8>> {
-        let header = AuditLogHeader {
+    fn encode_compact_into<W: Write>(&self, writer: W) -> Result<W> {
+        #[derive(Serialize)]
+        struct AuditLogHeaderRef<'a> {
+            #[serde(rename = "v")]
+            version: u16,
+            #[serde(rename = "id")]
+            doc_id: &'a str,
+            #[serde(rename = "ct")]
+            created_ts_ms: u64,
+            #[serde(rename = "cu")]
+            created_by_idx: u16,
+            #[serde(rename = "mb")]
+            max_embedded_bytes: u32,
+            #[serde(rename = "mc")]
+            max_detailed_commits: u32,
+            #[serde(rename = "ad")]
+            author_dict: &'a [AuditAuthor],
+            #[serde(rename = "sd")]
+            sheet_dict: &'a [String],
+            #[serde(rename = "ls", skip_serializing_if = "<[_]>::is_empty")]
+            live_sheet_slots: &'a [(String, u16)],
+            #[serde(rename = "ro", skip_serializing_if = "<[_]>::is_empty")]
+            rollups: &'a [AuditRollup],
+            #[serde(rename = "cm", skip_serializing_if = "<[_]>::is_empty")]
+            commits: &'a [AuditCommit],
+        }
+        let header = AuditLogHeaderRef {
             version: self.version,
-            doc_id: self.doc_id.clone(),
+            doc_id: &self.doc_id,
             created_ts_ms: self.created_ts_ms,
             created_by_idx: self.created_by_idx,
             max_embedded_bytes: self.max_embedded_bytes,
             max_detailed_commits: self.max_detailed_commits,
-            author_dict: self.author_dict.clone(),
-            sheet_dict: self.sheet_dict.clone(),
-            live_sheet_slots: self.live_sheet_slots.clone(),
-            rollups: self.rollups.clone(),
-            commits: self.commits.clone(),
+            author_dict: &self.author_dict,
+            sheet_dict: &self.sheet_dict,
+            live_sheet_slots: &self.live_sheet_slots,
+            rollups: &self.rollups,
+            commits: &self.commits,
         };
         let json = serde_json::to_vec(&header).context("序列化审计日志头失败")?;
         let blame_raw = encode_blame_varint(&self.blame);
 
-        let mut plain = Vec::with_capacity(8 + json.len() + blame_raw.len());
-        plain.extend_from_slice(&(json.len() as u32).to_le_bytes());
-        plain.extend_from_slice(&json);
-        plain.extend_from_slice(&(blame_raw.len() as u32).to_le_bytes());
-        plain.extend_from_slice(&blame_raw);
-
-        let mut out = Vec::with_capacity(PAYLOAD_MAGIC.len() + plain.len() / 2);
-        out.extend_from_slice(PAYLOAD_MAGIC);
-        let mut enc = DeflateEncoder::new(out, Compression::default());
-        enc.write_all(&plain).context("压缩审计载荷失败")?;
+        let mut enc = DeflateEncoder::new(writer, Compression::default());
+        enc.write_all(&(json.len() as u32).to_le_bytes())
+            .context("压缩审计载荷失败")?;
+        enc.write_all(&json).context("压缩审计载荷失败")?;
+        enc.write_all(&(blame_raw.len() as u32).to_le_bytes())
+            .context("压缩审计载荷失败")?;
+        enc.write_all(&blame_raw).context("压缩审计载荷失败")?;
         enc.finish().context("完成审计载荷压缩失败")
+    }
+
+    fn encoded_compact_len(&self) -> Result<usize> {
+        struct CountingSink(usize);
+        impl Write for CountingSink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0 += buf.len();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = self.encode_compact_into(CountingSink(PAYLOAD_MAGIC.len()))?;
+        Ok(sink.0)
+    }
+
+    pub fn encode_compact_bytes(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(PAYLOAD_MAGIC.len() + 1024);
+        out.extend_from_slice(PAYLOAD_MAGIC);
+        self.encode_compact_into(out)
     }
 
     pub fn decode_compact_bytes(bytes: &[u8]) -> Result<Self> {
@@ -5033,5 +5895,153 @@ mod tests {
         }
         let legacy_res = log.verify_cold_archive(&legacy_archive);
         assert!(legacy_res.valid, "{}", legacy_res.summary);
+    }
+
+    #[test]
+    fn fast_slab_parallel_state_hash_is_bit_for_bit_identical_to_reference() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "MixSheet".into();
+        let sh = &mut wb.sheets[0];
+        let long_text = "超长测试文本_".repeat(120); // > MAX_SNAP_TEXT_LEN
+        assert!(long_text.len() > MAX_SNAP_TEXT_LEN);
+
+        // Populate 20 pages (> 16 parallel wave threshold) covering Numbers, Values (Dict/Sparse/Dense), and Mixed slabs.
+        for page in 0u32..20 {
+            let base_r = page * 1024;
+            // Col 0: pure numbers slab including -0.0, NaN, Inf, normal floats
+            sh.set(base_r, 0, Cell { value: Value::Number(-0.0), formula: None });
+            sh.set(base_r + 1, 0, Cell { value: Value::Number(f64::NAN), formula: None });
+            sh.set(base_r + 2, 0, Cell { value: Value::Number(f64::INFINITY), formula: None });
+            sh.set(base_r + 3, 0, Cell { value: Value::Number(12345.6789 + page as f64), formula: None });
+            // Col 1: repeated text -> Dict value slab + empty string + CRLF + long text
+            for k in 0u32..32 {
+                let s = match k % 4 {
+                    0 => "重复字典项".to_string(),
+                    1 => "带换行\r\n第二行\r第三行".to_string(),
+                    2 => String::new(),
+                    _ => long_text.clone(),
+                };
+                sh.set(base_r + k, 1, Cell { value: Value::Text(s.into()), formula: None });
+            }
+            // Col 2: mixed bool / error / number / text -> Values slab
+            sh.set(base_r, 2, Cell { value: Value::Bool(true), formula: None });
+            sh.set(base_r + 1, 2, Cell { value: Value::Bool(false), formula: None });
+            sh.set(base_r + 2, 2, Cell { value: Value::Error(crate::formula::ErrKind::Div0), formula: None });
+            sh.set(base_r + 3, 2, Cell { value: Value::Number(0.0), formula: None });
+            // Col 3: Mixed slab with formulas (leading '=', whitespace, CRLF) & cached results that must be ignored
+            sh.set(
+                base_r,
+                3,
+                Cell {
+                    value: Value::Number(999.0),
+                    formula: Some("  = SUM(A1:A4)\r\n ".into()),
+                },
+            );
+            sh.set(
+                base_r + 1,
+                3,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("A1+B1".into()),
+                },
+            );
+            sh.set(
+                base_r + 2,
+                3,
+                Cell {
+                    value: Value::Text("非公式格".into()),
+                    formula: None,
+                },
+            );
+        }
+
+        // Reference implementation iterating sheet.iter_views() directly with write_cell_view_canonical / audit_snap_from_cell_view_v1_legacy.
+        let ref_hash = |wb: &Workbook, legacy_v1_lossy: bool| -> String {
+            let mut h = Sha256::new();
+            h.update(b"CELLAN-WB-STATE-V1\n");
+            h.update(if wb.date_system.is_1904() { b"D1904" } else { b"D1900" });
+            match &wb.protection {
+                Some(p) => {
+                    h.update([1u8, u8::from(p.lock_structure), u8::from(p.lock_windows)]);
+                    write_str(&mut h, &p.hash);
+                    h.update(p.legacy.unwrap_or(0).to_le_bytes());
+                }
+                None => h.update([0u8]),
+            }
+            let mut names: Vec<(&str, i32, &str)> = wb
+                .names
+                .iter()
+                .filter(|(n, _, _)| !n.starts_with("_sc_") && !n.eq_ignore_ascii_case("_xlnm._FilterDatabase"))
+                .map(|(n, scope, f)| {
+                    (
+                        n.as_str(),
+                        scope.map(|i| i as i32).unwrap_or(-1),
+                        canonical_defined_name_formula(f),
+                    )
+                })
+                .collect();
+            names.sort_unstable();
+            h.update((names.len() as u32).to_le_bytes());
+            for (n, scope, f) in names {
+                write_str(&mut h, n);
+                h.update(scope.to_le_bytes());
+                write_str(&mut h, f);
+            }
+            h.update((wb.sheets.len() as u32).to_le_bytes());
+            for sh in &wb.sheets {
+                write_str(&mut h, &sh.name);
+                h.update([u8::from(sh.hidden), u8::from(sh.very_hidden)]);
+                match &sh.protection {
+                    Some(sp) => {
+                        h.update([1u8]);
+                        write_str(&mut h, &sp.hash);
+                        h.update(sp.legacy.unwrap_or(0).to_le_bytes());
+                    }
+                    None => h.update([0u8]),
+                }
+                let mut merges: Vec<(u32, u32, u32, u32)> = sh.merges.iter().copied().collect();
+                merges.sort_unstable();
+                h.update((merges.len() as u32).to_le_bytes());
+                for (r1, c1, r2, c2) in merges {
+                    h.update(r1.to_le_bytes());
+                    h.update(c1.to_le_bytes());
+                    h.update(r2.to_le_bytes());
+                    h.update(c2.to_le_bytes());
+                }
+                let mut cells: Vec<(u32, u32, CellView<'_>)> = sh
+                    .iter_views()
+                    .map(|(k, v)| (k.row, k.col, v))
+                    .collect();
+                cells.sort_unstable_by_key(|&(r, c, _)| (r, c));
+                let mut cell_count = 0u64;
+                for (r, c, v) in cells {
+                    if legacy_v1_lossy {
+                        let snap = audit_snap_from_cell_view_v1_legacy(v);
+                        if !matches!(snap, AuditSnap::Empty) {
+                            h.update(r.to_le_bytes());
+                            h.update(c.to_le_bytes());
+                            snap.write_canonical(&mut h);
+                            cell_count += 1;
+                        }
+                    } else if !cell_view_is_empty(v) {
+                        h.update(r.to_le_bytes());
+                        h.update(c.to_le_bytes());
+                        write_cell_view_canonical(v, &mut h);
+                        cell_count += 1;
+                    }
+                }
+                h.update(cell_count.to_le_bytes());
+            }
+            hex_encode(&h.finalize())
+        };
+
+        assert_eq!(workbook_state_hash_inner(&wb, false), ref_hash(&wb, false));
+        assert_eq!(workbook_state_hash_inner(&wb, true), ref_hash(&wb, true));
+        // Second call hits state_hash_cache and must return identical digest
+        assert_eq!(workbook_state_hash_inner(&wb, false), ref_hash(&wb, false));
+        // Editing a cell advances cell_revision and invalidates cache
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(42.0), formula: None });
+        assert_eq!(workbook_state_hash_inner(&wb, false), ref_hash(&wb, false));
+        assert_eq!(workbook_state_hash_inner(&wb, true), ref_hash(&wb, true));
     }
 }

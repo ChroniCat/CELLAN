@@ -111,27 +111,118 @@ pub fn label(link: &ExternalBook) -> String {
 
 // ---------------------------------------------------------------- 读
 
+fn read_zip_part(zip: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut entry = zip.by_name(name).ok()?;
+    let mut buf = Vec::with_capacity(entry.size().min(16 * 1024 * 1024) as usize);
+    entry.read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn parse_a1_cell(s: &str) -> Option<(u32, u32)> {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    let mut col: u32 = 0;
+    let mut saw_col = false;
+    while i < b.len() {
+        let ch = b[i];
+        if ch.is_ascii_alphabetic() {
+            saw_col = true;
+            col = col.checked_mul(26)?.checked_add((ch.to_ascii_uppercase() - b'A') as u32 + 1)?;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if !saw_col || i >= b.len() {
+        return None;
+    }
+    let mut row: u32 = 0;
+    while i < b.len() {
+        let ch = b[i];
+        if !ch.is_ascii_digit() {
+            return None;
+        }
+        row = row.checked_mul(10)?.checked_add((ch - b'0') as u32)?;
+        i += 1;
+    }
+    if row == 0 {
+        return None;
+    }
+    Some((row - 1, col - 1))
+}
+
+fn with_attr_raw<T>(
+    e: &quick_xml::events::BytesStart<'_>,
+    key: &str,
+    f: impl FnOnce(&str) -> T,
+) -> Option<T> {
+    for a in e.attributes().flatten() {
+        if a.key.as_ref().rsplit(':').next() == Some(key) {
+            return Some(f(a.value.as_ref()));
+        }
+    }
+    None
+}
+
+fn parse_link_rids(xml: &str) -> (Option<String>, Option<String>) {
+    let mut book_rid = None;
+    let mut abs_rid = None;
+    let mut r = Reader::from_str(xml);
+    loop {
+        match r.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                let qn = e.name();
+                let n = qn.as_ref().rsplit(':').next().unwrap_or("");
+                match n {
+                    "externalBook" => {
+                        if let Some(v) = attr(&e, "id") {
+                            book_rid = Some(v);
+                        }
+                    }
+                    "absoluteUrl" => {
+                        if let Some(v) = attr(&e, "id") {
+                            abs_rid = Some(v);
+                        }
+                    }
+                    "sheetNames" | "definedNames" | "sheetDataSet" => break,
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    (book_rid, abs_rid)
+}
+
 pub fn read(path: &Path) -> Vec<ExternalBook> {
-    let Some(bytes) = crate::fixups::read_part(path, "xl/workbook.xml") else {
+    let Ok(file) = std::fs::File::open(path) else {
         return Vec::new();
     };
-    let xml = String::from_utf8_lossy(&bytes).to_string();
+    let Ok(mut zip) = zip::ZipArchive::new(file) else {
+        return Vec::new();
+    };
+    let Some(bytes) = read_zip_part(&mut zip, "xl/workbook.xml") else {
+        return Vec::new();
+    };
+    let xml = String::from_utf8_lossy(&bytes);
     let ids = parse_external_ids(&xml);
     if ids.is_empty() {
         return Vec::new();
     }
-    let rels = crate::fixups::read_part(path, "xl/_rels/workbook.xml.rels")
+    let rels = read_zip_part(&mut zip, "xl/_rels/workbook.xml.rels")
         .map(|b| parse_rels(&String::from_utf8_lossy(&b)))
         .unwrap_or_default();
 
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(ids.len());
     for (i, rid) in ids.iter().enumerate() {
         let Some((target, _)) = rels.get(rid) else { continue };
         let part = join_part("xl", target);
-        let Some(pb) = crate::fixups::read_part(path, &part) else { continue };
-        let pxml = String::from_utf8_lossy(&pb).to_string();
+        let Some(pb) = read_zip_part(&mut zip, &part) else { continue };
+        let pxml = String::from_utf8_lossy(&pb);
         let parsed = parse_link_part(&pxml);
-        let prels = crate::fixups::read_part(path, &part_rels(&part))
+        let prels = read_zip_part(&mut zip, &part_rels(&part))
             .map(|b| parse_rels(&String::from_utf8_lossy(&b)))
             .unwrap_or_default();
         let target = parsed
@@ -167,6 +258,14 @@ struct ParsedPart {
     cache: BTreeMap<(usize, u32, u32), Value>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExtCellType {
+    Num,
+    Str,
+    Bool,
+    Err,
+}
+
 fn parse_link_part(xml: &str) -> ParsedPart {
     let mut out = ParsedPart {
         sheets: Vec::new(),
@@ -178,14 +277,15 @@ fn parse_link_part(xml: &str) -> ParsedPart {
     let mut r = Reader::from_str(xml);
     let mut sheet_id: usize = 0;
     let mut cur: Option<(u32, u32)> = None;
-    let mut cur_t = String::from("n");
+    let mut cur_t = ExtCellType::Num;
     let mut text = String::new();
     let mut in_v = false;
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) => {
-                let n = e.name().as_ref().rsplit(':').next().unwrap_or("").to_string();
-                match n.as_str() {
+                let qn = e.name();
+                let n = qn.as_ref().rsplit(':').next().unwrap_or("");
+                match n {
                     "externalBook" => {
                         if let Some(v) = attr(&e, "id") {
                             out.book_rid = Some(v);
@@ -204,18 +304,25 @@ fn parse_link_part(xml: &str) -> ParsedPart {
                     "definedName" => {
                         if let Some(nm) = attr(&e, "name").filter(|s| !s.is_empty()) {
                             let refers = attr(&e, "refersTo").unwrap_or_default();
-                            let sid = attr(&e, "sheetId").and_then(|s| s.parse::<usize>().ok());
+                            let sid =
+                                with_attr_raw(&e, "sheetId", |s| s.parse::<usize>().ok()).flatten();
                             out.defined_names.push((nm, sid, refers));
                         }
                     }
                     "sheetData" => {
-                        sheet_id = attr(&e, "sheetId")
-                            .and_then(|s| s.parse::<usize>().ok())
+                        sheet_id = with_attr_raw(&e, "sheetId", |s| s.parse::<usize>().ok())
+                            .flatten()
                             .unwrap_or(0);
                     }
                     "cell" => {
-                        cur = attr(&e, "r").and_then(|s| crate::table::parse_a1(&format!("{s}:{s}")).map(|a| (a.0, a.1)));
-                        cur_t = attr(&e, "t").unwrap_or_else(|| "n".into());
+                        cur = with_attr_raw(&e, "r", parse_a1_cell).flatten();
+                        cur_t = with_attr_raw(&e, "t", |t| match t {
+                            "str" => ExtCellType::Str,
+                            "b" => ExtCellType::Bool,
+                            "e" => ExtCellType::Err,
+                            _ => ExtCellType::Num,
+                        })
+                        .unwrap_or(ExtCellType::Num);
                     }
                     "v" => {
                         in_v = true;
@@ -225,49 +332,63 @@ fn parse_link_part(xml: &str) -> ParsedPart {
                 }
             }
             Ok(Event::Empty(e)) => {
-                let n = e.name().as_ref().rsplit(':').next().unwrap_or("").to_string();
-                if n == "sheetName" {
-                    if let Some(v) = attr(&e, "val") {
-                        out.sheets.push(v);
+                let qn = e.name();
+                let n = qn.as_ref().rsplit(':').next().unwrap_or("");
+                match n {
+                    "sheetName" => {
+                        if let Some(v) = attr(&e, "val") {
+                            out.sheets.push(v);
+                        }
                     }
-                } else if n == "definedName" {
-                    if let Some(nm) = attr(&e, "name").filter(|s| !s.is_empty()) {
-                        let refers = attr(&e, "refersTo").unwrap_or_default();
-                        let sid = attr(&e, "sheetId").and_then(|s| s.parse::<usize>().ok());
-                        out.defined_names.push((nm, sid, refers));
+                    "definedName" => {
+                        if let Some(nm) = attr(&e, "name").filter(|s| !s.is_empty()) {
+                            let refers = attr(&e, "refersTo").unwrap_or_default();
+                            let sid =
+                                with_attr_raw(&e, "sheetId", |s| s.parse::<usize>().ok()).flatten();
+                            out.defined_names.push((nm, sid, refers));
+                        }
                     }
-                } else if n == "externalBook" {
-                    if let Some(v) = attr(&e, "id") {
-                        out.book_rid = Some(v);
+                    "externalBook" => {
+                        if let Some(v) = attr(&e, "id") {
+                            out.book_rid = Some(v);
+                        }
                     }
-                } else if n == "absoluteUrl" {
-                    if let Some(v) = attr(&e, "id") {
-                        out.abs_rid = Some(v);
+                    "absoluteUrl" => {
+                        if let Some(v) = attr(&e, "id") {
+                            out.abs_rid = Some(v);
+                        }
                     }
-                } else if n == "sheetData" {
-                    sheet_id = attr(&e, "sheetId")
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .unwrap_or(0);
+                    "sheetData" => {
+                        sheet_id = with_attr_raw(&e, "sheetId", |s| s.parse::<usize>().ok())
+                            .flatten()
+                            .unwrap_or(0);
+                    }
+                    _ => {}
                 }
             }
             Ok(Event::Text(t)) => {
                 if in_v {
-                    let raw = t.as_ref().to_string();
-                    text.push_str(&crate::model::xml_unescape(&raw));
+                    let raw = t.as_ref();
+                    if raw.as_bytes().contains(&b'&') {
+                        text.push_str(&crate::model::xml_unescape(raw));
+                    } else {
+                        text.push_str(raw);
+                    }
                 }
             }
             Ok(Event::End(e)) => {
-                let n = e.name().as_ref().rsplit(':').next().unwrap_or("").to_string();
+                let qn = e.name();
+                let n = qn.as_ref().rsplit(':').next().unwrap_or("");
                 if n == "v" {
                     if let Some((row, col)) = cur {
-                        let v = match cur_t.as_str() {
-                            "str" => Value::Text(text.as_str().into()),
-                            "b" => Value::Bool(text.trim() == "1"),
-                            "e" => match crate::formula::ErrKind::from_text(&text) {
+                        let v = match cur_t {
+                            ExtCellType::Str => Value::Text(text.as_str().into()),
+                            ExtCellType::Bool => Value::Bool(text.trim() == "1"),
+                            ExtCellType::Err => match crate::formula::ErrKind::from_text(&text) {
                                 Some(k) => Value::Error(k),
                                 None => Value::Text(text.as_str().into()),
                             },
-                            _ => text
+                            ExtCellType::Num => text
                                 .trim()
                                 .parse::<f64>()
                                 .map(Value::Number)
@@ -463,6 +584,36 @@ impl BookFilter {
         let k2 = clean_sheet_key(Some(s2));
         if !self.three_d.iter().any(|(a, b, r)| a == &k1 && b == &k2 && *r == rect) {
             self.three_d.push((k1, k2, rect));
+        }
+    }
+
+    fn merge_from(&mut self, other: &BookFilter) {
+        if !other.any_ref {
+            return;
+        }
+        self.any_ref = true;
+        if other.fallback_all {
+            self.fallback_all = true;
+        }
+        for (sh, rects) in &other.by_sheet {
+            let dst = self.by_sheet.entry(sh.clone()).or_default();
+            for &r in rects {
+                push_dedup_rect(dst, r);
+            }
+        }
+        for (s1, s2, rect) in &other.three_d {
+            if !self
+                .three_d
+                .iter()
+                .any(|(a, b, r)| a == s1 && b == s2 && *r == *rect)
+            {
+                self.three_d.push((s1.clone(), s2.clone(), *rect));
+            }
+        }
+        for (sk, nk) in &other.names {
+            if !self.names.iter().any(|(s, n)| s == sk && n == nk) {
+                self.names.push((sk.clone(), nk.clone()));
+            }
         }
     }
 
@@ -726,6 +877,48 @@ fn walk_wb_ext_node(wb: &Workbook, node: &crate::formula::Node, filters: &mut [B
     }
 }
 
+#[inline]
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let nlen = needle_lower.len();
+    for i in 0..=haystack.len() - nlen {
+        if haystack[i].to_ascii_lowercase() == first
+            && haystack[i..i + nlen]
+                .iter()
+                .zip(needle_lower)
+                .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn formula_mentions_any_link_name(f: &str, link_names_lower: &[String]) -> bool {
+    if link_names_lower.is_empty() {
+        return false;
+    }
+    let f_bytes = f.as_bytes();
+    let mut non_ascii_lower: Option<String> = None;
+    for fnm in link_names_lower {
+        if fnm.is_ascii() {
+            if contains_ascii_ci(f_bytes, fnm.as_bytes()) {
+                return true;
+            }
+        } else {
+            let lowered = non_ascii_lower.get_or_insert_with(|| f.to_lowercase());
+            if lowered.contains(fnm.as_str()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn scan_formula_for_links(
     wb: &Workbook,
     row: u32,
@@ -734,16 +927,22 @@ fn scan_formula_for_links(
     link_names_lower: &[String],
     filters: &mut [BookFilter],
 ) {
-    if !f.contains('[') && !f.contains('!') {
+    // All external workbook references (refs, ranges, spills, scoped names) contain `!`.
+    // Rejecting formulas without `!` up front avoids scanning local formulas and Excel Table refs like `=Table1[Amount]`.
+    let bytes = f.as_bytes();
+    let Some(last_bang) = bytes.iter().rposition(|&b| b == b'!') else {
         return;
-    }
-    // 普通表内公式（如 `=Sheet2!A1`）不含 `[`，若链接文件名也未出现在公式中则快速跳过
-    if !f.contains('[') {
-        if link_names_lower.is_empty() {
+    };
+    let has_bracket_before_bang = bytes[..last_bang].contains(&b'[');
+    if !has_bracket_before_bang {
+        if !formula_mentions_any_link_name(f, link_names_lower) {
             return;
         }
-        let f_lower = f.to_lowercase();
-        if !link_names_lower.iter().any(|fnm| f_lower.contains(fnm)) {
+    } else if !formula_mentions_any_link_name(f, link_names_lower) {
+        // Formula has `[` before `!` (could be `[1]Sheet!A1`, `'[Book]Sheet'!A1`, or `Table1[Col]+Sheet2!A1`).
+        // Fast zero-alloc check via `book_tokens` to skip formulas with only table brackets + local sheet `!`.
+        let tokens = book_tokens(f);
+        if !tokens.iter().any(|tok| tok.bracketed) {
             return;
         }
     }
@@ -762,6 +961,26 @@ fn scan_formula_for_links(
     }
 }
 
+fn links_signature(wb: &Workbook) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    wb.links.len().hash(&mut h);
+    for l in &wb.links {
+        l.target.hash(&mut h);
+        l.abs.hash(&mut h);
+    }
+    h.finish()
+}
+
+type SheetLinkFilterKey = (u64, u64, u64);
+type SheetLinkFilterCache = std::collections::VecDeque<(SheetLinkFilterKey, Option<Vec<BookFilter>>)>;
+
+fn sheet_link_filter_cache() -> &'static std::sync::Mutex<SheetLinkFilterCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<SheetLinkFilterCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(64)))
+}
+
 /// 扫描工作簿内全部公式与名称，提取每个外部链接实际被引用的工作表与单元格范围。
 pub fn build_book_filters(wb: &Workbook) -> Vec<BookFilter> {
     let mut filters = vec![BookFilter::default(); wb.links.len()];
@@ -774,10 +993,57 @@ pub fn build_book_filters(wb: &Workbook) -> Vec<BookFilter> {
         .map(|l| l.file_name().to_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
+    let lsig = links_signature(wb);
+
     for sheet in &wb.sheets {
-        for (cref, cell) in sheet.formula_cells() {
-            if let Some(f) = cell.formula.as_deref() {
-                scan_formula_for_links(wb, cref.row, cref.col, f, &link_names_lower, &mut filters);
+        if sheet.has_formulas() {
+            let cache_key = (sheet.identity, sheet.cell_revision(), lsig);
+            let cached = {
+                if let Ok(mut guard) = sheet_link_filter_cache().lock() {
+                    if let Some(pos) = guard.iter().position(|(k, _)| *k == cache_key) {
+                        let entry = guard.remove(pos).unwrap();
+                        let val = entry.1.clone();
+                        guard.push_back(entry);
+                        Some(val)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(sheet_filters_opt) = cached {
+                if let Some(sheet_filters) = sheet_filters_opt {
+                    for (dst, src) in filters.iter_mut().zip(&sheet_filters) {
+                        dst.merge_from(src);
+                    }
+                }
+            } else {
+                let mut sheet_filters = vec![BookFilter::default(); wb.links.len()];
+                for (cref, cell) in sheet.formula_cells() {
+                    if let Some(f) = cell.formula.as_deref() {
+                        scan_formula_for_links(
+                            wb,
+                            cref.row,
+                            cref.col,
+                            f,
+                            &link_names_lower,
+                            &mut sheet_filters,
+                        );
+                    }
+                }
+                let any = sheet_filters.iter().any(|bf| bf.any_ref);
+                if any {
+                    for (dst, src) in filters.iter_mut().zip(&sheet_filters) {
+                        dst.merge_from(src);
+                    }
+                }
+                if let Ok(mut guard) = sheet_link_filter_cache().lock() {
+                    if guard.len() >= 128 {
+                        guard.pop_front();
+                    }
+                    guard.push_back((cache_key, any.then_some(sheet_filters)));
+                }
             }
         }
         for dv in &sheet.dv {
@@ -1185,6 +1451,16 @@ fn ensure_parts_inner(
     if links.is_empty() && previous.is_empty() && !rel_map.values().any(|(_, ty)| ty.ends_with("/externalLink")) {
         return Ok(0);
     }
+    let mut existing_ct_overrides: std::collections::HashSet<String> =
+        if let Ok(types) = roxmltree::Document::parse(&ct) {
+            let root = types.root_element();
+            root.children()
+                .filter(|n| package::main_child(*n, root, "Override"))
+                .filter_map(|n| n.attribute("PartName").map(str::to_owned))
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
     let mut reserved: std::collections::HashSet<_> = links.iter()
         .filter(|l| !l.part.is_empty()).map(|l| l.part.clone()).collect();
     for (i, link) in links.iter().enumerate() {
@@ -1200,7 +1476,12 @@ fn ensure_parts_inner(
             link.part.clone()
         };
         // 部件不存在就写一份（含当前被引用缓存）
-        if link.part.is_empty() || crate::fixups::read_part(path, &part).is_none() {
+        let existing_part_bytes = if link.part.is_empty() {
+            None
+        } else {
+            crate::fixups::read_part(path, &part)
+        };
+        if existing_part_bytes.is_none() {
             let resolved = filters
                 .and_then(|fs| fs.get(i))
                 .map(|bf| bf.resolve(&link.sheets, &link.defined_names));
@@ -1210,9 +1491,9 @@ fn ensure_parts_inner(
             crate::patch::append_entry(path, &rels_name, link_rels_xml(link).as_bytes())
                 .with_context(|| format!("写 {rels_name} 失败"))?;
             changed_parts += 1;
-        } else if let Some(bytes) = crate::fixups::read_part(path, &part) {
-            // Preserve the rIds and unrelated relationships of imported links.
-            let parsed = parse_link_part(&String::from_utf8_lossy(&bytes));
+        } else if let Some(bytes) = existing_part_bytes {
+            // Preserve the rIds and unrelated relationships of imported links without parsing full sheetDataSet.
+            let (book_rid, abs_rid) = parse_link_rids(&String::from_utf8_lossy(&bytes));
             let rel_path = part_rels(&part);
             if let Some(original) = crate::fixups::read_part(path, &rel_path) {
                 let xml = std::str::from_utf8(&original)?;
@@ -1220,9 +1501,9 @@ fn ensure_parts_inner(
                 let mut result = xml.to_owned();
                 for node in doc.root_element().children().filter(|n| n.is_element()).collect::<Vec<_>>().into_iter().rev() {
                     let id = node.attribute("Id");
-                    let target = if id.is_some() && id == parsed.book_rid.as_deref() {
+                    let target = if id.is_some() && id == book_rid.as_deref() {
                         Some(link.target.as_str())
-                    } else if id.is_some() && id == parsed.abs_rid.as_deref() {
+                    } else if id.is_some() && id == abs_rid.as_deref() {
                         link.abs.as_deref()
                     } else { None };
                     if let (Some(target), Some(old)) = (target, node.attribute_node("Target")) {
@@ -1256,9 +1537,7 @@ fn ensure_parts_inner(
         ids.push(rid);
         // Content_Types
         let pn = format!("/{part}");
-        let types = roxmltree::Document::parse(&ct)?;
-        let root=types.root_element();
-        if !root.children().any(|n|package::main_child(n,root,"Override") && n.attribute("PartName")==Some(&pn)) {
+        if existing_ct_overrides.insert(pn.clone()) {
             let pn=xml_escape(&pn);
             let add = format!(
                 "<Override PartName=\"{pn}\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml\"/>"
@@ -1975,6 +2254,27 @@ fn data_to_value(d: &calamine::Data) -> Value {
 
 // ---------------------------------------------------------------- 公式里的书名
 
+#[inline]
+fn file_part_slice(s: &str) -> &str {
+    s.rsplit(['/', '\\']).next().unwrap_or(s)
+}
+
+#[inline]
+fn file_part(s: &str) -> String {
+    file_part_slice(s).to_string()
+}
+
+#[inline]
+fn link_file_name_matches_ci(link: &ExternalBook, want: &str, full_n: &str) -> bool {
+    let tail = file_part_slice(&link.target);
+    if !tail.as_bytes().contains(&b'%') {
+        tail.eq_ignore_ascii_case(want) || tail.eq_ignore_ascii_case(full_n)
+    } else {
+        let decoded = percent_decode(tail);
+        decoded.eq_ignore_ascii_case(want) || decoded.eq_ignore_ascii_case(full_n)
+    }
+}
+
 /// `[N]` 或 `[文件名]` → links 下标（0 基）
 pub fn resolve_book(wb: &Workbook, name: &str) -> Option<usize> {
     let n = name.trim();
@@ -1983,24 +2283,12 @@ pub fn resolve_book(wb: &Workbook, name: &str) -> Option<usize> {
             return Some(i - 1);
         }
     }
-    let want = file_part(n);
-    wb.links
-        .iter()
-        .position(|l| {
-            l.target.eq_ignore_ascii_case(n)
-                || l.file_name().eq_ignore_ascii_case(&want)
-                || l.file_name().eq_ignore_ascii_case(n)
-                || l.abs.as_deref().map(|a| a.eq_ignore_ascii_case(n)).unwrap_or(false)
-        })
-        .or_else(|| {
-            // 带路径的写法：只看最后一段
-            wb.links.iter().position(|l| l.file_name().eq_ignore_ascii_case(&want))
-        })
-}
-
-fn file_part(s: &str) -> String {
-    let t = s.replace('\\', "/");
-    t.rsplit('/').next().unwrap_or(&t).to_string()
+    let want = file_part_slice(n);
+    wb.links.iter().position(|l| {
+        l.target.eq_ignore_ascii_case(n)
+            || link_file_name_matches_ci(l, want, n)
+            || l.abs.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(n))
+    })
 }
 
 /// 表名 → sheetId（0 基）。没给表名或链接未带表名列表时用第 0 张；
@@ -2086,7 +2374,15 @@ pub fn break_link(wb: &mut Workbook, link_idx: usize) -> usize {
             .formula_cells()
             .filter_map(|(pos, cell)| {
                 let f = cell.formula.as_ref()?;
-                (f.contains('[') || f.contains('!')).then(|| (pos, f.clone()))
+                if !f.as_bytes().contains(&b'!') {
+                    return None;
+                }
+                let has_link_ref = book_tokens(f).iter().any(|tok| {
+                    let book = tok.decoded(f);
+                    (tok.bracketed || !wb_has_sheet(&base, &book))
+                        && resolve_book(&base, &book).is_some_and(|idx| idx >= link_idx)
+                });
+                has_link_ref.then(|| (pos, f.clone()))
             })
             .collect();
         for (pos, f) in formulas {
@@ -2396,5 +2692,33 @@ mod tests {
         assert_eq!(join_part("xl", "externalLinks/externalLink1.xml"), "xl/externalLinks/externalLink1.xml");
         assert_eq!(join_part("xl", "../xl/externalLinks/e.xml"), "xl/externalLinks/e.xml");
         assert_eq!(part_rels("xl/externalLinks/externalLink1.xml"), "xl/externalLinks/_rels/externalLink1.xml.rels");
+    }
+
+    #[test]
+    fn build_book_filters_caches_and_invalidates_on_edit_while_skipping_tables() {
+        let mut wb = Workbook::new_blank();
+        wb.links.push(ExternalBook {
+            index: 1,
+            target: "预算.xlsx".into(),
+            sheets: vec!["Sheet1".into()],
+            ..Default::default()
+        });
+        // Table structured ref has '[' but no '!' — must be skipped fast.
+        wb.sheets[0].set(0, 0, crate::model::Cell { value: Value::Empty, formula: Some("=SUM(Table1[Amount])".into()) });
+        wb.sheets[0].set(1, 0, crate::model::Cell { value: Value::Empty, formula: Some("=[1]Sheet1!B2:C5".into()) });
+
+        let f1 = build_book_filters(&wb);
+        assert_eq!(f1.len(), 1);
+        assert!(!f1[0].by_sheet.is_empty());
+        // Second call uses per-sheet cache
+        let f2 = build_book_filters(&wb);
+        assert_eq!(f2.len(), 1);
+        assert!(!f2[0].by_sheet.is_empty());
+
+        // Mutate the external ref away -> cache must invalidate via cell_revision
+        wb.sheets[0].set(1, 0, crate::model::Cell { value: Value::Number(10.0), formula: None });
+        let f3 = build_book_filters(&wb);
+        assert_eq!(f3.len(), 1);
+        assert!(f3[0].by_sheet.is_empty() && f3[0].names.is_empty() && f3[0].three_d.is_empty());
     }
 }
