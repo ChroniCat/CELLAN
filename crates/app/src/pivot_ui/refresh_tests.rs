@@ -179,6 +179,8 @@ fn pivot_wizard_rejects_existing_formulas_and_overlapping_source() {
         wizard.dest_cell_text = dest.into();
         if blank {
             wizard.selected_preset = None;
+        } else {
+            wizard.selected_preset = Some(0);
         }
         app.create_pivot_from_wizard(wizard);
         assert!(app.status.contains("覆盖"), "{}", app.status);

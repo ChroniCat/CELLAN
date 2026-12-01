@@ -1595,7 +1595,16 @@ impl SheetApp {
                 sel_painter.rect_filled(handle.expand(pixel), 0.0, grid_pal.grid_bg);
                 sel_painter.rect_filled(handle, 0.0, grid_pal.accent);
                 if let Some(grab) = hit_zones.fill_handle_hit {
-                    let handle_sense = if self.dialog_modal || self.palette_open || self.file_menu_open {
+                    let handle_under_pivot_overlay = self
+                        .pivot_ui
+                        .overlay_hit_rects
+                        .iter()
+                        .any(|r| r.contains(grab.center()));
+                    let handle_sense = if self.dialog_modal
+                        || self.palette_open
+                        || self.file_menu_open
+                        || handle_under_pivot_overlay
+                    {
                         egui::Sense::hover()
                     } else {
                         egui::Sense::click_and_drag()
