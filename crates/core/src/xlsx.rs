@@ -65,6 +65,8 @@ mod delta;
 mod fresh;
 #[path = "xlsx_dynamic.rs"]
 mod dynamic;
+#[path = "xlsx_rich_errors.rs"]
+mod rich_errors;
 pub(crate) use delta::SourceCells;
 #[path = "xlsx_structure.rs"]
 mod structure;
@@ -4211,14 +4213,30 @@ fn save_plain_base(
         Cow::Borrowed(book) => Some(book),
         Cow::Owned(_) => None,
     };
+    let source = if input.load_incomplete {
+        None
+    } else {
+        base_override.filter(|p| p.exists()).map(Path::to_path_buf)
+            .or_else(|| input.office_source.as_ref().map(|s| s.normalized.clone()).filter(|p| p.exists()))
+            .or_else(|| input.decrypted.as_ref().filter(|p| p.exists()).cloned())
+            .or_else(|| input.package_revision.template(input.path.as_deref())
+                .map(|s| s.preserved.path.clone()))
+            .or_else(|| input.path.as_ref()
+                .filter(|p| p.exists() && input.package_revision.expected(p).is_none()).cloned())
+            .or_else(|| input.base_package.as_ref().map(|b| b.path.clone()).filter(|p| p.exists()))
+    };
     let mut flags = Vec::new();
-    let result = save_plain_at(path, input, base_override, &mut flags);
+    let result = save_plain_at(path, input, source.as_deref(), &mut flags);
     if let Some(book) = borrowed {
         *input = Cow::Borrowed(book);
     } else if let Cow::Owned(book) = input {
         restore_sheet_flags(book, &mut flags);
     }
-    result
+    let mut write = result?;
+    for part in rich_errors::sync(path, input, source.as_deref())? {
+        write.trusted_parts.remove(&part);
+    }
+    Ok(write)
 }
 
 fn save_plain_at(
@@ -4248,33 +4266,12 @@ fn save_plain_at(
             );
         }
     }
-    // 不完整时也不能拿任何「原文件派生」的包当基准（decrypted / base_override 都是）
-    let usable_base = !wb.load_incomplete;
-
     let prof = std::env::var("SC_SAVE_PROF").is_ok();
     let fail_step_active = std::env::var("SC_FAIL_SAVE_STEP").is_ok();
     let t_read = std::time::Instant::now();
     // 基准文件必须用「打开时的原文件」，不能用另存的目标路径：
     // 否则另存出来的文件会丢掉合并单元格、样式、数据验证、图片等未重建的部件。
-    let original_base = match base_override
-        .filter(|p| p.exists() && usable_base)
-        .map(|p| p.to_path_buf())
-        .or_else(|| wb.office_source.as_ref().map(|s|s.normalized.clone()).filter(|p|p.exists() && usable_base))
-        .or_else(|| wb.decrypted.as_ref().filter(|p| p.exists() && usable_base).cloned())
-        .or_else(|| wb.package_revision.template(wb.path.as_deref()).filter(|_| usable_base)
-            .map(|s| s.preserved.path.clone()))
-        .or_else(|| wb.path.as_ref().filter(|p| p.exists() && usable_base && wb.package_revision.expected(p).is_none()).cloned())
-        .or_else(|| {
-            wb.base_package
-                .as_ref()
-                .map(|b| &b.path)
-                .filter(|p| p.exists() && usable_base)
-                .cloned()
-        })
-    {
-        Some(p) => p,
-        None => path.to_path_buf(),
-    };
+    let original_base = base_override.unwrap_or(path).to_path_buf();
     if wb.has_vba && crate::crypto::has_magic(&original_base, &[0xD0, 0xCF, 0x11, 0xE0]) {
         anyhow::bail!("无法转换旧版 .xls 的 VBA 工程。请先在 Excel 中将原文件另存为 .xlsm，再用 CELLAN 编辑");
     }

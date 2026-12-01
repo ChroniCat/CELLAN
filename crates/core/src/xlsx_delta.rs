@@ -329,6 +329,12 @@ pub(super) fn verify_note_sources(path: &Path, wb: &Workbook) -> Result<()> {
 }
 
 impl SourceCells {
+    pub(super) fn same_cell(&self, sheet: &Sheet, key: CellRef) -> bool {
+        self.store.get_view(key.row, key.col)
+            .zip(sheet.get_view(key.row, key.col))
+            .is_some_and(|(old, new)| old.same_cell(&new))
+    }
+
     pub(super) fn reusable_grid(
         &self,
         zip: &mut ZipArchive<File>,
@@ -908,6 +914,11 @@ fn replacement(
             "r" | "t" => {}
             "s" => style = Some(a.value.parse::<u32>().ok()?),
             "cm" => cm = Some(a.value.parse::<u32>().ok()?),
+            // Value metadata is reconciled against the edited value and source
+            // record after the package writer finishes.
+            "vm" => {
+                a.value.parse::<u32>().ok()?;
+            }
             _ => return None,
         }
     }
