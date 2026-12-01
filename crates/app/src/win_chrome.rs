@@ -7,7 +7,7 @@
 use eframe::egui;
 
 #[cfg(windows)]
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 
 /// Windows 滚轮系统设置：`u32::MAX`（`WHEEL_PAGESCROLL`）表示一次滚一屏；否则表示滚动行数（默认 3）。
 pub fn system_wheel_scroll_lines() -> u32 {
@@ -138,6 +138,276 @@ static MAX_BTN_HOVERED: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static RESIZE_EDGE_PX: AtomicI32 = AtomicI32::new(5);
 
+// -----------------------------------------------------------------------------
+// Native Windows Excel-style white thick cross cell selection cursor (HCURSOR)
+// -----------------------------------------------------------------------------
+
+#[cfg(windows)]
+static CELL_CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static CELL_CURSOR_SCALE_PCT: AtomicU32 = AtomicU32::new(100);
+#[cfg(windows)]
+const WM_APP_SYNC_CELL_CURSOR: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 0x41;
+
+/// Quantizes a DPI scale factor into crisp 25% integer buckets (100%..=400%).
+pub(crate) fn quantize_cursor_scale_pct(native_ppp: f32) -> u32 {
+    let pct = (native_ppp.clamp(1.0, 4.0) * 100.0).round() as u32;
+    ((pct + 12) / 25 * 25).clamp(100, 400)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ExcelCellCursorBitmap {
+    pub(crate) size: u32,
+    pub(crate) hotspot_x: u32,
+    pub(crate) hotspot_y: u32,
+    pub(crate) bgra: Vec<u8>,
+    pub(crate) and_mask: Vec<u8>,
+    #[cfg(test)]
+    pub(crate) cross_half: i32,
+    #[cfg(test)]
+    pub(crate) arm_half: i32,
+    #[cfg(test)]
+    pub(crate) border: i32,
+}
+
+/// Builds a crisp, DPI-aware Excel-style white thick cross cursor bitmap (32bpp BGRA + 1bpp AND mask)
+/// with pure white interior, opaque dark outline, subtle Win11 drop shadow, and exact center hotspot.
+pub(crate) fn build_excel_cell_cursor_bitmap(scale_pct: u32) -> ExcelCellCursorBitmap {
+    let bucket = quantize_cursor_scale_pct(scale_pct as f32 / 100.0);
+    let scale = bucket as f32 / 100.0;
+    let border = (1.0 * scale).round().max(1.0) as i32;
+    let core_half = (1.5 * scale - 0.25).round().max(1.0) as i32;
+    let arm_half = core_half + border;
+    let cross_half = (7.0 * scale).round().max((arm_half + border + 2) as f32) as i32;
+    let shadow_off = border;
+    let needed = (cross_half * 2 + 1 + shadow_off * 2 + 4) as u32;
+    let size = if needed <= 32 {
+        32
+    } else if needed <= 48 {
+        48
+    } else if needed <= 64 {
+        64
+    } else if needed <= 96 {
+        96
+    } else {
+        128
+    };
+    let cx = (size / 2) as i32;
+    let cy = (size / 2) as i32;
+    let in_outer = |x: i32, y: i32| -> bool {
+        let dx = (x - cx).abs();
+        let dy = (y - cy).abs();
+        (dx <= arm_half && dy <= cross_half) || (dy <= arm_half && dx <= cross_half)
+    };
+    let in_inner = |x: i32, y: i32| -> bool {
+        let dx = (x - cx).abs();
+        let dy = (y - cy).abs();
+        let inner_tip = cross_half - border;
+        (dx <= core_half && dy <= inner_tip) || (dy <= core_half && dx <= inner_tip)
+    };
+
+    let mut bgra = vec![0u8; (size * size * 4) as usize];
+    let mask_stride = (((size as usize + 15) >> 4) << 1) as usize;
+    let mut and_mask = vec![0xFFu8; mask_stride * size as usize];
+
+    for y in 0..size as i32 {
+        for x in 0..size as i32 {
+            let idx = ((y as u32 * size + x as u32) * 4) as usize;
+            if in_inner(x, y) {
+                // Pure white opaque interior
+                bgra[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+                and_mask[y as usize * mask_stride + (x as usize / 8)] &= !(0x80u8 >> (x as usize % 8));
+            } else if in_outer(x, y) {
+                // Crisp black outline (high contrast on both light and dark themes)
+                bgra[idx..idx + 4].copy_from_slice(&[0, 0, 0, 255]);
+                and_mask[y as usize * mask_stride + (x as usize / 8)] &= !(0x80u8 >> (x as usize % 8));
+            } else if in_outer(x - shadow_off, y - shadow_off) {
+                // Subtle soft drop shadow (alpha-only; pure black so straight == premultiplied BGRA)
+                bgra[idx..idx + 4].copy_from_slice(&[0, 0, 0, 56]);
+            }
+        }
+    }
+
+    ExcelCellCursorBitmap {
+        size,
+        hotspot_x: cx as u32,
+        hotspot_y: cy as u32,
+        bgra,
+        and_mask,
+        #[cfg(test)]
+        cross_half,
+        #[cfg(test)]
+        arm_half,
+        #[cfg(test)]
+        border,
+    }
+}
+
+#[cfg(windows)]
+fn create_excel_cell_hcursor(scale_pct: u32) -> Option<windows_sys::Win32::UI::WindowsAndMessaging::HCURSOR> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER,
+        BI_RGB, DIB_RGB_COLORS,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
+
+    let bmp = build_excel_cell_cursor_bitmap(scale_pct);
+    let dim = bmp.size as i32;
+    let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
+    bmi.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: dim,
+        biHeight: -dim, // Top-down DIB
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        biSizeImage: 0,
+        biXPelsPerMeter: 0,
+        biYPelsPerMeter: 0,
+        biClrUsed: 0,
+        biClrImportant: 0,
+    };
+
+    unsafe {
+        let hdc = GetDC(std::ptr::null_mut());
+        if hdc.is_null() {
+            return None;
+        }
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hbm_color = CreateDIBSection(
+            hdc,
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
+        ReleaseDC(std::ptr::null_mut(), hdc);
+        if hbm_color.is_null() || bits.is_null() {
+            if !hbm_color.is_null() {
+                DeleteObject(hbm_color);
+            }
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(bmp.bgra.as_ptr(), bits.cast::<u8>(), bmp.bgra.len());
+
+        let hbm_mask = CreateBitmap(dim, dim, 1, 1, bmp.and_mask.as_ptr().cast());
+        if hbm_mask.is_null() {
+            DeleteObject(hbm_color);
+            return None;
+        }
+
+        let info = ICONINFO {
+            fIcon: 0,
+            xHotspot: bmp.hotspot_x,
+            yHotspot: bmp.hotspot_y,
+            hbmMask: hbm_mask,
+            hbmColor: hbm_color,
+        };
+        let handle = CreateIconIndirect(&info);
+        DeleteObject(hbm_color);
+        DeleteObject(hbm_mask);
+        if handle.is_null() {
+            None
+        } else {
+            Some(handle)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn cached_excel_cell_hcursor() -> Option<windows_sys::Win32::UI::WindowsAndMessaging::HCURSOR> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Vec<(u32, isize)>>> = OnceLock::new();
+    let bucket = CELL_CURSOR_SCALE_PCT.load(Ordering::Relaxed);
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, raw)) = entries.iter().find(|&&(pct, _)| pct == bucket) {
+        return Some(raw as windows_sys::Win32::UI::WindowsAndMessaging::HCURSOR);
+    }
+    let handle = create_excel_cell_hcursor(bucket)?;
+    entries.push((bucket, handle as isize));
+    Some(handle)
+}
+
+#[cfg(windows)]
+fn cursor_eligible_for_cell_sync(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetCursorPos, IsZoomed, WindowFromPoint,
+    };
+
+    unsafe {
+        if GetCapture() == hwnd {
+            return true;
+        }
+        let mut screen_pt = POINT::default();
+        if GetCursorPos(&mut screen_pt) == 0 {
+            return false;
+        }
+        if WindowFromPoint(screen_pt) != hwnd {
+            return false;
+        }
+        let mut pt = screen_pt;
+        if ScreenToClient(hwnd, &mut pt) == 0 {
+            return false;
+        }
+        let mut client = RECT::default();
+        if GetClientRect(hwnd, &mut client) == 0 {
+            return false;
+        }
+        if pt.x < 0 || pt.y < 0 || pt.x >= client.right || pt.y >= client.bottom {
+            return false;
+        }
+        if IsZoomed(hwnd) == 0
+            && resize_hit(
+                pt.x,
+                pt.y,
+                client.right,
+                client.bottom,
+                RESIZE_EDGE_PX.load(Ordering::Relaxed),
+            )
+            .is_some()
+        {
+            return false;
+        }
+        let l = MAX_BTN_L.load(Ordering::Relaxed);
+        let r = MAX_BTN_R.load(Ordering::Relaxed);
+        let t = MAX_BTN_T.load(Ordering::Relaxed);
+        let b = MAX_BTN_B.load(Ordering::Relaxed);
+        !(l >= 0 && (l..r).contains(&pt.x) && (t..b).contains(&pt.y))
+    }
+}
+
+/// 帧末同步原生 Excel 单元格白色粗十字硬件光标（winit 在 Windows 上会将 `CursorIcon::Cell` 回退为普通箭头）。
+pub fn sync_cell_cursor(active: bool, native_ppp: f32) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+        let scale_pct = quantize_cursor_scale_pct(native_ppp);
+        let prev_active = CELL_CURSOR_ACTIVE.swap(active, Ordering::AcqRel);
+        let prev_scale = CELL_CURSOR_SCALE_PCT.swap(scale_pct, Ordering::AcqRel);
+        if active && (!prev_active || prev_scale != scale_pct) {
+            let hwnd = SUBCLASSED_HWND.load(Ordering::Acquire) as HWND;
+            if !hwnd.is_null() {
+                // 延迟到本帧 `handle_platform_output` 调用 `winit::Window::set_cursor` 之后再应用，
+                // 确保鼠标静止切换状态（如键盘移动选区或移出边框）也能零延迟切到白色粗十字。
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_SYNC_CELL_CURSOR, 0, 0);
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (active, native_ppp);
+    }
+}
+
 /// Convert an `egui::Color32` into a Win32 `COLORREF` (`0x00BBGGRR`) for DWM attributes.
 #[cfg(windows)]
 fn to_colorref(c: egui::Color32) -> u32 {
@@ -254,6 +524,54 @@ fn window_resize_hit_reserves_only_the_edges_and_corners() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn excel_cell_cursor_bitmap_is_centered_symmetric_and_high_contrast_across_dpi() {
+    for scale_pct in [100u32, 125, 150, 175, 200, 300] {
+        let bmp = build_excel_cell_cursor_bitmap(scale_pct);
+        assert!(matches!(bmp.size, 32 | 48 | 64 | 96 | 128));
+        assert_eq!(bmp.hotspot_x, bmp.size / 2);
+        assert_eq!(bmp.hotspot_y, bmp.size / 2);
+        let px = |x: i32, y: i32| -> [u8; 4] {
+            let idx = ((y as u32 * bmp.size + x as u32) * 4) as usize;
+            [bmp.bgra[idx], bmp.bgra[idx + 1], bmp.bgra[idx + 2], bmp.bgra[idx + 3]]
+        };
+        let cx = bmp.hotspot_x as i32;
+        let cy = bmp.hotspot_y as i32;
+        // Center hotspot is pure opaque white
+        assert_eq!(px(cx, cy), [255, 255, 255, 255]);
+        // All four outer arm tips are opaque black border
+        assert_eq!(px(cx, cy - bmp.cross_half), [0, 0, 0, 255]);
+        assert_eq!(px(cx, cy + bmp.cross_half), [0, 0, 0, 255]);
+        assert_eq!(px(cx - bmp.cross_half, cy), [0, 0, 0, 255]);
+        assert_eq!(px(cx + bmp.cross_half, cy), [0, 0, 0, 255]);
+        // Inner arm pixel just inside each tip is opaque white
+        let inner = bmp.cross_half - bmp.border;
+        assert_eq!(px(cx, cy - inner), [255, 255, 255, 255]);
+        assert_eq!(px(cx, cy + inner), [255, 255, 255, 255]);
+        assert_eq!(px(cx - inner, cy), [255, 255, 255, 255]);
+        assert_eq!(px(cx + inner, cy), [255, 255, 255, 255]);
+        // Top-left corner outside the cross is completely transparent
+        assert_eq!(px(0, 0), [0, 0, 0, 0]);
+        // Inner 90-degree elbow has black border
+        assert_eq!(px(cx - bmp.arm_half, cy - bmp.arm_half), [0, 0, 0, 255]);
+        assert_eq!(px(cx + bmp.arm_half, cy + bmp.arm_half), [0, 0, 0, 255]);
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn excel_cell_hcursor_creates_and_destroys_cleanly() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::DestroyCursor;
+    for scale_pct in [100u32, 150, 200] {
+        let handle = create_excel_cell_hcursor(scale_pct).expect("native HCURSOR should build");
+        assert!(!handle.is_null());
+        unsafe {
+            assert_ne!(DestroyCursor(handle), 0);
+        }
+    }
+}
+
 /// 当 Win11 Snap Layout 钩子截获 `HTMAXBUTTON` 上的单击时返回 `true`，交由应用切换最大化状态。
 pub fn take_maximize_button_click() -> bool {
     #[cfg(windows)]
@@ -342,10 +660,12 @@ unsafe extern "system" fn snap_wndproc(
 ) -> windows_sys::Win32::Foundation::LRESULT {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, GetClientRect, IsZoomed, HTMAXBUTTON, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-        WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
+        CallWindowProcW, GetClientRect, IsZoomed, SetCursor, HTCLIENT, HTMAXBUTTON, WM_NCHITTEST,
+        WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SETCURSOR,
     };
+    const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
     if msg == WM_NCHITTEST {
         let mut pt = POINT {
@@ -370,6 +690,25 @@ unsafe extern "system" fn snap_wndproc(
             }
         }
         MAX_BTN_HOVERED.store(false, Ordering::Relaxed);
+    } else if msg == WM_SETCURSOR {
+        let hit_code = (lparam & 0xFFFF) as u16 as u32;
+        if hit_code == HTCLIENT && CELL_CURSOR_ACTIVE.load(Ordering::Acquire) {
+            if let Some(hcursor) = cached_excel_cell_hcursor() {
+                unsafe { SetCursor(hcursor) };
+                return 1;
+            }
+        }
+    } else if msg == WM_APP_SYNC_CELL_CURSOR {
+        if CELL_CURSOR_ACTIVE.load(Ordering::Acquire) && cursor_eligible_for_cell_sync(hwnd) {
+            if let Some(hcursor) = cached_excel_cell_hcursor() {
+                unsafe { SetCursor(hcursor) };
+            }
+        }
+        return 0;
+    } else if msg == WM_MOUSELEAVE_MSG {
+        if unsafe { GetCapture() } != hwnd {
+            CELL_CURSOR_ACTIVE.store(false, Ordering::Release);
+        }
     } else if msg == WM_NCMOUSEMOVE && wparam == HTMAXBUTTON as usize {
         MAX_BTN_HOVERED.store(true, Ordering::Relaxed);
         return 0;

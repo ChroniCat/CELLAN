@@ -1647,8 +1647,10 @@ struct SheetApp {
     ctx_menu: Option<CtxMenuState>,
     /// 本帧菜单占用的矩形（判断点击是否落在外面）
     ctx_rects: Vec<egui::Rect>,
-    /// 拖动选区移动：起点格 + 指针起点
-    cell_move: Option<((u32, u32), egui::Pos2, bool)>,
+    /// 拖动选区移动（统一使用 SelectionHitZones 与最小提交阈值防误拖）
+    cell_move: Option<grid::CellMoveDrag>,
+    /// 按 Esc 取消拖拽后直到松开鼠标前屏蔽误框选/重入拖拽
+    drag_cancelled_until_release: bool,
     /// 拖动行号/列标移动整行整列：(是否行, 起始索引, 行/列数)
     header_move: Option<(bool, u32, u32)>,
     /// 待执行的自适应（无界面验收用）：(是否列, 索引)
@@ -2885,6 +2887,7 @@ impl SheetApp {
             ctx_menu: None,
             ctx_rects: Vec::new(),
             cell_move: None,
+            drag_cancelled_until_release: false,
             header_move: None,
             pending_autofit: None,
             view_mode: debug_flags::var("SC_VIEW_MODE")
@@ -14602,6 +14605,31 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         }
         // 右键菜单打开时，方向键/Enter/Esc 由菜单自己处理，不能穿透到网格
         if self.ctx_menu.is_some() {
+            return;
+        }
+
+        if self.editing.is_none()
+            && !self.dialog_modal
+            && (self.cell_move.is_some()
+                || self.fill_drag.is_some()
+                || self.header_move.is_some())
+            && ctx.input(|i| i.key_pressed(Key::Escape))
+        {
+            let msg = if self.cell_move.is_some() {
+                "已取消移动单元格"
+            } else if self.fill_drag.is_some() {
+                "已取消自动填充"
+            } else {
+                "已取消移动行/列"
+            };
+            self.cell_move = None;
+            self.fill_drag = None;
+            self.header_move = None;
+            self.grid_press = None;
+            if ctx.input(|i| i.pointer.any_down()) {
+                self.drag_cancelled_until_release = true;
+            }
+            self.status = msg.into();
             return;
         }
 
@@ -32513,6 +32541,19 @@ impl eframe::App for SheetApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        struct CellCursorFrameGuard<'a>(&'a egui::Context);
+        impl Drop for CellCursorFrameGuard<'_> {
+            fn drop(&mut self) {
+                let want_cell = self.0.output(|o| o.cursor_icon) == egui::CursorIcon::Cell;
+                let native_ppp = self
+                    .0
+                    .native_pixels_per_point()
+                    .unwrap_or_else(|| self.0.pixels_per_point());
+                win_chrome::sync_cell_cursor(want_cell, native_ppp);
+            }
+        }
+        let _cell_cursor_guard = CellCursorFrameGuard(ctx);
+
         self.recent_metadata.poll(self.recent_cache.as_mut());
         // 运行时主题实时同步（浅色 / 护眼 / 深色 / 高对比）；首次启动仅初始化视觉样式，不递增 doc_gen
         if self.theme_applied != Some(self.prefs.theme) {

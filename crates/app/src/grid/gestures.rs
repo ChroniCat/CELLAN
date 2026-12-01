@@ -4,6 +4,8 @@ impl SheetApp {
     pub(super) fn handle_reference_and_selection_drag(
         &mut self, ui: &mut egui::Ui, ctx: &egui::Context, surface: &GridSurface,
         grid_input_enabled: bool, grid_content_rect: Rect,
+        hit_zones: &SelectionHitZones, sel_visual_rect: (u32, u32, u32, u32),
+        tb_rects: &[(usize, Rect)],
     ) -> Option<bool> {
         let view = surface.view;
         let resp = surface.response;
@@ -275,94 +277,142 @@ impl SheetApp {
             // 没有移动状态时不做处理（留给其它分支）
         }
 
-        // 拖动选区边框 = 移动单元格（Excel 的基础操作；编辑中不抢拖动）
+        // 拖动选区边框 = 移动单元格（Excel 的基础操作；编辑中与取消态不抢拖动）
         if grid_input_enabled
+            && !self.drag_cancelled_until_release
             && self.editing.is_none()
             && resp.drag_started()
             && self.col_drag.is_none()
             && self.row_drag.is_none()
             && self.chart_drag.is_none()
             && self.pic_drag.is_none()
+            && self.tb_drag.is_none()
+            && self.fill_drag.is_none()
+            && self.header_move.is_none()
         {
             // drag_started 在指针已经移动后才触发：必须用「按下时」的位置判边框，
-            // 否则永远点不中那 3~4px 的边（以前就是这么点不动的）
+            // 且与悬停光标、按下拦截共用同一套 SelectionHitZones，彻底消除盲带。
             let press = ui
                 .ctx()
                 .input(|i| i.pointer.press_origin())
                 .or_else(|| resp.interact_pointer_pos());
             if let Some(p) = press {
-                if p.x > origin.x + head_w && p.y > origin.y + hh {
-                    let (r1, c1, r2, c2) = self.sel_rect();
-                    let boxr = Rect::from_min_max(
-                        egui::pos2(view.x.position(c1), view.y.position(r1)),
-                        egui::pos2(view.x.end_position(c2), view.y.end_position(r2)),
-                    );
-                    // 边框环：离边框 4px 以内、且不在选区内部
-                    let near_border =
-                        boxr.expand(4.0).contains(p) && !boxr.shrink(4.0).contains(p);
-                    if near_border {
-                        let copy = ui.input(|i| i.modifiers.command);
-                        self.cell_move = Some(((view.y.index_at(p.y), view.x.index_at(p.x)), p, copy));
-                    }
+                let over_overlay = self.ctx_rects.iter().any(|r| r.contains(p))
+                    || self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
+                    || ui_kit::pointer_over_floating_window(ctx, p)
+                    || ui
+                        .ctx()
+                        .layer_id_at(p)
+                        .is_some_and(|lid| lid.order > ui.layer_id().order);
+                if !over_overlay
+                    && !self.pointer_over_canvas_object(view, tb_rects, p)
+                    && hit_zones.hit_selection_border(p)
+                {
+                    let copy = ui.input(|i| i.modifiers.command);
+                    let raw_start = (view.y.index_at(p.y), view.x.index_at(p.x));
+                    self.cell_move = Some(CellMoveDrag::begin(sel_visual_rect, raw_start, p, copy));
                 }
             }
         }
-        if let Some((start, _sp, copy)) = self.cell_move {
+        if let Some(mut drag) = self.cell_move {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-            if let Some(p) = resp.interact_pointer_pos() {
-                let (tr, tc) = (view.y.index_at(p.y), view.x.index_at(p.x));
-                let dr = tr as i64 - start.0 as i64;
-                let dc = tc as i64 - start.1 as i64;
-                // 目标位置画个虚框，拖的时候能看见要放到哪
-                let (r1, c1, r2, c2) = self.sel_rect();
-                let nr1 = (r1 as i64 + dr).max(0) as u32;
-                let nc1 = (c1 as i64 + dc).max(0) as u32;
-                let nr2 = nr1 + (r2 - r1);
-                let nc2 = nc1 + (c2 - c1);
-                let g = Rect::from_min_max(
-                    egui::pos2(view.x.position(nc1), view.y.position(nr1)),
-                    egui::pos2(view.x.end_position(nc2), view.y.end_position(nr2)),
-                );
-                painter.rect_stroke(
-                    g,
-                    0.0,
-                    Stroke::new(1.5, Color32::from_rgb(120, 120, 120)),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            if resp.drag_stopped() {
-                self.cell_move = None;
-                if let Some(p) = resp.interact_pointer_pos() {
-                    let (tr, tc) = (view.y.index_at(p.y), view.x.index_at(p.x));
-                    let dr = tr as i64 - start.0 as i64;
-                    let dc = tc as i64 - start.1 as i64;
-                    if dr != 0 || dc != 0 {
-                        // 松开这一刻的 Ctrl 状态说了算（按下时的可能晚一帧才到）
-                        let ctrl_now = ui.input(|i| i.modifiers.command);
-                        let shift_now = ui.input(|i| i.modifiers.shift);
-                        if shift_now {
-                            self.shift_insert_by(dr, dc);
-                        } else if copy || ctrl_now {
-                            self.copy_selection_by(dr, dc);
-                        } else {
-                            self.move_selection_by(dr, dc);
-                        }
+            let down = ui.input(|i| i.pointer.primary_down());
+            let mut autoscrolled = false;
+            let mut final_delta = (0i64, 0i64);
+            if let Some(p) = resp.interact_pointer_pos().or_else(|| ui.ctx().pointer_interact_pos()) {
+                if down {
+                    let dt = ui.input(|i| i.stable_dt);
+                    let delta = edge_autoscroll(p, grid_content_rect, dt);
+                    if delta.length_sq() > 0.01 {
+                        self.scroll_target = None;
+                        self.scroll.x = (self.scroll.x + delta.x).max(0.0);
+                        self.scroll.y = (self.scroll.y + delta.y).max(0.0);
+                        autoscrolled = true;
+                        ctx.request_repaint();
                     }
                 }
+                let cp = egui::pos2(
+                    p.x.clamp(grid_content_rect.left() + 1.0, grid_content_rect.right() - 1.0),
+                    p.y.clamp(grid_content_rect.top() + 1.0, grid_content_rect.bottom() - 1.0),
+                );
+                let target_cell = (view.y.index_at(cp.y), view.x.index_at(cp.x));
+                let (dr, dc) = drag.update_and_delta(p, target_cell, autoscrolled);
+                final_delta = (dr, dc);
+                if dr != 0 || dc != 0 {
+                    // 目标位置画清晰的虚线预览框，拖的时候能明确看见落点并提示 Esc 取消
+                    let (r1, c1, r2, c2) = drag.origin_rect;
+                    let nr1 = (r1 as i64 + dr).max(0) as u32;
+                    let nc1 = (c1 as i64 + dc).max(0) as u32;
+                    let nr2 = nr1 + (r2 - r1);
+                    let nc2 = nc1 + (c2 - c1);
+                    let g = Rect::from_min_max(
+                        egui::pos2(view.x.position(nc1), view.y.position(nr1)),
+                        egui::pos2(view.x.end_position(nc2), view.y.end_position(nr2)),
+                    );
+                    let ghost_painter = painter.with_clip_rect(grid_content_rect.intersect(painter.clip_rect()));
+                    let accent = theme::palette().accent;
+                    ghost_painter.rect_filled(g, 0.0, accent.gamma_multiply(0.09));
+                    ghost_painter.add(egui::Shape::dashed_line(
+                        &[g.left_top(), g.right_top(), g.right_bottom(), g.left_bottom(), g.left_top()],
+                        Stroke::new(2.0_f32, Color32::from_rgb(71, 85, 105)),
+                        5.0,
+                        3.0,
+                    ));
+                    let (ctrl_now, shift_now) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+                    let verb = if shift_now {
+                        "插入移动到"
+                    } else if drag.copy || ctrl_now {
+                        "复制到"
+                    } else {
+                        "移动到"
+                    };
+                    let dest = if (nr1, nc1) == (nr2, nc2) {
+                        cell_name(nr1, nc1)
+                    } else {
+                        format!("{}:{}", cell_name(nr1, nc1), cell_name(nr2, nc2))
+                    };
+                    self.status = format!("{verb} {dest}（按 Esc 取消）");
+                }
+            }
+            if resp.drag_stopped() || !down {
+                self.cell_move = None;
+                let (dr, dc) = final_delta;
+                if dr != 0 || dc != 0 {
+                    // 松开这一刻的 Ctrl/Shift 状态说了算（按下时的可能晚一帧才到）
+                    let ctrl_now = ui.input(|i| i.modifiers.command);
+                    let shift_now = ui.input(|i| i.modifiers.shift);
+                    if shift_now {
+                        self.shift_insert_by(dr, dc);
+                    } else if drag.copy || ctrl_now {
+                        self.copy_selection_by(dr, dc);
+                    } else {
+                        self.move_selection_by(dr, dc);
+                    }
+                }
+            } else {
+                self.cell_move = Some(drag);
             }
         }
 
-        // 拖拽框选（正在拖列宽/行高时不要改选区）
-        // 焦点：按下后就跟着指针扩，不用等 egui 的拖动阈值——否则快速点按拖动会有明显延迟
+        // 拖拽框选（正在拖列宽/行高/边框/填充柄或刚按 Esc 取消拖拽时不要改选区）
+        // 焦点：按下后超过 3px 死区即跟着指针扩，既消除快速点按微抖闪选两格，又保持拖选跟手。
         // A header resize starts before col_drag/row_drag is initialized. Only
-        // a press that began in the cell area may change the selection endpoint.
+        // a press that began in the cell area (not on border/handle/overlay/object) may extend selection.
+        let press_origin = ui.input(|i| i.pointer.press_origin());
         let body_drag = resp.dragged()
-            && ui.input(|i| i.pointer.press_origin().is_some_and(|p| {
-                p.x >= origin.x + head_w && p.y >= origin.y + hh
-            }));
+            && press_origin.is_some_and(|p| {
+                p.x >= origin.x + head_w
+                    && p.y >= origin.y + hh
+                    && !(self.editing.is_none()
+                        && (hit_zones.hit_selection_border(p) || hit_zones.hit_fill_handle(p)))
+                    && !self.pointer_over_canvas_object(view, tb_rects, p)
+                    && !self.ctx_rects.iter().any(|r| r.contains(p))
+                    && !self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
+            });
         let dragging_sel = body_drag
             || (self.grid_press.is_some() && ui.input(|i| i.pointer.primary_down()));
         if grid_input_enabled
+            && !self.drag_cancelled_until_release
             && (self.editing.is_none() || self.wiz_pick.is_some())
             && dragging_sel
             && self.tb_drag.is_none()
@@ -374,41 +424,55 @@ impl SheetApp {
             && self.cell_move.is_none()
         {
             if let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.ctx().pointer_interact_pos()) {
-                let dt = ui.input(|i| i.stable_dt);
-                let delta = edge_autoscroll(pos, grid_content_rect, dt);
-                if delta.length_sq() > 0.01 {
-                    self.scroll_target = None;
-                    self.scroll.x = (self.scroll.x + delta.x).max(0.0);
-                    self.scroll.y = (self.scroll.y + delta.y).max(0.0);
-                    ctx.request_repaint();
-                }
-                let cp = egui::pos2(
-                    pos.x.clamp(grid_content_rect.left() + 1.0, grid_content_rect.right() - 1.0),
-                    pos.y.clamp(grid_content_rect.top() + 1.0, grid_content_rect.bottom() - 1.0),
-                );
-                let c = view.x.index_at(cp.x);
-                let r = view.y.index_at(cp.y);
-                // 拖选按整块检查：起点和终点都允许不代表中间没有禁选格
-                if self.rect_sel_blocked(self.sel, (r, c)) {
-                    self.block_selection();
-                } else {
-                    self.sel_end = (r, c);
+                let past_deadzone = body_drag
+                    || press_origin.is_none_or(|op| op.distance(pos) >= GRID_DRAG_SELECT_DEADZONE_PX);
+                if past_deadzone {
+                    let dt = ui.input(|i| i.stable_dt);
+                    let delta = edge_autoscroll(pos, grid_content_rect, dt);
+                    if delta.length_sq() > 0.01 {
+                        self.scroll_target = None;
+                        self.scroll.x = (self.scroll.x + delta.x).max(0.0);
+                        self.scroll.y = (self.scroll.y + delta.y).max(0.0);
+                        ctx.request_repaint();
+                    }
+                    let cp = egui::pos2(
+                        pos.x.clamp(grid_content_rect.left() + 1.0, grid_content_rect.right() - 1.0),
+                        pos.y.clamp(grid_content_rect.top() + 1.0, grid_content_rect.bottom() - 1.0),
+                    );
+                    let c = view.x.index_at(cp.x);
+                    let r = view.y.index_at(cp.y);
+                    // 拖选按整块检查：起点和终点都允许不代表中间没有禁选格
+                    if self.rect_sel_blocked(self.sel, (r, c)) {
+                        self.block_selection();
+                    } else {
+                        self.sel_end = (r, c);
+                    }
                 }
             }
         }
 
-        // 悬停在选区边框：给四向移动光标（不然用户根本不知道能拖）
-        if grid_input_enabled && self.editing.is_none() && self.cell_move.is_none() && resp.hovered() {
-            if let Some(p) = ui.ctx().pointer_interact_pos() {
-                if p.x > origin.x + head_w && p.y > origin.y + hh {
-                    let (r1, c1, r2, c2) = self.sel_rect();
-                    let boxr = Rect::from_min_max(
-                        egui::pos2(view.x.position(c1), view.y.position(r1)),
-                        egui::pos2(view.x.end_position(c2), view.y.end_position(r2)),
-                    );
-                    if boxr.expand(3.5).contains(p) && !boxr.shrink(3.5).contains(p) {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-                    }
+        // 悬停在选区边框：给四向移动光标（与上面触发移动的 SelectionHitZones 完全一致，所见即所得）
+        if grid_input_enabled
+            && self.editing.is_none()
+            && self.cell_move.is_none()
+            && self.fill_drag.is_none()
+            && self.col_drag.is_none()
+            && self.row_drag.is_none()
+            && resp.hovered()
+        {
+            if let Some(p) = resp.hover_pos() {
+                let over_overlay = self.ctx_rects.iter().any(|r| r.contains(p))
+                    || self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
+                    || ui_kit::pointer_over_floating_window(ctx, p)
+                    || ui
+                        .ctx()
+                        .layer_id_at(p)
+                        .is_some_and(|lid| lid.order > ui.layer_id().order);
+                if !over_overlay
+                    && !self.pointer_over_canvas_object(view, tb_rects, p)
+                    && hit_zones.hit_selection_border(p)
+                {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                 }
             }
         }
@@ -863,6 +927,7 @@ impl SheetApp {
     pub(super) fn handle_cell_pointer(
         &mut self, ui: &mut egui::Ui, ctx: &egui::Context, surface: &GridSurface,
         grid_input_enabled: bool, chart_ui_consumed: bool, tb_rects: &[(usize, Rect)], active: (f32,f32,f32,f32),
+        hit_zones: &SelectionHitZones,
     ) {
         let painter = surface.painter;
         let view = surface.view;
@@ -894,28 +959,12 @@ impl SheetApp {
                         && p.x > origin.x + head_w
                         && p.y > origin.y + hh
                         && resp.rect.contains(p);
-                    // 选区边框（移动单元格）、填充柄、文本框、图表：都不抢按下事件
-                    let (mut cur_r1, mut cur_c1, mut cur_r2, mut cur_c2) = self.sel_rect();
-                    if cur_r1 == cur_r2 && cur_c1 == cur_c2 {
-                        if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(cur_r1, cur_c1) {
-                            (cur_r1, cur_c1, cur_r2, cur_c2) = (mr1, mc1, mr2, mc2);
-                        }
-                    }
-                    let cur_box = Rect::from_min_max(
-                        egui::pos2(view.x.position(cur_c1), view.y.position(cur_r1)),
-                        egui::pos2(view.x.end_position(cur_c2), view.y.end_position(cur_r2)),
-                    );
+                    // 选区边框（移动单元格）、填充柄、文本框、图表、图片：都不抢按下事件
+                    let cur_box = Rect::from_min_size(egui::pos2(sx, sy), Vec2::new(sw, sh));
                     let same_edit_sheet = self.edit_sheet.is_none_or(|es| es == self.sheet_idx);
-                    let on_border = self.editing.is_none()
-                        && cur_box.expand(4.0).contains(p)
-                        && !cur_box.shrink(4.0).contains(p);
-                    let on_handle = self.editing.is_none()
-                        && Rect::from_min_size(
-                            egui::pos2(cur_box.right() - 7.0, cur_box.bottom() - 7.0),
-                            Vec2::splat(14.0),
-                        )
-                        .contains(p);
-                    let on_tb = tb_rects.iter().any(|(_, r)| r.contains(p));
+                    let on_border = self.editing.is_none() && hit_zones.hit_selection_border(p);
+                    let on_handle = self.editing.is_none() && hit_zones.hit_fill_handle(p);
+                    let on_canvas_object = self.pointer_over_canvas_object(view, tb_rects, p);
                     // 正在编辑的格子（内联编辑器浮在格子上，可能向右延展）：点进去是放光标，不能改选区；
                     // 跨表点选引用时（edit_sheet != sheet_idx）目标表的当前格不是编辑格，必须正常拾取引用。
                     let on_editor = same_edit_sheet
@@ -936,14 +985,6 @@ impl SheetApp {
                                 );
                                 ed_rect.contains(p)
                             });
-                    let on_chart = self.wb.sheet(self.sheet_idx).charts.iter().any(|ch| {
-                        let (cr1, cc1, cr2, cc2) = ch.anchor;
-                        Rect::from_min_max(
-                            egui::pos2(view.x.position(cc1), view.y.position(cr1)),
-                            egui::pos2(view.x.position(cc2), view.y.position(cr2)),
-                        )
-                        .contains(p)
-                    });
                     // UI-11.3：编辑公式时点选单元格 = 在光标处建立引用（Excel 行为），
                     // 不提交草稿、也不改选区；Esc 仍取消整次编辑。
                     let editing_formula = self
@@ -953,8 +994,7 @@ impl SheetApp {
                     if inside
                         && !on_border
                         && !on_handle
-                        && !on_tb
-                        && !on_chart
+                        && !on_canvas_object
                         && !on_editor
                         && editing_formula
                     {
@@ -999,8 +1039,7 @@ impl SheetApp {
                     if inside
                         && !on_border
                         && !on_handle
-                        && !on_tb
-                        && !on_chart
+                        && !on_canvas_object
                         && !on_editor
                         && (self.editing.is_none() || self.wiz_pick.is_some())
                     {
@@ -1221,6 +1260,9 @@ impl SheetApp {
             if ui.clip_rect().contains(button.center()) {
                 let id = ui.id().with(("table_total", table.name.as_str(), self.sel));
                 let response = ui.interact(button, id.with("button"), Sense::click());
+                if response.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
                 painter.rect_filled(button, 2., Color32::from_rgb(236,239,244));
                 painter.text(button.center(), Align2::CENTER_CENTER, "▼", FontId::proportional(11.), Color32::DARK_GRAY);
                 if response.clicked() { ui.memory_mut(|m| m.toggle_popup(id)); }

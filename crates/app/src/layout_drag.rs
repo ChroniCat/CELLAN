@@ -17,6 +17,10 @@ impl SheetApp {
         self.pic_drag = None;
         self.col_drag = None;
         self.row_drag = None;
+        self.cell_move = None;
+        self.fill_drag = None;
+        self.header_move = None;
+        self.grid_press = None;
     }
 
     fn finish_on_drag_sheet(&mut self) -> bool {

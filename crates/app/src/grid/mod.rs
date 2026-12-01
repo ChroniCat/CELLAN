@@ -15,7 +15,8 @@ mod comments;
 mod editor;
 mod overlays;
 mod canvas;
-use geometry::GridViewport;
+use geometry::{GridViewport, SelectionHitZones, GRID_DRAG_SELECT_DEADZONE_PX};
+pub(crate) use geometry::CellMoveDrag;
 use super::*;
 
 const PAGE_GAP: f32 = 26.0;
@@ -286,8 +287,14 @@ impl SheetApp {
                 ctx.request_repaint();
             }
         }
+        if !ui.input(|i| i.pointer.any_down()) {
+            self.drag_cancelled_until_release = false;
+        }
         if self.dialog_modal {
             self.grid_press = None;
+            self.cell_move = None;
+            self.fill_drag = None;
+            self.header_move = None;
         }
         let active_brush = self.border_brush.filter(|_| !readonly);
         let readonly = readonly || active_brush.is_some();
@@ -1579,36 +1586,55 @@ impl SheetApp {
             egui::pos2(origin.x + head_w, origin.y + hh),
             egui::pos2(origin.x + avail.x, origin.y + avail.y),
         );
+        let sel_box = Rect::from_min_size(egui::pos2(sx, sy), Vec2::new(sw, sh));
+        let hit_zones = SelectionHitZones::new(sel_box, sel_clip);
         if !readonly && self.editing.is_none() {
             let hx = sx + sw;
             let hy = sy + sh;
-            if hx > origin.x + head_w && hy > origin.y + hh {
-                let handle = Rect::from_min_size(egui::pos2(hx - 3.0, hy - 3.0), Vec2::splat(6.0));
-                painter.rect_filled(handle.expand(pixel), 0.0, grid_pal.grid_bg);
-                painter.rect_filled(handle, 0.0, grid_pal.accent);
-                let grab = Rect::from_min_size(egui::pos2(hx - 7.0, hy - 7.0), Vec2::splat(14.0));
-                let resp_h = ui.interact(
-                    grab,
-                    ui.make_persistent_id(("fill_handle", self.sheet_idx)),
-                    egui::Sense::click_and_drag(),
-                );
-                if !readonly && resp_h.double_clicked() {
-                    // Excel：双击填充柄，按相邻列的数据长度向下填
-                    let (sr1, sc1, sr2, sc2) = self.sel_rect();
-                    let last = self.fill_down_limit(sc1, sc2);
-                    if last > sr2 {
-                        self.fill_to(last, true);
-                        self.status = format!("已填充到第 {} 行", last + 1);
+            if let Some(handle) = hit_zones.fill_handle_visual {
+                sel_painter.rect_filled(handle.expand(pixel), 0.0, grid_pal.grid_bg);
+                sel_painter.rect_filled(handle, 0.0, grid_pal.accent);
+                if let Some(grab) = hit_zones.fill_handle_hit {
+                    let handle_sense = if self.dialog_modal || self.palette_open || self.file_menu_open {
+                        egui::Sense::hover()
+                    } else {
+                        egui::Sense::click_and_drag()
+                    };
+                    let resp_h = ui.interact(
+                        grab,
+                        ui.make_persistent_id(("fill_handle", self.sheet_idx)),
+                        handle_sense,
+                    );
+                    let handle_blocked = self.dialog_modal
+                        || self.palette_open
+                        || self.file_menu_open
+                        || resp_h.hover_pos().is_some_and(|p| {
+                            self.ctx_rects.iter().any(|r| r.contains(p))
+                                || self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
+                                || ui_kit::pointer_over_floating_window(ctx, p)
+                        });
+                    if !handle_blocked && (resp_h.hovered() || resp_h.dragged()) {
+                        ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                     }
-                    let _ = sr1;
-                }
-                if !readonly && resp_h.drag_started() {
-                    let (sr1, sc1, sr2, sc2) = self.sel_rect();
-                    let _ = (sr1, sc1);
-                    self.fill_drag = Some((0, sr2, sc2));
+                    if !handle_blocked && resp_h.double_clicked() {
+                        // Excel：双击填充柄，按相邻列的数据长度向下填
+                        let (sr1, sc1, sr2, sc2) = self.sel_rect();
+                        let last = self.fill_down_limit(sc1, sc2);
+                        if last > sr2 {
+                            self.fill_to(last, true);
+                            self.status = format!("已填充到第 {} 行", last + 1);
+                        }
+                        let _ = sr1;
+                    }
+                    if !handle_blocked && !self.drag_cancelled_until_release && resp_h.drag_started() {
+                        let (sr1, sc1, sr2, sc2) = self.sel_rect();
+                        let _ = (sr1, sc1);
+                        self.fill_drag = Some((0, sr2, sc2));
+                    }
                 }
             }
             if !readonly && self.fill_drag.is_some() {
+                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                 let down = ui.input(|i| i.pointer.primary_down());
                 if down {
                     if let Some(p) = ui.ctx().pointer_interact_pos() {
@@ -1648,6 +1674,9 @@ impl SheetApp {
                         if let Some((pv, is_clear)) = preview {
                             if is_clear {
                                 painter.rect_filled(pv, 0.0, Color32::from_rgba_unmultiplied(148, 163, 184, 72));
+                                self.status = "松开鼠标清除选中尾部（按 Esc 取消）".into();
+                            } else {
+                                self.status = "松开鼠标自动填充（按 Esc 取消）".into();
                             }
                             painter.rect_stroke(
                                 pv,
@@ -1947,14 +1976,36 @@ impl SheetApp {
         }
 
         let grid_input_enabled = !readonly && !resizing_reference && !dragging_page_break;
-        let Some(header_ref_done) = self.handle_reference_and_selection_drag(ui, ctx, &surface, grid_input_enabled, grid_content_rect) else { return; };
+        let Some(header_ref_done) = self.handle_reference_and_selection_drag(
+            ui,
+            ctx,
+            &surface,
+            grid_input_enabled,
+            grid_content_rect,
+            &hit_zones,
+            (er1, ec1, er2, ec2),
+            &tb_rects,
+        ) else { return; };
         if self.handle_grid_headers(ui, ctx, &surface, grid_input_enabled, header_ref_done,
             secondary_in_head, (&base_cols, &base_rows), &hidden_gaps) { return; }
-        self.handle_cell_pointer(ui, ctx, &surface, grid_input_enabled, chart_ui_consumed, &tb_rects, (sx,sy,sw,sh));
+        self.handle_cell_pointer(
+            ui,
+            ctx,
+            &surface,
+            grid_input_enabled,
+            chart_ui_consumed,
+            &tb_rects,
+            (sx, sy, sw, sh),
+            &hit_zones,
+        );
 
         self.draw_validation_list(ctx, &surface, (sx, sy, sw, sh), dumping, &mut dump);
 
-        if self.draw_cell_editor(ui, ctx, &surface, (sx, sy, sw, sh)) { return; }
+        if self.draw_cell_editor(ui, ctx, &surface, (sx, sy, sw, sh)) {
+            self.apply_grid_body_cell_cursor(ui, ctx, &surface, grid_content_rect, &tb_rects, sel_box);
+            return;
+        }
+        self.apply_grid_body_cell_cursor(ui, ctx, &surface, grid_content_rect, &tb_rects, sel_box);
 
         self.draw_grid_comments(ctx, &surface, has_notes);
 
@@ -2046,5 +2097,145 @@ impl SheetApp {
             self.dump_accum.push_str("
 ");
         }
+    }
+
+    fn pointer_over_canvas_object(
+        &self,
+        view: &GridViewport<'_>,
+        tb_rects: &[(usize, Rect)],
+        p: egui::Pos2,
+    ) -> bool {
+        if tb_rects.iter().any(|(i, r)| {
+            if self.tb_sel == Some(*i) {
+                r.expand(4.0).contains(p)
+            } else {
+                r.contains(p)
+            }
+        }) {
+            return true;
+        }
+        let sh = self.wb.sheet(self.sheet_idx);
+        if view.top_object(sh, p).is_some() {
+            return true;
+        }
+        if let Some(ci) = self.chart_sel
+            && let Some(ch) = sh.charts.get(ci)
+            && chart_handle_at(view.chart_rect(ch), p).is_some()
+        {
+            return true;
+        }
+        if let Some(pi) = self.pic_sel
+            && let Some(pic) = sh.pictures.get(pi)
+            && chart_handle_at(view.picture_rect(pic), p).is_some()
+        {
+            return true;
+        }
+        false
+    }
+
+    /// 单元格正文区基线光标：悬停在普通单元格（或正在拖选单元格）时呈现 Excel 白色空心粗十字。
+    /// 仅当本帧尚未设置其它专用光标（边框四向移动、填充柄细十字、表头缩放、锁定禁止、文本框/图表手柄、编辑态 I-beam 等）时生效。
+    fn apply_grid_body_cell_cursor(
+        &self,
+        ui: &egui::Ui,
+        ctx: &egui::Context,
+        surface: &GridSurface<'_, '_>,
+        grid_content_rect: Rect,
+        tb_rects: &[(usize, Rect)],
+        sel_box: Rect,
+    ) {
+        if ctx.output(|o| o.cursor_icon) != egui::CursorIcon::Default {
+            return;
+        }
+        if self.dialog_modal
+            || self.palette_open
+            || self.file_menu_open
+            || self.backstage
+            || self.show_start
+            || (self.tasks.busy && self.tasks.open_rx.is_some())
+            || self.chart_drag.is_some()
+            || self.pic_drag.is_some()
+            || self.tb_drag.is_some()
+            || self.col_drag.is_some()
+            || self.row_drag.is_some()
+            || self.header_move.is_some()
+            || self.cell_move.is_some()
+            || self.fill_drag.is_some()
+        {
+            return;
+        }
+        // 正在网格正文拖选时（即使指针暂移出网格触发边缘自动滚动）保持单元格十字光标
+        if self.grid_press.is_some()
+            && !self.drag_cancelled_until_release
+            && ui.input(|i| i.pointer.primary_down())
+        {
+            ctx.set_cursor_icon(egui::CursorIcon::Cell);
+            return;
+        }
+        if !surface.response.hovered() {
+            return;
+        }
+        let Some(p) = surface.response.hover_pos() else {
+            return;
+        };
+        if !grid_content_rect.contains(p) {
+            return;
+        }
+        let over_overlay = self.ctx_rects.iter().any(|r| r.contains(p))
+            || self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
+            || ui_kit::pointer_over_floating_window(ctx, p)
+            || ctx
+                .layer_id_at(p)
+                .is_some_and(|lid| lid.order > ui.layer_id().order);
+        if over_overlay || self.pointer_over_canvas_object(surface.view, tb_rects, p) {
+            return;
+        }
+        let same_edit_sheet = self.edit_sheet.is_none_or(|es| es == self.sheet_idx);
+        let on_editor = same_edit_sheet
+            && self
+                .editing
+                .as_ref()
+                .filter(|ed| ed.spot == EditSpot::Grid)
+                .is_some_and(|ed| {
+                    let (ed_rect, _, _) = self.grid_editor_rect(
+                        ctx,
+                        &ed.buf,
+                        sel_box.left(),
+                        sel_box.top(),
+                        sel_box.width(),
+                        sel_box.height(),
+                        surface.view.rect.right(),
+                        false,
+                    );
+                    ed_rect.contains(p)
+                });
+        if on_editor {
+            return;
+        }
+        // Ctrl 悬停在超链接单元格上时给出手型指针提示可直接点击跳转
+        if !surface.readonly
+            && self.editing.is_none()
+            && ui.input(|i| i.modifiers.command)
+        {
+            let r = surface.view.y.index_at(p.y);
+            let c = surface.view.x.index_at(p.x);
+            let anchor = self
+                .cf_inputs
+                .merges
+                .at(r, c)
+                .map(|(mr1, mc1, _, _)| (mr1, mc1))
+                .unwrap_or((r, c));
+            let has_link = self
+                .wb
+                .sheet(self.sheet_idx)
+                .hyperlinks
+                .contains_key(&anchor)
+                || self.formula_hyperlink_target(anchor.0, anchor.1).is_some();
+            if has_link {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                return;
+            }
+        }
+        ctx.set_cursor_icon(egui::CursorIcon::Cell);
     }
 }
