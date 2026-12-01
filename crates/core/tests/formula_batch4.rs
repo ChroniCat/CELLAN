@@ -374,3 +374,28 @@ fn forecast_ets() {
     close(num(&wb, "=FORECAST.ETS.STAT(B1:B36,A1:A36,7,12)"), 0.0, 1e-6);
     assert!(num(&wb, "=FORECAST.ETS.CONFINT(37,B1:B36,A1:A36,0.95,12)").abs() < 1e-6);
 }
+
+#[test]
+fn forecast_ets_detects_cycles_independently_of_scale_and_rejects_sparse_grids() {
+    let wb = Workbook::new_blank();
+    let timeline = "{0,1,2,3,4,5,6,7,8,9,10,11}";
+    for (values, period) in [
+        ("{5,5,5,5,5,5,5,5,5,5,5,5}", 0.0),
+        ("{0,1,2,3,4,5,6,7,8,9,10,11}", 0.0),
+        ("{0,2,0,2,0,2,0,2,0,2,0,2}", 2.0),
+        ("{0,0,0,2E-7,0,0,0,2E-7,0,0,0,2E-7}", 4.0),
+    ] {
+        let f = format!("=FORECAST.ETS.SEASONALITY({values},{timeline})");
+        assert_eq!(num(&wb, &f), period, "{f}");
+    }
+    assert_eq!(num(&wb, "=FORECAST.ETS.SEASONALITY({0,0,0,2,0,0,0,2},{0,1,2,3,4,5,6,7})"), 0.0);
+    // Three missing observations on an eight-slot grid exceed the limit.
+    for f in [
+        "=FORECAST.ETS.SEASONALITY({1,5,2,7,3},{0,1,2,3,7})",
+        "=FORECAST.ETS.STAT({1,5,2,7,3},{0,1,2,3,7},1,0)",
+        "=FORECAST.ETS(8,{1,5,2,7,3},{0,1,2,3,7},0)",
+        "=FORECAST.ETS.CONFINT(8,{1,5,2,7,3},{0,1,2,3,7},0.95,0)",
+    ] {
+        assert_eq!(formula::eval_formula(&wb, 0, f).display(), "#NUM!", "{f}");
+    }
+}

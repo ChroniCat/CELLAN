@@ -700,3 +700,17 @@ fn strict_text_and_url_escaping() {
     assert_text(&wb, r#"=ARRAYTOTEXT({"a""b",3},1)"#, r#"{"a""b",3}"#);
     assert_text(&wb, r#"=ENCODEURL("~-_. 中")"#, "%7E-_.%20%E4%B8%AD");
 }
+
+#[test]
+fn binomial_inverse_resolves_adjacent_representable_quantiles() {
+    let wb = Workbook::new_blank();
+    for name in ["BINOM.INV", "CRITBINOM"] {
+        for n in [21, 29, 101, 255, 257, 1025] {
+            // At the center of an odd symmetric distribution, the lower
+            // half of the outcomes has mass exactly 1/2 by symmetry.
+            for (alpha, k) in [("0.5-2^-54", n / 2), ("0.5", n / 2), ("0.5+2^-53", n / 2 + 1)] {
+                assert_num_near(&wb, &format!("={name}({n},0.5,{alpha})"), k as f64, 0.0);
+            }
+        }
+    }
+}
