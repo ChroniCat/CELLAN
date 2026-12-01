@@ -4843,7 +4843,6 @@ fn probe_outputs_go_to_the_declared_directory_not_a_fixed_dev_path() {
     let dir = env.path("probe");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("import.csv"), "姓名,部门,金额\n张三,研发,100\n李四,财务,200\n").unwrap();
-    env.sc("SC_B4", "1");
     env.sc("SC_PROBE_DIR", dir.to_str().unwrap());
 
     let dev = std::path::Path::new("F:/Finance/work");
@@ -4851,7 +4850,10 @@ fn probe_outputs_go_to_the_declared_directory_not_a_fixed_dev_path() {
 
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
+    // Other UI tests can run frames in this process. Only this app should run the CSV probe.
     app.b4_probe();
+    assert!(!dir.join("b4_out.xlsx").exists());
+    app.run_csv_refresh_probe();
 
     assert!(
         dir.join("b4_out.xlsx").is_file(),
@@ -4864,6 +4866,7 @@ fn probe_outputs_go_to_the_declared_directory_not_a_fixed_dev_path() {
     );
     let back = sheetcore::xlsx::load(&dir.join("b4_out.xlsx")).unwrap();
     assert_eq!(back.sources.len(), 1, "重开后数据源必须还在");
+    assert_eq!(back.sheet(0).value(1, 0), Value::Text("赵六".into()));
     assert_eq!(!dev.exists(), !dev_existed, "不得在固定开发目录下新建任何东西");
 }
 

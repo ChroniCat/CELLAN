@@ -6797,7 +6797,13 @@ impl SheetApp {
 
     /// 无界面自检：导入 CSV + 刷新
     fn b4_probe(&mut self) {
-        if std::env::var("SC_B4").is_err() || self.tasks.open_rx.is_some() || self.b4_done {
+        if std::env::var("SC_B4").is_ok() {
+            self.run_csv_refresh_probe();
+        }
+    }
+
+    fn run_csv_refresh_probe(&mut self) {
+        if self.tasks.open_rx.is_some() || self.b4_done {
             return;
         }
         let Some(dir) = Self::probe_dir() else { return };
