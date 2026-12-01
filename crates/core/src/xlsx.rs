@@ -1146,9 +1146,7 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
                     sheet.show_headings = h;
                 }
                 sheet.cf.blocks = lay.cf.clone();
-                if !sheet.cf.blocks.is_empty() {
-                    sheet.cf.dxfs = lay.dxfs.clone();
-                }
+                sheet.cf.dxfs = lay.dxfs.clone();
                 sheet.cf.unknown_ext = lay.cf_ext;
                 sheet.cf.dxf_unsupported = lay.dxf_ext;
                 sheet.dv = lay.dv.clone();
@@ -1806,12 +1804,9 @@ fn committed_style_map(
         let pattern = pattern_owned.as_ref();
         let diagonal = cell.diagonal.clone();
         let matching_id = |candidate: &crate::style::CellStyle| {
-            let id = wb.styles.find_style(candidate)?;
-            (wb.styles.theme_of(id) == xf
-                && wb.styles.pattern_of(id) == pattern
-                && wb.styles.diag_of(id) == diagonal.as_ref()
-                && wb.styles.quote_of(id) == quoted)
-                .then_some(id)
+            wb.styles
+                .find_style_with_ext(candidate, xf, pattern, quoted)
+                .filter(|&id| wb.styles.diag_of(id) == diagonal.as_ref())
         };
         if let Some(id) = matching_id(&cell) {
             ids.insert(raw, id);
@@ -2889,14 +2884,47 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
         eprintln!("  [save] including validation {:.3}s", start.elapsed().as_secs_f64());
     }
     let ooxml = !is_xls && !is_xlsb && !patch_biff && !provider;
-    if ooxml || (is_xls && !patch_biff && !provider && receipt.office_source.is_none()) {
-        let mut source = retain_package_from_file(path, &staged)?;
-        source.ooxml_template = ooxml;
-        receipt.package_revision = Some(source);
-    }
-    let saved_digest = match &receipt.package_revision {
-        Some(source) => source.digest,
-        None => binary::native::digest(&staged)?,
+    let need_retain =
+        ooxml || (is_xls && !patch_biff && !provider && receipt.office_source.is_none());
+    let mut deferred_retain: Option<(
+        tempfile::TempDir,
+        std::path::PathBuf,
+        Vec<u8>,
+        [u8; 32],
+        bool,
+    )> = None;
+    let mut synced_staged = false;
+    let saved_digest = if need_retain {
+        const ASYNC_MAX_BYTES: u64 = 64 * 1024 * 1024;
+        if std::fs::metadata(&staged).is_ok_and(|m| m.len() <= ASYNC_MAX_BYTES) {
+            use sha2::{Digest, Sha256};
+            use std::io::Read;
+            let scratch = private_workbook_dir()?;
+            let file = scratch
+                .path()
+                .join("base")
+                .with_extension(path.extension().unwrap_or_default());
+            let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&staged)?;
+            let cap = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
+            let mut bytes = Vec::with_capacity(cap);
+            f.read_to_end(&mut bytes)?;
+            // 替换原文件前刷盘，降低断电导致目录项已改名但数据未落盘的风险；
+            // 提前在同卷暂存文件上完成 sync_all，避免 rename 后二次写打开 `.saving-*` 触发杀软重扫。
+            let _ = f.sync_all();
+            synced_staged = true;
+            drop(f);
+            let digest: [u8; 32] = Sha256::digest(&bytes).into();
+            deferred_retain = Some((scratch, file, bytes, digest, ooxml));
+            digest
+        } else {
+            let mut source = retain_package(path, std::fs::File::open(&staged)?)?;
+            source.ooxml_template = ooxml;
+            let digest = source.digest;
+            receipt.package_revision = Some(source);
+            digest
+        }
+    } else {
+        binary::native::digest(&staged)?
     };
     static NEXT_SAVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let sequence = NEXT_SAVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2910,31 +2938,42 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
             .unwrap_or(0x80) // FILE_ATTRIBUTE_NORMAL
     };
     let _ = std::fs::create_dir_all(dir);
-    if let Err(e) = std::fs::rename(&staged, &tmp)
-        .or_else(|_| std::fs::copy(&staged, &tmp).map(|_| ()))
-    {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(anyhow::Error::new(e).context(format!("写入 {} 失败", path.display())));
-    }
-    // 替换原文件前刷盘，降低断电导致目录项已改名但数据未落盘的风险
-    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&tmp) {
-        let _ = f.sync_all();
+    let copied = match std::fs::rename(&staged, &tmp) {
+        Ok(()) => false,
+        Err(_) => match std::fs::copy(&staged, &tmp) {
+            Ok(_) => true,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(anyhow::Error::new(e).context(format!("写入 {} 失败", path.display())));
+            }
+        },
+    };
+    // 跨卷复制或未提前刷盘时，在替换原文件前对 tmp 刷盘
+    if copied || !synced_staged {
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&tmp) {
+            let _ = f.sync_all();
+        }
     }
     // 立即清理隐藏暂存目录，保证进入替换窗口（含 SC_SAVE_PAUSE_MS）及函数退出前零残留
     drop(build_scratch);
-    #[cfg(windows)]
-    set_win_file_attrs(&tmp, 0x02); // FILE_ATTRIBUTE_HIDDEN：写入与等待期间对资源管理器隐藏
-
     // 验收专用：SC_SAVE_PAUSE_MS 让「临时文件已写好、还没替换」的窗口可控制，
     // 用于模拟保存过程中进程被强杀（不是物理断电）。未设置时零影响。
-    if let Ok(ms) = std::env::var("SC_SAVE_PAUSE_MS") {
-        if let Ok(ms) = ms.trim().parse::<u64>() {
-            std::thread::sleep(std::time::Duration::from_millis(ms));
-        }
+    let pause_ms = std::env::var("SC_SAVE_PAUSE_MS")
+        .ok()
+        .and_then(|ms| ms.trim().parse::<u64>().ok());
+    #[cfg(windows)]
+    if pause_ms.is_some() {
+        set_win_file_attrs(&tmp, 0x02); // FILE_ATTRIBUTE_HIDDEN：写入与等待期间对资源管理器隐藏
+    }
+
+    if let Some(ms) = pause_ms {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
     }
 
     #[cfg(windows)]
-    set_win_file_attrs(&tmp, orig_attrs & !0x01); // rename 前恢复目标文件原有可见属性（去掉只读位）
+    if pause_ms.is_some() || ((orig_attrs & !0x21) != 0 && orig_attrs != 0x80) {
+        set_win_file_attrs(&tmp, orig_attrs & !0x01); // rename 前恢复目标文件原有可见属性（去掉只读位）
+    }
 
     let replace_staged = || target.commit(&tmp, saved_digest);
     // Recheck an in-place note edit after serializing: another editor may have
@@ -2996,6 +3035,15 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
 
     match replace_res {
         Ok(()) => {
+            if let Some((scratch, file, bytes, digest, ooxml_template)) = deferred_retain {
+                let _kept = scratch.keep();
+                receipt.package_revision = Some(crate::model::PackageSource {
+                    path: path.to_owned(),
+                    digest,
+                    ooxml_template,
+                    preserved: crate::model::BasePackage::retained_temp_async(file, bytes),
+                });
+            }
             if let Some((pw, plain, cfb_meta)) = pending_decrypted_cache {
                 decrypted_cache_put_with_meta(path, &pw, plain, cfb_meta);
             } else {
@@ -3032,13 +3080,17 @@ fn replace_locked(
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists,
             "原文件已被其他进程修改，请重新打开或另存副本"));
     }
+    let previous_owned;
     let backup;
-    let previous = match original {
-        Some(source) if source.digest == expected => {
-            source.preserved.wait_ready();
-            &source.preserved.path
+    let previous = match original
+        .filter(|source| source.digest == expected)
+        .and_then(|source| source.preserved.ready_path())
+    {
+        Some(p) => {
+            previous_owned = p;
+            previous_owned.as_path()
         }
-        _ => {
+        None => {
             backup = retain_package(path, std::fs::File::open(path)?).map_err(std::io::Error::other)?;
             if backup.digest != expected {
                 return Err(std::io::Error::other("保存目标发生变化，未覆盖"));
@@ -3085,28 +3137,6 @@ fn keep_rescue_copy(rollback: &Path, name: &str) -> Option<std::path::PathBuf> {
 /// 保存：原文件带打开密码时，先写明文到临时文件，再加密回目标路径。
 pub fn save(path: &Path, wb: &Workbook) -> Result<()> {
     save_atomic(path, wb)
-}
-
-fn retain_package_from_file(path: &Path, staged: &Path) -> Result<crate::model::PackageSource> {
-    use sha2::{Digest, Sha256};
-    const ASYNC_MAX_BYTES: u64 = 64 * 1024 * 1024;
-    if std::fs::metadata(staged).is_ok_and(|m| m.len() <= ASYNC_MAX_BYTES) {
-        let scratch = private_workbook_dir()?;
-        let file = scratch
-            .path()
-            .join("base")
-            .with_extension(path.extension().unwrap_or_default());
-        let bytes = std::fs::read(staged)?;
-        let digest: [u8; 32] = Sha256::digest(&bytes).into();
-        let _kept = scratch.keep();
-        return Ok(crate::model::PackageSource {
-            path: path.to_owned(),
-            digest,
-            ooxml_template: true,
-            preserved: crate::model::BasePackage::retained_temp_async(file, bytes),
-        });
-    }
-    retain_package(path, std::fs::File::open(staged)?)
 }
 
 /// Keep an exact read-only template even if Excel or a sync client later
@@ -3390,11 +3420,12 @@ fn write_ooxml_with_cache(
     }
     let scratch = private_workbook_dir()?;
     let base = scratch.path().join("source.xlsx");
-    let revision = wb.package_revision.template(wb.path.as_deref());
-    if let Some(s) = revision {
-        s.preserved.wait_ready();
-    }
-    let encrypted_source = revision.map(|s| &s.preserved.path)
+    let revision_path = wb
+        .package_revision
+        .template(wb.path.as_deref())
+        .and_then(|s| s.preserved.ready_path());
+    let encrypted_source = revision_path
+        .as_ref()
         .or_else(|| wb.path.as_ref().filter(|p| wb.package_revision.expected(p).is_none()))
         .or_else(|| wb.base_package.as_ref().map(|b| &b.path))
         .filter(|src| {
@@ -3728,9 +3759,7 @@ fn try_load_ooxml_from_memory(
                     sheet.show_headings = h;
                 }
                 sheet.cf.blocks = lay.cf.clone();
-                if !sheet.cf.blocks.is_empty() {
-                    sheet.cf.dxfs = lay.dxfs.clone();
-                }
+                sheet.cf.dxfs = lay.dxfs.clone();
                 sheet.cf.unknown_ext = lay.cf_ext;
                 sheet.cf.dxf_unsupported = lay.dxf_ext;
                 sheet.dv = lay.dv.clone();
@@ -6604,6 +6633,124 @@ mod tests {
         assert!(back.styles.get(bsh.style_of(2, 1)).bold);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_async_base_package_returns_no_ready_path_and_falls_back_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        // Path inside a non-existent subdirectory guarantees background std::fs::write fails.
+        let missing_dst = dir.path().join("no-such-dir").join("base.xlsx");
+        let failed_pkg = crate::model::BasePackage::retained_temp_async(missing_dst, b"hello".to_vec());
+        assert!(!failed_pkg.wait_ready());
+        assert!(failed_pkg.ready_path().is_none());
+
+        // Saving a workbook whose package_revision points to a failed async temp must fall back
+        // to wb.base_package / wb.path instead of short-circuiting with a missing file.
+        let src_path = dir.path().join("orig.xlsx");
+        let mut wb0 = Workbook::new_blank();
+        wb0.sheets[0].set(0, 0, Cell { value: Value::Number(42.0), formula: None });
+        save(&src_path, &wb0).unwrap();
+
+        let (mut loaded, diag) = load_diag(&src_path).unwrap();
+        assert!(diag.is_complete());
+        let expected_digest = binary::native::digest(&src_path).unwrap();
+        let bad_preserved = crate::model::BasePackage::retained_temp_async(
+            dir.path().join("missing-parent").join("base.xlsx"),
+            b"bad".to_vec(),
+        );
+        assert!(bad_preserved.ready_path().is_none());
+        loaded.package_revision.set(Some(crate::model::PackageSource {
+            path: src_path.clone(),
+            digest: expected_digest,
+            ooxml_template: true,
+            preserved: bad_preserved,
+        }));
+        loaded.base_package = Some(crate::model::BasePackage::borrowed(src_path.clone()));
+        loaded.sheets[0].set(0, 1, Cell { value: Value::Text("fallback-ok".into()), formula: None });
+
+        let out_path = dir.path().join("saved-copy.xlsx");
+        save_atomic_with_receipt(&out_path, &loaded).unwrap();
+        let (reopened, diag2) = load_diag(&out_path).unwrap();
+        assert!(diag2.is_complete());
+        assert_eq!(reopened.sheets[0].value(0, 0), Value::Number(42.0));
+        assert_eq!(reopened.sheets[0].value(0, 1), Value::Text("fallback-ok".into()));
+    }
+
+    #[test]
+    fn preexisting_dxfs_survive_when_sheet_without_cf_blocks_adds_new_cf_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preexisting-dxf.xlsx");
+        let mut wb0 = Workbook::new_blank();
+        wb0.sheets[0].set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        wb0.sheets[0].set(1, 0, Cell { value: Value::Number(50.0), formula: None });
+        save(&path, &wb0).unwrap();
+
+        // Inject a pre-existing <dxfs count="1"> in xl/styles.xml while leaving zero standard
+        // <conditionalFormatting> blocks on Sheet1 (e.g., referenced by x14 CF or AutoFilter).
+        let styles_xml = String::from_utf8(read_part(&path, "xl/styles.xml").unwrap()).unwrap();
+        let orig_dxf = crate::cf::Dxf {
+            fill: Some([17, 34, 51]),
+            color: Some([200, 210, 220]),
+            bold: true,
+            ..Default::default()
+        };
+        let patched_styles = crate::patch::replace_dxfs(&styles_xml, &[orig_dxf.clone()]);
+        crate::fixups::write_parts(
+            &path,
+            &[("xl/styles.xml".into(), patched_styles.into_bytes())],
+        )
+        .unwrap();
+
+        // Load (disk path and memory path): Sheet1 has no cf.blocks, yet must retain original dxfs.
+        let (mut loaded, diag) = load_diag(&path).unwrap();
+        assert!(diag.is_complete());
+        assert!(loaded.sheets[0].cf.blocks.is_empty());
+        assert_eq!(loaded.sheets[0].cf.dxfs.len(), 1);
+        assert_eq!(loaded.sheets[0].cf.dxfs[0].fill, Some([17, 34, 51]));
+
+        let bytes = std::fs::read(&path).unwrap();
+        let (mem_loaded, mem_diag) = try_load_ooxml_from_memory(&path, &bytes, None)
+            .unwrap()
+            .unwrap();
+        assert!(mem_diag.is_complete());
+        assert_eq!(mem_loaded.sheets[0].cf.dxfs.len(), 1);
+        assert_eq!(mem_loaded.sheets[0].cf.dxfs[0].fill, Some([17, 34, 51]));
+
+        // Add one new CF rule referencing a new dxf (index 1) and save.
+        let new_dxf = crate::cf::Dxf {
+            fill: Some([255, 0, 0]),
+            ..Default::default()
+        };
+        let new_idx = loaded.sheets[0].cf.dxfs.len();
+        loaded.sheets[0].cf.dxfs.push(new_dxf);
+        loaded.sheets[0].cf.blocks.push(crate::cf::CfBlock {
+            ranges: vec![(0, 0, 1, 0)],
+            rules: vec![crate::cf::CfRule {
+                kind: crate::cf::CfKind::CellIs {
+                    op: crate::cf::CfOp::Greater,
+                    a: "20".into(),
+                    b: String::new(),
+                    dxf: new_idx,
+                },
+                stop: false,
+                priority: 1,
+            }],
+        });
+        loaded.sheets[0].cf_dirty = true;
+
+        let out_path = dir.path().join("preexisting-dxf-out.xlsx");
+        save_atomic_with_receipt(&out_path, &loaded).unwrap();
+
+        let (back, diag2) = load_diag(&out_path).unwrap();
+        assert!(diag2.is_complete());
+        assert_eq!(
+            back.sheets[0].cf.dxfs.len(),
+            2,
+            "original pre-existing dxf must be preserved alongside newly added CF dxf"
+        );
+        assert_eq!(back.sheets[0].cf.dxfs[0].fill, Some([17, 34, 51]));
+        assert_eq!(back.sheets[0].cf.dxfs[0].color, Some([200, 210, 220]));
+        assert_eq!(back.sheets[0].cf.dxfs[1].fill, Some([255, 0, 0]));
     }
 }
 

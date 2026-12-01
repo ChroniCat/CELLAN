@@ -1671,7 +1671,6 @@ fn resolve_cfvo_with_eval<FV>(
     stats: &CfStats,
     sheet: &Sheet,
     eval_val: &mut FV,
-    cfvo_cache: &std::cell::RefCell<Vec<(usize, usize, Option<f64>)>>,
 ) -> f64
 where
     FV: FnMut(&str, u32, u32) -> Option<Value>,
@@ -1697,21 +1696,12 @@ where
                     }
                 }
             }
-            let key = (cfvo.formula.as_ptr() as usize, cfvo.formula.len());
-            if let Some(cached) = cfvo_cache
-                .borrow()
-                .iter()
-                .find(|&&(p, l, _)| p == key.0 && l == key.1)
-                .map(|&(_, _, v)| v)
+            if let Some(Value::Number(n)) = eval_val(f, 0, 0)
+                && n.is_finite()
             {
-                return cached.unwrap_or_else(|| cfvo.resolve(min, max, sorted));
+                return n;
             }
-            let evaluated = match eval_val(f, 0, 0) {
-                Some(Value::Number(n)) if n.is_finite() => Some(n),
-                _ => None,
-            };
-            cfvo_cache.borrow_mut().push((key.0, key.1, evaluated));
-            evaluated.unwrap_or_else(|| cfvo.resolve(min, max, sorted))
+            cfvo.resolve(min, max, sorted)
         }
         _ => cfvo.resolve(min, max, sorted),
     }
@@ -2038,7 +2028,6 @@ impl RuleIndex {
                         cf,
                         row,
                         order: RowOrder::Shared(std::sync::Arc::clone(entries)),
-                        cfvo_cache: std::cell::RefCell::new(Vec::new()),
                     };
                 }
             }
@@ -2046,7 +2035,6 @@ impl RuleIndex {
                 cf,
                 row,
                 order: RowOrder::Owned(Vec::new()),
-                cfvo_cache: std::cell::RefCell::new(Vec::new()),
             };
         }
         let start = self.ends.partition_point(|&end| end < row);
@@ -2073,7 +2061,6 @@ impl RuleIndex {
             cf,
             row,
             order: RowOrder::Owned(order),
-            cfvo_cache: std::cell::RefCell::new(Vec::new()),
         }
     }
 }
@@ -2083,7 +2070,6 @@ pub struct RowRules<'a> {
     cf: &'a CfSheet,
     pub row: u32,
     order: RowOrder,
-    cfvo_cache: std::cell::RefCell<Vec<(usize, usize, Option<f64>)>>,
 }
 
 impl<'a> RowRules<'a> {
@@ -2106,7 +2092,6 @@ impl<'a> RowRules<'a> {
             cf,
             row,
             order: RowOrder::Owned(order),
-            cfvo_cache: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -2345,7 +2330,7 @@ impl<'a> RowRules<'a> {
                         if points.len() <= 8 {
                             let mut stack_abs = [(0.0f64, [0u8; 3]); 8];
                             for (dst, (t, col)) in stack_abs.iter_mut().zip(points.iter()) {
-                                let resolved = resolve_cfvo_with_eval(t, bi, *min, *max, sorted, stats, sheet, &mut eval_val, &self.cfvo_cache);
+                                let resolved = resolve_cfvo_with_eval(t, bi, *min, *max, sorted, stats, sheet, &mut eval_val);
                                 *dst = (resolved, *col);
                             }
                             if let Some(rgb) = scale_color(&stack_abs[..points.len()], *v)
@@ -2357,7 +2342,7 @@ impl<'a> RowRules<'a> {
                             let abs: Vec<(f64, [u8; 3])> = points
                                 .iter()
                                 .map(|(t, col)| {
-                                    let resolved = resolve_cfvo_with_eval(t, bi, *min, *max, sorted, stats, sheet, &mut eval_val, &self.cfvo_cache);
+                                    let resolved = resolve_cfvo_with_eval(t, bi, *min, *max, sorted, stats, sheet, &mut eval_val);
                                     (resolved, *col)
                                 })
                                 .collect();
@@ -2376,7 +2361,7 @@ impl<'a> RowRules<'a> {
                             let sorted = stats.sorted.get(&bi).map_or(&[][..], Vec::as_slice);
                             let mut idx = 0u8;
                             for (i, th) in thresholds.iter().enumerate().skip(1) {
-                                let t = resolve_cfvo_with_eval(th, bi, min, max, sorted, stats, sheet, &mut eval_val, &self.cfvo_cache);
+                                let t = resolve_cfvo_with_eval(th, bi, min, max, sorted, stats, sheet, &mut eval_val);
                                 if *v >= t {
                                     idx = i as u8;
                                 } else {
@@ -2397,8 +2382,8 @@ impl<'a> RowRules<'a> {
                 CfKind::Bar { color, neg_color, min: lo, max: hi, show_value } => {
                     if let (Value::Number(v), Some((min, max))) = (&raw, stats.ranges.get(&bi)) {
                         let sorted = stats.sorted.get(&bi).map_or(&[][..], Vec::as_slice);
-                        let a = resolve_cfvo_with_eval(lo, bi, *min, *max, sorted, stats, sheet, &mut eval_val, &self.cfvo_cache);
-                        let b = resolve_cfvo_with_eval(hi, bi, *min, *max, sorted, stats, sheet, &mut eval_val, &self.cfvo_cache);
+                        let a = resolve_cfvo_with_eval(lo, bi, *min, *max, sorted, stats, sheet, &mut eval_val);
+                        let b = resolve_cfvo_with_eval(hi, bi, *min, *max, sorted, stats, sheet, &mut eval_val);
                         let neg_col = neg_color.unwrap_or([220, 53, 69]);
                         if a < 0.0 && b > 0.0 {
                             // 跨零双向数据条：零轴位于 |a| / (b - a)，正值向右、负值向左
@@ -3870,10 +3855,48 @@ mod wave5_cf_incremental_tests {
         // `=$F$1` resolved via sheet lookup, and `=SUM($F$1:$F$2)` evaluated at most once per row!
         assert_eq!(formula_evals, 20);
         // Midpoint value 53 on [0..100] should interpolate close to [106, 106, 106].
-        let mid = idx.row(&sh.cf, 10).overlay_at_with_eval(&st, &sh, 3, |f, _, _| {
+        let rr_10 = idx.row(&sh.cf, 10);
+        let mid = rr_10.overlay_at_with_eval(&st, &sh, 3, |f, _, _| {
             (f == "SUM($F$1:$F$2)").then_some(Value::Number(100.0))
         });
         assert_eq!(mid.fill, Some([106, 106, 106]));
+        // Reusing the same RowRules with a different evaluator result must not serve stale values.
+        let clamped = rr_10.overlay_at_with_eval(&st, &sh, 3, |f, _, _| {
+            (f == "SUM($F$1:$F$2)").then_some(Value::Number(50.0))
+        });
+        assert_eq!(clamped.fill, Some([200, 200, 200]));
+
+        // Column-dependent CfvoKind::Formula (e.g. COLUMN()) across multiple columns on the same
+        // RowRules must evaluate per column rather than reusing col 0's result across the row.
+        let mut sh_col = Sheet::new("ColDep");
+        for c in 0..3u32 {
+            sh_col.set(0, c, Cell { value: Value::Number(50.0), formula: None });
+        }
+        sh_col.cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 0, 2)],
+            rules: vec![CfRule {
+                kind: CfKind::Scale {
+                    points: vec![
+                        (Cfvo { kind: CfvoKind::Num, val: 0.0, formula: String::new() }, [0, 0, 0]),
+                        (Cfvo { kind: CfvoKind::Formula, val: 0.0, formula: "=COLUMN()*50".into() }, [200, 200, 200]),
+                    ],
+                },
+                stop: false,
+                priority: 1,
+            }],
+        });
+        let mut st_col = CfStats::default();
+        assert!(refresh_stats(&sh_col, &mut st_col));
+        let idx_col = RuleIndex::new(&sh_col.cf);
+        let rr_col = idx_col.row(&sh_col.cf, 0);
+        let c0 = rr_col.overlay_at_with_eval(&st_col, &sh_col, 0, |f, _, _| {
+            (f == "COLUMN()*50").then_some(Value::Number(50.0))
+        });
+        let c1 = rr_col.overlay_at_with_eval(&st_col, &sh_col, 1, |f, _, _| {
+            (f == "COLUMN()*50").then_some(Value::Number(100.0))
+        });
+        assert_eq!(c0.fill, Some([200, 200, 200]));
+        assert_eq!(c1.fill, Some([100, 100, 100]));
 
         // Stress > 100 distinct shift_formula templates (regression for 16-entry cache thrash).
         for i in 0..120u32 {

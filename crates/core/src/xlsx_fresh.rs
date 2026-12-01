@@ -3258,7 +3258,10 @@ impl SharedFormulaPlan {
                 continue;
             }
             if let Some(f) = cell.formula.as_deref() {
-                if f.as_bytes().contains(&b'[') || crate::formula_needs_dynamic_meta(f) {
+                if f.as_bytes().contains(&b'[')
+                    || crate::formula::is_table_formula(f)
+                    || crate::formula_needs_dynamic_meta(f)
+                {
                     continue;
                 }
                 by_col_cells.entry(key.col).or_default().push((key.row, f));
@@ -3748,7 +3751,15 @@ fn write_value_buf(
             format!("<{prefix}f>{f_xml}</{prefix}f>")
         }
     } else {
-        format!("<{prefix}f>{f_xml}</{prefix}f>")
+        match shared.and_then(|sp| sp.lookup(key)) {
+            Some(SharedCell::Master { r_end, si }) => format!(
+                "<{prefix}f t=\"shared\" ref=\"{}:{}\" si=\"{si}\">{f_xml}</{prefix}f>",
+                crate::model::cell_name(key.row, key.col),
+                crate::model::cell_name(r_end, key.col),
+            ),
+            Some(SharedCell::Child { si }) => format!("<{prefix}f t=\"shared\" si=\"{si}\"/>"),
+            None => format!("<{prefix}f>{f_xml}</{prefix}f>"),
+        }
     };
 
     buf.extend_from_slice(start.as_bytes());
@@ -5950,6 +5961,7 @@ fn write_rebuilt_sheet(
     }
 
     let arrays = valid_arrays_map(sheet);
+    let shared_plan = SharedFormulaPlan::build(sheet, &arrays);
     let skip_spilled = cm_index.is_none() && !sheet.spilled.is_empty();
 
     const FLUSH_AT: usize = 128 * 1024;
@@ -6079,7 +6091,7 @@ fn write_rebuilt_sheet(
                 }
                 let xf = resolve_cell_xf(explicit, &mut resolve_new_xf)?;
                 write_value_buf(
-                    &mut buf, sheet, &arrays, sst, key, cell, xf, prefix, cm_index, None, &table_names,
+                    &mut buf, sheet, &arrays, sst, key, cell, xf, prefix, cm_index, shared_plan.as_ref(), &table_names,
                 )?;
             } else if let Some(sid) = explicit {
                 let keep_raw_blank = !sheet.style_edits.contains(&key)

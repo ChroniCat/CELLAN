@@ -352,7 +352,10 @@ fn input_digest_with_cache(
                     .collect();
                 handles
                     .into_iter()
-                    .map(|h| h.join().unwrap_or_default())
+                    .map(|h| match h.join() {
+                        Ok(v) => v,
+                        Err(p) => std::panic::resume_unwind(p),
+                    })
                     .collect()
             });
             for chunk_digests in per_chunk {

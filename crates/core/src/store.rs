@@ -5945,6 +5945,7 @@ impl Store {
         if !slot.contains(ro) {
             return;
         }
+        let is_formula = slot.formula_of(ro).is_some();
         let became_blank = Arc::make_mut(slot).set_formula_cache(ro, value);
         if became_blank {
             if slot.is_empty() {
@@ -5953,7 +5954,14 @@ impl Store {
                     self.remove_page(pi);
                 }
             }
+            self.len = self.len.saturating_sub(1);
+            if self.len == 0 {
+                self.clear();
+                return;
+            }
             Self::invalidate_boundary(&mut self.bounds, r, c);
+        }
+        if became_blank || !is_formula {
             self.input_version.advance();
         }
         self.version.advance();

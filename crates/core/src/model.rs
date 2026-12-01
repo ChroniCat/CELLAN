@@ -2321,10 +2321,17 @@ impl DateSystem {
 /// 通过 `Arc` 在主线程工作簿与后台保存/自动恢复快照之间共享；当最后一个引用释放且
 /// `owned_temp` 为真时，自动清理其占用的私有临时副本与宿主临时目录。
 #[derive(Debug)]
+struct AsyncBaseWrite {
+    state: std::sync::Mutex<(bool, bool)>,
+    cvar: std::sync::Condvar,
+    cancelled: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Debug)]
 pub struct BasePackage {
     pub path: PathBuf,
     owned_temp: bool,
-    pending_write: Option<std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
+    pending_write: Option<std::sync::Arc<AsyncBaseWrite>>,
 }
 
 impl BasePackage {
@@ -2333,18 +2340,28 @@ impl BasePackage {
     }
 
     pub(crate) fn retained_temp_async(path: PathBuf, bytes: Vec<u8>) -> std::sync::Arc<Self> {
-        let signal = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let signal = std::sync::Arc::new(AsyncBaseWrite {
+            state: std::sync::Mutex::new((false, false)),
+            cvar: std::sync::Condvar::new(),
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+        });
         let signal_bg = std::sync::Arc::clone(&signal);
         let dst = path.clone();
         std::thread::spawn(move || {
-            let write_res = std::fs::write(&dst, &bytes);
-            if write_res.is_err() {
-                let _ = std::fs::remove_file(&dst);
-            }
-            let (lock, cvar) = &*signal_bg;
-            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *done = true;
-            cvar.notify_all();
+            let ok = if signal_bg.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                false
+            } else {
+                let write_ok = std::fs::write(&dst, &bytes).is_ok();
+                if !write_ok || signal_bg.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    let _ = std::fs::remove_file(&dst);
+                    false
+                } else {
+                    true
+                }
+            };
+            let mut guard = signal_bg.state.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = (true, ok);
+            signal_bg.cvar.notify_all();
         });
         std::sync::Arc::new(Self {
             path,
@@ -2358,26 +2375,30 @@ impl BasePackage {
     }
 
     #[inline]
-    pub(crate) fn wait_ready(&self) {
+    pub(crate) fn wait_ready(&self) -> bool {
         if let Some(signal) = &self.pending_write {
-            let (lock, cvar) = &**signal;
-            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while !*done {
-                done = cvar.wait(done).unwrap_or_else(|e| e.into_inner());
+            let mut guard = signal.state.lock().unwrap_or_else(|e| e.into_inner());
+            while !guard.0 {
+                guard = signal.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
+            guard.1
+        } else {
+            true
         }
     }
 
     #[inline]
     pub(crate) fn ready_path(&self) -> Option<PathBuf> {
-        self.wait_ready();
-        self.path.exists().then(|| self.path.clone())
+        (self.wait_ready() && self.path.is_file()).then(|| self.path.clone())
     }
 }
 
 impl Drop for BasePackage {
     fn drop(&mut self) {
-        self.wait_ready();
+        if let Some(signal) = &self.pending_write {
+            signal.cancelled.store(true, std::sync::atomic::Ordering::Release);
+        }
+        let _ = self.wait_ready();
         if self.owned_temp {
             let _ = std::fs::remove_file(&self.path);
             if let Some(parent) = self.path.parent() {

@@ -843,7 +843,7 @@ fn parse_ref_slot(b: &[u8], start: usize) -> Option<(usize, SharedSlotKind)> {
         return None;
     }
 
-    if b.get(i).is_some_and(|c| *c == b'(' || is_ident_byte(*c) || *c == b'$') {
+    if b.get(i).is_some_and(|c| *c == b'(' || is_ident_byte(*c) || *c == b'$' || *c == b'!') {
         return None;
     }
     if start > 0 && is_ident_byte(b[start - 1]) {
@@ -868,7 +868,7 @@ fn parse_ref_slot(b: &[u8], start: usize) -> Option<(usize, SharedSlotKind)> {
         }
         if !letters2.is_empty() && !b[ds2..j].is_empty() {
             if let (Some(c2), Some(r2)) = (col_index(letters2), row_index(&b[ds2..j])) {
-                if b.get(j).is_some_and(|c| *c == b'(' || is_ident_byte(*c) || *c == b'$') {
+                if b.get(j).is_some_and(|c| *c == b'(' || is_ident_byte(*c) || *c == b'$' || *c == b'!') {
                     return None;
                 }
                 return Some((
@@ -897,6 +897,33 @@ fn parse_ref_slot(b: &[u8], start: usize) -> Option<(usize, SharedSlotKind)> {
             col_abs: d1,
         },
     ))
+}
+
+fn consume_sheet_atom(b: &[u8], i: usize) -> Option<usize> {
+    if b.get(i) == Some(&b'\'') {
+        let end = quoted_end(b, i, b'\'');
+        if end > i + 1 && b.get(end - 1) == Some(&b'\'') {
+            return Some(end);
+        }
+        return None;
+    }
+    let mut end = i;
+    while b.get(end).is_some_and(|c| is_ident_byte(*c)) {
+        end += 1;
+    }
+    (end > i).then_some(end)
+}
+
+fn consume_3d_qualifier(b: &[u8], i: usize) -> Option<usize> {
+    if i > 0 && is_ident_byte(b[i - 1]) {
+        return None;
+    }
+    let ea = consume_sheet_atom(b, i)?;
+    if b.get(ea) != Some(&b':') {
+        return None;
+    }
+    let ez = consume_sheet_atom(b, ea + 1)?;
+    (b.get(ez) == Some(&b'!')).then_some(ez + 1)
 }
 
 impl SharedFormulaTemplate {
@@ -934,6 +961,11 @@ impl SharedFormulaTemplate {
                 i = after_bang;
                 continue;
             }
+            if let Some(after_bang) = consume_3d_qualifier(b, i) {
+                literals.push_str(&norm[i..after_bang]);
+                i = after_bang;
+                continue;
+            }
             if c == b'\'' {
                 let start = i;
                 i += 1;
@@ -965,6 +997,13 @@ impl SharedFormulaTemplate {
                 let start = i;
                 let mut depth = 0usize;
                 while i < b.len() {
+                    if b[i] == b'\'' {
+                        i += 1;
+                        if i < b.len() {
+                            i += norm[i..].chars().next().map_or(1, char::len_utf8);
+                        }
+                        continue;
+                    }
                     match b[i] {
                         b'[' => depth += 1,
                         b']' => depth -= 1,
@@ -2345,5 +2384,23 @@ mod cell_shift_tests {
         let b = static_tpl.render_arc(999, 5, &mut buf);
         assert!(std::sync::Arc::ptr_eq(&a, &b));
         assert_eq!(a.as_ref(), "=SUM($A$1:$B$10)+1");
+
+        // 3D sheet ranges (including cell-like names Q1:Q3 and numeric 2024:2025) and
+        // apostrophe-escaped brackets in structured references must not corrupt shifts.
+        let t_3d = SharedFormulaTemplate::compile("SUM(Q1:Q3!A1)+SUM(2024:2025!B2)+SUM('Start 1':'End 3'!C3)+'Start 1:End 3'!D4");
+        assert_eq!(
+            t_3d.render_arc(3, 2, &mut buf).as_ref(),
+            "=SUM(Q1:Q3!C4)+SUM(2024:2025!D5)+SUM('Start 1':'End 3'!E6)+'Start 1:End 3'!F7"
+        );
+        let t_struct = SharedFormulaTemplate::compile("Table1[Col '[1]+B1+Table1[A']B]+C2");
+        assert_eq!(
+            t_struct.render_arc(2, 1, &mut buf).as_ref(),
+            "=Table1[Col '[1]+C3+Table1[A']B]+D4"
+        );
+        let t_cell_sheet = SharedFormulaTemplate::compile("Q1!A1+A1:B2!C3+A:C!D4+一月:三月!E5");
+        assert_eq!(
+            t_cell_sheet.render_arc(1, 1, &mut buf).as_ref(),
+            "=Q1!B2+A1:B2!D4+A:C!E5+一月:三月!F6"
+        );
     }
 }

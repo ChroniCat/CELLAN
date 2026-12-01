@@ -56,7 +56,7 @@ fn item_key(item: &[u8]) -> Result<ItemKey> {
             None
         };
         if let Some((text, preserve_attr)) = fast_t
-            && !text.as_bytes().iter().any(|&b| b == b'<' || b == b'&')
+            && !text.as_bytes().iter().any(|&b| b == b'<' || b == b'&' || b == b'\r')
         {
             let preserve = preserve_attr
                 && (text.starts_with([' ', '\r', '\n', '\t'])
@@ -278,7 +278,7 @@ fn write_item(item: &[u8], target: &str, out: &mut dyn Write) -> Result<()> {
 pub(in crate::xlsx) fn compression() -> SimpleFileOptions {
     SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
-        .compression_level(Some(1))
+        .compression_level(Some(3))
 }
 
 pub(in crate::xlsx) struct Merge {
@@ -650,5 +650,18 @@ mod tests {
             assert_eq!(indices(&targets["Sheet1"]), [0]);
             assert_eq!(indices(&targets["Edited"]), [2, 3]);
         }
+    }
+
+    #[test]
+    fn item_key_normalizes_crlf_like_xml_parser() {
+        let crlf = b"<si xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><t>line1\r\nline2</t></si>";
+        let cr = b"<si xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><t>line1\rline2</t></si>";
+        let lf = b"<si xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><t>line1\nline2</t></si>";
+        assert!(item_key(crlf).unwrap() == item_key(lf).unwrap());
+        assert!(item_key(cr).unwrap() == item_key(lf).unwrap());
+
+        let lead_cr = b"<si xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><t xml:space=\"preserve\">\r\nfoo</t></si>";
+        let lead_lf = b"<si xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><t xml:space=\"preserve\">\nfoo</t></si>";
+        assert!(item_key(lead_cr).unwrap() == item_key(lead_lf).unwrap());
     }
 }

@@ -2612,21 +2612,49 @@ pub(super) fn worksheets<'a>(
         .max()
         .unwrap_or(1)
         .max(1);
-    let cores = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(8);
+    let avail_cores = std::thread::available_parallelism()
+        .map_or(1, usize::from);
+    let cores = avail_cores.min(8);
     let workers = cores
         .min(names.len())
         .min((128_000_000 / largest_buffered).max(1) as usize)
         .max(1);
+    // Dispatch largest worksheets first so a lone huge sheet (e.g. 100 MiB sheet in a
+    // 25-sheet workbook) begins immediately at t=0 rather than tailing behind small sheets.
+    let mut dispatch_order: Vec<usize> = (0..names.len()).collect();
+    dispatch_order.sort_unstable_by(|&a, &b| {
+        let sa = signatures[a].map_or(0, |(_, sz)| sz);
+        let sb = signatures[b].map_or(0, |(_, sz)| sz);
+        sb.cmp(&sa).then_with(|| a.cmp(&b))
+    });
+    let large_count = signatures
+        .iter()
+        .enumerate()
+        .filter(|(idx, sig)| {
+            header.types.get(*idx) == Some(&calamine::SheetType::WorkSheet)
+                && sig.is_some_and(|(_, sz)| sz >= 4 * 1024 * 1024)
+        })
+        .count();
+    let remaining_large = std::sync::atomic::AtomicUsize::new(large_count);
+    struct LargeGuard<'a>(&'a std::sync::atomic::AtomicUsize, bool);
+    impl Drop for LargeGuard<'_> {
+        fn drop(&mut self) {
+            if self.1 {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let dispatch_ref = dispatch_order.as_slice();
+    let remaining_large_ref = &remaining_large;
     let run = |zip: &mut zip::ZipArchive<Cursor<&'a [u8]>>| -> Result<Vec<(usize, Loaded)>> {
         let mut sheets = Vec::new();
         loop {
             if ctrl.is_some_and(|c| c.is_cancelled()) {
                 anyhow::bail!(super::LOAD_CANCELLED_ERR);
             }
-            let index = next.fetch_add(1, Ordering::Relaxed);
+            let slot = next.fetch_add(1, Ordering::Relaxed);
+            let Some(&index) = dispatch_ref.get(slot) else { break };
             let Some(name) = names.get(index) else { break };
             let part = targets.get(name).context("工作表缺少部件路径")?;
             ensure!(
@@ -2636,11 +2664,22 @@ pub(super) fn worksheets<'a>(
             let mut loaded = Loaded::empty(name, part);
             let typ = header.types[index];
             let sheet_size = signatures[index].map_or(0, |(_, sz)| sz);
+            let _large_guard = LargeGuard(
+                remaining_large_ref,
+                typ == calamine::SheetType::WorkSheet && sheet_size >= 4 * 1024 * 1024,
+            );
             let parsed = if typ == calamine::SheetType::WorkSheet && sheet_size >= 1024 * 1024 {
                 let entry = zip.by_name(part)?;
                 let mut stream_workers = (cores / workers).max(1);
-                if stream_workers == 1 && workers < cores && sheet_size >= 4 * 1024 * 1024 {
-                    stream_workers = 2;
+                let rem_large = remaining_large_ref.load(Ordering::Relaxed).max(1);
+                if sheet_size >= 32 * 1024 * 1024 && avail_cores >= 4 {
+                    stream_workers = (cores / rem_large).clamp(2, 6);
+                } else if stream_workers == 1 && cores >= 2 && sheet_size >= 4 * 1024 * 1024 {
+                    stream_workers = if rem_large <= 2 && avail_cores >= 4 {
+                        (cores / rem_large).clamp(2, 4)
+                    } else {
+                        2
+                    };
                 }
                 if let Some(c) = ctrl {
                     let tracked = ProgressCancelReader {
