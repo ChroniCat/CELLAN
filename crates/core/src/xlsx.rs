@@ -2690,28 +2690,46 @@ fn sweep_stale_saving_files(dir: &Path, name: &str, keep_active: Option<&Path>) 
     }
 }
 
-fn staging_workbook_dir(target_dir: &Path) -> Result<StagingDir> {
-    let raw = target_dir.to_string_lossy();
-    let is_unc = raw.starts_with("\\\\") || raw.starts_with("//");
-    if !is_unc {
-        let mut builder = tempfile::Builder::new();
-        let prefix = format!(".~cellan-stage-{}-{}-", local_host_tag(), std::process::id());
-        builder.prefix(&prefix);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(std::fs::Permissions::from_mode(0o700));
-        }
-        if let Ok(td) = builder.tempdir_in(target_dir) {
-            #[cfg(windows)]
-            set_win_file_attrs(td.path(), 0x02); // FILE_ATTRIBUTE_HIDDEN
-            let lock = open_stage_active_lock(td.path());
-            return Ok(StagingDir { _lock: lock, dir: td });
-        }
-    }
+fn staging_workbook_dir() -> Result<StagingDir> {
+    // 始终在本机私有临时目录（通常位于系统 NVMe/SSD `%TEMP%`）内完成多阶段 ZIP 构造与校验：
+    // 1. 目标与 `%TEMP%` 同卷时，后续 `rename(&staged, &tmp)` 仍为 O(1) 同卷原子移动；
+    // 2. 目标位于从盘机械硬盘（HDD）或网络共享盘（SMB/UNC）时，避免多轮中间临时文件与刷盘在慢速磁盘上反复寻道，
+    //    仅以单次顺序写入落盘到目标目录。
     let td = private_workbook_dir()?;
     let lock = open_stage_active_lock(td.path());
     Ok(StagingDir { _lock: lock, dir: td })
+}
+
+fn same_drive_hint(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let drive_of = |p: &Path| -> Option<u8> {
+            let abs;
+            let check = if p.is_absolute() {
+                p
+            } else {
+                abs = std::env::current_dir().ok()?.join(p);
+                abs.as_path()
+            };
+            match check.components().next()? {
+                Component::Prefix(pre) => match pre.kind() {
+                    Prefix::Disk(d) | Prefix::VerbatimDisk(d) => Some(d.to_ascii_uppercase()),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        match (drive_of(a), drive_of(b)) {
+            (Some(da), Some(db)) => da == db,
+            _ => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (a, b);
+        true
+    }
 }
 
 /// Build the receipt from the staged OOXML before committing the replacement.
@@ -2808,9 +2826,9 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "workbook.xlsx".into());
 
-    // 优先在目标所在本地卷上的隐藏暂存目录内完成序列化与校验，使后续 rename(&staged, &tmp) 为 O(1) 同卷移动；
-    // 若目标位于远程共享盘或目录不可建子目录，则自动回退至本机私有临时目录。
-    let build_scratch = staging_workbook_dir(dir)?;
+    // 始终在本机 `%TEMP%` 私有暂存目录内完成多轮序列化与校验；同卷目标直接 O(1) rename，
+    // 跨卷 HDD / SMB 目标则单次顺序写入目标目录，避免中间文件反复冲击慢速磁盘。
+    let build_scratch = staging_workbook_dir()?;
     let staged = build_scratch.path().join(&name);
     let _logical_guard = LogicalSaveTargetGuard::set(path);
     let is_xls = path
@@ -2886,13 +2904,24 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
     let ooxml = !is_xls && !is_xlsb && !patch_biff && !provider;
     let need_retain =
         ooxml || (is_xls && !patch_biff && !provider && receipt.office_source.is_none());
-    let mut deferred_retain: Option<(
-        tempfile::TempDir,
-        std::path::PathBuf,
-        Vec<u8>,
-        [u8; 32],
-        bool,
-    )> = None;
+    enum DeferredRetain {
+        Async {
+            scratch: tempfile::TempDir,
+            file: std::path::PathBuf,
+            bytes: Vec<u8>,
+            digest: [u8; 32],
+            ooxml_template: bool,
+        },
+        Ready {
+            scratch: tempfile::TempDir,
+            file: std::path::PathBuf,
+            digest: [u8; 32],
+            ooxml_template: bool,
+        },
+    }
+    let same_vol = same_drive_hint(&staged, dir);
+    let mut deferred_retain: Option<DeferredRetain> = None;
+    let mut cross_vol_bytes: Option<Vec<u8>> = None;
     let mut synced_staged = false;
     let saved_digest = if need_retain {
         const ASYNC_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -2904,18 +2933,51 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
                 .path()
                 .join("base")
                 .with_extension(path.extension().unwrap_or_default());
-            let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&staged)?;
-            let cap = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
-            let mut bytes = Vec::with_capacity(cap);
-            f.read_to_end(&mut bytes)?;
-            // 替换原文件前刷盘，降低断电导致目录项已改名但数据未落盘的风险；
-            // 提前在同卷暂存文件上完成 sync_all，避免 rename 后二次写打开 `.saving-*` 触发杀软重扫。
-            let _ = f.sync_all();
-            synced_staged = true;
-            drop(f);
-            let digest: [u8; 32] = Sha256::digest(&bytes).into();
-            deferred_retain = Some((scratch, file, bytes, digest, ooxml));
-            digest
+            if same_vol {
+                let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&staged)?;
+                let cap = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
+                let mut bytes = Vec::with_capacity(cap);
+                f.read_to_end(&mut bytes)?;
+                // 替换原文件前刷盘，降低断电导致目录项已改名但数据未落盘的风险；
+                // 提前在同卷暂存文件上完成 sync_all，避免 rename 后二次写打开 `.saving-*` 触发杀软重扫。
+                let _ = f.sync_all();
+                synced_staged = true;
+                drop(f);
+                let digest: [u8; 32] = Sha256::digest(&bytes).into();
+                deferred_retain = Some(DeferredRetain::Async {
+                    scratch,
+                    file,
+                    bytes,
+                    digest,
+                    ooxml_template: ooxml,
+                });
+                digest
+            } else {
+                // 跨卷目标（如从盘 HDD / SMB）：直接把已在 `%TEMP%` 的暂存文件 O(1) 移入保留目录，
+                // 一次读入内存校验并顺序落盘到目标目录，免去对 `%TEMP%` 的重复写入与无效 sync_all。
+                let moved_to_retain = std::fs::rename(&staged, &file).is_ok();
+                let read_path = if moved_to_retain { file.as_path() } else { staged.as_path() };
+                let bytes = std::fs::read(read_path)?;
+                let digest: [u8; 32] = Sha256::digest(&bytes).into();
+                if moved_to_retain {
+                    cross_vol_bytes = Some(bytes);
+                    deferred_retain = Some(DeferredRetain::Ready {
+                        scratch,
+                        file,
+                        digest,
+                        ooxml_template: ooxml,
+                    });
+                } else {
+                    deferred_retain = Some(DeferredRetain::Async {
+                        scratch,
+                        file,
+                        bytes,
+                        digest,
+                        ooxml_template: ooxml,
+                    });
+                }
+                digest
+            }
         } else {
             let mut source = retain_package(path, std::fs::File::open(&staged)?)?;
             source.ooxml_template = ooxml;
@@ -2938,18 +3000,77 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
             .unwrap_or(0x80) // FILE_ATTRIBUTE_NORMAL
     };
     let _ = std::fs::create_dir_all(dir);
-    let copied = match std::fs::rename(&staged, &tmp) {
-        Ok(()) => false,
-        Err(_) => match std::fs::copy(&staged, &tmp) {
-            Ok(_) => true,
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(anyhow::Error::new(e).context(format!("写入 {} 失败", path.display())));
+    let mut synced_tmp = false;
+    if let Some(bytes) = cross_vol_bytes.take() {
+        let write_res = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut out = std::fs::File::create(&tmp)?;
+            out.write_all(&bytes)?;
+            let _ = out.sync_all();
+            Ok(())
+        })();
+        drop(bytes);
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(anyhow::Error::new(e).context(format!("写入 {} 失败", path.display())));
+        }
+        synced_tmp = true;
+    } else if same_vol && std::fs::rename(&staged, &tmp).is_ok() {
+        synced_tmp = synced_staged;
+    } else if let Some(DeferredRetain::Async { bytes, .. }) = deferred_retain.as_ref() {
+        let write_res = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut out = std::fs::File::create(&tmp)?;
+            out.write_all(bytes)?;
+            let _ = out.sync_all();
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(anyhow::Error::new(e).context(format!("写入 {} 失败", path.display())));
+        }
+        synced_tmp = true;
+        // 若 rename 到目标目录失败（如挂载点跨卷），staged 仍在 `%TEMP%`，顺手 O(1) 移入保留目录免后台重写。
+        if let Some(DeferredRetain::Async {
+            scratch,
+            file,
+            bytes,
+            digest,
+            ooxml_template,
+        }) = deferred_retain.take()
+        {
+            if std::fs::rename(&staged, &file).is_ok() {
+                drop(bytes);
+                deferred_retain = Some(DeferredRetain::Ready {
+                    scratch,
+                    file,
+                    digest,
+                    ooxml_template,
+                });
+            } else {
+                deferred_retain = Some(DeferredRetain::Async {
+                    scratch,
+                    file,
+                    bytes,
+                    digest,
+                    ooxml_template,
+                });
             }
-        },
-    };
+        }
+    } else {
+        let copy_res = if same_vol {
+            std::fs::copy(&staged, &tmp).map(|_| ())
+        } else {
+            std::fs::rename(&staged, &tmp)
+                .or_else(|_| std::fs::copy(&staged, &tmp).map(|_| ()))
+        };
+        if let Err(e) = copy_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(anyhow::Error::new(e).context(format!("写入 {} 失败", path.display())));
+        }
+    }
     // 跨卷复制或未提前刷盘时，在替换原文件前对 tmp 刷盘
-    if copied || !synced_staged {
+    if !synced_tmp {
         if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&tmp) {
             let _ = f.sync_all();
         }
@@ -3035,14 +3156,38 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
 
     match replace_res {
         Ok(()) => {
-            if let Some((scratch, file, bytes, digest, ooxml_template)) = deferred_retain {
-                let _kept = scratch.keep();
-                receipt.package_revision = Some(crate::model::PackageSource {
-                    path: path.to_owned(),
-                    digest,
-                    ooxml_template,
-                    preserved: crate::model::BasePackage::retained_temp_async(file, bytes),
-                });
+            if let Some(retain) = deferred_retain {
+                match retain {
+                    DeferredRetain::Ready {
+                        scratch,
+                        file,
+                        digest,
+                        ooxml_template,
+                    } => {
+                        let _kept = scratch.keep();
+                        receipt.package_revision = Some(crate::model::PackageSource {
+                            path: path.to_owned(),
+                            digest,
+                            ooxml_template,
+                            preserved: crate::model::BasePackage::retained_temp(file),
+                        });
+                    }
+                    DeferredRetain::Async {
+                        scratch,
+                        file,
+                        bytes,
+                        digest,
+                        ooxml_template,
+                    } => {
+                        let _kept = scratch.keep();
+                        receipt.package_revision = Some(crate::model::PackageSource {
+                            path: path.to_owned(),
+                            digest,
+                            ooxml_template,
+                            preserved: crate::model::BasePackage::retained_temp_async(file, bytes),
+                        });
+                    }
+                }
             }
             if let Some((pw, plain, cfb_meta)) = pending_decrypted_cache {
                 decrypted_cache_put_with_meta(path, &pw, plain, cfb_meta);
