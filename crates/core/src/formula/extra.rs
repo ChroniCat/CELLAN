@@ -273,7 +273,10 @@ fn binom_cdf(k: f64, n: f64, p: f64) -> f64 {
     if k >= n || p == 0.0 { return 1.0; }
     if p == 1.0 { return 0.0; }
     if k == 0.0 { return (n * (-p).ln_1p()).exp(); }
-    if n > 256.0 {
+    // In the interior both beta shapes admit the Stirling expansion used by
+    // binomial_beta_cdf. Summing rounded log masses here can put a symmetric
+    // CDF below one half and moves its discrete inverse by a whole trial.
+    if n > 256.0 || (k + 1.0 >= 8.0 && n - k >= 8.0) {
         return dist::binomial_beta_cdf(k, n, p);
     }
     let upper = k + 0.5 > n * p;
@@ -4195,7 +4198,6 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 return Err(ErrKind::Num);
             }
             gaps.sort_by(f64::total_cmp);
-            let step = gaps[(gaps.len() - 1) / 2];
             let season_arg = match name {
                 "FORECAST.ETS.SEASONALITY" => 1.0,
                 "FORECAST.ETS.CONFINT" => opt_num(args, 4, 1.0)?,
@@ -4204,34 +4206,24 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if season_arg.fract() != 0.0 || !(0.0..=8784.0).contains(&season_arg) {
                 return Err(ErrKind::Num);
             }
-            if name == "FORECAST.ETS.STAT" && num(args, 2)? == 8.0 {
+            let step_statistic = name == "FORECAST.ETS.STAT" && num(args, 2)? == 8.0;
+            if step_statistic {
                 let completion = opt_num(args, 4, 1.0)?;
                 let aggregation = opt_num(args, 5, 1.0)?;
                 if !matches!(completion, 0.0 | 1.0) || aggregation.fract() != 0.0
                     || !(1.0..=7.0).contains(&aggregation) {
                     return Err(ErrKind::Num);
                 }
-                // The reported time step must be supported by a majority of
-                // observed, nonduplicate intervals. Excel also groups close
-                // intervals (a pair at a ratio of 1.12 is already distinct).
-                let half = gaps.len() / 2;
-                let mut candidates = gaps.windows(half + 1).filter(|window| {
-                    window[half] - window[0] < 0.12 * window[0] || window[half] == window[0]
-                });
-                let first = candidates.next().ok_or(ErrKind::Num)?[0];
-                let last = candidates.last().map_or(first, |window| window[0]);
-                let step = if gaps.partition_point(|&g| g <= step) - gaps.partition_point(|&g| g < step) > half {
-                    step
-                } else if gaps[gaps.len() - 1] - gaps[0] < 0.12 * gaps[0] {
-                    gaps[0]
-                } else {
-                    step.clamp(first, last)
-                };
-                let span = times[times.len() - 1] - times[0];
-                let expected_points = (span / step).round() + 1.0;
-                if ((gaps.len() + 1) as f64) < 0.7 * expected_points {
-                    return Err(ErrKind::Num);
-                }
+            }
+            // On an exact grid, a missing interval is an integer multiple of the
+            // base interval. All four functions must enforce the same coverage.
+            let aligned = gaps.iter().all(|&gap| gap % gaps[0] == 0.0);
+            let step = if step_statistic || aligned {
+                ets_timeline_step(&gaps, times[times.len() - 1] - times[0])?
+            } else {
+                gaps[(gaps.len() - 1) / 2]
+            };
+            if step_statistic {
                 return Ok(FValue::number(step));
             }
             let period = if season_arg >= 2.0 {
@@ -4243,7 +4235,8 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             };
 
             if name == "FORECAST.ETS.SEASONALITY" {
-                return Ok(FValue::number(period as f64));
+                // Internally a fit with one seasonal slot is nonseasonal.
+                return Ok(FValue::number(if period == 1 { 0.0 } else { period as f64 }));
             }
 
             let fit = ets_fit(&vals, period)?;
@@ -5191,43 +5184,81 @@ struct EtsFit {
     n: usize,
 }
 
-/// 用自相关找季节长度：先去掉线性趋势，再取第一个显著局部峰
+fn ets_timeline_step(gaps: &[f64], span: f64) -> Result<f64, ErrKind> {
+    // The reported step must be supported by a majority of positive gaps.
+    // Excel also groups nearby gaps (a pair at a ratio of 1.12 is distinct).
+    let half = gaps.len() / 2;
+    let median = gaps[(gaps.len() - 1) / 2];
+    let mut candidates = gaps.windows(half + 1).filter(|window| {
+        window[half] - window[0] < 0.12 * window[0] || window[half] == window[0]
+    });
+    let first = candidates.next().ok_or(ErrKind::Num)?[0];
+    let last = candidates.last().map_or(first, |window| window[0]);
+    let step = if gaps.partition_point(|&g| g <= median) - gaps.partition_point(|&g| g < median) > half {
+        median
+    } else if gaps[gaps.len() - 1] - gaps[0] < 0.12 * gaps[0] {
+        gaps[0]
+    } else {
+        median.clamp(first, last)
+    };
+    let expected_points = (span / step).round() + 1.0;
+    if ((gaps.len() + 1) as f64) < 0.7 * expected_points {
+        Err(ErrKind::Num)
+    } else {
+        Ok(step)
+    }
+}
+
 fn detect_seasonality(vals: &[f64]) -> usize {
     let n = vals.len();
-    if n < 8 {
+    if n < 5 {
         return 1;
     }
-    // 最小二乘去趋势
-    let xs: Vec<f64> = (0..n).map(|i| i as f64).collect();
-    let mx = xs.iter().sum::<f64>() / n as f64;
-    let my = vals.iter().sum::<f64>() / n as f64;
+    // Normalize before removing the linear trend. The period is invariant to
+    // the units of the observations and the mean square of the residuals can
+    // otherwise underflow for a perfectly periodic, low-amplitude series.
+    let (min, max) = vals.iter().fold((f64::INFINITY, f64::NEG_INFINITY),
+        |(min, max), &y| (min.min(y), max.max(y)));
+    if min == max { return 1; }
+    let span = max - min;
+    let mut dev: Vec<_> = vals.iter().map(|&y| if span.is_finite() {
+        (y - min) / span
+    } else {
+        (y * 0.5 - min * 0.5) / (max * 0.5 - min * 0.5)
+    }).collect();
+    let mx = (n - 1) as f64 / 2.0;
+    let my = dev.iter().sum::<f64>() / n as f64;
     let mut num = 0.0;
     let mut den = 0.0;
-    for i in 0..n {
-        num += (xs[i] - mx) * (vals[i] - my);
-        den += (xs[i] - mx).powi(2);
+    for (i, &y) in dev.iter().enumerate() {
+        let x = i as f64 - mx;
+        num += x * (y - my);
+        den += x * x;
     }
-    let slope = if den > 0.0 { num / den } else { 0.0 };
-    let dev: Vec<f64> = (0..n).map(|i| vals[i] - (my + slope * (xs[i] - mx))).collect();
+    let slope = num / den;
+    for (i, y) in dev.iter_mut().enumerate() {
+        *y -= my + slope * (i as f64 - mx);
+    }
     let total: f64 = dev.iter().map(|d| d * d).sum();
-    if total <= 1e-12 {
+    if total <= n as f64 * (8.0 * f64::EPSILON).powi(2) {
         return 1;
     }
-    let max_lag = (n / 2).max(3);
-    let mut r = vec![0.0; max_lag + 2];
-    for lag in 2..=max_lag {
+    // Choose the first significant local peak, with observations beyond two
+    // full cycles. Check both neighboring lags even at the search bounds.
+    let acf = |lag: usize| {
         let mut acc = 0.0;
         for i in 0..(n - lag) {
             acc += dev[i] * dev[i + lag];
         }
-        r[lag] = acc / total;
-    }
-    for lag in 3..=max_lag {
-        let left = r[lag - 1];
-        let right = if lag + 1 <= max_lag { r[lag + 1] } else { -1.0 };
-        if r[lag] >= left && r[lag] > right && r[lag] > 0.3 {
+        acc / total
+    };
+    let (mut left, mut peak) = (acf(1), acf(2));
+    for lag in 2..=((n - 1) / 2).min(8784) {
+        let right = acf(lag + 1);
+        if peak > 0.3 && peak >= left && peak > right {
             return lag;
         }
+        (left, peak) = (peak, right);
     }
     1
 }
