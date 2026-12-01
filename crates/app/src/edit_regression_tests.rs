@@ -1019,24 +1019,41 @@ fn rejected_draft_keeps_its_cell_through_continued_drag_frames() {
 
 #[test]
 fn cut_and_undo_publish_source_clears_across_sheets() {
-    let mut app = app();
-    app.wb.sheets.push(sheetcore::Sheet::new("Other"));
-    app.wb.sheets[0].set(0, 0, number(1.0));
-    app.wb.sheets[1].set(0, 0, number(8.0));
-    app.peer = Some(Peer::new(91));
-    app.net = Some(net::host(91, "test".into(), "cut-test".into(), 0, "test-only".into()).unwrap());
-    app.undo.set_site(91);
-    app.clip_copy(true, &egui::Context::default());
-    app.sheet_idx = 1;
-    app.clip_paste(false, None);
-    let value = |app: &SheetApp, sheet| app.peer.as_ref().unwrap().cells[&(sheet, 0, 0)].value.clone();
-    assert_eq!(value(&app, 0), sheetcore::sync::ValueWire::Empty);
-    assert_eq!(value(&app, 1), sheetcore::sync::ValueWire::Number(1.0));
-    app.do_undo(false);
-    assert_eq!(value(&app, 0), sheetcore::sync::ValueWire::Number(1.0));
-    assert_eq!(value(&app, 1), sheetcore::sync::ValueWire::Number(8.0));
-    app.do_undo(true);
-    assert_eq!(value(&app, 0), sheetcore::sync::ValueWire::Empty);
+    use crate::data_reorder::{sort_apps_with_baseline, until};
+
+    let env = crate::test_env::TestEnv::new("cut-undo-across-sheets");
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+        wb.sheets.push(sheetcore::Sheet::new("Other"));
+    });
+    let wait_for = |host: &mut SheetApp, guest: &mut SheetApp, source: Value, destination: Value| {
+        until(host, guest, |h, g| {
+            [h, g].into_iter().all(|app| {
+                app.wb.sheet(0).value(0, 0) == source && app.wb.sheet(1).value(0, 0) == destination
+            }) && !h.net.as_ref().unwrap().pending_structure()
+        });
+    };
+    host.wb.sheet_mut(0).set(0, 0, number(1.0));
+    host.wb.sheet_mut(1).set(0, 0, number(8.0));
+    host.broadcast_cells(&[(0, 0, 0), (1, 0, 0)]);
+    wait_for(&mut host, &mut guest, Value::Number(1.0), Value::Number(8.0));
+
+    crate::clear_test_clipboard();
+    host.sel = (0, 0);
+    host.sel_end = host.sel;
+    host.clip_copy(true, &egui::Context::default());
+    let clipboard = host.clip_stamp.clone();
+    host.switch_sheet_view(1);
+    host.sel = (0, 0);
+    host.sel_end = host.sel;
+    let history = host.undo.depth().0;
+    host.clip_paste(false, clipboard);
+    wait_for(&mut host, &mut guest, Value::Empty, Value::Number(1.0));
+    assert_eq!(host.undo.depth().0, history + 1);
+
+    assert!(host.apply_undo(false), "{}", host.status);
+    wait_for(&mut host, &mut guest, Value::Number(1.0), Value::Number(8.0));
+    assert!(host.apply_undo(true), "{}", host.status);
+    wait_for(&mut host, &mut guest, Value::Empty, Value::Number(1.0));
 }
 
 #[test]
@@ -5727,7 +5744,7 @@ fn every_write_entry_is_blocked_by_one_remote_lock() {
 
     for (name, run) in cases {
         let mut app = seeded_app(&env, "lockmx");
-        app.net = Some(crate::net::host(95, "我".into(), "ui03mx".into(), 0, "t".into()).unwrap());
+        app.net = Some(crate::net::host_for_test(95, "我", "ui03mx", "t").0);
         // 锁在 B2（(1,1)），选区 A1:B2 覆盖它
         app.locks.request(0, 1, 1, 96, "丁", 0);
         app.sel = (0, 0);

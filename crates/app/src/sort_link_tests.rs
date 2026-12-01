@@ -162,6 +162,46 @@ fn cut_invoice_link_across_sheets_preserves_source_and_destination_on_undo() {
 
 
 #[test]
+fn room_insert_drag_reports_only_conflicting_leases() {
+    let _env = TestEnv::new("insert-drag-locks");
+    let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+    app.net = Some(crate::net::host_for_test(1, "Host", "doc", "insert-drag").0);
+    app.wb.sheets.push(Sheet::new("Other"));
+    set_text(app.wb.sheet_mut(0), 1, 1, "invoice".into());
+    app.sel = (1, 1);
+    app.sel_end = (2, 2);
+    let initial = (app.wb.dirty, app.doc_gen, app.undo.depth());
+    let last_row = sheetcore::sync::MAX_ROWS - 1;
+
+    // Dragging B2:C3 by three rows inserts at row 5. By three columns it inserts at column E.
+    // A lease on an otherwise empty cell can be affected even outside the dragged columns or rows.
+    for (delta, sheet, row, col, owner, conflicts) in [
+        ((3, 0), 0, 4, 9, 2, true),
+        ((0, 3), 0, 9, 4, 2, true),
+        ((3, 0), 0, 3, 9, 2, false),
+        ((0, 3), 0, 9, 3, 2, false),
+        ((3, 0), 1, 4, 9, 2, false),
+        ((3, 0), 0, 4, 9, 1, false),
+        ((1, 0), 0, 9, 9, 2, false), // The insertion would split the source rows.
+        ((i64::from(last_row), 0), 0, last_row, 9, 2, false), // Destination starts outside the sheet.
+        ((i64::from(last_row) - 1, 0), 0, last_row, 9, 2, false), // Two rows cannot fit.
+    ] {
+        let now = app.lock_now();
+        app.locks.request(sheet, row, col, owner, "编辑者", now);
+        app.shift_insert_by(delta.0, delta.1);
+        if conflicts {
+            assert!(app.status.contains("编辑者"), "{}", app.status);
+            assert!(app.status.contains(&sheetcore::model::cell_name(row, col)), "{}", app.status);
+        } else {
+            assert!(app.status.contains("不能原子提交"), "{}", app.status);
+        }
+        assert_eq!(app.wb.sheet(0).value(1, 1), Value::Text("invoice".into()));
+        assert_eq!((app.wb.dirty, app.doc_gen, app.undo.depth()), initial);
+        assert!(app.locks.release(sheet, row, col, owner));
+    }
+}
+
+#[test]
 fn insert_drag_keeps_record_and_foreign_references_in_one_undo() {
     let env = TestEnv::new("insert-drag-record");
     let ctx = eframe::egui::Context::default();
@@ -198,9 +238,11 @@ fn insert_drag_keeps_record_and_foreign_references_in_one_undo() {
     };
     app.sel = (0, 0);
     app.sel_end = app.sel;
+    let initial_generation = app.doc_gen;
     app.shift_insert_by(3, 0);
     verify(&app.wb, 3);
     assert_eq!(app.undo.depth(), (1,0));
+    assert_eq!(app.doc_gen, initial_generation.wrapping_add(1));
     app.do_undo(false);
     verify(&app.wb, 0);
     app.do_undo(true);
