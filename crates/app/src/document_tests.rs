@@ -248,6 +248,7 @@ fn private_workbook_revisions_stay_in_this_session() {
     let before = Cell { value: Value::Number(21.0), formula: None };
     let after = Cell { value: Value::Number(42.0), formula: Some("21*2".into()) };
     let delta = sheetcore::undo::CellDelta {
+        dynamic: None,
         sheet: 0, row: 0, col: 0, before: before.clone(), after: after.clone(),
         before_style: 0, after_style: 0,
     };

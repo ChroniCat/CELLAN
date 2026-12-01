@@ -427,6 +427,7 @@ impl SheetApp {
         }
         let carry_cf = use_internal && !values_only && self.clip_cf.touches(&self.wb.sheet(si).cf,
             c,(clip_base_h,clip_base_w),(h,w),|i|dst_rows.as_ref().map_or(r+i,|v|v[i as usize]),false,None);
+        let declarations = super::PasteDeclarations::new(self, use_internal, (clip_base_h,clip_base_w));
         if carry_cf && !self.can_cut_rules(cut_src.as_ref().map(|src| src.0)) { return; }
         if !self.can_paste_rules(carry_cf) { return; }
         // Fast CoW batch path for large non-collab pastes (no 500k cap, no dense `Vec<CellDelta>`).
@@ -475,7 +476,7 @@ impl SheetApp {
                             (Cell::default(), 0)
                         };
                         let cell_changed = sh.get(rr, cc).as_deref().map_or(!cell.is_blank(), |old| old != cell);
-                        sh.set(rr, cc, cell.clone());
+                        sh.set_with_dynamic_declaration(rr, cc, cell.clone(), !values_only && declarations.at(i, j));
                         let new_st = if !values_only && !tsv_paste {
                             sh.set_style(rr, cc, *st);
                             *st
@@ -488,6 +489,7 @@ impl SheetApp {
                             changed += 1;
                             if need_sample {
                                 sample.push(sheetcore::undo::CellDelta {
+                                    dynamic: None,
                                     sheet: si,
                                     row: rr,
                                     col: cc,
@@ -610,6 +612,7 @@ impl SheetApp {
         let before: Vec<_> = transactions.into_iter().map(|(sheet, keys)| {
             (sheet, sheetcore::undo::capture(self.wb.sheet(sheet), sheet, &keys))
         }).collect();
+        let before_declarations = self.wb.sheet(si).dynamic_formula_declarations().clone();
         let paste_before = if cut_src.is_some() {
             Vec::new()
         } else {
@@ -628,7 +631,7 @@ impl SheetApp {
             let rr = dst_rows.as_ref().map_or(r + i as u32, |v| v[i]);
             for (j, (cell, st)) in row.iter().enumerate() {
                 let cc = c + j as u32;
-                self.wb.sheet_mut(si).set(rr, cc, cell.clone());
+                self.wb.sheet_mut(si).set_with_dynamic_declaration(rr, cc, cell.clone(), !values_only && declarations.at(i, j));
                 if !values_only && !tsv_paste {
                     self.wb.sheet_mut(si).set_style(rr, cc, *st);
                 }
@@ -637,8 +640,9 @@ impl SheetApp {
         if !cut_rewrites.is_empty() {
             for (s, rr, cc, nf) in &cut_rewrites {
                 if let Some(mut cell) = self.wb.sheet(*s).get(*rr, *cc).map(|c| c.into_owned()) {
+                    let declared = self.wb.sheet(*s).is_declared_dynamic_formula(*rr,*cc);
                     cell.formula = Some(nf.as_str().into());
-                    self.wb.sheet_mut(*s).set(*rr, *cc, cell);
+                    self.wb.sheet_mut(*s).set_with_dynamic_declaration(*rr, *cc, cell, declared);
                 }
             }
         }
@@ -688,6 +692,8 @@ impl SheetApp {
             let original_rows = dst_rows.as_deref().map(super::PasteRows::from_visible)
                 .unwrap_or_else(|| super::PasteRows::from_runs(&[(r, target_last_row)]));
             Some(LastPasteState {
+                declarations,
+                before_declarations,
                 original_rows,
                 cf: last_rules,
                 target: crate::sheet_edit_target::SheetEditTarget::current(self, (r,c)),

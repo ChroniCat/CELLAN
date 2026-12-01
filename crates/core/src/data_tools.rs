@@ -872,6 +872,7 @@ impl NumericSort {
                 if self.values[a] == self.values[b] && before_style == after_style { return None; }
                 let number = |i: usize| Cell { value: Value::Number(self.values[i]), formula: None };
                 Some(CellDelta {
+                    dynamic: None,
                     sheet: self.sheet, row: self.first_row + dst as u32, col: self.first_col + col as u32,
                     before: number(a), after: number(b), before_style, after_style,
                 })
@@ -1160,6 +1161,7 @@ impl CompactSort {
                                     return None;
                                 }
                                 return Some(CellDelta {
+                                    dynamic: None,
                                     sheet: *index,
                                     row,
                                     col,
@@ -1507,6 +1509,7 @@ fn reorder_delta_cached(
     let before = before.map(|c| c.into_owned()).unwrap_or_default();
     if before != after || before_style != after_style {
         return Some(CellDelta {
+            dynamic: None,
             sheet: sheet_idx,
             row,
             col,

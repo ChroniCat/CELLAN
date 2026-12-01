@@ -667,6 +667,7 @@ fn prepare(
             let as_ = result.style_of(r, c);
             if !bc.same_input(ac) || bs != as_ {
                 revision_sample.push(undo::CellDelta {
+                    dynamic: None,
                     sheet: sheet_idx,
                     row: r,
                     col: c,
@@ -709,6 +710,7 @@ fn prepare(
                 if let Some(after) = result.get(r, c) {
                     if !after.is_blank() || after_style != 0 {
                         deltas.push(undo::CellDelta {
+                            dynamic: None,
                             sheet: sheet_idx,
                             row: r,
                             col: c,
@@ -720,6 +722,7 @@ fn prepare(
                     }
                 } else if after_style != 0 {
                     deltas.push(undo::CellDelta {
+                        dynamic: None,
                         sheet: sheet_idx,
                         row: r,
                         col: c,

@@ -172,6 +172,7 @@ impl SheetApp {
         }
         let init_h = matrix.len() as u64;
         let init_w = matrix.iter().map(|r| r.len()).max().unwrap_or(0) as u64;
+        let declarations = super::PasteDeclarations::new(self, use_internal, (init_h as u32, init_w as u32));
         if init_h * init_w > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64 {
             self.status = "选择性粘贴范围过大（单次最多支持 50 万个单元格）".into();
             return;
@@ -664,7 +665,14 @@ impl SheetApp {
                 }
                 let sheet = self.wb.sheet_mut(self.sheet_idx);
                 if self.ps_kind != 3 {
-                    sheet.set(r, c, cell);
+                    let declared = if self.ps_op != 0 {
+                        sheet.is_declared_dynamic_formula(r,c)
+                    } else if self.ps_transpose {
+                        declarations.at(j,i)
+                    } else {
+                        declarations.at(i,j)
+                    };
+                    sheet.set_with_dynamic_declaration(r, c, cell, declared);
                     touched.push((si_cur, r, c));
                 }
                 if matches!(self.ps_kind, 0 | 3 | 4 | 6 | 7) {

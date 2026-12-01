@@ -320,7 +320,8 @@ impl SheetApp {
                         cell.formula = None;
                     }
                     if !cell.is_blank() {
-                        self.wb.sheet_mut(si).set(rr, cc, cell);
+                        let declared = !values_only && range.book().sheet(0).is_declared_dynamic_formula(src_r, sc1 + rel_c);
+                        self.wb.sheet_mut(si).set_with_dynamic_declaration(rr, cc, cell, declared);
                     }
                 }
                 if !values_only && src_sid != 0 {
@@ -522,7 +523,8 @@ impl SheetApp {
                     cell.formula = None;
                 }
                 if !cell.is_blank() {
-                    self.wb.sheet_mut(si).set(rr, cc, cell);
+                    let declared = !values_only && range.book().sheet(0).is_declared_dynamic_formula(src_r, clip_rect.1 + rel_c);
+                    self.wb.sheet_mut(si).set_with_dynamic_declaration(rr, cc, cell, declared);
                 }
             }
             if !values_only && src_sid != 0 {
@@ -537,8 +539,9 @@ impl SheetApp {
 
         for (sheet, row, col, formula) in rewrites {
             if let Some(mut cell) = self.wb.sheet(sheet).get(row,col).map(|v| v.into_owned()) {
+                let declared = self.wb.sheet(sheet).is_declared_dynamic_formula(row,col);
                 cell.formula = Some(formula.into());
-                self.wb.sheet_mut(sheet).set(row,col,cell);
+                self.wb.sheet_mut(sheet).set_with_dynamic_declaration(row, col, cell, declared);
             }
         }
         let names_changed = move_refs.replay(&mut self.wb, true);

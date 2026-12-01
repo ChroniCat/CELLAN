@@ -48,16 +48,7 @@ impl Range {
     ) -> Self {
         let mut book = sheetcore::Workbook::new_blank();
         let source = wb.sheet(si);
-        book.sheets[0] = source.search_snapshot();
-        book.sheets[0].identity = source.identity;
-        book.sheets[0].merges = source.merges.clone();
-        book.sheets[0].rich = source.rich.clone();
-        book.sheets[0].hyperlinks = source.hyperlinks.clone();
-        book.sheets[0].hidden_cols = source.hidden_cols.clone();
-        book.sheets[0].hidden_rows = source.hidden_rows.clone();
-        book.sheets[0].hidden_rows_user = source.hidden_rows_user.clone();
-        book.sheets[0].cols = source.cols.clone();
-        book.sheets[0].rows = source.rows.clone();
+        book.sheets[0] = source.clipboard_snapshot();
         book.styles = wb.styles.clone();
         book.date_system = wb.date_system;
         Self {
@@ -161,7 +152,7 @@ impl Range {
                 (None,None) => true,
                 _ => false,
             };
-            same_input
+            same_input && source.is_declared_dynamic_formula(r,c) == live.is_declared_dynamic_formula(r,c)
                 && source.style_of(r, c) == live.style_of(r, c)
                 && source.explicit_style_of(r, c) == live.explicit_style_of(r, c)
         };

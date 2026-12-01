@@ -308,13 +308,16 @@ fn plan(
                 }
             }
             let before = before.map(|c| c.into_owned()).unwrap_or_default();
-            if before == after && before_style == after_style {
+            let before_dynamic = target.is_declared_dynamic_formula(row,dc);
+            let after_dynamic = !values_only && source.is_declared_dynamic_formula(row,sc);
+            if before == after && before_style == after_style && before_dynamic == after_dynamic {
                 continue;
             }
             if deltas.len() >= sheetcore::undo::MAX_DENSE_RECT_KEYS {
                 return Err("整列粘贴实际变更超过 50 万格，请分批粘贴");
             }
             deltas.push(CellDelta {
+                dynamic: (before_dynamic || after_dynamic).then_some((before_dynamic,after_dynamic)),
                 sheet: index,
                 row,
                 col: dc,
@@ -387,8 +390,11 @@ impl SheetApp {
             let mut value_keys = Vec::new();
             let sheet = self.wb.sheet_mut(si);
             for delta in &changes {
-                if delta.before != delta.after {
+                if delta.before != delta.after || delta.dynamic.is_some_and(|(b,a)| b != a) {
                     sheet.set(delta.row, delta.col, delta.after.clone());
+                    if let Some((_,declared)) = delta.dynamic {
+                        sheet.set_dynamic_formula_declaration(delta.row,delta.col,declared);
+                    }
                     value_keys.push((si, delta.row, delta.col));
                 }
                 if delta.before_style != delta.after_style {

@@ -1217,6 +1217,36 @@ impl Sheet {
         shapes
     }
 
+    pub fn dynamic_formula_declarations(&self) -> &CellSet<CellRef> {
+        &self.declared_dynamic_formulas
+    }
+
+    pub fn is_declared_dynamic_formula(&self, row: u32, col: u32) -> bool {
+        !self.declared_dynamic_formulas.is_empty()
+            && self.declared_dynamic_formulas.contains(&CellRef::new(row, col))
+    }
+
+    /// Clipboard and history replace the input declaration even for identical formula text.
+    pub fn set_with_dynamic_declaration(&mut self, row: u32, col: u32, cell: Cell, declared: bool) {
+        let formula = cell.formula.is_some();
+        self.set(row, col, cell);
+        if formula {
+            self.set_dynamic_formula_declaration(row, col, declared);
+        }
+    }
+
+    pub fn set_dynamic_formula_declaration(&mut self, row: u32, col: u32, declared: bool) {
+        if self.is_declared_dynamic_formula(row, col) == declared { return; }
+        let key = CellRef::new(row, col);
+        if declared {
+            if self.formula_of(row, col).is_none() { return; }
+            self.declared_dynamic_formulas.insert(key);
+        } else {
+            self.forget_dynamic_declaration(key);
+        }
+        self.edited = true;
+    }
+
     fn forget_dynamic_declaration(&mut self, key: CellRef) {
         if !self.declared_dynamic_formulas.remove_if_present(&key) { return; }
         let Some((h, w)) = self.spill_shapes.remove(&key) else { return };
@@ -1503,6 +1533,21 @@ impl Sheet {
         snapshot.styles = self.styles.clone();
         snapshot.row_styles = self.row_styles.clone();
         snapshot.col_styles = self.col_styles.clone();
+        snapshot
+    }
+
+    /// Inputs used by delayed clipboard rendering and by internal sparse paste.
+    pub fn clipboard_snapshot(&self) -> Self {
+        let mut snapshot = self.search_snapshot();
+        snapshot.declared_dynamic_formulas = self.declared_dynamic_formulas.clone();
+        snapshot.merges = self.merges.clone();
+        snapshot.rich = self.rich.clone();
+        snapshot.hyperlinks = self.hyperlinks.clone();
+        snapshot.hidden_cols = self.hidden_cols.clone();
+        snapshot.hidden_rows = self.hidden_rows.clone();
+        snapshot.hidden_rows_user = self.hidden_rows_user.clone();
+        snapshot.cols = self.cols.clone();
+        snapshot.rows = self.rows.clone();
         snapshot
     }
 

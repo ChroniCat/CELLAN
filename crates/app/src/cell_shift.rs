@@ -1638,6 +1638,7 @@ impl SheetApp {
                         let after_sid = self.wb.sheet(c.sheet).style_of(c.row, c.col);
                         if local && (changed_cell || prev_sid != after_sid) {
                             local_deltas.push(sheetcore::undo::CellDelta {
+                                dynamic: None,
                                 sheet: c.sheet,
                                 row: c.row,
                                 col: c.col,

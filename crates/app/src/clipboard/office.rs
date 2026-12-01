@@ -265,10 +265,11 @@ impl SheetApp {
                 } else {
                     Value::Text(text.into())
                 };
-                self.wb.sheet_mut(si).set(
+                self.wb.sheet_mut(si).set_with_dynamic_declaration(
                     r,
                     c,
                     Cell { value, formula: cell.formula.as_deref().map(|f| f.into()) },
+                    false,
                 );
 
                 // 格式：按 (基准样式号, Office 样式属性) 缓存去重，避免 10 万格粘贴逐格克隆与重复 intern

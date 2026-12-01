@@ -1239,6 +1239,7 @@ impl WorkbookTx {
                 }
                 sheet_had_delta = true;
                 deltas.push(CellDelta {
+                    dynamic: None,
                     sheet: idx,
                     row: r,
                     col: c,
