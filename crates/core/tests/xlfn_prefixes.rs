@@ -67,6 +67,24 @@ fn local_callbacks_with_builtin_names_roundtrip_their_binding() {
 }
 
 #[test]
+fn callback_arguments_can_come_from_conditional_expressions_and_aliases() {
+    let wb = Workbook::new_blank();
+    for (expr, want_local, value) in [
+        ("LET(f,LAMBDA(second,second(4)),f(IF(TRUE,LAMBDA(x,x*3),LAMBDA(y,y))))", true, 12.0),
+        ("LET(triple,LAMBDA(x,x*3),alias,triple,f,LAMBDA(second,second(4)),f(alias))", true, 12.0),
+        ("LET(second,IF(TRUE,LAMBDA(x,x*3),1),second(4))", true, 12.0),
+        ("LET(second,LAMBDA(x,x+1)(4),SECOND(4))", false, 0.0),
+    ] {
+        let encoded = add_fn_prefixes(expr);
+        assert_eq!(encoded.to_ascii_lowercase().contains("_xlpm.second(4)"), want_local, "{encoded}");
+        let model = formula_from_ooxml(&encoded);
+        assert_eq!(add_fn_prefixes(&model), encoded);
+        assert_eq!(sheetcore::formula::eval_formula(&wb, 0, &model),
+            sheetcore::formula::FValue::Number(value), "{encoded}");
+    }
+}
+
+#[test]
 fn new_functions_get_their_file_prefixes_back() {
     let cases = [
         ("XLOOKUP(A1,B1:B9,C1:C9)", "_xlfn.XLOOKUP(A1,B1:B9,C1:C9)"),

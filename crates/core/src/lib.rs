@@ -1,6 +1,7 @@
 mod cell_text;
 pub mod font_subset;
 pub mod formula;
+mod formula_callable;
 pub mod dbnum;
 pub mod wps_data;
 pub mod mem;
@@ -805,7 +806,8 @@ pub(crate) fn add_fn_prefixes_with_tables(text: &str, table_names: &[String]) ->
                     if valid {
                         let initializer = (function == "LET")
                             .then(|| lambda_literal(&chars, &mask, args[idx + 1])).flatten();
-                        let callable = initializer.is_some();
+                        let callable = function == "LET" && (initializer.is_some()
+                            || formula_callable::expression_is_callable(&chars, &mask, args[idx + 1], &params));
                         params.push((p.clone(), *s..*e, callable));
                         // LET binds after evaluating the initializer. A LAMBDA parameter
                         // is in scope in the body, and neither binding escapes the call.
@@ -845,12 +847,7 @@ pub(crate) fn add_fn_prefixes_with_tables(text: &str, table_names: &[String]) ->
         let callable = sites.peek().is_some() && sites.all(|open| {
             let args = formula_call_args(&chars, &mask, open);
             let Some(&arg) = args.get(arg_index) else { return false; };
-            if lambda_literal(&chars, &mask, arg).is_some() {
-                return true;
-            }
-            let text: String = chars[arg.0..arg.1].iter().collect();
-            params.iter().rev().find(|(p, scope, _)| scope.contains(&arg.0) && p.eq_ignore_ascii_case(text.trim()))
-                .is_some_and(|(_, _, callable)| *callable)
+            formula_callable::expression_is_callable(&chars, &mask, arg, &params)
         });
         params[binding].2 = callable;
     }
