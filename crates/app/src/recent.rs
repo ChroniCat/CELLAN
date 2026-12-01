@@ -73,16 +73,24 @@ pub struct RecentEntry {
     pub pinned: bool,
 }
 
+static RECENT_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static RECENT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn store() -> PathBuf {
     crate::debug_flags::app_dir().join("recent.txt")
 }
 
-/// 快速加载最近打开条目（含固定状态；固定项排在最前，不触盘校验避免断网 SMB 阻塞）。
-pub fn load_entries() -> Vec<RecentEntry> {
+fn load_entries_unlocked() -> Vec<RecentEntry> {
     let Ok(text) = std::fs::read_to_string(store()) else {
         return Vec::new();
     };
     parse_entries(&text)
+}
+
+/// 快速加载最近打开条目（含固定状态；固定项排在最前，不触盘校验避免断网 SMB 阻塞）。
+pub fn load_entries() -> Vec<RecentEntry> {
+    let _guard = RECENT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load_entries_unlocked()
 }
 
 /// 兼容旧调用点：返回路径列表（固定项在前，未固定项按最近顺序在后）。
@@ -132,7 +140,8 @@ pub fn prune_missing_async(
 
 /// 用户主动触发清理本地已不存在的未固定条目（跳过 UNC 网络路径以防断网误删）。
 pub fn prune_missing_manual() -> usize {
-    let mut list = load_entries();
+    let _guard = RECENT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = load_entries_unlocked();
     let before = list.len();
     list.retain(|e| e.pinned || is_network_path(&e.path) || e.path.is_file());
     let removed = before.saturating_sub(list.len());
@@ -144,7 +153,8 @@ pub fn prune_missing_manual() -> usize {
 
 /// 把一个文件提到最前（打开/保存时调用；若已固定则保持固定并提到固定区最前）。
 pub fn touch(path: &Path) {
-    let mut list = load_entries();
+    let _guard = RECENT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = load_entries_unlocked();
     let was_pinned = list.iter().any(|e| e.pinned && same(&e.path, path));
     list.retain(|e| !same(&e.path, path));
     if was_pinned {
@@ -171,7 +181,8 @@ pub fn touch(path: &Path) {
 
 /// 切换某条目的固定状态，返回切换后的固定状态。
 pub fn toggle_pin(path: &Path) -> bool {
-    let mut list = load_entries();
+    let _guard = RECENT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = load_entries_unlocked();
     let mut now_pinned = false;
     if let Some(pos) = list.iter().position(|e| same(&e.path, path)) {
         let mut entry = list.remove(pos);
@@ -205,7 +216,8 @@ pub fn is_pinned(path: &Path) -> bool {
 }
 
 pub fn forget(path: &Path) {
-    let mut list = load_entries();
+    let _guard = RECENT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = load_entries_unlocked();
     let before = list.len();
     list.retain(|e| !same(&e.path, path));
     if list.len() != before {
@@ -301,7 +313,46 @@ fn save_entries(list: &[RecentEntry]) {
         body.push_str(&e.path.display().to_string());
         body.push('\n');
     }
-    let _ = std::fs::write(store(), body);
+    let path = store();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let seq = RECENT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
+    if std::fs::write(&tmp, &body).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let replaced = {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::ffi::OsStrExt;
+                    use windows_sys::Win32::Storage::FileSystem::{
+                        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+                    };
+                    let src_w: Vec<u16> =
+                        tmp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                    let dst_w: Vec<u16> =
+                        path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                    unsafe {
+                        MoveFileExW(
+                            src_w.as_ptr(),
+                            dst_w.as_ptr(),
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                        ) != 0
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            };
+            if !replaced {
+                let _ = std::fs::write(&path, &body);
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    } else {
+        let _ = std::fs::write(&path, &body);
+    }
 }
 
 #[cfg(test)]

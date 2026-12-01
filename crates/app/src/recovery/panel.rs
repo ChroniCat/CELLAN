@@ -242,15 +242,30 @@ impl SheetApp {
         {
             return;
         }
-        let active_cells: usize = self.wb.sheets.iter().map(|s| s.len()).sum();
+        // Compute cell volume across ONLY the tabs that actually need a recovery snapshot so a
+        // clean 30MB active tab never throttles a small dirty parked tab (and vice versa).
+        let mut dirty_cells: usize = 0;
+        let mut dirty_tab_opening_or_saving = false;
+        if active_needs_snapshot {
+            dirty_cells = dirty_cells.saturating_add(self.wb.sheets.iter().map(|s| s.len()).sum::<usize>());
+            dirty_tab_opening_or_saving |= self.tasks.saving.is_some() || self.tasks.open_rx.is_some();
+        }
+        for tab in &self.tabs {
+            let TabSlot::Parked(doc) = tab else { continue };
+            if needs_snapshot(doc.doc_uid, doc.doc_gen, doc.wb.dirty, doc.tasks.open_rx.is_some()) {
+                dirty_cells = dirty_cells.saturating_add(doc.wb.sheets.iter().map(|s| s.len()).sum::<usize>());
+                dirty_tab_opening_or_saving |= doc.tasks.saving.is_some() || doc.tasks.open_rx.is_some();
+            }
+        }
         let mut interval =
             std::time::Duration::from_secs(u64::from(self.prefs.autorecover_secs.clamp(10, 3600)));
-        if active_cells >= 100_000 {
+        if dirty_cells >= 100_000 {
             // Large workbooks (e.g. 30MB / 100k+ cells) take multiple seconds to zip and clone
             // heavily; enforce a sensible 3-minute floor so AutoRecover never causes 1-minute stalls.
             interval = interval.max(std::time::Duration::from_secs(180));
         }
-        let remaining = interval.saturating_sub(self.recovery_last_tick.elapsed());
+        let elapsed = self.recovery_last_tick.elapsed();
+        let remaining = interval.saturating_sub(elapsed);
         if !remaining.is_zero() {
             ctx.request_repaint_after(remaining);
             return;
@@ -258,6 +273,8 @@ impl SheetApp {
         // Defer AutoRecover snapshots while the user is actively typing, dragging, or running a
         // background recalc (and for large workbooks, while a manual save or open is already active)
         // so `Workbook::clone()` + ZIP serialization never contends with interactive frames.
+        // Cap deferral at `interval + 60s` so continuous editing/BG recalc can never starve recovery.
+        let max_defer = interval.saturating_add(std::time::Duration::from_secs(60));
         let user_busy = self.editing.is_some()
             || self
                 .tasks
@@ -270,9 +287,8 @@ impl SheetApp {
             || self.fill_drag.is_some()
             || self.chart_drag.is_some()
             || self.pic_drag.is_some()
-            || (active_cells >= 50_000
-                && (self.tasks.saving.is_some() || self.tasks.open_rx.is_some()));
-        if user_busy {
+            || (dirty_cells >= 50_000 && dirty_tab_opening_or_saving);
+        if user_busy && elapsed < max_defer {
             ctx.request_repaint_after(std::time::Duration::from_millis(1500));
             return;
         }

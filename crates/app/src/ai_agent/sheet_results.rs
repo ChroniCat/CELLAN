@@ -166,6 +166,7 @@ impl SheetApp {
     /// Whether cells written after `ai_calc_base` was calculated can be recalculated alone.
     fn ai_incremental_safe(&self) -> bool {
         self.deps_built
+            && self.pending_dep_updates.is_empty()
             && !self.deps.requires_full_recalc()
             && workbook_supports_incremental_ai_calc(&self.wb)
     }
@@ -192,6 +193,7 @@ impl SheetApp {
         }
         let revision = self.ai_calc_revision();
         let base = self.ai.calc_base.take().filter(|b| b.revision == revision);
+        let _ = self.flush_pending_dep_updates();
         let incremental = base
             .and_then(|base| {
                 let live_safe = self.ai_incremental_safe();

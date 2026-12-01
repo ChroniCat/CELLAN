@@ -682,6 +682,7 @@ impl SheetApp {
             &frozen_cols,
             &mut vis_merges,
         );
+        let mut cf_partial = false;
         let cf_map: std::sync::Arc<std::collections::HashMap<(u32, u32), sheetcore::cf::Overlay>> =
             if self.wb.sheet(si).cf.blocks.is_empty() {
                 std::sync::Arc::new(std::collections::HashMap::new())
@@ -778,6 +779,7 @@ impl SheetApp {
                                 && key.9.0 == rows.revision() && key.10.0 == cols.revision()
                         })
                     };
+                    let resuming_partial = previous.as_ref().is_some_and(|(k, _, _)| k.6 == Some(u32::MAX));
                     let mut overlays = std::collections::HashMap::new();
                     let mut evaluated = std::collections::HashSet::new();
                     let mut row_rules: Option<sheetcore::cf::RowRules<'_>> = None;
@@ -854,8 +856,15 @@ impl SheetApp {
                     // When budgeted scroll CF timed out mid-viewport, store a partial cache key
                     // (last body col sentinel = Some(u32::MAX)) so the next frame inherits all
                     // evaluated cells via `previous` and finishes the remaining strip smoothly.
-                    let store_key = if cf_timed_out {
+                    // Also bump `content_rev` + invalidate viewport whenever completing a partial
+                    // pass so `PreparedCell`s built with `cf_overlay: None` on the timed-out frame
+                    // re-validate their `cf_overlay` and never stick as missing-CF replays.
+                    if cf_timed_out || resuming_partial {
+                        self.cf_inputs.grid.content_rev = self.cf_inputs.grid.content_rev.wrapping_add(1);
                         self.cf_inputs.grid.invalidate_viewport();
+                    }
+                    cf_partial = cf_timed_out;
+                    let store_key = if cf_timed_out {
                         ctx.request_repaint();
                         (cf_key.0, cf_key.1, cf_key.2, cf_key.3, cf_key.4, cf_key.5, Some(u32::MAX), cf_key.7, cf_key.8, cf_key.9, cf_key.10)
                     } else {
@@ -1345,9 +1354,10 @@ impl SheetApp {
             grid_line, grid_stroke,
         };
         self.draw_frozen_cells(ui, ctx, &surface, &lines, frozen, dumping, &mut dump);
-        // 统一重放正文与冻结区的迷你图和条件格式图标，并落定整视口缓存键（peer_locks 移至顶层覆盖层，不破坏 viewport_hit）
+        // 统一重放正文与冻结区的迷你图和条件格式图标，并落定整视口缓存键（peer_locks 移至顶层覆盖层，不破坏 viewport_hit；
+        // 若本帧条件格式分帧预算截断，则不写入 viewport.key，确保下一帧补全剩余行）
         if !dumping {
-            if !viewport_hit {
+            if !viewport_hit && !cf_partial {
                 self.cf_inputs.grid.viewport.key = Some(vp_key);
             }
             for i in 0..self.cf_inputs.grid.viewport.extra_sparks.len() {

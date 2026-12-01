@@ -801,6 +801,9 @@ impl SheetApp {
                     && !self.deps.requires_full_recalc()
                     && !self.tasks.needs_full
                 {
+                    if self.tasks.open_rx.is_some() {
+                        self.open_edited_keys_overflow = true;
+                    }
                     for &tk in &touched_keys {
                         self.update_dependency(tk);
                     }
@@ -812,6 +815,9 @@ impl SheetApp {
                         self.cancel_silent_recalc();
                     }
                 } else {
+                    if self.tasks.open_rx.is_some() {
+                        self.open_edited_keys_overflow = true;
+                    }
                     if self.deps_built {
                         for &tk in &touched_keys {
                             self.update_dependency(tk);
@@ -966,6 +972,7 @@ impl SheetApp {
                     &formula_seeds,
                     std::time::Duration::from_millis(50),
                 ) && self.deps_built
+                    && self.flush_pending_dep_updates()
                     && self.deps.edit_closure_limited(&formula_seeds, 128).is_some()
                 {
                     sheetcore::formula::recalc_dirty(&mut preview_wb, &self.deps, &formula_seeds);
@@ -1216,7 +1223,7 @@ impl SheetApp {
         self.undo = sheetcore::undo::UndoStack::new();
         self.audit_state = audit_ui::DocAuditState::default();
         self.audit_archive_msg = None;
-        self.deps = sheetcore::formula::deps::Deps::empty().into();
+        self.set_deps(sheetcore::formula::deps::Deps::empty().into());
         self.deps_built = true;
         self.bg_deps_rx = None;
         if let Some(c) = self.bg_recalc_cancel.take() {

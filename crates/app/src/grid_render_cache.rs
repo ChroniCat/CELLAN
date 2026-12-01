@@ -1017,6 +1017,11 @@ fn cf_stat_area(cf_sheet: &cf::CfSheet) -> u64 {
 
 fn expr_may_cross_sheet(formula: &str) -> bool {
     formula.contains('!')
+        || formula.contains('[')
+        || formula
+            .as_bytes()
+            .windows(8)
+            .any(|w| w.eq_ignore_ascii_case(b"indirect"))
 }
 
 fn cf_rule_formulas(rule: &cf::CfRule, mut f: impl FnMut(&str)) {

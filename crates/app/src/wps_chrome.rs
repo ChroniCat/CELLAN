@@ -2043,23 +2043,35 @@ impl SheetApp {
                 let tab_space = (content_right - content_left).max(1.0);
                 let label_limit = tab_space.min(192.0);
                 // Cache shaped sheet-tab galleys across frames so 30–100 sheet workbooks avoid
-                // re-shaping every tab label on every pointer move / frame.
+                // re-shaping every tab label on every pointer move / frame. Keyed on DPI, theme,
+                // egui font texture atlas identity, and system-font generation so atlas reallocations
+                // never leave stale glyph UV coordinates.
                 #[derive(Clone, Default)]
                 struct SheetTabGalleyCache {
                     ppp_bits: u32,
                     theme: crate::theme::AppTheme,
+                    font_atlas: crate::grid_render_cache::FontAtlasId,
+                    sys_fonts_gen: u64,
                     entries: std::collections::HashMap<(u64, bool, u32), (String, std::sync::Arc<egui::Galley>)>,
                 }
                 let tab_galley_cache_id = egui::Id::new("wps_sheet_tab_galley_cache");
                 let ppp_bits = ctx.pixels_per_point().to_bits();
                 let theme_now = pal.theme;
+                let font_atlas_now = crate::grid_render_cache::FontAtlasId::current(ctx);
+                let sys_fonts_gen_now = crate::system_fonts::generation();
                 let cached_tab_label = |ui: &egui::Ui, sheet_id: u64, name: &str, active: bool, max_w: f32| -> std::sync::Arc<egui::Galley> {
                     let key = (sheet_id, active, max_w.to_bits());
                     let hit = ui.ctx().data_mut(|d| {
                         let cache = d.get_temp_mut_or_default::<SheetTabGalleyCache>(tab_galley_cache_id);
-                        if cache.ppp_bits != ppp_bits || cache.theme != theme_now {
+                        if cache.ppp_bits != ppp_bits
+                            || cache.theme != theme_now
+                            || cache.font_atlas != font_atlas_now
+                            || cache.sys_fonts_gen != sys_fonts_gen_now
+                        {
                             cache.ppp_bits = ppp_bits;
                             cache.theme = theme_now;
+                            cache.font_atlas = font_atlas_now.clone();
+                            cache.sys_fonts_gen = sys_fonts_gen_now;
                             cache.entries.clear();
                             return None;
                         }

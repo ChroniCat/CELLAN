@@ -68,6 +68,126 @@ pub(crate) struct AuditSaveReceipt {
     pub precomputed_verification: Option<Option<sheetcore::audit::AuditVerification>>,
 }
 
+/// Result returned by an asynchronous `AuditSync` verification worker, carrying the exact
+/// verified workbook snapshot (`baseline`) plus launch-time `doc_gen`/`event_seq` so concurrent
+/// edits made during verification are preserved rather than silently absorbed into the baseline.
+pub(crate) struct AuditSyncAsyncResult {
+    pub doc_uid: u64,
+    pub doc_gen: u64,
+    pub event_seq: u64,
+    pub verified: Option<(
+        std::sync::Arc<sheetcore::audit::AuditLog>,
+        Option<sheetcore::audit::AuditVerification>,
+        Box<Workbook>,
+    )>,
+}
+
+/// Snapshot of workbook- and sheet-level formula invariants captured at `OpenMsg::Loaded` so
+/// `OpenMsg::DepsReady` / `OpenMsg::Recalced` only reuse/patch loaded `Deps` when no structural,
+/// defined-name, table, filter/hidden-row, array, or calculation-mode mutation occurred in flight.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpenBaselineFingerprint {
+    coord_epoch: u64,
+    date_system: u8,
+    compatibility_version: u32,
+    calc_manual: bool,
+    precision_as_displayed: bool,
+    calc_iterate: bool,
+    calc_max_iterations: u32,
+    calc_max_change_bits: u64,
+    names_hash: u64,
+    sheets: Vec<OpenSheetBaselineFp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OpenSheetBaselineFp {
+    identity: u64,
+    name_hash: u64,
+    tables_hash: u64,
+    arrays_hash: u64,
+    hidden_rows_rev: u64,
+    hidden_rows_user_rev: u64,
+    display_style_rev: u64,
+}
+
+impl OpenBaselineFingerprint {
+    pub(crate) fn capture(wb: &Workbook) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut nh = std::collections::hash_map::DefaultHasher::new();
+        wb.names.hash(&mut nh);
+        let names_hash = nh.finish();
+        let sheets = wb
+            .sheets
+            .iter()
+            .map(|sh| {
+                let mut sh_name_h = std::collections::hash_map::DefaultHasher::new();
+                sh.name.hash(&mut sh_name_h);
+                let mut th = std::collections::hash_map::DefaultHasher::new();
+                sh.tables.len().hash(&mut th);
+                for t in &sh.tables {
+                    t.name.hash(&mut th);
+                    t.range.hash(&mut th);
+                    t.header_row.hash(&mut th);
+                    t.totals_row.hash(&mut th);
+                    t.columns.len().hash(&mut th);
+                    for col in &t.columns {
+                        col.hash(&mut th);
+                    }
+                }
+                let mut ah = std::collections::hash_map::DefaultHasher::new();
+                sh.arrays.hash(&mut ah);
+                OpenSheetBaselineFp {
+                    identity: sh.identity,
+                    name_hash: sh_name_h.finish(),
+                    tables_hash: th.finish(),
+                    arrays_hash: ah.finish(),
+                    hidden_rows_rev: sh.hidden_rows.revision(),
+                    hidden_rows_user_rev: sh.hidden_rows_user.revision(),
+                    display_style_rev: sh.display_style_revision(),
+                }
+            })
+            .collect();
+        Self {
+            coord_epoch: wb.coord_epoch(),
+            date_system: wb.date_system as u8,
+            compatibility_version: wb.compatibility_version,
+            calc_manual: wb.calc_manual,
+            precision_as_displayed: wb.precision_as_displayed,
+            calc_iterate: wb.calc_iterate,
+            calc_max_iterations: wb.calc_max_iterations,
+            calc_max_change_bits: wb.calc_max_change.to_bits(),
+            names_hash,
+            sheets,
+        }
+    }
+
+    pub(crate) fn matches(&self, live: &Workbook) -> bool {
+        let cur = Self::capture(live);
+        if self.coord_epoch != cur.coord_epoch
+            || self.date_system != cur.date_system
+            || self.compatibility_version != cur.compatibility_version
+            || self.calc_manual != cur.calc_manual
+            || self.precision_as_displayed != cur.precision_as_displayed
+            || self.calc_iterate != cur.calc_iterate
+            || self.calc_max_iterations != cur.calc_max_iterations
+            || self.calc_max_change_bits != cur.calc_max_change_bits
+            || self.names_hash != cur.names_hash
+            || self.sheets.len() != cur.sheets.len()
+        {
+            return false;
+        }
+        self.sheets.iter().zip(&cur.sheets).all(|(a, b)| {
+            a.identity == b.identity
+                && a.name_hash == b.name_hash
+                && a.tables_hash == b.tables_hash
+                && a.arrays_hash == b.arrays_hash
+                && a.hidden_rows_rev == b.hidden_rows_rev
+                && a.hidden_rows_user_rev == b.hidden_rows_user_rev
+                && (!live.precision_as_displayed || a.display_style_rev == b.display_style_rev)
+        })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct DocumentTasks {
     pub open_rx: Option<Receiver<OpenMsg>>,
@@ -77,6 +197,15 @@ pub(crate) struct DocumentTasks {
     /// When `true`, the open worker delivers `OpenAuxData` on `open_aux_rx` in parallel with
     /// dependency building so `OpenMsg::Loaded` does zero sync disk I/O or full-workbook hashing.
     pub open_aux_pending: bool,
+    /// Per-document async audit verification channel (carried across tab switches with `ParkedDoc`).
+    pub audit_verify_rx: Option<Receiver<(u64, u64, Option<sheetcore::audit::AuditVerification>)>>,
+    /// Per-document async `AuditSync` verification channel (carried across tab switches with `ParkedDoc`).
+    pub audit_sync_rx: Option<Receiver<AuditSyncAsyncResult>>,
+    /// Workbook/sheet formula invariants captured when `OpenMsg::Loaded` arrives.
+    pub open_baseline_fp: Option<OpenBaselineFingerprint>,
+    /// Per-sheet `cell_revision()` updated ONLY after `fast_recalc_cells` records edited keys during open;
+    /// any mismatch on `DepsReady`/`Recalced` proves an untracked mutation occurred.
+    pub open_tracked_revs: Vec<u64>,
     /// The first visible caches are still being checked by this document's open worker.
     pub checking_open_formulas: bool,
     pub reorder: Option<super::data_reorder::Pending>,
