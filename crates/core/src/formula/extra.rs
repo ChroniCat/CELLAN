@@ -3,49 +3,20 @@
 
 use super::dist;
 mod bessel;
+mod regex;
 use super::functions::{
     arg, current_date_system, date_to_serial_in, first_numbers, int_arg, match_criteria, num,
     numbers, opt_num, r, range_dims, range_get, serial_to_date_in, text,
 };
 use super::{Arg, ErrKind, FValue};
 use crate::model::DateSystem;
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::Arc;
 
-type CompiledRegex = Result<Arc<regex::Regex>, ErrKind>;
-
-static REGEX_CACHE: LazyLock<RwLock<std::collections::HashMap<String, CompiledRegex>>> =
-    LazyLock::new(|| RwLock::new(std::collections::HashMap::new()));
-
-thread_local! {
-    static LAST_REGEX: std::cell::RefCell<Option<(String, CompiledRegex)>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-fn cached_regex(pat: &str) -> CompiledRegex {
-    if pat.len() > 2048 {
-        return regex::Regex::new(pat).map(Arc::new).map_err(|_| ErrKind::Value);
+fn regex_option(args: &[Arg], i: usize) -> Result<i64, ErrKind> {
+    match args.get(i) {
+        Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, i),
+        _ => Ok(0),
     }
-    LAST_REGEX.with(|slot| {
-        if let Some((last_pat, res)) = slot.borrow().as_ref()
-            && last_pat == pat
-        {
-            return res.clone();
-        }
-        if let Some(res) = REGEX_CACHE.read().unwrap().get(pat).cloned() {
-            *slot.borrow_mut() = Some((pat.to_owned(), res.clone()));
-            return res;
-        }
-        let compiled = regex::Regex::new(pat).map(Arc::new).map_err(|_| ErrKind::Value);
-        {
-            let mut map = REGEX_CACHE.write().unwrap();
-            if map.len() >= 256 {
-                map.clear();
-            }
-            map.insert(pat.to_owned(), compiled.clone());
-        }
-        *slot.borrow_mut() = Some((pat.to_owned(), compiled.clone()));
-        compiled
-    })
 }
 
 /// 双参数分布的统一入口：Excel 的 cumulative 是第三个参数
@@ -3671,105 +3642,51 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
 
         // ============================ 正则（Excel 365 全可选参数）
         "REGEXTEST" => r(|| {
-            let text_ = text(args, 0)?;
-            let pat = text(args, 1)?;
-            let ci = match args.get(2) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 2)? == 1,
-                _ => false,
-            };
-            let eff_pat = if ci { format!("(?i){pat}") } else { pat };
-            let re = cached_regex(&eff_pat)?;
-            Ok(FValue::Bool(re.is_match(&text_)))
+            let subject = text(args, 0)?;
+            let pattern = regex::compile(&text(args, 1)?, regex_option(args, 2)? == 1)?;
+            Ok(FValue::Bool(pattern.matches(&subject)?.next()?))
         }),
         "REGEXEXTRACT" => r(|| {
-            let text_ = text(args, 0)?;
-            let pat = text(args, 1)?;
-            let return_mode = match args.get(2) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 2)?,
-                _ => 0,
-            };
-            let ci = match args.get(3) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 3)? == 1,
-                _ => false,
-            };
-            let eff_pat = if ci { format!("(?i){pat}") } else { pat };
-            let re = cached_regex(&eff_pat)?;
-            match return_mode {
-                0 => match re.find(&text_) {
-                    Some(m) => Ok(FValue::Text(m.as_str().into())),
-                    None => Err(ErrKind::Na),
+            let subject = text(args, 0)?;
+            let pattern = regex::compile(&text(args, 1)?, regex_option(args, 3)? == 1)?;
+            let mut matches = pattern.matches(&subject)?;
+            let mode = regex_option(args, 2)?;
+            if !(0..=2).contains(&mode) {
+                return Err(ErrKind::Value);
+            }
+            if !matches.next()? {
+                return Err(ErrKind::Na);
+            }
+            let value = |s: &str| FValue::Text(s.into());
+            let mut hits = Vec::new();
+            match mode {
+                0 => return Ok(value(matches.group(0)?)),
+                1 => loop {
+                    hits.push(value(matches.group(0)?));
+                    if !matches.next()? {
+                        break;
+                    }
                 },
-                1 => {
-                    let hits: Vec<FValue> = re
-                        .find_iter(&text_)
-                        .map(|m| FValue::Text(m.as_str().into()))
-                        .collect();
-                    if hits.is_empty() {
-                        Err(ErrKind::Na)
-                    } else if hits.len() == 1 {
-                        Ok(hits.into_iter().next().unwrap())
-                    } else {
-                        Ok(FValue::Array(Arc::new(super::value::Array::new(1, hits.len(), hits))))
+                _ => {
+                    let groups = matches.group_count();
+                    for i in usize::from(groups > 1)..groups {
+                        hits.push(value(matches.group(i)?));
                     }
                 }
-                2 => match re.captures(&text_) {
-                    Some(caps) => {
-                        let start = if caps.len() > 1 { 1 } else { 0 };
-                        let groups: Vec<FValue> = (start..caps.len())
-                            .map(|i| FValue::Text(caps.get(i).map(|m| m.as_str()).unwrap_or_default().into()))
-                            .collect();
-                        if groups.len() == 1 {
-                            Ok(groups.into_iter().next().unwrap())
-                        } else {
-                            Ok(FValue::Array(Arc::new(super::value::Array::new(
-                                1,
-                                groups.len(),
-                                groups,
-                            ))))
-                        }
-                    }
-                    None => Err(ErrKind::Na),
-                },
-                _ => Err(ErrKind::Value),
+            }
+            if hits.len() == 1 {
+                Ok(hits.pop().unwrap())
+            } else {
+                let (rows, cols) = if mode == 1 { (hits.len(), 1) } else { (1, hits.len()) };
+                Ok(FValue::Array(Arc::new(super::value::Array::new(rows, cols, hits))))
             }
         }),
         "REGEXREPLACE" => r(|| {
-            let text_ = text(args, 0)?;
-            let pat = text(args, 1)?;
-            let rep = text(args, 2)?;
-            let occurrence = match args.get(3) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 3)?,
-                _ => 0,
-            };
-            let ci = match args.get(4) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 4)? == 1,
-                _ => false,
-            };
-            let eff_pat = if ci { format!("(?i){pat}") } else { pat };
-            let re = cached_regex(&eff_pat)?;
-            if occurrence == 0 {
-                return Ok(FValue::Text(re.replace_all(&text_, rep.as_str()).as_ref().into()));
-            }
-            let caps_list: Vec<regex::Captures<'_>> = re.captures_iter(&text_).collect();
-            let target_idx = if occurrence > 0 {
-                let k = (occurrence - 1) as usize;
-                (k < caps_list.len()).then_some(k)
-            } else {
-                let k = occurrence.unsigned_abs() as usize;
-                (k > 0 && k <= caps_list.len()).then(|| caps_list.len() - k)
-            };
-            let Some(ti) = target_idx else {
-                return Ok(FValue::Text(text_.into()));
-            };
-            let caps = &caps_list[ti];
-            let m = caps.get(0).unwrap();
-            let mut expanded = String::new();
-            caps.expand(&rep, &mut expanded);
-            let mut out = String::with_capacity(text_.len() + expanded.len());
-            out.push_str(&text_[..m.start()]);
-            out.push_str(&expanded);
-            out.push_str(&text_[m.end()..]);
-            Ok(FValue::Text(out.into()))
+            let subject = text(args, 0)?;
+            let pattern = regex::compile(&text(args, 1)?, regex_option(args, 4)? == 1)?;
+            let replacement = text(args, 2)?;
+            let result = pattern.matches(&subject)?.replace(&replacement, regex_option(args, 3)?)?;
+            Ok(FValue::Text(result.into()))
         }),
 
         // ============================ DBCS 双字节文本函数（中文财务常用）
