@@ -2753,33 +2753,54 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "MODE.SNGL" => r(|| {
             let v = numbers(args, 0)?;
-            let mut best: Option<(f64, usize)> = None;
-            for x in &v {
-                let c = v.iter().filter(|y| **y == *x).count();
-                if c > 1 && best.map(|(_, bc)| c > bc).unwrap_or(true) {
-                    best = Some((*x, c));
+            let mut counts: super::fxhash::FxHashMap<u64, (f64, usize, usize)> =
+                super::fxhash::FxHashMap::default();
+            for (idx, &x) in v.iter().enumerate() {
+                if x.is_nan() {
+                    continue;
+                }
+                let k = if x == 0.0 { 0.0f64.to_bits() } else { x.to_bits() };
+                counts
+                    .entry(k)
+                    .and_modify(|e| e.1 += 1)
+                    .or_insert((x, 1, idx));
+            }
+            let mut best: Option<(f64, usize, usize)> = None;
+            for (_, (val, cnt, first_idx)) in counts {
+                if cnt < 2 {
+                    continue;
+                }
+                if best.is_none_or(|(_, bc, bi)| cnt > bc || (cnt == bc && first_idx < bi)) {
+                    best = Some((val, cnt, first_idx));
                 }
             }
-            best.map(|(x, _)| FValue::number(x)).ok_or(ErrKind::Na)
+            best.map(|(x, _, _)| FValue::number(x)).ok_or(ErrKind::Na)
         }),
         "MODE.MULT" => r(|| {
             let v = numbers(args, 0)?;
-            let mut out: Vec<(f64, usize)> = Vec::new();
-            for x in &v {
-                let c = v.iter().filter(|y| **y == *x).count();
-                if c > 1 && !out.iter().any(|(y, _)| *y == *x) {
-                    out.push((*x, c));
+            let mut counts: super::fxhash::FxHashMap<u64, (f64, usize, usize)> =
+                super::fxhash::FxHashMap::default();
+            for (idx, &x) in v.iter().enumerate() {
+                if x.is_nan() {
+                    continue;
                 }
+                let k = if x == 0.0 { 0.0f64.to_bits() } else { x.to_bits() };
+                counts
+                    .entry(k)
+                    .and_modify(|e| e.1 += 1)
+                    .or_insert((x, 1, idx));
             }
+            let mut out: Vec<(f64, usize, usize)> = counts
+                .into_values()
+                .filter(|&(_, cnt, _)| cnt > 1)
+                .collect();
             if out.is_empty() {
                 return Err(ErrKind::Na);
             }
-            let top = out.iter().map(|(_, c)| *c).max().unwrap();
-            let vals: Vec<FValue> = out
-                .into_iter()
-                .filter(|(_, c)| *c == top)
-                .map(|(x, _)| FValue::number(x))
-                .collect();
+            let top = out.iter().map(|&(_, c, _)| c).max().unwrap();
+            out.retain(|&(_, c, _)| c == top);
+            out.sort_unstable_by_key(|&(_, _, first_idx)| first_idx);
+            let vals: Vec<FValue> = out.into_iter().map(|(x, _, _)| FValue::number(x)).collect();
             Ok(FValue::Array(Arc::new(super::value::Array::new(vals.len(), 1, vals))))
         }),
         "AGGREGATE" => r(|| {

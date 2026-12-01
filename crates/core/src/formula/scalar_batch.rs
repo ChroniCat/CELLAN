@@ -101,6 +101,7 @@ fn numeric_binary(
 
 fn literal_area(
     wb: &Workbook,
+    sheet_ix: Option<&super::SheetNameIndex>,
     scope: Option<&HashSet<CellKey>>,
     sheet: usize,
     a: &RefExpr,
@@ -132,10 +133,16 @@ fn literal_area(
         return false;
     }
     let target_si = match a.sheet.as_deref().or(b.sheet.as_deref()) {
-        Some(name) => match wb.sheets.iter().position(|s| s.name.eq_ignore_ascii_case(name)) {
-            Some(idx) => idx,
-            None => return false,
-        },
+        Some(name) => {
+            let found = match sheet_ix {
+                Some(ix) => ix.find(name),
+                None => wb.sheets.iter().position(|s| s.name.eq_ignore_ascii_case(name)),
+            };
+            match found {
+                Some(idx) => idx,
+                None => return false,
+            }
+        }
         None => sheet,
     };
     let (top, bottom) = (ar.min(br) as u32, ar.max(br) as u32);
@@ -149,6 +156,7 @@ fn literal_area(
 
 fn independent(
     wb: &Workbook,
+    sheet_ix: Option<&super::SheetNameIndex>,
     scope: Option<&HashSet<CellKey>>,
     sheet: usize,
     node: &Node,
@@ -157,11 +165,12 @@ fn independent(
 ) -> bool {
     match node {
         Node::Number(_) | Node::Text(_) | Node::Bool(_) | Node::Empty | Node::Err(_) => true,
-        Node::Ref(a) => literal_area(wb, scope, sheet, a, a, dr, dc),
-        Node::Range(a, b) => literal_area(wb, scope, sheet, a, b, dr, dc),
-        Node::Unary(_, v) | Node::Percent(v) => independent(wb, scope, sheet, v, dr, dc),
+        Node::Ref(a) => literal_area(wb, sheet_ix, scope, sheet, a, a, dr, dc),
+        Node::Range(a, b) => literal_area(wb, sheet_ix, scope, sheet, a, b, dr, dc),
+        Node::Unary(_, v) | Node::Percent(v) => independent(wb, sheet_ix, scope, sheet, v, dr, dc),
         Node::Binary(_, a, b) => {
-            independent(wb, scope, sheet, a, dr, dc) && independent(wb, scope, sheet, b, dr, dc)
+            independent(wb, sheet_ix, scope, sheet, a, dr, dc)
+                && independent(wb, sheet_ix, scope, sheet, b, dr, dc)
         }
         Node::Func(name, args)
             if matches!(
@@ -204,7 +213,8 @@ fn independent(
                     | FuncId::Now
             ) =>
         {
-            args.iter().all(|v| independent(wb, scope, sheet, v, dr, dc))
+            args.iter()
+                .all(|v| independent(wb, sheet_ix, scope, sheet, v, dr, dc))
         }
         _ => false,
     }
@@ -212,6 +222,7 @@ fn independent(
 
 fn evaluate_cell<'a>(
     wb: &'a Workbook,
+    sheet_ix: Option<&super::SheetNameIndex>,
     scope: Option<&'a HashSet<CellKey>>,
     shared: Option<&'a SharedCalcCaches>,
     ctx: EvalCtx,
@@ -242,10 +253,13 @@ fn evaluate_cell<'a>(
         super::compiled::ScalarKind::CrossSheet => {
             super::compiled::eval_projected_scalar(node, dr, dc, &mut |sh_opt, r, c| {
                 let target_si = match sh_opt {
-                    Some(name) => wb
-                        .sheets
-                        .iter()
-                        .position(|s| s.name.eq_ignore_ascii_case(name))?,
+                    Some(name) => match sheet_ix {
+                        Some(ix) => ix.find(name)?,
+                        None => wb
+                            .sheets
+                            .iter()
+                            .position(|s| s.name.eq_ignore_ascii_case(name))?,
+                    },
                     None => sheet,
                 };
                 match wb.sheet(target_si).get_view(r, c) {
@@ -269,7 +283,7 @@ fn evaluate_cell<'a>(
             if let Some(value) = numeric_binary(wb, scope, sheet, node, dr, dc) {
                 return Some(value.map_or_else(FValue::Error, FValue::Number));
             }
-            if !independent(wb, scope, sheet, node, dr, dc) {
+            if !independent(wb, sheet_ix, scope, sheet, node, dr, dc) {
                 return None;
             }
             let calc = worker.get_or_insert_with(|| Calc::new_worker(wb, ctx, scope, shared));
@@ -332,6 +346,11 @@ pub(super) fn evaluate_in<'a>(
     if workers < 2 {
         return None;
     }
+    let sheet_ix_owned = match shared {
+        Some(s) => s.sheet_index_for(wb),
+        None => super::SheetNameIndex::build_if_needed(wb).map(std::sync::Arc::new),
+    };
+    let sheet_ix = sheet_ix_owned.as_deref();
     const SAMPLES: usize = 16;
     let stride = keys.len() / SAMPLES;
     let mut probe = None;
@@ -339,7 +358,7 @@ pub(super) fn evaluate_in<'a>(
         (0..SAMPLES)
             .filter(|&i| {
                 let slot = i * stride + (i * 37 + 17) % stride;
-                evaluate_cell(wb, scope, shared, ctx, keys[slot], &mut probe).is_some()
+                evaluate_cell(wb, sheet_ix, scope, shared, ctx, keys[slot], &mut probe).is_some()
             })
             .count()
     });
@@ -374,7 +393,7 @@ pub(super) fn evaluate_in<'a>(
                         aborted.store(true, Ordering::Relaxed);
                         return;
                     }
-                    let v = evaluate_cell(wb, scope, shared, ctx, key, &mut worker);
+                    let v = evaluate_cell(wb, sheet_ix, scope, shared, ctx, key, &mut worker);
                     completed += usize::from(v.is_some());
                     vals.push(v);
                 }
@@ -539,7 +558,7 @@ mod tests {
                     formula: Some(source.into()),
                 },
             );
-            let actual = evaluate_cell(&wb, None, None, ctx, (0, 2, 0), &mut None);
+            let actual = evaluate_cell(&wb, None, None, None, ctx, (0, 2, 0), &mut None);
             if source == "=@A1" {
                 assert!(actual.is_none());
             } else {
@@ -575,7 +594,7 @@ mod tests {
                 },
             );
             assert!(
-                evaluate_cell(&wb, None, None, ctx, (0, 2, 0), &mut None).is_none(),
+                evaluate_cell(&wb, None, None, None, ctx, (0, 2, 0), &mut None).is_none(),
                 "{source}"
             );
         }

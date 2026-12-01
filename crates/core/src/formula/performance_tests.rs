@@ -450,9 +450,19 @@ fn alternating_criteria_groups_survive_other_ranges_and_remain_bounded() {
         if columns.len() == 3 {
             assert!(calc.grouped_criteria.iter().all(|cache| cache.built_ranges() == 3));
         } else {
-            assert!(calc.grouped_criteria.iter().all(|cache| cache.entries_len() <= 4));
+            // Wide multi-column reports (5 alternating SUMIFS/COUNTIFS columns) must all warm up & stay resident.
+            assert!(calc.grouped_criteria.iter().all(|cache| cache.built_ranges() == 5));
         }
     }
+    // Probing >32 distinct ranges must remain strictly bounded at MAX_ENTRIES (32).
+    for end_row in 260..300 {
+        for key in 0..2 {
+            let src = format!("SUMIFS(F1:F{end_row},A1:A{end_row},{key})");
+            let node = parse(&src).unwrap();
+            let _ = calc.eval_node(&node, 0);
+        }
+    }
+    assert!(calc.grouped_criteria[0].entries_len() <= 32);
 }
 
 #[test]
@@ -1445,4 +1455,308 @@ fn wave5_multi_arg_scalar_coercion_blank_key_lookup_and_xlinks_utf8_safety() {
         crate::xlinks::books_in_formula("=\"[Fake.xlsx]Sheet1!A1\" & '[预算2026.xlsx]一月明细'!B2 + 表1[金额]"),
         vec!["预算2026.xlsx".to_string()]
     );
+}
+
+#[test]
+fn perf_30mb_p0_dirty_formula_overlay_sumifs_and_full_recalc_shared_cond() {
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].name = "Params".into();
+    wb.sheets.push(crate::model::Sheet::new("Data"));
+    wb.sheets.push(crate::model::Sheet::new("Summary"));
+
+    // Params!A1 = discount rate
+    wb.sheets[0].set(0, 0, Cell { value: Value::Number(0.10), formula: None });
+
+    // Data: 600 rows with Chinese region/category text + formula Net column (col 4) + lookup key (col 5)
+    let regions = ["华东", "华南", "华北", "西南"];
+    let cats = ["产品A", "产品B", "产品C", "服务D", "配件E"];
+    for r in 0..600u32 {
+        let reg = regions[(r as usize) % regions.len()];
+        let cat = cats[(r as usize) % cats.len()];
+        let qty = ((r % 17) + 1) as f64;
+        let price = ((r % 23) + 10) as f64;
+        wb.sheets[1].set(r, 0, Cell { value: Value::Text(reg.into()), formula: None });
+        wb.sheets[1].set(r, 1, Cell { value: Value::Text(cat.into()), formula: None });
+        wb.sheets[1].set(r, 2, Cell { value: Value::Number(qty), formula: None });
+        wb.sheets[1].set(r, 3, Cell { value: Value::Number(price), formula: None });
+        wb.sheets[1].set(
+            r,
+            4,
+            Cell {
+                value: Value::Empty,
+                formula: Some(format!("=C{}*D{}*(1-Params!$A$1)", r + 1, r + 1).into()),
+            },
+        );
+        wb.sheets[1].set(
+            r,
+            5,
+            Cell {
+                value: Value::Empty,
+                formula: Some(format!("=\"KEY-\"&ROW(A{})", r + 1).into()),
+            },
+        );
+    }
+
+    // Summary: 20 rows × 5 alternating criteria formulas over formula column Data!E1:E600 + VLOOKUP over formula col F
+    let mut row_i = 0u32;
+    for reg in regions {
+        for cat in cats {
+            wb.sheets[2].set(row_i, 0, Cell { value: Value::Text(reg.into()), formula: None });
+            wb.sheets[2].set(row_i, 1, Cell { value: Value::Text(cat.into()), formula: None });
+            wb.sheets[2].set(
+                row_i,
+                2,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some(format!("=SUMIFS(Data!$E$1:$E$600,Data!$A$1:$A$600,A{},Data!$B$1:$B$600,B{})", row_i + 1, row_i + 1).into()),
+                },
+            );
+            wb.sheets[2].set(
+                row_i,
+                3,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some(format!("=COUNTIFS(Data!$A$1:$A$600,A{},Data!$B$1:$B$600,B{})", row_i + 1, row_i + 1).into()),
+                },
+            );
+            wb.sheets[2].set(
+                row_i,
+                4,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some(format!("=AVERAGEIFS(Data!$E$1:$E$600,Data!$A$1:$A$600,A{},Data!$B$1:$B$600,B{})", row_i + 1, row_i + 1).into()),
+                },
+            );
+            wb.sheets[2].set(
+                row_i,
+                5,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some(format!("=MAXIFS(Data!$E$1:$E$600,Data!$A$1:$A$600,A{},Data!$B$1:$B$600,B{})", row_i + 1, row_i + 1).into()),
+                },
+            );
+            wb.sheets[2].set(
+                row_i,
+                6,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some(format!("=MINIFS(Data!$E$1:$E$600,Data!$A$1:$A$600,A{},Data!$B$1:$B$600,B{})", row_i + 1, row_i + 1).into()),
+                },
+            );
+            wb.sheets[2].set(
+                row_i,
+                7,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some(format!("=MATCH(\"KEY-\"&{},Data!$F$1:$F$600,0)", (row_i + 1) * 10).into()),
+                },
+            );
+            row_i += 1;
+        }
+    }
+
+    recalc_all_force(&mut wb);
+    let deps = deps::Deps::build_after_recalc(&wb);
+
+    // Edit Params!A1 from 0.10 -> 0.25 (dirties ALL 600 Net formula rows + all Summary formulas!)
+    wb.sheets[0].set(0, 0, Cell { value: Value::Number(0.25), formula: None });
+    let mut ref_wb = wb.clone();
+    let dirty_count = recalc_dirty(&mut wb, &deps, &[(0, 0, 0)]);
+    assert!(dirty_count >= 680, "expected dirty recalc of Data!E + Summary, got {dirty_count}");
+    recalc_all_force(&mut ref_wb);
+
+    for r in 0..20u32 {
+        for c in 2..=7u32 {
+            assert_eq!(
+                wb.sheets[2].value(r, c),
+                ref_wb.sheets[2].value(r, c),
+                "Summary mismatch at ({r}, {c}) after dirty overlay recalc"
+            );
+        }
+    }
+}
+
+#[test]
+fn perf_30mb_p0_expanding_range_cap_and_today_interactive_plan() {
+    // 1. P0-3: Expanding running sum over a formula column must not OOM/explode Plan::build
+    let mut wb = Workbook::new_blank();
+    for r in 0..320u32 {
+        number(&mut wb, r, 0, (r + 1) as f64);
+        formula(&mut wb, r, 1, &format!("=A{}*2", r + 1));
+        formula(&mut wb, r, 2, &format!("=SUM($B$1:B{})", r + 1));
+    }
+    recalc_all_force(&mut wb);
+    let expected_last = (1..=320u64).map(|x| x * 2).sum::<u64>() as f64;
+    assert_eq!(wb.sheets[0].value(319, 2), Value::Number(expected_last));
+    let deps = deps::Deps::build_after_recalc(&wb);
+    number(&mut wb, 0, 0, 11.0);
+    recalc_dirty(&mut wb, &deps, &[(0, 0, 0)]);
+    assert_eq!(wb.sheets[0].value(319, 2), Value::Number(expected_last + 20.0));
+
+    // 2. P0-4: >96 unchanged =TODAY() dependents must not force unrelated leaf edits to BackgroundDirty
+    let mut twb = Workbook::new_blank();
+    formula(&mut twb, 0, 0, "=TODAY()");
+    for r in 1..=150u32 {
+        formula(&mut twb, r, 0, &format!("=$A$1+{r}"));
+    }
+    // Push sheet cell count past 1_200 small-sheet threshold
+    for r in 0..1_300u32 {
+        number(&mut twb, r, 5, r as f64);
+    }
+    number(&mut twb, 0, 10, 5.0);
+    formula(&mut twb, 0, 11, "=K1*3");
+    formula(&mut twb, 0, 12, "=SEQUENCE(5,1,K1)");
+    recalc_all_force(&mut twb);
+    let tdeps = deps::Deps::build_after_recalc(&twb);
+
+    // Edit unrelated leaf cell K1: only L1 and small spill M1 depend on K1, while 150 TODAY() dependents are skipped!
+    number(&mut twb, 0, 10, 7.0);
+    assert_eq!(
+        recalc_interactive_plan(&mut twb, &tdeps, &[(0, 0, 10)], true),
+        InteractiveRecalc::Complete
+    );
+    assert_eq!(twb.sheets[0].value(0, 11), Value::Number(21.0));
+    assert_eq!(twb.sheets[0].value(4, 12), Value::Number(11.0));
+
+    // Editing a small dynamic-array seed formula directly should return BackgroundDirty (not BackgroundFull!)
+    formula(&mut twb, 0, 12, "=SEQUENCE(6,1,K1)");
+    let mut tdeps2 = tdeps.clone();
+    tdeps2.update_cell(&twb, (0, 0, 12));
+    assert_eq!(
+        recalc_interactive_plan(&mut twb, &tdeps2, &[(0, 0, 12)], true),
+        InteractiveRecalc::BackgroundDirty
+    );
+}
+
+#[test]
+fn perf_30mb_p1_countif_rank_mode_prefix_deps_csr_and_compiled_err_template() {
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].name = "Main".into();
+    for i in 1..=6 {
+        wb.sheets.push(crate::model::Sheet::new(format!("Tab{i}")));
+    }
+    // 400 rows of mixed numeric, Chinese/ASCII text, bools, errors, and blanks
+    for r in 0..400u32 {
+        let v = match r % 10 {
+            0 => Value::Number(10.0),
+            1 => Value::Number(20.0),
+            2 => Value::Number(20.0),
+            3 => Value::Number(30.0),
+            4 => Value::Text("华东-Alpha".into()),
+            5 => Value::Text("华南-Beta".into()),
+            6 => Value::Bool(true),
+            7 => Value::Error(ErrKind::Na),
+            8 => Value::Text("".into()),
+            _ => Value::Empty,
+        };
+        wb.sheets[0].set(r, 0, Cell { value: v, formula: None });
+        wb.sheets[0].set(r, 1, Cell { value: Value::Number(((r * 37) % 97) as f64), formula: None });
+        // Cross-sheet formula + #N/A literal template test
+        wb.sheets[1].set(
+            r,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some(format!("=IF(Main!A{}=\"\",#N/A,Main!B{})", r + 1, r + 1).into()),
+            },
+        );
+    }
+
+    // P1-3: #N/A literal formulas across rows must produce identical relative template keys
+    let mut k1 = Vec::new();
+    let mut k2 = Vec::new();
+    assert!(compiled::encode_relative_formula_key("=IF(Main!A1=\"\",#N/A,Main!B1)", 0, 0, &mut k1).is_some());
+    assert!(compiled::encode_relative_formula_key("=IF(Main!A250=\"\",#N/A,Main!B250)", 249, 0, &mut k2).is_some());
+    assert_eq!(k1, k2);
+
+    // P1-1: COUNTIF & COUNTBLANK via SharedCondColumn must match call_generic on all criterion kinds
+    let mut calc = Calc::new(&wb);
+    for src in [
+        "COUNTIF(A1:A400,20)",
+        "COUNTIF(A1:A400,\">10\")",
+        "COUNTIF(A1:A400,\">=20\")",
+        "COUNTIF(A1:A400,\"<30\")",
+        "COUNTIF(A1:A400,\"<=20\")",
+        "COUNTIF(A1:A400,\"<>20\")",
+        "COUNTIF(A1:A400,\"华东-alpha\")",
+        "COUNTIF(A1:A400,\"*beta*\")",
+        "COUNTIF(A1:A400,TRUE)",
+        "COUNTIF(A1:A400,#N/A)",
+        "COUNTIF(A1:A400,\"\")",
+        "COUNTIF(A1:A400,\"=\")",
+        "COUNTIF(A1:A400,\"<>\")",
+        "COUNTBLANK(A1:A400)",
+    ] {
+        let node = parse(src).unwrap();
+        let Node::Func(ref fname, ref fargs) = node else { unreachable!() };
+        let got = calc.eval_node(&node, 0);
+        let want = Calc::new(&wb).call_generic(fname.as_str(), fargs, 0);
+        assert_eq!(got, want, "COUNTIF/COUNTBLANK mismatch for {src}");
+    }
+
+    // P1-6: RANK / RANK.EQ / RANK.AVG / LARGE / SMALL / PERCENTILE / QUARTILE / MODE / MEDIAN
+    for src in [
+        "RANK(50,B1:B400,0)",
+        "RANK(50,B1:B400,1)",
+        "RANK.EQ(0,B1:B400,0)",
+        "RANK.AVG(50,B1:B400,0)",
+        "RANK.AVG(50,B1:B400,1)",
+        "RANK(999,B1:B400,0)",
+        "LARGE(B1:B400,1)",
+        "LARGE(B1:B400,15)",
+        "SMALL(B1:B400,1)",
+        "SMALL(B1:B400,15)",
+        "PERCENTILE(B1:B400,0.25)",
+        "PERCENTILE.INC(B1:B400,0.9)",
+        "QUARTILE(B1:B400,2)",
+        "QUARTILE.INC(B1:B400,3)",
+        "MODE(A1:A400)",
+        "MODE.SNGL(A1:A400)",
+        "MEDIAN(B1:B400)",
+    ] {
+        let node = parse(src).unwrap();
+        let Node::Func(ref fname, ref fargs) = node else { unreachable!() };
+        let got = calc.eval_node(&node, 0);
+        let want = Calc::new(&wb).call_generic(fname.as_str(), fargs, 0);
+        assert_eq!(got, want, "Stat mismatch for {src}");
+    }
+
+    // P1-6: Generalized PrefixAgg for running SUM/AVERAGE/COUNT/COUNTA/MAX/MIN (including error cells!)
+    drop(calc);
+    {
+        let mut pcalc = Calc::new(&wb);
+        for r in 1..=25u32 {
+            for func in ["SUM", "AVERAGE", "COUNT", "COUNTA", "MAX", "MIN"] {
+                let src = format!("{func}($A$1:A{r})");
+                let node = parse(&src).unwrap();
+                let Node::Func(ref fname, ref fargs) = node else { unreachable!() };
+                let got = pcalc.eval_node(&node, 0);
+                let want = Calc::new(&wb).call_generic(fname.as_str(), fargs, 0);
+                assert_eq!(got, want, "PrefixAgg mismatch for {src}");
+            }
+        }
+    }
+
+    // P1-2 & P2-2: Compact CSR Deps + cross-sheet TemplateRefSummary + OpenRecalc::Reuse vs Full
+    let (_, open_empty) = deps::Deps::build_for_cached_open(&wb, Vec::new());
+    assert_eq!(open_empty, deps::OpenRecalc::Full);
+    recalc_all_force(&mut wb);
+    let (mut deps, open_ready) = deps::Deps::build_for_cached_open(&wb, Vec::new());
+    assert_eq!(open_ready, deps::OpenRecalc::Reuse);
+    assert!(deps.refs.get(&(1, 0, 0)).is_some_and(|r| r.len() == 2));
+    assert_eq!(deps.refs.len(), 400);
+
+    // Edit Main!B10 -> Tab1!A10 must be in dirty closure; update_cell must update CSR overlay cleanly
+    let dirty = deps.edit_closure(&[(0, 9, 1)]);
+    assert!(dirty.contains(&(1, 9, 0)));
+    wb.sheets[1].set(9, 0, Cell { value: Value::Number(123.0), formula: None });
+    deps.update_cell(&wb, (1, 9, 0));
+    assert!(deps.refs.get(&(1, 9, 0)).is_none());
+    assert_eq!(deps.refs.len(), 399);
+    assert!(!deps.edit_closure(&[(0, 9, 1)]).contains(&(1, 9, 0)));
+
+    // P2-3: GROUPBY sorted by value metric column
+    let gb_node = parse("GROUPBY(A1:A10,B1:B10,SUM,0,0,-2)").unwrap();
+    let gb_val = Calc::new(&wb).eval_node(&gb_node, 0);
+    assert!(matches!(gb_val, FValue::Array(ref a) if a.rows >= 2 && a.cols == 2));
 }
