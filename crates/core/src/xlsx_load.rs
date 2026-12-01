@@ -1892,6 +1892,8 @@ impl RowLayout {
 
 pub(super) struct Loaded {
     pub sheet: Sheet,
+    pub dirty_formulas: Vec<(u32, u32)>,
+    pub full_calc_on_load: bool,
     pub xfs: Vec<(u32, u32, u16)>,
     pub row_layout: RowLayout,
     pub layout: Option<crate::merges::SheetLayout>,
@@ -1953,6 +1955,33 @@ fn translate_shared_child(
     Ok(crate::normalize_formula(&with_eq).into())
 }
 
+fn typed_scalar(typ: &str, raw: &str, table: &Strings, sheet: &mut Sheet, pos: (u32, u32)) -> Result<Value> {
+    match typ {
+        "n" => Ok(Value::Number(fast_parse_f64(raw)?)),
+        "d" => Ok(super::iso_date_value(raw, table.date_system)),
+        "s" => {
+            let id = raw.trim().parse().context("无效共享字符串序号")?;
+            let text = table.text.get_arc(id).context("缺少共享字符串")?;
+            if let Some(runs) = table.rich.get(&id) {
+                sheet.rich.insert(pos, runs.clone());
+            }
+            Ok(shared_text_value(text))
+        }
+        "b" => match raw.trim() {
+            "" => Ok(Value::Empty),
+            v if v == "1" || v.eq_ignore_ascii_case("true") => Ok(Value::Bool(true)),
+            v if v == "0" || v.eq_ignore_ascii_case("false") => Ok(Value::Bool(false)),
+            _ => anyhow::bail!("无效布尔值 {raw}"),
+        },
+        "e" if raw == "#SPILL!" => Ok(Value::Error(crate::formula::ErrKind::Spill)),
+        "e" => {
+            let error = raw.parse().map_err(|_| anyhow::anyhow!("无效错误值 {raw}"))?;
+            Ok(super::data_to_value(&calamine::Data::Error(error), table.date_system))
+        }
+        _ => unreachable!(),
+    }
+}
+
 fn cell(
     r: &mut Reader<&[u8]>,
     dst: &mut Loaded,
@@ -1965,6 +1994,9 @@ fn cell(
 ) -> Result<Cell> {
     let mut value = Value::Empty;
     let mut formula = None;
+    let mut saw_formula = false;
+    let mut saw_cached_value = false;
+    let mut invalid_scalar = None;
     loop {
         let ev = r.read_event()?;
         match &ev {
@@ -1977,42 +2009,21 @@ fn cell(
                         } else {
                             content(r)?
                         };
+                        // An explicitly cached empty string is a real result.
+                        // A missing <v>, or an empty numeric/boolean/error value, is not.
+                        saw_cached_value = typ == "str" || !v.trim().is_empty();
                         value = match typ {
-                            "s" if !v.is_empty() => {
-                                let id: usize = v.trim().parse().context("无效共享字符串序号")?;
-                                if let Some(runs) = table.rich.get(&id) {
-                                    dst.sheet.rich.insert(pos, runs.clone());
-                                }
-                                let arc = table.text.get_arc(id).context("缺少共享字符串")?;
-                                shared_text_value(arc)
-                            }
                             "inlineStr" | "is" => continue,
                             "str" => Value::Text(office_text(&v).as_ref().into()),
-                            "d" if !v.is_empty() => super::iso_date_value(&v, table.date_system),
                             _ if v.is_empty() => Value::Empty,
-                            "b" => match v.trim() {
-                                "" => Value::Empty,
-                                v if v == "1" || v.eq_ignore_ascii_case("true") => {
-                                    Value::Bool(true)
-                                }
-                                v if v == "0" || v.eq_ignore_ascii_case("false") => {
-                                    Value::Bool(false)
-                                }
-                                _ => anyhow::bail!("无效布尔值 {v}"),
-                            },
-                            "e" => {
-                                if v == "#SPILL!" {
-                                    Value::Error(crate::formula::ErrKind::Spill)
-                                } else {
-                                    super::data_to_value(&calamine::Data::Error(
-                                        v.parse().map_err(|_| anyhow::anyhow!("无效错误值 {v}"))?,
-                                    ), table.date_system)
-                                }
-                            }
+                            "b" | "d" | "e" | "n" | "s" => typed_scalar(typ, &v, table, &mut dst.sheet, pos)
+                                .unwrap_or_else(|error| {
+                                    invalid_scalar = Some(error);
+                                    Value::Empty
+                                }),
                             "" => fast_parse_f64(&v)
                                 .map(Value::Number)
                                 .unwrap_or_else(|_| Value::Text(v.as_ref().into())),
-                            "n" => Value::Number(fast_parse_f64(&v)?),
                             _ => anyhow::bail!("无法识别的单元格类型 {typ}"),
                         };
                     }
@@ -2028,12 +2039,25 @@ fn cell(
                         }
                     }
                     "f" => {
+                        saw_formula = true;
                         let f = if empty {
                             Cow::Borrowed("")
                         } else {
                             content(r)?
                         };
-                        match attr(e, "t").as_deref() {
+                        let formula_type = attr(e, "t");
+                        let flag = |name| attr(e, name)
+                            .is_some_and(|v| !matches!(v.trim(), "0" | "false"));
+                        if flag("ca") || (formula_type.as_deref() == Some("array") && flag("aca")) {
+                            // Shared formulas still represent individual cells. Array and
+                            // data-table results can have dependents on a cached tail cell.
+                            match formula_type.as_deref() {
+                                Some("shared") => dst.dirty_formulas.push(pos),
+                                Some("normal") | None if !f.is_empty() => dst.dirty_formulas.push(pos),
+                                _ => dst.full_calc_on_load = true,
+                            }
+                        }
+                        match formula_type.as_deref() {
                             Some("shared") => {
                                 let si = attr(e, "si").context("共享公式没有 si")?.parse()?;
                                 if let Some(range) = attr(e, "ref") {
@@ -2131,6 +2155,22 @@ fn cell(
             Event::Eof => anyhow::bail!("单元格未正常结束"),
             _ => {}
         }
+    }
+    if let Some(error) = invalid_scalar {
+        if !saw_formula {
+            return Err(error);
+        }
+        // The formula can recover this result; keep parsing the rest of the sheet.
+        value = Value::Empty;
+        saw_cached_value = false;
+    }
+    if saw_formula {
+        // Untyped numeric and ISO-date literals can fall back to text on import.
+        // In these two result types the fallback signals an invalid formula cache.
+        if matches!(typ, "" | "d") && matches!(value, Value::Text(_)) {
+            value = Value::Empty;
+        }
+        dst.full_calc_on_load |= !saw_cached_value || value.is_empty();
     }
     Ok(Cell { value, formula })
 }
@@ -2420,6 +2460,8 @@ impl Loaded {
         sheet.loading = true;
         Self {
             sheet,
+            dirty_formulas: Vec::new(),
+            full_calc_on_load: false,
             xfs: Vec::new(),
             row_layout: RowLayout::default(),
             layout: None,
@@ -2562,8 +2604,30 @@ pub(super) fn worksheets<'a>(
             };
             match parsed {
                 Ok(shell) => {
-                    // OOXML stores the formula on the master only. All cells belong to its data table.
+                    if shell.contains("sheetCalcPr") {
+                        // Both the buffered and streaming reader retain worksheet-level
+                        // properties in the shell, independent of the sheetData row chunks.
+                        loaded.full_calc_on_load |= roxmltree::Document::parse(&shell).map_or(true, |doc| {
+                            let root = doc.root_element();
+                            root.children().any(|n| {
+                                n.is_element() && n.tag_name().name() == "sheetCalcPr"
+                                    && n.tag_name().namespace() == root.tag_name().namespace()
+                                    && n.attribute("fullCalcOnLoad")
+                                        .is_some_and(|v| !matches!(v.trim(), "0" | "false"))
+                            })
+                        });
+                    }
+                    // Only the anchor carries a fixed array's formula. Its ordinary tail
+                    // cells also need persisted values before the rectangle can be reused.
                     for (anchor, rect) in loaded.sheet.arrays.clone() {
+                        let area = u64::from(rect.2 - rect.0 + 1) * u64::from(rect.3 - rect.1 + 1);
+                        if !loaded.full_calc_on_load && area > 1 {
+                            loaded.full_calc_on_load = (anchor.row, anchor.col) != (rect.0, rect.1)
+                                || area > loaded.sheet.len() as u64
+                                || loaded.sheet.iter_rect_views(rect)
+                                    .filter(|(_, cell)| !cell.value().is_empty()).count() as u64 != area;
+                        }
+                        // OOXML stores the TABLE formula on the master only.
                         let Some(f) = loaded.sheet.formula_arc_of(anchor.row,anchor.col)
                             .filter(|f|crate::formula::is_table_formula(f)).cloned() else {continue};
                         for row in rect.0..=rect.2 {for col in rect.1..=rect.3 {
@@ -2576,19 +2640,23 @@ pub(super) fn worksheets<'a>(
                             == Value::Error(crate::formula::ErrKind::Spill)
                         {
                             loaded.sheet.spill_shapes.insert(anchor, (0, 0));
+                        } else if h == 0 || w == 0 {
+                            loaded.full_calc_on_load = true;
                         } else {
                             let tails: Vec<_> = loaded
                                 .sheet
-                                .iter_rect((
+                                .iter_rect_views((
                                     anchor.row,
                                     anchor.col,
                                     anchor.row + h - 1,
                                     anchor.col + w - 1,
                                 ))
                                 .filter_map(|(k, c)| {
-                                    (k != anchor && c.formula.is_none()).then_some(k)
+                                    (k != anchor && !c.has_formula() && !c.value().is_empty()).then_some(k)
                                 })
                                 .collect();
+                            loaded.full_calc_on_load |=
+                                tails.len() as u64 + 1 != u64::from(h) * u64::from(w);
                             loaded.sheet.spilled.extend(tails);
                         }
                     }
@@ -2669,11 +2737,28 @@ mod tests {
     use crate::model::{DateSystem, Workbook};
 
     #[test]
+    fn malformed_typed_literals_keep_the_sheet_read_error() {
+        for typ in ["n", "b", "e", "s"] {
+            let xml = format!(
+                "<worksheet><sheetData><row r='1'><c r='A1' t='{typ}'><v>oops</v></c></row></sheetData></worksheet>"
+            );
+            assert!(parse(&xml, &Strings::default(), None, &mut Loaded::empty("Sheet1", "sheet"),
+                calamine::SheetType::WorkSheet).is_err(), "{typ}");
+        }
+        let mut loaded = Loaded::empty("Sheet1", "sheet");
+        let xml = "<worksheet><sheetData><row r='1'><c r='A1' t='d'><v>oops</v></c></row></sheetData></worksheet>";
+        parse(xml, &Strings::default(), None, &mut loaded, calamine::SheetType::WorkSheet).unwrap();
+        assert_eq!(loaded.sheet.value(0, 0), Value::Text("oops".into()));
+    }
+
+    #[test]
     fn parallel_row_chunks_match_serial_layout_shared_formulas_rich_text_and_caches() {
         let mut xml = String::from("<worksheet><sheetPr/><sheetData>");
         for row in 1..=80 {
             let f = if row == 1 {
-                r#"<f t="shared" si="1" ref="B1:B80">A1+2</f>"#
+                r#"<f t="shared" si="1" ref="B1:B80" ca="1">A1+2</f>"#
+            } else if row == 79 {
+                r#"<f t="shared" si="1" ca="true"/>"#
             } else {
                 r#"<f t="shared" si="1"/>"#
             };
@@ -2689,6 +2774,8 @@ mod tests {
         let mut parallel = Loaded::empty("Data", "sheet");
         let row_shell = stream::worksheet(xml.as_bytes(), &table, &mut parallel, 3, 1100).unwrap();
         assert_eq!(row_shell, shell);
+        assert_eq!(parallel.dirty_formulas, [(0, 1), (78, 1)]);
+        assert_eq!(serial.dirty_formulas, parallel.dirty_formulas);
         assert_eq!(parallel.xfs, serial.xfs);
         assert_eq!(parallel.row_layout.row_heights, serial.row_layout.row_heights);
         assert_eq!(parallel.row_layout.row_heights.len(), 80);

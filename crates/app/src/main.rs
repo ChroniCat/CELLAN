@@ -10,6 +10,7 @@ mod bg_gate;
 mod sheet_edit_target;
 use csv_import::CsvDlg;
 mod document_tasks;
+mod open_formulas;
 mod column_clip;
 mod clipboard;
 mod rich_edit;
@@ -90,6 +91,8 @@ use error_opts::ErrorCheckOptions;
 
 #[cfg(test)]
 mod document_tests;
+#[cfg(test)]
+mod open_formula_tests;
 #[cfg(test)]
 mod edit_regression_tests;
 #[cfg(test)]
@@ -2118,12 +2121,12 @@ enum TabSlot {
 }
 
 enum OpenMsg {
-    /// 文件已读入（带的是上次保存的计算结果，先显示；末项为完整磁盘文件的 SHA-256 指纹）
+    /// Cached first display, whether automatic formulas need checking, diagnostics, file hash.
     Loaded(Box<Workbook>, bool, Box<sheetcore::xlsx::LoadDiag>, String),
-    /// 全量重算完成
+    /// 打开后的公式计算或外链刷新已完成。
     Recalced(Box<Workbook>, Box<sheetcore::formula::deps::Deps>),
-    /// 大文件只把依赖图备好，不阻塞打开（缓存值先显示）
-    DepsReady(Box<sheetcore::formula::deps::Deps>),
+    /// Cached values can stay on screen (verified, manual mode, or no formulas).
+    DepsReady(Box<sheetcore::formula::deps::Deps>, Vec<sheetcore::xlinks::ExternalBook>),
     /// 手动“重算全部”的后台结果（带上发起时的 wb_epoch 与 doc_gen）
     RecalcedWb(Box<Workbook>, Box<sheetcore::formula::deps::Deps>, u64, u64, bool),
     /// 后台重算被取消（未写回，模型保持原值）
@@ -3560,18 +3563,6 @@ impl SheetApp {
                     if prof {
                         eprintln!("[open] load {:.2}s", t0.elapsed().as_secs_f64());
                     }
-                    let cells: usize = wb.sheets.iter().map(|s| s.len()).sum();
-                    let formulas = sheetcore::xlsx::workbook_formula_count(&wb);
-                    let big_cells = std::env::var("SC_BIG_CELLS")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(400_000usize);
-                    let big_formulas = std::env::var("SC_BIG_FORMULAS")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(30_000usize);
-                    let big = std::env::var("SC_FORCE_RECALC").is_err()
-                        && (cells > big_cells || formulas > big_formulas);
                     let need_hash = diag.is_complete() && !wb.load_incomplete;
                     let resolve_hash = |block: bool,
                                         job: std::thread::JoinHandle<String>,
@@ -3593,51 +3584,8 @@ impl SheetApp {
                         });
                         String::new()
                     };
-                    if big && !wb.calc_pending {
-                        // 大文件：缓存值是 Excel 上次算好的，立即解锁首屏可编辑；
-                        // 直接复用 `wb` 的 O(页数) `Arc` CoW 快照构建依赖图并校验 `<v>` 缓存基线（`[跨层-2]`），
-                        // 使开表后首次插删行列命中局部结构重算而非全簿重算。
-                        let trust_cached =
-                            diag.is_complete() && !wb.load_incomplete && wb.links.is_empty();
-                        let base_hash = resolve_hash(wait_hash_for_share, hash_job, &path, hash_tx);
-                        let wb_for_deps = wb.clone();
-                        let _ = tx.send(OpenMsg::Loaded(Box::new(wb), true, Box::new(diag.clone()), base_hash));
-                        let t = std::time::Instant::now();
-                        let deps = sheetcore::formula::deps::Deps::build_with_cached_baseline(
-                            &wb_for_deps,
-                            trust_cached,
-                        );
-                        drop(wb_for_deps);
-                        if prof {
-                            eprintln!("[open] deps {:.2}s（大文件，跳过重算，baseline={}）", t.elapsed().as_secs_f64(), trust_cached);
-                        }
-                        let _ = tx.send(OpenMsg::DepsReady(Box::new(deps)));
-                        return;
-                    }
-                    // 小文件：克隆一份给界面先画，原份留在后台重算
                     let base_hash = resolve_hash(wait_hash_for_share, hash_job, &path, hash_tx);
-                    let t = std::time::Instant::now();
-                    let _ = tx.send(OpenMsg::Loaded(Box::new(wb.clone()), false, Box::new(diag.clone()), base_hash));
-                    if prof {
-                        eprintln!("[open] clone+send {:.2}s", t.elapsed().as_secs_f64());
-                    }
-                    let mut wb2 = wb;
-                    if !wb2.links.is_empty() {
-                        let _ = sheetcore::xlinks::refresh_auto_safe(&mut wb2);
-                    }
-                    let t = std::time::Instant::now();
-                    if !wb2.calc_manual {
-                        sheetcore::formula::recalc_all(&mut wb2);
-                    }
-                    if prof {
-                        eprintln!("[open] recalc {:.2}s", t.elapsed().as_secs_f64());
-                    }
-                    let t = std::time::Instant::now();
-                    let deps = sheetcore::formula::deps::Deps::build_after_recalc(&wb2);
-                    if prof {
-                        eprintln!("[open] deps {:.2}s", t.elapsed().as_secs_f64());
-                    }
-                    let _ = tx.send(OpenMsg::Recalced(Box::new(wb2), Box::new(deps)));
+                    open_formulas::finish_open(&tx, wb, diag, base_hash);
                 }
                 Err(e) => {
                     let _ = tx.send(OpenMsg::Failed(format!("打开失败: {e:#}")));
@@ -3683,46 +3631,12 @@ impl SheetApp {
             let run_open = move || {
             match sheetcore::xlsx::load_with_password_diag_with_control(&path, &pw, Some(ctrl_bg)) {
                 Ok((wb, diag)) => {
-                    let cells: usize = wb.sheets.iter().map(|s| s.len()).sum();
-                    let formulas = sheetcore::xlsx::workbook_formula_count(&wb);
-                    let big_cells = std::env::var("SC_BIG_CELLS")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(400_000usize);
-                    let big_formulas = std::env::var("SC_BIG_FORMULAS")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(30_000usize);
-                    let big = std::env::var("SC_FORCE_RECALC").is_err()
-                        && (cells > big_cells || formulas > big_formulas);
                     let base_hash = if diag.is_complete() && !wb.load_incomplete {
                         session_lock::file_base_hash(&path)
                     } else {
                         String::new()
                     };
-                    if big && !wb.calc_pending {
-                        let trust_cached =
-                            diag.is_complete() && !wb.load_incomplete && wb.links.is_empty();
-                        let wb_for_deps = wb.clone();
-                        let _ = tx.send(OpenMsg::Loaded(Box::new(wb), true, Box::new(diag), base_hash));
-                        let deps = sheetcore::formula::deps::Deps::build_with_cached_baseline(
-                            &wb_for_deps,
-                            trust_cached,
-                        );
-                        drop(wb_for_deps);
-                        let _ = tx.send(OpenMsg::DepsReady(Box::new(deps)));
-                        return;
-                    }
-                    let _ = tx.send(OpenMsg::Loaded(Box::new(wb.clone()), false, Box::new(diag), base_hash));
-                    let mut wb2 = wb;
-                    if !wb2.links.is_empty() {
-                        let _ = sheetcore::xlinks::refresh_auto_safe(&mut wb2);
-                    }
-                    if !wb2.calc_manual {
-                        sheetcore::formula::recalc_all(&mut wb2);
-                    }
-                    let deps = sheetcore::formula::deps::Deps::build_after_recalc(&wb2);
-                    let _ = tx.send(OpenMsg::Recalced(Box::new(wb2), Box::new(deps)));
+                    open_formulas::finish_open(&tx, wb, diag, base_hash);
                 }
                 Err(e) => {
                     if reprompt_on_err {
@@ -4069,6 +3983,9 @@ impl SheetApp {
 
     /// 处理后台打开/重算的结果
     fn poll_open(&mut self) {
+        if self.joined_doc || self.in_snapshot {
+            self.tasks.checking_open_formulas = false;
+        }
         let mut msgs: Vec<OpenMsg> = Vec::new();
         let mut disconnected = false;
         if let Some(rx) = &self.tasks.open_rx {
@@ -4087,12 +4004,11 @@ impl SheetApp {
         let mut finished = false;
         for msg in msgs {
             match msg {
-                OpenMsg::Loaded(wb, big, diag, base_hash) => {
+                OpenMsg::Loaded(wb, checking_formulas, diag, base_hash) => {
                     if std::env::var("SC_LOAD_PROF").is_ok() {
                         eprintln!("[open] editable {:.3}s", since_start());
                     }
                     // 文件缓存内容已到达前台：立即解除全屏「正在打开」点击遮罩，使双机瞬间可点选可编辑！
-                    let _ = big;
                     self.tasks.busy = false;
                     self.tasks.open_label = None;
                     self.deps_pending = false;
@@ -4114,7 +4030,9 @@ impl SheetApp {
                     self.tasks.open_recalc_revs = self.wb.sheets.iter().map(|s| s.cell_revision()).collect();
                     self.sheet_views.clear();
                     self.manual_calc = self.wb.calc_manual;
-                    self.tasks.needs_full = self.wb.calc_pending;
+                    // A save or an AI read must treat first-paint caches as pending until
+                    // the open worker certifies them or publishes its calculation.
+                    self.tasks.checking_open_formulas = checking_formulas;
                     self.wb_epoch += 1;
                     self.doc_uid = next_doc_uid();
                     self.deps = sheetcore::formula::deps::Deps::empty().into();
@@ -4146,8 +4064,10 @@ impl SheetApp {
                     let n: usize = self.wb.sheets.iter().map(|s| s.len()).sum();
                     self.status = if self.manual_calc {
                         format!("已打开（{n} 个非空格，手动计算：按 F9 重算）")
+                    } else if checking_formulas {
+                        format!("已打开（{n} 个非空格），正在更新公式…")
                     } else {
-                        format!("已打开（{n} 个非空格），正在后台重算…")
+                        format!("已打开（{n} 个非空格）")
                     };
                     if let Some(sharing)=&self.wb.file_sharing {
                         if sharing.requires_password() || sharing.read_only_recommended {
@@ -5154,7 +5074,7 @@ impl SheetApp {
                     // 依然安全采纳 F9 重算结果并保留期间的新格式。
                     let adopted = if epoch == self.wb_epoch {
                         if doc_gen == self.doc_gen {
-                            self.apply_recalculated_workbook(*wb);
+                            Self::apply_recalculated_workbook(&mut self.wb, *wb);
                             true
                         } else if !revs.is_empty() {
                             let snap = CalculatedSnapshot {
@@ -5194,48 +5114,38 @@ impl SheetApp {
                     finished = true;
                     continue;
                 }
-                OpenMsg::DepsReady(deps) => {
-                    if !self.joined_doc && !self.in_snapshot && self.doc_gen == 0 {
-                        self.deps = deps.into();
-                        self.deps_built = true;
-                    }
+                OpenMsg::DepsReady(deps, links) => {
                     self.deps_pending = false;
                     self.tasks.busy = false;
-                    self.maybe_show_untrusted_xlink_banner();
-                    if !self.joined_doc {
-                        self.status = "已打开大文件（显示文件里的缓存值；公式→重算全部 可强制重算）".into();
+                    if !self.joined_doc && !self.in_snapshot {
+                        if self.doc_gen == 0 {
+                            self.wb.links = links;
+                            self.deps = deps.into();
+                            self.deps_built = true;
+                            self.wb.mark_recalc_synced();
+                            if !self.manual_calc && self.wb.sheets.iter().any(|sh| sh.has_formulas()) {
+                                self.status = "已打开，已复用公式缓存".into();
+                            }
+                        } else if !self.manual_calc {
+                            // The graph describes the file as loaded, before the user's edits.
+                            self.request_silent_bg_recalc();
+                        }
                     }
-                    eprintln!("[open] 大文件：已准备依赖图，跳过全量重算");
+                    self.maybe_show_untrusted_xlink_banner();
                     finished = true;
                     continue;
                 }
                 OpenMsg::Recalced(wb, deps) => {
                     let revs = std::mem::take(&mut self.tasks.open_recalc_revs);
                     self.deps_pending = false;
-                    self.wb_epoch += 1;
-                    // 整份替换后条件格式统计必须重算，否则色阶/图标/数据条全空
-                    self.cf_stats_gen = u64::MAX;
                     if self.in_snapshot || self.joined_doc {
-                        // 实时协作快照已接管值模型，self.wb 未被未偏移的磁盘基线替换，
-                        // 必须保持 history_last_epoch 对齐，防止 sync_history 对已覆盖历史再次重放。
-                        self.history_last_epoch = self.wb_epoch;
-                        // 实时协作快照已接管值模型；若本地依赖图尚未就绪，顺手复用后台已建好的依赖图并补上增量格
-                        if !self.deps_built {
-                            let mut d = *deps;
-                            if let Some(peer) = self.peer.as_ref() {
-                                for &(si, r, c) in peer.cells.keys() {
-                                    d.update_cell(&self.wb, (si, r, c));
-                                }
-                            }
-                            self.deps = d.into();
-                            self.deps_built = true;
-                            self.bg_deps_rx = None;
-                        }
+                        // The room snapshot owns the values, graph and pending edits.
                         self.tasks.busy = false;
-                        self.tasks.needs_full = false;
                         finished = true;
                         continue;
                     }
+                    self.wb_epoch += 1;
+                    self.cf_stats_gen = u64::MAX;
                     let xlinks_auto_updated: Vec<String> = wb
                         .links
                         .iter()
@@ -5253,13 +5163,17 @@ impl SheetApp {
                             self.request_silent_bg_recalc();
                             self.tasks.busy = false;
                             self.deps_built = false;
-                            self.status = "已打开；因期间有编辑，稍后会自动补算一次".into();
+                            self.status = if self.manual_calc {
+                                "已打开（手动计算：按 F9 重算）"
+                            } else {
+                                "已打开，正在更新公式…"
+                            }.into();
                             eprintln!("[open] 丢弃后台结果（期间有值编辑），等空闲补算");
                             finished = true;
                             continue;
                         }
                     } else {
-                        self.apply_recalculated_workbook(*wb);
+                        Self::apply_recalculated_workbook(&mut self.wb, *wb);
                         if let Some(log) = self.wb.audit.log.clone() {
                             log.bind_workbook_sheets(&mut self.wb);
                         }
@@ -5309,6 +5223,9 @@ impl SheetApp {
                     finished = true;
                 }
                 OpenMsg::Failed(e) => {
+                    if self.tasks.checking_open_formulas && !self.joined_doc && !self.in_snapshot {
+                        self.request_silent_bg_recalc();
+                    }
                     self.deps_pending = false;
                     self.status = if e.contains(sheetcore::xlsx::LOAD_CANCELLED_ERR) {
                         "已取消打开".into()
@@ -5327,6 +5244,9 @@ impl SheetApp {
         }
         if finished || disconnected {
             if disconnected && !finished {
+                if self.tasks.checking_open_formulas && !self.joined_doc && !self.in_snapshot {
+                    self.request_silent_bg_recalc();
+                }
                 self.tasks.busy = false;
                 self.tasks.recalc_cancel = None;
                 self.tasks.recalc_done = None;
@@ -5336,6 +5256,7 @@ impl SheetApp {
                 }
             }
             self.tasks.open_rx = None;
+            self.tasks.checking_open_formulas = false;
             self.tasks.open_label = None;
             self.tasks.open_started = None;
             self.tasks.open_path = None;
@@ -5367,32 +5288,21 @@ impl SheetApp {
                     }
                 }
             }
-            if parked_msgs.is_empty() {
-                if parked_disconnected {
-                    doc.tasks.busy = false;
-                    doc.tasks.open_rx = None;
-                    doc.tasks.open_label = None;
-                    doc.tasks.open_started = None;
-                    doc.tasks.open_path = None;
-                    doc.tasks.open_ctrl = None;
-                    doc.tasks.recalc_cancel = None;
-                    doc.tasks.recalc_done = None;
-                    doc.tasks.recalc_total = None;
-                    doc.tasks.open_recalc_revs.clear();
-                }
+            if parked_msgs.is_empty() && !parked_disconnected {
                 continue;
             }
-            let mut parked_done = parked_disconnected;
+            let mut parked_done = false;
             for msg in parked_msgs {
                 match msg {
-                    OpenMsg::Loaded(wb, _, diag, base_hash) => {
+                    OpenMsg::Loaded(wb, checking_formulas, diag, base_hash) => {
                         doc.tasks.busy = false;
                         doc.tasks.open_label = None;
                         doc.wb_base_hash = base_hash;
                         doc.load_diag = if diag.is_complete() { None } else { Some(*diag) };
                         doc.wb = *wb;
                         doc.sheet_idx = doc.wb.sheets.iter().position(|s|!s.hidden).unwrap_or(0);
-                        doc.tasks.needs_full = doc.wb.calc_pending;
+                        doc.deps_built = false;
+                        doc.tasks.checking_open_formulas = checking_formulas;
                         doc.tasks.open_recalc_revs =
                             doc.wb.sheets.iter().map(|s| s.cell_revision()).collect();
                         doc.title = doc
@@ -5422,16 +5332,28 @@ impl SheetApp {
                             doc.notice = Some(b);
                         }
                     }
-                    OpenMsg::DepsReady(deps) => {
-                        doc.deps = deps.into();
-                        doc.deps_built = true;
+                    OpenMsg::DepsReady(deps, links) => {
+                        if !doc.joined_doc && !doc.in_snapshot {
+                            if doc.doc_gen == 0 {
+                                doc.wb.links = links;
+                                doc.deps = deps.into();
+                                doc.deps_built = true;
+                                doc.wb.mark_recalc_synced();
+                            } else if !doc.wb.calc_manual {
+                                doc.tasks.needs_full = true;
+                            }
+                        }
                         doc.tasks.busy = false;
                         parked_done = true;
                     }
                     OpenMsg::Recalced(wb, deps) => {
+                        if doc.joined_doc || doc.in_snapshot {
+                            parked_done = true;
+                            continue;
+                        }
                         let revs = std::mem::take(&mut doc.tasks.open_recalc_revs);
                         let applied = if doc.doc_gen == 0 {
-                            doc.wb = *wb;
+                            Self::apply_recalculated_workbook(&mut doc.wb, *wb);
                             if let Some(log) = doc.wb.audit.log.clone() {
                                 log.bind_workbook_sheets(&mut doc.wb);
                             }
@@ -5499,13 +5421,24 @@ impl SheetApp {
                         parked_done = true;
                     }
                     OpenMsg::RecalcCancelled | OpenMsg::PasswordFailed(_, _) | OpenMsg::Failed(_) => {
+                        if doc.tasks.checking_open_formulas && !doc.joined_doc && !doc.in_snapshot {
+                            doc.tasks.needs_full = true;
+                        }
                         doc.tasks.busy = false;
                         parked_done = true;
                     }
                 }
             }
-            if parked_done {
+            if parked_done || parked_disconnected {
+                if !parked_done && doc.tasks.checking_open_formulas && !doc.joined_doc && !doc.in_snapshot {
+                    doc.tasks.needs_full = true;
+                }
+                doc.tasks.busy = false;
                 doc.tasks.open_rx = None;
+                doc.tasks.checking_open_formulas = false;
+                doc.tasks.recalc_cancel = None;
+                doc.tasks.recalc_done = None;
+                doc.tasks.recalc_total = None;
                 doc.tasks.open_label = None;
                 doc.tasks.open_started = None;
                 doc.tasks.open_path = None;
@@ -7884,20 +7817,20 @@ impl SheetApp {
         self.wb.encryption.is_some() || self.wb.source_encryption.is_some()
     }
 
-    fn apply_recalculated_workbook(&mut self, mut calculated: Workbook) {
+    fn apply_recalculated_workbook(wb: &mut Workbook, mut calculated: Workbook) {
         // The callers have checked the document generation. A save can still
         // acknowledge sheet edits and adopt a new path during that generation.
-        for (live, result) in self.wb.sheets.iter_mut().zip(&mut calculated.sheets) {
+        for (live, result) in wb.sheets.iter_mut().zip(&mut calculated.sheets) {
             if live.identity == result.identity {
                 live.take_calculation(result);
                 std::mem::swap(live, result);
             }
         }
-        self.wb.sheets = calculated.sheets;
+        wb.sheets = calculated.sheets;
         // The open worker also refreshes external link caches before evaluation.
-        self.wb.links = calculated.links;
-        self.wb.calc_pending = calculated.calc_pending;
-        self.wb.calc_pending_sheets = calculated.calc_pending_sheets;
+        wb.links = calculated.links;
+        wb.calc_pending = calculated.calc_pending;
+        wb.calc_pending_sheets = calculated.calc_pending_sheets;
     }
 
     fn set_workbook_open_password(&mut self, password: String) {
@@ -8275,6 +8208,10 @@ impl SheetApp {
     }
 
     fn start_silent_recalc(&mut self, ctx: &egui::Context) {
+        // The open worker owns the first calculation. Edits made meanwhile remain pending.
+        if self.tasks.open_path.is_some() && !self.joined_doc && !self.in_snapshot {
+            return;
+        }
         // The assistant waits for this job instead of calculating its own copy.
         let pending_recalc = !self.wb.calc_manual && self.tasks.recalc_pending();
         if pending_recalc && self.bg_recalc_first_dirty.is_none() {
@@ -35042,6 +34979,10 @@ impl eframe::App for SheetApp {
                     ui.label(egui::RichText::new(mode).size(11.0).color(status_pal.text_weak))
                         .on_hover_text(if self.status.is_empty() { "就绪" } else { &self.status })
                         .context_menu(|ui| stats_mask_menu(ui, &mut stat_mask, &stat));
+                    if !self.manual_calc && self.tasks.recalc_pending() {
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("正在更新公式").size(11.0).color(status_pal.text));
+                    }
                     if !self.cancelled_offline_drafts.is_empty()
                         || self.cancelled_offline_drafts_dropped > 0
                     {

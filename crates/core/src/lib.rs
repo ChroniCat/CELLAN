@@ -99,6 +99,10 @@ pub use model::*;
 /// 我们的函数表里没有这些前缀，统一剥掉。
 
 fn col_letters_in_range(s: &str) -> bool {
+    // XFD is the last Excel column. Long defined names can reach this check too.
+    if s.len() > 3 {
+        return false;
+    }
     let mut c = 0u32;
     for &b in s.as_bytes() {
         if !b.is_ascii_alphabetic() {
@@ -1517,6 +1521,7 @@ mod xlfn_table_tests {
 
     #[test]
     fn whole_col_and_row_expand_respect_brackets_and_xfd() {
+        assert!(!super::col_letters_in_range("RevenueForecastTable"));
         assert_eq!(super::expand_whole_cols("=SUM(A:A)"), "=SUM($A$1:$A$1048576)");
         assert_eq!(super::expand_whole_cols("=SUM(XFD:XFD)"), "=SUM($XFD$1:$XFD$1048576)");
         assert_eq!(super::expand_whole_cols("=SUM(XFE:XFE)"), "=SUM(XFE:XFE)");

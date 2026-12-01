@@ -1,0 +1,358 @@
+//! Open on-disk OOXML through the same worker and egui update loop used by the desktop app.
+
+use super::*;
+use crate::test_env::TestEnv;
+use std::fmt::Write as _;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+const COMPLETED: &str = r#"<calcPr calcId="191029"/>"#;
+const FORCE_FULL: &str = r#"<calcPr calcId="191029" fullCalcOnLoad="1"/>"#;
+const MANUAL: &str = r#"<calcPr calcMode="manual" calcId="191029" fullCalcOnLoad="1"/>"#;
+const TIMES_TWO: &str = "<f>A1*2</f>";
+
+fn write_fixture(
+    path: &Path,
+    calc_pr: &str,
+    formula: &str,
+    b_cache: Option<i32>,
+    c_cache: i32,
+    rows: u32,
+) {
+    // Preserve a real Excel package's content types, part relationships and styles.
+    std::fs::write(
+        path,
+        include_bytes!("../../core/tests/fixtures/release-192/uncalculated.xlsx"),
+    )
+    .unwrap();
+    let workbook =
+        String::from_utf8(sheetcore::xlsx::read_part(path, "xl/workbook.xml").unwrap()).unwrap();
+    let original_calc_pr = r#"<calcPr calcId="124519" fullCalcOnLoad="1"/>"#;
+    assert!(workbook.contains(original_calc_pr));
+    let workbook = workbook.replace(original_calc_pr, calc_pr);
+    let cached_value = b_cache.map(|n| format!("<v>{n}</v>")).unwrap_or_default();
+    // D1 has a valid US Excel cache. CELLAN's own DOLLAR calculation formats it with ¥,
+    // so this independent branch makes actual reuse observable even when B1/C1 are current.
+    let mut sheet = format!(
+        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <dimension ref="A1:D{rows}"/>
+          <sheetData>
+            <row r="1">
+              <c r="A1"><v>20123</v></c>
+              <c r="B1">{formula}{cached_value}</c>
+              <c r="C1"><f>B1+1</f><v>{c_cache}</v></c>
+              <c r="D1" t="str"><f>DOLLAR(12.5,2)</f><v>$12.50</v></c>
+            </row>"#
+    );
+    for row in 2..=rows {
+        write!(
+            sheet,
+            r#"<row r="{row}"><c r="A{row}"><f>3+8</f><v>-10</v></c></row>"#
+        )
+        .unwrap();
+    }
+    sheet.push_str("</sheetData></worksheet>");
+    for (part, xml) in [
+        ("xl/workbook.xml", workbook),
+        ("xl/worksheets/sheet1.xml", sheet),
+    ] {
+        sheetcore::patch::append_entry(path, part, xml.as_bytes()).unwrap();
+    }
+}
+
+fn start_open(path: &Path) -> (SheetApp, egui::Context) {
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.open_any(path.to_owned());
+    (app, ctx)
+}
+
+fn frame(app: &mut SheetApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<String> {
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1440.0, 900.0),
+        )),
+        events,
+        ..Default::default()
+    };
+    let mut native_frame = eframe::Frame::_new_kittest();
+    let out = ctx.run(input, |ctx| {
+        eframe::App::update(app, ctx, &mut native_frame)
+    });
+    fn collect(shape: &egui::Shape, texts: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, texts)),
+            _ => {}
+        }
+    }
+    let mut texts = Vec::new();
+    for clipped in &out.shapes {
+        collect(&clipped.shape, &mut texts);
+    }
+    texts
+}
+
+fn settle(app: &mut SheetApp, ctx: &egui::Context, path: &Path) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let texts = frame(app, ctx, vec![]);
+        if app.wb.path.as_deref() == Some(path)
+            && app.tasks.open_rx.is_none()
+            && !app.tasks.busy
+            && app.bg_recalc_rx.is_none()
+            && (app.manual_calc || !app.tasks.recalc_pending())
+        {
+            return texts;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "工作簿未完成打开或重算：{}",
+            app.status
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+// Hold the second message so the first display can be inspected even on a fast machine.
+fn hold_calculation_result(
+    app: &mut SheetApp,
+) -> (
+    std::sync::mpsc::Receiver<OpenMsg>,
+    std::sync::mpsc::Sender<OpenMsg>,
+) {
+    let worker = app.tasks.open_rx.take().unwrap();
+    let (deliver, inbox) = std::sync::mpsc::channel();
+    app.tasks.open_rx = Some(inbox);
+    let loaded = worker.recv_timeout(Duration::from_secs(120)).unwrap();
+    assert!(matches!(loaded, OpenMsg::Loaded(..)));
+    deliver.send(loaded).unwrap();
+    (worker, deliver)
+}
+
+fn deliver_calculation(
+    worker: std::sync::mpsc::Receiver<OpenMsg>,
+    deliver: std::sync::mpsc::Sender<OpenMsg>,
+) {
+    let result = worker.recv_timeout(Duration::from_secs(120)).unwrap();
+    assert!(matches!(result, OpenMsg::Recalced(..)));
+    deliver.send(result).unwrap();
+}
+
+fn check_row(app: &SheetApp, b: &str, c: &str, currency: &str) {
+    assert_eq!(app.wb.display_cell(0, 0, 1), b, "B1");
+    assert_eq!(app.wb.display_cell(0, 0, 2), c, "C1");
+    assert_eq!(app.wb.display_cell(0, 0, 3), currency, "D1");
+}
+
+#[test]
+fn completed_xlsx_reuses_cached_results() {
+    let env = TestEnv::new("open-formula-reuse");
+    let path = env.path("complete.xlsx");
+    write_fixture(&path, COMPLETED, TIMES_TWO, Some(40_246), 40_247, 1);
+    let (mut app, ctx) = start_open(&path);
+    let texts = settle(&mut app, &ctx, &path);
+    check_row(&app, "40246", "40247", "$12.50");
+    assert!(texts.iter().any(|s| s == "$12.50"));
+    assert!(!app.wb.dirty);
+}
+
+#[test]
+fn unchanged_local_link_keeps_independent_cache_after_refresh() {
+    let env = TestEnv::new("open-formula-unchanged-link");
+    let mut source = Workbook::new_blank();
+    source.sheets[0].name = "Source".into();
+    source.sheets[0].set(
+        0,
+        0,
+        Cell {
+            value: Value::Number(20_123.0),
+            formula: None,
+        },
+    );
+    sheetcore::xlsx::save(&env.path("inputs.xlsx"), &source).unwrap();
+
+    let path = env.path("linked.xlsx");
+    write_fixture(
+        &path,
+        COMPLETED,
+        "<f>[1]Source!A1*2</f>",
+        Some(40_246),
+        40_247,
+        1,
+    );
+    let mut link = sheetcore::xlinks::ExternalBook {
+        index: 1,
+        target: "inputs.xlsx".into(),
+        sheets: vec!["Source".into()],
+        ..Default::default()
+    };
+    link.cache.insert((0, 0, 0), Value::Number(20_123.0));
+    // A successful unchanged refresh also compacts unused external source values.
+    link.cache.insert((0, 1, 0), Value::Number(999.0));
+    sheetcore::xlinks::ensure_parts(&path, &[link]).unwrap();
+    assert_eq!(sheetcore::xlinks::read(&path)[0].cache.len(), 2);
+
+    let (mut app, ctx) = start_open(&path);
+    settle(&mut app, &ctx, &path);
+    let link = &app.wb.links[0];
+    assert_eq!(
+        link.cache.len(),
+        1,
+        "后台应已读取本地来源并回写核对后的链接缓存"
+    );
+    assert_eq!(link.cache.get(&(0, 0, 0)), Some(&Value::Number(20_123.0)));
+    check_row(&app, "40246", "40247", "$12.50");
+    assert!(!app.wb.dirty);
+}
+
+#[test]
+fn open_password_set_before_parking_survives_arrival_of_recalculated_xlsx() {
+    let env = TestEnv::new("open-formula-parked-password");
+    let path = env.path("private.xlsx");
+    write_fixture(&path, FORCE_FULL, TIMES_TWO, Some(-901), -902, 1);
+    let (mut app, _) = start_open(&path);
+
+    let (worker, deliver) = hold_calculation_result(&mut app);
+    app.poll_open();
+    check_row(&app, "-901", "-902", "$12.50");
+    app.set_workbook_open_password("for-owner-tab".into());
+    app.open_in_new_tab(PathBuf::new());
+
+    deliver_calculation(worker, deliver);
+    app.poll_open();
+    assert!(app.wb.encryption.is_none() && !app.wb.dirty);
+    let TabSlot::Parked(owner) = &app.tabs[0] else {
+        panic!("打开的文档应在后台标签页")
+    };
+    assert!(owner.tasks.open_rx.is_none(), "结果应在切回标签前就完成");
+    app.switch_tab(0);
+    assert_eq!(app.wb.path.as_ref(), Some(&path));
+    assert!(
+        app.wb
+            .encryption
+            .as_ref()
+            .is_some_and(|e| e.password == "for-owner-tab")
+    );
+    assert!(app.wb.dirty, "设置密码后仍须保存");
+    check_row(&app, "40246", "40247", "¥12.50");
+}
+
+#[test]
+fn xlsx_calculate_cell_updates_just_the_dirty_formula_and_its_downstream() {
+    let env = TestEnv::new("open-formula-incremental");
+    let path = env.path("changed-input.xlsx");
+    write_fixture(
+        &path,
+        COMPLETED,
+        r#"<f ca="1">A1*2</f>"#,
+        Some(-901),
+        -902,
+        1,
+    );
+    let (mut app, ctx) = start_open(&path);
+    let texts = settle(&mut app, &ctx, &path);
+    check_row(&app, "40246", "40247", "$12.50");
+    assert!(texts.iter().any(|s| s == "40247"));
+}
+
+#[test]
+fn yesterday_today_cache_and_its_downstream_refresh_on_open() {
+    use sheetcore::formula::functions::EvalCtx;
+
+    let env = TestEnv::new("open-formula-today");
+    let path = env.path("yesterday.xlsx");
+    let today = || {
+        EvalCtx::for_workbook(sheetcore::DateSystem::D1900)
+            .now_serial()
+            .floor() as i32
+    };
+    let before_open = today();
+    write_fixture(
+        &path,
+        COMPLETED,
+        "<f>TODAY()</f>",
+        Some(before_open - 1),
+        before_open,
+        1,
+    );
+    let (mut app, ctx) = start_open(&path);
+    let texts = settle(&mut app, &ctx, &path);
+    let Value::Number(result) = app.wb.sheet(0).value(0, 1) else {
+        panic!("B1 应为当天日期序列号")
+    };
+    // The window can cross local midnight while the asynchronous worker runs.
+    assert!(result == before_open as f64 || result == today() as f64);
+    assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(result + 1.0));
+    assert_eq!(app.wb.display_cell(0, 0, 3), "$12.50");
+    assert!(texts.iter().any(|s| s == &app.wb.display_cell(0, 0, 2)));
+}
+
+#[test]
+fn missing_cache_force_full_and_unknown_provenance_refresh_all_xlsx_formulas() {
+    let env = TestEnv::new("open-formula-full");
+    for (case, calc_pr, cache) in [
+        ("missing", COMPLETED, None),
+        ("forced", FORCE_FULL, Some(-901)),
+        ("unknown", "", Some(-901)),
+    ] {
+        let path = env.path(&format!("{case}.xlsx"));
+        write_fixture(&path, calc_pr, TIMES_TWO, cache, -902, 1);
+        let (mut app, ctx) = start_open(&path);
+        settle(&mut app, &ctx, &path);
+        check_row(&app, "40246", "40247", "¥12.50");
+    }
+}
+
+#[test]
+fn manual_xlsx_retains_cached_values_until_keyboard_f9() {
+    let env = TestEnv::new("open-formula-manual");
+    let path = env.path("manual.xlsx");
+    write_fixture(&path, MANUAL, TIMES_TWO, Some(-901), -902, 1);
+    let (mut app, ctx) = start_open(&path);
+    let texts = settle(&mut app, &ctx, &path);
+    assert!(app.manual_calc && app.wb.calc_manual);
+    check_row(&app, "-901", "-902", "$12.50");
+    assert!(texts.iter().any(|s| s == "-902"));
+    frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Key {
+            key: egui::Key::F9,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    let texts = settle(&mut app, &ctx, &path);
+    check_row(&app, "40246", "40247", "¥12.50");
+    assert!(texts.iter().any(|s| s == "40247"));
+    assert!(app.manual_calc && app.wb.calc_manual);
+}
+
+#[test]
+fn large_xlsx_shows_updating_then_correct_grid_values_without_keyboard_input() {
+    let env = TestEnv::new("open-formula-large");
+    let path = env.path("30002-formulas.xlsx");
+    // The old >30,000-formula fast path accepted these stale, nonempty caches.
+    // No threshold overrides, calculation flags, or keyboard events.
+    write_fixture(&path, "", TIMES_TWO, Some(-901), -902, 30_000);
+    let (mut app, ctx) = start_open(&path);
+    let (worker, deliver) = hold_calculation_result(&mut app);
+    let first = frame(&mut app, &ctx, vec![]);
+    assert!(first.iter().any(|s| s == "-902"));
+    assert!(first.iter().any(|s| s.contains("正在更新公式")));
+    deliver_calculation(worker, deliver);
+    let texts = settle(&mut app, &ctx, &path);
+    assert_eq!(sheetcore::xlsx::workbook_formula_count(&app.wb), 30_002);
+    check_row(&app, "40246", "40247", "¥12.50");
+    assert_eq!(app.wb.display_cell(0, 29_999, 0), "11");
+    assert!(
+        texts.iter().any(|s| s == "40247"),
+        "屏幕应无需输入就显示新的下游值"
+    );
+    assert!(!texts.iter().any(|s| s.contains("正在更新公式")));
+}

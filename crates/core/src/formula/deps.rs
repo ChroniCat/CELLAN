@@ -18,6 +18,14 @@ use std::sync::{Arc, Mutex};
 
 pub type CellKey = (usize, u32, u32);
 
+/// Work needed to bring imported formula caches up to date.
+#[derive(Debug, PartialEq, Eq)]
+pub enum OpenRecalc {
+    Reuse,
+    Dirty(Vec<CellKey>),
+    Full,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Rect {
     pub sheet: usize,
@@ -1339,6 +1347,8 @@ fn static_offset_rect(
 #[derive(Default)]
 struct Dependencies {
     rects: Vec<Rect>,
+    unparsed: bool,
+    reads_environment: bool,
     volatile: bool,
     nondet_volatile: bool,
     has_today: bool,
@@ -1373,16 +1383,17 @@ impl Walker<'_> {
             {
                 self.result.indirect_definition = true;
                 self.result.structural_sensitive = true;
-                let _ = super::compiled::with_shifted(&expanded, self.row, self.col, |node, dr, dc| {
+                let parsed = super::compiled::with_shifted(&expanded, self.row, self.col, |node, dr, dc| {
                     self.walk(node, si, dr, dc)
                 });
+                self.result.unparsed |= parsed.is_err();
                 return;
             }
         }
-        // Parse failure yields zero static references instead of forcing requires_full_recalc().
-        let _ = super::compiled::with_shifted_arc(formula, self.row, self.col, |node, dr, dc| {
+        let parsed = super::compiled::with_shifted_arc(formula, self.row, self.col, |node, dr, dc| {
             self.walk(node, si, dr, dc)
         });
+        self.result.unparsed |= parsed.is_err();
     }
 
     fn formula(&mut self, si: usize, formula: &str) {
@@ -1395,10 +1406,10 @@ impl Walker<'_> {
         self.result.indirect_definition |= expanded.is_some();
         self.result.structural_sensitive |= expanded.is_some();
         let body = expanded.as_deref().unwrap_or(raw);
-        // Parse failure yields zero static references instead of forcing requires_full_recalc().
-        let _ = super::compiled::with_shifted(body, self.row, self.col, |node, dr, dc| {
+        let parsed = super::compiled::with_shifted(body, self.row, self.col, |node, dr, dc| {
             self.walk(node, si, dr, dc)
         });
+        self.result.unparsed |= parsed.is_err();
     }
 
     #[inline]
@@ -1743,6 +1754,13 @@ impl Walker<'_> {
             }
             Node::Func(name, args) => {
                 let id = name.id();
+                self.result.reads_environment |= match (id, args.first(), args.get(1)) {
+                    (FuncId::Info, ..) => true,
+                    (FuncId::Cell, Some(Node::Text(kind)), Some(reference))
+                        if !matches!(reference, Node::Empty) => kind.eq_ignore_ascii_case("filename"),
+                    (FuncId::Cell, ..) => true,
+                    _ => false,
+                };
                 if !wb.names.is_empty()
                     && !id.is_known_builtin()
                     && !super::functions::listed_builtin(name.as_str())
@@ -2085,6 +2103,14 @@ impl Deps {
     }
 
     pub(crate) fn build_filtered(wb: &crate::Workbook, selected: Option<&[bool]>) -> Deps {
+        Self::build_index(wb, selected, |_, _| {})
+    }
+
+    fn build_index(
+        wb: &crate::Workbook,
+        selected: Option<&[bool]>,
+        mut inspect: impl FnMut(CellKey, &Dependencies),
+    ) -> Deps {
         let mut jobs: Vec<(CellKey, &Arc<str>, bool)> = Vec::new();
         for (si, sheet) in wb.sheets.iter().enumerate() {
             if selected.is_some_and(|mask| !mask.get(si).copied().unwrap_or(false)) {
@@ -2117,6 +2143,7 @@ impl Deps {
         if workers <= 1 {
             for &(key, f, is_spill_err) in &jobs {
                 let mut info = dependencies_arc(wb, name_ix_ref, has_tables, key, f);
+                inspect(key, &info);
                 info.cached_spill_error = is_spill_err;
                 if is_spill_err {
                     blocked_spills.push(key);
@@ -2150,6 +2177,7 @@ impl Deps {
             });
             for chunk_mutex in outputs {
                 for (key, info) in chunk_mutex.into_inner().unwrap() {
+                    inspect(key, &info);
                     if info.cached_spill_error {
                         blocked_spills.push(key);
                     }
@@ -2186,48 +2214,75 @@ impl Deps {
         graph
     }
 
-    /// Build a dependency graph and optionally certify an imported/saved workbook's cached
-    /// `<v>` values when all formula cells carry cached values and either no volatile formulas
-    /// exist or only `TODAY()` formulas exist whose cached values already match today's date!
+    /// Certify a cached structural baseline when no formula needs updating.
     pub fn build_with_cached_baseline(wb: &crate::Workbook, trust_cached_values: bool) -> Self {
-        let mut graph = Self::build(wb);
-        // Values from a file do not certify hidden name dependencies or a
-        // blocked range whose extent could not be recovered from the package.
-        if trust_cached_values && !wb.calc_manual && !wb.calc_pending && !graph.has_uncertain_anchors() {
-            let today_valid = if graph.volatile.is_empty() && graph.volatile_refs.is_empty() {
-                true
-            } else if graph.volatile_refs.is_empty()
-                && graph.volatile.len() == graph.today_only_cells.len()
-                && graph.today_only_cells.len() <= 256
-            {
-                let today_serial = super::functions::now_serial_uncached_in(wb.date_system).floor();
-                graph.today_only_cells.iter().all(|&(si, r, c)| {
-                    let Some(cell) = wb.sheets.get(si).and_then(|s| s.get(r, c)) else {
-                        return false;
-                    };
-                    if cell.value == crate::Value::Empty {
-                        return false;
-                    }
-                    if let Some(f) = cell.formula.as_deref() {
-                        let raw = f.trim().trim_start_matches('=').trim();
-                        if raw.eq_ignore_ascii_case("TODAY()") {
-                            return cell.value == crate::Value::Number(today_serial);
-                        }
-                    }
-                    super::from_fvalue(&super::eval_cell(wb, si, r, c)) == cell.value
-                })
-            } else {
-                false
-            };
-            if today_valid {
-                let all_cached = wb.sheets.iter().all(|sh| {
-                    sh.formula_cells()
-                        .all(|(_, cell)| cell.value != crate::Value::Empty)
-                });
-                graph.computed_baseline = all_cached;
-            }
+        if trust_cached_values && wb.links.is_empty() {
+            Self::build_for_cached_open(wb, Vec::new()).0
+        } else {
+            Self::build(wb)
         }
-        graph
+    }
+
+    /// Inspect a workbook whose producer declares calculation complete apart from `dirty`
+    /// and whose caller has verified the external inputs, if any.
+    /// A parse failure can hide a volatile input or a reader of a changed cell.
+    pub fn build_for_cached_open(wb: &crate::Workbook, mut dirty: Vec<CellKey>) -> (Self, OpenRecalc) {
+        let mut all_parsed = true;
+        let mut graph = Self::build_index(wb, None, |key, info| {
+            all_parsed &= !info.unparsed;
+            if info.reads_environment {
+                dirty.push(key);
+            }
+        });
+        let plan = if all_parsed { graph.plan_cached_open(wb, dirty) } else { OpenRecalc::Full };
+        graph.computed_baseline = plan == OpenRecalc::Reuse;
+        (graph, plan)
+    }
+
+    /// The package supplies the calculation declaration and any cells marked calculate-always.
+    /// The graph supplies the remaining inputs that can change between calculation sessions.
+    fn plan_cached_open(
+        &self,
+        wb: &crate::Workbook,
+        mut dirty: Vec<CellKey>,
+    ) -> OpenRecalc {
+        if wb.calc_pending || wb.calc_manual || wb.load_incomplete
+            || self.has_uncertain_anchors() || !self.volatile_refs.is_empty()
+            || wb.sheets.iter().any(|sh| sh.formula_cells().any(|(_, cell)| cell.value.is_empty()))
+        {
+            return OpenRecalc::Full;
+        }
+        let today = (!self.today_only_cells.is_empty())
+            .then(|| (wb, super::functions::now_serial_uncached_in(wb.date_system).floor()));
+        // Preserve the bounded cached-result check for compound TODAY expressions.
+        // In a large set, enqueue their roots and let the dependency evaluator share work.
+        let check_today_results = dirty.is_empty() && self.volatile.len() == self.today_only_cells.len()
+            && self.today_only_cells.len() <= 256;
+        for key in self.volatile.iter().copied() {
+            if self.is_unchanged_today(today, key) {
+                continue;
+            }
+            let (si, row, col) = key;
+            if check_today_results
+                && super::from_fvalue(&super::eval_cell(wb, si, row, col)) == wb.sheets[si].value(row, col)
+            {
+                continue;
+            }
+            dirty.push(key);
+        }
+        if dirty.is_empty() {
+            return OpenRecalc::Reuse;
+        }
+        // Iteration, displayed precision, data tables and imported array footprints need
+        // the whole-workbook evaluator to initialise their calculation context.
+        if wb.calc_iterate || wb.precision_as_displayed
+            || wb.sheets.iter().any(|sh| !sh.arrays.is_empty() || !sh.spill_shapes.is_empty() || !sh.spilled.is_empty())
+        {
+            return OpenRecalc::Full;
+        }
+        dirty.sort_unstable();
+        dirty.dedup();
+        OpenRecalc::Dirty(dirty)
     }
 
     pub fn mark_computed_baseline(&mut self, wb: &crate::Workbook) {
@@ -3417,6 +3472,18 @@ mod tests {
         assert!(closure.contains(&(0, 0, 2)));
         assert!(closure.contains(&(0, 0, 3)));
         assert!(!closure.contains(&(0, 0, 4)));
+    }
+
+    #[test]
+    fn open_rechecks_environment_inputs_and_falls_back_for_unparsed_readers() {
+        let mut wb = Workbook::new_blank();
+        formula(&mut wb, 0, 0, 0, r#"=INFO("system")"#);
+        formula(&mut wb, 0, 0, 1, r#"=CELL("filename",D1)"#);
+        formula(&mut wb, 0, 0, 2, r#"=CELL("row",D1)"#);
+        let (_, plan) = Deps::build_for_cached_open(&wb, vec![]);
+        assert_eq!(plan, OpenRecalc::Dirty(vec![(0, 0, 0), (0, 0, 1)]));
+        formula(&mut wb, 0, 0, 3, "=SUM(A1,");
+        assert_eq!(Deps::build_for_cached_open(&wb, vec![(0, 0, 0)]).1, OpenRecalc::Full);
     }
 
     #[test]
