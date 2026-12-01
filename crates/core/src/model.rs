@@ -1950,7 +1950,32 @@ impl Sheet {
     /// An existing OOXML value cell with no s uses cellXfs[0]. An absent cell
     /// at the same address would inherit the row or column style on entry.
     pub(crate) fn apply_loaded_xf_zero(&mut self, xf_zero: u16) {
-        for (key, _) in self.cells.iter() {
+        if self.row_styles.is_empty() && self.col_styles.is_empty() {
+            return;
+        }
+        if self.row_styles.is_empty() && self.col_styles.len() <= 32 {
+            let cols: Vec<u32> = self.col_styles.keys().copied().collect();
+            for col in cols {
+                for (key, _) in self.cells.iter_rect_views((0, col, u32::MAX, col)) {
+                    if self.styles.get(&key).is_none() {
+                        self.styles.insert(key, xf_zero);
+                    }
+                }
+            }
+            return;
+        }
+        if self.col_styles.is_empty() && self.row_styles.len() <= 256 {
+            let rows: Vec<u32> = self.row_styles.keys().copied().collect();
+            for row in rows {
+                for (key, _) in self.cells.iter_rect_views((row, 0, row, u32::MAX)) {
+                    if self.styles.get(&key).is_none() {
+                        self.styles.insert(key, xf_zero);
+                    }
+                }
+            }
+            return;
+        }
+        for (key, _) in self.cells.iter_views() {
             if (self.row_styles.contains_key(&key.row) || self.col_styles.contains_key(&key.col))
                 && self.styles.get(&key).is_none()
             {
@@ -2299,20 +2324,60 @@ impl DateSystem {
 pub struct BasePackage {
     pub path: PathBuf,
     owned_temp: bool,
+    pending_write: Option<std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
 }
 
 impl BasePackage {
     pub fn retained_temp(path: PathBuf) -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self { path, owned_temp: true })
+        std::sync::Arc::new(Self { path, owned_temp: true, pending_write: None })
+    }
+
+    pub(crate) fn retained_temp_async(path: PathBuf, bytes: Vec<u8>) -> std::sync::Arc<Self> {
+        let signal = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let signal_bg = std::sync::Arc::clone(&signal);
+        let dst = path.clone();
+        std::thread::spawn(move || {
+            let write_res = std::fs::write(&dst, &bytes);
+            if write_res.is_err() {
+                let _ = std::fs::remove_file(&dst);
+            }
+            let (lock, cvar) = &*signal_bg;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+            cvar.notify_all();
+        });
+        std::sync::Arc::new(Self {
+            path,
+            owned_temp: true,
+            pending_write: Some(signal),
+        })
     }
 
     pub fn borrowed(path: PathBuf) -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self { path, owned_temp: false })
+        std::sync::Arc::new(Self { path, owned_temp: false, pending_write: None })
+    }
+
+    #[inline]
+    pub(crate) fn wait_ready(&self) {
+        if let Some(signal) = &self.pending_write {
+            let (lock, cvar) = &**signal;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*done {
+                done = cvar.wait(done).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ready_path(&self) -> Option<PathBuf> {
+        self.wait_ready();
+        self.path.exists().then(|| self.path.clone())
     }
 }
 
 impl Drop for BasePackage {
     fn drop(&mut self) {
+        self.wait_ready();
         if self.owned_temp {
             let _ = std::fs::remove_file(&self.path);
             if let Some(parent) = self.path.parent() {

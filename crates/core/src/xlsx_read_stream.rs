@@ -1,8 +1,8 @@
 //! Shared strings and worksheet rows are sliced directly on raw UTF-8 bytes
 //! without a pre-pass XML lexer, and decoded by a persistent worker pool.
 use super::{
-    Formulas, Loaded, RowLayout, SharedMasters, Strings, StyleLookup, expand_shared, office_cell_text,
-    parse_section, string_item,
+    Formulas, Loaded, MasterSpec, RowLayout, SharedMasters, Strings, StyleLookup, expand_shared,
+    formula_range, office_cell_text, parse_section, string_item,
 };
 use anyhow::{Context, Result, ensure};
 use quick_xml::{Reader, events::Event};
@@ -1063,17 +1063,76 @@ fn fast_normalize_formula_arc(raw: &str) -> std::sync::Arc<str> {
     }
 }
 
+/// Zero-copy fast path for XML text/formula bytes with no `&` or `\r`, plus
+/// inline unescaping for standard predefined entities (`&lt;`, `&gt;`, `&amp;`,
+/// `&quot;`, `&apos;`) and XML `\r\n` / `\r` normalization. Returns `None` on
+/// invalid UTF-8 or numeric/unknown entities so the caller can fall back to `quick-xml`.
+#[inline]
+fn fast_unescape_xml_bytes<'a>(raw: &'a [u8], scratch: &'a mut String) -> Option<&'a str> {
+    if simd_memchr2(b'&', b'\r', raw).is_none() {
+        return std::str::from_utf8(raw).ok();
+    }
+    let s = std::str::from_utf8(raw).ok()?;
+    let b = s.as_bytes();
+    scratch.clear();
+    if scratch.capacity() < b.len() {
+        scratch.reserve(b.len() - scratch.len());
+    }
+    let mut i = 0usize;
+    let mut copied = 0usize;
+    while i < b.len() {
+        let Some(rel) = simd_memchr2(b'&', b'\r', &b[i..]) else {
+            break;
+        };
+        i += rel;
+        scratch.push_str(&s[copied..i]);
+        if b[i] == b'\r' {
+            scratch.push('\n');
+            i += if b.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
+            copied = i;
+        } else {
+            let rest = &b[i + 1..];
+            if rest.starts_with(b"lt;") {
+                scratch.push('<');
+                i += 4;
+            } else if rest.starts_with(b"gt;") {
+                scratch.push('>');
+                i += 4;
+            } else if rest.starts_with(b"amp;") {
+                scratch.push('&');
+                i += 5;
+            } else if rest.starts_with(b"quot;") {
+                scratch.push('"');
+                i += 6;
+            } else if rest.starts_with(b"apos;") {
+                scratch.push('\'');
+                i += 6;
+            } else {
+                return None;
+            }
+            copied = i;
+        }
+    }
+    scratch.push_str(&s[copied..]);
+    Some(scratch.as_str())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FastRow {
     Ok,
+    /// Decoded cleanly on the fast path, but carries an unmodeled row attribute
+    /// (such as uncustom `ht="..."`) so `clean_shell` must not be captured.
+    OkNotClean,
     FallbackRow,
     FallbackChunk,
 }
 
 /// Fast raw-byte decoder for an individual `<row ...>...</row>` (including real Excel attributes
-/// like `spans="1:20"` / `x14ac:dyDescent="0.25"` and plain `<f>...</f>` formulas). Returns
-/// `FallbackRow` on complex cells (shared/array formulas, entities, inline strings, rich SST)
+/// like `spans="1:20"` / `x14ac:dyDescent="0.25"`, plain `<f>...</f>` formulas, standard XML
+/// entities, and shared `<f t="shared" ...>` masters/children). Returns `FallbackRow` on
+/// complex cells (array/dataTable/volatile formulas, numeric entities, inline strings, rich SST)
 /// so only that row uses `quick-xml`, or `FallbackChunk` if row numbering is implicit.
+#[allow(clippy::too_many_arguments)]
 fn try_fast_decode_row(
     row: &[u8],
     table: &Strings,
@@ -1082,6 +1141,12 @@ fn try_fast_decode_row(
     cells: &mut Vec<((u32, u32), crate::model::Cell)>,
     styles: &mut Vec<(crate::model::CellRef, u16)>,
     row_layout: &mut RowLayout,
+    shared: &mut Formulas,
+    shared_masters: &RwLock<SharedMasters>,
+    row_full_calc: &mut bool,
+    render_buf: &mut String,
+    unesc_f_buf: &mut String,
+    unesc_v_buf: &mut String,
 ) -> FastRow {
     if !row.starts_with(b"<row") {
         return FastRow::FallbackChunk;
@@ -1189,9 +1254,7 @@ fn try_fast_decode_row(
     let Some(r_idx) = row_idx else {
         return FastRow::FallbackChunk;
     };
-    if ht > 0.0 && !custom_ht {
-        return FastRow::FallbackRow;
-    }
+    let row_not_clean = ht > 0.0 && !custom_ht;
     let row_has_xf = row_s > 0;
     if row_lv > 0 {
         row_layout.row_levels.push((r_idx, row_lv));
@@ -1210,7 +1273,11 @@ fn try_fast_decode_row(
     }
     if row_empty {
         return if open_end == row.len() {
-            FastRow::Ok
+            if row_not_clean {
+                FastRow::OkNotClean
+            } else {
+                FastRow::Ok
+            }
         } else {
             FastRow::FallbackChunk
         };
@@ -1219,6 +1286,8 @@ fn try_fast_decode_row(
         return FastRow::FallbackChunk;
     }
 
+    let mut row_masters: Vec<(u32, MasterSpec)> = Vec::new();
+    let mut row_fc = false;
     let body = &row[open_end..row.len() - 6];
     let mut p = 0usize;
     while p < body.len() {
@@ -1341,31 +1410,191 @@ fn try_fast_decode_row(
         }
 
         let mut formula: Option<std::sync::Arc<str>> = None;
-        if body[p..].starts_with(b"<f/>") {
-            p += 4;
-            while p < body.len() && is_xml_ws(body[p]) {
+        let mut saw_formula = false;
+        if body[p..].starts_with(b"<f")
+            && body
+                .get(p + 2)
+                .is_some_and(|&b| is_xml_ws(b) || b == b'>' || b == b'/')
+        {
+            saw_formula = true;
+            p += 2;
+            let mut f_type: Option<&[u8]> = None;
+            let mut f_si: Option<u32> = None;
+            let mut f_ref: Option<&[u8]> = None;
+            let f_empty;
+            loop {
+                while p < body.len() && is_xml_ws(body[p]) {
+                    p += 1;
+                }
+                if p >= body.len() {
+                    return FastRow::FallbackRow;
+                }
+                if body[p] == b'>' {
+                    p += 1;
+                    f_empty = false;
+                    break;
+                }
+                if body[p] == b'/' {
+                    if body.get(p + 1) != Some(&b'>') {
+                        return FastRow::FallbackRow;
+                    }
+                    p += 2;
+                    f_empty = true;
+                    break;
+                }
+                let ks = p;
+                while p < body.len()
+                    && !is_xml_ws(body[p])
+                    && body[p] != b'='
+                    && body[p] != b'>'
+                    && body[p] != b'/'
+                {
+                    p += 1;
+                }
+                let key = &body[ks..p];
+                while p < body.len() && is_xml_ws(body[p]) {
+                    p += 1;
+                }
+                if body.get(p) != Some(&b'=') {
+                    return FastRow::FallbackRow;
+                }
                 p += 1;
-            }
-        } else if body[p..].starts_with(b"<f>") {
-            p += 3;
-            let f_start = p;
-            let Some(f_lt) = simd_memchr(b'<', &body[p..]) else {
-                return FastRow::FallbackRow;
-            };
-            let f_end = p + f_lt;
-            if !body[f_end..].starts_with(b"</f>") {
-                return FastRow::FallbackRow;
-            }
-            let f_bytes = &body[f_start..f_end];
-            if simd_memchr2(b'&', b'\r', f_bytes).is_some() {
-                return FastRow::FallbackRow;
-            }
-            p = f_end + 4;
-            if !f_bytes.is_empty() {
-                let Ok(f_str) = std::str::from_utf8(f_bytes) else {
+                while p < body.len() && is_xml_ws(body[p]) {
+                    p += 1;
+                }
+                let Some(&q) = body.get(p).filter(|&&b| b == b'"' || b == b'\'') else {
                     return FastRow::FallbackRow;
                 };
-                formula = Some(fast_normalize_formula_arc(f_str));
+                p += 1;
+                let vs = p;
+                while p < body.len() && body[p] != q {
+                    if body[p] == b'<' || body[p] == b'&' {
+                        return FastRow::FallbackRow;
+                    }
+                    p += 1;
+                }
+                if p >= body.len() {
+                    return FastRow::FallbackRow;
+                }
+                let val = &body[vs..p];
+                p += 1;
+                match key {
+                    b"t" => f_type = Some(val),
+                    b"si" => {
+                        let Some(si) = parse_u32_ascii(trim_ascii_ws(val)) else {
+                            return FastRow::FallbackRow;
+                        };
+                        f_si = Some(si);
+                    }
+                    b"ref" => f_ref = Some(val),
+                    b"ca" => {
+                        let tr = trim_ascii_ws(val);
+                        if tr != b"0" && tr != b"false" {
+                            return FastRow::FallbackRow;
+                        }
+                    }
+                    _ => return FastRow::FallbackRow,
+                }
+            }
+
+            let f_bytes: &[u8] = if f_empty {
+                b""
+            } else {
+                let f_start = p;
+                let Some(f_lt) = simd_memchr(b'<', &body[p..]) else {
+                    return FastRow::FallbackRow;
+                };
+                let f_end = p + f_lt;
+                if !body[f_end..].starts_with(b"</f>") {
+                    return FastRow::FallbackRow;
+                }
+                p = f_end + 4;
+                &body[f_start..f_end]
+            };
+
+            match f_type {
+                None | Some(b"normal") => {
+                    if f_si.is_some() || f_ref.is_some() {
+                        return FastRow::FallbackRow;
+                    }
+                    if !f_bytes.is_empty() {
+                        let Some(f_str) = fast_unescape_xml_bytes(f_bytes, unesc_f_buf) else {
+                            return FastRow::FallbackRow;
+                        };
+                        formula = Some(fast_normalize_formula_arc(f_str));
+                    }
+                }
+                Some(b"shared") => {
+                    let Some(si) = f_si else {
+                        return FastRow::FallbackRow;
+                    };
+                    if let Some(ref_bytes) = f_ref {
+                        if f_bytes.is_empty() {
+                            return FastRow::FallbackRow;
+                        }
+                        let Ok(ref_str) = std::str::from_utf8(ref_bytes) else {
+                            return FastRow::FallbackRow;
+                        };
+                        let Ok(rect) = formula_range(ref_str) else {
+                            return FastRow::FallbackRow;
+                        };
+                        if !(rect.0..=rect.2).contains(&cr) || !(rect.1..=rect.3).contains(&cc) {
+                            return FastRow::FallbackRow;
+                        }
+                        if shared.masters.contains_key(&si)
+                            || row_masters.iter().any(|(rsi, _)| *rsi == si)
+                        {
+                            return FastRow::FallbackRow;
+                        }
+                        let Some(f_str) = fast_unescape_xml_bytes(f_bytes, unesc_f_buf) else {
+                            return FastRow::FallbackRow;
+                        };
+                        let spec = MasterSpec::new((cr, cc), rect, f_str);
+                        formula = Some(spec.template.render_arc(0, 0, render_buf));
+                        row_masters.push((si, spec));
+                    } else {
+                        if !f_bytes.is_empty() {
+                            return FastRow::FallbackRow;
+                        }
+                        let found_ref = row_masters
+                            .iter()
+                            .find(|(rsi, _)| *rsi == si)
+                            .map(|(_, s)| s)
+                            .or_else(|| shared.masters.get(&si))
+                            .or_else(|| shared.cached_masters.get(&si));
+                        if let Some(m) = found_ref {
+                            let rect = m.rect;
+                            if !(rect.0..=rect.2).contains(&cr) || !(rect.1..=rect.3).contains(&cc)
+                            {
+                                return FastRow::FallbackRow;
+                            }
+                            formula = Some(m.template.render_arc(
+                                i64::from(cr) - i64::from(m.pos.0),
+                                i64::from(cc) - i64::from(m.pos.1),
+                                render_buf,
+                            ));
+                        } else {
+                            let global_hit = shared_masters.read().unwrap().map.get(&si).cloned();
+                            if let Some(m) = global_hit {
+                                let rect = m.rect;
+                                if !(rect.0..=rect.2).contains(&cr)
+                                    || !(rect.1..=rect.3).contains(&cc)
+                                {
+                                    return FastRow::FallbackRow;
+                                }
+                                formula = Some(m.template.render_arc(
+                                    i64::from(cr) - i64::from(m.pos.0),
+                                    i64::from(cc) - i64::from(m.pos.1),
+                                    render_buf,
+                                ));
+                                shared.cached_masters.insert(si, m);
+                            } else {
+                                shared.children.push(((cr, cc), si));
+                            }
+                        }
+                    }
+                }
+                Some(_) => return FastRow::FallbackRow,
             }
             while p < body.len() && is_xml_ws(body[p]) {
                 p += 1;
@@ -1374,6 +1603,9 @@ fn try_fast_decode_row(
 
         if body[p..].starts_with(b"</c>") {
             p += 4;
+            if saw_formula {
+                row_fc = true;
+            }
             if let Some(formula) = formula {
                 cells.push((
                     (cr, cc),
@@ -1386,7 +1618,7 @@ fn try_fast_decode_row(
             continue;
         }
 
-        let v_bytes: &[u8] = if body[p..].starts_with(b"<v/>") {
+        let v_raw_bytes: &[u8] = if body[p..].starts_with(b"<v/>") {
             p += 4;
             b""
         } else if body[p..].starts_with(b"<v>") {
@@ -1399,12 +1631,8 @@ fn try_fast_decode_row(
             if !body[v_end..].starts_with(b"</v>") {
                 return FastRow::FallbackRow;
             }
-            let slice = &body[v_start..v_end];
-            if simd_memchr2(b'&', b'\r', slice).is_some() {
-                return FastRow::FallbackRow;
-            }
             p = v_end + 4;
-            slice
+            &body[v_start..v_end]
         } else {
             return FastRow::FallbackRow;
         };
@@ -1417,7 +1645,13 @@ fn try_fast_decode_row(
         }
         p += 4;
 
-        let value = match typ {
+        let Some(v_str) = fast_unescape_xml_bytes(v_raw_bytes, unesc_v_buf) else {
+            return FastRow::FallbackRow;
+        };
+        let v_bytes = v_str.as_bytes();
+        let saw_cached_value = typ == b"str" || !trim_ascii_ws(v_bytes).is_empty();
+
+        let mut value = match typ {
             b"s" if !v_bytes.is_empty() => {
                 let trimmed = trim_ascii_ws(v_bytes);
                 let Some(id) = parse_u32_ascii(trimmed).map(|v| v as usize) else {
@@ -1429,12 +1663,7 @@ fn try_fast_decode_row(
                 let Some(value) = table.text.value(id) else { return FastRow::FallbackRow; };
                 value
             }
-            b"str" => {
-                let Ok(s) = std::str::from_utf8(v_bytes) else {
-                    return FastRow::FallbackRow;
-                };
-                crate::model::Value::Text(office_cell_text(s))
-            }
+            b"str" => crate::model::Value::Text(office_cell_text(v_str)),
             b"e" if !v_bytes.is_empty() => match v_bytes {
                 b"#N/A" => crate::model::Value::Error(crate::formula::ErrKind::Na),
                 b"#VALUE!" => crate::model::Value::Error(crate::formula::ErrKind::Value),
@@ -1449,11 +1678,8 @@ fn try_fast_decode_row(
             _ if v_bytes.is_empty() => crate::model::Value::Empty,
             b"" => match fast_parse_f64_bytes(v_bytes) {
                 Some(n) => crate::model::Value::Number(n),
-                None if formula.is_some() => return FastRow::FallbackRow,
-                None => match std::str::from_utf8(v_bytes) {
-                    Ok(s) => crate::model::Value::Text(s.into()),
-                    Err(_) => return FastRow::FallbackRow,
-                },
+                None if saw_formula => return FastRow::FallbackRow,
+                None => crate::model::Value::Text(v_str.into()),
             },
             b"n" => match fast_parse_f64_bytes(v_bytes) {
                 Some(n) => crate::model::Value::Number(n),
@@ -1473,12 +1699,30 @@ fn try_fast_decode_row(
             }
             _ => return FastRow::FallbackRow,
         };
+        if saw_formula {
+            if typ == b"" && matches!(value, crate::model::Value::Text(_)) {
+                value = crate::model::Value::Empty;
+            }
+            row_fc |= !saw_cached_value || value.is_empty();
+        }
         let cell = crate::model::Cell { value, formula };
         if !cell.is_blank() {
             cells.push(((cr, cc), cell));
         }
     }
-    FastRow::Ok
+    if !row_masters.is_empty() {
+        let mut g = shared_masters.write().unwrap();
+        for (si, spec) in row_masters {
+            g.map.entry(si).or_insert_with(|| spec.clone());
+            shared.masters.insert(si, spec);
+        }
+    }
+    *row_full_calc |= row_fc;
+    if row_not_clean {
+        FastRow::OkNotClean
+    } else {
+        FastRow::Ok
+    }
 }
 
 impl Rows {
@@ -1510,6 +1754,9 @@ impl Rows {
             let mut pos = 0usize;
             let mut fast_ok = true;
             let mut row_layout = RowLayout::default();
+            let mut render_buf = String::with_capacity(128);
+            let mut unesc_f_buf = String::with_capacity(128);
+            let mut unesc_v_buf = String::with_capacity(64);
             while pos < bytes.len() {
                 let ws_start = pos;
                 while pos < bytes.len() && is_xml_ws(bytes[pos]) {
@@ -1578,6 +1825,7 @@ impl Rows {
                     row_layout.hidden_rows.len(),
                     row_layout.row_levels.len(),
                     row_layout.row_xfs.len(),
+                    shared.children.len(),
                 );
                 match try_fast_decode_row(
                     row_slice,
@@ -1587,8 +1835,17 @@ impl Rows {
                     &mut cells,
                     &mut styles,
                     &mut row_layout,
+                    &mut shared,
+                    shared_masters,
+                    &mut local.full_calc_on_load,
+                    &mut render_buf,
+                    &mut unesc_f_buf,
+                    &mut unesc_v_buf,
                 ) {
                     FastRow::Ok => {}
+                    FastRow::OkNotClean => {
+                        had_fallback_row = true;
+                    }
                     FastRow::FallbackChunk => {
                         fast_ok = false;
                         break;
@@ -1601,6 +1858,7 @@ impl Rows {
                         row_layout.hidden_rows.truncate(saved_lens.3);
                         row_layout.row_levels.truncate(saved_lens.4);
                         row_layout.row_xfs.truncate(saved_lens.5);
+                        shared.children.truncate(saved_lens.6);
                         let row_xml = std::str::from_utf8(row_slice)?;
                         let row_shell = parse_section(
                             row_xml,
@@ -2074,7 +2332,7 @@ pub(super) fn worksheet_with_styles(
                 Ok(())
             }
         })?;
-        if out.all_rows_clean && shared.masters.is_empty() && shared.children.is_empty() {
+        if out.all_rows_clean {
             out.clean_shell = collapse_empty_sheet_data(&shell).map(std::sync::Arc::from);
         }
         expand_shared(out, shared)?;
@@ -2176,7 +2434,7 @@ pub(super) fn worksheet_with_styles(
         scan_res
     })?;
 
-    if out.all_rows_clean && shared.masters.is_empty() && shared.children.is_empty() {
+    if out.all_rows_clean {
         out.clean_shell = collapse_empty_sheet_data(&shell).map(std::sync::Arc::from);
     }
     expand_shared(out, shared)?;

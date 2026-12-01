@@ -4,7 +4,7 @@
 //! 具体画到哪由调用方决定；这样预览和 PDF 不会各算一套。
 
 use crate::cf::Overlay;
-use crate::model::{DateSystem, Sheet, Value, Workbook};
+use crate::model::{Sheet, Value, Workbook};
 use crate::style::{CellStyle, StyleTable};
 
 /// 一格的最终显示属性（合并区只用左上角锚点格的视图）
@@ -127,11 +127,13 @@ pub(crate) fn view_with_merge(
     cap: Option<usize>,
     merge: Option<(u32, u32, u32, u32)>,
 ) -> Option<CellView> {
-    let cell = sheet.get(r, c);
+    let cell = sheet.get_view(r, c);
     let sid = sheet.style_of(r, c);
     let st: &CellStyle = wb.styles.get(sid);
     let pattern = wb.styles.pattern_of(sid).cloned();
-    let pivot_vis = if wb.pivots.is_empty() {
+    let pivot_vis = if wb.pivots.is_empty()
+        || !wb.pivots.iter().any(|p| p.last_meta.contains(r, c))
+    {
         None
     } else {
         wb.sheets
@@ -158,33 +160,57 @@ pub(crate) fn view_with_merge(
     if cell.is_none() && !has_style && overlay.is_none() {
         return None;
     }
-    let value = value_override
-        .cloned()
-        .or_else(|| cell.map(|x| x.value.clone()))
-        .unwrap_or(Value::Empty);
-    let is_error = matches!(value, Value::Error(_));
-    let text = if matches!(value, Value::Empty) {
-        String::new()
+    let val_cow: std::borrow::Cow<'_, Value> = if let Some(ov) = value_override {
+        std::borrow::Cow::Borrowed(ov)
+    } else if let Some(cv) = cell {
+        cv.value()
     } else {
-        match cap {
-            Some(c) => crate::style::format_value_in_fit(wb.date_system, &value, &st.format, c),
-            None => format_value(wb.date_system, &value, st),
-        }
+        std::borrow::Cow::Owned(Value::Empty)
     };
-    let rich_runs = sheet
-        .rich
-        .get(&(r, c))
-        .filter(|runs| !runs.is_empty())
-        .cloned();
-    let text = match &rich_runs {
-        Some(runs) => runs.iter().map(|x| x.text.as_str()).collect::<String>(),
-        None => text,
+    let value: &Value = val_cow.as_ref();
+    let is_error = matches!(value, Value::Error(_));
+    let rich_runs = if sheet.rich.is_empty() {
+        None
+    } else {
+        sheet
+            .rich
+            .get(&(r, c))
+            .filter(|runs| !runs.is_empty())
+            .cloned()
+    };
+    let hide_val = overlay.is_some_and(|ov| {
+        ov.icon.as_ref().is_some_and(|m| !m.show_value)
+            || ov.bar_ext.is_some_and(|b| !b.show_value)
+    });
+    let (mut text, fmt_color, accounting) = if let Some(runs) = &rich_runs {
+        let t = if hide_val {
+            String::new()
+        } else {
+            runs.iter().map(|x| x.text.as_str()).collect::<String>()
+        };
+        let fc = crate::style::format_color(value, &st.format);
+        (t, fc, None)
+    } else if matches!(value, Value::Empty) {
+        let fc = crate::style::format_color(value, &st.format);
+        (String::new(), fc, None)
+    } else {
+        let (mut t, fc, acc) = crate::style::format_display_parts(
+            wb.date_system,
+            value,
+            &st.format,
+            cap,
+            !hide_val,
+        );
+        if hide_val {
+            t.clear();
+        }
+        (t, fc, if hide_val { None } else { acc })
     };
     let halign = match st.halign {
         1 => 0,
         2 | 4 | 5 => 1,
         3 => 2,
-        _ => general_halign(&value),
+        _ => general_halign(value),
     };
     let valign = match st.valign {
         1 => 0,
@@ -192,7 +218,6 @@ pub(crate) fn view_with_merge(
         3 => 2,
         _ => 2, // Excel 默认靠下
     };
-    let fmt_color = crate::style::format_color(&value, &st.format);
     let mut color = fmt_color.unwrap_or(st.color);
     let mut bold = st.bold;
     let mut italic = st.italic;
@@ -214,7 +239,6 @@ pub(crate) fn view_with_merge(
     let mut bar_ext = None;
     let mut icon = None;
     let mut cf_border = None;
-    let mut text = text;
     if let Some(ov) = overlay {
         if let Some(c2) = ov.color {
             color = c2;
@@ -228,17 +252,10 @@ pub(crate) fn view_with_merge(
         bar_ext = ov.bar_ext;
         icon = ov.icon.clone();
         cf_border = ov.border.clone();
-        let hide_val = ov.icon.as_ref().is_some_and(|m| !m.show_value)
-            || ov.bar_ext.is_some_and(|b| !b.show_value);
         if hide_val {
             text.clear();
         }
     }
-    let accounting = if rich_runs.is_none() && !matches!(value, Value::Empty) && !text.is_empty() {
-        crate::style::format_accounting_split(wb.date_system, &value, &st.format)
-    } else {
-        None
-    };
     Some(CellView {
         text,
         color,
@@ -268,14 +285,6 @@ pub(crate) fn view_with_merge(
         rich_runs,
         is_error,
     })
-}
-
-fn format_value(sys: DateSystem, v: &Value, st: &CellStyle) -> String {
-    if st.format.trim().is_empty() || st.format.eq_ignore_ascii_case("general") {
-        v.display()
-    } else {
-        crate::style::format_value_in(sys, v, &st.format)
-    }
 }
 
 /// 按格宽折行（按字符估算宽度：CJK 约 1 个字号，ASCII 约 0.55）。

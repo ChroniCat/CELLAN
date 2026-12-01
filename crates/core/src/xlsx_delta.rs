@@ -672,10 +672,25 @@ fn coordinates(
             formula_changed |= !same_opt_str(bf, sf);
         }
         if track_text && !any_text_changed {
-            any_text_changed = matches!(sheet.value(key.row, key.col), crate::model::Value::Text(_))
-                || base
-                    .get(key.row, key.col)
-                    .is_some_and(|v| matches!(v.value, crate::model::Value::Text(_)));
+            any_text_changed = matches!(
+                sheet.get_view(key.row, key.col),
+                Some(
+                    crate::store::CellView::Value(Value::Text(_))
+                        | crate::store::CellView::Cell(Cell {
+                            value: Value::Text(_),
+                            ..
+                        })
+                )
+            ) || matches!(
+                base.get_view(key.row, key.col),
+                Some(
+                    crate::store::CellView::Value(Value::Text(_))
+                        | crate::store::CellView::Cell(Cell {
+                            value: Value::Text(_),
+                            ..
+                        })
+                )
+            );
         }
         if can_bulk_fast && raw_keys.len() > 4_096 {
             if bulk_dirty_count == 0 {
@@ -697,9 +712,16 @@ fn coordinates(
     {
         formula_changed |= base.formula_of(key.row, key.col).is_some();
         if track_text && !any_text_changed {
-            any_text_changed = base
-                .get(key.row, key.col)
-                .is_some_and(|v| matches!(v.value, crate::model::Value::Text(_)));
+            any_text_changed = matches!(
+                base.get_view(key.row, key.col),
+                Some(
+                    crate::store::CellView::Value(Value::Text(_))
+                        | crate::store::CellView::Cell(Cell {
+                            value: Value::Text(_),
+                            ..
+                        })
+                )
+            );
         }
         if bulk_dirty_count > 0 {
             bulk_dirty_count += 1;
@@ -931,6 +953,14 @@ fn replacement(
     let mut definition: Option<std::borrow::Cow<'_, str>> = None;
     let mut saw_formula_tag = false;
     let body_bytes = body.as_bytes();
+    let v_tail_ok = |after_f: &[u8]| -> bool {
+        after_f.is_empty()
+            || (after_f.starts_with(b"<v>")
+                && after_f.ends_with(b"</v>")
+                && after_f.len() >= 7
+                && super::sheets::stream::simd_memchr(b'<', &after_f[3..after_f.len() - 4])
+                    .is_none())
+    };
     let fast_body_ok = if body_bytes.is_empty() {
         true
     } else if body_bytes.starts_with(b"<v>") && body_bytes.ends_with(b"</v>") && body_bytes.len() >= 7 {
@@ -938,26 +968,87 @@ fn replacement(
     } else if body_bytes.starts_with(b"<f>") && shapes.is_none() {
         if let Some(rel) = super::sheets::stream::simd_memchr(b'<', &body_bytes[3..]) {
             let f_close = 3 + rel;
-            if body_bytes[f_close..].starts_with(b"</f>") {
-                let after_f = &body_bytes[f_close + 4..];
-                let v_ok = after_f.is_empty()
-                    || (after_f.starts_with(b"<v>")
-                        && after_f.ends_with(b"</v>")
-                        && after_f.len() >= 7
-                        && super::sheets::stream::simd_memchr(
-                            b'<',
-                            &after_f[3..after_f.len() - 4],
-                        )
-                        .is_none());
-                if v_ok {
-                    if old.and_then(|c| c.formula.as_ref()).is_none() {
-                        return None;
-                    }
-                    saw_formula_tag = true;
-                    if same_formula {
+            if body_bytes[f_close..].starts_with(b"</f>") && v_tail_ok(&body_bytes[f_close + 4..]) {
+                if old.and_then(|c| c.formula.as_ref()).is_none() {
+                    return None;
+                }
+                saw_formula_tag = true;
+                if same_formula {
+                    definition = Some(std::borrow::Cow::Borrowed(&body[..f_close + 4]));
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else if body_bytes.starts_with(b"<f t=\"shared\" si=\"")
+        && shapes.is_none()
+        && !shared_state.promote_master.contains_key(&key)
+        && !shared_state.unshare.contains(&key)
+    {
+        let prefix_len = b"<f t=\"shared\" si=\"".len();
+        let mut p = prefix_len;
+        while p < body_bytes.len() && body_bytes[p].is_ascii_digit() {
+            p += 1;
+        }
+        if p > prefix_len
+            && body_bytes[p..].starts_with(b"\"/>")
+            && std::str::from_utf8(&body_bytes[prefix_len..p])
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .is_some()
+            && v_tail_ok(&body_bytes[p + 3..])
+        {
+            if old.and_then(|c| c.formula.as_ref()).is_none() {
+                return None;
+            }
+            saw_formula_tag = true;
+            if same_formula {
+                definition = Some(std::borrow::Cow::Borrowed(&body[..p + 3]));
+            }
+            true
+        } else {
+            false
+        }
+    } else if same_formula
+        && body_bytes.starts_with(b"<f t=\"shared\" ref=\"")
+        && shapes.is_none()
+        && !shared_state.promote_master.contains_key(&key)
+        && !shared_state.unshare.contains(&key)
+    {
+        let ref_start = b"<f t=\"shared\" ref=\"".len();
+        if let Some(q_rel) = super::sheets::stream::simd_memchr(b'"', &body_bytes[ref_start..]) {
+            let after_ref = ref_start + q_rel + 1;
+            if body_bytes[after_ref..].starts_with(b" si=\"") {
+                let si_start = after_ref + b" si=\"".len();
+                let mut p = si_start;
+                while p < body_bytes.len() && body_bytes[p].is_ascii_digit() {
+                    p += 1;
+                }
+                if p > si_start
+                    && body_bytes[p..].starts_with(b"\">")
+                    && std::str::from_utf8(&body_bytes[si_start..p])
+                        .ok()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .is_some()
+                    && let Some(lt_rel) =
+                        super::sheets::stream::simd_memchr(b'<', &body_bytes[p + 2..])
+                {
+                    let f_close = p + 2 + lt_rel;
+                    if body_bytes[f_close..].starts_with(b"</f>")
+                        && v_tail_ok(&body_bytes[f_close + 4..])
+                    {
+                        if old.and_then(|c| c.formula.as_ref()).is_none() {
+                            return None;
+                        }
+                        saw_formula_tag = true;
                         definition = Some(std::borrow::Cow::Borrowed(&body[..f_close + 4]));
+                        true
+                    } else {
+                        false
                     }
-                    true
                 } else {
                     false
                 }
@@ -1065,7 +1156,7 @@ fn replacement(
                                     return None;
                                 }
                                 let formula = new?.formula.as_deref()?;
-                                let f = crate::add_fn_prefixes_with_tables(
+                                let f = crate::add_fn_prefixes_with_tables_cow(
                                     formula.strip_prefix('=').unwrap_or(formula),
                                     &styles.table_names,
                                 );
@@ -1126,7 +1217,7 @@ fn replacement(
         if let Some(rect) = new {
             out.push_str(&format!(" cm=\"{}\"", styles.dynamic_index?));
             let formula = cell.formula.as_deref()?;
-            let f = crate::add_fn_prefixes_with_tables(
+            let f = crate::add_fn_prefixes_with_tables_cow(
                 formula.strip_prefix('=').unwrap_or(formula),
                 &styles.table_names,
             );
@@ -1199,7 +1290,7 @@ pub(super) fn model_cell_xml(
             }
             out.push_str(definition);
         } else {
-            let f = crate::add_fn_prefixes_with_tables(f.strip_prefix('=').unwrap_or(f), table_names);
+            let f = crate::add_fn_prefixes_with_tables_cow(f.strip_prefix('=').unwrap_or(f), table_names);
             let esc = xml_text(&f)?;
             out.push_str("<f>");
             out.push_str(&esc);
@@ -1951,6 +2042,8 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
     sheet: &Sheet,
     changes: &Changes,
     sst_exists: bool,
+    table_names: &[String],
+    max_bands: usize,
 ) -> Result<Option<(Vec<u8>, Option<(u32, u64)>, bool)>> {
     if wb.load_incomplete
         || sheet.source_needs_dom_repair
@@ -2009,6 +2102,29 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
         }
     }
 
+    // Build SST reverse-lookup once when `source.sst_arcs` is available so both the
+    // zero-decompression `clean_shell` path and the decompressed fallback path keep
+    // unchanged text cells as compact `<c t="s"><v>idx</v></c>` instead of bloating
+    // into `<is><t>...</t></is>`.
+    let mut str_map: HashMap<&str, u32> = HashMap::new();
+    let mut ptr_map: HashMap<(usize, usize), u32> = HashMap::new();
+    let sst_arcs = sheet
+        .source_cells
+        .as_ref()
+        .and_then(|s| s.sst_arcs.as_deref());
+    let sst_lookup = if let Some(arcs) = sst_arcs {
+        str_map.reserve(arcs.len());
+        ptr_map.reserve(arcs.len());
+        for (idx, arc) in arcs.iter().enumerate() {
+            let id = idx as u32;
+            ptr_map.insert((arc.as_ptr() as usize, arc.len()), id);
+            str_map.entry(arc.as_ref()).or_insert(id);
+        }
+        Some(super::fresh::SheetSstLookup::from_maps(&str_map, &ptr_map))
+    } else {
+        None
+    };
+
     // Zero-decompression fast path when `load_diag` captured a verified clean `<worksheet>` shell!
     if let Some(source) = sheet.source_cells.as_ref()
         && let Some(cached_shell) = source.clean_shell.as_deref()
@@ -2026,29 +2142,21 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
         shell.push_str("<sheetData/>");
         shell.push_str(footer);
 
-        let mut str_map: HashMap<&str, u32> = HashMap::new();
-        let mut ptr_map: HashMap<(usize, usize), u32> = HashMap::new();
-        let sst_lookup = if let Some(arcs) = source.sst_arcs.as_deref() {
-            str_map.reserve(arcs.len());
-            ptr_map.reserve(arcs.len());
-            for (idx, arc) in arcs.iter().enumerate() {
-                let id = idx as u32;
-                ptr_map.insert((arc.as_ptr() as usize, arc.len()), id);
-                str_map.entry(arc.as_ref()).or_insert(id);
-            }
-            Some(super::fresh::SheetSstLookup::from_maps(&str_map, &ptr_map))
-        } else {
-            None
-        };
         let used_sst_before = sst_exists
-            && if source.sst_arcs.is_some() {
+            && if sst_arcs.is_some() {
                 changes.any_text_changed
             } else {
                 true
             };
-        let table_names = crate::collect_table_names(wb);
-        let Some((mini, sig)) =
-            super::fresh::write_sheet_parallel_zip(part, &shell, sheet, sst_lookup, &direct_xf, &table_names)?
+        let Some((mini, sig)) = super::fresh::write_sheet_parallel_zip_bands(
+            part,
+            &shell,
+            sheet,
+            sst_lookup,
+            &direct_xf,
+            table_names,
+            max_bands,
+        )?
         else {
             return Ok(None);
         };
@@ -2130,7 +2238,12 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
         return Ok(None);
     }
 
-    let used_sst_before = sst_exists && contains_subslice_fast(data_inner, b"t=\"s\"");
+    let used_sst_before = sst_exists
+        && if sst_arcs.is_some() {
+            changes.any_text_changed || contains_subslice_fast(data_inner, b"inlineStr")
+        } else {
+            contains_subslice_fast(data_inner, b"t=\"s\"")
+        };
     let updated_header = super::fresh::update_dimension_in_header(
         header,
         "worksheet",
@@ -2141,9 +2254,15 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
     shell.push_str("<sheetData/>");
     shell.push_str(footer);
 
-    let table_names = crate::collect_table_names(wb);
-    let Some((mini, sig)) =
-        super::fresh::write_sheet_parallel_zip(part, &shell, sheet, None, &direct_xf, &table_names)?
+    let Some((mini, sig)) = super::fresh::write_sheet_parallel_zip_bands(
+        part,
+        &shell,
+        sheet,
+        sst_lookup,
+        &direct_xf,
+        table_names,
+        max_bands,
+    )?
     else {
         return Ok(None);
     };
@@ -2462,11 +2581,14 @@ pub(super) fn write_with_style_receipt(
             };
             jobs.push((part, idx, sheet, store, changes));
         }
-        let workers = std::thread::available_parallelism()
+        let avail = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(2)
-            .min(8)
-            .min(jobs.len());
+            .min(8);
+        let job_count = jobs.len();
+        let workers = avail.min(job_count);
+        let inner_bands = (avail / job_count).max(1);
+        let table_names_ref = table_names.as_slice();
         let job_queue = std::sync::Mutex::new(jobs.into_iter());
         let results: std::sync::Mutex<
             Vec<Result<Option<(String, ParallelDeltaPart, bool, Option<(u32, u64)>)>>>,
@@ -2493,6 +2615,8 @@ pub(super) fn write_with_style_receipt(
                                     sheet,
                                     &changes,
                                     sst_exists,
+                                    table_names_ref,
+                                    inner_bands,
                                 )?
                             {
                                 return Ok(Some((
@@ -2582,9 +2706,16 @@ pub(super) fn write_with_style_receipt(
                 }
             }
         } else if let Some((sheet, store, mut changes)) = sheets.remove(&part) {
-            if let Some((mini, sig, used_sst_before)) =
-                try_parallel_high_dirty_sheet(&mut zip, &part, wb, sheet, &changes, sst_exists)?
-            {
+            if let Some((mini, sig, used_sst_before)) = try_parallel_high_dirty_sheet(
+                &mut zip,
+                &part,
+                wb,
+                sheet,
+                &changes,
+                sst_exists,
+                &table_names,
+                8,
+            )? {
                 changed_sst |= used_sst_before;
                 let mut mini_zip = ZipArchive::new(std::io::Cursor::new(mini))?;
                 out.raw_copy_file(mini_zip.by_index_raw(0)?)?;
@@ -3886,5 +4017,106 @@ mod tests {
         assert_eq!(back.sheets[0].value(0, 0), Value::Number(100.0));
         assert_eq!(back.sheets[0].value(19_999, 0), Value::Number(20_099.0));
         assert_eq!(back.sheets[1].value(0, 0), Value::Text("保留不变".into()));
+    }
+
+    #[test]
+    fn high_dirty_shared_formula_sheet_preserves_sst_and_clean_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared-sst-high-dirty.xlsx");
+        let mut wb = Workbook::new_blank();
+        for r in 0..20_000u32 {
+            let row1 = r + 1;
+            wb.sheets[0].set(r, 0, num(f64::from(row1)));
+            wb.sheets[0].set(
+                r,
+                1,
+                Cell {
+                    value: Value::Text(format!("部门-{:03}", r % 100).into()),
+                    formula: None,
+                },
+            );
+            wb.sheets[0].set(
+                r,
+                2,
+                Cell {
+                    value: Value::Text(if row1 > 10 { "A&B<C" } else { "ok" }.into()),
+                    formula: Some(format!("=IF(A{row1}>10,\"A&B<C\",\"ok\")").into()),
+                },
+            );
+        }
+        save(&path, &wb).unwrap();
+
+        let (mut loaded, diag) = load_diag(&path).unwrap();
+        assert!(diag.is_complete());
+        assert!(
+            loaded.sheets[0]
+                .source_cells
+                .as_ref()
+                .is_some_and(|sc| sc.clean_shell.is_some()),
+            "shared-formula sheet with clean rows should retain clean_shell"
+        );
+        assert!(
+            loaded.sheets[0]
+                .source_cells
+                .as_ref()
+                .is_some_and(|sc| sc.sst_arcs.is_some()),
+            "sheet with clean SST should retain sst_arcs"
+        );
+
+        // Mutate >= 16,384 numeric cells without touching any text cells.
+        for r in 0..17_000u32 {
+            loaded.sheets[0].set(r, 0, num(f64::from(r + 100)));
+        }
+
+        let out = dir.path().join("shared-sst-high-dirty-out.xlsx");
+        let receipt = save_atomic_with_receipt(&out, &loaded).unwrap();
+        assert!(receipt.used_cell_delta);
+
+        let s1_part = crate::patch::sheet_targets(&out).unwrap()["Sheet1"].clone();
+        let saved_s1 = String::from_utf8(read_part(&out, &s1_part).unwrap()).unwrap();
+        assert!(
+            saved_s1.contains("t=\"s\""),
+            "high-dirty rewrite must emit SST indices (t=\"s\") instead of inlineStr"
+        );
+        assert!(
+            !saved_s1.contains("inlineStr"),
+            "high-dirty numeric edit must not bloat text cells into inlineStr"
+        );
+        assert_eq!(
+            read_part(&out, "xl/sharedStrings.xml"),
+            read_part(&path, "xl/sharedStrings.xml"),
+            "untouched sharedStrings.xml should be raw-copied without rewrite"
+        );
+
+        let (back, diag2) = load_diag(&out).unwrap();
+        assert!(diag2.is_complete());
+        assert_eq!(back.sheets[0].value(0, 0), Value::Number(100.0));
+        assert_eq!(back.sheets[0].value(16_999, 0), Value::Number(17_099.0));
+        assert_eq!(back.sheets[0].value(19_999, 0), Value::Number(20_000.0));
+        assert_eq!(back.sheets[0].value(42, 1), Value::Text("部门-042".into()));
+        assert_eq!(
+            back.sheets[0].get(4, 2).unwrap().formula.as_deref(),
+            Some("=IF(A5>10,\"A&B<C\",\"ok\")")
+        );
+        assert_eq!(
+            back.sheets[0].get(19_999, 2).unwrap().formula.as_deref(),
+            Some("=IF(A20000>10,\"A&B<C\",\"ok\")")
+        );
+    }
+
+    #[test]
+    fn uncustom_row_height_fast_decodes_and_disables_clean_shell() {
+        let rows = r#"<row r="1" ht="18"><c r="A1"><v>42</v></c></row>"#;
+        let (_dir, path, _part) = fixture(rows, "");
+        let (wb, diag) = load_diag(&path).unwrap();
+        assert!(diag.is_complete());
+        assert_eq!(wb.sheets[0].value(0, 0), Value::Number(42.0));
+        assert!(
+            wb.sheets[0]
+                .source_cells
+                .as_ref()
+                .is_none_or(|sc| sc.clean_shell.is_none()),
+            "uncustom ht attribute must keep clean_shell disabled for OOXML fidelity"
+        );
     }
 }

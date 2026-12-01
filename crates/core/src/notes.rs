@@ -208,19 +208,25 @@ pub fn load_threaded_comments(path: &Path) -> Result<HashMap<String, Vec<Threade
     let targets = crate::patch::sheet_targets(path)?;
     let file = std::fs::File::open(path)?;
     let mut zip = zip::ZipArchive::new(file)?;
+    load_threaded_comments_from_zip(&mut zip, &targets)
+}
+
+pub(crate) fn load_threaded_comments_from_zip<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    targets: &HashMap<String, String>,
+) -> Result<HashMap<String, Vec<ThreadedComment>>> {
+    let person_names: Vec<String> = (0..zip.len())
+        .filter_map(|i| zip.name_for_index(i))
+        .filter(|pname| pname.starts_with("xl/persons/") && pname.ends_with(".xml"))
+        .map(str::to_owned)
+        .collect();
     let mut persons: HashMap<String, String> = HashMap::new();
-    for i in 0..zip.len() {
-        let pname = match zip.by_index(i) {
-            Ok(zf) => zf.name().to_string(),
-            Err(_) => continue,
-        };
-        if pname.starts_with("xl/persons/") && pname.ends_with(".xml") {
-            if let Ok(mut f) = zip.by_name(&pname) {
-                let mut px = String::new();
-                if f.read_to_string(&mut px).is_ok() {
-                    for (id, disp) in parse_persons(&px) {
-                        persons.insert(id, disp);
-                    }
+    for pname in person_names {
+        if let Ok(mut f) = zip.by_name(&pname) {
+            let mut px = String::new();
+            if f.read_to_string(&mut px).is_ok() {
+                for (id, disp) in parse_persons(&px) {
+                    persons.insert(id, disp);
                 }
             }
         }
@@ -232,12 +238,18 @@ pub fn load_threaded_comments(path: &Path) -> Result<HashMap<String, Vec<Threade
             None => ("xl/worksheets", sheet_path.as_str()),
         };
         let rels = format!("{dir}/_rels/{base}.rels");
+        let Some(rels_idx) = zip.index_for_name(&rels) else {
+            continue;
+        };
         let mut xml = String::new();
         {
-            let Ok(mut f) = zip.by_name(&rels) else { continue };
+            let Ok(mut f) = zip.by_index(rels_idx) else { continue };
             let _ = f.read_to_string(&mut xml);
         }
         let (_, threaded_targets) = find_comment_targets(&xml);
+        if threaded_targets.is_empty() {
+            continue;
+        }
         let mut list = Vec::new();
         for target in threaded_targets {
             let entry = resolve_comment_part(dir, &target);
@@ -1972,14 +1984,34 @@ fn resolve(base: &str, target: &str) -> String {
 
 pub fn capture_external_rels(path: &std::path::Path) -> Vec<(String, Vec<String>)> {
     let mut out = Vec::new();
-    for name in crate::fixups::entries_of(path) {
-        if !name.ends_with(".rels") {
-            continue;
-        }
-        let Some(raw) = crate::fixups::read_part_file(path, &name).and_then(|b| String::from_utf8(b).ok())
-        else {
+    let Ok(file) = std::fs::File::open(path) else {
+        return out;
+    };
+    let Ok(mut zip) = zip::ZipArchive::new(file) else {
+        return out;
+    };
+    let rels_indices: Vec<(usize, String)> = (0..zip.len())
+        .filter_map(|i| {
+            let name = zip.name_for_index(i)?;
+            name.ends_with(".rels").then(|| (i, name.to_owned()))
+        })
+        .collect();
+    for (idx, name) in rels_indices {
+        let Ok(mut entry) = zip.by_index(idx) else {
             continue;
         };
+        let Ok(bytes) = crate::fixups::read_zip_entry_limited(
+            &mut entry,
+            crate::fixups::MAX_META_PART_BYTES,
+        ) else {
+            continue;
+        };
+        let Ok(raw) = String::from_utf8(bytes) else {
+            continue;
+        };
+        if !raw.contains("External") {
+            continue;
+        }
         let mut kept = Vec::new();
         let mut rest = raw.as_str();
         while let Some(i) = rest.find("<Relationship ") {
@@ -2001,6 +2033,7 @@ pub fn restore_external_rels(path: &std::path::Path, captured: &[(String, Vec<St
     if captured.is_empty() {
         return Ok(());
     }
+    let mut updates: Vec<(String, Vec<u8>)> = Vec::new();
     for (rels_part, tags) in captured {
         let Some(raw) = crate::fixups::read_part(path, rels_part).and_then(|b| String::from_utf8(b).ok())
         else {
@@ -2010,6 +2043,7 @@ pub fn restore_external_rels(path: &std::path::Path, captured: &[(String, Vec<St
             Ok(d) => d,
             Err(_) => continue,
         };
+        let mut changed = false;
         let root = doc.root_element();
         let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
         out.push_str("<Relationships");
@@ -2034,7 +2068,10 @@ pub fn restore_external_rels(path: &std::path::Path, captured: &[(String, Vec<St
                 id_of(tag) == id && attr_of(tag, "Type").as_deref() == Some(kind)
             });
             let rebuilt = match cap {
-                Some(tag) if !cur_external && cur_target.is_empty() => Some(tag.to_string()),
+                Some(tag) if !cur_external && cur_target.is_empty() => {
+                    changed = true;
+                    Some(tag.to_string())
+                }
                 Some(tag) => {
                     let cap_target = attr_of(tag, "Target").unwrap_or_default();
                     let cap_mode = attr_of(tag, "TargetMode");
@@ -2045,12 +2082,14 @@ pub fn restore_external_rels(path: &std::path::Path, captured: &[(String, Vec<St
                         }
                         if cap_mode.is_some() && !cur_external {
                             s.push_str(" TargetMode=\"External\"");
+                            changed = true;
                         }
                         s.push_str("/>");
                         Some(s)
                     } else if engine_mangled(&cap_target).trim_end_matches('/')
                         == cur_target.trim_end_matches('/')
                     {
+                        changed = true;
                         Some(tag.clone())
                     } else {
                         let mut s = String::from("<Relationship");
@@ -2059,6 +2098,7 @@ pub fn restore_external_rels(path: &std::path::Path, captured: &[(String, Vec<St
                         }
                         if cap_mode.is_some() && !cur_external {
                             s.push_str(" TargetMode=\"External\"");
+                            changed = true;
                         }
                         s.push_str("/>");
                         Some(s)
@@ -2078,9 +2118,12 @@ pub fn restore_external_rels(path: &std::path::Path, captured: &[(String, Vec<St
             }
         }
         out.push_str("</Relationships>");
-        if roxmltree::Document::parse(&out).is_ok() {
-            crate::fixups::write_parts(path, &[(rels_part.clone(), out.into_bytes())])?;
+        if changed && out != raw && roxmltree::Document::parse(&out).is_ok() {
+            updates.push((rels_part.clone(), out.into_bytes()));
         }
+    }
+    if !updates.is_empty() {
+        crate::fixups::write_parts(path, &updates)?;
     }
     Ok(())
 }

@@ -10,6 +10,7 @@ use std::collections::HashMap;
 #[derive(Clone, Debug)]
 pub(super) struct CellHistory {
     version: CellVersion,
+    input_version: CellVersion,
     hash: [u8; 32],
     legacy: HashMap<CellRef, Cell>,
     exceptions: Vec<(CellRef, Cell)>,
@@ -290,6 +291,81 @@ fn input_digest_with_cache(
     let mut top = Sha256::new();
     let mut top_buf = [0u8; 4096];
     let mut top_pos = 0usize;
+    if cache.is_none() && sheet.cells().len() >= 32_768 {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8);
+        let pages: Vec<(u32, &std::sync::Arc<crate::store::Page>)> =
+            sheet.cells().iter_pages().collect();
+        if workers >= 2 && pages.len() >= 4 {
+            let chunk_size = pages.len().div_ceil(workers);
+            let excluded_ref = &excluded_slabs;
+            let per_chunk: Vec<Vec<(u32, u32, [u8; 32])>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = pages
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        scope.spawn(move || {
+                            let mut digests = Vec::new();
+                            for &(pi, page) in chunk {
+                                let base = pi * crate::store::PAGE_ROWS;
+                                for (col, slab_arc) in page.cols.iter_entries() {
+                                    let slab_digest = if excluded_ref.contains(&(pi, col)) {
+                                        let mut h = Sha256::new();
+                                        let mut buf = [0u8; 4096];
+                                        let mut pos = 0usize;
+                                        let mut any = false;
+                                        for r_off in 0..slab_arc.len() {
+                                            if let Some(view) = slab_arc.get_view(r_off as u32) {
+                                                let k = CellRef::new(base + r_off as u32, col);
+                                                if !sheet.spilled.contains(&k)
+                                                    && !legacy.contains_key(&k)
+                                                {
+                                                    any = true;
+                                                    hash_slab_view(
+                                                        &mut h,
+                                                        &mut buf,
+                                                        &mut pos,
+                                                        r_off as u16,
+                                                        view,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        if any {
+                                            flush_hash_buf(&mut h, &mut buf, &mut pos);
+                                            Some(h.finalize().into())
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        compute_slab_digest_unfiltered(slab_arc)
+                                    };
+                                    if let Some(d) = slab_digest {
+                                        digests.push((pi, col, d));
+                                    }
+                                }
+                            }
+                            digests
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
+            for chunk_digests in per_chunk {
+                for (pi, col, digest) in chunk_digests {
+                    push_hash_bytes(&mut top, &mut top_buf, &mut top_pos, &pi.to_le_bytes());
+                    push_hash_bytes(&mut top, &mut top_buf, &mut top_pos, &col.to_le_bytes());
+                    push_hash_bytes(&mut top, &mut top_buf, &mut top_pos, &digest);
+                }
+            }
+            flush_hash_buf(&mut top, &mut top_buf, &mut top_pos);
+            return top.finalize().into();
+        }
+    }
     for (pi, page) in sheet.cells().iter_pages() {
         let base = pi * crate::store::PAGE_ROWS;
         for (col, slab_arc) in page.cols.iter_entries() {
@@ -504,6 +580,7 @@ impl CellHistory {
         (
             Self {
                 version: desired.cell_version().clone(),
+                input_version: desired.cells().input_version.clone(),
                 hash,
                 legacy,
                 exceptions,
@@ -514,7 +591,10 @@ impl CellHistory {
     }
 
     pub(super) fn matches(&self, live: &Sheet, expected: &Sheet) -> bool {
-        if *live.cell_version() == self.version && live.spilled == expected.spilled {
+        if (*live.cell_version() == self.version
+            || live.cells().input_version == self.input_version)
+            && live.spilled == expected.spilled
+        {
             return true;
         }
         input_digest(live, &self.legacy) == self.hash
@@ -709,5 +789,37 @@ mod tests {
         }
         snapshot.remove(0, 2);
         assert!(history.restore(&mut snapshot).is_none());
+    }
+
+    #[test]
+    fn input_version_ignores_formula_cache_updates() {
+        let mut store = Store::default();
+        store.set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(1.0),
+                formula: Some("=1+1".into()),
+            },
+        );
+        let v0 = store.version.clone();
+        let iv0 = store.input_version.clone();
+        // Updating cached formula value advances `version`, NOT `input_version`.
+        store.set_formula_cache(0, 0, Value::Number(2.0));
+        assert_ne!(store.version, v0);
+        assert_eq!(store.input_version, iv0);
+        // Editing cell formula or input value advances both.
+        assert!(store.set_formula_in_place(0, 0, "=1+2".into()));
+        assert_ne!(store.input_version, iv0);
+        let iv1 = store.input_version.clone();
+        store.set(
+            0,
+            1,
+            Cell {
+                value: Value::Number(9.0),
+                formula: None,
+            },
+        );
+        assert_ne!(store.input_version, iv1);
     }
 }

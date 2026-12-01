@@ -328,18 +328,31 @@ fn fast_forward_sheet_data_end<R: Read>(
         let consumed = chunk.len();
         win.input.consume(consumed);
 
-        if carry.windows(4).any(|w| w == b"<!--" || w == b"<![C") {
-            return Ok(false);
-        }
-        if let Some(pos) = carry.windows(NEEDLE.len()).position(|w| w == NEEDLE) {
-            let end_sd = pos + NEEDLE.len();
-            out.write_all(&carry[..end_sd])?;
-            suffix_out.extend_from_slice(&carry[end_sd..]);
-            io::copy(&mut win.input, suffix_out)?;
-            return Ok(true);
-        }
-        if carry.windows(11).any(|w| w == b"</sheetData") && eof {
-            return Ok(false);
+        if let Some(mut p) = super::super::sheets::stream::simd_memchr(b'<', &carry) {
+            loop {
+                if carry[p..].starts_with(b"<!--") || carry[p..].starts_with(b"<![C") {
+                    return Ok(false);
+                }
+                if carry[p..].starts_with(NEEDLE) {
+                    let end_sd = p + NEEDLE.len();
+                    out.write_all(&carry[..end_sd])?;
+                    suffix_out.extend_from_slice(&carry[end_sd..]);
+                    io::copy(&mut win.input, suffix_out)?;
+                    return Ok(true);
+                }
+                if eof && carry[p..].starts_with(b"</sheetData") {
+                    return Ok(false);
+                }
+                let next = p + 1;
+                if next >= carry.len() {
+                    break;
+                }
+                let Some(rel) = super::super::sheets::stream::simd_memchr(b'<', &carry[next..])
+                else {
+                    break;
+                };
+                p = next + rel;
+            }
         }
         if eof {
             return Ok(false);
@@ -455,21 +468,32 @@ fn parse_row_r_attr(tag_inner: &[u8]) -> Option<u32> {
 /// or `Err(())` if malformed/nested markup is encountered.
 fn find_row_close(slice: &[u8], scan_from: usize) -> std::result::Result<Option<usize>, ()> {
     let mut search = scan_from;
-    while let Some(rel) = slice[search..].iter().position(|&b| b == b'w') {
+    while let Some(rel) = super::super::sheets::stream::simd_memchr(b'w', &slice[search..]) {
         let w = search + rel;
         if w >= 4 && w + 1 < slice.len() && &slice[w - 4..w + 2] == b"</row>" {
             let end = w + 2;
             // Fast path: if no '!' appears in the row body, neither comments nor CDATA exist.
-            if !slice[..w - 4].contains(&b'!') {
+            if super::super::sheets::stream::simd_memchr(b'!', &slice[..w - 4]).is_none() {
                 return Ok(Some(end));
             }
             return find_row_close_aware(slice);
         }
         search = w + 1;
     }
-    if slice.contains(&b'!') && slice.windows(2).any(|p| p == b"<!") {
-        // Ensure a comment or CDATA didn't already finish or run past current buffer.
-        return find_row_close_aware(slice);
+    if let Some(mut excl) = super::super::sheets::stream::simd_memchr(b'!', slice) {
+        loop {
+            if excl > 0 && slice[excl - 1] == b'<' {
+                return find_row_close_aware(slice);
+            }
+            let next = excl + 1;
+            if next >= slice.len() {
+                break;
+            }
+            let Some(rel) = super::super::sheets::stream::simd_memchr(b'!', &slice[next..]) else {
+                break;
+            };
+            excl = next + rel;
+        }
     }
     Ok(None)
 }
@@ -478,7 +502,7 @@ fn find_row_close_aware(slice: &[u8]) -> std::result::Result<Option<usize>, ()> 
     let mut i = 0usize;
     let len = slice.len();
     while i < len {
-        let Some(rel) = slice[i..].iter().position(|&b| b == b'<') else {
+        let Some(rel) = super::super::sheets::stream::simd_memchr(b'<', &slice[i..]) else {
             return Ok(None);
         };
         i += rel;

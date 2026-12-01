@@ -1885,16 +1885,32 @@ pub(super) struct Loaded {
     pub sst_arcs: Option<Arc<[Arc<str>]>>,
 }
 
-type MasterSpec = ((u32, u32), (u32, u32, u32, u32), String);
+#[derive(Clone)]
+pub(super) struct MasterSpec {
+    pub(super) pos: (u32, u32),
+    pub(super) rect: (u32, u32, u32, u32),
+    pub(super) template: Arc<crate::refs::SharedFormulaTemplate>,
+}
+
+impl MasterSpec {
+    pub(super) fn new(pos: (u32, u32), rect: (u32, u32, u32, u32), master_ooxml: &str) -> Self {
+        Self {
+            pos,
+            rect,
+            template: Arc::new(crate::refs::SharedFormulaTemplate::compile(master_ooxml)),
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct SharedMasters {
-    map: HashMap<u32, MasterSpec>,
+    pub(super) map: HashMap<u32, MasterSpec>,
 }
 
 #[derive(Default)]
 struct Formulas {
     masters: HashMap<u32, MasterSpec>,
+    cached_masters: HashMap<u32, MasterSpec>,
     children: Vec<((u32, u32), u32)>,
 }
 
@@ -1914,27 +1930,36 @@ fn formula_range(s: &str) -> Result<(u32, u32, u32, u32)> {
 }
 
 #[inline]
-fn translate_shared_child(
+fn translate_shared_child_with_buf(
     master_entry: &MasterSpec,
     pos: (u32, u32),
-    sheet_name: &str,
+    buf: &mut String,
 ) -> Result<Arc<str>> {
-    let ((mr, mc), rect, master) = master_entry;
+    let rect = master_entry.rect;
     ensure!(
         (rect.0..=rect.2).contains(&pos.0) && (rect.1..=rect.3).contains(&pos.1),
         "共享公式子单元格在声明范围外"
     );
-    let translated = crate::refs::translate(
-        master,
-        i64::from(pos.0) - i64::from(*mr),
-        i64::from(pos.1) - i64::from(*mc),
-        sheet_name,
-    );
-    let body = translated.trim_start_matches('=');
-    let mut with_eq = String::with_capacity(body.len() + 1);
-    with_eq.push('=');
-    with_eq.push_str(body);
-    Ok(crate::formula_from_ooxml(&with_eq).into())
+    Ok(master_entry.template.render_arc(
+        i64::from(pos.0) - i64::from(master_entry.pos.0),
+        i64::from(pos.1) - i64::from(master_entry.pos.1),
+        buf,
+    ))
+}
+
+#[inline]
+fn translate_shared_child(
+    master_entry: &MasterSpec,
+    pos: (u32, u32),
+    _sheet_name: &str,
+) -> Result<Arc<str>> {
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<String> = std::cell::RefCell::new(String::with_capacity(128));
+    }
+    SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        translate_shared_child_with_buf(master_entry, pos, &mut buf)
+    })
 }
 
 fn typed_scalar(typ: &str, raw: &str, table: &Strings, sheet: &mut Sheet, pos: (u32, u32)) -> Result<Value> {
@@ -2050,7 +2075,7 @@ fn cell(
                                             && (rect.1..=rect.3).contains(&pos.1),
                                         "共享公式主单元格无效"
                                     );
-                                    let spec = (pos, rect, f.to_string());
+                                    let spec = MasterSpec::new(pos, rect, &f);
                                     if let Some(global) = shared_masters {
                                         global.write().unwrap().map.entry(si).or_insert_with(|| spec.clone());
                                     }
@@ -2059,7 +2084,11 @@ fn cell(
                                         "共享公式序号重复"
                                     );
                                 } else {
-                                    if let Some(master_entry) = formulas.masters.get(&si) {
+                                    if let Some(master_entry) = formulas
+                                        .masters
+                                        .get(&si)
+                                        .or_else(|| formulas.cached_masters.get(&si))
+                                    {
                                         formula = Some(translate_shared_child(
                                             master_entry,
                                             pos,
@@ -2068,12 +2097,14 @@ fn cell(
                                         continue;
                                     }
                                     if let Some(global) = shared_masters {
-                                        if let Some(master_entry) = global.read().unwrap().map.get(&si) {
+                                        let found = global.read().unwrap().map.get(&si).cloned();
+                                        if let Some(master_entry) = found {
                                             formula = Some(translate_shared_child(
-                                                master_entry,
+                                                &master_entry,
                                                 pos,
                                                 &dst.sheet.name,
                                             )?);
+                                            formulas.cached_masters.insert(si, master_entry);
                                             continue;
                                         }
                                     }
@@ -2422,9 +2453,64 @@ fn parse_section(
 }
 
 fn expand_shared(dst: &mut Loaded, f: Formulas) -> Result<()> {
+    if f.children.is_empty() {
+        return Ok(());
+    }
+    if f.children.len() >= 2_048 {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+            .min(f.children.len() / 1_024);
+        if workers >= 2 {
+            let chunk_size = f.children.len().div_ceil(workers);
+            let masters = &f.masters;
+            let expanded: Vec<((u32, u32), Arc<str>)> = std::thread::scope(|scope| -> Result<_> {
+                let mut handles = Vec::with_capacity(workers);
+                for slice in f.children.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || -> Result<Vec<((u32, u32), Arc<str>)>> {
+                        let mut out = Vec::with_capacity(slice.len());
+                        let mut buf = String::with_capacity(128);
+                        for &((r, c), si) in slice {
+                            let master_entry =
+                                masters.get(&si).context("共享公式缺少主单元格")?;
+                            let formula =
+                                translate_shared_child_with_buf(master_entry, (r, c), &mut buf)?;
+                            out.push(((r, c), formula));
+                        }
+                        Ok(out)
+                    }));
+                }
+                let mut all = Vec::with_capacity(f.children.len());
+                for h in handles {
+                    all.extend(
+                        h.join()
+                            .map_err(|_| anyhow::anyhow!("共享公式展开线程异常退出"))??,
+                    );
+                }
+                Ok(all)
+            })?;
+            for ((r, c), formula) in expanded {
+                if let Some(existing) = dst.sheet.get_mut(r, c) {
+                    existing.formula = Some(formula);
+                } else {
+                    dst.sheet.set(
+                        r,
+                        c,
+                        Cell {
+                            value: Value::Empty,
+                            formula: Some(formula),
+                        },
+                    );
+                }
+            }
+            return Ok(());
+        }
+    }
+    let mut buf = String::with_capacity(128);
     for ((r, c), si) in f.children {
         let master_entry = f.masters.get(&si).context("共享公式缺少主单元格")?;
-        let formula = translate_shared_child(master_entry, (r, c), &dst.sheet.name)?;
+        let formula = translate_shared_child_with_buf(master_entry, (r, c), &mut buf)?;
         if let Some(existing) = dst.sheet.get_mut(r, c) {
             existing.formula = Some(formula);
         } else {
@@ -2553,7 +2639,7 @@ pub(super) fn worksheets<'a>(
             let parsed = if typ == calamine::SheetType::WorkSheet && sheet_size >= 1024 * 1024 {
                 let entry = zip.by_name(part)?;
                 let mut stream_workers = (cores / workers).max(1);
-                if stream_workers == 1 && cores >= 2 && sheet_size >= 4 * 1024 * 1024 {
+                if stream_workers == 1 && workers < cores && sheet_size >= 4 * 1024 * 1024 {
                     stream_workers = 2;
                 }
                 if let Some(c) = ctrl {
@@ -2706,16 +2792,13 @@ pub(super) fn worksheets<'a>(
         sheets.sort_unstable_by_key(|(i, _)| *i);
         Ok(sheets.into_iter().map(|(_, s)| s).collect())
     })?;
-    if out_sheets.iter().any(|s| s.clean_shell.is_some())
-        && shared.rich.is_empty()
+    if shared.rich.is_empty()
         && shared.text.unpaired.is_empty()
         && !shared.text.items.is_empty()
     {
         let sst_arcs: Arc<[Arc<str>]> = Arc::from(shared.text.items);
         for s in &mut out_sheets {
-            if s.clean_shell.is_some() {
-                s.sst_arcs = Some(Arc::clone(&sst_arcs));
-            }
+            s.sst_arcs = Some(Arc::clone(&sst_arcs));
         }
     }
     Ok(out_sheets)

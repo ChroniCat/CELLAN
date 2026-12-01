@@ -2426,7 +2426,9 @@ impl CowBatchAction {
             && self.excluded.is_empty()
             && self.row_style_deltas.is_empty()
             && self.col_style_deltas.is_empty()
-            && (self.cell_mask.is_empty() || sheet.cells().version == exp_cells.version)
+            && (self.cell_mask.is_empty()
+                || sheet.cells().version == exp_cells.version
+                || sheet.cells().input_version == exp_cells.input_version)
             && (self.style_mask.is_empty()
                 || (sheet.styles.version == exp_styles.version
                     && sheet.row_styles == *exp_row_styles

@@ -540,7 +540,10 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
     } else {
         false
     };
-    let archive_bytes = is_ooxml.then(|| sheets::ArchiveBytes::open(path)).transpose()?;
+    let archive_bytes = is_ooxml
+        .then(|| sheets::ArchiveBytes::open(path))
+        .transpose()?
+        .map(std::sync::Arc::new);
     let (mut shared_zip, package_stamp) = match archive_bytes.as_ref() {
         Some(ab) => {
             let (z, s) = sheets::open_bytes_stamped(ab.as_slice(), true)?;
@@ -554,6 +557,27 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
     {
         return binary::load_xlsb(path, zip.index_for_name("xl/vbaProject.bin").is_some(), ctrl.as_deref());
     }
+    struct RetainGuard(Option<std::thread::JoinHandle<Result<crate::model::PackageSource>>>);
+    impl Drop for RetainGuard {
+        fn drop(&mut self) {
+            if let Some(h) = self.0.take() {
+                let _ = h.join();
+            }
+        }
+    }
+    let mut retain_guard = RetainGuard(
+        if let Some(ab) = archive_bytes.as_ref()
+            && shared_zip
+                .as_ref()
+                .is_some_and(|zip| zip.index_for_name("xl/workbook.xml").is_some())
+        {
+            let ab_bg = std::sync::Arc::clone(ab);
+            let p_bg = path.to_path_buf();
+            Some(std::thread::spawn(move || retain_package(&p_bg, ab_bg.as_slice())))
+        } else {
+            None
+        },
+    );
     let (
         zip_has_vba,
         zip_has_xlinks,
@@ -857,7 +881,7 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
         for mut part in loaded {
             recalc_on_load |= part.full_calc_on_load;
             diag.take_sheet_diagnostics(wb.sheets.len(), &mut part);
-            if part.clean_shell.is_some() {
+            if part.clean_shell.is_some() || part.sst_arcs.is_some() {
                 clean_fast_meta_outer.insert(
                     part.sheet.name.clone(),
                     (part.clean_shell.take(), part.sst_arcs.take()),
@@ -1122,7 +1146,9 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
                     sheet.show_headings = h;
                 }
                 sheet.cf.blocks = lay.cf.clone();
-                sheet.cf.dxfs = lay.dxfs.clone();
+                if !sheet.cf.blocks.is_empty() {
+                    sheet.cf.dxfs = lay.dxfs.clone();
+                }
                 sheet.cf.unknown_ext = lay.cf_ext;
                 sheet.cf.dxf_unsupported = lay.dxf_ext;
                 sheet.dv = lay.dv.clone();
@@ -1218,13 +1244,20 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
                 }
             }
         }
-        if let Ok(all_threads) = crate::notes::load_threaded_comments(path) {
-            for sheet in wb.sheets.iter_mut() {
-                if let Some(list) = all_threads.get(&sheet.name) {
-                    for tc in list {
-                        sheet
-                            .threads
-                            .insert(crate::model::CellRef::new(tc.r, tc.c), tc.clone());
+        if zip_has_comments || zip_has_sheet_rels {
+            let threads_res = if let Some(zip) = shared_zip.as_mut() {
+                crate::notes::load_threaded_comments_from_zip(zip, &targets)
+            } else {
+                crate::notes::load_threaded_comments(path)
+            };
+            if let Ok(all_threads) = threads_res {
+                for sheet in wb.sheets.iter_mut() {
+                    if let Some(list) = all_threads.get(&sheet.name) {
+                        for tc in list {
+                            sheet
+                                .threads
+                                .insert(crate::model::CellRef::new(tc.r, tc.c), tc.clone());
+                        }
                     }
                 }
             }
@@ -1315,32 +1348,11 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
     }
     crate::excel_multiselect::restore(&mut wb, &multi_select_names);
     wb.load_incomplete = diag.has_fatal();
-    // C11：合法但引擎尚未实现的引用组合，必须在打开时就给出可见诊断；
-    // 重算会保留文件缓存，读入后不把已知结果覆盖成错误。
-    for sheet in &wb.sheets {
-        for (cref, cell) in sheet.formula_cells() {
-            let Some(formula) = cell.formula.as_deref() else {
-                continue;
-            };
-            if let Some(reason) = crate::formula::unsupported_reference_combo(formula) {
-                diag.push(
-                    Some(&sheet.name),
-                    sheet.source_part.as_deref().unwrap_or("xl/worksheets"),
-                    "兼容提示",
-                    format!(
-                        "{} 的公式 {} 使用{reason}，当前版本暂不参与重算；保留文件里的缓存值，可另存为 .xlsx 或改为单工作簿引用。",
-                        crate::model::cell_name(cref.row, cref.col),
-                        formula
-                    ),
-                    false,
-                );
-            }
-        }
-    }
-    if let Some(bytes) = archive_bytes.as_ref()
-        && shared_zip.as_ref().is_some_and(|zip| zip.index_for_name("xl/workbook.xml").is_some())
-    {
-        wb.package_revision.set(Some(retain_package(path, bytes.as_slice())?));
+    if let Some(handle) = retain_guard.0.take() {
+        let retained = handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("保留工作簿基准副本线程异常退出"))??;
+        wb.package_revision.set(Some(retained));
     }
     mark_uncalculated_import(&mut wb, recalc_on_load);
     drop(shared_zip);
@@ -2878,7 +2890,7 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
     }
     let ooxml = !is_xls && !is_xlsb && !patch_biff && !provider;
     if ooxml || (is_xls && !patch_biff && !provider && receipt.office_source.is_none()) {
-        let mut source = retain_package(path, std::fs::File::open(&staged)?)?;
+        let mut source = retain_package_from_file(path, &staged)?;
         source.ooxml_template = ooxml;
         receipt.package_revision = Some(source);
     }
@@ -3022,7 +3034,10 @@ fn replace_locked(
     }
     let backup;
     let previous = match original {
-        Some(source) if source.digest == expected => &source.preserved.path,
+        Some(source) if source.digest == expected => {
+            source.preserved.wait_ready();
+            &source.preserved.path
+        }
         _ => {
             backup = retain_package(path, std::fs::File::open(path)?).map_err(std::io::Error::other)?;
             if backup.digest != expected {
@@ -3070,6 +3085,28 @@ fn keep_rescue_copy(rollback: &Path, name: &str) -> Option<std::path::PathBuf> {
 /// 保存：原文件带打开密码时，先写明文到临时文件，再加密回目标路径。
 pub fn save(path: &Path, wb: &Workbook) -> Result<()> {
     save_atomic(path, wb)
+}
+
+fn retain_package_from_file(path: &Path, staged: &Path) -> Result<crate::model::PackageSource> {
+    use sha2::{Digest, Sha256};
+    const ASYNC_MAX_BYTES: u64 = 64 * 1024 * 1024;
+    if std::fs::metadata(staged).is_ok_and(|m| m.len() <= ASYNC_MAX_BYTES) {
+        let scratch = private_workbook_dir()?;
+        let file = scratch
+            .path()
+            .join("base")
+            .with_extension(path.extension().unwrap_or_default());
+        let bytes = std::fs::read(staged)?;
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        let _kept = scratch.keep();
+        return Ok(crate::model::PackageSource {
+            path: path.to_owned(),
+            digest,
+            ooxml_template: true,
+            preserved: crate::model::BasePackage::retained_temp_async(file, bytes),
+        });
+    }
+    retain_package(path, std::fs::File::open(staged)?)
 }
 
 /// Keep an exact read-only template even if Excel or a sync client later
@@ -3354,6 +3391,9 @@ fn write_ooxml_with_cache(
     let scratch = private_workbook_dir()?;
     let base = scratch.path().join("source.xlsx");
     let revision = wb.package_revision.template(wb.path.as_deref());
+    if let Some(s) = revision {
+        s.preserved.wait_ready();
+    }
     let encrypted_source = revision.map(|s| &s.preserved.path)
         .or_else(|| wb.path.as_ref().filter(|p| wb.package_revision.expected(p).is_none()))
         .or_else(|| wb.base_package.as_ref().map(|b| &b.path))
@@ -3579,7 +3619,7 @@ fn try_load_ooxml_from_memory(
     for mut part in loaded {
         recalc_on_load |= part.full_calc_on_load;
         diag.take_sheet_diagnostics(wb.sheets.len(), &mut part);
-        if part.clean_shell.is_some() {
+        if part.clean_shell.is_some() || part.sst_arcs.is_some() {
             clean_fast_meta_outer.insert(
                 part.sheet.name.clone(),
                 (part.clean_shell.take(), part.sst_arcs.take()),
@@ -3688,7 +3728,9 @@ fn try_load_ooxml_from_memory(
                     sheet.show_headings = h;
                 }
                 sheet.cf.blocks = lay.cf.clone();
-                sheet.cf.dxfs = lay.dxfs.clone();
+                if !sheet.cf.blocks.is_empty() {
+                    sheet.cf.dxfs = lay.dxfs.clone();
+                }
                 sheet.cf.unknown_ext = lay.cf_ext;
                 sheet.cf.dxf_unsupported = lay.dxf_ext;
                 sheet.dv = lay.dv.clone();
@@ -4219,8 +4261,12 @@ fn save_plain_base(
         base_override.filter(|p| p.exists()).map(Path::to_path_buf)
             .or_else(|| input.office_source.as_ref().map(|s| s.normalized.clone()).filter(|p| p.exists()))
             .or_else(|| input.decrypted.as_ref().filter(|p| p.exists()).cloned())
-            .or_else(|| input.package_revision.template(input.path.as_deref())
-                .map(|s| s.preserved.path.clone()))
+            .or_else(|| {
+                input
+                    .package_revision
+                    .template(input.path.as_deref())
+                    .and_then(|s| s.preserved.ready_path())
+            })
             .or_else(|| input.path.as_ref()
                 .filter(|p| p.exists() && input.package_revision.expected(p).is_none()).cloned())
             .or_else(|| input.base_package.as_ref().map(|b| b.path.clone()).filter(|p| p.exists()))
@@ -4591,7 +4637,16 @@ fn save_plain_at(
     if any_cf || any_dv || any_freeze || any_filter || any_page || any_arr {
         must_save!(
             "cf-patch",
-            apply_cf_patch(path, wb, any_cf, any_dv, any_freeze, any_filter, any_page)
+            apply_cf_patch(
+                path,
+                wb,
+                any_cf,
+                any_dv,
+                any_freeze,
+                any_filter,
+                any_page,
+                fresh_base || fail_step_active,
+            )
         );
     }
     if prof {
@@ -4938,6 +4993,7 @@ fn apply_cf_patch(
     do_freeze: bool,
     do_filter: bool,
     do_page: bool,
+    force_all_sheets: bool,
 ) -> Result<()> {
     let targets = crate::patch::sheet_targets(path)?;
     // 数组公式：给锚点补 t="array" ref
@@ -4963,8 +5019,8 @@ fn apply_cf_patch(
     let mut per_sheet: std::collections::HashMap<
         String,
         (
-            String,
-            String,
+            Option<String>,
+            Option<String>,
             Option<(u32, u32)>,
             bool,
             String,
@@ -4994,10 +5050,15 @@ fn apply_cf_patch(
     let table_names = crate::collect_table_names(wb);
     for (si, sheet) in wb.sheets.iter().enumerate() {
         if let Some(t) = targets.get(&sheet.name) {
-            let cf = if do_cf {
-                let map = &sheet_dxf_maps[si];
-                let identity = map.iter().enumerate().all(|(i, &m)| i == m);
-                if identity {
+            let map = &sheet_dxf_maps[si];
+            let identity = map.iter().enumerate().all(|(i, &m)| i == m);
+            let write_cf = do_cf
+                && (sheet.cf_dirty
+                    || force_all_sheets
+                    || sheet.source_part.is_none()
+                    || (!identity && !sheet.cf.blocks.is_empty()));
+            let cf = if write_cf {
+                Some(if identity {
                     crate::patch::cf_blocks_xml_with_tables(&sheet.cf.blocks, &table_names)
                 } else {
                     let mut remapped = sheet.cf.blocks.clone();
@@ -5007,14 +5068,17 @@ fn apply_cf_patch(
                         }
                     }
                     crate::patch::cf_blocks_xml_with_tables(&remapped, &table_names)
-                }
+                })
             } else {
-                String::new()
+                None
             };
-            let dv = if do_dv {
-                crate::patch::dv_xml_with_tables(&sheet.dv, &table_names)
+            let write_dv = do_dv
+                && (sheet.dv_dirty
+                    || ((force_all_sheets || sheet.source_part.is_none()) && !sheet.dv.is_empty()));
+            let dv = if write_dv {
+                Some(crate::patch::dv_xml_with_tables(&sheet.dv, &table_names))
             } else {
-                String::new()
+                None
             };
             let has_color_filter = sheet
                 .filter
@@ -5043,10 +5107,8 @@ fn apply_cf_patch(
             } else {
                 String::new()
             };
-            if !cf.is_empty()
-                || !dv.is_empty()
-                || sheet.cf_dirty
-                || sheet.dv_dirty
+            if cf.is_some()
+                || dv.is_some()
                 || sheet.freeze_dirty
                 || sheet.filter_dirty
                 || (do_filter && has_color_filter)
@@ -5093,11 +5155,11 @@ fn apply_cf_patch(
                 let touches_rows = (do_filter && *f_dirty) || !arrs.is_empty();
                 return crate::patch::transform_worksheet(name,buf,!touches_rows,|xml| {
                     let mut x = xml.to_owned();
-                    if do_cf {
-                        x = crate::patch::insert_cf(&x, blocks);
+                    if let Some(cf_xml) = blocks {
+                        x = crate::patch::insert_cf(&x, cf_xml);
                     }
-                    if do_dv {
-                        x = crate::patch::insert_dv(&x, dv);
+                    if let Some(dv_xml) = dv {
+                        x = crate::patch::insert_dv(&x, dv_xml);
                     }
                     if do_freeze && *freeze_dirty {
                         x = crate::patch::set_freeze_xml(&x, *freeze);

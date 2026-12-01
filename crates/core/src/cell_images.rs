@@ -578,11 +578,15 @@ pub fn resolve(book: &Workbook, si: usize, r: u32, c: u32, formula: &str) -> Opt
         .trim()
         .trim_start_matches('=')
         .trim_start_matches('@');
-    let first = raw.split_once('(')?.0.trim().to_ascii_uppercase();
-    let name = first.rsplit('.').next()?;
-    if !matches!(name, "DISPIMG" | "IMAGE") {
+    let head = raw.split_once('(')?.0.trim();
+    let tail = head.rsplit('.').next()?;
+    let is_image = if tail.eq_ignore_ascii_case("IMAGE") {
+        true
+    } else if tail.eq_ignore_ascii_case("DISPIMG") {
+        false
+    } else {
         return None;
-    }
+    };
     let node = crate::formula::compile_at(raw, r, c).ok()?;
     let Node::Func(_, nodes) = node.as_ref() else {
         return None;
@@ -592,5 +596,5 @@ pub fn resolve(book: &Workbook, si: usize, r: u32, c: u32, formula: &str) -> Opt
         .iter()
         .map(|n| calc.eval_node(n, si))
         .collect::<Vec<_>>();
-    spec_from_args(name == "IMAGE", &args)
+    spec_from_args(is_image, &args)
 }
