@@ -683,12 +683,14 @@ fn address_r1c1_accepts_signed_relative_offsets() {
         ("=ADDRESS(0,0,4,FALSE)", "RC"),
         ("=ADDRESS(3,-2,2,FALSE)", "R3C[-2]"),
         ("=ADDRESS(-2,3,3,FALSE)", "R[-2]C3"),
+        ("=ADDRESS(-0.1,-1.1,4,FALSE)", "R[-1]C[-2]"),
         ("=ADDRESS(-1048575,16383,4,FALSE)", "R[-1048575]C[16383]"),
         ("=ADDRESS(1048576,16384,1,FALSE)", "R1048576C16384"),
     ] {
         assert_text(&wb, expr, expected);
     }
     assert_err(&wb, "=ADDRESS(1,1,10,TRUE,NA())", ErrKind::Na);
+    assert_err(&wb, "=ADDRESS(-1048575.4,1,3,FALSE)", ErrKind::Value);
     for expr in ["=ADDRESS(0,1,2,FALSE)", "=ADDRESS(2,-1,3,FALSE)", "=ADDRESS(0,0,4,TRUE)",
                  "=ADDRESS(-1048576,0,4,FALSE)", "=ADDRESS(1,16384,4,FALSE)"] {
         assert_err(&wb, expr, ErrKind::Value);

@@ -5296,11 +5296,11 @@ impl<'a> Calc<'a> {
                                      sheet_v: Option<&FValue>|
                  -> FValue {
                     let row_f = match row_v.to_number() {
-                        Ok(v) => v.trunc(),
+                        Ok(v) => v.floor(),
                         Err(e) => return FValue::Error(e),
                     };
                     let col_f = match col_v.to_number() {
-                        Ok(v) => v.trunc(),
+                        Ok(v) => v.floor(),
                         Err(e) => return FValue::Error(e),
                     };
                     let abs = match abs_v {

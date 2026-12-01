@@ -346,6 +346,27 @@ mod tests {
                 "{text}"
             );
         }
+        for text in ["€(123)", "$ (123)", "(123) €"] {
+            assert_eq!(
+                parse_formatted_number(text, Some((&dollars, &dollars))),
+                Some(-123.0),
+                "{text}"
+            );
+        }
+        for text in [
+            "\u{a0}$123\u{a0}",
+            "123\u{a0}€",
+            "€(-123)",
+            "€-(123)",
+            "(123)$",
+            "€(123)€",
+        ] {
+            assert_eq!(
+                parse_formatted_number(text, Some((&dollars, &dollars))),
+                None,
+                "{text}"
+            );
+        }
         let yen = Locale::invariant("¥");
         assert_eq!(
             parse_formatted_number("￥100", Some((&yen, &yen))),

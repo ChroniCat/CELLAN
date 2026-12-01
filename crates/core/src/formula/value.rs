@@ -448,7 +448,10 @@ pub(super) fn parse_formatted_number(
 ) -> Option<f64> {
     let locale = formats.map(|(currency, _)| currency);
     let folded;
-    let raw = s.trim();
+    fn trim(s: &str, regional: bool) -> &str {
+        if regional { s.trim_matches(' ') } else { s.trim() }
+    }
+    let raw = trim(s, locale.is_some());
     let raw = if !raw.is_ascii() && raw.chars().any(|c| ('！'..='～').contains(&c)) {
         folded = raw.chars().map(|c| match c {
             '！'..='～' => char::from_u32(c as u32 - 0xfee0).unwrap(),
@@ -484,10 +487,10 @@ pub(super) fn parse_formatted_number(
 
     // A region can put its minus sign between the number and the suffix, or after both.
     let explicit_negative = locale.and_then(|fmt| fmt.negative_currency_body(raw));
-    let (neg_parens, mut rest) = if let Some(body) = explicit_negative {
+    let (mut neg_parens, mut rest) = if let Some(body) = explicit_negative {
         (true, body.trim_matches(' '))
     } else if raw.starts_with('(') && raw.ends_with(')') && raw.len() >= 2 {
-        (true, raw[1..raw.len() - 1].trim())
+        (true, trim(&raw[1..raw.len() - 1], locale.is_some()))
     } else {
         (false, raw)
     };
@@ -519,8 +522,10 @@ pub(super) fn parse_formatted_number(
     if !neg_parens && !has_sign && has_currency {
         if let Some(after) = rest.strip_prefix('-') {
             neg = true;
+            has_sign = true;
             rest = if locale.is_some() { after.trim_start_matches(' ') } else { after };
         } else if let Some(after) = rest.strip_prefix('+') {
+            has_sign = true;
             rest = if locale.is_some() { after.trim_start_matches(' ') } else { after };
         }
     }
@@ -534,10 +539,16 @@ pub(super) fn parse_formatted_number(
         if let Some(before) = suffix {
             if has_currency { return None; }
             has_currency = true;
-            rest = before.trim_end();
+            rest = before.trim_end_matches(' ');
         }
     }
 
+    // Currency can also be outside the accounting parentheses: €(123) or (123) €.
+    if locale.is_some() && has_currency && !neg_parens && !has_sign
+        && let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        neg_parens = true;
+        rest = inner.trim_matches(' ');
+    }
     if rest.is_empty()
         || rest.starts_with(char::is_whitespace)
         || rest.starts_with('+')
@@ -551,7 +562,7 @@ pub(super) fn parse_formatted_number(
         if has_currency {
             return None;
         }
-        rest = before_pct.trim_end();
+        rest = if locale.is_some() { before_pct.trim_end_matches(' ') } else { before_pct.trim_end() };
         true
     } else {
         false
