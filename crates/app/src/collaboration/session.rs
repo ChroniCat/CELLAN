@@ -942,26 +942,29 @@ impl SheetApp {
         if !due {
             return;
         }
-        if let Some(existing) = session_lock::read(&path) {
-            if !session_lock::is_owned_by_session(&existing, Some(&my_session))
-                && session_lock::probe_host_for_file(&path, &existing)
+        let observed = session_lock::read(&path);
+        let mut won_tiebreak = false;
+        if let Some(existing) = observed.as_ref() {
+            if !session_lock::is_owned_by_session(existing, Some(&my_session))
+                && session_lock::probe_host_for_file(&path, existing)
                     == session_lock::HostLiveness::Reachable
             {
                 if !session_lock::wins_tiebreak_with_peers(
                     my_started_ms,
                     &my_session,
                     Some(my_peers),
-                    &existing,
+                    existing,
                 ) {
-                    self.demote_conflicting_host(&existing);
+                    self.demote_conflicting_host(existing);
                     return;
                 }
+                won_tiebreak = true;
             }
         }
         let ips = session_lock::local_lan_ips();
         let addr = format!("{}:{port}", ips[0]);
         let hosts: Vec<String> = ips.iter().map(|ip| format!("{ip}:{port}")).collect();
-        let _ = session_lock::write_session_full(
+        let _ = session_lock::publish_session_card(
             &path,
             &addr,
             &hosts,
@@ -970,6 +973,7 @@ impl SheetApp {
             my_started_ms,
             &lock_secret,
             Some(my_peers),
+            session_lock::DiscoveryWrite::Heartbeat { observed: observed.as_ref(), won_tiebreak },
         );
         session_lock::refresh_election(&path, &my_session);
         self.lock_beat = Some(std::time::Instant::now());
