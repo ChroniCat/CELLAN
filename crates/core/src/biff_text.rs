@@ -250,6 +250,17 @@ pub(crate) fn checked_runs<'a>(units: &[u16], runs: &'a [(u16, u16)]) -> Option<
 }
 
 impl BiffPhonetics {
+    /// MS-XLS §2.5.201 defines only the low four bits of Phs formatting.
+    /// Native rewrites retain the raw bytes. Office may regenerate the unused bits.
+    pub(crate) fn same_content(&self, other: &Self) -> bool {
+        self.bytes.len() >= 8
+            && other.bytes.len() >= 8
+            && self.font == other.font
+            && self.bytes[..6] == other.bytes[..6]
+            && self.bytes[6] & 0x0f == other.bytes[6] & 0x0f
+            && self.bytes[8..] == other.bytes[8..]
+    }
+
     /// Validate the nested lengths, both UTF-16 texts and all run ranges before
     /// accepting a resource for export. Excel may pad an empty ExtRst by a word.
     pub(crate) fn read(

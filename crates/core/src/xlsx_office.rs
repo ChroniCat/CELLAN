@@ -751,7 +751,13 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
     copy.source_encryption = None;
     copy.xlsb_source = None;
     copy.biff8_source = None;
-    let mut receipt = write_ooxml_with_cache(&normalized, &mut Cow::Owned(copy), None, None)?;
+    let mut copy = Cow::Owned(copy);
+    let write = save_plain_base(&normalized, &mut copy, None)?;
+    if format == 56 {
+        biff_office_strings::restore(&normalized, wb)?;
+    }
+    // The next save must use the final normalized worksheet and style table as its baseline.
+    let mut receipt = package_receipt(&normalized, &copy, write)?;
     office::inspect_project(&normalized, wb.has_vba)?;
     if wb.has_vba {
         let before = wb

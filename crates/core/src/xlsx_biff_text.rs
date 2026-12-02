@@ -5,7 +5,9 @@ use crate::model::{Cell, CellRef, CellText, Value, Workbook, cell_name};
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
 
-pub(super) fn literals(book: &Workbook) -> impl Iterator<Item = (usize, CellRef, &CellText, &BiffText)> {
+pub(super) fn literals(
+    book: &Workbook,
+) -> impl Iterator<Item = (usize, CellRef, &CellText, &BiffText)> {
     book.sheets.iter().enumerate().flat_map(|(si, sheet)| {
         sheet.iter_views().filter_map(move |(pos, view)| {
             let text = view.literal_text()?;
@@ -93,7 +95,11 @@ pub(super) fn verify(model: &Workbook, saved: &Workbook) -> Result<()> {
             .filter(|t| *t == text)
             .and_then(CellText::biff_text)
             .is_some_and(|out| {
-                source.phonetics == out.phonetics
+                let phonetics_match = match (&source.phonetics, &out.phonetics) {
+                    (Some(a), Some(b)) => a.same_content(b),
+                    (a, b) => a.is_none() && b.is_none(),
+                };
+                phonetics_match
                     && expected_fonts
                         .iter()
                         .map(|(a, b, f)| (*a, *b, f.as_ref()))
@@ -193,5 +199,25 @@ mod tests {
         attach(&source, &mut normalized).unwrap();
         verify(&source, &normalized).unwrap();
         assert!(attach(&source, &mut book("本".into())).is_err());
+    }
+
+    #[test]
+    fn office_may_regenerate_unused_phs_bits_but_must_preserve_the_defined_fields() {
+        let text = annotated(0x3072);
+        let original = text.biff_text().unwrap().phonetics.as_ref().unwrap();
+        let mut reopened = original.clone();
+        reopened.bytes[6] ^= 0xf0;
+        reopened.bytes[7] ^= 0xff;
+        assert!(original.same_content(&reopened));
+        for bit in [1, 2, 4, 8] {
+            reopened.bytes[6] ^= bit;
+            assert!(!original.same_content(&reopened));
+            reopened.bytes[6] ^= bit;
+        }
+        reopened.bytes[14] ^= 1;
+        assert!(!original.same_content(&reopened));
+        reopened.bytes[14] ^= 1;
+        Arc::make_mut(&mut reopened.font).body[12] ^= 1;
+        assert!(!original.same_content(&reopened));
     }
 }

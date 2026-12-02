@@ -7,6 +7,10 @@ mod binary;
 mod biff8;
 #[path = "xlsx_biff_text.rs"]
 mod biff_text_io;
+#[path = "biff_office_xml.rs"]
+mod biff_office_xml;
+#[path = "xlsx_biff_office.rs"]
+mod biff_office_strings;
 pub(crate) use biff8::ensure_unsigned as ensure_unsigned_biff;
 pub(crate) use biff8::check_source as check_detached_biff_source;
 #[path = "xlsx_office.rs"]
