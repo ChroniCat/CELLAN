@@ -842,6 +842,7 @@
           <box boxStyle="vertical" paddingTop="10" gap="6">
             <button id="TextToColumns" label="分列" imageMso="SplitColumns" onAction="TextToColumns" sizeString="84"/>
             <button id="RefreshImport" label="刷新导入" imageMso="Refresh" onAction="RefreshImport" sizeString="84"/>
+            <button id="DataRefreshPivots" label="刷新全部透视表" imageMso="PivotRefresh" onAction="PivotRefreshAll" sizeString="110" screentip="刷新工作簿内的所有数据透视表 (Ctrl+Alt+F5)"/>
           </box>
         </group>
         <group id="GroupSortFilter" label="排序和筛选">
@@ -1160,7 +1161,7 @@
             </box>
           </group>
           <group id="GroupPivotData" label="数据">
-            <button id="PivotRefresh" label="刷新" size="large" imageMso="PivotRefresh" screentip="刷新当前数据透视表" onAction="PivotRefresh"/>
+            <button id="PivotRefresh" label="刷新" size="large" imageMso="PivotRefresh" screentip="刷新当前数据透视表 (Alt+F5)" onAction="PivotRefresh"/>
             <box boxStyle="vertical">
               <button id="PivotRefreshAll" label="全部刷新" imageMso="Refresh" screentip="刷新工作簿内所有数据透视表" onAction="PivotRefreshAll" sizeString="100"/>
               <button id="PivotChangeSource" label="更改数据源…" imageMso="Table" screentip="修改当前数据透视表的源工作表或数据区域（支持表格拾取）" onAction="PivotChangeSource" sizeString="104"/>
@@ -1173,6 +1174,17 @@
               <button id="PivotDrillDown" label="查看明细" imageMso="Find" screentip="下钻当前汇总单元格对应的原始明细行到新工作表（也可直接双击）" onAction="PivotDrillDown" sizeString="96"/>
               <button id="PivotExpandAll" label="展开全部" imageMso="ShowDetail" screentip="展开多级透视表的所有分组" onAction="PivotExpandAll" sizeString="96"/>
               <button id="PivotCollapseAll" label="折叠全部" imageMso="HideDetail" screentip="折叠多级透视表的外层分组" onAction="PivotCollapseAll" sizeString="96"/>
+            </box>
+          </group>
+          <group id="GroupPivotActions" label="操作">
+            <box boxStyle="vertical">
+              <button id="PivotMove" label="移动透视表…" imageMso="Table" onAction="PivotMove"/>
+              <button id="PivotShowFilterPages" label="显示报表筛选页…" imageMso="Table" onAction="PivotShowFilterPages" screentip="为每个报表筛选项目创建独立工作表"/>
+              <button id="PivotSelectReport" label="选择整个透视表" imageMso="Table" onAction="PivotSelectReport"/>
+              <menu id="PivotClearMenu" label="清除" imageMso="Eraser">
+                <button id="PivotClearFilters" label="清除筛选" onAction="PivotClearFilters"/>
+                <button id="PivotClearFields" label="清除全部字段" onAction="PivotClearFields"/>
+              </menu>
             </box>
           </group>
           <group id="GroupPivotCalc" label="计算与操作">
@@ -1207,6 +1219,7 @@
             </box>
             <box boxStyle="vertical">
               <toggleButton id="PivotGrandOff" label="禁用总计" imageMso="Close" screentip="隐藏行总计与列总计" onAction="PivotGrandOff" sizeString="94"/>
+              <toggleButton id="PivotBlankLines" label="每项后插入空行" imageMso="Table" onAction="PivotBlankLines" sizeString="112"/>
               <toggleButton id="PivotRepeatLabels" label="重复标签" imageMso="MergeSame" screentip="表格/大纲形式下每行重复填充外层项目标签" onAction="PivotRepeatLabels" sizeString="94"/>
             </box>
           </group>

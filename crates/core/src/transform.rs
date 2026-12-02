@@ -1384,6 +1384,7 @@ impl CoordTransform {
                     p.spec.values = keep_vals;
                     p.options.val_ext = keep_vext;
 
+                    p.options.page_multiple = p.options.page_multiple.iter().filter_map(|&col| self.map_index(col)).collect();
                     p.spec.filters.retain_mut(|f| match self.map_index(f.col) {
                         Some(nc) => {
                             changed |= nc != f.col;

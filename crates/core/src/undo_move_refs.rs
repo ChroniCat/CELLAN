@@ -1,6 +1,7 @@
 //! Individual workbook references changed by a cut, kept with the cell action.
 use crate::{charts::ChartFormula, dv::DataValidation, model::{Sheet, Workbook}};
 
+#[derive(Clone, Debug)]
 pub(super) struct PastedValidation {
     sheet_id: u64,
     before: Vec<DataValidation>,
@@ -30,7 +31,7 @@ impl PastedValidation {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct MoveReferences {
     names: Vec<(String, Option<usize>, String, String)>,
     cut_rich: Vec<(u64,crate::tx::CellRichDelta)>,

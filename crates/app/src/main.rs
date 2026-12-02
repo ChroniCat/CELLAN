@@ -4315,6 +4315,8 @@ impl SheetApp {
                     // A save or an AI read must treat first-paint caches as pending until
                     // the open worker certifies them or publishes its calculation.
                     self.tasks.checking_open_formulas = checking_formulas;
+                    self.tasks.refresh_pivots_on_open = self.wb.pivots.iter()
+                        .filter(|p| p.options.refresh_on_load).map(|p| p.id).collect();
                     self.wb_epoch += 1;
                     self.doc_uid = next_doc_uid();
                     replace_deps(&mut self.deps, sheetcore::formula::deps::Deps::empty().into());
@@ -5797,6 +5799,8 @@ impl SheetApp {
                         doc.sheet_idx = doc.wb.sheets.iter().position(|s|!s.hidden).unwrap_or(0);
                         doc.deps_built = false;
                         doc.tasks.checking_open_formulas = checking_formulas;
+                        doc.tasks.refresh_pivots_on_open = doc.wb.pivots.iter()
+                            .filter(|p| p.options.refresh_on_load).map(|p| p.id).collect();
                         doc.tasks.open_recalc_revs =
                             doc.wb.sheets.iter().map(|s| s.cell_revision()).collect();
                         doc.tasks.open_tracked_revs = doc.tasks.open_recalc_revs.clone();
@@ -15929,6 +15933,13 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             self.keytips = false;
             self.keytip_tab = None;
             self.select_special(wps_menus::SpecialTarget::VisibleCells);
+            return;
+        }
+        if ctx.input(|i| i.modifiers.alt && !i.modifiers.shift && i.key_pressed(Key::F5)) {
+            self.keytips = false;
+            self.keytip_tab = None;
+            let all = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+            self.run_pivot_command(if all { "PivotRefreshAll" } else { "PivotRefresh" });
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::F5))
@@ -30634,16 +30645,9 @@ impl SheetApp {
                 CtxRow::parent(
                     "值汇总方式",
                     Some(Icon::Sum),
-                    vec![
-                        CtxRow::item("求和", None, "", CtxAct::PivotAgg(sheetcore::pivot::Agg::Sum)),
-                        CtxRow::item("计数", None, "", CtxAct::PivotAgg(sheetcore::pivot::Agg::Count)),
-                        CtxRow::item("平均值", None, "", CtxAct::PivotAgg(sheetcore::pivot::Agg::Avg)),
-                        CtxRow::item("最大值", None, "", CtxAct::PivotAgg(sheetcore::pivot::Agg::Max)),
-                        CtxRow::item("最小值", None, "", CtxAct::PivotAgg(sheetcore::pivot::Agg::Min)),
-                        CtxRow::item("非重复计数", None, "", CtxAct::PivotAgg(sheetcore::pivot::Agg::DistinctCount)),
-                        CtxRow::item("中位数", None, "", CtxAct::PivotAgg(sheetcore::pivot::Agg::Median)),
-                        CtxRow::item("标准偏差", None, "", CtxAct::PivotAgg(sheetcore::pivot::Agg::StdDev)),
-                    ],
+                    sheetcore::pivot::Agg::NATIVE.iter()
+                        .map(|&agg| CtxRow::item(agg.label(), None, "", CtxAct::PivotAgg(agg)))
+                        .collect(),
                 ),
                 CtxRow::parent(
                     "值显示方式",
@@ -35296,6 +35300,7 @@ impl eframe::App for SheetApp {
         }
         self.draw_pivot_create_wizard(ctx);
         self.draw_pivot_field_settings_popup(ctx);
+        self.draw_pivot_filter_pages(ctx);
         self.draw_pivot_change_source_dialog(ctx);
         self.draw_pivot_options_dialog(ctx);
         self.draw_pivot_grid_filter_popup(ctx);

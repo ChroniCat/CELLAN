@@ -1802,6 +1802,7 @@ fn pivot_refresh_recomputes_in_place() {
     use sheetcore::pivot_engine::PivotTableModel;
     use sheetcore::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
 
+    let _env = test_env::TestEnv::new("pivot-refresh-in-place");
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
     {
@@ -1850,6 +1851,8 @@ fn pivot_refresh_recomputes_in_place() {
             formula: None,
         },
     );
+    app.sel = (rect.0, rect.1);
+    app.sel_end = app.sel;
     app.refresh_pivots_modern(false);
     let rect2 = app.wb.pivots[0].rect;
     assert_eq!(rect2, rect, "刷新应写回同一块区域");
@@ -15491,17 +15494,7 @@ fn phase6_p2b_apply_undo_shares_post_mutation_cache_and_epoch_effects() {
             field: sheetcore::pivot_multi::ValueField {col:0,agg:sheetcore::pivot::Agg::Sum,label:None,show_as:Default::default(),base:None},
             extra: Default::default(),
         });
-        app.pivot_ui.grid_filter = Some(crate::pivot_ui::PivotFilterPopupState {
-            pivot_id: 1,
-            target: sheetcore::pivot_engine::PivotFilterTarget::RowField(0),
-            anchor_pos: egui::pos2(0.0, 0.0),
-            search: String::new(),
-            items: Vec::new(),
-            selected: Default::default(),
-            top_n_draft: None,
-            top_n_input: String::new(),
-            last_scroll_y: 0.0,
-        });
+        app.pivot_ui.grid_filter = Some(crate::pivot_ui::PivotFilterPopupState::default());
         app.pivot_ui.options_pivot_id = Some(1);
     };
 

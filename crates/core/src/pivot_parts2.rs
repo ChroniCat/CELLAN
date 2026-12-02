@@ -2,14 +2,15 @@
 //!
 //! 关键优化：
 //! 1. 直接接收内存 `&Workbook`（零磁盘二次加载）；
-//! 2. `sharedItems` 去重、`idx_of` 与缓存记录写入全部改为 `HashMap<String, usize>` `O(1)` 查找；
+//! 2. 共享项按源值类型去重，保留数字、同名文本、错误值与空白；
 //! 3. 直接使用 `sheet.value_ref` 与单缓冲流式拼接，消除百万次 `Value::clone` 与 `O(N * U)` 线性扫描。
 
-use crate::model::{col_label, Value, Workbook};
-use crate::pivot::Agg;
+use crate::model::{Value, Workbook};
+use crate::pivot::{member_caption, member_is_selected};
+use crate::pivot_engine::{FieldSortMode, TopNKind, TopNMode};
 use crate::pivot_multi::ShowAs;
 use anyhow::{Context, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 fn col_name(mut c: u32) -> String {
@@ -50,32 +51,11 @@ fn push_esc(out: &mut String, s: &str) {
     }
 }
 
-#[inline]
-fn idx_of(shared: &mut Vec<String>, map: &mut HashMap<String, usize>, v: &str) -> usize {
-    if let Some(&i) = map.get(v) {
-        return i;
-    }
-    let idx = shared.len();
-    let owned = v.to_string();
-    map.insert(owned.clone(), idx);
-    shared.push(owned);
-    idx
-}
+#[path = "pivot_cache_items.rs"]
+pub(crate) mod cache_items;
+use cache_items::CacheItems;
 
-#[inline]
-fn idx_of_owned(shared: &mut Vec<String>, map: &mut HashMap<String, usize>, v: String) -> usize {
-    if let Some(&i) = map.get(&v) {
-        return i;
-    }
-    let idx = shared.len();
-    map.insert(v.clone(), idx);
-    shared.push(v);
-    idx
-}
-
-fn agg_label(a: Agg) -> String {
-    format!("{}:", crate::pivot::agg_prefix(a))
-}
+pub(crate) const REFRESH_POLICY_NS: &str = "urn:cellan:spreadsheet:pivot";
 
 /// 从一等公民 [`crate::pivot_engine::PivotTableModel`] 生成跨表兼容、含页筛选/隐藏项/排序/主题样式的真 OOXML 三件套。
 pub fn build_model_wb(
@@ -84,6 +64,17 @@ pub fn build_model_wb(
     cache_id: u32,
     table_name: &str,
     refreshed_by: &str,
+) -> Result<(String, String, String)> {
+    build_model_with_formats(wb, model, cache_id, table_name, refreshed_by, &[])
+}
+
+pub(crate) fn build_model_with_formats(
+    wb: &Workbook,
+    model: &crate::pivot_engine::PivotTableModel,
+    cache_id: u32,
+    table_name: &str,
+    refreshed_by: &str,
+    value_formats: &[Option<u32>],
 ) -> Result<(String, String, String)> {
     let source_sheet = wb
         .sheets
@@ -95,90 +86,68 @@ pub fn build_model_wb(
         .with_context(|| format!("透视表：源工作表 {} 不存在", model.source_sheet))?;
     let spec = &model.spec;
     let opts = &model.options;
-    let computed = crate::pivot_engine::compute_table(source_sheet, model);
+    for value in &spec.values {
+        if !value.agg.is_native() {
+            let field = source_sheet.value(spec.source.0, value.col).display();
+            anyhow::bail!("透视表「{}」的值字段「{}」使用了普通工作表透视表无法保存的「{}」。请在值字段设置中选择求和、计数等标准汇总方式后重新保存。",
+                model.name, value.label.as_deref().unwrap_or(&field), value.agg.label());
+        }
+    }
+    let computed = crate::formula::with_date_system(wb.date_system, || {
+        crate::pivot_engine::compute_table_inner(source_sheet, Some(&wb.styles), model, model.last_meta.date_reference_day)
+    });
     let meta=if model.last_meta.row_kinds.is_empty(){&computed.meta}else{&model.last_meta};
 
     let (r1, c1, r2, c2) = spec.source;
     let n_fields = (c2.saturating_sub(c1) + 1) as usize;
     let value_cols: Vec<u32> = spec.values.iter().map(|v| v.col).collect();
-    let mut names = Vec::with_capacity(n_fields);
-    for i in 0..n_fields {
-        let col = c1 + i as u32;
-        let name = source_sheet
-            .get(r1, col)
-            .map(|c| c.value.display())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| col_label(col));
-        names.push(name);
-    }
+    let names = crate::pivot_engine::source_field_names(source_sheet, spec.source);
 
-    let mut shared: Vec<Vec<String>> = vec![Vec::new(); n_fields];
-    let mut shared_map: Vec<HashMap<String, usize>> = vec![HashMap::new(); n_fields];
+    let mut shared: Vec<CacheItems> = (0..n_fields).map(|_| CacheItems::default()).collect();
     let mut numeric = vec![false; n_fields];
-    let mut number_items = vec![true; n_fields];
-    let mut bounds: Vec<(Option<f64>, Option<f64>)> = vec![(None, None); n_fields];
+    let mut bounds = vec![None::<(f64, f64)>; n_fields];
+    let date_styles = crate::pivot_field_filter::date::DateStyles::new(&wb.styles);
+    let is_date = |r: u32, c: u32, v: &Value| {
+        matches!(v, Value::Number(n) if date_styles.contains(source_sheet.style_of(r, c))
+            && crate::formula::serial_to_date_in(wb.date_system, *n).is_some())
+    };
     for i in 0..n_fields {
         let col = c1 + i as u32;
-        let is_value = value_cols.contains(&col)
+        let value_only = value_cols.contains(&col)
             && !wb.pivots.iter().filter(|p| model.shares_cache(p)).any(|p| {
                 p.spec.rows.iter().chain(&p.spec.cols).any(|f| f.col == col)
                     || p.spec.filters.iter().any(|f| f.col == col)
                     || p.options.slicers.iter().any(|f| f.col == col)
             })
-            && !spec.rows.iter().any(|f| f.col == col)
-            && !spec.cols.iter().any(|f| f.col == col)
+            && !spec.rows.iter().chain(&spec.cols).any(|f| f.col == col)
             && !spec.filters.iter().any(|f| f.col == col)
             && !opts.slicers.iter().any(|s| s.col == col);
-        let mut saw_num = false;
+        // Keep pure measures as inline numbers. WPS indexes every original type of a mixed column.
+        numeric[i] = value_only && source_sheet.iter_rect_views((r1 + 1, col, r2, col))
+            .all(|(_, cell)| matches!(cell.value().as_ref(), Value::Empty | Value::Number(_)));
         for r in (r1 + 1)..=r2 {
-            let cell_val = source_sheet.value_ref(r, col);
-            match cell_val.as_ref() {
-                Value::Empty => {}
-                Value::Number(v) => {
-                    let v = *v;
-                    saw_num = true;
-                    let (lo, hi) = bounds[i];
-                    bounds[i] = (
-                        Some(lo.map_or(v, |x: f64| x.min(v))),
-                        Some(hi.map_or(v, |x: f64| x.max(v))),
-                    );
-                    if !is_value {
-                        let s = crate::model::format_number(v);
-                        idx_of_owned(&mut shared[i], &mut shared_map[i], s);
-                    }
+            let value = source_sheet.value_ref(r, col);
+            if numeric[i] {
+                if let Value::Number(n) = value.as_ref() {
+                    let (lo, hi) = bounds[i].unwrap_or((*n, *n));
+                    bounds[i] = Some((lo.min(*n), hi.max(*n)));
                 }
-                Value::Text(t) => {
-                    number_items[i] = false;
-                    if !t.is_empty() {
-                        idx_of(&mut shared[i], &mut shared_map[i], t.as_ref());
-                    }
-                }
-                other => {
-                    number_items[i] = false;
-                    let s = other.display();
-                    if !s.is_empty() {
-                        idx_of_owned(&mut shared[i], &mut shared_map[i], s);
-                    }
-                }
+            } else {
+                shared[i].insert(value.as_ref(), is_date(r, col, value.as_ref()));
             }
-        }
-        number_items[i] &= saw_num;
-        numeric[i] = is_value && saw_num;
-        if numeric[i] {
-            shared[i].clear();
-            shared_map[i].clear();
         }
     }
 
+    let groups = crate::pivot_groups::Groups::new(wb, source_sheet, model, &shared, &names);
     let row_fields: Vec<usize> = spec
         .rows
         .iter()
-        .filter_map(|f| f.col.checked_sub(c1).map(|d| d as usize).filter(|&x| x < n_fields))
+        .filter_map(|f| groups.field_index(f, c1))
         .collect();
     let col_fields: Vec<usize> = spec
         .cols
         .iter()
-        .filter_map(|f| f.col.checked_sub(c1).map(|d| d as usize).filter(|&x| x < n_fields))
+        .filter_map(|f| groups.field_index(f, c1))
         .collect();
     let page_fields: Vec<(usize, &crate::pivot_multi::FilterField)> = spec
         .filters
@@ -186,53 +155,32 @@ pub fn build_model_wb(
         .filter_map(|f| f.col.checked_sub(c1).map(|d| (d as usize, f)).filter(|&(x, _)| x < n_fields))
         .collect();
 
+    let page_selections: Vec<Vec<usize>> = page_fields.iter().map(|(fi, field)| {
+        let keep: HashSet<_> = field.keep.iter().map(String::as_str).collect();
+        if keep.is_empty() { return Vec::new() }
+        shared[*fi].member_keys.iter().enumerate()
+            .filter_map(|(i, key)| member_is_selected(key, &keep).then_some(i)).collect()
+    }).collect();
+
     // 缓存字段 XML（含计算字段）
     let mut caches = String::new();
     for i in 0..n_fields {
+        let as_dates = groups.date_items(i) || shared[i].uses_date_format();
+        write!(caches, r#"<cacheField name="{}" numFmtId="{}">"#, esc(&names[i]), if as_dates { 14 } else { 0 })?;
         if numeric[i] {
-            let (lo, hi) = bounds[i];
-            let _ = write!(
-                caches,
-                "<cacheField name=\"{}\" numFmtId=\"0\"><sharedItems containsSemiMixedTypes=\"0\" containsString=\"0\" containsNumber=\"1\"",
-                esc(&names[i])
-            );
-            if let Some(v) = lo {
-                let _ = write!(caches, " minValue=\"{v}\"");
+            caches.push_str(r#"<sharedItems containsSemiMixedTypes="0" containsString="0" containsNumber="1""#);
+            if let Some((lo, hi)) = bounds[i] {
+                write!(caches, r#" minValue="{lo}" maxValue="{hi}""#)?;
             }
-            if let Some(v) = hi {
-                let _ = write!(caches, " maxValue=\"{v}\"");
-            }
-            caches.push_str("/></cacheField>");
-        } else if number_items[i] {
-            let (lo,hi)=bounds[i];
-            let is_integer=shared[i].iter().all(|v|v.parse::<f64>().is_ok_and(|v|v.fract()==0.));
-            let (lo,hi)=(lo.unwrap_or_default(),hi.unwrap_or_default());
-            let _ = write!(
-                caches,
-                r#"<cacheField name="{}" numFmtId="0"><sharedItems containsSemiMixedTypes="0" containsString="0" containsNumber="1" containsInteger="{}" minValue="{lo}" maxValue="{hi}" count="{}">"#,
-                esc(&names[i]),u8::from(is_integer),
-                shared[i].len()
-            );
-            for v in &shared[i] {
-                let _ = write!(caches, r#"<n v="{v}"/>"#);
-            }
-            caches.push_str("</sharedItems></cacheField>");
+            caches.push_str("/>");
         } else {
-            let _ = write!(
-                caches,
-                "<cacheField name=\"{}\" numFmtId=\"0\"><sharedItems count=\"{}\">",
-                esc(&names[i]),
-                shared[i].len()
-            );
-            for s in &shared[i] {
-                caches.push_str("<s v=\"");
-                push_esc(&mut caches, s);
-                caches.push_str("\"/>");
-            }
-            caches.push_str("</sharedItems></cacheField>");
+            shared[i].append_xml(&mut caches, wb.date_system, groups.date_items(i));
         }
+        if let Some(parent) = groups.base_group(i) { write!(caches, r#"<fieldGroup par="{parent}"/>"#)?; }
+        caches.push_str("</cacheField>");
     }
-    let calc_field_base_idx = n_fields;
+    groups.write_fields(&mut caches);
+    let calc_field_base_idx = n_fields + groups.levels.len();
     for (cname, cformula) in &opts.calc_fields {
         let _ = write!(
             caches,
@@ -241,7 +189,7 @@ pub fn build_model_wb(
             esc(cformula)
         );
     }
-    let total_cache_fields = n_fields + opts.calc_fields.len();
+    let total_cache_fields = calc_field_base_idx + opts.calc_fields.len();
 
     let n_records = r2.saturating_sub(r1) as usize;
     let mut recs = String::with_capacity(n_records.saturating_mul(n_fields * 12 + 8));
@@ -263,14 +211,7 @@ pub fn build_model_wb(
                     }
                 }
             } else {
-                let idx_opt = match v.as_ref() {
-                    Value::Empty => None,
-                    Value::Text(t) if !t.is_empty() => shared_map[i].get(t.as_ref()).copied(),
-                    other => {
-                        let key = other.display();
-                        (!key.is_empty()).then(|| shared_map[i].get(&key).copied()).flatten()
-                    }
-                };
+                let idx_opt = shared[i].index(v.as_ref(), is_date(r, col, v.as_ref()));
                 match idx_opt {
                     Some(idx) => {
                         let _ = write!(recs, "<x v=\"{idx}\"/>");
@@ -283,8 +224,9 @@ pub fn build_model_wb(
     }
 
     let src = format!("{}{}:{}{}", col_name(c1), r1 + 1, col_name(c2), r2 + 1);
+    let refresh_on_load = u8::from(opts.refresh_on_load);
     let cache = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><pivotCacheDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id=\"rId1\" refreshedBy=\"{}\" createdVersion=\"8\" refreshedVersion=\"8\" minRefreshableVersion=\"3\" refreshOnLoad=\"1\" recordCount=\"{n_records}\"><cacheSource type=\"worksheet\"><worksheetSource ref=\"{src}\" sheet=\"{}\"/></cacheSource><cacheFields count=\"{total_cache_fields}\">{caches}</cacheFields></pivotCacheDefinition>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><pivotCacheDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id=\"rId1\" refreshedBy=\"{}\" createdVersion=\"8\" refreshedVersion=\"8\" minRefreshableVersion=\"3\" refreshOnLoad=\"{refresh_on_load}\" recordCount=\"{n_records}\"><cacheSource type=\"worksheet\"><worksheetSource ref=\"{src}\" sheet=\"{}\"/></cacheSource><cacheFields count=\"{total_cache_fields}\">{caches}</cacheFields></pivotCacheDefinition>",
         esc(refreshed_by),
         esc(&source_sheet.name)
     );
@@ -294,26 +236,26 @@ pub fn build_model_wb(
 
     // pivotFields：写出 axis / hidden items / sortType / defaultSubtotal
     let mut pfields = String::new();
+    let mut filters = Vec::new();
     for i in 0..total_cache_fields {
-        if i >= n_fields {
+        if i >= calc_field_base_idx {
             pfields.push_str("<pivotField dataField=\"1\" compact=\"0\" outline=\"0\" showAll=\"0\"/>");
             continue;
         }
-        let col = c1 + i as u32;
-        let row_pos = spec.rows.iter().position(|f| f.col == col);
-        let col_pos = spec.cols.iter().position(|f| f.col == col);
-        let page_pos = spec.filters.iter().position(|f| f.col == col);
-        let is_val = value_cols.contains(&col);
+        let group = groups.at(i);
+        let items = group.map(|level| &level.items).unwrap_or_else(|| &shared[i].member_keys);
+        let row_pos = row_fields.iter().position(|&f| f == i);
+        let col_pos = col_fields.iter().position(|&f| f == i);
+        let page_pos = page_fields.iter().position(|(f, _)| *f == i);
+        let is_val = i < n_fields && value_cols.contains(&(c1 + i as u32));
         let mut attrs = String::new();
         let mut hidden_set: HashSet<&str> = HashSet::new();
         if let Some(rp) = row_pos {
             attrs.push_str(" axis=\"axisRow\"");
             if let Some(ext) = opts.row_ext.get(rp) {
+                if ext.blank_line { attrs.push_str(r#" insertBlankRow="1""#); }
                 for h in &ext.hidden_items {
                     hidden_set.insert(h.as_str());
-                }
-                if matches!(ext.sort, crate::pivot_engine::FieldSortMode::PinyinDesc) {
-                    attrs.push_str(" sortType=\"descending\"");
                 }
                 if !ext.show_subtotal || opts.subtotal_pos == crate::pivot_engine::SubtotalPos::Off {
                     attrs.push_str(" defaultSubtotal=\"0\"");
@@ -325,20 +267,20 @@ pub fn build_model_wb(
                 for h in &ext.hidden_items {
                     hidden_set.insert(h.as_str());
                 }
-                if matches!(ext.sort, crate::pivot_engine::FieldSortMode::PinyinDesc) {
-                    attrs.push_str(" sortType=\"descending\"");
-                }
                 if !ext.show_subtotal || opts.subtotal_pos == crate::pivot_engine::SubtotalPos::Off {
                     attrs.push_str(" defaultSubtotal=\"0\"");
                 }
             }
         } else if let Some(pp) = page_pos {
             attrs.push_str(" axis=\"axisPage\"");
-            let keep = &spec.filters[pp].keep;
+            let keep = &page_fields[pp].1.keep;
+            if page_selections[pp].len() > 1 || opts.page_multiple.contains(&page_fields[pp].1.col) {
+                attrs.push_str(r#" multipleItemSelectionAllowed="1""#);
+            }
             if !keep.is_empty() {
                 let keep_set: HashSet<&str> = keep.iter().map(String::as_str).collect();
-                for s in &shared[i] {
-                    if !keep_set.contains(s.as_str()) {
+                for s in items {
+                    if !member_is_selected(s, &keep_set) {
                         hidden_set.insert(s.as_str());
                     }
                 }
@@ -347,13 +289,70 @@ pub fn build_model_wb(
         if is_val {
             attrs.push_str(" dataField=\"1\"");
         }
+        let mut sort_scope = String::new();
+        if let Some(ext) = row_pos.and_then(|p| opts.row_ext.get(p)).or_else(|| col_pos.and_then(|p| opts.col_ext.get(p))) {
+            let sort_type = match ext.sort {
+                FieldSortMode::PinyinDesc | FieldSortMode::ValueDesc(_) => "descending",
+                FieldSortMode::PinyinAsc | FieldSortMode::ValueAsc(_) => "ascending",
+                FieldSortMode::Source => "manual",
+            };
+            let _ = write!(attrs, r#" sortType="{sort_type}""#);
+            if opts.subtotal_pos == crate::pivot_engine::SubtotalPos::Bottom {
+                attrs.push_str(r#" subtotalTop="0""#);
+            }
+            if let FieldSortMode::ValueAsc(idx) | FieldSortMode::ValueDesc(idx) = ext.sort {
+                sort_scope = format!(r#"<autoSortScope><pivotArea fieldPosition="0"><references count="1"><reference field="4294967294" count="1" selected="0"><x v="{idx}"/></reference></references></pivotArea></autoSortScope>"#);
+            }
+            if ext.top_n.is_some() || ext.value_filter.is_some() {
+                attrs.push_str(r#" measureFilter="1""#);
+            }
+            if let Some(date) = ext.date_filter
+                && let Some(xml) = crate::pivot_field_filter::date::write_filter(
+                    i, filters.len() + 1, date, wb.date_system,
+                    computed.meta.date_reference_day.unwrap_or_else(|| crate::pivot_field_filter::date::today(wb.date_system)),
+                )
+            {
+                filters.push(xml);
+            }
+            if let Some(condition) = &ext.label_filter
+                && let Some(xml) = crate::pivot_field_filter::write_filter(i, filters.len() + 1, None, condition) {
+                filters.push(xml);
+            }
+            if let Some((vi, condition)) = &ext.value_filter
+                && let Some(xml) = crate::pivot_field_filter::write_filter(i, filters.len() + 1, Some(*vi), condition) {
+                filters.push(xml);
+            }
+            if let Some(rank) = ext.top_n {
+                // WPS treats the presence of top as Bottom even when its value is 1.
+                // The OOXML default is Top.
+                let direction = if rank.kind == TopNKind::Top { "" } else { r#" top="0""# };
+                let (mode, percent) = match rank.mode {
+                    TopNMode::Items => ("count", ""),
+                    TopNMode::Percent => ("percent", r#" percent="1""#),
+                    TopNMode::Sum => ("sum", ""),
+                };
+                let id = filters.len() + 1;
+                let threshold = rank.threshold;
+                filters.push(format!(r#"<filter evalOrder="-1" fld="{i}" type="{mode}" id="{id}" iMeasureFld="{}"><autoFilter ref="A1"><filterColumn colId="0"><top10{direction}{percent} filterVal="{threshold}" val="{threshold}"/></filterColumn></autoFilter></filter>"#, rank.value_idx));
+            }
+        }
         if row_pos.is_some() || col_pos.is_some() || page_pos.is_some() {
+            let (saved, ext, depth) = if let Some(r) = row_pos {
+                (&opts.collapsed_rows, opts.row_ext.get(r), r)
+            } else {
+                let c = col_pos.unwrap_or(0);
+                (&opts.collapsed_cols, col_pos.and_then(|i| opts.col_ext.get(i)), c)
+            };
+            let closed: HashSet<&str> = ext.into_iter().flat_map(|e| &e.collapsed_items).map(String::as_str)
+                .chain(saved.iter().filter(|p| page_pos.is_none() && p.len() == depth + 1).map(|p| p[depth].as_str())).collect();
             let mut items_xml = String::new();
-            for (k_idx, s) in shared[i].iter().enumerate() {
-                if hidden_set.contains(s.as_str()) {
-                    let _ = write!(items_xml, "<item h=\"1\" x=\"{k_idx}\"/>");
+            for (k_idx, s) in items.iter().enumerate() {
+                let caption = if groups.aliased(i) { format!(r#" n="{}""#, esc(&member_caption(s))) } else { String::new() };
+                let folded = if group.map_or_else(|| member_is_selected(s, &closed), |g| g.hidden(k_idx, &closed)) { r#" sd="0""# } else { "" };
+                if group.map_or_else(|| member_is_selected(s, &hidden_set), |g| g.hidden(k_idx, &hidden_set)) {
+                    let _ = write!(items_xml, "<item{caption}{folded} h=\"1\" x=\"{k_idx}\"/>");
                 } else {
-                    let _ = write!(items_xml, "<item x=\"{k_idx}\"/>");
+                    let _ = write!(items_xml, "<item{caption}{folded} x=\"{k_idx}\"/>");
                 }
             }
             items_xml.push_str("<item t=\"default\"/>");
@@ -363,12 +362,18 @@ pub fn build_model_wb(
             );
             let pf_outline = u8::from(
                 row_pos.is_some()
-                    && opts.report_layout == crate::pivot_engine::ReportLayout::Outline,
+                    && opts.report_layout != crate::pivot_engine::ReportLayout::Tabular,
             );
+            let repeat = row_pos.and_then(|p| opts.row_ext.get(p))
+                .or_else(|| col_pos.and_then(|p| opts.col_ext.get(p))).is_some_and(|f| f.repeat_labels)
+                || opts.repeat_labels && (row_pos.is_some() || col_pos.is_some());
+            let layout_ext = if repeat {
+                r#"<extLst><ext uri="{2946ED86-A175-432a-8AC1-64E0C546D7DE}"><x14:pivotField xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" fillDownLabels="1"/></ext></extLst>"#
+            } else { "" };
             let _ = write!(
                 pfields,
-                "<pivotField{attrs} compact=\"{pf_compact}\" outline=\"{pf_outline}\" showAll=\"0\"><items count=\"{}\">{items_xml}</items></pivotField>",
-                shared[i].len() + 1
+                "<pivotField{attrs} compact=\"{pf_compact}\" outline=\"{pf_outline}\" showAll=\"0\"><items count=\"{}\">{items_xml}</items>{sort_scope}{layout_ext}</pivotField>",
+                items.len() + 1
             );
         } else {
             let _ = write!(pfields, "<pivotField{attrs} compact=\"0\" outline=\"0\" showAll=\"0\"/>");
@@ -400,7 +405,10 @@ pub fn build_model_wb(
                 for (i, &f) in fields.iter().take(emit_len).enumerate() {
                     let idx = path
                         .and_then(|p| p.get(i))
-                        .and_then(|key| shared_map[f].get(key));
+                        .and_then(|key| match groups.at(f) {
+                            Some(g) => g.item_index(key),
+                            None => shared[f].member_index(key),
+                        });
                     if let Some(idx) = idx {
                         let _ = write!(item, r#"<x v="{idx}"/>"#);
                     } else {
@@ -417,7 +425,11 @@ pub fn build_model_wb(
             item
         };
     let row_fields_xml = if row_fields.is_empty() {
-        String::new()
+        if !col_fields.is_empty() || k > 1 {
+            r#"<rowItems count="1"><i/></rowItems>"#.to_owned()
+        } else {
+            String::new()
+        }
     } else {
         use crate::pivot_engine::PivotRowKind::*;
         let inner = row_fields
@@ -432,6 +444,7 @@ pub fn build_model_wb(
                     Detail | CalcItem | GroupHeader(_) => "",
                     Subtotal(_) => "default",
                     GrandTotal => "grand",
+                    Blank if i >= (meta.page_filter_rows + meta.header_rows) as usize => "blank",
                     _ => return None,
                 };
                 Some(axis_items(
@@ -454,7 +467,9 @@ pub fn build_model_wb(
             row_fields.len(),
         )
     };
-    let col_fields_xml = if col_fields.is_empty() && k <= 1 {
+    let col_fields_xml = if col_fields.is_empty() && row_fields.is_empty() && k <= 1 {
+        String::new()
+    } else if col_fields.is_empty() && k <= 1 {
         "<colItems count=\"1\"><i/></colItems>".to_owned()
     } else {
         let mut inner = col_fields
@@ -468,7 +483,9 @@ pub fn build_model_wb(
             .iter()
             .enumerate()
             .filter_map(|(i, v)| {
-                let measure = (*v)?;
+                if i < meta.row_label_cols as usize {
+                    return None;
+                }
                 let kind = if meta.col_is_grand_total[i] {
                     "grand"
                 } else if meta.col_is_subtotal[i] {
@@ -482,7 +499,7 @@ pub fn build_model_wb(
                         .get(i)
                         .and_then(Option::as_ref),
                     kind,
-                    Some(measure),
+                    *v,
                 ))
             })
             .collect::<Vec<_>>();
@@ -500,10 +517,8 @@ pub fn build_model_wb(
         String::new()
     } else {
         let mut inner = String::new();
-        for (fi, ff) in &page_fields {
-            if ff.keep.len() == 1
-                && let Some(&item_idx) = shared_map[*fi].get(&ff.keep[0])
-            {
+        for ((fi, field), selected) in page_fields.iter().zip(&page_selections) {
+            if let [item_idx] = selected.as_slice() && !opts.page_multiple.contains(&field.col) {
                 let _ = write!(inner, "<pageField fld=\"{fi}\" item=\"{item_idx}\" hier=\"-1\"/>");
             } else {
                 let _ = write!(inner, "<pageField fld=\"{fi}\" hier=\"-1\"/>");
@@ -513,27 +528,31 @@ pub fn build_model_wb(
     };
 
     let mut data_fields_xml = String::new();
-    for v in &spec.values {
+    for (idx, (v, caption)) in spec.values.iter().zip(model.value_captions(source_sheet)).enumerate() {
         let fi = v.col.saturating_sub(c1) as usize;
         if fi >= n_fields {
             continue;
         }
-        let default_name = format!("{}{}", agg_label(v.agg), names[fi]);
-        let disp = v.label.as_deref().filter(|s| !s.is_empty()).unwrap_or(&default_name);
         let sub = match v.agg.ooxml_subtotal() {
+            Some("sum") | None => String::new(),
             Some(s) => format!(" subtotal=\"{s}\""),
-            None => String::new(),
         };
         let (show, end) = show_as_xml(v.show_as);
+        let number_format = value_formats.get(idx).copied().flatten()
+            .or_else(|| v.show_as.percent_format().then_some(10))
+            .map(|id| format!(r#" numFmtId="{id}""#)).unwrap_or_default();
         let (bf, bi) = match &v.base {
             Some((col, item)) => {
-                let idx = col.saturating_sub(c1) as usize;
+                let axes = spec.rows.iter().chain(&spec.cols).filter(|f| f.col == *col);
+                let idx = axes.clone().filter_map(|f| groups.field_index(f, c1))
+                    .find(|&i| groups.at(i).is_some_and(|g| g.item_index(item).is_some()))
+                    .or_else(|| axes.last().and_then(|f| groups.field_index(f, c1)))
+                    .unwrap_or_else(|| col.saturating_sub(c1) as usize);
                 let pos = match item.as_str() {
                     crate::pivot_multi::PREVIOUS_ITEM => 1_048_828,
                     crate::pivot_multi::NEXT_ITEM => 1_048_829,
-                    _ => shared_map
-                        .get(idx)
-                        .and_then(|m| m.get(item).copied())
+                    _ => groups.at(idx).and_then(|g| g.item_index(item))
+                        .or_else(|| shared.get(idx).and_then(|m| m.member_index(item)))
                         .unwrap_or(0),
                 };
                 (idx.to_string(), pos.to_string())
@@ -547,8 +566,8 @@ pub fn build_model_wb(
                     .cols
                     .last()
                     .or_else(|| spec.rows.last())
-                    .map_or(c1, |f| f.col);
-                ((field - c1).to_string(), "1048828".to_owned())
+                    .and_then(|f| groups.field_index(f, c1)).unwrap_or(0);
+                (field.to_string(), "1048828".to_owned())
             }
             None if matches!(
                 v.show_as,
@@ -562,15 +581,15 @@ pub fn build_model_wb(
                     .rows
                     .last()
                     .or_else(|| spec.cols.last())
-                    .map_or(c1, |f| f.col);
-                ((field - c1).to_string(), "0".to_owned())
+                    .and_then(|f| groups.field_index(f, c1)).unwrap_or(0);
+                (field.to_string(), "0".to_owned())
             }
             None => ("0".to_string(), "0".to_string()),
         };
         let _ = write!(
             data_fields_xml,
-            "<dataField name=\"{}\" fld=\"{fi}\"{sub}{show} baseField=\"{bf}\" baseItem=\"{bi}\"{end}",
-            esc(disp)
+            "<dataField name=\"{}\" fld=\"{fi}\"{sub}{show}{number_format} baseField=\"{bf}\" baseItem=\"{bi}\"{end}",
+            esc(&caption)
         );
     }
     for (ci, (cname, _)) in opts.calc_fields.iter().enumerate() {
@@ -613,8 +632,11 @@ pub fn build_model_wb(
     } else {
         format!(" rowPageCount=\"{}\" colPageCount=\"1\"", page_fields.len())
     };
+    let fit = u8::from(opts.autofit_cols);
+    let error_attr = opts.error_cell_text.as_ref().map(|s| format!(r#" showError="1" errorCaption="{}""#, esc(s))).unwrap_or_default();
+    let merge_attr = if opts.merge_labels { r#" mergeItem="1""# } else { "" };
     let compact_flag = u8::from(opts.report_layout == crate::pivot_engine::ReportLayout::Compact);
-    let outline_flag = u8::from(opts.report_layout != crate::pivot_engine::ReportLayout::Compact);
+    let outline_flag = u8::from(opts.report_layout != crate::pivot_engine::ReportLayout::Tabular);
     let rgrand_attr = if opts.row_grand_totals { "" } else { " rowGrandTotals=\"0\"" };
     let cgrand_attr = if opts.col_grand_totals { "" } else { " colGrandTotals=\"0\"" };
     let missing_attr = if opts.empty_cell_text.is_empty() {
@@ -623,7 +645,7 @@ pub fn build_model_wb(
         format!(" missingCaption=\"{}\"", esc(&opts.empty_cell_text))
     };
     let first_data_row = meta.header_rows.max(1);
-    let first_data_col = meta.row_label_cols.max(1);
+    let first_data_col = meta.row_label_cols;
     let raw_style = opts
         .style_name
         .as_deref()
@@ -638,9 +660,26 @@ pub fn build_model_wb(
     let r_stripes = u8::from(opts.banded_rows);
     let c_stripes = u8::from(opts.banded_cols);
     let last_col = u8::from(opts.show_last_column);
+    let filters = if filters.is_empty() { String::new() } else {
+        format!(r#"<filters count="{}">{}</filters>"#, filters.len(), filters.concat())
+    };
+    let mut extensions = groups.alias_extension();
+    if k > 1 && opts.hide_values_row || opts.repeat_labels {
+        let hide_values = if k > 1 && opts.hide_values_row { r#" hideValuesRow="1""# } else { "" };
+        let repeat = if opts.repeat_labels { r#" fillDownLabelsDefault="1""# } else { "" };
+        let _ = write!(extensions, r#"<ext uri="{{962EF5D1-5CA2-4c93-8EF4-DBF5C05439D2}}"><x14:pivotTableDefinition xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"{repeat}{hide_values}/></ext>"#);
+    }
+    if opts.auto_refresh || opts.auto_expand_source {
+        let _ = write!(extensions, r#"<ext uri="{{40919084-33EC-4671-9FCB-57B6FF79922B}}"><cellan:refreshPolicy xmlns:cellan="{REFRESH_POLICY_NS}" onSourceEdit="{}" expandRange="{}"/></ext>"#,
+            u8::from(opts.auto_refresh), u8::from(opts.auto_expand_source));
+    }
+    if !extensions.is_empty() {
+        extensions = format!("<extLst>{extensions}</extLst>");
+    }
 
+    let data_caption = esc(&opts.data_caption);
     let table = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><pivotTableDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" name=\"{}\" cacheId=\"{cache_id}\" dataCaption=\"值\" updatedVersion=\"6\" minRefreshableVersion=\"3\" createdVersion=\"6\" applyWidthHeightFormats=\"1\" useAutoFormatting=\"1\" itemPrintTitles=\"1\" indent=\"0\" outline=\"{outline_flag}\" outlineData=\"{outline_flag}\" compact=\"{compact_flag}\" compactData=\"{compact_flag}\" multipleFieldFilters=\"1\"{rgrand_attr}{cgrand_attr}{missing_attr}><location ref=\"{loc}\" firstHeaderRow=\"1\" firstDataRow=\"{first_data_row}\" firstDataCol=\"{first_data_col}\"{page_count_attrs}/><pivotFields count=\"{total_cache_fields}\">{pfields}</pivotFields>{row_fields_xml}{col_fields_xml}{page_fields_xml}{data_fields_section}<pivotTableStyleInfo{style_name_attr} showRowHeaders=\"{r_headers}\" showColHeaders=\"{c_headers}\" showRowStripes=\"{r_stripes}\" showColStripes=\"{c_stripes}\" showLastColumn=\"{last_col}\"/></pivotTableDefinition>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><pivotTableDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" name=\"{}\" cacheId=\"{cache_id}\" dataCaption=\"{data_caption}\" updatedVersion=\"6\" minRefreshableVersion=\"3\" createdVersion=\"6\" applyWidthHeightFormats=\"1\" useAutoFormatting=\"{fit}\" itemPrintTitles=\"1\" indent=\"0\" outline=\"{outline_flag}\" outlineData=\"{outline_flag}\" compact=\"{compact_flag}\" compactData=\"{compact_flag}\" multipleFieldFilters=\"1\"{rgrand_attr}{cgrand_attr}{missing_attr}{merge_attr}{error_attr}><location ref=\"{loc}\" firstHeaderRow=\"1\" firstDataRow=\"{first_data_row}\" firstDataCol=\"{first_data_col}\"{page_count_attrs}/><pivotFields count=\"{total_cache_fields}\">{pfields}</pivotFields>{row_fields_xml}{col_fields_xml}{page_fields_xml}{data_fields_section}<pivotTableStyleInfo{style_name_attr} showRowHeaders=\"{r_headers}\" showColHeaders=\"{c_headers}\" showRowStripes=\"{r_stripes}\" showColStripes=\"{c_stripes}\" showLastColumn=\"{last_col}\"/>{filters}{extensions}</pivotTableDefinition>",
         esc(table_name)
     );
 
@@ -665,9 +704,6 @@ fn show_as_xml(mode: ShowAs) -> (String, String) {
         } else {
             attributes = format!(r#" showDataAs="{value}""#);
         }
-    }
-    if mode.percent_format() {
-        attributes.push_str(r#" numFmtId="10""#);
     }
     (attributes, end)
 }

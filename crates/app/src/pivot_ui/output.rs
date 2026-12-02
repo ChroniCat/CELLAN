@@ -27,13 +27,15 @@ pub(crate) fn validate_output(
     if source.is_some_and(|src| overlaps(src, dest)) {
         return Err("透视表输出覆盖了源数据".into());
     }
+    let owned_merges: std::collections::HashSet<_> = current.into_iter()
+        .flat_map(|p| p.last_meta.label_merge_ranges()).collect();
     if wb.pivots.iter().any(|p| {
         p.target_sheet == si && !current.is_some_and(|old| old.id == p.id) && overlaps(p.rect, dest)
     }) || wb
         .external_pivots
         .iter()
         .any(|p| p.sheet_id == sh.identity && overlaps(p.rect, dest))
-        || sh.merges.iter().any(|&m| overlaps(m, dest))
+        || sh.merges.iter().any(|&m| overlaps(m, dest) && !owned_merges.contains(&m))
         || sh.tables.iter().any(|t| overlaps(t.range, dest))
         || sh.arrays.iter().any(|(_, m)| overlaps(*m, dest))
         || sh.spill_shapes.iter().any(|(a, &(h, w))| {
@@ -64,11 +66,11 @@ pub(crate) fn validate_output(
             .keys()
             .chain(sh.threads.keys())
             .any(|p| contains(dest, p.row, p.col) && is_new(p.row, p.col))
-        || sh
-            .hyperlinks
-            .keys()
-            .chain(sh.rich.keys())
-            .any(|&(r, c)| contains(dest, r, c) && is_new(r, c))
+        || sh.rich.keys().any(|&(r, c)| contains(dest, r, c) && is_new(r, c))
+        || (!sh.hyperlinks.is_empty() && {
+            let added = current.map_or_else(|| vec![dest], |p| sheetcore::cf::subtract_rect(&[dest], p.rect));
+            sh.hyperlinks.iter().any(|(&pos, link)| added.iter().any(|&r| overlaps(r, link.rect(pos))))
+        })
     {
         return Err(format!(
             "输出 {} 将覆盖已有单元格或样式",

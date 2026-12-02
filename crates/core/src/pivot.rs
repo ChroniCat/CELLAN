@@ -5,6 +5,11 @@
 
 use crate::model::Value;
 
+#[path = "pivot_members.rs"]
+mod members;
+pub use members::{member_caption, member_date, member_is_selected, member_key, member_matches, member_number, typed_member_key};
+pub(crate) use members::{legacy_ambiguous, legacy_number_key, member_class, typed_member_value};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Agg {
     Sum,
@@ -31,6 +36,16 @@ pub enum Agg {
 }
 
 impl Agg {
+    /// Aggregations supported by a conventional worksheet-backed PivotTable.
+    pub const NATIVE: &'static [Agg] = &[
+        Agg::Sum, Agg::Count, Agg::Avg, Agg::Max, Agg::Min, Agg::Product,
+        Agg::CountNums, Agg::StdDev, Agg::StdDevP, Agg::Var, Agg::VarP,
+    ];
+
+    pub fn is_native(self) -> bool {
+        self.ooxml_subtotal().is_some()
+    }
+
     pub const ALL: &'static [Agg] = &[
         Agg::Sum,
         Agg::Count,
@@ -65,22 +80,22 @@ impl Agg {
         }
     }
 
-    /// OOXML `<dataField subtotal="...">` 属性值；`None` 表示默认 sum。
+    /// Return the OOXML subtotal only when it represents this aggregation exactly.
     pub fn ooxml_subtotal(self) -> Option<&'static str> {
         match self {
-            Agg::Sum => None,
+            Agg::Sum => Some("sum"),
             Agg::Count => Some("count"),
             Agg::Avg => Some("average"),
             Agg::Max => Some("max"),
             Agg::Min => Some("min"),
             Agg::CountNums => Some("countNums"),
-            Agg::DistinctCount => Some("count"),
+            Agg::DistinctCount => None,
             Agg::Product => Some("product"),
             Agg::StdDev => Some("stdDev"),
             Agg::StdDevP => Some("stdDevp"),
             Agg::Var => Some("var"),
             Agg::VarP => Some("varp"),
-            Agg::Median => Some("average"),
+            Agg::Median => None,
         }
     }
 
@@ -121,6 +136,12 @@ pub enum GroupBy {
     Day,
     /// 数值按区间（桶宽）
     Bucket(f64),
+    /// 原生月份和季度组合可跨年合并同一月份或季度。
+    MonthOfYear,
+    QuarterOfYear,
+    /// 外部报表可指定不与零点对齐的数值分档起点和截止值。
+    BoundedBucket { start: f64, end: f64, step: f64, auto_start: bool, auto_end: bool },
+    Manual(std::sync::Arc<std::collections::BTreeMap<String, String>>),
 }
 
 impl Default for GroupBy {
@@ -139,6 +160,10 @@ impl GroupBy {
             GroupBy::Week => "按周".into(),
             GroupBy::Day => "按日".into(),
             GroupBy::Bucket(n) => format!("每 {n} 一档"),
+            GroupBy::MonthOfYear => "按月份".into(),
+            GroupBy::QuarterOfYear => "按季度".into(),
+            GroupBy::BoundedBucket { start, end, step, .. } => format!("{start} 至 {end}，每 {step} 一档"),
+            GroupBy::Manual(_) => "手动组合".into(),
         }
     }
 }
@@ -147,7 +172,8 @@ impl GroupBy {
 pub fn parse_date_ymd(v: &Value) -> Option<(i32, u32, u32)> {
     match v {
         Value::Number(serial) => {
-            if *serial >= 1.0 && *serial < 2_958_466.0 {
+            let minimum = if crate::formula::current_date_system().is_1904() { 0.0 } else { 1.0 };
+            if *serial >= minimum && *serial < 2_958_466.0 {
                 crate::formula::serial_to_date_pub(*serial)
             } else {
                 None
@@ -211,7 +237,8 @@ fn iso_week(y: i32, m: u32, d: u32) -> (i32, u32) {
 pub fn group_key(v: &Value, g: &GroupBy) -> String {
     match g {
         GroupBy::None => v.display(),
-        GroupBy::Year | GroupBy::Quarter | GroupBy::Month | GroupBy::Week | GroupBy::Day => {
+        GroupBy::Year | GroupBy::Quarter | GroupBy::Month | GroupBy::Week | GroupBy::Day
+        | GroupBy::MonthOfYear | GroupBy::QuarterOfYear => {
             let Some((y, m, d)) = parse_date_ymd(v) else {
                 return v.display();
             };
@@ -219,6 +246,8 @@ pub fn group_key(v: &Value, g: &GroupBy) -> String {
                 GroupBy::Year => format!("{y}"),
                 GroupBy::Quarter => format!("{y}-Q{}", (m - 1) / 3 + 1),
                 GroupBy::Month => format!("{y}-{m:02}"),
+                GroupBy::MonthOfYear => format!("{m:02}月"),
+                GroupBy::QuarterOfYear => format!("第{}季度", m.div_ceil(3)),
                 GroupBy::Week => {
                     let (iy, w) = iso_week(y, m, d);
                     format!("{iy}-W{w:02}")
@@ -227,7 +256,12 @@ pub fn group_key(v: &Value, g: &GroupBy) -> String {
                 _ => unreachable!(),
             }
         }
-        GroupBy::Bucket(w) => {
+        GroupBy::Manual(items) => {
+            let raw = v.display();
+            let lookup = if raw.is_empty() { "(空白)" } else { &raw };
+            items.get(&member_key(v, &GroupBy::None)).or_else(|| items.get(lookup)).cloned().unwrap_or(raw)
+        }
+        GroupBy::Bucket(w) | GroupBy::BoundedBucket { step: w, .. } => {
             if !w.is_finite() || *w <= 0.0 {
                 return v.display();
             }
@@ -239,7 +273,12 @@ pub fn group_key(v: &Value, g: &GroupBy) -> String {
                 },
                 _ => return v.display(),
             };
-            let b = (n / w).floor() * w;
+            let origin = if let GroupBy::BoundedBucket { start, end, auto_start, auto_end, .. } = g {
+                if !auto_start && n < *start { return format!("<{start}") }
+                if !auto_end && n > *end { return format!(">{end}") }
+                *start
+            } else { 0.0 };
+            let b = origin + ((n - origin) / w).floor() * w;
             if !b.is_finite() {
                 return v.display();
             }

@@ -6,7 +6,10 @@
 //! 3. 关系与内容类型：workbook 的 `<pivotCaches>`、两处 rels、`[Content_Types]`
 //!
 //! 结果区仍然由我们写一份「值」，这样即使 Excel 不刷新也能看到数字；
-//! `refreshOnLoad="1"` 让 Excel 打开时自己重算。
+//! 缓存定义保留工作簿的打开时刷新设置。
+
+#[path = "pivot_number_formats.rs"]
+pub(crate) mod number_formats;
 
 use anyhow::{Context, Result, ensure};
 use quick_xml::{Reader, Writer, XmlVersion, events::{BytesStart, Event}};
@@ -317,6 +320,7 @@ fn write_parts(
     def: String,
     records: String,
     def_table: String,
+    styles: Option<(String, Vec<u8>)>,
 ) -> Result<u32> {
     // ---------- 写 zip ----------
     let cache_part = format!("xl/pivotCache/pivotCacheDefinition{cache_id}.xml");
@@ -348,13 +352,15 @@ fn write_parts(
         tag.push_attribute(("ContentType", format!("application/vnd.openxmlformats-officedocument.spreadsheetml.{kind}+xml").as_str()));
         types = append_element(&types, "Types", &[tag])?;
     }
-    crate::patch::append_entries(path, &[
+    let mut entries = vec![
         (cache_part, def.into_bytes()), (records_part, records.into_bytes()),
         (cache_rels, cache_conn.into_bytes()), (table_part.clone(), def_table.into_bytes()),
         (rels_path(&table_part), table_conn.into_bytes()),
         ("xl/workbook.xml".into(), workbook), ("xl/_rels/workbook.xml.rels".into(), workbook_rels),
         (rels_path(&plan.sheet_part), sheet_rels), ("[Content_Types].xml".into(), types),
-    ])?;
+    ];
+    entries.extend(styles);
+    crate::patch::append_entries(path, &entries)?;
     Ok(cache_id)
 }
 
@@ -406,18 +412,20 @@ fn attach_model_impl(
     } else {
         model.name.clone()
     };
-    let (mut def, records, def_table) = crate::pivot_parts2::build_model_wb(
+    let formats = number_formats::bind(path, &plan.workbook_rels, &model.options.val_ext)?;
+    let (mut def, records, def_table) = crate::pivot_parts2::build_model_with_formats(
         wb,
         model,
         cache_id,
         &table_name,
         refreshed_by,
+        &formats.ids,
     )?;
-    if let Some(source_name)=&model.source_name {
-        let src=wb.sheets.iter().find(|s|s.name==model.source_sheet);
-        let table_exists=src.is_some_and(|s|s.tables.iter().any(|t|(t.name.eq_ignore_ascii_case(source_name)||t.display.eq_ignore_ascii_case(source_name))
-            && (t.range.0,t.range.1,t.range.2-u32::from(t.totals_row),t.range.3)==model.spec.source));
-        if table_exists {
+    if let Some(source_name) = &model.source_name {
+        let si = wb.sheets.iter().position(|s| s.name == model.source_sheet);
+        if crate::pivot_parse::named_pivot_source(wb, si, source_name)
+            .is_some_and(|(source_si, rect)| Some(source_si) == si && rect == model.spec.source)
+        {
             let parsed = roxmltree::Document::parse(&def)?;
             if let Some(node) = parsed
                 .descendants()
@@ -433,7 +441,7 @@ fn attach_model_impl(
             }
         }
     }
-    write_parts(path, &plan, cache_id, table_idx, def, records, def_table)?;
+    write_parts(path, &plan, cache_id, table_idx, def, records, def_table, formats.replacement)?;
     crate::pivot_parse::controls::save(path, wb, model, cache_id)?;
     Ok(cache_id)
 }

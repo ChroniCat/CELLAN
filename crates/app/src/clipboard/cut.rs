@@ -10,13 +10,21 @@ pub(crate) struct CutRange {
     dest: (u32, u32),
     rows: Option<Vec<u32>>,
     dest_rows: Option<Vec<u32>>,
+    pivot_report: bool,
 }
 
 impl CutRange {
     pub(crate) fn drag(wb: &Workbook, sheet: usize, rect: (u32,u32,u32,u32), dest: (u32,u32)) -> Self {
-        let name = wb.sheet(sheet).name.clone();
-        Self { sheet, source_name: name.clone(), destination_name: name, rect, dest,
-            rows: None, dest_rows: None }
+        Self::between(wb, sheet, rect, &wb.sheet(sheet).name, dest)
+    }
+
+    fn between(wb: &Workbook, sheet: usize, rect: (u32,u32,u32,u32), destination: &str, dest: (u32,u32)) -> Self {
+        Self { sheet, source_name: wb.sheet(sheet).name.clone(), destination_name: destination.to_owned(), rect, dest,
+            rows: None, dest_rows: None, pivot_report: false }
+    }
+
+    pub(crate) fn pivot_report(wb: &Workbook, sheet: usize, rect: (u32,u32,u32,u32), destination: &str, dest: (u32,u32)) -> Self {
+        Self { pivot_report: true, ..Self::between(wb, sheet, rect, destination, dest) }
     }
 
     pub(super) fn new(
@@ -34,18 +42,27 @@ impl CutRange {
             dest,
             dest_rows,
             rows: clip.source_rows.clone(),
+            pivot_report: false,
         }
     }
 
     fn rewrite(&self, f: &str, own: &str, formula_moves: bool, qualify: bool) -> String {
+        let dr = i64::from(self.dest.0) - i64::from(self.rect.0);
+        let dc = i64::from(self.dest.1) - i64::from(self.rect.1);
+        if self.pivot_report {
+            return sheetcore::refs::relocate_pivot_report(
+                f, own, &self.source_name, self.rect, &self.destination_name, dr, dc,
+                formula_moves, qualify,
+            );
+        }
         sheetcore::refs::relocate_mapped_rows(
             f,
             own,
             &self.source_name,
             self.rect,
             &self.destination_name,
-            i64::from(self.dest.0) - i64::from(self.rect.0),
-            i64::from(self.dest.1) - i64::from(self.rect.1),
+            dr,
+            dc,
             self.rows.as_deref(),
             self.dest_rows.as_deref(),
             formula_moves,
@@ -53,11 +70,11 @@ impl CutRange {
         )
     }
 
-    pub(super) fn moved_formula(&self, f: &str) -> String {
+    pub(crate) fn moved_formula(&self, f: &str) -> String {
         self.rewrite(f, &self.source_name, true, false)
     }
 
-    pub(super) fn external_formulas(
+    pub(crate) fn external_formulas(
         &self,
         wb: &Workbook,
         dest_sheet: usize,

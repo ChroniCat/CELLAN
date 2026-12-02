@@ -1621,9 +1621,10 @@ fn converged_entry_tx_meta_chart_pivot_and_from_structure_roundtrip() {
     wb.sheets.push(pivot_sh.clone());
     wb.pivots.push(pivot_model);
     let pivot_insert_edit = PivotUndoEdit {
+        relocation: None,
         linked_charts: Vec::new(),
         target_sheet: 1,
-        inserted_sheet: Some((1, pivot_sh)),
+        inserted_sheets: vec![(1, pivot_sh)],
         deltas: Vec::new(),
         col_widths: Vec::new(),
         pivots_before,
@@ -1650,7 +1651,7 @@ fn converged_entry_tx_meta_chart_pivot_and_from_structure_roundtrip() {
     assert_eq!(wb.pivots.len(), 1);
     assert!(wb.coord_epoch() > e_after_pivot_undo);
 
-    // In-place pivot refresh (inserted_sheet: None) preserves coord_epoch.
+    // In-place pivot refresh (inserted_sheets: Vec::new()) preserves coord_epoch.
     let e_inplace = wb.coord_epoch();
     let d_before = sheetcore::undo::capture(&wb.sheets[1], 1, &[(0, 0)]);
     wb.sheets[1].set(0, 0, num(123.0));
@@ -1663,14 +1664,15 @@ fn converged_entry_tx_meta_chart_pivot_and_from_structure_roundtrip() {
     wb.sheets[0].charts[0].source_range = "透视表1!B2:B3".into();
     wb.sheets[0].charts[0].title = "Independent caption".into();
     let inplace_edit = PivotUndoEdit {
+        relocation: None,
         linked_charts: vec![sheetcore::undo::PivotChartData {
             sheet_id: wb.sheets[0].identity,
             chart_id,
-            before: ("透视表1!B2".into(), vec![Series { vals: vec![42.], ..Default::default() }]),
-            after: ("透视表1!B2:B3".into(), new_series),
+            before: ("透视表1!B2".into(), vec![Series { vals: vec![42.], ..Default::default() }], "[0]原表!销售".into()),
+            after: ("透视表1!B2:B3".into(), new_series, "[0]透视表1!销售".into()),
         }],
         target_sheet: 1,
-        inserted_sheet: None,
+        inserted_sheets: Vec::new(),
         deltas: p_deltas,
         col_widths: vec![(0, None, Some(120.0))],
         pivots_before: wb.pivots.clone(),
@@ -1686,6 +1688,7 @@ fn converged_entry_tx_meta_chart_pivot_and_from_structure_roundtrip() {
     assert_eq!(wb.sheets[1].value(0, 0), Value::Text("汇总".into()));
     assert_eq!(wb.sheets[0].charts[0].series[0].vals, vec![42.]);
     assert_eq!(wb.sheets[0].charts[0].source_range, "透视表1!B2");
+    assert_eq!(wb.sheets[0].charts[0].pivot_source, "[0]原表!销售");
     assert_eq!(wb.sheets[0].charts[0].title, "Independent caption");
     assert_eq!(wb.coord_epoch(), e_inplace);
     let r_inplace = undo.redo_workbook(&mut wb, allow_all).unwrap();
@@ -1693,6 +1696,7 @@ fn converged_entry_tx_meta_chart_pivot_and_from_structure_roundtrip() {
     assert_eq!(wb.sheets[1].value(0, 0), Value::Number(123.0));
     assert_eq!(wb.sheets[0].charts[0].series[0].vals, vec![123.]);
     assert_eq!(wb.sheets[0].charts[0].source_range, "透视表1!B2:B3");
+    assert_eq!(wb.sheets[0].charts[0].pivot_source, "[0]透视表1!销售");
     assert_eq!(wb.coord_epoch(), e_inplace);
 
     // 5. TxCommit::from_structure + with_effects helper works cleanly via push_tx.

@@ -1,6 +1,47 @@
 use super::*;
 use crate::test_env::TestEnv;
 
+#[test]
+fn pivot_design_refresh_move_delete_and_undo_keep_generated_merges_with_the_report() {
+    let _env = TestEnv::new("pivot-design-merge-history");
+    let mut app = report_app(false);
+    let src = &mut app.wb.sheets[0];
+    src.set(0, 2, text("City"));
+    src.set(1, 2, text("A"));
+    src.set(2, 0, text("North"));
+    src.set(2, 1, number(50.));
+    src.set(2, 2, text("B"));
+    let p = &mut app.wb.pivots[0];
+    let id = p.id;
+    p.spec.rows.push(AxisField::plain(2));
+    p.spec.source = (0, 0, 2, 2);
+    p.options.report_layout = ReportLayout::Tabular;
+    p.options.merge_labels = true;
+    p.ensure_ext_synced();
+    app.recompute_pivot_by_id(id, "refresh design", false);
+    let original: Vec<_> = app.wb.pivots[0].last_meta.label_merge_ranges().collect();
+    assert!(original.contains(&(1, 0, 2, 0)));
+    assert!(original.iter().all(|r| app.wb.sheet(1).merges.contains(r)));
+    app.wb.sheets[1].merge_range(15, 7, 16, 7);
+    app.recompute_pivot_by_id(id, "refresh same layout", false);
+    app.sel = (0,0);
+    app.sel_end = app.sel;
+    app.run_pivot_command("PivotMove");
+    let mut wiz = app.pivot_ui.create_wizard.take().unwrap();
+    wiz.dest_new_sheet = true;
+    app.try_create_pivot_from_plan(&wiz,None).unwrap();
+    assert_eq!(app.wb.pivots[0].target_sheet, 2);
+    assert_eq!(app.wb.sheet(1).merges.as_ref(), &[(15,7,16,7)]);
+    assert!(app.wb.sheet(2).merges.contains(&(3,0,4,0)));
+    assert!(app.apply_undo(false));
+    assert!(original.iter().all(|r| app.wb.sheet(1).merges.contains(r)));
+    app.delete_pivot_by_id(id);
+    assert!(app.wb.pivots.is_empty());
+    assert_eq!(app.wb.sheet(1).merges.as_ref(), &[(15,7,16,7)]);
+    assert!(app.apply_undo(false));
+    assert!(original.iter().all(|r| app.wb.sheet(1).merges.contains(r)));
+}
+
 fn number(value: f64) -> Cell {
     Cell {
         value: Value::Number(value),
@@ -64,6 +105,271 @@ fn report_app(auto_refresh: bool) -> SheetApp {
     app.recompute_pivot_by_id(id, "initialize pivot", false);
     assert_eq!(app.wb.pivots[0].rect, (0, 0, 2, 1));
     app
+}
+
+#[test]
+fn pivot_refresh_keys_keep_fixed_ranges_and_target_the_selected_report() {
+    let _env = TestEnv::new("pivot-wps-refresh-keys");
+    let mut app = report_app(false);
+    app.wb.pivots[0].options.auto_expand_source = false;
+    app.wb.sheet_mut(0).set(1, 1, number(200.));
+    app.wb.sheet_mut(0).set(2, 0, text("South"));
+    app.wb.sheet_mut(0).set(2, 1, number(50.));
+    let ctx = egui::Context::default();
+    let refresh = |app: &mut SheetApp, all: bool| {
+        let mods = egui::Modifiers { alt: true, ctrl: all, command: all, ..Default::default() };
+        let raw = egui::RawInput {
+            modifiers: mods,
+            events: vec![egui::Event::Key {
+                key: egui::Key::F5, physical_key: None, pressed: true, repeat: false, modifiers: mods,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| app.handle_keys(ctx));
+        assert!(app.goto_dlg.is_none());
+    };
+    app.sel = (10, 10);
+    app.sel_end = app.sel;
+    refresh(&mut app, false);
+    assert_eq!(app.wb.sheet(1).value(2, 1), Value::Number(100.));
+    app.sel = (1, 1);
+    app.sel_end = app.sel;
+    refresh(&mut app, false);
+    assert_eq!(app.wb.sheet(1).value(2, 1), Value::Number(200.));
+    app.sheet_idx = 0;
+    app.wb.sheet_mut(0).set(1, 1, number(300.));
+    refresh(&mut app, true);
+    assert_eq!(app.wb.sheet(1).value(2, 1), Value::Number(300.));
+    assert_eq!(app.wb.pivots[0].spec.source, (0, 0, 1, 1));
+}
+
+#[test]
+fn pivot_checks_actual_destination_protection_for_creation_and_refresh() {
+    let _env = TestEnv::new("pivot-protected-output");
+    let mut app = report_app(false);
+    app.sheet_idx = 0;
+    let target = &mut app.wb.sheets[1];
+    target.protection = Some(Default::default());
+    app.open_pivot_create_wizard(Some((0, 0, 1, 1)));
+    let mut wizard = app.pivot_ui.create_wizard.take().unwrap();
+    wizard.dest_new_sheet = false;
+    wizard.dest_cell_text = "Report!D1".into();
+    let depth = app.undo.depth();
+    assert!(app.try_create_pivot_from_plan(&wizard, None).unwrap_err().contains("保护"));
+    app.wb.protection = Some(Default::default());
+    wizard.dest_new_sheet = true;
+    assert!(app.try_create_pivot_from_plan(&wizard, None).unwrap_err().contains("结构"));
+    app.wb.sheet_mut(0).set(1, 1, number(999.));
+    app.refresh_pivots_modern(true);
+    assert_eq!(app.wb.sheets.len(), 2);
+    assert_eq!(app.wb.pivots.len(), 1);
+    assert_eq!(app.wb.sheet(1).value(2, 1), Value::Number(100.));
+    assert_eq!(app.undo.depth(), depth);
+}
+
+#[test]
+fn pivot_named_table_tracks_table_size_excludes_totals_and_survives_reopen() {
+    let env = TestEnv::new("pivot-structured-source");
+    let mut app = report_app(false);
+    app.sheet_idx = 0;
+    app.wb.sheet_mut(0).set(2, 0, text("Total"));
+    app.wb.sheet_mut(0).set(2, 1, number(100.));
+    app.wb.sheet_mut(0).tables.push(sheetcore::table::Table {
+        name: "SalesTable".into(), display: "SalesTable".into(), range: (0, 0, 2, 1),
+        columns: vec!["Region".into(), "Amount".into()], column_ids: vec![1, 2],
+        totals_row: true, ..Default::default()
+    });
+    app.wb.sheet_mut(0).tables_dirty = true;
+    app.sel = (1, 1);
+    app.sel_end = app.sel;
+    app.ribbon_action("TablePivot", &egui::Context::default());
+    let mut wiz = app.pivot_ui.create_wizard.take().unwrap();
+    assert_eq!(wiz.source_text, "SalesTable");
+    assert_eq!(wiz.source_rect, (0, 0, 1, 1));
+    wiz.presets[0].spec = app.wb.pivots[0].spec.clone();
+    wiz.selected_preset = Some(0);
+    app.try_create_pivot_from_plan(&wiz, None).unwrap();
+    let pid = app.wb.pivots[1].id;
+    let data = app.wb.sheet_mut(0);
+    data.set(2, 0, text("South"));
+    data.set(2, 1, number(40.));
+    data.set(3, 0, text("Total"));
+    data.set(3, 1, number(140.));
+    data.set(4, 0, text("Other table"));
+    data.set(4, 1, number(800.));
+    data.tables[0].range.2 = 3;
+    app.recompute_pivot_by_id(pid, "refresh", false);
+    let p = &app.wb.pivots[1];
+    assert_eq!(p.spec.source, (0, 0, 2, 1));
+    assert_eq!(p.source_name.as_deref(), Some("SalesTable"));
+    assert_eq!(app.wb.sheet(p.target_sheet).value(p.rect.2, p.rect.3), Value::Number(140.));
+    let path = env.path("named.xlsx");
+    sheetcore::xlsx::save(&path, &app.wb).unwrap();
+    let opened = sheetcore::xlsx::load(&path).unwrap();
+    let p = opened.pivots.iter().find(|p| p.source_name.as_deref() == Some("SalesTable")).unwrap();
+    assert_eq!(p.spec.source, (0, 0, 2, 1));
+}
+
+#[test]
+fn pivot_duplicate_headers_follow_wps_names_and_leave_the_source_intact() {
+    let _env = TestEnv::new("pivot-header-aliases");
+    let mut app = report_app(false);
+    let data = app.wb.sheet_mut(0);
+    for (c, label) in ["N", "n2", "n", "N2"].iter().enumerate() {
+        data.set(0, c as u32, text(label));
+    }
+    let names = source_field_names(data, (0, 0, 1, 3));
+    assert_eq!(names, ["N", "n2", "n22", "N23"]);
+    assert_eq!(data.value(0, 2), Value::Text("n".into()));
+    let mut pivot = app.wb.pivots[0].clone();
+    pivot.spec.source.3 = 3;
+    assert_eq!(app.field_header_name(&pivot, 2), "n22");
+    let (cache, _, _) = sheetcore::pivot_parts2::build_model_wb(&app.wb, &pivot, 1, "Report", "CELLAN").unwrap();
+    assert!(cache.contains("name=\"n22\""));
+    assert!(cache.contains("name=\"N23\""));
+}
+
+#[test]
+fn pivot_move_preserves_displayed_values_refs_and_report_identity_across_undo_and_save() {
+    let env = TestEnv::new("pivot-wps-move");
+    let mut app = report_app(false);
+    app.wb.sheets.push(Sheet::new("Destination"));
+    let note = sheetcore::notes::Note { r: 1, c: 0, author: "Analyst".into(), text: "比较基准".into() };
+    let link = sheetcore::hyperlinks::Hyperlink { location: "Data!A2".into(), ..Default::default() };
+    let run = sheetcore::richtext::RichRun { bold: true, ..sheetcore::richtext::RichRun::plain("North") };
+    app.wb.sheets[1].notes.insert(sheetcore::CellRef::new(1, 0), note);
+    app.wb.sheets[1].rich.insert((1, 0), vec![run.clone()]);
+    app.wb.sheets[1].hyperlinks.insert((1, 0), link.clone());
+    app.wb.names.push(("SalesTotal".into(), None, "Report!$B$3".into()));
+    app.wb.sheets[0].set_with_dynamic_declaration(0, 5, formula("=Report!$B$3"), true);
+    app.recalc_all_and_deps_adaptive();
+    let id = app.wb.pivots[0].id;
+    app.wb.sheets[0].set(1, 1, number(999.));
+    app.sel = (0, 0);
+    app.sel_end = app.sel;
+    for (new_sheet, expected_sheet) in [(false, 2), (true, 3)] {
+        app.run_pivot_command("PivotMove");
+        let mut wiz = app.pivot_ui.create_wizard.take().unwrap();
+        wiz.dest_new_sheet = new_sheet;
+        wiz.dest_cell_text = "Destination!D5".into();
+        app.try_create_pivot_from_plan(&wiz, None).unwrap();
+        let p = &app.wb.pivots[0];
+        assert_eq!((p.target_sheet, p.id), (expected_sheet, id));
+        assert_eq!(app.wb.sheet(1).value(2, 1), Value::Empty);
+        assert_eq!(app.wb.sheet(expected_sheet).value(p.rect.2, p.rect.3), Value::Number(100.));
+        assert_eq!(app.wb.sheet(0).value(0, 5), Value::Number(100.));
+        assert!(app.wb.sheet(0).is_declared_dynamic_formula(0, 5));
+        let pos = (p.anchor.0 + 1, p.anchor.1);
+        let moved = app.wb.sheet(expected_sheet);
+        assert_eq!(moved.notes.get(&sheetcore::CellRef::new(pos.0, pos.1)).unwrap().text, "比较基准");
+        assert_eq!(moved.rich[&pos], [run.clone()]);
+        assert_eq!(moved.hyperlinks[&pos], link);
+        assert!(!app.wb.names[0].2.contains("Report!"));
+        assert!(!app.wb.sheet(0).formula_of(0, 5).unwrap().contains("Report!"));
+        let file = env.path(if new_sheet { "new.xlsx" } else { "other.xlsx" });
+        sheetcore::xlsx::save(&file, &app.wb).unwrap();
+        let reopened = sheetcore::xlsx::load(&file).unwrap();
+        assert_eq!(reopened.pivots.len(), 1);
+        assert_eq!(reopened.pivots[0].target_sheet, expected_sheet);
+        assert!(reopened.sheet(0).is_declared_dynamic_formula(0, 5));
+        assert_eq!(reopened.sheet(expected_sheet).rich[&pos], [run.clone()]);
+        assert!(!reopened.names.iter().find(|(n,_,_)| n == "SalesTotal").unwrap().2.contains("Report!"));
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheets.len(), 3);
+        assert_eq!(app.wb.pivots[0].target_sheet, 1);
+        assert_eq!(app.wb.sheet(1).value(2, 1), Value::Number(100.));
+        assert_eq!(app.wb.sheet(0).formula_of(0, 5), Some("=Report!$B$3"));
+        assert!(app.wb.sheet(0).is_declared_dynamic_formula(0, 5));
+        assert_eq!(app.wb.sheet(1).rich[&(1,0)], [run.clone()]);
+        assert_eq!(app.wb.sheet(1).hyperlinks[&(1,0)], link);
+        assert_eq!(app.wb.names[0].2, "Report!$B$3");
+        assert!(app.apply_undo(true));
+        assert_eq!(app.wb.pivots[0].target_sheet, expected_sheet);
+        assert!(app.wb.sheet(0).is_declared_dynamic_formula(0, 5));
+        assert_eq!(app.wb.sheet(expected_sheet).rich[&pos], [run.clone()]);
+        assert!(app.apply_undo(false));
+    }
+}
+
+#[test]
+fn pivot_move_and_clear_keep_the_report_intact_when_an_edit_cannot_be_applied() {
+    let _env = TestEnv::new("pivot-wps-move-preflight");
+    let mut app = report_app(false);
+    app.wb.sheets[0].set(0, 5, formula("=Report!B3"));
+    app.wb.sheets[0].protection = Some(Default::default());
+    app.sel = (0, 0);
+    app.sel_end = app.sel;
+    app.run_pivot_command("PivotMove");
+    let mut wiz = app.pivot_ui.create_wizard.take().unwrap();
+    wiz.dest_new_sheet = true;
+    let depth = app.undo.depth();
+    assert!(app.try_create_pivot_from_plan(&wiz, None).unwrap_err().contains("保护"));
+    assert_eq!(app.wb.sheets.len(), 2);
+    assert_eq!(app.wb.sheet(0).formula_of(0,5), Some("=Report!B3"));
+    assert_eq!(app.wb.sheet(1).value(2,1), Value::Number(100.));
+    app.wb.sheets[0].protection = None;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let _host = crate::net::host_on(listener, 1, "主持人".into(), "透视表".into(), "pw".into()).unwrap();
+    app.net = Some(crate::net::join(2, "访客".into(), "透视表".into(), &addr, "pw".into()).unwrap());
+    app.joined_doc = true;
+    wiz.dest_new_sheet = false;
+    wiz.dest_cell_text = "Report!F1".into();
+    assert!(app.try_create_pivot_from_plan(&wiz, None).unwrap_err().contains("协作"));
+    app.run_pivot_command("PivotClearFields");
+    assert!(app.status.contains("协作"));
+    assert_eq!(app.wb.pivots[0].spec.values.len(), 1);
+    assert_eq!(app.wb.pivots[0].anchor, (0, 0));
+    assert_eq!(app.undo.depth(), depth);
+}
+
+#[test]
+fn pivot_select_clear_filter_and_remove_all_fields_undo_as_separate_actions() {
+    let _env = TestEnv::new("pivot-wps-clear");
+    let mut app = report_app(false);
+    let id = app.wb.pivots[0].id;
+    app.wb.pivots[0].spec.filters.push(FilterField { col: 0, keep: vec!["North".into()] });
+    app.recompute_pivot_by_id(id, "筛选", false);
+    app.sel = (0, 0);
+    app.sel_end = app.sel;
+    app.run_pivot_command("PivotSelectReport");
+    assert_eq!(app.sel_rect(), app.wb.pivots[0].rect);
+    app.run_pivot_command("PivotClearFilters");
+    assert!(app.wb.pivots[0].spec.filters[0].keep.is_empty());
+    app.run_pivot_command("PivotClearFields");
+    assert!(!pivot_has_fields(&app.wb.pivots[0]));
+    assert!(app.apply_undo(false));
+    assert_eq!(app.wb.pivots[0].spec.values.len(), 1);
+    assert!(app.apply_undo(false));
+    assert_eq!(app.wb.pivots[0].spec.filters[0].keep, ["North"]);
+    app.capture_pivot_undo_before();
+    app.wb.pivots[0].spec.rows.clear();
+    app.wb.pivots[0].spec.values.clear();
+    app.recompute_pivot_by_id(id, "只筛选", true);
+    assert_eq!(app.wb.sheet(1).value(0, 0), Value::text("Region"));
+    assert_eq!(app.wb.sheet(1).value(0, 1), Value::text("North"));
+    assert!(app.wb.pivots[0].last_meta.filter_buttons.iter()
+        .any(|b| b.target == PivotFilterTarget::PageFilter(0)));
+}
+
+#[test]
+fn pivot_refresh_on_open_runs_once_after_source_formulas_are_ready() {
+    let _env = TestEnv::new("pivot-refresh-on-open");
+    let mut app = report_app(false);
+    app.wb.pivots[0].options.refresh_on_load = true;
+    let id = app.wb.pivots[0].id;
+    app.tasks.refresh_pivots_on_open = vec![id];
+    app.tasks.checking_open_formulas = true;
+    app.sheet_idx = 0;
+    app.wb.sheet_mut(0).set(1, 1, number(250.));
+    app.tick_pivot_auto_refresh();
+    assert_eq!(app.wb.sheet(1).value(2, 1), Value::Number(100.));
+    app.tasks.checking_open_formulas = false;
+    app.tick_pivot_auto_refresh();
+    assert_eq!(app.wb.sheet(1).value(2, 1), Value::Number(250.));
+    app.wb.sheet_mut(0).set(1, 1, number(500.));
+    app.tick_pivot_auto_refresh();
+    assert_eq!(app.wb.sheet(1).value(2, 1), Value::Number(250.));
 }
 
 fn save_and_reopen(app: &mut SheetApp) -> sheetcore::Workbook {

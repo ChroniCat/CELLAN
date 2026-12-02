@@ -96,6 +96,7 @@ impl SheetApp {
                 }
             }
             "FmtLockCells" => st.checked = cur.locked,
+            "PivotShowFilterPages" => st.enabled = self.can_show_pivot_filter_pages(),
             "Undo" => st.enabled = self.command_enabled("Undo"),
             "Redo" => st.enabled = self.command_enabled("Redo"),
             "FileSave" | "FileSaveAs" | "FileOpen" | "NewTab" | "FilePrintPreview"
@@ -445,6 +446,9 @@ impl SheetApp {
             }
             "PivotToggleOutliers" => {
                 st.checked = self.active_pivot().is_some_and(|p| p.options.highlight_outliers);
+            }
+            "PivotBlankLines" => {
+                st.checked = self.active_pivot().is_some_and(|p| p.options.row_ext.iter().any(|f| f.blank_line));
             }
             "PivotRepeatLabels" => {
                 st.checked = self.active_pivot().is_some_and(|p| p.options.repeat_labels);
@@ -1638,8 +1642,8 @@ impl SheetApp {
                 }
             }
             // ---------------------------------------------------- 数据透视表分析 & 设计
-            "PivotRefresh" | "PivotRefreshAll" | "PivotChangeSource" | "PivotToggleAutoRefresh" | "PivotInsertSlicer" | "PivotDrillDown" | "PivotExpandAll" | "PivotCollapseAll" | "PivotCalcField" | "PivotOptionsDialog" | "PivotDelete" | "PivotFieldList" => { self.run_pivot_command(action); }
-            "PivotLayoutCompact" | "PivotLayoutOutline" | "PivotLayoutTabular" | "PivotSubtotalsBottom" | "PivotSubtotalsTop" | "PivotSubtotalsOff" | "PivotGrandBoth" | "PivotGrandRow" | "PivotGrandCol" | "PivotGrandOff" | "PivotRepeatLabels" => { self.run_pivot_command(action); }
+            "PivotShowFilterPages" | "PivotMove" | "PivotClearFields" | "PivotClearFilters" | "PivotSelectReport" | "PivotRefresh" | "PivotRefreshAll" | "PivotChangeSource" | "PivotToggleAutoRefresh" | "PivotInsertSlicer" | "PivotDrillDown" | "PivotExpandAll" | "PivotCollapseAll" | "PivotCalcField" | "PivotOptionsDialog" | "PivotDelete" | "PivotFieldList" => { self.run_pivot_command(action); }
+            "PivotLayoutCompact" | "PivotLayoutOutline" | "PivotLayoutTabular" | "PivotSubtotalsBottom" | "PivotSubtotalsTop" | "PivotSubtotalsOff" | "PivotGrandBoth" | "PivotGrandRow" | "PivotGrandCol" | "PivotGrandOff" | "PivotRepeatLabels" | "PivotBlankLines" => { self.run_pivot_command(action); }
             "PivotBandedRows" | "PivotBandedCols" | "PivotToggleDataBars" | "PivotToggleOutliers" | "PivotStyleBlue" | "PivotStyleGreen" | "PivotStyleSlate" | "PivotStyleAmber" | "PivotStyleDark" | "PivotStyleMinimal" => { self.run_pivot_command(action); }
             "TableSelect" => {
                 if let Some(t) = self.table_at_sel() {

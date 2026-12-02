@@ -338,7 +338,7 @@ fn compact_layout_reaches_the_xml_and_excel_reads_it() {
         z.by_name("xl/pivotTables/pivotTable1.xml").unwrap().read_to_string(&mut xml).unwrap();
     }
     assert!(xml.contains("compact=\"1\" compactData=\"1\""), "压缩布局没写进 XML：{xml}");
-    assert!(xml.contains("outline=\"0\" outlineData=\"0\""));
+    assert!(xml.contains("outline=\"1\" outlineData=\"1\""), "WPS 刷新紧凑布局需要保留分级字段");
 }
 
 #[test]

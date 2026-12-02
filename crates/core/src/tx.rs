@@ -767,7 +767,7 @@ impl TxCommit {
         focus: (usize, u32, u32),
         edit: PivotUndoEdit,
     ) -> Self {
-        let has_inserted_sheet = edit.inserted_sheet.is_some();
+        let has_inserted_sheet = !edit.inserted_sheets.is_empty();
         let mut touched_cells: Vec<(usize, u32, u32)> = edit
             .deltas
             .iter()
@@ -784,27 +784,32 @@ impl TxCommit {
             touched_cells.sort_unstable();
             touched_cells.dedup();
         }
-        let recalc = if has_inserted_sheet {
+        let changed_names = edit.relocation.as_ref().is_some_and(|m| m.references.names_changed());
+        let recalc = if has_inserted_sheet || changed_names {
             RecalcScope::Full
         } else if !touched_cells.is_empty() {
             RecalcScope::Cells(touched_cells)
         } else {
             RecalcScope::None
         };
-        let sheet = edit.target_sheet;
+        let mut touched_sheets: Vec<_> = edit.deltas.iter().map(|d| d.sheet).collect();
+        touched_sheets.push(edit.target_sheet);
+        touched_sheets.extend(edit.inserted_sheets.iter().map(|(index, _)| *index));
+        touched_sheets.sort_unstable();
+        touched_sheets.dedup();
         Self {
             label: label.into(),
             focus,
             delta: TxDelta::Pivot(Box::new(edit)),
             effects: TxEffects {
                 recalc,
-                invalidate_deps: has_inserted_sheet,
+                invalidate_deps: has_inserted_sheet || changed_names,
                 invalidate_render_caches: true,
                 coord_changed: has_inserted_sheet,
                 structural: has_inserted_sheet,
                 detached_sources: false,
                 revision_deltas: Vec::new(),
-                touched_sheets: vec![sheet],
+                touched_sheets,
                 new_focus: None,
             },
             by_site: 0,
