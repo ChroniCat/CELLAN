@@ -419,21 +419,29 @@ enum TokenClass {
 
 impl Compiler<'_> {
     pub fn compile(&mut self, node: &Node) -> Result<Vec<u8>> {
-        self.compile_root(node, TokenClass::Value)
+        let mut out = Vec::with_capacity(32);
+        self.compile_into(node, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn compile_into(&mut self, node: &Node, out: &mut Vec<u8>) -> Result<()> {
+        out.clear();
+        self.compile_root_into(node, TokenClass::Value, out)
     }
 
     /// 编译定义名称公式（顶层区域/单元格采用 Reference 类记号 0x24/0x25）。
     pub fn compile_name(&mut self, node: &Node) -> Result<Vec<u8>> {
-        self.compile_root(node, TokenClass::Ref)
+        let mut out = Vec::with_capacity(32);
+        self.compile_root_into(node, TokenClass::Ref, &mut out)?;
+        Ok(out)
     }
 
-    fn compile_root(&mut self, node: &Node, ctx: TokenClass) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        self.emit_ctx(node, ctx, &mut out)?;
+    fn compile_root_into(&mut self, node: &Node, ctx: TokenClass, out: &mut Vec<u8>) -> Result<()> {
+        self.emit_ctx(node, ctx, out)?;
         if matches!(node, Node::Binary(BinOp::Add | BinOp::Sub, ..)) {
             out.push(0x15); // A parenthesized root keeps the intermediate IEEE result.
         }
-        Ok(out)
+        Ok(())
     }
 
     fn emit_ctx(&mut self, node: &Node, ctx: TokenClass, out: &mut Vec<u8>) -> Result<()> {
@@ -1133,6 +1141,1569 @@ pub fn future_rgce() -> Vec<u8> {
     vec![0x1C, 29]
 }
 
+// ============================================================================
+// BIFF8 RPN (rgce) Formula Decoder (MS-XLS §2.5.198)
+// ============================================================================
+
+#[inline]
+fn dec_u16(b: &[u8], i: usize) -> Option<u16> {
+    Some(u16::from_le_bytes([*b.get(i)?, *b.get(i + 1)?]))
+}
+
+#[inline]
+fn dec_i16(b: &[u8], i: usize) -> Option<i16> {
+    Some(i16::from_le_bytes([*b.get(i)?, *b.get(i + 1)?]))
+}
+
+#[inline]
+fn dec_f64(b: &[u8], i: usize) -> Option<f64> {
+    let slice = b.get(i..i + 8)?;
+    Some(f64::from_le_bytes(slice.try_into().ok()?))
+}
+
+fn decode_biff_chars(raw: &[u8], wide: bool) -> Option<String> {
+    if wide {
+        if raw.len() % 2 != 0 {
+            return None;
+        }
+        let mut units = Vec::with_capacity(raw.len() / 2);
+        for chunk in raw.chunks_exact(2) {
+            units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        Some(String::from_utf16_lossy(&units))
+    } else {
+        // MS-XLS BIFF8 compressed 8-bit strings are ISO-8859-1 (zero-extended UTF-16 code units).
+        let mut s = String::with_capacity(raw.len());
+        for &ch in raw {
+            s.push(char::from(ch));
+        }
+        Some(s)
+    }
+}
+
+fn read_xl_unicode_string(b: &[u8], at: usize) -> Option<(String, usize)> {
+    let cch = dec_u16(b, at)? as usize;
+    let flags = *b.get(at + 2)?;
+    let wide = flags & 1 != 0;
+    let has_ext = flags & 4 != 0;
+    let has_rich = flags & 8 != 0;
+    let mut pos = at + 3;
+    let rich_runs = if has_rich {
+        let n = dec_u16(b, pos)? as usize;
+        pos += 2;
+        n
+    } else {
+        0
+    };
+    let ext_len = if has_ext {
+        let n = u32::from_le_bytes(b.get(pos..pos + 4)?.try_into().ok()?) as usize;
+        pos += 4;
+        n
+    } else {
+        0
+    };
+    let char_bytes = cch.checked_mul(if wide { 2 } else { 1 })?;
+    let raw = b.get(pos..pos.checked_add(char_bytes)?)?;
+    let text = decode_biff_chars(raw, wide)?;
+    pos = pos
+        .checked_add(char_bytes)?
+        .checked_add(rich_runs.checked_mul(4)?)?
+        .checked_add(ext_len)?;
+    if pos > b.len() {
+        return None;
+    }
+    Some((text, pos - at))
+}
+
+fn read_short_xl_unicode_string(b: &[u8], at: usize) -> Option<(String, usize)> {
+    let cch = usize::from(*b.get(at)?);
+    let flags = *b.get(at + 1)?;
+    let wide = flags & 1 != 0;
+    let char_bytes = cch.checked_mul(if wide { 2 } else { 1 })?;
+    let raw = b.get(at + 2..at + 2 + char_bytes)?;
+    let text = decode_biff_chars(raw, wide)?;
+    Some((text, 2 + char_bytes))
+}
+
+/// Strictly matches passive Excel 2007+ `_xlfn.*` future-function stub `NAME` (`0x0018`) records.
+/// Mirrors `office_compat::is_future_function_name` so native BIFF8 preflight and `diagnose_biff`
+/// do not falsely flag `SUMIFS`/`COUNTIFS`/`IFERROR`/`XLOOKUP` stubs as user-defined names.
+pub fn is_passive_future_function_name(body: &[u8]) -> bool {
+    if body.len() < 15 {
+        return false;
+    }
+    let flags = u16::from_le_bytes([body[0], body[1]]);
+    if flags & 0x0004 != 0 {
+        return false;
+    }
+    let cch = usize::from(body[3]);
+    let cce = usize::from(u16::from_le_bytes([body[4], body[5]]));
+    let itab = u16::from_le_bytes([body[8], body[9]]);
+    if itab != 0 {
+        return false;
+    }
+    let wide = body[14] & 1 != 0;
+    let Some(name_bytes) = cch.checked_mul(if wide { 2 } else { 1 }) else {
+        return false;
+    };
+    let Some(name_slice) = body.get(15..15 + name_bytes) else {
+        return false;
+    };
+    let Some(rgce) = body.get(15 + name_bytes..15 + name_bytes + cce) else {
+        return false;
+    };
+    if !(rgce.is_empty() || rgce == [0x1C, 0x1D]) {
+        return false;
+    }
+    let Some(name) = decode_biff_chars(name_slice, wide) else {
+        return false;
+    };
+    let upper = name.to_ascii_uppercase();
+    if !upper.starts_with("_XLFN.") {
+        return false;
+    }
+    let probe = format!("{upper}(");
+    !probe.contains('|')
+        && ![
+            "CALL(",
+            "REGISTER(",
+            "REGISTER.ID(",
+            "EXEC(",
+            "WEBSERVICE(",
+            "RTD(",
+            "SQL.REQUEST(",
+            "RUN(",
+            "EVALUATE(",
+        ]
+        .iter()
+        .any(|k| probe.contains(k))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecodedSupBook {
+    SelfBook,
+    AddIn,
+    External { file: String, sheets: Vec<String> },
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedExternSheet {
+    pub supbook: u16,
+    pub first_sheet: i16,
+    pub last_sheet: i16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedName {
+    pub name: String,
+    pub is_builtin: bool,
+    pub scope_sheet: u16,
+}
+
+#[derive(Default, Debug)]
+pub struct DecodeContext {
+    /// Worksheet names in `BOUNDSHEET` file order (what `EXTERNSHEET` indexes).
+    pub sheets: Vec<String>,
+    pub supbooks: Vec<DecodedSupBook>,
+    /// External names grouped per `SUPBOOK` index (1-based within each `SUPBOOK`).
+    pub extern_names: Vec<Vec<String>>,
+    pub extern_sheets: Vec<DecodedExternSheet>,
+    /// `NAME` records in file order (1-based).
+    pub names: Vec<DecodedName>,
+}
+
+fn clean_virtual_path(raw: &str) -> String {
+    // MS-XLS §2.5.277 VirtualPath: optional 0x01 prefix followed by encoded drive/path markers.
+    let mut s = raw;
+    if let Some(rest) = s.strip_prefix('\u{0001}') {
+        s = rest;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\u{0001}' => {
+                if let Some(drive) = chars.next() {
+                    out.push(drive);
+                    out.push_str(":\\");
+                }
+            }
+            '\u{0002}' => out.push('\\'),
+            '\u{0003}' => out.push('\\'),
+            '\u{0004}' => out.push_str("..\\"),
+            '\u{0005}' => {}
+            _ => out.push(ch),
+        }
+    }
+    // Extract leaf file name for standard Excel `[file.xls]Sheet!A1` reference syntax when path exists.
+    out.rsplit(['\\', '/'])
+        .next()
+        .filter(|leaf| !leaf.is_empty())
+        .unwrap_or(&out)
+        .to_string()
+}
+
+pub fn parse_supbook(body: &[u8]) -> DecodedSupBook {
+    if body.len() == 4 {
+        if body[2..4] == [0x01, 0x04] {
+            return DecodedSupBook::SelfBook;
+        }
+        if body[2..4] == [0x01, 0x3A] {
+            return DecodedSupBook::AddIn;
+        }
+    }
+    let Some(ctab) = dec_u16(body, 0) else {
+        return DecodedSupBook::Unknown;
+    };
+    let Some((raw_path, consumed)) = read_xl_unicode_string(body, 2) else {
+        return DecodedSupBook::Unknown;
+    };
+    let file = clean_virtual_path(&raw_path);
+    let mut pos = 2 + consumed;
+    let mut sheets = Vec::with_capacity(usize::from(ctab).min(256));
+    for _ in 0..ctab {
+        let Some((sh, used)) = read_xl_unicode_string(body, pos) else {
+            break;
+        };
+        sheets.push(sh);
+        pos += used;
+    }
+    DecodedSupBook::External { file, sheets }
+}
+
+pub fn parse_externsheet(body: &[u8], out: &mut Vec<DecodedExternSheet>) {
+    let Some(count) = dec_u16(body, 0) else {
+        return;
+    };
+    let count = usize::from(count);
+    out.reserve(count);
+    for k in 0..count {
+        let off = 2 + k * 6;
+        let (Some(supbook), Some(first_sheet), Some(last_sheet)) =
+            (dec_u16(body, off), dec_i16(body, off + 2), dec_i16(body, off + 4))
+        else {
+            break;
+        };
+        out.push(DecodedExternSheet {
+            supbook,
+            first_sheet,
+            last_sheet,
+        });
+    }
+}
+
+pub fn parse_externname(body: &[u8]) -> Option<String> {
+    if body.len() < 8 {
+        return None;
+    }
+    let (name, _) = read_short_xl_unicode_string(body, 6)?;
+    Some(name)
+}
+
+pub fn parse_name_record(body: &[u8]) -> Option<DecodedName> {
+    if body.len() < 15 {
+        return None;
+    }
+    let flags = dec_u16(body, 0)?;
+    let is_builtin = (flags & 0x0020) != 0;
+    let cch = usize::from(body[3]);
+    let scope_sheet = dec_u16(body, 8)?;
+    let wide = (body[14] & 1) != 0;
+    let name_bytes = cch.checked_mul(if wide { 2 } else { 1 })?;
+    let raw = body.get(15..15 + name_bytes)?;
+    let name = if is_builtin && cch == 1 && !raw.is_empty() {
+        let code = if wide {
+            u16::from_le_bytes([raw[0], *raw.get(1).unwrap_or(&0)])
+        } else {
+            u16::from(raw[0])
+        };
+        match code {
+            0x00 => "Consolidate_Area".to_string(),
+            0x01 => "Auto_Open".to_string(),
+            0x02 => "Auto_Close".to_string(),
+            0x03 => "Extract".to_string(),
+            0x04 => "Database".to_string(),
+            0x05 => "Criteria".to_string(),
+            0x06 => "Print_Area".to_string(),
+            0x07 => "Print_Titles".to_string(),
+            0x08 => "Recorder".to_string(),
+            0x09 => "Data_Form".to_string(),
+            0x0A => "Auto_Activate".to_string(),
+            0x0B => "Auto_Deactivate".to_string(),
+            0x0C => "Sheet_Title".to_string(),
+            0x0D => "_FilterDatabase".to_string(),
+            other => format!("_xlnm_builtin_{other}"),
+        }
+    } else {
+        decode_biff_chars(raw, wide)?
+    };
+    Some(DecodedName {
+        name,
+        is_builtin,
+        scope_sheet,
+    })
+}
+
+/// Reusable scratch buffers for zero-churn BIFF8 RPN formula decoding.
+#[derive(Default)]
+pub struct DecodeScratch {
+    stack: Vec<usize>,
+    args: Vec<usize>,
+    buf: String,
+    tmp: String,
+}
+
+impl DecodeScratch {
+    pub fn new() -> Self {
+        Self {
+            stack: Vec::with_capacity(32),
+            args: Vec::with_capacity(16),
+            buf: String::with_capacity(128),
+            tmp: String::with_capacity(128),
+        }
+    }
+}
+
+#[inline]
+fn push_col_letters(col: u32, out: &mut String) {
+    let mut digits = [0u8; 4];
+    let mut num = col + 1;
+    let mut n = 0usize;
+    while num > 0 {
+        digits[n] = b'A' + ((num - 1) % 26) as u8;
+        n += 1;
+        num = (num - 1) / 26;
+    }
+    for i in (0..n).rev() {
+        out.push(digits[i] as char);
+    }
+}
+
+#[inline]
+fn push_u32_decimal(mut v: u32, out: &mut String) {
+    let mut digits = [0u8; 10];
+    let mut n = 0usize;
+    if v == 0 {
+        out.push('0');
+        return;
+    }
+    while v > 0 {
+        digits[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+    }
+    for i in (0..n).rev() {
+        out.push(digits[i] as char);
+    }
+}
+
+#[inline]
+fn push_cell_ref(row: u16, col: u16, row_abs: bool, col_abs: bool, out: &mut String) {
+    if col_abs {
+        out.push('$');
+    }
+    push_col_letters(u32::from(col), out);
+    if row_abs {
+        out.push('$');
+    }
+    push_u32_decimal(u32::from(row) + 1, out);
+}
+
+fn sheet_needs_quotes(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return true;
+    };
+    if first.is_ascii_digit() || !(first.is_alphabetic() || first == '_') {
+        return true;
+    }
+    if !chars.all(|c| c.is_alphanumeric() || c == '_' || c == '.') {
+        return true;
+    }
+    if name.eq_ignore_ascii_case("TRUE")
+        || name.eq_ignore_ascii_case("FALSE")
+        || name.eq_ignore_ascii_case("R")
+        || name.eq_ignore_ascii_case("C")
+    {
+        return true;
+    }
+    let bytes = name.as_bytes();
+    let letters = bytes.iter().take_while(|b| b.is_ascii_alphabetic()).count();
+    (1..=3).contains(&letters)
+        && letters < bytes.len()
+        && bytes[letters..].iter().all(|b| b.is_ascii_digit())
+}
+
+fn push_escaped_quoted(s: &str, out: &mut String) {
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push('\'');
+        }
+        out.push(ch);
+    }
+}
+
+fn push_quoted_str_literal(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        if ch == '"' {
+            out.push('"');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+}
+
+fn biff_err_str(code: u8) -> Option<&'static str> {
+    Some(match code {
+        0x00 => "#NULL!",
+        0x07 => "#DIV/0!",
+        0x0F => "#VALUE!",
+        0x17 => "#REF!",
+        0x1D => "#NAME?",
+        0x24 => "#NUM!",
+        0x2A => "#N/A",
+        0x2B => "#GETTING_DATA",
+        _ => return None,
+    })
+}
+
+fn push_f64(n: f64, out: &mut String) -> Result<()> {
+    use std::fmt::Write;
+    if !n.is_finite() {
+        bail!("BIFF8 公式包含非有限浮点数");
+    }
+    let _ = write!(out, "{n}");
+    Ok(())
+}
+
+impl DecodeContext {
+    fn push_extern_sheet_prefix(&self, ixti: u16, out: &mut String) -> Result<bool> {
+        let Some(xti) = self.extern_sheets.get(usize::from(ixti)) else {
+            return Ok(false);
+        };
+        let sup = self
+            .supbooks
+            .get(usize::from(xti.supbook))
+            .unwrap_or(&DecodedSupBook::SelfBook);
+        match sup {
+            DecodedSupBook::SelfBook => {
+                if xti.first_sheet < 0 || xti.last_sheet < 0 {
+                    return Ok(false);
+                }
+                let f = xti.first_sheet as usize;
+                let l = xti.last_sheet as usize;
+                let Some(s1) = self.sheets.get(f) else {
+                    return Ok(false);
+                };
+                if f == l {
+                    if sheet_needs_quotes(s1) {
+                        out.push('\'');
+                        push_escaped_quoted(s1, out);
+                        out.push('\'');
+                    } else {
+                        out.push_str(s1);
+                    }
+                } else {
+                    let Some(s2) = self.sheets.get(l) else {
+                        return Ok(false);
+                    };
+                    if sheet_needs_quotes(s1) || sheet_needs_quotes(s2) {
+                        out.push('\'');
+                        push_escaped_quoted(s1, out);
+                        out.push(':');
+                        push_escaped_quoted(s2, out);
+                        out.push('\'');
+                    } else {
+                        out.push_str(s1);
+                        out.push(':');
+                        out.push_str(s2);
+                    }
+                }
+                out.push('!');
+                Ok(true)
+            }
+            DecodedSupBook::External { file, sheets } => {
+                if xti.first_sheet < 0 || xti.last_sheet < 0 {
+                    return Ok(false);
+                }
+                let f = xti.first_sheet as usize;
+                let l = xti.last_sheet as usize;
+                let Some(s1) = sheets.get(f) else {
+                    return Ok(false);
+                };
+                out.push('\'');
+                out.push('[');
+                push_escaped_quoted(file, out);
+                out.push(']');
+                push_escaped_quoted(s1, out);
+                if f != l {
+                    let Some(s2) = sheets.get(l) else {
+                        return Ok(false);
+                    };
+                    out.push(':');
+                    push_escaped_quoted(s2, out);
+                }
+                out.push('\'');
+                out.push('!');
+                Ok(true)
+            }
+            DecodedSupBook::AddIn | DecodedSupBook::Unknown => Ok(false),
+        }
+    }
+
+    /// Decode BIFF8 `rgce` (+ optional `rgcb` extra data) into a canonical `'='`-prefixed Excel formula string.
+    ///
+    /// - `cell`: `(row, col)` of the cell owning this formula.
+    /// - `shared_origin`: `Some((base_row, base_col))` when expanding a `SHRFMLA` body.
+    pub fn decode_rgce(
+        &self,
+        rgce: &[u8],
+        rgcb: &[u8],
+        cell: (u32, u32),
+        shared_origin: Option<(u32, u32)>,
+        scratch: &mut DecodeScratch,
+    ) -> Result<String> {
+        let stack = &mut scratch.stack;
+        let args = &mut scratch.args;
+        let buf = &mut scratch.buf;
+        let tmp = &mut scratch.tmp;
+        stack.clear();
+        args.clear();
+        buf.clear();
+        buf.push('=');
+
+        let mut i = 0usize;
+        let mut rgcb_pos = 0usize;
+
+        while i < rgce.len() {
+            let ptg = rgce[i];
+            i += 1;
+            match ptg {
+                0x01 => {
+                    bail!("PtgExp 必须在 FORMULA 层展开");
+                }
+                0x02 => {
+                    bail!("不支持 BIFF8 模拟运算表 PtgTbl");
+                }
+                0x03..=0x11 => {
+                    let Some(rhs_start) = stack.pop() else {
+                        bail!("BIFF8 公式二元运算栈下溢");
+                    };
+                    if stack.is_empty() {
+                        bail!("BIFF8 公式二元运算缺少左操作数");
+                    }
+                    let op = match ptg {
+                        0x03 => "+",
+                        0x04 => "-",
+                        0x05 => "*",
+                        0x06 => "/",
+                        0x07 => "^",
+                        0x08 => "&",
+                        0x09 => "<",
+                        0x0A => "<=",
+                        0x0B => "=",
+                        0x0C => ">=",
+                        0x0D => ">",
+                        0x0E => "<>",
+                        0x0F => " ",
+                        0x10 => ",",
+                        0x11 => ":",
+                        _ => unreachable!(),
+                    };
+                    tmp.clear();
+                    tmp.push_str(&buf[rhs_start..]);
+                    buf.truncate(rhs_start);
+                    buf.push_str(op);
+                    buf.push_str(tmp);
+                }
+                0x12 => {
+                    let Some(&start) = stack.last() else {
+                        bail!("BIFF8 公式一元加栈下溢");
+                    };
+                    buf.insert(start, '+');
+                }
+                0x13 => {
+                    let Some(&start) = stack.last() else {
+                        bail!("BIFF8 公式一元减栈下溢");
+                    };
+                    buf.insert(start, '-');
+                }
+                0x14 => {
+                    if stack.is_empty() {
+                        bail!("BIFF8 公式百分号栈下溢");
+                    }
+                    buf.push('%');
+                }
+                0x15 => {
+                    let Some(&start) = stack.last() else {
+                        bail!("BIFF8 公式括号栈下溢");
+                    };
+                    buf.insert(start, '(');
+                    buf.push(')');
+                }
+                0x16 => {
+                    // PtgMissArg: empty argument placeholder
+                    stack.push(buf.len());
+                }
+                0x17 => {
+                    // PtgStr: ShortXLUnicodeString
+                    let Some((s, used)) = read_short_xl_unicode_string(rgce, i) else {
+                        bail!("BIFF8 PtgStr 截断");
+                    };
+                    i += used;
+                    stack.push(buf.len());
+                    push_quoted_str_literal(&s, buf);
+                }
+                0x18 => {
+                    // PtgExtend (rare/unused in standard worksheet BIFF8)
+                    if i + 5 > rgce.len() {
+                        bail!("BIFF8 PtgExtend 截断");
+                    }
+                    bail!("不支持 BIFF8 PtgExtend(0x18)");
+                }
+                0x19 => {
+                    // PtgAttr
+                    let Some(&grbit) = rgce.get(i) else {
+                        bail!("BIFF8 PtgAttr 截断");
+                    };
+                    let Some(w_attr) = dec_u16(rgce, i + 1) else {
+                        bail!("BIFF8 PtgAttr 截断");
+                    };
+                    i += 3;
+                    if grbit & 0x04 != 0 {
+                        // bitAttrChoose: jump table of (cCases + 1) u16 offsets
+                        let jump_bytes = (usize::from(w_attr) + 1) * 2;
+                        if i + jump_bytes > rgce.len() {
+                            bail!("BIFF8 PtgAttrChoose 截断");
+                        }
+                        i += jump_bytes;
+                    } else if grbit & 0x10 != 0 {
+                        // bitAttrSum: single-arg SUM(...)
+                        let Some(&start) = stack.last() else {
+                            bail!("BIFF8 PtgAttrSum 栈下溢");
+                        };
+                        tmp.clear();
+                        tmp.push_str(&buf[start..]);
+                        buf.truncate(start);
+                        buf.push_str("SUM(");
+                        buf.push_str(tmp);
+                        buf.push(')');
+                    }
+                    // Other flags (Semi=0x01, If=0x02, Goto=0x08, Baxcel=0x20, Space=0x40/0x41) are no-ops.
+                }
+                0x1C => {
+                    let Some(&code) = rgce.get(i) else {
+                        bail!("BIFF8 PtgErr 截断");
+                    };
+                    i += 1;
+                    let Some(err_s) = biff_err_str(code) else {
+                        bail!("BIFF8 未知错误码 0x{code:02X}");
+                    };
+                    stack.push(buf.len());
+                    buf.push_str(err_s);
+                }
+                0x1D => {
+                    let Some(&b) = rgce.get(i) else {
+                        bail!("BIFF8 PtgBool 截断");
+                    };
+                    i += 1;
+                    stack.push(buf.len());
+                    buf.push_str(if b == 0 { "FALSE" } else { "TRUE" });
+                }
+                0x1E => {
+                    let Some(v) = dec_u16(rgce, i) else {
+                        bail!("BIFF8 PtgInt 截断");
+                    };
+                    i += 2;
+                    stack.push(buf.len());
+                    push_u32_decimal(u32::from(v), buf);
+                }
+                0x1F => {
+                    let Some(v) = dec_f64(rgce, i) else {
+                        bail!("BIFF8 PtgNum 截断");
+                    };
+                    i += 8;
+                    stack.push(buf.len());
+                    push_f64(v, buf)?;
+                }
+                0x20 | 0x40 | 0x60 => {
+                    // PtgArray: 7 unused bytes in rgce; values stored in rgcb (PtgExtraArray)
+                    if i + 7 > rgce.len() {
+                        bail!("BIFF8 PtgArray 截断");
+                    }
+                    i += 7;
+                    let Some(&cols_m1) = rgcb.get(rgcb_pos) else {
+                        bail!("BIFF8 PtgExtraArray 缺失");
+                    };
+                    let Some(rows_m1) = dec_u16(rgcb, rgcb_pos + 1) else {
+                        bail!("BIFF8 PtgExtraArray 头截断");
+                    };
+                    rgcb_pos += 3;
+                    let cols = usize::from(cols_m1) + 1;
+                    let rows = usize::from(rows_m1) + 1;
+                    stack.push(buf.len());
+                    buf.push('{');
+                    for r in 0..rows {
+                        if r > 0 {
+                            buf.push(';');
+                        }
+                        for c in 0..cols {
+                            if c > 0 {
+                                buf.push(',');
+                            }
+                            let Some(&tag) = rgcb.get(rgcb_pos) else {
+                                bail!("BIFF8 PtgExtraArray 元素截断");
+                            };
+                            rgcb_pos += 1;
+                            match tag {
+                                0x00 => {
+                                    if rgcb_pos + 8 > rgcb.len() {
+                                        bail!("BIFF8 SerNil 截断");
+                                    }
+                                    rgcb_pos += 8;
+                                }
+                                0x01 => {
+                                    let Some(v) = dec_f64(rgcb, rgcb_pos) else {
+                                        bail!("BIFF8 SerNum 截断");
+                                    };
+                                    rgcb_pos += 8;
+                                    push_f64(v, buf)?;
+                                }
+                                0x02 => {
+                                    let Some((s, used)) = read_xl_unicode_string(rgcb, rgcb_pos) else {
+                                        bail!("BIFF8 SerStr 截断");
+                                    };
+                                    rgcb_pos += used;
+                                    push_quoted_str_literal(&s, buf);
+                                }
+                                0x04 => {
+                                    if rgcb_pos + 8 > rgcb.len() {
+                                        bail!("BIFF8 SerBool 截断");
+                                    }
+                                    buf.push_str(if rgcb[rgcb_pos] == 0 { "FALSE" } else { "TRUE" });
+                                    rgcb_pos += 8;
+                                }
+                                0x10 => {
+                                    if rgcb_pos + 8 > rgcb.len() {
+                                        bail!("BIFF8 SerErr 截断");
+                                    }
+                                    let Some(es) = biff_err_str(rgcb[rgcb_pos]) else {
+                                        bail!("BIFF8 SerErr 未知错误码");
+                                    };
+                                    buf.push_str(es);
+                                    rgcb_pos += 8;
+                                }
+                                other => bail!("BIFF8 未知数组元素类型 0x{other:02X}"),
+                            }
+                        }
+                    }
+                    buf.push('}');
+                }
+                0x21 | 0x41 | 0x61 | 0x22 | 0x42 | 0x62 => {
+                    // PtgFunc / PtgFuncVar
+                    let is_var = matches!(ptg, 0x22 | 0x42 | 0x62);
+                    let (iftab, argc) = if is_var {
+                        let Some(&cparams) = rgce.get(i) else {
+                            bail!("BIFF8 PtgFuncVar 截断");
+                        };
+                        let Some(ft) = dec_u16(rgce, i + 1) else {
+                            bail!("BIFF8 PtgFuncVar 截断");
+                        };
+                        i += 3;
+                        (usize::from(ft & 0x7FFF), usize::from(cparams & 0x7F))
+                    } else {
+                        let Some(ft) = dec_u16(rgce, i) else {
+                            bail!("BIFF8 PtgFunc 截断");
+                        };
+                        i += 2;
+                        let ft = usize::from(ft);
+                        let Some(&arity) = BIFF8_FTAB_ARGC.get(ft) else {
+                            bail!("BIFF8 未知函数索引 {ft}");
+                        };
+                        if arity >= 128 {
+                            bail!("BIFF8 固定参数函数 {ft} 参数个数未定义");
+                        }
+                        (ft, usize::from(arity))
+                    };
+                    if stack.len() < argc {
+                        bail!("BIFF8 函数调用栈下溢 (iftab={iftab}, argc={argc})");
+                    }
+                    if iftab == 0x00FF {
+                        // User-defined / Add-in / Excel 2007+ `_xlfn.*` function:
+                        // first stack item is the function name pushed by PtgName / PtgNameX.
+                        if argc == 0 {
+                            bail!("BIFF8 自定义函数缺少函数名");
+                        }
+                        let base = stack.len() - argc;
+                        args.clear();
+                        args.extend_from_slice(&stack[base..]);
+                        stack.truncate(base);
+                        let start = args[0];
+                        let total_len = buf.len() - start;
+                        tmp.clear();
+                        tmp.push_str(&buf[start..]);
+                        buf.truncate(start);
+                        stack.push(buf.len());
+                        let fn_end = if argc > 1 { args[1] - start } else { total_len };
+                        buf.push_str(&tmp[..fn_end]);
+                        buf.push('(');
+                        for k in 1..argc {
+                            if k > 1 {
+                                buf.push(',');
+                            }
+                            let a_start = args[k] - start;
+                            let a_end = if k + 1 < argc {
+                                args[k + 1] - start
+                            } else {
+                                total_len
+                            };
+                            buf.push_str(&tmp[a_start..a_end]);
+                        }
+                        buf.push(')');
+                    } else {
+                        let Some(&fn_name) = BIFF8_FTAB.get(iftab) else {
+                            bail!("BIFF8 未知函数索引 {iftab}");
+                        };
+                        if fn_name.is_empty() {
+                            bail!("BIFF8 空函数索引 {iftab}");
+                        }
+                        if argc == 0 {
+                            stack.push(buf.len());
+                            buf.push_str(fn_name);
+                            buf.push_str("()");
+                        } else {
+                            let base = stack.len() - argc;
+                            args.clear();
+                            args.extend_from_slice(&stack[base..]);
+                            stack.truncate(base);
+                            let start = args[0];
+                            let total_len = buf.len() - start;
+                            tmp.clear();
+                            tmp.push_str(&buf[start..]);
+                            buf.truncate(start);
+                            stack.push(buf.len());
+                            buf.push_str(fn_name);
+                            buf.push('(');
+                            for k in 0..argc {
+                                if k > 0 {
+                                    buf.push(',');
+                                }
+                                let a_start = args[k] - start;
+                                let a_end = if k + 1 < argc {
+                                    args[k + 1] - start
+                                } else {
+                                    total_len
+                                };
+                                buf.push_str(&tmp[a_start..a_end]);
+                            }
+                            buf.push(')');
+                        }
+                    }
+                }
+                0x23 | 0x43 | 0x63 => {
+                    // PtgName: nameindex(2, 1-based) + reserved(2)
+                    let Some(idx) = dec_u16(rgce, i) else {
+                        bail!("BIFF8 PtgName 截断");
+                    };
+                    if i + 4 > rgce.len() {
+                        bail!("BIFF8 PtgName 截断");
+                    }
+                    i += 4;
+                    let Some(entry) = idx.checked_sub(1).and_then(|k| self.names.get(usize::from(k))) else {
+                        bail!("BIFF8 PtgName 索引 {idx} 越界");
+                    };
+                    stack.push(buf.len());
+                    buf.push_str(&entry.name);
+                }
+                0x39 | 0x59 | 0x79 => {
+                    // PtgNameX: ixti(2) + nameindex(2, 1-based) + reserved(2)
+                    let (Some(ixti), Some(name_idx)) = (dec_u16(rgce, i), dec_u16(rgce, i + 2)) else {
+                        bail!("BIFF8 PtgNameX 截断");
+                    };
+                    if i + 6 > rgce.len() {
+                        bail!("BIFF8 PtgNameX 截断");
+                    }
+                    i += 6;
+                    let Some(xti) = self.extern_sheets.get(usize::from(ixti)) else {
+                        bail!("BIFF8 PtgNameX ixti {ixti} 越界");
+                    };
+                    let sup_idx = usize::from(xti.supbook);
+                    let sup = self.supbooks.get(sup_idx);
+                    stack.push(buf.len());
+                    match sup {
+                        Some(DecodedSupBook::SelfBook) => {
+                            let Some(entry) = name_idx
+                                .checked_sub(1)
+                                .and_then(|k| self.names.get(usize::from(k)))
+                            else {
+                                bail!("BIFF8 PtgNameX 本簿名称 {name_idx} 越界");
+                            };
+                            buf.push_str(&entry.name);
+                        }
+                        Some(DecodedSupBook::AddIn) => {
+                            let Some(name) = name_idx
+                                .checked_sub(1)
+                                .and_then(|k| self.extern_names.get(sup_idx)?.get(usize::from(k)))
+                            else {
+                                bail!("BIFF8 PtgNameX AddIn 名称 {name_idx} 越界");
+                            };
+                            buf.push_str(name);
+                        }
+                        Some(DecodedSupBook::External { file, .. }) => {
+                            let Some(name) = name_idx
+                                .checked_sub(1)
+                                .and_then(|k| self.extern_names.get(sup_idx)?.get(usize::from(k)))
+                            else {
+                                bail!("BIFF8 PtgNameX 外部名称 {name_idx} 越界");
+                            };
+                            buf.push('\'');
+                            buf.push('[');
+                            push_escaped_quoted(file, buf);
+                            buf.push(']');
+                            buf.push('\'');
+                            buf.push('!');
+                            buf.push_str(name);
+                        }
+                        _ => bail!("BIFF8 PtgNameX 未知 SUPBOOK {sup_idx}"),
+                    }
+                }
+                0x24 | 0x44 | 0x64 => {
+                    // PtgRef: rw(2) + col_word(2)
+                    let (Some(rw_raw), Some(col_word)) = (dec_u16(rgce, i), dec_u16(rgce, i + 2)) else {
+                        bail!("BIFF8 PtgRef 截断");
+                    };
+                    i += 4;
+                    let col_rel = (col_word & 0x4000) != 0;
+                    let row_rel = (col_word & 0x8000) != 0;
+                    let (row, col) = if let Some((br, bc)) = shared_origin {
+                        let r = if row_rel {
+                            rw_raw.wrapping_add((cell.0 as u16).wrapping_sub(br as u16))
+                        } else {
+                            rw_raw
+                        };
+                        let c = if col_rel {
+                            u16::from((col_word as u8).wrapping_add((cell.1 as u8).wrapping_sub(bc as u8)))
+                        } else {
+                            col_word & 0x00FF
+                        };
+                        (r, c)
+                    } else {
+                        (rw_raw, col_word & 0x3FFF)
+                    };
+                    stack.push(buf.len());
+                    push_cell_ref(row, col, !row_rel, !col_rel, buf);
+                }
+                0x25 | 0x45 | 0x65 => {
+                    // PtgArea: rwFirst(2) + rwLast(2) + colFirst_word(2) + colLast_word(2)
+                    let (Some(r1_raw), Some(r2_raw), Some(c1_w), Some(c2_w)) = (
+                        dec_u16(rgce, i),
+                        dec_u16(rgce, i + 2),
+                        dec_u16(rgce, i + 4),
+                        dec_u16(rgce, i + 6),
+                    ) else {
+                        bail!("BIFF8 PtgArea 截断");
+                    };
+                    i += 8;
+                    let (c1_rel, r1_rel) = ((c1_w & 0x4000) != 0, (c1_w & 0x8000) != 0);
+                    let (c2_rel, r2_rel) = ((c2_w & 0x4000) != 0, (c2_w & 0x8000) != 0);
+                    let (r1, c1, r2, c2) = if let Some((br, bc)) = shared_origin {
+                        let dr = (cell.0 as u16).wrapping_sub(br as u16);
+                        let dc = (cell.1 as u8).wrapping_sub(bc as u8);
+                        (
+                            if r1_rel { r1_raw.wrapping_add(dr) } else { r1_raw },
+                            if c1_rel { u16::from((c1_w as u8).wrapping_add(dc)) } else { c1_w & 0x00FF },
+                            if r2_rel { r2_raw.wrapping_add(dr) } else { r2_raw },
+                            if c2_rel { u16::from((c2_w as u8).wrapping_add(dc)) } else { c2_w & 0x00FF },
+                        )
+                    } else {
+                        (r1_raw, c1_w & 0x3FFF, r2_raw, c2_w & 0x3FFF)
+                    };
+                    stack.push(buf.len());
+                    push_cell_ref(r1, c1, !r1_rel, !c1_rel, buf);
+                    buf.push(':');
+                    push_cell_ref(r2, c2, !r2_rel, !c2_rel, buf);
+                }
+                0x2C | 0x4C | 0x6C => {
+                    // PtgRefN: relative offset from current cell (used in SHRFMLA)
+                    let (Some(rw_raw), Some(col_word)) = (dec_u16(rgce, i), dec_u16(rgce, i + 2)) else {
+                        bail!("BIFF8 PtgRefN 截断");
+                    };
+                    i += 4;
+                    let col_rel = (col_word & 0x4000) != 0;
+                    let row_rel = (col_word & 0x8000) != 0;
+                    let row = if row_rel {
+                        (cell.0 as u16).wrapping_add(rw_raw)
+                    } else {
+                        rw_raw
+                    };
+                    let col = if col_rel {
+                        u16::from((cell.1 as u8).wrapping_add(col_word as u8))
+                    } else {
+                        col_word & 0x00FF
+                    };
+                    stack.push(buf.len());
+                    push_cell_ref(row, col, !row_rel, !col_rel, buf);
+                }
+                0x2D | 0x4D | 0x6D => {
+                    // PtgAreaN: relative offsets from current cell (used in SHRFMLA)
+                    let (Some(r1_raw), Some(r2_raw), Some(c1_w), Some(c2_w)) = (
+                        dec_u16(rgce, i),
+                        dec_u16(rgce, i + 2),
+                        dec_u16(rgce, i + 4),
+                        dec_u16(rgce, i + 6),
+                    ) else {
+                        bail!("BIFF8 PtgAreaN 截断");
+                    };
+                    i += 8;
+                    let (c1_rel, r1_rel) = ((c1_w & 0x4000) != 0, (c1_w & 0x8000) != 0);
+                    let (c2_rel, r2_rel) = ((c2_w & 0x4000) != 0, (c2_w & 0x8000) != 0);
+                    let r1 = if r1_rel { (cell.0 as u16).wrapping_add(r1_raw) } else { r1_raw };
+                    let c1 = if c1_rel { u16::from((cell.1 as u8).wrapping_add(c1_w as u8)) } else { c1_w & 0x00FF };
+                    let r2 = if r2_rel { (cell.0 as u16).wrapping_add(r2_raw) } else { r2_raw };
+                    let c2 = if c2_rel { u16::from((cell.1 as u8).wrapping_add(c2_w as u8)) } else { c2_w & 0x00FF };
+                    stack.push(buf.len());
+                    push_cell_ref(r1, c1, !r1_rel, !c1_rel, buf);
+                    buf.push(':');
+                    push_cell_ref(r2, c2, !r2_rel, !c2_rel, buf);
+                }
+                0x2A | 0x4A | 0x6A => {
+                    // PtgRefErr
+                    if i + 4 > rgce.len() {
+                        bail!("BIFF8 PtgRefErr 截断");
+                    }
+                    i += 4;
+                    stack.push(buf.len());
+                    buf.push_str("#REF!");
+                }
+                0x2B | 0x4B | 0x6B => {
+                    // PtgAreaErr
+                    if i + 8 > rgce.len() {
+                        bail!("BIFF8 PtgAreaErr 截断");
+                    }
+                    i += 8;
+                    stack.push(buf.len());
+                    buf.push_str("#REF!");
+                }
+                0x3A | 0x5A | 0x7A => {
+                    // PtgRef3d: ixti(2) + rw(2) + col_word(2)
+                    let (Some(ixti), Some(rw_raw), Some(col_word)) =
+                        (dec_u16(rgce, i), dec_u16(rgce, i + 2), dec_u16(rgce, i + 4))
+                    else {
+                        bail!("BIFF8 PtgRef3d 截断");
+                    };
+                    i += 6;
+                    let col_rel = (col_word & 0x4000) != 0;
+                    let row_rel = (col_word & 0x8000) != 0;
+                    let (row, col) = if let Some((br, bc)) = shared_origin {
+                        let r = if row_rel {
+                            rw_raw.wrapping_add((cell.0 as u16).wrapping_sub(br as u16))
+                        } else {
+                            rw_raw
+                        };
+                        let c = if col_rel {
+                            u16::from((col_word as u8).wrapping_add((cell.1 as u8).wrapping_sub(bc as u8)))
+                        } else {
+                            col_word & 0x00FF
+                        };
+                        (r, c)
+                    } else {
+                        (rw_raw, col_word & 0x3FFF)
+                    };
+                    stack.push(buf.len());
+                    if self.push_extern_sheet_prefix(ixti, buf)? {
+                        push_cell_ref(row, col, !row_rel, !col_rel, buf);
+                    } else {
+                        buf.push_str("#REF!");
+                    }
+                }
+                0x3B | 0x5B | 0x7B => {
+                    // PtgArea3d: ixti(2) + rwFirst(2) + rwLast(2) + colFirst_w(2) + colLast_w(2)
+                    let (Some(ixti), Some(r1_raw), Some(r2_raw), Some(c1_w), Some(c2_w)) = (
+                        dec_u16(rgce, i),
+                        dec_u16(rgce, i + 2),
+                        dec_u16(rgce, i + 4),
+                        dec_u16(rgce, i + 6),
+                        dec_u16(rgce, i + 8),
+                    ) else {
+                        bail!("BIFF8 PtgArea3d 截断");
+                    };
+                    i += 10;
+                    let (c1_rel, r1_rel) = ((c1_w & 0x4000) != 0, (c1_w & 0x8000) != 0);
+                    let (c2_rel, r2_rel) = ((c2_w & 0x4000) != 0, (c2_w & 0x8000) != 0);
+                    let (r1, c1, r2, c2) = if let Some((br, bc)) = shared_origin {
+                        let dr = (cell.0 as u16).wrapping_sub(br as u16);
+                        let dc = (cell.1 as u8).wrapping_sub(bc as u8);
+                        (
+                            if r1_rel { r1_raw.wrapping_add(dr) } else { r1_raw },
+                            if c1_rel { u16::from((c1_w as u8).wrapping_add(dc)) } else { c1_w & 0x00FF },
+                            if r2_rel { r2_raw.wrapping_add(dr) } else { r2_raw },
+                            if c2_rel { u16::from((c2_w as u8).wrapping_add(dc)) } else { c2_w & 0x00FF },
+                        )
+                    } else {
+                        (r1_raw, c1_w & 0x3FFF, r2_raw, c2_w & 0x3FFF)
+                    };
+                    stack.push(buf.len());
+                    if self.push_extern_sheet_prefix(ixti, buf)? {
+                        push_cell_ref(r1, c1, !r1_rel, !c1_rel, buf);
+                        buf.push(':');
+                        push_cell_ref(r2, c2, !r2_rel, !c2_rel, buf);
+                    } else {
+                        buf.push_str("#REF!");
+                    }
+                }
+                0x3C | 0x5C | 0x7C => {
+                    // PtgRefErr3d: ixti(2) + unused(4)
+                    if i + 6 > rgce.len() {
+                        bail!("BIFF8 PtgRefErr3d 截断");
+                    }
+                    let ixti = dec_u16(rgce, i).unwrap();
+                    i += 6;
+                    stack.push(buf.len());
+                    let _ = self.push_extern_sheet_prefix(ixti, buf)?;
+                    buf.push_str("#REF!");
+                }
+                0x3D | 0x5D | 0x7D => {
+                    // PtgAreaErr3d: ixti(2) + unused(8)
+                    if i + 10 > rgce.len() {
+                        bail!("BIFF8 PtgAreaErr3d 截断");
+                    }
+                    let ixti = dec_u16(rgce, i).unwrap();
+                    i += 10;
+                    stack.push(buf.len());
+                    let _ = self.push_extern_sheet_prefix(ixti, buf)?;
+                    buf.push_str("#REF!");
+                }
+                0x26 | 0x46 | 0x66 | 0x2E | 0x4E | 0x6E | 0x2F | 0x4F | 0x6F => {
+                    // PtgMemFunc / PtgMemAreaN / PtgMemNoMemN: 2-byte cce hint; subexpression follows inline.
+                    if i + 2 > rgce.len() {
+                        bail!("BIFF8 PtgMemFunc 截断");
+                    }
+                    i += 2;
+                }
+                0x27 | 0x47 | 0x67 | 0x28 | 0x48 | 0x68 => {
+                    // PtgMemErr / PtgMemNoMem: 6 bytes; subexpression follows inline.
+                    if i + 6 > rgce.len() {
+                        bail!("BIFF8 PtgMemErr 截断");
+                    }
+                    i += 6;
+                }
+                0x29 | 0x49 | 0x69 => {
+                    // PtgMemArea: 6 bytes in rgce + PtgExtraMem in rgcb (cref: u16 + cref * 8 bytes).
+                    if i + 6 > rgce.len() {
+                        bail!("BIFF8 PtgMemArea 截断");
+                    }
+                    i += 6;
+                    if let Some(cref) = dec_u16(rgcb, rgcb_pos) {
+                        let extra = 2 + usize::from(cref) * 8;
+                        if rgcb_pos + extra <= rgcb.len() {
+                            rgcb_pos += extra;
+                        }
+                    }
+                }
+                other => {
+                    bail!("不支持 BIFF8 公式记号 0x{other:02X}");
+                }
+            }
+        }
+
+        if stack.len() != 1 || buf.len() <= 1 {
+            bail!("BIFF8 公式栈不平衡 (len={})", stack.len());
+        }
+        Ok(crate::normalize_formula_cow(buf).into_owned())
+    }
+}
+
+/// Complete MS-XLS §2.5.198.17 `Ftab` function name table (indices 0..=484).
+const BIFF8_FTAB: [&str; 485] = [
+    "COUNT", "IF", "ISNA", "ISERROR", "SUM", "AVERAGE", "MIN", "MAX", "ROW", "COLUMN",
+    "NA", "NPV", "STDEV", "DOLLAR", "FIXED", "SIN", "COS", "TAN", "ATAN", "PI",
+    "SQRT", "EXP", "LN", "LOG10", "ABS", "INT", "SIGN", "ROUND", "LOOKUP", "INDEX",
+    "REPT", "MID", "LEN", "VALUE", "TRUE", "FALSE", "AND", "OR", "NOT", "MOD",
+    "DCOUNT", "DSUM", "DAVERAGE", "DMIN", "DMAX", "DSTDEV", "VAR", "DVAR", "TEXT", "LINEST",
+    "TREND", "LOGEST", "GROWTH", "GOTO", "HALT", "RETURN", "PV", "FV", "NPER", "PMT",
+    "RATE", "MIRR", "IRR", "RAND", "MATCH", "DATE", "TIME", "DAY", "MONTH", "YEAR",
+    "WEEKDAY", "HOUR", "MINUTE", "SECOND", "NOW", "AREAS", "ROWS", "COLUMNS", "OFFSET", "ABSREF",
+    "RELREF", "ARGUMENT", "SEARCH", "TRANSPOSE", "ERROR", "STEP", "TYPE", "ECHO", "SET.NAME", "CALLER",
+    "DEREF", "WINDOWS", "SERIES", "DOCUMENTS", "ACTIVE.CELL", "SELECTION", "RESULT", "ATAN2", "ASIN", "ACOS",
+    "CHOOSE", "HLOOKUP", "VLOOKUP", "LINKS", "INPUT", "ISREF", "GET.FORMULA", "GET.NAME", "SET.VALUE", "LOG",
+    "EXEC", "CHAR", "LOWER", "UPPER", "PROPER", "LEFT", "RIGHT", "EXACT", "TRIM", "REPLACE",
+    "SUBSTITUTE", "CODE", "NAMES", "DIRECTORY", "FIND", "CELL", "ISERR", "ISTEXT", "ISNUMBER", "ISBLANK",
+    "T", "N", "FOPEN", "FCLOSE", "FSIZE", "FREADLN", "FREAD", "FWRITELN", "FWRITE", "FPOS",
+    "DATEVALUE", "TIMEVALUE", "SLN", "SYD", "DDB", "GET.DEF", "REFTEXT", "TEXTREF", "INDIRECT", "REGISTER",
+    "CALL", "ADD.BAR", "ADD.MENU", "ADD.COMMAND", "ENABLE.COMMAND", "CHECK.COMMAND", "RENAME.COMMAND", "SHOW.BAR", "DELETE.MENU", "DELETE.COMMAND",
+    "GET.CHART.ITEM", "DIALOG.BOX", "CLEAN", "MDETERM", "MINVERSE", "MMULT", "FILES", "IPMT", "PPMT", "COUNTA",
+    "CANCEL.KEY", "FOR", "WHILE", "BREAK", "NEXT", "INITIATE", "REQUEST", "POKE", "EXECUTE", "TERMINATE",
+    "RESTART", "HELP", "GET.BAR", "PRODUCT", "FACT", "GET.CELL", "GET.WORKSPACE", "GET.WINDOW", "GET.DOCUMENT", "DPRODUCT",
+    "ISNONTEXT", "GET.NOTE", "NOTE", "STDEVP", "VARP", "DSTDEVP", "DVARP", "TRUNC", "ISLOGICAL", "DCOUNTA",
+    "DELETE.BAR", "UNREGISTER", "", "", "USDOLLAR", "FINDB", "SEARCHB", "REPLACEB", "LEFTB", "RIGHTB",
+    "MIDB", "LENB", "ROUNDUP", "ROUNDDOWN", "ASC", "DBCS", "RANK", "", "", "ADDRESS",
+    "DAYS360", "TODAY", "VDB", "ELSE", "ELSE.IF", "END.IF", "FOR.CELL", "MEDIAN", "SUMPRODUCT", "SINH",
+    "COSH", "TANH", "ASINH", "ACOSH", "ATANH", "DGET", "CREATE.OBJECT", "VOLATILE", "LAST.ERROR", "CUSTOM.UNDO",
+    "CUSTOM.REPEAT", "FORMULA.CONVERT", "GET.LINK.INFO", "TEXT.BOX", "INFO", "GROUP", "GET.OBJECT", "DB", "PAUSE", "",
+    "", "RESUME", "FREQUENCY", "ADD.TOOLBAR", "DELETE.TOOLBAR", "User", "RESET.TOOLBAR", "EVALUATE", "GET.TOOLBAR", "GET.TOOL",
+    "SPELLING.CHECK", "ERROR.TYPE", "APP.TITLE", "WINDOW.TITLE", "SAVE.TOOLBAR", "ENABLE.TOOL", "PRESS.TOOL", "REGISTER.ID", "GET.WORKBOOK", "AVEDEV",
+    "BETADIST", "GAMMALN", "BETAINV", "BINOMDIST", "CHIDIST", "CHIINV", "COMBIN", "CONFIDENCE", "CRITBINOM", "EVEN",
+    "EXPONDIST", "FDIST", "FINV", "FISHER", "FISHERINV", "FLOOR", "GAMMADIST", "GAMMAINV", "CEILING", "HYPGEOMDIST",
+    "LOGNORMDIST", "LOGINV", "NEGBINOMDIST", "NORMDIST", "NORMSDIST", "NORMINV", "NORMSINV", "STANDARDIZE", "ODD", "PERMUT",
+    "POISSON", "TDIST", "WEIBULL", "SUMXMY2", "SUMX2MY2", "SUMX2PY2", "CHITEST", "CORREL", "COVAR", "FORECAST",
+    "FTEST", "INTERCEPT", "PEARSON", "RSQ", "STEYX", "SLOPE", "TTEST", "PROB", "DEVSQ", "GEOMEAN",
+    "HARMEAN", "SUMSQ", "KURT", "SKEW", "ZTEST", "LARGE", "SMALL", "QUARTILE", "PERCENTILE", "PERCENTRANK",
+    "MODE", "TRIMMEAN", "TINV", "", "MOVIE.COMMAND", "GET.MOVIE", "CONCATENATE", "POWER", "PIVOT.ADD.DATA", "GET.PIVOT.TABLE",
+    "GET.PIVOT.FIELD", "GET.PIVOT.ITEM", "RADIANS", "DEGREES", "SUBTOTAL", "SUMIF", "COUNTIF", "COUNTBLANK", "SCENARIO.GET", "OPTIONS.LISTS.GET",
+    "ISPMT", "DATEDIF", "DATESTRING", "NUMBERSTRING", "ROMAN", "OPEN.DIALOG", "SAVE.DIALOG", "VIEW.GET", "GETPIVOTDATA", "HYPERLINK",
+    "PHONETIC", "AVERAGEA", "MAXA", "MINA", "STDEVPA", "VARPA", "STDEVA", "VARA", "BAHTTEXT", "THAIDAYOFWEEK",
+    "THAIDIGIT", "THAIMONTHOFYEAR", "THAINUMSOUND", "THAINUMSTRING", "THAISTRINGLENGTH", "ISTHAIDIGIT", "ROUNDBAHTDOWN", "ROUNDBAHTUP", "THAIYEAR", "RTD",
+    "CUBEVALUE", "CUBEMEMBER", "CUBEMEMBERPROPERTY", "CUBERANKEDMEMBER", "HEX2BIN", "HEX2DEC", "HEX2OCT", "DEC2BIN", "DEC2HEX", "DEC2OCT",
+    "OCT2BIN", "OCT2HEX", "OCT2DEC", "BIN2DEC", "BIN2OCT", "BIN2HEX", "IMSUB", "IMDIV", "IMPOWER", "IMABS",
+    "IMSQRT", "IMLN", "IMLOG2", "IMLOG10", "IMSIN", "IMCOS", "IMEXP", "IMARGUMENT", "IMCONJUGATE", "IMAGINARY",
+    "IMREAL", "COMPLEX", "IMSUM", "IMPRODUCT", "SERIESSUM", "FACTDOUBLE", "SQRTPI", "QUOTIENT", "DELTA", "GESTEP",
+    "ISEVEN", "ISODD", "MROUND", "ERF", "ERFC", "BESSELJ", "BESSELK", "BESSELY", "BESSELI", "XIRR",
+    "XNPV", "PRICEMAT", "YIELDMAT", "INTRATE", "RECEIVED", "DISC", "PRICEDISC", "YIELDDISC", "TBILLEQ", "TBILLPRICE",
+    "TBILLYIELD", "PRICE", "YIELD", "DOLLARDE", "DOLLARFR", "NOMINAL", "EFFECT", "CUMPRINC", "CUMIPMT", "EDATE",
+    "EOMONTH", "YEARFRAC", "COUPDAYBS", "COUPDAYS", "COUPDAYSNC", "COUPNCD", "COUPNUM", "COUPPCD", "DURATION", "MDURATION",
+    "ODDLPRICE", "ODDLYIELD", "ODDFPRICE", "ODDFYIELD", "RANDBETWEEN", "WEEKNUM", "AMORDEGRC", "AMORLINC", "CONVERT", "ACCRINT",
+    "ACCRINTM", "WORKDAY", "NETWORKDAYS", "GCD", "MULTINOMIAL", "LCM", "FVSCHEDULE", "CUBEKPIMEMBER", "CUBESET", "CUBESETCOUNT",
+    "IFERROR", "COUNTIFS", "SUMIFS", "AVERAGEIF", "AVERAGEIFS",
+];
+
+/// Fixed argument counts for `PtgFunc` (MS-XLS §2.5.198.17; >=128 indicates variadic `PtgFuncVar` only).
+/// Note: `MMULT` (165) = 2 and `LENB` (211) = 1 per MS-XLS spec.
+const BIFF8_FTAB_ARGC: [u8; 485] = [
+    255, 3, 1, 1, 255, 255, 255, 255, 1, 1,
+    0, 254, 255, 2, 3, 1, 1, 1, 1, 0,
+    1, 1, 1, 1, 1, 1, 1, 2, 3, 4,
+    2, 3, 1, 1, 0, 0, 255, 255, 1, 2,
+    3, 3, 3, 3, 3, 3, 255, 3, 2, 4,
+    4, 4, 4, 1, 1, 1, 5, 5, 5, 5,
+    6, 3, 2, 0, 3, 3, 3, 1, 1, 1,
+    2, 1, 1, 1, 0, 1, 1, 1, 5, 2,
+    2, 3, 3, 1, 2, 0, 1, 1, 2, 0,
+    1, 2, 2, 2, 0, 0, 1, 2, 1, 1,
+    255, 4, 4, 2, 7, 1, 1, 2, 2, 2,
+    4, 1, 1, 1, 1, 2, 2, 2, 1, 4,
+    4, 1, 3, 1, 3, 2, 1, 1, 1, 1,
+    1, 1, 2, 1, 1, 1, 2, 2, 2, 2,
+    1, 1, 3, 4, 5, 3, 2, 2, 2, 255,
+    255, 1, 4, 5, 5, 5, 5, 1, 3, 4,
+    3, 1, 1, 1, 1, 2, 2, 6, 6, 255,
+    2, 4, 1, 0, 0, 2, 2, 3, 2, 1,
+    1, 1, 4, 255, 1, 2, 1, 2, 2, 3,
+    1, 3, 4, 255, 255, 3, 3, 2, 1, 3,
+    1, 1, 0, 0, 2, 3, 3, 4, 2, 2,
+    3, 1, 2, 2, 1, 1, 3, 0, 0, 5,
+    3, 0, 7, 0, 1, 0, 3, 255, 255, 1,
+    1, 1, 1, 1, 1, 3, 11, 1, 0, 2,
+    3, 5, 4, 4, 1, 0, 5, 5, 1, 0,
+    0, 1, 2, 2, 1, 255, 1, 1, 2, 3,
+    3, 1, 1, 1, 2, 3, 3, 3, 2, 255,
+    5, 1, 5, 4, 2, 2, 2, 3, 3, 1,
+    3, 3, 3, 1, 1, 2, 4, 3, 2, 4,
+    3, 3, 3, 4, 1, 3, 1, 3, 1, 2,
+    3, 3, 4, 2, 2, 2, 2, 2, 2, 3,
+    2, 2, 2, 2, 2, 2, 4, 4, 255, 255,
+    255, 255, 255, 255, 3, 2, 2, 2, 2, 3,
+    255, 2, 2, 4, 4, 3, 255, 2, 9, 2,
+    3, 4, 1, 1, 255, 3, 2, 1, 2, 1,
+    4, 3, 1, 2, 2, 4, 5, 2, 128, 2,
+    1, 255, 255, 255, 255, 255, 255, 255, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 255,
+    255, 3, 3, 4, 2, 1, 2, 2, 2, 2,
+    2, 2, 1, 1, 2, 2, 2, 2, 2, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 3, 255, 255, 4, 1, 1, 2, 2, 2,
+    1, 1, 2, 2, 1, 2, 2, 2, 2, 3,
+    3, 6, 6, 5, 5, 5, 5, 5, 3, 3,
+    3, 7, 7, 2, 2, 2, 2, 6, 6, 2,
+    2, 3, 4, 4, 4, 4, 4, 4, 6, 6,
+    8, 8, 8, 8, 2, 2, 7, 7, 8, 8,
+    5, 3, 3, 255, 255, 255, 2, 4, 5, 1,
+    2, 128, 129, 3, 129,
+];
+
+/// Walk a compiled BIFF8 `rgce` token stream produced by `Compiler` and collect
+/// every `(byte_offset, orig_row_0based)` where a reference token carries `fRwRel (0x8000)`.
+/// Returns `None` if the stream contains tokens unsupported by fast row-shifting (e.g. `PtgArray`).
+pub(crate) fn extract_rel_row_slots(rgce: &[u8]) -> Option<Vec<(u16, u16)>> {
+    let mut slots: Vec<(u16, u16)> = Vec::new();
+    let mut p = 0usize;
+    while p < rgce.len() {
+        let ptg = rgce[p];
+        match ptg {
+            // 1-byte operators / parentheses / missing arg
+            0x03..=0x16 => p += 1,
+            // PtgStr: 1 + cch(1) + flags(1) + payload
+            0x17 => {
+                if p + 3 > rgce.len() {
+                    return None;
+                }
+                let cch = usize::from(rgce[p + 1]);
+                let wide = (rgce[p + 2] & 1) != 0;
+                p += 3 + cch * if wide { 2 } else { 1 };
+            }
+            // PtgAttr: 4 bytes (reject tAttrChoose which has variable jump table)
+            0x19 => {
+                if p + 4 > rgce.len() || (rgce[p + 1] & 0x04) != 0 {
+                    return None;
+                }
+                p += 4;
+            }
+            // PtgErr / PtgBool
+            0x1C | 0x1D => p += 2,
+            // PtgInt
+            0x1E => p += 3,
+            // PtgNum
+            0x1F => p += 9,
+            // PtgFunc
+            0x21 | 0x41 | 0x61 => p += 3,
+            // PtgFuncVar
+            0x22 | 0x42 | 0x62 => p += 4,
+            // PtgName
+            0x23 | 0x43 | 0x63 => p += 5,
+            // PtgRef: [op, rw:u16, colw:u16]
+            0x24 | 0x44 | 0x64 => {
+                if p + 5 > rgce.len() {
+                    return None;
+                }
+                let rw = u16::from_le_bytes([rgce[p + 1], rgce[p + 2]]);
+                let colw = u16::from_le_bytes([rgce[p + 3], rgce[p + 4]]);
+                if (colw & 0x8000) != 0 {
+                    slots.push((u16::try_from(p + 1).ok()?, rw));
+                }
+                p += 5;
+            }
+            // PtgArea: [op, r1:u16, r2:u16, c1:u16, c2:u16]
+            0x25 | 0x45 | 0x65 => {
+                if p + 9 > rgce.len() {
+                    return None;
+                }
+                let r1 = u16::from_le_bytes([rgce[p + 1], rgce[p + 2]]);
+                let r2 = u16::from_le_bytes([rgce[p + 3], rgce[p + 4]]);
+                let c1 = u16::from_le_bytes([rgce[p + 5], rgce[p + 6]]);
+                let c2 = u16::from_le_bytes([rgce[p + 7], rgce[p + 8]]);
+                if (c1 & 0x8000) != 0 {
+                    slots.push((u16::try_from(p + 1).ok()?, r1));
+                }
+                if (c2 & 0x8000) != 0 {
+                    slots.push((u16::try_from(p + 3).ok()?, r2));
+                }
+                p += 9;
+            }
+            // PtgRefErr
+            0x2A | 0x4A | 0x6A => p += 5,
+            // PtgAreaErr
+            0x2B | 0x4B | 0x6B => p += 9,
+            // PtgNameX
+            0x39 | 0x59 | 0x79 => p += 7,
+            // PtgRef3d: [op, ixti:u16, rw:u16, colw:u16]
+            0x3A | 0x5A | 0x7A => {
+                if p + 7 > rgce.len() {
+                    return None;
+                }
+                let rw = u16::from_le_bytes([rgce[p + 3], rgce[p + 4]]);
+                let colw = u16::from_le_bytes([rgce[p + 5], rgce[p + 6]]);
+                if (colw & 0x8000) != 0 {
+                    slots.push((u16::try_from(p + 3).ok()?, rw));
+                }
+                p += 7;
+            }
+            // PtgArea3d: [op, ixti:u16, r1:u16, r2:u16, c1:u16, c2:u16]
+            0x3B | 0x5B | 0x7B => {
+                if p + 11 > rgce.len() {
+                    return None;
+                }
+                let r1 = u16::from_le_bytes([rgce[p + 3], rgce[p + 4]]);
+                let r2 = u16::from_le_bytes([rgce[p + 5], rgce[p + 6]]);
+                let c1 = u16::from_le_bytes([rgce[p + 7], rgce[p + 8]]);
+                let c2 = u16::from_le_bytes([rgce[p + 9], rgce[p + 10]]);
+                if (c1 & 0x8000) != 0 {
+                    slots.push((u16::try_from(p + 3).ok()?, r1));
+                }
+                if (c2 & 0x8000) != 0 {
+                    slots.push((u16::try_from(p + 5).ok()?, r2));
+                }
+                p += 11;
+            }
+            // PtgRefErr3d / PtgAreaErr3d
+            0x3C | 0x5C | 0x7C => p += 7,
+            0x3D | 0x5D | 0x7D => p += 11,
+            _ => return None,
+        }
+        if p > rgce.len() {
+            return None;
+        }
+    }
+    Some(slots)
+}
+
+/// Fast, bit-for-bit exact row-shift compilation from a previously compiled formula template
+/// on the same worksheet. Succeeds ONLY when `cur_text` is identical to `base_text` (delta=0)
+/// OR differs strictly at every relative-row BIFF8 cell reference (`[A..IV]<row>`) by the
+/// exact same non-zero row offset `delta`, with zero ambiguity against literals/names/sheet refs.
+pub(crate) fn try_shift_formula_rpn(
+    base_text: &str,
+    cur_text: &str,
+    base_rgce: &[u8],
+    rel_rows: &[(u16, u16)],
+    out: &mut Vec<u8>,
+) -> bool {
+    if base_text == cur_text {
+        out.clear();
+        out.extend_from_slice(base_rgce);
+        return true;
+    }
+    if rel_rows.is_empty() {
+        return false;
+    }
+
+    let b = base_text.as_bytes();
+    let c = cur_text.as_bytes();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut in_dquote = false;
+    let mut in_squote = false;
+    let mut slot_idx = 0usize;
+    let mut expected_delta: Option<i32> = None;
+
+    while i < b.len() || j < c.len() {
+        if i < b.len() && j < c.len() && b[i] == c[j] {
+            let ch = b[i];
+            if !in_squote && ch == b'"' {
+                in_dquote = !in_dquote;
+            } else if !in_dquote && ch == b'\'' {
+                in_squote = !in_squote;
+            }
+            i += 1;
+            j += 1;
+            continue;
+        }
+
+        if in_dquote || in_squote {
+            return false;
+        }
+
+        // Rewind over any already-matched prefix digits of the row integer (e.g. A10 vs A11, A2 vs A20).
+        while i > 0 && j > 0 && b[i - 1].is_ascii_digit() && c[j - 1].is_ascii_digit() {
+            i -= 1;
+            j -= 1;
+        }
+
+        // Verify a valid BIFF8 column prefix (1..=2 ASCII letters in A..=IV, optional leading '$',
+        // preceded by start-of-string or an ASCII non-identifier delimiter) in `b[..i]`.
+        let mut col_start = i;
+        while col_start > 0 && b[col_start - 1].is_ascii_alphabetic() {
+            col_start -= 1;
+        }
+        let col_len = i - col_start;
+        if col_len == 0 || col_len > 2 {
+            return false;
+        }
+        if col_len == 2 {
+            let c0 = b[col_start].to_ascii_uppercase();
+            let c1 = b[col_start + 1].to_ascii_uppercase();
+            if c0 > b'I' || (c0 == b'I' && c1 > b'V') {
+                return false;
+            }
+        }
+        let prefix_end = if col_start > 0 && b[col_start - 1] == b'$' {
+            col_start - 1
+        } else {
+            col_start
+        };
+        if prefix_end > 0 {
+            let prev = b[prefix_end - 1];
+            if prev >= 0x80
+                || prev.is_ascii_alphanumeric()
+                || prev == b'_'
+                || prev == b'.'
+                || prev == b'$'
+            {
+                return false;
+            }
+        }
+
+        // Parse 1..=5 digit positive row integers (no leading zeros) from both strings.
+        let i0 = i;
+        let mut n0: u32 = 0;
+        while i < b.len() && b[i].is_ascii_digit() {
+            if i == i0 && b[i] == b'0' {
+                return false;
+            }
+            n0 = n0 * 10 + u32::from(b[i] - b'0');
+            i += 1;
+            if i - i0 > 5 {
+                return false;
+            }
+        }
+        let j0 = j;
+        let mut n1: u32 = 0;
+        while j < c.len() && c[j].is_ascii_digit() {
+            if j == j0 && c[j] == b'0' {
+                return false;
+            }
+            n1 = n1 * 10 + u32::from(c[j] - b'0');
+            j += 1;
+            if j - j0 > 5 {
+                return false;
+            }
+        }
+        if i == i0 || j == j0 || !(1..=65536).contains(&n0) || !(1..=65536).contains(&n1) {
+            return false;
+        }
+
+        // Verify valid ASCII delimiter after the digits in both strings (rejects S1!, LOG10(, A1B, A1.5).
+        let is_bad_after = |byte: u8| {
+            byte >= 0x80
+                || byte.is_ascii_alphanumeric()
+                || byte == b'_'
+                || byte == b'.'
+                || byte == b'('
+                || byte == b'!'
+        };
+        if (i < b.len() && is_bad_after(b[i])) || (j < c.len() && is_bad_after(c[j])) {
+            return false;
+        }
+
+        let delta = n1 as i32 - n0 as i32;
+        if delta == 0 {
+            return false;
+        }
+        match expected_delta {
+            None => expected_delta = Some(delta),
+            Some(d) if d != delta => return false,
+            _ => {}
+        }
+
+        let Some(&(_, orig_row)) = rel_rows.get(slot_idx) else {
+            return false;
+        };
+        if orig_row != (n0 - 1) as u16 {
+            return false;
+        }
+        slot_idx += 1;
+    }
+
+    let Some(delta) = expected_delta else {
+        return false;
+    };
+    if slot_idx != rel_rows.len() {
+        return false;
+    }
+
+    out.clear();
+    out.extend_from_slice(base_rgce);
+    for &(off, orig_row) in rel_rows {
+        let shifted = orig_row as i32 + delta;
+        if !(0..=65535).contains(&shifted) {
+            return false;
+        }
+        let pos = usize::from(off);
+        out[pos..pos + 2].copy_from_slice(&(shifted as u16).to_le_bytes());
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1309,6 +2880,82 @@ mod tests {
                 "FUNC_SPEC_TABLE out of order: {:?} >= {:?}",
                 pair[0].0,
                 pair[1].0
+            );
+        }
+    }
+
+    #[test]
+    fn func_spec_table_matches_biff8_ftab() {
+        for &(name, iftab, fixed) in FUNC_SPEC_TABLE {
+            assert_eq!(
+                BIFF8_FTAB[usize::from(iftab)],
+                name,
+                "BIFF8_FTAB mismatch at iftab={iftab}"
+            );
+            if fixed != 0 {
+                assert_eq!(
+                    BIFF8_FTAB_ARGC[usize::from(iftab)],
+                    fixed,
+                    "BIFF8_FTAB_ARGC mismatch for {name} (iftab={iftab})"
+                );
+            }
+        }
+        assert_eq!(BIFF8_FTAB[165], "MMULT");
+        assert_eq!(BIFF8_FTAB_ARGC[165], 2);
+        assert_eq!(BIFF8_FTAB[211], "LENB");
+        assert_eq!(BIFF8_FTAB_ARGC[211], 1);
+    }
+
+    #[test]
+    fn row_shift_rpn_matches_full_compile_bit_for_bit_and_rejects_hazards() {
+        let mut f = Fix::new();
+        f.sheets = vec!["Sheet1".into(), "S1".into(), "S2".into(), "-2026.05".into()];
+
+        // Positive cases: must hit fast shift and match full parse+compile byte-for-byte.
+        let positive = [
+            ("=E2*F2", "=E3*F3"),
+            ("=E2*F2", "=E20*F20"),
+            ("=E2*F2", "=E35000*F35000"),
+            ("=SUM(B2:H2)", "=SUM(B10:H10)"),
+            ("=SUM(B2:H2)", "=SUM(B200:H200)"),
+            ("=IF(A2>0,$B$1*C2,\"A2\")", "=IF(A19>0,$B$1*C19,\"A2\")"),
+            ("=VLOOKUP($A2,'-2026.05'!$A$2:$D$500,3,FALSE)", "=VLOOKUP($A42,'-2026.05'!$A$2:$D$500,3,FALSE)"),
+            ("=SUMIFS(S1!$C$2:$C$100,S1!$A$2:$A$100,A2)", "=SUMIFS(S1!$C$2:$C$100,S1!$A$2:$A$100,A99)"),
+            ("=A2+B$2", "=A15+B$2"),
+            ("=SUM($A$1:$A$10)", "=SUM($A$1:$A$10)"),
+            ("=SUM(B10:H10)", "=SUM(B2:H2)"),
+        ];
+        let mut out = Vec::new();
+        for (base, cur) in positive {
+            let base_rgce = f.go(base.trim_start_matches('=')).unwrap();
+            let slots = extract_rel_row_slots(&base_rgce).unwrap();
+            assert!(
+                try_shift_formula_rpn(base, cur, &base_rgce, &slots, &mut out),
+                "expected fast shift hit for {base} -> {cur}"
+            );
+            let full_rgce = f.go(cur.trim_start_matches('=')).unwrap();
+            assert_eq!(out, full_rgce, "bit-for-bit mismatch for {base} -> {cur}");
+        }
+
+        // Negative / hazardous cases: must reject and fall back to full parse+compile.
+        let negative = [
+            ("=1E2+A2", "=1E3+A3"),
+            ("=S1!A2", "=S2!A3"),
+            ("=A2+B2", "=A3+B2"),
+            ("=A2+B2", "=A3+B4"),
+            ("=A2+B2", "=A3+C3"),
+            ("=A2+B$2", "=A2+B$3"),
+            ("=A2+\"A2\"", "=A3+\"A3\""),
+            ("=A2+10", "=A3+11"),
+            ("=SUM(A2:A10)", "=SUM(A3:A10)"),
+            ("=A65535", "=A65537"),
+        ];
+        for (base, cur) in negative {
+            let base_rgce = f.go(base.trim_start_matches('=')).unwrap();
+            let slots = extract_rel_row_slots(&base_rgce).unwrap();
+            assert!(
+                !try_shift_formula_rpn(base, cur, &base_rgce, &slots, &mut out),
+                "hazardous pair MUST be rejected: {base} -> {cur}"
             );
         }
     }

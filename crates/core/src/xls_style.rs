@@ -106,7 +106,21 @@ fn lookup_palette(palette: &[[u8; 3]; 64], idx: u16) -> [u8; 3] {
 }
 
 #[derive(Clone, Debug, Default)]
-struct FontRec {
+pub(crate) struct ResolvedFont {
+    pub height_twips: u16,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub double_underline: bool,
+    pub accounting_underline: bool,
+    pub strikethrough: bool,
+    pub color: [u8; 3],
+    pub name: String,
+    pub norm_name: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RawFontRec {
     height_twips: u16,
     bold: bool,
     italic: bool,
@@ -114,12 +128,12 @@ struct FontRec {
     double_underline: bool,
     accounting_underline: bool,
     strikethrough: bool,
-    color: [u8; 3],
+    icv: u16,
     name: String,
 }
 
 #[derive(Clone, Debug, Default)]
-struct XfRec {
+struct RawXfRec {
     font: u16,
     format: u16,
     halign: u8,
@@ -129,13 +143,289 @@ struct XfRec {
     indent: u8,
     /// 四条边的 BIFF 线型码，顺序：左、右、上、下
     borders: [u8; 4],
-    /// 四条边的颜色（RGB），顺序同上
-    border_colors: [[u8; 3]; 4],
-    diagonal: Option<crate::style_ext::DiagBorder>,
-    /// 单元格背景填充色
-    fill: Option<[u8; 3]>,
+    /// 四条边的原始调色板索引
+    border_icvs: [u16; 4],
+    diag_flags: u8,
+    diag_kind: u8,
+    diag_icv: u16,
+    fill_fls: u8,
+    fill_icv_fore: u16,
+    fill_icv_back: u16,
+    has_fill_bytes: bool,
     /// XF 保护位 bit0（true=锁定）
     locked: bool,
+}
+
+/// 单遍 Workbook Globals 样式构建器：在 Globals 扫描过程中同步收集
+/// `PALETTE` / `FONT` / `FORMAT` / `XF` / `XFExt`，结束时再统一解析调色板，
+/// 无论 `PALETTE` 出现在 `FONT`/`XF` 之前还是之后都只需扫描 Globals 一次。
+pub(crate) struct BiffStyleBuilder {
+    palette: [[u8; 3]; 64],
+    fonts: Vec<RawFontRec>,
+    formats: HashMap<u16, String>,
+    xfs: Vec<RawXfRec>,
+    ext_colors: HashMap<usize, Vec<(u16, [u8; 3])>>,
+}
+
+impl Default for BiffStyleBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BiffStyleBuilder {
+    pub(crate) fn new() -> Self {
+        Self {
+            palette: DEFAULT_PALETTE,
+            fonts: Vec::new(),
+            formats: HashMap::new(),
+            xfs: Vec::new(),
+            ext_colors: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn feed_record(&mut self, typ: u16, body: &[u8]) {
+        match typ {
+            PALETTE_REC if body.len() >= 2 => {
+                let ccv = u16le(body, 0).unwrap_or(0) as usize;
+                for k in 0..ccv {
+                    let off = 2 + k * 4;
+                    if off + 3 <= body.len() && 8 + k < self.palette.len() {
+                        self.palette[8 + k] = [body[off], body[off + 1], body[off + 2]];
+                    }
+                }
+            }
+            FONT => {
+                if let Some(f) = parse_raw_font(body) {
+                    self.fonts.push(f);
+                }
+            }
+            FORMAT if body.len() >= 5 => {
+                let id = u16le(body, 0).unwrap();
+                let cch = u16le(body, 2).unwrap() as usize;
+                let flags = body[4];
+                let raw = &body[5..(5 + if flags & 1 == 0 { cch } else { cch * 2 }).min(body.len())];
+                let s = if flags & 1 == 0 {
+                    raw.iter().map(|&b| char::from(b)).collect()
+                } else {
+                    let units: Vec<u16> = raw
+                        .chunks(2)
+                        .map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)]))
+                        .collect();
+                    String::from_utf16_lossy(&units)
+                };
+                self.formats.insert(id, s);
+            }
+            0x087D if body.len() >= 20 => {
+                // XFExt FullColorExt supplies exact colors beyond the BIFF8 palette.
+                let index = usize::from(u16le(body, 14).unwrap());
+                let mut at = 20;
+                for _ in 0..u16le(body, 18).unwrap() {
+                    let (Some(kind), Some(size)) = (u16le(body, at), u16le(body, at + 2)) else {
+                        break;
+                    };
+                    let end = at + usize::from(size);
+                    if size < 4 || end > body.len() {
+                        break;
+                    }
+                    if size == 20 && u16le(body, at + 4) == Some(2) {
+                        let rgb = [body[at + 8], body[at + 9], body[at + 10]];
+                        let tint = u16le(body, at + 6).unwrap() as i16;
+                        let rgb = crate::style_theme::tint_rgb(
+                            rgb,
+                            tint as f32 / if tint < 0 { 32768.0 } else { 32767.0 },
+                        );
+                        self.ext_colors.entry(index).or_default().push((kind, rgb));
+                    }
+                    at = end;
+                }
+            }
+            XF => {
+                if let Some(x) = parse_raw_xf(body) {
+                    self.xfs.push(x);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn finish(self) -> (Vec<Option<CellStyle>>, Vec<ResolvedFont>) {
+        let palette = self.palette;
+        let mut fonts: Vec<ResolvedFont> = self
+            .fonts
+            .into_iter()
+            .map(|f| {
+                let norm_name = crate::style::normalize_font(&f.name);
+                ResolvedFont {
+                    height_twips: f.height_twips,
+                    bold: f.bold,
+                    italic: f.italic,
+                    underline: f.underline,
+                    double_underline: f.double_underline,
+                    accounting_underline: f.accounting_underline,
+                    strikethrough: f.strikethrough,
+                    color: lookup_palette(&palette, f.icv),
+                    name: f.name,
+                    norm_name,
+                }
+            })
+            .collect();
+
+        // BIFF8 规范（MS-XLS 2.4.122）：工作簿流中前 4 条 FONT 对应索引 0..=3，
+        // 索引 4 被保留跳过，第 5 条起对应索引 5..N。若合成流少于 4 条 FONT 且存在 1-based 引用，兼容插在槽 0。
+        let mut implicit = None;
+        if fonts.len() >= 4 {
+            let base = fonts[0].clone();
+            implicit = Some((base.norm_name.clone(), base.height_twips));
+            fonts.insert(4, base);
+        } else if !fonts.is_empty() {
+            let mut def = fonts[0].clone();
+            def.bold = false;
+            def.italic = false;
+            let mid = fonts
+                .iter()
+                .position(|f| (f.height_twips as f32 - 220.0).abs() < 1.0 && !f.bold && !f.italic)
+                .unwrap_or(0);
+            let base = &fonts[mid];
+            def.height_twips = base.height_twips;
+            def.name = base.name.clone();
+            def.norm_name = base.norm_name.clone();
+            implicit = Some((def.norm_name.clone(), def.height_twips));
+            fonts.insert(0, def);
+        }
+
+        let default_font = ResolvedFont {
+            norm_name: crate::style::normalize_font(""),
+            ..Default::default()
+        };
+        let xf_styles: Vec<Option<CellStyle>> = self
+            .xfs
+            .iter()
+            .enumerate()
+            .map(|(index, xf)| {
+                let fi = xf.font as usize;
+                let f = fonts.get(fi).unwrap_or(&default_font);
+                let fill = if xf.has_fill_bytes {
+                    if xf.fill_fls == 0 {
+                        None
+                    } else if xf.fill_fls == 1 {
+                        if (xf.fill_icv_fore as usize) < palette.len() {
+                            Some(palette[xf.fill_icv_fore as usize])
+                        } else if xf.fill_icv_fore == 64 {
+                            Some([0, 0, 0])
+                        } else {
+                            None
+                        }
+                    } else if (xf.fill_icv_fore as usize) < palette.len() {
+                        Some(palette[xf.fill_icv_fore as usize])
+                    } else if (xf.fill_icv_back as usize) < palette.len() {
+                        Some(palette[xf.fill_icv_back as usize])
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let mut st = CellStyle {
+                    bold: f.bold,
+                    italic: f.italic,
+                    underline: f.underline,
+                    double_underline: f.double_underline,
+                    accounting_underline: f.accounting_underline,
+                    strikethrough: f.strikethrough,
+                    color: f.color,
+                    fill,
+                    font: f.norm_name.clone(),
+                    size: if f.height_twips > 0 {
+                        (f.height_twips as f32 / 20.0 * 4.0).round() / 4.0
+                    } else {
+                        11.0
+                    },
+                    halign: xf.halign,
+                    valign: xf.valign,
+                    wrap: xf.wrap,
+                    shrink_to_fit: xf.shrink_to_fit,
+                    indent: xf.indent,
+                    locked: xf.locked,
+                    ..Default::default()
+                };
+                st.diagonal = (xf.diag_kind != 0 && xf.diag_flags != 0).then(|| {
+                    crate::style_ext::DiagBorder {
+                        up: xf.diag_flags & 2 != 0,
+                        down: xf.diag_flags & 1 != 0,
+                        style: crate::style::Border::ooxml_name(map_border(xf.diag_kind)).into(),
+                        color: lookup_palette(&palette, xf.diag_icv),
+                        color_theme: None,
+                    }
+                });
+                for (idx, code) in xf.borders.iter().enumerate() {
+                    st.border[idx].style = *code;
+                    if *code != 0 {
+                        st.border[idx].color = lookup_palette(&palette, xf.border_icvs[idx]);
+                    }
+                }
+                st.format = self
+                    .formats
+                    .get(&xf.format)
+                    .cloned()
+                    .or_else(|| builtin_format(xf.format).map(|s| s.to_string()))
+                    .unwrap_or_default();
+                if let Some(colors) = self.ext_colors.get(&index) {
+                    for &(kind, rgb) in colors {
+                        match kind {
+                            4 => st.fill = Some(rgb),
+                            7 => st.border[2].color = rgb,
+                            8 => st.border[3].color = rgb,
+                            9 => st.border[0].color = rgb,
+                            10 => st.border[1].color = rgb,
+                            13 => st.color = rgb,
+                            _ => {}
+                        }
+                    }
+                }
+                if st == CellStyle::default() {
+                    return None;
+                }
+                if let Some((norm_name, tw)) = &implicit {
+                    let same = &st.font == norm_name
+                        && (st.size - (*tw as f32 / 20.0)).abs() < 0.01
+                        && !st.bold
+                        && !st.italic
+                        && !st.underline
+                        && !st.double_underline
+                        && !st.strikethrough
+                        && st.color == [0, 0, 0]
+                        && st.halign == 0
+                        && st.valign == 0
+                        && !st.wrap
+                        && !st.shrink_to_fit
+                        && st.indent == 0
+                        && st.format.is_empty()
+                        && st.locked
+                        && st.fill.is_none()
+                        && st.diagonal.is_none()
+                        && st.border.iter().all(|b| b.style == 0);
+                    if same {
+                        return None;
+                    }
+                }
+                Some(st)
+            })
+            .collect();
+        (xf_styles, fonts)
+    }
+
+    pub(crate) fn finish_interned(
+        self,
+        styles: &mut crate::style::StyleTable,
+    ) -> (Vec<u16>, Vec<ResolvedFont>) {
+        let (xf_styles, fonts) = self.finish();
+        let xf_ids = xf_styles
+            .into_iter()
+            .map(|opt| opt.map_or(0, |st| styles.intern(st)))
+            .collect();
+        (xf_ids, fonts)
+    }
 }
 
 /// BIFF 线型 → 我们的 0 无 / 1 细 / 2 中 / 3 粗 / 4 双线 / 5 虚线 / 6 点线
@@ -174,21 +464,31 @@ pub struct XlsStyles {
 }
 
 fn parse_global_xf_styles(stream: &[u8]) -> (Vec<u32>, Vec<Option<CellStyle>>) {
-    // 第一趟先读 BOUNDSHEET 与自定义 PALETTE(0x0092)，确保后续解析 FONT/XF 时调色板已就绪
     let mut bounds: Vec<u32> = Vec::new();
-    let mut palette = DEFAULT_PALETTE;
+    let mut builder = BiffStyleBuilder::new();
+    let mut min_bound = usize::MAX;
     let mut i = 0usize;
     while i + 4 <= stream.len() {
+        if i >= min_bound {
+            break;
+        }
         let (typ, len) = (u16le(stream, i).unwrap(), u16le(stream, i + 2).unwrap() as usize);
         let body = &stream[(i + 4).min(stream.len())..(i + 4 + len).min(stream.len())];
+        if typ == 0x000A {
+            break;
+        }
         if typ == BOUNDSHEET {
-            bounds.push(u32le(body, 0).unwrap_or(0));
+            let off = u32le(body, 0).unwrap_or(0);
+            bounds.push(off);
+            if (off as usize) > i {
+                min_bound = min_bound.min(off as usize);
+            }
             if std::env::var("SC_XLS_DEBUG").is_ok() && body.len() >= 8 {
                 let cch = body[6] as usize;
                 let flags = body[7];
                 let raw = &body[8..(8 + if flags & 1 == 0 { cch } else { cch * 2 }).min(body.len())];
                 let name = if flags & 1 == 0 {
-                    String::from_utf8_lossy(raw).to_string()
+                    raw.iter().map(|&b| char::from(b)).collect()
                 } else {
                     let u: Vec<u16> = raw
                         .chunks(2)
@@ -196,16 +496,10 @@ fn parse_global_xf_styles(stream: &[u8]) -> (Vec<u32>, Vec<Option<CellStyle>>) {
                         .collect();
                     String::from_utf16_lossy(&u)
                 };
-                eprintln!("[sheet] off={} {:?}", u32le(body, 0).unwrap_or(0), name);
+                eprintln!("[sheet] off={off} {name:?}");
             }
-        } else if typ == PALETTE_REC && body.len() >= 2 {
-            let ccv = u16le(body, 0).unwrap_or(0) as usize;
-            for k in 0..ccv {
-                let off = 2 + k * 4;
-                if off + 3 <= body.len() && 8 + k < palette.len() {
-                    palette[8 + k] = [body[off], body[off + 1], body[off + 2]];
-                }
-            }
+        } else {
+            builder.feed_record(typ, body);
         }
         let next = (i + 4 + len).min(stream.len());
         if next <= i {
@@ -214,182 +508,7 @@ fn parse_global_xf_styles(stream: &[u8]) -> (Vec<u32>, Vec<Option<CellStyle>>) {
         i = next;
     }
     bounds.sort_unstable();
-    let globals_end = bounds
-        .first()
-        .copied()
-        .map(|off| (off as usize).min(stream.len()))
-        .unwrap_or(stream.len());
-
-    // 第二趟只读 Workbook Globals 区段（首个工作表 BOF 之前）的全局记录：FONT / FORMAT / XF
-    let mut fonts: Vec<FontRec> = Vec::new();
-    let mut formats: HashMap<u16, String> = HashMap::new();
-    let mut xfs: Vec<XfRec> = Vec::new();
-    let mut ext_colors = HashMap::<usize,Vec<(u16,[u8;3])>>::new();
-    let mut i = 0usize;
-    while i + 4 <= globals_end {
-        let (typ, len) = (u16le(stream, i).unwrap(), u16le(stream, i + 2).unwrap() as usize);
-        let body = &stream[(i + 4).min(stream.len())..(i + 4 + len).min(stream.len())];
-        match typ {
-            FONT => {
-                if let Some(f) = parse_font(body, &palette) {
-                    fonts.push(f);
-                }
-            }
-            FORMAT => {
-                if body.len() >= 5 {
-                    let id = u16le(body, 0).unwrap();
-                    let cch = u16le(body, 2).unwrap() as usize;
-                    let flags = body[4];
-                    let raw = &body[5..(5 + if flags & 1 == 0 { cch } else { cch * 2 }).min(body.len())];
-                    let s = if flags & 1 == 0 {
-                        String::from_utf8_lossy(raw).to_string()
-                    } else {
-                        let units: Vec<u16> = raw
-                            .chunks(2)
-                            .map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)]))
-                            .collect();
-                        String::from_utf16_lossy(&units)
-                    };
-                    formats.insert(id, s);
-                }
-            }
-            0x087d if body.len() >= 20 => {
-                // XFExt FullColorExt supplies exact colors beyond the BIFF8 palette.
-                let index = usize::from(u16le(body,14).unwrap());
-                let mut at=20;
-                for _ in 0..u16le(body,18).unwrap() {
-                    let (Some(kind),Some(size))=(u16le(body,at),u16le(body,at+2)) else {break};
-                    let end=at+usize::from(size);
-                    if size<4 || end>body.len(){break;}
-                    if size==20 && u16le(body,at+4)==Some(2) {
-                        let rgb=[body[at+8],body[at+9],body[at+10]];
-                        let tint=u16le(body,at+6).unwrap() as i16;
-                        let rgb=crate::style_theme::tint_rgb(rgb,tint as f32/if tint<0 {32768.}else{32767.});
-                        ext_colors.entry(index).or_default().push((kind,rgb));
-                    }
-                    at=end;
-                }
-            }
-            XF => {
-                if let Some(x) = parse_xf(body, &palette) {
-                    xfs.push(x);
-                }
-            }
-            _ => {}
-        }
-        let next = (i + 4 + len).min(stream.len());
-        if next <= i {
-            break;
-        }
-        i = next;
-    }
-
-    // BIFF8 规范（MS-XLS 2.4.122）：工作簿流中前 4 条 FONT 对应索引 0..=3，
-    // 索引 4 被保留跳过，第 5 条起对应索引 5..N。若合成流少于 4 条 FONT 且存在 1-based 引用，兼容插在槽 0。
-    let mut implicit = None;
-    if fonts.len() >= 4 {
-        let base = fonts[0].clone();
-        implicit = Some((crate::style::normalize_font(&base.name), base.height_twips));
-        fonts.insert(4, base);
-    } else if !fonts.is_empty() {
-        let mut def = fonts[0].clone();
-        def.bold = false;
-        def.italic = false;
-        let mid = fonts
-            .iter()
-            .position(|f| (f.height_twips as f32 - 220.0).abs() < 1.0 && !f.bold && !f.italic)
-            .unwrap_or(0);
-        let base = fonts[mid].clone();
-        def.height_twips = base.height_twips;
-        def.name = base.name.clone();
-        implicit = Some((crate::style::normalize_font(&def.name), def.height_twips));
-        fonts.insert(0, def);
-    }
-
-    let norm_fonts: Vec<String> = fonts.iter().map(|f| crate::style::normalize_font(&f.name)).collect();
-    let xf_styles: Vec<Option<CellStyle>> = xfs
-        .iter()
-        .enumerate().map(|(index,xf)| {
-            let fi = xf.font as usize;
-            let f = fonts.get(fi).cloned().unwrap_or_default();
-            let font_name = norm_fonts.get(fi).cloned().unwrap_or_else(|| crate::style::normalize_font(&f.name));
-            let mut st = CellStyle {
-                bold: f.bold,
-                italic: f.italic,
-                underline: f.underline,
-                double_underline: f.double_underline,
-                accounting_underline: f.accounting_underline,
-                strikethrough: f.strikethrough,
-                color: f.color,
-                fill: xf.fill,
-                font: font_name,
-                size: if f.height_twips > 0 {
-                    (f.height_twips as f32 / 20.0 * 4.0).round() / 4.0
-                } else {
-                    11.0
-                },
-                halign: xf.halign,
-                valign: xf.valign,
-                wrap: xf.wrap,
-                shrink_to_fit: xf.shrink_to_fit,
-                indent: xf.indent,
-                locked: xf.locked,
-                ..Default::default()
-            };
-            st.diagonal = xf.diagonal.clone();
-            for (idx, code) in xf.borders.iter().enumerate() {
-                st.border[idx].style = *code;
-                if *code != 0 {
-                    st.border[idx].color = xf.border_colors[idx];
-                }
-            }
-            st.format = formats
-                .get(&xf.format)
-                .cloned()
-                .or_else(|| builtin_format(xf.format).map(|s| s.to_string()))
-                .unwrap_or_default();
-            if let Some(colors) = ext_colors.get(&index) {
-                for &(kind,rgb) in colors {
-                    match kind {
-                        4 => st.fill=Some(rgb),
-                        7 => st.border[2].color=rgb,
-                        8 => st.border[3].color=rgb,
-                        9 => st.border[0].color=rgb,
-                        10 => st.border[1].color=rgb,
-                        13 => st.color=rgb,
-                        _ => {}
-                    }
-                }
-            }
-            if st == CellStyle::default() {
-                return None;
-            }
-            if let Some((norm_name, tw)) = &implicit {
-                let same = &st.font == norm_name
-                    && (st.size - (*tw as f32 / 20.0)).abs() < 0.01
-                    && !st.bold
-                    && !st.italic
-                    && !st.underline
-                    && !st.double_underline
-                    && !st.strikethrough
-                    && st.color == [0, 0, 0]
-                    && st.halign == 0
-                    && st.valign == 0
-                    && !st.wrap
-                    && !st.shrink_to_fit
-                    && st.indent == 0
-                    && st.format.is_empty()
-                    && st.locked
-                    && st.fill.is_none()
-                    && st.diagonal.is_none()
-                    && st.border.iter().all(|b| b.style == 0);
-                if same {
-                    return None;
-                }
-            }
-            Some(st)
-        })
-        .collect();
+    let (xf_styles, _) = builder.finish();
     (bounds, xf_styles)
 }
 
@@ -403,25 +522,28 @@ pub fn parse(stream: &[u8]) -> XlsStyles {
     let mut out = XlsStyles {
         sheets: vec![SheetStyles::default(); bounds.len()],
     };
+    if bounds.is_empty() {
+        return out;
+    }
 
-    // 逐表扫 COLINFO / ROW / 单元格记录，解析 XF 索引
+    // 逐表扫 COLINFO / ROW / 单元格记录，解析 XF 索引（直接从首个工作表偏移开始，跳过 Globals）
     let mut cur: Option<usize> = None;
     let mut next_bound = 0usize;
-    let mut i = 0usize;
+    let mut stream_depth = 0u32;
+    let mut i = (bounds[0] as usize).min(stream.len());
     while i + 4 <= stream.len() {
         while next_bound < bounds.len() && (i as u32) >= bounds[next_bound] {
             cur = Some(next_bound);
+            stream_depth = 0;
             next_bound += 1;
         }
         let (typ, len) = (u16le(stream, i).unwrap(), u16le(stream, i + 2).unwrap() as usize);
         let body = &stream[(i + 4).min(stream.len())..(i + 4 + len).min(stream.len())];
         if let Some(si) = cur {
-            let mut push = |r: u32, c: u32, ixfe: u16| {
-                if let Some(st) = build_cell_style(ixfe) {
-                    out.sheets[si].cells.push((r, c, st));
-                }
-            };
             match typ {
+                0x0809 => stream_depth += 1,
+                0x000A if stream_depth > 1 => stream_depth -= 1,
+                _ if stream_depth > 1 => {}
                 COLINFO if body.len() >= 8 => {
                     let ixfe = u16le(body, 6).unwrap_or(15);
                     if let Some((c1, c2)) = crate::xls_layout::physical_columns(body).filter(|_| ixfe != 0 && ixfe != 15) {
@@ -446,7 +568,9 @@ pub fn parse(stream: &[u8]) -> XlsStyles {
                     let r = u16le(body, 0).unwrap() as u32;
                     let c = u16le(body, 2).unwrap() as u32;
                     let ixfe = u16le(body, 4).unwrap();
-                    push(r, c, ixfe);
+                    if let Some(st) = build_cell_style(ixfe) {
+                        out.sheets[si].cells.push((r, c, st));
+                    }
                 }
                 MULRK if body.len() >= 6 => {
                     let r = u16le(body, 0).unwrap() as u32;
@@ -454,7 +578,9 @@ pub fn parse(stream: &[u8]) -> XlsStyles {
                     let n = (body.len().saturating_sub(6)) / 6;
                     for k in 0..n {
                         let ixfe = u16le(body, 4 + k * 6).unwrap();
-                        push(r, c1 + k as u32, ixfe);
+                        if let Some(st) = build_cell_style(ixfe) {
+                            out.sheets[si].cells.push((r, c1 + k as u32, st));
+                        }
                     }
                 }
                 MULBLANK if body.len() >= 6 => {
@@ -463,7 +589,9 @@ pub fn parse(stream: &[u8]) -> XlsStyles {
                     let n = (body.len().saturating_sub(6)) / 2;
                     for k in 0..n {
                         let ixfe = u16le(body, 4 + k * 2).unwrap();
-                        push(r, c1 + k as u32, ixfe);
+                        if let Some(st) = build_cell_style(ixfe) {
+                            out.sheets[si].cells.push((r, c1 + k as u32, st));
+                        }
                     }
                 }
                 _ => {}
@@ -478,7 +606,7 @@ pub fn parse(stream: &[u8]) -> XlsStyles {
     out
 }
 
-fn parse_font(b: &[u8], palette: &[[u8; 3]; 64]) -> Option<FontRec> {
+fn parse_raw_font(b: &[u8]) -> Option<RawFontRec> {
     if b.len() < 16 {
         return None;
     }
@@ -492,7 +620,7 @@ fn parse_font(b: &[u8], palette: &[[u8; 3]; 64]) -> Option<FontRec> {
     let flags = b[15];
     let raw = &b[(16).min(b.len())..(16 + if flags & 1 == 0 { cch } else { cch * 2 }).min(b.len())];
     let name = if flags & 1 == 0 {
-        String::from_utf8_lossy(raw).to_string()
+        raw.iter().map(|&ch| char::from(ch)).collect()
     } else {
         let units: Vec<u16> = raw
             .chunks(2)
@@ -500,7 +628,7 @@ fn parse_font(b: &[u8], palette: &[[u8; 3]; 64]) -> Option<FontRec> {
             .collect();
         String::from_utf16_lossy(&units)
     };
-    Some(FontRec {
+    Some(RawFontRec {
         height_twips: height,
         bold: grbit & 1 != 0 || weight >= 700,
         italic: grbit & 2 != 0,
@@ -508,12 +636,12 @@ fn parse_font(b: &[u8], palette: &[[u8; 3]; 64]) -> Option<FontRec> {
         underline: uls != 0,
         double_underline: uls == 2 || uls == 0x22,
         accounting_underline: matches!(uls, 0x21 | 0x22),
-        color: lookup_palette(palette, icv),
+        icv,
         name,
     })
 }
 
-fn parse_xf(b: &[u8], palette: &[[u8; 3]; 64]) -> Option<XfRec> {
+fn parse_raw_xf(b: &[u8]) -> Option<RawXfRec> {
     if b.len() < 16 {
         return None;
     }
@@ -553,46 +681,22 @@ fn parse_xf(b: &[u8], palette: &[[u8; 3]; 64]) -> Option<XfRec> {
         map_border(((b_u32_10 >> 8) & 0x0F) as u8),
         map_border(((b_u32_10 >> 12) & 0x0F) as u8),
     ];
-    let icv_left = ((b_u32_10 >> 16) & 0x7F) as u16;
-    let icv_right = ((b_u32_10 >> 23) & 0x7F) as u16;
-    let icv_top = (b_u32_14 & 0x7F) as u16;
-    let icv_bottom = ((b_u32_14 >> 7) & 0x7F) as u16;
-    let border_colors = [
-        lookup_palette(palette, icv_left),
-        lookup_palette(palette, icv_right),
-        lookup_palette(palette, icv_top),
-        lookup_palette(palette, icv_bottom),
+    let border_icvs = [
+        ((b_u32_10 >> 16) & 0x7F) as u16,
+        ((b_u32_10 >> 23) & 0x7F) as u16,
+        (b_u32_14 & 0x7F) as u16,
+        ((b_u32_14 >> 7) & 0x7F) as u16,
     ];
-
-    // 填充底色：b[17] 高 6 位（即 u32@14 >> 26）为 fls 图案码；u16@18 低 7 位为 icvFore，7..13 位为 icvBack
-    let fill = if b.len() >= 20 {
+    let has_fill_bytes = b.len() >= 20;
+    let (fill_fls, fill_icv_fore, fill_icv_back) = if has_fill_bytes {
         let fls = b[17] >> 2;
         let fill_word = u16le(b, 18).unwrap_or(0);
-        let icv_fore = fill_word & 0x007F;
-        let icv_back = (fill_word >> 7) & 0x007F;
-        if fls == 0 {
-            None
-        } else if fls == 1 {
-            if (icv_fore as usize) < palette.len() {
-                Some(palette[icv_fore as usize])
-            } else if icv_fore == 64 {
-                Some([0, 0, 0])
-            } else {
-                None
-            }
-        } else if (icv_fore as usize) < palette.len() {
-            Some(palette[icv_fore as usize])
-        } else if (icv_back as usize) < palette.len() {
-            Some(palette[icv_back as usize])
-        } else {
-            None
-        }
+        (fls, fill_word & 0x007F, (fill_word >> 7) & 0x007F)
     } else {
-        None
+        (0, 0, 0)
     };
-
     let locked = u16le(b, 4).unwrap_or(1) & 0x0001 != 0;
-    Some(XfRec {
+    Some(RawXfRec {
         font: ifnt,
         format: ifmt,
         halign,
@@ -601,19 +705,14 @@ fn parse_xf(b: &[u8], palette: &[[u8; 3]; 64]) -> Option<XfRec> {
         shrink_to_fit,
         indent,
         borders,
-        border_colors,
-        diagonal: {
-            let flags = b_u32_10 >> 30;
-            let kind = ((b_u32_14 >> 21) & 15) as u8;
-            (kind != 0 && flags != 0).then(|| crate::style_ext::DiagBorder {
-                up: flags & 2 != 0,
-                down: flags & 1 != 0,
-                style: crate::style::Border::ooxml_name(map_border(kind)).into(),
-                color: lookup_palette(palette, ((b_u32_14 >> 14) & 127) as u16),
-                color_theme: None,
-            })
-        },
-        fill,
+        border_icvs,
+        diag_flags: (b_u32_10 >> 30) as u8,
+        diag_kind: ((b_u32_14 >> 21) & 15) as u8,
+        diag_icv: ((b_u32_14 >> 14) & 127) as u16,
+        fill_fls,
+        fill_icv_fore,
+        fill_icv_back,
+        has_fill_bytes,
         locked,
     })
 }
@@ -628,7 +727,7 @@ pub fn debug_tables(stream: &[u8]) {
         let (typ, len) = (u16le(stream, i).unwrap(), u16le(stream, i + 2).unwrap() as usize);
         let body = &stream[(i + 4).min(stream.len())..(i + 4 + len).min(stream.len())];
         if typ == FONT {
-            match parse_font(body, &palette) {
+            match parse_raw_font(body) {
                 Some(f) => {
                     eprintln!(
                         "FONT[{fi}] len={} {:?} {}pt bold={} color={:?}",
@@ -636,17 +735,17 @@ pub fn debug_tables(stream: &[u8]) {
                         f.name,
                         f.height_twips as f32 / 20.0,
                         f.bold,
-                        f.color
+                        lookup_palette(&palette, f.icv)
                     );
                     fi += 1;
                 }
                 None => eprintln!("FONT[?] len={} 解析失败 {:02x?}", body.len(), &body[..body.len().min(16)]),
             }
         } else if typ == XF {
-            if let Some(x) = parse_xf(body, &palette) {
+            if let Some(x) = parse_raw_xf(body) {
                 eprintln!(
-                    "XF[{xi}] font={} fmt={} align={} wrap={} fill={:?}",
-                    x.font, x.format, x.halign, x.wrap, x.fill
+                    "XF[{xi}] font={} fmt={} align={} wrap={} fls={}",
+                    x.font, x.format, x.halign, x.wrap, x.fill_fls
                 );
                 xi += 1;
             }
@@ -663,6 +762,9 @@ pub fn debug_tables(stream: &[u8]) {
 /// 消除 50 万单元格逐格克隆 `CellStyle` 与重复 `StyleTable::intern` 的开销。
 pub fn apply_stream_to_workbook(stream: &[u8], wb: &mut crate::model::Workbook) {
     let (bounds, xf_styles) = parse_global_xf_styles(stream);
+    if bounds.is_empty() {
+        return;
+    }
     let xf_ids: Vec<u16> = xf_styles
         .into_iter()
         .map(|opt| opt.map_or(0, |st| wb.styles.intern(st)))
@@ -671,10 +773,12 @@ pub fn apply_stream_to_workbook(stream: &[u8], wb: &mut crate::model::Workbook) 
 
     let mut cur: Option<usize> = None;
     let mut next_bound = 0usize;
-    let mut i = 0usize;
+    let mut stream_depth = 0u32;
+    let mut i = (bounds[0] as usize).min(stream.len());
     while i + 4 <= stream.len() {
         while next_bound < bounds.len() && (i as u32) >= bounds[next_bound] {
             cur = Some(next_bound);
+            stream_depth = 0;
             next_bound += 1;
         }
         let (typ, len) = (u16le(stream, i).unwrap(), u16le(stream, i + 2).unwrap() as usize);
@@ -682,6 +786,9 @@ pub fn apply_stream_to_workbook(stream: &[u8], wb: &mut crate::model::Workbook) 
         if let Some(si) = cur {
             if let Some(sh) = wb.sheets.get_mut(si) {
                 match typ {
+                    0x0809 => stream_depth += 1,
+                    0x000A if stream_depth > 1 => stream_depth -= 1,
+                    _ if stream_depth > 1 => {}
                     COLINFO if body.len() >= 8 => {
                         let ixfe = u16le(body, 6).unwrap_or(15);
                         if let Some((c1, c2)) =
@@ -711,7 +818,7 @@ pub fn apply_stream_to_workbook(stream: &[u8], wb: &mut crate::model::Workbook) 
                         let c = u16le(body, 2).unwrap() as u32;
                         let id = style_id(u16le(body, 4).unwrap());
                         if id != 0 {
-                            sh.set_style_loaded(r, c, id);
+                            sh.styles.insert(crate::model::CellRef::new(r, c), id);
                         }
                     }
                     MULRK if body.len() >= 6 => {
@@ -721,7 +828,7 @@ pub fn apply_stream_to_workbook(stream: &[u8], wb: &mut crate::model::Workbook) 
                         for k in 0..n {
                             let id = style_id(u16le(body, 4 + k * 6).unwrap());
                             if id != 0 {
-                                sh.set_style_loaded(r, c1 + k as u32, id);
+                                sh.styles.insert(crate::model::CellRef::new(r, c1 + k as u32), id);
                             }
                         }
                     }
@@ -732,7 +839,7 @@ pub fn apply_stream_to_workbook(stream: &[u8], wb: &mut crate::model::Workbook) 
                         for k in 0..n {
                             let id = style_id(u16le(body, 4 + k * 2).unwrap());
                             if id != 0 {
-                                sh.set_style_loaded(r, c1 + k as u32, id);
+                                sh.styles.insert(crate::model::CellRef::new(r, c1 + k as u32), id);
                             }
                         }
                     }

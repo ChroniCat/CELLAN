@@ -13,14 +13,42 @@ use crate::model::{Sheet, Value, Workbook};
 use crate::style::CellStyle;
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::Path;
+
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517cc1b727220a95;
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for ch in chunks.by_ref() {
+            let v = u64::from_ne_bytes(ch.try_into().unwrap());
+            h = (h.rotate_left(5) ^ v).wrapping_mul(K);
+        }
+        let rem = chunks.remainder();
+        for &b in rem {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 const BOF: u16 = 0x0809;
 /// BIFF8 工作表保护：PROTECT(0x0012) + 旧式 16 位口令哈希 PASSWORD(0x0013)
 const PROTECT: u16 = 0x0012;
 const PASSWORD: u16 = 0x0013;
 const EOF: u16 = 0x000A;
-const CODEPAGE: u16 = 0x0042;
 const CALCMODE: u16 = 0x000D;
 const FONT: u16 = 0x0031;
 const FORMAT: u16 = 0x041E;
@@ -35,6 +63,7 @@ const CONTINUE: u16 = 0x003C;
 const LABEL: u16 = 0x0204;
 const NUMBER: u16 = 0x0203;
 const RK: u16 = 0x027E;
+const MULRK: u16 = 0x00BD;
 const BOOLERR: u16 = 0x0205;
 const MERGEDCELLS: u16 = 0x00E5;
 const FORMULA: u16 = 0x0006;
@@ -42,8 +71,7 @@ const STRING: u16 = 0x0207;
 const SUPBOOK: u16 = 0x01AE;
 const EXTERNSHEET: u16 = 0x0017;
 const NAME: u16 = 0x0018;
-const WINDOW1: u16 = 0x003D;
-const STYLE: u16 = 0x0293;
+const RECALCID: u16 = 0x01C1;
 
 /// 合法骨架：Excel 生成的空工作簿里的 全局流前缀 / 字体+XF 块 / STYLE 记录
 const TPL_PREFIX: &[u8] = include_bytes!("xls_tpl/prefix.bin");
@@ -275,7 +303,7 @@ fn encode_rk(n: f64) -> Option<u32> {
 /// - 严格遵守每条 `SST`/`CONTINUE` 记录体 <= 8224 字节，支持跨 `CONTINUE` 续接超长字符串（首字节携带续接 grbit）。
 #[derive(Default)]
 struct XlsSst<'a> {
-    map: HashMap<&'a str, u32>,
+    map: FxHashMap<&'a str, u32>,
     entries: Vec<&'a str>,
     total_refs: u32,
 }
@@ -290,7 +318,9 @@ impl<'a> XlsSst<'a> {
     }
 
     fn from_workbook(wb: &'a Workbook) -> Self {
-        let mut counts: HashMap<&'a str, u32> = HashMap::new();
+        let mut counts: FxHashMap<&'a str, u32> = FxHashMap::default();
+        let mut sst = Self::default();
+        // 单遍扫描所有非公式文本单元格：首次超 255 字符或第 2 次出现立即晋升入 SST
         for sh in &wb.sheets {
             for (_, cell) in sh.iter_views() {
                 let s: &'a str = match cell {
@@ -301,31 +331,25 @@ impl<'a> XlsSst<'a> {
                     },
                     _ => continue,
                 };
-                *counts.entry(s).or_insert(0) += 1;
+                let cnt = counts.entry(s).or_insert(0);
+                *cnt += 1;
+                if *cnt == 1 {
+                    // UTF-16 码元数恒 <= UTF-8 字节数，仅字节数 > 255 时才需精确计数
+                    if s.len() > 255 && Self::char_len(s) > 255 {
+                        let idx = sst.entries.len() as u32;
+                        sst.map.insert(s, idx);
+                        sst.entries.push(s);
+                    }
+                } else if *cnt == 2 && !sst.map.contains_key(s) {
+                    let idx = sst.entries.len() as u32;
+                    sst.map.insert(s, idx);
+                    sst.entries.push(s);
+                }
             }
         }
-        let mut sst = Self::default();
-        for sh in &wb.sheets {
-            for (_, cell) in sh.iter_views() {
-                let s: &'a str = match cell {
-                    crate::store::CellView::Value(Value::Text(t)) => t.as_ref(),
-                    crate::store::CellView::Cell(c) if c.formula.is_none() => match &c.value {
-                        Value::Text(t) => t.as_ref(),
-                        _ => continue,
-                    },
-                    _ => continue,
-                };
-                if let Some(&cnt) = counts.get(s) {
-                    // 出现 >= 2 次，或超过 BIFF8 LABEL 255 字符上限时全部走 SST+CONTINUE
-                    if cnt >= 2 || Self::char_len(s) > 255 {
-                        if !sst.map.contains_key(s) {
-                            let idx = sst.entries.len() as u32;
-                            sst.map.insert(s, idx);
-                            sst.entries.push(s);
-                        }
-                        sst.total_refs = sst.total_refs.saturating_add(1);
-                    }
-                }
+        for &s in &sst.entries {
+            if let Some(&cnt) = counts.get(s) {
+                sst.total_refs = sst.total_refs.saturating_add(cnt);
             }
         }
         sst
@@ -341,6 +365,7 @@ impl<'a> XlsSst<'a> {
             return;
         }
         const MAX_REC_BODY: usize = 8224;
+        let mut u16_buf: Vec<u16> = Vec::with_capacity(256);
         let mut rec_start = begin_rec(out, SST);
         push_u32(out, self.total_refs);
         push_u32(out, self.entries.len() as u32);
@@ -379,17 +404,18 @@ impl<'a> XlsSst<'a> {
                     }
                 }
             } else {
-                let units: Vec<u16> = s.encode_utf16().take(u16::MAX as usize).collect();
-                let full_len = 3 + units.len() * 2;
+                u16_buf.clear();
+                u16_buf.extend(s.encode_utf16().take(u16::MAX as usize));
+                let full_len = 3 + u16_buf.len() * 2;
                 let cur_len = out.len() - rec_start;
                 if full_len <= MAX_REC_BODY {
                     if cur_len + full_len > MAX_REC_BODY {
                         end_rec(out, rec_start);
                         rec_start = begin_rec(out, CONTINUE);
                     }
-                    push_u16(out, units.len() as u16);
+                    push_u16(out, u16_buf.len() as u16);
                     out.push(1); // UTF-16LE
-                    for &u in &units {
+                    for &u in &u16_buf {
                         push_u16(out, u);
                     }
                 } else {
@@ -397,10 +423,10 @@ impl<'a> XlsSst<'a> {
                         end_rec(out, rec_start);
                         rec_start = begin_rec(out, CONTINUE);
                     }
-                    push_u16(out, units.len() as u16);
+                    push_u16(out, u16_buf.len() as u16);
                     out.push(1); // UTF-16LE
                     let mut off = 0usize;
-                    while off < units.len() {
+                    while off < u16_buf.len() {
                         let avail = MAX_REC_BODY.saturating_sub(out.len() - rec_start);
                         let max_units = avail / 2;
                         if max_units == 0 {
@@ -409,8 +435,8 @@ impl<'a> XlsSst<'a> {
                             out.push(1); // continuation grbit: UTF-16LE
                             continue;
                         }
-                        let take = max_units.min(units.len() - off);
-                        for &u in &units[off..off + take] {
+                        let take = max_units.min(u16_buf.len() - off);
+                        for &u in &u16_buf[off..off + take] {
                             push_u16(out, u);
                         }
                         off += take;
@@ -569,21 +595,28 @@ fn biff_border(style: u8) -> u8 {
 }
 
 struct Tables {
+    base_fonts: u16,
+    base_xfs: u16,
     palette: Palette,
     fonts: Vec<FontKey>,
     font_ids: HashMap<FontKey, u16>,
     formats: Vec<(u16, String)>,
+    format_ids: HashMap<String, u16>,
     xf_ids: HashMap<XfKey, u16>,
     xfs: Vec<XfKey>,
 }
 
 impl Tables {
     fn new() -> Self {
+        let (base_fonts, base_xfs) = tpl_counts();
         Self {
+            base_fonts,
+            base_xfs,
             palette: Palette::new(),
             fonts: Vec::new(),
             font_ids: HashMap::new(),
             formats: Vec::new(),
+            format_ids: HashMap::new(),
             xf_ids: HashMap::new(),
             xfs: Vec::new(),
         }
@@ -604,7 +637,7 @@ impl Tables {
             return *id;
         }
         // Excel 的字体索引是 1-based：第 p 条 FONT 记录用索引 p+1 引用
-        let id = tpl_counts().0 + 1 + self.fonts.len() as u16;
+        let id = self.base_fonts + 1 + self.fonts.len() as u16;
         self.fonts.push(key.clone());
         self.font_ids.insert(key, id);
         id
@@ -614,11 +647,13 @@ impl Tables {
         if let Some(id) = builtin_id(code) {
             return id;
         }
-        if let Some((id, _)) = self.formats.iter().find(|(_, c)| c == code) {
-            return *id;
+        if let Some(&id) = self.format_ids.get(code) {
+            return id;
         }
         let id = 164 + self.formats.len() as u16;
-        self.formats.push((id, code.to_string()));
+        let owned = code.to_string();
+        self.formats.push((id, owned.clone()));
+        self.format_ids.insert(owned, id);
         id
     }
 
@@ -656,7 +691,7 @@ impl Tables {
         if let Some(id) = self.xf_ids.get(&key) {
             return *id;
         }
-        let id = tpl_counts().1 + self.xfs.len() as u16;
+        let id = self.base_xfs + self.xfs.len() as u16;
         self.xfs.push(key.clone());
         self.xf_ids.insert(key, id);
         id
@@ -730,6 +765,12 @@ fn xf_record(x: &XfKey) -> Vec<u8> {
     rec_body(XF, b)
 }
 
+struct ColFormulaTemplate {
+    base_text: String,
+    base_rgce: Vec<u8>,
+    rel_rows: Vec<(u16, u16)>,
+}
+
 fn sheet_stream(
     sheet: &Sheet,
     sheet_index: usize,
@@ -739,7 +780,7 @@ fn sheet_stream(
     books: &[crate::xls_formula::BookSheets],
     style_table: &crate::style::StyleTable,
     tables: &mut Tables,
-    styles_cache: &mut HashMap<u16, u16>,
+    styles_cache: &mut Vec<u16>,
     sst: &XlsSst<'_>,
     calc_manual: bool,
 ) -> Result<Vec<u8>> {
@@ -758,17 +799,10 @@ fn sheet_stream(
     // Excel/WPS 都按自动计算打开（缓存值虽在，模式提示错误）。0=手动，1=自动。
     rec(&mut out, CALCMODE, &w16(if calc_manual { 0 } else { 1 }));
 
-    // 单遍收集非空单元格并同步统计 rmax / cmax
-    let mut rmax = 0u32;
-    let mut cmax = 0u32;
-    let mut cells: Vec<(u32, u32, crate::store::CellView<'_>)> = Vec::with_capacity(sheet.len());
-    for (cref, cell) in sheet.iter_views() {
-        rmax = rmax.max(cref.row);
-        cmax = cmax.max(cref.col);
-        if !cell.is_blank() {
-            cells.push((cref.row, cref.col, cell));
-        }
-    }
+    let (rmax, cmax) = sheet
+        .used_bounds()
+        .map(|(_, _, r2, c2)| (r2, c2))
+        .unwrap_or((0, 0));
     {
         let s = begin_rec(&mut out, DIMENSIONS);
         push_u32(&mut out, 0);
@@ -816,40 +850,133 @@ fn sheet_stream(
         end_rec(&mut out, s);
     }
 
-    // 单元格
-    cells.sort_unstable_by_key(|(r, c, _)| (*r, *c));
-    for (r, c, cell) in cells {
-        let sid = sheet.style_of(r, c);
-        let xf = match styles_cache.get(&sid) {
-            Some(v) => *v,
+    // 直接流式遍历 Store（严格按 (row, col) 升序并附带显式样式，零 600k Vec 分配/排序，
+    // 同行连续 RK 自动合并为 MULRK，同列行偏移公式零 AST 解析复用已编译 RPN）
+    let has_row_styles = !sheet.row_styles.is_empty();
+    let has_col_styles = !sheet.col_styles.is_empty();
+    let mut tokens_buf: Vec<u8> = Vec::with_capacity(64);
+    let mut extra_buf: Vec<u8> = Vec::new();
+    let mut col_formula_cache: Vec<Option<ColFormulaTemplate>> = Vec::new();
+    let mut mulrk_run: Vec<(u16, u32)> = Vec::with_capacity(64);
+    let mut mulrk_row = 0u32;
+    let mut mulrk_start_col = 0u32;
+    let mut mulrk_next_col = 0u32;
+
+    let flush_mulrk = |out: &mut Vec<u8>,
+                       run: &mut Vec<(u16, u32)>,
+                       row: u32,
+                       start_col: u32| {
+        if run.is_empty() {
+            return;
+        }
+        if run.len() == 1 {
+            let (xf, rk) = run[0];
+            let s = begin_rec(out, RK);
+            push_u16(out, row as u16);
+            push_u16(out, start_col as u16);
+            push_u16(out, xf);
+            push_u32(out, rk);
+            end_rec(out, s);
+        } else {
+            let last_col = start_col + (run.len() as u32) - 1;
+            let s = begin_rec(out, MULRK);
+            push_u16(out, row as u16);
+            push_u16(out, start_col as u16);
+            for &(xf, rk) in run.iter() {
+                push_u16(out, xf);
+                push_u32(out, rk);
+            }
+            push_u16(out, last_col as u16);
+            end_rec(out, s);
+        }
+        run.clear();
+    };
+
+    for (cref, cell, explicit_sid) in sheet.cells().iter_with_explicit_style(&sheet.styles) {
+        if cell.is_blank() {
+            continue;
+        }
+        let r = cref.row;
+        let c = cref.col;
+        let sid = match explicit_sid {
+            Some(s) => s,
             None => {
-                let v = tables.xf(style_table.get(sid));
-                styles_cache.insert(sid, v);
-                v
+                if has_row_styles {
+                    if let Some(&rs) = sheet.row_styles.get(&r) {
+                        rs
+                    } else if has_col_styles {
+                        sheet.col_styles.get(&c).copied().unwrap_or(0)
+                    } else {
+                        0
+                    }
+                } else if has_col_styles {
+                    sheet.col_styles.get(&c).copied().unwrap_or(0)
+                } else {
+                    0
+                }
             }
         };
+        let sidx = usize::from(sid);
+        if sidx >= styles_cache.len() {
+            styles_cache.resize(sidx + 1, u16::MAX);
+        }
+        let mut xf = styles_cache[sidx];
+        if xf == u16::MAX {
+            xf = tables.xf(style_table.get(sid));
+            styles_cache[sidx] = xf;
+        }
         if let Some(text) = cell.formula() {
-            let node = crate::formula::parse(text.trim_start_matches('='))
-                .map_err(|e| anyhow::anyhow!(
-                    "{}!{} 的公式 {text} 解析失败（{e:?}），无法写入 .xls",
-                    sheet.name,
-                    crate::model::cell_name(r, c)
-                ))?;
-            let mut comp = crate::xls_formula::Compiler {
-                sheets: all_sheets,
-                cur_sheet: sheet_index,
-                externs,
-                names,
-                books,
-                extra: Vec::new(),
-            };
-            let tokens = comp.compile(&node).map_err(|e| {
-                anyhow::anyhow!(
-                    "{}!{} 的公式 {text} 写不进 .xls：{e}",
-                    sheet.name,
-                    crate::model::cell_name(r, c)
-                )
-            })?;
+            flush_mulrk(&mut out, &mut mulrk_run, mulrk_row, mulrk_start_col);
+            extra_buf.clear();
+            let cidx = c as usize;
+            let cache_hit = col_formula_cache
+                .get(cidx)
+                .and_then(|slot| slot.as_ref())
+                .is_some_and(|tmpl| {
+                    crate::xls_formula::try_shift_formula_rpn(
+                        &tmpl.base_text,
+                        text,
+                        &tmpl.base_rgce,
+                        &tmpl.rel_rows,
+                        &mut tokens_buf,
+                    )
+                });
+            if !cache_hit {
+                let node = crate::formula::parse(text.trim_start_matches('='))
+                    .map_err(|e| anyhow::anyhow!(
+                        "{}!{} 的公式 {text} 解析失败（{e:?}），无法写入 .xls",
+                        sheet.name,
+                        crate::model::cell_name(r, c)
+                    ))?;
+                let mut comp = crate::xls_formula::Compiler {
+                    sheets: all_sheets,
+                    cur_sheet: sheet_index,
+                    externs,
+                    names,
+                    books,
+                    extra: std::mem::take(&mut extra_buf),
+                };
+                comp.compile_into(&node, &mut tokens_buf).map_err(|e| {
+                    anyhow::anyhow!(
+                        "{}!{} 的公式 {text} 写不进 .xls：{e}",
+                        sheet.name,
+                        crate::model::cell_name(r, c)
+                    )
+                })?;
+                extra_buf = comp.extra;
+                if extra_buf.is_empty() && cidx < 256 {
+                    if let Some(rel_rows) = crate::xls_formula::extract_rel_row_slots(&tokens_buf) {
+                        if col_formula_cache.len() <= cidx {
+                            col_formula_cache.resize_with(cidx + 1, || None);
+                        }
+                        col_formula_cache[cidx] = Some(ColFormulaTemplate {
+                            base_text: text.to_owned(),
+                            base_rgce: tokens_buf.clone(),
+                            rel_rows,
+                        });
+                    }
+                }
+            }
             let val = cell.value();
             let (cached, follow) = cached_value(val.as_ref());
             let s = begin_rec(&mut out, FORMULA);
@@ -859,10 +986,10 @@ fn sheet_stream(
             out.extend_from_slice(&cached);
             push_u16(&mut out, 0); // grbit
             push_u32(&mut out, 0); // chn
-            push_u16(&mut out, tokens.len() as u16);
-            out.extend_from_slice(&tokens);
+            push_u16(&mut out, tokens_buf.len() as u16);
+            out.extend_from_slice(&tokens_buf);
             // 数组常量的值跟在记号流后面（rgcb）
-            out.extend_from_slice(&comp.extra);
+            out.extend_from_slice(&extra_buf);
             end_rec(&mut out, s);
             if let Some(sr) = follow {
                 write_biff_string_rec(&mut out, &sr);
@@ -873,13 +1000,17 @@ fn sheet_stream(
         match val.as_ref() {
             Value::Number(n) => {
                 if let Some(rk) = encode_rk(*n) {
-                    let s = begin_rec(&mut out, RK);
-                    push_u16(&mut out, r as u16);
-                    push_u16(&mut out, c as u16);
-                    push_u16(&mut out, xf);
-                    push_u32(&mut out, rk);
-                    end_rec(&mut out, s);
+                    if !mulrk_run.is_empty() && (r != mulrk_row || c != mulrk_next_col) {
+                        flush_mulrk(&mut out, &mut mulrk_run, mulrk_row, mulrk_start_col);
+                    }
+                    if mulrk_run.is_empty() {
+                        mulrk_row = r;
+                        mulrk_start_col = c;
+                    }
+                    mulrk_run.push((xf, rk));
+                    mulrk_next_col = c + 1;
                 } else {
+                    flush_mulrk(&mut out, &mut mulrk_run, mulrk_row, mulrk_start_col);
                     let s = begin_rec(&mut out, NUMBER);
                     push_u16(&mut out, r as u16);
                     push_u16(&mut out, c as u16);
@@ -889,6 +1020,7 @@ fn sheet_stream(
                 }
             }
             Value::Text(t) => {
+                flush_mulrk(&mut out, &mut mulrk_run, mulrk_row, mulrk_start_col);
                 if let Some(sst_idx) = sst.get(t) {
                     let s = begin_rec(&mut out, LABELSST);
                     push_u16(&mut out, r as u16);
@@ -906,6 +1038,7 @@ fn sheet_stream(
                 }
             }
             Value::Bool(v) => {
+                flush_mulrk(&mut out, &mut mulrk_run, mulrk_row, mulrk_start_col);
                 let s = begin_rec(&mut out, BOOLERR);
                 push_u16(&mut out, r as u16);
                 push_u16(&mut out, c as u16);
@@ -915,6 +1048,7 @@ fn sheet_stream(
                 end_rec(&mut out, s);
             }
             Value::Error(e) => {
+                flush_mulrk(&mut out, &mut mulrk_run, mulrk_row, mulrk_start_col);
                 // BOOLERR 的字节序是 (bBoolErr, fError)：错误时第 1 字节放错误码、
                 // 第 2 字节置 1。写反了读端就会把 1 当错误码，整格丢掉。
                 let s = begin_rec(&mut out, BOOLERR);
@@ -928,6 +1062,7 @@ fn sheet_stream(
             Value::Empty => {}
         }
     }
+    flush_mulrk(&mut out, &mut mulrk_run, mulrk_row, mulrk_start_col);
 
     // 合并区
     for merges in sheet.merges.chunks(1027) {
@@ -1160,7 +1295,7 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
     // XF 0 必须是"常规"样式
     let _ = tables.xf(&CellStyle::default());
 
-    let mut cache: HashMap<u16, u16> = HashMap::new();
+    let mut cache: Vec<u16> = vec![u16::MAX; 64];
     let mut sheets: Vec<Vec<u8>> = Vec::new();
     let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
     let mut externs = crate::xls_formula::Externs::default();
@@ -1257,6 +1392,13 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
         if typ==0x0809 && let Some(cipher)=&cipher {rec(&mut g,0x002f,&cipher.header);}
         globals+=4+len;
     }
+    if !wb.needs_full_calc_on_load() && !wb.calc_manual {
+        // MS-XLS §2.4.215 RecalcId: 仅当缓存已知最新时写出非零 engine ID，支持复开零全算复用缓存。
+        let mut rc = [0u8; 8];
+        rc[0..2].copy_from_slice(&RECALCID.to_le_bytes());
+        rc[4..8].copy_from_slice(&191029u32.to_le_bytes());
+        rec(&mut g, RECALCID, &rc);
+    }
     if tables.palette.colors != crate::xls_style::DEFAULT_PALETTE {
         let mut colors = 56u16.to_le_bytes().to_vec();
         for rgb in &tables.palette.colors[8..] {
@@ -1267,18 +1409,18 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
     }
     g.extend_from_slice(TPL_FONTS_XFS);
 
-    let (base_fonts, base_xfs) = tpl_counts();
-    for (id, code) in tables.formats.clone() {
-        let mut b = Vec::new();
-        b.extend_from_slice(&w16(id));
-        b.extend_from_slice(&unicode_str(&code));
+    let (base_fonts, base_xfs) = (tables.base_fonts, tables.base_xfs);
+    for (id, code) in &tables.formats {
+        let mut b = Vec::with_capacity(5 + code.len() * 2);
+        b.extend_from_slice(&w16(*id));
+        push_unicode_str(&mut b, code);
         rec(&mut g, FORMAT, &b);
     }
-    for f in tables.fonts.clone() {
-        g.extend_from_slice(&font_record_abs(&f, base_fonts));
+    for f in &tables.fonts {
+        g.extend_from_slice(&font_record_abs(f, base_fonts));
     }
-    for x in tables.xfs.clone() {
-        g.extend_from_slice(&xf_record_abs(&x, base_xfs));
+    for x in &tables.xfs {
+        g.extend_from_slice(&xf_record_abs(x, base_xfs));
     }
     g.extend_from_slice(TPL_STYLE);
 
@@ -1355,7 +1497,12 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
         base += s.len() as u32;
     }
 
+    let total_sheets_len: usize = sheets.iter().map(Vec::len).sum();
     let mut stream = g;
+    let target_cap = (stream.len() + total_sheets_len).max(4096);
+    if target_cap > stream.capacity() {
+        stream.reserve(target_cap - stream.len());
+    }
     for s in sheets {
         stream.extend_from_slice(&s);
     }
