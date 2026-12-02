@@ -13802,7 +13802,9 @@ pub fn write_back(wb: &mut Workbook, results: Vec<(usize, u32, u32, FValue)>) {
 pub fn mark_pending(wb: &mut Workbook, deps: &deps::Deps, seeds: &[deps::CellKey]) {
     let mut sheets: std::collections::BTreeSet<usize> =
         seeds.iter().map(|(si, _, _)| *si).collect();
-    if !deps.is_empty() {
+    if wb.sheets.iter().any(|sh| sh.removed_spill_requires_recalc) {
+        sheets.extend(wb.sheets.iter().enumerate().filter(|(_, sh)| sh.has_formulas()).map(|(i, _)| i));
+    } else if !deps.is_empty() {
         for (si, _, _) in deps.edit_closure(seeds) {
             sheets.insert(si);
         }
@@ -13842,7 +13844,8 @@ fn spill_edit_seeds<'a>(
     let mut augmented = std::borrow::Cow::Borrowed(seeds);
     let bounds = std::cell::OnceCell::new();
     for (si, sheet) in wb.sheets.iter().enumerate() {
-        if (sheet.spill_shapes.is_empty() && !sheet.spilled.is_empty())
+        if sheet.removed_spill_requires_recalc
+            || (sheet.spill_shapes.is_empty() && !sheet.spilled.is_empty())
             || (!sheet.spill_shapes.is_empty() && wb.calc_iterate)
         {
             return None;
@@ -15159,6 +15162,9 @@ fn recalc_selected(
     }
     functions::set_now_snapshot(prev_now);
     if selected.is_none() {
+        for sheet in &mut wb.sheets {
+            sheet.removed_spill_requires_recalc = false;
+        }
         wb.mark_recalc_synced();
     }
     true

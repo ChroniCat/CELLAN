@@ -875,6 +875,9 @@ pub struct Sheet {
     /// 动态数组锚点 → 本次重算写回的精确形状 (rows, cols)。1×1 也记录；
     /// 跨表只重算时用它识别可信锚点，不能靠 spilled 邻接尾格猜形状。
     pub spill_shapes: CellMetadata<CellRef, (u32, u32)>,
+    /// Removing a declared anchor erases its old spill footprint before the dependency
+    /// graph is updated. Readers of those tail cells need a calculation across sheets.
+    pub(crate) removed_spill_requires_recalc: bool,
     /// Dynamic formula declarations imported from OOXML, independent of the
     /// current spill cache. A declared formula can legitimately return a scalar.
     pub(crate) declared_dynamic_formulas: CellSet<CellRef>,
@@ -1042,6 +1045,7 @@ impl Sheet {
             cleared: CellJournal::default(),
             spilled: CellSet::default(),
             spill_shapes: CellMetadata::default(),
+            removed_spill_requires_recalc: false,
             declared_dynamic_formulas: CellSet::default(),
             arrays: Vec::new(),
             tables: Vec::new(),
@@ -1273,6 +1277,7 @@ impl Sheet {
             let tails: Vec<_> = self.spilled.iter().copied().filter(|k|
                 (key.row..=bottom).contains(&k.row) && (key.col..=right).contains(&k.col)
             ).collect();
+            self.removed_spill_requires_recalc |= !tails.is_empty();
             for tail in tails {
                 self.spilled.remove_if_present(&tail);
                 if self.cells.remove(tail.row, tail.col).is_some() { self.cleared.insert(tail); }
@@ -1814,6 +1819,7 @@ impl Sheet {
     /// the live save journals, which may have been acknowledged in the meantime.
     pub fn take_row_changes(&mut self, result: &mut Self) {
         std::mem::swap(&mut self.cells, &mut result.cells);
+        self.removed_spill_requires_recalc |= result.removed_spill_requires_recalc;
         std::mem::swap(&mut self.spilled, &mut result.spilled);
         self.cleared.retain(|key| !self.cells.contains(key.row, key.col));
         if self.cleared.is_empty() {
@@ -1874,6 +1880,7 @@ impl Sheet {
         }
         std::mem::swap(&mut self.spilled, &mut result.spilled);
         std::mem::swap(&mut self.spill_shapes, &mut result.spill_shapes);
+        self.removed_spill_requires_recalc = result.removed_spill_requires_recalc;
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (CellRef, Cow<'_, Cell>)> {

@@ -2218,6 +2218,7 @@ pub fn calc_snapshot_workbook(wb: &crate::model::Workbook) -> crate::model::Work
             snap.cleared = sh.cleared.clone();
             snap.spilled = sh.spilled.clone();
             snap.spill_shapes = sh.spill_shapes.clone();
+            snap.removed_spill_requires_recalc = sh.removed_spill_requires_recalc;
             snap.declared_dynamic_formulas = sh.declared_dynamic_formulas.clone();
             snap.arrays = sh.arrays.clone();
             snap.tables = sh.tables.clone();
