@@ -52,7 +52,7 @@ pub(super) fn vba_member(name: &str) -> bool {
             && !name[3..].contains('/'))
 }
 
-fn core_stream(p: &Path) -> bool {
+pub(super) fn core_stream(p: &Path) -> bool {
     p.parent() == Some(Path::new("/"))
         && p.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
             [
@@ -396,13 +396,37 @@ pub(crate) fn prepare(
     format: i32,
     project: bool,
 ) -> Result<Option<Arc<Original>>> {
-    let zip = crate::crypto::has_magic(input, b"PK");
+    prepare_inner(input, dir, format, project, None)
+}
+
+/// Fast path for BIFF8 files that already passed `office_compat::preflight_biff`:
+/// avoids redundant CFB opens and redundant full-stream `inspect` scans.
+pub(crate) fn prepare_preflighted(
+    input: &Path,
+    dir: &Arc<tempfile::TempDir>,
+    format: i32,
+    project: bool,
+    has_extra_streams: bool,
+) -> Result<Option<Arc<Original>>> {
+    prepare_inner(input, dir, format, project, Some(has_extra_streams))
+}
+
+fn prepare_inner(
+    input: &Path,
+    dir: &Arc<tempfile::TempDir>,
+    format: i32,
+    project: bool,
+    preflight_extra: Option<bool>,
+) -> Result<Option<Arc<Original>>> {
+    let zip = preflight_extra.is_none() && crate::crypto::has_magic(input, b"PK");
     let inventory = if zip {
         Some(read_package(input, project)?)
     } else {
         None
     };
-    let extra = if let Some(p) = &inventory {
+    let extra = if let Some(extra) = preflight_extra {
+        extra
+    } else if let Some(p) = &inventory {
         !p.attachments.is_empty() || !p.edges.is_empty()
     } else {
         cfb::open(input)?
@@ -410,7 +434,9 @@ pub(crate) fn prepare(
             .any(|entry| !core_stream(entry.path()) && !project_path(entry.path()))
     };
     if !project && !extra {
-        super::inspect(input)?;
+        if preflight_extra.is_none() {
+            super::inspect(input)?;
+        }
         return Ok(None);
     }
     let file = dir
@@ -423,10 +449,14 @@ pub(crate) fn prepare(
         Some(data)
     } else {
         crate::xlsx::check_detached_biff_source(input)?;
-        cfb_projection(input)?;
+        if extra {
+            cfb_projection(input)?;
+        }
         None
     };
-    super::inspect_project(input, project)?;
+    if preflight_extra.is_none() || extra {
+        super::inspect_project(input, project)?;
+    }
     Ok(Some(Arc::new(Original {
         file,
         format,
