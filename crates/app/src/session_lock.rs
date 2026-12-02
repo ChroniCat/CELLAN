@@ -31,6 +31,8 @@ pub struct LockInfo {
     /// 才拿得到它，等于把「谁能入房」收紧到「谁能读这个文件夹」。
     /// 设了房间口令或工作簿有打开密码时为空，此时入房必须知道口令。
     pub secret: String,
+    /// 宿主当前在线成员数（含宿主自身）；旧版 v1.95 占用卡未写此键时为 `None`
+    pub peer_count: Option<u32>,
 }
 
 /// 生成自动协作用的随机房间密钥（256 位，十六进制）
@@ -334,11 +336,51 @@ fn hide_sidecar(path: &Path) {
 
 fn unhide_before_replace(path: &Path) {
     #[cfg(windows)]
-    if path.exists() {
-        set_win_attrs(path, 0x80); // FILE_ATTRIBUTE_NORMAL，防止 Windows MoveFileExW 因目标带 HIDDEN 报拒绝访问
-    }
+    set_win_attrs(path, 0x80); // FILE_ATTRIBUTE_NORMAL，无条件清除 HIDDEN/READONLY，规避 SMB 存在性缓存与 MoveFileExW 拒绝访问
     #[cfg(not(windows))]
     let _ = path;
+}
+
+fn is_transient_fs_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    if let Some(code) = err.raw_os_error() {
+        // 5 = ERROR_ACCESS_DENIED, 32 = ERROR_SHARING_VIOLATION,
+        // 33 = ERROR_LOCK_VIOLATION, 303 = ERROR_DELETE_PENDING
+        if matches!(code, 5 | 32 | 33 | 303) {
+            return true;
+        }
+    }
+    false
+}
+
+fn remove_file_retry(path: &Path) -> std::io::Result<()> {
+    const DELAYS_MS: [u64; 4] = [15, 30, 50, 80];
+    for attempt in 0..=DELAYS_MS.len() {
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if is_transient_fs_error(&e) && attempt < DELAYS_MS.len() => {
+                unhide_before_replace(path);
+                std::thread::sleep(std::time::Duration::from_millis(DELAYS_MS[attempt]));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn create_new_normal(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.share_mode(0x01 | 0x02 | 0x04);
+    }
+    opts.open(path)
 }
 
 fn create_new_hidden(path: &Path) -> std::io::Result<std::fs::File> {
@@ -347,13 +389,13 @@ fn create_new_hidden(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        opts.attributes(0x02); // FILE_ATTRIBUTE_HIDDEN
+        opts.attributes(0x02).share_mode(0x01 | 0x02 | 0x04); // FILE_ATTRIBUTE_HIDDEN
     }
     opts.open(path)
 }
 
 fn cleanup_stale_aux_files(file: &Path) {
-    let _ = std::fs::remove_file(fw_hint_path(file));
+    let _ = remove_file_retry(&fw_hint_path(file));
     let Some(dir) = file.parent() else { return };
     let name = file
         .file_name()
@@ -364,7 +406,7 @@ fn cleanup_stale_aux_files(file: &Path) {
         for e in rd.flatten() {
             let fname = e.file_name().to_string_lossy().to_string();
             if fname.starts_with(&dead_prefix) {
-                let _ = std::fs::remove_file(e.path());
+                let _ = remove_file_retry(&e.path());
             }
         }
     }
@@ -375,25 +417,96 @@ fn atomic_write_text(target: &Path, content: &str) -> std::io::Result<()> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let nonce = getrandom::u64().unwrap_or_else(|_| now_ms());
-    let tmp = dir.join(format!(".~sf-{}-{nonce:016x}.tmp", std::process::id()));
+    // 临时文件不带 HIDDEN 属性，避免部分 Samba/NAS 对带 HIDDEN 的 MoveFileExW 报拒绝访问
+    let mut tmp = PathBuf::new();
+    let mut created = None;
+    let mut last_create_err = None;
+    for _ in 0..3 {
+        let nonce = getrandom::u64().unwrap_or_else(|_| now_ms());
+        let cand = dir.join(format!(".~sf-{}-{nonce:016x}.tmp", std::process::id()));
+        match create_new_normal(&cand) {
+            Ok(f) => {
+                tmp = cand;
+                created = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_create_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let mut f = match created {
+        Some(f) => f,
+        None => {
+            return Err(last_create_err.unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::AlreadyExists, "临时锁文件名冲突")
+            }))
+        }
+    };
     let write_res = (|| {
-        let mut f = create_new_hidden(&tmp)?;
         f.write_all(content.as_bytes())?;
+        f.flush()?;
         Ok::<(), std::io::Error>(())
     })();
+    drop(f);
     if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = remove_file_retry(&tmp);
         return Err(e);
     }
-    unhide_before_replace(target);
-    let rename_res = std::fs::rename(&tmp, target);
-    if rename_res.is_ok() {
-        hide_sidecar(target);
-    } else {
-        let _ = std::fs::remove_file(&tmp);
+
+    // Windows SMB/NAS 上对端正在读取或杀软扫描时 rename 可能短暂返回 PermissionDenied / 共享冲突，退避重试
+    const DELAYS_MS: [u64; 5] = [15, 30, 50, 80, 120];
+    let mut last_err = None;
+    for attempt in 0..=DELAYS_MS.len() {
+        unhide_before_replace(target);
+        match std::fs::rename(&tmp, target) {
+            Ok(()) => {
+                hide_sidecar(target);
+                return Ok(());
+            }
+            Err(e) if is_transient_fs_error(&e) => {
+                last_err = Some(e);
+                if attempt < DELAYS_MS.len() {
+                    std::thread::sleep(std::time::Duration::from_millis(DELAYS_MS[attempt]));
+                }
+            }
+            Err(e) => {
+                let _ = remove_file_retry(&tmp);
+                return Err(e);
+            }
+        }
     }
-    rename_res
+
+    // 若目标文件已存在但 NAS 禁止原子 rename 覆盖（持续 PermissionDenied），回退为就地覆盖写并清理临时文件
+    if target.exists() {
+        unhide_before_replace(target);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).truncate(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.share_mode(0x01 | 0x02 | 0x04);
+        }
+        if let Ok(mut tf) = opts.open(target) {
+            let direct_res = (|| {
+                tf.write_all(content.as_bytes())?;
+                tf.flush()?;
+                Ok::<(), std::io::Error>(())
+            })();
+            drop(tf);
+            if direct_res.is_ok() {
+                let _ = remove_file_retry(&tmp);
+                hide_sidecar(target);
+                return Ok(());
+            }
+        }
+    }
+
+    let _ = remove_file_retry(&tmp);
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "原子替换锁文件失败")
+    }))
 }
 
 /// 写占用卡。失败不致命（只读目录里就是发现不了，不影响正常编辑）
@@ -427,15 +540,85 @@ fn sanitize_single_line(s: &str) -> String {
 }
 
 /// 有界读取锁文件文本（上限 16 KiB，防止共享目录恶意超大锁文件耗尽内存）。
+/// 对 Windows SMB 并发替换时的瞬时共享冲突和刚创建尚未刷盘的 0 字节文件做短暂退避重试；
+/// 文件确实不存在（`NotFound`）时零等待立即返回 `None`。
 fn read_bounded_text(path: &Path) -> Option<String> {
     use std::io::Read;
-    let f = std::fs::File::open(path).ok()?;
-    let mut buf = Vec::new();
-    f.take(MAX_LOCK_FILE_BYTES + 1).read_to_end(&mut buf).ok()?;
-    if buf.len() as u64 > MAX_LOCK_FILE_BYTES {
-        return None;
+    const DELAYS_MS: [u64; 4] = [15, 25, 40, 60];
+    let mut saw_empty = false;
+    for attempt in 0..=DELAYS_MS.len() {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.share_mode(0x01 | 0x02 | 0x04);
+        }
+        match opts.open(path) {
+            Ok(f) => {
+                let mut buf = Vec::new();
+                match f.take(MAX_LOCK_FILE_BYTES + 1).read_to_end(&mut buf) {
+                    Ok(_) => {
+                        if buf.len() as u64 > MAX_LOCK_FILE_BYTES {
+                            return None;
+                        }
+                        if buf.is_empty() {
+                            saw_empty = true;
+                            if attempt < DELAYS_MS.len() {
+                                std::thread::sleep(std::time::Duration::from_millis(
+                                    DELAYS_MS[attempt],
+                                ));
+                                continue;
+                            }
+                            return Some(String::new());
+                        }
+                        return String::from_utf8(buf).ok();
+                    }
+                    Err(e) if is_transient_fs_error(&e) && attempt < DELAYS_MS.len() => {
+                        std::thread::sleep(std::time::Duration::from_millis(DELAYS_MS[attempt]));
+                    }
+                    Err(_) => return None,
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) if is_transient_fs_error(&e) && attempt < DELAYS_MS.len() => {
+                std::thread::sleep(std::time::Duration::from_millis(DELAYS_MS[attempt]));
+            }
+            Err(_) => return None,
+        }
     }
-    String::from_utf8(buf).ok()
+    if saw_empty {
+        Some(String::new())
+    } else {
+        None
+    }
+}
+
+/// 通过在同目录创建并删除极小探针文件，测量目标文件在**同一文件系统 / SMB 服务器时钟**下的真实年龄（秒）。
+/// 仅用于心跳/选主看似过期或不可读的慢路径，彻底消除跨机墙钟偏差及本机与 NAS 时钟差。
+fn fs_file_age_secs(path: &Path) -> Option<u64> {
+    let target_mtime = std::fs::metadata(path).ok()?.modified().ok()?;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let nonce = getrandom::u64().unwrap_or_else(|_| now_ms());
+    let probe = dir.join(format!(".~sf-clk-{}-{nonce:016x}.tmp", std::process::id()));
+    let probe_mtime = (|| -> std::io::Result<std::time::SystemTime> {
+        let mut f = create_new_hidden(&probe)?;
+        f.write_all(b"t")?;
+        f.flush()?;
+        drop(f);
+        std::fs::metadata(&probe)?.modified()
+    })();
+    let _ = remove_file_retry(&probe);
+    let fs_now = probe_mtime.ok()?;
+    Some(
+        fs_now
+            .duration_since(target_mtime)
+            .unwrap_or(std::time::Duration::ZERO)
+            .as_secs(),
+    )
 }
 
 /// 原子回收过期锁文件：先重命名为唯一墓碑名，仅抢占成功的一方删除墓碑并继续创建新文件，
@@ -447,12 +630,22 @@ fn claim_stale_file_via_tombstone(path: &Path) -> bool {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let nonce = new_session_id();
     let tombstone = dir.join(format!("{name}.reclaim-{}-{nonce}", std::process::id()));
-    if std::fs::rename(path, &tombstone).is_ok() {
-        let _ = std::fs::remove_file(&tombstone);
-        true
-    } else {
-        false
+    const DELAYS_MS: [u64; 3] = [15, 30, 50];
+    for attempt in 0..=DELAYS_MS.len() {
+        unhide_before_replace(path);
+        match std::fs::rename(path, &tombstone) {
+            Ok(()) => {
+                let _ = remove_file_retry(&tombstone);
+                return true;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(e) if is_transient_fs_error(&e) && attempt < DELAYS_MS.len() => {
+                std::thread::sleep(std::time::Duration::from_millis(DELAYS_MS[attempt]));
+            }
+            Err(_) => return false,
+        }
     }
+    false
 }
 
 pub fn write_session_with_hosts(
@@ -463,6 +656,20 @@ pub fn write_session_with_hosts(
     session: &str,
     started_ms: u64,
     secret: &str,
+) -> std::io::Result<()> {
+    write_session_full(file, host, hosts, user, session, started_ms, secret, None)
+}
+
+/// 写出完整占用卡（含可选的在线成员数 `peers=`，完全向后兼容 v1.95 读取）。
+pub fn write_session_full(
+    file: &Path,
+    host: &str,
+    hosts: &[String],
+    user: &str,
+    session: &str,
+    started_ms: u64,
+    secret: &str,
+    peer_count: Option<u32>,
 ) -> std::io::Result<()> {
     let p = lock_path(file);
     let fname = file
@@ -493,11 +700,14 @@ pub fn write_session_with_hosts(
     if !clean_secret.is_empty() {
         info.push_str(&format!("secret={clean_secret}\n"));
     }
+    if let Some(n) = peer_count.filter(|&n| n > 0) {
+        info.push_str(&format!("peers={n}\n"));
+    }
     atomic_write_text(&p, &info)
 }
 
 pub fn remove(file: &Path) {
-    let _ = std::fs::remove_file(lock_path(file));
+    let _ = remove_file_retry(&lock_path(file));
     cleanup_stale_aux_files(file);
 }
 
@@ -505,7 +715,7 @@ pub fn remove(file: &Path) {
 pub fn remove_for_session(file: &Path, session: &str) {
     if let Some(info) = read(file) {
         if is_owned_by_session(&info, Some(session)) {
-            let _ = std::fs::remove_file(lock_path(file));
+            let _ = remove_file_retry(&lock_path(file));
             cleanup_stale_aux_files(file);
         }
     }
@@ -524,6 +734,7 @@ pub fn read(file: &Path) -> Option<LockInfo> {
         session: String::new(),
         started_ms: 0,
         secret: String::new(),
+        peer_count: None,
     };
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
@@ -552,6 +763,13 @@ pub fn read(file: &Path) -> Option<LockInfo> {
             }
             "started_ms" => info.started_ms = v.trim().parse().unwrap_or(0),
             "secret" => info.secret = v.trim().to_string(),
+            "peers" => {
+                if let Ok(n) = v.trim().parse::<u32>() {
+                    if n > 0 {
+                        info.peer_count = Some(n);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -593,7 +811,8 @@ fn probe_single_sock(sock: &std::net::SocketAddr) -> Result<(), std::io::ErrorKi
     let timeout = if sock.ip().is_loopback() {
         std::time::Duration::from_millis(200)
     } else {
-        std::time::Duration::from_millis(450)
+        // 兼容冷 ARP / 办公 Wi-Fi 首次建连延迟；配合多网卡并行 channel 首通即返回，正常局域网 1-5ms 即返回
+        std::time::Duration::from_millis(1200)
     };
     match std::net::TcpStream::connect_timeout(sock, timeout) {
         Ok(_) => Ok(()),
@@ -608,63 +827,144 @@ fn probe_single_sock(sock: &std::net::SocketAddr) -> Result<(), std::io::ErrorKi
     }
 }
 
-pub fn probe_addr(addr: &str) -> bool {
-    for part in addr.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        if let Ok(sock) = part.parse::<std::net::SocketAddr>() {
-            if probe_single_sock(&sock).is_ok() {
-                return true;
+fn parse_probe_sock(part: &str) -> Option<std::net::SocketAddr> {
+    let p = part.trim();
+    if p.is_empty() {
+        return None;
+    }
+    if let Ok(sock) = p.parse::<std::net::SocketAddr>() {
+        return Some(sock);
+    }
+    if let Some((host, port)) = p.rsplit_once(':') {
+        if host.eq_ignore_ascii_case("localhost") {
+            if let Ok(port_num) = port.parse::<u16>() {
+                if port_num > 0 {
+                    return Some(std::net::SocketAddr::from(([127, 0, 0, 1], port_num)));
+                }
             }
         }
     }
-    false
+    None
+}
+
+enum ParallelProbeOutcome {
+    Reachable,
+    AllRefused,
+    TimedOutOrOther,
+    NoAddrs,
+}
+
+/// 并行探测多个候选地址：任一地址连通即立刻返回 `Reachable`（不等待其他死虚拟网卡超时）。
+fn probe_socks_parallel(socks: Vec<std::net::SocketAddr>) -> ParallelProbeOutcome {
+    let mut uniq = Vec::with_capacity(socks.len().min(8));
+    for s in socks {
+        if !uniq.contains(&s) {
+            uniq.push(s);
+            if uniq.len() >= 8 {
+                break;
+            }
+        }
+    }
+    if uniq.is_empty() {
+        return ParallelProbeOutcome::NoAddrs;
+    }
+    if uniq.len() == 1 {
+        return match probe_single_sock(&uniq[0]) {
+            Ok(()) => ParallelProbeOutcome::Reachable,
+            Err(std::io::ErrorKind::ConnectionRefused) => ParallelProbeOutcome::AllRefused,
+            Err(_) => ParallelProbeOutcome::TimedOutOrOther,
+        };
+    }
+    let total = uniq.len();
+    let (tx, rx) = std::sync::mpsc::channel();
+    for sock in uniq {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(probe_single_sock(&sock));
+        });
+    }
+    drop(tx);
+    let mut all_refused = true;
+    for _ in 0..total {
+        match rx.recv() {
+            Ok(Ok(())) => return ParallelProbeOutcome::Reachable,
+            Ok(Err(std::io::ErrorKind::ConnectionRefused)) => {}
+            Ok(Err(_)) | Err(_) => {
+                all_refused = false;
+            }
+        }
+    }
+    if all_refused {
+        ParallelProbeOutcome::AllRefused
+    } else {
+        ParallelProbeOutcome::TimedOutOrOther
+    }
+}
+
+fn collect_probe_socks<'a>(addrs: impl IntoIterator<Item = &'a str>) -> Vec<std::net::SocketAddr> {
+    let all: Vec<std::net::SocketAddr> = addrs.into_iter().filter_map(parse_probe_sock).collect();
+    // 若同时存在真实局域网/回环候选地址，剔除 198.18.0.0/15 代理 TUN 虚地址，
+    // 防止本机同样开启代理 TUN 时由本地 TUN 虚握成功造成“死宿主误判 Reachable”！
+    let has_non_tun = all.iter().any(|s| match s.ip() {
+        std::net::IpAddr::V4(v4) => !is_tun_ipv4(&v4),
+        std::net::IpAddr::V6(_) => true,
+    });
+    if has_non_tun {
+        all.into_iter()
+            .filter(|s| match s.ip() {
+                std::net::IpAddr::V4(v4) => !is_tun_ipv4(&v4),
+                std::net::IpAddr::V6(_) => true,
+            })
+            .collect()
+    } else {
+        all
+    }
+}
+
+pub fn probe_addr(addr: &str) -> bool {
+    let socks = collect_probe_socks(addr.split(','));
+    matches!(probe_socks_parallel(socks), ParallelProbeOutcome::Reachable)
 }
 
 /// 综合多网卡并行 TCP 探活与心跳判断占用卡对应宿主是否仍在线：
-/// - 任一候选地址可达 → `Reachable`；
+/// - 任一候选地址可达 → 立刻返回 `Reachable`（不受墙钟偏差影响，也不等待其他虚拟网卡超时）；
 /// - 全部候选地址均明确拒绝连接（RST）→ 立即判 `Dead`；
 /// - 端口超时（可能跨网段/防火墙）→ 心跳仍新鲜则判 `UnreachableButFresh`，否则 `Dead`。
 pub fn probe_host(info: &LockInfo) -> HostLiveness {
-    let socks: Vec<std::net::SocketAddr> = info
-        .candidate_addrs()
-        .iter()
-        .filter_map(|s| s.parse::<std::net::SocketAddr>().ok())
-        .collect();
-    if socks.len() == 1 {
-        match probe_single_sock(&socks[0]) {
-            Ok(()) => return HostLiveness::Reachable,
-            Err(std::io::ErrorKind::ConnectionRefused) => return HostLiveness::Dead,
-            Err(_) => {}
-        }
-    } else if socks.len() > 1 {
-        let mut handles = Vec::with_capacity(socks.len());
-        for sock in socks {
-            handles.push(std::thread::spawn(move || probe_single_sock(&sock)));
-        }
-        let mut any_ok = false;
-        let mut all_refused = true;
-        for h in handles {
-            match h.join().unwrap_or(Err(std::io::ErrorKind::TimedOut)) {
-                Ok(()) => {
-                    any_ok = true;
-                    all_refused = false;
-                }
-                Err(std::io::ErrorKind::ConnectionRefused) => {}
-                Err(_) => {
-                    all_refused = false;
-                }
+    let cands = info.candidate_addrs();
+    let socks = collect_probe_socks(cands.iter().map(String::as_str));
+    match probe_socks_parallel(socks) {
+        ParallelProbeOutcome::Reachable => HostLiveness::Reachable,
+        ParallelProbeOutcome::AllRefused => HostLiveness::Dead,
+        ParallelProbeOutcome::TimedOutOrOther | ParallelProbeOutcome::NoAddrs => {
+            if is_fresh(info) {
+                HostLiveness::UnreachableButFresh
+            } else {
+                HostLiveness::Dead
             }
         }
-        if any_ok {
-            return HostLiveness::Reachable;
-        }
-        if all_refused {
-            return HostLiveness::Dead;
-        }
     }
-    if is_fresh(info) {
-        HostLiveness::UnreachableButFresh
-    } else {
-        HostLiveness::Dead
+}
+
+/// 结合目标文件路径的宿主探活：在 TCP 超时分支优先使用同文件系统时钟判断 `.lock` 真实新鲜度，
+/// 避免防火墙拦截 + 跨机墙钟偏差导致误判活跃宿主为死亡。
+pub fn probe_host_for_file(file: &Path, info: &LockInfo) -> HostLiveness {
+    let cands = info.candidate_addrs();
+    let socks = collect_probe_socks(cands.iter().map(String::as_str));
+    match probe_socks_parallel(socks) {
+        ParallelProbeOutcome::Reachable => HostLiveness::Reachable,
+        ParallelProbeOutcome::AllRefused => HostLiveness::Dead,
+        ParallelProbeOutcome::TimedOutOrOther | ParallelProbeOutcome::NoAddrs => {
+            let fresh = match fs_file_age_secs(&lock_path(file)) {
+                Some(age) => age <= STALE_SECS,
+                None => is_fresh(info),
+            };
+            if fresh {
+                HostLiveness::UnreachableButFresh
+            } else {
+                HostLiveness::Dead
+            }
+        }
     }
 }
 
@@ -745,8 +1045,35 @@ fn winsock_local_ipv4s() -> Vec<std::net::Ipv4Addr> {
     out
 }
 
+fn is_tun_ipv4(v4: &std::net::Ipv4Addr) -> bool {
+    let oct = v4.octets();
+    // 198.18.0.0/15：Clash / Mihomo / 代理 TUN 虚拟网段（不可被局域网其他机器直连）
+    oct[0] == 198 && (oct[1] == 18 || oct[1] == 19)
+}
+
+fn is_overlay_ipv4(v4: &std::net::Ipv4Addr) -> bool {
+    let oct = v4.octets();
+    // 100.64.0.0/10：CGNAT / Tailscale / ZeroTier 等叠加网段
+    oct[0] == 100 && (64..=127).contains(&oct[1])
+}
+
+fn is_likely_virtual_host_only_ipv4(v4: &std::net::Ipv4Addr) -> bool {
+    let oct = v4.octets();
+    // VirtualBox Host-Only 默认网段 192.168.56.x，或常见 VMware/WSL/Hyper-V 仅主机虚拟网关 *.1
+    (oct[0] == 192 && oct[1] == 168 && oct[2] == 56)
+        || (oct[3] == 1
+            && ((oct[0] == 192 && oct[1] == 168)
+                || (oct[0] == 172 && (16..=31).contains(&oct[1]))))
+}
+
 fn ipv4_priority(v4: &std::net::Ipv4Addr) -> u8 {
     let oct = v4.octets();
+    if oct[0] == 198 && (oct[1] == 18 || oct[1] == 19) {
+        return 6; // 代理 TUN 虚拟网段排最后
+    }
+    if oct[0] == 100 && (64..=127).contains(&oct[1]) {
+        return 5; // CGNAT / Tailscale 叠加网段
+    }
     if oct[0] == 192 && oct[1] == 168 {
         if oct[2] == 56 {
             return 3; // VirtualBox Host-Only 常见默认段，排在真实局域网后面
@@ -759,10 +1086,48 @@ fn ipv4_priority(v4: &std::net::Ipv4Addr) -> u8 {
     if oct[0] == 172 && (16..=31).contains(&oct[1]) {
         return 2; // 兼容企业 172 段，同时排在 192.168/10 之后以降低 WSL/Hyper-V 误选概率
     }
-    if oct[0] == 198 && (oct[1] == 18 || oct[1] == 19) {
-        return 5; // 代理 TUN 虚拟网段排最后
-    }
     4
+}
+
+/// 候选局域网 IPv4 排序：
+/// 1. 优先保留操作系统真实默认路由网卡（`routed`），防止 VMware/VirtualBox/WSL 虚拟网卡（如 `192.168.x.1`）抢占企业 `10.x`/`172.x` 主局域网地址；
+/// 2. 代理 TUN（`198.18.0.0/15`）与叠加网（`100.64.0.0/10`）统一后置；
+/// 3. 未参与默认路由的其余网卡附在后面供对端并行探活兜底，其中虚拟网关 `*.1` 与 `192.168.56.*` 靠后。
+fn sort_candidate_ipv4s(
+    routed: Vec<std::net::Ipv4Addr>,
+    extra: Vec<std::net::Ipv4Addr>,
+) -> Vec<std::net::Ipv4Addr> {
+    let mut tagged: Vec<(std::net::Ipv4Addr, bool)> = Vec::new();
+    for ip in routed {
+        if !tagged.iter().any(|(x, _)| *x == ip) {
+            tagged.push((ip, true));
+        }
+    }
+    for ip in extra {
+        if !tagged.iter().any(|(x, _)| *x == ip) {
+            tagged.push((ip, false));
+        }
+    }
+    tagged.sort_by_key(|(ip, is_routed)| {
+        let tier = if is_tun_ipv4(ip) {
+            3u8
+        } else if is_overlay_ipv4(ip) {
+            2u8
+        } else {
+            0u8
+        };
+        (
+            tier,
+            if *is_routed { 0u8 } else { 1u8 },
+            if !*is_routed && is_likely_virtual_host_only_ipv4(ip) {
+                1u8
+            } else {
+                0u8
+            },
+            ipv4_priority(ip),
+        )
+    });
+    tagged.into_iter().map(|(ip, _)| ip).collect()
 }
 
 /// 枚举本机全部可用于局域网连接的 IPv4 地址（首选路由物理网段排第一，附带其余活动网卡供对端并行寻址；结果缓存 15 秒）
@@ -812,16 +1177,18 @@ pub fn local_lan_ips() -> Vec<String> {
         }
     }
     #[cfg(windows)]
-    for v4 in winsock_local_ipv4s() {
-        if !routed.contains(&v4) {
-            routed.push(v4);
-        }
+    let extra = winsock_local_ipv4s();
+    #[cfg(not(windows))]
+    let extra: Vec<Ipv4Addr> = Vec::new();
+    let mut ordered = sort_candidate_ipv4s(routed, extra);
+    // 若存在真实局域网/叠加网地址，不将 198.18.0.0/15 代理 TUN 虚地址写入占用卡，防止对端开启同类代理时误连自身 TUN
+    if ordered.iter().any(|ip| !is_tun_ipv4(ip)) {
+        ordered.retain(|ip| !is_tun_ipv4(ip));
     }
-    routed.sort_by_key(|v4| ipv4_priority(v4));
-    let res: Vec<String> = if routed.is_empty() {
+    let res: Vec<String> = if ordered.is_empty() {
         vec!["127.0.0.1".into()]
     } else {
-        routed.into_iter().map(|ip| ip.to_string()).collect()
+        ordered.into_iter().map(|ip| ip.to_string()).collect()
     };
     if let Ok(mut guard) = cache.lock() {
         *guard = Some((std::time::Instant::now(), res.clone()));
@@ -837,6 +1204,25 @@ pub fn wins_tiebreak(my_started_ms: u64, my_session: &str, other: &LockInfo) -> 
         other.session.as_str(),
     );
     a < b
+}
+
+/// 双宿主冲突裁决（在线成员数优先，同时与旧版 v1.95 保持严格反对称）：
+/// - 仅当双方均提供有效 `peer_count`（`Some(n)` 且 `n > 0`）且人数不等时，人数更多的一方胜出；
+/// - 任一方缺失人数（如 v1.95 旧版卡片）或双方人数相等时，严格回退至 `wins_tiebreak`，确保双方结果必然互补、绝不死锁。
+pub fn wins_tiebreak_with_peers(
+    my_started_ms: u64,
+    my_session: &str,
+    my_peer_count: Option<u32>,
+    other: &LockInfo,
+) -> bool {
+    let mine = my_peer_count.filter(|&n| n > 0);
+    let theirs = other.peer_count.filter(|&n| n > 0);
+    if let (Some(m), Some(o)) = (mine, theirs) {
+        if m != o {
+            return m > o;
+        }
+    }
+    wins_tiebreak(my_started_ms, my_session, other)
 }
 
 /// 选主文件：谁先创建成功谁当宿主，避免两个人同时打开或同时接任时开出两个房间
@@ -890,24 +1276,78 @@ fn read_election(file: &Path) -> Option<(String, String, u32, u64)> {
     Some((session, machine, pid, beat))
 }
 
-fn election_is_stale(file: &Path) -> bool {
-    if let Some((esess, _, _, beat)) = read_election(file) {
-        if beat > 0 {
-            if now_secs().saturating_sub(beat) <= STALE_SECS {
-                return false;
+/// 带短暂重试的 `.elect` 读取：规避对端刚 `create_new_hidden` 尚未写完正文（`beat == 0`）或 SMB 瞬时共享冲突窗口。
+fn read_election_with_retry(file: &Path) -> Option<(String, String, u32, u64)> {
+    const DELAYS_MS: [u64; 3] = [20, 30, 40];
+    let p = elect_path(file);
+    let mut last = None;
+    for attempt in 0..=DELAYS_MS.len() {
+        if let Some(parsed) = read_election(file) {
+            if parsed.3 > 0 {
+                return Some(parsed);
             }
-            // 若对应宿主的占用卡仍在持续续期，选主文件也不能被抢占清理
-            if !esess.is_empty() {
-                if let Some(li) = read(file) {
-                    if li.session == esess && is_fresh(&li) {
-                        return false;
-                    }
-                }
-            }
-            return true;
+            last = Some(parsed);
+        } else if !p.exists() {
+            return None;
+        }
+        if attempt < DELAYS_MS.len() {
+            std::thread::sleep(std::time::Duration::from_millis(DELAYS_MS[attempt]));
         }
     }
-    if let Ok(md) = std::fs::metadata(elect_path(file)) {
+    last
+}
+
+fn election_is_stale_inner(
+    file: &Path,
+    my_session: Option<&str>,
+    already_dead_lock_session: Option<&str>,
+) -> bool {
+    let p = elect_path(file);
+    let elect = read_election_with_retry(file);
+    let fs_age = fs_file_age_secs(&p);
+
+    // 1. 同文件系统 / SMB 服务器时钟下 .elect 仍在 STALE_SECS 内：直接判新鲜（免疫 +/- 墙钟偏差与刚创建的 0 字节竞态）
+    if let Some(age) = fs_age {
+        if age <= STALE_SECS {
+            return false;
+        }
+    }
+
+    // 2. 只要存在其他活宿主的占用卡（TCP 可达），无论 .elect 的 beat / mtime 多旧都绝不判过期
+    let lock = read(file);
+    if let Some(ref li) = lock {
+        let is_self = match my_session {
+            Some(ms) => is_owned_by_session(li, Some(ms)),
+            None => false,
+        };
+        let skip_reprobe = already_dead_lock_session
+            .is_some_and(|dead| !dead.is_empty() && li.session == dead);
+        if !is_self && !skip_reprobe {
+            let liveness = probe_host_for_file(file, li);
+            if liveness == HostLiveness::Reachable {
+                return false;
+            }
+            // 若 .elect 正归属该宿主且其占用卡在文件系统时钟下仍在活跃续期，同样不可抢占
+            if let Some((ref esess, _, _, _)) = elect {
+                if !esess.is_empty() && li.session == *esess && liveness != HostLiveness::Dead {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // 3. 文件系统时钟可采样且确认已超过 STALE_SECS（免疫崩溃宿主时钟比本机快导致 beat 长期在未来的问题）
+    if let Some(age) = fs_age {
+        return age > STALE_SECS;
+    }
+
+    // 4. 无法采样文件系统时钟（例如只读目录）时的兜底逻辑
+    if let Some((_, _, _, beat)) = elect {
+        if beat > 0 {
+            return now_secs().saturating_sub(beat) > STALE_SECS;
+        }
+    }
+    if let Ok(md) = std::fs::metadata(&p) {
         let age = md
             .modified()
             .ok()
@@ -938,21 +1378,32 @@ fn try_claim_dead_session(file: &Path, dead_session: &str) -> bool {
     if create_new_hidden(&claim).is_ok() {
         return true;
     }
-    if let Ok(md) = std::fs::metadata(&claim) {
-        let age = md
-            .modified()
+    let stale = match fs_file_age_secs(&claim) {
+        Some(age) => age > STALE_SECS,
+        None => std::fs::metadata(&claim)
             .ok()
+            .and_then(|md| md.modified().ok())
             .and_then(|t| t.elapsed().ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if age > STALE_SECS && claim_stale_file_via_tombstone(&claim) {
-            return create_new_hidden(&claim).is_ok();
-        }
+            .map(|d| d.as_secs() > STALE_SECS)
+            .unwrap_or(false),
+    };
+    if stale && claim_stale_file_via_tombstone(&claim) {
+        return create_new_hidden(&claim).is_ok();
     }
     false
 }
 
-/// 尝试当选宿主；已有新鲜的选主文件就返回 false
+/// 判断文件旁是否已存在尚未过期的选主文件（供 `SessionMonitor` 在同事刚赢得 `.elect`、
+/// 尚未写出 `.lock` 的窗口内退避等待，避免在 UI 线程反复触发无效选主与 SMB I/O）。
+pub fn has_fresh_election(file: &Path) -> bool {
+    let p = elect_path(file);
+    if !p.exists() {
+        return false;
+    }
+    !election_is_stale_inner(file, None, None) && p.exists()
+}
+
+/// 尝试当选宿主；已有新鲜的选主文件或活跃 TCP 宿主就返回 false
 pub fn claim_election(file: &Path) -> bool {
     claim_election_for(file, "")
 }
@@ -971,53 +1422,95 @@ pub fn claim_election_takeover(
     let create = || {
         create_new_hidden(&p).and_then(|mut f| {
             f.write_all(body.as_bytes())?;
+            f.flush()?;
             Ok(())
         })
     };
     if create().is_ok() {
         return true;
     }
+
+    let elect_info = read_election_with_retry(file);
     if !session.is_empty() {
-        if let Some((esess, _, _, _)) = read_election(file) {
+        if let Some((ref esess, _, _, _)) = elect_info {
             if esess == session {
                 let _ = atomic_write_text(&p, &body);
                 return true;
             }
-            // 原宿主异常退出或断电但选主心跳尚未满 20 秒：
-            // 若其占用卡端口明确 Dead，或属于刚断开的原宿主且不可达，
-            // 通过 `.dead-<esess>` 独占锁保证只有一个接任者能回收旧选主卡并当选。
-            if is_valid_session_id(&esess) {
-                if let Some(li) = read(file) {
-                    if li.session == esess {
-                        let liveness = probe_host(&li);
-                        let is_dead_target = liveness == HostLiveness::Dead
-                            || (expected_dead == Some(esess.as_str())
-                                && liveness != HostLiveness::Reachable);
-                        if is_dead_target {
-                            if try_claim_dead_session(file, &esess) {
-                                let _ = std::fs::remove_file(&p);
-                                let ok = create().is_ok();
-                                if ok {
-                                    if let Some(claim) = dead_claim_path(file, &esess) {
-                                        let _ = std::fs::remove_file(claim);
-                                    }
-                                }
-                                return ok;
+        }
+    }
+
+    // 活宿主硬保护（位于一切回收与过期判断之前）：
+    // 只要目录里存在外部宿主的占用卡且 TCP 探测可达，无论墙钟偏移多严重或心跳多旧，绝不抢占 `.elect`！
+    let my_sess = (!session.is_empty()).then_some(session);
+    let mut checked_dead_lock_session: Option<String> = None;
+    let foreign_lock = read(file).filter(|li| match my_sess {
+        Some(ms) => !is_owned_by_session(li, Some(ms)),
+        None => !is_mine(li),
+    });
+    if let Some(ref li) = foreign_lock {
+        let liveness = probe_host_for_file(file, li);
+        match liveness {
+            HostLiveness::Reachable => return false,
+            HostLiveness::UnreachableButFresh => {
+                let is_expected = !li.session.is_empty()
+                    && expected_dead == Some(li.session.as_str());
+                if !is_expected {
+                    return false;
+                }
+            }
+            HostLiveness::Dead => {
+                if !li.session.is_empty() {
+                    checked_dead_lock_session = Some(li.session.clone());
+                }
+            }
+        }
+
+        // 原宿主异常退出或断电但选主心跳尚未满 20 秒：
+        // 若其占用卡端口明确 Dead，或属于刚断开的原宿主且不可达，
+        // 通过 `.dead-<esess>` 独占锁保证只有一个接任者能回收旧选主卡并当选。
+        if let Some((ref esess, _, _, _)) = elect_info {
+            if is_valid_session_id(esess) && li.session == *esess {
+                let is_dead_target = liveness == HostLiveness::Dead
+                    || (expected_dead == Some(esess.as_str())
+                        && liveness != HostLiveness::Reachable);
+                if is_dead_target {
+                    if try_claim_dead_session(file, esess) {
+                        // 删除前再次核对 `.elect` 仍明确归属该死会话；读失败/共享冲突时绝不误删新宿主的 `.elect`
+                        let ok = match read_election_with_retry(file) {
+                            Some((cur, _, _, _)) if cur == *esess => {
+                                let _ = remove_file_retry(&p);
+                                create().is_ok()
                             }
-                            return false;
+                            None if !p.exists() => create().is_ok(),
+                            _ => false,
+                        };
+                        if let Some(claim) = dead_claim_path(file, esess) {
+                            let _ = remove_file_retry(&claim);
                         }
+                        return ok;
                     }
+                    return false;
                 }
             }
         }
     }
-    if election_is_stale(file) && claim_stale_file_via_tombstone(&p) {
+
+    // 探测期间若原宿主正好正常退出并删除了 `.elect`，直接重试创建
+    if !p.exists() && create().is_ok() {
+        return true;
+    }
+
+    if election_is_stale_inner(file, my_sess, checked_dead_lock_session.as_deref())
+        && claim_stale_file_via_tombstone(&p)
+    {
         return create().is_ok();
     }
     false
 }
 
-/// 宿主运行期伴随心跳续期选主文件，防止 20 秒后选主卡失效被误抢占
+/// 宿主运行期伴随心跳续期选主文件，防止 20 秒后选主卡失效被误抢占；
+/// 若磁盘上残留已过期的外部崩溃选主卡，也安全回收并重建为当前宿主。
 pub fn refresh_election(file: &Path, session: &str) {
     let p = elect_path(file);
     if !p.exists() {
@@ -1032,12 +1525,21 @@ pub fn refresh_election(file: &Path, session: &str) {
         };
         if mine {
             let _ = atomic_write_text(&p, &format_election(session));
+            return;
         }
+    }
+    if !p.exists() {
+        let _ = claim_election_for(file, session);
+        return;
+    }
+    let my_sess = (!session.is_empty()).then_some(session);
+    if election_is_stale_inner(file, my_sess, None) && claim_stale_file_via_tombstone(&p) {
+        let _ = claim_election_for(file, session);
     }
 }
 
 pub fn release_election(file: &Path) {
-    let _ = std::fs::remove_file(elect_path(file));
+    let _ = remove_file_retry(&elect_path(file));
 }
 
 pub fn release_election_for(file: &Path, session: &str) {
@@ -1048,7 +1550,7 @@ pub fn release_election_for(file: &Path, session: &str) {
             esess.is_empty() && emachine == machine_name() && epid == std::process::id()
         };
         if mine {
-            let _ = std::fs::remove_file(elect_path(file));
+            let _ = remove_file_retry(&elect_path(file));
         }
     }
 }
@@ -1080,14 +1582,60 @@ pub fn set_dir_marked_shared(file: &Path, enabled: bool) -> std::io::Result<()> 
         hide_sidecar(&marker);
         Ok(())
     } else {
-        match std::fs::remove_file(&marker) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
-        }
+        remove_file_retry(&marker)
     };
     invalidate_network_path_cache();
     res
+}
+
+/// 剥离 Windows 扩展长度路径前缀（`\\?\` / `\\.\`），同时区分真正的 UNC 网络路径（`\\server\share` / `\\?\UNC\server\share`）。
+/// 返回 `(剥离前缀后的文本, 是否为 UNC 网络路径)`。
+fn normalize_win_verbatim(text: &str) -> (&str, bool) {
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        if rest
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"UNC\"))
+        {
+            return (&rest[4..], true);
+        }
+        return (rest, false);
+    }
+    if let Some(rest) = text.strip_prefix(r"\\.\") {
+        return (rest, false);
+    }
+    if text.starts_with(r"\\") || text.starts_with("//") {
+        return (text, true);
+    }
+    (text, false)
+}
+
+/// 判断路径是否为 UNC 网络共享路径（支持 `\\server\share`、`//server/share` 及大小写 `\\?\UNC\server\share`，
+/// 并排除本地扩展路径 `\\?\C:\...` 与设备路径 `\\.\...`）。
+pub fn is_unc_path(file: &Path) -> bool {
+    normalize_win_verbatim(&file.to_string_lossy()).1
+}
+
+#[cfg(any(windows, test))]
+fn path_matches_smb_share_list(file: &Path, shares: &[String]) -> bool {
+    if shares.is_empty() {
+        return false;
+    }
+    let raw = file.to_string_lossy();
+    let (stripped, is_unc) = normalize_win_verbatim(&raw);
+    if is_unc {
+        return false;
+    }
+    let norm = stripped
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase();
+    shares.iter().any(|sh| {
+        norm == *sh
+            || (norm.len() > sh.len()
+                && norm.starts_with(sh.as_str())
+                && norm.as_bytes().get(sh.len()) == Some(&b'\\'))
+    })
 }
 
 /// 检测本机路径是否位于已开启 Windows 局域网文件共享（LanmanServer\Shares）的文件夹内，
@@ -1113,20 +1661,7 @@ fn is_local_windows_smb_share(file: &Path) -> bool {
             fresh
         }
     };
-    if shares.is_empty() {
-        return false;
-    }
-    let norm = file
-        .to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_lowercase();
-    shares.iter().any(|sh| {
-        norm == *sh
-            || (norm.len() > sh.len()
-                && norm.starts_with(sh.as_str())
-                && norm.as_bytes().get(sh.len()) == Some(&b'\\'))
-    })
+    path_matches_smb_share_list(file, &shares)
 }
 
 #[cfg(windows)]
@@ -1134,6 +1669,8 @@ fn query_lanman_share_paths() -> Vec<String> {
     const HKEY_LOCAL_MACHINE: usize = 0x8000_0002;
     const KEY_READ: u32 = 0x0002_0019;
     const REG_MULTI_SZ: u32 = 7;
+    const ERROR_MORE_DATA: i32 = 234;
+    const ERROR_NO_MORE_ITEMS: i32 = 259;
     #[link(name = "advapi32")]
     unsafe extern "system" {
         fn RegOpenKeyExW(
@@ -1165,35 +1702,58 @@ fn query_lanman_share_paths() -> Vec<String> {
     }
     let mut out = Vec::new();
     let mut idx = 0u32;
-    loop {
-        let mut name_buf = vec![0u16; 260];
+    while idx < 4096 {
+        let mut name_cap = 260usize;
+        let mut data_cap = 2048usize;
+        let mut name_buf = vec![0u16; name_cap];
+        let mut data_buf = vec![0u16; data_cap];
         let mut name_len = name_buf.len() as u32;
         let mut reg_type = 0u32;
-        let mut data_buf = vec![0u16; 2048];
         let mut data_bytes = (data_buf.len() * 2) as u32;
-        let rc = unsafe {
-            RegEnumValueW(
-                hkey,
-                idx,
-                name_buf.as_mut_ptr(),
-                &mut name_len,
-                core::ptr::null(),
-                &mut reg_type,
-                data_buf.as_mut_ptr() as *mut u8,
-                &mut data_bytes,
-            )
-        };
-        if rc != 0 {
+        let mut rc = 0i32;
+        for _retry in 0..3 {
+            name_len = name_buf.len() as u32;
+            data_bytes = (data_buf.len() * 2) as u32;
+            rc = unsafe {
+                RegEnumValueW(
+                    hkey,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    core::ptr::null(),
+                    &mut reg_type,
+                    data_buf.as_mut_ptr() as *mut u8,
+                    &mut data_bytes,
+                )
+            };
+            if rc != ERROR_MORE_DATA {
+                break;
+            }
+            let needed_u16 = ((data_bytes as usize) + 1) / 2 + 16;
+            if needed_u16 > data_cap && needed_u16 <= 65536 {
+                data_cap = needed_u16;
+                data_buf.resize(data_cap, 0);
+            } else if name_cap < 4096 {
+                name_cap = (name_cap * 2).min(4096);
+                name_buf.resize(name_cap, 0);
+            } else {
+                break;
+            }
+        }
+        if rc == ERROR_NO_MORE_ITEMS {
             break;
         }
         idx += 1;
+        if rc != 0 {
+            continue;
+        }
         let share_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
         // 排除 C$/D$/ADMIN$/IPC$ 等隐藏管理共享
         if share_name.ends_with('$') {
             continue;
         }
         if reg_type == REG_MULTI_SZ && data_bytes >= 2 {
-            let u16_len = (data_bytes as usize) / 2;
+            let u16_len = ((data_bytes as usize) / 2).min(data_buf.len());
             for entry in data_buf[..u16_len].split(|&ch| ch == 0) {
                 if entry.is_empty() {
                     continue;
@@ -1258,14 +1818,15 @@ pub fn is_network_path(file: &Path) -> bool {
 
 fn is_network_path_uncached(file: &Path) -> bool {
     let text = file.to_string_lossy();
-    if text.starts_with("\\\\") || text.starts_with("//") {
+    let (stripped, is_unc) = normalize_win_verbatim(&text);
+    if is_unc {
         return true;
     }
     if is_dir_marked_shared(file) {
         return true;
     }
     // 排除系统临时目录与单测隔离目录（单测/UI 回归沙箱下运行，避免未标记时误触发静默建房）
-    let lower = text.to_lowercase();
+    let lower = stripped.to_lowercase();
     if lower.contains("\\appdata\\local\\temp\\")
         || lower.contains("/appdata/local/temp/")
         || lower.contains("\\target\\test-tmp\\")
@@ -1276,8 +1837,9 @@ fn is_network_path_uncached(file: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        if let Some(root) = text.chars().next().filter(|c| c.is_ascii_alphabetic()) {
-            let root = format!("{root}:\\");
+        let bytes = stripped.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let root = format!("{}:\\", bytes[0] as char);
             let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
             #[link(name = "kernel32")]
             unsafe extern "system" {
@@ -1396,7 +1958,8 @@ pub fn write_join_blocked_hint(file: &Path, client_user: &str) {
 }
 
 pub fn read_join_blocked_hint(file: &Path) -> Option<String> {
-    let text = read_bounded_text(&fw_hint_path(file))?;
+    let p = fw_hint_path(file);
+    let text = read_bounded_text(&p)?;
     let mut user = String::new();
     let mut beat = 0u64;
     for line in text.lines() {
@@ -1407,7 +1970,16 @@ pub fn read_join_blocked_hint(file: &Path) -> Option<String> {
             _ => {}
         }
     }
-    if beat > 0 && now_secs().saturating_sub(beat) <= 35 {
+    let now = now_secs();
+    let fresh = if beat > 0
+        && now.saturating_sub(beat) <= 35
+        && beat <= now.saturating_add(10)
+    {
+        true
+    } else {
+        fs_file_age_secs(&p).is_some_and(|age| age <= 35)
+    };
+    if fresh {
         Some(if user.is_empty() { "其他用户".into() } else { user })
     } else {
         None
@@ -1415,7 +1987,7 @@ pub fn read_join_blocked_hint(file: &Path) -> Option<String> {
 }
 
 pub fn clear_join_blocked_hint(file: &Path) {
-    let _ = std::fs::remove_file(fw_hint_path(file));
+    let _ = remove_file_retry(&fw_hint_path(file));
 }
 
 #[cfg(test)]
@@ -1668,5 +2240,538 @@ beat={}
             parse_share_invite("192.168.3.10:7878#%41"),
             Some(("192.168.3.10:7878".to_string(), Some("%41".to_string())))
         );
+    }
+
+    fn backdate_mtime(path: &Path, secs: u64) {
+        unhide_before_replace(path);
+        let past = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(secs))
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.set_modified(past).unwrap();
+        drop(f);
+        hide_sidecar(path);
+    }
+
+    #[test]
+    fn live_host_election_never_stolen_despite_stale_beat_and_old_mtime() {
+        let dir = crate::test_env::scratch("lock-live-protect");
+        let f = dir.join("shared.xlsx");
+        std::fs::write(&f, b"x").unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let stale_beat = now_secs().saturating_sub(STALE_SECS + 45);
+
+        // 模拟 +60s 墙钟偏差或宿主切标签休眠导致 .lock / .elect 心跳与 mtime 均已超时
+        let lock_body = format!(
+            "version=2\nfile=shared.xlsx\nhost={addr}\nuser=张三\nmachine=HOSTA\npid=42\nbeat={stale_beat}\nsession=sess-A\nstarted_ms=1000\npeers=2\n"
+        );
+        std::fs::write(lock_path(&f), lock_body).unwrap();
+        backdate_mtime(&lock_path(&f), STALE_SECS + 45);
+
+        let elect_body = format!("machine=HOSTA\npid=42\nbeat={stale_beat}\nsession=sess-A\n");
+        std::fs::write(elect_path(&f), elect_body).unwrap();
+        backdate_mtime(&elect_path(&f), STALE_SECS + 45);
+
+        let info = read(&f).expect("应可读到旧心跳占用卡");
+        assert!(!is_fresh(&info), "墙钟比对下该占用卡看起来已过期");
+        assert_eq!(
+            probe_host(&info),
+            HostLiveness::Reachable,
+            "TCP 可达的活宿主必须判定 Reachable（不受墙钟偏移影响）"
+        );
+
+        assert!(
+            !claim_election_takeover(&f, "sess-C", None),
+            "绝不能从 TCP 可达的活宿主手里抢走 .elect"
+        );
+        assert!(
+            !claim_election_takeover(&f, "sess-C", Some("sess-A")),
+            "即使调用方误以为原宿主已死，只要 TCP 可达也绝不能抢走 .elect"
+        );
+        assert_eq!(
+            read_election(&f).map(|e| e.0),
+            Some("sess-A".to_string()),
+            ".elect 归属必须保持为活宿主 sess-A"
+        );
+
+        // 即使 .elect 残留了另一个过期会话，只要当前 .lock 对应活宿主可达，也绝不能抢占开第二个房间
+        let old_elect = format!("machine=OLD\npid=1\nbeat={stale_beat}\nsession=sess-old\n");
+        std::fs::write(elect_path(&f), old_elect).unwrap();
+        backdate_mtime(&elect_path(&f), STALE_SECS + 45);
+        assert!(
+            !claim_election_takeover(&f, "sess-C", None),
+            "目录中存在 TCP 可达活宿主时，即使 .elect 会话号不同也不得抢占"
+        );
+
+        // 恢复为 sess-A 并让活宿主真正下线（释放 TCP 监听），验证接任者能够立即正常接管
+        let elect_a = format!("machine=HOSTA\npid=42\nbeat={stale_beat}\nsession=sess-A\n");
+        std::fs::write(elect_path(&f), elect_a).unwrap();
+        drop(listener);
+        assert_eq!(
+            probe_host(&info),
+            HostLiveness::Dead,
+            "宿主关闭端口后应立即识别为 Dead"
+        );
+        assert!(
+            claim_election_takeover(&f, "sess-C", Some("sess-A")),
+            "原宿主真正死亡后应允许接任者抢占 .elect"
+        );
+        assert_eq!(read_election(&f).map(|e| e.0), Some("sess-C".to_string()));
+        assert!(
+            !dead_claim_path(&f, "sess-A").unwrap().exists(),
+            "接任完成后应清理 .dead 临时锁文件"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clock_skew_plus_minus_60s_and_empty_elect_race_handled_via_fs_clock() {
+        let dir = crate::test_env::scratch("lock-clock-skew");
+        let f = dir.join("race.xlsx");
+        std::fs::write(&f, b"x").unwrap();
+
+        // 1. 宿主 A 时钟慢 60 秒刚创建 .elect（尚未写出 .lock）：文件系统年龄为 0s，绝不可被抢占
+        let slow_beat = now_secs().saturating_sub(60);
+        std::fs::write(
+            elect_path(&f),
+            format!("machine=SLOW\npid=10\nbeat={slow_beat}\nsession=sess-slow\n"),
+        )
+        .unwrap();
+        assert!(
+            !claim_election_takeover(&f, "sess-fast", None),
+            "刚创建的 .elect 即使 beat 落后本机 60s（慢时钟）也绝不能被抢占"
+        );
+        assert_eq!(
+            read_election(&f).map(|e| e.0),
+            Some("sess-slow".to_string())
+        );
+
+        // 2. 并发 create_new_hidden 刚落地 0 字节尚未写完正文：同样不可被误判过期抢占
+        std::fs::write(elect_path(&f), b"").unwrap();
+        assert!(
+            !claim_election_takeover(&f, "sess-fast", None),
+            "刚创建的 0 字节 .elect 不可被立即抢占"
+        );
+
+        // 3. 宿主时钟快 60 秒（beat 在未来）但 30 秒前已崩溃：文件系统年龄 > STALE_SECS，应能及时回收
+        let future_beat = now_secs().saturating_add(60);
+        std::fs::write(
+            elect_path(&f),
+            format!("machine=FAST\npid=11\nbeat={future_beat}\nsession=sess-fast-dead\n"),
+        )
+        .unwrap();
+        backdate_mtime(&elect_path(&f), STALE_SECS + 10);
+        assert!(
+            claim_election_takeover(&f, "sess-new", None),
+            "崩溃宿主即使墙钟快 60s，超过 STALE_SECS 未续期后也应按文件系统时钟及时回收"
+        );
+        assert_eq!(
+            read_election(&f).map(|e| e.0),
+            Some("sess-new".to_string())
+        );
+
+        // 4. refresh_election：若 .lock 归属本宿主但 .elect 残留已过期外部崩溃会话，应自动回收重建
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        write_session_full(&f, &addr, &[], "宿主A", "sess-live", 1000, "", Some(2)).unwrap();
+        std::fs::write(
+            elect_path(&f),
+            format!("machine=CRASH\npid=99\nbeat={slow_beat}\nsession=sess-crashed\n"),
+        )
+        .unwrap();
+        backdate_mtime(&elect_path(&f), STALE_SECS + 15);
+        refresh_election(&f, "sess-live");
+        assert_eq!(
+            read_election(&f).map(|e| e.0),
+            Some("sess-live".to_string()),
+            "活宿主 refresh_election 应回收已过期的外部崩溃 .elect"
+        );
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_multi_nic_probe_returns_fast_despite_dead_virtual_nics() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = listener.local_addr().unwrap().to_string();
+        // 前面放 2 个 RFC1918 不可达黑洞地址（绕开本机代理 TUN，顺序探测将等待 2400ms），末尾放可达地址
+        let info = LockInfo {
+            file: "book.xlsx".into(),
+            host: "10.255.255.1:7878".into(),
+            hosts: vec![
+                "10.255.255.1:7878".into(),
+                "10.255.255.2:7878".into(),
+                live_addr.clone(),
+            ],
+            user: "李四".into(),
+            machine: "M".into(),
+            pid: 1,
+            beat: now_secs().saturating_sub(STALE_SECS + 60), // 故意制造过期 beat
+            session: "s-multi".into(),
+            started_ms: 1000,
+            secret: String::new(),
+            peer_count: Some(2),
+        };
+
+        let t0 = std::time::Instant::now();
+        assert_eq!(probe_host(&info), HostLiveness::Reachable);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(700),
+            "并行探活应首通即返回，实际耗时 {:?}",
+            t0.elapsed()
+        );
+
+        let spec = info.join_spec();
+        let t1 = std::time::Instant::now();
+        assert!(probe_addr(&spec));
+        assert!(
+            t1.elapsed() < std::time::Duration::from_millis(700),
+            "probe_addr 并行探活应首通即返回，实际耗时 {:?}",
+            t1.elapsed()
+        );
+
+        // 释放监听后：即使混有代理 TUN 虚拟地址 198.18.0.1，也必须忽略 TUN 并立刻判 Dead
+        drop(listener);
+        let dead_info = LockInfo {
+            host: live_addr.clone(),
+            hosts: vec![live_addr, "198.18.0.1:7878".into()],
+            beat: now_secs(),
+            ..info
+        };
+        assert_eq!(probe_host(&dead_info), HostLiveness::Dead);
+    }
+
+    #[test]
+    fn sort_candidate_ipv4s_prefers_routed_lan_over_virtual_and_tun_adapters() {
+        use std::net::Ipv4Addr;
+        // 1. 企业 10.x 路由局域网 + VMware 192.168.126.1 / VirtualBox 192.168.56.1 / WSL 172.24.160.1
+        let ordered = sort_candidate_ipv4s(
+            vec![Ipv4Addr::new(10, 10, 2, 50)],
+            vec![
+                Ipv4Addr::new(192, 168, 126, 1),
+                Ipv4Addr::new(192, 168, 56, 1),
+                Ipv4Addr::new(172, 24, 160, 1),
+                Ipv4Addr::new(10, 10, 2, 50),
+            ],
+        );
+        assert_eq!(ordered[0], Ipv4Addr::new(10, 10, 2, 50));
+
+        // 2. 192.168.1.50 路由局域网 + Clash TUN 198.18.0.1（即便 TUN 也命中默认路由，仍须排最后）
+        let ordered = sort_candidate_ipv4s(
+            vec![Ipv4Addr::new(198, 18, 0, 1), Ipv4Addr::new(192, 168, 1, 50)],
+            vec![Ipv4Addr::new(100, 88, 1, 2)],
+        );
+        assert_eq!(ordered[0], Ipv4Addr::new(192, 168, 1, 50));
+        assert_eq!(*ordered.last().unwrap(), Ipv4Addr::new(198, 18, 0, 1));
+
+        // 3. 双物理网卡 + VMware 虚拟网关：主路由第一、副物理网段第二、虚拟 .1 靠后
+        let ordered = sort_candidate_ipv4s(
+            vec![Ipv4Addr::new(192, 168, 1, 50)],
+            vec![
+                Ipv4Addr::new(192, 168, 80, 1),
+                Ipv4Addr::new(192, 168, 2, 50),
+            ],
+        );
+        assert_eq!(
+            ordered,
+            vec![
+                Ipv4Addr::new(192, 168, 1, 50),
+                Ipv4Addr::new(192, 168, 2, 50),
+                Ipv4Addr::new(192, 168, 80, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn tiebreak_with_peers_prefers_larger_room_and_stays_antisymmetric_with_v195() {
+        let make_lock = |started_ms: u64, session: &str, peer_count: Option<u32>| LockInfo {
+            file: "book.xlsx".into(),
+            host: "127.0.0.1:7878".into(),
+            hosts: vec!["127.0.0.1:7878".into()],
+            user: "U".into(),
+            machine: "M".into(),
+            pid: 1,
+            beat: now_secs(),
+            session: session.into(),
+            started_ms,
+            secret: String::new(),
+            peer_count,
+        };
+
+        // 双方均为新版：2 人房（即使时钟快导致 started_ms 更大）必胜 1 人房，且严格反对称
+        let room_2 = make_lock(2000, "sess-b", Some(2));
+        let room_1 = make_lock(1000, "sess-a", Some(1));
+        assert!(wins_tiebreak_with_peers(2000, "sess-b", Some(2), &room_1));
+        assert!(!wins_tiebreak_with_peers(1000, "sess-a", Some(1), &room_2));
+
+        // 双方人数相等：退回 (started_ms, session) 严格全序
+        let equal_a = make_lock(1000, "sess-b", Some(2));
+        let equal_b = make_lock(2000, "sess-a", Some(2));
+        assert!(wins_tiebreak_with_peers(1000, "sess-b", Some(2), &equal_b));
+        assert!(!wins_tiebreak_with_peers(2000, "sess-a", Some(2), &equal_a));
+
+        // 与 v1.95 互通（对端 peer_count == None）：严格退回 wins_tiebreak，确保与 v1.95 裁决互补绝不死锁
+        let legacy_earlier = make_lock(1000, "sess-legacy", None);
+        let new_later = make_lock(2000, "sess-new", Some(3));
+        let new_wins = wins_tiebreak_with_peers(2000, "sess-new", Some(3), &legacy_earlier);
+        let legacy_wins = wins_tiebreak(1000, "sess-legacy", &new_later);
+        assert!(!new_wins);
+        assert!(legacy_wins);
+        assert_ne!(new_wins, legacy_wins, "新版与 v1.95 裁决必须严格互补");
+
+        // Some(0) 归一化为 None，同样回退 wins_tiebreak
+        let zero_peers = make_lock(1000, "sess-z", Some(0));
+        assert!(!wins_tiebreak_with_peers(2000, "sess-new", Some(2), &zero_peers));
+        assert!(wins_tiebreak_with_peers(1000, "sess-z", Some(0), &new_later));
+    }
+
+    #[test]
+    fn lock_format_backwards_compatible_with_v195_and_optional_peers() {
+        let dir = crate::test_env::scratch("lock-v195-compat");
+        let f = dir.join("compat.xlsx");
+        std::fs::write(&f, b"x").unwrap();
+
+        // 1. 解析纯 v1.95 卡片（无 peers= 键）
+        let v195_text = format!(
+            "version=2\nfile=compat.xlsx\nhost=192.168.1.8:7878\nuser=老版本\nmachine=PC1\npid=123\nbeat={}\nhosts=192.168.1.8:7878,10.0.0.8:7878\nsession=sess-v195\nstarted_ms=5555\nsecret=abc123\n",
+            now_secs()
+        );
+        std::fs::write(lock_path(&f), v195_text).unwrap();
+        let parsed = read(&f).expect("v1.95 占用卡应完整解析");
+        assert_eq!(parsed.host, "192.168.1.8:7878");
+        assert_eq!(parsed.hosts.len(), 2);
+        assert_eq!(parsed.session, "sess-v195");
+        assert_eq!(parsed.started_ms, 5555);
+        assert_eq!(parsed.secret, "abc123");
+        assert_eq!(parsed.peer_count, None);
+
+        // 2. 新版 write_session_full 写出 peers=3，保留全部 v1.95 既有键且可往返读取
+        write_session_full(
+            &f,
+            "192.168.1.9:7878",
+            &["192.168.1.9:7878".into(), "10.0.0.9:7878".into()],
+            "新版本",
+            "sess-new",
+            6666,
+            "sec999",
+            Some(3),
+        )
+        .unwrap();
+        let raw = std::fs::read_to_string(lock_path(&f)).unwrap();
+        for expected in [
+            "version=2\n",
+            "file=compat.xlsx\n",
+            "host=192.168.1.9:7878\n",
+            "hosts=192.168.1.9:7878,10.0.0.9:7878\n",
+            "session=sess-new\n",
+            "started_ms=6666\n",
+            "secret=sec999\n",
+            "peers=3\n",
+        ] {
+            assert!(raw.contains(expected), "缺少键 {expected:?}，原文：\n{raw}");
+        }
+        let roundtrip = read(&f).unwrap();
+        assert_eq!(roundtrip.peer_count, Some(3));
+
+        // 3. write_session_with_hosts（兼容入口）不写 peers=，读回 None
+        write_session_with_hosts(
+            &f,
+            "192.168.1.9:7878",
+            &["192.168.1.9:7878".into()],
+            "兼容",
+            "sess-compat",
+            7777,
+            "",
+        )
+        .unwrap();
+        let raw2 = std::fs::read_to_string(lock_path(&f)).unwrap();
+        assert!(!raw2.contains("peers="));
+        assert_eq!(read(&f).unwrap().peer_count, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn smb_atomic_write_and_read_retry_through_transient_sharing_violations() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = crate::test_env::scratch("lock-smb-retry");
+        let f = dir.join("busy.xlsx");
+        std::fs::write(&f, b"x").unwrap();
+        write_session_full(&f, "127.0.0.1:7878", &[], "初始", "sess-1", 100, "", Some(1)).unwrap();
+
+        // 1. 模拟 Windows SMB 对端短暂独占锁住 .lock（60ms 后释放），atomic_write_text 应重试成功且不残留 .tmp
+        let lp = lock_path(&f);
+        let exclusive = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&lp)
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(exclusive);
+        });
+        write_session_full(&f, "127.0.0.1:7879", &[], "更新后", "sess-1", 100, "", Some(3))
+            .expect("短暂共享冲突后 atomic_write_text 应重试成功");
+        releaser.join().unwrap();
+
+        let info = read(&f).expect("更新后应可读");
+        assert_eq!(info.host, "127.0.0.1:7879");
+        assert_eq!(info.user, "更新后");
+        assert_eq!(info.peer_count, Some(3));
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "不应残留任何 .tmp 文件：{leftover_tmps:?}");
+
+        // 2. 模拟写入瞬间短暂独占（50ms 后释放），read() 应重试成功而非误判 None
+        let exclusive2 = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&lp)
+            .unwrap();
+        let releaser2 = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(exclusive2);
+        });
+        let info2 = read(&f).expect("短暂共享冲突后 read 应重试成功而非返回 None");
+        releaser2.join().unwrap();
+        assert_eq!(info2.host, "127.0.0.1:7879");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_verbatim_paths_and_smb_share_matching_and_fw_hint_clock_skew() {
+        // Verbatim UNC 应识别为网络路径；Verbatim 本地路径与无盘符相对路径绝不误判为网络路径
+        assert!(is_network_path(Path::new(r"\\?\UNC\NAS01\财务部\2026预算.xlsx")));
+        assert!(!is_network_path(Path::new(r"\\?\D:\本地个人文档\草稿.xlsx")));
+        assert!(!is_network_path(Path::new("budget.xlsx")));
+
+        let shares = vec![r"d:\shared".to_string(), r"e:".to_string()];
+        assert!(path_matches_smb_share_list(
+            Path::new(r"\\?\D:\Shared\sub\book.xlsx"),
+            &shares
+        ));
+        assert!(path_matches_smb_share_list(
+            Path::new("d:/shared/book.xlsx"),
+            &shares
+        ));
+        assert!(!path_matches_smb_share_list(
+            Path::new(r"D:\Shared2\book.xlsx"),
+            &shares
+        ));
+        assert!(path_matches_smb_share_list(
+            Path::new(r"E:\root.xlsx"),
+            &shares
+        ));
+
+        // .fw 防火墙提示在跨机时钟偏移下也应按文件系统时钟准确判定新鲜/过期
+        let dir = crate::test_env::scratch("lock-fw-skew");
+        let f = dir.join("fw.xlsx");
+        std::fs::write(&f, b"x").unwrap();
+        std::fs::write(
+            fw_hint_path(&f),
+            format!("user=王五\nbeat={}\n", now_secs().saturating_sub(60)),
+        )
+        .unwrap();
+        assert_eq!(
+            read_join_blocked_hint(&f),
+            Some("王五".to_string()),
+            "刚写出的 .fw 即使对端慢 60s 也应被宿主读到"
+        );
+        std::fs::write(
+            fw_hint_path(&f),
+            format!("user=王五\nbeat={}\n", now_secs().saturating_add(60)),
+        )
+        .unwrap();
+        backdate_mtime(&fw_hint_path(&f), 50);
+        assert_eq!(
+            read_join_blocked_hint(&f),
+            None,
+            "已过期 50s 的 .fw 即使 beat 在未来也不应继续弹窗"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_host_for_file_is_unc_path_and_has_fresh_election() {
+        // 1. is_unc_path 覆盖标准 UNC、大小写 \\?\UNC\、本地扩展路径 \\?\ 与设备路径 \\.\
+        assert!(is_unc_path(Path::new(r"\\NAS01\财务部\预算.xlsx")));
+        assert!(is_unc_path(Path::new("//nas01/share/book.xlsx")));
+        assert!(is_unc_path(Path::new(r"\\?\UNC\NAS01\Share\book.xlsx")));
+        assert!(is_unc_path(Path::new(r"\\?\unc\NAS01\Share\book.xlsx")));
+        assert!(!is_unc_path(Path::new(r"\\?\C:\本地目录\book.xlsx")));
+        assert!(!is_unc_path(Path::new(r"\\.\C:\book.xlsx")));
+        assert!(!is_unc_path(Path::new(r"Z:\book.xlsx")));
+        assert!(!is_unc_path(Path::new("book.xlsx")));
+
+        // 2. probe_host_for_file：防火墙超时（使用绕开代理 TUN 的 RFC1918 黑洞地址 10.255.255.1）
+        //    + -60s 墙钟偏差 + 新鲜 mtime => UnreachableButFresh；
+        //    回拨 mtime 过期（即使 beat 在未来 +60s）=> Dead
+        let dir = crate::test_env::scratch("lock-probe-for-file");
+        let f = dir.join("fw_host.xlsx");
+        std::fs::write(&f, b"x").unwrap();
+
+        let skewed_behind = now_secs().saturating_sub(60);
+        std::fs::write(
+            lock_path(&f),
+            format!(
+                "version=2\nfile=fw_host.xlsx\nhost=10.255.255.1:7878\nuser=防火墙宿主\nmachine=FW\npid=7\nbeat={skewed_behind}\nsession=sess-fw\nstarted_ms=1000\n"
+            ),
+        )
+        .unwrap();
+        let info = read(&f).unwrap();
+        assert!(!is_fresh(&info), "墙钟比对下 -60s beat 看起来已过期");
+        assert_eq!(
+            probe_host_for_file(&f, &info),
+            HostLiveness::UnreachableButFresh,
+            "防火墙超时但 .lock mtime 新鲜时，probe_host_for_file 必须判为 UnreachableButFresh"
+        );
+
+        let skewed_ahead = now_secs().saturating_add(60);
+        std::fs::write(
+            lock_path(&f),
+            format!(
+                "version=2\nfile=fw_host.xlsx\nhost=10.255.255.1:7878\nuser=死宿主\nmachine=FW\npid=7\nbeat={skewed_ahead}\nsession=sess-fw\nstarted_ms=1000\n"
+            ),
+        )
+        .unwrap();
+        backdate_mtime(&lock_path(&f), STALE_SECS + 15);
+        let dead_info = read(&f).unwrap();
+        assert_eq!(
+            probe_host_for_file(&f, &dead_info),
+            HostLiveness::Dead,
+            "超时且 .lock mtime 已过 STALE_SECS 时，即使 beat 在未来 +60s 也必须判为 Dead"
+        );
+        remove(&f);
+
+        // 3. has_fresh_election：无 .elect => false；新鲜 .elect（即便 -60s beat）=> true；
+        //    过期 .elect（即便 +60s beat）=> false；过期 .elect 但有活 TCP .lock => true
+        assert!(!has_fresh_election(&f));
+        std::fs::write(
+            elect_path(&f),
+            format!("machine=SLOW\npid=1\nbeat={skewed_behind}\nsession=sess-e1\n"),
+        )
+        .unwrap();
+        assert!(has_fresh_election(&f), "刚创建的 .elect 即使 beat 慢 60s 也应返回 true");
+
+        std::fs::write(
+            elect_path(&f),
+            format!("machine=FAST\npid=2\nbeat={skewed_ahead}\nsession=sess-e2\n"),
+        )
+        .unwrap();
+        backdate_mtime(&elect_path(&f), STALE_SECS + 15);
+        assert!(!has_fresh_election(&f), "mtime 已过期且无活宿主时应返回 false");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        write_session_full(&f, &addr, &[], "活宿主", "sess-e2", 1000, "", Some(2)).unwrap();
+        assert!(has_fresh_election(&f), "存在可达活宿主时 has_fresh_election 应返回 true");
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
