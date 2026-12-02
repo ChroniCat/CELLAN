@@ -730,8 +730,46 @@ fn parse_sparse_table_fast(
                                     kind = dtype;
                                     had_data = true;
                                 }
+                            } else if child == b"NamedCell" || child == b"Comment" || child == b"PhoneticText" {
+                                // Skip non-value child elements (`<NamedCell ss:Name="_FilterDatabase"/>`, `<Comment>`)
+                                // without aborting the fast parser into quick-xml!
+                                while next_attr(b, &mut i)?.is_some() {}
+                                let child_sc = finish_tag_head(b, &mut i)?;
+                                if !child_sc {
+                                    let mut depth = 1usize;
+                                    while i < len && depth > 0 {
+                                        let Some(rel) = b[i..].iter().position(|&c| c == b'<') else {
+                                            return Err(FastTableErr::Fallback);
+                                        };
+                                        i += rel + 1;
+                                        if i >= len {
+                                            return Err(FastTableErr::Fallback);
+                                        }
+                                        if b[i] == b'/' {
+                                            i += 1;
+                                            let Some(gt) = b[i..].iter().position(|&c| c == b'>') else {
+                                                return Err(FastTableErr::Fallback);
+                                            };
+                                            i += gt + 1;
+                                            depth -= 1;
+                                        } else if b[i] == b'!' || b[i] == b'?' {
+                                            let Some(gt) = b[i..].iter().position(|&c| c == b'>') else {
+                                                return Err(FastTableErr::Fallback);
+                                            };
+                                            i += gt + 1;
+                                        } else {
+                                            let Some(gt) = b[i..].iter().position(|&c| c == b'>') else {
+                                                return Err(FastTableErr::Fallback);
+                                            };
+                                            let sc = gt > 0 && b[i + gt - 1] == b'/';
+                                            i += gt + 1;
+                                            if !sc {
+                                                depth += 1;
+                                            }
+                                        }
+                                    }
+                                }
                             } else {
-                                // 如 `<Comment>` / `<NamedCell>` 等子标签：回退 quick-xml
                                 return Err(FastTableErr::Fallback);
                             }
                         }
@@ -1832,76 +1870,181 @@ pub fn parse_sparse_borrowed<'a>(xml: &'a str, values_only: bool) -> Option<Borr
                 let mut had_data = false;
 
                 if !self_closing {
-                    let d_pos = skip_ws(b, i);
-                    let fast_type = if b[d_pos..].starts_with(b"<Data ss:Type=\"") {
-                        let ts = d_pos + 15;
-                        if b[ts..].starts_with(b"Number\">") {
-                            Some((Kind::Number, ts + 8))
-                        } else if b[ts..].starts_with(b"String\">") {
-                            Some((Kind::Text, ts + 8))
-                        } else if b[ts..].starts_with(b"Boolean\">") {
-                            Some((Kind::Bool, ts + 9))
-                        } else if b[ts..].starts_with(b"DateTime\">") {
-                            Some((Kind::DateTime, ts + 10))
-                        } else if b[ts..].starts_with(b"Error\">") {
-                            Some((Kind::Error, ts + 7))
-                        } else {
-                            None
+                    let mut fallback = false;
+                    loop {
+                        i = skip_ws(b, i);
+                        if i >= len || b[i] != b'<' {
+                            fallback = true;
+                            break;
                         }
-                    } else {
-                        None
-                    };
-                    if let Some((dtype, tstart)) = fast_type {
-                        let mut scan = tstart;
-                        let mut has_amp = false;
-                        let val_end = loop {
-                            match crate::xlsx::sheets::stream::simd_memchr2(b'<', b'&', &b[scan..]) {
-                                Some(rel) => {
-                                    let hit = scan + rel;
-                                    if b[hit] == b'<' {
-                                        break Some(hit);
-                                    }
-                                    has_amp = true;
-                                    scan = hit + 1;
-                                }
-                                None => break None,
+                        if i + 1 < len && b[i + 1] == b'/' {
+                            i += 2;
+                            let es = i;
+                            while i < len && !matches!(b[i], b'>' | b' ' | b'\t' | b'\r' | b'\n') {
+                                i += 1;
                             }
-                        };
-                        let vend = val_end?;
-                        if !b[vend..].starts_with(b"</Data></Cell>") {
-                            return parse_sparse(xml).map(|owned| BorrowedSparseBlock {
-                                rows: owned.rows,
-                                cols: owned.cols,
-                                full_columns: owned.full_columns,
-                                date1904: owned.date1904,
-                                styles: owned.styles,
-                                cells: owned
-                                    .cells
-                                    .into_iter()
-                                    .map(|c| BorrowedSparseCell {
-                                        row: c.row,
-                                        col: c.col,
-                                        text: std::borrow::Cow::Owned(c.text),
-                                        kind: c.kind,
-                                        r1c1_formula: c.r1c1_formula.map(std::borrow::Cow::Owned),
-                                        style_idx: c.style_idx,
-                                        has_explicit_style: c.has_explicit_style,
-                                        colspan: c.colspan,
-                                        rowspan: c.rowspan,
-                                    })
-                                    .collect(),
-                            });
+                            if local_bytes(&b[es..i]) != b"Cell" {
+                                fallback = true;
+                                break;
+                            }
+                            i = skip_ws(b, i);
+                            if i >= len || b[i] != b'>' {
+                                fallback = true;
+                                break;
+                            }
+                            i += 1;
+                            break;
                         }
-                        let raw_str = &xml[tstart..vend];
-                        text = if has_amp {
-                            std::borrow::Cow::Owned(quick_xml::escape::unescape(raw_str).ok()?.into_owned())
+                        i += 1;
+                        let cs = i;
+                        while i < len && !matches!(b[i], b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n') {
+                            i += 1;
+                        }
+                        let ctag = local_bytes(&b[cs..i]);
+                        if ctag == b"Data" {
+                            let mut dtype = Kind::Text;
+                            let mut attr_err = false;
+                            loop {
+                                match next_attr(b, &mut i) {
+                                    Ok(Some((k, v))) => {
+                                        if k == b"Type" {
+                                            dtype = match v {
+                                                b"Number" => Kind::Number,
+                                                b"Boolean" => Kind::Bool,
+                                                b"DateTime" => Kind::DateTime,
+                                                b"Error" => Kind::Error,
+                                                _ => Kind::Text,
+                                            };
+                                        }
+                                    }
+                                    Ok(None) => break,
+                                    Err(_) => {
+                                        attr_err = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if attr_err {
+                                fallback = true;
+                                break;
+                            }
+                            let Ok(data_sc) = finish_tag_head(b, &mut i) else {
+                                fallback = true;
+                                break;
+                            };
+                            if data_sc {
+                                kind = dtype;
+                                had_data = true;
+                                continue;
+                            }
+                            let tstart = i;
+                            let mut scan = tstart;
+                            let mut has_amp = false;
+                            let val_end = loop {
+                                match crate::xlsx::sheets::stream::simd_memchr2(b'<', b'&', &b[scan..]) {
+                                    Some(rel) => {
+                                        let hit = scan + rel;
+                                        if b[hit] == b'<' {
+                                            break Some(hit);
+                                        }
+                                        has_amp = true;
+                                        scan = hit + 1;
+                                    }
+                                    None => break None,
+                                }
+                            };
+                            let Some(vend) = val_end else {
+                                fallback = true;
+                                break;
+                            };
+                            if vend + 1 >= len || b[vend + 1] != b'/' {
+                                // Rich text `<Font>` / `<B>` inside `<Data>` -> fall back to `parse_sparse`.
+                                fallback = true;
+                                break;
+                            }
+                            let mut close_i = vend + 2;
+                            let es = close_i;
+                            while close_i < len && !matches!(b[close_i], b'>' | b' ' | b'\t' | b'\r' | b'\n') {
+                                close_i += 1;
+                            }
+                            if local_bytes(&b[es..close_i]) != b"Data" {
+                                fallback = true;
+                                break;
+                            }
+                            close_i = skip_ws(b, close_i);
+                            if close_i >= len || b[close_i] != b'>' {
+                                fallback = true;
+                                break;
+                            }
+                            let raw_str = &xml[tstart..vend];
+                            text = if has_amp {
+                                match quick_xml::escape::unescape(raw_str) {
+                                    Ok(c) => std::borrow::Cow::Owned(c.into_owned()),
+                                    Err(_) => {
+                                        fallback = true;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                std::borrow::Cow::Borrowed(raw_str)
+                            };
+                            kind = dtype;
+                            had_data = true;
+                            i = close_i + 1;
+                        } else if ctag == b"NamedCell" || ctag == b"Comment" || ctag == b"PhoneticText" {
+                            while let Ok(Some(_)) = next_attr(b, &mut i) {}
+                            let Ok(child_sc) = finish_tag_head(b, &mut i) else {
+                                fallback = true;
+                                break;
+                            };
+                            if !child_sc {
+                                let mut depth = 1usize;
+                                while i < len && depth > 0 {
+                                    let Some(rel) = b[i..].iter().position(|&c| c == b'<') else {
+                                        fallback = true;
+                                        break;
+                                    };
+                                    i += rel + 1;
+                                    if i >= len {
+                                        fallback = true;
+                                        break;
+                                    }
+                                    if b[i] == b'/' {
+                                        i += 1;
+                                        let Some(gt) = b[i..].iter().position(|&c| c == b'>') else {
+                                            fallback = true;
+                                            break;
+                                        };
+                                        i += gt + 1;
+                                        depth -= 1;
+                                    } else if b[i] == b'!' || b[i] == b'?' {
+                                        let Some(gt) = b[i..].iter().position(|&c| c == b'>') else {
+                                            fallback = true;
+                                            break;
+                                        };
+                                        i += gt + 1;
+                                    } else {
+                                        let Some(gt) = b[i..].iter().position(|&c| c == b'>') else {
+                                            fallback = true;
+                                            break;
+                                        };
+                                        let sc = gt > 0 && b[i + gt - 1] == b'/';
+                                        i += gt + 1;
+                                        if !sc {
+                                            depth += 1;
+                                        }
+                                    }
+                                }
+                                if fallback {
+                                    break;
+                                }
+                            }
                         } else {
-                            std::borrow::Cow::Borrowed(raw_str)
-                        };
-                        kind = dtype;
-                        had_data = true;
-                        i = vend + 14;
-                    } else {
+                            fallback = true;
+                            break;
+                        }
+                    }
+                    if fallback {
                         return parse_sparse(xml).map(|owned| BorrowedSparseBlock {
                             rows: owned.rows,
                             cols: owned.cols,

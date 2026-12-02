@@ -164,21 +164,39 @@ impl<'a> DisplayCtx<'a> {
     }
 
     fn text(&self, r: u32, c: u32) -> String {
-        let Some(cell) = self.sheet.get(r, c) else {
+        let Some(view) = self.sheet.get_view(r, c) else {
             return String::new();
         };
-        if matches!(cell.value, Value::Empty) {
+        let val = view.value();
+        if matches!(val.as_ref(), Value::Empty) {
             return String::new();
         }
         if let Some(styles) = self.styles {
-            format_cell_value_display(&cell.value, self.sheet.style_of(r, c), styles, self.date_system)
+            format_cell_value_display(val.as_ref(), self.sheet.style_of(r, c), styles, self.date_system)
         } else {
-            cell.value.display()
+            val.display()
         }
     }
 
     fn is_non_empty(&self, r: u32, c: u32) -> bool {
-        !self.text(r, c).trim().is_empty()
+        let Some(view) = self.sheet.get_view(r, c) else {
+            return false;
+        };
+        match view.value().as_ref() {
+            Value::Empty => false,
+            Value::Text(s) => !s.trim().is_empty(),
+            Value::Number(_) | Value::Bool(_) | Value::Error(_) => {
+                if let Some(styles) = self.styles {
+                    let fmt = &styles.get(self.sheet.style_of(r, c)).format;
+                    if fmt.is_empty() || fmt.eq_ignore_ascii_case("general") {
+                        return true;
+                    }
+                    !self.text(r, c).trim().is_empty()
+                } else {
+                    true
+                }
+            }
+        }
     }
 }
 
@@ -714,12 +732,65 @@ impl Rule {
                 let mut out = String::new();
                 let mut any_extracted_non_empty = false;
                 let mut has_non_literal = false;
+                // Cache `(text, Option<Vec<char>>)` per referenced column within this row so multi-part
+                // programs extracting 4 substrings from the same column don't re-format and re-decode UTF-8 4x.
+                let mut col_cache: Vec<(u32, String, Option<Vec<char>>)> = Vec::new();
+                fn get_cached<'a>(
+                    cache: &'a mut Vec<(u32, String, Option<Vec<char>>)>,
+                    ctx: &DisplayCtx<'_>,
+                    row: u32,
+                    col: u32,
+                    need_chars: bool,
+                ) -> (&'a str, Option<&'a [char]>) {
+                    let idx = if let Some(pos) = cache.iter().position(|(c, _, _)| *c == col) {
+                        pos
+                    } else {
+                        let txt = ctx.text(row, col);
+                        cache.push((col, txt, None));
+                        cache.len() - 1
+                    };
+                    if need_chars && cache[idx].2.is_none() {
+                        cache[idx].2 = Some(cache[idx].1.chars().collect());
+                    }
+                    let entry = &cache[idx];
+                    (entry.1.as_str(), entry.2.as_deref())
+                }
                 for e in exprs {
                     if e.is_non_literal() {
                         has_non_literal = true;
                     }
-                    let Some(piece) = e.eval_ctx(ctx, row) else {
-                        return String::new();
+                    let piece = match e {
+                        Expr::Literal(s) => s.clone(),
+                        Expr::WholeCol { col, transform } => {
+                            let (s, _) = get_cached(&mut col_cache, ctx, row, *col, false);
+                            transform.apply(s)
+                        }
+                        Expr::Substr {
+                            col,
+                            start,
+                            end,
+                            transform,
+                        } => {
+                            let (_, chars_opt) = get_cached(&mut col_cache, ctx, row, *col, true);
+                            let chars = chars_opt.unwrap();
+                            let Some(a) = start.resolve(chars) else {
+                                return String::new();
+                            };
+                            let Some(b) = end.resolve(chars) else {
+                                return String::new();
+                            };
+                            if a > b || b > chars.len() {
+                                return String::new();
+                            }
+                            let raw: String = chars[a..b].iter().collect();
+                            transform.apply(&raw)
+                        }
+                        Expr::Sequence { .. } => {
+                            let Some(p) = e.eval_ctx(ctx, row) else {
+                                return String::new();
+                            };
+                            p
+                        }
                     };
                     if e.is_non_literal() && !piece.is_empty() {
                         any_extracted_non_empty = true;
@@ -2594,22 +2665,24 @@ fn plan_auto_flash_fill_ctx(
     }
 
     let example_rows: Vec<u32> = used_examples.iter().map(|(r, _, _)| *r).collect();
+    let example_row_set: std::collections::HashSet<u32> = example_rows.iter().copied().collect();
     let (all_num, date_fmt) = inspect_example_typing(ctx, dst_col, &example_rows);
+    let multi_col_rule = rule.uses_multiple_cols();
     let mut writes = Vec::new();
     for r in r1..=r2 {
         let can_overwrite = overwrite_rows.is_some_and(|set| set.contains(&r));
         if !can_overwrite && ctx.is_non_empty(r, dst_col) {
             continue;
         }
-        if example_rows.contains(&r) {
+        if example_row_set.contains(&r) {
             continue;
         }
         let src = ctx.text(r, src_col);
-        if src.trim().is_empty() && !rule.uses_multiple_cols() {
-            continue;
-        }
-        if !row_has_src(r) {
-            continue;
+        let src_non_empty = !src.trim().is_empty();
+        if !src_non_empty {
+            if !multi_col_rule || !row_has_src(r) {
+                continue;
+            }
         }
         let out = rule.apply_ctx(&src, ctx, r);
         if out.is_empty() {

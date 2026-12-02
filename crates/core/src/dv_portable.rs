@@ -121,7 +121,7 @@ fn source(wb: &Workbook, si: usize, src: &str) -> Result<Source> {
         return Ok(Source::Reference(if local {
             format!("{}!{name}", quote_sheet(&wb.sheets[context].name))
         } else {
-            name
+            name.to_string()
         }));
     }
     if let Some(range) = qualified_range(wb, si, raw) {

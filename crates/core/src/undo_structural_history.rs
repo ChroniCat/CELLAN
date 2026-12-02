@@ -99,7 +99,17 @@ pub(crate) enum History {
 
 impl History {
     pub fn record(before: StructureSnapshot, after: StructureSnapshot) -> (Self, usize) {
-        let cells = before.target.len().max(after.target.len());
+        let foreign_cells: usize = before
+            .foreign
+            .iter()
+            .chain(&after.foreign)
+            .map(|f| f.cells.len())
+            .sum();
+        let cells = before
+            .target
+            .len()
+            .max(after.target.len())
+            .saturating_add(foreign_cells);
         let mut snapshots = Box::new(Snapshots { before, after });
         if cells < ASYNC_CELLS {
             let bytes = snapshots.compact();

@@ -63,6 +63,10 @@ impl Range {
         self.visible_rows.is_some()
     }
 
+    pub fn visible_rows(&self) -> Option<&[u32]> {
+        self.visible_rows.as_deref()
+    }
+
     pub fn book(&self) -> &sheetcore::Workbook {
         &self.book
     }
@@ -147,23 +151,44 @@ impl Range {
             return false;
         }
         let same_cell = |r: u32, c: u32| {
-            let same_input = match (source.get(r,c), live.get(r,c)) {
-                (Some(a),Some(b)) => a.same_input(&b),
-                (None,None) => true,
+            let same_input = match (source.get_view(r, c), live.get_view(r, c)) {
+                (Some(a), Some(b)) => match (a.formula(), b.formula()) {
+                    (Some(fa), Some(fb)) => fa == fb,
+                    (None, None) => a.value().as_ref() == b.value().as_ref(),
+                    _ => false,
+                },
+                (None, None) => true,
                 _ => false,
             };
-            same_input && source.is_declared_dynamic_formula(r,c) == live.is_declared_dynamic_formula(r,c)
+            same_input
+                && source.is_declared_dynamic_formula(r, c)
+                    == live.is_declared_dynamic_formula(r, c)
                 && source.style_of(r, c) == live.style_of(r, c)
                 && source.explicit_style_of(r, c) == live.explicit_style_of(r, c)
         };
-        for (k, _) in source.iter_rect(self.rect).chain(live.iter_rect(self.rect)) {
-            if row_in_scope(k.row) && !same_cell(k.row, k.col) {
-                return false;
+        if source.cell_version() != live.cell_version()
+            || source.dynamic_formula_declarations() != live.dynamic_formula_declarations()
+        {
+            for (k, _) in source
+                .iter_rect_views(self.rect)
+                .chain(live.iter_rect_views(self.rect))
+            {
+                if row_in_scope(k.row) && !same_cell(k.row, k.col) {
+                    return false;
+                }
             }
         }
-        for (k, _) in source.styles.iter_rect(self.rect).chain(live.styles.iter_rect(self.rect)) {
-            if row_in_scope(k.row) && !same_cell(k.row, k.col) {
-                return false;
+        if source.display_style_revision() != live.display_style_revision()
+            || source.styles.len() != live.styles.len()
+        {
+            for (k, _) in source
+                .styles
+                .iter_rect(self.rect)
+                .chain(live.styles.iter_rect(self.rect))
+            {
+                if row_in_scope(k.row) && !same_cell(k.row, k.col) {
+                    return false;
+                }
             }
         }
         true
@@ -362,11 +387,12 @@ impl Range {
                 if c != c1 {
                     text.push('\t');
                 }
-                if let Some(cell) = sh.get(r, c) {
+                if let Some(cell) = sh.get_view(r, c) {
                     let style = self.book.styles.get(sh.style_of(r, c));
+                    let val = cell.value();
                     text.push_str(&sheetcore::style::format_value_in(
                         self.book.date_system,
-                        &cell.value,
+                        val.as_ref(),
                         &style.format,
                     ));
                 }
@@ -565,19 +591,24 @@ impl Owner {
         let mode = request.clone();
         let thread = std::thread::spawn(move || unsafe {
             let sh = range.book.sheet(0);
+            let full_cols = !range.is_filtered() && is_full_columns(range.rect);
             // The XMLSS table preserves the complete dimensions and sparse row indices
             // of full columns and formulas without losing structure in HTML/TSV.
-            let has_formula = match &range.visible_rows {
-                Some(rows) => {
-                    let vis: std::collections::HashSet<u32> = rows.iter().copied().collect();
-                    sh.iter_rect(range.rect)
-                        .any(|(k, cell)| cell.formula.is_some() && vis.contains(&k.row))
+            // Full columns always emit XMLSS only, so skip scanning up to millions of cells for formulas.
+            let has_formula = if full_cols {
+                false
+            } else {
+                match &range.visible_rows {
+                    Some(rows) => {
+                        let vis: std::collections::HashSet<u32> = rows.iter().copied().collect();
+                        sh.iter_rect_views(range.rect)
+                            .any(|(k, view)| view.formula().is_some() && vis.contains(&k.row))
+                    }
+                    None => sh
+                        .iter_rect_views(range.rect)
+                        .any(|(_, view)| view.formula().is_some()),
                 }
-                None => sh
-                    .iter_rect(range.rect)
-                    .any(|(_, cell)| cell.formula.is_some()),
             };
-            let full_cols = !range.is_filtered() && is_full_columns(range.rect);
             let class = wide("CellanDelayedClipboard");
             let instance = GetModuleHandleW(std::ptr::null());
             let wc = WNDCLASSW {

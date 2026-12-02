@@ -101,11 +101,58 @@ impl Default for SubtotalOpts {
     }
 }
 
-fn is_subtotal_summary_row(sheet: &Sheet, r: u32, c1: u32, c2: u32) -> bool {
-    (c1..=c2).any(|c| {
-        sheet.formula_of(r, c)
-            .is_some_and(|f| f.to_ascii_uppercase().contains("SUBTOTAL("))
-    })
+#[inline]
+fn contains_subtotal_call(f: &str) -> bool {
+    let b = f.as_bytes();
+    const PAT: &[u8] = b"SUBTOTAL(";
+    if b.len() < PAT.len() {
+        return false;
+    }
+    b.windows(PAT.len()).any(|w| w.eq_ignore_ascii_case(PAT))
+}
+
+fn find_subtotal_summary_rows(sheet: &Sheet, r1: u32, r2: u32, c1: u32, c2: u32) -> Vec<u32> {
+    let mut rows = Vec::new();
+    let p1 = r1 / crate::store::PAGE_ROWS;
+    let p2 = r2 / crate::store::PAGE_ROWS;
+    for (pi, page) in sheet.cells().iter_pages_in(p1, p2) {
+        if !page.may_have_formula {
+            continue;
+        }
+        let base = pi * crate::store::PAGE_ROWS;
+        let lo = r1.saturating_sub(base);
+        let hi = (r2 - base).min(crate::store::PAGE_ROWS - 1);
+        for (_, slab) in page.cols.iter_entries_in(c1, c2) {
+            let crate::store::ColSlab::Mixed(cs) = slab.as_ref() else {
+                continue;
+            };
+            if cs.formula_mask == [0; 4] {
+                continue;
+            }
+            for w in (lo / 64) as usize..=(hi / 64) as usize {
+                let mut bits = cs.formula_mask[w];
+                if w == (lo / 64) as usize {
+                    bits &= !0u64 << (lo % 64);
+                }
+                if w == (hi / 64) as usize && (hi % 64) < 63 {
+                    bits &= (1u64 << ((hi % 64) + 1)) - 1;
+                }
+                while bits != 0 {
+                    let tz = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    let ro = (w as u32) * 64 + tz;
+                    if let Some(f) = slab.formula_of(ro)
+                        && contains_subtotal_call(f)
+                    {
+                        rows.push(base + ro);
+                    }
+                }
+            }
+        }
+    }
+    rows.sort_unstable();
+    rows.dedup();
+    rows
 }
 
 pub fn try_subtotal_workbook(
@@ -145,25 +192,27 @@ pub fn try_subtotal_workbook_opts(
     // 任一路径返回 Err 时 `wb` 保持 100% 未修改。
     let mut staged = wb.clone();
 
-    // 替换当前分类汇总：先移除区域内已有的 SUBTOTAL 汇总行并重置行分级
+    // 替换当前分类汇总：先用单次批量删行移除区域内已有的 SUBTOTAL 汇总行并重置行分级
     if opts.replace_existing {
-        let mut old_rows: Vec<u32> = ((r1 + 1)..=r2)
-            .filter(|&r| is_subtotal_summary_row(&staged.sheets[sheet_idx], r, c1, c2))
-            .collect();
+        let old_rows = find_subtotal_summary_rows(&staged.sheets[sheet_idx], r1 + 1, r2, c1, c2);
         if !old_rows.is_empty() {
-            old_rows.sort_unstable();
-            for &rr in old_rows.iter().rev() {
-                crate::structural::apply_structural_wb(
-                    &mut staged,
-                    sheet_idx,
-                    &crate::structural::Structural::DeleteRows { at: rr, n: 1 },
-                );
-                r2 = r2.saturating_sub(1);
-            }
-            if let Some(sh) = staged.sheets.get_mut(sheet_idx) {
-                for r in (r1 + 1)..=r2 {
-                    sh.row_levels.remove(&r);
+            let mut intervals: Vec<(u32, u32)> = Vec::with_capacity(old_rows.len());
+            for &rr in &old_rows {
+                if let Some(last) = intervals.last_mut()
+                    && rr == last.1 + 1
+                {
+                    last.1 = rr;
+                } else {
+                    intervals.push((rr, rr));
                 }
+            }
+            let removed_count = old_rows.len() as u32;
+            crate::structural::delete_row_intervals_wb(&mut staged, sheet_idx, &intervals);
+            r2 = r2.saturating_sub(removed_count);
+            if let Some(sh) = staged.sheets.get_mut(sheet_idx)
+                && !sh.row_levels.is_empty()
+            {
+                sh.row_levels.retain(|&r, _| r <= r1 || r > r2);
             }
             if r2 <= r1 {
                 return Ok(SubtotalReport::default());
@@ -172,38 +221,51 @@ pub fn try_subtotal_workbook_opts(
     }
 
     let has_existing_levels = !opts.replace_existing
-        && ((r1 + 1)..=r2).any(|r| staged.sheets[sheet_idx].row_levels.contains_key(&r));
+        && !staged.sheets[sheet_idx].row_levels.is_empty()
+        && staged.sheets[sheet_idx]
+            .row_levels
+            .keys()
+            .any(|&r| r > r1 && r <= r2);
 
     // 扫描分组（原始坐标）；嵌套模式下跳过已有 SUBTOTAL 汇总行
     let mut groups: Vec<(u32, u32)> = Vec::new();
     {
         let sheet = &staged.sheets[sheet_idx];
+        let existing_subtotals: std::collections::HashSet<u32> = if has_existing_levels {
+            find_subtotal_summary_rows(sheet, r1 + 1, r2, c1, c2)
+                .into_iter()
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
         let mut cur_start: Option<u32> = None;
         let mut cur_val = String::new();
         let mut last_detail = r1;
         for r in (r1 + 1)..=r2 {
-            if has_existing_levels && is_subtotal_summary_row(sheet, r, c1, c2) {
+            if has_existing_levels && existing_subtotals.contains(&r) {
                 if let Some(st) = cur_start.take() {
                     groups.push((st, last_detail));
                 }
                 continue;
             }
-            let v = sheet.value(r, key_col).display();
-            match cur_start {
+            let val_ref = sheet.value_ref(r, key_col);
+            val_ref.with_display_str(|v| match cur_start {
                 None => {
                     cur_start = Some(r);
-                    cur_val = v;
+                    cur_val.clear();
+                    cur_val.push_str(v);
                     last_detail = r;
                 }
                 Some(st) => {
-                    if v != cur_val {
+                    if v != cur_val.as_str() {
                         groups.push((st, last_detail));
                         cur_start = Some(r);
-                        cur_val = v;
+                        cur_val.clear();
+                        cur_val.push_str(v);
                     }
                     last_detail = r;
                 }
-            }
+            });
         }
         if let Some(st) = cur_start {
             groups.push((st, last_detail));
@@ -291,12 +353,9 @@ pub fn try_subtotal_workbook_opts(
         }
     }
     if !added_breaks.is_empty() {
-        for br in added_breaks {
-            if !sheet.page.row_breaks.contains(&br) {
-                sheet.page.row_breaks.push(br);
-            }
-        }
+        sheet.page.row_breaks.extend(added_breaks);
         sheet.page.row_breaks.sort_unstable();
+        sheet.page.row_breaks.dedup();
         sheet.page_dirty = true;
     }
     // 非嵌套时添加总计行

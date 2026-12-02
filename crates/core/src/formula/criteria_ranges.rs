@@ -3,8 +3,9 @@
 use super::{
     Arg, Calc, CriteriaKey, ErrKind, FValue, FuncId, MAX_ARRAY_CELLS, Node, RangeKey,
     checked_array_len,
-    conditional_index::{self, CondCrit},
+    conditional_index::{self, CondCrit, CondCritKind},
     functions,
+    fxhash::FxHashMap,
     value::Array,
 };
 
@@ -399,8 +400,172 @@ impl Calc<'_> {
             })
             .collect();
 
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        enum ExactCritKey {
+            Empty,
+            Num(u64),
+            Text(Vec<u8>),
+            Bool(bool),
+            Error(ErrKind),
+        }
+
+        #[inline]
+        fn canon_num_bits(n: f64) -> u64 {
+            let c = functions::criteria_number(n);
+            let norm = if c == 0.0 { 0.0 } else { c };
+            norm.to_bits()
+        }
+
+        #[inline]
+        fn exact_text_key(s: &str, all_ascii_alnum: bool) -> Vec<u8> {
+            if all_ascii_alnum && s.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                s.bytes().map(|b| b.to_ascii_lowercase()).collect()
+            } else {
+                crate::collate::formula_text_key(s, false)
+            }
+        }
+
+        // Partition criteria tuples into exact-equality hash buckets + residual non-exact slice
+        // to eliminate O(OccupiedRows * CriteriaCount) quadratic scans on large array-lifted criteria.
+        let n_conds = conditions.len();
+        let use_hash_buckets = crit_tuples.len() >= 16;
+        let mut all_text_crits_ascii_alnum = true;
+        if use_hash_buckets {
+            'scan_ascii: for cs in crit_tuples.iter().flatten() {
+                for c in cs {
+                    if let CondCritKind::Text {
+                        op: "=",
+                        lower,
+                        wild: false,
+                    } = &c.kind
+                        && !lower.bytes().all(|b| b.is_ascii_alphanumeric())
+                    {
+                        all_text_crits_ascii_alnum = false;
+                        break 'scan_ascii;
+                    }
+                }
+            }
+        }
+
+        let mut single_buckets: FxHashMap<ExactCritKey, Vec<usize>> = FxHashMap::default();
+        let mut single_blank_or_empty_str: Vec<usize> = Vec::new();
+        let mut multi_buckets: FxHashMap<Vec<ExactCritKey>, Vec<usize>> = FxHashMap::default();
+        let mut col_has_num_crit = vec![false; n_conds];
+        let mut col_has_text_crit = vec![false; n_conds];
+        let mut residual: Vec<usize> = Vec::new();
+
+        if use_hash_buckets {
+            for (k, tuple_opt) in crit_tuples.iter().enumerate() {
+                let Some(crits) = tuple_opt else {
+                    continue;
+                };
+                if matches!(accs[k], Acc::Err(_)) {
+                    continue;
+                }
+                if n_conds == 1 {
+                    match &crits[0].kind {
+                        CondCritKind::Never => {}
+                        CondCritKind::EmptyOnly => {
+                            single_buckets.entry(ExactCritKey::Empty).or_default().push(k);
+                        }
+                        CondCritKind::BlankOrEmptyStr => {
+                            single_blank_or_empty_str.push(k);
+                        }
+                        CondCritKind::Number { op: "=", val } if val.is_finite() => {
+                            col_has_num_crit[0] = true;
+                            single_buckets
+                                .entry(ExactCritKey::Num(canon_num_bits(*val)))
+                                .or_default()
+                                .push(k);
+                        }
+                        CondCritKind::ExactBool { op: "=", val } => {
+                            single_buckets
+                                .entry(ExactCritKey::Bool(*val))
+                                .or_default()
+                                .push(k);
+                        }
+                        CondCritKind::ExactError { op: "=", err } => {
+                            single_buckets
+                                .entry(ExactCritKey::Error(*err))
+                                .or_default()
+                                .push(k);
+                        }
+                        CondCritKind::Text {
+                            op: "=",
+                            lower,
+                            wild: false,
+                        } => {
+                            col_has_text_crit[0] = true;
+                            single_buckets
+                                .entry(ExactCritKey::Text(exact_text_key(
+                                    lower,
+                                    all_text_crits_ascii_alnum,
+                                )))
+                                .or_default()
+                                .push(k);
+                        }
+                        _ => residual.push(k),
+                    }
+                } else {
+                    if crits
+                        .iter()
+                        .any(|c| matches!(c.kind, CondCritKind::Never))
+                    {
+                        continue;
+                    }
+                    let mut tuple_key = Vec::with_capacity(n_conds);
+                    let mut all_exact = true;
+                    for c in crits {
+                        match &c.kind {
+                            CondCritKind::EmptyOnly => tuple_key.push(ExactCritKey::Empty),
+                            CondCritKind::Number { op: "=", val } if val.is_finite() => {
+                                tuple_key.push(ExactCritKey::Num(canon_num_bits(*val)));
+                            }
+                            CondCritKind::ExactBool { op: "=", val } => {
+                                tuple_key.push(ExactCritKey::Bool(*val));
+                            }
+                            CondCritKind::ExactError { op: "=", err } => {
+                                tuple_key.push(ExactCritKey::Error(*err));
+                            }
+                            CondCritKind::Text {
+                                op: "=",
+                                lower,
+                                wild: false,
+                            } => {
+                                tuple_key.push(ExactCritKey::Text(exact_text_key(
+                                    lower,
+                                    all_text_crits_ascii_alnum,
+                                )));
+                            }
+                            _ => {
+                                all_exact = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_exact {
+                        for (j, key_part) in tuple_key.iter().enumerate() {
+                            match key_part {
+                                ExactCritKey::Num(_) => col_has_num_crit[j] = true,
+                                ExactCritKey::Text(_) => col_has_text_crit[j] = true,
+                                _ => {}
+                            }
+                        }
+                        multi_buckets.entry(tuple_key).or_default().push(k);
+                    } else {
+                        residual.push(k);
+                    }
+                }
+            }
+        }
+
+        let mut text_key_memo: FxHashMap<crate::model::CellText, Vec<u8>> = FxHashMap::default();
         let mut visited = 0usize;
-        let mut row_vals = Vec::with_capacity(conditions.len());
+        let mut row_vals = Vec::with_capacity(n_conds);
+        let mut multi_candidates: Vec<(Option<ExactCritKey>, Option<ExactCritKey>)> =
+            Vec::with_capacity(n_conds);
+        let mut multi_probe_key: Vec<ExactCritKey> = Vec::with_capacity(n_conds);
+
         while let Some(pos) = offsets.iter_mut().filter_map(|it| it.peek().copied()).min() {
             for it in &mut offsets {
                 if it.peek() == Some(&pos) {
@@ -420,41 +585,235 @@ impl Calc<'_> {
                 return Some(vec![FValue::Error(ErrKind::Ref); crit_tuples.len()]);
             }
             let mut amt_val: Option<FValue> = None;
-            for (k, tuple_opt) in crit_tuples.iter().enumerate() {
-                let Some(crits) = tuple_opt else {
-                    continue;
-                };
-                if matches!(accs[k], Acc::Err(_)) {
-                    continue;
-                }
-                if !row_vals.iter().zip(crits).all(|(v, c)| c.matches(v)) {
-                    continue;
-                }
-                if let Some((s, r, c, _, _)) = amounts {
-                    let av = amt_val.get_or_insert_with(|| {
-                        self.range_reads += 1;
-                        self.cell_value(s, r as u32 + pos.0, c as u32 + pos.1)
-                            .scalar()
-                    });
-                    if self.requested.is_some() {
-                        return Some(vec![FValue::Error(ErrKind::Ref); crit_tuples.len()]);
+
+            macro_rules! accumulate_k {
+                ($k:expr) => {{
+                    let k = $k;
+                    if !matches!(accs[k], Acc::Err(_)) {
+                        if let Some((s, r, c, _, _)) = amounts {
+                            let av = amt_val.get_or_insert_with(|| {
+                                self.range_reads += 1;
+                                self.cell_value(s, r as u32 + pos.0, c as u32 + pos.1)
+                                    .scalar()
+                            });
+                            if self.requested.is_some() {
+                                return Some(vec![FValue::Error(ErrKind::Ref); crit_tuples.len()]);
+                            }
+                            match *av {
+                                FValue::Error(e) => accs[k] = Acc::Err(e),
+                                FValue::Number(n) => {
+                                    if let Acc::Ok { hits, total, best } = &mut accs[k] {
+                                        *hits += 1;
+                                        match function {
+                                            4 => *best = Some(best.map_or(n, |v| v.min(n))),
+                                            5 => *best = Some(best.map_or(n, |v| v.max(n))),
+                                            _ => *total += n,
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else if let Acc::Ok { hits, .. } = &mut accs[k] {
+                            *hits += 1;
+                        }
                     }
-                    match *av {
-                        FValue::Error(e) => accs[k] = Acc::Err(e),
-                        FValue::Number(n) => {
-                            if let Acc::Ok { hits, total, best } = &mut accs[k] {
-                                *hits += 1;
-                                match function {
-                                    4 => *best = Some(best.map_or(n, |v| v.min(n))),
-                                    5 => *best = Some(best.map_or(n, |v| v.max(n))),
-                                    _ => *total += n,
+                }};
+            }
+
+            if !use_hash_buckets {
+                for (k, tuple_opt) in crit_tuples.iter().enumerate() {
+                    let Some(crits) = tuple_opt else {
+                        continue;
+                    };
+                    if matches!(accs[k], Acc::Err(_)) {
+                        continue;
+                    }
+                    if !row_vals.iter().zip(crits).all(|(v, c)| c.matches(v)) {
+                        continue;
+                    }
+                    accumulate_k!(k);
+                }
+            } else if n_conds == 1 {
+                let v = &row_vals[0];
+                if !single_buckets.is_empty() {
+                    match v {
+                        FValue::Empty => {
+                            if let Some(ks) = single_buckets.get(&ExactCritKey::Empty) {
+                                for &k in ks {
+                                    accumulate_k!(k);
+                                }
+                            }
+                        }
+                        FValue::Number(n) if n.is_finite() => {
+                            if let Some(ks) =
+                                single_buckets.get(&ExactCritKey::Num(canon_num_bits(*n)))
+                            {
+                                for &k in ks {
+                                    accumulate_k!(k);
+                                }
+                            }
+                        }
+                        FValue::Bool(b) => {
+                            if let Some(ks) = single_buckets.get(&ExactCritKey::Bool(*b)) {
+                                for &k in ks {
+                                    accumulate_k!(k);
+                                }
+                            }
+                        }
+                        FValue::Error(e) => {
+                            if let Some(ks) = single_buckets.get(&ExactCritKey::Error(*e)) {
+                                for &k in ks {
+                                    accumulate_k!(k);
+                                }
+                            }
+                        }
+                        FValue::Text(s) => {
+                            if col_has_text_crit[0] {
+                                let tk = if let Some(cached) = text_key_memo.get(s) {
+                                    cached.clone()
+                                } else {
+                                    let computed =
+                                        exact_text_key(s, all_text_crits_ascii_alnum);
+                                    if text_key_memo.len() < 16_384 {
+                                        text_key_memo.insert(s.clone(), computed.clone());
+                                    }
+                                    computed
+                                };
+                                if let Some(ks) = single_buckets.get(&ExactCritKey::Text(tk)) {
+                                    for &k in ks {
+                                        accumulate_k!(k);
+                                    }
+                                }
+                            }
+                            if col_has_num_crit[0]
+                                && let Some(x) = super::value::parse_excel_criteria_number(s)
+                                && x.is_finite()
+                                && let Some(ks) =
+                                    single_buckets.get(&ExactCritKey::Num(canon_num_bits(x)))
+                            {
+                                for &k in ks {
+                                    accumulate_k!(k);
                                 }
                             }
                         }
                         _ => {}
                     }
-                } else if let Acc::Ok { hits, .. } = &mut accs[k] {
-                    *hits += 1;
+                }
+                if !single_blank_or_empty_str.is_empty()
+                    && (matches!(v, FValue::Empty)
+                        || matches!(v, FValue::Text(s) if s.is_empty()))
+                {
+                    for &k in &single_blank_or_empty_str {
+                        accumulate_k!(k);
+                    }
+                }
+                for &k in &residual {
+                    if matches!(accs[k], Acc::Err(_)) {
+                        continue;
+                    }
+                    let crits = crit_tuples[k].as_ref().unwrap();
+                    if crits[0].matches(v) {
+                        accumulate_k!(k);
+                    }
+                }
+            } else {
+                if !multi_buckets.is_empty() {
+                    multi_candidates.clear();
+                    let mut possible = true;
+                    let mut total_combos = 1usize;
+                    for (j, v) in row_vals.iter().enumerate() {
+                        let pair = match v {
+                            FValue::Empty => (Some(ExactCritKey::Empty), None),
+                            FValue::Number(n) if n.is_finite() => {
+                                (Some(ExactCritKey::Num(canon_num_bits(*n))), None)
+                            }
+                            FValue::Bool(b) => (Some(ExactCritKey::Bool(*b)), None),
+                            FValue::Error(e) => (Some(ExactCritKey::Error(*e)), None),
+                            FValue::Text(s) => {
+                                let k1 = if col_has_text_crit[j] {
+                                    let tk = if let Some(cached) = text_key_memo.get(s) {
+                                        cached.clone()
+                                    } else {
+                                        let computed =
+                                            exact_text_key(s, all_text_crits_ascii_alnum);
+                                        if text_key_memo.len() < 16_384 {
+                                            text_key_memo.insert(s.clone(), computed.clone());
+                                        }
+                                        computed
+                                    };
+                                    Some(ExactCritKey::Text(tk))
+                                } else {
+                                    None
+                                };
+                                let k2 = if col_has_num_crit[j] {
+                                    super::value::parse_excel_criteria_number(s)
+                                        .filter(|x| x.is_finite())
+                                        .map(|x| ExactCritKey::Num(canon_num_bits(x)))
+                                } else {
+                                    None
+                                };
+                                match (k1, k2) {
+                                    (Some(a), Some(b)) => (Some(a), Some(b)),
+                                    (Some(a), None) | (None, Some(a)) => (Some(a), None),
+                                    (None, None) => (None, None),
+                                }
+                            }
+                            _ => (None, None),
+                        };
+                        if pair.0.is_none() {
+                            possible = false;
+                            break;
+                        }
+                        if pair.1.is_some() {
+                            total_combos = total_combos.saturating_mul(2);
+                        }
+                        multi_candidates.push(pair);
+                    }
+                    if possible && total_combos <= 64 {
+                        for combo in 0..total_combos {
+                            multi_probe_key.clear();
+                            let mut rem = combo;
+                            for (a, b) in &multi_candidates {
+                                if let Some(b_key) = b {
+                                    if (rem & 1) == 0 {
+                                        multi_probe_key.push(a.as_ref().unwrap().clone());
+                                    } else {
+                                        multi_probe_key.push(b_key.clone());
+                                    }
+                                    rem >>= 1;
+                                } else {
+                                    multi_probe_key.push(a.as_ref().unwrap().clone());
+                                }
+                            }
+                            if let Some(ks) = multi_buckets.get(&multi_probe_key) {
+                                for &k in ks {
+                                    accumulate_k!(k);
+                                }
+                            }
+                        }
+                    } else if possible {
+                        // Extremely rare >6 numeric-string columns simultaneously: direct fallback over multi_buckets.
+                        for ks in multi_buckets.values() {
+                            for &k in ks {
+                                if matches!(accs[k], Acc::Err(_)) {
+                                    continue;
+                                }
+                                let crits = crit_tuples[k].as_ref().unwrap();
+                                if row_vals.iter().zip(crits).all(|(v, c)| c.matches(v)) {
+                                    accumulate_k!(k);
+                                }
+                            }
+                        }
+                    }
+                }
+                for &k in &residual {
+                    if matches!(accs[k], Acc::Err(_)) {
+                        continue;
+                    }
+                    let crits = crit_tuples[k].as_ref().unwrap();
+                    if row_vals.iter().zip(crits).all(|(v, c)| c.matches(v)) {
+                        accumulate_k!(k);
+                    }
                 }
             }
         }
@@ -530,5 +889,81 @@ impl Calc<'_> {
             args[i] = self.criteria_range_arg(key)?;
         }
         Ok(args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::formula;
+    use crate::model::{Cell, Workbook, Value};
+
+    #[test]
+    fn sparse_ifs_many_hash_bucketing_matches_single_and_multi_column_semantics() {
+        let mut wb = Workbook::new_blank();
+        let sh = &mut wb.sheets[0];
+        // Populate 400 rows across cols A (dept), B (code, including numeric strings & blanks), C (amount)
+        for r in 0u32..400 {
+            let dept = format!("DEPT-{:02}", r % 40);
+            sh.set(r, 0, Cell { value: Value::Text(dept.into()), formula: None });
+            let code_val = match r % 5 {
+                0 => Value::Number((r % 20) as f64),
+                1 => Value::Text(format!("{}", r % 20).into()),
+                2 => Value::Text(String::new().into()),
+                3 => Value::Empty,
+                _ => Value::Text(format!("K{}", r % 10).into()),
+            };
+            sh.set(r, 1, Cell { value: code_val, formula: None });
+            sh.set(r, 2, Cell { value: Value::Number((r + 1) as f64), formula: None });
+        }
+        // Build 32 criteria in D1:D32 (exact dept + wildcard + blank) and E1:E32 (mixed numeric/text/blank)
+        for i in 0u32..32 {
+            let d_val = if i == 30 {
+                Value::Text("DEPT-0*".into())
+            } else if i == 31 {
+                Value::Text("".into())
+            } else {
+                Value::Text(format!("DEPT-{:02}", i).into())
+            };
+            sh.set(i, 3, Cell { value: d_val, formula: None });
+            let e_val = match i % 4 {
+                0 => Value::Number((i % 20) as f64),
+                1 => Value::Text(format!("{}", i % 20).into()),
+                2 => Value::Text("".into()),
+                _ => Value::Text(format!("K{}", i % 10).into()),
+            };
+            sh.set(i, 4, Cell { value: e_val, formula: None });
+        }
+        // Full-column sparse SUMIFS array formulas (triggers scan_sparse_ifs_many_typed with >= 16 criteria!)
+        sh.set(0, 6, Cell { value: Value::Empty, formula: Some("=SUMIFS(C:C,A:A,D1:D32)".into()) });
+        sh.set(0, 7, Cell { value: Value::Empty, formula: Some("=SUMIFS(C:C,A:A,D1:D32,B:B,E1:E32)".into()) });
+        // Reference scalar formulas row-by-row in cols I & J
+        for i in 0u32..32 {
+            let row1 = i + 1;
+            sh.set(
+                i,
+                8,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some(format!("=SUMIFS(C1:C400,A1:A400,D{row1})").into()),
+                },
+            );
+            sh.set(
+                i,
+                9,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some(format!("=SUMIFS(C1:C400,A1:A400,D{row1},B1:B400,E{row1})").into()),
+                },
+            );
+        }
+        formula::recalc_all(&mut wb);
+        for i in 0u32..32 {
+            let got1 = wb.sheets[0].get(i, 6).map(|c| c.value.clone());
+            let exp1 = wb.sheets[0].get(i, 8).map(|c| c.value.clone());
+            assert_eq!(got1, exp1, "1-col sparse SUMIFS mismatch at row {i}");
+            let got2 = wb.sheets[0].get(i, 7).map(|c| c.value.clone());
+            let exp2 = wb.sheets[0].get(i, 9).map(|c| c.value.clone());
+            assert_eq!(got2, exp2, "2-col sparse SUMIFS mismatch at row {i}");
+        }
     }
 }
