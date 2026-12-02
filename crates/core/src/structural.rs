@@ -1154,23 +1154,36 @@ impl Sheet {
             let mut kept = Vec::with_capacity(self.tables.len());
             let mut straddling = Vec::new();
             for mut t in std::mem::take(&mut self.tables) {
-                let (_, c1, _, c2) = t.range;
-                if let Some(nr) = transform.map_rect(t.range) {
-                    if !rows
-                        && lo >= c1
-                        && hi <= c2 + 1
-                        && t.columns.len() == (c2 - c1 + 1) as usize
-                    {
-                        let mut reordered = vec![String::new(); t.columns.len()];
-                        for (i, col_name) in t.columns.iter().enumerate() {
-                            let dest = (perm(c1 + i as u32) - nr.1) as usize;
-                            reordered[dest] = col_name.clone();
+                let (r1, c1, r2, c2) = t.range;
+                if !rows && c1 <= c2 && c2 < limit && hi > c1 && lo <= c2
+                    && t.columns.len() == (c2 - c1 + 1) as usize
+                {
+                    // A block crossing the edge can leave gaps between the old
+                    // columns. Keep the usual delete/insert envelope but carry
+                    // each surviving column's metadata to its actual destination.
+                    let bounds = mv.contiguous_range(c1, c2).or_else(|| {
+                        let (first, last) = del_ms.map_range_bounded(c1, c2)?;
+                        ins_ms.map_range_bounded(first, last)
+                    });
+                    if let Some((first, last)) = bounds {
+                        let mut order = vec![None; (last - first + 1) as usize];
+                        for i in 0..t.columns.len() {
+                            let dest = perm(c1 + i as u32);
+                            if (first..=last).contains(&dest) {
+                                order[(dest - first) as usize] = Some(i);
+                            }
                         }
-                        if reordered != t.columns {
-                            t.columns = reordered;
+                        if order.iter().copied().ne((0..t.columns.len()).map(Some)) {
+                            t.remap_columns(&order);
                             changed = true;
                         }
+                        changed |= (first, last) != (c1, c2);
+                        t.range = (r1, first, r2, last);
+                        kept.push(t);
+                        continue;
                     }
+                }
+                if let Some(nr) = transform.map_rect(t.range) {
                     if nr != t.range {
                         t.range = nr;
                         changed = true;
@@ -1793,31 +1806,27 @@ impl Sheet {
                 } else if shift.at <= c2
                     && let Some(nc2) = c2.checked_add(shift.n).filter(|&v| v <= max_col)
                 {
-                    let insert_pos = (shift.at - c1) as usize;
+                    let insert_pos = ((shift.at - c1) as usize).min(t.columns.len());
+                    let mut order: Vec<_> = (0..t.columns.len()).map(Some).collect();
+                    order.splice(insert_pos..insert_pos, std::iter::repeat_n(None, shift.n as usize));
+                    t.remap_columns(&order);
                     t.range.3 = nc2;
-                    for k in 0..shift.n {
-                        let name = format!("列{}", t.columns.len() + 1);
-                        let at = (insert_pos + k as usize).min(t.columns.len());
-                        t.columns.insert(at, name);
-                    }
                     changed = true;
                 }
                 true
             } else if let Some((nc1, nc2)) = shift.map_range_bounded(c1, c2) {
                 let del_lo = shift.at;
                 let del_hi = shift.at.saturating_add(shift.n);
-                let mut new_cols = Vec::with_capacity(t.columns.len());
-                for (i, col_name) in t.columns.iter().enumerate() {
-                    let abs_c = c1 + i as u32;
-                    if abs_c < del_lo || abs_c >= del_hi {
-                        new_cols.push(col_name.clone());
-                    }
-                }
-                if (nc1, nc2) != (c1, c2) || new_cols.len() != t.columns.len() {
+                let order: Vec<_> = (0..t.columns.len()).filter(|&i| {
+                    let c = c1 + i as u32;
+                    c < del_lo || c >= del_hi
+                }).map(Some).collect();
+                if (nc1, nc2) != (c1, c2) || order.len() != t.columns.len() {
                     t.range.1 = nc1;
                     t.range.3 = nc2;
-                    t.calculated_columns.retain(|name, _| new_cols.contains(name));
-                    t.columns = new_cols;
+                    if order.len() != t.columns.len() {
+                        t.remap_columns(&order);
+                    }
                     changed = true;
                 }
                 true

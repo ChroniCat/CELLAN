@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
+use sheetcore::audit::{AuditAuthor, AuditLog, AuditSeverity, compute_net_diff, generate_keypair, workbook_state_hash};
 use sheetcore::cells::Shift as CellShiftDir;
 use sheetcore::cf::{CfBlock, CfKind, CfOp, CfRule, CfSheet, Cfvo, CfvoKind, Dxf};
 use sheetcore::charts::{Chart, ChartKind, Series};
@@ -1797,28 +1798,81 @@ fn invariant_1_transaction_failure_atomicity() {
 
 #[test]
 fn invariant_2_apply_undo_redo_undo_business_state_equivalence() {
-    const SEEDS: u64 = 16;
-    const STEPS: usize = 28;
+    fn scale(name: &str, default: usize) -> usize {
+        std::env::var(name).map_or(default, |v| {
+            v.parse::<usize>().expect("stress scale must be an integer").max(default)
+        })
+    }
+
+    let seeds = scale("CELLAN_STRESS_SEEDS", 16);
+    let steps = scale("CELLAN_STRESS_STEPS", 28);
+    let key = generate_keypair().expect("in-memory audit key");
+    let author = AuditAuthor {
+        display_name: "Tx invariant".into(),
+        os_user: "tester".into(),
+        machine: "fixture".into(),
+        pubkey_hex: key.pubkey_hex.clone(),
+    };
 
     let mut family_counts = [0usize; 6]; // CellBatch, Structural, CellShift, AxisPermute, DefinedNames, SheetTab
 
-    for seed_idx in 0..SEEDS {
-        let seed = 0x2002_0000 + seed_idx * 0x517C + 31;
+    for seed_idx in 0..seeds {
+        let seed = 0x2002_0000 + seed_idx as u64 * 0x517C + 31;
         let mut rng = Rng::new(seed);
         let mut trace = Trace::new("Invariant2:UndoRedoEquivalence", seed);
         let fix = build_rich_workbook(seed);
         let mut wb = fix.wb;
         let mut undo = UndoStack::new();
 
-        let initial_state = BusinessState::capture(&wb);
+        // At least four pages activate the optimized audit hash cache. Keep a
+        // signed checkpoint and a COW baseline across destructive edits.
+        wb.sheets[0].set(512, 1, txt("批准\r\n下一笔"));
+        let mut genesis = AuditLog::enable(&wb, author.clone(), &key, 1).unwrap();
+        genesis.bind_workbook_sheets(&mut wb);
+        wb.audit.log = Some(Arc::new(genesis.clone()));
+        let mut baseline = wb.clone();
+        let mut initial_state = BusinessState::capture(&wb);
         let mut pre_step_states: Vec<BusinessState> = Vec::new();
         let mut post_step_states: Vec<BusinessState> = Vec::new();
 
         let mut serial = 0usize;
 
-        for step in 0..STEPS {
+        for step in 0..steps {
+            // Long runs use explicit audit checkpoints before history eviction.
+            // Keep a final full window for the deep undo/redo/undo assertions.
+            if pre_step_states.len() >= 96 && steps - step >= 28 {
+                let delta = compute_net_diff(&baseline, &wb, &author, &Default::default(), &[]);
+                genesis.append_commit(&wb, author.clone(), &key, "checkpoint", &delta, &[], None, step as u64 + 2).unwrap();
+                let verified = genesis.verify_against_workbook(&wb);
+                assert_eq!(verified.severity, AuditSeverity::Verified, "seed {seed:#x} step {step}: {:?}", verified.issues);
+                genesis.bind_workbook_sheets(&mut wb);
+                wb.audit.log = Some(Arc::new(genesis.clone()));
+                baseline = wb.clone();
+                initial_state = BusinessState::capture(&wb);
+                undo.clear();
+                pre_step_states.clear();
+                post_step_states.clear();
+            }
+            // Undo into history and branch with a new transaction. The old redo
+            // suffix must disappear only when the replacement edit commits.
+            let branch = pre_step_states.len() > 12 && rng.chance(1, 10);
+            if branch {
+                let rewind = rng.range_usize(1, 4);
+                for _ in 0..rewind {
+                    let previous = pre_step_states.pop().unwrap();
+                    post_step_states.pop().unwrap();
+                    let undone = undo.undo_workbook(&mut wb, allow_all).unwrap();
+                    assert_eq!(undone.skipped, 0, "seed {seed:#x} step {step}");
+                    assert_business_state_eq(
+                        &previous, &BusinessState::capture(&wb), &trace, step, "branch undo",
+                    );
+                }
+                trace.record(step, format!("Undo {rewind} before next edit"));
+            }
             serial += 1;
-            let family = if step < 6 {
+            let family = if branch {
+                0
+            } else if step < 6 {
                 // Guarantee every seed exercises all 6 transaction families at least once.
                 step
             } else {
@@ -1826,6 +1880,10 @@ fn invariant_2_apply_undo_redo_undo_business_state_equivalence() {
             };
 
             let (desc, intent): (String, TxIntent) = match family {
+                0 if branch => (
+                    format!("replace redo suffix with write {serial}"),
+                    TxIntent::from_cell_batch(0, vec![CellWrite::cell(255, 15, num(serial as f64))]),
+                ),
                 // 0: CellBatch including ALL rich-text overwrite modes
                 0 => {
                     let rich_targets = [(0u32, 4u32), (2, 4), (4, 0)];
@@ -2104,6 +2162,18 @@ fn invariant_2_apply_undo_redo_undo_business_state_equivalence() {
             assert_physical_bounds(&wb, &trace, step, "forward");
 
             let after_step = BusinessState::capture(&wb);
+            for (old_sheet, new_sheet) in before_step.sheets.iter().zip(&after_step.sheets) {
+                for old in &old_sheet.tables {
+                    if let Some(new) = new_sheet.tables.iter().find(|t| t.name == old.name) {
+                        let live = column_bindings(new);
+                        for (name, binding) in column_bindings(old) {
+                            if let Some(current) = live.get(&name) {
+                                assert_eq!(current, &binding, "{}", trace.dump(step, &name));
+                            }
+                        }
+                    }
+                }
+            }
 
             // Step-by-step immediate Apply -> Undo -> Redo equivalence!
             let undone = undo
@@ -2144,6 +2214,9 @@ fn invariant_2_apply_undo_redo_undo_business_state_equivalence() {
             post_step_states.push(after_step);
         }
 
+        let delta = compute_net_diff(&baseline, &wb, &author, &Default::default(), &[]);
+        let mut tip = genesis.clone();
+        tip.append_commit(&wb, author.clone(), &key, "edits", &delta, &[], None, steps as u64 + 2).unwrap();
         let n = pre_step_states.len();
         assert!(n >= 10, "seed {seed:#x} executed too few ops: {n}");
         assert_eq!(undo.depth(), (n, 0));
@@ -2187,6 +2260,9 @@ fn invariant_2_apply_undo_redo_undo_business_state_equivalence() {
         }
         assert_eq!(undo.depth(), (n, 0));
 
+        let verified = tip.verify_against_workbook(&wb);
+        assert_eq!(verified.severity, AuditSeverity::Verified, "seed {seed:#x} replay: {:?}", verified.issues);
+
         // Second full unwind: N steps Undo -> exact initial_state again!
         for k in (0..n).rev() {
             let undone = undo
@@ -2209,11 +2285,142 @@ fn invariant_2_apply_undo_redo_undo_business_state_equivalence() {
             0,
             "deep Undo #2 reached initial_state",
         );
+        let verified = genesis.verify_against_workbook(&wb);
+        assert_eq!(verified.severity, AuditSeverity::Verified, "seed {seed:#x} undo: {:?}", verified.issues);
+        assert!(compute_net_diff(&baseline, &wb, &author, &Default::default(), &[]).is_empty(),
+            "seed {seed:#x} undo left net audit changes");
     }
 
     for (idx, &cnt) in family_counts.iter().enumerate() {
         assert!(cnt >= 16, "tx family {idx} under-exercised: count={cnt}");
     }
+}
+
+/// Positional OOXML column metadata must travel with the business column.
+fn column_bindings(t: &Table) -> BTreeMap<String, (u32, String)> {
+    let mut bindings = BTreeMap::new();
+    for (i, (name, id)) in t.columns.iter().zip(t.stable_column_ids()).enumerate() {
+        let total = t.totals_fns.get(i).map_or("none", String::as_str);
+        assert!(bindings.insert(name.clone(), (id, total.into())).is_none(), "duplicate column {name}");
+    }
+    bindings
+}
+
+#[test]
+fn table_column_bindings_survive_insert_delete_and_permutation() {
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].tables.push(Table {
+        name: "Sales".into(),
+        range: (0, 0, 6, 2),
+        columns: ["Qty", "Amount", "列4"].map(String::from).into(),
+        column_ids: vec![4, 10, 20],
+        totals_fns: ["count", "sum", "min"].map(String::from).into(),
+        totals_row: true,
+        ..Default::default()
+    });
+    let original = column_bindings(&wb.sheets[0].tables[0]);
+    for intent in [
+        TxIntent::from_structural(0, &Structural::InsertCols { at: 1, n: 1 }),
+        TxIntent::from_structural(0, &Structural::DeleteCols { at: 1, n: 1 }),
+        TxIntent::from_axis_permute(0, Axis::Col, 0, 1, 2).unwrap(),
+    ] {
+        WorkbookTx::execute(&mut wb, intent, (0, 0, 0)).unwrap();
+        let current = column_bindings(&wb.sheets[0].tables[0]);
+        for (name, binding) in &original {
+            assert_eq!(current.get(name), Some(binding), "column {name}");
+        }
+    }
+}
+
+#[test]
+fn permutation_crossing_table_edge_preserves_returning_business_columns() {
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].tables.push(Table {
+        name: "Sales".into(),
+        range: (0, 1, 6, 5),
+        columns: ["A", "B", "C", "D", "E"].map(String::from).into(),
+        column_ids: vec![5, 10, 15, 20, 25],
+        totals_fns: ["none", "sum", "min", "max", "count"].map(String::from).into(),
+        totals_row: true,
+        ..Default::default()
+    });
+    // Move D and E along with one outside column into the middle of Sales.
+    let permute = TxIntent::from_axis_permute(0, Axis::Col, 4, 3, 2).unwrap();
+    WorkbookTx::execute(&mut wb, permute, (0, 0, 0)).unwrap();
+    let table = &wb.sheets[0].tables[0];
+    assert_eq!(table.columns, ["A", "D", "E", "列6", "B", "C"]);
+    assert_eq!(table.stable_column_ids(), [5, 20, 25, 1, 10, 15]);
+    assert_eq!(table.totals_fns, ["none", "max", "count", "none", "sum", "min"]);
+}
+
+#[test]
+fn table_totals_defaults_follow_columns_in_exported_xml() {
+    fn exported_functions(table: &Table) -> BTreeMap<String, String> {
+        let xml = sheetcore::table::table_xml(table, 1);
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        doc.descendants().filter(|n| n.has_tag_name("tableColumn")).map(|n| (
+            n.attribute("name").unwrap().to_owned(),
+            n.attribute("totalsRowFunction").unwrap_or("none").to_owned(),
+        )).collect()
+    }
+
+    for functions in [vec![], vec!["count".into()]] {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].tables.push(Table {
+            name: "Sales".into(),
+            range: (0, 0, 6, 2),
+            columns: ["Qty", "Amount", "Tax"].map(String::from).into(),
+            totals_fns: functions,
+            totals_row: true,
+            ..Default::default()
+        });
+        let before = exported_functions(&wb.sheets[0].tables[0]);
+        assert_eq!(before["Amount"], "sum");
+        let permute = TxIntent::from_axis_permute(0, Axis::Col, 0, 1, 2).unwrap();
+        WorkbookTx::execute(&mut wb, permute, (0, 0, 0)).unwrap();
+        assert_eq!(before, exported_functions(&wb.sheets[0].tables[0]));
+    }
+}
+
+#[test]
+fn cell_batch_restores_spill_tail_ownership_and_respects_conflicted_redo() {
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, fml("=SEQUENCE(3)"));
+    sheetcore::formula::recalc_all_force(&mut wb);
+    let first = CellRef::new(1, 0);
+    let second = CellRef::new(2, 0);
+    let writes = vec![CellWrite::cell(1, 0, num(2.0)), CellWrite::cell(2, 0, num(42.0))];
+    let batch = TxIntent::from_cell_batch(0, writes);
+    let mut stack = UndoStack::new();
+    stack.push_tx(WorkbookTx::execute(&mut wb, batch, (0, 0, 0)).unwrap());
+    assert!(!wb.sheets[0].spilled.contains(&first));
+    assert!(!wb.sheets[0].spilled.contains(&second));
+    assert_eq!(stack.undo_workbook(&mut wb, allow_all).unwrap().skipped, 0);
+    assert!(wb.sheets[0].spilled.contains(&first));
+    assert!(wb.sheets[0].spilled.contains(&second));
+    assert_eq!(wb.sheets[0].value(2, 0), Value::Number(3.0));
+
+    // A later literal with the same value is still independent user input.
+    wb.sheets[0].set(2, 0, num(3.0));
+    assert_eq!(stack.redo_workbook(&mut wb, allow_all).unwrap().skipped, 1);
+    assert!(!wb.sheets[0].spilled.contains(&first));
+    assert_eq!(wb.sheets[0].value(2, 0), Value::Number(3.0));
+    assert_eq!(stack.undo_workbook(&mut wb, allow_all).unwrap().skipped, 0);
+    assert!(wb.sheets[0].spilled.contains(&first));
+    assert!(!wb.sheets[0].spilled.contains(&second));
+}
+
+#[test]
+fn audit_hash_distinguishes_divergent_snapshots_at_the_same_revision() {
+    let mut source = Workbook::new_blank();
+    for row in [0, 256, 512, 768] {
+        source.sheets[0].set(row, 0, num(1.0));
+    }
+    let mut branch = source.clone();
+    source.sheets[0].set(512, 0, num(2.0));
+    branch.sheets[0].set(512, 0, num(3.0));
+    assert_eq!(source.sheets[0].cell_revision(), branch.sheets[0].cell_revision());
+    assert_ne!(workbook_state_hash(&source), workbook_state_hash(&branch));
 }
 
 #[test]
