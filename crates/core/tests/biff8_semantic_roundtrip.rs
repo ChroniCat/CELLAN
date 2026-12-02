@@ -346,3 +346,98 @@ fn text_limit_counts_utf16_for_values_and_formula_caches_before_replacing_target
         assert_eq!(std::fs::read(&target).unwrap(), saved);
     }
 }
+
+#[test]
+fn biff_formulas_reopen_at_the_model_coordinates_after_row_and_column_edits() {
+    use sheetcore::structural::{Structural, apply_structural_wb};
+    use sheetcore::{Sheet, formula::recalc_all_force, model::col_label};
+    let dir = tempfile::tempdir().unwrap();
+    for seed in 0..stress::count("CELLAN_STRESS_SEEDS", 3) {
+        let mut rng = stress::Rng::new(seed);
+        let mut rows = [12u32, 14, 16, 18, 20, 22];
+        let mut col = 12u32;
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Ledger".into();
+        wb.sheets.push(Sheet::new("Report"));
+        let reference = |i: usize, row: u32, col: u32| {
+            let column_lock = if i % 2 == 0 { "$" } else { "" };
+            let row_lock = if i % 3 == 0 { "$" } else { "" };
+            format!(
+                "=Ledger!{column_lock}{}{row_lock}{}+1",
+                col_label(col),
+                row + 1
+            )
+        };
+        for (i, &row) in rows.iter().enumerate() {
+            wb.sheets[0].set(row, col, value(Value::Number(i as f64 + 10.0)));
+            wb.sheets[1].set(
+                i as u32,
+                0,
+                Cell {
+                    formula: Some(reference(i, row, col).into()),
+                    ..Default::default()
+                },
+            );
+        }
+        for _ in 0..stress::count("CELLAN_STRESS_STEPS", 20) {
+            let action = if rng.below(2) == 0 {
+                let at = rng.below((rows[5] + 3) as usize) as u32;
+                // Keep the source records alive. Insertion between them lets
+                // individual rows move by different offsets.
+                if rows.contains(&at) || rng.below(2) == 0 {
+                    for row in &mut rows {
+                        *row += u32::from(*row >= at);
+                    }
+                    Structural::InsertRows { at, n: 1 }
+                } else {
+                    for row in &mut rows {
+                        *row -= u32::from(*row > at);
+                    }
+                    Structural::DeleteRows { at, n: 1 }
+                }
+            } else {
+                let at = rng.below((col + 3) as usize) as u32;
+                if col < 250 && (col == at || rng.below(2) == 0) {
+                    col += u32::from(col >= at);
+                    Structural::InsertCols { at, n: 1 }
+                } else {
+                    let at = if at == col { at + 1 } else { at };
+                    col -= u32::from(col > at);
+                    Structural::DeleteCols { at, n: 1 }
+                }
+            };
+            apply_structural_wb(&mut wb, 0, &action);
+        }
+        recalc_all_force(&mut wb);
+        let path = dir.path().join(format!("moved-{seed}.xls"));
+        xls_write::write(&path, &wb).unwrap();
+        let mut loaded = xls_read::load(&path).unwrap();
+        for (i, &row) in rows.iter().enumerate() {
+            assert_eq!(
+                loaded.sheets[0].value(row, col),
+                Value::Number(i as f64 + 10.0),
+                "seed {seed}"
+            );
+            let decoded = loaded.sheets[1].formula_of(i as u32, 0).unwrap();
+            assert_eq!(
+                decoded.replace("'Ledger'!", "Ledger!"),
+                reference(i, row, col),
+                "seed {seed}"
+            );
+            assert_eq!(
+                loaded.sheets[1].value(i as u32, 0),
+                Value::Number(i as f64 + 11.0),
+                "seed {seed}"
+            );
+            loaded.sheets[0].set(row, col, value(Value::Number(i as f64 - 40.0)));
+        }
+        recalc_all_force(&mut loaded);
+        for i in 0..rows.len() {
+            assert_eq!(
+                loaded.sheets[1].value(i as u32, 0),
+                Value::Number(i as f64 - 39.0),
+                "seed {seed}"
+            );
+        }
+    }
+}
