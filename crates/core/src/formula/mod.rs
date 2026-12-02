@@ -2214,6 +2214,14 @@ fn callback_builtin(raw: &str, group: bool) -> Option<&str> {
     known.then_some(name)
 }
 
+/// Includes legacy Analysis ToolPak functions now implemented directly by CELLAN.
+pub(crate) fn supports_biff_addin_name(name: &str) -> bool {
+    if name.bytes().any(|b| b.is_ascii_lowercase()) {
+        return callback_builtin(&name.to_ascii_uppercase(), false).is_some();
+    }
+    callback_builtin(name, false).is_some()
+}
+
 impl<'a> Calc<'a> {
     pub fn new(wb: &'a Workbook) -> Self {
         let prev_system = functions::current_date_system();

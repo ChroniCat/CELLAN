@@ -2660,7 +2660,16 @@ impl Deps {
     /// Inspect a workbook whose producer declares calculation complete apart from `dirty`
     /// and whose caller has verified the external inputs, if any.
     /// A parse failure can hide a volatile input or a reader of a changed cell.
-    pub fn build_for_cached_open(wb: &crate::Workbook, mut dirty: Vec<CellKey>) -> (Self, OpenRecalc) {
+    pub fn build_for_cached_open(wb: &crate::Workbook, dirty: Vec<CellKey>) -> (Self, OpenRecalc) {
+        if wb.load_incomplete {
+            return (Self::build(wb), OpenRecalc::Full);
+        }
+        Self::plan_loaded_formula_cache(wb, dirty)
+    }
+
+    /// The loader has verified the formula data. A retained BIFF8 package can meet
+    /// this condition even when its objects still require restricted in-place saving.
+    pub fn plan_loaded_formula_cache(wb: &crate::Workbook, mut dirty: Vec<CellKey>) -> (Self, OpenRecalc) {
         let mut all_parsed = true;
         let mut graph = Self::build_index(wb, None, |key, unparsed, reads_environment| {
             all_parsed &= !unparsed;
@@ -2680,7 +2689,7 @@ impl Deps {
         wb: &crate::Workbook,
         mut dirty: Vec<CellKey>,
     ) -> OpenRecalc {
-        if wb.calc_pending || wb.calc_manual || wb.load_incomplete
+        if wb.calc_pending || wb.calc_manual
             || self.has_uncertain_anchors() || !self.volatile_refs.is_empty()
             || self.any_empty_cached_formula
         {

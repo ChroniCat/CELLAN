@@ -5,6 +5,8 @@ mod ods_formula;
 mod binary;
 #[path = "biff8_native.rs"]
 mod biff8;
+#[path = "xlsx_biff_reference_cache.rs"]
+mod biff_reference_cache;
 pub(crate) use biff8::ensure_unsigned as ensure_unsigned_biff;
 pub(crate) use biff8::check_source as check_detached_biff_source;
 #[path = "xlsx_office.rs"]
@@ -130,17 +132,25 @@ pub struct LoadProblem {
 /// not say whether the calculation that produced it ever finished.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OpenFormulaCache {
+    /// A worksheet formula actually reads another BIFF workbook or one of its names.
+    pub uses_biff_external_operand: bool,
+    /// A worksheet formula actually uses an add-in function CELLAN cannot calculate locally.
+    pub uses_biff_addin_operand: bool,
     /// The workbook declares a completed calculation. `Workbook::calc_pending`
     /// and these per-cell exceptions take precedence over this declaration.
     pub declared_current: bool,
     /// Worksheet formula cells explicitly marked for the next calculation.
     pub dirty_formulas: Vec<crate::formula::deps::CellKey>,
+    /// Cached source cells from the original BIFF8 file, for offline open-time calculation.
+    pub offline_biff_inputs: Vec<crate::xlinks::ExternalBook>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LoadDiag {
     pub problems: Vec<LoadProblem>,
     pub open_formula_cache: OpenFormulaCache,
+    // Set only by the complete native BIFF8 decode, before attaching the validated original.
+    preserved_biff_references: bool,
 }
 
 impl LoadDiag {
@@ -513,6 +523,12 @@ fn load_biff_native_stream(
                 let mut wb = res.workbook;
                 let mut diag = LoadDiag::default();
                 binary::apply_biff_missing_features(&res.missing_features, &mut diag);
+                diag.preserved_biff_references = pf.preserved_references_only
+                    && res.formulas_complete
+                    && res.values_complete
+                    && res.missing_features.iter().all(|feature| matches!(
+                        *feature, "图形、图表或嵌入对象" | "定义名称"
+                    ));
                 if !res.formulas_complete {
                     let detail = res
                         .formula_issues
@@ -530,6 +546,8 @@ fn load_biff_native_stream(
                     diag.push(None, "Workbook", "全部公式", detail, true);
                 }
                 diag.open_formula_cache.declared_current = res.cache_declared_current;
+                diag.open_formula_cache.uses_biff_external_operand = res.uses_biff_external_operand;
+                diag.open_formula_cache.uses_biff_addin_operand = res.uses_biff_addin_operand;
                 diag.open_formula_cache.dirty_formulas = res.dirty_formulas;
                 wb.load_incomplete = diag.has_fatal();
                 mark_uncalculated_import(&mut wb, pf.has_uncalced);
@@ -722,6 +740,12 @@ fn load_document_contents(
                             "已保留原文件。普通工作表中可原位更新符合原记录布局的数值、布尔值和文本；其他编辑需另存。".into(),
                             false,
                         );
+                        if is_preserved_biff_reference_warning(&wb, &diag)
+                            && wb.sheets.iter().any(|s| s.has_formulas())
+                        {
+                            diag.open_formula_cache.offline_biff_inputs =
+                                biff_reference_cache::covered_reference_inputs(&mut wb, &pf.wb_stream);
+                        }
                     }
                     Err(e) => diag.push(None, "Workbook", "原格式写回受限", e.to_string(), true),
                 }
@@ -4458,6 +4482,18 @@ pub fn can_save_compat_diagnostics(wb:&Workbook,d:&LoadDiag)->bool{
     wb.biff8_source.is_some() && biff8::known_diagnostics(d) ||
         wb.office_source.is_some() && !d.has_fatal() ||
         wb.xlsb_source.is_some() && d.problems.iter().all(|p|p.what=="XLSB 兼容导入")
+}
+
+/// Show the restricted-save banner without interrupting a verified BIFF8 open.
+/// Fatal diagnostics still guard reconstruction and the save path remains restricted.
+pub fn is_preserved_biff_reference_warning(wb: &Workbook, diag: &LoadDiag) -> bool {
+    wb.biff8_source.is_some()
+        && wb.document_signature_source.is_none()
+        && wb.source_encryption.is_none()
+        && wb.encryption.is_none()
+        && diag.preserved_biff_references
+        && diag.problems.iter().all(|p| matches!(p.what.as_str(),
+            "BIFF8 兼容导入" | "原生部件未完整建模" | "BIFF8 原包写回"))
 }
 pub fn can_save_to(path: &Path) -> bool {
     path.extension().is_some_and(|ext| {

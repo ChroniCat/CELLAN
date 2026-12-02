@@ -535,6 +535,8 @@ pub(crate) struct BiffPreflight {
     /// pivots/filters/arrays/rich text/user-defined names/complex links/tab colors/outlines)
     /// that require Office COM conversion for full fidelity.
     pub(crate) needs_office: bool,
+    /// Presentation only. References still prohibit Office conversion.
+    pub(crate) preserved_references_only: bool,
     /// True if pre-Office BIFF8 token scan detected a forbidden external-call
     /// function (`CALL`, `REGISTER`, `EXEC`, `RTD`, `RUN`, `EVALUATE`, `|`).
     pub(crate) has_unsafe_formula: bool,
@@ -584,6 +586,25 @@ fn forbidden_biff_func(iftab: u16) -> bool {
         | 267 // REGISTER.ID
         | 379 // RTD
     )
+}
+
+/// BIFF8 Obj subrecords that can be left in the original while opening offline.
+/// The image may be embedded or linked; neither case needs Office or an image fetch.
+fn preserved_drawing_object(body: &[u8]) -> bool {
+    if body.len() < 22 || body[..4] != [0x15, 0, 18, 0] { // FtCmo
+        return false;
+    }
+    match u16::from_le_bytes([body[4], body[5]]) {
+        0..=6 | 9 | 30 => body[22..] == [0; 4], // Plain shape with FtEnd.
+        8 => {
+            // Plain Excel picture: FtCf (unspecified), FtPioGrbit (no OLE/DDE/control
+            // flags), FtEnd. Assigned macros and picture formulas need extra subrecords.
+            body[8..10] == [0x11, 0x60]
+                && body[10..22] == [0; 12]
+                && body[22..] == [7, 0, 2, 0, 0xff, 0xff, 8, 0, 2, 0, 0, 0, 0, 0, 0, 0]
+        }
+        _ => false,
+    }
 }
 
 fn decode_biff_chars(slice: &[u8], wide: bool) -> String {
@@ -943,6 +964,7 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                 has_uncalced: false,
                 has_shared_formulas: false,
                 needs_office: false,
+                preserved_references_only: false,
                 has_unsafe_formula: false,
                 formula_scan_incomplete: false,
                 inspect_raw: Err(anyhow::anyhow!("工作簿已加密")),
@@ -972,6 +994,7 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                 has_uncalced: false,
                 has_shared_formulas: false,
                 needs_office: false,
+                preserved_references_only: false,
                 has_unsafe_formula: false,
                 formula_scan_incomplete: false,
                 inspect_raw: Err(anyhow::anyhow!("缺少 Workbook 流")),
@@ -1041,6 +1064,10 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
         let mut has_uncalced = false;
         let mut has_shared_formulas = false;
         let mut needs_office = false;
+        let mut has_preservable_reference = false;
+        let mut has_names_or_drawings = false;
+        let mut reference_records_complete = true;
+        let mut addin_supbook = false;
         let mut has_unsafe_formula = false;
         let mut formula_scan_incomplete = false;
 
@@ -1108,6 +1135,9 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                 }
 
                 // Security & structural validation matching `inspect_project`.
+                if tag == 0x01AE {
+                    addin_supbook = in_globals && bof_depth == 1 && body == [1, 0, 1, 0x3a];
+                }
                 match tag {
                     0x0085 if body.get(5) != Some(&0) => {
                         if stream_err.is_none() {
@@ -1115,7 +1145,11 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                         }
                     }
                     0x01AE if !(body.len() == 4 && body[2..] == [1, 4]) => {
-                        if stream_err.is_none() {
+                        if in_globals && bof_depth == 1 && crate::xls_formula::is_preservable_supbook(body) {
+                            // Report this after all records have been checked. A subsequent
+                            // unknown record or macro must still take priority.
+                            has_preservable_reference = true;
+                        } else if stream_err.is_none() {
                             stream_err = Some(anyhow::anyhow!("文件含外部或加载项引用"));
                         }
                     }
@@ -1140,7 +1174,7 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                                 formula_scan_incomplete = true;
                             }
                             if !is_xlfn {
-                                needs_office = true;
+                                has_names_or_drawings = true;
                                 if let Some(rgce) = body.get(15 + nb..15 + nb + cce) {
                                     match rgce_is_passive(rgce) {
                                         Some(true) => {}
@@ -1156,9 +1190,10 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                             formula_scan_incomplete = true;
                         }
                     }
+                    0x0018 => reference_records_complete = false,
                     0x0023 => {
                         // EXTERNNAME (MS-XLS §2.4.105): flags(2) + body(4) + ShortXLUnicodeString(cch(1) + flags(1) + rgb)
-                        needs_office = true;
+                        let mut passive_addin_name = false;
                         if body.len() >= 8 {
                             let cch = usize::from(body[6]);
                             let wide = (body[7] & 1) != 0;
@@ -1167,12 +1202,26 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                                 let name = decode_biff_chars(name_slice, wide);
                                 if !passive_formula(&format!("{name}(")) {
                                     has_unsafe_formula = true;
+                                } else if addin_supbook && in_globals && bof_depth == 1
+                                    && body[..6] == [0; 6] && cch > 0 && body[7] <= 1
+                                    && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'))
+                                {
+                                    // AddinUdf.cb is the exact size of the trailing unused field.
+                                    let end = 8 + nb;
+                                    if let Some(cb) = body.get(end..end + 2) {
+                                        passive_addin_name = end + 2 + usize::from(u16::from_le_bytes([cb[0], cb[1]])) == body.len();
+                                    }
                                 }
                             } else {
                                 formula_scan_incomplete = true;
                             }
                         } else {
                             formula_scan_incomplete = true;
+                        }
+                        if passive_addin_name {
+                            has_names_or_drawings = true;
+                        } else {
+                            needs_office = true;
                         }
                     }
                     0x00D3 if has_vba && body.is_empty() => {}
@@ -1190,6 +1239,8 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                                 Some(false) => has_unsafe_formula = true,
                                 None => formula_scan_incomplete = true,
                             }
+                        } else {
+                            reference_records_complete = false;
                         }
                     }
                     0x04BC if body.len() >= 10 => {
@@ -1201,6 +1252,8 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                                 Some(false) => has_unsafe_formula = true,
                                 None => formula_scan_incomplete = true,
                             }
+                        } else {
+                            reference_records_complete = false;
                         }
                     }
                     0x0221 if body.len() >= 14 => {
@@ -1214,10 +1267,13 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                             }
                         }
                     }
+                    0x0006 | 0x04BC | 0x0221 => reference_records_complete = false,
+                    0x005D if preserved_drawing_object(body) => has_names_or_drawings = true,
+                    0x00EC => has_names_or_drawings = true, // MSODRAWING
                     // Unmodeled BIFF8 feature records requiring Office conversion.
-                    0x01B0 | 0x01B1 | 0x0879 | 0x087A // CF / CF12
+                    0x005D // Other OBJ
+                    | 0x01B0 | 0x01B1 | 0x0879 | 0x087A // CF / CF12
                     | 0x01B2 | 0x01BE                 // DVAL / DV
-                    | 0x00EC | 0x005D                 // MSODRAWING / OBJ (charts, shapes, drawings)
                     | 0x001C                          // NOTE (comments)
                     | 0x00B0                          // SXVIEW (pivot tables)
                     | 0x009B | 0x009D | 0x009E | 0x087E // AutoFilter
@@ -1260,8 +1316,23 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
             }
         }
 
+        let preserved_references_only = has_preservable_reference
+            && is_biff8
+            && !has_vba
+            && !has_extra_streams
+            && !has_file_sharing
+            && !uses_default_password
+            && !has_unsafe_formula
+            && !formula_scan_incomplete
+            && reference_records_complete
+            && !needs_office
+            && unknown_stream_err.is_none()
+            && stream_err.is_none()
+            && bof_depth == 0
+            && wb_stream[offset..].iter().all(|&b| b == 0);
         let inspect_stream = match stream_err {
             Some(e) => Err(anyhow::anyhow!("{e}")),
+            None if has_preservable_reference => Err(anyhow::anyhow!("文件含外部或加载项引用")),
             None => Ok(()),
         };
         let inspect_raw = match unknown_stream_err {
@@ -1288,7 +1359,8 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
             biff_cache_current: recalc_id_count == 1 && has_valid_recalc_id && !has_uncalced,
             has_uncalced,
             has_shared_formulas,
-            needs_office,
+            needs_office: needs_office || has_names_or_drawings,
+            preserved_references_only,
             has_unsafe_formula,
             formula_scan_incomplete,
             inspect_raw,

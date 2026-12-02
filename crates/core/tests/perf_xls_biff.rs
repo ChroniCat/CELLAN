@@ -51,6 +51,146 @@ fn boundsheet(offset: u32, vis: u8, dt: u8, name: &str) -> Vec<u8> {
     rec(0x0085, &b)
 }
 
+fn reference_workbook(globals: &[u8], worksheet: &[u8]) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("preserved.xls");
+    let mut stream = bof(5);
+    stream.extend_from_slice(globals);
+    let sheet_offset = stream.len() + boundsheet(0, 0, 0, "Data").len() + 4;
+    stream.extend(boundsheet(sheet_offset as u32, 0, 0, "Data"));
+    stream.extend(rec(0x000a, &[]));
+    stream.extend(bof(0x10));
+    stream.extend_from_slice(worksheet);
+    stream.extend(rec(0x000a, &[]));
+    cfb::create(&path).unwrap().create_stream("/Workbook").unwrap().write_all(&stream).unwrap();
+    (dir, path)
+}
+
+#[test]
+fn preserved_biff_reference_notice_requires_a_complete_restricted_open() {
+    let addin = rec(0x01ae, &[1, 0, 1, 0x3a]);
+    let unused = rec(0x01ae, &[0, 0, 1, 0, 0, b' ']);
+    let external = rec(0x01ae, b"\x01\x00\x09\x00\x00Other.xls\x04\x00\x00Data");
+    let name = rec(0x0018, &sheetcore::xls_formula::name_record("N", None, &[0x1e, 1, 0], false));
+    let mut shape = vec![0; 26]; // FtCmo, a rectangle, then FtEnd.
+    shape[..8].copy_from_slice(&[0x15, 0, 18, 0, 2, 0, 1, 0]);
+    let shape = rec(0x005d, &shape);
+    let mut picture = vec![0; 22];
+    picture[..10].copy_from_slice(&[0x15, 0, 18, 0, 8, 0, 2, 0, 0x11, 0x60]);
+    picture.extend([7, 0, 2, 0, 0xff, 0xff, 8, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+    let objects = [shape, rec(0x005d, &picture)].concat();
+    for reference in [&addin, &unused, &external] {
+        let (_dir, path) = reference_workbook(&[reference.as_slice(), &name].concat(), &objects);
+        let (mut wb, mut diag) = xlsx::load_diag(&path).unwrap();
+        assert!(wb.office_source.is_none() && wb.load_incomplete && diag.has_fatal());
+        assert!(!diag.open_formula_cache.uses_biff_external_operand);
+        assert!(!diag.open_formula_cache.uses_biff_addin_operand);
+        assert!(xlsx::can_save_compat_diagnostics(&wb, &diag));
+        assert!(xlsx::is_preserved_biff_reference_warning(&wb, &diag), "{diag:?}");
+        // The signed-document loader may model a private unsigned copy.
+        wb.document_signature_source = Some([0; 32]);
+        assert!(!xlsx::is_preserved_biff_reference_warning(&wb, &diag));
+        wb.document_signature_source = None;
+        diag.push(None, "Workbook", "其他读取问题", String::new(), false);
+        assert!(!xlsx::is_preserved_biff_reference_warning(&wb, &diag));
+    }
+
+    for other in [
+        rec(0x7ffe, &[]),                       // Unknown record following a recognized link.
+        rec(0x0051, &[]),                       // External query.
+        rec(0x01ae, &[1, 0, 1, 0x3a, 0]),      // Invalid supporting link.
+        rec(0x01ae, b"\x01\x00\x09\x00\x00Other.xls"), // Truncated sheet list.
+        rec(0x01ae, b"\x00\x00\x03\x00\x00a\x03b"),    // OLE/DDE link.
+        rec(0x0018, &[4, 0]),                   // Macro name.
+        rec(0x01b2, &[]),                       // Unmodeled data validation.
+        rec(0x0006, &[0; 6]),                   // Truncated cell formula.
+        rec(0x005d, &[0; 26]),                  // Unrecognized drawing object.
+    ] {
+        for records in [[&addin[..], &other].concat(), [&other[..], &addin].concat()] {
+            let (_dir, path) = reference_workbook(&records, &[]);
+            let (wb, diag) = xlsx::load_diag(&path).unwrap();
+            assert!(diag.has_fatal() && wb.office_source.is_none());
+            assert!(!xlsx::is_preserved_biff_reference_warning(&wb, &diag), "{diag:?}");
+        }
+    }
+
+    let (_dir, path) = reference_workbook(&addin, &[]);
+    cfb::open_rw(&path).unwrap().create_stream("/unknown").unwrap().write_all(b"private").unwrap();
+    let (wb, diag) = xlsx::load_diag(&path).unwrap();
+    assert!(!xlsx::is_preserved_biff_reference_warning(&wb, &diag));
+    picture[32] = 2; // FtPioGrbit.fDde.
+    let dde_picture = rec(0x005d, &picture);
+    picture[32] = 0;
+    picture.splice(34..34, [4, 0, 0, 0]); // Extra FtMacro subrecord.
+    for record in [dde_picture, rec(0x005d, &picture), rec(0x0203, &[0; 6]), rec(0x00fd, &[0; 10])] {
+        // Short NUMBER or LABELSST pointing outside the shared string table.
+        let (_dir, path) = reference_workbook(&addin, &record);
+        let (wb, diag) = xlsx::load_diag(&path).unwrap();
+        assert!(!xlsx::is_preserved_biff_reference_warning(&wb, &diag));
+    }
+}
+
+#[test]
+fn preserved_addin_formula_and_valid_wps_extension_open_without_a_modal() {
+    let addin = rec(0x01ae, &[1, 0, 1, 0x3a]);
+    let mut udf = b"\0\0\0\0\0\0\x07\0EOMONTH\0\0".to_vec();
+    let extern_sheet = rec(0x0017, &[1, 0, 0, 0, 0xfe, 0xff, 0xfe, 0xff]);
+    // Refer to EXTERNNAME #1 and invoke EOMONTH(1,1).
+    let tokens = [0x39, 0, 0, 1, 0, 0, 0, 0x1e, 1, 0, 0x1e, 1, 0, 0x42, 3, 0xff, 0];
+    let mut formula = vec![0; 22];
+    formula[20] = tokens.len() as u8;
+    formula.extend(tokens);
+    for (extension, flags, valid_wps) in [
+        ("xls", 0, true), ("et", 0, true), ("ett", 0, true),
+        ("xls", 0x08, true), // DDE flags invalidate the add-in classification.
+        ("et", 0, false),
+    ] {
+        udf[0] = flags;
+        let globals = [addin.clone(), rec(0x0023, &udf), extern_sheet.clone()].concat();
+        let (dir, xls_path) = reference_workbook(&globals, &rec(0x0006, &formula));
+        let path = dir.path().join(format!("addin.{extension}"));
+        std::fs::rename(xls_path, &path).unwrap();
+        let mut wps = [bof(5), rec(0x0ffb, &[0; 6]), rec(0x0ff7, &[0; 12]), rec(0x000a, &[])].concat();
+        if !valid_wps {
+            wps.pop(); // Truncate the terminal record.
+        }
+        cfb::open_rw(&path).unwrap().create_stream("/ETExtData").unwrap().write_all(&wps).unwrap();
+        let (wb, diag) = xlsx::load_diag(&path).unwrap();
+        assert!(diag.has_fatal() && wb.office_source.is_none());
+        assert_eq!(wb.sheet(0).formula_of(0, 0), Some("=EOMONTH(1,1)"));
+        assert!(!diag.open_formula_cache.uses_biff_addin_operand);
+        assert_eq!(xlsx::is_preserved_biff_reference_warning(&wb, &diag), flags == 0 && valid_wps, "{diag:?}");
+    }
+}
+
+#[test]
+fn used_external_and_unknown_addin_operands_are_recorded_independently() {
+    let globals = [
+        rec(0x01ae, b"\x01\x00\x09\x00\x00Other.xls\x04\x00\x00Data"),
+        rec(0x0023, b"\0\0\0\0\0\0\x04\0Rate\0\0"),
+        rec(0x01ae, &[1, 0, 1, 0x3a]),
+        rec(0x0023, b"\0\0\0\0\0\0\x07\0MYADDIN\0\0"),
+        rec(0x0017, &[2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0xfe, 0xff, 0xfe, 0xff]),
+    ].concat();
+    let external_cell = [0x3a, 0, 0, 0, 0, 0, 0];
+    let external_name = [0x39, 0, 0, 1, 0, 0, 0];
+    let addin = [0x39, 1, 0, 1, 0, 0, 0, 0x42, 1, 0xff, 0];
+    for (tokens, external, unknown_addin) in [
+        (external_cell.as_slice(), true, false),
+        (external_name.as_slice(), true, false),
+        (addin.as_slice(), false, true),
+    ] {
+        let mut formula = vec![0; 22];
+        formula[20] = tokens.len() as u8;
+        formula.extend_from_slice(tokens);
+        let (_dir, path) = reference_workbook(&globals, &rec(0x0006, &formula));
+        let (wb, diag) = xlsx::load_diag(&path).unwrap();
+        assert!(wb.sheet(0).formula_of(0, 0).is_some());
+        assert_eq!(diag.open_formula_cache.uses_biff_external_operand, external);
+        assert_eq!(diag.open_formula_cache.uses_biff_addin_operand, unknown_addin);
+    }
+}
+
 #[test]
 fn formula_encode_decode_roundtrip_and_biff8_extensions() {
     let sheets = vec![
