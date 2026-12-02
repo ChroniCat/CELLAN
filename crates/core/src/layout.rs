@@ -1020,6 +1020,7 @@ impl Axis {
                 }
             }
         }
+        raw.sort_unstable_by_key(|&(lo, _, _)| lo);
         let prev_def_zero = self.default <= 0.0;
         self.install_raw_spans(raw, prev_def_zero);
         true
@@ -1788,5 +1789,37 @@ mod tests {
         assert_eq!(b.size(3), 0.0, "隐藏行/列缩放后仍是 0");
         assert_eq!(b.pos(2), 400.0);
         assert_eq!(a.size(0), 100.0, "原轴不能被改");
+    }
+
+    #[test]
+    fn permute_band_sorts_and_coalesces_spans_both_directions() {
+        let mut a = Axis::new(18.0);
+        a.set(1, 30.0);
+        a.set(2, 30.0);
+        a.set(4, 42.0);
+        a.set(6, 55.0);
+        let orig = a.clone();
+
+        // Move [1, 3) forward to index 4 -> rows 1..3 shift after 3..5.
+        assert!(a.permute_band(1, 2, 4));
+        assert_eq!(a.size(1), 18.0); // was 3
+        assert_eq!(a.size(2), 42.0); // was 4
+        assert_eq!(a.size(3), 18.0); // was 5
+        assert_eq!(a.size(4), 30.0); // was 1
+        assert_eq!(a.size(5), 30.0); // was 2
+        assert_eq!(a.size(6), 55.0); // untouched
+        let mut acc = 0.0f32;
+        for i in 0..8 {
+            assert!((a.pos(i) - acc).abs() < 1e-4);
+            acc += a.size(i);
+        }
+
+        // Move [4, 6) back to index 1 -> must restore exact original axis.
+        assert!(a.permute_band(4, 2, 1));
+        assert_eq!(a, orig);
+        for i in 0..8 {
+            assert_eq!(a.size(i), orig.size(i));
+            assert!((a.pos(i) - orig.pos(i)).abs() < 1e-4);
+        }
     }
 }
