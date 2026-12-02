@@ -1,5 +1,34 @@
 //! Individual workbook references changed by a cut, kept with the cell action.
-use crate::{charts::ChartFormula, model::Workbook};
+use crate::{charts::ChartFormula, dv::DataValidation, model::{Sheet, Workbook}};
+
+pub(super) struct PastedValidation {
+    sheet_id: u64,
+    before: Vec<DataValidation>,
+    after: Vec<DataValidation>,
+}
+
+impl PastedValidation {
+    pub(super) fn new(sheet: &Sheet, before: Vec<DataValidation>) -> Self {
+        Self { sheet_id: sheet.identity, before, after: sheet.dv.clone() }
+    }
+
+    pub(super) fn matches(&self, sheet: &Sheet, redo: bool) -> bool {
+        self.sheet_id == sheet.identity
+            && sheet.protection.as_ref().is_none_or(|p| !p.sheet)
+            && &sheet.dv == if redo { &self.before } else { &self.after }
+    }
+
+    pub(super) fn apply(&self, sheet: &mut Sheet, redo: bool) {
+        sheet.dv.clone_from(if redo { &self.after } else { &self.before });
+        sheet.dv_dirty = true;
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        let mut size = super::CountBytes(0);
+        let _ = serde_json::to_writer(&mut size, &(&self.before, &self.after));
+        size.0
+    }
+}
 
 #[derive(Default)]
 pub struct MoveReferences {
@@ -7,6 +36,7 @@ pub struct MoveReferences {
     cut_rich: Vec<(u64,crate::tx::CellRichDelta)>,
     table: Option<(u64, crate::table::Table, crate::table::Table, bool)>,
     pasted_cf: Vec<(u64, crate::cf::CfSheet, crate::cf::CfSheet)>,
+    pasted_dv: Vec<PastedValidation>,
     charts: Vec<(u64, u64, ChartFormula, String, String)>,
 }
 
@@ -55,6 +85,16 @@ impl MoveReferences {
         !self.pasted_cf.is_empty()
     }
 
+    pub fn record_pasted_dv(&mut self, sheet: &Sheet, before: Vec<DataValidation>) {
+        if before != sheet.dv {
+            self.pasted_dv.push(PastedValidation::new(sheet, before));
+        }
+    }
+
+    pub(super) fn changes_pasted_validation(&self) -> bool {
+        !self.pasted_dv.is_empty()
+    }
+
     /// Install rich text after all cell writes, then retain the before/after states with the cut.
     pub fn install_cut_rich(&mut self, wb: &mut Workbook, edits: Vec<crate::tx::CellRichDelta>) {
         for mut edit in edits {
@@ -87,7 +127,8 @@ impl MoveReferences {
         !self.names.is_empty()
     }
     pub fn is_empty(&self) -> bool {
-        self.table.is_none() && self.names.is_empty() && self.charts.is_empty() && self.pasted_cf.is_empty() && self.cut_rich.is_empty()
+        self.table.is_none() && self.names.is_empty() && self.charts.is_empty() && self.pasted_cf.is_empty()
+            && self.pasted_dv.is_empty() && self.cut_rich.is_empty()
     }
     pub(super) fn bytes(&self) -> usize {
         let mut cf_bytes = super::CountBytes(0);
@@ -99,6 +140,7 @@ impl MoveReferences {
             let _=serde_json::to_writer(&mut cf_bytes,&(&d.before_runs,&d.after_runs));
         }
         cf_bytes.0
+            + self.pasted_dv.iter().map(PastedValidation::bytes).sum::<usize>()
             + self.cut_rich.capacity()*std::mem::size_of::<(u64,crate::tx::CellRichDelta)>()
             + self.names.capacity() * std::mem::size_of::<(String, Option<usize>, String, String)>()
             + self
@@ -154,6 +196,8 @@ impl MoveReferences {
                 .iter()
                 .find(|s| s.identity == *id)
                 .is_some_and(|s| &s.cf == if redo { before } else { after })
+        }) && self.pasted_dv.iter().all(|edit| {
+            wb.sheets.iter().any(|sh| edit.matches(sh, redo))
         }) && self.names.iter().all(|(key, scope, before, after)| {
             wb.names.iter().any(|(n, s, text)| {
                 n == key && s == scope && text == if redo { before } else { after }
@@ -201,6 +245,11 @@ impl MoveReferences {
                 sh.cf.clone_from(if redo { after } else { before });
                 sh.cf_dirty = true;
                 sh.bump_display_style_revision();
+            }
+        }
+        for edit in &self.pasted_dv {
+            if let Some(sh) = wb.sheets.iter_mut().find(|s| s.identity == edit.sheet_id) {
+                edit.apply(sh, redo);
             }
         }
         for (id,d) in &self.cut_rich {

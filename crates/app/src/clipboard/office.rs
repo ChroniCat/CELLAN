@@ -401,6 +401,7 @@ impl SheetApp {
             self.broadcast_cells(&touched);
         }
         self.wb.dirty = true;
+        self.last_paste = None;
         self.sel_end = (target_rect.2, target_rect.3);
         self.status = format!("已粘贴 Excel 区域 {rows} 行 × {cols} 列（含格式与合并）");
         if std::env::var_os("SC_CLIP_LOG").is_some() {

@@ -241,6 +241,10 @@ impl SheetApp {
                 || (clip_cut && !self.thread_rects_allowed(clip_sheet, &[clip_rect])) { return; }
         }
         let carry_cf = !values_only && self.clip_cf.touches(&self.wb.sheet(si).cf,c,(h,w),(h,w),|i|dest_rows.at(i),false,None);
+        let at = |i| dest_rows.at(i);
+        let size = (h, w);
+        let carry_dv = !values_only && self.clip_dv.touches(self.wb.sheet(si), c, size, size, at, false, None);
+        if !self.can_move_validations(carry_dv, clip_cut.then_some(clip_sheet)) { return; }
         if carry_cf && !self.can_cut_rules(clip_cut.then_some(clip_sheet)) { return; }
         if !self.can_paste_rules(carry_cf) { return; }
         let uncapped_cow = self.net.is_none() && !self.room_lost && !clip_cut;
@@ -410,6 +414,9 @@ impl SheetApp {
                 self.clip_cf
                     .paste(self.wb.sheet_mut(si), c, (h, w), (h, w), |i| dest_rows.at(i), false, None);
             }
+            if carry_dv {
+                self.clip_dv.paste(self.wb.sheet_mut(si), c, size, size, at, false, None);
+            }
             let label = if values_only { "粘贴数值" } else { "粘贴" };
             self.undo
                 .push_cow_batch(label, si, &before_sheet, self.wb.sheet(si), (si, r, c));
@@ -519,6 +526,9 @@ impl SheetApp {
             }
             if carry_cf {
                 self.clip_cf.paste(self.wb.sheet_mut(si),c,(h,w),(h,w),|i| dest_rows.at(i),false,None);
+            }
+            if carry_dv {
+                self.clip_dv.paste(self.wb.sheet_mut(si), c, size, size, at, false, None);
             }
             let label = if values_only { "粘贴数值" } else { "粘贴" };
             self.undo
@@ -727,6 +737,9 @@ impl SheetApp {
         move_refs.install_cut_rich(&mut self.wb,cut_rich);
         if carry_cf {
             self.paste_rules_with_history(c,(h,w),(h,w),|i| dest_rows.at(i), &mut move_refs);
+        }
+        if carry_dv {
+            self.paste_validations_with_history(c, size, size, at, movement.as_ref(), &mut move_refs);
         }
         let mut deferred_note_edit = if !values_only {
             let (cn, ct, cut_rows) = if let Some(clip) = self.clip.as_ref() {

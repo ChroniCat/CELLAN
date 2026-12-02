@@ -1369,8 +1369,9 @@ struct SheetApp {
     /// 内部剪贴板附带的批注与线程会话快照（按紧凑矩阵相对坐标 `(row_idx, col_idx)` 存储）
     clip_notes: Vec<(u32, u32, sheetcore::notes::Note)>,
     clip_threads: Vec<(u32, u32, sheetcore::notes::ThreadedComment)>,
-    clip_notes_captured: bool,
+    clip_metadata_captured: bool,
     clip_cf: clipboard::CopiedRules,
+    clip_dv: clipboard::CopiedValidations,
     clip_dynamic: sheetcore::model::CellSet<(u32, u32)>,
     eager_cut_source: Option<Box<office_clipboard::delayed::Range>>,
     /// 右侧批注管理侧边栏与财务常用语模板状态
@@ -2867,8 +2868,9 @@ impl SheetApp {
             last_sel_cell_rect: None,
             clip_notes: Vec::new(),
             clip_threads: Vec::new(),
-            clip_notes_captured: false,
+            clip_metadata_captured: false,
             clip_cf: Default::default(),
+            clip_dv: Default::default(),
             clip_dynamic: Default::default(),
             eager_cut_source: None,
             comments_panel: comments_panel::CommentsPanelState::default(),
@@ -13443,6 +13445,11 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                 ),
             };
         }
+        let changes_dv = self.undo.next_changes_pasted_validation(redo);
+        if changes_dv && (self.net.is_some() || self.room_lost) {
+            self.status = "协作房间暂不支持同步数据验证，请在本地副本中撤销或重做".into();
+            return false;
+        }
         let changes_cf = self.undo.next_changes_conditional_formats(redo);
         if changes_cf && (self.net.is_some() || self.room_lost) {
             self.status = "此条条件格式历史来自本地编辑，尚无宿主事务记录，请在本地副本中撤销或重做".into();
@@ -13489,7 +13496,9 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             self.undo.undo_workbook(&mut self.wb, guard)
         };
         let Some(applied) = applied else {
-            self.status = if changes_cf {
+            self.status = if changes_dv {
+                "粘贴涉及的单元格或数据验证已变更，已保留历史记录".into()
+            } else if changes_cf {
                 "粘贴涉及的单元格或条件格式已变更，已保留历史记录".into()
             } else if moves_references {
                 "剪切涉及的单元格、名称或图表引用已变更，已保留历史记录".into()

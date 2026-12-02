@@ -37,6 +37,133 @@ fn paste(
 }
 
 #[test]
+fn clipboard_data_validation_copies_empty_dropdown_and_persists_it() {
+    use sheetcore::dv::{self, DataValidation, DvKind};
+    let env = TestEnv::new("paste-empty-validation-list");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let rule = DataValidation {
+        ranges: vec![(11, 14, 11, 14)],
+        kind: DvKind::List,
+        f1: r#""普通常规,普通常规1""#.into(),
+        prompt_title: "请选择类别".into(),
+        allow_blank: false,
+        ..Default::default()
+    };
+    app.wb.sheet_mut(0).dv.push(rule.clone());
+    app.sel = (11, 14); // O12 is blank and has a dropdown.
+    app.sel_end = app.sel;
+    app.clip_copy(false, &ctx);
+    app.sel = (12, 14);
+    app.sel_end = (14, 14);
+    app.clip_paste(false, None);
+    for r in 12..=14 {
+        let pasted = dv::find(&app.wb.sheet(0).dv, r, 14).unwrap();
+        assert!(pasted.same_rule(&rule));
+        assert_eq!(app.wb.sheet(0).value(r, 14), Value::Empty);
+        assert!(!dv::validate_wb(&app.wb, 0, pasted, &Value::Text("无效".into()), r, 14, |_, _, _| unreachable!()));
+    }
+    app.dv_open_for_selection();
+    assert_eq!(app.dv_open, Some((12, 14)));
+    assert_eq!(app.dv_cache, ["普通常规", "普通常规1"]);
+    assert!(app.dv_pick_apply(12, 14, "普通常规1"));
+    let path = env.path("dropdown.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+    let reopened = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(reopened.sheet(0).value(12, 14), Value::Text("普通常规1".into()));
+    assert!(dv::find(&reopened.sheet(0).dv, 14, 14).unwrap().same_rule(&rule));
+    app.do_undo(false); // Picked value.
+    app.do_undo(false); // All three pasted validations.
+    assert_eq!(app.wb.sheet(0).dv, [rule.clone()]);
+    app.do_undo(true);
+    assert!(dv::find(&app.wb.sheet(0).dv, 14, 14).unwrap().same_rule(&rule));
+}
+
+#[test]
+fn clipboard_data_validation_handles_sparse_and_full_column_rules_without_cell_values() {
+    use sheetcore::dv::{self, DataValidation, DvKind};
+    let _env = TestEnv::new("paste-sparse-validations");
+    for height in [4097, 16_385, sheetcore::sync::MAX_ROWS] {
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.wb.sheets.push(Sheet::new("Dest"));
+        app.wb.sheet_mut(0).dv.push(DataValidation {
+            ranges: vec![(1, 0, height - 1, 0)],
+            kind: DvKind::List,
+            f1: "=$D2:$D3".into(),
+            ..Default::default()
+        });
+        paste(&mut app, (0, 0, height - 1, 0), 1, (0, 2), false);
+        let dest = app.wb.sheet(1);
+        assert!(dv::find(&dest.dv, 0, 2).is_none());
+        assert_eq!(dv::find(&dest.dv, height - 1, 2).unwrap().ranges, [(1, 2, height - 1, 2)]);
+        app.do_undo(false);
+        assert!(app.wb.sheet(1).dv.is_empty(), "{height}: {}", app.status);
+        app.do_undo(true);
+        assert_eq!(dv::find(&app.wb.sheet(1).dv, height - 1, 2).unwrap().f1, "=$D2:$D3");
+    }
+}
+
+#[test]
+fn clipboard_data_validation_cut_undo_and_redo_are_atomic_across_sheets() {
+    use sheetcore::dv::{self, DataValidation, DvKind};
+    let _env = TestEnv::new("cut-validation");
+    let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+    app.wb.sheets.push(Sheet::new("Destination"));
+    let strict = DataValidation {
+        ranges: vec![(1, 2, 3, 2)],
+        kind: DvKind::List,
+        f1: r#""A,B""#.into(),
+        allow_blank: false,
+        ..Default::default()
+    };
+    app.wb.sheet_mut(0).dv.push(strict.clone());
+    paste(&mut app, (2, 2, 2, 2), 1, (5, 3), true);
+    assert!(dv::find(&app.wb.sheet(0).dv, 2, 2).is_none());
+    assert!(dv::find(&app.wb.sheet(0).dv, 3, 2).unwrap().same_rule(&strict));
+    assert!(dv::find(&app.wb.sheet(1).dv, 5, 3).unwrap().same_rule(&strict));
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).dv, [strict.clone()]);
+    assert!(app.wb.sheet(1).dv.is_empty());
+    app.do_undo(true);
+    assert!(dv::find(&app.wb.sheet(0).dv, 2, 2).is_none());
+    assert!(dv::find(&app.wb.sheet(1).dv, 5, 3).unwrap().same_rule(&strict));
+}
+
+#[test]
+fn clipboard_data_validation_protection_and_room_preflight_precede_cell_writes() {
+    use sheetcore::dv::{DataValidation, DvKind};
+    let _env = TestEnv::new("paste-validation-permissions");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheets.push(Sheet::new("Destination"));
+    let source = app.wb.sheet_mut(0);
+    source.set(0, 0, number(9.0));
+    source.dv.push(DataValidation {
+        ranges: vec![(0, 0, 0, 0)],
+        kind: DvKind::Whole,
+        f1: "1".into(),
+        f2: "10".into(),
+        ..Default::default()
+    });
+    let unlocked = app.wb.styles.intern(sheetcore::style::CellStyle { locked: false, ..Default::default() });
+    let dest = app.wb.sheet_mut(1);
+    dest.set_style(0, 0, unlocked);
+    dest.protection = Some(Default::default());
+    paste(&mut app, (0, 0, 0, 0), 1, (0, 0), false);
+    assert!(app.status.contains("受保护"), "{}", app.status);
+    assert_eq!(app.wb.sheet(1).value(0, 0), Value::Empty);
+    app.wb.sheet_mut(1).protection = None;
+    app.room_lost = true;
+    app.clip_paste(false, app.clip_stamp.clone());
+    assert!(app.status.contains("协作房间"), "{}", app.status);
+    assert!(app.wb.sheet(1).dv.is_empty());
+    assert_eq!(app.wb.sheet(1).value(0, 0), Value::Empty);
+    app.clip_paste(true, app.clip_stamp.clone());
+    assert_eq!(app.wb.sheet(1).value(0, 0), Value::Number(9.0));
+    assert!(app.wb.sheet(1).dv.is_empty());
+}
+
+#[test]
 fn clipboard_dynamic_formula_survives_copy_save_and_undo() {
     let env = TestEnv::new("clipboard-single-cell-array");
     let ctx = egui::Context::default();

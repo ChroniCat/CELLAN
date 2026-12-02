@@ -4,7 +4,8 @@ mod copy;
 mod room_paste;
 pub(crate) use room_paste::QueuedPaste;
 mod rules;
-pub(crate) use rules::{CopiedRules, LastPasteRules};
+pub(crate) use rules::{CopiedRules, CopiedValidations, LastPasteRules};
+mod validation_options;
 pub(crate) mod cut;
 mod notes;
 mod office;
@@ -164,6 +165,7 @@ pub(crate) struct LastPasteState {
     pub(crate) before: Vec<(u32, u32, Option<sheetcore::model::Cell>, u16)>,
     pub(crate) popup_open: bool,
     pub(crate) cf: Option<LastPasteRules>,
+    pub(crate) dv: Option<validation_options::LastPasteValidations>,
 }
 
 impl LastPasteState {
@@ -246,8 +248,9 @@ impl SheetApp {
         self.clip_outline = Default::default();
         self.clip_notes.clear();
         self.clip_threads.clear();
-        self.clip_notes_captured = false;
+        self.clip_metadata_captured = false;
         self.clip_cf = Default::default();
+        self.clip_dv = Default::default();
         self.clip_dynamic = Default::default();
         self.eager_cut_source = None;
     }
@@ -272,10 +275,14 @@ impl SheetApp {
         let Some(live) = self.wb.sheets.get(clip.sheet) else { return false };
         let snapshot = clip.deferred.as_deref().or(self.eager_cut_source.as_deref());
         if snapshot.is_some_and(|source| !source.matches_cut_source(live)) { return false; }
-        if self.clip_notes_captured && self.clip_cf != CopiedRules::capture(live,clip.rect,clip.source_rows.as_deref(),clip.source_cols.as_deref()) {
+        if !self.clip_metadata_captured { return true; }
+        let rows = clip.source_rows.as_deref();
+        let cols = clip.source_cols.as_deref();
+        if self.clip_cf != CopiedRules::capture(live, clip.rect, rows, cols)
+            || self.clip_dv != CopiedValidations::capture(live, clip.rect, rows, cols)
+        {
             return false;
         }
-        if !self.clip_notes_captured { return true; }
         let (top,left,bottom,right) = clip.rect;
         let inside = |k: &sheetcore::CellRef| {
             (top..=bottom).contains(&k.row) && (left..=right).contains(&k.col)
@@ -360,8 +367,9 @@ impl SheetApp {
         self.clip_outline = Default::default();
         self.clip_notes.clear();
         self.clip_threads.clear();
-        self.clip_notes_captured = false;
+        self.clip_metadata_captured = false;
         self.clip_cf = Default::default();
+        self.clip_dv = Default::default();
         self.clip_dynamic = Default::default();
         self.eager_cut_source = None;
     }

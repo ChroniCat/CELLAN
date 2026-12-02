@@ -1006,6 +1006,7 @@ impl SheetApp {
             ..Default::default()
         });
         self.pic_commit("粘贴为图片", before);
+        self.last_paste = None;
         self.status = format!("已粘贴为图片（{w}×{h} px，可用 Delete 删除或 Ctrl+Z 撤销）");
     }
 
@@ -1145,12 +1146,16 @@ impl SheetApp {
             .collect();
         let carry_cf = coords.is_some() && matches!(mode,PasteMode::Formats | PasteMode::ValuesSourceFmt | PasteMode::NoBorders | PasteMode::ColWidths)
             && self.clip_cf.touches(&self.wb.sheet(si).cf,c0,(rows,cols),(rows,cols),|i|dst_rows.at(i),false,None);
-        if !self.can_paste_rules(carry_cf) { return; }
+        let size = (rows, cols);
+        let carry_dv = use_internal && self.clip_metadata_captured && matches!(mode, PasteMode::NoBorders | PasteMode::ColWidths)
+            && self.clip_dv.touches(self.wb.sheet(si), c0, size, size, |i| dst_rows.at(i), false, None);
+        if !self.can_paste_rules(carry_cf) || !self.can_paste_validations(carry_dv) { return; }
         let mut last_rules = self.last_paste_rules(coords.is_some(),(rows,cols));
+        let mut last_dv = self.last_paste_validations(use_internal, size);
         let declarations = crate::clipboard::PasteDeclarations::new(self, coords.is_some(), (rows,cols));
         let before_declarations = self.wb.sheet(si).dynamic_formula_declarations().clone();
-        let room_original = self.room_paste_original(carry_cf);
-        let cf_before = carry_cf.then(|| self.wb.sheet(self.sheet_idx).clone());
+        let room_original = self.room_paste_original(carry_cf || carry_dv);
+        let before_rules = (carry_cf || carry_dv).then(|| self.wb.sheet(si).clone());
         let txn = self.txn_begin(&keys);
         let mut wire_styles = Vec::new();
         let mut touched_cells = Vec::new();
@@ -1254,6 +1259,11 @@ impl SheetApp {
         if carry_cf {
             self.clip_cf.paste(self.wb.sheet_mut(si),c0,(rows,cols),(rows,cols),|i|dst_rows.at(i),false,None);
         }
+        if carry_dv {
+            let sh = self.wb.sheet_mut(si);
+            self.clip_dv.paste(sh, c0, size, size, |i| dst_rows.at(i), false, None);
+            if let Some(dv) = &mut last_dv { dv.record_applied(sh); }
+        }
         let badge_mode = match mode {
             PasteMode::Values => 1,
             PasteMode::Formulas => 2,
@@ -1271,6 +1281,7 @@ impl SheetApp {
             declarations,
             before_declarations,
             cf: last_rules,
+            dv: last_dv,
             target: crate::sheet_edit_target::SheetEditTarget::current(self, (r0,c0)),
             rect: (dst_rows.at(0), c0, last_row, c0 + cols - 1),
             original_rows: dst_rows,
@@ -1283,7 +1294,7 @@ impl SheetApp {
             self.submit_room_paste_with_badge(original, false, false, badge);
             return;
         }
-        if let Some(before) = cf_before {
+        if let Some(before) = before_rules {
             self.commit_cow_batch_tx(label,si,&before,(si,r0,c0),sheetcore::tx::RecalcScope::None,true);
         } else { self.txn_end(label, txn); }
         if !wire_styles.is_empty() {
@@ -1395,6 +1406,7 @@ impl SheetApp {
             }
         }
         self.txn_end("粘贴链接", txn);
+        self.last_paste = None;
         self.recalc_and_broadcast(&touched);
         self.sel_end = (dst_rows.at(total_rows - 1), c0 + total_cols - 1);
         self.wb.dirty = true;

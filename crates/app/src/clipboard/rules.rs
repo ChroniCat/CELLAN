@@ -1,5 +1,6 @@
-//! Conditional formatting travels with the internal clipboard. Ranges are kept in
-//! compact clipboard coordinates and each rule remembers its original formula anchor.
+//! Range rules travel with the internal clipboard in compact clipboard coordinates.
+mod validation;
+pub(crate) use validation::CopiedValidations;
 use crate::SheetApp;
 use sheetcore::{
     Sheet,
@@ -31,7 +32,8 @@ fn repeated(first: u32, last: u32, tile: u32, size: u32) -> Vec<(u32, u32)> {
     }
     (0..size)
         .step_by(tile as usize)
-        .map(|base| (base + first, base + last))
+        .take_while(|base| base + first < size)
+        .map(|base| (base + first, (base + last).min(size - 1)))
         .collect()
 }
 
@@ -63,7 +65,7 @@ fn physical_runs(first: u32, last: u32, at: &impl Fn(u32) -> u32) -> Vec<(u32, u
 }
 
 fn mapped_ranges(
-    block: &CfBlock,
+    source: &[Rect],
     col: u32,
     tile: (u32, u32),
     size: (u32, u32),
@@ -72,7 +74,7 @@ fn mapped_ranges(
     mask: Option<&[Rect]>,
 ) -> Vec<Rect> {
     let mut ranges = Vec::new();
-    for &(mut a, mut b, mut c, mut d) in &block.ranges {
+    for &(mut a, mut b, mut c, mut d) in source {
         if transpose {
             std::mem::swap(&mut a, &mut b);
             std::mem::swap(&mut c, &mut d);
@@ -108,6 +110,12 @@ fn target_ranges(col: u32, size: (u32, u32), at: &impl Fn(u32) -> u32) -> Vec<Re
         .into_iter()
         .map(|(a, b)| (a, col, b, col + size.1 - 1))
         .collect()
+}
+
+fn touches_cuts((r, c, s, d): Rect, cuts: &[Rect]) -> bool {
+    let lo = cuts.partition_point(|p| p.2 < r);
+    let hi = cuts.partition_point(|p| p.0 <= s);
+    cuts[lo..hi].iter().any(|p| p.1 <= d && c <= p.3)
 }
 
 impl CopiedRules {
@@ -177,7 +185,7 @@ impl CopiedRules {
         if !self.is_empty()
             && (mask.is_none()
                 || self.blocks.iter().any(|(_, b)| {
-                    !mapped_ranges(b, col, tile, size, &at, transpose, mask).is_empty()
+                    !mapped_ranges(&b.ranges, col, tile, size, &at, transpose, mask).is_empty()
                 }))
         {
             return true;
@@ -196,11 +204,7 @@ impl CopiedRules {
         dest.blocks
             .iter()
             .flat_map(|b| &b.ranges)
-            .any(|&(r, c, s, d)| {
-                let lo = cuts.partition_point(|p| p.2 < r);
-                let hi = cuts.partition_point(|p| p.0 <= s);
-                cuts[lo..hi].iter().any(|p| p.1 <= d && c <= p.3)
-            })
+            .any(|&rect| touches_cuts(rect, cuts))
     }
 
     /// A rule with disjoint copied ranges remains one rule, including its statistics.
@@ -216,7 +220,7 @@ impl CopiedRules {
     ) {
         let mut incoming = Vec::new();
         for ((ar, ac), block) in &self.blocks {
-            let ranges = mapped_ranges(block, col, tile, size, &at, transpose, mask);
+            let ranges = mapped_ranges(&block.ranges, col, tile, size, &at, transpose, mask);
             if let Some(&(r, c, _, _)) = ranges.first() {
                 let mut rules = block.rules.clone();
                 SheetApp::translate_cf_rules(

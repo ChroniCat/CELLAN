@@ -374,6 +374,8 @@ impl SheetApp {
         }
         let size = (ROWS,last-first+1);
         let carry_cf = !values_only && self.clip_cf.touches(&self.wb.sheet(si).cf,dest,size,size,|i|i,false,None);
+        let carry_dv = !values_only && self.clip_dv.touches(self.wb.sheet(si), dest, size, size, |i| i, false, None);
+        if !self.can_paste_validations(carry_dv) { return; }
         if !self.can_paste_rules(carry_cf) { return; }
         let changes = match plan(&self.wb, si, copied, first, last, dest, values_only) {
             Ok(changes) => changes,
@@ -384,9 +386,9 @@ impl SheetApp {
         };
         self.last_paste = None;
         let count = changes.len();
-        if count > 0 || carry_cf {
+        if count > 0 || carry_cf || carry_dv {
             let room_original = self.room_paste_original(carry_cf);
-            let before = carry_cf.then(|| self.wb.sheet(si).clone());
+            let before = (carry_cf || carry_dv).then(|| self.wb.sheet(si).clone());
             let mut value_keys = Vec::new();
             let sheet = self.wb.sheet_mut(si);
             for delta in &changes {
@@ -401,8 +403,13 @@ impl SheetApp {
                     sheet.set_style(delta.row, delta.col, delta.after_style);
                 }
             }
-            if let Some(original) = room_original {
+            if carry_cf {
                 self.clip_cf.paste(self.wb.sheet_mut(si),dest,size,size,|i|i,false,None);
+            }
+            if carry_dv {
+                self.clip_dv.paste(self.wb.sheet_mut(si), dest, size, size, |i| i, false, None);
+            }
+            if let Some(original) = room_original {
                 self.submit_room_paste(original, false, false);
                 return;
             }
@@ -412,7 +419,6 @@ impl SheetApp {
             self.fast_recalc_cells(&value_keys);
             self.broadcast_sheet_deltas(si, &changes);
             if let Some(before) = before {
-                self.clip_cf.paste(self.wb.sheet_mut(si),dest,size,size,|i|i,false,None);
                 self.undo.push_cow_batch("整列粘贴",si,&before,self.wb.sheet(si),(si,r,dest));
             } else { self.record_deltas("整列粘贴", changes); }
         }

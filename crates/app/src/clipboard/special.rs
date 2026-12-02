@@ -4,56 +4,6 @@ use crate::{SheetApp, office_clipboard};
 use eframe::egui;
 use sheetcore::cell_name;
 
-/// 将离散单元格坐标合并为最少数量的互斥最大矩形（同行连续列拼为水平段，相邻行同列段拼为竖向矩形），
-/// 消除 Paste Special Validation 在 1 万格粘贴时的 O(N²) `subtract_rect` 爆炸与碎片规则膨胀。
-fn coalesce_cells_to_rects(cells: &mut [(u32, u32)]) -> Vec<(u32, u32, u32, u32)> {
-    if cells.is_empty() {
-        return Vec::new();
-    }
-    cells.sort_unstable();
-    let mut runs: Vec<(u32, u32, u32)> = Vec::new(); // (row, c1, c2)
-    let mut prev: Option<(u32, u32)> = None;
-    for &(r, c) in cells.iter() {
-        if prev == Some((r, c)) {
-            continue;
-        }
-        prev = Some((r, c));
-        if let Some(last) = runs.last_mut()
-            && last.0 == r
-            && c == last.2.saturating_add(1)
-        {
-            last.2 = c;
-        } else {
-            runs.push((r, c, c));
-        }
-    }
-    let mut rects: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(runs.len());
-    // Active open rectangles keyed by (c1, c2) -> index in `rects`
-    let mut active: std::collections::HashMap<(u32, u32), usize> = std::collections::HashMap::new();
-    let mut i = 0usize;
-    while i < runs.len() {
-        let r = runs[i].0;
-        let mut next_active: std::collections::HashMap<(u32, u32), usize> =
-            std::collections::HashMap::new();
-        while i < runs.len() && runs[i].0 == r {
-            let (_, c1, c2) = runs[i];
-            if let Some(&idx) = active.get(&(c1, c2))
-                && rects[idx].2.saturating_add(1) == r
-            {
-                rects[idx].2 = r;
-                next_active.insert((c1, c2), idx);
-            } else {
-                let idx = rects.len();
-                rects.push((r, c1, r, c2));
-                next_active.insert((c1, c2), idx);
-            }
-            i += 1;
-        }
-        active = next_active;
-    }
-    rects
-}
-
 impl SheetApp {
     /// 选择性粘贴对话框
     pub(crate) fn paste_special_dialog(&mut self, ctx: &egui::Context) {
@@ -169,6 +119,7 @@ impl SheetApp {
                     self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
                 }
             }
+            self.last_paste = None;
             self.status = format!("已粘贴 {width} 列宽");
             return;
         }
@@ -384,7 +335,12 @@ impl SheetApp {
             return;
         }
         let at = |i:u32| dst_rows.as_ref().map_or(r0+i,|v|v[i as usize]);
-        let mask = (self.ps_skip_blanks && coords.is_some() && matches!(self.ps_kind,0|3|4) && (!self.clip_cf.is_empty() || !self.wb.sheet(si_cur).cf.blocks.is_empty())).then(|| {
+        let sh = self.wb.sheet(si_cur);
+        let source_cf = use_internal && matches!(self.ps_kind, 0 | 3 | 4)
+            && (!self.clip_cf.is_empty() || !sh.cf.blocks.is_empty());
+        let source_dv = use_internal && self.clip_metadata_captured && matches!(self.ps_kind, 0 | 4 | 9)
+            && (!self.clip_dv.is_empty() || !sh.dv.is_empty());
+        let mask = (self.ps_skip_blanks && (source_cf || source_dv)).then(|| {
             let mut ranges = Vec::new();
             for (i,row) in matrix.iter().enumerate() {
                 let r = at(i as u32);
@@ -398,13 +354,14 @@ impl SheetApp {
             }
             ranges
         });
-        let carry_cf = coords.is_some() && matches!(self.ps_kind,0|3|4)
-            && self.clip_cf.touches(&self.wb.sheet(si_cur).cf,c0,(base_rows,base_cols),(rows,cols),at,self.ps_transpose,mask.as_deref());
-        if !self.can_paste_rules(carry_cf) { return; }
-        let room_original = self.room_paste_original(carry_cf);
-        let cf_before = carry_cf.then(|| self.wb.sheet(si_cur).clone());
-        let before_dv = (self.ps_kind == 9).then(|| self.wb.sheet(si_cur).dv.clone());
-        // 预先快照源批注、线程批注与源数据验证规则，防止源区与目标区重叠时读到刚被覆写的新值
+        let tile = (base_rows, base_cols);
+        let size = (rows, cols);
+        let carry_cf = source_cf && self.clip_cf.touches(&sh.cf, c0, tile, size, at, self.ps_transpose, mask.as_deref());
+        let carry_dv = source_dv && self.clip_dv.touches(sh, c0, tile, size, at, self.ps_transpose, mask.as_deref());
+        if !self.can_paste_rules(carry_cf) || !self.can_paste_validations(carry_dv) { return; }
+        let room_original = self.room_paste_original(carry_cf || carry_dv);
+        let before_rules = (carry_cf || carry_dv).then(|| self.wb.sheet(si_cur).clone());
+        // Snapshot comments before writing in case source and destination overlap.
         let src_notes_snap: Option<Vec<Vec<Option<sheetcore::notes::Note>>>> =
             if self.ps_kind == 8 {
                 if let (Some(co), Some(ssi)) = (&coords, src_sheet_idx) {
@@ -467,42 +424,11 @@ impl SheetApp {
             }));
             if !self.thread_change_allowed(touches_thread) { return; }
         }
-        let (src_dv_rules, src_dv_idx): (
-            Vec<sheetcore::dv::DataValidation>,
-            Option<Vec<Vec<Option<usize>>>>,
-        ) = if self.ps_kind == 9 {
-            if let (Some(co), Some(ssi)) = (&coords, src_sheet_idx) {
-                let src_sh = self.wb.sheet(ssi);
-                let rules = src_sh.dv.clone();
-                let idx_grid = co
-                    .iter()
-                    .map(|row_co| {
-                        row_co
-                            .iter()
-                            .map(|&(sr, sc)| {
-                                rules.iter().position(|d| {
-                                    d.ranges
-                                        .iter()
-                                        .any(|&(a, b, c2, d2)| sr >= a && sr <= c2 && sc >= b && sc <= d2)
-                                })
-                            })
-                            .collect()
-                    })
-                    .collect();
-                (rules, Some(idx_grid))
-            } else {
-                (Vec::new(), None)
-            }
-        } else {
-            (Vec::new(), None)
-        };
         let mut note_undo: Vec<((u32, u32), Option<sheetcore::notes::Note>, Option<sheetcore::notes::Note>)> = Vec::new();
         let mut thread_undo: Vec<((u32, u32), Option<sheetcore::notes::ThreadedComment>, Option<sheetcore::notes::ThreadedComment>)> = Vec::new();
         let txn = if matches!(self.ps_kind, 8 | 9) { Vec::new() } else { self.txn_begin(&keys) };
         let mut wire_styles = Vec::new();
         let mut touched = Vec::new();
-        let mut dv_cells_by_rule: Vec<Vec<(u32, u32)>> = vec![Vec::new(); src_dv_rules.len()];
-        let mut dv_all_cells: Vec<(u32, u32)> = Vec::new();
         let mut no_border_cache: std::collections::HashMap<u16, u16> = std::collections::HashMap::new();
         let mut fmt_merge_cache: std::collections::HashMap<(u16, u16), u16> = std::collections::HashMap::new();
         let mut fill_cache = sheetcore::refs::FillFormulas::default();
@@ -555,16 +481,6 @@ impl SheetApp {
                     continue;
                 }
                 if self.ps_kind == 9 {
-                    if let Some(rule_idx) = src_dv_idx
-                        .as_ref()
-                        .and_then(|g| g.get(i))
-                        .and_then(|row_d| row_d.get(j))
-                        .copied()
-                        .flatten()
-                    {
-                        dv_cells_by_rule[rule_idx].push((r, c));
-                        dv_all_cells.push((r, c));
-                    }
                     continue;
                 }
                 let mut cell = self
@@ -757,90 +673,21 @@ impl SheetApp {
                     Vec::new(),
                 );
             }
-        } else if self.ps_kind == 9 {
-            if !dv_all_cells.is_empty() {
-                let cut_rects = coalesce_cells_to_rects(&mut dv_all_cells);
-                let mut cut_bbox = cut_rects[0];
-                for &(a, b, c2, d) in &cut_rects[1..] {
-                    cut_bbox.0 = cut_bbox.0.min(a);
-                    cut_bbox.1 = cut_bbox.1.min(b);
-                    cut_bbox.2 = cut_bbox.2.max(c2);
-                    cut_bbox.3 = cut_bbox.3.max(d);
-                }
-                let sh = self.wb.sheet_mut(si_cur);
-                for existing in &mut sh.dv {
-                    let mut kept = Vec::with_capacity(existing.ranges.len());
-                    for &rng in &existing.ranges {
-                        if rng.0 > cut_bbox.2
-                            || rng.2 < cut_bbox.0
-                            || rng.1 > cut_bbox.3
-                            || rng.3 < cut_bbox.1
-                        {
-                            kept.push(rng);
-                            continue;
-                        }
-                        let mut pieces = vec![rng];
-                        for &cut in &cut_rects {
-                            let mut next = Vec::with_capacity(pieces.len());
-                            for p in pieces {
-                                if p.0 > cut.2 || p.2 < cut.0 || p.1 > cut.3 || p.3 < cut.1 {
-                                    next.push(p);
-                                } else {
-                                    next.extend(crate::validation::subtract_rect(p, cut));
-                                }
-                            }
-                            pieces = next;
-                            if pieces.is_empty() {
-                                break;
-                            }
-                        }
-                        kept.extend(pieces);
-                    }
-                    existing.ranges = kept;
-                }
-                sh.dv.retain(|d| !d.ranges.is_empty());
-                for (rule_idx, mut cells) in dv_cells_by_rule.into_iter().enumerate() {
-                    if cells.is_empty() {
-                        continue;
-                    }
-                    let rects = coalesce_cells_to_rects(&mut cells);
-                    let src_rule = &src_dv_rules[rule_idx];
-                    if let Some(same) = sh.dv.iter_mut().find(|d| d.same_rule(src_rule)) {
-                        same.ranges.extend(rects);
-                    } else {
-                        let mut rule = src_rule.clone();
-                        rule.ranges = rects;
-                        sh.dv.push(rule);
-                    }
-                }
-                sh.dv_dirty = true;
+        } else if let Some(before) = before_rules {
+            let sh = self.wb.sheet_mut(si_cur);
+            if carry_cf {
+                self.clip_cf.paste(sh, c0, tile, size, at, self.ps_transpose, mask.as_deref());
             }
-            if let Some(before) = before_dv {
-                let after = self.wb.sheet(si_cur).dv.clone();
-                if before != after {
-                    self.commit_meta_tx(
-                        "粘贴数据验证",
-                        (si_cur, r0, c0),
-                        sheetcore::undo::MetaEdit {
-                            sheet: si_cur,
-                            dv: Some((before, after)),
-                            ..Default::default()
-                        },
-                        sheetcore::tx::RecalcScope::None,
-                        true,
-                        Vec::new(),
-                    );
-                }
+            if carry_dv {
+                self.clip_dv.paste(sh, c0, tile, size, at, self.ps_transpose, mask.as_deref());
             }
-        } else {
-            if let Some(before) = cf_before {
-                self.clip_cf.paste(self.wb.sheet_mut(si_cur),c0,(base_rows,base_cols),(rows,cols),at,self.ps_transpose,mask.as_deref());
-                if let Some(original) = room_original {
-                    self.submit_room_paste(original, false, false);
-                    return;
-                }
-                self.commit_cow_batch_tx("选择性粘贴",si_cur,&before,(si_cur,r0,c0),sheetcore::tx::RecalcScope::None,true);
-            } else { self.txn_end("选择性粘贴", txn); }
+            if let Some(original) = room_original {
+                self.submit_room_paste(original, false, false);
+                return;
+            }
+            self.commit_cow_batch_tx("选择性粘贴", si_cur, &before, (si_cur, r0, c0), sheetcore::tx::RecalcScope::None, true);
+        } else if self.ps_kind != 9 {
+            self.txn_end("选择性粘贴", txn);
         }
         if self.ps_kind == 3 && !wire_styles.is_empty() {
             // Per-cell undo ownership follows the cell operation, including format-only edits.
@@ -851,6 +698,7 @@ impl SheetApp {
         if !touched.is_empty() {
             self.recalc_and_broadcast(&touched);
         }
+        self.last_paste = None;
         self.sel_end = (target_last_row, c0 + cols - 1);
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
@@ -860,32 +708,73 @@ impl SheetApp {
 }
 
 #[cfg(test)]
-mod special_perf_tests {
-    use super::coalesce_cells_to_rects;
+mod tests {
+    use super::*;
+    use sheetcore::dv::{DataValidation, DvKind};
 
     #[test]
-    fn coalesce_cells_to_rects_merges_large_block_into_minimal_rects() {
-        let mut cells = Vec::with_capacity(10_000);
-        for r in 10..2010 {
-            for c in 2..7 {
-                cells.push((r, c));
-            }
+    fn paste_special_validation_skips_blanks_and_preserves_unwritten_rules() {
+        let _env = crate::test_env::TestEnv::new("paste-validation-skipped-blanks");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let sh = app.wb.sheet_mut(0);
+        let source = DataValidation {
+            ranges: vec![(0, 0, 2, 2)],
+            kind: DvKind::List,
+            f1: r#""red,green""#.into(),
+            ..Default::default()
+        };
+        sh.dv.push(source.clone());
+        sh.dv.push(DataValidation {
+            ranges: vec![(5, 0, 8, 2)],
+            f1: r#""yes,no""#.into(),
+            ..source
+        });
+        for (r, c) in [(0, 0), (0, 2), (1, 0), (1, 2), (2, 1)] {
+            sh.set(r, c, sheetcore::Cell { value: sheetcore::Value::Number(1.0), formula: None });
         }
-        // Plus a separate L-shaped block
-        for r in 3000..3005 {
-            for c in 0..3 {
-                cells.push((r, c));
-            }
+        sh.hidden_rows.insert(7);
+        app.sel = (0, 0);
+        app.sel_end = (2, 2);
+        app.clip_copy(false, &ctx);
+        app.sel = (5, 0);
+        app.sel_end = app.sel;
+        app.ps_kind = 9;
+        app.ps_skip_blanks = true;
+        app.paste_special_apply_text(&ctx, None);
+        let rules = &app.wb.sheet(0).dv;
+        for (row, col) in [(5, 0), (5, 2), (6, 0), (6, 2), (8, 1)] {
+            assert_eq!(sheetcore::dv::find(rules, row, col).unwrap().f1, r#""red,green""#);
         }
-        for r in 3005..3010 {
-            for c in 0..2 {
-                cells.push((r, c));
-            }
+        for (row, col) in [(5, 1), (6, 1), (7, 0), (7, 1), (7, 2), (8, 0), (8, 2)] {
+            assert_eq!(sheetcore::dv::find(rules, row, col).unwrap().f1, r#""yes,no""#);
         }
-        let rects = coalesce_cells_to_rects(&mut cells);
-        assert_eq!(
-            rects,
-            vec![(10, 2, 2009, 6), (3000, 0, 3004, 2), (3005, 0, 3009, 1)]
-        );
+        assert!(app.wb.sheet(0).get(5, 0).is_none());
+    }
+
+    #[test]
+    fn paste_special_validation_tiles_large_blank_range_with_one_rectangle() {
+        let _env = crate::test_env::TestEnv::new("paste-special-tiled-validation");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheet_mut(0).dv.push(DataValidation {
+            ranges: vec![(0, 0, 0, 0)],
+            kind: DvKind::List,
+            f1: r#""red,green""#.into(),
+            ..Default::default()
+        });
+        app.sel = (0, 0);
+        app.sel_end = app.sel;
+        app.clip_copy(false, &ctx);
+        app.sel = (10, 2);
+        app.sel_end = (2009, 6);
+        app.ps_kind = 9;
+        app.paste_special_apply_text(&ctx, None);
+        let rules = &app.wb.sheet(0).dv;
+        let pasted = sheetcore::dv::find(rules, 2009, 6).unwrap();
+        assert!(pasted.ranges.contains(&(10, 2, 2009, 6)));
+        assert!(sheetcore::dv::find(rules, 2010, 6).is_none());
+        app.do_undo(false);
+        assert!(sheetcore::dv::find(&app.wb.sheet(0).dv, 10, 2).is_none());
     }
 }

@@ -5,6 +5,62 @@ use crate::{SheetApp, office_clipboard};
 use sheetcore::Cell;
 
 impl SheetApp {
+    pub(crate) fn can_paste_validations(&mut self, carry: bool) -> bool {
+        if !carry {
+            return true;
+        }
+        if self.net.is_some() || self.room_lost {
+            self.status = "协作房间暂不支持同步粘贴数据验证，请仅粘贴值或在本地副本中粘贴".into();
+            return false;
+        }
+        if self.wb.sheet(self.sheet_idx).protection.as_ref().is_some_and(|p| p.sheet) {
+            self.status = "工作表受保护，无法更改数据验证".into();
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn can_move_validations(&mut self, carry: bool, cut_source: Option<usize>) -> bool {
+        if carry && !self.clip_dv.is_empty() && cut_source.is_some_and(|source| {
+            self.wb.sheet(source).protection.as_ref().is_some_and(|p| p.sheet)
+        }) {
+            self.status = "剪切来源工作表受保护，无法移除数据验证".into();
+            return false;
+        }
+        self.can_paste_validations(carry)
+    }
+
+    pub(super) fn paste_validations_with_history(
+        &mut self,
+        col: u32,
+        tile: (u32, u32),
+        size: (u32, u32),
+        at: impl Fn(u32) -> u32,
+        movement: Option<&super::cut::CutRange>,
+        history: &mut sheetcore::undo::MoveReferences,
+    ) {
+        let si = self.sheet_idx;
+        let before = self.wb.sheet(si).dv.clone();
+        if let Some((clip, movement)) = self.clip.as_ref().zip(movement) {
+            let source = self.wb.sheet_mut(clip.sheet);
+            let old = (clip.sheet != si).then(|| source.dv.clone());
+            super::CopiedValidations::remove_from_source(
+                source, clip.rect, clip.source_rows.as_deref(), clip.source_cols.as_deref(),
+            );
+            if let Some(old) = old {
+                history.record_pasted_dv(source, old);
+            }
+            self.clip_dv.paste_cut(
+                self.wb.sheet_mut(si), col, size, at,
+                |i| clip.source_row(i as usize), |j| clip.source_col(j as usize),
+                |f| movement.moved_formula(f),
+            );
+        } else {
+            self.clip_dv.paste(self.wb.sheet_mut(si), col, tile, size, at, false, None);
+        }
+        history.record_pasted_dv(self.wb.sheet(si), before);
+    }
+
     /// values_only=true 时只贴值（不贴公式和格式）
     pub(crate) fn clip_paste(&mut self, values_only: bool, text: Option<String>) {
         let owns_range = self.deferred_clip_current() == Some(true);
@@ -444,6 +500,11 @@ impl SheetApp {
         }
         let carry_cf = use_internal && !values_only && self.clip_cf.touches(&self.wb.sheet(si).cf,
             c,(clip_base_h,clip_base_w),(h,w),|i|dst_rows.as_ref().map_or(r+i,|v|v[i as usize]),false,None);
+        let at = |i: u32| dst_rows.as_ref().map_or(r + i, |v| v[i as usize]);
+        let tile = (clip_base_h, clip_base_w);
+        let carry_dv = use_internal && self.clip_metadata_captured && !values_only
+            && self.clip_dv.touches(self.wb.sheet(si), c, tile, (h, w), at, false, None);
+        if !self.can_move_validations(carry_dv, cut_src.as_ref().map(|src| src.0)) { return; }
         let declarations = super::PasteDeclarations::new(self, use_internal, (clip_base_h,clip_base_w));
         if carry_cf && !self.can_cut_rules(cut_src.as_ref().map(|src| src.0)) { return; }
         if !self.can_paste_rules(carry_cf) { return; }
@@ -537,6 +598,9 @@ impl SheetApp {
             if carry_cf {
                 self.clip_cf.paste(self.wb.sheet_mut(si),c,(clip_base_h,clip_base_w),(h,w),|i| r+i,false,None);
             }
+            if carry_dv {
+                self.clip_dv.paste(self.wb.sheet_mut(si), c, tile, (h, w), at, false, None);
+            }
             if !sample.is_empty() {
                 self.record_revision_sample(label, &sample, changed);
             }
@@ -553,6 +617,7 @@ impl SheetApp {
             return;
         }
         let mut last_rules = self.last_paste_rules(use_internal && cut_src.is_none(),(clip_base_h,clip_base_w));
+        let mut last_dv = self.last_paste_validations(use_internal && cut_src.is_none(), tile);
         let mut touched = Vec::with_capacity(rows.iter().map(Vec::len).sum());
         for (i, row) in rows.iter().enumerate() {
             let rr = dst_rows.as_ref().map_or(r + i as u32, |v| v[i]);
@@ -668,6 +733,12 @@ impl SheetApp {
         if carry_cf {
             self.paste_rules_with_history(c,(clip_base_h,clip_base_w),(h,w),|i| dst_rows.as_ref().map_or(r+i,|v| v[i as usize]), &mut move_refs);
         }
+        if carry_dv {
+            self.paste_validations_with_history(c, tile, (h, w), at, cut_move.as_ref(), &mut move_refs);
+            if let Some(dv) = &mut last_dv {
+                dv.record_applied(self.wb.sheet(si));
+            }
+        }
         let mut paste_note_edit = if !values_only && !tsv_paste {
             self.apply_pasted_notes(
                 si,
@@ -713,6 +784,7 @@ impl SheetApp {
                 before_declarations,
                 original_rows,
                 cf: last_rules,
+                dv: last_dv,
                 target: crate::sheet_edit_target::SheetEditTarget::current(self, (r,c)),
                 rect: (dst_rows.as_ref().map_or(r, |v| v[0]), c, target_last_row, c + w - 1),
                 cells: rows,

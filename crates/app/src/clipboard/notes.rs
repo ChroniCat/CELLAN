@@ -25,7 +25,7 @@ impl NoteRows<'_> {
 }
 
 impl SheetApp {
-    pub(super) fn capture_clip_notes_mapped(
+    pub(super) fn capture_clip_metadata(
         &mut self,
         si: usize,
         rect: (u32, u32, u32, u32),
@@ -34,9 +34,10 @@ impl SheetApp {
     ) {
         self.clip_notes.clear();
         self.clip_threads.clear();
-        self.clip_notes_captured = true;
+        self.clip_metadata_captured = true;
         let sh = self.wb.sheet(si);
         self.clip_cf = super::CopiedRules::capture(sh, rect, source_rows, source_cols);
+        self.clip_dv = super::CopiedValidations::capture(sh, rect, source_rows, source_cols);
         self.clip_dynamic = Default::default();
         if sh.notes.is_empty() && sh.threads.is_empty() && sh.dynamic_formula_declarations().is_empty() {
             return;
@@ -99,7 +100,7 @@ impl SheetApp {
         Vec<(u32, u32, sheetcore::notes::Note)>,
         Vec<(u32, u32, sheetcore::notes::ThreadedComment)>,
     ) {
-        if self.clip_notes_captured {
+        if self.clip_metadata_captured {
             return (self.clip_notes.clone(), self.clip_threads.clone());
         }
         let Some(sh) = self.wb.sheets.get(clip.sheet) else {

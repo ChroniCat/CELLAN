@@ -1426,6 +1426,7 @@ impl Entry {
                 if a.row_style_deltas.is_empty()
                     && a.col_style_deltas.is_empty()
                     && a.merges.is_none()
+                    && a.dv.is_none()
                     && a.notes.is_none()
                     && a.refresh_sizes.is_none() =>
             {
@@ -2049,6 +2050,7 @@ struct CowBatchAction {
     excluded: crate::model::CellJournal,
     merges: Option<MergeEdit>,
     cf: Option<(crate::cf::CfSheet, crate::cf::CfSheet)>,
+    dv: Option<move_refs::PastedValidation>,
     notes: Option<NoteUndoEdit>,
     refresh_sizes: Option<(Vec<(String, u32, u32)>, Vec<(String, u32, u32)>)>,
     label: String,
@@ -2165,6 +2167,7 @@ impl CowBatchAction {
                 excluded: Default::default(),
                 merges: None,
                 cf: None,
+                dv: None,
                 notes,
                 refresh_sizes: None,
                 label: action.label.clone(),
@@ -2237,6 +2240,8 @@ impl CowBatchAction {
             None
         };
         let cf = (before.cf != after.cf).then(|| (before.cf.clone(), after.cf.clone()));
+        let dv = (before.dv != after.dv)
+            .then(|| move_refs::PastedValidation::new(after, before.dv.clone()));
         let notes = NoteUndoEdit::between_sheet(sheet_idx, before, after);
         let mut all_mask = cell_mask.clone();
         all_mask.union_from(&style_mask);
@@ -2245,6 +2250,7 @@ impl CowBatchAction {
             && col_style_deltas.is_empty()
             && merges.is_none()
             && cf.is_none()
+            && dv.is_none()
             && notes.is_none()
             && refresh_sizes.is_none()
         {
@@ -2315,6 +2321,7 @@ impl CowBatchAction {
             + style_mask.payload_bytes()
             + all_mask.payload_bytes()
             + merges_bytes
+            + dv.as_ref().map_or(0, move_refs::PastedValidation::bytes)
             + notes_bytes
             + refresh_bytes;
         Some((
@@ -2339,6 +2346,7 @@ impl CowBatchAction {
                 excluded: Default::default(),
                 merges,
                 cf,
+                dv,
                 notes,
                 refresh_sizes,
                 label,
@@ -2357,7 +2365,7 @@ impl CowBatchAction {
         sheets: &mut [Sheet],
         redo: bool,
         mut guard: impl FnMut(usize, u32, u32, &Cell) -> bool,
-    ) -> (Applied, bool, Vec<(usize, crate::sync::SheetMetaKind)>) {
+    ) -> Option<(Applied, bool, Vec<(usize, crate::sync::SheetMetaKind)>)> {
         let prev_excl_bytes = self.excluded.payload_bytes();
         let mut applied = Applied {
             touched: Vec::new(),
@@ -2373,9 +2381,17 @@ impl CowBatchAction {
             total_touched: 0,
         };
         let Some(sheet) = sheets.get(self.sheet) else {
+            if self.dv.is_some() { return None; }
             applied.skipped = self.all_mask.len().saturating_sub(self.excluded.len());
-            return (applied, false, Vec::new());
+            return Some((applied, false, Vec::new()));
         };
+        if let Some(dv) = &self.dv
+            && (!dv.matches(sheet, redo) || self.cf.as_ref().is_some_and(|(before, after)| {
+                &sheet.cf != if redo { before } else { after }
+            }))
+        {
+            return None;
+        }
         let (
             exp_cells,
             tgt_cells,
@@ -2436,12 +2452,12 @@ impl CowBatchAction {
             if let Some(merge_edit) = &self.merges {
                 let Some(changes) = merge_edit.apply(sheets, redo) else {
                     applied.merge_conflict = true;
-                    return (applied, true, Vec::new());
+                    return Some((applied, true, Vec::new()));
                 };
                 applied.merge_changes = changes;
             }
             let Some(sheet) = sheets.get_mut(self.sheet) else {
-                return (applied, false, Vec::new());
+                return Some((applied, false, Vec::new()));
             };
             if !self.cell_mask.is_empty() {
                 sheet.declared_dynamic_formulas = target_dynamic.clone();
@@ -2496,6 +2512,9 @@ impl CowBatchAction {
                 sheet.cf_dirty = true;
                 sheet.bump_display_style_revision();
             }
+            if let Some(dv) = &self.dv {
+                dv.apply(sheet, redo);
+            }
             let meta_sync = if let Some(ref mut note_edit) = self.notes {
                 note_edit.apply_history(sheets, redo, &mut applied.skipped)
             } else {
@@ -2512,7 +2531,7 @@ impl CowBatchAction {
                 .refresh_sizes
                 .clone()
                 .map(|(b, a)| if redo { a } else { b });
-            return (applied, true, meta_sync);
+            return Some((applied, true, meta_sync));
         }
 
         let blank = Cell::default();
@@ -2546,9 +2565,10 @@ impl CowBatchAction {
                     && (!restore_explicit || sheet.explicit_style_of(k.row, k.col) == exp_styles.get(&k).copied())
             };
             if !ok_cell || !ok_style || !guard(self.sheet, k.row, k.col, current) {
+                if self.dv.is_some() { return None; }
                 if self.merges.is_some() {
                     applied.merge_conflict = true;
-                    return (applied, true, Vec::new());
+                    return Some((applied, true, Vec::new()));
                 }
                 newly_excluded.push(k);
                 continue;
@@ -2556,8 +2576,8 @@ impl CowBatchAction {
             accepted.push((k, has_cell, has_style));
         }
 
-        // If merges are attached, validate axis styles and apply merges atomically before any mutation.
-        if let Some(merge_edit) = &self.merges {
+        // A range paste with metadata must replay its cell and axis edits together.
+        if self.merges.is_some() || self.dv.is_some() {
             let axis_ok = self.row_style_deltas.iter().all(|&(r, b_id, a_id)| {
                 let exp = if redo { b_id } else { a_id };
                 sheet.row_styles.get(&r).copied().unwrap_or(0) == exp
@@ -2566,12 +2586,15 @@ impl CowBatchAction {
                 sheet.col_styles.get(&c).copied().unwrap_or(0) == exp
             });
             if !axis_ok {
+                if self.dv.is_some() { return None; }
                 applied.merge_conflict = true;
-                return (applied, true, Vec::new());
+                return Some((applied, true, Vec::new()));
             }
+        }
+        if let Some(merge_edit) = &self.merges {
             let Some(changes) = merge_edit.apply(sheets, redo) else {
                 applied.merge_conflict = true;
-                return (applied, true, Vec::new());
+                return Some((applied, true, Vec::new()));
             };
             applied.merge_changes = changes;
         }
@@ -2583,7 +2606,7 @@ impl CowBatchAction {
         }
 
         let Some(sheet) = sheets.get_mut(self.sheet) else {
-            return (applied, false, Vec::new());
+            return Some((applied, false, Vec::new()));
         };
 
         // 2) Replay inherited row/column styles first so explicit `set_style(r, c, 0)` overrides behave identically.
@@ -2756,6 +2779,9 @@ impl CowBatchAction {
             sheet.cf_dirty = true;
             sheet.bump_display_style_revision();
         }
+        if let Some(dv) = &self.dv {
+            dv.apply(sheet, redo);
+        }
         let meta_sync = if let Some(ref mut note_edit) = self.notes {
             if applied.skipped == 0 || !applied.touched.is_empty() || self.all_mask.is_empty() {
                 note_edit.apply_history(sheets, redo, &mut applied.skipped)
@@ -2777,9 +2803,10 @@ impl CowBatchAction {
             || !self.col_style_deltas.is_empty()
             || self.merges.is_some()
             || self.cf.is_some()
+            || self.dv.is_some()
             || self.notes.is_some()
             || self.refresh_sizes.is_some();
-        (applied, keep, meta_sync)
+        Some((applied, keep, meta_sync))
     }
 }
 
@@ -4381,6 +4408,14 @@ impl UndoStack {
             .is_some_and(|entry| entry.stamp().move_refs.is_some())
     }
 
+    pub fn next_changes_pasted_validation(&self, redo: bool) -> bool {
+        match if redo { self.undone.last() } else { self.done.last() } {
+            Some(Entry::CowBatch(_, batch)) => batch.dv.is_some(),
+            Some(entry) => entry.stamp().move_refs.as_ref().is_some_and(|r| r.changes_pasted_validation()),
+            None => false,
+        }
+    }
+
     pub fn undo_workbook(&mut self, wb: &mut Workbook, mut guard: impl FnMut(usize, u32, u32, &Cell) -> bool) -> Option<Applied> {
         self.settle_before_replay();
         self.last_meta_sync.clear();
@@ -4574,7 +4609,7 @@ impl UndoStack {
             return Some(applied);
         }
         if let Some(Entry::CowBatch(stamp, action)) = self.done.last_mut() {
-            let (applied, keep, meta_sync) = action.apply(site, stamp, sheets, false, guard);
+            let (applied, keep, meta_sync) = action.apply(site, stamp, sheets, false, guard)?;
             if applied.merge_conflict {
                 return Some(applied);
             }
@@ -4779,7 +4814,7 @@ impl UndoStack {
             return Some(applied);
         }
         if let Some(Entry::CowBatch(stamp, action)) = self.undone.last_mut() {
-            let (applied, keep, meta_sync) = action.apply(site, stamp, sheets, true, guard);
+            let (applied, keep, meta_sync) = action.apply(site, stamp, sheets, true, guard)?;
             if applied.merge_conflict {
                 return Some(applied);
             }
@@ -5378,6 +5413,70 @@ mod array_edit_tests {
         assert_eq!(wb.sheet(0).arrays.len(), 1);
         assert_eq!(wb.sheet(0).value(0, 0), Value::Number(2.0));
         assert_eq!(wb.sheet(0).value(1, 0), Value::Number(2.0));
+    }
+
+    #[test]
+    fn cow_pasted_validation_on_empty_cells_has_undo_and_redo() {
+        let mut wb = Workbook::new_blank();
+        let before = wb.sheet(0).clone();
+        let rule = crate::dv::DataValidation {
+            ranges: vec![(1, 3, 9000, 3)],
+            kind: crate::dv::DvKind::List,
+            f1: "\"yes,no\"".into(),
+            ..Default::default()
+        };
+        wb.sheet_mut(0).dv.push(rule.clone());
+        let mut undo = UndoStack::new();
+        undo.push_cow_batch("Paste", 0, &before, wb.sheet(0), (0, 1, 3));
+        assert!(undo.next_changes_pasted_validation(false));
+        undo.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+        assert!(wb.sheet(0).dv.is_empty());
+        assert!(wb.sheet(0).dv_dirty);
+        assert!(undo.next_changes_pasted_validation(true));
+        undo.redo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+        assert_eq!(wb.sheet(0).dv, [rule]);
+        assert_eq!(wb.sheet(0).value(1, 3), Value::Empty);
+    }
+
+    #[test]
+    fn cow_pasted_validation_conflicts_preserve_cells_rules_and_history() {
+        let mut wb = Workbook::new_blank();
+        let before = wb.sheet(0).clone();
+        let rule = crate::dv::DataValidation {
+            ranges: vec![(0, 0, 3, 0)],
+            kind: crate::dv::DvKind::List,
+            f1: "\"one,two\"".into(),
+            ..Default::default()
+        };
+        let number = |value| Cell { value: Value::Number(value), formula: None };
+        wb.sheet_mut(0).dv.push(rule.clone());
+        wb.sheet_mut(0).set(0, 0, number(1.0));
+        let mut undo = UndoStack::new();
+        undo.push_cow_batch("Paste", 0, &before, wb.sheet(0), (0, 0, 0));
+        let id = undo.top_undo_id().unwrap();
+
+        wb.sheet_mut(0).dv[0].show_dropdown = !rule.show_dropdown;
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_none());
+        assert_eq!(wb.sheet(0).value(0, 0), Value::Number(1.0));
+        assert_ne!(wb.sheet(0).dv[0].show_dropdown, rule.show_dropdown);
+        assert_eq!(undo.top_undo_id(), Some(id));
+
+        wb.sheet_mut(0).dv[0] = rule.clone();
+        wb.sheet_mut(0).set(0, 0, number(2.0));
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_none());
+        assert_eq!(wb.sheet(0).dv, [rule]);
+        assert_eq!(wb.sheet(0).value(0, 0), Value::Number(2.0));
+        assert_eq!(undo.top_undo_id(), Some(id));
+
+        wb.sheet_mut(0).set(0, 0, number(1.0));
+        undo.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+        assert!(wb.sheet(0).dv.is_empty());
+        assert_eq!(wb.sheet(0).value(0, 0), Value::Empty);
+        wb.sheet_mut(0).protection = Some(Default::default());
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_none());
+        assert_eq!(undo.top_redo_id(), Some(id));
+        assert_eq!(wb.sheet(0).value(0, 0), Value::Empty);
+        assert!(wb.sheet(0).dv.is_empty());
     }
 
     #[test]

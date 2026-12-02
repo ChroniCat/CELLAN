@@ -1,0 +1,432 @@
+use super::{
+    Rect, compact, mapped_ranges, physical_runs, remaining_ranges, target_ranges, touches_cuts,
+};
+use sheetcore::{
+    Sheet,
+    dv::{DataValidation, DvKind},
+};
+use std::borrow::Cow;
+
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct CopiedValidations(Vec<CopiedValidation>);
+
+#[derive(Clone, PartialEq)]
+struct CopiedValidation {
+    rule: DataValidation,
+    // Each DV rectangle has its own formula origin, even when several share a rule.
+    ranges: Vec<((u32, u32), Rect)>,
+}
+
+impl CopiedValidations {
+    pub(crate) fn capture(
+        sh: &Sheet,
+        rect: Rect,
+        rows: Option<&[u32]>,
+        cols: Option<&[u32]>,
+    ) -> Self {
+        let mut captured = Vec::new();
+        for rule in &sh.dv {
+            let ranges: Vec<_> = rule
+                .ranges
+                .iter()
+                .filter_map(|&(a, b, c, d)| {
+                    let (r, s) = compact(a, c, (rect.0, rect.2), rows)?;
+                    let (x, y) = compact(b, d, (rect.1, rect.3), cols)?;
+                    Some(((a, b), (r, x, s, y)))
+                })
+                .collect();
+            if !ranges.is_empty() {
+                let mut rule = rule.clone();
+                rule.ranges = Vec::new();
+                captured.push(CopiedValidation { rule, ranges });
+            }
+        }
+        Self(captured)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn touches(
+        &self,
+        dest: &Sheet,
+        col: u32,
+        tile: (u32, u32),
+        size: (u32, u32),
+        at: impl Fn(u32) -> u32,
+        transpose: bool,
+        mask: Option<&[Rect]>,
+    ) -> bool {
+        if !self.is_empty()
+            && (mask.is_none()
+                || self.0.iter().any(|entry| {
+                    entry.ranges.iter().any(|(_, rect)| {
+                        !mapped_ranges(
+                            std::slice::from_ref(rect),
+                            col,
+                            tile,
+                            size,
+                            &at,
+                            transpose,
+                            mask,
+                        )
+                        .is_empty()
+                    })
+                }))
+        {
+            return true;
+        }
+        if dest.dv.is_empty() {
+            return false;
+        }
+        let cuts = mask.map_or_else(|| Cow::Owned(target_ranges(col, size, &at)), Cow::Borrowed);
+        dest.dv
+            .iter()
+            .flat_map(|rule| &rule.ranges)
+            .any(|&r| touches_cuts(r, &cuts))
+    }
+
+    pub(crate) fn paste(
+        &self,
+        sh: &mut Sheet,
+        col: u32,
+        tile: (u32, u32),
+        size: (u32, u32),
+        at: impl Fn(u32) -> u32,
+        transpose: bool,
+        mask: Option<&[Rect]>,
+    ) {
+        // Skip-blanks masks arrive as one band per row. Keep an ordinary solid
+        // paste (including its relative formulas) as a rectangle for Excel.
+        let mask = mask.map(compact_row_bands);
+        let mask = mask.as_deref();
+        let cuts = mask.map_or_else(|| Cow::Owned(target_ranges(col, size, &at)), Cow::Borrowed);
+        remove_validations(sh, &cuts);
+        for entry in &self.0 {
+            let mut incoming = Vec::new();
+            for &(origin, rect) in &entry.ranges {
+                let dest = mapped_ranges(&[rect], col, tile, size, &at, transpose, mask);
+                for part in dest {
+                    let bounds = bounds_at(&entry.rule, origin, (part.0, part.1), &sh.name, None);
+                    push_rule(&mut incoming, &entry.rule, part, bounds);
+                }
+            }
+            sh.dv_dirty |= !incoming.is_empty();
+            sh.dv.extend(incoming);
+        }
+    }
+
+    pub(crate) fn paste_cut(
+        &self,
+        sh: &mut Sheet,
+        col: u32,
+        size: (u32, u32),
+        at: impl Fn(u32) -> u32,
+        source_row: impl Fn(u32) -> u32,
+        source_col: impl Fn(u32) -> u32,
+        rewrite: impl Fn(&str) -> String,
+    ) {
+        remove_validations(sh, &target_ranges(col, size, &at));
+        for entry in &self.0 {
+            let mut incoming = Vec::new();
+            let template = &entry.rule;
+            let fixed = [&template.f1, &template.f2]
+                .into_iter()
+                .all(|f| translated(f, template.kind, 1, 1, &sh.name) == f.as_str());
+            for &(origin, rect) in &entry.ranges {
+                if fixed {
+                    let bounds = bounds_at(template, origin, origin, &sh.name, Some(&rewrite));
+                    for part in mapped_ranges(&[rect], col, size, size, &at, false, None) {
+                        push_rule(&mut incoming, template, part, bounds.clone());
+                    }
+                } else {
+                    let (a, b, c, d) = rect;
+                    let mut areas = Vec::<FormulaArea>::new();
+                    let mut columns = std::collections::HashMap::<(u32, u32), usize>::new();
+                    let mut row = Vec::<FormulaArea>::new();
+                    for i in a..=c {
+                        let r = at(i);
+                        for j in b..=d {
+                            let cell = (source_row(i), source_col(j));
+                            let bounds =
+                                bounds_at(template, origin, cell, &sh.name, Some(&rewrite));
+                            let part = FormulaArea {
+                                rect: (r, col + j, r, col + j),
+                                bounds,
+                            };
+                            if let Some(left) = row.last_mut()
+                                && left.continues(&part, template.kind, &sh.name)
+                            {
+                                left.rect.3 = part.rect.3;
+                            } else {
+                                row.push(part);
+                            }
+                        }
+                        for run in row.drain(..) {
+                            let span = (run.rect.1, run.rect.3);
+                            if let Some(above) = columns.get(&span).map(|&idx| &mut areas[idx])
+                                && above.rect.2 + 1 == r
+                                && above.continues(&run, template.kind, &sh.name)
+                            {
+                                above.rect.2 = r;
+                            } else {
+                                columns.insert(span, areas.len());
+                                areas.push(run);
+                            }
+                        }
+                    }
+                    for area in areas {
+                        push_rule(&mut incoming, template, area.rect, area.bounds);
+                    }
+                }
+            }
+            sh.dv_dirty |= !incoming.is_empty();
+            sh.dv.extend(incoming);
+        }
+    }
+
+    pub(crate) fn remove_from_source(
+        sh: &mut Sheet,
+        rect: Rect,
+        rows: Option<&[u32]>,
+        cols: Option<&[u32]>,
+    ) {
+        let runs = |first, last, items: Option<&[u32]>| match items {
+            Some([]) => Vec::new(),
+            Some(items) => physical_runs(0, items.len() as u32 - 1, &|i| items[i as usize]),
+            None => vec![(first, last)],
+        };
+        let columns = runs(rect.1, rect.3, cols);
+        let mut cuts = Vec::new();
+        for (r, s) in runs(rect.0, rect.2, rows) {
+            cuts.extend(columns.iter().map(|&(a, b)| (r, a, s, b)));
+        }
+        remove_validations(sh, &cuts);
+    }
+}
+
+fn literal_list(kind: DvKind, formula: &str) -> bool {
+    let text = formula.trim();
+    kind == DvKind::List
+        && ((text.starts_with('"') && text.ends_with('"'))
+            || (text.contains([',', '，'])
+                && !text.starts_with('=')
+                && !text.contains(['(', '!', ':'])))
+}
+
+/// Coalesce translated cut formulas only when the earlier rectangle reproduces
+/// both bounds at the next cell. A reference may leave the cut halfway down a
+/// source rule (e.g. C3:C4 using =C4), and then must keep its original target.
+struct FormulaArea {
+    rect: Rect,
+    bounds: (String, String),
+}
+
+impl FormulaArea {
+    fn continues(&self, next: &Self, kind: DvKind, sheet: &str) -> bool {
+        let dr = i64::from(next.rect.0) - i64::from(self.rect.0);
+        let dc = i64::from(next.rect.1) - i64::from(self.rect.1);
+        translated(&self.bounds.0, kind, dr, dc, sheet) == next.bounds.0
+            && translated(&self.bounds.1, kind, dr, dc, sheet) == next.bounds.1
+    }
+}
+
+fn compact_row_bands(cuts: &[Rect]) -> Vec<Rect> {
+    let mut out = Vec::<Rect>::new();
+    let mut previous = 0;
+    for band in cuts.chunk_by(|a, b| a.0 == b.0 && a.2 == b.2) {
+        let last = &mut out[previous..];
+        if last.len() == band.len()
+            && last[0].2 + 1 == band[0].0
+            && last.iter().zip(band).all(|(a, b)| a.1 == b.1 && a.3 == b.3)
+        {
+            for rect in last {
+                rect.2 = band[0].2;
+            }
+        } else {
+            previous = out.len();
+            out.extend_from_slice(band);
+        }
+    }
+    out
+}
+
+fn remove_validations(sh: &mut Sheet, cuts: &[Rect]) {
+    if cuts.is_empty() || sh.dv.is_empty() {
+        return;
+    }
+    let mut retained = Vec::with_capacity(sh.dv.len());
+    for mut rule in std::mem::take(&mut sh.dv) {
+        if !rule.ranges.iter().any(|&r| touches_cuts(r, cuts)) {
+            retained.push(rule);
+            continue;
+        }
+        let mut pieces = Vec::new();
+        for rect in std::mem::take(&mut rule.ranges) {
+            for part in remaining_ranges(&[rect], cuts) {
+                let bounds = bounds_at(&rule, (rect.0, rect.1), (part.0, part.1), &sh.name, None);
+                push_rule(&mut pieces, &rule, part, bounds);
+            }
+        }
+        sh.dv_dirty = true;
+        retained.extend(pieces);
+    }
+    sh.dv = retained;
+}
+
+fn translated<'a>(f: &'a str, kind: DvKind, dr: i64, dc: i64, sheet: &str) -> Cow<'a, str> {
+    if f.is_empty() || (dr == 0 && dc == 0) || literal_list(kind, f) {
+        Cow::Borrowed(f)
+    } else {
+        Cow::Owned(sheetcore::refs::translate(f, dr, dc, sheet))
+    }
+}
+
+fn bounds_at(
+    rule: &DataValidation,
+    (r, c): (u32, u32),
+    cell: (u32, u32),
+    sheet: &str,
+    moved: Option<&dyn Fn(&str) -> String>,
+) -> (String, String) {
+    let dr = i64::from(cell.0) - i64::from(r);
+    let dc = i64::from(cell.1) - i64::from(c);
+    let shift = |f: &str| {
+        let value = translated(f, rule.kind, dr, dc, sheet);
+        if let Some(rewrite) = moved
+            && !f.is_empty()
+            && !literal_list(rule.kind, f)
+        {
+            rewrite(&value)
+        } else {
+            value.into_owned()
+        }
+    };
+    (shift(&rule.f1), shift(&rule.f2))
+}
+
+/// Keep the order of imported overlapping rules (the first match wins).
+fn push_rule(
+    out: &mut Vec<DataValidation>,
+    template: &DataValidation,
+    rect: Rect,
+    (f1, f2): (String, String),
+) {
+    if let Some(last) = out.last_mut()
+        && last.f1 == f1
+        && last.f2 == f2
+    {
+        last.ranges.push(rect);
+    } else {
+        out.push(DataValidation {
+            ranges: vec![rect],
+            f1,
+            f2,
+            ..template.clone()
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disjoint_validation_areas_keep_their_own_formula_origins_after_transpose() {
+        let _env = crate::test_env::TestEnv::new("paste-transposed-validation-origins");
+        let mut src = Sheet::new("Source");
+        src.dv.push(DataValidation {
+            // C3 and C6 each see the same formula. Copy the visible cells C4 and C6.
+            ranges: vec![(2, 2, 3, 2), (5, 2, 5, 2)],
+            f1: "=$J3".into(),
+            f2: "C$1".into(),
+            kind: DvKind::Whole,
+            ..Default::default()
+        });
+        let clip = CopiedValidations::capture(&src, (3, 2, 5, 2), Some(&[3, 5]), None);
+        let mut dest = Sheet::new("Destination");
+        dest.dv.push(DataValidation {
+            ranges: vec![(0, 0, 4, 4)],
+            f1: "=$K1".into(),
+            f2: "A$9".into(),
+            kind: DvKind::Whole,
+            ..Default::default()
+        });
+        // Tile the transposed clipboard over B4:E4 and B6:E6, skipping C4.
+        let mask = [(3, 1, 3, 1), (3, 3, 3, 4), (5, 1, 5, 4)];
+        clip.paste(
+            &mut dest,
+            1,
+            (1, 2),
+            (2, 4),
+            |i| 3 + i * 2,
+            true,
+            Some(&mask),
+        );
+        let formulas = |r, c| {
+            let rule = sheetcore::dv::find(&dest.dv, r, c).unwrap();
+            let (a, b) = sheetcore::dv::range_anchor(rule, r, c);
+            let evaluate = |f: &str| {
+                sheetcore::refs::translate(f, i64::from(r - a), i64::from(c - b), &dest.name)
+            };
+            (evaluate(&rule.f1), evaluate(&rule.f2))
+        };
+        assert_eq!(formulas(3, 1), ("=$J4".into(), "B$1".into()));
+        assert_eq!(formulas(3, 2), ("=$K4".into(), "C$9".into())); // skipped
+        assert_eq!(formulas(3, 4), ("=$J1".into(), "E$1".into())); // second source area
+        assert_eq!(formulas(4, 3), ("=$K5".into(), "D$9".into())); // hidden row, truncated old area
+        assert_eq!(formulas(5, 2), ("=$J3".into(), "C$1".into()));
+        assert_eq!(formulas(5, 3), ("=$J6".into(), "D$1".into()));
+    }
+
+    #[test]
+    fn skip_blanks_keeps_contiguous_validation_formulas_in_one_range() {
+        let _env = crate::test_env::TestEnv::new("paste-skip-blanks-validation-range");
+        let mut sh = Sheet::new("Data");
+        sh.dv.push(DataValidation {
+            ranges: vec![(0, 0, 0, 0)],
+            f1: "=A1>0".into(),
+            kind: DvKind::Custom,
+            ..Default::default()
+        });
+        let clip = CopiedValidations::capture(&sh, (0, 0, 0, 0), None, None);
+        let mask: Vec<_> = (1..=100).map(|r| (r, 1, r, 2)).collect();
+        clip.paste(&mut sh, 1, (1, 1), (100, 2), |i| i + 1, false, Some(&mask));
+        let rule = sheetcore::dv::find(&sh.dv, 100, 2).unwrap();
+        assert_eq!(rule.ranges, [(1, 1, 100, 2)]);
+        assert_eq!(rule.f1, "=B2>0");
+    }
+
+    #[test]
+    fn cut_validation_keeps_references_outside_the_moved_range_and_follows_those_inside() {
+        let _env = crate::test_env::TestEnv::new("cut-validation-reference-boundary");
+        let mut sh = Sheet::new("Data");
+        let source = (2, 2, 3, 2); // C3:C4
+        sh.dv.push(DataValidation {
+            ranges: vec![source],
+            kind: DvKind::Whole,
+            f1: "=C4".into(),
+            f2: "=$A3".into(),
+            ..Default::default()
+        });
+        let clip = CopiedValidations::capture(&sh, source, None, None);
+        clip.paste_cut(
+            &mut sh,
+            4,
+            (2, 1),
+            |i| i + 5,
+            |i| i + 2,
+            |i| i + 2,
+            |f| {
+                sheetcore::refs::relocate_mapped_rows(
+                    f, "Data", "Data", source, "Data", 3, 2, None, None, true, false,
+                )
+            },
+        );
+        let e6 = sheetcore::dv::find(&sh.dv, 5, 4).unwrap();
+        let e7 = sheetcore::dv::find(&sh.dv, 6, 4).unwrap();
+        assert_eq!((&*e6.f1, &*e6.f2), ("=E7", "=$A3"));
+        assert_eq!((&*e7.f1, &*e7.f2), ("=C5", "=$A4"));
+    }
+}

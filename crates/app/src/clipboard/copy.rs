@@ -382,7 +382,7 @@ impl SheetApp {
             self.clip_pic = None;
             let r_min = rects.iter().map(|x| x.0).min().unwrap_or(0);
             let c_min = rects.iter().map(|x| x.1).min().unwrap_or(0);
-            self.capture_clip_notes_mapped(
+            self.capture_clip_metadata(
                 si,
                 (r_min, c_min, r_min + h - 1, c_min + w - 1),
                 Some(&source_rows),
@@ -509,7 +509,7 @@ impl SheetApp {
             self.clip_copied_at = Some(std::time::Instant::now());
             self.clipboard_owner = owner;
             self.clip_pic = None;
-            self.capture_clip_notes_mapped(si, rect, source_rows.as_deref(), None);
+            self.capture_clip_metadata(si, rect, source_rows.as_deref(), None);
             self.clip = Some(Clip { sheet: si, rect, deferred: Some(range), cells: Vec::new(), merges, source_rows, source_cols: None, cut });
             self.status = status_msg;
             return;
@@ -549,7 +549,7 @@ impl SheetApp {
             self.eager_cut_source = cut.then(|| Box::new(office_clipboard::delayed::Range::new_filtered(
                 &self.wb, si, rect, visible_rows.clone(),
             )));
-            self.capture_clip_notes_mapped(si, (r1, c1, r2, c2), Some(&visible_rows), None);
+            self.capture_clip_metadata(si, (r1, c1, r2, c2), Some(&visible_rows), None);
             self.clip = Some(Clip { deferred: None,
                 sheet: si,
                 rect: (r1, c1, r2, c2),
@@ -602,7 +602,7 @@ impl SheetApp {
             .collect();
         self.clip_pic = None;
         self.eager_cut_source = cut.then(|| Box::new(office_clipboard::delayed::Range::new(&self.wb, si, rect)));
-        self.capture_clip_notes_mapped(si, (r1, c1, r2, c2), None, None);
+        self.capture_clip_metadata(si, (r1, c1, r2, c2), None, None);
         self.clip = Some(Clip { deferred: None, sheet: si, rect: (r1, c1, r2, c2), source_rows: None, source_cols: None, cells, merges, cut });
         self.status = format!(
             "已{} {:?}（{} 行 × {} 列）",

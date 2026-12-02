@@ -988,7 +988,13 @@ impl SheetApp {
             rules.original != rules.expected || (wants_cf && rules.source.touches(&rules.original,
                 c0,tile,(h as u32,w as u32),|i|dst_rows.at(i),mode == 4,None))
         });
-        if !self.can_paste_rules(change_cf) {
+        let size = (h as u32, w as u32);
+        let transpose = mode == 4;
+        let wants_dv = matches!(mode, 0 | 4 | 7 | 8);
+        let change_dv = lp.dv.as_ref().is_some_and(|dv| {
+            dv.changes(self.wb.sheet(si), c0, size, dst_rows, transpose, wants_dv)
+        });
+        if !self.can_paste_rules(change_cf) || !self.can_paste_validations(change_dv) {
             self.last_paste = Some(lp);
             return;
         }
@@ -996,8 +1002,12 @@ impl SheetApp {
             self.status = "目标条件格式已更改，请重新粘贴".into();
             return;
         }
-        let room_original = self.room_paste_original(change_cf);
-        let before_sheet = change_cf.then(|| self.wb.sheet(si).clone());
+        if change_dv && lp.dv.as_ref().is_some_and(|dv| !dv.is_current(self.wb.sheet(si))) {
+            self.status = "目标数据验证已更改，请重新粘贴".into();
+            return;
+        }
+        let room_original = self.room_paste_original(change_cf || change_dv);
+        let before_sheet = (change_cf || change_dv).then(|| self.wb.sheet(si).clone());
         let txn = self.txn_begin(&affected);
         // 先恢复粘前原貌
         for (rr, cc, cell, sid) in &lp.before {
@@ -1091,30 +1101,34 @@ impl SheetApp {
                 .map(|d| (si, d.row, d.col)).collect();
             self.broadcast_cell_styles(&styles);
         }
-        if let Some(before) = before_sheet && let Some(rules) = &mut lp.cf {
+        if let Some(before) = before_sheet {
+            // Keep the previously accepted badge until a room operation succeeds.
+            let previous_badge = room_original.as_ref().map(|_| lp.clone());
             let sh = self.wb.sheet_mut(si);
-            sh.cf.clone_from(&rules.original);
-            if wants_cf {
-                let tile = if mode == 4 { (rules.tile.1, rules.tile.0) } else { rules.tile };
-                rules.source.paste(sh,c0,tile,(h as u32,w as u32),|i| dst_rows.at(i),mode == 4,None);
+            if change_cf && let Some(rules) = &mut lp.cf {
+                sh.cf.clone_from(&rules.original);
+                if wants_cf {
+                    let tile = if transpose { (rules.tile.1, rules.tile.0) } else { rules.tile };
+                    rules.source.paste(sh, c0, tile, size, |i| dst_rows.at(i), transpose, None);
+                }
+                sh.cf_dirty = true;
+                sh.bump_display_style_revision();
+                rules.expected = if wants_cf { std::sync::Arc::new(sh.cf.clone()) } else { rules.original.clone() };
             }
-            sh.cf_dirty = true;
-            sh.bump_display_style_revision();
-            let expected = if wants_cf { std::sync::Arc::new(sh.cf.clone()) } else { rules.original.clone() };
+            if change_dv && let Some(dv) = &mut lp.dv {
+                dv.reapply(sh, c0, size, dst_rows, transpose, wants_dv);
+            }
             if let Some(original) = room_original {
-                let mut badge = lp.clone();
-                badge.cf.as_mut().unwrap().expected = expected;
-                badge.rect = (r0, c0, dst_rows.at(h as u32 - 1), c0 + w as u32 - 1);
-                badge.mode = mode;
-                badge.before = new_before;
-                badge.before_declarations = before_declarations;
-                badge.popup_open = false;
-                if !self.submit_room_paste_with_badge(original, false, false, Some(badge)) {
-                    self.last_paste = Some(lp);
+                lp.rect = (r0, c0, dst_rows.at(h as u32 - 1), c0 + w as u32 - 1);
+                lp.mode = mode;
+                lp.before = new_before;
+                lp.before_declarations = before_declarations;
+                lp.popup_open = false;
+                if !self.submit_room_paste_with_badge(original, false, false, Some(lp)) {
+                    self.last_paste = previous_badge;
                 }
                 return;
             }
-            rules.expected = expected;
             self.commit_cow_batch_tx("更改粘贴方式",si,&before,(si,r0,c0),sheetcore::tx::RecalcScope::None,true);
         } else { self.record_deltas("更改粘贴方式", deltas); }
         self.recalc_and_broadcast(&touched);
@@ -1124,6 +1138,7 @@ impl SheetApp {
             declarations: lp.declarations,
             before_declarations,
             cf: lp.cf,
+            dv: lp.dv,
             target: lp.target,
             rect: (r0, c0, dst_rows.at(h as u32 - 1), c0 + w as u32 - 1),
             original_rows: lp.original_rows,
