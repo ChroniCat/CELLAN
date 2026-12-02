@@ -356,7 +356,9 @@ impl SheetApp {
                 ctx.memory(|m| m.area_rect(egui::Id::new("pivot_grid_filter_popup")))
                     .is_some_and(|r| r.contains(p))
             });
-        if resp.hovered() && !self.dialog_modal && !over_pivot_filter {
+        let over_formula_help = self.editing.is_some()
+            && pivot_hover_pos.is_some_and(|p| pointer_over_formula_help(ctx, p));
+        if resp.hovered() && !self.dialog_modal && !over_pivot_filter && !over_formula_help {
             let (ctrl, shift, d, hover_pos) = ui.input(|i| (i.modifiers.command, i.modifiers.shift, i.raw_scroll_delta, i.pointer.hover_pos()));
             if !ctrl && (d.x.abs() > 0.01 || d.y.abs() > 0.01) {
                 let scale_y = if self.wheel_scroll_lines == u32::MAX {
@@ -1690,6 +1692,7 @@ impl SheetApp {
                             self.ctx_rects.iter().any(|r| r.contains(p))
                                 || self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
                                 || ui_kit::pointer_over_floating_window(ctx, p)
+                                || (self.editing.is_some() && pointer_over_formula_help(ctx, p))
                         });
                     if !handle_blocked && (resp_h.hovered() || resp_h.dragged()) {
                         ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
@@ -2010,6 +2013,7 @@ impl SheetApp {
                 if let Some(p) = pointer {
                     if let Some((span,fixed)) = hit && !self.dialog_modal && !self.palette_open && !self.file_menu_open
                         && !self.ctx_rects.iter().any(|rect| rect.contains(p)) && !ui_kit::pointer_over_floating_window(ctx,p)
+                        && !pointer_over_formula_help(ctx, p)
                         && ctx.layer_id_at(p).is_none_or(|lid| lid.order <= ui.layer_id().order) {
                         ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                         if ctx.input(|i| i.pointer.primary_pressed()) {
@@ -2262,6 +2266,7 @@ impl SheetApp {
         let over_overlay = self.ctx_rects.iter().any(|r| r.contains(p))
             || self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
             || ui_kit::pointer_over_floating_window(ctx, p)
+            || (self.editing.is_some() && pointer_over_formula_help(ctx, p))
             || ctx
                 .layer_id_at(p)
                 .is_some_and(|lid| lid.order > ui.layer_id().order);

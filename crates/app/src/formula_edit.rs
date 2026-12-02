@@ -1,13 +1,136 @@
-//! Function completion, argument hints and wizard helpers for formula editing.
+//! Function completion, argument hints, smart parentheses/quotes and wizard helpers for formula editing.
 
+pub(super) mod popup;
 pub(super) mod references;
+pub(super) mod smart;
 
-use crate::{EditState, debug_flags, theme};
+#[allow(unused_imports)]
+pub(crate) use popup::{
+    FormulaHelpAction, clear_formula_help_pick_guard, clear_formula_help_rect, draw_formula_help,
+    pointer_over_formula_help,
+};
+#[allow(unused_imports)]
+pub(crate) use references::formula_layout_job_with_caret;
+#[allow(unused_imports)]
+pub(crate) use smart::{
+    ParenAnalysis, SmartEditOutcome, analyze_formula_parens, auto_close_formula_parens,
+    formula_arg_char_span, intercept_formula_smart_edit, smart_handle_formula_backspace,
+    smart_handle_formula_char, sync_text_edit_cursor,
+};
+
+use crate::{EditState, debug_flags};
 use eframe::egui;
+
+const MAX_SUGGESTIONS: usize = 24;
+
+/// High-frequency core spreadsheet functions prioritized ahead of obscure catalog entries.
+const COMMON_FUNCTIONS: &[&str] = &[
+    "SUM",
+    "IF",
+    "VLOOKUP",
+    "XLOOKUP",
+    "AVERAGE",
+    "COUNT",
+    "COUNTA",
+    "COUNTIF",
+    "COUNTIFS",
+    "SUMIF",
+    "SUMIFS",
+    "IFERROR",
+    "INDEX",
+    "MATCH",
+    "MAX",
+    "MIN",
+    "ROUND",
+    "SUBTOTAL",
+    "SUMPRODUCT",
+    "IFS",
+    "AVERAGEIF",
+    "AVERAGEIFS",
+    "MAXIFS",
+    "MINIFS",
+    "CONCAT",
+    "TEXT",
+    "LEFT",
+    "RIGHT",
+    "MID",
+    "LEN",
+    "TRIM",
+    "SUBSTITUTE",
+    "FIND",
+    "SEARCH",
+    "AND",
+    "OR",
+    "NOT",
+    "TODAY",
+    "NOW",
+    "DATE",
+    "YEAR",
+    "MONTH",
+    "DAY",
+    "DATEDIF",
+    "EOMONTH",
+    "EDATE",
+    "WEEKDAY",
+    "RANK",
+    "LARGE",
+    "SMALL",
+    "MEDIAN",
+    "STDEV",
+    "ABS",
+    "INT",
+    "MOD",
+    "SQRT",
+    "POWER",
+    "PRODUCT",
+    "ROUNDUP",
+    "ROUNDDOWN",
+    "FILTER",
+    "UNIQUE",
+    "SORT",
+    "SORTBY",
+    "XMATCH",
+    "TEXTJOIN",
+    "TEXTSPLIT",
+    "OFFSET",
+    "INDIRECT",
+    "ROW",
+    "COLUMN",
+    "ROWS",
+    "COLUMNS",
+    "PMT",
+    "PV",
+    "FV",
+    "NPV",
+    "IRR",
+    "XIRR",
+    "XNPV",
+    "SWITCH",
+    "CHOOSE",
+    "ISBLANK",
+    "ISERROR",
+    "ISNA",
+    "ISNUMBER",
+    "IFNA",
+    "VALUE",
+    "UPPER",
+    "LOWER",
+    "PROPER",
+    "LET",
+    "LAMBDA",
+    "HLOOKUP",
+    "LOOKUP",
+    "COUNTBLANK",
+    "RANDBETWEEN",
+    "RAND",
+    "PI",
+    "TRUE",
+    "FALSE",
+];
 
 /// 参数名来自函数签名：`SUM(number1,[number2],…)` → ["number1","number2（可选）"]。
 /// 正确处理带方括号组与省略号的签名（如 `MAP(array1,[array2,…],lambda)`、`GETPIVOTDATA(data_field,pivot_table,[field,item]…)`）。
-pub(super) fn fn_arg_names(name: &str) -> Vec<String> {
+pub(crate) fn fn_arg_names(name: &str) -> Vec<String> {
     let sig = formula_signature(name);
     let (Some(open), Some(close)) = (sig.find('('), sig.rfind(')')) else {
         return Vec::new();
@@ -41,8 +164,13 @@ pub(super) fn fn_arg_names(name: &str) -> Vec<String> {
     out
 }
 
+/// 判断函数是否为严格无参函数（签名以 `()` 结尾，如 `TODAY()`、`NOW()`、`PI()`、`RAND()`、`TRUE()`、`FALSE()`、`NA()`）。
+pub(crate) fn fn_is_zero_arg(name: &str) -> bool {
+    sheetcore::formula::fncat::signature_ref(name).is_some_and(|sig| sig.ends_with("()"))
+}
+
 /// 判断函数是否接受可变长参数（签名含 `…`）。
-pub(super) fn fn_is_variadic(name: &str) -> bool {
+pub(crate) fn fn_is_variadic(name: &str) -> bool {
     let sig = formula_signature(name);
     let (Some(open), Some(close)) = (sig.find('('), sig.rfind(')')) else {
         return false;
@@ -52,7 +180,7 @@ pub(super) fn fn_is_variadic(name: &str) -> bool {
 }
 
 /// 可变长函数每追加一组参数的步长（成对条件函数为 2，其余为 1）。
-pub(super) fn fn_variadic_step(name: &str) -> usize {
+pub(crate) fn fn_variadic_step(name: &str) -> usize {
     let up = name.to_ascii_uppercase();
     if matches!(
         up.as_str(),
@@ -74,7 +202,7 @@ pub(super) fn fn_variadic_step(name: &str) -> usize {
 }
 
 /// 按需为向导生成至少 `count` 个参数标签（支持可变长参数动态扩行，绝不截断已有参数）。
-pub(super) fn fn_arg_labels_for(name: &str, count: usize) -> Vec<String> {
+pub(crate) fn fn_arg_labels_for(name: &str, count: usize) -> Vec<String> {
     let mut labels = fn_arg_names(name);
     if labels.is_empty() || count <= labels.len() {
         return labels;
@@ -111,12 +239,12 @@ pub(super) fn fn_arg_labels_for(name: &str, count: usize) -> Vec<String> {
 }
 
 /// 参数名去掉「（可选）」标记，用作输入框的值占位。
-pub(super) fn fn_arg_plain(label: &str) -> &str {
+pub(crate) fn fn_arg_plain(label: &str) -> &str {
     label.trim_end_matches("（可选）")
 }
 
 /// 用向导里的参数拼出公式；一个参数都没填时给出 `=SUM()`（光标停在括号里）。
-pub(super) fn fn_formula_from_args(name: &str, args: &[String]) -> String {
+pub(crate) fn fn_formula_from_args(name: &str, args: &[String]) -> String {
     let used = args
         .iter()
         .rposition(|a| !a.trim().is_empty())
@@ -132,24 +260,50 @@ pub(super) fn fn_formula_from_args(name: &str, args: &[String]) -> String {
 
 /// 公式自动补全/参数提示。`start..end` 是光标所在标识符在缓冲里的字节区间。
 #[derive(Clone, Default)]
-pub(super) struct FormulaHelp {
-    start: usize,
-    end: usize,
-    token: String,
-    pub(super) suggestions: Vec<(String, String)>,
-    pub(super) signature: Option<String>,
+pub(crate) struct FormulaHelp {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) token: String,
+    pub(crate) suggestions: Vec<(String, String)>,
+    pub(crate) signature: Option<String>,
     /// 当前光标位于最内层未闭合函数的第几个参数（0 起）；用于参数提示加粗高亮。
-    pub(super) active_arg: Option<usize>,
+    pub(crate) active_arg: Option<usize>,
 }
 
 impl FormulaHelp {
     fn selected(&self, idx: usize) -> Option<&str> {
-        self.suggestions.get(idx.min(self.suggestions.len().saturating_sub(1))).map(|x| x.0.as_str())
+        self.suggestions
+            .get(idx.min(self.suggestions.len().saturating_sub(1)))
+            .map(|x| x.0.as_str())
+    }
+
+    /// 光标前正在输入的函数名前缀原文。
+    #[allow(dead_code)]
+    pub(crate) fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// 光标所在标识符在公式缓冲里的字节区间 `(start, end)`。
+    #[allow(dead_code)]
+    pub(crate) fn token_span(&self) -> (usize, usize) {
+        (self.start, self.end)
     }
 }
 
+/// 候选列表的键盘处理结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FormulaHelpKeyOutcome {
+    None,
+    /// 通过 ↑/↓/PageUp/PageDown 变更了当前高亮项。
+    Navigated,
+    /// 通过 Tab 或 Enter 接受指定下标的函数建议。
+    Accept(usize),
+    /// 通过 Esc 仅关闭建议弹窗（不取消整个公式编辑）。
+    Dismissed,
+}
+
 /// 将字符下标安全转换为 UTF-8 字节偏移。
-pub(super) fn byte_index_of_char(s: &str, char_idx: usize) -> usize {
+pub(crate) fn byte_index_of_char(s: &str, char_idx: usize) -> usize {
     if char_idx == 0 {
         return 0;
     }
@@ -161,90 +315,25 @@ pub(super) fn byte_index_of_char(s: &str, char_idx: usize) -> usize {
 
 /// 判断字节位置 `byte_pos` 是否落在公式的双引号字符串字面量内部（正确处理 `""` 转义）。
 fn is_inside_string_literal(buf: &str, byte_pos: usize) -> bool {
-    let limit = byte_pos.min(buf.len());
-    let bytes = buf.as_bytes();
-    let mut i = 0usize;
-    let mut in_str = false;
-    while i < limit {
-        if bytes[i] == b'"' {
-            if in_str && i + 1 < limit && bytes[i + 1] == b'"' {
-                i += 2;
-                continue;
-            }
-            in_str = !in_str;
-        }
-        i += 1;
-    }
-    in_str
+    smart::lex_state_at(buf, byte_pos).in_str
 }
 
 /// 判断字节位置 `byte_pos` 是否落在双引号字符串、单引号工作表名或 `[...]` 结构化引用内部。
 fn is_inside_quoted_or_bracket(buf: &str, byte_pos: usize) -> bool {
-    let limit = byte_pos.min(buf.len());
-    let bytes = buf.as_bytes();
-    let mut i = 0usize;
-    let mut in_str = false;
-    let mut in_quote = false;
-    let mut bracket = 0usize;
-    while i < limit {
-        let b = bytes[i];
-        if in_str {
-            if b == b'"' {
-                if i + 1 < limit && bytes[i + 1] == b'"' {
-                    i += 2;
-                    continue;
-                }
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_quote {
-            if b == b'\'' {
-                if i + 1 < limit && bytes[i + 1] == b'\'' {
-                    i += 2;
-                    continue;
-                }
-                in_quote = false;
-            }
-            i += 1;
-            continue;
-        }
-        if bracket > 0 {
-            if b == b'\'' && i + 1 < limit && matches!(bytes[i + 1], b'\'' | b'[' | b']' | b'#' | b'@') {
-                i += 2;
-                continue;
-            }
-            if b == b'[' {
-                bracket += 1;
-            } else if b == b']' {
-                bracket -= 1;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'"' => in_str = true,
-            b'\'' => in_quote = true,
-            b'[' => bracket += 1,
-            _ => {}
-        }
-        i += 1;
-    }
-    in_str || in_quote || bracket > 0
+    smart::lex_state_at(buf, byte_pos).in_non_code()
 }
 
-pub(super) fn formula_signature(name: &str) -> String {
+pub(crate) fn formula_signature(name: &str) -> String {
     sheetcore::formula::fncat::signature(name)
 }
 
-pub(super) fn function_desc(name: &str) -> &'static str {
+pub(crate) fn function_desc(name: &str) -> &'static str {
     sheetcore::formula::fncat::description(name)
 }
 
-/// 取 `=` 后位于 `caret_chars` 处正在输入的函数名前缀字节区间 `(start, end)`；
-/// 跳过双引号字符串、单引号表名与 `[...]` 结构化引用，数字开头或前导非运算符/分隔符返回 None。
-fn formula_token_span_at(buf: &str, caret_chars: usize) -> Option<(usize, usize)> {
+/// 取 `=` 后位于 `caret_chars` 处正在输入的函数名前缀字节区间 `(start, end, prev_char)`；
+/// 跳过双引号字符串、单引号表名与 `[...]` 结构化引用，非字母开头或前导非运算符/分隔符返回 None。
+fn formula_token_span_at(buf: &str, caret_chars: usize) -> Option<(usize, usize, Option<char>)> {
     if !buf.starts_with('=') {
         return None;
     }
@@ -274,24 +363,37 @@ fn formula_token_span_at(buf: &str, caret_chars: usize) -> Option<(usize, usize)
         }
     }
     let token = &buf[start..caret];
-    if token.chars().next()?.is_ascii_digit() {
+    if !token.chars().next()?.is_ascii_alphabetic() {
         return None;
     }
     let prev = buf[..start].chars().last();
     let ok = matches!(
         prev,
-        None | Some('=') | Some('(') | Some(',') | Some('+') | Some('-') | Some('*')
-            | Some('/') | Some('^') | Some('&') | Some('<') | Some('>') | Some(':')
-            | Some(';') | Some('{') | Some(' ')
+        None | Some('=')
+            | Some('(')
+            | Some(',')
+            | Some('+')
+            | Some('-')
+            | Some('*')
+            | Some('/')
+            | Some('^')
+            | Some('&')
+            | Some('<')
+            | Some('>')
+            | Some(':')
+            | Some(';')
+            | Some('{')
+            | Some(' ')
     );
     if !ok {
         return None;
     }
-    Some((start, end))
+    Some((start, end, prev))
 }
 
-/// 当前光标位置最内层未闭合函数的签名与当前参数索引（跳过 `"..."` 字符串、`'...'` 表名、`{...}` 数组常量与 `[...]` 结构化引用）。
-fn formula_open_signature_at(buf: &str, caret_chars: usize) -> Option<(String, usize)> {
+/// 当前光标位置最内层未闭合目录函数调用：返回 `(左括号字节偏移, 大写函数名, 当前参数索引)`；
+/// 跳过 `"..."` 字符串、`'...'` 表名、`{...}` 数组常量与 `[...]` 结构化引用。
+fn formula_open_call_at(buf: &str, caret_chars: usize) -> Option<(usize, String, usize)> {
     if !buf.starts_with('=') {
         return None;
     }
@@ -329,7 +431,10 @@ fn formula_open_signature_at(buf: &str, caret_chars: usize) -> Option<(String, u
             continue;
         }
         if bracket_depth > 0 {
-            if b == b'\'' && i + 1 < caret && matches!(bytes[i + 1], b'\'' | b'[' | b']' | b'#' | b'@') {
+            if b == b'\''
+                && i + 1 < caret
+                && matches!(bytes[i + 1], b'\'' | b'[' | b']' | b'#' | b'@')
+            {
                 i += 2;
                 continue;
             }
@@ -376,16 +481,29 @@ fn formula_open_signature_at(buf: &str, caret_chars: usize) -> Option<(String, u
         }
         let name = buf[start..open].to_ascii_uppercase();
         if sheetcore::formula::fncat::is_catalog_function(&name) {
-            return Some((formula_signature(&name), arg_idx));
+            return Some((open, name, arg_idx));
         }
     }
     None
 }
 
-/// 函数名匹配分级：前缀 0、词内连续 1、子序列 2（如 VLO → VLOOKUP），不匹配返回 None
-fn func_match_tier(name: &str, token_upper: &str) -> Option<u8> {
+/// 当前光标所在最内层未闭合函数的左括号字节偏移（供 `smart::formula_arg_char_span` 使用）。
+pub(super) fn formula_open_paren_at(buf: &str, caret_chars: usize) -> Option<usize> {
+    formula_open_call_at(buf, caret_chars).map(|(open, _, _)| open)
+}
+
+/// 当前光标位置最内层未闭合函数的签名与当前参数索引。
+fn formula_open_signature_at(buf: &str, caret_chars: usize) -> Option<(String, usize)> {
+    formula_open_call_at(buf, caret_chars).map(|(_, name, arg_idx)| (formula_signature(&name), arg_idx))
+}
+
+/// 函数名匹配分级：前缀 0、词内连续 1、子序列 2（如 VLO → VLOOKUP），不匹配返回 None。
+fn func_match_tier(name: &str, token_upper: &str, prefix_only: bool) -> Option<u8> {
     if name.starts_with(token_upper) {
         return Some(0);
+    }
+    if prefix_only {
+        return None;
     }
     if name.contains(token_upper) {
         return Some(1);
@@ -397,32 +515,74 @@ fn func_match_tier(name: &str, token_upper: &str) -> Option<u8> {
     None
 }
 
-pub(super) fn formula_help_at(buf: &str, caret_chars: usize) -> Option<FormulaHelp> {
+/// 根据光标位置与最近使用函数列表计算公式补全建议和参数提示。
+/// - 支持单字母前缀即时提示（如 `=S` → `SUM`/`SUMIF`…，单字母仅做前缀匹配且紧跟 `:` 后不误弹）；
+/// - 合法 A1 单元格引用（如 `=A2`/`=B2`/`=L1`）不触发子串/子序列误匹配，防止 Enter 误替换成 `ATAN2`/`BIN2DEC`/`LOG10`；
+/// - 排序：匹配级别 → 完全匹配 → 最近使用 → 高频常用函数 → 名称更短 → 字典序。
+pub(crate) fn formula_help_at_with_recent(
+    buf: &str,
+    caret_chars: usize,
+    recent: &[String],
+) -> Option<FormulaHelp> {
     let mut out = FormulaHelp::default();
-    if let Some((start, end)) = formula_token_span_at(buf, caret_chars) {
+    if let Some((start, end, prev)) = formula_token_span_at(buf, caret_chars) {
         let caret = byte_index_of_char(buf, caret_chars);
         let token = &buf[start..caret];
-        if token.chars().count() >= 2 {
+        let token_len = token.chars().count();
+        // 紧跟范围冒号 `:` 时（如 `=SUM(A:A)`、`=SUM(AA:AA)`、`=SUM(A:AB)`、`=SUM(A:XFD)`），
+        // 1..=3 字母为合法整列标，不得触发函数补全；仅当长度 >= 4 且前缀匹配时放行（如 `A1:INDEX`、`A1:OFFSET`）。
+        let after_colon = prev == Some(':');
+        let suppress_after_colon = after_colon && token_len < 4;
+        if token_len >= 1 && !suppress_after_colon {
             let up = token.to_ascii_uppercase();
-            let mut ranked: Vec<(u8, &'static str)> = Vec::new();
-            for f in sheetcore::formula::fncat::catalog() {
-                if let Some(tier) = func_match_tier(f, &up) {
-                    ranked.push((tier, f));
+            let token_is_a1 = references::is_a1_ref(&up);
+            // A1 形态 token（如 A2/B2/D3/L1）仅当长度 >= 4 时允许前缀匹配（如 LOG1→LOG10、BIN2→BIN2DEC）
+            if !(token_is_a1 && token_len < 4) {
+                let prefix_only = token_len == 1 || token_is_a1 || after_colon;
+                let recent_rank = |name: &str| -> usize {
+                    recent
+                        .iter()
+                        .position(|r| r.eq_ignore_ascii_case(name))
+                        .unwrap_or(usize::MAX)
+                };
+                let common_rank = |name: &str| -> usize {
+                    COMMON_FUNCTIONS
+                        .iter()
+                        .position(|&c| c == name)
+                        .unwrap_or(usize::MAX)
+                };
+                let mut ranked: Vec<(u8, bool, usize, usize, usize, &'static str)> = Vec::new();
+                for f in sheetcore::formula::fncat::catalog() {
+                    if let Some(tier) = func_match_tier(f, &up, prefix_only) {
+                        let not_exact = f != up;
+                        ranked.push((
+                            tier,
+                            not_exact,
+                            recent_rank(f),
+                            common_rank(f),
+                            f.len(),
+                            f,
+                        ));
+                    }
+                }
+                ranked.sort_by(|a, b| {
+                    a.0.cmp(&b.0)
+                        .then(a.1.cmp(&b.1))
+                        .then(a.2.cmp(&b.2))
+                        .then(a.3.cmp(&b.3))
+                        .then(a.4.cmp(&b.4))
+                        .then(a.5.cmp(b.5))
+                });
+                for (_, _, _, _, _, f) in ranked.into_iter().take(MAX_SUGGESTIONS) {
+                    out.suggestions
+                        .push((f.to_string(), function_desc(f).to_string()));
+                }
+                if !out.suggestions.is_empty() {
+                    out.start = start;
+                    out.end = end;
+                    out.token = token.to_string();
                 }
             }
-            // 0=前缀，1=词内连续，2=子序列；同级按长度、再按字典序
-            ranked.sort_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then(a.1.len().cmp(&b.1.len()))
-                    .then(a.1.cmp(b.1))
-            });
-            for (_, f) in ranked {
-                out.suggestions.push((f.to_string(), function_desc(f).to_string()));
-            }
-            out.suggestions.truncate(8);
-            out.start = start;
-            out.end = end;
-            out.token = token.to_string();
         }
     }
     if let Some((sig, arg_idx)) = formula_open_signature_at(buf, caret_chars) {
@@ -436,49 +596,90 @@ pub(super) fn formula_help_at(buf: &str, caret_chars: usize) -> Option<FormulaHe
     }
 }
 
+#[allow(dead_code)]
+pub(crate) fn formula_help_at(buf: &str, caret_chars: usize) -> Option<FormulaHelp> {
+    formula_help_at_with_recent(buf, caret_chars, &[])
+}
+
 #[cfg(test)]
-pub(super) fn formula_help(buf: &str) -> Option<FormulaHelp> {
+pub(crate) fn formula_help(buf: &str) -> Option<FormulaHelp> {
     formula_help_at(buf, buf.chars().count())
 }
 
-/// 候选列表的键盘选择：↑↓ 改变高亮，Enter/Tab 接受；返回要接受的索引。
-pub(super) fn formula_help_keys(
+/// 候选列表的扩展键盘处理：↑↓/PageUp/PageDown 移动高亮，Tab/Enter 接受，Esc 仅关闭建议框。
+pub(crate) fn formula_help_keys_ext(
     ctx: &egui::Context,
     help: &FormulaHelp,
     selected: &mut usize,
-) -> Option<usize> {
-    if help.suggestions.is_empty() {
-        return None;
+) -> FormulaHelpKeyOutcome {
+    let len = help.suggestions.len();
+    if len == 0 {
+        return FormulaHelpKeyOutcome::None;
     }
-    *selected = (*selected).min(help.suggestions.len().saturating_sub(1));
+    *selected = (*selected).min(len - 1);
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        return FormulaHelpKeyOutcome::Dismissed;
+    }
     let up = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
     let down = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
+    let page_up = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp));
+    let page_down = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown));
+    let mut navigated = false;
     if up {
-        *selected = if *selected == 0 {
-            help.suggestions.len() - 1
-        } else {
-            *selected - 1
-        };
+        *selected = if *selected == 0 { len - 1 } else { *selected - 1 };
+        navigated = true;
     }
     if down {
-        *selected = (*selected + 1) % help.suggestions.len();
+        *selected = (*selected + 1) % len;
+        navigated = true;
+    }
+    if page_up {
+        *selected = selected.saturating_sub(7);
+        navigated = true;
+    }
+    if page_down {
+        *selected = (*selected + 7).min(len - 1);
+        navigated = true;
     }
     let accept = ctx.input_mut(|i| {
         i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
             || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
     });
-    accept.then_some(*selected)
+    if accept {
+        FormulaHelpKeyOutcome::Accept(*selected)
+    } else if navigated {
+        FormulaHelpKeyOutcome::Navigated
+    } else {
+        FormulaHelpKeyOutcome::None
+    }
+}
+
+/// 候选列表的键盘选择（兼容旧签名）：↑↓ 改变高亮，Enter/Tab 接受；返回要接受的索引。
+#[allow(dead_code)]
+pub(crate) fn formula_help_keys(
+    ctx: &egui::Context,
+    help: &FormulaHelp,
+    selected: &mut usize,
+) -> Option<usize> {
+    match formula_help_keys_ext(ctx, help, selected) {
+        FormulaHelpKeyOutcome::Accept(idx) => Some(idx),
+        _ => None,
+    }
 }
 
 /// 向导里的「帮助」链接：Excel 自己也是跳官方文档
-pub(super) fn help_url(name: &str) -> String {
+pub(crate) fn help_url(name: &str) -> String {
     format!(
         "https://support.microsoft.com/zh-cn/search/results?query={}%20%E5%87%BD%E6%95%B0",
         name
     )
 }
 
-pub(super) fn apply_formula_pick(ed: &mut EditState, help: &FormulaHelp, idx: usize) {
+/// 接受补全建议并智能补全括号：
+/// - 后面已有 `(`：仅替换函数名，光标落到 `(` 之后（不重复插入 `(`）；
+/// - 严格无参函数（`TODAY`/`NOW`/`PI`/`RAND`/`TRUE`/`FALSE`/`NA`）：补成 `NAME()`（复用已有 `()`），光标落到 `)` 之后；
+/// - 带参函数：若后续为空/空白/分隔符/运算符，补成 `NAME()` 且光标落到括号内部 `(|)`；若紧接操作数（如 `$A$1`）则补成 `NAME(` 方便包裹。
+pub(crate) fn apply_formula_pick(ed: &mut EditState, help: &FormulaHelp, idx: usize) {
     let Some(name) = help.selected(idx).map(str::to_string) else {
         return;
     };
@@ -492,26 +693,39 @@ pub(super) fn apply_formula_pick(ed: &mut EditState, help: &FormulaHelp, idx: us
             idx, help.start, end, help.token, name, ed.buf
         );
     }
-    let already_has_paren = ed.buf[end..].starts_with('(');
-    let insert = if already_has_paren {
-        name.clone()
+    let rest = &ed.buf[end..];
+    let already_has_paren = rest.starts_with('(');
+    let prefix_chars = ed.buf[..help.start].chars().count();
+    let name_chars = name.chars().count();
+
+    let (insert, caret_offset_after_start) = if fn_is_zero_arg(&name) {
+        if rest.starts_with("()") {
+            (name.clone(), name_chars + 2)
+        } else if already_has_paren {
+            (name.clone(), name_chars + 1)
+        } else {
+            (format!("{name}()"), name_chars + 2)
+        }
+    } else if already_has_paren {
+        (name.clone(), name_chars + 1)
+    } else if smart::should_auto_close_after(rest.chars().next()) {
+        (format!("{name}()"), name_chars + 1)
     } else {
-        format!("{name}(")
+        (format!("{name}("), name_chars + 1)
     };
+
     ed.buf.replace_range(help.start..end, &insert);
-    let new_caret = ed.buf[..help.start].chars().count()
-        + insert.chars().count()
-        + usize::from(already_has_paren);
+    let new_caret = prefix_chars + caret_offset_after_start;
     ed.caret = new_caret.min(ed.buf.chars().count());
     ed.caret_override = Some(ed.caret);
+    ed.focus_requested = true;
     ed.complete_idx = 0;
 }
 
-/// 在编辑框下方（放不下则上方）画候选/签名提示。
 /// 计算参数提示条（`draw_formula_help`）中当前 `arg_idx` 应高亮的签名片段索引。
 /// 正确处理成对重复的可变长参数（如 `SUMIFS`/`COUNTIFS`/`AVERAGEIFS`/`MAXIFS`/`MINIFS`/
 /// `IFS`/`SWITCH`/`LET`/`SORTBY`/`GETPIVOTDATA`）以及中置省略号签名（如 `LET`/`MAP`/`LAMBDA`）。
-pub(super) fn active_signature_part_index(sig: &str, arg_idx: usize) -> Option<usize> {
+pub(crate) fn active_signature_part_index(sig: &str, arg_idx: usize) -> Option<usize> {
     let (open, close) = (sig.find('(')?, sig.rfind(')')?);
     if close <= open {
         return None;
@@ -547,86 +761,8 @@ pub(super) fn active_signature_part_index(sig: &str, arg_idx: usize) -> Option<u
     }
 }
 
-pub(super) fn draw_formula_help(
-    ctx: &egui::Context,
-    anchor: egui::Pos2,
-    above: bool,
-    help: &FormulaHelp,
-    selected: usize,
-) {
-    let screen = ctx.screen_rect();
-    let h = 22.0 * help.suggestions.len().min(8) as f32
-        + if help.suggestions.is_empty() { 0.0 } else { 6.0 }
-        + if help.signature.is_some() { 22.0 } else { 0.0 }
-        + 8.0;
-    let y = if above {
-        (anchor.y - h - 2.0).max(screen.top() + 4.0)
-    } else {
-        anchor.y.min(screen.bottom() - h - 4.0)
-    };
-    egui::Area::new(egui::Id::new("formula_complete"))
-        .fixed_pos(egui::pos2(anchor.x, y))
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_min_width(250.0);
-                ui.spacing_mut().item_spacing.y = 1.0;
-                for (i, (name, desc)) in help.suggestions.iter().enumerate() {
-                    let mut rich = egui::RichText::new(format!("{name}    {desc}")).size(11.5);
-                    if i == selected {
-                        rich = rich.background_color(egui::Color32::from_rgb(212, 228, 246));
-                    }
-                    ui.label(rich);
-                }
-                if let Some(sig) = &help.signature {
-                    if !help.suggestions.is_empty() {
-                        ui.separator();
-                    }
-                    let pal = theme::palette();
-                    let normal_fmt = egui::TextFormat {
-                        font_id: egui::FontId::proportional(11.0),
-                        color: pal.text_muted,
-                        ..Default::default()
-                    };
-                    let active_fmt = egui::TextFormat {
-                        font_id: egui::FontId::proportional(11.5),
-                        color: pal.accent,
-                        ..Default::default()
-                    };
-                    let mut job = egui::text::LayoutJob::default();
-                    if let (Some(arg_idx), Some(open), Some(close)) =
-                        (help.active_arg, sig.find('('), sig.rfind(')'))
-                    {
-                        let inner = &sig[open + 1..close];
-                        let parts: Vec<&str> = if inner.is_empty() {
-                            Vec::new()
-                        } else {
-                            inner.split(',').collect()
-                        };
-                        let target_idx = active_signature_part_index(sig, arg_idx);
-                        job.append(&sig[..=open], 0.0, normal_fmt.clone());
-                        for (idx, p) in parts.iter().enumerate() {
-                            if idx > 0 {
-                                job.append(",", 0.0, normal_fmt.clone());
-                            }
-                            if target_idx == Some(idx) {
-                                job.append(p, 0.0, active_fmt.clone());
-                            } else {
-                                job.append(p, 0.0, normal_fmt.clone());
-                            }
-                        }
-                        job.append(&sig[close..], 0.0, normal_fmt);
-                    } else {
-                        job.append(sig, 0.0, normal_fmt);
-                    }
-                    ui.label(job);
-                }
-            });
-        });
-}
-
 /// 判断公式字符串在 `caret`（字符下标）处是否刚位于 `=` 或运算符/分隔符之后，按方向键可进入「点选引用」模式。
-pub(super) fn formula_expects_ref_at_caret(buf: &str, caret: usize) -> bool {
+pub(crate) fn formula_expects_ref_at_caret(buf: &str, caret: usize) -> bool {
     if !buf.starts_with('=') {
         return false;
     }
@@ -730,7 +866,7 @@ fn split_call_args_from_open(s: &str, open: usize) -> (Vec<String>, Option<usize
 }
 
 /// 解析外层公式调用 `=FUNC(arg1, arg2, ...)` 用于函数向导回填（正确跳过双引号、单引号、数组花括号与结构化方括号）。
-pub(super) fn parse_outer_formula_call(raw: &str) -> Option<(String, Vec<String>)> {
+pub(crate) fn parse_outer_formula_call(raw: &str) -> Option<(String, Vec<String>)> {
     let t = raw.trim();
     let body = t.strip_prefix('=')?.trim();
     let open = body.find('(')?;
@@ -758,7 +894,7 @@ pub(super) fn parse_outer_formula_call(raw: &str) -> Option<(String, Vec<String>
 /// 在编辑态打开 `fx` 时定位要替换的函数调用字符区间 `(start_char, end_char, name, args)`：
 /// 优先匹配光标所在的最内层函数调用区间（不含前导 `=`），若光标落在外层公式之外（如 `=` 前）
 /// 则回退到整条外层公式（含前导 `=`），以便确定后原地替换而不重复拼接。
-pub(super) fn parse_formula_call_at_caret(
+pub(crate) fn parse_formula_call_at_caret(
     raw: &str,
     caret_chars: usize,
 ) -> Option<(usize, usize, String, Vec<String>)> {
@@ -856,4 +992,153 @@ pub(super) fn parse_formula_call_at_caret(
         return best;
     }
     parse_outer_formula_call(raw).map(|(name, args)| (0, raw.chars().count(), name, args))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_char_triggers_and_ranks_common_and_recent_functions() {
+        let h_s = formula_help("=S").expect("=S 应立即弹出常用函数建议");
+        assert_eq!(h_s.suggestions.first().map(|(n, _)| n.as_str()), Some("SUM"));
+        assert_eq!(h_s.token(), "S");
+        assert_eq!(h_s.token_span(), (1, 2));
+
+        let recent = vec!["SUBTOTAL".to_string()];
+        let h_rec = formula_help_at_with_recent("=S", 2, &recent).unwrap();
+        assert_eq!(h_rec.suggestions.first().map(|(n, _)| n.as_str()), Some("SUBTOTAL"));
+
+        // Exact match always outranks recent prefix matches
+        let h_exact = formula_help_at_with_recent("=SUM", 4, &["SUMIF".to_string()]).unwrap();
+        assert_eq!(h_exact.suggestions.first().map(|(n, _)| n.as_str()), Some("SUM"));
+
+        // Range tail after ':' should not flash single-char popup
+        let h_colon = formula_help("=SUM(A1:B").expect("应保留 SUM 签名");
+        assert!(h_colon.suggestions.is_empty());
+        assert!(h_colon.signature.is_some());
+    }
+
+    #[test]
+    fn a1_cell_refs_never_trigger_false_subsequence_suggestions() {
+        for cell_formula in ["=A1", "=A2", "=B2", "=D3", "=L1", "=C10"] {
+            assert!(
+                formula_help(cell_formula).is_none(),
+                "{cell_formula} 不应误触发函数补全"
+            );
+        }
+        // 4+ char prefix matches like LOG1 -> LOG10 still work
+        let h_log1 = formula_help("=LOG1").expect("=LOG1 应匹配 LOG10");
+        assert!(h_log1.suggestions.iter().any(|(n, _)| n == "LOG10"));
+    }
+
+    #[test]
+    fn whole_column_ranges_after_colon_never_trigger_false_autocomplete() {
+        for range_formula in [
+            "=SUM(A:A",
+            "=SUM(AA:AA",
+            "=SUM(A:AB",
+            "=SUM(A1:B",
+            "=SUM(A1:AB",
+            "=SUM(A:XFD",
+        ] {
+            let h = formula_help(range_formula).expect("应保留 SUM 参数签名");
+            assert!(
+                h.suggestions.is_empty(),
+                "{range_formula} 冒号后列标不应误触发函数建议: {:?}",
+                h.suggestions
+            );
+            assert!(h.signature.is_some());
+        }
+        // Legitimate 4+ char reference-returning functions after ':' still autocomplete via prefix
+        let h_idx = formula_help("=SUM(A1:INDE").expect("应提示 INDEX");
+        assert!(h_idx.suggestions.iter().any(|(n, _)| n == "INDEX"));
+        let h_off = formula_help("=SUM(A1:OFFS").expect("应提示 OFFSET");
+        assert!(h_off.suggestions.iter().any(|(n, _)| n == "OFFSET"));
+    }
+
+    #[test]
+    fn apply_formula_pick_smart_parens_zero_arg_nested_and_wrap() {
+        // Standard arg function -> =SUM(|)
+        let help = formula_help("=SU").unwrap();
+        let sum_idx = help.suggestions.iter().position(|(n, _)| n == "SUM").unwrap();
+        let mut ed = EditState::new("=SU".into());
+        apply_formula_pick(&mut ed, &help, sum_idx);
+        assert_eq!(ed.buf, "=SUM()");
+        assert_eq!(ed.caret, 5);
+        assert_eq!(ed.caret_override, Some(5));
+        assert!(ed.focus_requested);
+        assert!(formula_help_at(&ed.buf, ed.caret).and_then(|h| h.signature).is_some());
+        assert!(formula_expects_ref_at_caret(&ed.buf, ed.caret));
+
+        // Zero-arg function -> =TODAY()|
+        assert!(fn_is_zero_arg("TODAY"));
+        assert!(fn_is_zero_arg("NOW"));
+        assert!(!fn_is_zero_arg("SUM"));
+        assert!(!fn_is_zero_arg("ROW"));
+        let h_to = formula_help("=TO").unwrap();
+        let today_idx = h_to.suggestions.iter().position(|(n, _)| n == "TODAY").unwrap();
+        let mut ed_to = EditState::new("=TO".into());
+        apply_formula_pick(&mut ed_to, &h_to, today_idx);
+        assert_eq!(ed_to.buf, "=TODAY()");
+        assert_eq!(ed_to.caret, 8);
+
+        // Nested inside outer function -> =IF(SUM(|))
+        let mut ed_nest = EditState::new("=IF(SU)".into());
+        ed_nest.caret = 6;
+        let h_nest = formula_help_at(&ed_nest.buf, ed_nest.caret).unwrap();
+        let sum_i = h_nest.suggestions.iter().position(|(n, _)| n == "SUM").unwrap();
+        apply_formula_pick(&mut ed_nest, &h_nest, sum_i);
+        assert_eq!(ed_nest.buf, "=IF(SUM())");
+        assert_eq!(ed_nest.caret, 8);
+
+        // Mid-formula before binary operator -> =SUM(|)+B1
+        let mut ed_mid = EditState::new("=SU+B1".into());
+        ed_mid.caret = 3;
+        let h_mid = formula_help_at(&ed_mid.buf, ed_mid.caret).unwrap();
+        let sum_m = h_mid.suggestions.iter().position(|(n, _)| n == "SUM").unwrap();
+        apply_formula_pick(&mut ed_mid, &h_mid, sum_m);
+        assert_eq!(ed_mid.buf, "=SUM()+B1");
+        assert_eq!(ed_mid.caret, 5);
+
+        // Already followed by '(' -> do not duplicate '('
+        let mut ed_exist = EditState::new("=SU(A1:A5)".into());
+        ed_exist.caret = 3;
+        let h_ex = formula_help_at(&ed_exist.buf, ed_exist.caret).unwrap();
+        let sum_e = h_ex.suggestions.iter().position(|(n, _)| n == "SUM").unwrap();
+        apply_formula_pick(&mut ed_exist, &h_ex, sum_e);
+        assert_eq!(ed_exist.buf, "=SUM(A1:A5)");
+        assert_eq!(ed_exist.caret, 5);
+
+        // Wrapping immediately following operand '$A$1' -> insert only '('
+        let mut ed_wrap = EditState::new("=SU$A$1".into());
+        ed_wrap.caret = 3;
+        let h_wr = formula_help_at(&ed_wrap.buf, ed_wrap.caret).unwrap();
+        let sum_w = h_wr.suggestions.iter().position(|(n, _)| n == "SUM").unwrap();
+        apply_formula_pick(&mut ed_wrap, &h_wr, sum_w);
+        assert_eq!(ed_wrap.buf, "=SUM($A$1");
+        assert_eq!(ed_wrap.caret, 5);
+    }
+
+    #[test]
+    fn formula_help_keys_ext_handles_escape_dismiss_and_navigation() {
+        let ctx = egui::Context::default();
+        let help = formula_help("=SU").unwrap();
+        let mut sel = 0usize;
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(raw, |_| {});
+        assert_eq!(
+            formula_help_keys_ext(&ctx, &help, &mut sel),
+            FormulaHelpKeyOutcome::Dismissed
+        );
+    }
 }

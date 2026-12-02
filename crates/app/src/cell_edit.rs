@@ -4,7 +4,12 @@ use super::*;
 
 impl SheetApp {
     fn formula_input_at(&self, row: u32, col: u32, draft: &str) -> Option<String> {
-        let input = sheetcore::input_parse::normalize_formula_input(draft)?;
+        let trimmed = draft.trim();
+        let input = if trimmed.starts_with('=') {
+            auto_close_formula_parens(trimmed)
+        } else {
+            sheetcore::input_parse::normalize_formula_input(draft)?
+        };
         // The editor shows Excel's readable spelling. Accepting that same text
         // must keep the imported distinction between a callback and a built-in.
         if let Some(original) = self.wb.sheet(self.sheet_idx).formula_of(row, col)
@@ -394,11 +399,28 @@ impl SheetApp {
         let cse_requested = std::mem::replace(&mut self.cse_pending, false);
         if let Some(ed) = self.editing.take() {
             let (r, c) = self.sel;
+            let old_sid_for_fmt = self.wb.sheet(self.sheet_idx).style_of(r, c);
+            let is_text_fmt = self.wb.styles.get(old_sid_for_fmt).format.trim() == "@";
+            let balanced_buf;
+            let effective_buf: &str = if !is_text_fmt && ed.buf.trim_start().starts_with('=') {
+                balanced_buf = auto_close_formula_parens(&ed.buf);
+                &balanced_buf
+            } else {
+                &ed.buf
+            };
+            let normalized_formula = if is_text_fmt {
+                None
+            } else {
+                self.formula_input_at(r, c, effective_buf)
+            };
             // 数据验证：停止样式留在编辑框（Excel 的「重试」）；警告/信息样式先弹框，
             // 确认后才写入；showErrorMessage=0 时按 Excel 语义静默放行。
+            // 公式先完成括号自动配平与规范化再送入 DV 校验，避免 `=SUM(A1:A5` 在补全右括号前被误判为文本拒绝。
             if !force {
-                if let Err((rejected, pending_alert)) = self.check_dv_for_cell(r, c, &ed.buf, false) {
+                let dv_probe_buf = normalized_formula.as_deref().unwrap_or(effective_buf);
+                if let Err((rejected, pending_alert)) = self.check_dv_for_cell(r, c, dv_probe_buf, false) {
                     if let Some(mut alert) = pending_alert {
+                        alert.buf = ed.buf.clone();
                         alert.draft = Some(ed);
                         self.dv_alert = Some(alert);
                         self.editing = None;
@@ -413,13 +435,6 @@ impl SheetApp {
                     }
                 }
             }
-            let old_sid_for_fmt = self.wb.sheet(self.sheet_idx).style_of(r, c);
-            let is_text_fmt = self.wb.styles.get(old_sid_for_fmt).format.trim() == "@";
-            let normalized_formula = if is_text_fmt {
-                None
-            } else {
-                self.formula_input_at(r, c, &ed.buf)
-            };
             let is_cse = !is_text_fmt && cse_requested && normalized_formula.is_some();
             let (cse_r1, cse_c1, cse_r2, cse_c2) = self.sel_rect();
             let extra_sheets: Vec<usize> = if !is_cse
@@ -469,7 +484,7 @@ impl SheetApp {
                     }
                     text = sheetcore::xlinks::raw_formula(&self.wb, &text);
                 }
-                crate::note_formula_use(&text);
+                self.note_committed_formula_fns(&text);
                 let old_sid = self.wb.sheet(self.sheet_idx).style_of(r, c);
                 if self.wb.styles.quote_of(old_sid) {
                     let st = self.wb.styles.get(old_sid).clone();
@@ -889,10 +904,17 @@ impl SheetApp {
             .format
             .trim()
             == "@";
+        let balanced_buf;
+        let effective_buf: &str = if !anchor_is_text && ed.buf.trim_start().starts_with('=') {
+            balanced_buf = auto_close_formula_parens(&ed.buf);
+            &balanced_buf
+        } else {
+            &ed.buf
+        };
         let normalized_formula = if anchor_is_text {
             None
         } else {
-            self.formula_input_at(ar, ac, &ed.buf)
+            self.formula_input_at(ar, ac, effective_buf)
         };
         if ed.rich_format_changed && self.prot_denied(sheetcore::protection::ProtOp::FormatCells, "设置文字格式") {
             self.editing = Some(ed);
@@ -1037,7 +1059,7 @@ impl SheetApp {
                 let _ = sheetcore::xlinks::absorb_formula(&mut self.wb, &text);
                 text = sheetcore::xlinks::raw_formula(&self.wb, &text);
             }
-            crate::note_formula_use(&text);
+            self.note_committed_formula_fns(&text);
             text
         } else {
             String::new()

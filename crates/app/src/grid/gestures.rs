@@ -36,6 +36,7 @@ impl SheetApp {
             if let Some(p) = ui.ctx().input(|i| i.pointer.press_origin()) {
                 let over_overlay = self.ctx_rects.iter().any(|r| r.contains(p))
                     || ui_kit::pointer_over_floating_window(ctx, p)
+                    || (self.editing.is_some() && pointer_over_formula_help(ctx, p))
                     || ui
                         .ctx()
                         .layer_id_at(p)
@@ -113,6 +114,9 @@ impl SheetApp {
         // UI-11.3：正在用鼠标给公式取引用或函数向导拾取时不提交（Excel 里点/拖格子或表头是建引用，不是结束编辑）
         if grid_input_enabled
             && (resp.clicked() || resp.drag_started() || resp.dragged())
+            && !resp
+                .interact_pointer_pos()
+                .is_some_and(|p| pointer_over_formula_help(ctx, p))
             && self.editing.is_some()
             && self.wiz_pick.is_none()
             && !editing_formula
@@ -131,7 +135,8 @@ impl SheetApp {
         {
             let (is_col, anchor) = self.pick_header_axis.unwrap();
             let pressed_in_hdr = ui.ctx().input(|i| i.pointer.press_origin()).is_some_and(|op| {
-                resp.rect.contains(op)
+                !pointer_over_formula_help(ctx, op)
+                    && resp.rect.contains(op)
                     && if is_col {
                         op.y < origin.y + hh && op.x >= origin.x + head_w
                     } else {
@@ -195,7 +200,10 @@ impl SheetApp {
             && ui.input(|i| i.pointer.primary_down() && !i.pointer.primary_pressed())
         {
             let pressed_in_body = ui.ctx().input(|i| i.pointer.press_origin()).is_some_and(|op| {
-                resp.rect.contains(op) && op.x > origin.x + head_w && op.y > origin.y + hh
+                !pointer_over_formula_help(ctx, op)
+                    && resp.rect.contains(op)
+                    && op.x > origin.x + head_w
+                    && op.y > origin.y + hh
             });
             if pressed_in_body {
                 if let Some(p) = ui.ctx().pointer_interact_pos() {
@@ -300,6 +308,7 @@ impl SheetApp {
                 let over_overlay = self.ctx_rects.iter().any(|r| r.contains(p))
                     || self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
                     || ui_kit::pointer_over_floating_window(ctx, p)
+                    || (self.editing.is_some() && pointer_over_formula_help(ctx, p))
                     || ui
                         .ctx()
                         .layer_id_at(p)
@@ -408,6 +417,7 @@ impl SheetApp {
                     && !self.pointer_over_canvas_object(view, tb_rects, p)
                     && !self.ctx_rects.iter().any(|r| r.contains(p))
                     && !self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
+                    && !(self.editing.is_some() && pointer_over_formula_help(ctx, p))
             });
         let dragging_sel = body_drag
             || (self.grid_press.is_some() && ui.input(|i| i.pointer.primary_down()));
@@ -464,6 +474,7 @@ impl SheetApp {
                 let over_overlay = self.ctx_rects.iter().any(|r| r.contains(p))
                     || self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
                     || ui_kit::pointer_over_floating_window(ctx, p)
+                    || (self.editing.is_some() && pointer_over_formula_help(ctx, p))
                     || ui
                         .ctx()
                         .layer_id_at(p)
@@ -951,6 +962,7 @@ impl SheetApp {
                     let over_overlay = self.ctx_rects.iter().any(|r| r.contains(p))
                         || self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
                         || ui_kit::pointer_over_floating_window(ctx, p)
+                        || (self.editing.is_some() && pointer_over_formula_help(ctx, p))
                         || ui
                             .ctx()
                             .layer_id_at(p)
@@ -1130,7 +1142,15 @@ impl SheetApp {
         }
 
         // 点击选中
-        if grid_input_enabled && resp.clicked() && !chart_hit && !pic_hit {
+        if grid_input_enabled
+            && resp.clicked()
+            && !chart_hit
+            && !pic_hit
+            && !(self.editing.is_some()
+                && resp
+                    .interact_pointer_pos()
+                    .is_some_and(|p| pointer_over_formula_help(ctx, p)))
+        {
             // UI-11.3：编辑公式点选引用 → 不抢编辑器焦点、不提交、不搬选区（Excel 的取引用模式）
             let ref_pick = self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('='));
             if !ref_pick {

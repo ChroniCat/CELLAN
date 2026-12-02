@@ -9855,8 +9855,9 @@ fn formula_autocomplete_and_f4_cycle_keep_editing_state() {
     let sum = help.suggestions.iter().position(|(n, _)| n == "SUM").unwrap();
     let mut ed = EditState::new("=SU".into());
     apply_formula_pick(&mut ed, &help, sum);
-    assert_eq!(ed.buf, "=SUM(");
-    assert!(formula_help(&ed.buf).and_then(|h| h.signature).is_some());
+    assert_eq!(ed.buf, "=SUM()");
+    assert_eq!(ed.caret, 5, "光标应停在括号内部 =SUM(|)");
+    assert!(formula_help_at(&ed.buf, ed.caret).and_then(|h| h.signature).is_some());
 
     let mut buf = "=A1".to_string();
     for want in ["=$A$1", "=A$1", "=$A1", "=A1"] {
@@ -12844,14 +12845,14 @@ fn gap9_cursor_aware_formula_assist_skips_strings_and_preserves_tail() {
     let h_in_str = formula_help_at(r#"=IF(A1="SU"#, 10);
     assert!(h_in_str.as_ref().is_none_or(|h| h.suggestions.is_empty()));
 
-    // 4) 公式中间接受自动补全：替换光标所在 token 且保留后半截公式
+    // 4) 公式中间接受自动补全：替换光标所在 token，自动配平括号且保留后半截公式
     let mut ed = EditState::new("=SU+B1".into());
     ed.caret = 3; // 光标在 SU 后、+B1 前
     let help = formula_help_at(&ed.buf, ed.caret).expect("中间应弹出 SUM 补全");
     let sum_idx = help.suggestions.iter().position(|(n, _)| n == "SUM").unwrap();
     apply_formula_pick(&mut ed, &help, sum_idx);
-    assert_eq!(ed.buf, "=SUM(+B1", "补全不能吞掉光标后的 +B1");
-    assert_eq!(ed.caret, 5, "光标应落在左括号之后");
+    assert_eq!(ed.buf, "=SUM()+B1", "补全应自动配平括号且不吞掉光标后的 +B1");
+    assert_eq!(ed.caret, 5, "光标应落在括号内部 =SUM(|)+B1");
 }
 
 #[test]
@@ -17493,4 +17494,485 @@ fn excel_merged_cell_border_and_fill_handle_match_visual_bounds() {
         egui::CursorIcon::Crosshair
     );
     let _ = my0;
+}
+
+#[test]
+fn formula_popup_mouse_click_autofills_in_grid_without_grid_fallthrough() {
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheet_mut(0).set(0, 1, number(10.0));
+    app.wb.sheet_mut(0).set(1, 1, number(20.0));
+    app.wb.sheet_mut(0).set(2, 1, number(30.0));
+    ui_frame(&mut app, &ctx, vec![]);
+
+    // 在 A1 格内输入 `=SU` 触发函数推荐弹窗
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("=SU".into())]);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=SU"));
+    let popup_rect = ctx
+        .memory(|m| m.area_rect(egui::Id::new("formula_complete")))
+        .expect("输入 =SU 后应绘制函数推荐浮层");
+    assert!(popup_rect.width() > 100.0 && popup_rect.height() > 24.0);
+
+    // 单击弹窗第一行（浮层覆盖在下方 A2/A3 单元格上，严禁穿透触发点选引用或提交编辑）
+    let first_row = egui::pos2(popup_rect.left() + 48.0, popup_rect.top() + 18.0);
+    click(&mut app, &ctx, first_row);
+    ui_frame(&mut app, &ctx, vec![]);
+
+    let ed = app.editing.as_ref().expect("单击推荐函数不得提交/退出编辑");
+    assert_eq!(ed.spot, EditSpot::Grid);
+    assert_eq!(ed.buf, "=SUM()", "单击推荐函数应自动填入 SUM()");
+    assert_eq!(ed.caret, 5, "光标应停在括号内部 =SUM(|)");
+    assert!(
+        ctx.memory(|m| m.has_focus(egui::Id::new("grid_edit"))),
+        "单击推荐函数后格内编辑器必须保持焦点"
+    );
+
+    // 紧接着直接键入参数区域并回车提交
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("B1:B3".into())]);
+    assert_eq!(
+        app.editing.as_ref().map(|e| e.buf.as_str()),
+        Some("=SUM(B1:B3)"),
+        "紧随输入必须落在自动补全的括号内部"
+    );
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
+    assert!(app.editing.is_none());
+    assert_eq!(app.wb.sheet(0).formula_of(0, 0), Some("=SUM(B1:B3)"));
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(60.0));
+}
+
+#[test]
+fn formula_popup_mouse_click_autofills_in_formula_bar_and_keeps_caret() {
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheet_mut(0).set(0, 1, number(7.0));
+    app.wb.sheet_mut(0).set(1, 1, number(8.0));
+    ui_frame(&mut app, &ctx, vec![]);
+
+    // 点击顶部编辑栏进入 FormulaBar 编辑态并输入 `=SU`
+    let bar = formula_bar_point(&app);
+    click(&mut app, &ctx, bar);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.editing.as_ref().map(|e| e.spot), Some(EditSpot::FormulaBar));
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("=SU".into())]);
+    ui_frame(&mut app, &ctx, vec![]);
+
+    let popup_rect = ctx
+        .memory(|m| m.area_rect(egui::Id::new("formula_complete")))
+        .expect("编辑栏输入 =SU 后应绘制函数推荐浮层");
+    let first_row = egui::pos2(popup_rect.left() + 48.0, popup_rect.top() + 18.0);
+    click(&mut app, &ctx, first_row);
+    ui_frame(&mut app, &ctx, vec![]);
+
+    let ed = app.editing.as_ref().expect("编辑栏单击推荐函数不得退出编辑");
+    assert_eq!(ed.spot, EditSpot::FormulaBar);
+    assert_eq!(ed.buf, "=SUM()", "编辑栏单击推荐函数应自动填入 SUM()");
+    assert_eq!(ed.caret, 5, "编辑栏光标应落在括号内部 =SUM(|)");
+    assert!(
+        ctx.memory(|m| m.has_focus(egui::Id::new("fx_edit"))),
+        "编辑栏单击推荐函数后 fx_edit 必须保持焦点"
+    );
+
+    // 下一帧直接打字必须准确落入括号内并可回车提交
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("B1:B2".into())]);
+    assert_eq!(
+        app.editing.as_ref().map(|e| e.buf.as_str()),
+        Some("=SUM(B1:B2)")
+    );
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
+    assert!(app.editing.is_none());
+    assert_eq!(app.wb.sheet(0).formula_of(0, 0), Some("=SUM(B1:B2)"));
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(15.0));
+}
+
+#[test]
+fn formula_smart_parens_quotes_typeover_and_backspace_in_grid_and_bar() {
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    ui_frame(&mut app, &ctx, vec![]);
+
+    // 1) 格内编辑器：输入 `=SUM` 后键入 `(` 自动成对 `=SUM(|)`
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("=SUM".into())]);
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("(".into())]);
+    assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=SUM()"));
+    assert_eq!(app.editing.as_ref().map(|e| e.caret), Some(5));
+
+    // 空括号间 Backspace 成对删除 `()`
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Backspace, false)]);
+    assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=SUM"));
+    assert_eq!(app.editing.as_ref().map(|e| e.caret), Some(4));
+
+    // 重新键入 `(` -> 填入 `A1` -> 键入 `)` 覆盖跳过而非重复生成 `))`
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("(".into())]);
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("A1".into())]);
+    assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=SUM(A1)"));
+    assert_eq!(app.editing.as_ref().map(|e| e.caret), Some(7));
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text(")".into())]);
+    assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=SUM(A1)"));
+    assert_eq!(app.editing.as_ref().map(|e| e.caret), Some(8), "覆盖跳过右括号后光标应移到末尾");
+    app.cancel_edit();
+
+    // 2) 编辑栏：嵌套函数 + 双引号自动配对与覆盖跳过
+    let bar = formula_bar_point(&app);
+    click(&mut app, &ctx, bar);
+    ui_frame(&mut app, &ctx, vec![]);
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("=IF".into())]);
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("(".into())]);
+    assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=IF()"));
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("A1=".into())]);
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("\"".into())]);
+    assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=IF(A1=\"\")"));
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("ok".into())]);
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("\"".into())]);
+    assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=IF(A1=\"ok\")"));
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text(",1,0".into())]);
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
+    assert_eq!(app.wb.sheet(0).formula_of(0, 0), Some("=IF(A1=\"ok\",1,0)"));
+}
+
+#[test]
+fn formula_ref_picking_and_arrows_insert_cleanly_inside_autopaired_parens() {
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheet_mut(0).set(1, 0, number(10.0)); // A2
+    app.wb.sheet_mut(0).set(2, 0, number(25.0)); // A3
+    app.wb.sheet_mut(0).set(0, 3, number(5.0));  // D1 (位于延展后的 A1 编辑框右侧)
+    ui_frame(&mut app, &ctx, vec![]);
+
+    // A1 输入 `=SU` -> Tab 补全成 `=SUM(|)`
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("=SU".into())]);
+    assert!(
+        ctx.memory(|m| m.has_focus(egui::Id::new("grid_edit"))),
+        "frame1(=SU) focus={:?}",
+        ctx.memory(|m| m.focused())
+    );
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Tab, false)]);
+    assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=SUM()"));
+    assert_eq!(app.editing.as_ref().map(|e| e.caret), Some(5));
+    assert!(
+        ctx.memory(|m| m.has_focus(egui::Id::new("grid_edit"))),
+        "frame2(Tab) focus={:?}",
+        ctx.memory(|m| m.focused())
+    );
+
+    // 按方向键 ↓ 与 Shift+↓ 在括号内部选出 A2:A3
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::ArrowDown, false)]);
+    assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=SUM(A2)"));
+    assert_eq!(app.editing.as_ref().map(|e| e.caret), Some(7));
+    assert!(
+        ctx.memory(|m| m.has_focus(egui::Id::new("grid_edit"))),
+        "frame3(Down) focus={:?}",
+        ctx.memory(|m| m.focused())
+    );
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::ArrowDown, true)]);
+    assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=SUM(A2:A3)"));
+    assert_eq!(app.editing.as_ref().map(|e| e.caret), Some(10));
+    assert!(
+        ctx.memory(|m| m.has_focus(egui::Id::new("grid_edit"))),
+        "frame4(Shift+Down) focus={:?}",
+        ctx.memory(|m| m.focused())
+    );
+
+    // 输入逗号后再用鼠标点选 D1，仍准确插在右括号之前
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text(",".into())]);
+    assert_eq!(
+        app.editing.as_ref().map(|e| e.buf.as_str()),
+        Some("=SUM(A2:A3,)"),
+        "frame5(comma) focus={:?}",
+        ctx.memory(|m| m.focused())
+    );
+    let (cols, rows) = app.view_axes();
+    let d1_pt = egui::pos2(
+        app.last_pane.x + HEAD_W + cols.pos(3) + 16.0,
+        app.last_pane.y + HEAD_H + rows.pos(0) + 10.0,
+    );
+    click(&mut app, &ctx, d1_pt);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=SUM(A2:A3,D1)"));
+    assert_eq!(app.editing.as_ref().map(|e| e.caret), Some(13));
+
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
+    assert!(app.editing.is_none());
+    assert_eq!(app.wb.sheet(0).formula_of(0, 0), Some("=SUM(A2:A3,D1)"));
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(40.0));
+}
+
+#[test]
+fn formula_popup_escape_dismisses_suggestions_before_cancelling_edit() {
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    ui_frame(&mut app, &ctx, vec![]);
+
+    // 1) 格内编辑：首次 Esc 仅收起推荐列表，保留 `=SU`；二次 Esc 才退出编辑
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("=SU".into())]);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert!(
+        ctx.memory(|m| m.area_rect(egui::Id::new("formula_complete"))).is_some(),
+        "应显示函数推荐列表"
+    );
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Escape, false)]);
+    assert_eq!(
+        app.editing.as_ref().map(|e| e.buf.as_str()),
+        Some("=SU"),
+        "第一次 Esc 应只关闭推荐列表而不取消单元格编辑"
+    );
+    assert!(app.editing.as_ref().is_some_and(|e| e.is_help_dismissed()));
+
+    // 继续打字 `M` 会重新唤醒推荐列表
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("M".into())]);
+    assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=SUM"));
+    assert!(!app.editing.as_ref().is_some_and(|e| e.is_help_dismissed()));
+
+    // 两次 Esc：先关弹窗，再取消编辑
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Escape, false)]);
+    assert!(app.editing.is_some());
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Escape, false)]);
+    assert!(app.editing.is_none(), "第二次 Esc 应取消编辑");
+
+    // 2) 编辑栏：同样先收起弹窗再取消编辑
+    let bar = formula_bar_point(&app);
+    click(&mut app, &ctx, bar);
+    ui_frame(&mut app, &ctx, vec![]);
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("=SU".into())]);
+    ui_frame(&mut app, &ctx, vec![]);
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Escape, false)]);
+    assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=SU"));
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Escape, false)]);
+    assert!(app.editing.is_none());
+}
+
+#[test]
+fn formula_commit_balances_parens_before_dv_and_ignores_quoted_sheet_parens() {
+    let mut app = app();
+    app.wb.sheet_mut(0).set(0, 0, number(10.0));
+    app.wb.sheet_mut(0).set(1, 0, number(20.0));
+    // B1 设停止型数据验证：必须 > 0
+    app.wb.sheet_mut(0).dv.push(sheetcore::dv::DataValidation {
+        ranges: vec![(0, 1, 0, 1)],
+        kind: sheetcore::dv::DvKind::Whole,
+        op: sheetcore::dv::DvOp::Greater,
+        f1: "0".into(),
+        f2: String::new(),
+        allow_blank: true,
+        show_dropdown: false,
+        show_prompt: false,
+        show_error: true,
+        error_style: sheetcore::dv::DvStyle::Stop,
+        prompt_title: String::new(),
+        prompt_msg: String::new(),
+        error_title: String::new(),
+        error_msg: "必须大于 0".into(),
+        multi_select: false,
+    });
+    app.sel = (0, 1);
+    app.sel_end = (0, 1);
+    app.begin_edit(Some("=SUM(A1:A2".into()));
+    assert!(
+        app.commit_edit(None),
+        "未闭合公式提交前应先自动补全括号再过数据验证：{}",
+        app.status
+    );
+    assert_eq!(app.wb.sheet(0).formula_of(0, 1), Some("=SUM(A1:A2)"));
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(30.0));
+
+    // 含左括号的单引号表名不应触发多余右括号
+    app.wb.sheets.push(sheetcore::Sheet::new("Q1 (Rev"));
+    app.wb.sheet_mut(1).set(0, 0, number(42.0));
+    app.sel = (0, 2);
+    app.sel_end = (0, 2);
+    app.begin_edit(Some("=SUM('Q1 (Rev'!A1".into()));
+    assert!(app.commit_edit(None));
+    assert_eq!(app.wb.sheet(0).formula_of(0, 2), Some("=SUM('Q1 (Rev'!A1)"));
+    assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(42.0));
+}
+
+#[test]
+fn formula_zero_arg_pick_and_nested_function_completion() {
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    ui_frame(&mut app, &ctx, vec![]);
+
+    // 零参函数 TODAY：补全为 `=TODAY()` 且光标移至右括号后
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("=TOD".into())]);
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Tab, false)]);
+    assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=TODAY()"));
+    assert_eq!(app.editing.as_ref().map(|e| e.caret), Some(8));
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Escape, false)]);
+    assert!(app.editing.is_none());
+
+    // 嵌套函数：`=IF(` -> `=IF(|)` -> 输入 `SU` -> Tab -> `=IF(SUM(|))`
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("=IF".into())]);
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("(".into())]);
+    assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=IF()"));
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("SU".into())]);
+    assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=IF(SU)"));
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Tab, false)]);
+    assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=IF(SUM())"));
+    assert_eq!(app.editing.as_ref().map(|e| e.caret), Some(8), "嵌套补全后光标应落在内层括号内 =IF(SUM(|))");
+}
+
+#[test]
+fn formula_popup_double_click_lower_row_and_zero_arg_never_fall_through_to_grid() {
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheet_mut(0).set(0, 3, number(99.0)); // D1
+
+    let run_at = |app: &mut SheetApp, ctx: &egui::Context, events: Vec<egui::Event>, time: f64| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 768.0),
+            )),
+            time: Some(time),
+            ..Default::default()
+        };
+        input.modifiers = events
+            .iter()
+            .find_map(|e| match e {
+                egui::Event::Key { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or_default();
+        input.events = events;
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut frame));
+    };
+    let click_at = |app: &mut SheetApp, ctx: &egui::Context, pos: egui::Pos2, t0: f64| {
+        run_at(
+            app,
+            ctx,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            t0,
+        );
+        run_at(
+            app,
+            ctx,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            t0 + 0.02,
+        );
+    };
+
+    run_at(&mut app, &ctx, vec![], 0.50);
+
+    // 1) 格内编辑：输入 `=SU`，在靠下行（SUMPRODUCT，位于收缩后的参数提示卡片下方）连续双击（间隔 ~0.15s）
+    run_at(&mut app, &ctx, vec![egui::Event::Text("=SU".into())], 0.60);
+    run_at(&mut app, &ctx, vec![], 0.65);
+    let help = formula_help_at("=SU", 3).expect("=SU 应有候选");
+    let sp_idx = help
+        .suggestions
+        .iter()
+        .position(|(n, _)| n == "SUMPRODUCT")
+        .expect("=SU 候选应包含 SUMPRODUCT");
+    assert!(sp_idx >= 2, "SUMPRODUCT 应位于靠下行，双击时落在收缩后的签名卡片下方");
+    let popup_rect = ctx
+        .memory(|m| m.area_rect(egui::Id::new("formula_complete")))
+        .expect("应绘制推荐浮层");
+    // 每行 28px + 1px 间距，顶部内边距 4px + 1px 边框
+    let sp_row_y = popup_rect.top() + 5.0 + (sp_idx as f32) * 29.0 + 14.0;
+    let sp_pt = egui::pos2(popup_rect.left() + 60.0, sp_row_y);
+
+    // Click 1 -> 填入 =SUMPRODUCT(|)
+    click_at(&mut app, &ctx, sp_pt, 1.00);
+    run_at(&mut app, &ctx, vec![], 1.05);
+    assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=SUMPRODUCT()"));
+    assert_eq!(app.editing.as_ref().map(|e| e.caret), Some(12));
+
+    // Click 2 (~0.15s 后在同一位置双击)：严禁穿透到底层网格插入单元格引用，且保持焦点！
+    click_at(&mut app, &ctx, sp_pt, 1.15);
+    run_at(&mut app, &ctx, vec![], 1.20);
+    assert_eq!(
+        app.editing.as_ref().map(|e| e.buf.as_str()),
+        Some("=SUMPRODUCT()"),
+        "双击靠下推荐行时第二次点击绝不能穿透触发点选单元格引用"
+    );
+    assert_eq!(app.editing.as_ref().map(|e| e.caret), Some(12));
+    assert!(
+        ctx.memory(|m| m.has_focus(egui::Id::new("grid_edit"))),
+        "双击推荐行后格内编辑器必须保持焦点"
+    );
+
+    // 紧接着点击其他远离该点的单元格 D1（>12px），仍应立即正常拾取引用！
+    let (cols, rows) = app.view_axes();
+    let d1_pt = egui::pos2(
+        app.last_pane.x + HEAD_W + cols.pos(3) + 16.0,
+        app.last_pane.y + HEAD_H + rows.pos(0) + 10.0,
+    );
+    assert!(d1_pt.distance(sp_pt) > 30.0);
+    click_at(&mut app, &ctx, d1_pt, 1.25);
+    run_at(&mut app, &ctx, vec![], 1.30);
+    assert_eq!(
+        app.editing.as_ref().map(|e| e.buf.as_str()),
+        Some("=SUMPRODUCT(D1)"),
+        "宽限期内点击其他单元格仍应正常插入引用"
+    );
+
+    // 退出编辑，测试 0 参函数 TODAY（Click 1 后浮层完全消失）
+    run_at(&mut app, &ctx, vec![key_event(egui::Key::Escape, false)], 1.40);
+    assert!(app.editing.is_none());
+
+    // 2) 格内编辑 0 参函数 TODAY 双击（Click 1 后浮层立即关闭，Click 2 同样不得穿透插引用）
+    run_at(&mut app, &ctx, vec![egui::Event::Text("=TOD".into())], 2.00);
+    run_at(&mut app, &ctx, vec![], 2.05);
+    let today_rect = ctx
+        .memory(|m| m.area_rect(egui::Id::new("formula_complete")))
+        .expect("=TOD 应绘制推荐浮层");
+    let today_pt = egui::pos2(today_rect.left() + 60.0, today_rect.top() + 19.0);
+    click_at(&mut app, &ctx, today_pt, 2.20);
+    run_at(&mut app, &ctx, vec![], 2.25);
+    assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=TODAY()"));
+    assert_eq!(app.editing.as_ref().map(|e| e.caret), Some(8));
+
+    click_at(&mut app, &ctx, today_pt, 2.35);
+    run_at(&mut app, &ctx, vec![], 2.40);
+    assert_eq!(
+        app.editing.as_ref().map(|e| e.buf.as_str()),
+        Some("=TODAY()"),
+        "双击 0 参函数 TODAY 后绝不能穿透插入单元格引用"
+    );
+    assert_eq!(app.editing.as_ref().map(|e| e.caret), Some(8));
+    assert!(
+        ctx.memory(|m| m.has_focus(egui::Id::new("grid_edit"))),
+        "双击 0 参函数后格内编辑器必须保持焦点"
+    );
+    run_at(&mut app, &ctx, vec![key_event(egui::Key::Escape, false)], 2.50);
+    assert!(app.editing.is_none());
+
+    // 3) 编辑栏 0 参函数 TODAY 双击同样不穿透且保住 fx_edit 焦点
+    let bar = formula_bar_point(&app);
+    click_at(&mut app, &ctx, bar, 3.00);
+    run_at(&mut app, &ctx, vec![], 3.05);
+    run_at(&mut app, &ctx, vec![egui::Event::Text("=TOD".into())], 3.10);
+    run_at(&mut app, &ctx, vec![], 3.15);
+    let bar_popup = ctx
+        .memory(|m| m.area_rect(egui::Id::new("formula_complete")))
+        .expect("编辑栏 =TOD 应绘制推荐浮层");
+    let bar_today_pt = egui::pos2(bar_popup.left() + 60.0, bar_popup.top() + 19.0);
+    click_at(&mut app, &ctx, bar_today_pt, 3.30);
+    run_at(&mut app, &ctx, vec![], 3.35);
+    click_at(&mut app, &ctx, bar_today_pt, 3.45);
+    run_at(&mut app, &ctx, vec![], 3.50);
+    let ed = app.editing.as_ref().expect("编辑栏双击 TODAY 不得退出编辑");
+    assert_eq!(ed.spot, EditSpot::FormulaBar);
+    assert_eq!(ed.buf, "=TODAY()");
+    assert_eq!(ed.caret, 8);
+    assert!(
+        ctx.memory(|m| m.has_focus(egui::Id::new("fx_edit"))),
+        "编辑栏双击 0 参函数后 fx_edit 必须保持焦点"
+    );
 }
