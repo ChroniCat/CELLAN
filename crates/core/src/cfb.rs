@@ -3,6 +3,7 @@
 //! 只实现读取所需的最小集：头、FAT、MiniFAT、目录项、流。不写、不改、不建。
 
 use anyhow::{bail, Result};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 const SIGNATURE: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
@@ -198,19 +199,365 @@ impl Compound {
 }
 
 fn read_chain(data: &[u8], sector_size: usize, fat: &[u32], start: u32) -> Vec<u8> {
-    let mut out = Vec::new();
+    read_mem_chain(data, sector_size, fat, start, None)
+}
+
+fn read_mem_chain(
+    data: &[u8],
+    sector_size: usize,
+    fat: &[u32],
+    start: u32,
+    expected: Option<usize>,
+) -> Vec<u8> {
+    let max_steps = fat.len().clamp(200_000, 4_000_000);
+    let max_sectors_needed = expected.map(|lim| lim.div_ceil(sector_size));
+    let init_cap = match expected {
+        Some(lim) => lim.min(data.len()),
+        None => sector_size * 4,
+    };
+    let mut out = Vec::with_capacity(init_cap);
     let mut cur = start;
-    let mut guard = 0;
-    while cur != END && cur != FREE && guard < 200_000 {
-        let base = (cur as usize + 1) * sector_size;
-        if base + sector_size > data.len() {
+    let mut guard = 0usize;
+    while cur != END && cur != FREE && guard < max_steps {
+        if let Some(lim) = expected
+            && out.len() >= lim
+        {
             break;
         }
-        out.extend_from_slice(&data[base..base + sector_size]);
-        cur = *fat.get(cur as usize).unwrap_or(&END);
+        let Some(run_off) = (cur as usize)
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(sector_size))
+        else {
+            break;
+        };
+        if run_off.checked_add(sector_size).is_none_or(|end| end > data.len()) {
+            break;
+        }
+        let mut run_sectors = 1usize;
+        let mut last_sid = cur;
         guard += 1;
+        cur = *fat.get(cur as usize).unwrap_or(&END);
+
+        while cur != END
+            && cur != FREE
+            && guard < max_steps
+            && last_sid.checked_add(1) == Some(cur)
+        {
+            if let Some(max_sec) = max_sectors_needed
+                && guard >= max_sec
+            {
+                break;
+            }
+            let next_bytes = (run_sectors + 1).checked_mul(sector_size);
+            let next_end = next_bytes.and_then(|b| run_off.checked_add(b));
+            if next_end.is_none_or(|end| end > data.len()) {
+                break;
+            }
+            last_sid = cur;
+            run_sectors += 1;
+            guard += 1;
+            cur = *fat.get(cur as usize).unwrap_or(&END);
+        }
+
+        let run_bytes = run_sectors * sector_size;
+        let to_read = match expected {
+            Some(lim) => run_bytes.min(lim.saturating_sub(out.len())),
+            None => run_bytes,
+        };
+        if to_read == 0 {
+            break;
+        }
+        out.extend_from_slice(&data[run_off..run_off + to_read]);
+    }
+    if let Some(lim) = expected {
+        out.truncate(lim);
     }
     out
+}
+
+/// 单次打开 CFB 容器解析出的 `Workbook`/`Book` 流与全部目录状态标志。
+#[derive(Debug)]
+pub struct BiffContainer {
+    pub stream: Vec<u8>,
+    pub stream_name: &'static str,
+    pub has_vba: bool,
+    pub has_et_ext_data: bool,
+    pub has_encrypted_package: bool,
+    pub has_data_spaces: bool,
+    pub has_signatures: bool,
+    pub has_extra_entries: bool,
+    pub digest: Option<[u8; 32]>,
+}
+
+struct DirScan {
+    root_entry: Option<Entry>,
+    wb_entry: Option<Entry>,
+    book_entry: Option<Entry>,
+    has_vba: bool,
+    has_et_ext_data: bool,
+    has_encrypted_package: bool,
+    has_data_spaces: bool,
+    has_signatures: bool,
+    has_extra_entries: bool,
+}
+
+fn is_standard_root_stream(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Workbook")
+        || name.eq_ignore_ascii_case("Book")
+        || name.eq_ignore_ascii_case("\u{1}CompObj")
+        || name.eq_ignore_ascii_case("ETExtData")
+        || name.eq_ignore_ascii_case("\u{5}SummaryInformation")
+        || name.eq_ignore_ascii_case("\u{5}DocumentSummaryInformation")
+}
+
+fn scan_directory(dir_bytes: &[u8], sector_shift: usize) -> DirScan {
+    let n_entries = dir_bytes.len() / 128;
+    let mut scan = DirScan {
+        root_entry: None,
+        wb_entry: None,
+        book_entry: None,
+        has_vba: false,
+        has_et_ext_data: false,
+        has_encrypted_package: false,
+        has_data_spaces: false,
+        has_signatures: false,
+        has_extra_entries: false,
+    };
+    if n_entries == 0 {
+        return scan;
+    }
+
+    let parse_entry = |idx: usize| -> Option<Entry> {
+        let b = &dir_bytes[idx * 128..(idx + 1) * 128];
+        let kind = b[66];
+        if kind == 0 {
+            return None;
+        }
+        let name_len = u16le(b, 64) as usize;
+        if !(2..=64).contains(&name_len) {
+            return None;
+        }
+        let raw: Vec<u16> = (0..(name_len / 2 - 1)).map(|k| u16le(b, k * 2)).collect();
+        let name = String::from_utf16_lossy(&raw);
+        let start = u32le(b, 116);
+        let size = if sector_shift == 12 {
+            u32le(b, 120) as u64 | ((u32le(b, 124) as u64) << 32)
+        } else {
+            u32le(b, 120) as u64
+        };
+        Some(Entry { name, kind, start, size })
+    };
+
+    let mut visit_root_child = |entry: Entry| {
+        if entry.kind == 1 {
+            if entry.name.eq_ignore_ascii_case("_VBA_PROJECT_CUR") {
+                scan.has_vba = true;
+            }
+            if entry.name.eq_ignore_ascii_case("_signatures")
+                || entry.name.eq_ignore_ascii_case("_xmlsignatures")
+            {
+                scan.has_signatures = true;
+            }
+            if entry.name.eq_ignore_ascii_case("\u{6}DataSpaces") {
+                scan.has_data_spaces = true;
+            }
+            scan.has_extra_entries = true;
+        } else if entry.kind == 2 {
+            if entry.name.eq_ignore_ascii_case("Workbook") && scan.wb_entry.is_none() {
+                scan.wb_entry = Some(entry);
+            } else if entry.name.eq_ignore_ascii_case("Book") && scan.book_entry.is_none() {
+                scan.book_entry = Some(entry);
+            } else {
+                if entry.name.eq_ignore_ascii_case("ETExtData") {
+                    scan.has_et_ext_data = true;
+                }
+                if entry.name.eq_ignore_ascii_case("EncryptedPackage") {
+                    scan.has_encrypted_package = true;
+                }
+                if entry.name.eq_ignore_ascii_case("\u{6}DataSpaces") {
+                    scan.has_data_spaces = true;
+                }
+                if entry.name.eq_ignore_ascii_case("_signatures")
+                    || entry.name.eq_ignore_ascii_case("_xmlsignatures")
+                {
+                    scan.has_signatures = true;
+                }
+                if !is_standard_root_stream(&entry.name) {
+                    scan.has_extra_entries = true;
+                }
+            }
+        }
+    };
+
+    // Walk ONLY direct children of Root Entry (`/`) via left/right sibling pointers so
+    // nested entries like `/VendorObjects/Workbook` cannot spoof root `/Workbook`,
+    // and deleted/orphaned directory slots are ignored.
+    let root_b = &dir_bytes[0..128];
+    let root_child = u32le(root_b, 76);
+    if root_b[66] == 5 && root_child != FREE && root_child != 0 && (root_child as usize) < n_entries {
+        scan.root_entry = parse_entry(0);
+        let mut visited = vec![false; n_entries];
+        visited[0] = true;
+        let mut stack = vec![root_child as usize];
+        while let Some(idx) = stack.pop() {
+            if idx >= n_entries || visited[idx] {
+                continue;
+            }
+            visited[idx] = true;
+            let b = &dir_bytes[idx * 128..(idx + 1) * 128];
+            if b[66] == 0 {
+                continue;
+            }
+            for off in [68usize, 72] {
+                let sib = u32le(b, off);
+                if sib != FREE && (sib as usize) < n_entries && !visited[sib as usize] {
+                    stack.push(sib as usize);
+                }
+            }
+            if let Some(entry) = parse_entry(idx) {
+                visit_root_child(entry);
+            }
+        }
+        return scan;
+    }
+
+    // Fallback for minimal synthetic CFBs whose directory tree pointers are zeroed.
+    for i in 0..n_entries {
+        let Some(entry) = parse_entry(i) else {
+            continue;
+        };
+        if entry.kind == 5 {
+            if scan.root_entry.is_none() {
+                scan.root_entry = Some(entry);
+            }
+            continue;
+        }
+        visit_root_child(entry);
+    }
+    scan
+}
+
+/// 从内存字节单次解析 CFB 容器，提取 `Workbook`/`Book` 流及全部目录标志。
+pub fn parse_biff_container_bytes(data: &[u8]) -> Option<BiffContainer> {
+    if data.len() < 512 || data[0..8] != SIGNATURE {
+        return None;
+    }
+    let sector_shift = u16le(data, 30) as usize;
+    let mini_shift = u16le(data, 32) as usize;
+    if (sector_shift != 9 && sector_shift != 12) || mini_shift == 0 || mini_shift > sector_shift {
+        return None;
+    }
+    let sector_size = 1usize << sector_shift;
+    let mini_size = 1usize << mini_shift;
+    let n_fat = u32le(data, 44) as usize;
+    let dir_start = u32le(data, 48);
+    let mini_cutoff = u32le(data, 56);
+    let minifat_start = u32le(data, 60);
+    let n_minifat = u32le(data, 64) as usize;
+    let difat_start = u32le(data, 68);
+    let n_difat = u32le(data, 72) as usize;
+
+    let mut difat = Vec::with_capacity(109 + n_difat.min(16_384) * (sector_size / 4));
+    for i in 0..109 {
+        let v = u32le(data, 76 + i * 4);
+        if v == FREE {
+            break;
+        }
+        difat.push(v);
+    }
+    let mut next = difat_start;
+    let per_difat = (sector_size / 4) - 1;
+    for _ in 0..n_difat.min(16_384) {
+        if next == FREE || next == END {
+            break;
+        }
+        let Some(base) = (next as usize)
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(sector_size))
+        else {
+            return None;
+        };
+        if base.checked_add(sector_size).is_none_or(|end| end > data.len()) {
+            return None;
+        }
+        for i in 0..per_difat {
+            let v = u32le(data, base + i * 4);
+            if v != FREE {
+                difat.push(v);
+            }
+        }
+        next = u32le(data, base + per_difat * 4);
+    }
+
+    let per_fat = sector_size / 4;
+    let fat_count = difat.len().min(n_fat.max(difat.len()));
+    let mut fat = Vec::with_capacity(fat_count * per_fat);
+    for &sid in &difat[..fat_count] {
+        let Some(base) = (sid as usize)
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(sector_size))
+        else {
+            continue;
+        };
+        if base.checked_add(sector_size).is_none_or(|end| end > data.len()) {
+            continue;
+        }
+        for chunk in data[base..base + sector_size].chunks_exact(4) {
+            fat.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+    }
+
+    let dir_bytes = read_mem_chain(data, sector_size, &fat, dir_start, None);
+    let scan = scan_directory(&dir_bytes, sector_shift);
+    let (stream_name, target) = if let Some(wb) = scan.wb_entry {
+        ("Workbook", wb)
+    } else if let Some(book) = scan.book_entry {
+        ("Book", book)
+    } else {
+        return None;
+    };
+
+    let stream = if target.size >= mini_cutoff as u64 {
+        read_mem_chain(data, sector_size, &fat, target.start, usize::try_from(target.size).ok())
+    } else {
+        let root = scan.root_entry?;
+        let mini_stream = read_mem_chain(data, sector_size, &fat, root.start, None);
+        let mut minifat = Vec::new();
+        if n_minifat > 0 && minifat_start != FREE {
+            let mf = read_mem_chain(data, sector_size, &fat, minifat_start, None);
+            minifat.reserve(mf.len() / 4);
+            for chunk in mf.chunks_exact(4) {
+                minifat.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+        }
+        let target_len = usize::try_from(target.size).ok()?;
+        let mut out = Vec::with_capacity(target_len);
+        let mut cur = target.start;
+        let mut guard = 0usize;
+        while cur != END && cur != FREE && out.len() < target_len && guard < 100_000 {
+            let base = cur as usize * mini_size;
+            if base + mini_size > mini_stream.len() {
+                break;
+            }
+            out.extend_from_slice(&mini_stream[base..base + mini_size]);
+            cur = *minifat.get(cur as usize).unwrap_or(&END);
+            guard += 1;
+        }
+        out.truncate(target_len);
+        out
+    };
+
+    Some(BiffContainer {
+        stream,
+        stream_name,
+        has_vba: scan.has_vba,
+        has_et_ext_data: scan.has_et_ext_data,
+        has_encrypted_package: scan.has_encrypted_package,
+        has_data_spaces: scan.has_data_spaces,
+        has_signatures: scan.has_signatures,
+        has_extra_entries: scan.has_extra_entries,
+        digest: None,
+    })
 }
 
 fn read_sector_at(
@@ -367,8 +714,12 @@ pub fn has_encrypted_package_file(path: &std::path::Path) -> bool {
     }
 }
 
-/// 按扇区链直接从文件流式读取 `Workbook`（或 `Book`）流，避免先把整个 `.xls` 读入内存再拷贝一份。
-pub fn read_workbook_stream_file(path: &std::path::Path) -> Option<Vec<u8>> {
+/// 单次打开文件读取 CFB 容器、提取 `Workbook`/`Book` 流及目录标志，可选同步计算整文件 SHA-256。
+/// 对 <= 64MB 的文件执行单次顺序读取（零 seek），大文件自动退回扇区链流式读取。
+pub fn read_biff_container_file(
+    path: &std::path::Path,
+    with_digest: bool,
+) -> Option<BiffContainer> {
     use std::io::Read;
     let mut f = std::fs::File::open(path).ok()?;
     let file_len = f.metadata().ok()?.len();
@@ -380,9 +731,42 @@ pub fn read_workbook_stream_file(path: &std::path::Path) -> Option<Vec<u8>> {
     if head[0..8] != SIGNATURE {
         return None;
     }
+
+    const IN_MEMORY_LIMIT: u64 = 64 * 1024 * 1024;
+    if file_len <= IN_MEMORY_LIMIT {
+        let len = file_len as usize;
+        let mut bytes = vec![0u8; len];
+        bytes[..512].copy_from_slice(&head);
+        if len > 512 {
+            f.read_exact(&mut bytes[512..]).ok()?;
+        }
+        let digest = with_digest.then(|| Sha256::digest(&bytes).into());
+        let mut container = parse_biff_container_bytes(&bytes)?;
+        container.digest = digest;
+        return Some(container);
+    }
+
+    let digest = if with_digest {
+        use std::io::{Seek, SeekFrom};
+        let mut h = Sha256::new();
+        h.update(&head);
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = f.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+        }
+        let _ = f.seek(SeekFrom::Start(512));
+        Some(h.finalize().into())
+    } else {
+        None
+    };
+
     let sector_shift = u16le(&head, 30) as usize;
     let mini_shift = u16le(&head, 32) as usize;
-    if (sector_shift != 9 && sector_shift != 12) || mini_shift > sector_shift {
+    if (sector_shift != 9 && sector_shift != 12) || mini_shift == 0 || mini_shift > sector_shift {
         return None;
     }
     let sector_size = 1usize << sector_shift;
@@ -440,6 +824,7 @@ pub fn read_workbook_stream_file(path: &std::path::Path) -> Option<Vec<u8>> {
         }
     }
 
+    let max_steps = fat.len().clamp(200_000, 4_000_000);
     let read_file_chain = |f: &mut std::fs::File, start: u32, expected: Option<usize>| -> Vec<u8> {
         use std::io::{Read, Seek, SeekFrom};
         let max_sectors_needed = expected.map(|lim| lim.div_ceil(sector_size));
@@ -450,7 +835,7 @@ pub fn read_workbook_stream_file(path: &std::path::Path) -> Option<Vec<u8>> {
         let mut out = Vec::with_capacity(init_cap);
         let mut cur = start;
         let mut guard = 0usize;
-        while cur != END && cur != FREE && guard < 200_000 {
+        while cur != END && cur != FREE && guard < max_steps {
             if let Some(lim) = expected {
                 if out.len() >= lim {
                     break;
@@ -475,7 +860,7 @@ pub fn read_workbook_stream_file(path: &std::path::Path) -> Option<Vec<u8>> {
 
             while cur != END
                 && cur != FREE
-                && guard < 200_000
+                && guard < max_steps
                 && last_sid.checked_add(1) == Some(cur)
             {
                 if let Some(max_sec) = max_sectors_needed {
@@ -518,38 +903,19 @@ pub fn read_workbook_stream_file(path: &std::path::Path) -> Option<Vec<u8>> {
     };
 
     let dir_bytes = read_file_chain(&mut f, dir_start, None);
-    let mut root_entry: Option<Entry> = None;
-    let mut wb_entry: Option<Entry> = None;
-    let mut book_entry: Option<Entry> = None;
-    for i in 0..(dir_bytes.len() / 128) {
-        let b = &dir_bytes[i * 128..(i + 1) * 128];
-        let name_len = u16le(b, 64) as usize;
-        if !(2..=64).contains(&name_len) {
-            continue;
-        }
-        let raw: Vec<u16> = (0..(name_len / 2 - 1)).map(|k| u16le(b, k * 2)).collect();
-        let name = String::from_utf16_lossy(&raw);
-        let kind = b[66];
-        let start = u32le(b, 116);
-        let size = if sector_shift == 12 {
-            u32le(b, 120) as u64 | ((u32le(b, 124) as u64) << 32)
-        } else {
-            u32le(b, 120) as u64
-        };
-        if kind == 5 && root_entry.is_none() {
-            root_entry = Some(Entry { name, kind, start, size });
-        } else if kind == 2 && name.eq_ignore_ascii_case("Workbook") && wb_entry.is_none() {
-            wb_entry = Some(Entry { name, kind, start, size });
-        } else if kind == 2 && name.eq_ignore_ascii_case("Book") && book_entry.is_none() {
-            book_entry = Some(Entry { name, kind, start, size });
-        }
-    }
-
-    let target = wb_entry.or(book_entry)?;
-    if target.size >= mini_cutoff as u64 {
-        Some(read_file_chain(&mut f, target.start, usize::try_from(target.size).ok()))
+    let scan = scan_directory(&dir_bytes, sector_shift);
+    let (stream_name, target) = if let Some(wb) = scan.wb_entry {
+        ("Workbook", wb)
+    } else if let Some(book) = scan.book_entry {
+        ("Book", book)
     } else {
-        let root = root_entry?;
+        return None;
+    };
+
+    let stream = if target.size >= mini_cutoff as u64 {
+        read_file_chain(&mut f, target.start, usize::try_from(target.size).ok())
+    } else {
+        let root = scan.root_entry?;
         let mini_stream = read_file_chain(&mut f, root.start, None);
         let mut minifat = Vec::new();
         if n_minifat > 0 && minifat_start != FREE {
@@ -572,8 +938,25 @@ pub fn read_workbook_stream_file(path: &std::path::Path) -> Option<Vec<u8>> {
             guard += 1;
         }
         out.truncate(target_len);
-        Some(out)
-    }
+        out
+    };
+
+    Some(BiffContainer {
+        stream,
+        stream_name,
+        has_vba: scan.has_vba,
+        has_et_ext_data: scan.has_et_ext_data,
+        has_encrypted_package: scan.has_encrypted_package,
+        has_data_spaces: scan.has_data_spaces,
+        has_signatures: scan.has_signatures,
+        has_extra_entries: scan.has_extra_entries,
+        digest,
+    })
+}
+
+/// 按扇区链直接从文件读取 `Workbook`（或 `Book`）流。
+pub fn read_workbook_stream_file(path: &std::path::Path) -> Option<Vec<u8>> {
+    read_biff_container_file(path, false).map(|c| c.stream)
 }
 
 #[cfg(test)]

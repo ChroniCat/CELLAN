@@ -188,6 +188,56 @@ impl OpenBaselineFingerprint {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AutosaveCanSaveCache {
+    path: PathBuf,
+    load_incomplete: bool,
+    has_office_source: bool,
+    has_biff8_source: bool,
+    has_xlsb_source: bool,
+    has_signature_source: bool,
+    office_enabled: bool,
+    can_save: bool,
+}
+
+/// RAII handle around `sheetcore::xlsx::LoadControl` that automatically cancels an
+/// in-flight open (including Office COM / BIFF8 loads) if its owning `DocumentTasks`
+/// is dropped (tab closed, replaced by a new open, or app exit) without calling `disarm()`.
+pub(crate) struct OpenControl {
+    ctrl: std::sync::Arc<sheetcore::xlsx::LoadControl>,
+    armed: bool,
+}
+
+impl OpenControl {
+    pub(crate) fn new(ctrl: std::sync::Arc<sheetcore::xlsx::LoadControl>) -> Self {
+        Self { ctrl, armed: true }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.ctrl.cancel();
+    }
+}
+
+impl std::ops::Deref for OpenControl {
+    type Target = sheetcore::xlsx::LoadControl;
+
+    fn deref(&self) -> &Self::Target {
+        &self.ctrl
+    }
+}
+
+impl Drop for OpenControl {
+    fn drop(&mut self) {
+        if self.armed {
+            self.ctrl.cancel();
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct DocumentTasks {
     pub open_rx: Option<Receiver<OpenMsg>>,
@@ -217,6 +267,9 @@ pub(crate) struct DocumentTasks {
     pub last_edit: Option<Instant>,
     pub autosave_dirty_since: Option<Instant>,
     pub autosave_retry_at: Option<Instant>,
+    /// Cached result of `can_save_document_to(wb, wb.path)` for non-OOXML/non-XLS extensions so
+    /// per-frame `autosave_due` never repeats filesystem `canonicalize()` or `lossy_features()` scans.
+    autosave_can_save_cache: Option<AutosaveCanSaveCache>,
     /// Time preparing and writing the workbook, excluding history archival and UI polling.
     pub last_save_ms: Option<u64>,
     /// Ctrl+S requested a second snapshot while the previous one was being written.
@@ -242,7 +295,7 @@ pub(crate) struct DocumentTasks {
     pub open_label: Option<String>,
     pub open_started: Option<Instant>,
     pub open_path: Option<PathBuf>,
-    pub open_ctrl: Option<std::sync::Arc<sheetcore::xlsx::LoadControl>>,
+    pub open_ctrl: Option<OpenControl>,
     /// 后台加载/手动重算发起时各表的 cell_revision 快照（纯格式变更不丢弃结果）
     pub open_recalc_revs: Vec<u64>,
     /// 大文件快速解锁首屏后，异步补齐的磁盘 SHA-256 基准指纹
@@ -256,6 +309,28 @@ pub(crate) struct DocumentTasks {
     audit_baseline_rx: Option<Receiver<AuditSaveReceipt>>,
     /// 最近一次审计保存完成后的回执快照（供 `main.rs` 精准推进基线、清理已提交事件并广播 `AuditSync`）
     pub last_audit_saved_receipt: Option<AuditSaveReceipt>,
+}
+
+impl DocumentTasks {
+    /// Disarm and release `open_ctrl` once loading has already completed normally.
+    pub(crate) fn clear_open_ctrl(&mut self) {
+        if let Some(mut ctrl) = self.open_ctrl.take() {
+            ctrl.disarm();
+        }
+    }
+}
+
+fn is_office_backed_save(wb: &Workbook) -> bool {
+    wb.office_source.as_ref().is_some_and(|s| !s.is_fast_native())
+}
+
+fn is_legacy_binary_path(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("xls")
+            || ext.eq_ignore_ascii_case("xlsb")
+            || ext.eq_ignore_ascii_case("et")
+            || ext.eq_ignore_ascii_case("ett")
+    })
 }
 
 pub(crate) struct PendingSave {
@@ -596,6 +671,94 @@ impl DocumentTasks {
         }
     }
 
+    /// Cached check for `sheetcore::xlsx::can_save_document_to(wb, wb.path)` so per-frame
+    /// UI loops (`autosave_due`, close dialog) never repeat `canonicalize()` syscalls or
+    /// `lossy_features()` scans on `.xlsb` / `.et` / `.ett` / `.ods` workbooks.
+    pub(crate) fn can_save_original(&mut self, wb: &Workbook) -> bool {
+        let Some(path) = wb.path.as_deref() else {
+            self.autosave_can_save_cache = None;
+            return false;
+        };
+        if sheetcore::xlsx::can_save_to(path) {
+            return true;
+        }
+        let office_enabled = sheetcore::office_compat::enabled();
+        let has_office_source = wb.office_source.is_some();
+        let has_biff8_source = wb.biff8_source.is_some();
+        let has_xlsb_source = wb.xlsb_source.is_some();
+        let has_signature_source = wb.document_signature_source.is_some();
+        if let Some(cached) = self.autosave_can_save_cache.as_ref()
+            && cached.path.as_path() == path
+            && cached.load_incomplete == wb.load_incomplete
+            && cached.has_office_source == has_office_source
+            && cached.has_biff8_source == has_biff8_source
+            && cached.has_xlsb_source == has_xlsb_source
+            && cached.has_signature_source == has_signature_source
+            && cached.office_enabled == office_enabled
+        {
+            return cached.can_save;
+        }
+        let can_save = sheetcore::xlsx::can_save_document_to(wb, path);
+        self.autosave_can_save_cache = Some(AutosaveCanSaveCache {
+            path: path.to_path_buf(),
+            load_incomplete: wb.load_incomplete,
+            has_office_source,
+            has_biff8_source,
+            has_xlsb_source,
+            has_signature_source,
+            office_enabled,
+            can_save,
+        });
+        can_save
+    }
+
+    /// Compute `(quiet_ms, max_ms)` autosave debounce/cap windows for `wb`.
+    pub(crate) fn autosave_windows(&self, wb: &Workbook) -> (u64, u64) {
+        let total_cells: usize = wb.sheets.iter().map(|s| s.len()).sum();
+        let last_ms = self.last_save_ms.unwrap_or(0);
+        let office_backed = is_office_backed_save(wb)
+            || wb.biff8_source.is_some()
+            || wb.xlsb_source.is_some();
+        let legacy_binary = wb.path.as_deref().is_some_and(is_legacy_binary_path);
+        if office_backed {
+            // Office COM roundtrips and binary in-place patches spawn external processes
+            // or rewrite/hash full containers; avoid interrupting active typing every 400ms-5s
+            // while keeping idle saves prompt (<=5s initial idle so existing tests and UX stay
+            // snappy; local AutoRecover protects in-flight edits asynchronously as fast .xlsx).
+            if self.last_save_ms.is_some() {
+                let quiet = last_ms.saturating_mul(6).clamp(5_000, 30_000);
+                let max = last_ms.saturating_mul(12).clamp(30_000, 60_000);
+                (quiet, max)
+            } else {
+                (5_000, 30_000)
+            }
+        } else if legacy_binary {
+            // Native .xls rewrites the whole BIFF8 workbook + CFB container on every save
+            // (unlike .xlsx delta-zip patching). Back off smoothly during continuous edits.
+            if total_cells > 50_000 {
+                let quiet = last_ms.saturating_mul(8).clamp(10_000, 60_000);
+                (quiet, quiet.max(30_000))
+            } else if last_ms > 250 {
+                let quiet = last_ms.saturating_mul(6).clamp(5_000, 30_000);
+                let max = last_ms.saturating_mul(12).clamp(15_000, 60_000);
+                (quiet, max)
+            } else if total_cells > 10_000 {
+                (3_000, 15_000)
+            } else {
+                (1_500, 10_000)
+            }
+        } else if total_cells > 50_000 {
+            let backoff_ms = last_ms.saturating_mul(8).clamp(5_000, 60_000);
+            (backoff_ms, backoff_ms)
+        } else if last_ms > 250 {
+            // A slow first write (for example, audit initialization) should not
+            // leave subsequent edits to a small workbook unsaved for a minute.
+            (5_000, 5_000)
+        } else {
+            (400, 2_000)
+        }
+    }
+
     /// Save a quiet edit promptly, or snapshot an ongoing stream of committed edits.
     pub fn autosave_due(&mut self, wb: &Workbook, ctx: Option<&egui::Context>) -> bool {
         // A second Ctrl+S while the first save is running must reach the same
@@ -606,7 +769,7 @@ impl DocumentTasks {
             || wb.document_signature_source.is_some()
             || wb.file_sharing.as_ref().is_some_and(|f| f.requires_password())
             || (wb.load_incomplete && !queued_binary_save)
-            || wb.path.as_deref().is_none_or(|p| !sheetcore::xlsx::can_save_document_to(wb, p))
+            || !self.can_save_original(wb)
         {
             self.autosave_dirty_since = None;
             return false;
@@ -619,18 +782,7 @@ impl DocumentTasks {
         if self.manual_save_queued {
             return true;
         }
-        let total_cells: usize = wb.sheets.iter().map(|s| s.len()).sum();
-        let last_ms = self.last_save_ms.unwrap_or(0);
-        let (quiet_ms, max_ms) = if total_cells > 50_000 {
-            let backoff_ms = last_ms.saturating_mul(8).clamp(5_000, 60_000);
-            (backoff_ms, backoff_ms)
-        } else if last_ms > 250 {
-            // A slow first write (for example, audit initialization) should not
-            // leave subsequent edits to a small workbook unsaved for a minute.
-            (5_000, 5_000)
-        } else {
-            (400, 2_000)
-        };
+        let (quiet_ms, max_ms) = self.autosave_windows(wb);
         let quiet = self.last_edit.unwrap_or(first) + Duration::from_millis(quiet_ms);
         let mut due = quiet.min(first + Duration::from_millis(max_ms));
         if let Some(retry) = self.autosave_retry_at {
@@ -750,7 +902,7 @@ impl DocumentTasks {
             if is_xls {
                 if let Some(ctx) = audit_ctx {
                     audit_saved_receipt = Some(AuditSaveReceipt {
-                        baseline: Box::new(snapshot.clone()),
+                        baseline: Box::new(Workbook::new_blank()),
                         committed_bulk_seq: ctx.committed_bulk_seq,
                         committed_structural_seq: ctx.committed_structural_seq,
                         committed_merge_seqs: ctx.committed_merge_seqs,

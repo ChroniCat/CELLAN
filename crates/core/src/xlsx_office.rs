@@ -3,6 +3,221 @@ use super::*;
 use crate::office_compat::{self as office, Source};
 use std::sync::Arc;
 
+#[cfg(windows)]
+fn verify_open_report(
+    wb: &Workbook,
+    normalized: &Path,
+    has_vba: bool,
+    report: &office::ConvertReport,
+) -> Result<()> {
+    anyhow::ensure!(
+        wb.sheets.len() == report.sheets.len(),
+        "原生转换后工作表数量变化（期望 {}，实际 {}）",
+        report.sheets.len(),
+        wb.sheets.len()
+    );
+    let bindings = if has_vba {
+        Some(vba_bindings(normalized)?)
+    } else {
+        None
+    };
+    if let Some(map) = &bindings {
+        let actual_book = map
+            .get("xl/workbook.xml")
+            .and_then(|v| v.as_deref())
+            .unwrap_or_default();
+        anyhow::ensure!(
+            actual_book == report.book_code_name,
+            "VBA 工作簿 CodeName 发生变化"
+        );
+    }
+    for (sh, com_sh) in wb.sheets.iter().zip(&report.sheets) {
+        anyhow::ensure!(sh.name == com_sh.name, "原生转换后工作表名变化：{}", com_sh.name);
+        let vis_ok = match com_sh.visible {
+            -1 => !sh.hidden && !sh.very_hidden,
+            0 => sh.hidden && !sh.very_hidden,
+            2 => sh.very_hidden,
+            _ => true,
+        };
+        anyhow::ensure!(vis_ok, "原生转换后工作表可见性改变：{}", sh.name);
+        let sh_protected = sh.protection.as_ref().is_some_and(|p| p.sheet);
+        anyhow::ensure!(
+            sh_protected == com_sh.protect,
+            "原生转换后工作表保护状态改变：{}",
+            sh.name
+        );
+        anyhow::ensure!(
+            sh.charts.len() == com_sh.charts_count.max(0) as usize,
+            "原生转换后图表数量变化：{}",
+            sh.name
+        );
+        anyhow::ensure!(
+            sh.notes.len() + sh.threads.len() == com_sh.comments_count.max(0) as usize,
+            "原生转换后批注数量变化：{}",
+            sh.name
+        );
+        anyhow::ensure!(
+            sh.tables.len() == com_sh.tables_count.max(0) as usize,
+            "原生转换后表格对象数量变化：{}",
+            sh.name
+        );
+        if com_sh.cf_count > 0 {
+            anyhow::ensure!(
+                !sh.cf.blocks.is_empty() || sh.cf.unknown_ext,
+                "原生转换后条件格式丢失：{}",
+                sh.name
+            );
+        }
+        if com_sh.hyperlinks_count > 0 {
+            anyhow::ensure!(
+                !sh.hyperlinks.is_empty(),
+                "原生转换后超链接丢失：{}",
+                sh.name
+            );
+        }
+        if com_sh.autofilter {
+            anyhow::ensure!(
+                sh.filter.is_some(),
+                "原生转换后自动筛选丢失：{}",
+                sh.name
+            );
+        }
+        if let Some(map) = &bindings {
+            let part = sh.source_part.as_deref().unwrap_or_default();
+            let actual_code = map
+                .get(part)
+                .and_then(|v| v.as_deref())
+                .unwrap_or_default();
+            anyhow::ensure!(
+                actual_code == com_sh.code_name,
+                "VBA 工作表 CodeName 发生变化：{}",
+                sh.name
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn verify_open_report(_: &Workbook, _: &Path, _: bool, _: &office::ConvertReport) -> Result<()> {
+    Ok(())
+}
+
+/// Fast preflighted Office load for BIFF8 files (`.xls`, `.et`, `.ett`):
+/// avoids throwaway `load_rust`, redundant digests, redundant CFB opens,
+/// and redundant full-stream `inspect` scans.
+pub(super) fn load_preflighted(
+    path: &Path,
+    pf: &office::BiffPreflight,
+    ctrl: Option<Arc<LoadControl>>,
+) -> Result<(Workbook, LoadDiag)> {
+    anyhow::ensure!(pf.inspect_stream.is_ok(), "{}", pf.inspect_stream.as_ref().unwrap_err());
+    anyhow::ensure!(
+        !pf.has_file_sharing,
+        "转换不能核验修改密码或允许编辑区域，请保留原件"
+    );
+    anyhow::ensure!(!pf.has_unsafe_formula, "工作簿包含外部调用公式");
+
+    let directory = Arc::new(private_workbook_dir()?);
+    let input = directory
+        .path()
+        .join("input")
+        .with_extension(path.extension().unwrap_or_default());
+    if let Some(raw_bytes) = &pf.raw_bytes {
+        std::fs::write(&input, raw_bytes)?;
+    } else {
+        std::fs::copy(path, &input)?;
+    }
+    #[cfg(windows)]
+    {
+        let mut permissions = std::fs::metadata(&input)?.permissions();
+        if permissions.readonly() {
+            permissions.set_readonly(false);
+            std::fs::set_permissions(&input, permissions)?;
+        }
+    }
+
+    let attachments = office::attachments::prepare_preflighted(
+        &input,
+        &directory,
+        pf.format,
+        pf.has_vba,
+        pf.has_extra_streams,
+    )?;
+    let normalized = directory.path().join(if pf.has_vba {
+        "source.xlsm"
+    } else {
+        "source.xlsx"
+    });
+    if let Some(c) = ctrl.as_deref() {
+        c.set_stage(LOAD_STAGE_OFFICE_CONVERT);
+    }
+    let report = office::convert_with_report(
+        &input,
+        &normalized,
+        None,
+        pf.format,
+        if pf.has_vba { 52 } else { 51 },
+        "",
+        pf.calc_manual,
+        pf.has_vba,
+        pf.has_wps_ext,
+        ctrl.as_deref(),
+    )?;
+    if let Some(c) = ctrl.as_deref() {
+        c.set_stage(LOAD_STAGE_PARSING);
+    }
+    let (mut wb, mut diag) = load_rust(&normalized, ctrl.clone())?;
+    if let Some(c) = ctrl.as_deref() {
+        c.set_stage(LOAD_STAGE_VERIFYING);
+    }
+    anyhow::ensure!(
+        !diag.has_fatal(),
+        "中间工作簿无法完整读取：{}",
+        diag.summary()
+    );
+    // Restore original BIFF8 calc_manual (COM stayed in xlCalculationManual on open
+    // to skip redundant Excel recalculation), guard against synthetic calcId, and
+    // re-run `mark_uncalculated_import` under the restored calc mode so empty cached
+    // formula cells are never missed.
+    wb.calc_manual = pf.calc_manual;
+    if !pf.biff_cache_current {
+        diag.open_formula_cache.declared_current = false;
+    }
+    mark_uncalculated_import(&mut wb, pf.has_uncalced);
+    verify_open_report(&wb, &normalized, pf.has_vba, &report)?;
+    anyhow::ensure!(
+        binary::native::digest(path)? == pf.digest,
+        "打开期间来源已变化，请重新打开"
+    );
+    office::check_project_model(&wb, pf.has_vba)?;
+    if let Some(parts) = &attachments {
+        diag.push(
+            None,
+            "Workbook",
+            "原生格式附属部件",
+            format!(
+                "已保留 {}。专有部件内的地址不随行列移动。",
+                parts.description()?
+            ),
+            false,
+        );
+    }
+    let _ = std::fs::remove_file(input);
+    wb.path = Some(path.to_path_buf());
+    wb.office_source = Some(Arc::new(Source {
+        original_digest: pf.digest,
+        attachments: attachments.clone(),
+        simple_biff_source: false,
+        wps_origin: pf.has_wps_ext,
+        password_mode: None,
+        normalized,
+        has_normalized: true,
+        _directory: Some(directory),
+    }));
+    Ok((wb, diag))
+}
+
 pub(super) fn load(
     path: &Path,
     raw: &Workbook,
@@ -27,13 +242,18 @@ pub(super) fn load(
     let digest = binary::native::digest(&input)?;
     let wps_origin = office::has_wps_extension(&input);
     let attachments = office::attachments::prepare(&input, &directory, format, raw.has_vba)?;
-    office::inspect_project(&input, raw.has_vba)?;
+    if attachments.is_none() && raw.has_vba {
+        office::inspect_project(&input, raw.has_vba)?;
+    }
     let normalized = directory.path().join(if raw.has_vba {
         "source.xlsm"
     } else {
         "source.xlsx"
     });
-    office::convert(
+    if let Some(c) = ctrl.as_deref() {
+        c.set_stage(LOAD_STAGE_OFFICE_CONVERT);
+    }
+    let report = office::convert_with_report(
         &input,
         &normalized,
         None,
@@ -45,12 +265,21 @@ pub(super) fn load(
         wps_origin,
         ctrl.as_deref(),
     )?;
-    let (mut wb, mut diag) = load_rust(&normalized, ctrl)?;
+    if let Some(c) = ctrl.as_deref() {
+        c.set_stage(LOAD_STAGE_PARSING);
+    }
+    let (mut wb, mut diag) = load_rust(&normalized, ctrl.clone())?;
+    if let Some(c) = ctrl.as_deref() {
+        c.set_stage(LOAD_STAGE_VERIFYING);
+    }
     anyhow::ensure!(
         !diag.has_fatal(),
         "中间工作簿无法完整读取：{}",
         diag.summary()
     );
+    wb.calc_manual = raw.calc_manual;
+    mark_uncalculated_import(&mut wb, false);
+    verify_open_report(&wb, &normalized, raw.has_vba, &report)?;
     anyhow::ensure!(
         binary::native::digest(path)? == digest,
         "打开期间来源已变化，请重新打开"
@@ -80,7 +309,8 @@ pub(super) fn load(
         wps_origin,
         password_mode: None,
         normalized,
-        _directory: directory,
+        has_normalized: true,
+        _directory: Some(directory),
     }));
     Ok((wb, diag))
 }
@@ -95,8 +325,11 @@ pub(super) fn uses_provider(wb: &Workbook, target: &Path) -> bool {
     if let Some(source) = &wb.office_source {
         if fmt == 56
             && source.simple_biff_source
-            && source.password_mode.is_some()
+            && source.attachments.is_none()
             && wb.names.is_empty()
+            && wb.links.is_empty()
+            && wb.sources.is_empty()
+            && wb.external_pivots.is_empty()
             && crate::xls_write::lossy_features(wb).is_empty()
         {
             return false;
@@ -218,6 +451,66 @@ fn normalize_number_format(fmt: &str) -> String {
     out
 }
 
+fn equivalent_dxf(a: &crate::cf::Dxf, b: &crate::cf::Dxf) -> bool {
+    if a == b {
+        return true;
+    }
+    let mut na = a.clone();
+    let mut nb = b.clone();
+    na.num_fmt = na.num_fmt.as_deref().map(normalize_number_format);
+    nb.num_fmt = nb.num_fmt.as_deref().map(normalize_number_format);
+    na == nb
+}
+
+fn cf_kind_without_dxf(kind: &crate::cf::CfKind) -> crate::cf::CfKind {
+    use crate::cf::CfKind;
+    let mut out = kind.clone();
+    // Normalize the raw workbook-wide <dxfs> table index to 0; the actual resolved
+    // Dxf style is compared directly by value so benign <dxfs> deduplication/reordering
+    // across `.xlsx -> .xls -> .xlsx` roundtrips does not cause false mismatches.
+    match &mut out {
+        CfKind::CellIs { dxf, .. }
+        | CfKind::Text { dxf, .. }
+        | CfKind::TextMatch { dxf, .. }
+        | CfKind::TimePeriod { dxf, .. }
+        | CfKind::Blanks { dxf, .. }
+        | CfKind::Errors { dxf, .. }
+        | CfKind::Dup { dxf, .. }
+        | CfKind::Top { dxf, .. }
+        | CfKind::Avg { dxf, .. }
+        | CfKind::Expr { dxf, .. } => *dxf = 0,
+        CfKind::Scale { .. } | CfKind::Bar { .. } | CfKind::IconSet { .. } => {}
+    }
+    out
+}
+
+fn equivalent_cf_sheets(a: &crate::cf::CfSheet, b: &crate::cf::CfSheet) -> bool {
+    if a.blocks.len() != b.blocks.len() {
+        return false;
+    }
+    a.blocks.iter().zip(&b.blocks).all(|(ba, bb)| {
+        ba.ranges == bb.ranges
+            && ba.rules.len() == bb.rules.len()
+            && ba.rules.iter().zip(&bb.rules).all(|(ra, rb)| {
+                if ra.stop != rb.stop
+                    || ra.priority != rb.priority
+                    || cf_kind_without_dxf(&ra.kind) != cf_kind_without_dxf(&rb.kind)
+                {
+                    return false;
+                }
+                match (ra.kind.dxf_id(), rb.kind.dxf_id()) {
+                    (Some(ia), Some(ib)) => match (a.dxfs.get(ia), b.dxfs.get(ib)) {
+                        (Some(da), Some(db)) => equivalent_dxf(da, db),
+                        (None, None) => true,
+                        _ => false,
+                    },
+                    (None, None) => true,
+                    _ => false,
+                }
+            })
+    })
+}
+
 fn equivalent_style(a: &crate::style::CellStyle, b: &crate::style::CellStyle) -> bool {
     if a == b {
         return true;
@@ -267,21 +560,37 @@ fn verify_cells(expected: &Workbook, actual: &Workbook) -> Result<()> {
                 pos.col + 1
             );
         }
+        anyhow::ensure!(a.notes == b.notes, "原生复开工作表批注属性改变：{}", a.name);
         anyhow::ensure!(
-            a.notes == b.notes
-                && a.charts.len() == b.charts.len()
-                && a.dv == b.dv
-                && a.hyperlinks.len() == b.hyperlinks.len()
+            a.charts.len() == b.charts.len(),
+            "原生复开工作表图表数量改变：{}",
+            a.name
+        );
+        anyhow::ensure!(a.dv == b.dv, "原生复开工作表数据验证属性改变：{}", a.name);
+        anyhow::ensure!(
+            a.hyperlinks.len() == b.hyperlinks.len()
                 && a.hyperlinks.iter().all(|(key, link)| b
                     .hyperlinks
                     .get(key)
-                    .is_some_and(|other| equivalent_link(link, other)))
-                && a.filter == b.filter
-                && a.cf.blocks == b.cf.blocks
-                && a.merges == b.merges
-                && a.protection == b.protection
-                && equivalent_rich_maps(expected, a, actual, b),
-            "原生复开工作表对象属性改变：{}",
+                    .is_some_and(|other| equivalent_link(link, other))),
+            "原生复开工作表超链接属性改变：{}",
+            a.name
+        );
+        anyhow::ensure!(a.filter == b.filter, "原生复开工作表筛选属性改变：{}", a.name);
+        anyhow::ensure!(
+            equivalent_cf_sheets(&a.cf, &b.cf),
+            "原生复开工作表条件格式属性改变：{}",
+            a.name
+        );
+        anyhow::ensure!(a.merges == b.merges, "原生复开工作表合并区域改变：{}", a.name);
+        anyhow::ensure!(
+            a.protection == b.protection,
+            "原生复开工作表保护属性改变：{}",
+            a.name
+        );
+        anyhow::ensure!(
+            equivalent_rich_maps(expected, a, actual, b),
+            "原生复开工作表富文本属性改变：{}",
             a.name
         );
         for (pos, _, style) in a.iter_with_styles() {
@@ -363,7 +672,8 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
             .office_source
             .as_ref()
             .context("缺少原格式工作簿的来源")?;
-        let (baseline, diag) = load_rust(&source.normalized, None)?;
+        let norm_path = source.normalized_path().context("缺少原格式工作簿的来源")?;
+        let (baseline, diag) = load_rust(norm_path, None)?;
         anyhow::ensure!(!diag.has_fatal(), "无法验证原工作簿保护");
         if let Some(protection) = &baseline.protection {
             anyhow::ensure!(
@@ -418,7 +728,7 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
     });
     let mut copy = wb.clone();
     if let Some(source) = &wb.office_source {
-        copy.path = Some(source.normalized.clone());
+        copy.path = source.normalized_path().map(Path::to_path_buf);
     } else if let Some(base) = wb
         .path
         .as_deref()
@@ -437,9 +747,13 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
     let mut receipt = write_ooxml_with_cache(&normalized, &mut Cow::Owned(copy), None, None)?;
     office::inspect_project(&normalized, wb.has_vba)?;
     if wb.has_vba {
-        let before = wb.office_source.as_ref().context("缺少 VBA 工作簿的来源")?;
+        let before = wb
+            .office_source
+            .as_ref()
+            .and_then(|s| s.normalized_path())
+            .context("缺少 VBA 工作簿的来源")?;
         anyhow::ensure!(
-            vba_bindings(&before.normalized)? == vba_bindings(&normalized)?,
+            vba_bindings(before)? == vba_bindings(&normalized)?,
             "VBA 工程所绑定的工作簿或工作表 CodeName 发生变化"
         );
     }
@@ -508,15 +822,21 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
         // Workbook stream written into the original compound container.
         crate::crypto::verify_password(&output, password)?;
     }
-    std::fs::copy(&output, path)?;
+    let output_bytes = std::fs::read(&output)?;
+    let output_digest: [u8; 32] = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(&output_bytes).into()
+    };
+    std::fs::write(path, &output_bytes)?;
     receipt.office_source = Some(Arc::new(Source {
-        original_digest: binary::native::digest(&output)?,
+        original_digest: output_digest,
         attachments,
         simple_biff_source: false,
         wps_origin,
         password_mode: actual_cipher,
         normalized,
-        _directory: directory,
+        has_normalized: true,
+        _directory: Some(directory),
     }));
     std::fs::remove_file(output)?;
     std::fs::remove_file(echo)?;
@@ -524,29 +844,29 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
     Ok(receipt)
 }
 
-pub(super) fn simple_biff_receipt(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
+pub(super) fn simple_biff_receipt(
+    staged: &Path,
+    target_path: &Path,
+    wb: &Workbook,
+) -> Result<SaveReceipt> {
     let mut receipt = SaveReceipt {
         source_encryption: wb.encryption.clone(),
         cleared_audit: true,
         ..Default::default()
     };
     if let Some(source) = &wb.office_source {
-        let directory = Arc::new(private_workbook_dir()?);
-        let normalized = directory.path().join("edited.xlsx");
-        let mut copy = wb.clone();
-        copy.path = Some(source.normalized.clone());
-        copy.office_source = None;
-        copy.source_encryption = None;
-        copy.encryption = None;
-        receipt = write_ooxml_with_cache(&normalized, &mut Cow::Owned(copy), None, None)?;
+        // Lazy native simple-BIFF receipt: no throwaway `edited.xlsx` OOXML write needed!
+        // If a later edit adds rich objects (notes/CF/DV/charts), `office::stage` builds
+        // `edited.xlsx` directly from the in-memory `Workbook`.
         receipt.office_source = Some(Arc::new(Source {
-            original_digest: binary::native::digest(path)?,
-            normalized,
+            original_digest: binary::native::digest(staged)?,
+            normalized: target_path.to_path_buf(),
+            has_normalized: false,
             attachments: None,
             simple_biff_source: true,
             wps_origin: source.wps_origin,
-            password_mode: crate::crypto::biff::password_mode(path)?,
-            _directory: directory,
+            password_mode: crate::crypto::biff::password_mode(staged)?,
+            _directory: None,
         }));
         receipt.source_encryption = wb.encryption.clone();
         receipt.cleared_audit = true;
@@ -640,5 +960,57 @@ mod tests {
         a.format = "0".into();
         b.format = r"\0".into();
         assert!(!equivalent_style(&a, &b));
+    }
+
+    #[test]
+    fn equivalent_cf_sheets_resolves_reordered_dxfs_and_rejects_style_changes() {
+        use crate::cf::{CfBlock, CfKind, CfOp, CfRule, CfSheet, Dxf};
+        let red = Dxf {
+            fill: Some([0xFF, 0xCC, 0xCC]),
+            bold: true,
+            ..Default::default()
+        };
+        let green = Dxf {
+            fill: Some([0xCC, 0xFF, 0xCC]),
+            ..Default::default()
+        };
+        let a = CfSheet {
+            blocks: vec![CfBlock {
+                ranges: vec![(0, 0, 10, 0)],
+                rules: vec![CfRule {
+                    kind: CfKind::CellIs {
+                        op: CfOp::Greater,
+                        a: "100".into(),
+                        b: String::new(),
+                        dxf: 1,
+                    },
+                    stop: false,
+                    priority: 1,
+                }],
+            }],
+            dxfs: vec![green.clone(), red.clone()],
+            ..Default::default()
+        };
+        let mut b = CfSheet {
+            blocks: vec![CfBlock {
+                ranges: vec![(0, 0, 10, 0)],
+                rules: vec![CfRule {
+                    kind: CfKind::CellIs {
+                        op: CfOp::Greater,
+                        a: "100".into(),
+                        b: String::new(),
+                        dxf: 0,
+                    },
+                    stop: false,
+                    priority: 1,
+                }],
+            }],
+            dxfs: vec![red.clone()],
+            ..Default::default()
+        };
+        assert!(equivalent_cf_sheets(&a, &b));
+        // Actual fill color change in resolved Dxf must fail!
+        b.dxfs[0].fill = Some([0x00, 0x00, 0xFF]);
+        assert!(!equivalent_cf_sheets(&a, &b));
     }
 }
