@@ -120,16 +120,16 @@ fn load_biff_fast_for_stage(
     path: &Path,
     stream: &[u8],
     has_vba: bool,
-) -> Option<(Workbook, LoadDiag)> {
-    let res = crate::xls_read::load_biff_fast_stream(path, stream, has_vba, None).ok()?;
+) -> Result<Option<(Workbook, LoadDiag)>> {
+    let res = crate::xls_read::load_biff_fast_stream(path, stream, has_vba, None)?;
     if !res.formulas_complete {
-        return None;
+        return Ok(None);
     }
     let mut diag = LoadDiag::default();
     super::binary::apply_biff_missing_features(&res.missing_features, &mut diag);
     let mut wb = res.workbook;
     wb.load_incomplete = diag.has_fatal();
-    Some((wb, diag))
+    Ok(Some((wb, diag)))
 }
 
 struct Layout {
@@ -522,7 +522,7 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
     // 优先复用已读入内存的 Workbook 流走稀疏原生加载，避免 calamine 稠密矩阵与重复磁盘读取；
     // 若调用方工作簿由旧 calamine 路径加载导致公式格式/富文本差异，则回退 `super::load_rust` 复核（不放宽任何安全检查）。
     let (base, mut sheet_changes, used_fast_loader) =
-        match load_biff_fast_for_stage(staged, &data, has_vba) {
+        match load_biff_fast_for_stage(staged, &data, has_vba)? {
             Some((fast_base, fast_diag))
                 if check_wb_invariants(&fast_base, &fast_diag).is_ok() =>
             {
@@ -693,7 +693,7 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
     }
     ensure!(actual == expected, "原生记录写回核验失败");
     let (roundtrip, diag) = if used_fast_loader {
-        match load_biff_fast_for_stage(staged, &actual, actual_vba) {
+        match load_biff_fast_for_stage(staged, &actual, actual_vba)? {
             Some(pair) => pair,
             None => super::load_rust(staged, None)?,
         }

@@ -502,43 +502,38 @@ fn load_biff_native_stream(
         c.set_stage(LOAD_STAGE_PARSING);
     }
     let stream = &pf.wb_stream;
-    if pf.is_biff8 {
-        let cancel_fn = || ctrl.as_deref().is_some_and(LoadControl::is_cancelled);
-        match crate::xls_read::load_biff_fast_stream(path, stream, pf.has_vba, Some(&cancel_fn)) {
-            Ok(res) => {
-                set_load_kind(LOAD_KIND_BIFF_CALAMINE);
-                let mut wb = res.workbook;
-                let mut diag = LoadDiag::default();
-                binary::apply_biff_missing_features(&res.missing_features, &mut diag);
-                if !res.formulas_complete {
-                    let detail = res
-                        .formula_issues
-                        .first()
-                        .map(|(sh, r, c, msg)| {
-                            format!(
-                                "{}!{}：{}（共 {} 处公式未完整解码）",
-                                sh,
-                                crate::model::cell_name(*r, *c),
-                                msg,
-                                res.formula_issues.len()
-                            )
-                        })
-                        .unwrap_or_else(|| "工作簿包含无法完整解码的 BIFF8 公式".into());
-                    diag.push(None, "Workbook", "全部公式", detail, true);
-                }
-                diag.open_formula_cache.declared_current = res.cache_declared_current;
-                diag.open_formula_cache.dirty_formulas = res.dirty_formulas;
-                wb.load_incomplete = diag.has_fatal();
-                mark_uncalculated_import(&mut wb, pf.has_uncalced);
-                return Ok((wb, diag));
+    let cancel_fn = || ctrl.as_deref().is_some_and(LoadControl::is_cancelled);
+    match crate::xls_read::try_load_biff8(path, stream, pf.has_vba, Some(&cancel_fn)) {
+        Ok(Some(res)) => {
+            set_load_kind(LOAD_KIND_BIFF_CALAMINE);
+            let mut wb = res.workbook;
+            let mut diag = LoadDiag::default();
+            binary::apply_biff_missing_features(&res.missing_features, &mut diag);
+            if !res.formulas_complete {
+                let detail = res
+                    .formula_issues
+                    .first()
+                    .map(|(sh, r, c, msg)| {
+                        format!(
+                            "{}!{}：{}（共 {} 处公式未完整解码）",
+                            sh,
+                            crate::model::cell_name(*r, *c),
+                            msg,
+                            res.formula_issues.len()
+                        )
+                    })
+                    .unwrap_or_else(|| "工作簿包含无法完整解码的 BIFF8 公式".into());
+                diag.push(None, "Workbook", "全部公式", detail, true);
             }
-            Err(_) if ctrl.as_deref().is_some_and(LoadControl::is_cancelled) => {
-                anyhow::bail!(LOAD_CANCELLED_ERR);
-            }
-            Err(_) => {
-                // Fall through to calamine / legacy fallback for non-BIFF8 or malformed streams.
-            }
+            diag.open_formula_cache.declared_current = res.cache_declared_current;
+            diag.open_formula_cache.dirty_formulas = res.dirty_formulas;
+            wb.load_incomplete = diag.has_fatal();
+            mark_uncalculated_import(&mut wb, pf.has_uncalced);
+            return Ok((wb, diag));
         }
+        Err(_) if cancel_fn() => anyhow::bail!(LOAD_CANCELLED_ERR),
+        Err(e) => return Err(e),
+        Ok(None) => {}
     }
     if pf.uses_default_password {
         return load_rust(path, ctrl);
@@ -643,6 +638,7 @@ fn load_document_contents(
             // Complex BIFF8 (.xls with rich objects/VBA/attachments/ETExtData, or .et/.ett):
             // route straight into preflighted pure-Rust COM without a throwaway `load_rust`.
             if office_enabled && pf.can_use_office_directly() && !pf.is_clean_native_xls() {
+                crate::xls_read::validate_biff8_for_fallback(&pf.wb_stream)?;
                 office_attempted = true;
                 match office::load_preflighted(path, &pf, ctrl.clone()) {
                     Ok(result) => return Ok(result),
@@ -1306,6 +1302,7 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
     }
     if is_cfb {
         if let Some(xls_stream) = crate::cfb::read_workbook_stream_file(path) {
+            crate::xls_read::validate_biff8_for_fallback(&xls_stream)?;
             binary::diagnose_biff(&xls_stream, &mut diag);
             apply_xls_meta_stream(&xls_stream, &mut wb);
             wb.calc_manual = crate::xls_read::read_calc_manual_stream(&xls_stream);
@@ -2288,9 +2285,7 @@ fn verify_saved_package_against(
             };
             if let Some(sname) = stream_name {
                 let mut wb_stream = Vec::new();
-                if let Ok(mut st) = cf.open_stream(sname) {
-                    let _ = st.read_to_end(&mut wb_stream);
-                }
+                cf.open_stream(sname)?.read_to_end(&mut wb_stream)?;
                 let mut off = 0usize;
                 let mut seen_eof = false;
                 while off < wb_stream.len() {
@@ -2311,6 +2306,8 @@ fn verify_saved_package_against(
                     seen_eof = rec_id == 0x000A;
                     off += 4 + rec_len;
                 }
+                crate::xls_read::load_from_stream(path, &wb_stream)?;
+                return Ok(());
             }
         }
         if crate::xls_read::load(path).is_ok() {

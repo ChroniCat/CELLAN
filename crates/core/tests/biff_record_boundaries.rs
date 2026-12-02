@@ -1,5 +1,6 @@
 use sheetcore::Value;
 use sheetcore::xls_read::{load_biff_fast_stream, preflight_biff_stream};
+use std::io::Write;
 use std::path::Path;
 #[path = "support/stress.rs"]
 mod stress;
@@ -39,9 +40,65 @@ fn workbook(row: u16, col: u8, value: u32) -> (Vec<u8>, [usize; 2], [usize; 2]) 
 
 #[test]
 fn missing_final_worksheet_eof_is_an_incomplete_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cut.xls");
     let (mut stream, _, _) = workbook(1, 2, 42);
+    write_container(&path, "Workbook", &stream);
+    assert_eq!(
+        sheetcore::xlsx::load(&path).unwrap().sheets[1].value(1, 2),
+        Value::Number(43.)
+    );
+    sheetcore::xlsx::verify_saved_package(&path).unwrap();
     stream.truncate(stream.len() - 4);
-    assert!(load_biff_fast_stream(Path::new("cut.xls"), &stream, false, None).is_err());
+    write_container(&path, "Workbook", &stream);
+    let results = [
+        (
+            "fast",
+            load_biff_fast_stream(&path, &stream, false, None).is_err(),
+        ),
+        (
+            "read_stream",
+            sheetcore::xls_read::read_stream(&stream).is_err(),
+        ),
+        (
+            "load_from_stream",
+            sheetcore::xls_read::load_from_stream(&path, &stream).is_err(),
+        ),
+        ("xls_read::load", sheetcore::xls_read::load(&path).is_err()),
+        ("xlsx::load", sheetcore::xlsx::load(&path).is_err()),
+        (
+            "verify_saved_package",
+            sheetcore::xlsx::verify_saved_package(&path).is_err(),
+        ),
+    ];
+    assert!(results.iter().all(|(_, rejected)| *rejected), "{results:?}");
+}
+
+fn write_container(path: &Path, part: &str, stream: &[u8]) {
+    let mut cf = cfb::create(path).unwrap();
+    cf.create_stream(part).unwrap().write_all(stream).unwrap();
+}
+
+#[test]
+fn biff5_book_stream_keeps_legacy_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.xls");
+    let mut stream = vec![];
+    record(&mut stream, 0x809, &[0, 5, 5, 0, 0, 0, 0, 0]);
+    let bound = record(&mut stream, 0x85, &[0, 0, 0, 0, 0, 0, 3, b'O', b'l', b'd']);
+    record(&mut stream, 0xa, &[]);
+    let start = stream.len() as u32;
+    stream[bound..bound + 4].copy_from_slice(&start.to_le_bytes());
+    record(&mut stream, 0x809, &[0, 5, 0x10, 0, 0, 0, 0, 0]);
+    let mut number = vec![0; 6];
+    number.extend_from_slice(&17.5_f64.to_le_bytes());
+    record(&mut stream, 0x203, &number);
+    record(&mut stream, 0xa, &[]);
+    write_container(&path, "Book", &stream);
+    let book = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(book.sheets[0].name, "Old");
+    assert_eq!(book.sheets[0].value(0, 0), Value::Number(17.5));
+    sheetcore::xlsx::verify_saved_package(&path).unwrap();
 }
 
 #[test]
@@ -102,6 +159,11 @@ fn delimited_worksheet_records_are_confined_to_their_own_stream() {
             assert!(
                 load_biff_fast_stream(path, &stream, false, None).is_err(),
                 "incomplete sheet accepted at seed={seed}, step={step}"
+            );
+            assert!(
+                sheetcore::xls_read::load_from_stream(path, &stream).is_err()
+                    && sheetcore::xls_read::read_stream(&stream).is_err(),
+                "compatibility reader accepted incomplete sheet at seed={seed}, step={step}"
             );
         }
     }

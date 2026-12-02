@@ -14,7 +14,7 @@ use crate::xls_formula::{
     parse_name_record, parse_supbook,
 };
 use crate::xls_style::{BiffStyleBuilder, ResolvedFont};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -73,6 +73,107 @@ fn u16le(b: &[u8], i: usize) -> Option<u16> {
 fn u32le(b: &[u8], i: usize) -> Option<u32> {
     let slice = b.get(i..i + 4)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn is_biff8_workbook(stream: &[u8]) -> bool {
+    u16le(stream, 0) == Some(BOF)
+        && u16le(stream, 4) == Some(0x0600)
+        && u16le(stream, 6) == Some(0x0005)
+}
+
+fn check_sheet_bounds(
+    start: usize,
+    limit: usize,
+    globals_end: usize,
+    stream_len: usize,
+) -> Result<()> {
+    ensure!(
+        globals_end <= start && start < limit && limit <= stream_len,
+        "工作表偏移错误"
+    );
+    Ok(())
+}
+
+fn check_sheet_bof(stream: &[u8], start: usize, worksheet: bool) -> Result<()> {
+    ensure!(
+        u16le(stream, start) == Some(BOF)
+            && u16le(stream, start + 2).is_some_and(|len| len >= 4)
+            && u16le(stream, start + 4) == Some(0x0600)
+            && (!worksheet || u16le(stream, start + 6) == Some(0x0010)),
+        "工作表 BOF 与 BOUNDSHEET 不匹配"
+    );
+    Ok(())
+}
+
+fn next_record<'a>(stream: &'a [u8], pos: &mut usize) -> Result<(u16, &'a [u8])> {
+    let typ = u16le(stream, *pos).context("BIFF8 子流截断或缺少 EOF")?;
+    let len = u16le(stream, *pos + 2).context("BIFF8 记录头不完整")?;
+    let start = *pos + 4;
+    let end = start + usize::from(len);
+    let body = stream.get(start..end).context("BIFF8 记录体不完整")?;
+    *pos = end;
+    Ok((typ, body))
+}
+
+fn scan_sheet_records(
+    stream: &[u8],
+    start: usize,
+    worksheet: bool,
+    mut visit: impl FnMut(u16, &[u8]),
+) -> Result<()> {
+    check_sheet_bof(stream, start, worksheet)?;
+    let mut pos = start;
+    let mut depth = 0usize;
+    loop {
+        let (typ, body) = next_record(stream, &mut pos)?;
+        visit(typ, body);
+        match typ {
+            BOF => depth += 1,
+            EOF => {
+                ensure!(body.is_empty(), "工作表 EOF 记录长度错误");
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The compatibility readers can return partial data from a truncated worksheet.
+/// Check the record envelopes before sending a BIFF8 stream to one of those readers.
+pub(crate) fn validate_biff8_for_fallback(stream: &[u8]) -> Result<()> {
+    if !is_biff8_workbook(stream) {
+        return Ok(());
+    }
+    let mut slots = Vec::new();
+    let mut pos = 0;
+    loop {
+        let start = pos;
+        let (typ, body) = next_record(stream, &mut pos)?;
+        match typ {
+            BOF => ensure!(body.len() >= 4 && start == 0, "工作簿全局记录不完整"),
+            BOUNDSHEET => {
+                ensure!(body.len() >= 8, "工作表 BOUNDSHEET 不完整");
+                slots.push((u32le(body, 0).unwrap() as usize, body[5] == 0));
+            }
+            EOF => {
+                ensure!(body.is_empty(), "工作簿全局记录不完整");
+                break;
+            }
+            _ => {}
+        }
+    }
+    ensure!(!slots.is_empty(), "没有 BOUNDSHEET");
+    slots.sort_unstable_by_key(|slot| slot.0);
+    let globals_end = pos;
+    for (idx, &(start, worksheet)) in slots.iter().enumerate() {
+        let limit = slots.get(idx + 1).map_or(stream.len(), |slot| slot.0);
+        check_sheet_bounds(start, limit, globals_end, stream.len())?;
+        scan_sheet_records(&stream[..limit], start, worksheet, |_, _| {})?;
+    }
+    Ok(())
 }
 
 /// BIFF8 8-bit 压缩字符串按 MS-XLS 规范为 ISO-8859-1（逐字节零扩展为码点），不能用 UTF-8 lossy。
@@ -814,25 +915,29 @@ fn set_biff_cell_style(sheet: &mut Sheet, row: u32, col: u32, style: u16) {
 }
 
 /// 快速、稀疏、单流两趟（Globals + 逐表线性扫描）原生 BIFF8 加载器。
-/// 仅在非 BIFF8（如 BIFF2-5）或无合法 BOUNDSHEET 时返回 `Err`，供调用方安全回退 `calamine`。
+/// 兼容读取器只可接收结构完整的 BIFF8 工作簿，旧版 BIFF 单独走兼容路径。
 pub fn load_biff_fast_stream(
     path: &Path,
     stream: &[u8],
     has_vba: bool,
     cancelled: Option<&dyn Fn() -> bool>,
 ) -> Result<BiffLoadResult> {
-    if stream.len() < 8 {
-        bail!("BIFF8 流过短");
+    try_load_biff8(path, stream, has_vba, cancelled)?
+        .ok_or_else(|| anyhow::anyhow!("不是 BIFF8 工作簿或没有普通工作表"))
+}
+
+/// Only unsupported input may go on to a compatibility reader. A recognized
+/// workbook with broken record boundaries returns its original parse error.
+pub(crate) fn try_load_biff8(
+    path: &Path,
+    stream: &[u8],
+    has_vba: bool,
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> Result<Option<BiffLoadResult>> {
+    if !is_biff8_workbook(stream) {
+        return Ok(None);
     }
-    let first_id = u16le(stream, 0).unwrap_or(0);
-    let first_len = u16le(stream, 2).unwrap_or(0) as usize;
-    if first_id != BOF
-        || first_len < 4
-        || u16le(stream, 4) != Some(0x0600)
-        || u16le(stream, 6) != Some(0x0005)
-    {
-        bail!("不是 BIFF8 工作簿流");
-    }
+    ensure!(u16le(stream, 2).is_some_and(|len| len >= 4), "工作簿 BOF 不完整");
 
     let mut missing: BTreeSet<&'static str> = BTreeSet::new();
     let mut style_builder = BiffStyleBuilder::new();
@@ -878,6 +983,7 @@ pub fn load_biff_fast_stream(
 
         match typ {
             EOF => break,
+            BOF if i != 0 => bail!("工作簿全局记录不完整"),
             DATEMODE if body.len() >= 2 => {
                 date1904 = u16le(body, 0) == Some(1);
             }
@@ -926,7 +1032,8 @@ pub fn load_biff_fast_stream(
                     recalc_id_nonzero = false;
                 }
             }
-            BOUNDSHEET if body.len() >= 8 => {
+            BOUNDSHEET => {
+                ensure!(body.len() >= 8, "工作表 BOUNDSHEET 不完整");
                 let pos = u32le(body, 0).unwrap_or(0) as usize;
                 let vis = match body[4] & 3 {
                     1 => SheetVisibility::Hidden,
@@ -998,11 +1105,12 @@ pub fn load_biff_fast_stream(
         i = body_end;
     }
 
-    if ws_meta.is_empty() {
-        bail!("没有普通工作表 BOUNDSHEET");
-    }
     if u16le(stream, i) != Some(EOF) || u16le(stream, i + 2) != Some(0) {
         bail!("工作簿全局记录不完整");
+    }
+    if ws_meta.is_empty() {
+        validate_biff8_for_fallback(stream)?;
+        return Ok(None);
     }
     let globals_end = i + 4;
 
@@ -1058,37 +1166,21 @@ pub fn load_biff_fast_stream(
             .get(slot_idx + 1)
             .map(|s| s.bof_offset)
             .unwrap_or(stream.len());
-        if start < globals_end || start >= limit || limit > stream.len() {
-            bail!("工作表偏移错误");
-        }
+        check_sheet_bounds(start, limit, globals_end, stream.len())?;
         // Continuation readers must stop at the same boundary as the record loop.
         let stream = &stream[..limit];
 
         let Some(ws_idx) = all_slots[slot_idx].ws_idx else {
             // Non-worksheet substream (chartsheet/macro): still collect unmodeled diagnostics.
-            let mut p = start;
-            while p + 4 <= limit {
-                let typ = u16le(stream, p).unwrap();
-                let len = u16le(stream, p + 2).unwrap() as usize;
-                let bs = p + 4;
-                let Some(be) = bs.checked_add(len).filter(|&e| e <= limit) else {
-                    break;
-                };
-                if let Some(item) = biff_unmodeled_feature(typ, &stream[bs..be]) {
+            scan_sheet_records(stream, start, false, |typ, body| {
+                if let Some(item) = biff_unmodeled_feature(typ, body) {
                     missing.insert(item);
                 }
-                p = be;
-            }
+            })?;
             continue;
         };
 
-        if u16le(stream, start) != Some(BOF)
-            || u16le(stream, start + 2).is_none_or(|len| len < 4)
-            || u16le(stream, start + 4) != Some(0x0600)
-            || u16le(stream, start + 6) != Some(0x0010)
-        {
-            bail!("工作表 BOF 与 BOUNDSHEET 不匹配");
-        }
+        check_sheet_bof(stream, start, true)?;
         let sh = &mut wb.sheets[ws_idx];
         note_state.reset();
         let mut frozen = false;
@@ -1105,16 +1197,13 @@ pub fn load_biff_fast_stream(
 
         let mut p = start;
         while p + 4 <= limit {
-            let typ = u16le(stream, p).unwrap();
-            let len = u16le(stream, p + 2).unwrap() as usize;
+            let bs = p + 4;
+            let mut be = p;
+            let (typ, body) = next_record(stream, &mut be)?;
+            let len = body.len();
             if typ == 0 && len == 0 && stream[p..limit].iter().all(|&b| b == 0) {
                 break;
             }
-            let bs = p + 4;
-            let Some(be) = bs.checked_add(len).filter(|&e| e <= stream.len()) else {
-                break;
-            };
-            let body = &stream[bs..be];
 
             if let Some(item) = biff_unmodeled_feature(typ, body) {
                 missing.insert(item);
@@ -1126,13 +1215,14 @@ pub fn load_biff_fast_stream(
                 continue;
             }
             if typ == EOF {
+                ensure!(len == 0, "工作表 EOF 记录长度错误");
                 if stream_depth > 1 {
                     stream_depth -= 1;
                     p = be;
                     continue;
                 }
                 if stream_depth == 1 {
-                    saw_worksheet_eof = len == 0;
+                    saw_worksheet_eof = true;
                     break;
                 }
                 p = be;
@@ -1676,17 +1766,18 @@ pub fn load_biff_fast_stream(
         && formulas_complete
         && !missing_cached_string;
 
-    Ok(BiffLoadResult {
+    Ok(Some(BiffLoadResult {
         workbook: wb,
         missing_features: missing.into_iter().collect(),
         formulas_complete,
         formula_issues,
         cache_declared_current,
         dirty_formulas,
-    })
+    }))
 }
 
 pub fn read_stream(stream: &[u8]) -> Result<Vec<SheetData>> {
+    validate_biff8_for_fallback(stream)?;
     // 表名 + BOF 偏移（仅扫 Globals 区段）
     let mut bounds: Vec<(u32, String)> = Vec::new();
     let mut sst: Vec<Arc<str>> = Vec::new();
@@ -1941,12 +2032,7 @@ pub(crate) fn has_vba_project(path: &Path) -> Result<bool> {
 /// 读一个 .xls 文件（单次 CFB 打开 → 原生稀疏 BIFF8 加载器）
 pub fn load(path: &Path) -> Result<Workbook> {
     if let Some(container) = crate::cfb::read_biff_container_file(path, false) {
-        if let Ok(res) = load_biff_fast_stream(path, &container.stream, container.has_vba, None) {
-            return Ok(res.workbook);
-        }
-        let mut wb = load_from_stream(path, &container.stream)?;
-        wb.has_vba = container.has_vba;
-        return Ok(wb);
+        return load_stream_with_vba(path, &container.stream, container.has_vba);
     }
     let bytes = std::fs::read(path)?;
     let cf = crate::cfb::Compound::open(bytes)?;
@@ -1958,16 +2044,15 @@ pub fn load(path: &Path) -> Result<Workbook> {
         .entries
         .iter()
         .any(|e| e.kind == 1 && e.name.eq_ignore_ascii_case("_VBA_PROJECT_CUR"));
-    if let Ok(res) = load_biff_fast_stream(path, &stream, has_vba, None) {
-        return Ok(res.workbook);
-    }
-    let mut wb = load_from_stream(path, &stream)?;
-    wb.has_vba = has_vba;
-    Ok(wb)
+    load_stream_with_vba(path, &stream, has_vba)
 }
 
 pub fn load_from_stream(path: &Path, stream: &[u8]) -> Result<Workbook> {
-    if let Ok(res) = load_biff_fast_stream(path, stream, false, None) {
+    load_stream_with_vba(path, stream, false)
+}
+
+fn load_stream_with_vba(path: &Path, stream: &[u8], has_vba: bool) -> Result<Workbook> {
+    if let Some(res) = try_load_biff8(path, stream, has_vba, None)? {
         return Ok(res.workbook);
     }
     let parsed = read_stream(stream)?;
@@ -1976,6 +2061,7 @@ pub fn load_from_stream(path: &Path, stream: &[u8]) -> Result<Workbook> {
 
     let mut wb = Workbook::new_blank();
     wb.compatibility_version = 1;
+    wb.has_vba = has_vba;
     wb.calc_manual = calc_manual;
     wb.precision_as_displayed = precision_as_displayed(stream);
     if date1904 {
