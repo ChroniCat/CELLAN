@@ -202,3 +202,974 @@ fn missing_welcome_session_cannot_replace_an_existing_workbook() {
     assert_eq!(guest.wb.sheet(0).value(1, 0), Value::Number(1.0));
     host.shutdown();
 }
+
+/// 辅助：将测试中已写出的 `.lock`（以及可选 `.elect`）的 `beat` 改写为过去 `skew_secs` 秒，
+/// 模拟跨机系统时钟偏差（对端时钟比本机快 >20s，导致本机视角 `!is_fresh`）。
+fn rewrite_lock_beat_skew(path: &std::path::Path, skew_secs: u64, also_elect: bool) {
+    let skewed_beat = session_lock::now_secs().saturating_sub(skew_secs);
+    let lp = session_lock::lock_path(path);
+    let raw = std::fs::read_to_string(&lp).expect("lock file should exist");
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        if line.starts_with("beat=") {
+            out.push_str(&format!("beat={skewed_beat}\n"));
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    std::fs::write(&lp, out).unwrap();
+    if also_elect {
+        let ep = session_lock::elect_path(path);
+        if let Ok(eraw) = std::fs::read_to_string(&ep) {
+            let mut eout = String::with_capacity(eraw.len());
+            for line in eraw.lines() {
+                if line.starts_with("beat=") {
+                    eout.push_str(&format!("beat={skewed_beat}\n"));
+                } else {
+                    eout.push_str(line);
+                    eout.push('\n');
+                }
+            }
+            std::fs::write(&ep, eout).unwrap();
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&ep) {
+                let old_mtime = std::time::SystemTime::now()
+                    .checked_sub(Duration::from_secs(skew_secs))
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                let _ = f.set_modified(old_mtime);
+            }
+        }
+    }
+}
+
+fn poll_apps_with_monitor_until(
+    apps: &mut [&mut SheetApp],
+    ctx: &egui::Context,
+    timeout_ms: u64,
+    what: &str,
+    pred: impl Fn(&[&mut SheetApp]) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while Instant::now() < deadline {
+        for a in apps.iter_mut() {
+            a.poll_net();
+            a.tick_session_monitor(ctx);
+        }
+        if pred(apps) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let diag: Vec<String> = apps
+        .iter()
+        .map(|a| {
+            format!(
+                "{}(hosting={}, joined={}, peers={}, room={:?}, status={})",
+                a.my_name,
+                a.net.as_ref().is_some_and(|n| n.hosting),
+                a.joined_doc,
+                a.peers_list.len(),
+                a.net.as_ref().map(|n| n.connected_room_id()),
+                a.status
+            )
+        })
+        .collect();
+    panic!("timeout waiting for {what}: {}", diag.join(" | "));
+}
+
+#[test]
+fn three_users_simultaneous_open_and_mid_election_converge_to_single_room() {
+    let env = crate::test_env::TestEnv::new("three-users-simultaneous-open");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let shared_dir = env.path("smb-team");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    let path = shared_dir.join("monthly.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(42.0)).unwrap();
+    session_lock::set_dir_marked_shared(&path, true).unwrap();
+
+    // 1. 模拟三人同一时刻在 3 个独立进程/线程上打开同一共享盘文件（用 Barrier 制造真实并发抢 `.elect` 竞态）
+    let open_barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let done_barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let mut handles = Vec::new();
+    for name in ["张三", "李四", "王五"] {
+        let open_b = open_barrier.clone();
+        let done_b = done_barrier.clone();
+        let p = path.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut u = app();
+            u.my_name = name.into();
+            u.wb = sheetcore::xlsx::load(&p).unwrap();
+            u.auto_share = true;
+            let tctx = egui::Context::default();
+            open_b.wait();
+            u.try_auto_join();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                u.poll_net();
+                u.tick_session_monitor(&tctx);
+                let ready = match u.net.as_ref() {
+                    Some(n) if n.hosting => u.peers_list.len() == 3,
+                    Some(_) => u.joined_doc && u.peers_list.len() == 3,
+                    None => false,
+                };
+                if ready {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            let summary = (
+                u.my_name.clone(),
+                u.net.as_ref().is_some_and(|n| n.hosting),
+                u.joined_doc,
+                u.peers_list.len(),
+                u.net.as_ref().map(|n| {
+                    if n.hosting {
+                        n.session_id.clone()
+                    } else {
+                        n.connected_room_id()
+                    }
+                }),
+                u.status.clone(),
+            );
+            // 等 3 人全部完成汇聚后再统一离开，避免宿主提前退出导致对端断线
+            done_b.wait();
+            u.leave_session();
+            summary
+        }));
+    }
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let hosts = results.iter().filter(|r| r.1).count();
+    let guests_ready = results.iter().filter(|r| !r.1 && r.2).count();
+    assert_eq!(hosts, 1, "并发三人打开必须仅产生 1 个宿主：{results:?}");
+    assert_eq!(guests_ready, 2, "并发三人打开必须有 2 名访客完成同步：{results:?}");
+    assert!(
+        results.iter().all(|r| r.3 == 3),
+        "三人必须全部看到 3 人在线：{results:?}"
+    );
+    let host_room = results.iter().find(|r| r.1).and_then(|r| r.4.clone()).unwrap();
+    assert!(
+        results.iter().all(|r| r.4.as_deref() == Some(host_room.as_str())),
+        "三人必须处于同一个 session_id 房间：{results:?}"
+    );
+    let ctx = egui::Context::default();
+
+    // 2. 模拟 UNC 选主窗口期：宿主 A 刚抢下 `.elect` 但尚未落盘 `.lock` 时，B 与 C 打开文件；
+    //    B 与 C 不得抢走 `.elect` 或自建宿主，待 A 写出 `.lock` 后三人汇聚到同一个房间。
+    let unc_sim_path = shared_dir.join("unc_race.xlsx");
+    sheetcore::xlsx::save_atomic(&unc_sim_path, &book(88.0)).unwrap();
+    let winner_sess = session_lock::new_session_id();
+    assert!(session_lock::claim_election_for(&unc_sim_path, &winner_sess));
+    assert!(session_lock::read(&unc_sim_path).is_none());
+
+    let mut guest_b = app();
+    guest_b.my_name = "乙".into();
+    guest_b.wb = sheetcore::xlsx::load(&unc_sim_path).unwrap();
+    guest_b.auto_share = true;
+    guest_b.try_auto_join();
+    assert!(guest_b.net.is_none(), "选主进行中且无 .lock 时乙不得抢建第二个宿主");
+
+    let mut guest_c = app();
+    guest_c.my_name = "丙".into();
+    guest_c.wb = sheetcore::xlsx::load(&unc_sim_path).unwrap();
+    guest_c.auto_share = true;
+    guest_c.tick_session_monitor(&ctx);
+
+    // 宿主 A 完成监听并写出 `.lock`
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let addr = format!("127.0.0.1:{port}");
+    let secret = session_lock::new_room_secret().unwrap();
+    let started_ms = session_lock::now_ms();
+    let mut host_net = net::host_on_with_session(
+        listener,
+        1,
+        "甲".into(),
+        "unc_race.xlsx".into(),
+        secret.clone(),
+        winner_sess.clone(),
+        started_ms,
+    )
+    .unwrap();
+    host_net.lock_secret = secret.clone();
+    let mut host_a = app();
+    host_a.my_name = "甲".into();
+    host_a.wb = sheetcore::xlsx::load(&unc_sim_path).unwrap();
+    let mut p = Peer::new(1);
+    p.seed_workbook(&host_a.wb);
+    host_net.seed_snapshot(
+        &p,
+        &host_a.wb,
+        sheetcore::sync::Cursor {
+            sheet: 0,
+            site: 1,
+            name: "甲".into(),
+            color: 1,
+            row: 0,
+            col: 0,
+            end_row: None,
+            end_col: None,
+        },
+    );
+    host_a.peer = Some(p);
+    host_a.peers_list = vec![(1, "甲".into(), 1)];
+    host_a.net = Some(host_net);
+    session_lock::write_session_full(
+        &unc_sim_path,
+        &addr,
+        std::slice::from_ref(&addr),
+        "甲",
+        &winner_sess,
+        started_ms,
+        &secret,
+        Some(1),
+    )
+    .unwrap();
+
+    poll_apps_with_monitor_until(
+        &mut [&mut host_a, &mut guest_b, &mut guest_c],
+        &ctx,
+        10_000,
+        "mid-election guests join winner once .lock appears",
+        |ps| {
+            ps[0].net.as_ref().is_some_and(|n| n.hosting)
+                && ps[1].joined_doc
+                && ps[2].joined_doc
+                && ps.iter().all(|a| a.peers_list.len() == 3)
+        },
+    );
+    guest_c.leave_session();
+    guest_b.leave_session();
+    host_a.leave_session();
+}
+
+#[test]
+fn clock_skew_stale_lock_and_elect_still_joins_live_host_and_converges_split_brain() {
+    let env = crate::test_env::TestEnv::new("clock-skew-splitbrain-convergence");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let shared_dir = env.path("smb-skew");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    let path = shared_dir.join("budget.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(500.0)).unwrap();
+    session_lock::set_dir_marked_shared(&path, true).unwrap();
+    let ctx = egui::Context::default();
+
+    // 1. 甲与乙组成 2 人房间
+    let mut host_a = app();
+    host_a.my_name = "甲".into();
+    host_a.wb = sheetcore::xlsx::load(&path).unwrap();
+    host_a.auto_share = true;
+    host_a.try_auto_join();
+    assert!(host_a.net.as_ref().is_some_and(|n| n.hosting));
+
+    let mut guest_b = app();
+    guest_b.my_name = "乙".into();
+    guest_b.wb = sheetcore::xlsx::load(&path).unwrap();
+    guest_b.auto_share = true;
+    guest_b.try_auto_join();
+    poll_apps_with_monitor_until(
+        &mut [&mut host_a, &mut guest_b],
+        &ctx,
+        8_000,
+        "A and B form 2-peer room",
+        |ps| ps[1].joined_doc && ps[0].peers_list.len() == 2 && ps[1].peers_list.len() == 2,
+    );
+    let lock_a_sess = host_a.net.as_ref().unwrap().session_id.clone();
+
+    // 2. 模拟第 3/4 个用户机器时钟比甲快 60 秒（`.lock` 和 `.elect` 的 beat 在其视角均 `!is_fresh`）：
+    //    - 丙走 `try_auto_join()`（模拟映射盘打开）
+    //    - 丁走 `SessionMonitor`（模拟 UNC 异步发现）
+    //    两者必须先做 TCP 探活，发现 `Reachable` 后直接加入甲的房间，绝不抢 `.elect` 或单开「共享中 · 1人」！
+    rewrite_lock_beat_skew(&path, 60, true);
+    assert!(
+        !session_lock::is_fresh(&session_lock::read(&path).unwrap()),
+        "前置条件：.lock 在本机视角应呈过期态以模拟 +60s 时钟偏差"
+    );
+
+    let mut guest_c = app();
+    guest_c.my_name = "丙".into();
+    guest_c.wb = sheetcore::xlsx::load(&path).unwrap();
+    guest_c.auto_share = true;
+    guest_c.try_auto_join();
+    assert!(
+        guest_c.net.as_ref().is_some_and(|n| !n.hosting),
+        "即便 .lock/.elect 看似过期 60s，只要宿主 TCP 可达，丙必须加入而非另起宿主"
+    );
+
+    // 再次回拨 60s 测试 UNC/SessionMonitor 路径
+    rewrite_lock_beat_skew(&path, 60, true);
+    let mut guest_d = app();
+    guest_d.my_name = "丁".into();
+    guest_d.wb = sheetcore::xlsx::load(&path).unwrap();
+    guest_d.auto_share = true;
+    // 不调 try_auto_join，完全走 SessionMonitor 后台探测
+    poll_apps_with_monitor_until(
+        &mut [&mut host_a, &mut guest_b, &mut guest_c, &mut guest_d],
+        &ctx,
+        10_000,
+        "C (try_auto_join) and D (SessionMonitor) join skewed-clock live host",
+        |ps| {
+            ps[0].net.as_ref().is_some_and(|n| n.hosting)
+                && ps[1].joined_doc
+                && ps[2].joined_doc
+                && ps[3].joined_doc
+                && ps.iter().all(|a| a.peers_list.len() == 4)
+        },
+    );
+    assert_eq!(guest_c.net.as_ref().unwrap().connected_room_id(), lock_a_sess);
+    assert_eq!(guest_d.net.as_ref().unwrap().connected_room_id(), lock_a_sess);
+    guest_d.leave_session();
+    guest_c.leave_session();
+
+    // 等甲房间回到 2 人并把 `peers=2` 刷入 `.lock`
+    poll_apps_with_monitor_until(
+        &mut [&mut host_a, &mut guest_b],
+        &ctx,
+        6_000,
+        "A room returns to 2 peers",
+        |ps| ps[0].peers_list.len() == 2 && ps[1].peers_list.len() == 2,
+    );
+    host_a.lock_beat = None;
+    host_a.beat_lock();
+    let lock_a = session_lock::read(&path).unwrap();
+    assert_eq!(lock_a.peer_count, Some(2));
+
+    // 3. 人工注入「跨机 -60s / +60s 时钟偏差 + 双宿主脑裂」：
+    //    冲突宿主戊只有 1 人，但 started_ms 比甲早 60 秒（旧逻辑下戊会误胜 2 人房间），
+    //    且把磁盘上甲的 `.lock` beat 设为 -60s（旧逻辑下戊会因 `!is_fresh` 永久无视甲形成死锁）。
+    //    验证：心跳裁决下 2 人房间甲胜出，干净的冲突宿主戊自动降级并无感并入甲的房间 -> 全员 3 人合一！
+    let l_rogue = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let rogue_sess = session_lock::new_session_id();
+    let rogue_started_earlier = lock_a.started_ms.saturating_sub(60_000).max(1);
+    let rogue_net = net::host_on_with_session(
+        l_rogue,
+        70,
+        "戊".into(),
+        "budget.xlsx".into(),
+        "rogue-secret".into(),
+        rogue_sess.clone(),
+        rogue_started_earlier,
+    )
+    .unwrap();
+    let mut rogue_e = app();
+    rogue_e.my_name = "戊".into();
+    rogue_e.wb = sheetcore::xlsx::load(&path).unwrap();
+    rogue_e.auto_share = true;
+    rogue_e.peers_list = vec![(70, "戊".into(), 0)];
+    rogue_e.net = Some(rogue_net);
+    // 模拟甲的 .lock 在戊看来已过期 60 秒（+60s 时钟偏差）
+    rewrite_lock_beat_skew(&path, 60, false);
+
+    rogue_e.lock_beat = None;
+    rogue_e.beat_lock();
+    assert!(
+        rogue_e.net.as_ref().is_some_and(|n| !n.hosting),
+        "即便戊时钟早 60s 且甲的 .lock beat 落后 60s，1 人冲突宿主戊必须向 2 人可达宿主甲降级并自动加入"
+    );
+    poll_apps_with_monitor_until(
+        &mut [&mut host_a, &mut guest_b, &mut rogue_e],
+        &ctx,
+        10_000,
+        "demoted clean rogue host E converges into A+B room (3 peers)",
+        |ps| {
+            ps[0].net.as_ref().is_some_and(|n| n.hosting)
+                && ps[1].joined_doc
+                && ps[2].joined_doc
+                && ps.iter().all(|a| a.peers_list.len() == 3)
+        },
+    );
+    assert_eq!(rogue_e.net.as_ref().unwrap().connected_room_id(), lock_a_sess);
+
+    // 4. 后台 HostHeartbeat 线程同样能在跨机时钟偏差下收敛（无须手动调 sync beat_lock）
+    let l_bg = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let bg_port = l_bg.local_addr().unwrap().port();
+    let bg_sess = session_lock::new_session_id();
+    let bg_net = net::host_on_with_session(
+        l_bg,
+        71,
+        "己".into(),
+        "budget.xlsx".into(),
+        "bg-secret".into(),
+        bg_sess.clone(),
+        lock_a.started_ms.saturating_add(10_000),
+    )
+    .unwrap();
+    let bg_counter = bg_net.host_peer_counter();
+    let bg_alive = bg_net.alive_flag();
+    let mut rogue_f = app();
+    rogue_f.my_name = "己".into();
+    rogue_f.wb = sheetcore::xlsx::load(&path).unwrap();
+    rogue_f.auto_share = true;
+    rogue_f.peers_list = vec![(71, "己".into(), 1)];
+    rogue_f.net = Some(bg_net);
+    // 先把甲的 .lock beat 回拨 60 秒，验证独立后台心跳线程也会探活并降级
+    host_a.lock_beat = None;
+    host_a.beat_lock();
+    rewrite_lock_beat_skew(&path, 60, false);
+    rogue_f.host_heartbeat = Some(HostHeartbeat::start_with_interval(
+        path.clone(),
+        bg_port,
+        "己".into(),
+        bg_sess,
+        lock_a.started_ms.saturating_add(10_000),
+        "bg-secret".into(),
+        bg_counter,
+        Some(bg_alive),
+        Some(ctx.clone()),
+        true,
+        Duration::from_millis(80),
+    ));
+    poll_apps_with_monitor_until(
+        &mut [&mut host_a, &mut guest_b, &mut rogue_e, &mut rogue_f],
+        &ctx,
+        10_000,
+        "HostHeartbeat thread demotes rogue F under clock skew and rejoins A",
+        |ps| {
+            ps[0].net.as_ref().is_some_and(|n| n.hosting)
+                && ps[3].net.as_ref().is_some_and(|n| !n.hosting)
+                && ps[3].joined_doc
+                && ps.iter().all(|a| a.peers_list.len() == 4)
+        },
+    );
+
+    rogue_f.leave_session();
+    rogue_e.leave_session();
+    guest_b.leave_session();
+    host_a.leave_session();
+}
+
+#[test]
+fn parked_host_tab_keeps_heartbeat_fresh_allows_third_user_and_cleans_up_without_resurrection() {
+    let env = crate::test_env::TestEnv::new("parked-host-heartbeat");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let shared_dir = env.path("smb-parked");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    let shared_path = shared_dir.join("team.xlsx");
+    let other_path = shared_dir.join("other.xlsx");
+    sheetcore::xlsx::save_atomic(&shared_path, &book(321.0)).unwrap();
+    sheetcore::xlsx::save_atomic(&other_path, &book(999.0)).unwrap();
+    session_lock::set_dir_marked_shared(&shared_path, true).unwrap();
+    let ctx = egui::Context::default();
+
+    // 1. 宿主甲打开 team.xlsx 建房，替换一个 80ms 周期的真实 HostHeartbeat 便于快速无抖动验证后台续期
+    let mut host_a = app();
+    host_a.has_open_workbook = true;
+    host_a.my_name = "甲".into();
+    host_a.wb = sheetcore::xlsx::load(&shared_path).unwrap();
+    host_a.auto_share = true;
+    host_a.try_auto_join();
+    assert!(host_a.net.as_ref().is_some_and(|n| n.hosting));
+    let host_sess = host_a.net.as_ref().unwrap().session_id.clone();
+    {
+        let net = host_a.net.as_ref().unwrap();
+        let fast_hb = HostHeartbeat::start_with_interval(
+            shared_path.clone(),
+            net.port,
+            host_a.my_name.clone(),
+            net.session_id.clone(),
+            net.started_ms,
+            net.lock_secret.clone(),
+            net.host_peer_counter(),
+            Some(net.alive_flag()),
+            Some(ctx.clone()),
+            false,
+            Duration::from_millis(80),
+        );
+        host_a.stop_host_heartbeat();
+        host_a.host_heartbeat = Some(fast_hb);
+    }
+
+    // 2. 宿主切到第二个空白/其他标签页，使 team.xlsx 成为 TabSlot::Parked
+    host_a.open_in_new_tab(PathBuf::new());
+    host_a.wb = sheetcore::xlsx::load(&other_path).unwrap();
+    assert_eq!(host_a.active_tab, 1);
+    assert!(matches!(host_a.tabs[0], TabSlot::Parked(_)));
+
+    // 3. 把磁盘上 team.xlsx 的 `.lock` beat 故意改老 60 秒；在不切回 Tab 0、也不调 Tab 0 UI 的情况下，
+    //    独立后台心跳线程必须自动续期 `.lock` 使其恢复新鲜！
+    let beats_before = match &host_a.tabs[0] {
+        TabSlot::Parked(doc) => doc.host_heartbeat.as_ref().unwrap().beats(),
+        TabSlot::Active => unreachable!(),
+    };
+    rewrite_lock_beat_skew(&shared_path, 60, true);
+    assert!(!session_lock::is_fresh(&session_lock::read(&shared_path).unwrap()));
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        let cur_beats = match &host_a.tabs[0] {
+            TabSlot::Parked(doc) => doc.host_heartbeat.as_ref().unwrap().beats(),
+            TabSlot::Active => unreachable!(),
+        };
+        if cur_beats > beats_before
+            && session_lock::read(&shared_path)
+                .is_some_and(|i| i.session == host_sess && session_lock::is_fresh(&i))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let refreshed = session_lock::read(&shared_path).expect("parked host .lock must stay present");
+    assert_eq!(refreshed.session, host_sess);
+    assert!(
+        session_lock::is_fresh(&refreshed),
+        "后台挂起宿主标签页的心跳线程必须持续续期 .lock"
+    );
+
+    // 4. 在宿主标签仍处于 Parked 状态时，乙和丙先后加入 team.xlsx；
+    //    验证：两者都能顺利入房同步，且 RoomRoster 实时人数（3人）自动写入 `.lock`！
+    let mut guest_b = app();
+    guest_b.my_name = "乙".into();
+    guest_b.wb = sheetcore::xlsx::load(&shared_path).unwrap();
+    guest_b.auto_share = true;
+    guest_b.try_auto_join();
+
+    let mut guest_c = app();
+    guest_c.my_name = "丙".into();
+    guest_c.wb = sheetcore::xlsx::load(&shared_path).unwrap();
+    guest_c.auto_share = true;
+    guest_c.try_auto_join();
+
+    poll_apps_with_monitor_until(
+        &mut [&mut guest_b, &mut guest_c],
+        &ctx,
+        8_000,
+        "B and C join parked host A",
+        |ps| {
+            ps[0].joined_doc
+                && ps[1].joined_doc
+                && ps[0].peers_list.len() == 3
+                && ps[1].peers_list.len() == 3
+        },
+    );
+    let peer_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < peer_deadline {
+        if session_lock::read(&shared_path).and_then(|i| i.peer_count) == Some(3) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert_eq!(
+        session_lock::read(&shared_path).and_then(|i| i.peer_count),
+        Some(3),
+        "即使宿主标签处于 Parked，后台心跳也必须写入 RoomRoster 的真实 3 人数"
+    );
+
+    // 5. 关闭处于 Parked 状态的宿主标签页：必须先同步停止心跳线程再删 `.lock`/`.elect`，绝不“复活”死卡！
+    guest_c.leave_session();
+    guest_b.leave_session();
+    host_a.force_close_tab(0);
+    assert!(
+        !session_lock::lock_path(&shared_path).exists(),
+        "关闭后台宿主标签后应立即删除 .lock"
+    );
+    assert!(
+        !session_lock::elect_path(&shared_path).exists(),
+        "关闭后台宿主标签后应立即删除 .elect"
+    );
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        !session_lock::lock_path(&shared_path).exists(),
+        "关闭后台宿主标签 250ms 后绝不能复活僵尸 .lock"
+    );
+    assert!(
+        !session_lock::elect_path(&shared_path).exists(),
+        "关闭后台宿主标签 250ms 后绝不能复活僵尸 .elect"
+    );
+
+    // 6. Drop SheetApp 时同样必须清理后台 Parked 宿主标签页的心跳和 `.lock`/`.elect`
+    {
+        let mut host_drop = app();
+        host_drop.has_open_workbook = true;
+        host_drop.my_name = "甲2".into();
+        host_drop.wb = sheetcore::xlsx::load(&shared_path).unwrap();
+        host_drop.auto_share = true;
+        host_drop.try_auto_join();
+        assert!(session_lock::lock_path(&shared_path).exists());
+        host_drop.open_in_new_tab(PathBuf::new());
+        assert!(matches!(host_drop.tabs[0], TabSlot::Parked(_)));
+        // host_drop 在此处离开作用域触发 Drop
+    }
+    assert!(
+        !session_lock::lock_path(&shared_path).exists(),
+        "SheetApp Drop 时必须清理后台 Parked 宿主标签的 .lock"
+    );
+    assert!(
+        !session_lock::elect_path(&shared_path).exists(),
+        "SheetApp Drop 时必须清理后台 Parked 宿主标签的 .elect"
+    );
+}
+
+#[test]
+fn v195_lock_format_and_windows_case_insensitive_title_and_same_port_failover_work() {
+    let env = crate::test_env::TestEnv::new("v195-compat-and-case-and-failover");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let shared_dir = env.path("smb-compat");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    let upper_path = shared_dir.join("Report.XLSX");
+    let lower_path = shared_dir.join("report.xlsx");
+    sheetcore::xlsx::save_atomic(&upper_path, &book(777.0)).unwrap();
+    session_lock::set_dir_marked_shared(&upper_path, true).unwrap();
+    let ctx = egui::Context::default();
+
+    // 1. 构造严格 v1.95 格式的占用卡（无 `peers=` 字段）+ 宿主文件名大小写不同（Report.XLSX vs report.xlsx）
+    //    并把 beat 回拨 60 秒模拟跨机时钟偏差，验证新版客户端兼容 v1.95 卡片且不会因大小写误拒！
+    let listener1 = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener1.local_addr().unwrap().port();
+    let addr = format!("127.0.0.1:{port}");
+    let secret1 = session_lock::new_room_secret().unwrap();
+    let sess1 = "v195_host_session_1".to_string();
+    let started1 = session_lock::now_ms().saturating_sub(5_000);
+    let host1 = net::host_on_with_session(
+        listener1,
+        1,
+        "旧版宿主".into(),
+        "Report.XLSX".into(),
+        secret1.clone(),
+        sess1.clone(),
+        started1,
+    )
+    .unwrap();
+    let wb1 = book(777.0);
+    let mut p1 = Peer::new(1);
+    p1.seed_workbook(&wb1);
+    host1.seed_snapshot(
+        &p1,
+        &wb1,
+        sheetcore::sync::Cursor {
+            sheet: 0,
+            site: 1,
+            name: "旧版宿主".into(),
+            color: 1,
+            row: 0,
+            col: 0,
+            end_row: None,
+            end_col: None,
+        },
+    );
+    let v195_card = format!(
+        "version=2\nfile=Report.XLSX\nhost={addr}\nhosts={addr}\nuser=旧版宿主\nmachine=OLD-PC\npid=4321\nbeat={}\nsession={sess1}\nstarted_ms={started1}\nsecret={secret1}\n",
+        session_lock::now_secs().saturating_sub(60),
+    );
+    std::fs::write(session_lock::lock_path(&upper_path), v195_card).unwrap();
+    let parsed_v195 = session_lock::read(&upper_path).expect("v1.95 card must parse");
+    assert_eq!(parsed_v195.peer_count, None);
+
+    // 验证与 v1.95 卡片的 tiebreak 对称退化到 (started_ms, session)
+    assert!(
+        !session_lock::wins_tiebreak_with_peers(
+            started1.saturating_add(1_000),
+            "newer_sess",
+            Some(3),
+            &parsed_v195
+        ),
+        "对端为无 peers= 的 v1.95 卡片时，必须退化到确定性 (started_ms, session) 保持双向一致"
+    );
+
+    // 在 Windows 上用小写 `report.xlsx` 打开同一文件，应无感加入 `Report.XLSX` 宿主
+    let guest_open_path = if cfg!(windows) {
+        lower_path.clone()
+    } else {
+        upper_path.clone()
+    };
+    let mut guest = app();
+    guest.my_name = "新版访客".into();
+    guest.wb = sheetcore::xlsx::load(&guest_open_path).unwrap();
+    guest.wb.path = Some(guest_open_path.clone());
+    guest.auto_share = true;
+    guest.try_auto_join();
+    poll_apps_with_monitor_until(
+        &mut [&mut guest],
+        &ctx,
+        8_000,
+        "guest joins v1.95 host with different filename casing and skewed beat",
+        |ps| ps[0].joined_doc && ps[0].wb.sheet(0).value(0, 0) == Value::Number(777.0),
+    );
+    assert_eq!(guest.net.as_ref().unwrap().connected_room_id(), sess1);
+
+    // 2. 宿主在完全相同的 IP:port 上重启为全新 session_id 与全新随机 secret：
+    //    验证访客在 room_lost 下通过 SessionMonitor 识别到 session 变化并自动转连新会话，不再永久卡在「协作已断开」。
+    host1.shutdown();
+    drop(host1);
+    review_183_poll_until(
+        &mut [&mut guest],
+        6_000,
+        "guest detects disconnect (room_lost)",
+        |ps| ps[0].room_lost,
+    );
+
+    let listener2 = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let secret2 = session_lock::new_room_secret().unwrap();
+    let sess2 = "restarted_host_session_2".to_string();
+    let host2 = net::host_on_with_session(
+        listener2,
+        2,
+        "重启宿主".into(),
+        "Report.XLSX".into(),
+        secret2.clone(),
+        sess2.clone(),
+        session_lock::now_ms(),
+    )
+    .unwrap();
+    let wb2 = book(888.0);
+    let mut p2 = Peer::new(2);
+    p2.seed_workbook(&wb2);
+    host2.seed_snapshot(
+        &p2,
+        &wb2,
+        sheetcore::sync::Cursor {
+            sheet: 0,
+            site: 2,
+            name: "重启宿主".into(),
+            color: 2,
+            row: 0,
+            col: 0,
+            end_row: None,
+            end_col: None,
+        },
+    );
+    session_lock::write_session_full(
+        &upper_path,
+        &addr,
+        std::slice::from_ref(&addr),
+        "重启宿主",
+        &sess2,
+        session_lock::now_ms(),
+        &secret2,
+        Some(1),
+    )
+    .unwrap();
+    // 回拨新卡 beat 60 秒，验证即便存在时钟偏差也能通过同端口重启故障转移
+    rewrite_lock_beat_skew(&upper_path, 60, false);
+
+    poll_apps_with_monitor_until(
+        &mut [&mut guest],
+        &ctx,
+        10_000,
+        "guest fails over to restarted host on same IP:port with new session and secret",
+        |ps| {
+            !ps[0].room_lost
+                && ps[0].joined_doc
+                && ps[0].net.as_ref().map(|n| n.connected_room_id()).as_deref() == Some(sess2.as_str())
+                && ps[0].wb.sheet(0).value(0, 0) == Value::Number(888.0)
+        },
+    );
+
+    guest.leave_session();
+    host2.shutdown();
+}
+
+#[test]
+fn parked_losing_host_demotes_safely_preserving_dirty_edits_or_rejoining_clean_on_activate() {
+    let env = crate::test_env::TestEnv::new("parked-losing-host-demote");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let shared_dir = env.path("smb-parked-demote");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    let path = shared_dir.join("shared.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(100.0)).unwrap();
+    session_lock::set_dir_marked_shared(&path, true).unwrap();
+    let ctx = egui::Context::default();
+
+    // 主宿主甲先建房（更早 started_ms）
+    let mut host_a = app();
+    host_a.my_name = "甲".into();
+    host_a.wb = sheetcore::xlsx::load(&path).unwrap();
+    host_a.auto_share = true;
+    host_a.try_auto_join();
+    assert!(host_a.net.as_ref().is_some_and(|n| n.hosting));
+    let lock_a = session_lock::read(&path).unwrap();
+
+    for dirty in [true, false] {
+        let l_rogue = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let rogue_port = l_rogue.local_addr().unwrap().port();
+        let rogue_sess = session_lock::new_session_id();
+        let rogue_started = lock_a.started_ms.saturating_add(10_000);
+        let rogue_net = net::host_on_with_session(
+            l_rogue,
+            88,
+            "后台冲突宿主".into(),
+            "shared.xlsx".into(),
+            "rogue-pw".into(),
+            rogue_sess.clone(),
+            rogue_started,
+        )
+        .unwrap();
+        let counter = rogue_net.host_peer_counter();
+        let alive = rogue_net.alive_flag();
+
+        let mut rogue = app();
+        rogue.has_open_workbook = true;
+        rogue.my_name = "后台冲突宿主".into();
+        rogue.wb = sheetcore::xlsx::load(&path).unwrap();
+        if dirty {
+            put(&mut rogue.wb, 987.0);
+            rogue.wb.dirty = true;
+        }
+        rogue.auto_share = true;
+        rogue.net = Some(rogue_net);
+        rogue.host_heartbeat = Some(HostHeartbeat::start_with_interval(
+            path.clone(),
+            rogue_port,
+            "后台冲突宿主".into(),
+            rogue_sess,
+            rogue_started,
+            "rogue-pw".into(),
+            counter,
+            Some(alive),
+            Some(ctx.clone()),
+            true,
+            Duration::from_millis(60),
+        ));
+        // 切走标签页，使冲突宿主成为 TabSlot::Parked
+        rogue.open_in_new_tab(PathBuf::new());
+        assert_eq!(rogue.active_tab, 1);
+        assert!(matches!(rogue.tabs[0], TabSlot::Parked(_)));
+
+        // 在 Tab 1 保持活动期间，tick_session_monitor 必须检测到后台宿主落败并立即安全降级
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            rogue.tick_session_monitor(&ctx);
+            if matches!(&rogue.tabs[0], TabSlot::Parked(d) if d.net.is_none()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            matches!(&rogue.tabs[0], TabSlot::Parked(d) if d.net.is_none() && d.host_heartbeat.is_none()),
+            "后台 Parked 冲突宿主落败后必须立即停止监听与心跳"
+        );
+        // 切回 Tab 0 验收数据完整性与自动并入行为
+        rogue.switch_tab(0);
+        if dirty {
+            assert!(rogue.net.is_none(), "有未保存修改时切回不得静默覆盖");
+            assert!(!rogue.auto_share);
+            assert_eq!(rogue.wb.sheet(0).value(0, 0), Value::Number(987.0));
+            assert!(rogue.notice.is_some(), "应展示双宿主冲突保留本地修改提示");
+        } else {
+            poll_apps_with_monitor_until(
+                &mut [&mut host_a, &mut rogue],
+                &ctx,
+                8_000,
+                "clean demoted parked host rejoins winner on tab switch back",
+                |ps| {
+                    ps[1].net.as_ref().is_some_and(|n| !n.hosting)
+                        && ps[1].joined_doc
+                        && ps[1].net.as_ref().unwrap().connected_room_id() == lock_a.session
+                },
+            );
+            rogue.leave_session();
+        }
+    }
+
+    host_a.leave_session();
+}
+
+#[test]
+fn firewalled_live_host_with_clock_skew_is_never_stolen_and_writes_fw_hint() {
+    let env = crate::test_env::TestEnv::new("firewalled-live-host-clock-skew");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let shared_dir = env.path("smb-fw-skew");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    let path = shared_dir.join("finance.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(2026.0)).unwrap();
+    session_lock::set_dir_marked_shared(&path, true).unwrap();
+    let ctx = egui::Context::default();
+
+    // 构造一个被防火墙/网段隔离拦截的活跃宿主卡片：RFC1112 保留地址 `240.0.0.1:7878`（不被本机 TUN 代理劫持且非 RST），
+    // `.lock` 和 `.elect` 的文本 beat 比本机慢 60 秒（模拟客户端时钟快 60s -> !is_fresh），
+    // 但文件 mtime 是新鲜的（刚刚写入文件系统）。
+    let fw_sess = "live_fw_host_sess";
+    let skewed_beat = session_lock::now_secs().saturating_sub(60);
+    let started_ms = session_lock::now_ms().saturating_sub(60_000);
+    let lock_body = format!(
+        "version=2\nfile=finance.xlsx\nhost=240.0.0.1:7878\nhosts=240.0.0.1:7878\nuser=防火墙宿主\nmachine=FW-HOST\npid=9999\nbeat={skewed_beat}\nsession={fw_sess}\nstarted_ms={started_ms}\nsecret=fwsecret123\npeers=2\n"
+    );
+    let elect_body = format!(
+        "machine=FW-HOST\npid=9999\nbeat={skewed_beat}\nsession={fw_sess}\n"
+    );
+    std::fs::write(session_lock::lock_path(&path), lock_body).unwrap();
+    std::fs::write(session_lock::elect_path(&path), elect_body).unwrap();
+    let initial_lock = session_lock::read(&path).unwrap();
+    assert!(
+        !session_lock::is_fresh(&initial_lock),
+        "前置条件：客户端视角 .lock 文本 beat 落后 60s 呈 !is_fresh"
+    );
+
+    // 1. try_auto_join 遇到「防火墙超时 + 时钟偏差但文件时钟新鲜」的异主锁，绝不得落入 start_host_auto 抢占宿主
+    let mut client_a = app();
+    client_a.my_name = "防墙测试员A".into();
+    client_a.wb = sheetcore::xlsx::load(&path).unwrap();
+    client_a.auto_share = true;
+    client_a.try_auto_join();
+    assert!(
+        client_a.net.is_none(),
+        "防火墙受阻且文件时钟新鲜时 try_auto_join 不得另起第二个宿主"
+    );
+    assert_eq!(session_lock::read(&path).unwrap().session, fw_sess);
+    assert!(
+        std::fs::read_to_string(session_lock::elect_path(&path))
+            .unwrap()
+            .contains(fw_sess),
+        "try_auto_join 不得抢占 .elect"
+    );
+
+    // 2. 直接调用 start_host_auto 也不得借 `!is_fresh` 绕过 UnreachableButFresh 保护抢走 .elect
+    let mut client_a2 = app();
+    client_a2.my_name = "防墙测试员A2".into();
+    client_a2.wb = sheetcore::xlsx::load(&path).unwrap();
+    client_a2.auto_share = true;
+    client_a2.start_host_auto(&path);
+    assert!(
+        client_a2.net.is_none(),
+        "start_host_auto 不得抢占防火墙受阻的存活宿主"
+    );
+    assert_eq!(session_lock::read(&path).unwrap().session, fw_sess);
+    assert!(
+        std::fs::read_to_string(session_lock::elect_path(&path))
+            .unwrap()
+            .contains(fw_sess),
+        "start_host_auto 不得抢占 .elect"
+    );
+
+    // 3. SessionMonitor 路径：不得派发 AutoHost 抢占 .elect，而是识别为 UnreachableButFresh 并写入 .fw 提示
+    session_lock::clear_join_blocked_hint(&path);
+    let mut client_b = app();
+    client_b.my_name = "防墙测试员B".into();
+    client_b.wb = sheetcore::xlsx::load(&path).unwrap();
+    client_b.auto_share = true;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        client_b.tick_session_monitor(&ctx);
+        if client_b.status.contains("防火墙")
+            && session_lock::read_join_blocked_hint(&path).as_deref() == Some("防墙测试员B")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        client_b.net.is_none(),
+        "SessionMonitor 面对时钟偏差 + 防火墙受阻宿主绝不得开启第二个宿主"
+    );
+    assert!(
+        client_b.status.contains("防火墙"),
+        "SessionMonitor 应发出防火墙受阻状态提示，实际：{}",
+        client_b.status
+    );
+    assert_eq!(
+        session_lock::read_join_blocked_hint(&path).as_deref(),
+        Some("防墙测试员B"),
+        "SessionMonitor 必须写入 .fw 防火墙受阻提示"
+    );
+    assert_eq!(session_lock::read(&path).unwrap().session, fw_sess);
+    assert!(
+        std::fs::read_to_string(session_lock::elect_path(&path))
+            .unwrap()
+            .contains(fw_sess),
+        "SessionMonitor 不得抢占 .elect"
+    );
+
+    // 4. check_save_host 同样应识别为活跃异主，阻止直接覆盖原文件
+    assert!(
+        SheetApp::check_save_host(&path, None).is_some(),
+        "check_save_host 必须阻止覆盖存在时钟偏差的防火墙受阻宿主原文件"
+    );
+}

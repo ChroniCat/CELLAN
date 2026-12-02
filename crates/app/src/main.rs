@@ -1921,8 +1921,6 @@ struct SheetApp {
     room_password: String,
     /// 周期发现的节流
     auto_tick: Option<std::time::Instant>,
-    /// 后台探测对端是否可达：地址 + 结果通道
-    auto_probe: Option<(String, std::sync::mpsc::Receiver<bool>)>,
     /// 协作面板 UI 状态缓存：(时间, 远端宿主地址, 是否标记目录, 是否共享路径)，避免每帧读网盘阻塞 UI
     collab_ui_cache: Option<(std::time::Instant, Option<String>, bool, bool)>,
     /// 网盘/共享文件夹打开后静默自动开房或加入（默认开启，零配置）
@@ -1935,7 +1933,8 @@ struct SheetApp {
     snapshot_is_delta: bool,
     wb_base_hash: String,
     fw_blocked_peer: Option<String>,
-    bg_beat_rx: Option<std::sync::mpsc::Receiver<(Option<session_lock::LockInfo>, Option<String>)>>,
+    /// 独立宿主后台心跳线程（切标签/最小化/模态系统对话框期间持续续期 `.lock`/`.elect` 与脑裂裁决）
+    host_heartbeat: Option<HostHeartbeat>,
     bg_editor_rx: Option<std::sync::mpsc::Receiver<Option<String>>>,
     /// 常驻后台会话监控线程（替代每 2/3 秒主线程同步 SMB 读盘与频繁 `thread::spawn`）
     session_monitor: Option<SessionMonitor>,
@@ -2123,6 +2122,8 @@ struct ParkedDoc {
     notice: Option<NoticeBanner>,
     /// 后台标签页保活的局域网协作会话（切文档标签不再强行断开连接）
     net: Option<net::Net>,
+    /// 后台宿主标签页持续保活的心跳线程（确保切到其他标签 >20s 占用卡依然新鲜）
+    host_heartbeat: Option<HostHeartbeat>,
     peer: Option<Peer>,
     remote: HashMap<u32, (usize, String, u8, u32, u32, u32, u32)>,
     peers_list: Vec<(u32, String, u8)>,
@@ -3286,7 +3287,6 @@ impl SheetApp {
             join_addr: String::new(),
             room_password: String::new(),
             auto_tick: None,
-            auto_probe: None,
             collab_ui_cache: None,
             auto_share: default_auto_share(),
             my_name: init_my_name,
@@ -3297,7 +3297,7 @@ impl SheetApp {
             snapshot_is_delta: false,
             wb_base_hash: String::new(),
             fw_blocked_peer: None,
-            bg_beat_rx: None,
+            host_heartbeat: None,
             bg_editor_rx: None,
             session_monitor: None,
             recent_prune_rx,
@@ -3672,7 +3672,6 @@ impl SheetApp {
         self.detach_session_for_navigation();
         self.room_password.clear();
         self.auto_share = default_auto_share();
-        self.auto_probe = None;
         self.collab_ui_cache = None;
         self.has_open_workbook = true;
         self.show_start = false;
@@ -5302,13 +5301,10 @@ impl SheetApp {
                     } else if self
                         .wb
                         .path
-                        .as_ref()
-                        .is_some_and(|p| {
-                            let s = p.to_string_lossy();
-                            s.starts_with(r"\\") || s.starts_with("//")
-                        })
+                        .as_deref()
+                        .is_some_and(session_lock::is_unc_path)
                     {
-                        // UNC 网络共享路径推迟至首帧渲染后的自动发现轮询，避免 SMB 元数据读取阻塞开表首帧
+                        // UNC 网络共享路径推迟至首帧渲染后的 SessionMonitor 异步发现，避免 SMB 元数据读取阻塞开表首帧
                         self.auto_tick = None;
                     } else {
                         // 没指定角色：看看文件旁边有没有同事留下的占用卡
@@ -6220,7 +6216,7 @@ impl SheetApp {
         if session_lock::is_owned_by_session(&info, my_session) {
             return None;
         }
-        match session_lock::probe_host(&info) {
+        match session_lock::probe_host_for_file(path, &info) {
             session_lock::HostLiveness::Dead => None,
             session_lock::HostLiveness::Reachable
             | session_lock::HostLiveness::UnreachableButFresh => {
@@ -6521,11 +6517,19 @@ impl SheetApp {
         for tab in &mut self.tabs {
             let TabSlot::Parked(doc) = tab else { continue };
             let new_path = doc.tasks.saving.as_ref().is_some_and(|s| Some(&s.target) != doc.wb.path.as_ref());
+            let previous_host_path = if new_path && doc.net.as_ref().is_some_and(|n| n.hosting) {
+                doc.wb.path.clone()
+            } else {
+                None
+            };
             let used_dirty_graph = doc.tasks.saving.as_ref().is_some_and(|s| s.used_dirty_graph);
             if let Some(result) = doc.tasks.poll_save(&mut doc.wb) {
                 match result {
                     Ok((path, applied)) => {
                         if new_path {
+                            if let Some(source) = previous_host_path.as_deref() {
+                                Self::stop_parked_doc_session_at(doc, Some(source));
+                            }
                             self.recent_cache = None;
                         }
                         if applied {
@@ -23160,13 +23164,15 @@ fn clear_selection(&mut self) {
         if let Some(net) = self.net.as_ref() {
             net.rename(&name);
         }
-        // 宿主刷新占用卡，后加入的人从卡里读到的也是新名字。
+        // 宿主刷新占用卡，后加入的人从卡里读到的也是新名字（优先通知后台心跳线程，避免阻塞 UI 或与后台心跳竞态）。
         if hosting {
-            if let (Some(path), Some(net)) = (self.wb.path.clone(), self.net.as_ref()) {
+            if let Some(hb) = self.host_heartbeat.as_ref() {
+                hb.update_user_name(self.my_name.clone());
+            } else if let (Some(path), Some(net)) = (self.wb.path.clone(), self.net.as_ref()) {
                 let ips = session_lock::local_lan_ips();
                 let addr = format!("{}:{}", ips[0], net.port);
                 let hosts: Vec<String> = ips.iter().map(|ip| format!("{ip}:{}", net.port)).collect();
-                let _ = session_lock::write_session_with_hosts(
+                let _ = session_lock::write_session_full(
                     &path,
                     &addr,
                     &hosts,
@@ -23174,9 +23180,17 @@ fn clear_selection(&mut self) {
                     &net.session_id,
                     net.started_ms,
                     &net.lock_secret,
+                    net.host_peer_count(),
                 );
                 session_lock::refresh_election(&path, &net.session_id);
                 self.lock_beat = Some(std::time::Instant::now());
+            }
+        }
+        for tab in &mut self.tabs {
+            if let TabSlot::Parked(doc) = tab {
+                if let Some(hb) = doc.host_heartbeat.as_ref() {
+                    hb.update_user_name(self.my_name.clone());
+                }
             }
         }
         self.profile_msg.clear();
@@ -32553,8 +32567,13 @@ fn elide(s: &str, max_chars: usize) -> String {
         };
         match update::spawn_restarted_process(reopen_arg) {
             Ok(()) => {
-                if let Some(net) = self.net.take() {
-                    net.shutdown();
+                // 重启更新前先优雅停止活动与后台标签页的宿主心跳并撤下 `.lock`/`.elect`，
+                // 避免新启动进程撞上旧进程的残留卡片或端口占锁。
+                self.detach_session_for_navigation();
+                for tab in &mut self.tabs {
+                    if let TabSlot::Parked(doc) = tab {
+                        Self::stop_parked_doc_session(doc);
+                    }
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -32893,6 +32912,9 @@ fn elide(s: &str, max_chars: usize) -> String {
         }
         self.open_edited_keys.clear();
         self.open_edited_keys_overflow = false;
+        self.bg_editor_rx = None;
+        self.lock_beat = None;
+        self.fw_blocked_peer = None;
         Box::new(ParkedDoc {
             title,
             load_diag: self.load_diag.take(),
@@ -32922,6 +32944,7 @@ fn elide(s: &str, max_chars: usize) -> String {
             wb_base_hash: std::mem::take(&mut self.wb_base_hash),
             notice: doc_notice,
             net: self.net.take(),
+            host_heartbeat: self.host_heartbeat.take(),
             peer: self.peer.take(),
             remote: std::mem::take(&mut self.remote),
             peers_list: std::mem::take(&mut self.peers_list),
@@ -32981,6 +33004,7 @@ fn elide(s: &str, max_chars: usize) -> String {
         self.auto_share = doc.auto_share;
         self.wb_base_hash = doc.wb_base_hash;
         self.net = doc.net;
+        self.host_heartbeat = doc.host_heartbeat;
         self.peer = doc.peer;
         self.remote = doc.remote;
         self.peers_list = doc.peers_list;
@@ -33005,7 +33029,9 @@ fn elide(s: &str, max_chars: usize) -> String {
         {
             self.notice = None;
         }
-        self.auto_probe = None;
+        self.bg_editor_rx = None;
+        self.lock_beat = None;
+        self.fw_blocked_peer = None;
         self.collab_ui_cache = None;
         self.auto_join_tried = None;
         self.cf_stats_gen = doc.cf_stats_gen;
@@ -33315,15 +33341,7 @@ fn elide(s: &str, max_chars: usize) -> String {
         } else {
             let removed = self.tabs.remove(idx);
             if let TabSlot::Parked(mut doc) = removed {
-                if let Some(n) = doc.net.take() {
-                    if n.hosting {
-                        if let Some(p) = doc.wb.path.as_ref() {
-                            session_lock::remove_for_session(p, &n.session_id);
-                            session_lock::release_election_for(p, &n.session_id);
-                        }
-                    }
-                    n.shutdown();
-                }
+                Self::stop_parked_doc_session(&mut doc);
                 drop_large_workbook_and_collect(doc.wb);
             }
             if self.active_tab > idx {
@@ -33426,6 +33444,300 @@ fn load_display_name() -> String {
     load_display_name_from(&ui_prefs::UiPrefs::load().user_name)
 }
 
+pub(crate) struct HostHeartbeatStatus {
+    pub(crate) conflict_winner: Option<session_lock::LockInfo>,
+    pub(crate) fw_blocked_update: Option<Option<String>>,
+}
+
+struct HostHeartbeatShared {
+    stopped: bool,
+    wake_now: bool,
+    user_name: String,
+    wake_ctx: Option<egui::Context>,
+    conflict_winner: Option<session_lock::LockInfo>,
+    fw_blocked_update: Option<Option<String>>,
+}
+
+/// 独立宿主后台心跳线程：与活动标签页渲染解耦，即使切到其他标签页（`TabSlot::Parked`）、
+/// 窗口最小化或弹出系统阻塞对话框，仍每 5 秒续期 `.lock`/`.elect` 并执行双宿主脑裂裁决；
+/// `stop()` 会先同步唤醒并回收后台线程，杜绝退出/关闭/降级后“复活”已删除的 `.lock`。
+pub(crate) struct HostHeartbeat {
+    pub(crate) path: PathBuf,
+    pub(crate) session_id: String,
+    shared: std::sync::Arc<(std::sync::Mutex<HostHeartbeatShared>, std::sync::Condvar)>,
+    #[allow(dead_code)]
+    beat_count: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HostHeartbeat {
+    pub(crate) const DEFAULT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start(
+        path: PathBuf,
+        port: u16,
+        user_name: String,
+        session_id: String,
+        started_ms: u64,
+        lock_secret: String,
+        peer_counter: Option<std::sync::Arc<dyn Fn() -> u32 + Send + Sync>>,
+        net_alive: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        wake_ctx: Option<egui::Context>,
+        initial_write_immediately: bool,
+    ) -> Self {
+        Self::start_with_interval(
+            path,
+            port,
+            user_name,
+            session_id,
+            started_ms,
+            lock_secret,
+            peer_counter,
+            net_alive,
+            wake_ctx,
+            initial_write_immediately,
+            Self::DEFAULT_INTERVAL,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_with_interval(
+        path: PathBuf,
+        port: u16,
+        user_name: String,
+        session_id: String,
+        started_ms: u64,
+        lock_secret: String,
+        peer_counter: Option<std::sync::Arc<dyn Fn() -> u32 + Send + Sync>>,
+        net_alive: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        wake_ctx: Option<egui::Context>,
+        initial_write_immediately: bool,
+        interval: std::time::Duration,
+    ) -> Self {
+        let shared = std::sync::Arc::new((
+            std::sync::Mutex::new(HostHeartbeatShared {
+                stopped: false,
+                wake_now: false,
+                user_name,
+                wake_ctx,
+                conflict_winner: None,
+                fw_blocked_update: None,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let beat_count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let worker_shared = shared.clone();
+        let worker_beats = beat_count.clone();
+        let worker_path = path.clone();
+        let worker_session = session_id.clone();
+        let is_stopped = |sh: &std::sync::Arc<(std::sync::Mutex<HostHeartbeatShared>, std::sync::Condvar)>,
+                          alive: &Option<std::sync::Arc<std::sync::atomic::AtomicBool>>| {
+            sh.0.lock().unwrap_or_else(|e| e.into_inner()).stopped
+                || alive
+                    .as_ref()
+                    .is_some_and(|a| !a.load(std::sync::atomic::Ordering::Acquire))
+        };
+        let handle = std::thread::spawn(move || {
+            let mut do_beat_now = initial_write_immediately;
+            let mut last_blocked: Option<String> = None;
+            loop {
+                let user_name = {
+                    let (lock, cvar) = &*worker_shared;
+                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let dead_net = net_alive
+                        .as_ref()
+                        .is_some_and(|a| !a.load(std::sync::atomic::Ordering::Acquire));
+                    if !do_beat_now && !g.stopped && !dead_net && !g.wake_now {
+                        let (g2, _) = cvar
+                            .wait_timeout(g, interval)
+                            .unwrap_or_else(|e| e.into_inner());
+                        g = g2;
+                    }
+                    if g.stopped
+                        || net_alive
+                            .as_ref()
+                            .is_some_and(|a| !a.load(std::sync::atomic::Ordering::Acquire))
+                    {
+                        return;
+                    }
+                    g.wake_now = false;
+                    do_beat_now = false;
+                    g.user_name.clone()
+                };
+
+                let peer_count = peer_counter.as_ref().map(|f| f().max(1)).unwrap_or(1);
+
+                // 1) 双宿主脑裂检测：绝不因跨机时钟偏差（!is_fresh）忽视存活的 TCP 可达宿主，
+                //    也绝不向已离线/不可达的旧锁降级；按房间人数优先 + 确定性时间/会话号裁决。
+                if let Some(existing) = session_lock::read(&worker_path) {
+                    if !session_lock::is_owned_by_session(&existing, Some(&worker_session))
+                        && session_lock::probe_host_for_file(&worker_path, &existing)
+                            == session_lock::HostLiveness::Reachable
+                        && !session_lock::wins_tiebreak_with_peers(
+                            started_ms,
+                            &worker_session,
+                            Some(peer_count),
+                            &existing,
+                        )
+                    {
+                        let wake = {
+                            let (lock, _) = &*worker_shared;
+                            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.stopped
+                                || net_alive
+                                    .as_ref()
+                                    .is_some_and(|a| !a.load(std::sync::atomic::Ordering::Acquire))
+                            {
+                                return;
+                            }
+                            g.conflict_winner = Some(existing);
+                            if last_blocked.is_some() {
+                                g.fw_blocked_update = Some(None);
+                            }
+                            g.wake_ctx.clone()
+                        };
+                        if let Some(ctx) = wake {
+                            ctx.request_repaint();
+                        }
+                        // 裁决落败后立即停止覆写 `.lock`/`.elect`，等待 UI 完成降级并调用 `stop()`
+                        let (lock, cvar) = &*worker_shared;
+                        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while !g.stopped
+                            && !net_alive
+                                .as_ref()
+                                .is_some_and(|a| !a.load(std::sync::atomic::Ordering::Acquire))
+                        {
+                            let (g2, _) = cvar
+                                .wait_timeout(g, std::time::Duration::from_millis(250))
+                                .unwrap_or_else(|e| e.into_inner());
+                            g = g2;
+                        }
+                        return;
+                    }
+                }
+
+                if is_stopped(&worker_shared, &net_alive) {
+                    return;
+                }
+
+                // 2) 刷新 `.lock`（含实时人数）与 `.elect`
+                let ips = session_lock::local_lan_ips();
+                let addr = format!("{}:{port}", ips[0]);
+                let hosts: Vec<String> = ips.iter().map(|ip| format!("{ip}:{port}")).collect();
+                let _ = session_lock::write_session_full(
+                    &worker_path,
+                    &addr,
+                    &hosts,
+                    &user_name,
+                    &worker_session,
+                    started_ms,
+                    &lock_secret,
+                    Some(peer_count),
+                );
+                if is_stopped(&worker_shared, &net_alive) {
+                    session_lock::remove_for_session(&worker_path, &worker_session);
+                    session_lock::release_election_for(&worker_path, &worker_session);
+                    return;
+                }
+                session_lock::refresh_election(&worker_path, &worker_session);
+                if is_stopped(&worker_shared, &net_alive) {
+                    session_lock::remove_for_session(&worker_path, &worker_session);
+                    session_lock::release_election_for(&worker_path, &worker_session);
+                    return;
+                }
+                worker_beats.fetch_add(1, std::sync::atomic::Ordering::Release);
+
+                // 3) 轮询防火墙受阻提示 `.fw`
+                let blocked = session_lock::read_join_blocked_hint(&worker_path);
+                let wake = {
+                    let (lock, _) = &*worker_shared;
+                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.stopped
+                        || net_alive
+                            .as_ref()
+                            .is_some_and(|a| !a.load(std::sync::atomic::Ordering::Acquire))
+                    {
+                        return;
+                    }
+                    if blocked != last_blocked {
+                        last_blocked = blocked.clone();
+                        g.fw_blocked_update = Some(blocked);
+                        g.wake_ctx.clone()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(ctx) = wake {
+                    ctx.request_repaint();
+                }
+            }
+        });
+        Self {
+            path,
+            session_id,
+            shared,
+            beat_count,
+            handle: Some(handle),
+        }
+    }
+
+    pub(crate) fn set_wake_ctx(&self, ctx: &egui::Context) {
+        let (lock, _) = &*self.shared;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if g.wake_ctx.is_none() {
+            g.wake_ctx = Some(ctx.clone());
+        }
+    }
+
+    pub(crate) fn update_user_name(&self, name: String) {
+        let (lock, cvar) = &*self.shared;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.user_name = name;
+        g.wake_now = true;
+        cvar.notify_all();
+    }
+
+    pub(crate) fn trigger_now(&self) {
+        let (lock, cvar) = &*self.shared;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.wake_now = true;
+        cvar.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn beats(&self) -> u64 {
+        self.beat_count.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn take_status(&self) -> HostHeartbeatStatus {
+        let (lock, _) = &*self.shared;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        HostHeartbeatStatus {
+            conflict_winner: g.conflict_winner.take(),
+            fw_blocked_update: g.fw_blocked_update.take(),
+        }
+    }
+
+    pub(crate) fn stop(&mut self) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.stopped = true;
+            cvar.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for HostHeartbeat {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct SessionMonitorConfig {
     doc_uid: u64,
@@ -33437,7 +33749,24 @@ struct SessionMonitorConfig {
     room_lost: bool,
     my_session: Option<String>,
     cur_addr: String,
+    cur_room_id: String,
     my_name: String,
+}
+
+impl SessionMonitorConfig {
+    /// 校验后台发现事件是否仍属于当前文档与连接态（忽略显示名 `my_name` 变更，避免改名丢弃发现事件）。
+    fn matches_session_context(&self, other: &Self) -> bool {
+        self.doc_uid == other.doc_uid
+            && self.path == other.path
+            && self.auto_share == other.auto_share
+            && self.auto_share_forced == other.auto_share_forced
+            && self.connected == other.connected
+            && self.hosting == other.hosting
+            && self.room_lost == other.room_lost
+            && self.my_session == other.my_session
+            && self.cur_addr == other.cur_addr
+            && self.cur_room_id == other.cur_room_id
+    }
 }
 
 enum SessionMonitorCmd {
@@ -33469,6 +33798,7 @@ impl SessionMonitor {
             let mut cfg = worker_cfg;
             let mut last_editor: Option<String> = None;
             let mut last_auto_check: Option<std::time::Instant> = None;
+            let mut fast_retry = false;
             loop {
                 let active_path = if !cfg.connected || cfg.room_lost {
                     cfg.path.clone()
@@ -33478,11 +33808,174 @@ impl SessionMonitor {
                 if let Some(ref path) = active_path {
                     let send_event = |event| evt_tx.send((cfg.clone(), event));
                     let info = session_lock::read(path);
+                    let foreign_info = info.as_ref().filter(|i| {
+                        !session_lock::is_owned_by_session(i, cfg.my_session.as_deref())
+                    });
+                    let due_interval = if fast_retry {
+                        std::time::Duration::from_millis(450)
+                    } else {
+                        std::time::Duration::from_millis(1900)
+                    };
+                    let auto_due = last_auto_check
+                        .map(|t| t.elapsed() >= due_interval)
+                        .unwrap_or(true);
+                    let mut probed_liveness: Option<session_lock::HostLiveness> = None;
+                    let mut next_fast_retry = false;
+
+                    if cfg.auto_share && !cfg.hosting && auto_due {
+                        last_auto_check = Some(std::time::Instant::now());
+                        let can_auto = cfg.auto_share
+                            && (cfg.auto_share_forced || session_lock::is_network_path(path));
+                        if cfg.room_lost && cfg.connected {
+                            match foreign_info {
+                                None => {
+                                    if info.is_none() && can_auto {
+                                        if session_lock::has_fresh_election(path) {
+                                            // 对端刚抢到 `.elect` 正准备写 `.lock`，先短等 500ms 避免频繁向 UI 派发无效接任
+                                            next_fast_retry = true;
+                                        } else {
+                                            if send_event(SessionMonitorEvent::FailoverPromote).is_err() {
+                                                break;
+                                            }
+                                            wake.request_repaint();
+                                        }
+                                    }
+                                }
+                                Some(i) => {
+                                    let liveness = session_lock::probe_host_for_file(path, i);
+                                    probed_liveness = Some(liveness);
+                                    match liveness {
+                                        session_lock::HostLiveness::Reachable => {
+                                            let different_room = (!i.session.is_empty()
+                                                && i.session != cfg.cur_room_id)
+                                                || !i.matches_addr(&cfg.cur_addr);
+                                            if different_room {
+                                                if send_event(SessionMonitorEvent::FailoverJoin(
+                                                    i.clone(),
+                                                ))
+                                                .is_err()
+                                                {
+                                                    break;
+                                                }
+                                                wake.request_repaint();
+                                            }
+                                        }
+                                        session_lock::HostLiveness::Dead => {
+                                            if can_auto {
+                                                if send_event(SessionMonitorEvent::FailoverPromote)
+                                                    .is_err()
+                                                {
+                                                    break;
+                                                }
+                                                wake.request_repaint();
+                                            }
+                                        }
+                                        session_lock::HostLiveness::UnreachableButFresh => {}
+                                    }
+                                }
+                            }
+                        } else if !cfg.connected {
+                            if let Some(i) = foreign_info {
+                                let liveness = session_lock::probe_host_for_file(path, i);
+                                probed_liveness = Some(liveness);
+                                match liveness {
+                                    session_lock::HostLiveness::Reachable => {
+                                        // 即使跨机时钟偏差导致 `!is_fresh`，TCP 可达即确认宿主存活并直接加入；
+                                        // 重读 `.lock` 获取最新卡信息，若遇 SMB 瞬时读空则回退已探测通过的 `i`。
+                                        let join_target = match session_lock::read(path) {
+                                            Some(i2)
+                                                if !session_lock::is_owned_by_session(
+                                                    &i2,
+                                                    cfg.my_session.as_deref(),
+                                                ) && (i2.session == i.session
+                                                    || i2.join_spec() == i.join_spec()) =>
+                                            {
+                                                Some(i2)
+                                            }
+                                            Some(i2)
+                                                if !session_lock::is_owned_by_session(
+                                                    &i2,
+                                                    cfg.my_session.as_deref(),
+                                                ) && session_lock::probe_host_for_file(path, &i2)
+                                                    == session_lock::HostLiveness::Reachable =>
+                                            {
+                                                Some(i2)
+                                            }
+                                            None => Some(i.clone()),
+                                            _ => None,
+                                        };
+                                        if let Some(target) = join_target {
+                                            eprintln!("[net] 探测通过，加入 {}", target.host);
+                                            if send_event(SessionMonitorEvent::JoinDiscovered(
+                                                target,
+                                            ))
+                                            .is_err()
+                                            {
+                                                break;
+                                            }
+                                            wake.request_repaint();
+                                        }
+                                    }
+                                    session_lock::HostLiveness::UnreachableButFresh => {
+                                        let spec = i.join_spec();
+                                        let disp =
+                                            spec.split(',').next().unwrap_or(&spec).to_string();
+                                        session_lock::write_join_blocked_hint(path, &cfg.my_name);
+                                        eprintln!("[net] 探测失败 {spec}");
+                                        if send_event(SessionMonitorEvent::ProbeFailed { disp })
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                        wake.request_repaint();
+                                    }
+                                    session_lock::HostLiveness::Dead => {
+                                        if can_auto {
+                                            // 绝不透传 `Some(i.session)` 绕过 `UnreachableButFresh` 保护；
+                                            // 真正 Dead 的旧宿主在 `claim_election_takeover(..., None)` 内已原子回收。
+                                            if send_event(SessionMonitorEvent::AutoHost {
+                                                prev_expired: None,
+                                            })
+                                            .is_err()
+                                            {
+                                                break;
+                                            }
+                                            wake.request_repaint();
+                                        }
+                                    }
+                                }
+                            } else if can_auto {
+                                if session_lock::has_fresh_election(path) {
+                                    // 对端刚抢到 `.elect` 正准备写 `.lock`（尤其是 UNC 路径），先等 500ms 避免向 UI 线程派发无效 AutoHost
+                                    next_fast_retry = true;
+                                } else {
+                                    if send_event(SessionMonitorEvent::AutoHost {
+                                        prev_expired: None,
+                                    })
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
+                                    wake.request_repaint();
+                                }
+                            }
+                        }
+                    }
+
                     if !cfg.connected {
-                        let ed = info.as_ref().and_then(|i| {
-                            if session_lock::is_owned_by_session(i, cfg.my_session.as_deref())
-                                || !session_lock::is_fresh(i)
-                            {
+                        let ed = foreign_info.and_then(|i| {
+                            let live = match probed_liveness {
+                                Some(session_lock::HostLiveness::Reachable)
+                                | Some(session_lock::HostLiveness::UnreachableButFresh) => true,
+                                Some(session_lock::HostLiveness::Dead) => false,
+                                None => {
+                                    session_lock::is_fresh(i)
+                                        || (auto_due
+                                            && session_lock::probe_host_for_file(path, i)
+                                                != session_lock::HostLiveness::Dead)
+                                }
+                            };
+                            if !live {
                                 None
                             } else if i.user.is_empty() {
                                 Some(i.machine.clone())
@@ -33501,106 +33994,21 @@ impl SessionMonitor {
                         last_editor = None;
                     }
 
-                    let auto_due = last_auto_check
-                        .map(|t| t.elapsed().as_secs() >= 3)
-                        .unwrap_or(true);
-                    if cfg.auto_share && !cfg.hosting && auto_due {
-                        last_auto_check = Some(std::time::Instant::now());
-                        let can_auto = cfg.auto_share
-                            && (cfg.auto_share_forced || session_lock::is_network_path(path));
-                        if cfg.room_lost && cfg.connected {
-                            match info {
-                                None => {
-                                    if can_auto {
-                                        if send_event(SessionMonitorEvent::FailoverPromote).is_err() {
-                                            break;
-                                        }
-                                        wake.request_repaint();
-                                    }
-                                }
-                                Some(ref i) if !session_lock::is_fresh(i) => {
-                                    if can_auto {
-                                        if send_event(SessionMonitorEvent::FailoverPromote).is_err() {
-                                            break;
-                                        }
-                                        wake.request_repaint();
-                                    }
-                                }
-                                Some(i)
-                                    if !session_lock::is_owned_by_session(
-                                        &i,
-                                        cfg.my_session.as_deref(),
-                                    ) =>
-                                {
-                                    if !i.matches_addr(&cfg.cur_addr) {
-                                        if send_event(SessionMonitorEvent::FailoverJoin(i)).is_err() {
-                                            break;
-                                        }
-                                        wake.request_repaint();
-                                    }
-                                }
-                                _ => {}
-                            }
-                        } else if !cfg.connected {
-                            let foreign_fresh = info.as_ref().is_some_and(|i| {
-                                session_lock::is_fresh(i)
-                                    && !session_lock::is_owned_by_session(
-                                        i,
-                                        cfg.my_session.as_deref(),
-                                    )
-                            });
-                            if foreign_fresh {
-                                if let Some(i) = info {
-                                    let spec = i.join_spec();
-                                    if session_lock::probe_addr(&spec) {
-                                        if let Some(i2) = session_lock::read(path) {
-                                            let fresh2 = session_lock::is_fresh(&i2)
-                                                && !session_lock::is_owned_by_session(
-                                                    &i2,
-                                                    cfg.my_session.as_deref(),
-                                                );
-                                            if fresh2 && i2.join_spec() == spec {
-                                                eprintln!("[net] 探测通过，加入 {}", i2.host);
-                                                if send_event(SessionMonitorEvent::JoinDiscovered(i2))
-                                                    .is_err()
-                                                {
-                                                    break;
-                                                }
-                                                wake.request_repaint();
-                                            }
-                                        }
-                                    } else {
-                                        let disp =
-                                            spec.split(',').next().unwrap_or(&spec).to_string();
-                                        session_lock::write_join_blocked_hint(path, &cfg.my_name);
-                                        eprintln!("[net] 探测失败 {spec}");
-                                        if send_event(SessionMonitorEvent::ProbeFailed { disp })
-                                            .is_err()
-                                        {
-                                            break;
-                                        }
-                                        wake.request_repaint();
-                                    }
-                                }
-                            } else if can_auto {
-                                let prev_expired = info.map(|i| i.session);
-                                if send_event(SessionMonitorEvent::AutoHost { prev_expired })
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                                wake.request_repaint();
-                            }
-                        }
-                    }
-
-                    match cmd_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                    fast_retry = next_fast_retry;
+                    let wait_dur = if fast_retry {
+                        std::time::Duration::from_millis(500)
+                    } else {
+                        std::time::Duration::from_secs(2)
+                    };
+                    match cmd_rx.recv_timeout(wait_dur) {
                         Ok(SessionMonitorCmd::Update(next)) => {
                             if next.path != cfg.path
                                 || next.room_lost != cfg.room_lost
                                 || next.connected != cfg.connected
+                                || next.cur_room_id != cfg.cur_room_id
                             {
                                 last_auto_check = None;
+                                fast_retry = false;
                             }
                             cfg = next;
                             while let Ok(cmd) = cmd_rx.try_recv() {
@@ -33609,8 +34017,10 @@ impl SessionMonitor {
                                         if n.path != cfg.path
                                             || n.room_lost != cfg.room_lost
                                             || n.connected != cfg.connected
+                                            || n.cur_room_id != cfg.cur_room_id
                                         {
                                             last_auto_check = None;
+                                            fast_retry = false;
                                         }
                                         cfg = n;
                                     }
@@ -33624,11 +34034,13 @@ impl SessionMonitor {
                     }
                 } else {
                     last_editor = None;
+                    fast_retry = false;
                     match cmd_rx.recv() {
                         Ok(SessionMonitorCmd::Update(next)) => {
                             if next.path != cfg.path
                                 || next.room_lost != cfg.room_lost
                                 || next.connected != cfg.connected
+                                || next.cur_room_id != cfg.cur_room_id
                             {
                                 last_auto_check = None;
                             }
@@ -33639,6 +34051,7 @@ impl SessionMonitor {
                                         if n.path != cfg.path
                                             || n.room_lost != cfg.room_lost
                                             || n.connected != cfg.connected
+                                            || n.cur_room_id != cfg.cur_room_id
                                         {
                                             last_auto_check = None;
                                         }
@@ -33693,6 +34106,9 @@ impl Drop for SheetApp {
         if let Some(mon) = self.session_monitor.take() {
             mon.stop();
         }
+        if let Some(mut hb) = self.host_heartbeat.take() {
+            hb.stop();
+        }
         self.release_lock();
         // 退出时仅撤掉归属自身的占用卡与选主卡，并礼貌关闭网络连接，绝不误删其他宿主的活跃卡片
         let host_session = self
@@ -33708,6 +34124,12 @@ impl Drop for SheetApp {
                 session_lock::remove_for_session(&p, &sess);
                 session_lock::release_election_for(&p, &sess);
                 eprintln!("[net] 已撤下占用卡");
+            }
+        }
+        // 同时停掉并清理所有后台挂起标签页的宿主心跳与占用卡，防止关窗残留死卡或线程泄漏
+        for tab in &mut self.tabs {
+            if let TabSlot::Parked(doc) = tab {
+                Self::stop_parked_doc_session(doc);
             }
         }
     }
