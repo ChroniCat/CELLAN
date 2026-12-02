@@ -140,6 +140,20 @@ impl SheetApp {
         if self.prot_denied(sheetcore::protection::ProtOp::AutoFilter, "使用自动筛选") {
             return;
         }
+        let (sr1, sc1, sr2, sc2) = self.sel_rect();
+        let whole_axis = (sr1 == 0 && sr2 >= sheetcore::sync::MAX_ROWS - 1)
+            || (sc1 == 0 && sc2 >= sheetcore::sync::MAX_COLS - 1);
+        if whole_axis {
+            self.set_notice(crate::NoticeBanner {
+                level: crate::NoticeLevel::Warn,
+                title: "无法按所选单元格的值筛选".into(),
+                detail: "请先选中数据区里的某一个单元格，或直接点击「筛选」按钮".into(),
+                actions: Vec::new(),
+                tag: Some("filter_err"),
+                target_doc_uid: Some(self.doc_uid),
+            });
+            return;
+        }
         let (r, c) = self.sel;
         let (val_text, disp_text) = {
             let sh = self.wb.sheet(self.sheet_idx);
@@ -177,6 +191,7 @@ impl SheetApp {
                 sh.filter_dirty = true;
             }
         }
+        self.clear_notice_tag("filter_err");
         self.recalc_filter_hidden();
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);

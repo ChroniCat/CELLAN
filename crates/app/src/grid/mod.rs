@@ -1113,6 +1113,7 @@ impl SheetApp {
                             .flatten();
                         self.paint_cell(&body_painter, rect, mr1, mc1, cell_note, cf_map.get(&(mr1, mc1)), true, &mut dump);
                         if (mc1 < first_col || cols.size(mc1) == 0.0)
+                            && !Self::filter_splits_horiz_merge(mc1, mc2, filter_range)
                             && let Some((fr1, fc1, _, fc2)) = filter_range
                             && (mr1..=mr2).contains(&fr1)
                             && (fc1..=fc2).contains(&mc1)
@@ -1140,16 +1141,24 @@ impl SheetApp {
                     if x + cw < origin.x + head_w {
                         continue;
                     }
-                    let mut rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(cw, rh));
+                    let cell_rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(cw, rh));
+                    let mut rect = cell_rect;
+                    let mut split_horiz = false;
                     if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(r, c) {
+                        split_horiz = Self::filter_splits_horiz_merge(mc1, mc2, filter_range);
                         if (r, c) != (mr1, mc1) {
-                            if c == mc1
+                            if (c == mc1 || split_horiz)
                                 && let Some((fr1, fc1, _, fc2)) = filter_range
                                 && r == fr1
                                 && (fc1..=fc2).contains(&c)
                             {
-                                let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(cw);
-                                Self::draw_filter_funnel(&painter, Rect::from_min_size(egui::pos2(x, y), Vec2::new(mw, rh)));
+                                let arrow_rect = if split_horiz {
+                                    cell_rect
+                                } else {
+                                    let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(cw);
+                                    Rect::from_min_size(egui::pos2(x, y), Vec2::new(mw, rh))
+                                };
+                                Self::draw_filter_funnel(&painter, arrow_rect);
                                 dump.push(format!("filter-arrow ({},{})", r, c));
                             }
                             continue;
@@ -1163,7 +1172,7 @@ impl SheetApp {
                     self.paint_cell(&body_painter, rect, r, c, cell_note, cf_map.get(&(r, c)), true, &mut dump);
                     if let Some((fr1, fc1, _, fc2)) = filter_range {
                         if r == fr1 && c >= fc1 && c <= fc2 {
-                            Self::draw_filter_funnel(&painter, rect);
+                            Self::draw_filter_funnel(&painter, if split_horiz { cell_rect } else { rect });
                             dump.push(format!("filter-arrow ({},{})", r, c));
                         }
                     }
@@ -1238,6 +1247,7 @@ impl SheetApp {
                                 &mut extra_icons,
                             );
                             if (mc1 < first_col || cols.size(mc1) == 0.0)
+                                && !Self::filter_splits_horiz_merge(mc1, mc2, filter_range)
                                 && let Some((fr1, fc1, _, fc2)) = filter_range
                                 && (mr1..=mr2).contains(&fr1)
                                 && (fc1..=fc2).contains(&mc1)
@@ -1264,19 +1274,27 @@ impl SheetApp {
                         if x + cw < origin.x + head_w {
                             continue;
                         }
-                        let mut rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(cw, rh));
+                        let cell_rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(cw, rh));
+                        let mut rect = cell_rect;
+                        let mut split_horiz = false;
                         if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(r, c) {
+                            split_horiz = Self::filter_splits_horiz_merge(mc1, mc2, filter_range);
                             if (r, c) != (mr1, mc1) {
-                                if c == mc1
+                                if (c == mc1 || split_horiz)
                                     && let Some((fr1, fc1, _, fc2)) = filter_range
                                     && r == fr1
                                     && (fc1..=fc2).contains(&c)
                                 {
-                                    let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(cw);
+                                    let arrow_rect = if split_horiz {
+                                        cell_rect
+                                    } else {
+                                        let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(cw);
+                                        Rect::from_min_size(egui::pos2(x, y), Vec2::new(mw, rh))
+                                    };
                                     Self::record_filter_funnel(
                                         &mut text_rec,
                                         painter.clip_rect(),
-                                        Rect::from_min_size(egui::pos2(x, y), Vec2::new(mw, rh)),
+                                        arrow_rect,
                                     );
                                 }
                                 continue;
@@ -1300,7 +1318,11 @@ impl SheetApp {
                         );
                         if let Some((fr1, fc1, _, fc2)) = filter_range {
                             if r == fr1 && c >= fc1 && c <= fc2 {
-                                Self::record_filter_funnel(&mut text_rec, painter.clip_rect(), rect);
+                                Self::record_filter_funnel(
+                                    &mut text_rec,
+                                    painter.clip_rect(),
+                                    if split_horiz { cell_rect } else { rect },
+                                );
                             }
                         }
                     }

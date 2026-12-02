@@ -811,6 +811,7 @@ pub(super) enum Operation {
     Rows {
         col: u32,
         asc: bool,
+        detect_header: bool,
     },
     Columns {
         row: u32,
@@ -848,12 +849,16 @@ impl Operation {
     ) -> Result<data_tools::RowChanges, String> {
         let (r1, c1, r2, c2) = rect;
         match self {
-            Self::Rows { col, asc } => {
-                let header = sort_filter::has_header(sheet, r1, c1, r2, c2);
+            Self::Rows { col, asc, detect_header } => {
+                let skip = if *detect_header {
+                    sort_filter::sort_header_rows(sheet, rect)
+                } else {
+                    0
+                };
                 sort_filter::plan_sort_axis(
                     sheet,
                     index,
-                    (r1 + u32::from(header), c1, r2, c2),
+                    (r1.saturating_add(skip), c1, r2, c2),
                     *col,
                     *asc,
                     false,
@@ -872,7 +877,8 @@ impl Operation {
                 )
             }
             Self::Multi { keys, header, horizontal, styles, cf_book } => {
-                sort_filter::validate_sort_region(sheet, rect)?;
+                // `plan_sort_multi_with_context` 会在跳过表头行后再校验数据区合并单元格，
+                // 因此带合并分组表头的表格在勾选“数据包含标题”时可正常排序，数据区合并格仍会被拦截。
                 data_tools::plan_sort_multi_with_context(
                     sheet,
                     styles.as_deref(),
@@ -895,7 +901,7 @@ impl Operation {
 
     fn completed(&self, count: usize) -> String {
         match self {
-            Self::Rows { col, asc } => format!(
+            Self::Rows { col, asc, .. } => format!(
                 "已按 {} 列{}排序",
                 sheetcore::model::cell_name(0, *col),
                 if *asc { "升序" } else { "降序" }
@@ -1171,7 +1177,14 @@ impl SheetApp {
         if area <= ASYNC_REORDER_CELLS {
             let changes = operation.plan(sheet, self.sheet_idx, rect);
             if shared {
-                let changes = match changes { Ok(changes) => changes, Err(reason) => { self.status = reason; return; } };
+                let changes = match changes {
+                    Ok(changes) => changes,
+                    Err(reason) => {
+                        self.report_reorder_error(&operation, reason);
+                        return;
+                    }
+                };
+                self.clear_notice_tag("reorder_err");
                 let mut draft = self.wb.clone();
                 changes.apply(draft.sheet_mut(self.sheet_idx));
                 self.submit_shared_reorder(self.sheet_idx, rect, &operation, draft, changes.count);
@@ -1191,10 +1204,14 @@ impl SheetApp {
             let result = (|| {
                 let mut prepared = snapshot.clone();
                 let sort = match worker_op.as_ref() {
-                    Operation::Rows { col, asc } => {
+                    Operation::Rows { col, asc, detect_header } => {
                         let (r1,c1,r2,c2) = rect;
-                        let header = sort_filter::has_header(&snapshot,r1,c1,r2,c2);
-                        data_tools::CompactSort::plan(&snapshot,index,(r1 + u32::from(header),c1,r2,c2),*col,*asc,false)?
+                        let skip = if *detect_header {
+                            sort_filter::sort_header_rows(&snapshot, rect)
+                        } else {
+                            0
+                        };
+                        data_tools::CompactSort::plan(&snapshot,index,(r1.saturating_add(skip),c1,r2,c2),*col,*asc,false)?
                     }
                     Operation::Columns { row, asc } => {
                         sort_filter::validate_sort_region(&snapshot,rect)?;
@@ -1203,7 +1220,6 @@ impl SheetApp {
                         data_tools::CompactSort::plan(&snapshot,index,(r1,c1 + u32::from(header),r2,c2),*row,*asc,true)?
                     }
                     Operation::Multi { keys, header, horizontal, styles, cf_book } => {
-                        sort_filter::validate_sort_region(&snapshot, rect)?;
                         match data_tools::plan_large_sort_multi_with_context(
                             &snapshot,
                             styles.as_deref(),
@@ -1289,7 +1305,7 @@ impl SheetApp {
         let (source, mut prepared, changes) = match result {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => {
-                self.status = error;
+                self.report_reorder_error(&pending.operation, error);
                 return;
             }
             Err(_) => {
@@ -1339,6 +1355,7 @@ impl SheetApp {
                     batch,
                 } => {
                     let operation = &pending.operation;
+                    self.clear_notice_tag("reorder_err");
                     self.status = operation.completed(moved_lines);
                     if total == 0 && batch.is_none() {
                         std::thread::spawn(move || drop((source, prepared)));
@@ -1361,10 +1378,21 @@ impl SheetApp {
         }
     }
 
+    fn report_reorder_error(&mut self, operation: &Operation, reason: String) {
+        self.set_notice(crate::NoticeBanner {
+            level: crate::NoticeLevel::Warn,
+            title: format!("无法{}", operation.label()),
+            detail: reason,
+            actions: Vec::new(),
+            tag: Some("reorder_err"),
+            target_doc_uid: Some(self.doc_uid),
+        });
+    }
+
     /// Exercise the SortPermutation frames still accepted from older peers.
     #[cfg(test)]
     fn send_legacy_sort_for_test(&mut self, rect: Rect, col: u32, asc: bool) {
-        let op = Operation::Rows { col, asc };
+        let op = Operation::Rows { col, asc, detect_header: true };
         let changes = op.plan(self.wb.sheet(self.sheet_idx),self.sheet_idx,rect);
         self.finish_reorder(&op,changes,None,(self.sheet_idx,self.sel.0,self.sel.1));
     }
@@ -1394,11 +1422,12 @@ impl SheetApp {
     ) {
         let mut changes = match changes {
             Err(error) => {
-                self.status = error;
+                self.report_reorder_error(operation, error);
                 return;
             }
             Ok(changes) => changes,
         };
+        self.clear_notice_tag("reorder_err");
         if !self.thread_change_allowed(!changes.notes.threads.is_empty()) { return; }
         let message = operation.completed(changes.count);
         if !changes.deltas.is_empty() || !changes.notes.is_empty() {

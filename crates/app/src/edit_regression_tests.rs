@@ -2011,6 +2011,213 @@ fn start_filter_from_e2_under_banner_places_arrows_on_row2_and_vertical_merge_is
 }
 
 #[test]
+fn wps_aligned_whole_column_k_sort_filter_and_horizontal_merge_arrows() {
+    let _env = crate::test_env::TestEnv::new("wps_col_k_sort_filter");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let hdr_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+        bold: true,
+        fill: Some([240, 240, 240]),
+        ..Default::default()
+    });
+    let body_sid = app.wb.styles.intern(sheetcore::style::CellStyle::default());
+    {
+        let sh = app.wb.sheet_mut(0);
+        // 钉钉月度汇总双行分组表头 + 从格空串占位 + 纯文本数据
+        sh.set(0, 0, text("姓名"));
+        sh.set_style(0, 0, hdr_sid);
+        sh.set_style(1, 0, hdr_sid);
+        sh.merge_range(0, 0, 1, 0);
+
+        sh.set(0, 1, text("基本信息"));
+        for c in 2..=11u32 {
+            sh.set(0, c, text(""));
+        }
+        for c in 1..=11u32 {
+            sh.set_style(0, c, hdr_sid);
+        }
+        sh.merge_range(0, 1, 0, 11);
+
+        sh.set(0, 12, text("考勤组信息"));
+        sh.set_style(0, 12, hdr_sid);
+
+        for (c, h) in [
+            (1, "工号"), (2, "部门"), (3, "组织架构"), (4, "性别"), (5, "职务"),
+            (6, "人员类型"), (7, "员工状态"), (8, "合同公司"), (9, "工作地点"),
+            (10, "入职日期"), (11, "离职日期"), (12, "考勤组"),
+        ] {
+            sh.set(1, c, text(h));
+            sh.set_style(1, c, hdr_sid);
+        }
+        for (i, (name, date)) in [
+            ("杨帆", "2024-09-09"),
+            ("Mike", "-"),
+            ("张小雷", "2010-01-01"),
+            ("刘艺晖", "2025-02-06"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let r = 2 + i as u32;
+            sh.set(r, 0, text(name));
+            sh.set_style(r, 0, body_sid);
+            for c in 1..=12u32 {
+                sh.set(r, c, text(if c == 10 { date } else { "-" }));
+                sh.set_style(r, c, body_sid);
+            }
+        }
+    }
+
+    let max_row = sheetcore::sync::MAX_ROWS - 1;
+
+    // 1. 选中整列 K → 点功能区「筛选」：筛选必须落到 K2:K6，且 K2 箭头可见可点击
+    let click_wide_grid = |app: &mut SheetApp, ctx: &egui::Context, pos: egui::Pos2| {
+        for pressed in [None, Some(true), Some(false)] {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 600.0))),
+                ..Default::default()
+            };
+            if let Some(pressed) = pressed {
+                input.events.push(egui::Event::PointerMoved(pos));
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+            });
+        }
+    };
+    app.sel = (0, 10);
+    app.sel_end = (max_row, 10);
+    app.ribbon_action("Filter", &ctx);
+    assert_eq!(
+        app.wb.sheet(0).filter.as_ref().map(|f| f.range),
+        Some((1, 10, 5, 10)),
+        "选中整列 K 点筛选应跳过 B1:L1 空串从格，落在 K2:K6"
+    );
+    let (cols, rows) = app.view_axes();
+    let k2_arrow = egui::pos2(
+        HEAD_W + cols.pos(11) - 8.0,
+        HEAD_H + rows.pos(1) + rows.size(1) / 2.0,
+    );
+    click_wide_grid(&mut app, &ctx, k2_arrow);
+    assert_eq!(
+        app.filter_popup.as_ref().map(|f| f.col),
+        Some(10),
+        "K2 筛选箭头必须可点击并打开 K 列筛选面板"
+    );
+    app.filter_popup = None;
+
+    // 1b. K2:K6 单列筛选下拉菜单里触发排序：默认仅以当前选区或扩展选区按「排序提醒」工作
+    //     先验证「仅以当前选定区域排序」(expand=false) 只排 K3:K6 且绝不把 K2 混入数据
+    let cur = (1, 10, 5, 10);
+    if let Some(exp) = app.sort_expand_candidate(cur, (cur.0, cur.1)) {
+        assert_eq!(exp, (0, 0, 5, 12));
+        app.apply_sort_warn(SortWarnDlg {
+            owner: (app.doc_uid, app.wb.sheet(0).identity),
+            current_rect: cur,
+            expanded_rect: exp,
+            action: SortWarnAction::FilterDrop { header_row: cur.0, col: 10, asc: true },
+            expand: false,
+        });
+        assert_eq!(app.wb.sheet(0).value(1, 10).display(), "入职日期");
+        let only_k: Vec<String> = (2..=5u32).map(|r| app.wb.sheet(0).value(r, 10).display()).collect();
+        assert_eq!(only_k, vec!["-", "2010-01-01", "2024-09-09", "2025-02-06"]);
+        // A 列姓名未被联动重排
+        assert_eq!(app.wb.sheet(0).value(2, 0).display(), "杨帆");
+        app.do_undo(false);
+    } else {
+        panic!("K2:K6 单列筛选应检测到左右相邻数据列");
+    }
+
+    app.ribbon_action("Filter", &ctx);
+    assert!(app.wb.sheet(0).filter.is_none(), "再次点筛选应关闭筛选");
+
+    // 2. 选中整列 K → 点「升序」：弹出 WPS「排序提醒」，确认扩展后完整保留第 1–2 行并重排第 3–6 行
+    app.sel = (0, 10);
+    app.sel_end = (max_row, 10);
+    app.ribbon_action("SortAscending", &ctx);
+    assert!(app.sort_warn_dlg.is_some(), "选中整列 K 且左右有相邻数据时应弹出排序提醒");
+    // 渲染一帧排序提醒窗口验证无 panic 且不自动关闭
+    let _ = ctx.run(egui::RawInput::default(), |ctx| app.sort_warn_dialog(ctx));
+    let warn = app
+        .sort_warn_dlg
+        .take()
+        .expect("渲染排序提醒后弹窗仍应保持开启");
+    assert!(warn.expand, "排序提醒默认应选中扩展选定区域");
+    assert_eq!(warn.current_rect, (0, 10, 5, 10));
+    assert_eq!(warn.expanded_rect, (0, 0, 5, 12));
+    app.apply_sort_warn(warn);
+    assert!(app.notice.is_none(), "双行合并表头排序成功不应残留报错条：{:?}", app.notice);
+    assert_eq!(app.wb.sheet(0).value(0, 0).display(), "姓名");
+    assert_eq!(app.wb.sheet(0).value(0, 1).display(), "基本信息");
+    assert_eq!(app.wb.sheet(0).value(1, 10).display(), "入职日期");
+    let asc_names: Vec<String> = (2..=5u32)
+        .map(|r| app.wb.sheet(0).value(r, 0).display())
+        .collect();
+    assert_eq!(asc_names, vec!["Mike", "张小雷", "杨帆", "刘艺晖"]);
+
+    // 3. 选中整列 K → 点「自定义排序…」：经排序提醒扩展后应自动勾选并置顶 K 列，执行降序成功
+    app.sel = (0, 10);
+    app.sel_end = (max_row, 10);
+    app.ribbon_action("MultiSort", &ctx);
+    let warn_m = app.sort_warn_dlg.take().expect("自定义排序同样应弹排序提醒");
+    app.apply_sort_warn(warn_m);
+    // 渲染一帧多级排序窗口验证 ScrollArea 与双行标题标签渲染正常
+    let _ = ctx.run(egui::RawInput::default(), |ctx| app.data_dialog(ctx));
+    let mut dlg = app.data_dlg.take().expect("确认后应打开多级排序对话框");
+    assert!(dlg.header, "双行表头应默认勾选数据包含标题");
+    assert_eq!(dlg.keys[0], (10, true, true), "K 列应默认勾选并排在首位");
+    dlg.keys[0].1 = false; // 改降序
+    app.run_sort(&dlg);
+    assert!(app.notice.is_none(), "多级排序成功不应报错：{:?}", app.notice);
+    assert_eq!(app.wb.sheet(0).value(1, 10).display(), "入职日期");
+    let desc_names: Vec<String> = (2..=5u32)
+        .map(|r| app.wb.sheet(0).value(r, 0).display())
+        .collect();
+    assert_eq!(desc_names, vec!["刘艺晖", "杨帆", "张小雷", "Mike"]);
+
+    // 4. 选中整列 K → 点「按所选单元格的值筛选」：提示改选数据单元格，不得把全表隐藏
+    app.sel = (0, 10);
+    app.sel_end = (max_row, 10);
+    app.ribbon_action("FilterByCell", &ctx);
+    assert!(app.wb.sheet(0).hidden_rows.is_empty(), "整列按值筛选不得误藏数据行");
+    assert_eq!(app.notice.as_ref().and_then(|n| n.tag), Some("filter_err"));
+
+    // 5. 防御性验证：即使筛选直接落在横向合并行 K1:K6（如加载自外部 xlsx），K1 筛选箭头仍可见可点
+    app.wb.sheet_mut(0).filter = Some(sheetcore::sort_filter::Filter::new(0, 10, 5, 10));
+    app.filter_popup = None;
+    let k1_arrow = egui::pos2(
+        HEAD_W + cols.pos(11) - 8.0,
+        HEAD_H + rows.pos(0) + rows.size(0) / 2.0,
+    );
+    click_wide_grid(&mut app, &ctx, k1_arrow);
+    assert_eq!(
+        app.filter_popup.as_ref().map(|f| f.col),
+        Some(10),
+        "横向合并行 B1:L1 中的 K1 筛选箭头也必须可点击"
+    );
+    app.filter_popup = None;
+    app.wb.sheet_mut(0).filter = None;
+
+    // 6. 数据区内部真正存在合并单元格时，排序应弹出顶部警告横幅告知原因（不再静默没反应）
+    app.wb.sheet_mut(0).merge_range(3, 1, 4, 1);
+    app.sel = (1, 10);
+    app.sel_end = (1, 10);
+    app.ribbon_action("SortAscending", &ctx);
+    let banner = app.notice.as_ref().expect("数据区有合并格被拦截时应展示顶部警告条");
+    assert_eq!(banner.level, NoticeLevel::Warn);
+    assert!(banner.detail.contains("合并单元格"), "{}", banner.detail);
+    assert!(app.status.contains("合并单元格"), "{}", app.status);
+}
+
+#[test]
 fn making_a_table_enables_filter_and_second_click_clears_it() {
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);

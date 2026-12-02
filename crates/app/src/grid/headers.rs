@@ -490,6 +490,20 @@ impl SheetApp {
         Rect::from_center_size(egui::pos2(rect.right()-8.,rect.center().y),Vec2::splat(14.))
     }
 
+    /// 当横向合并单元格未被筛选列区间完整包含（例如筛选仅覆盖 `B1:L1` 里的 `K1:K6`）时，
+    /// 不能只在合并锚点/最右端绘制单个漏斗，而应按筛选区间内各列分别绘制与响应。
+    #[inline]
+    pub(super) fn filter_splits_horiz_merge(
+        mc1: u32,
+        mc2: u32,
+        filter_range: Option<(u32, u32, u32, u32)>,
+    ) -> bool {
+        let Some((_, fc1, _, fc2)) = filter_range else {
+            return false;
+        };
+        mc2 > mc1 && (mc1 < fc1 || mc2 > fc2)
+    }
+
     pub(super) fn handle_filter_arrow(&mut self, ctx: &egui::Context, surface: &GridSurface,
         range: Option<(u32,u32,u32,u32)>) {
         let Some((header, first, _, last)) = range else { return };
@@ -505,22 +519,29 @@ impl SheetApp {
         let Some(pos) = pos else { return };
         let view = surface.view;
         if pos.x < view.x.header_end || pos.y < view.y.header_end { return; }
-        let (r,c) = (view.y.index_at(pos.y),view.x.index_at(pos.x));
-        let (r1,c1,r2,c2) = self.cf_inputs.merges.at(r,c).unwrap_or((r,c,r,c));
-        if !(r1..=r2).contains(&header) || !(first..=last).contains(&c1) { return; }
+        let (r, c) = (view.y.index_at(pos.y), view.x.index_at(pos.x));
+        let (r1, c1, r2, c2) = self.cf_inputs.merges.at(r, c).unwrap_or((r, c, r, c));
+        let split_horiz = Self::filter_splits_horiz_merge(c1, c2, range);
+        let target_col = if split_horiz { c } else { c1 };
+        if !(r1..=r2).contains(&header) || !(first..=last).contains(&target_col) { return; }
         // Use the anchor visible in the hit pane. Split panes can display the
         // same column twice at different scroll offsets.
         let start = |axis:&geometry::PaneAxis<'_>, index, pixel| {
             if axis.frozen_index > 0 && pixel < axis.body_start { axis.frozen(index) } else { axis.body(index) }
         };
-        let (arrow_y, arrow_h) = if r1 < header {
+        let (arrow_y, arrow_h) = if r1 < header || split_horiz {
             (start(&view.y, header, pos.y), view.y.axis.size(header))
         } else {
             (start(&view.y, r1, pos.y), view.y.axis.pos(r2 + 1) - view.y.axis.pos(r1))
         };
+        let (arrow_x, arrow_w) = if split_horiz {
+            (start(&view.x, c, pos.x), view.x.axis.size(c))
+        } else {
+            (start(&view.x, c1, pos.x), view.x.axis.pos(c2 + 1) - view.x.axis.pos(c1))
+        };
         let rect = Rect::from_min_size(
-            egui::pos2(start(&view.x, c1, pos.x), arrow_y),
-            egui::vec2(view.x.axis.pos(c2 + 1) - view.x.axis.pos(c1), arrow_h),
+            egui::pos2(arrow_x, arrow_y),
+            egui::vec2(arrow_w, arrow_h),
         );
         let button = Self::filter_button(rect);
         if button.contains(pos) {
@@ -528,7 +549,7 @@ impl SheetApp {
             if clicked {
                 self.filter_popup = FilterPopup::open_with_styles(
                     self.wb.sheet(self.sheet_idx), &self.wb.styles, self.wb.date_system,self.doc_gen,
-                    c1,egui::pos2(button.left(),button.bottom()+1.),Some(ctx.clone()),
+                    target_col,egui::pos2(button.left(),button.bottom()+1.),Some(ctx.clone()),
                 );
             }
         }
