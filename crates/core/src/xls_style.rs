@@ -114,6 +114,7 @@ pub(crate) struct ResolvedFont {
     pub double_underline: bool,
     pub accounting_underline: bool,
     pub strikethrough: bool,
+    pub vert_align: u8,
     pub color: [u8; 3],
     pub name: String,
     pub norm_name: String,
@@ -128,6 +129,7 @@ struct RawFontRec {
     double_underline: bool,
     accounting_underline: bool,
     strikethrough: bool,
+    vert_align: u8,
     icv: u16,
     name: String,
 }
@@ -140,6 +142,7 @@ struct RawXfRec {
     valign: u8,
     wrap: bool,
     shrink_to_fit: bool,
+    rotation: u8,
     indent: u8,
     /// 四条边的 BIFF 线型码，顺序：左、右、上、下
     borders: [u8; 4],
@@ -154,6 +157,7 @@ struct RawXfRec {
     has_fill_bytes: bool,
     /// XF 保护位 bit0（true=锁定）
     locked: bool,
+    hidden: bool,
 }
 
 /// 单遍 Workbook Globals 样式构建器：在 Globals 扫描过程中同步收集
@@ -264,6 +268,7 @@ impl BiffStyleBuilder {
                     double_underline: f.double_underline,
                     accounting_underline: f.accounting_underline,
                     strikethrough: f.strikethrough,
+                    vert_align: f.vert_align,
                     color: lookup_palette(&palette, f.icv),
                     name: f.name,
                     norm_name,
@@ -333,6 +338,7 @@ impl BiffStyleBuilder {
                     double_underline: f.double_underline,
                     accounting_underline: f.accounting_underline,
                     strikethrough: f.strikethrough,
+                    vert_align: f.vert_align,
                     color: f.color,
                     fill,
                     font: f.norm_name.clone(),
@@ -347,6 +353,13 @@ impl BiffStyleBuilder {
                     shrink_to_fit: xf.shrink_to_fit,
                     indent: xf.indent,
                     locked: xf.locked,
+                    hidden: xf.hidden,
+                    vertical_text: xf.rotation == 255,
+                    rotation: match xf.rotation {
+                        0..=90 => i16::from(xf.rotation),
+                        91..=180 => 90 - i16::from(xf.rotation),
+                        _ => 0,
+                    },
                     ..Default::default()
                 };
                 st.diagonal = (xf.diag_kind != 0 && xf.diag_flags != 0).then(|| {
@@ -394,6 +407,8 @@ impl BiffStyleBuilder {
                         && !st.underline
                         && !st.double_underline
                         && !st.strikethrough
+                        && st.vert_align == 0
+                        && !st.vertical_text && st.rotation == 0 && !st.hidden
                         && st.color == [0, 0, 0]
                         && st.halign == 0
                         && st.valign == 0
@@ -633,6 +648,7 @@ fn parse_raw_font(b: &[u8]) -> Option<RawFontRec> {
         bold: grbit & 1 != 0 || weight >= 700,
         italic: grbit & 2 != 0,
         strikethrough: grbit & 8 != 0,
+        vert_align: match u16le(b, 8) { Some(v @ 1..=2) => v as u8, _ => 0 },
         underline: uls != 0,
         double_underline: uls == 2 || uls == 0x22,
         accounting_underline: matches!(uls, 0x21 | 0x22),
@@ -703,6 +719,7 @@ fn parse_raw_xf(b: &[u8]) -> Option<RawXfRec> {
         valign,
         wrap,
         shrink_to_fit,
+        rotation: b[7],
         indent,
         borders,
         border_icvs,
@@ -714,6 +731,7 @@ fn parse_raw_xf(b: &[u8]) -> Option<RawXfRec> {
         fill_icv_back,
         has_fill_bytes,
         locked,
+        hidden: b[4] & 2 != 0,
     })
 }
 

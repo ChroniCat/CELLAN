@@ -549,42 +549,57 @@ fn read_continued_xl_unicode_string(
     let Some(&flags) = first.get(body_off + 2) else {
         return (None, next);
     };
-    let mut is_utf16 = (flags & 1) != 0;
-    let mut ci = 0usize;
+    let mut ci = 0;
     let mut off = body_off + 3;
-    let mut rem = cch;
-    let mut s = String::with_capacity(rem.min(4096));
-    while rem > 0 {
-        while ci < chunks.len() && off >= chunks[ci].len() {
-            ci += 1;
-            off = 0;
-            if ci < chunks.len() && !chunks[ci].is_empty() {
-                is_utf16 = (chunks[ci][0] & 1) != 0;
-                off = 1;
-            }
-        }
-        if ci >= chunks.len() {
-            return (None, next);
-        }
-        let avail = chunks[ci].len() - off;
-        if is_utf16 {
-            let take = (avail / 2).min(rem);
-            if take == 0 {
-                return (None, next);
-            }
-            s.push_str(&decode_utf16le(&chunks[ci][off..off + take * 2], u16_scratch));
-            off += take * 2;
-            rem -= take;
-        } else {
-            let take = avail.min(rem);
-            for &b in &chunks[ci][off..off + take] {
-                s.push(char::from(b));
-            }
-            off += take;
-            rem -= take;
-        }
+    let text = read_chunked_chars(&chunks, &mut ci, &mut off, cch, flags & 1 != 0, u16_scratch);
+    (text, next)
+}
+
+/// CONTINUE may change compression mode or separate two halves of a surrogate pair.
+/// Decode the complete sequence of UTF-16 units, keeping ordinary single-record strings cheap.
+fn read_chunked_chars(
+    chunks: &[&[u8]],
+    ci: &mut usize,
+    off: &mut usize,
+    mut remaining: usize,
+    mut wide: bool,
+    scratch: &mut Vec<u16>,
+) -> Option<String> {
+    let first = chunks.get(*ci)?.get(*off..)?;
+    let width = if wide { 2 } else { 1 };
+    if let Some(raw) = first.get(..remaining * width) {
+        *off += raw.len();
+        return Some(if wide { decode_utf16le(raw, scratch) } else { decode_latin1(raw) });
     }
-    (Some(s), next)
+    scratch.clear();
+    scratch.reserve(remaining);
+    while remaining > 0 {
+        let bytes = chunks.get(*ci)?.get(*off..)?;
+        if bytes.is_empty() {
+            *ci += 1;
+            let next = chunks.get(*ci)?;
+            *off = 0;
+            if let Some(&flags) = next.first() {
+                wide = flags & 1 != 0;
+                *off = 1;
+            }
+            continue;
+        }
+        let width = if wide { 2 } else { 1 };
+        let n = (bytes.len() / width).min(remaining);
+        if n == 0 {
+            return None;
+        }
+        let raw = &bytes[..n * width];
+        if wide {
+            scratch.extend(raw.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])));
+        } else {
+            scratch.extend(raw.iter().copied().map(u16::from));
+        }
+        remaining -= n;
+        *off += raw.len();
+    }
+    Some(String::from_utf16_lossy(scratch))
 }
 
 /// 解析 SST + CONTINUE：返回 `(Arc<str> 列表, 含富文本条目的 FormatRun 映射, 消费后的流偏移)`。
@@ -671,7 +686,7 @@ fn parse_sst_full(
         let Some(flags) = read_u8_raw(&chunks, &mut ci, &mut off) else {
             break;
         };
-        let mut is_utf16 = (flags & 0x01) != 0;
+        let is_utf16 = (flags & 0x01) != 0;
         let has_ext = (flags & 0x04) != 0;
         let has_rich = (flags & 0x08) != 0;
         let rich_runs = if has_rich {
@@ -691,42 +706,9 @@ fn parse_sst_full(
             0
         };
 
-        let mut rem = cch as usize;
-        let mut s = String::with_capacity(rem.min(4096));
-        let mut ok = true;
-        while rem > 0 {
-            if off >= chunks[ci].len() {
-                if !advance_if_end(&chunks, &mut ci, &mut off) {
-                    ok = false;
-                    break;
-                }
-                let cont_flags = chunks[ci][off];
-                off += 1;
-                is_utf16 = (cont_flags & 0x01) != 0;
-                continue;
-            }
-            let avail = chunks[ci].len() - off;
-            if is_utf16 {
-                let take_chars = (avail / 2).min(rem);
-                if take_chars == 0 {
-                    ok = false;
-                    break;
-                }
-                s.push_str(&decode_utf16le(&chunks[ci][off..off + take_chars * 2], &mut u16_buf));
-                off += take_chars * 2;
-                rem -= take_chars;
-            } else {
-                let take_chars = avail.min(rem);
-                for &b in &chunks[ci][off..off + take_chars] {
-                    s.push(char::from(b));
-                }
-                off += take_chars;
-                rem -= take_chars;
-            }
-        }
-        if !ok {
+        let Some(s) = read_chunked_chars(&chunks, &mut ci, &mut off, usize::from(cch), is_utf16, &mut u16_buf) else {
             break;
-        }
+        };
         if rich_runs > 0 {
             let mut runs = Vec::with_capacity(rich_runs.min(1024));
             let mut runs_ok = true;
@@ -805,7 +787,7 @@ fn build_rich_runs(text: &str, raw_runs: &[(u16, u16)], fonts: &[ResolvedFont]) 
                 italic: f.italic,
                 underline: f.underline,
                 strikethrough: f.strikethrough,
-                vert_align: 0,
+                vert_align: f.vert_align,
                 color: if f.color != [0, 0, 0] { Some(f.color) } else { None },
                 size,
                 font: (!f.norm_name.is_empty()).then(|| f.norm_name.clone()),
@@ -821,6 +803,14 @@ fn build_rich_runs(text: &str, raw_runs: &[(u16, u16)], fonts: &[ResolvedFont]) 
         return None;
     }
     Some(out)
+}
+
+// A cell's default XF can override its row or column XF, even on BLANK records.
+#[inline]
+fn set_biff_cell_style(sheet: &mut Sheet, row: u32, col: u32, style: u16) {
+    if style != 0 || sheet.row_styles.contains_key(&row) || sheet.col_styles.contains_key(&col) {
+        sheet.styles.insert(CellRef::new(row, col), style);
+    }
 }
 
 /// 快速、稀疏、单流两趟（Globals + 逐表线性扫描）原生 BIFF8 加载器。
@@ -1011,6 +1001,10 @@ pub fn load_biff_fast_stream(
     if ws_meta.is_empty() {
         bail!("没有普通工作表 BOUNDSHEET");
     }
+    if u16le(stream, i) != Some(EOF) || u16le(stream, i + 2) != Some(0) {
+        bail!("工作簿全局记录不完整");
+    }
+    let globals_end = i + 4;
 
     let mut wb = Workbook::new_blank();
     wb.compatibility_version = 1;
@@ -1059,11 +1053,16 @@ pub fn load_biff_fast_stream(
         if cancelled.is_some_and(|f| f()) {
             bail!("已取消打开");
         }
-        let start = all_slots[slot_idx].bof_offset.min(stream.len());
+        let start = all_slots[slot_idx].bof_offset;
         let limit = all_slots
             .get(slot_idx + 1)
-            .map(|s| s.bof_offset.min(stream.len()))
+            .map(|s| s.bof_offset)
             .unwrap_or(stream.len());
+        if start < globals_end || start >= limit || limit > stream.len() {
+            bail!("工作表偏移错误");
+        }
+        // Continuation readers must stop at the same boundary as the record loop.
+        let stream = &stream[..limit];
 
         let Some(ws_idx) = all_slots[slot_idx].ws_idx else {
             // Non-worksheet substream (chartsheet/macro): still collect unmodeled diagnostics.
@@ -1083,10 +1082,18 @@ pub fn load_biff_fast_stream(
             continue;
         };
 
+        if u16le(stream, start) != Some(BOF)
+            || u16le(stream, start + 2).is_none_or(|len| len < 4)
+            || u16le(stream, start + 4) != Some(0x0600)
+            || u16le(stream, start + 6) != Some(0x0010)
+        {
+            bail!("工作表 BOF 与 BOUNDSHEET 不匹配");
+        }
         let sh = &mut wb.sheets[ws_idx];
         note_state.reset();
         let mut frozen = false;
         let mut stream_depth = 0u32;
+        let mut saw_worksheet_eof = false;
         let mut col_widths: Vec<(u32, f32)> = Vec::new();
         let mut row_heights: Vec<(u32, f32)> = Vec::new();
         let mut hidden_cols: Vec<(u32, u32)> = Vec::new();
@@ -1125,7 +1132,7 @@ pub fn load_biff_fast_stream(
                     continue;
                 }
                 if stream_depth == 1 {
-                    // Top-level worksheet EOF reached.
+                    saw_worksheet_eof = len == 0;
                     break;
                 }
                 p = be;
@@ -1156,9 +1163,7 @@ pub fn load_biff_fast_stream(
                     let r = u16le(body, 0).unwrap() as u32;
                     let c = u16le(body, 2).unwrap() as u32;
                     let sid = style_id(u16le(body, 4).unwrap());
-                    if sid != 0 {
-                        sh.styles.insert(CellRef::new(r, c), sid);
-                    }
+                    set_biff_cell_style(sh, r, c, sid);
                     let v = f64::from_le_bytes(body[6..14].try_into().unwrap());
                     sh.set(r, c, Cell { value: Value::Number(v), formula: None });
                 }
@@ -1166,9 +1171,7 @@ pub fn load_biff_fast_stream(
                     let r = u16le(body, 0).unwrap() as u32;
                     let c = u16le(body, 2).unwrap() as u32;
                     let sid = style_id(u16le(body, 4).unwrap());
-                    if sid != 0 {
-                        sh.styles.insert(CellRef::new(r, c), sid);
-                    }
+                    set_biff_cell_style(sh, r, c, sid);
                     let rk = u32le(body, 6).unwrap();
                     sh.set(r, c, Cell { value: Value::Number(rk_value(rk)), formula: None });
                 }
@@ -1179,9 +1182,7 @@ pub fn load_biff_fast_stream(
                     for k in 0..n {
                         let c = c1 + k as u32;
                         let sid = style_id(u16le(body, 4 + k * 6).unwrap());
-                        if sid != 0 {
-                            sh.styles.insert(CellRef::new(r, c), sid);
-                        }
+                        set_biff_cell_style(sh, r, c, sid);
                         if let Some(rk) = u32le(body, 4 + k * 6 + 2) {
                             sh.set(r, c, Cell { value: Value::Number(rk_value(rk)), formula: None });
                         }
@@ -1191,9 +1192,7 @@ pub fn load_biff_fast_stream(
                     let r = u16le(body, 0).unwrap() as u32;
                     let c = u16le(body, 2).unwrap() as u32;
                     let sid = style_id(u16le(body, 4).unwrap());
-                    if sid != 0 {
-                        sh.styles.insert(CellRef::new(r, c), sid);
-                    }
+                    set_biff_cell_style(sh, r, c, sid);
                     let idx = u32le(body, 6).unwrap() as usize;
                     if let Some(s) = sst.get(idx) {
                         if !s.is_empty() {
@@ -1222,9 +1221,7 @@ pub fn load_biff_fast_stream(
                     let r = u16le(body, 0).unwrap() as u32;
                     let c = u16le(body, 2).unwrap() as u32;
                     let sid = style_id(u16le(body, 4).unwrap());
-                    if sid != 0 {
-                        sh.styles.insert(CellRef::new(r, c), sid);
-                    }
+                    set_biff_cell_style(sh, r, c, sid);
                     let (text_opt, after) =
                         read_continued_xl_unicode_string(stream, bs, len, 6, &mut u16_scratch);
                     if let Some(text) = text_opt
@@ -1239,9 +1236,7 @@ pub fn load_biff_fast_stream(
                     let r = u16le(body, 0).unwrap() as u32;
                     let c = u16le(body, 2).unwrap() as u32;
                     let sid = style_id(u16le(body, 4).unwrap());
-                    if sid != 0 {
-                        sh.styles.insert(CellRef::new(r, c), sid);
-                    }
+                    set_biff_cell_style(sh, r, c, sid);
                     if body[7] == 0 {
                         sh.set(r, c, Cell { value: Value::Bool(body[6] != 0), formula: None });
                     } else if let Some(k) = err_kind_from_biff(body[6]) {
@@ -1252,9 +1247,7 @@ pub fn load_biff_fast_stream(
                     let r = u16le(body, 0).unwrap() as u32;
                     let c = u16le(body, 2).unwrap() as u32;
                     let sid = style_id(u16le(body, 4).unwrap());
-                    if sid != 0 {
-                        sh.styles.insert(CellRef::new(r, c), sid);
-                    }
+                    set_biff_cell_style(sh, r, c, sid);
                 }
                 MULBLANK if body.len() >= 6 => {
                     let r = u16le(body, 0).unwrap() as u32;
@@ -1262,9 +1255,7 @@ pub fn load_biff_fast_stream(
                     let n = (body.len().saturating_sub(6)) / 2;
                     for k in 0..n {
                         let sid = style_id(u16le(body, 4 + k * 2).unwrap());
-                        if sid != 0 {
-                            sh.styles.insert(CellRef::new(r, c1 + k as u32), sid);
-                        }
+                        set_biff_cell_style(sh, r, c1 + k as u32, sid);
                     }
                 }
                 FORMULA if body.len() >= 14 => {
@@ -1272,9 +1263,7 @@ pub fn load_biff_fast_stream(
                     let r = u16le(&payload, 0).unwrap() as u32;
                     let c = u16le(&payload, 2).unwrap() as u32;
                     let sid = style_id(u16le(&payload, 4).unwrap());
-                    if sid != 0 {
-                        sh.styles.insert(CellRef::new(r, c), sid);
-                    }
+                    set_biff_cell_style(sh, r, c, sid);
                     if payload.len() >= 16 {
                         let grbit = u16le(&payload, 14).unwrap();
                         if grbit & 0x0003 != 0 {
@@ -1580,6 +1569,9 @@ pub fn load_biff_fast_stream(
             p = be;
         }
 
+        if !saw_worksheet_eof {
+            bail!("工作表子流截断或缺少 EOF");
+        }
         if pending_string.take().is_some() {
             missing_cached_string = true;
         }

@@ -6,8 +6,7 @@
 //! `.xls` 不能表达的语法会在写盘前报“兼容提示”，原文件和模型里的公式、
 //! 缓存值保持不变，调用方应引导用户另存为 `.xlsx`。
 //!
-//! 字符串用 LABEL 记录内联（不用 SST），省掉共享字符串表的分段逻辑；
-//! Excel 一直支持 LABEL。
+//! 短且唯一的文本用 LABEL 内联；重复或较长文本存入 SST，按 BIFF8 记录上限续写。
 
 use crate::model::{Sheet, Value, Workbook};
 use crate::style::CellStyle;
@@ -64,6 +63,7 @@ const LABEL: u16 = 0x0204;
 const NUMBER: u16 = 0x0203;
 const RK: u16 = 0x027E;
 const MULRK: u16 = 0x00BD;
+const BLANK: u16 = 0x0201;
 const BOOLERR: u16 = 0x0205;
 const MERGEDCELLS: u16 = 0x00E5;
 const FORMULA: u16 = 0x0006;
@@ -364,118 +364,72 @@ impl<'a> XlsSst<'a> {
         if self.entries.is_empty() {
             return;
         }
-        const MAX_REC_BODY: usize = 8224;
-        let mut u16_buf: Vec<u16> = Vec::with_capacity(256);
+        let mut encoded = Vec::new();
         let mut rec_start = begin_rec(out, SST);
         push_u32(out, self.total_refs);
         push_u32(out, self.entries.len() as u32);
         for &s in &self.entries {
-            if s.is_ascii() {
-                let bytes = &s.as_bytes()[..s.len().min(u16::MAX as usize)];
-                let full_len = 3 + bytes.len();
-                let cur_len = out.len() - rec_start;
-                if full_len <= MAX_REC_BODY {
-                    if cur_len + full_len > MAX_REC_BODY {
-                        end_rec(out, rec_start);
-                        rec_start = begin_rec(out, CONTINUE);
-                    }
-                    push_u16(out, bytes.len() as u16);
-                    out.push(0); // compressed 8-bit
-                    out.extend_from_slice(bytes);
-                } else {
-                    if cur_len + 4 > MAX_REC_BODY {
-                        end_rec(out, rec_start);
-                        rec_start = begin_rec(out, CONTINUE);
-                    }
-                    push_u16(out, bytes.len() as u16);
-                    out.push(0); // compressed 8-bit
-                    let mut off = 0usize;
-                    while off < bytes.len() {
-                        let avail = MAX_REC_BODY.saturating_sub(out.len() - rec_start);
-                        if avail == 0 {
-                            end_rec(out, rec_start);
-                            rec_start = begin_rec(out, CONTINUE);
-                            out.push(0); // continuation grbit: 8-bit
-                            continue;
-                        }
-                        let take = avail.min(bytes.len() - off);
-                        out.extend_from_slice(&bytes[off..off + take]);
-                        off += take;
-                    }
-                }
+            let wide = !s.is_ascii();
+            let bytes = if wide {
+                encoded.clear();
+                encoded.extend(s.encode_utf16().take(u16::MAX as usize).flat_map(u16::to_le_bytes));
+                encoded.as_slice()
             } else {
-                u16_buf.clear();
-                u16_buf.extend(s.encode_utf16().take(u16::MAX as usize));
-                let full_len = 3 + u16_buf.len() * 2;
-                let cur_len = out.len() - rec_start;
-                if full_len <= MAX_REC_BODY {
-                    if cur_len + full_len > MAX_REC_BODY {
-                        end_rec(out, rec_start);
-                        rec_start = begin_rec(out, CONTINUE);
-                    }
-                    push_u16(out, u16_buf.len() as u16);
-                    out.push(1); // UTF-16LE
-                    for &u in &u16_buf {
-                        push_u16(out, u);
-                    }
-                } else {
-                    if cur_len + 5 > MAX_REC_BODY {
-                        end_rec(out, rec_start);
-                        rec_start = begin_rec(out, CONTINUE);
-                    }
-                    push_u16(out, u16_buf.len() as u16);
-                    out.push(1); // UTF-16LE
-                    let mut off = 0usize;
-                    while off < u16_buf.len() {
-                        let avail = MAX_REC_BODY.saturating_sub(out.len() - rec_start);
-                        let max_units = avail / 2;
-                        if max_units == 0 {
-                            end_rec(out, rec_start);
-                            rec_start = begin_rec(out, CONTINUE);
-                            out.push(1); // continuation grbit: UTF-16LE
-                            continue;
-                        }
-                        let take = max_units.min(u16_buf.len() - off);
-                        for &u in &u16_buf[off..off + take] {
-                            push_u16(out, u);
-                        }
-                        off += take;
-                    }
-                }
+                &s.as_bytes()[..s.len().min(u16::MAX as usize)]
+            };
+            let unit_bytes = if wide { 2 } else { 1 };
+            // Keep normal strings in one record. For a long string, keep its
+            // header and at least the first complete character together.
+            let min_space = if 3 + bytes.len() <= MAX_BIFF_BODY {
+                3 + bytes.len()
+            } else {
+                3 + if wide { 4 } else { 1 }
+            };
+            if out.len() - rec_start + min_space > MAX_BIFF_BODY {
+                end_rec(out, rec_start);
+                rec_start = begin_rec(out, CONTINUE);
             }
+            push_u16(out, (bytes.len() / unit_bytes) as u16);
+            out.push(u8::from(wide));
+            write_continued_chars(out, &mut rec_start, bytes, wide);
         }
         end_rec(out, rec_start);
     }
 }
 
-/// 写 BIFF8 `STRING` 记录（公式缓存文本），超 8224 字节时自动按 BIFF8 规范拆分为 `CONTINUE`。
+const MAX_BIFF_BODY: usize = 8224;
+
+/// Some spreadsheet readers decode each CONTINUE separately. Keep both UTF-16
+/// units of each supplementary character together in records that we emit.
+fn write_continued_chars(out: &mut Vec<u8>, start: &mut usize, mut bytes: &[u8], wide: bool) {
+    while !bytes.is_empty() {
+        let capacity = MAX_BIFF_BODY - (out.len() - *start);
+        let mut take = bytes.len().min(capacity);
+        if wide {
+            take -= take % 2;
+            if take >= 2 && take < bytes.len() && (0xd8..=0xdb).contains(&bytes[take - 1]) {
+                take -= 2;
+            }
+        }
+        out.extend_from_slice(&bytes[..take]);
+        bytes = &bytes[take..];
+        if !bytes.is_empty() {
+            end_rec(out, *start);
+            *start = begin_rec(out, CONTINUE);
+            out.push(u8::from(wide));
+        }
+    }
+}
+
 fn write_biff_string_rec(out: &mut Vec<u8>, sr: &[u8]) {
-    const MAX_REC_BODY: usize = 8224;
-    if sr.len() <= MAX_REC_BODY {
+    if sr.len() <= MAX_BIFF_BODY {
         rec(out, STRING, sr);
         return;
     }
-    if sr.len() < 3 {
-        rec(out, STRING, sr);
-        return;
-    }
-    let grbit = sr[2];
-    let char_w = if (grbit & 1) != 0 { 2usize } else { 1usize };
-    let payload = &sr[3..];
-    let first_take = ((MAX_REC_BODY - 3) / char_w) * char_w;
-    let first_take = first_take.min(payload.len());
-    let s = begin_rec(out, STRING);
-    out.extend_from_slice(&sr[..3 + first_take]);
-    end_rec(out, s);
-    let mut off = first_take;
-    while off < payload.len() {
-        let take = (((MAX_REC_BODY - 1) / char_w) * char_w).min(payload.len() - off);
-        let c = begin_rec(out, CONTINUE);
-        out.push(grbit & 1);
-        out.extend_from_slice(&payload[off..off + take]);
-        end_rec(out, c);
-        off += take;
-    }
+    let mut start = begin_rec(out, STRING);
+    out.extend_from_slice(&sr[..3]);
+    write_continued_chars(out, &mut start, &sr[3..], sr[2] & 1 != 0);
+    end_rec(out, start);
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -485,6 +439,8 @@ struct FontKey {
     bold: bool,
     italic: bool,
     underline: u8,
+    strikethrough: bool,
+    vert_align: u8,
     color: u8,
 }
 
@@ -493,6 +449,10 @@ struct XfKey {
     font: u16,
     format: u16,
     halign: u8,
+    valign: u8,
+    rotation: u8,
+    indent: u8,
+    shrink_to_fit: bool,
     wrap: bool,
     borders: [u8; 4],
     border_colors: [u8; 4],
@@ -501,6 +461,7 @@ struct XfKey {
     fill: Option<u8>,
     /// UI-15.2：XF 的保护位 bit0=locked（受保护表里未锁定的格子要能编辑）
     locked: bool,
+    hidden: bool,
 }
 
 /// FORMULA 记录里的 8 字节缓存值（MS-XLS Xnum）；文本还要跟一条 STRING 记录。
@@ -625,9 +586,11 @@ impl Tables {
     fn font(&mut self, st: &CellStyle) -> u16 {
         let key = FontKey {
             name: if st.font.is_empty() { "宋体".into() } else { st.font.clone() },
-            size: (st.size * 20.0).round().max(20.0) as u16,
+            size: if st.size > 0.0 { (st.size * 20.0).round().max(20.0) as u16 } else { 220 },
             bold: st.bold,
             italic: st.italic,
+            strikethrough: st.strikethrough,
+            vert_align: st.vert_align,
             underline: if st.underline {
                 (if st.double_underline { 2 } else { 1 }) | (if st.accounting_underline { 0x20 } else { 0 })
             } else { 0 },
@@ -663,7 +626,13 @@ impl Tables {
         let key = XfKey {
             font,
             format,
-            halign: st.halign,
+            halign: match st.halign { 4 => 6, 5 => 7, other => other },
+            valign: st.valign,
+            rotation: if st.vertical_text { 255 } else if st.rotation < 0 {
+                (90 - st.rotation.clamp(-90, 0)) as u8
+            } else { st.rotation.min(90) as u8 },
+            indent: st.indent.min(15),
+            shrink_to_fit: st.shrink_to_fit,
             wrap: st.wrap,
             borders: [
                 biff_border(st.border[0].style),
@@ -687,6 +656,7 @@ impl Tables {
             }),
             fill: st.fill.map(|rgb| self.palette.index(rgb)),
             locked: st.locked,
+            hidden: st.hidden,
         };
         if let Some(id) = self.xf_ids.get(&key) {
             return *id;
@@ -702,10 +672,11 @@ impl Tables {
 fn font_record(f: &FontKey) -> Vec<u8> {
     let mut b = Vec::new();
     b.extend_from_slice(&f.size.to_le_bytes());
-    b.extend_from_slice(&(((f.bold as u16) | ((f.italic as u16) << 1)) as u16).to_le_bytes());
+    let flags = u16::from(f.bold) | (u16::from(f.italic) << 1) | (u16::from(f.strikethrough) << 3);
+    b.extend_from_slice(&w16(flags));
     b.extend_from_slice(&w16(if f.color == 0 { 0x7FFF } else { f.color as u16 })); // icv
     b.extend_from_slice(&w16(if f.bold { 700 } else { 400 }));
-    b.extend_from_slice(&w16(0)); // sss
+    b.extend_from_slice(&w16(u16::from(f.vert_align))); // sss
     b.push(f.underline); // uls
     b.push(2); // bFamily
     b.push(0x86); // bCharSet = GB2312
@@ -740,9 +711,12 @@ fn xf_record(x: &XfKey) -> Vec<u8> {
     let mut b = vec![0u8; 20];
     b[0..2].copy_from_slice(&x.font.to_le_bytes());
     b[2..4].copy_from_slice(&x.format.to_le_bytes());
-    b[4..6].copy_from_slice(&w16(if x.locked { 1 } else { 0 })); // bit0 locked
-    b[6] = (x.halign & 0x07) | if x.wrap { 0x08 } else { 0 };
-    b[9] = 0x20;
+    b[4..6].copy_from_slice(&w16(u16::from(x.locked) | (u16::from(x.hidden) << 1)));
+    let vertical = match x.valign { 1 => 0, 2 => 1, _ => 2 };
+    b[6] = (x.halign & 7) | (u8::from(x.wrap) << 3) | (vertical << 4);
+    b[7] = x.rotation;
+    b[8] = x.indent | (u8::from(x.shrink_to_fit) << 4);
+    b[9] = 0x20 | if x.valign != 0 { 0x10 } else { 0 };
     let [left, right, top, bottom] = x.borders.map(u32::from);
     let [lc, rc, tc, bc] = x.border_colors.map(u32::from);
     let (flags, diag, dc) = x.diagonal;
@@ -799,10 +773,24 @@ fn sheet_stream(
     // Excel/WPS 都按自动计算打开（缓存值虽在，模式提示错误）。0=手动，1=自动。
     rec(&mut out, CALCMODE, &w16(if calc_manual { 0 } else { 1 }));
 
-    let (rmax, cmax) = sheet
+    let (mut rmax, mut cmax) = sheet
         .used_bounds()
         .map(|(_, _, r2, c2)| (r2, c2))
         .unwrap_or((0, 0));
+    if let Some((row, col)) = sheet.styles.max_coords() {
+        rmax = rmax.max(row);
+        cmax = cmax.max(col);
+    }
+    let mut cell_xf = |sid: u16| {
+        let index = usize::from(sid);
+        if index >= styles_cache.len() {
+            styles_cache.resize(index + 1, u16::MAX);
+        }
+        if styles_cache[index] == u16::MAX {
+            styles_cache[index] = tables.xf(style_table.get(sid));
+        }
+        styles_cache[index]
+    };
     {
         let s = begin_rec(&mut out, DIMENSIONS);
         push_u32(&mut out, 0);
@@ -815,7 +803,7 @@ fn sheet_stream(
 
     // 列宽
     let mut widths: BTreeMap<_, _> = sheet.cols.custom_pairs().into_iter().collect();
-    for &col in &sheet.hidden_cols {
+    for &col in sheet.hidden_cols.iter().chain(sheet.col_styles.keys()) {
         widths.entry(col).or_insert_with(|| sheet.cols.size(col));
     }
     for (c, w) in widths {
@@ -825,7 +813,7 @@ fn sheet_stream(
         // 像素 → 字符数（内部 px 含 5px 内边距：BIFF 只存字符数）
         let chars = ((w - 5.0) / 8.0).max(0.0);
         push_u16(&mut out, (chars * 256.0).round().min(65535.0) as u16);
-        push_u16(&mut out, 0x0F);
+        push_u16(&mut out, sheet.col_styles.get(&c).copied().map(&mut cell_xf).unwrap_or(0x0F));
         push_u16(&mut out, u16::from(sheet.hidden_cols.contains(&c)));
         push_u16(&mut out, 0);
         end_rec(&mut out, s);
@@ -833,7 +821,7 @@ fn sheet_stream(
 
     // 行高
     let mut heights: BTreeMap<_, _> = sheet.rows.custom_pairs().into_iter().collect();
-    for &row in sheet.hidden_rows_user.iter().chain(sheet.hidden_rows.iter()) {
+    for &row in sheet.hidden_rows_user.iter().chain(sheet.hidden_rows.iter()).chain(sheet.row_styles.keys()) {
         heights.entry(row).or_insert_with(|| sheet.rows.size(row));
     }
     for (r, h) in heights {
@@ -845,15 +833,14 @@ fn sheet_stream(
         push_u16(&mut out, 0);
         push_u16(&mut out, 0);
         let hidden = sheet.hidden_rows_user.contains(&r) || sheet.hidden_rows.contains(&r);
-        push_u16(&mut out, 0x0140 | (u16::from(hidden) << 5));
-        push_u16(&mut out, 0x0F);
+        let style = sheet.row_styles.get(&r).copied();
+        push_u16(&mut out, 0x0140 | (u16::from(hidden) << 5) | (u16::from(style.is_some()) << 7));
+        push_u16(&mut out, style.map(&mut cell_xf).unwrap_or(0x0F));
         end_rec(&mut out, s);
     }
 
     // 直接流式遍历 Store（严格按 (row, col) 升序并附带显式样式，零 600k Vec 分配/排序，
     // 同行连续 RK 自动合并为 MULRK，同列行偏移公式零 AST 解析复用已编译 RPN）
-    let has_row_styles = !sheet.row_styles.is_empty();
-    let has_col_styles = !sheet.col_styles.is_empty();
     let mut tokens_buf: Vec<u8> = Vec::with_capacity(64);
     let mut extra_buf: Vec<u8> = Vec::new();
     let mut col_formula_cache: Vec<Option<ColFormulaTemplate>> = Vec::new();
@@ -892,39 +879,20 @@ fn sheet_stream(
         run.clear();
     };
 
-    for (cref, cell, explicit_sid) in sheet.cells().iter_with_explicit_style(&sheet.styles) {
-        if cell.is_blank() {
-            continue;
-        }
+    for (cref, cell, explicit_sid) in sheet.iter_with_styles() {
         let r = cref.row;
         let c = cref.col;
-        let sid = match explicit_sid {
-            Some(s) => s,
-            None => {
-                if has_row_styles {
-                    if let Some(&rs) = sheet.row_styles.get(&r) {
-                        rs
-                    } else if has_col_styles {
-                        sheet.col_styles.get(&c).copied().unwrap_or(0)
-                    } else {
-                        0
-                    }
-                } else if has_col_styles {
-                    sheet.col_styles.get(&c).copied().unwrap_or(0)
-                } else {
-                    0
-                }
-            }
+        let sid = explicit_sid.unwrap_or_else(|| sheet.style_of(r, c));
+        let xf = cell_xf(sid);
+        let Some(cell) = cell else {
+            flush_mulrk(&mut out, &mut mulrk_run, mulrk_row, mulrk_start_col);
+            let s = begin_rec(&mut out, BLANK);
+            push_u16(&mut out, r as u16);
+            push_u16(&mut out, c as u16);
+            push_u16(&mut out, xf);
+            end_rec(&mut out, s);
+            continue;
         };
-        let sidx = usize::from(sid);
-        if sidx >= styles_cache.len() {
-            styles_cache.resize(sidx + 1, u16::MAX);
-        }
-        let mut xf = styles_cache[sidx];
-        if xf == u16::MAX {
-            xf = tables.xf(style_table.get(sid));
-            styles_cache[sidx] = xf;
-        }
         if let Some(text) = cell.formula() {
             flush_mulrk(&mut out, &mut mulrk_run, mulrk_row, mulrk_start_col);
             extra_buf.clear();
