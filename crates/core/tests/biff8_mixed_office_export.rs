@@ -1,4 +1,4 @@
-//! A real Office conversion of a worksheet containing both BIFF phonetics and data validation.
+//! Real Office conversions of BIFF character formatting together with data validation.
 #![cfg(windows)]
 
 use sheetcore::{Cell, Value, office_compat, structural, xls_read, xlsx};
@@ -11,16 +11,22 @@ function Confirm($ok, $message) { if (-not $ok) { throw $message } }
 $kanji = [string][char]0x65e5 + [char]0x672c
 $ni = [string][char]0x306b
 $hon = [string][char]0x307b + [char]0x3093
-function Verify($path, $row, $number) {
+function Verify($path, $row, $number, $charsetFixture=$false) {
     $b = $excel.Workbooks.Open($path,0,$true)
     try {
         Confirm ($b.ReadOnly -and $b.FileFormat -eq 56 -and -not $b.RepairMode) 'Normal BIFF8 open'
         $s=$b.Worksheets.Item(1)
         $a=$s.Cells.Item($row,1)
-        Confirm ($a.Value2 -ceq $kanji -and $a.Phonetics.Count -eq 2) 'Missing phonetic text'
-        $p=$a.Phonetics.Item(1); $q=$a.Phonetics.Item(2)
-        Confirm ($p.Start -eq 1 -and $p.Length -eq 1 -and $p.Text -ceq $ni) 'First reading and span'
-        Confirm ($q.Start -eq 2 -and $q.Length -eq 1 -and $q.Text -ceq $hon) 'Second reading and span'
+        Confirm ($a.Value2 -ceq $kanji) 'Text at expected coordinate'
+        if ($charsetFixture) {
+            Confirm ($a.Characters(1,1).Font.Underline -eq -4142) 'Plain first character'
+            Confirm ($a.Characters(2,1).Font.Underline -eq -4119) 'Double underline on the second character'
+        } else {
+            Confirm ($a.Phonetics.Count -eq 2) 'Missing phonetic text'
+            $p=$a.Phonetics.Item(1); $q=$a.Phonetics.Item(2)
+            Confirm ($p.Start -eq 1 -and $p.Length -eq 1 -and $p.Text -ceq $ni) 'First reading and span'
+            Confirm ($q.Start -eq 2 -and $q.Length -eq 1 -and $q.Text -ceq $hon) 'Second reading and span'
+        }
         Confirm ($s.Cells.Item($row,2).Value2 -eq $number) 'Numeric edit'
         if ($DoubleUnderline) {
             $c=$s.Cells.Item($row,3)
@@ -36,7 +42,7 @@ function Verify($path, $row, $number) {
             try { $oldType=$s.Range('B2').Validation.Type } catch {}
             Confirm ($oldType -ne 3) 'Validation duplicated at old location'
         }
-        Write-Output "Excel $($excel.Version) verified two guide spans at A$row, $number at B$row and the list at B$($row+1)."
+        Write-Output "Excel $($excel.Version) verified A$row character formatting, $number at B$row and the list at B$($row+1)."
     } finally { $b.Close($false) }
 }
 Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public static class MixedExcelWindow { [DllImport("user32")] public static extern uint GetWindowThreadProcessId(System.IntPtr hwnd, out uint id); }'
@@ -66,6 +72,10 @@ try {
             $b.SaveAs($Original,56)
         } finally { $b.Close($false) }
         Verify $Original 1 42
+    } elseif ($Mode -eq 'charset-original') {
+        Verify $Original 1 42 $true
+    } elseif ($Mode -eq 'charset-saved') {
+        Verify $Original 2 43 $true
     } else {
         Verify $Original 1 43
         Verify $Copy 2 43
@@ -125,7 +135,14 @@ fn records(mut data: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
     .take_while(|(id, _)| *id != 10)
 }
 
-fn verify_file(path: &Path, row: u16, number: f64) -> (usize, Vec<u8>) {
+#[derive(Default)]
+struct CharacterFormat {
+    // Resolve workbook-local FONT indices to the actual payloads before comparing files.
+    runs: Vec<(usize, Vec<u8>)>,
+    guide: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+fn verify_cell_and_dropdown(path: &Path, row: u16, number: f64) -> CharacterFormat {
     let native = xls_read::load(path).unwrap();
     assert_eq!(
         native.sheets[0].value(row.into(), 0),
@@ -150,7 +167,17 @@ fn verify_file(path: &Path, row: u16, number: f64) -> (usize, Vec<u8>) {
     let index = dword(&label[6..]);
     let sst = globals.iter().find(|r| r.0 == 0xfc).unwrap().1;
     let mut data = &sst[8..];
-    let mut guide_style = None;
+    let font = |index: usize| {
+        assert_ne!(index, 4, "reserved BIFF FONT index");
+        globals
+            .iter()
+            .filter(|r| r.0 == 0x31)
+            .nth(index - usize::from(index > 4))
+            .expect("referenced FONT")
+            .1
+            .to_vec()
+    };
+    let mut format = CharacterFormat::default();
     for i in 0..=index {
         let n = word(take(&mut data, 2));
         let flags = take(&mut data, 1)[0];
@@ -165,28 +192,16 @@ fn verify_file(path: &Path, row: u16, number: f64) -> (usize, Vec<u8>) {
             0
         };
         take(&mut data, n * if flags & 1 != 0 { 2 } else { 1 });
-        take(&mut data, runs * 4);
+        let runs = take(&mut data, runs * 4);
         let ext = take(&mut data, ext);
         if i == index {
-            assert!(
-                ext.len() >= 32,
-                "A cell has no full phonetic guides at row {row}"
-            );
-            assert_eq!(
-                (word(&ext[8..]), word(&ext[10..]), word(&ext[12..])),
-                (2, 3, 3)
-            );
-            assert_eq!(&ext[14..20], &[0x6b, 0x30, 0x7b, 0x30, 0x93, 0x30]);
-            assert_eq!(&ext[20..32], &[0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0]);
-            let font_index = word(&ext[4..]);
-            let font = globals
-                .iter()
-                .filter(|r| r.0 == 0x31)
-                .nth(font_index - usize::from(font_index >= 5))
-                .unwrap()
-                .1;
-            // Phs defines only the low four bits. Excel can clear the unused bits on SaveAs.
-            guide_style = Some((word(&ext[6..]) & 15, font.to_vec()));
+            format.runs = runs
+                .chunks_exact(4)
+                .map(|r| (word(r), font(word(&r[2..]))))
+                .collect();
+            if !ext.is_empty() {
+                format.guide = Some((ext.to_vec(), font(word(&ext[4..]))));
+            }
         }
     }
     let dv = rows
@@ -206,7 +221,36 @@ fn verify_file(path: &Path, row: u16, number: f64) -> (usize, Vec<u8>) {
         ),
         (1, r, r, 1, 1)
     );
-    guide_style.unwrap()
+    format
+}
+
+fn verify_file(path: &Path, row: u16, number: f64) -> (usize, Vec<u8>) {
+    let (ext, font) = verify_cell_and_dropdown(path, row, number)
+        .guide
+        .expect("phonetic guides");
+    assert!(
+        ext.len() >= 32,
+        "A cell has no full phonetic guides at row {row}"
+    );
+    assert_eq!(
+        (word(&ext[8..]), word(&ext[10..]), word(&ext[12..])),
+        (2, 3, 3)
+    );
+    assert_eq!(&ext[14..20], &[0x6b, 0x30, 0x7b, 0x30, 0x93, 0x30]);
+    assert_eq!(&ext[20..32], &[0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0]);
+    // Phs defines only the low four bits. Excel can clear the unused bits on SaveAs.
+    (word(&ext[6..]) & 15, font)
+}
+
+fn verify_gb2312(path: &Path, row: u16, number: f64) {
+    let format = verify_cell_and_dropdown(path, row, number);
+    let (_, font) = format
+        .runs
+        .iter()
+        .find(|(start, _)| *start == 1)
+        .expect("a FONT on 本");
+    assert_eq!(font[10], 2, "double underline at UTF-16 position 1");
+    assert_eq!(font[12], 134, "GB2312 charset at UTF-16 position 1");
 }
 
 fn roundtrip(double: bool) {
@@ -266,4 +310,68 @@ fn roundtrip(double: bool) {
 fn mixed_excel_validation_and_phonetics_survive_an_overwrite_and_a_structural_save_as() {
     roundtrip(false);
     roundtrip(true);
+}
+
+#[test]
+#[ignore = "requires an installed desktop Excel; run this test binary separately with --ignored"]
+fn mixed_excel_charset_134_survives_a_row_insert_or_the_source_is_unchanged() {
+    // Native DoubleUnderline input plus the DVAL/DV list records from metadata.xls.
+    // Excel can retain the visible underline while changing the FONT charset to zero.
+    const FIXTURE: &[u8] =
+        include_bytes!("fixtures/office-compat/gb2312-double-underline-validation.xls");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("charset.xls");
+    std::fs::write(&path, FIXTURE).unwrap();
+    verify_gb2312(&path, 0, 42.0);
+    office_compat::enable();
+    let (mut book, diag) = xlsx::load_diag(&path).unwrap();
+    assert!(
+        !diag.has_fatal()
+            && book
+                .office_source
+                .as_ref()
+                .is_some_and(|s| !s.is_fast_native()),
+        "{}",
+        diag.summary()
+    );
+    assert_eq!(book.sheets[0].dv.len(), 1);
+    book.sheets[0].set(
+        0,
+        1,
+        Cell {
+            value: Value::Number(43.0),
+            formula: None,
+        },
+    );
+    structural::apply_structural_wb(
+        &mut book,
+        0,
+        &structural::Structural::InsertRows { at: 0, n: 1 },
+    );
+    match xlsx::save_atomic(&path, &book) {
+        Ok(()) => {
+            verify_gb2312(&path, 1, 43.0);
+            excel(dir.path(), "charset-saved", &path, &path, false);
+            println!("Office round-tripped charset 134 after the row insert.");
+        }
+        Err(error) => {
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                FIXTURE,
+                "a rejected save changed the original BIFF workbook"
+            );
+            assert_eq!(
+                error.root_cause().to_string(),
+                format!(
+                    "{}!A2 的来源字体或注音未能通过 .xls 复开核验，原文件已保留",
+                    book.sheets[0].name
+                ),
+                "unexpected error: {error:#}"
+            );
+            excel(dir.path(), "charset-original", &path, &path, false);
+            println!(
+                "The staged character-format check rejected the row insert and preserved the original: {error:#}"
+            );
+        }
+    }
 }
