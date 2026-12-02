@@ -2,9 +2,10 @@
 use super::{LoadDiag, binary::native::digest};
 use crate::model::{Sheet, Value, Workbook};
 use anyhow::{Context, Result, bail, ensure};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Cursor, Read, Seek, SeekFrom, Write},
     ops::Range,
     path::Path,
 };
@@ -62,13 +63,15 @@ fn record(bytes: &[u8], pos: &mut usize) -> Result<(u16, Range<usize>)> {
     Ok((id, start..*pos))
 }
 
-fn workbook_stream(path: &Path) -> Result<(&'static str, Vec<u8>)> {
-    let mut cf = cfb::open(path)?;
+fn workbook_stream_from_cf<F: Read + Seek>(
+    mut cf: cfb::CompoundFile<F>,
+) -> Result<(&'static str, Vec<u8>, bool)> {
     ensure_unsigned(&cf)?;
     ensure!(
         !cf.exists("/\u{6}DataSpaces") && !cf.exists("/EncryptedPackage"),
         "文件含访问控制或加密"
     );
+    let has_vba = cf.is_storage("/_VBA_PROJECT_CUR");
     let part = if cf.is_stream("/Workbook") {
         "/Workbook"
     } else {
@@ -80,7 +83,53 @@ fn workbook_stream(path: &Path) -> Result<(&'static str, Vec<u8>)> {
         word(&data, 0)? == 0x0809 && word(&data, 4)? == 0x0600 && word(&data, 6)? == 5,
         "只支持 BIFF8 工作簿"
     );
-    Ok((part, data))
+    Ok((part, data, has_vba))
+}
+
+fn workbook_stream(path: &Path) -> Result<(&'static str, Vec<u8>, bool)> {
+    workbook_stream_from_cf(cfb::open(path)?)
+}
+
+fn workbook_stream_from_bytes(bytes: &[u8]) -> Result<(&'static str, Vec<u8>, bool)> {
+    if let Some(c) = crate::cfb::parse_biff_container_bytes(bytes) {
+        ensure!(
+            !c.has_signatures,
+            "工作簿含整份文档数字签名，请打开原件并使用「保存并重新签名」选择本人的证书"
+        );
+        ensure!(
+            !c.has_data_spaces && !c.has_encrypted_package,
+            "文件含访问控制或加密"
+        );
+        ensure!(
+            word(&c.stream, 0)? == 0x0809
+                && word(&c.stream, 4)? == 0x0600
+                && word(&c.stream, 6)? == 5,
+            "只支持 BIFF8 工作簿"
+        );
+        let part = if c.stream_name.eq_ignore_ascii_case("Workbook") {
+            "/Workbook"
+        } else {
+            "/Book"
+        };
+        return Ok((part, c.stream, c.has_vba));
+    }
+    workbook_stream_from_cf(cfb::CompoundFile::open(Cursor::new(bytes))?)
+}
+
+fn load_biff_fast_for_stage(
+    path: &Path,
+    stream: &[u8],
+    has_vba: bool,
+) -> Option<(Workbook, LoadDiag)> {
+    let res = crate::xls_read::load_biff_fast_stream(path, stream, has_vba, None).ok()?;
+    if !res.formulas_complete {
+        return None;
+    }
+    let mut diag = LoadDiag::default();
+    super::binary::apply_biff_missing_features(&res.missing_features, &mut diag);
+    let mut wb = res.workbook;
+    wb.load_incomplete = diag.has_fatal();
+    Some((wb, diag))
 }
 
 struct Layout {
@@ -156,7 +205,7 @@ fn globals(data: &[u8]) -> Result<Layout> {
 }
 
 pub(crate) fn check_source(path: &Path) -> Result<()> {
-    let (_, bytes) = workbook_stream(path)?;
+    let (_, bytes, _) = workbook_stream(path)?;
     ensure!(
         !globals(&bytes)?.sheets.is_empty(),
         "BIFF8 原包没有普通工作表"
@@ -331,6 +380,16 @@ pub(super) fn same_sheet_metadata(before: &Sheet, after: &Sheet) -> bool {
         && after.spilled.is_empty()
 }
 
+#[inline]
+fn views_same_input(a: &crate::store::CellView<'_>, b: &crate::store::CellView<'_>) -> bool {
+    let fa = a.formula();
+    let fb = b.formula();
+    if fa.is_some() || fb.is_some() {
+        return fa == fb;
+    }
+    a.value().same_stored_value(&b.value())
+}
+
 type Pos = (u32, u32);
 fn changes(before: &Sheet, after: &Sheet) -> Result<HashMap<Pos, Value>> {
     ensure!(
@@ -338,11 +397,15 @@ fn changes(before: &Sheet, after: &Sheet) -> Result<HashMap<Pos, Value>> {
         "原包写回只接受已有单元格的数值、布尔值或文本"
     );
     let mut result = HashMap::new();
-    for (pos, c) in after.iter() {
-        let old = before.get(pos.row, pos.col).context("现有单元格位置改变")?;
-        ensure!(c.formula == old.formula, "原包写回不改写公式");
-        if c.formula.is_none() && c.value != old.value {
-            result.insert((pos.row, pos.col), c.value.clone());
+    for (pos, c) in after.iter_views() {
+        let old = before.get_view(pos.row, pos.col).context("现有单元格位置改变")?;
+        ensure!(c.formula() == old.formula(), "原包写回不改写公式");
+        if c.formula().is_none() {
+            let cv = c.value();
+            let ov = old.value();
+            if cv.as_ref() != ov.as_ref() {
+                result.insert((pos.row, pos.col), cv.into_owned());
+            }
         }
     }
     Ok(result)
@@ -381,49 +444,105 @@ fn worksheet_records(
 }
 
 pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 32]> {
-    ensure!(
-        wb.biff8_source == Some(digest(source)?),
-        "来源已被其他进程修改"
-    );
-    std::fs::copy(source, staged)?;
-    ensure!(
-        wb.biff8_source == Some(digest(staged)?),
-        "复制期间来源已变化"
-    );
-    let (part, data) = workbook_stream(staged)?;
+    const IN_MEMORY_LIMIT: u64 = 64 * 1024 * 1024;
+    let src_len = std::fs::metadata(source)?.len();
+    let (part, data, has_vba) = if src_len <= IN_MEMORY_LIMIT {
+        let src_bytes = std::fs::read(source)?;
+        let src_digest: [u8; 32] = Sha256::digest(&src_bytes).into();
+        ensure!(wb.biff8_source == Some(src_digest), "来源已被其他进程修改");
+        std::fs::write(staged, &src_bytes)?;
+        workbook_stream_from_bytes(&src_bytes)?
+    } else {
+        let mut src_f = std::fs::File::open(source)?;
+        let mut dst_f = std::fs::File::create(staged)?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = src_f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            dst_f.write_all(&buf[..n])?;
+        }
+        dst_f.flush()?;
+        drop(dst_f);
+        drop(src_f);
+        let copied_digest: [u8; 32] = hasher.finalize().into();
+        ensure!(wb.biff8_source == Some(copied_digest), "来源已被其他进程修改");
+        workbook_stream(staged)?
+    };
+
     let layout = globals(&data)?;
-    let (base, diag) = super::load_rust(staged, None)?;
-    ensure!(known_diagnostics(&diag), "工作表数据读取不完整");
-    ensure!(
-        wb.sheets.len() == base.sheets.len()
-            && wb.date_system == base.date_system
-            && wb.calc_manual == base.calc_manual
-            && wb.calc_iterate == base.calc_iterate
-            && wb.calc_max_iterations == base.calc_max_iterations
-            && wb.calc_max_change == base.calc_max_change
-            && !wb.names_dirty
-            && wb.names == base.names
-            && wb.has_vba == base.has_vba
-            && wb.protection.is_none()
-            && !wb.protection_dirty
-            && wb.file_sharing == base.file_sharing
-            && wb.encryption.is_none()
-            && wb.source_encryption.is_none()
-            && wb.cell_images.is_empty()
-            && wb.audit.log.is_none()
-            && !wb.audit.strip_on_save
-            && !wb.audit.has_anomaly()
-            && wb.chart_edits.is_empty()
-            && wb.links == base.links
-            && !wb.links_removed
-            && wb.sources == base.sources
-            && wb.pivot_shifts.is_empty()
-            && wb.pivot_calc_fields.is_empty()
-            && wb.pivots == base.pivots
-            && wb.external_pivots == base.external_pivots
-            && wb.pivots_removed_parts.is_empty(),
-        "工作簿的保护、设置或对象已改变"
-    );
+
+    let check_wb_invariants = |base: &Workbook, diag: &LoadDiag| -> Result<()> {
+        ensure!(known_diagnostics(diag), "工作表数据读取不完整");
+        ensure!(
+            wb.sheets.len() == base.sheets.len()
+                && wb.date_system == base.date_system
+                && wb.calc_manual == base.calc_manual
+                && wb.calc_iterate == base.calc_iterate
+                && wb.calc_max_iterations == base.calc_max_iterations
+                && wb.calc_max_change == base.calc_max_change
+                && !wb.names_dirty
+                && wb.names == base.names
+                && wb.has_vba == base.has_vba
+                && wb.protection.is_none()
+                && !wb.protection_dirty
+                && wb.file_sharing == base.file_sharing
+                && wb.encryption.is_none()
+                && wb.source_encryption.is_none()
+                && wb.cell_images.is_empty()
+                && wb.audit.log.is_none()
+                && !wb.audit.strip_on_save
+                && !wb.audit.has_anomaly()
+                && wb.chart_edits.is_empty()
+                && wb.links == base.links
+                && !wb.links_removed
+                && wb.sources == base.sources
+                && wb.pivot_shifts.is_empty()
+                && wb.pivot_calc_fields.is_empty()
+                && wb.pivots == base.pivots
+                && wb.external_pivots == base.external_pivots
+                && wb.pivots_removed_parts.is_empty(),
+            "工作簿的保护、设置或对象已改变"
+        );
+        Ok(())
+    };
+
+    let collect_all_changes = |base: &Workbook| -> Result<Vec<HashMap<Pos, Value>>> {
+        let mut per_sheet = Vec::with_capacity(base.sheets.len());
+        for (s0, s1) in base.sheets.iter().zip(&wb.sheets) {
+            per_sheet.push(changes(s0, s1)?);
+        }
+        Ok(per_sheet)
+    };
+
+    // 优先复用已读入内存的 Workbook 流走稀疏原生加载，避免 calamine 稠密矩阵与重复磁盘读取；
+    // 若调用方工作簿由旧 calamine 路径加载导致公式格式/富文本差异，则回退 `super::load_rust` 复核（不放宽任何安全检查）。
+    let (base, mut sheet_changes, used_fast_loader) =
+        match load_biff_fast_for_stage(staged, &data, has_vba) {
+            Some((fast_base, fast_diag))
+                if check_wb_invariants(&fast_base, &fast_diag).is_ok() =>
+            {
+                match collect_all_changes(&fast_base) {
+                    Ok(ch) => (fast_base, ch, true),
+                    Err(_) => {
+                        let (fb_base, fb_diag) = super::load_rust(staged, None)?;
+                        check_wb_invariants(&fb_base, &fb_diag)?;
+                        let ch = collect_all_changes(&fb_base)?;
+                        (fb_base, ch, false)
+                    }
+                }
+            }
+            _ => {
+                let (fb_base, fb_diag) = super::load_rust(staged, None)?;
+                check_wb_invariants(&fb_base, &fb_diag)?;
+                let ch = collect_all_changes(&fb_base)?;
+                (fb_base, ch, false)
+            }
+        };
+
     let mut edits = Vec::<(Range<usize>, Vec<u8>)>::new();
     let mut has_formulas = false;
     let mut auto_calc = !wb.calc_manual;
@@ -434,8 +553,12 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
         .collect();
     let mut new_text = Vec::new();
     let mut reused = HashSet::new();
-    for (s0, s1) in base.sheets.iter().zip(&wb.sheets) {
-        let mut changed = changes(s0, s1)?;
+    for ((_s0, s1), changed) in base
+        .sheets
+        .iter()
+        .zip(&wb.sheets)
+        .zip(sheet_changes.iter_mut())
+    {
         let editing = !changed.is_empty();
         let Some(&start) = layout.sheets.get(&s1.name) else {
             ensure!(!editing, "只支持普通工作表");
@@ -551,13 +674,31 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
         stream.flush()?;
     }
     cf.into_inner().sync_all()?;
-    let (_, actual) = workbook_stream(staged)?;
+
+    let staged_len = std::fs::metadata(staged)?.len();
+    let (actual, actual_vba, final_digest) = if staged_len <= IN_MEMORY_LIMIT {
+        let staged_bytes = std::fs::read(staged)?;
+        let out_digest: [u8; 32] = Sha256::digest(&staged_bytes).into();
+        let (_, actual, actual_vba) = workbook_stream_from_bytes(&staged_bytes)?;
+        (actual, actual_vba, out_digest)
+    } else {
+        let (_, actual, actual_vba) = workbook_stream(staged)?;
+        let out_digest = digest(staged)?;
+        (actual, actual_vba, out_digest)
+    };
     let mut expected = data;
     for (range, bytes) in edits {
         expected[range].copy_from_slice(&bytes);
     }
     ensure!(actual == expected, "原生记录写回核验失败");
-    let (roundtrip, diag) = super::load_rust(staged, None)?;
+    let (roundtrip, diag) = if used_fast_loader {
+        match load_biff_fast_for_stage(staged, &actual, actual_vba) {
+            Some(pair) => pair,
+            None => super::load_rust(staged, None)?,
+        }
+    } else {
+        super::load_rust(staged, None)?
+    };
     ensure!(
         known_diagnostics(&diag)
             && wb.sheets.len() == roundtrip.sheets.len()
@@ -565,10 +706,14 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
                 .sheets
                 .iter()
                 .zip(&roundtrip.sheets)
-                .all(|(a, b)| a.len() == b.len()
-                    && a.iter()
-                        .all(|(pos, c)| b.get(pos.row, pos.col).is_some_and(|v| v.same_input(&c)))),
+                .all(|(a, b)| {
+                    a.len() == b.len()
+                        && a.iter_views().all(|(pos, c)| {
+                            b.get_view(pos.row, pos.col)
+                                .is_some_and(|v| views_same_input(&v, &c))
+                        })
+                }),
         "复开后单元格内容不一致"
     );
-    digest(staged)
+    Ok(final_digest)
 }

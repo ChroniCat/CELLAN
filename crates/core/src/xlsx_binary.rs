@@ -58,6 +58,22 @@ pub(super) fn load_xlsb(
     Ok((wb, diag))
 }
 
+/// Emit the standard BIFF8 compatibility diagnostic from pre-collected missing feature labels.
+pub(super) fn apply_biff_missing_features(missing: &[&'static str], diag: &mut LoadDiag) {
+    if !missing.is_empty() {
+        diag.push(
+            None,
+            "Workbook",
+            "BIFF8 兼容导入",
+            format!(
+                "原文件包含{}，原生写入器无法完整重建这些记录。请另存副本。",
+                missing.join("、")
+            ),
+            true,
+        );
+    }
+}
+
 /// BIFF records that the native XLS writer cannot reproduce from the grid.
 /// Check the actual record headers so loss is still detected when the reader
 /// never instantiated the object in the workbook model.
@@ -71,37 +87,13 @@ pub(super) fn diagnose_biff(stream: &[u8], diag: &mut LoadDiag) {
         if at + len > stream.len() {
             break;
         }
-        let item = match id {
-            0x1b0 | 0x1b1 | 0x879 | 0x87a => Some("条件格式"),
-            0x1b2 | 0x1be => Some("数据验证"),
-            0xec | 0x5d => Some("图形、图表或嵌入对象"),
-            0x1c => Some("批注"),
-            0xb0 => Some("数据透视表"),
-            0x9b | 0x9d | 0x9e | 0x87e => Some("筛选条件"),
-            0x1b8 if crate::xls_hyperlink::decode(&stream[at..at + len]).is_none() => {
-                Some("复杂超链接")
-            }
-            0x800 => Some("超链接提示文本"),
-            0x18 => Some("定义名称"),
-            _ => None,
-        };
-        if let Some(item) = item {
+        if let Some(item) = crate::xls_read::biff_unmodeled_feature(id, &stream[at..at + len]) {
             missing.insert(item);
         }
         at += len;
     }
-    if !missing.is_empty() {
-        diag.push(
-            None,
-            "Workbook",
-            "BIFF8 兼容导入",
-            format!(
-                "原文件包含{}，原生写入器无法完整重建这些记录。请另存副本。",
-                missing.into_iter().collect::<Vec<_>>().join("、")
-            ),
-            true,
-        );
-    }
+    let list: Vec<&'static str> = missing.into_iter().collect();
+    apply_biff_missing_features(&list, diag);
 }
 
 /// Protection records in Globals use the same IDs as worksheet records and end at the first EOF.

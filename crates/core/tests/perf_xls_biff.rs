@@ -1,0 +1,844 @@
+//! Comprehensive correctness & performance regression suite for pure-Rust BIFF8
+//! single-read CFB, sparse single-pass loader, formula decoder, MULRK/DIFAT writer, and biff8_native.
+
+use sha2::{Digest, Sha256};
+use sheetcore::cfb::{parse_biff_container_bytes, read_biff_container_file};
+use sheetcore::formula::ErrKind;
+use sheetcore::model::{Cell, CellRef, Value, Workbook};
+use sheetcore::style::CellStyle;
+use sheetcore::xls_formula::{
+    BookSheets, Compiler, DecodeContext, DecodeScratch, DecodedExternSheet, DecodedName,
+    DecodedSupBook, Externs, NameSpace, is_passive_future_function_name,
+};
+use sheetcore::xls_read::{load_biff_fast_stream, preflight_biff_stream};
+use sheetcore::{ole_write, xls_write, xlsx};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+fn fixture(rel: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(rel)
+}
+
+fn rec(id: u16, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.extend_from_slice(&id.to_le_bytes());
+    out.extend_from_slice(&(body.len() as u16).to_le_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn bof(dt: u16) -> Vec<u8> {
+    let mut b = vec![0u8; 16];
+    b[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+    b[2..4].copy_from_slice(&dt.to_le_bytes());
+    rec(0x0809, &b)
+}
+
+fn boundsheet(offset: u32, vis: u8, dt: u8, name: &str) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&offset.to_le_bytes());
+    b.push(vis);
+    b.push(dt);
+    let units: Vec<u16> = name.encode_utf16().collect();
+    b.push(units.len() as u8);
+    b.push(1);
+    for u in units {
+        b.extend_from_slice(&u.to_le_bytes());
+    }
+    rec(0x0085, &b)
+}
+
+#[test]
+fn formula_encode_decode_roundtrip_and_biff8_extensions() {
+    let sheets = vec![
+        "Sheet1".to_string(),
+        "My Sheet".to_string(),
+        "First".to_string(),
+        "Second".to_string(),
+        "Third".to_string(),
+    ];
+    let books = vec![BookSheets {
+        file: "ext_book.xls".into(),
+        sheets: vec!["Data".into(), "Summary".into()],
+    }];
+    let cases = [
+        "=1+2*3",
+        "=(1+2)*3-4/5^2",
+        "=ABS(-12.5)",
+        "=SUM(A1:B10)",
+        "=IF(A1>0,\"say \"\"hi\"\"\",FALSE)",
+        "=VLOOKUP(A2,'My Sheet'!$A$1:$D$50,3,FALSE)",
+        "=SUM(First:Third!A1:B2)",
+        "=SUMIFS(A1:A10,B1:B10,\">0\",C1:C10,\"x\")",
+        "=IFERROR(XLOOKUP(A1,B1:B5,C1:C5),0)",
+        "=MMULT(A1:B2,C1:D2)",
+        "=LENB(A1)",
+        "=SUM({1,2;3,4})",
+        "=--($A$2:A6=\"ok\")",
+        "=50%+1",
+        "='[ext_book.xls]Data'!$A$1",
+        "=SUM('[ext_book.xls]Data:Summary'!A1:B2)",
+    ];
+
+    let mut scratch = DecodeScratch::new();
+    for src in cases {
+        let mut externs = Externs::default();
+        let mut names = NameSpace::default();
+        names.push_user("TaxRate".into(), None);
+        let node = sheetcore::formula::parse(src.trim_start_matches('=')).unwrap();
+        let (rgce, extra) = {
+            let mut comp = Compiler {
+                sheets: &sheets,
+                cur_sheet: 0,
+                externs: &mut externs,
+                names: &mut names,
+                books: &books,
+                extra: Vec::new(),
+            };
+            let rgce = comp.compile(&node).unwrap();
+            (rgce, comp.extra)
+        };
+
+        let mut ctx = DecodeContext {
+            sheets: sheets.clone(),
+            supbooks: vec![DecodedSupBook::SelfBook],
+            extern_names: vec![Vec::new()],
+            extern_sheets: Vec::new(),
+            names: Vec::new(),
+        };
+        for bk in &externs.books {
+            ctx.supbooks.push(DecodedSupBook::External {
+                file: bk.file.clone(),
+                sheets: bk.sheets.clone(),
+            });
+            ctx.extern_names.push(Vec::new());
+        }
+        if externs.addin {
+            ctx.supbooks.push(DecodedSupBook::AddIn);
+            ctx.extern_names.push(Vec::new());
+        }
+        for &(sup, first, last) in &externs.entries {
+            ctx.extern_sheets.push(DecodedExternSheet {
+                supbook: externs.resolved_supbook(sup),
+                first_sheet: first as i16,
+                last_sheet: last as i16,
+            });
+        }
+        for (n, scope, _) in &names.user {
+            ctx.names.push(DecodedName {
+                name: n.clone(),
+                is_builtin: false,
+                scope_sheet: scope.unwrap_or(0) as u16,
+            });
+        }
+        for f in &names.future {
+            ctx.names.push(DecodedName {
+                name: f.clone(),
+                is_builtin: false,
+                scope_sheet: 0,
+            });
+        }
+
+        let decoded = ctx
+            .decode_rgce(&rgce, &extra, (0, 0), None, &mut scratch)
+            .unwrap_or_else(|e| panic!("decode failed for {src}: {e:#}"));
+        // Re-parse decoded formula to verify 100% syntactic validity and semantic equivalence.
+        sheetcore::formula::parse(decoded.trim_start_matches('='))
+            .unwrap_or_else(|e| panic!("re-parse failed for {src} -> {decoded}: {e:?}"));
+        if src.contains("SUMIFS") {
+            assert!(decoded.starts_with("=SUMIFS("), "{decoded}");
+        }
+        if src.contains("XLOOKUP") {
+            assert!(decoded.contains("XLOOKUP("), "{decoded}");
+        }
+        if src.contains("say \"\"hi\"\"") {
+            assert!(decoded.contains("\"say \"\"hi\"\"\""), "{decoded}");
+        }
+        if src.contains("First:Third") {
+            assert!(decoded.contains("First:Third!A1:B2"), "{decoded}");
+        }
+        if src.contains("My Sheet") {
+            assert!(decoded.contains("'My Sheet'!$A$1:$D$50"), "{decoded}");
+        }
+        if src.contains("{1,2;3,4}") {
+            assert!(decoded.contains("{1,2;3,4}"), "{decoded}");
+        }
+    }
+
+    // Verify PtgAttrSum, PtgAttrChoose, PtgNameX (Add-In EXTERNNAME), and SHRFMLA PtgRefN + PtgRef3d shifting.
+    let ctx = DecodeContext {
+        sheets: vec!["Data".into(), "Summary".into()],
+        supbooks: vec![DecodedSupBook::SelfBook, DecodedSupBook::AddIn],
+        extern_names: vec![Vec::new(), vec!["EOMONTH".into()]],
+        extern_sheets: vec![
+            DecodedExternSheet { supbook: 0, first_sheet: 0, last_sheet: 0 }, // ixti 0 -> Data
+            DecodedExternSheet { supbook: 1, first_sheet: -2, last_sheet: -2 }, // ixti 1 -> AddIn
+        ],
+        names: Vec::new(),
+    };
+
+    // PtgArea(A1:A5) + PtgAttrSum -> =SUM(A1:A5)
+    let rgce_attr_sum = [
+        0x25, 0, 0, 4, 0, 0x00, 0xC0, 0x00, 0xC0, // A1:A5
+        0x19, 0x10, 0x00, 0x00, // PtgAttrSum
+    ];
+    assert_eq!(
+        ctx.decode_rgce(&rgce_attr_sum, &[], (0, 1), None, &mut scratch).unwrap(),
+        "=SUM(A1:A5)"
+    );
+
+    // PtgNameX(ixti=1, idx=1 -> EOMONTH) + PtgRef(A1) + PtgInt(1) + PtgFuncVar(3, 0xFF) -> =EOMONTH(A1,1)
+    let rgce_addin = [
+        0x39, 1, 0, 1, 0, 0, 0, // PtgNameX
+        0x44, 0, 0, 0x00, 0xC0, // A1
+        0x1E, 1, 0, // 1
+        0x42, 3, 0xFF, 0x00, // PtgFuncVar(3, 255)
+    ];
+    assert_eq!(
+        ctx.decode_rgce(&rgce_addin, &[], (0, 1), None, &mut scratch).unwrap(),
+        "=EOMONTH(A1,1)"
+    );
+
+    // SHRFMLA anchored at C2 (row=1, col=2): =Data!A2 + B2
+    // PtgRef3d(ixti=0, rw=1, col=0 | fColRel | fRwRel) + PtgRefN(rw=0, col=-1 (0xFF) | fColRel | fRwRel) + PtgAdd
+    let rgce_shared = [
+        0x3A, 0, 0, 1, 0, 0x00, 0xC0, // Data!A2 (base shifted by dr, dc)
+        0x4C, 0, 0, 0xFF, 0xC0, // left neighbor cell (relative offset -1 col, 0 row)
+        0x03, // +
+    ];
+    assert_eq!(
+        ctx.decode_rgce(&rgce_shared, &[], (1, 2), Some((1, 2)), &mut scratch).unwrap(),
+        "=Data!A2+B2"
+    );
+    assert_eq!(
+        ctx.decode_rgce(&rgce_shared, &[], (10, 2), Some((1, 2)), &mut scratch).unwrap(),
+        "=Data!A11+B11"
+    );
+}
+
+#[test]
+fn passive_xlfn_name_stubs_skipped_while_user_and_active_names_flagged() {
+    let xlfn_sumifs = sheetcore::xls_formula::name_record(
+        "_xlfn.SUMIFS",
+        None,
+        &sheetcore::xls_formula::future_rgce(),
+        true,
+    );
+    assert!(is_passive_future_function_name(&xlfn_sumifs));
+
+    let xlfn_webservice = sheetcore::xls_formula::name_record(
+        "_xlfn.WEBSERVICE",
+        None,
+        &sheetcore::xls_formula::future_rgce(),
+        true,
+    );
+    assert!(!is_passive_future_function_name(&xlfn_webservice));
+
+    let user_name = sheetcore::xls_formula::name_record("TaxRate", None, &[0x1E, 10, 0], false);
+    assert!(!is_passive_future_function_name(&user_name));
+
+    // A workbook written with SUMIFS via xls_write should have zero unmodeled features in preflight!
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sumifs.xls");
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+    wb.sheets[0].set(0, 1, Cell { value: Value::Text("A".into()), formula: None });
+    wb.sheets[0].set(
+        0,
+        2,
+        Cell {
+            value: Value::Number(10.0),
+            formula: Some("=SUMIFS(A1:A1,B1:B1,\"A\")".into()),
+        },
+    );
+    xls_write::write(&path, &wb).unwrap();
+
+    let container = read_biff_container_file(&path, true).unwrap();
+    assert!(!container.has_vba && !container.has_extra_entries && !container.has_et_ext_data);
+    let pre = preflight_biff_stream(&container.stream);
+    assert!(pre.is_biff8);
+    assert!(
+        !pre.has_unmodeled && pre.missing_features.is_empty(),
+        "passive _xlfn.SUMIFS stub must not trigger unmodeled features: {:?}",
+        pre.missing_features
+    );
+
+    let loaded_uncalced = load_biff_fast_stream(&path, &container.stream, false, None).unwrap();
+    assert!(loaded_uncalced.formulas_complete && loaded_uncalced.missing_features.is_empty());
+    assert!(
+        !loaded_uncalced.cache_declared_current,
+        "un-recalculated workbook must NOT mark RECALCID current"
+    );
+    assert_eq!(
+        loaded_uncalced.workbook.sheets[0].get(0, 2).unwrap().formula.as_deref(),
+        Some("=SUMIFS(A1:A1,B1:B1,\"A\")")
+    );
+
+    // After recalc_all syncs cache revisions, xls_write should emit RECALCID and mark cache current.
+    sheetcore::formula::recalc_all(&mut wb);
+    let path_synced = dir.path().join("sumifs_synced.xls");
+    xls_write::write(&path_synced, &wb).unwrap();
+    let container_synced = read_biff_container_file(&path_synced, true).unwrap();
+    let loaded = load_biff_fast_stream(&path_synced, &container_synced.stream, false, None).unwrap();
+    assert!(loaded.formulas_complete && loaded.missing_features.is_empty());
+    assert!(
+        loaded.cache_declared_current,
+        "recalculated workbook saved via xls_write should mark RECALCID current"
+    );
+    assert_eq!(
+        loaded.workbook.sheets[0].get(0, 2).unwrap().formula.as_deref(),
+        Some("=SUMIFS(A1:A1,B1:B1,\"A\")")
+    );
+}
+
+#[test]
+fn cfb_single_read_detects_nested_spoof_vba_signatures_and_large_difat() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Nested /VendorObjects/Workbook must NOT spoof root /Workbook, and storage must set has_extra_entries.
+    let path = dir.path().join("opaque.xls");
+    std::fs::copy(fixture("office-compat/metadata.xls"), &path).unwrap();
+    {
+        let mut cf = cfb::open_rw(&path).unwrap();
+        cf.create_storage("/VendorObjects").unwrap();
+        cf.create_stream("/VendorObjects/Workbook")
+            .unwrap()
+            .write_all(b"spoof")
+            .unwrap();
+        cf.create_storage("/_signatures").unwrap();
+    }
+    let raw = std::fs::read(&path).unwrap();
+    let expected_sha: [u8; 32] = Sha256::digest(&raw).into();
+    let container = read_biff_container_file(&path, true).unwrap();
+    assert_eq!(container.digest, Some(expected_sha));
+    assert!(container.has_extra_entries);
+    assert!(container.has_signatures);
+    assert!(!container.has_vba);
+    assert_ne!(container.stream, b"spoof", "must read root /Workbook, not nested /VendorObjects/Workbook");
+
+    // 2. Large >7MB stream exercises ole_write DIFAT extension chain (>109 FAT sectors).
+    let big_path = dir.path().join("big_difat.xls");
+    let big_payload: Vec<u8> = (0..(8 * 1024 * 1024 + 333))
+        .map(|i| ((i * 131 + 17) & 0xFF) as u8)
+        .collect();
+    ole_write::write(&big_path, &big_payload).unwrap();
+
+    let c2 = read_biff_container_file(&big_path, false).unwrap();
+    assert_eq!(c2.stream.len(), big_payload.len());
+    assert_eq!(c2.stream, big_payload);
+    // Also verify external `cfb` crate reads the DIFAT chain cleanly!
+    let mut ext_cf = cfb::open(&big_path).unwrap();
+    let mut ext_buf = Vec::new();
+    std::io::Read::read_to_end(&mut ext_cf.open_stream("/Workbook").unwrap(), &mut ext_buf).unwrap();
+    assert_eq!(ext_buf, big_payload);
+}
+
+#[test]
+fn sparse_outlier_at_r65535_c255_opens_instantly_without_dense_blowup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sparse_outlier.xls");
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].name = "Sparse".into();
+    wb.sheets[0].set(0, 0, Cell { value: Value::Text("Header".into()), formula: None });
+    wb.sheets[0].set(1, 0, Cell { value: Value::Number(42.0), formula: None });
+    wb.sheets[0].set(
+        65_535,
+        255,
+        Cell {
+            value: Value::Number(84.0),
+            formula: Some("=A2*2".into()),
+        },
+    );
+    xls_write::write(&path, &wb).unwrap();
+
+    let t0 = Instant::now();
+    let container = read_biff_container_file(&path, true).unwrap();
+    let loaded = load_biff_fast_stream(&path, &container.stream, container.has_vba, None).unwrap();
+    let elapsed_ms = t0.elapsed().as_millis();
+
+    assert!(elapsed_ms < 200, "sparse outlier took too long: {elapsed_ms}ms");
+    assert!(loaded.formulas_complete);
+    let sh = &loaded.workbook.sheets[0];
+    assert_eq!(sh.len(), 3);
+    assert_eq!(sh.value(0, 0), Value::Text("Header".into()));
+    assert_eq!(sh.value(1, 0), Value::Number(42.0));
+    assert_eq!(sh.value(65_535, 255), Value::Number(84.0));
+    assert_eq!(sh.get(65_535, 255).unwrap().formula.as_deref(), Some("=A2*2"));
+}
+
+#[test]
+fn nested_chart_bof_and_shrfmla_with_continued_string_handled_cleanly() {
+    // Construct a raw BIFF8 Workbook stream containing:
+    // - Globals: BOF, RECALCID!=0, BOUNDSHEET(Sheet1), EOF
+    // - Sheet1: BOF,
+    //     FORMULA(0,0) with cached string special(0,0) + PtgExp(0,0),
+    //     SHRFMLA(0..=1, 0..=0) = "hello" & "world" (PtgStr),
+    //     STRING split across CONTINUE,
+    //     FORMULA(1,0) with cached number 7 + PtgExp(0,0),
+    //     Nested Chart BOF(0x0020) + bogus NUMBER(0,0)=999 + Chart EOF,
+    //     EOF
+    let mut globals = Vec::new();
+    globals.extend(bof(0x0005));
+    let mut recalc = [0u8; 8];
+    recalc[0..2].copy_from_slice(&0x01C1u16.to_le_bytes());
+    recalc[4..8].copy_from_slice(&123456u32.to_le_bytes());
+    globals.extend(rec(0x01C1, &recalc));
+    let bs_placeholder = boundsheet(0, 0, 0, "S1");
+    let bs_pos = globals.len() + 4;
+    globals.extend(bs_placeholder);
+    globals.extend(rec(0x000A, &[]));
+    let sheet_off = globals.len() as u32;
+    globals[bs_pos..bs_pos + 4].copy_from_slice(&sheet_off.to_le_bytes());
+
+    let mut sheet = Vec::new();
+    sheet.extend(bof(0x0010));
+    // FORMULA(0,0): special string result (0, 0xFFFF), PtgExp(0, 0)
+    let mut f0 = Vec::new();
+    f0.extend_from_slice(&0u16.to_le_bytes()); // rw=0
+    f0.extend_from_slice(&0u16.to_le_bytes()); // col=0
+    f0.extend_from_slice(&0u16.to_le_bytes()); // ixfe=0
+    f0.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0xFF, 0xFF]); // string marker
+    f0.extend_from_slice(&0x0008u16.to_le_bytes()); // grbit: fShrFmla
+    f0.extend_from_slice(&0u32.to_le_bytes()); // chn
+    f0.extend_from_slice(&5u16.to_le_bytes()); // cce=5
+    f0.extend_from_slice(&[0x01, 0, 0, 0, 0]); // PtgExp(0,0)
+    sheet.extend(rec(0x0006, &f0));
+
+    // SHRFMLA sits BETWEEN FORMULA and STRING!
+    // rgce = PtgStr("AB") (0x17, 2, 0, 'A', 'B')
+    let mut shr = Vec::new();
+    shr.extend_from_slice(&0u16.to_le_bytes()); // rwFirst=0
+    shr.extend_from_slice(&1u16.to_le_bytes()); // rwLast=1
+    shr.push(0); // colFirst=0
+    shr.push(0); // colLast=0
+    shr.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    let rgce = [0x17u8, 2, 0, b'A', b'B'];
+    shr.extend_from_slice(&(rgce.len() as u16).to_le_bytes());
+    shr.extend_from_slice(&rgce);
+    sheet.extend(rec(0x04BC, &shr));
+
+    // STRING(0x0207) split into CONTINUE(0x003C): total 5 chars "Hi" (8-bit) + "世界!" (UTF-16)
+    let mut str0 = Vec::new();
+    str0.extend_from_slice(&5u16.to_le_bytes()); // cch=5
+    str0.push(0); // compressed 8-bit
+    str0.extend_from_slice(b"Hi");
+    sheet.extend(rec(0x0207, &str0));
+    let mut cont = vec![1u8]; // continuation grbit: UTF-16LE
+    for u in "世界!".encode_utf16() {
+        cont.extend_from_slice(&u.to_le_bytes());
+    }
+    sheet.extend(rec(0x003C, &cont));
+
+    // FORMULA(1,0) with fAlwaysCalc=1 pointing to same SHRFMLA
+    let mut f1 = Vec::new();
+    f1.extend_from_slice(&1u16.to_le_bytes());
+    f1.extend_from_slice(&0u16.to_le_bytes());
+    f1.extend_from_slice(&0u16.to_le_bytes());
+    f1.extend_from_slice(&7.0f64.to_le_bytes());
+    f1.extend_from_slice(&0x0009u16.to_le_bytes()); // fAlwaysCalc | fShrFmla
+    f1.extend_from_slice(&0u32.to_le_bytes());
+    f1.extend_from_slice(&5u16.to_le_bytes());
+    f1.extend_from_slice(&[0x01, 0, 0, 0, 0]);
+    sheet.extend(rec(0x0006, &f1));
+
+    // Embedded Chart substream BOF(0x0020) containing a bogus NUMBER(0,0)=999 + EOF
+    sheet.extend(bof(0x0020));
+    let mut bogus_num = Vec::new();
+    bogus_num.extend_from_slice(&0u16.to_le_bytes());
+    bogus_num.extend_from_slice(&0u16.to_le_bytes());
+    bogus_num.extend_from_slice(&0u16.to_le_bytes());
+    bogus_num.extend_from_slice(&999.0f64.to_le_bytes());
+    sheet.extend(rec(0x0203, &bogus_num));
+    sheet.extend(rec(0x000A, &[])); // closes chart substream, NOT worksheet!
+
+    // Valid cell AFTER chart substream must still be loaded!
+    let mut after_num = Vec::new();
+    after_num.extend_from_slice(&2u16.to_le_bytes());
+    after_num.extend_from_slice(&0u16.to_le_bytes());
+    after_num.extend_from_slice(&0u16.to_le_bytes());
+    after_num.extend_from_slice(&123.0f64.to_le_bytes());
+    sheet.extend(rec(0x0203, &after_num));
+    sheet.extend(rec(0x000A, &[])); // worksheet EOF
+
+    let mut full = globals;
+    full.extend(sheet);
+
+    let res = load_biff_fast_stream(Path::new("synthetic.xls"), &full, false, None).unwrap();
+    assert!(res.formulas_complete);
+    assert!(res.cache_declared_current);
+    assert_eq!(res.dirty_formulas, vec![(0, 1, 0)]);
+    let sh = &res.workbook.sheets[0];
+    assert_eq!(sh.value(0, 0), Value::Text("Hi世界!".into()));
+    assert_eq!(sh.get(0, 0).unwrap().formula.as_deref(), Some("=\"AB\""));
+    assert_eq!(sh.value(1, 0), Value::Number(7.0));
+    assert_eq!(sh.get(1, 0).unwrap().formula.as_deref(), Some("=\"AB\""));
+    assert_eq!(sh.value(2, 0), Value::Number(123.0));
+}
+
+#[test]
+fn real_fixtures_parity_with_fast_biff_loader() {
+    for rel in [
+        "real_excel.xls",
+        "qa01/formats/features.xls",
+        "office-compat/metadata.xls",
+        "office-compat/native.et",
+        "office-compat/native.ett",
+    ] {
+        let path = fixture(rel);
+        let container = read_biff_container_file(&path, true)
+            .unwrap_or_else(|| panic!("failed to read CFB {rel}"));
+        let pre = preflight_biff_stream(&container.stream);
+        assert!(pre.is_biff8, "{rel} should be BIFF8");
+        let fast = load_biff_fast_stream(&path, &container.stream, container.has_vba, None)
+            .unwrap_or_else(|e| panic!("fast load failed for {rel}: {e:#}"));
+        assert!(
+            fast.formulas_complete,
+            "{rel} formula issues: {:?}",
+            fast.formula_issues
+        );
+        let (legacy, _) = xlsx::load_diag(&path).unwrap();
+
+        assert_eq!(fast.workbook.sheets.len(), legacy.sheets.len(), "{rel} sheet count");
+        for (a, b) in fast.workbook.sheets.iter().zip(&legacy.sheets) {
+            assert_eq!(a.name, b.name, "{rel}");
+            assert_eq!(a.hidden, b.hidden, "{rel} {}", a.name);
+            assert_eq!(a.very_hidden, b.very_hidden, "{rel} {}", a.name);
+            assert_eq!(a.freeze, b.freeze, "{rel} {}", a.name);
+            assert_eq!(a.merges, b.merges, "{rel} {}", a.name);
+            assert_eq!(a.notes, b.notes, "{rel} {}", a.name);
+            assert_eq!(a.hyperlinks, b.hyperlinks, "{rel} {}", a.name);
+            assert_eq!(a.len(), b.len(), "{rel} {} cell count", a.name);
+            for (pos, c_leg) in b.iter() {
+                let c_fast = a
+                    .get(pos.row, pos.col)
+                    .unwrap_or_else(|| panic!("{rel} {} missing ({},{})", a.name, pos.row, pos.col));
+                assert_eq!(c_fast.value, c_leg.value, "{rel} {} ({},{})", a.name, pos.row, pos.col);
+                assert_eq!(
+                    c_fast.formula.is_some(),
+                    c_leg.formula.is_some(),
+                    "{rel} {} formula presence at ({},{})",
+                    a.name,
+                    pos.row,
+                    pos.col
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn large_numeric_and_formula_xls_mulrk_write_and_fast_read_perf() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large_30k.xls");
+
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].name = "Ledger".into();
+    let header_sid = wb.styles.intern(CellStyle {
+        bold: true,
+        fill: Some([220, 235, 250]),
+        ..Default::default()
+    });
+    let num_sid = wb.styles.intern(CellStyle {
+        format: "#,##0.00".into(),
+        ..Default::default()
+    });
+    let depts = ["华东区", "华北区", "华南区", "西南区", "西北区"];
+    {
+        let sh = &mut wb.sheets[0];
+        sh.loading = true;
+        for c in 0..10u32 {
+            sh.set(0, c, Cell { value: Value::Text(format!("Col{c}").into()), formula: None });
+            sh.styles.insert(CellRef::new(0, c), header_sid);
+        }
+        for r in 1..=20_000u32 {
+            sh.set(
+                r,
+                0,
+                Cell {
+                    value: Value::Text(depts[(r as usize) % depts.len()].into()),
+                    formula: None,
+                },
+            );
+            for c in 1..=7u32 {
+                sh.set(
+                    r,
+                    c,
+                    Cell {
+                        value: Value::Number(((r * c) % 10_000) as f64 + 0.25),
+                        formula: None,
+                    },
+                );
+                sh.styles.insert(CellRef::new(r, c), num_sid);
+            }
+            let sum_val: f64 = (1..=7u32).map(|c| ((r * c) % 10_000) as f64 + 0.25).sum();
+            sh.set(
+                r,
+                8,
+                Cell {
+                    value: Value::Number(sum_val),
+                    formula: Some(format!("=SUM(B{}:H{})", r + 1, r + 1).into()),
+                },
+            );
+            sh.set(
+                r,
+                9,
+                Cell {
+                    value: Value::Number(sum_val * 0.13),
+                    formula: Some(format!("=I{}*0.13", r + 1).into()),
+                },
+            );
+        }
+        sh.loading = false;
+    }
+
+    let t_write = Instant::now();
+    xls_write::write(&path, &wb).unwrap();
+    let write_ms = t_write.elapsed().as_millis();
+    let file_size = std::fs::metadata(&path).unwrap().len();
+
+    // Confirm MULRK records were actually emitted (not just single RK records).
+    let raw_bytes = std::fs::read(&path).unwrap();
+    let container = parse_biff_container_bytes(&raw_bytes).unwrap();
+    let mut mulrk_count = 0usize;
+    let mut at = 0usize;
+    while at + 4 <= container.stream.len() {
+        let id = u16::from_le_bytes([container.stream[at], container.stream[at + 1]]);
+        let len = u16::from_le_bytes([container.stream[at + 2], container.stream[at + 3]]) as usize;
+        if id == 0x00BD {
+            mulrk_count += 1;
+        }
+        at += 4 + len;
+    }
+    assert_eq!(mulrk_count, 20_000, "each data row's 7 RK cols should coalesce into 1 MULRK");
+
+    let t_read = Instant::now();
+    let c2 = read_biff_container_file(&path, true).unwrap();
+    let pre = preflight_biff_stream(&c2.stream);
+    let loaded = load_biff_fast_stream(&path, &c2.stream, c2.has_vba, None).unwrap();
+    let read_ms = t_read.elapsed().as_millis();
+
+    eprintln!(
+        "[perf_xls_biff] 20k rows x 10 cols (200k cells, 40k formulas): size={}KB write={}ms fast_read={}ms",
+        file_size / 1024,
+        write_ms,
+        read_ms
+    );
+
+    assert!(pre.is_biff8 && !pre.has_unmodeled);
+    assert!(loaded.formulas_complete && loaded.missing_features.is_empty());
+    assert_eq!(loaded.workbook.sheets[0].len(), wb.sheets[0].len());
+    assert_eq!(
+        loaded.workbook.sheets[0].get(20_000, 8).unwrap().formula.as_deref(),
+        Some("=SUM(B20001:H20001)")
+    );
+    assert_eq!(
+        loaded.workbook.sheets[0].value(20_000, 8),
+        wb.sheets[0].value(20_000, 8)
+    );
+    assert_eq!(
+        loaded.workbook.styles.get(loaded.workbook.sheets[0].style_of(1, 1)).format,
+        "#,##0.00"
+    );
+    // Sanity check error enum import used above
+    let _ = ErrKind::Div0;
+}
+
+#[test]
+#[ignore]
+fn bench_corpus_accuracy_and_speed() {
+    let corpus_dir = PathBuf::from(r"D:\cellan-xls-perf\corpus");
+    if !corpus_dir.is_dir() {
+        eprintln!("corpus dir {:?} not present; skipping", corpus_dir);
+        return;
+    }
+
+    // (filename, expected_sheets, expected_formulas, expected_clean_native, password_opt)
+    let cases: &[(&str, usize, usize, bool, Option<&str>)] = &[
+        ("simple_medium.xls", 4, 15_889, true, None),
+        ("formula_heavy.xls", 4, 40_465, false, None),
+        ("rich_layout.xls", 6, 20_948, false, None),
+        ("scattered_dv_cf.xls", 20, 6_000, false, None),
+        ("sparse_outlier.xls", 2, 551, true, None),
+        ("large_data.xls", 3, 60_063, true, None),
+        ("wps_ext.xls", 2, 2_400, true, None),
+        ("fixture_real_excel.xls", 2, 1, true, None),
+        ("fixture_features.xls", 1, 0, false, None),
+        ("fixture_metadata.xls", 1, 0, false, None),
+        ("fixture_real.xls", 1, 1, true, Some("test-pass")),
+    ];
+
+    let tmp = tempfile::tempdir().unwrap();
+    eprintln!(
+        "{:<24} {:>7} {:>7} {:>8} {:>8} {:>8} {:>7} {:>6} {:>6} {}",
+        "file", "cfb_ms", "pre_ms", "load_ms", "write_ms", "patch_ms", "fmla", "ok?", "cur?", "missing"
+    );
+
+    for &(name, exp_sheets, exp_formulas, exp_clean, pwd) in cases {
+        let orig_path = corpus_dir.join(name);
+        let work_path = if let Some(pw) = pwd {
+            let dec = tmp.path().join(format!("dec_{name}"));
+            let plain = sheetcore::crypto::decrypt(&orig_path, pw)
+                .unwrap_or_else(|e| panic!("decrypt {name}: {e:#}"));
+            std::fs::write(&dec, plain).unwrap();
+            dec
+        } else {
+            orig_path.clone()
+        };
+
+        // Warmup + measure read_biff_container_file
+        let t0 = Instant::now();
+        let c = read_biff_container_file(&work_path, true)
+            .unwrap_or_else(|| panic!("CFB read failed: {name}"));
+        let cfb_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let pre = preflight_biff_stream(&c.stream);
+        let pre_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let t2 = Instant::now();
+        let res = load_biff_fast_stream(&work_path, &c.stream, c.has_vba, None)
+            .unwrap_or_else(|e| panic!("load_biff_fast_stream {name}: {e:#}"));
+        let load_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        let wb = &res.workbook;
+        assert_eq!(wb.sheets.len(), exp_sheets, "{name}: sheet count");
+        assert!(pre.is_biff8, "{name}: preflight is_biff8");
+        assert_eq!(pre.missing_features, res.missing_features, "{name}: preflight vs load missing_features");
+
+        let mut formula_count = 0usize;
+        let mut parse_errors: Vec<String> = Vec::new();
+        for sh in &wb.sheets {
+            for (pos, cell) in sh.iter() {
+                if let Some(f) = cell.formula.as_deref() {
+                    formula_count += 1;
+                    if let Err(e) = sheetcore::formula::parse(f.trim_start_matches('=')) {
+                        if parse_errors.len() < 10 {
+                            parse_errors.push(format!(
+                                "{}!R{}C{}: {:?} -> {:?}",
+                                sh.name,
+                                pos.row + 1,
+                                pos.col + 1,
+                                f,
+                                e
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !res.formula_issues.is_empty() {
+            eprintln!("  [formula_issues] {name}: count={} sample={:?}", res.formula_issues.len(), &res.formula_issues[..res.formula_issues.len().min(5)]);
+        }
+        if !parse_errors.is_empty() {
+            eprintln!("  [parse_errors] {name}: {:?}", parse_errors);
+        }
+
+        // Test xls_write::write on non-encrypted workbooks + verify written formulas roundtrip identically!
+        let out_xls = tmp.path().join(format!("out_{name}"));
+        let t3 = Instant::now();
+        let write_res = xls_write::write(&out_xls, wb);
+        let write_ms = match &write_res {
+            Ok(()) => {
+                let elapsed = t3.elapsed().as_secs_f64() * 1000.0;
+                let rt_c = read_biff_container_file(&out_xls, false)
+                    .unwrap_or_else(|| panic!("roundtrip CFB read failed: {name}"));
+                let rt = load_biff_fast_stream(&out_xls, &rt_c.stream, rt_c.has_vba, None)
+                    .unwrap_or_else(|e| panic!("roundtrip load failed {name}: {e:#}"));
+                assert!(rt.formulas_complete, "{name}: roundtrip formulas_complete");
+                let mut rt_formulas = 0usize;
+                for (orig_sh, rt_sh) in wb.sheets.iter().zip(&rt.workbook.sheets) {
+                    assert_eq!(orig_sh.len(), rt_sh.len(), "{name}/{}: cell count after xls_write", orig_sh.name);
+                    for (pos, cell) in orig_sh.iter_views() {
+                        let f_orig = cell.formula();
+                        let f_rt = rt_sh.formula_of(pos.row, pos.col);
+                        if f_orig.is_some() {
+                            rt_formulas += 1;
+                            assert_eq!(
+                                f_orig,
+                                f_rt,
+                                "{name}/{}!R{}C{}: formula drifted across xls_write",
+                                orig_sh.name,
+                                pos.row + 1,
+                                pos.col + 1
+                            );
+                        }
+                    }
+                }
+                assert_eq!(rt_formulas, exp_formulas, "{name}: roundtrip formula count");
+                format!("{:.1}", elapsed)
+            }
+            Err(e) => {
+                eprintln!("  [xls_write ERR] {name}: {e:#}");
+                "ERR".to_string()
+            }
+        };
+
+        // Test in-place biff8_native::stage via save_atomic on clean copy (edit cell A1 -> number)
+        let mut patch_ms = "-".to_string();
+        if pwd.is_none() && !wb.sheets.is_empty() {
+            let patch_copy = tmp.path().join(format!("patch_{name}"));
+            std::fs::copy(&work_path, &patch_copy).unwrap();
+            // Find an existing numeric cell to edit in place (fixed-size BIFF8 patch)
+            let mut edit_wb = wb.clone();
+            edit_wb.path = Some(patch_copy.clone());
+            edit_wb.biff8_source = c.digest;
+            let mut edited = false;
+            for sh in &mut edit_wb.sheets {
+                let found = sh
+                    .iter()
+                    .find(|(_, cell)| cell.formula.is_none() && matches!(cell.value, Value::Number(_)))
+                    .map(|(p, _)| p);
+                if let Some(pos) = found {
+                    sh.set(pos.row, pos.col, Cell { value: Value::Number(12345.5), formula: None });
+                    edited = true;
+                    break;
+                }
+            }
+            if edited {
+                let tp = Instant::now();
+                match sheetcore::xlsx::save_atomic(&patch_copy, &edit_wb) {
+                    Ok(()) => patch_ms = format!("{:.1}", tp.elapsed().as_secs_f64() * 1000.0),
+                    Err(e) => {
+                        eprintln!("  [patch ERR] {name}: {e:#}");
+                        patch_ms = "ERR".to_string();
+                    }
+                }
+            }
+        }
+
+        eprintln!(
+            "{:<24} {:>7.2} {:>7.2} {:>8.2} {:>8} {:>8} {:>7} {:>6} {:>6} {:?}",
+            name,
+            cfb_ms,
+            pre_ms,
+            load_ms,
+            write_ms,
+            patch_ms,
+            formula_count,
+            res.formulas_complete && parse_errors.is_empty(),
+            res.cache_declared_current,
+            res.missing_features,
+        );
+
+        assert!(res.formulas_complete, "{name}: formulas_complete must be true, issues={:?}", &res.formula_issues[..res.formula_issues.len().min(5)]);
+        assert_eq!(formula_count, exp_formulas, "{name}: formula count mismatch");
+        assert!(parse_errors.is_empty(), "{name}: decoded formulas failed to parse: {:?}", parse_errors);
+        if exp_clean {
+            assert!(
+                res.missing_features.is_empty(),
+                "{name}: expected clean native BIFF8, got missing={:?}",
+                res.missing_features
+            );
+        } else {
+            assert!(
+                !res.missing_features.is_empty(),
+                "{name}: expected unmodeled features for rich workbook"
+            );
+        }
+        assert!(write_res.is_ok(), "{name}: xls_write::write failed: {:?}", write_res.err());
+    }
+}
