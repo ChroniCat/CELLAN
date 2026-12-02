@@ -1019,6 +1019,7 @@ impl WorkbookTx {
         focus: (usize, u32, u32),
     ) -> Result<TxCommit, TxError> {
         Self::preflight(wb, &intent)?;
+        wb.finish_metadata_cell_edits();
         let label = label.unwrap_or_else(|| intent.default_label());
         match intent {
             TxIntent::Transform(tx) => Self::execute_transform(wb, tx, label, focus),

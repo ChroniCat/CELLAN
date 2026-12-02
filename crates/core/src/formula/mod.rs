@@ -14078,6 +14078,7 @@ fn recalc_dirty_impl(
 ) -> Option<usize> {
     let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
     if cancelled() { return None; }
+    wb.finish_metadata_cell_edits();
     if wb.calc_manual {
         normalize_displayed_seeds(wb, seeds);
         mark_pending(wb, deps, seeds);
@@ -14444,6 +14445,7 @@ pub fn recalc_interactive_plan(
     deps_ready: bool,
 ) -> InteractiveRecalc {
     use InteractiveRecalc::*;
+    wb.finish_metadata_cell_edits();
     if wb.calc_manual {
         normalize_displayed_seeds(wb, seeds);
         mark_pending(wb, deps, seeds);
@@ -14728,6 +14730,7 @@ fn recalc_selected(
         }
         return false;
     }
+    wb.finish_metadata_cell_edits();
     normalize_displayed_inputs(wb);
     if profile_enabled() { prof_reset(); }
     let prev_now = functions::ensure_now_snapshot_in(wb.date_system);
@@ -15163,6 +15166,7 @@ fn recalc_selected(
     functions::set_now_snapshot(prev_now);
     if selected.is_none() {
         for sheet in &mut wb.sheets {
+            sheet.spill_tail_overwritten = false;
             sheet.removed_spill_requires_recalc = false;
         }
         wb.mark_recalc_synced();

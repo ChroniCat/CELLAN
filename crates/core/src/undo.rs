@@ -1545,6 +1545,7 @@ impl TxAction {
         else {
             return None;
         };
+        for sheet in sheets.iter_mut() { sheet.finish_metadata_cell_edit(); }
         let mut touched = Vec::new();
         let mut style_changes = Vec::new();
         let mut excluded = std::collections::HashSet::new();

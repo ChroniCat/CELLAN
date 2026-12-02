@@ -3069,6 +3069,22 @@ fn save_unsigned_copy(target: &SaveTarget, wb: &Workbook) -> Result<SaveReceipt>
 }
 
 fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<SaveReceipt> {
+    if wb.sheets.iter().any(|sheet| sheet.changed_metadata_cell().is_some()) {
+        wb.to_mut().finish_metadata_cell_edits();
+    }
+    let blocked: Vec<_> = wb.sheets.iter().enumerate().flat_map(|(si, sheet)| {
+        sheet.blocked_spills_for_save().into_iter().map(move |spill| (si, spill))
+    }).collect();
+    if !blocked.is_empty() {
+        let snapshot = wb.to_mut();
+        if snapshot.calc_manual {
+            for (si, (anchor, bottom, right)) in blocked {
+                snapshot.sheets[si].retire_spill_for_save(anchor, bottom, right);
+            }
+        } else {
+            crate::formula::recalc_all_force(snapshot);
+        }
+    }
     let path = target.path();
     let profile = std::env::var_os("SC_SAVE_PROF").is_some().then(std::time::Instant::now);
     if wb.document_signature_source.is_some() {

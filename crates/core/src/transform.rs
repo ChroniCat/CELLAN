@@ -69,6 +69,8 @@ pub(crate) fn verify_sheet_field_coverage(sheet: &Sheet) {
         display_style_revision,
         coordinate_revision,
         removed_spill_requires_recalc,
+        borrowed_metadata_cell,
+        spill_tail_overwritten,
         cleared,
         pictures_dirty,
         edited,
@@ -163,6 +165,9 @@ pub(crate) fn verify_sheet_field_coverage(sheet: &Sheet) {
     assert_field_policy(display_style_revision, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(coordinate_revision, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(removed_spill_requires_recalc, FieldCoordPolicy::DerivedOrDirty);
+    // Raw input metadata is reconciled in the old coordinates before a remap.
+    assert_field_policy(borrowed_metadata_cell, FieldCoordPolicy::DerivedOrDirty);
+    assert_field_policy(spill_tail_overwritten, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(cleared, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(pictures_dirty, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(edited, FieldCoordPolicy::DerivedOrDirty);

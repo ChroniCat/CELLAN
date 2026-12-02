@@ -872,6 +872,11 @@ pub struct Sheet {
     pub cleared: CellJournal,
     /// 被动态数组公式溢出占用的单元格（重算前要清掉）
     pub spilled: CellSet<CellRef>,
+    // Raw mutation cannot report its result until the borrow ends. Only the
+    // most recent borrow with input-dependent metadata needs its original value.
+    pub(crate) borrowed_metadata_cell: Option<Box<(CellRef, Cell)>>,
+    /// Allows ordinary saves to skip inspecting cached spill rectangles.
+    pub(crate) spill_tail_overwritten: bool,
     /// 动态数组锚点 → 本次重算写回的精确形状 (rows, cols)。1×1 也记录；
     /// 跨表只重算时用它识别可信锚点，不能靠 spilled 邻接尾格猜形状。
     pub spill_shapes: CellMetadata<CellRef, (u32, u32)>,
@@ -1044,6 +1049,8 @@ impl Sheet {
             coordinate_revision: 0,
             cleared: CellJournal::default(),
             spilled: CellSet::default(),
+            borrowed_metadata_cell: None,
+            spill_tail_overwritten: false,
             spill_shapes: CellMetadata::default(),
             removed_spill_requires_recalc: false,
             declared_dynamic_formulas: CellSet::default(),
@@ -1240,8 +1247,10 @@ impl Sheet {
     }
 
     pub fn is_declared_dynamic_formula(&self, row: u32, col: u32) -> bool {
-        !self.declared_dynamic_formulas.is_empty()
-            && self.declared_dynamic_formulas.contains(&CellRef::new(row, col))
+        let key = CellRef::new(row, col);
+        self.declared_dynamic_formulas.contains(&key)
+            && !self.borrowed_metadata_cell.as_deref().is_some_and(|(pending, before)|
+                *pending == key && before.formula.as_deref() != self.formula_of(row, col))
     }
 
     /// Clipboard and history replace the input declaration even for identical formula text.
@@ -1254,6 +1263,7 @@ impl Sheet {
     }
 
     pub fn set_dynamic_formula_declaration(&mut self, row: u32, col: u32, declared: bool) {
+        self.finish_metadata_cell_edit();
         if self.is_declared_dynamic_formula(row, col) == declared { return; }
         let key = CellRef::new(row, col);
         if declared {
@@ -1274,14 +1284,7 @@ impl Sheet {
             // already lost its ownership in `spilled` and is kept.
             let bottom = key.row.saturating_add(h.saturating_sub(1));
             let right = key.col.saturating_add(w.saturating_sub(1));
-            let tails: Vec<_> = self.spilled.iter().copied().filter(|k|
-                (key.row..=bottom).contains(&k.row) && (key.col..=right).contains(&k.col)
-            ).collect();
-            self.removed_spill_requires_recalc |= !tails.is_empty();
-            for tail in tails {
-                self.spilled.remove_if_present(&tail);
-                if self.cells.remove(tail.row, tail.col).is_some() { self.cleared.insert(tail); }
-            }
+            self.removed_spill_requires_recalc |= self.clear_generated_tails(key, bottom, right);
         }
     }
 
@@ -1297,11 +1300,88 @@ impl Sheet {
     }
 
     pub fn get_mut(&mut self, r: u32, c: u32) -> Option<&mut Cell> {
-        self.cells.get_mut(r, c)
+        self.finish_metadata_cell_edit();
+        let cell = self.cells.get_mut(r, c)?;
+        let key = CellRef::new(r, c);
+        if !self.loading && (self.spilled.contains(&key) || self.declared_dynamic_formulas.contains(&key)
+            || self.rich.contains_key(&(r, c))) {
+            self.borrowed_metadata_cell = Some(Box::new((key, cell.clone())));
+        }
+        Some(cell)
+    }
+
+    pub(crate) fn changed_metadata_cell(&self) -> Option<CellRef> {
+        let (key, before) = self.borrowed_metadata_cell.as_deref()?;
+        let current = self.get(key.row, key.col);
+        current.is_none_or(|cell| !before.same_input(&cell)).then_some(*key)
+    }
+
+    pub(crate) fn finish_metadata_cell_edit(&mut self) {
+        let Some(pending) = self.borrowed_metadata_cell.take() else { return };
+        let (key, before) = *pending;
+        let current = self.get(key.row, key.col);
+        if current.as_deref().is_some_and(|cell| before.same_input(cell)) { return; }
+
+        let changed_formula = before.formula.as_deref() != current.as_deref().and_then(|cell| cell.formula.as_deref());
+        let blank = current.as_deref().is_none_or(Cell::is_blank);
+        let pos = (key.row, key.col);
+        let discard_rich = self.rich.get(&pos).is_some_and(|runs| {
+            !matches!(current.as_deref(), Some(Cell { value: Value::Text(text), formula: None })
+                if crate::richtext::runs_text(runs) == text.as_ref())
+        });
+
+        self.edited = true;
+        if self.spilled.remove_if_present(&key) { self.spill_tail_overwritten = true; }
+        if changed_formula { self.forget_dynamic_declaration(key); }
+        if discard_rich {
+            self.rich.remove(&pos);
+            self.rich_dirty = true;
+        }
+        if blank { self.cleared.insert(key); }
+    }
+
+    /// A cached dynamic array rectangle can still include a user input if
+    /// saving precedes recalculation. Reopening that rectangle would mark the
+    /// input as a generated tail again. Static CSE arrays own their rectangle.
+    pub(crate) fn blocked_spills_for_save(&self) -> Vec<(CellRef, u32, u32)> {
+        if !self.spill_tail_overwritten {
+            return Vec::new();
+        }
+        self.spill_shapes.iter().filter_map(|(&anchor, &(h, w))| {
+            if h <= 1 && w <= 1 || self.arrays.iter().any(|&(k, _)| k == anchor) {
+                return None;
+            }
+            let bottom = anchor.row.saturating_add(h.saturating_sub(1));
+            let right = anchor.col.saturating_add(w.saturating_sub(1));
+            let blocked = self.iter_rect_views((anchor.row, anchor.col, bottom, right)).any(|(k, _)| {
+                k != anchor && !self.spilled.contains(&k)
+            });
+            blocked.then_some((anchor, bottom, right))
+        }).collect()
+    }
+
+    /// Manual calculation retains the cached anchor value. Only retire the
+    /// obsolete generated footprint in the private serialized snapshot.
+    pub(crate) fn retire_spill_for_save(&mut self, anchor: CellRef, bottom: u32, right: u32) {
+        self.spill_shapes.insert(anchor, (0, 0));
+        self.clear_generated_tails(anchor, bottom, right);
+    }
+
+    fn clear_generated_tails(&mut self, anchor: CellRef, bottom: u32, right: u32) -> bool {
+        let tails: Vec<_> = self.spilled.iter().copied().filter(|k|
+            (anchor.row..=bottom).contains(&k.row) && (anchor.col..=right).contains(&k.col)
+        ).collect();
+        let changed = !tails.is_empty();
+        for tail in tails {
+            self.spilled.remove_if_present(&tail);
+            if self.cells.remove(tail.row, tail.col).is_some() { self.cleared.insert(tail); }
+        }
+        changed
     }
 
     /// Update the formula of an existing cell without promoting sparse slabs via `get_mut`.
     pub(crate) fn set_formula_in_place(&mut self, r: u32, c: u32, formula: std::sync::Arc<str>) -> bool {
+        self.finish_metadata_cell_edit();
         let changed = self.cells.set_formula_in_place(r, c, formula);
         if changed && !self.loading {
             self.edited = true;
@@ -1313,6 +1393,7 @@ impl Sheet {
     /// across rectangle `[r1..=r2, c1..=c2]`. Returns count of cells whose formula was cleared.
     #[allow(dead_code)]
     pub(crate) fn strip_formulas_in_rect(&mut self, r1: u32, c1: u32, r2: u32, c2: u32) -> usize {
+        self.finish_metadata_cell_edit();
         let cleared = self.cells.strip_formulas_in_rect(r1, c1, r2, c2, &mut self.cleared);
         if cleared > 0 { self.forget_dynamic_rect(r1, c1, r2, c2); }
         if cleared > 0 && !self.loading {
@@ -1355,6 +1436,7 @@ impl Sheet {
     }
 
     pub fn set(&mut self, r: u32, c: u32, cell: Cell) {
+        self.finish_metadata_cell_edit();
         if r >= crate::sync::MAX_ROWS || c >= crate::sync::MAX_COLS {
             return;
         }
@@ -1370,7 +1452,9 @@ impl Sheet {
         // 往溢出区里写东西 = 用户覆盖：从这个集合里摘掉，重算时才会判成 #SPILL!，
         // 而不是被 clear_spills 当成旧溢出值删掉（那会静默吞掉用户输入）。
         // 溢出写回自己是先 set 再 insert，顺序不受影响。
-        self.spilled.remove_if_present(&key);
+        if !self.loading && self.spilled.remove_if_present(&key) {
+            self.spill_tail_overwritten = true;
+        }
         if cell.is_blank() {
             if !self.loading && !self.rich.is_empty() && self.rich.remove(&(r, c)).is_some() {
                 self.rich_dirty = true;
@@ -1394,6 +1478,7 @@ impl Sheet {
     }
 
     pub fn remove(&mut self, r: u32, c: u32) -> Option<Cell> {
+        self.finish_metadata_cell_edit();
         if !self.loading {
             self.edited = true;
             if !self.rich.is_empty() && self.rich.remove(&(r, c)).is_some() {
@@ -1425,6 +1510,8 @@ impl Sheet {
     }
 
     pub fn clear(&mut self) {
+        self.borrowed_metadata_cell = None;
+        self.spill_tail_overwritten = false;
         if !self.declared_dynamic_formulas.is_empty() {
             for key in std::mem::take(&mut self.declared_dynamic_formulas) {
                 self.spill_shapes.remove(&key);
@@ -1436,14 +1523,18 @@ impl Sheet {
     /// 按行、列升序遍历所有单元格
     pub(crate) fn cells(&self) -> &Store { &self.cells }
 
-    pub(crate) fn replace_cell_store(&mut self, cells: Store) { self.cells = cells; }
+    pub(crate) fn replace_cell_store(&mut self, cells: Store) {
+        self.finish_metadata_cell_edit();
+        self.cells = cells;
+    }
 
     pub fn formula_cells(&self) -> impl Iterator<Item = (CellRef, &Cell)> {
         self.cells.formula_cells()
     }
 
     /// Row workers rebuild from shared pages. Keep the live sheet intact until all workers finish.
-    pub(crate) fn prepare_row_remap(&self, at: u32, map: impl Fn(u32) -> Option<u32> + Copy) -> RemappedRows {
+    pub(crate) fn prepare_row_remap(&mut self, at: u32, map: impl Fn(u32) -> Option<u32> + Copy) -> RemappedRows {
+        self.finish_metadata_cell_edit();
         let mut cells = self.cells.clone();
         let mut cleared = self.cleared.clone();
         cells.remap_axis(true, at, map, &mut cleared);
@@ -1457,6 +1548,7 @@ impl Sheet {
             self.prepare_row_remap(at, map).apply(self);
             return;
         }
+        self.finish_metadata_cell_edit();
         self.cells.remap_axis(false, at, map, &mut self.cleared);
         let mut styles = self.styles.clone();
         styles.remap_axis(false, at, map);
@@ -1480,6 +1572,7 @@ impl Sheet {
         if lo >= hi {
             return;
         }
+        self.finish_metadata_cell_edit();
         self.cells.permute_band(rows, lo, hi, map, &mut self.cleared);
         let old_styles = self.styles.clone();
         self.styles.permute_band(rows, lo, hi, map);
@@ -1543,6 +1636,7 @@ impl Sheet {
     }
 
     pub fn set_formula_cache(&mut self, r: u32, c: u32, value: Value) {
+        self.finish_metadata_cell_edit();
         if self.get_view(r, c).is_some_and(|cell| cell.value().as_ref() != &value) {
             self.cells.set_formula_cache(r, c, value);
         }
@@ -1553,6 +1647,7 @@ impl Sheet {
     pub fn coordinate_revision(&self) -> u64 { self.coordinate_revision }
 
     pub(crate) fn coordinates_shifted(&mut self) {
+        self.finish_metadata_cell_edit();
         self.coordinate_revision = next_sheet_identity();
         self.display_style_revision = self.coordinate_revision;
     }
@@ -1565,6 +1660,8 @@ impl Sheet {
     pub fn search_snapshot(&self) -> Self {
         let mut snapshot = Self::new(&self.name);
         snapshot.cells = self.cells.clone();
+        snapshot.borrowed_metadata_cell = self.borrowed_metadata_cell.clone();
+        snapshot.spill_tail_overwritten = self.spill_tail_overwritten;
         snapshot.identity = self.identity;
         snapshot.coordinate_revision = self.coordinate_revision;
         snapshot.display_style_revision = self.display_style_revision;
@@ -1818,6 +1915,9 @@ impl Sheet {
     /// Install a validated reorder and merge just the worker's new edits into
     /// the live save journals, which may have been acknowledged in the meantime.
     pub fn take_row_changes(&mut self, result: &mut Self) {
+        self.finish_metadata_cell_edit();
+        result.finish_metadata_cell_edit();
+        self.spill_tail_overwritten |= result.spill_tail_overwritten;
         std::mem::swap(&mut self.cells, &mut result.cells);
         self.removed_spill_requires_recalc |= result.removed_spill_requires_recalc;
         std::mem::swap(&mut self.spilled, &mut result.spilled);
@@ -1871,6 +1971,8 @@ impl Sheet {
     /// Install only the fields written by formula evaluation. UI metadata and
     /// save receipts belong to the live sheet even if calculation was in flight.
     pub fn take_calculation(&mut self, result: &mut Sheet) {
+        self.finish_metadata_cell_edit();
+        result.finish_metadata_cell_edit();
         if self.cell_version() != result.cell_version() {
             // Evaluation can remove old spill cells. Their deletion journal
             // belongs to the new cell version. For an unchanged version, the
@@ -1881,6 +1983,7 @@ impl Sheet {
         std::mem::swap(&mut self.spilled, &mut result.spilled);
         std::mem::swap(&mut self.spill_shapes, &mut result.spill_shapes);
         self.removed_spill_requires_recalc = result.removed_spill_requires_recalc;
+        self.spill_tail_overwritten = result.spill_tail_overwritten;
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (CellRef, Cow<'_, Cell>)> {
@@ -2164,6 +2267,7 @@ impl Sheet {
 
     /// 批量清空矩形区域单元格内容（跳过空页并整块释放完整列页），返回被清空的非空格数。
     pub fn clear_cells_rect(&mut self, r1: u32, c1: u32, r2: u32, c2: u32) -> usize {
+        self.finish_metadata_cell_edit();
         let (r1, r2) = (r1.min(r2), r1.max(r2));
         let (c1, c2) = (c1.min(c2), c1.max(c2));
         let removed = self.cells.clear_rect(r1, c1, r2, c2, &mut self.cleared);
@@ -2176,6 +2280,7 @@ impl Sheet {
 
     /// 仅在 `[c1..=c2]` 列带内将 `>= at` 行的单元格与显式样式整块下移或删除上移。
     pub(crate) fn shift_col_band_rows(&mut self, c1: u32, c2: u32, at: u32, n: u32, delete: bool) {
+        self.finish_metadata_cell_edit();
         self.cells
             .shift_col_band_rows(c1, c2, at, n, delete, &mut self.cleared);
         let styles_before = self.style_edits.len();
@@ -2194,11 +2299,13 @@ impl Sheet {
 
     #[inline]
     pub(crate) fn cells_mut(&mut self) -> &mut Store {
+        self.finish_metadata_cell_edit();
         &mut self.cells
     }
 
     #[inline]
     pub(crate) fn cells_and_cleared_mut(&mut self) -> (&mut Store, &mut CellJournal) {
+        self.finish_metadata_cell_edit();
         (&mut self.cells, &mut self.cleared)
     }
 
@@ -2566,6 +2673,10 @@ pub struct Workbook {
 }
 
 impl Workbook {
+    pub(crate) fn finish_metadata_cell_edits(&mut self) {
+        for sheet in &mut self.sheets { sheet.finish_metadata_cell_edit(); }
+    }
+
     pub fn new_blank() -> Self {
         Self {
             cell_images: Default::default(),

@@ -141,8 +141,7 @@ fn check_state(live: &Workbook, expected: &Workbook, seed: usize, step: usize) {
             "seed {seed} step {step} sheet {si} spill ownership"
         );
         assert_eq!(
-            actual.styles,
-            cold.styles,
+            actual.styles, cold.styles,
             "seed {seed} step {step} sheet {si} style"
         );
     }
@@ -169,9 +168,8 @@ fn dirty_formula_batches_match_fresh_model() {
                     sheet.remove(row, col);
                     inputs.remove(&key);
                 } else {
-                    // Mutable access on the data sheet can change a value into
-                    // a formula (or back) within a previously indexed page.
-                    if si == 0 && rng.below(2) == 0 && sheet.contains(row, col) {
+                    // Raw access can both change formulas and replace generated spill tails.
+                    if rng.below(2) == 0 && sheet.contains(row, col) {
                         *sheet.get_mut(row, col).unwrap() = cell.clone();
                     } else {
                         sheet.set(row, col, cell.clone());
@@ -227,4 +225,174 @@ fn replacing_declared_spill_anchor_recalculates_tail_only_readers() {
     recalc_dirty(&mut wb, &deps, &[(0, 0, 0)]);
     assert_eq!(wb.sheets[0].value(2, 0), Value::Empty);
     assert_eq!(wb.sheets[1].value(0, 2), Value::Number(10.0));
+}
+
+#[test]
+fn mutable_spill_tail_edits_survive_full_recalculation() {
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set_with_dynamic_declaration(0, 0, formula("=SEQUENCE(3)"), true);
+    recalc_all_force(&mut wb);
+    let tail = sheetcore::model::CellRef::new(1, 0);
+    assert_eq!(
+        wb.sheets[0].get_mut(1, 0).unwrap().value,
+        Value::Number(2.0)
+    );
+    recalc_all_force(&mut wb);
+    assert!(wb.sheets[0].spilled.contains(&tail));
+    assert_eq!(wb.sheets[0].value(2, 0), Value::Number(3.0));
+
+    // Cache-only edits to the anchor and reads of a rich text cell retain ownership.
+    wb.sheets[0].get_mut(0, 0).unwrap().value = Value::Number(1.0);
+    wb.sheets[0].set(0, 2, text("unchanged"));
+    wb.sheets[0].rich.insert(
+        (0, 2),
+        vec![sheetcore::richtext::RichRun::plain("unchanged")],
+    );
+    assert_eq!(
+        wb.sheets[0].get_mut(0, 2).unwrap().value,
+        text("unchanged").value
+    );
+    assert!(wb.sheets[0].is_declared_dynamic_formula(0, 0));
+    assert!(wb.sheets[0].rich.contains_key(&(0, 2)));
+
+    let snapshot = wb.sheets[0].clone();
+    wb.sheets[0].get_mut(1, 0).unwrap().value = Value::Number(77.0);
+    let mut worker = sheetcore::sync::calc_snapshot_workbook(&wb);
+    recalc_all_force(&mut worker);
+    assert_eq!(worker.sheets[0].value(1, 0), Value::Number(77.0));
+    assert_eq!(snapshot.value(1, 0), Value::Number(2.0));
+    assert!(snapshot.spilled.contains(&tail));
+    recalc_all_force(&mut wb);
+    assert_eq!(wb.sheets[0].value(1, 0), Value::Number(77.0));
+    assert!(sheetcore::formula::is_cached_spill_error(
+        &wb.sheets[0].value(0, 0)
+    ));
+    assert!(!wb.sheets[0].spilled.contains(&tail));
+}
+
+#[test]
+fn structural_moves_and_loader_fills_preserve_spill_ownership() {
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set_with_dynamic_declaration(1, 0, formula("=SEQUENCE(3)"), true);
+    recalc_all_force(&mut wb);
+    wb.sheets[0].loading = true;
+    wb.sheets[0].get_mut(2, 0).unwrap().value = Value::Number(55.0);
+    wb.sheets[0].set(3, 0, num(44));
+    wb.sheets[0].loading = false;
+    recalc_all_force(&mut wb);
+    assert_eq!(wb.sheets[0].value(2, 0), Value::Number(2.0));
+    assert_eq!(wb.sheets[0].value(3, 0), Value::Number(3.0));
+    assert!(wb.sheets[0].is_declared_dynamic_formula(1, 0));
+
+    wb.sheets[0].get_mut(2, 0).unwrap().value = Value::Number(77.0);
+    wb.sheets[0].insert_rows(0, 1);
+    recalc_all_force(&mut wb);
+    assert_eq!(wb.sheets[0].value(3, 0), Value::Number(77.0));
+    assert!(sheetcore::formula::is_cached_spill_error(
+        &wb.sheets[0].value(2, 0)
+    ));
+}
+
+#[test]
+fn saving_overwritten_spill_tails_keeps_the_input_and_manual_caches() {
+    let dir = tempfile::tempdir().unwrap();
+    for manual in [false, true] {
+        for (raw, existing) in [(false, false), (false, true), (true, false), (true, true)] {
+            let path = dir
+                .path()
+                .join(format!("spill-{manual}-{raw}-{existing}.xlsx"));
+            let mut wb = Workbook::new_blank();
+            wb.sheets[0].set_with_dynamic_declaration(0, 0, formula("=SEQUENCE(3)"), true);
+            wb.sheets[0].set(0, 2, formula("=1+1"));
+            recalc_all_force(&mut wb);
+            wb.calc_manual = manual;
+            if existing {
+                sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+                wb = sheetcore::xlsx::load(&path).unwrap();
+            }
+            wb.sheets[0].set_formula_cache(0, 2, Value::Number(111.0));
+            if raw {
+                *wb.sheets[0].get_mut(1, 0).unwrap() = num(77);
+            } else {
+                wb.sheets[0].set(1, 0, num(77));
+            }
+            sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+            assert_eq!(wb.sheets[0].value(0, 0), Value::Number(1.0));
+            assert_eq!(wb.sheets[0].value(2, 0), Value::Number(3.0));
+            assert_eq!(wb.sheets[0].value(0, 2), Value::Number(111.0));
+            let mut loaded = sheetcore::xlsx::load(&path).unwrap();
+            assert_eq!(loaded.calc_manual, manual);
+            assert_eq!(loaded.sheets[0].value(1, 0), Value::Number(77.0));
+            if manual {
+                assert_eq!(loaded.sheets[0].value(0, 0), Value::Number(1.0));
+                assert_eq!(loaded.sheets[0].value(0, 2), Value::Number(111.0));
+            }
+            recalc_all_force(&mut loaded);
+            assert_eq!(loaded.sheets[0].value(1, 0), Value::Number(77.0));
+            assert!(sheetcore::formula::is_cached_spill_error(
+                &loaded.sheets[0].value(0, 0)
+            ));
+            loaded.sheets[0].remove(1, 0);
+            recalc_all_force(&mut loaded);
+            assert_eq!(loaded.sheets[0].value(2, 0), Value::Number(3.0));
+        }
+    }
+}
+
+#[test]
+fn mutable_replacements_retire_only_metadata_for_changed_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    for manual in [false, true] {
+        let path = dir.path().join(format!("replacements-{manual}.xlsx"));
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set_with_dynamic_declaration(0, 0, formula("=SEQUENCE(3)"), true);
+        let mut run = sheetcore::richtext::RichRun::plain("旧文本");
+        run.bold = true;
+        wb.sheets[0].set(0, 2, text("旧文本"));
+        wb.sheets[0].rich.insert((0, 2), vec![run]);
+        recalc_all_force(&mut wb);
+        wb.calc_manual = manual;
+        sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+        let mut wb = sheetcore::xlsx::load(&path).unwrap();
+        assert!(wb.sheets[0].rich.contains_key(&(0, 2)));
+        *wb.sheets[0].get_mut(0, 0).unwrap() = num(99);
+        assert!(!wb.sheets[0].is_declared_dynamic_formula(0, 0));
+        wb.sheets[0].get_mut(0, 2).unwrap().value = text("新文本").value;
+        sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+        let mut loaded = sheetcore::xlsx::load(&path).unwrap();
+        assert_eq!(loaded.sheets[0].value(0, 0), Value::Number(99.0));
+        assert_eq!(loaded.sheets[0].value(1, 0), Value::Empty);
+        assert_eq!(loaded.sheets[0].value(2, 0), Value::Empty);
+        assert!(!loaded.sheets[0].is_declared_dynamic_formula(0, 0));
+        assert_eq!(loaded.sheets[0].value(0, 2), text("新文本").value);
+        assert!(!loaded.sheets[0].rich.contains_key(&(0, 2)));
+        recalc_all_force(&mut loaded);
+        assert_eq!(loaded.sheets[0].value(2, 0), Value::Empty);
+    }
+}
+
+#[test]
+fn undo_after_raw_spill_overwrite_restores_the_users_literal() {
+    use sheetcore::tx::{CellWrite, TxIntent, WorkbookTx};
+    use sheetcore::undo::UndoStack;
+
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, formula("=SEQUENCE(3)"));
+    recalc_all_force(&mut wb);
+    *wb.sheets[0].get_mut(1, 0).unwrap() = num(77);
+    let batch = TxIntent::from_cell_batch(0, vec![CellWrite::cell(1, 0, num(99))]);
+    let mut history = UndoStack::new();
+    history.push_tx(WorkbookTx::execute(&mut wb, batch, (0, 0, 0)).unwrap());
+    assert_eq!(
+        history
+            .undo_workbook(&mut wb, |_, _, _, _| true)
+            .unwrap()
+            .skipped,
+        0
+    );
+    recalc_all_force(&mut wb);
+    assert_eq!(wb.sheets[0].value(1, 0), Value::Number(77.0));
+    assert!(sheetcore::formula::is_cached_spill_error(
+        &wb.sheets[0].value(0, 0)
+    ));
 }
