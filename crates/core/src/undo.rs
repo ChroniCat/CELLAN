@@ -1557,10 +1557,12 @@ impl TxAction {
             deltas,
             sheet_ids,
             rich,
+            overwritten_spills,
         } = &mut self.delta
         else {
             return None;
         };
+        for sheet in sheets.iter_mut() { sheet.finish_metadata_cell_edit(); }
         let mut touched = Vec::new();
         let mut style_changes = Vec::new();
         let mut excluded = std::collections::HashSet::new();
@@ -1593,7 +1595,10 @@ impl TxAction {
                     skipped_coords.insert((d.sheet, d.row, d.col));
                     continue;
                 };
+                let key = CellRef::new(d.row, d.col);
+                let was_spill = overwritten_spills.binary_search(&(d.sheet, d.row, d.col)).is_ok();
                 if !id_matches(d.sheet, sheet)
+                    || (was_spill && !sheet.spilled.contains(&key))
                     || !rich_matches_expected(d.sheet, sheet, d.row, d.col)
                     || !d.can_replay(sheet, true, guard)
                 {
@@ -1602,6 +1607,9 @@ impl TxAction {
                     continue;
                 }
                 d.replay(sheet, true, &mut style_changes);
+                if was_spill {
+                    sheet.spilled.remove_if_present(&key);
+                }
                 applied_coords.insert((d.sheet, d.row, d.col));
                 touched.push((d.sheet, d.row, d.col));
             }
@@ -1612,7 +1620,10 @@ impl TxAction {
                     skipped_coords.insert((d.sheet, d.row, d.col));
                     continue;
                 };
+                let key = CellRef::new(d.row, d.col);
+                let was_spill = overwritten_spills.binary_search(&(d.sheet, d.row, d.col)).is_ok();
                 if !id_matches(d.sheet, sheet)
+                    || (was_spill && sheet.spilled.contains(&key))
                     || !rich_matches_expected(d.sheet, sheet, d.row, d.col)
                     || !d.can_replay(sheet, false, guard)
                 {
@@ -1621,6 +1632,9 @@ impl TxAction {
                     continue;
                 }
                 d.replay(sheet, false, &mut style_changes);
+                if was_spill {
+                    sheet.spilled.insert(key);
+                }
                 applied_coords.insert((d.sheet, d.row, d.col));
                 touched.push((d.sheet, d.row, d.col));
             }
@@ -1682,6 +1696,7 @@ impl TxAction {
 
         let skipped = excluded.len() + standalone_rich_skipped;
         if !excluded.is_empty() {
+            overwritten_spills.retain(|pos| applied_coords.contains(pos));
             let mut i = 0usize;
             deltas.retain(|_| {
                 let keep = !excluded.contains(&i);
@@ -3571,7 +3586,7 @@ impl UndoStack {
                         .map(|d| cell_heap_bytes(&d.before) + cell_heap_bytes(&d.after))
                         .sum::<usize>()
             }
-            TxDelta::CellBatch { deltas, rich, .. } => {
+            TxDelta::CellBatch { deltas, rich, overwritten_spills, .. } => {
                 let rich_bytes: usize = rich
                     .iter()
                     .map(|rd| {
@@ -3594,6 +3609,7 @@ impl UndoStack {
                         .map(|d| cell_heap_bytes(&d.before) + cell_heap_bytes(&d.after))
                         .sum::<usize>()
                     + rich_bytes
+                    + overwritten_spills.capacity() * size_of::<(usize, u32, u32)>()
             }
             TxDelta::Structure(history) => history.initial_bytes,
             TxDelta::RoomPatch { patch, .. } => {
@@ -5002,6 +5018,39 @@ mod tests {
     use super::*;
     use crate::model::{Value, Workbook};
 
+    #[test]
+    fn matching_text_with_different_readings_is_an_undoable_edit() {
+        use crate::biff_text::{BiffPhonetics, BiffText, TextFonts};
+        use crate::model::CellText;
+        let body = [220, 0, 0, 0, 0xff, 0x7f, 0x90, 1, 0, 0, 0, 2, 0x86, 0, 1, 0, b'A'];
+        let mut fonts = TextFonts::default();
+        fonts.observe(0x31, &body);
+        let mut reading = |unit: u16| {
+            let bytes = [1u16, 12, 0, 0, 0, 1, 1, unit]
+                .into_iter().flat_map(u16::to_le_bytes).collect();
+            let source = BiffText {
+                runs: Vec::new(),
+                projection: Vec::new(),
+                phonetics: Some(BiffPhonetics::read(bytes, &[0x65e5], &mut fonts).unwrap()),
+            };
+            Cell { value: Value::Text(CellText::with_biff_text("日".into(), source.into())), formula: None }
+        };
+        let first = reading('ひ' as u16);
+        let second = reading('に' as u16);
+        let plain = Cell { value: second.value.without_character_formatting(), formula: None };
+        let mut sheet = Sheet::new("Readings");
+        sheet.set(0, 0, first.clone());
+        for (old, new) in [(&first, &second), (&second, &plain)] {
+            let before = capture(&sheet, 0, &[(0, 0)]);
+            sheet.set(0, 0, new.clone());
+            let edits = finish(before, &sheet);
+            assert_eq!(edits.len(), 1);
+            assert!(edits[0].before.same_input(old));
+            assert!(edits[0].after.same_input(new));
+            assert!(!edits[0].before.same_input(&edits[0].after));
+        }
+    }
+
     fn wb() -> Workbook {
         let mut wb = Workbook::new_blank();
         wb.sheets[0].set(0, 0, Cell { value: Value::Number(1.0), formula: None });
@@ -5317,7 +5366,7 @@ pub(crate) fn undo_values_eq(a: &crate::model::Value, b: &crate::model::Value) -
     match (a, b) {
         (Value::Empty, Value::Empty) => true,
         (Value::Number(x), Value::Number(y)) => x == y || (x.is_nan() && y.is_nan()),
-        (Value::Text(x), Value::Text(y)) => x == y,
+        (Value::Text(x), Value::Text(y)) => x.same_stored_value(y),
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Error(x), Value::Error(y)) => x == y,
         _ => false,
@@ -5325,7 +5374,13 @@ pub(crate) fn undo_values_eq(a: &crate::model::Value, b: &crate::model::Value) -
 }
 
 /// 把 capture 出来的「体检表」补上 after，并去掉没变化的格子（零字符串格式化分配）
-pub fn finish(mut deltas: Vec<CellDelta>, sheet: &Sheet) -> Vec<CellDelta> {
+pub fn finish(deltas: Vec<CellDelta>, sheet: &Sheet) -> Vec<CellDelta> {
+    finish_with_metadata(deltas, sheet, |_| false)
+}
+
+pub(crate) fn finish_with_metadata(
+    mut deltas: Vec<CellDelta>, sheet: &Sheet, metadata_changed: impl Fn(&CellDelta) -> bool,
+) -> Vec<CellDelta> {
     deltas.retain_mut(|d| {
         let cur = sheet.get(d.row, d.col).map(|c| c.into_owned()).unwrap_or(Cell {
             value: crate::model::Value::Empty,
@@ -5337,6 +5392,7 @@ pub fn finish(mut deltas: Vec<CellDelta>, sheet: &Sheet) -> Vec<CellDelta> {
         let after = sheet.is_declared_dynamic_formula(d.row,d.col);
         d.dynamic = (before || after).then_some((before,after));
         !undo_values_eq(&d.before.value, &d.after.value)
+            || metadata_changed(d)
             || before != after
             || d.before.formula != d.after.formula
             || d.before_style != d.after_style

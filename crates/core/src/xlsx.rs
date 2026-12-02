@@ -7,6 +7,12 @@ mod binary;
 mod biff8;
 #[path = "xlsx_biff_reference_cache.rs"]
 mod biff_reference_cache;
+#[path = "xlsx_biff_text.rs"]
+mod biff_text_io;
+#[path = "biff_office_xml.rs"]
+mod biff_office_xml;
+#[path = "xlsx_biff_office.rs"]
+mod biff_office_strings;
 pub(crate) use biff8::ensure_unsigned as ensure_unsigned_biff;
 pub(crate) use biff8::check_source as check_detached_biff_source;
 #[path = "xlsx_office.rs"]
@@ -504,7 +510,7 @@ fn load_biff_native_stream(
     path: &Path,
     pf: &crate::office_compat::BiffPreflight,
     ctrl: Option<std::sync::Arc<LoadControl>>,
-) -> Result<(Workbook, LoadDiag)> {
+) -> Result<(Workbook, LoadDiag, bool)> {
     if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
         anyhow::bail!(LOAD_CANCELLED_ERR);
     }
@@ -515,54 +521,50 @@ fn load_biff_native_stream(
         c.set_stage(LOAD_STAGE_PARSING);
     }
     let stream = &pf.wb_stream;
-    if pf.is_biff8 {
-        let cancel_fn = || ctrl.as_deref().is_some_and(LoadControl::is_cancelled);
-        match crate::xls_read::load_biff_fast_stream(path, stream, pf.has_vba, Some(&cancel_fn)) {
-            Ok(res) => {
-                set_load_kind(LOAD_KIND_BIFF_CALAMINE);
-                let mut wb = res.workbook;
-                let mut diag = LoadDiag::default();
-                binary::apply_biff_missing_features(&res.missing_features, &mut diag);
-                diag.preserved_biff_references = pf.preserved_references_only
-                    && res.formulas_complete
-                    && res.values_complete
-                    && res.missing_features.iter().all(|feature| matches!(
-                        *feature, "图形、图表或嵌入对象" | "定义名称"
-                    ));
-                if !res.formulas_complete {
-                    let detail = res
-                        .formula_issues
-                        .first()
-                        .map(|(sh, r, c, msg)| {
-                            format!(
-                                "{}!{}：{}（共 {} 处公式未完整解码）",
-                                sh,
-                                crate::model::cell_name(*r, *c),
-                                msg,
-                                res.formula_issues.len()
-                            )
-                        })
-                        .unwrap_or_else(|| "工作簿包含无法完整解码的 BIFF8 公式".into());
-                    diag.push(None, "Workbook", "全部公式", detail, true);
-                }
-                diag.open_formula_cache.declared_current = res.cache_declared_current;
-                diag.open_formula_cache.uses_biff_external_operand = res.uses_biff_external_operand;
-                diag.open_formula_cache.uses_biff_addin_operand = res.uses_biff_addin_operand;
-                diag.open_formula_cache.dirty_formulas = res.dirty_formulas;
-                wb.load_incomplete = diag.has_fatal();
-                mark_uncalculated_import(&mut wb, pf.has_uncalced);
-                return Ok((wb, diag));
+    let cancel_fn = || ctrl.as_deref().is_some_and(LoadControl::is_cancelled);
+    match crate::xls_read::try_load_biff8(path, stream, pf.has_vba, Some(&cancel_fn)) {
+        Ok(Some(res)) => {
+            set_load_kind(LOAD_KIND_BIFF_CALAMINE);
+            let mut wb = res.workbook;
+            let mut diag = LoadDiag::default();
+            binary::apply_biff_missing_features(&res.missing_features, &mut diag);
+            diag.preserved_biff_references = pf.preserved_references_only
+                && res.formulas_complete
+                && res.values_complete
+                && res.text_complete
+                && res.missing_features.iter().all(|feature| matches!(
+                    *feature, "图形、图表或嵌入对象" | "定义名称"
+                ));
+            if !res.formulas_complete {
+                let detail = res
+                    .formula_issues
+                    .first()
+                    .map(|(sh, r, c, msg)| {
+                        format!(
+                            "{}!{}：{}（共 {} 处公式未完整解码）",
+                            sh,
+                            crate::model::cell_name(*r, *c),
+                            msg,
+                            res.formula_issues.len()
+                        )
+                    })
+                    .unwrap_or_else(|| "工作簿包含无法完整解码的 BIFF8 公式".into());
+                diag.push(None, "Workbook", "全部公式", detail, true);
             }
-            Err(_) if ctrl.as_deref().is_some_and(LoadControl::is_cancelled) => {
-                anyhow::bail!(LOAD_CANCELLED_ERR);
-            }
-            Err(_) => {
-                // Fall through to calamine / legacy fallback for non-BIFF8 or malformed streams.
-            }
+            diag.open_formula_cache.declared_current = res.cache_declared_current;
+            diag.open_formula_cache.uses_biff_external_operand = res.uses_biff_external_operand;
+            diag.open_formula_cache.uses_biff_addin_operand = res.uses_biff_addin_operand;
+            diag.open_formula_cache.dirty_formulas = res.dirty_formulas;
+            wb.load_incomplete = diag.has_fatal();
+            mark_uncalculated_import(&mut wb, pf.has_uncalced);
+            return Ok((wb, diag, res.text_complete && res.values_complete));
         }
+        Err(_) if cancel_fn() => anyhow::bail!(LOAD_CANCELLED_ERR),
+        Err(e) => return Err(e),
+        Ok(None) => {}
     }
     if pf.uses_default_password {
-        return load_rust(path, ctrl);
+        return load_rust(path, ctrl).map(|(wb, diag)| (wb, diag, true));
     }
     let mut diag = LoadDiag::default();
     let mut reader = match open_workbook_auto(path) {
@@ -588,7 +590,7 @@ fn load_biff_native_stream(
             }
             binary::diagnose_biff(stream, &mut diag);
             wb.load_incomplete = diag.has_fatal();
-            return Ok((wb, diag));
+            return Ok((wb, diag, true));
         }
     };
     set_load_kind(LOAD_KIND_BIFF_CALAMINE);
@@ -636,7 +638,7 @@ fn load_biff_native_stream(
     }
     wb.load_incomplete = diag.has_fatal();
     mark_uncalculated_import(&mut wb, pf.has_uncalced);
-    Ok((wb, diag))
+    Ok((wb, diag, true))
 }
 
 fn load_document_contents(
@@ -664,6 +666,7 @@ fn load_document_contents(
             // Complex BIFF8 (.xls with rich objects/VBA/attachments/ETExtData, or .et/.ett):
             // route straight into preflighted pure-Rust COM without a throwaway `load_rust`.
             if office_enabled && pf.can_use_office_directly() && !pf.is_clean_native_xls() {
+                crate::xls_read::validate_biff8_for_fallback(&pf.wb_stream)?;
                 office_attempted = true;
                 match office::load_preflighted(path, &pf, ctrl.clone()) {
                     Ok(result) => return Ok(result),
@@ -673,13 +676,31 @@ fn load_document_contents(
             }
 
             // Fast Native Path (clean plain .xls) or fallback when Office is disabled/unavailable.
-            let (mut wb, mut diag) = load_biff_native_stream(path, &pf, ctrl.clone())?;
+            let (mut wb, mut diag, cells_complete) = load_biff_native_stream(path, &pf, ctrl.clone())?;
+
+            // Without a converter, a fully modeled validation workbook may still
+            // have passive CFB properties. Retain its original container so that
+            // native writes replace only Workbook, including on later Save As.
+            if (!office_enabled || office_attempted) && pf.native_validation_properties && cells_complete
+                && !diag.has_fatal() && wb.protection.is_none() && wb.file_sharing.is_none()
+                && wb.sheets.iter().all(|s| s.protection.is_none())
+                && wb.names.is_empty() && wb.links.is_empty() && wb.sources.is_empty() && wb.external_pivots.is_empty()
+                && crate::xls_write::lossy_features(&wb).is_empty()
+            {
+                let mut source = crate::office_compat::Source::lazy_simple_biff(pf.digest, path.to_path_buf());
+                source.native_properties = Some(crate::office_compat::attachments::Original::capture_native_properties(
+                    path, pf.raw_bytes.as_deref(), pf.digest,
+                )?);
+                anyhow::ensure!(binary::native::digest(path)? == pf.digest, "打开期间来源已变化，请重新打开");
+                wb.office_source = Some(std::sync::Arc::new(source));
+                return Ok((wb, diag));
+            }
 
             // If Office is enabled and we haven't tried it yet:
             // - Clean native .xls skips Office COM completely and attaches a lazy simple_biff_source.
             // - Otherwise (unexpected fatal diag, lossy feature, or incomplete formula scan),
             //   run Office conversion now as a safety fallback.
-            if office_enabled && !office_attempted {
+            if office_enabled && !office_attempted && cells_complete {
                 let clean_native = pf.is_clean_native_xls()
                     && !diag.has_fatal()
                     && !pf.has_file_sharing
@@ -1340,6 +1361,7 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
     }
     if is_cfb {
         if let Some(xls_stream) = crate::cfb::read_workbook_stream_file(path) {
+            crate::xls_read::validate_biff8_for_fallback(&xls_stream)?;
             binary::diagnose_biff(&xls_stream, &mut diag);
             apply_xls_meta_stream(&xls_stream, &mut wb);
             wb.calc_manual = crate::xls_read::read_calc_manual_stream(&xls_stream);
@@ -2231,7 +2253,7 @@ fn package_receipt(path: &Path, wb: &Workbook, write: CellWrite) -> Result<SaveR
 /// 覆盖：ZIP 能打开、每个条目 CRC 读通、必需部件齐全、[Content_Types].xml 声明的部件全在、
 /// workbook.xml.rels 里的工作表目标全在、这几个关键 XML 良构。XLS 走对应的 CFB 读取路径。
 pub fn verify_saved_package(path: &Path) -> Result<()> {
-    verify_saved_package_against(path, None)
+    verify_saved_package_against(path, None, None)
 }
 
 fn collect_trusted_signatures(wb: &Workbook) -> std::collections::HashMap<String, (u32, u64)> {
@@ -2287,6 +2309,7 @@ fn collect_trusted_signatures(wb: &Workbook) -> std::collections::HashMap<String
 fn verify_saved_package_against(
     path: &Path,
     trusted: Option<&std::collections::HashMap<String, (u32, u64)>>,
+    expected_biff: Option<&Workbook>,
 ) -> Result<()> {
     use std::io::{Read, Seek};
     // 不能靠扩展名判断类型：调用方传进来的常常是临时文件（.~a.xls.saving-1234），
@@ -2325,9 +2348,7 @@ fn verify_saved_package_against(
             };
             if let Some(sname) = stream_name {
                 let mut wb_stream = Vec::new();
-                if let Ok(mut st) = cf.open_stream(sname) {
-                    let _ = st.read_to_end(&mut wb_stream);
-                }
+                cf.open_stream(sname)?.read_to_end(&mut wb_stream)?;
                 let mut off = 0usize;
                 let mut seen_eof = false;
                 while off < wb_stream.len() {
@@ -2348,6 +2369,13 @@ fn verify_saved_package_against(
                     seen_eof = rec_id == 0x000A;
                     off += 4 + rec_len;
                 }
+                if let Some(expected) = expected_biff.filter(|b| biff_text_io::has_resources(b)) {
+                    let reopened = crate::xls_read::read_biff8_character_fonts(path, &wb_stream)?;
+                    biff_text_io::verify(expected, &reopened)?;
+                } else {
+                    crate::xls_read::load_from_stream(path, &wb_stream)?;
+                }
+                return Ok(());
             }
         }
         if crate::xls_read::load(path).is_ok() {
@@ -3109,6 +3137,22 @@ fn save_unsigned_copy(target: &SaveTarget, wb: &Workbook) -> Result<SaveReceipt>
 }
 
 fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<SaveReceipt> {
+    if wb.sheets.iter().any(|sheet| sheet.changed_metadata_cell().is_some()) {
+        wb.to_mut().finish_metadata_cell_edits();
+    }
+    let blocked: Vec<_> = wb.sheets.iter().enumerate().flat_map(|(si, sheet)| {
+        sheet.blocked_spills_for_save().into_iter().map(move |spill| (si, spill))
+    }).collect();
+    if !blocked.is_empty() {
+        let snapshot = wb.to_mut();
+        if snapshot.calc_manual {
+            for (si, (anchor, bottom, right)) in blocked {
+                snapshot.sheets[si].retire_spill_for_save(anchor, bottom, right);
+            }
+        } else {
+            crate::formula::recalc_all_force(snapshot);
+        }
+    }
     let path = target.path();
     let profile = std::env::var_os("SC_SAVE_PROF").is_some().then(std::time::Instant::now);
     if wb.document_signature_source.is_some() {
@@ -3207,16 +3251,20 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
         let plain=crate::crypto::decrypt(&staged,&wb.encryption.as_ref().unwrap().password)?;
         let package=crate::cfb::Compound::open(plain)?;
         let stream=package.stream_by_path("Workbook").context("加密 XLS 缺工作簿流")?;
-        crate::xls_read::read_stream(&stream)?;
+        let reopened = crate::xls_read::read_biff8_character_fonts(&staged, &stream)?;
+        biff_text_io::verify(wb, &reopened)?;
     } else if let Some(source)=receipt.office_source.as_ref() {
         let d = binary::native::digest(&staged)?;
         anyhow::ensure!(d == source.original_digest,"原生暂存文件校验失败");
+        if is_xls {
+            biff_text_io::verify_provider_output(&staged, wb)?;
+        }
         verified_staged_digest = Some(d);
     } else if is_xlsb {
         let d = binary::native::digest(&staged)?;
         anyhow::ensure!(Some(d) == receipt.xlsb_source,"XLSB 暂存文件校验失败");
         verified_staged_digest = Some(d);
-    } else if let Err(e) = verify_saved_package_against(&staged, verify_trusted) {
+    } else if let Err(e) = verify_saved_package_against(&staged, verify_trusted, is_xls.then_some(wb.as_ref())) {
         return Err(e.context(format!("保存产物完整性校验失败，未覆盖 {}", path.display())));
     }
 
@@ -3940,7 +3988,7 @@ fn write_ooxml_with_cache(
         map.extend(write.trusted_parts.iter().map(|(k, &v)| (k.clone(), v)));
         map
     });
-    verify_saved_package_against(output, pre_encrypt_trusted.as_ref())
+    verify_saved_package_against(output, pre_encrypt_trusted.as_ref(), None)
         .context("加密前的临时明文未通过完整性校验")?;
     let receipt = package_receipt(output, wb, write)?;
     let bytes = std::fs::read(output).context("读取临时明文失败")?;

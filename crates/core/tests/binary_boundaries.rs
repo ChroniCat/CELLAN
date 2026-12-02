@@ -373,3 +373,91 @@ fn native_xlsb_updates_excel_boolean_records_in_place() {
     xlsx::save_atomic(&path, &wb).unwrap();
     assert_eq!(xlsx::read_part(&path, part).unwrap(), before);
 }
+
+
+#[path = "support/stress.rs"]
+mod stress;
+
+#[test]
+fn biff8_patch_detects_precision_setting_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("opaque.xls");
+    fs::copy(fixture("metadata.xls"), &path).unwrap();
+    add_opaque(&path);
+    let mut wb = xlsx::load(&path).unwrap();
+    assert!(wb.biff8_source.is_some());
+    let original = fs::read(&path).unwrap();
+    wb.precision_as_displayed = !wb.precision_as_displayed;
+    assert!(xlsx::save_atomic(&path, &wb).is_err(), "an unpersisted setting was acknowledged");
+    assert_eq!(fs::read(&path).unwrap(), original);
+}
+
+#[test]
+fn biff8_patch_preserves_the_sign_of_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("zeros.xls");
+    let mut input = Workbook::new_blank();
+    set(&mut input, 0, 0, Value::Number(0.0));
+    sheetcore::xls_write::write(&path, &input).unwrap();
+    add_opaque(&path);
+    let mut wb = xlsx::load(&path).unwrap();
+    assert!(wb.biff8_source.is_some());
+    set(&mut wb, 0, 0, Value::Number(-0.0));
+    xlsx::save_atomic(&path, &wb).unwrap();
+    let Value::Number(n) = xlsx::load(&path).unwrap().sheets[0].value(0, 0) else {
+        panic!("expected a numeric zero");
+    };
+    assert_eq!(n.to_bits(), (-0.0_f64).to_bits());
+}
+
+#[test]
+fn biff8_patch_matches_rewrite_and_preserves_opaque_streams() {
+    let dir = tempfile::tempdir().unwrap();
+    let seeds = stress::count("CELLAN_STRESS_SEEDS", 3);
+    let steps = stress::count("CELLAN_STRESS_STEPS", 24);
+    for seed in 0..seeds {
+        let dir = tempfile::tempdir_in(dir.path()).unwrap();
+        let path = dir.path().join("origin.xls");
+        let rewrite = dir.path().join("rewrite.xls");
+        let mut expected = Workbook::new_blank();
+        let mut rng = stress::Rng::new(seed);
+        for row in 0..8 {
+            for col in 0..6 {
+                let value = match col {
+                    0..=2 => Value::Number((rng.below(900) as f64) / 100.0),
+                    3 => Value::Number(1.0 / 3.0),
+                    4 => Value::Bool(false),
+                    _ => Value::Text(format!("余额{row}").into()),
+                };
+                set(&mut expected, row, col, value);
+            }
+        }
+        sheetcore::xls_write::write(&path, &expected).unwrap();
+        add_opaque(&path);
+        let mut edited = xlsx::load(&path).unwrap();
+        assert!(edited.biff8_source.is_some(), "seed {seed} did not open the patch writer");
+        for _ in 0..steps {
+            let row = rng.below(8) as u32;
+            let col = rng.below(6) as u32;
+            let value = match col {
+                0..=2 => Value::Number((rng.below(20_001) as f64 - 10_000.0) / 100.0),
+                3 => Value::Number((rng.below(90) + 1) as f64 / 17.0),
+                4 => Value::Bool(rng.below(2) == 0),
+                _ => Value::Text(format!("应收{row}").into()),
+            };
+            set(&mut edited, row, col, value.clone());
+            set(&mut expected, row, col, value);
+        }
+        xlsx::save_atomic(&path, &edited).unwrap_or_else(|e| panic!("patch seed {seed}: {e:#}"));
+        sheetcore::xls_write::write(&rewrite, &expected).unwrap();
+        let patched = xlsx::load(&path).unwrap();
+        let rewritten = xlsx::load(&rewrite).unwrap();
+        for book in [&patched, &rewritten] {
+            assert_eq!(book.sheets[0].len(), expected.sheets[0].len());
+            for (k, cell) in expected.sheets[0].iter() {
+                assert_eq!(book.sheets[0].value(k.row, k.col), cell.value, "seed {seed}, {k:?}");
+            }
+        }
+        assert_eq!(streams(&path)[Path::new("/VendorObjects/attachment")], b"opaque attachment");
+    }
+}

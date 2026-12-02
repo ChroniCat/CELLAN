@@ -1,3 +1,4 @@
+pub(crate) mod biff_text;
 mod cell_text;
 pub mod font_subset;
 pub mod formula;
@@ -92,6 +93,7 @@ pub mod xls_style;
 pub mod ole_write;
 pub mod xls_formula;
 pub mod xls_read;
+pub(crate) mod xls_validation;
 pub mod xls_write;
 pub mod wire;
 pub mod sync;

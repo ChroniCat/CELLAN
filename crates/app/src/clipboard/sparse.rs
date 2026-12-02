@@ -333,6 +333,7 @@ impl SheetApp {
                         cell.formula = Some(nf);
                     }
                 } else {
+                    cell.value = cell.value.without_character_formatting();
                     cell.formula = None;
                 }
                 if !cell.is_blank() {
@@ -503,6 +504,7 @@ impl SheetApp {
                             cell.formula = Some(nf);
                         }
                     } else {
+                        cell.value = cell.value.without_character_formatting();
                         cell.formula = None;
                     }
                     if !cell.is_blank() {
@@ -670,6 +672,7 @@ impl SheetApp {
             .iter()
             .map(|(&sheet, keys)| (sheet, sheetcore::undo::capture(self.wb.sheet(sheet), sheet, keys)))
             .collect();
+        let mut before_runs = super::PasteRunHistory::capture(&self.wb, before.iter().flat_map(|(_, cells)| cells));
 
         if let Some((src_si, ref src_keys)) = cut_keys {
             for &(rr, cc) in src_keys {
@@ -709,6 +712,7 @@ impl SheetApp {
                         cell.formula = Some(nf.into());
                     }
                 } else {
+                    cell.value = cell.value.without_character_formatting();
                     cell.formula = None;
                 }
                 if !cell.is_blank() {
@@ -734,7 +738,8 @@ impl SheetApp {
             }
         }
         let names_changed = move_refs.replay(&mut self.wb, true);
-        move_refs.install_cut_rich(&mut self.wb,cut_rich);
+        before_runs.complete_deltas(&self.wb,before.iter().flat_map(|(_,cells)|cells));
+        before_runs.attach(&mut self.wb,&mut move_refs,cut_rich);
         if carry_cf {
             self.paste_rules_with_history(c,(h,w),(h,w),|i| dest_rows.at(i), &mut move_refs);
         }
@@ -969,6 +974,7 @@ impl SheetApp {
         } else {
             sheetcore::undo::capture(self.wb.sheet(si), si, &sparse_keys)
         };
+        let before_runs = super::PasteRunHistory::capture(&self.wb,txn.iter());
         if use_cow {
             dest_rows.clear(self.wb.sheet_mut(si), c0, target_rect.3, values_only);
         } else {
@@ -1199,7 +1205,7 @@ impl SheetApp {
                     .collect();
                 self.broadcast_cell_styles(&style_keys);
             }
-            self.record_deltas_and_merges(label, deltas, merge_edit);
+            before_runs.record_with_merges(self,label,deltas,merge_edit);
             self.broadcast_cells(&touched);
         }
         self.wb.dirty = true;

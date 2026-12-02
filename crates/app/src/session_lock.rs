@@ -671,6 +671,59 @@ pub fn write_session_full(
     secret: &str,
     peer_count: Option<u32>,
 ) -> std::io::Result<()> {
+    publish_session_card(
+        file, host, hosts, user, session, started_ms, secret, peer_count, DiscoveryWrite::Publish,
+    )
+}
+
+pub(crate) enum DiscoveryWrite<'a> {
+    Publish,
+    // The caller probed this card and completed any live-room tiebreak.
+    Heartbeat { observed: Option<&'a LockInfo>, won_tiebreak: bool },
+}
+
+pub(crate) fn publish_session_card(
+    file: &Path,
+    host: &str,
+    hosts: &[String],
+    user: &str,
+    session: &str,
+    started_ms: u64,
+    secret: &str,
+    peer_count: Option<u32>,
+    intent: DiscoveryWrite<'_>,
+) -> std::io::Result<()> {
+    let _guard = discovery_guard(file)?;
+    let busy = || std::io::Error::from(std::io::ErrorKind::WouldBlock);
+    let observed = match intent {
+        DiscoveryWrite::Publish => None,
+        DiscoveryWrite::Heartbeat { observed: expected, won_tiebreak } => {
+            if read(file).as_ref() != expected
+                || (expected.is_none() && !discovery_absent_or_expired(file))
+            {
+                return Err(busy());
+            }
+            expected.filter(|_| won_tiebreak)
+        }
+    };
+    let elect = read_election_with_retry(file);
+    if let Some(owner) = elect {
+        // A deliberate, observed tiebreak may replace the incumbent's card.
+        // An old heartbeat which never observed that incumbent may not.
+        if !owns_election(&owner, session)
+            && !observed.is_some_and(|card| {
+                if owner.0.is_empty() {
+                    card.session.is_empty() && card.machine == owner.1 && card.pid == owner.2
+                } else {
+                    card.session == owner.0
+                }
+            })
+        {
+            return Err(busy());
+        }
+    } else if elect_path(file).try_exists()? {
+        return Err(busy());
+    }
     let p = lock_path(file);
     let fname = file
         .file_name()
@@ -707,17 +760,31 @@ pub fn write_session_full(
 }
 
 pub fn remove(file: &Path) {
+    let Ok(_guard) = discovery_guard(file) else { return };
     let _ = remove_file_retry(&lock_path(file));
     cleanup_stale_aux_files(file);
 }
 
 /// 仅当占用卡确实归属当前宿主会话时才删除，绝不误删其他宿主的活跃占用卡
 pub fn remove_for_session(file: &Path, session: &str) {
+    let Ok(_guard) = discovery_guard(file) else { return };
     if let Some(info) = read(file) {
         if is_owned_by_session(&info, Some(session)) {
             let _ = remove_file_retry(&lock_path(file));
             cleanup_stale_aux_files(file);
         }
+    }
+}
+
+// Called only after parsing the discovery card returned None. A sharing
+// violation does not establish that the host disappeared or its lease expired.
+fn discovery_absent_or_expired(file: &Path) -> bool {
+    let card = lock_path(file);
+    match card.try_exists() {
+        Ok(false) => true,
+        Ok(true) => std::fs::File::open(&card).is_ok()
+            && fs_file_age_secs(&card).is_some_and(|age| age > STALE_SECS),
+        Err(_) => false,
     }
 }
 
@@ -1249,7 +1316,9 @@ fn format_election(session: &str) -> String {
     s
 }
 
-fn read_election(file: &Path) -> Option<(String, String, u32, u64)> {
+type ElectionRecord = (String, String, u32, u64);
+
+fn read_election(file: &Path) -> Option<ElectionRecord> {
     let text = read_bounded_text(&elect_path(file))?;
     let mut session = String::new();
     let mut machine = String::new();
@@ -1277,7 +1346,7 @@ fn read_election(file: &Path) -> Option<(String, String, u32, u64)> {
 }
 
 /// 带短暂重试的 `.elect` 读取：规避对端刚 `create_new_hidden` 尚未写完正文（`beat == 0`）或 SMB 瞬时共享冲突窗口。
-fn read_election_with_retry(file: &Path) -> Option<(String, String, u32, u64)> {
+fn read_election_with_retry(file: &Path) -> Option<ElectionRecord> {
     const DELAYS_MS: [u64; 3] = [20, 30, 40];
     let p = elect_path(file);
     let mut last = None;
@@ -1371,12 +1440,49 @@ fn dead_claim_path(file: &Path, dead_session: &str) -> Option<PathBuf> {
     Some(dir.join(format!(".~sheetflow-{name}.dead-{dead_session}")))
 }
 
-fn try_claim_dead_session(file: &Path, dead_session: &str) -> bool {
-    let Some(claim) = dead_claim_path(file, dead_session) else {
-        return false;
+struct ReclaimGuard {
+    #[cfg(windows)]
+    _file: std::fs::File,
+    #[cfg(not(windows))]
+    path: PathBuf,
+}
+
+#[cfg(not(windows))]
+impl Drop for ReclaimGuard {
+    fn drop(&mut self) {
+        let _ = remove_file_retry(&self.path);
+    }
+}
+
+fn try_claim_dead_session(file: &Path, dead_session: &str) -> Option<ReclaimGuard> {
+    claim_marker(dead_claim_path(file, dead_session)?)
+}
+
+// Serialize the ownership check and the final rename/unlink across hosts.
+// Keep the marker independent of either session, including legacy .lock-only hosts.
+fn discovery_guard(file: &Path) -> std::io::Result<ReclaimGuard> {
+    let path = lock_path(file).with_extension("lock.guard");
+    claim_marker(path).ok_or_else(|| std::io::ErrorKind::WouldBlock.into())
+}
+
+fn claim_marker(claim: PathBuf) -> Option<ReclaimGuard> {
+    let acquire = || {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Hold the server's exclusive handle throughout the handoff.
+            // DELETE_ON_CLOSE removes our own claim even after a process exit.
+            std::fs::OpenOptions::new().write(true).create_new(true)
+                .attributes(0x02).share_mode(0).custom_flags(0x0400_0000)
+                .open(&claim).ok().map(|file| ReclaimGuard { _file: file })
+        }
+        #[cfg(not(windows))]
+        {
+            create_new_hidden(&claim).ok().map(|_| ReclaimGuard { path: claim.clone() })
+        }
     };
-    if create_new_hidden(&claim).is_ok() {
-        return true;
+    if let Some(guard) = acquire() {
+        return Some(guard);
     }
     let stale = match fs_file_age_secs(&claim) {
         Some(age) => age > STALE_SECS,
@@ -1388,9 +1494,28 @@ fn try_claim_dead_session(file: &Path, dead_session: &str) -> bool {
             .unwrap_or(false),
     };
     if stale && claim_stale_file_via_tombstone(&claim) {
-        return create_new_hidden(&claim).is_ok();
+        return acquire();
     }
-    false
+    None
+}
+
+// Renewal, takeover and release must all use the same generation fence.
+// A session that paused after reading the old file cannot write the successor's card.
+fn change_election_if_current(
+    file: &Path, observed: Option<&ElectionRecord>, change: impl FnOnce() -> bool,
+) -> bool {
+    let token = observed.map(|e| e.0.as_str()).filter(|s| is_valid_session_id(s))
+        .unwrap_or("legacy-election");
+    let Some(_guard) = try_claim_dead_session(file, token) else { return false };
+    read_election_with_retry(file).as_ref() == observed && change()
+}
+
+fn owns_election(record: &ElectionRecord, session: &str) -> bool {
+    if record.0.is_empty() {
+        record.1 == machine_name() && record.2 == std::process::id()
+    } else {
+        record.0 == session
+    }
 }
 
 /// 判断文件旁是否已存在尚未过期的选主文件（供 `SessionMonitor` 在同事刚赢得 `.elect`、
@@ -1426,16 +1551,13 @@ pub fn claim_election_takeover(
             Ok(())
         })
     };
-    if create().is_ok() {
-        return true;
-    }
-
     let elect_info = read_election_with_retry(file);
     if !session.is_empty() {
         if let Some((ref esess, _, _, _)) = elect_info {
             if esess == session {
-                let _ = atomic_write_text(&p, &body);
-                return true;
+                return change_election_if_current(file, elect_info.as_ref(), || {
+                    atomic_write_text(&p, &body).is_ok()
+                });
             }
         }
     }
@@ -1444,7 +1566,13 @@ pub fn claim_election_takeover(
     // 只要目录里存在外部宿主的占用卡且 TCP 探测可达，无论墙钟偏移多严重或心跳多旧，绝不抢占 `.elect`！
     let my_sess = (!session.is_empty()).then_some(session);
     let mut checked_dead_lock_session: Option<String> = None;
-    let foreign_lock = read(file).filter(|li| match my_sess {
+    // Legacy hosts and a host between heartbeats can have a discovery card
+    // without an election file. Check it before the first create_new as well.
+    let lock = read(file);
+    if lock.is_none() && !discovery_absent_or_expired(file) {
+        return false;
+    }
+    let foreign_lock = lock.filter(|li| match my_sess {
         Some(ms) => !is_owned_by_session(li, Some(ms)),
         None => !is_mine(li),
     });
@@ -1475,22 +1603,9 @@ pub fn claim_election_takeover(
                     || (expected_dead == Some(esess.as_str())
                         && liveness != HostLiveness::Reachable);
                 if is_dead_target {
-                    if try_claim_dead_session(file, esess) {
-                        // 删除前再次核对 `.elect` 仍明确归属该死会话；读失败/共享冲突时绝不误删新宿主的 `.elect`
-                        let ok = match read_election_with_retry(file) {
-                            Some((cur, _, _, _)) if cur == *esess => {
-                                let _ = remove_file_retry(&p);
-                                create().is_ok()
-                            }
-                            None if !p.exists() => create().is_ok(),
-                            _ => false,
-                        };
-                        if let Some(claim) = dead_claim_path(file, esess) {
-                            let _ = remove_file_retry(&claim);
-                        }
-                        return ok;
-                    }
-                    return false;
+                    return change_election_if_current(file, elect_info.as_ref(), || {
+                        remove_file_retry(&p).is_ok() && create().is_ok()
+                    });
                 }
             }
         }
@@ -1501,12 +1616,17 @@ pub fn claim_election_takeover(
         return true;
     }
 
-    if election_is_stale_inner(file, my_sess, checked_dead_lock_session.as_deref())
-        && claim_stale_file_via_tombstone(&p)
-    {
-        return create().is_ok();
+    if !election_is_stale_inner(file, my_sess, checked_dead_lock_session.as_deref()) {
+        return false;
     }
-    false
+    // Several clients can observe the same expired lease. Serialize reclamation
+    // of this generation, then ensure the observed owner and lease are still
+    // stale. Renaming a path alone cannot distinguish a newly elected owner.
+    change_election_if_current(file, elect_info.as_ref(), || {
+        election_is_stale_inner(file, my_sess, checked_dead_lock_session.as_deref())
+            && claim_stale_file_via_tombstone(&p)
+            && create().is_ok()
+    })
 }
 
 /// 宿主运行期伴随心跳续期选主文件，防止 20 秒后选主卡失效被误抢占；
@@ -1517,41 +1637,35 @@ pub fn refresh_election(file: &Path, session: &str) {
         let _ = claim_election_for(file, session);
         return;
     }
-    if let Some((esess, emachine, epid, _)) = read_election(file) {
-        let mine = if !session.is_empty() && !esess.is_empty() {
-            esess == session
-        } else {
-            emachine == machine_name() && epid == std::process::id()
-        };
-        if mine {
-            let _ = atomic_write_text(&p, &format_election(session));
-            return;
-        }
+    if let Some(record) = read_election(file)
+        && owns_election(&record, session)
+    {
+        let _ = change_election_if_current(file, Some(&record), || {
+            atomic_write_text(&p, &format_election(session)).is_ok()
+        });
+        return;
     }
     if !p.exists() {
         let _ = claim_election_for(file, session);
         return;
     }
     let my_sess = (!session.is_empty()).then_some(session);
-    if election_is_stale_inner(file, my_sess, None) && claim_stale_file_via_tombstone(&p) {
+    if election_is_stale_inner(file, my_sess, None) {
         let _ = claim_election_for(file, session);
     }
 }
 
 pub fn release_election(file: &Path) {
-    let _ = remove_file_retry(&elect_path(file));
+    release_election_for(file, "");
 }
 
 pub fn release_election_for(file: &Path, session: &str) {
-    if let Some((esess, emachine, epid, _)) = read_election(file) {
-        let mine = if !session.is_empty() && !esess.is_empty() {
-            esess == session
-        } else {
-            esess.is_empty() && emachine == machine_name() && epid == std::process::id()
-        };
-        if mine {
-            let _ = remove_file_retry(&elect_path(file));
-        }
+    if let Some(record) = read_election(file)
+        && owns_election(&record, session)
+    {
+        let _ = change_election_if_current(file, Some(&record), || {
+            remove_file_retry(&elect_path(file)).is_ok()
+        });
     }
 }
 
@@ -1991,6 +2105,9 @@ pub fn clear_join_blocked_hint(file: &Path) {
 }
 
 #[cfg(test)]
+mod election_state_machine;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2093,7 +2210,7 @@ beat={}
         assert!(read(&f).is_none(), "path traversal session id must be rejected");
 
         // try_claim_dead_session with traversal session id must NOT create files outside dir
-        assert!(!try_claim_dead_session(&f, "../../outside_dead"));
+        assert!(try_claim_dead_session(&f, "../../outside_dead").is_none());
         assert!(!dir.parent().unwrap().join("outside_dead").exists());
 
         // Oversized lock file must be rejected cleanly
@@ -2372,6 +2489,9 @@ beat={}
             Some("sess-new".to_string())
         );
 
+        // The next scenario starts a separate live room. Close the freshly
+        // elected session from case 3 before publishing the case-4 fixture.
+        release_election_for(&f, "sess-new");
         // 4. refresh_election：若 .lock 归属本宿主但 .elect 残留已过期外部崩溃会话，应自动回收重建
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();

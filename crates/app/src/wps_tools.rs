@@ -1024,6 +1024,7 @@ impl SheetApp {
         let room_original = self.room_paste_original(change_cf || change_dv);
         let before_sheet = (change_cf || change_dv).then(|| self.wb.sheet(si).clone());
         let txn = self.txn_begin(&affected);
+        let undo_runs = crate::clipboard::PasteRunHistory::capture(&self.wb,txn.iter());
         // 先恢复粘前原貌
         for (rr, cc, cell, sid) in &lp.before {
             match cell {
@@ -1036,6 +1037,8 @@ impl SheetApp {
             self.wb.sheet_mut(si).set_dynamic_formula_declaration(*rr,*cc,
                 lp.before_declarations.contains(&sheetcore::model::CellRef::new(*rr,*cc)));
         }
+        lp.before_runs.restore(&mut self.wb);
+        let mut before_runs = crate::clipboard::PasteRunHistory::at(&self.wb,keys.iter().map(|&(r,c)| (si,r,c)));
         let before_declarations = self.wb.sheet(si).dynamic_formula_declarations().clone();
         let new_before: Vec<_> = keys
             .iter()
@@ -1065,10 +1068,13 @@ impl SheetApp {
                     1 => {
                         let mut v = cell.clone();
                         v.formula = None;
+                        v.value = cell.value.without_character_formatting();
                         self.wb.sheet_mut(si).set(rr, cc, v);
                     }
                     2 => {
-                        self.wb.sheet_mut(si).set(rr, cc, cell.clone());
+                        let mut contents = cell;
+                        contents.value = contents.value.without_character_formatting();
+                        self.wb.sheet_mut(si).set(rr, cc, contents);
                     }
                     3 => {
                         self.wb.sheet_mut(si).set_style(rr, cc, sid);
@@ -1076,6 +1082,7 @@ impl SheetApp {
                     5 => {
                         let mut v = cell.clone();
                         v.formula = None;
+                        v.value = cell.value.without_character_formatting();
                         self.wb.sheet_mut(si).set(rr, cc, v);
                         let src_fmt = self.wb.styles.get(sid).format.clone();
                         let dst_sid = self.wb.sheet(si).style_of(rr, cc);
@@ -1108,6 +1115,7 @@ impl SheetApp {
                 }
             }
         }
+        before_runs.complete(&self.wb,new_before.iter().map(|(r,c,v,_)|(si,*r,*c,v.as_ref())));
         let deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
         let touched: Vec<_> = deltas.iter()
             .map(|d| (si, d.row, d.col)).collect();
@@ -1137,6 +1145,7 @@ impl SheetApp {
                 lp.rect = (r0, c0, dst_rows.at(h as u32 - 1), c0 + w as u32 - 1);
                 lp.mode = mode;
                 lp.before = new_before;
+                lp.before_runs = before_runs;
                 lp.before_declarations = before_declarations;
                 lp.popup_open = false;
                 if !self.submit_room_paste_with_badge(original, false, false, Some(lp)) {
@@ -1145,12 +1154,12 @@ impl SheetApp {
                 return;
             }
             self.commit_cow_batch_tx("更改粘贴方式",si,&before,(si,r0,c0),sheetcore::tx::RecalcScope::None,true);
-        } else { self.record_deltas("更改粘贴方式", deltas); }
+        } else { undo_runs.record(self,"更改粘贴方式",deltas); }
         self.recalc_and_broadcast(&touched);
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.last_paste = Some(LastPasteState {
-            declarations: lp.declarations,
+            before_runs, declarations: lp.declarations,
             before_declarations,
             cf: lp.cf,
             dv: lp.dv,

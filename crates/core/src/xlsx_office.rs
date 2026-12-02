@@ -186,6 +186,12 @@ pub(super) fn load_preflighted(
     }
     mark_uncalculated_import(&mut wb, pf.has_uncalced);
     verify_open_report(&wb, &normalized, pf.has_vba, &report)?;
+    if pf.is_biff8 && pf.has_character_resources {
+        let cancelled = || ctrl.as_deref().is_some_and(LoadControl::is_cancelled);
+        let source = crate::xls_read::load_biff_fast_stream(path, &pf.wb_stream, pf.has_vba, Some(&cancelled))?;
+        anyhow::ensure!(source.text_complete, "来源 BIFF 字符数据不完整，需保留原包");
+        biff_text_io::attach(&source.workbook, &mut wb)?;
+    }
     anyhow::ensure!(
         binary::native::digest(path)? == pf.digest,
         "打开期间来源已变化，请重新打开"
@@ -207,6 +213,7 @@ pub(super) fn load_preflighted(
     wb.path = Some(path.to_path_buf());
     wb.office_source = Some(Arc::new(Source {
         original_digest: pf.digest,
+        native_properties: None,
         attachments: attachments.clone(),
         simple_biff_source: false,
         wps_origin: pf.has_wps_ext,
@@ -241,7 +248,13 @@ pub(super) fn load(
     }
     let digest = binary::native::digest(&input)?;
     let wps_origin = office::has_wps_extension(&input);
-    let attachments = office::attachments::prepare(&input, &directory, format, raw.has_vba)?;
+    let keep_validation_properties = format == 56 && raw.sheets.iter().any(|s| !s.dv.is_empty())
+        && office::attachments::has_document_property_streams(&input)?;
+    let attachments = if keep_validation_properties {
+        office::attachments::prepare_preflighted(&input, &directory, format, raw.has_vba, true)?
+    } else {
+        office::attachments::prepare(&input, &directory, format, raw.has_vba)?
+    };
     if attachments.is_none() && raw.has_vba {
         office::inspect_project(&input, raw.has_vba)?;
     }
@@ -280,6 +293,7 @@ pub(super) fn load(
     wb.calc_manual = raw.calc_manual;
     mark_uncalculated_import(&mut wb, false);
     verify_open_report(&wb, &normalized, raw.has_vba, &report)?;
+    biff_text_io::attach(raw, &mut wb)?;
     anyhow::ensure!(
         binary::native::digest(path)? == digest,
         "打开期间来源已变化，请重新打开"
@@ -301,6 +315,7 @@ pub(super) fn load(
     wb.path = Some(path.to_path_buf());
     wb.office_source = Some(Arc::new(Source {
         original_digest: digest,
+        native_properties: None,
         attachments: attachments.clone(),
         simple_biff_source: attachments.is_none()
             && format == 56
@@ -744,7 +759,13 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
     copy.source_encryption = None;
     copy.xlsb_source = None;
     copy.biff8_source = None;
-    let mut receipt = write_ooxml_with_cache(&normalized, &mut Cow::Owned(copy), None, None)?;
+    let mut copy = Cow::Owned(copy);
+    let write = save_plain_base(&normalized, &mut copy, None)?;
+    if format == 56 {
+        biff_office_strings::restore(&normalized, wb)?;
+    }
+    // The next save must use the final normalized worksheet and style table as its baseline.
+    let mut receipt = package_receipt(&normalized, &copy, write)?;
     office::inspect_project(&normalized, wb.has_vba)?;
     if wb.has_vba {
         let before = wb
@@ -802,6 +823,14 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
     if let Some(original) = &attachments {
         original.restore(&output)?;
     }
+    let native_properties = wb.office_source.as_ref().and_then(|s| s.native_properties.clone())
+        .filter(|p| p.same_format(format));
+    if let Some(properties) = &native_properties {
+        properties.restore_properties_to_provider(&output)?;
+    }
+    if format == 56 {
+        biff_text_io::finish_provider_output(&output, wb)?;
+    }
     if format == 50
         && let Some(key) = &wb.encryption
     {
@@ -830,6 +859,7 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
     std::fs::write(path, &output_bytes)?;
     receipt.office_source = Some(Arc::new(Source {
         original_digest: output_digest,
+        native_properties,
         attachments,
         simple_biff_source: false,
         wps_origin,
@@ -855,11 +885,18 @@ pub(super) fn simple_biff_receipt(
         ..Default::default()
     };
     if let Some(source) = &wb.office_source {
+        if let Some(properties) = &source.native_properties {
+            anyhow::ensure!(crate::xls_write::lossy_features(wb).is_empty()
+                && wb.names.is_empty() && wb.links.is_empty() && wb.sources.is_empty() && wb.external_pivots.is_empty(),
+                "无法将当前内容无损写回含 OLE 文档属性的工作簿");
+            properties.restore(staged)?;
+        }
         // Lazy native simple-BIFF receipt: no throwaway `edited.xlsx` OOXML write needed!
         // If a later edit adds rich objects (notes/CF/DV/charts), `office::stage` builds
         // `edited.xlsx` directly from the in-memory `Workbook`.
         receipt.office_source = Some(Arc::new(Source {
             original_digest: binary::native::digest(staged)?,
+            native_properties: source.native_properties.clone(),
             normalized: target_path.to_path_buf(),
             has_normalized: false,
             attachments: None,

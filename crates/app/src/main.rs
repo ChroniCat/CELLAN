@@ -33972,17 +33972,19 @@ impl HostHeartbeat {
 
                 // 1) 双宿主脑裂检测：绝不因跨机时钟偏差（!is_fresh）忽视存活的 TCP 可达宿主，
                 //    也绝不向已离线/不可达的旧锁降级；按房间人数优先 + 确定性时间/会话号裁决。
-                if let Some(existing) = session_lock::read(&worker_path) {
-                    if !session_lock::is_owned_by_session(&existing, Some(&worker_session))
-                        && session_lock::probe_host_for_file(&worker_path, &existing)
+                let observed = session_lock::read(&worker_path);
+                let rival = observed.as_ref().filter(|existing| {
+                    !session_lock::is_owned_by_session(existing, Some(&worker_session))
+                        && session_lock::probe_host_for_file(&worker_path, existing)
                             == session_lock::HostLiveness::Reachable
-                        && !session_lock::wins_tiebreak_with_peers(
-                            started_ms,
-                            &worker_session,
-                            Some(peer_count),
-                            &existing,
-                        )
-                    {
+                });
+                if let Some(existing) = rival {
+                    if !session_lock::wins_tiebreak_with_peers(
+                        started_ms,
+                        &worker_session,
+                        Some(peer_count),
+                        existing,
+                    ) {
                         let wake = {
                             let (lock, _) = &*worker_shared;
                             let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -33993,7 +33995,7 @@ impl HostHeartbeat {
                             {
                                 return;
                             }
-                            g.conflict_winner = Some(existing);
+                            g.conflict_winner = Some(existing.clone());
                             if last_blocked.is_some() {
                                 g.fw_blocked_update = Some(None);
                             }
@@ -34027,7 +34029,7 @@ impl HostHeartbeat {
                 let ips = session_lock::local_lan_ips();
                 let addr = format!("{}:{port}", ips[0]);
                 let hosts: Vec<String> = ips.iter().map(|ip| format!("{ip}:{port}")).collect();
-                let _ = session_lock::write_session_full(
+                let _ = session_lock::publish_session_card(
                     &worker_path,
                     &addr,
                     &hosts,
@@ -34036,6 +34038,10 @@ impl HostHeartbeat {
                     started_ms,
                     &lock_secret,
                     Some(peer_count),
+                    session_lock::DiscoveryWrite::Heartbeat {
+                        observed: observed.as_ref(),
+                        won_tiebreak: rival.is_some(),
+                    },
                 );
                 if is_stopped(&worker_shared, &net_alive) {
                     session_lock::remove_for_session(&worker_path, &worker_session);

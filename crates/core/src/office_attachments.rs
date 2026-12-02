@@ -68,6 +68,17 @@ pub(super) fn core_stream(p: &Path) -> bool {
         })
 }
 
+pub(super) fn document_property_stream(path: &Path) -> bool {
+    core_stream(path) && path.file_name().and_then(|s| s.to_str()).is_some_and(|name| {
+        name.starts_with(|c: char| c.is_control())
+    })
+}
+
+pub(crate) fn has_document_property_streams(path: &Path) -> Result<bool> {
+    Ok(cfb::open(path)?.read_root_storage().any(|e|
+        e.is_stream() && e.len() > 0 && document_property_stream(e.path())))
+}
+
 fn cfb_projection(input: &Path) -> Result<bool> {
     let mut cf = cfb::open_rw(input)?;
     crate::xlsx::ensure_unsigned_biff(&cf)?;
@@ -482,14 +493,46 @@ fn insert_xml(xml: &mut String, inner: &str) -> Result<()> {
 }
 
 impl Original {
+    pub(crate) fn capture_native_properties(path: &Path, cached: Option<&[u8]>, expected: [u8;32]) -> Result<Arc<Self>> {
+        let directory = Arc::new(crate::xlsx::private_workbook_dir()?);
+        let file = directory.path().join("native-properties.xls");
+        if let Some(bytes) = cached {
+            fs::write(&file, bytes)?;
+        } else {
+            fs::copy(path, &file)?;
+        }
+        ensure!(digest(&mut File::open(&file)?)? == expected, "复制 OLE 文档属性期间原件已变化");
+        Ok(Arc::new(Self { file, format: 56, project: false, package: None, _directory: directory }))
+    }
+
+    /// A provider can add streams when an originally simple workbook gains a
+    /// drawing or a project. Keep its entire output and overlay only the passive
+    /// property streams from the captured, digest-verified native input.
+    pub(crate) fn restore_properties_to_provider(&self, output: &Path) -> Result<()> {
+        let mut source = cfb::open(&self.file)?;
+        let mut saved = cfb::open_rw(output)?;
+        let parts: Vec<_> = source.read_root_storage()
+            .filter(|e| e.is_stream() && document_property_stream(e.path())).collect();
+        for part in &parts {
+            let copied = io::copy(&mut source.open_stream(part.path())?, &mut saved.create_stream(part.path())?)?;
+            ensure!(copied == part.len(), "OLE 文档属性流未完整写入");
+        }
+        saved.flush()?;
+        for part in parts {
+            ensure!(digest(&mut source.open_stream(part.path())?)? == digest(&mut saved.open_stream(part.path())?)?,
+                "OLE 文档属性流核验不一致");
+        }
+        Ok(())
+    }
+
     pub(crate) fn description(&self) -> Result<String> {
         let mut names: Vec<String> = if let Some(data) = &self.package {
             data.attachments.iter().cloned().collect()
         } else {
             cfb::open(&self.file)?
                 .read_root_storage()
-                .filter(|e| !core_stream(e.path()) && !project_path(e.path()))
-                .map(|e| e.name().to_owned())
+                .filter(|e| (!core_stream(e.path()) || document_property_stream(e.path())) && !project_path(e.path()))
+                .map(|e| e.name().trim_start_matches(|c: char| c.is_control()).to_owned())
                 .collect()
         };
         if self.project {
@@ -559,7 +602,7 @@ impl Original {
             let mut original = cfb::open(&self.file)?;
             let entries: Vec<_> = original
                 .walk()
-                .filter(|e| e.is_stream() && !core_stream(e.path()))
+                .filter(|e| e.is_stream() && (!core_stream(e.path()) || document_property_stream(e.path())))
                 .collect();
             for e in entries {
                 let mut a = verified.open_stream(e.path())?;

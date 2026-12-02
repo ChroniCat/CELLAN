@@ -292,14 +292,9 @@ fn plan(
                     return Err("整列粘贴会改变继承格式且无法完整撤销，请仅粘贴值或改选具体范围");
                 }
             }
-            if before == new_cell
-                && before_style == after_style
-                && new_cell.as_deref().is_none_or(|cell| cell.formula.is_none())
-            {
-                continue;
-            }
             let mut after = new_cell.map(|c| c.into_owned()).unwrap_or_default();
             if values_only {
+                after.value = after.value.without_character_formatting();
                 after.formula = None;
             } else if col_shift != 0 {
                 if let Some(f) = &after.formula {
@@ -310,7 +305,9 @@ fn plan(
             let before = before.map(|c| c.into_owned()).unwrap_or_default();
             let before_dynamic = target.is_declared_dynamic_formula(row,dc);
             let after_dynamic = !values_only && source.is_declared_dynamic_formula(row,sc);
-            if before == after && before_style == after_style && before_dynamic == after_dynamic {
+            if before == after && before.same_input(&after)
+                && before_style == after_style && before_dynamic == after_dynamic
+            {
                 continue;
             }
             if deltas.len() >= sheetcore::undo::MAX_DENSE_RECT_KEYS {
@@ -389,10 +386,13 @@ impl SheetApp {
         if count > 0 || carry_cf || carry_dv {
             let room_original = self.room_paste_original(carry_cf);
             let before = (carry_cf || carry_dv).then(|| self.wb.sheet(si).clone());
+            let before_runs = crate::clipboard::PasteRunHistory::capture(&self.wb,changes.iter());
             let mut value_keys = Vec::new();
             let sheet = self.wb.sheet_mut(si);
             for delta in &changes {
-                if delta.before != delta.after || delta.dynamic.is_some_and(|(b,a)| b != a) {
+                if delta.before != delta.after || !delta.before.same_input(&delta.after)
+                    || delta.dynamic.is_some_and(|(b,a)| b != a)
+                {
                     sheet.set(delta.row, delta.col, delta.after.clone());
                     if let Some((_,declared)) = delta.dynamic {
                         sheet.set_dynamic_formula_declaration(delta.row,delta.col,declared);
@@ -420,7 +420,7 @@ impl SheetApp {
             self.broadcast_sheet_deltas(si, &changes);
             if let Some(before) = before {
                 self.undo.push_cow_batch("整列粘贴",si,&before,self.wb.sheet(si),(si,r,dest));
-            } else { self.record_deltas("整列粘贴", changes); }
+            } else { before_runs.record(self,"整列粘贴",changes); }
         }
         self.status = format!("已粘贴 {} 整列，更新 {count} 个单元格", last - first + 1);
     }

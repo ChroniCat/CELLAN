@@ -127,6 +127,18 @@ fn preserved_biff_reference_notice_requires_a_complete_restricted_open() {
         let (_dir, path) = reference_workbook(&addin, &record);
         let (wb, diag) = xlsx::load_diag(&path).unwrap();
         assert!(!xlsx::is_preserved_biff_reference_warning(&wb, &diag));
+        if matches!(u16::from_le_bytes([record[0], record[1]]), 0x0203 | 0x00fd) {
+            let (_dir, path) = reference_workbook(&[], &record);
+            let (mut wb, diag) = xlsx::load_diag(&path).unwrap();
+            assert!(wb.load_incomplete && diag.has_fatal() && wb.office_source.is_none());
+            let original = std::fs::read(&path).unwrap();
+            wb.sheet_mut(0).set(5, 2, Cell {
+                value: Value::Number(77.0),
+                formula: None,
+            });
+            assert!(xlsx::save_atomic(&path, &wb).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
     }
 }
 

@@ -649,6 +649,8 @@ pub enum TxDelta {
         deltas: Vec<CellDelta>,
         sheet_ids: Vec<(usize, u64)>,
         rich: Vec<CellRichDelta>,
+        /// Sorted coordinates whose cached spill output was replaced by a user input.
+        overwritten_spills: Vec<(usize, u32, u32)>,
     },
 }
 
@@ -1022,6 +1024,7 @@ impl WorkbookTx {
         focus: (usize, u32, u32),
     ) -> Result<TxCommit, TxError> {
         Self::preflight(wb, &intent)?;
+        wb.finish_metadata_cell_edits();
         let label = label.unwrap_or_else(|| intent.default_label());
         match intent {
             TxIntent::Transform(tx) => Self::execute_transform(wb, tx, label, focus),
@@ -1584,6 +1587,17 @@ impl WorkbookTx {
                 keys.push((w.row, w.col));
             }
         }
+        let sh = &wb.sheets[sheet_idx];
+        let mut overwritten_spills = Vec::new();
+        if !sh.spilled.is_empty() {
+            for w in &batch.writes {
+                if w.cell.is_some() && sh.spilled.contains(&CellRef::new(w.row, w.col)) {
+                    overwritten_spills.push((sheet_idx, w.row, w.col));
+                }
+            }
+            overwritten_spills.sort_unstable();
+            overwritten_spills.dedup();
+        }
         let before = crate::undo::capture(&wb.sheets[sheet_idx], sheet_idx, &keys);
         let mut before_rich: Vec<((u32, u32), Cell, Option<Vec<crate::richtext::RichRun>>)> =
             Vec::new();
@@ -1610,12 +1624,8 @@ impl WorkbookTx {
                         }
                         None => !cell.is_blank(),
                     };
-                    if changed {
-                        if cell.is_blank() {
-                            sh.remove(w.row, w.col);
-                        } else {
-                            sh.set(w.row, w.col, cell);
-                        }
+                    if changed || sh.spilled.contains(&CellRef::new(w.row, w.col)) {
+                        sh.set(w.row, w.col, cell);
                     }
                 }
                 if let Some(style) = w.style
@@ -1625,7 +1635,9 @@ impl WorkbookTx {
                 }
             }
         }
-        let deltas = crate::undo::finish(before, &wb.sheets[sheet_idx]);
+        let deltas = crate::undo::finish_with_metadata(before, &wb.sheets[sheet_idx], |d| {
+            overwritten_spills.binary_search(&(d.sheet, d.row, d.col)).is_ok()
+        });
         let mut rich = Vec::new();
         if !before_rich.is_empty() {
             let sh = &wb.sheets[sheet_idx];
@@ -1676,6 +1688,7 @@ impl WorkbookTx {
                 deltas: deltas.clone(),
                 sheet_ids,
                 rich,
+                overwritten_spills,
             },
             effects: TxEffects {
                 recalc,

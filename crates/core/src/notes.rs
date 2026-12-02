@@ -1091,11 +1091,7 @@ fn read_biff_unicode(b: &[u8], at: usize) -> Option<String> {
     let flags = *b.get(at + 2)?;
     let wide = flags & 1 != 0;
     let byte_len = if wide { cch * 2 } else { cch };
-    let end = (at + 3 + byte_len).min(b.len());
-    if at + 3 > end {
-        return None;
-    }
-    let raw = &b[at + 3..end];
+    let raw = b.get(at + 3..at + 3 + byte_len)?;
     let s = if wide {
         let units: Vec<u16> = raw
             .chunks(2)
@@ -1105,7 +1101,7 @@ fn read_biff_unicode(b: &[u8], at: usize) -> Option<String> {
     } else {
         raw.iter().map(|&ch| ch as char).collect()
     };
-    Some(s.trim_matches('\0').trim().to_string())
+    Some(s)
 }
 
 /// 单表 BIFF8 批注（OBJ + TXO + CONTINUE + NOTE）状态机，供 `parse_xls_notes_stream` 与
@@ -1115,7 +1111,7 @@ pub(crate) struct XlsSheetNoteState {
     obj_texts: HashMap<u16, String>,
     raw_notes: Vec<(u32, u32, u16, String, String)>,
     last_comment_obj: Option<u16>,
-    pending_txo: Option<(u16, usize, String)>,
+    pending_txo: Option<(u16, usize, Vec<u16>)>,
 }
 
 impl XlsSheetNoteState {
@@ -1134,7 +1130,7 @@ impl XlsSheetNoteState {
 
         if typ != CONTINUE_REC {
             if let Some((oid, _, acc)) = self.pending_txo.take() {
-                self.obj_texts.insert(oid, acc);
+                self.obj_texts.insert(oid, String::from_utf16_lossy(&acc));
             }
         }
         match typ {
@@ -1152,7 +1148,7 @@ impl XlsSheetNoteState {
                 if let Some(oid) = self.last_comment_obj.take() {
                     let cch = u16le(body, 10).unwrap_or(0) as usize;
                     if cch > 0 {
-                        self.pending_txo = Some((oid, cch, String::new()));
+                        self.pending_txo = Some((oid, cch, Vec::with_capacity(cch)));
                     } else {
                         self.obj_texts.insert(oid, String::new());
                     }
@@ -1160,34 +1156,23 @@ impl XlsSheetNoteState {
             }
             CONTINUE_REC => {
                 if let Some((oid, rem, mut acc)) = self.pending_txo.take() {
-                    if !body.is_empty() && rem > 0 {
-                        let wide = body[0] & 1 != 0;
-                        if wide {
-                            let take_chars = ((body.len() - 1) / 2).min(rem);
-                            let raw = &body[1..1 + take_chars * 2];
-                            let units: Vec<u16> = raw
-                                .chunks(2)
-                                .map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)]))
-                                .collect();
-                            acc.push_str(&String::from_utf16_lossy(&units));
-                            if take_chars < rem {
-                                self.pending_txo = Some((oid, rem - take_chars, acc));
-                            } else {
-                                self.obj_texts.insert(oid, acc);
-                            }
-                        } else {
-                            let take_chars = (body.len() - 1).min(rem);
-                            for &ch in &body[1..1 + take_chars] {
-                                acc.push(ch as char);
-                            }
-                            if take_chars < rem {
-                                self.pending_txo = Some((oid, rem - take_chars, acc));
-                            } else {
-                                self.obj_texts.insert(oid, acc);
-                            }
-                        }
+                    let Some((&flags, raw)) = body.split_first() else {
+                        self.pending_txo = Some((oid, rem, acc));
+                        return;
+                    };
+                    let take = if flags & 1 != 0 {
+                        let n = (raw.len() / 2).min(rem);
+                        acc.extend(raw[..2 * n].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])));
+                        n
                     } else {
-                        self.obj_texts.insert(oid, acc);
+                        let n = raw.len().min(rem);
+                        acc.extend(raw[..n].iter().copied().map(u16::from));
+                        n
+                    };
+                    if take < rem {
+                        self.pending_txo = Some((oid, rem - take, acc));
+                    } else {
+                        self.obj_texts.insert(oid, String::from_utf16_lossy(&acc));
                     }
                 }
             }
@@ -1214,7 +1199,7 @@ impl XlsSheetNoteState {
 
     pub(crate) fn flush(&mut self) -> Vec<Note> {
         if let Some((oid, _, acc)) = self.pending_txo.take() {
-            self.obj_texts.insert(oid, acc);
+            self.obj_texts.insert(oid, String::from_utf16_lossy(&acc));
         }
         self.last_comment_obj = None;
         if self.raw_notes.is_empty() {
@@ -1223,18 +1208,13 @@ impl XlsSheetNoteState {
         }
         let mut sheet_notes = Vec::with_capacity(self.raw_notes.len());
         for (r, c, id_obj, author, inline_txt) in self.raw_notes.drain(..) {
-            let txt = self
-                .obj_texts
-                .get(&id_obj)
-                .cloned()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(inline_txt);
-            let txt = normalize_note_text(&txt);
-            if !txt.is_empty() {
+            // An empty TxO still represents an authored comment on this cell.
+            if let Some(text) = self.obj_texts.get(&id_obj).cloned()
+                .or_else(|| (!inline_txt.is_empty()).then_some(inline_txt)) {
                 sheet_notes.push(Note {
                     r,
                     c,
-                    text: txt,
+                    text,
                     author,
                 });
             }

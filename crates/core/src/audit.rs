@@ -1881,7 +1881,7 @@ fn serialize_page_canonical(
     count
 }
 
-type StateHashCacheKey = (bool, [u8; 32], Vec<u64>);
+type StateHashCacheKey = (bool, [u8; 32], Vec<crate::store::CellVersion>);
 
 fn state_hash_cache() -> &'static std::sync::Mutex<std::collections::VecDeque<(StateHashCacheKey, String)>> {
     static CACHE: std::sync::OnceLock<
@@ -1946,10 +1946,12 @@ fn workbook_meta_fingerprint(wb: &Workbook) -> [u8; 32] {
 }
 
 fn workbook_state_hash_inner(wb: &Workbook, legacy_v1_lossy: bool) -> String {
-    let sheet_versions: Vec<u64> = wb.sheets.iter().map(|s| s.cell_revision()).collect();
     let total_pages: usize = wb.sheets.iter().map(|s| s.cells().page_count()).sum();
     let cache_key = if total_pages >= 4 {
-        let key = (legacy_v1_lossy, workbook_meta_fingerprint(wb), sheet_versions);
+        // Revision numbers are local to a store. Retain lineage as well so
+        // independently loaded or divergently edited snapshots cannot alias.
+        let versions = wb.sheets.iter().map(|s| s.cell_version().clone()).collect();
+        let key = (legacy_v1_lossy, workbook_meta_fingerprint(wb), versions);
         if let Ok(guard) = state_hash_cache().lock() {
             if let Some((_, hit)) = guard.iter().find(|(k, _)| *k == key) {
                 return hit.clone();

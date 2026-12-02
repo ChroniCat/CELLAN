@@ -1,15 +1,53 @@
-use std::{borrow::Cow, fmt, ops::Deref, sync::Arc};
+use crate::biff_text::BiffText;
+use std::{
+    borrow::Cow,
+    fmt,
+    hash::{Hash, Hasher},
+    ops::Deref,
+    sync::Arc,
+};
 
 /// Spreadsheet strings are sequences of UTF-16 code units. Most can use the
 /// existing shared UTF-8 storage directly. Legacy MID and REPLACE may also
 /// return an unpaired surrogate, which must survive cell references and XLSX.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct CellText(Repr);
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug)]
 enum Repr {
     Unicode(Arc<str>),
     Unpaired(Arc<Unpaired>),
+    Biff(Arc<AnnotatedText>),
+}
+
+#[derive(Debug)]
+struct AnnotatedText {
+    display: Arc<str>,
+    source: Arc<BiffText>,
+}
+
+// Formula and lookup equality depend on UTF-16 text. Storage identity also
+// distinguishes source formatting and pronunciation attached to the literal.
+impl PartialEq for CellText {
+    fn eq(&self, other: &Self) -> bool {
+        match (self.unpaired_units(), other.unpaired_units()) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => self.as_ref() == other.as_ref(),
+            _ => false,
+        }
+    }
+}
+impl Eq for CellText {}
+impl Hash for CellText {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        if let Some(units) = self.unpaired_units() {
+            1u8.hash(state);
+            units.hash(state);
+        } else {
+            0u8.hash(state);
+            self.as_ref().hash(state);
+        }
+    }
 }
 
 #[derive(Debug, Eq, Hash, PartialEq)]
@@ -19,6 +57,30 @@ struct Unpaired {
 }
 
 impl CellText {
+    pub(crate) fn with_biff_text(display: Arc<str>, source: Arc<BiffText>) -> Self {
+        Self(Repr::Biff(Arc::new(AnnotatedText { display, source })))
+    }
+
+    pub(crate) fn biff_text(&self) -> Option<&BiffText> {
+        match &self.0 {
+            Repr::Biff(t) => Some(&t.source),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn shares_storage(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Repr::Unicode(a), Repr::Unicode(b)) => Arc::ptr_eq(a, b),
+            (Repr::Unpaired(a), Repr::Unpaired(b)) => Arc::ptr_eq(a, b),
+            (Repr::Biff(a), Repr::Biff(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn same_stored_value(&self, other: &Self) -> bool {
+        self.shares_storage(other) || (self == other && self.biff_text() == other.biff_text())
+    }
+
     pub fn from_utf16(units: Vec<u16>) -> Self {
         match String::from_utf16(&units) {
             Ok(text) => text.into(),
@@ -31,7 +93,7 @@ impl CellText {
 
     pub fn unpaired_units(&self) -> Option<&[u16]> {
         match &self.0 {
-            Repr::Unicode(_) => None,
+            Repr::Unicode(_) | Repr::Biff(_) => None,
             Repr::Unpaired(text) => Some(&text.units),
         }
     }
@@ -63,6 +125,7 @@ impl Deref for CellText {
         match &self.0 {
             Repr::Unicode(s) => s,
             Repr::Unpaired(s) => &s.display,
+            Repr::Biff(s) => &s.display,
         }
     }
 }

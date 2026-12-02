@@ -2218,6 +2218,7 @@ pub fn calc_snapshot_workbook(wb: &crate::model::Workbook) -> crate::model::Work
             snap.cleared = sh.cleared.clone();
             snap.spilled = sh.spilled.clone();
             snap.spill_shapes = sh.spill_shapes.clone();
+            snap.removed_spill_requires_recalc = sh.removed_spill_requires_recalc;
             snap.declared_dynamic_formulas = sh.declared_dynamic_formulas.clone();
             snap.arrays = sh.arrays.clone();
             snap.tables = sh.tables.clone();
@@ -2307,7 +2308,7 @@ pub fn install_guest_snapshot_into_workbook(
         let mut remap = Vec::with_capacity(src_styles.len());
         remap.push(0u16);
         for idx in 1..src_styles.len() {
-            remap.push(wb.styles.intern(src_styles.get(idx as u16).clone()));
+            remap.push(wb.styles.copy_from(&src_styles, idx as u16));
         }
         let map_id = |id: u16| -> u16 {
             if id == 0 {

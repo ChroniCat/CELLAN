@@ -38,6 +38,9 @@ pub struct Source {
     pub(crate) normalized: PathBuf,
     pub(crate) has_normalized: bool,
     pub(crate) attachments: Option<Arc<attachments::Original>>,
+    /// A passive CFB carrying only Workbook and document properties, captured
+    /// when a fully modeled validation workbook is opened without desktop Office.
+    pub(crate) native_properties: Option<Arc<attachments::Original>>,
     pub(crate) simple_biff_source: bool,
     pub(crate) wps_origin: bool,
     pub(crate) password_mode: Option<crate::crypto::biff::PasswordMode>,
@@ -71,6 +74,7 @@ impl Source {
             normalized: source_path,
             has_normalized: false,
             attachments: None,
+            native_properties: None,
             simple_biff_source: true,
             wps_origin: false,
             password_mode: None,
@@ -522,6 +526,7 @@ pub(crate) struct BiffPreflight {
     pub(crate) has_vba: bool,
     pub(crate) has_wps_ext: bool,
     pub(crate) has_extra_streams: bool,
+    pub(crate) native_validation_properties: bool,
     pub(crate) calc_manual: bool,
     pub(crate) has_file_sharing: bool,
     /// True iff BIFF8 globals contain a single valid non-zero RECALCID (0x01C1)
@@ -532,11 +537,14 @@ pub(crate) struct BiffPreflight {
     #[allow(dead_code)]
     pub(crate) has_shared_formulas: bool,
     /// True if the workbook stream contains features (CF/DV/charts/drawings/notes/
-    /// pivots/filters/arrays/rich text/user-defined names/complex links/tab colors/outlines)
+    /// pivots/filters/arrays/user-defined names/complex links/tab colors/outlines)
     /// that require Office COM conversion for full fidelity.
     pub(crate) needs_office: bool,
     /// Presentation only. References still prohibit Office conversion.
     pub(crate) preserved_references_only: bool,
+    /// If another feature routes this workbook through Office, import its BIFF
+    /// character resources alongside the normalized worksheet data.
+    pub(crate) has_character_resources: bool,
     /// True if pre-Office BIFF8 token scan detected a forbidden external-call
     /// function (`CALL`, `REGISTER`, `EXEC`, `RTD`, `RUN`, `EVALUATE`, `|`).
     pub(crate) has_unsafe_formula: bool,
@@ -624,7 +632,7 @@ fn decode_biff_chars(slice: &[u8], wide: bool) -> String {
 /// external-call functions or DDE `|` characters before passing the file to Office.
 /// Returns `Some(true)` if 100% scanned & passive, `Some(false)` if an unsafe
 /// construct was found, or `None` if an unrecognized/truncated Ptg was encountered.
-fn rgce_is_passive(rgce: &[u8]) -> Option<bool> {
+pub(crate) fn rgce_is_passive(rgce: &[u8]) -> Option<bool> {
     let mut i = 0usize;
     while i < rgce.len() {
         let ptg = rgce[i];
@@ -723,138 +731,6 @@ fn rgce_is_passive(rgce: &[u8]) -> Option<bool> {
 
 /// Zero-allocation scan over a BIFF8 `SST` (0x00FC) + trailing `CONTINUE` (0x003C)
 /// records to detect whether any shared string carries rich-text formatting runs.
-/// Returns `true` conservatively if any rich run is found or if SST framing is malformed.
-fn sst_has_rich_text(stream: &[u8], sst_rec_offset: usize) -> bool {
-    let mut chunks: Vec<&[u8]> = Vec::new();
-    let mut pos = sst_rec_offset;
-    let mut first = true;
-    while let Some(head) = stream.get(pos..pos + 4) {
-        let tag = u16::from_le_bytes([head[0], head[1]]);
-        let len = usize::from(u16::from_le_bytes([head[2], head[3]]));
-        if first {
-            if tag != 0x00FC {
-                return false;
-            }
-            first = false;
-        } else if tag != 0x003C {
-            break;
-        }
-        let end = pos + 4 + len;
-        let Some(body) = stream.get(pos + 4..end) else {
-            return true;
-        };
-        chunks.push(body);
-        pos = end;
-    }
-    if chunks.is_empty() || chunks[0].len() < 8 {
-        return true;
-    }
-    let unique = u32::from_le_bytes([chunks[0][4], chunks[0][5], chunks[0][6], chunks[0][7]]) as usize;
-    let mut ci = 0usize;
-    let mut off = 8usize;
-
-    let read_exact = |ci: &mut usize, off: &mut usize, dst: &mut [u8]| -> bool {
-        let mut written = 0usize;
-        while written < dst.len() {
-            while *ci < chunks.len() && *off >= chunks[*ci].len() {
-                *ci += 1;
-                *off = 0;
-            }
-            if *ci >= chunks.len() {
-                return false;
-            }
-            let avail = chunks[*ci].len() - *off;
-            let take = avail.min(dst.len() - written);
-            dst[written..written + take].copy_from_slice(&chunks[*ci][*off..*off + take]);
-            *off += take;
-            written += take;
-        }
-        true
-    };
-
-    let skip_raw = |ci: &mut usize, off: &mut usize, mut n: usize| -> bool {
-        while n > 0 {
-            while *ci < chunks.len() && *off >= chunks[*ci].len() {
-                *ci += 1;
-                *off = 0;
-            }
-            if *ci >= chunks.len() {
-                return false;
-            }
-            let avail = chunks[*ci].len() - *off;
-            let take = avail.min(n);
-            *off += take;
-            n -= take;
-        }
-        true
-    };
-
-    for _ in 0..unique {
-        while ci < chunks.len() && off >= chunks[ci].len() {
-            ci += 1;
-            off = 0;
-        }
-        if ci >= chunks.len() {
-            return true;
-        }
-        let mut hdr = [0u8; 3];
-        if !read_exact(&mut ci, &mut off, &mut hdr) {
-            return true;
-        }
-        let mut rem_chars = usize::from(u16::from_le_bytes([hdr[0], hdr[1]]));
-        let flags = hdr[2];
-        let mut wide = (flags & 0x01) != 0;
-        let has_ext = (flags & 0x04) != 0;
-        let has_rich = (flags & 0x08) != 0;
-        let mut c_run = 0usize;
-        if has_rich {
-            let mut b = [0u8; 2];
-            if !read_exact(&mut ci, &mut off, &mut b) {
-                return true;
-            }
-            c_run = usize::from(u16::from_le_bytes(b));
-            if c_run > 0 {
-                return true;
-            }
-        }
-        let mut cb_ext = 0usize;
-        if has_ext {
-            let mut b = [0u8; 4];
-            if !read_exact(&mut ci, &mut off, &mut b) {
-                return true;
-            }
-            cb_ext = u32::from_le_bytes(b) as usize;
-        }
-        while rem_chars > 0 {
-            if off >= chunks[ci].len() {
-                ci += 1;
-                if ci >= chunks.len() || chunks[ci].is_empty() {
-                    return true;
-                }
-                // CONTINUE splitting inside character data begins with 1-byte grbit.
-                wide = (chunks[ci][0] & 0x01) != 0;
-                off = 1;
-            }
-            let char_size = if wide { 2 } else { 1 };
-            let avail_bytes = chunks[ci].len() - off;
-            let avail_chars = avail_bytes / char_size;
-            if avail_chars == 0 {
-                return true;
-            }
-            let take = rem_chars.min(avail_chars);
-            off += take * char_size;
-            rem_chars -= take;
-        }
-        if c_run > 0 && !skip_raw(&mut ci, &mut off, c_run * 4) {
-            return true;
-        }
-        if cb_ext > 0 && !skip_raw(&mut ci, &mut off, cb_ext) {
-            return true;
-        }
-    }
-    false
-}
-
 /// Single-read preflight for BIFF8 CFB containers (`.xls`, `.et`, `.ett`).
 pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
     use sha2::{Digest, Sha256};
@@ -904,12 +780,22 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
 
         let mut has_vba = false;
         let mut has_extra_streams = false;
+        let mut has_document_properties = false;
+        let mut property_container_only = true;
+        let mut workbook_stream_count = 0;
         let mut unknown_stream_err: Option<anyhow::Error> = None;
 
         for e in cf.walk() {
             if e.path() == Path::new("/") {
                 continue;
             }
+            let is_workbook_stream = e.is_stream() && e.path().parent() == Some(Path::new("/"))
+                && (e.name().eq_ignore_ascii_case("Workbook") || e.name().eq_ignore_ascii_case("Book"));
+            workbook_stream_count += usize::from(is_workbook_stream);
+            property_container_only &= is_workbook_stream || (e.is_stream()
+                && e.path().parent() == Some(Path::new("/"))
+                && (e.name().eq_ignore_ascii_case("\u{5}SummaryInformation")
+                    || e.name().eq_ignore_ascii_case("\u{5}DocumentSummaryInformation")));
             if attachments::project_path(e.path()) {
                 has_vba = true;
             }
@@ -920,6 +806,7 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                 has_extra_streams = true;
             }
             if e.is_stream() {
+                has_document_properties |= e.len() > 0 && attachments::document_property_stream(e.path());
                 let name = e.name().to_ascii_lowercase();
                 let is_core = matches!(
                     name.as_str(),
@@ -965,6 +852,8 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                 has_shared_formulas: false,
                 needs_office: false,
                 preserved_references_only: false,
+                has_character_resources: false,
+                native_validation_properties: false,
                 has_unsafe_formula: false,
                 formula_scan_incomplete: false,
                 inspect_raw: Err(anyhow::anyhow!("工作簿已加密")),
@@ -995,6 +884,8 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                 has_shared_formulas: false,
                 needs_office: false,
                 preserved_references_only: false,
+                has_character_resources: false,
+                native_validation_properties: false,
                 has_unsafe_formula: false,
                 formula_scan_incomplete: false,
                 inspect_raw: Err(anyhow::anyhow!("缺少 Workbook 流")),
@@ -1068,6 +959,8 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
         let mut has_names_or_drawings = false;
         let mut reference_records_complete = true;
         let mut addin_supbook = false;
+        let mut has_character_resources = false;
+        let mut has_validation_records = false;
         let mut has_unsafe_formula = false;
         let mut formula_scan_incomplete = false;
 
@@ -1107,6 +1000,11 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                 if in_globals && bof_depth == 1 {
                     match tag {
                         0x00E0 => xf_count += 1,
+                        0x00fc if !has_character_resources => {
+                            has_character_resources = crate::xls_read::sst_has_character_resources(
+                                &wb_stream, offset + 4, body.len(),
+                            ).0;
+                        }
                         0x0085 => sheet_count += 1,
                         0x005B => has_file_sharing = true,
                         0x01C1 => {
@@ -1116,11 +1014,6 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                                 && u32::from_le_bytes([body[4], body[5], body[6], body[7]]) != 0
                             {
                                 has_valid_recalc_id = true;
-                            }
-                        }
-                        0x00FC if !needs_office => {
-                            if sst_has_rich_text(&wb_stream, offset) {
-                                needs_office = true;
                             }
                         }
                         _ => {}
@@ -1134,11 +1027,13 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                     has_uncalced = true;
                 }
 
+                has_validation_records |= matches!(tag, crate::xls_validation::DV | crate::xls_validation::DVAL);
                 // Security & structural validation matching `inspect_project`.
                 if tag == 0x01AE {
                     addin_supbook = in_globals && bof_depth == 1 && body == [1, 0, 1, 0x3a];
                 }
                 match tag {
+                    0x00d6 => has_character_resources = true,
                     0x0085 if body.get(5) != Some(&0) => {
                         if stream_err.is_none() {
                             stream_err = Some(anyhow::anyhow!("只支持普通工作表"));
@@ -1270,16 +1165,30 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                     0x0006 | 0x04BC | 0x0221 => reference_records_complete = false,
                     0x005D if preserved_drawing_object(body) => has_names_or_drawings = true,
                     0x00EC => has_names_or_drawings = true, // MSODRAWING
+                    0x01B2 | 0x01BE => {
+                        needs_office |= !crate::xls_validation::modeled_record(tag, body);
+                        if tag == 0x01BE {
+                            if let Some(formulas) = crate::xls_validation::formula_tokens(body) {
+                                for tokens in formulas.into_iter().filter(|v| !v.is_empty()) {
+                                    match rgce_is_passive(tokens) {
+                                        Some(true) => {}
+                                        Some(false) => has_unsafe_formula = true,
+                                        None => formula_scan_incomplete = true,
+                                    }
+                                }
+                            } else {
+                                formula_scan_incomplete = true;
+                            }
+                        }
+                    }
                     // Unmodeled BIFF8 feature records requiring Office conversion.
                     0x005D // Other OBJ
                     | 0x01B0 | 0x01B1 | 0x0879 | 0x087A // CF / CF12
-                    | 0x01B2 | 0x01BE                 // DVAL / DV
                     | 0x001C                          // NOTE (comments)
                     | 0x00B0                          // SXVIEW (pivot tables)
                     | 0x009B | 0x009D | 0x009E | 0x087E // AutoFilter
                     | 0x0800                          // HLINKTOOLTIP
                     | 0x0236                          // TABLE (data table)
-                    | 0x00D6                          // RSTRING (rich string cell)
                     => {
                         needs_office = true;
                     }
@@ -1335,6 +1244,19 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
             None if has_preservable_reference => Err(anyhow::anyhow!("文件含外部或加载项引用")),
             None => Ok(()),
         };
+        // Native BIFF reconstruction writes a Workbook-only CFB. A workbook which
+        // formerly needed Office for its validation must retain its other streams.
+        // The original-container Office and offline patch paths both preserve them.
+        let validation_properties = fmt == 56 && has_validation_records && has_document_properties;
+        let native_validation_properties = validation_properties && property_container_only
+            && workbook_stream_count == 1 && is_biff8 && !is_password_encrypted && !uses_default_password
+            && !has_file_sharing && !needs_office && !has_names_or_drawings
+            && !has_unsafe_formula && !formula_scan_incomplete
+            && inspect_stream.is_ok() && unknown_stream_err.is_none();
+        if validation_properties {
+            has_extra_streams = true;
+            unknown_stream_err.get_or_insert_with(|| anyhow::anyhow!("原件含须随数据验证工作簿保留的 OLE 文档属性流"));
+        }
         let inspect_raw = match unknown_stream_err {
             Some(e) => Err(e),
             None => match &inspect_stream {
@@ -1361,6 +1283,8 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
             has_shared_formulas,
             needs_office: needs_office || has_names_or_drawings,
             preserved_references_only,
+            native_validation_properties,
+            has_character_resources,
             has_unsafe_formula,
             formula_scan_incomplete,
             inspect_raw,

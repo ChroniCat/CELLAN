@@ -279,6 +279,46 @@ pub fn load(path: &Path) -> HashMap<String, Vec<Table>> {
 }
 
 impl Table {
+    /// Apply a column edit to names and their positional OOXML properties together.
+    /// Each slot contains its previous index, or None for a newly inserted column.
+    pub(crate) fn remap_columns(&mut self, order: &[Option<usize>]) {
+        let old_ids = self.stable_column_ids();
+        let old_names: std::collections::HashSet<&str> =
+            self.columns.iter().map(String::as_str).collect();
+        let mut next_name = self.columns.len() + 1;
+        let names = order.iter().map(|old| match old {
+            Some(i) => self.columns[*i].clone(),
+            None => loop {
+                let name = format!("列{next_name}");
+                next_name += 1;
+                if !old_names.contains(name.as_str()) {
+                    break name;
+                }
+            },
+        }).collect::<Vec<_>>();
+        if self.totals_row || !self.totals_fns.is_empty() {
+            self.totals_fns = order.iter().map(|old| match old {
+                Some(i) => self.effective_totals_function(*i).to_owned(),
+                None => "none".into(),
+            }).collect();
+        }
+        self.column_ids = order.iter().map(|old| old.map_or(0, |i| old_ids[i])).collect();
+        self.columns = names;
+        self.column_ids = self.stable_column_ids();
+        if !self.calculated_columns.is_empty() {
+            let kept: std::collections::HashSet<&str> = self.columns.iter().map(String::as_str).collect();
+            self.calculated_columns.retain(|name, _| kept.contains(name.as_str()));
+        }
+    }
+
+    /// Legacy tables can omit trailing functions. Resolve those defaults
+    /// before changing column positions or emitting the OOXML attributes.
+    fn effective_totals_function(&self, index: usize) -> &str {
+        self.totals_fns.get(index).map(String::as_str)
+            .filter(|f| !f.is_empty())
+            .unwrap_or(if index == 0 { "none" } else { "sum" })
+    }
+
     /// Keep every existing distinct positive ID, then allocate IDs for new columns.
     pub fn stable_column_ids(&self) -> Vec<u32> {
         let mut reserved = std::collections::HashSet::new();
@@ -315,8 +355,8 @@ pub(crate) fn table_xml_with_tables(t: &Table, id: u32, formula_names: &crate::F
     for (i, name) in t.columns.iter().enumerate() {
         let id = ids[i];
         if t.totals_row {
-            let custom_fn = t.totals_fns.get(i).map(|s| s.as_str()).unwrap_or("");
-            if i == 0 && (custom_fn.is_empty() || custom_fn == "none") {
+            let custom_fn = t.effective_totals_function(i);
+            if i == 0 && custom_fn == "none" {
                 cols.push_str(&format!(
                     "<tableColumn id=\"{}\" name=\"{}\" totalsRowLabel=\"总计\"/>",
                     id,
@@ -325,12 +365,11 @@ pub(crate) fn table_xml_with_tables(t: &Table, id: u32, formula_names: &crate::F
             } else if custom_fn == "none" {
                 cols.push_str(&format!("<tableColumn id=\"{}\" name=\"{}\"/>", id, esc(name)));
             } else {
-                let fn_name = if custom_fn.is_empty() { "sum" } else { custom_fn };
                 cols.push_str(&format!(
                     "<tableColumn id=\"{}\" name=\"{}\" totalsRowFunction=\"{}\"/>",
                     id,
                     esc(name),
-                    esc(fn_name)
+                    esc(custom_fn)
                 ));
             }
         } else {

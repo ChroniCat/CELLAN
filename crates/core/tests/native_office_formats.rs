@@ -110,6 +110,19 @@ fn creates_all_native_targets_from_new_workbook() {
 fn legacy_xor_keeps_password_when_upgrading_a_rich_xls_in_place() {
     use sheetcore::model::CellRef;
     use std::io::Read;
+    fn filepass(path: &Path) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        cfb::open(path).unwrap().open_stream("Workbook").unwrap().read_to_end(&mut bytes).unwrap();
+        let mut rest = bytes.as_slice();
+        while rest.len() >= 4 {
+            let id = u16::from_le_bytes(rest[..2].try_into().unwrap());
+            let len = usize::from(u16::from_le_bytes(rest[2..4].try_into().unwrap()));
+            let (body, following) = rest[4..].split_at(len);
+            if id == 0x2f { return body.to_vec(); }
+            rest = following;
+        }
+        panic!("missing FILEPASS");
+    }
     office_compat::enable();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("legacy.xls");
@@ -130,6 +143,37 @@ fn legacy_xor_keeps_password_when_upgrading_a_rich_xls_in_place() {
         },
     );
     wb.sheet_mut(0).notes_dirty = true;
+    // A classic note now stays on the native writer and preserves the original XOR mode.
+    assert!(sheetcore::xls_write::compatibility_warnings(&wb).is_empty());
+    let copy = dir.path().join("native-note.xls");
+    xlsx::save_atomic(&copy, &wb).unwrap();
+    assert_eq!(filepass(&copy), filepass(&path));
+    let reopened = xlsx::load_with_password(&copy, password).unwrap();
+    assert_eq!(reopened.sheet(0).notes[&key], wb.sheet(0).notes[&key]);
+
+    // Editable BIFF validations can use the native writer and the original cipher.
+    wb.sheet_mut(0).dv.push(sheetcore::dv::DataValidation {
+        ranges: vec![(0, 0, 0, 0)],
+        kind: sheetcore::dv::DvKind::Whole,
+        f1: "0".into(),
+        f2: "100".into(),
+        ..Default::default()
+    });
+    wb.sheet_mut(0).dv_dirty = true;
+    let native_dv = dir.path().join("native-dv.xls");
+    xlsx::save_atomic(&native_dv, &wb).unwrap();
+    assert_eq!(filepass(&native_dv), filepass(&path));
+    assert_eq!(xlsx::load_with_password(&native_dv, password).unwrap().sheet(0).dv, wb.sheet(0).dv);
+
+    // Conditional formatting still exercises the provider and its password-family check.
+    use sheetcore::cf::{CfBlock, CfKind, CfOp, CfRule, Dxf};
+    let sheet = wb.sheet_mut(0);
+    sheet.cf.dxfs.push(Dxf { bold: true, ..Default::default() });
+    sheet.cf.blocks.push(CfBlock {
+        ranges: vec![(0,0,0,0)],
+        rules: vec![CfRule { kind: CfKind::CellIs { op: CfOp::Greater, a: "7".into(), b: String::new(), dxf: 0 }, stop: false, priority: 1 }],
+    });
+    sheet.cf_dirty = true;
     assert!(
         sheetcore::xls_write::compatibility_warnings(&wb)
             .iter()
@@ -145,17 +189,9 @@ fn legacy_xor_keeps_password_when_upgrading_a_rich_xls_in_place() {
     let actual = xlsx::load_with_password(&path, password).unwrap();
     assert_eq!(actual.sheet(0).notes[&key].text, "已复核");
     assert_eq!(actual.sheet(0).value(0, 0), Value::Number(77.));
-    let mut cf = cfb::open(&path).unwrap();
-    let mut bytes = Vec::new();
-    cf.open_stream("Workbook")
-        .unwrap()
-        .read_to_end(&mut bytes)
-        .unwrap();
-    let mut at = 0;
-    while bytes[at..at + 2] != [0x2f, 0] {
-        at += 4 + usize::from(u16::from_le_bytes([bytes[at + 2], bytes[at + 3]]));
-    }
-    let header = &bytes[at + 4..];
+    assert_eq!(actual.sheet(0).dv.len(), 1);
+    assert_eq!(actual.sheet(0).cf.blocks.len(), 1);
+    let header = filepass(&path);
     assert_eq!(&header[..6], &[1, 0, 4, 0, 2, 0]);
     assert_eq!(u32::from_le_bytes(header[30..34].try_into().unwrap()), 128);
     assert!(

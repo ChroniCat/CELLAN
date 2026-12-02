@@ -252,6 +252,15 @@ impl HiddenIndices {
         *self = Self::default();
     }
 
+    fn invalidate_lazy_set(&mut self) {
+        // Another snapshot can still initialize a shared, currently empty OnceLock.
+        if let Some(cache) = Arc::get_mut(&mut self.lazy_set) {
+            cache.take();
+        } else {
+            self.lazy_set = Arc::new(OnceLock::new());
+        }
+    }
+
     fn refresh_meta(&mut self) {
         self.len = self
             .intervals
@@ -264,9 +273,7 @@ impl HiddenIndices {
         } else if !self.overflow.is_empty() {
             self.overflow = Arc::new(Vec::new());
         }
-        if self.lazy_set.get().is_some() {
-            self.lazy_set = Arc::new(OnceLock::new());
-        }
+        self.invalidate_lazy_set();
         self.revision = layout_revision();
     }
 
@@ -304,9 +311,7 @@ impl HiddenIndices {
                 if (end as usize) >= STATIC_INDEX_CAP {
                     self.overflow = Arc::new(build_overflow_from_intervals(&self.intervals));
                 }
-                if self.lazy_set.get().is_some() {
-                    self.lazy_set = Arc::new(OnceLock::new());
-                }
+                self.invalidate_lazy_set();
                 self.revision = layout_revision();
                 return;
             }
@@ -317,9 +322,7 @@ impl HiddenIndices {
             if (end as usize) >= STATIC_INDEX_CAP {
                 self.overflow = Arc::new(build_overflow_from_intervals(&self.intervals));
             }
-            if self.lazy_set.get().is_some() {
-                self.lazy_set = Arc::new(OnceLock::new());
-            }
+            self.invalidate_lazy_set();
             self.revision = layout_revision();
             return;
         }
@@ -352,9 +355,7 @@ impl HiddenIndices {
         } else if !self.overflow.is_empty() {
             self.overflow = Arc::new(Vec::new());
         }
-        if self.lazy_set.get().is_some() {
-            self.lazy_set = Arc::new(OnceLock::new());
-        }
+        self.invalidate_lazy_set();
         self.revision = layout_revision();
     }
 
@@ -405,9 +406,7 @@ impl HiddenIndices {
         } else if !self.overflow.is_empty() {
             self.overflow = Arc::new(Vec::new());
         }
-        if self.lazy_set.get().is_some() {
-            self.lazy_set = Arc::new(OnceLock::new());
-        }
+        self.invalidate_lazy_set();
         self.revision = layout_revision();
     }
 
@@ -744,9 +743,7 @@ impl Extend<u32> for HiddenIndices {
             let len = new_intervals.iter().map(|&(lo, hi)| (hi - lo) as usize + 1).sum();
             self.intervals = Arc::new(new_intervals);
             self.overflow = Arc::new(overflow);
-            if self.lazy_set.get().is_some() {
-                self.lazy_set = Arc::new(OnceLock::new());
-            }
+            self.invalidate_lazy_set();
             self.len = len;
             self.revision = layout_revision();
             return;
@@ -868,11 +865,16 @@ impl Axis {
         &self.spans
     }
 
-    fn zero_intervals(spans: &[Span]) -> impl Iterator<Item = (u32, u32)> + '_ {
-        spans
-            .iter()
-            .filter(|s| s.size <= 0.0)
-            .map(|s| (s.start, s.end))
+    fn visibility_overrides(spans: &[Span], default_hidden: bool) -> impl Iterator<Item = (u32, u32)> + '_ {
+        let mut spans = spans.iter().filter(move |s| (s.size <= 0.0) != default_hidden).peekable();
+        std::iter::from_fn(move || {
+            let first = spans.next()?;
+            let mut end = first.end;
+            while let Some(next) = spans.next_if(|s| end.checked_add(1) == Some(s.start)) {
+                end = next.end;
+            }
+            Some((first.start, end))
+        })
     }
 
     /// Recompute prefix `start_px` / `end_px`, coalesce adjacent identical-size spans,
@@ -916,7 +918,8 @@ impl Axis {
         }
 
         let zero_changed = (self.default <= 0.0) != prev_default_zero
-            || !Self::zero_intervals(&self.spans).eq(Self::zero_intervals(&merged));
+            || !Self::visibility_overrides(&self.spans, prev_default_zero)
+                .eq(Self::visibility_overrides(&merged, prev_default_zero));
 
         let has_overflow = merged.last().is_some_and(|s| (s.end as usize) >= STATIC_INDEX_CAP);
         if has_overflow {
@@ -957,7 +960,7 @@ impl Axis {
         // (for example, row-by-row autofit or OOXML parsing).
         let can_tail_append = self.spans.last().is_none_or(|last| i > last.end);
         if can_tail_append {
-            let zero_affected = size <= 0.0;
+            let zero_affected = (size <= 0.0) != (self.default <= 0.0);
             let (prev_end, prev_end_px, same_size) = match self.spans.last() {
                 Some(last) => (
                     Some(last.end),
@@ -1094,6 +1097,9 @@ impl Axis {
 
         for &(p_lo, p_hi, p_val) in patches {
             while let Some((s_lo, s_hi, s_sz)) = cur_span {
+                if s_lo > p_hi {
+                    break;
+                }
                 if s_hi < p_lo {
                     raw.push((s_lo, s_hi, s_sz));
                     si += 1;
@@ -1553,10 +1559,10 @@ impl Axis {
         if self.spans.is_empty() {
             return;
         }
-        let had_zero = self.spans.iter().any(|s| s.size <= 0.0);
+        let visibility_changed = self.spans.iter().any(|s| (s.size <= 0.0) != (self.default <= 0.0));
         let rev = layout_revision();
         self.revision = rev;
-        if had_zero {
+        if visibility_changed {
             self.zero_size_revision = rev;
         }
         self.spans = Default::default();

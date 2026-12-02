@@ -289,7 +289,7 @@ impl crate::SheetApp {
         self.record_revision(label, &deltas);
         self.undo.push_tx(sheetcore::tx::TxCommit {
             label:label.into(), focus:(self.sheet_idx,self.sel.0,self.sel.1), by_site:0,
-            delta:sheetcore::tx::TxDelta::CellBatch { deltas, sheet_ids, rich }, effects:effects.clone(),
+            delta:sheetcore::tx::TxDelta::CellBatch { deltas, sheet_ids, rich, overwritten_spills: Vec::new() }, effects:effects.clone(),
         });
         self.apply_tx_effects(label, &effects);
     }

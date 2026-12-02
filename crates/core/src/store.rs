@@ -3001,14 +3001,14 @@ fn dict_lookup_or_insert(dict: &mut Vec<Value>, text: &crate::model::CellText) -
     // Fast 1-slot MRU check on the most recently inserted dictionary entry.
     if dict.len() > 1
         && let Value::Text(last) = &dict[dict.len() - 1]
-        && Arc::ptr_eq(last, text)
+        && last.shares_storage(text)
     {
         return Some((dict.len() - 1) as u8);
     }
     // Pointer equality pass first (nanoseconds for interned/SST strings).
     for (idx, item) in dict.iter().enumerate().skip(1) {
         if let Value::Text(existing) = item
-            && Arc::ptr_eq(existing, text)
+            && existing.shares_storage(text)
         {
             return Some(idx as u8);
         }
@@ -3016,7 +3016,7 @@ fn dict_lookup_or_insert(dict: &mut Vec<Value>, text: &crate::model::CellText) -
     // Content equality fallback.
     for (idx, item) in dict.iter().enumerate().skip(1) {
         if let Value::Text(existing) = item
-            && existing == text
+            && existing.same_stored_value(text)
         {
             return Some(idx as u8);
         }
@@ -4414,6 +4414,15 @@ pub enum CellView<'a> {
 
 impl<'a> CellView<'a> {
     #[inline]
+    pub(crate) fn literal_text(&self) -> Option<&'a crate::model::CellText> {
+        match *self {
+            Self::Value(Value::Text(t)) => Some(t),
+            Self::Cell(Cell { value: Value::Text(t), formula: None }) => Some(t),
+            _ => None,
+        }
+    }
+
+    #[inline]
     pub fn value(&self) -> Cow<'a, Value> {
         match *self {
             Self::Number(n) => Cow::Owned(Value::Number(n)),
@@ -4543,6 +4552,9 @@ impl<'a> CellView<'a> {
 
     #[inline]
     pub fn eq_cell(&self, other: &Cell) -> bool {
+        if other.formula.is_none() && let Value::Text(b) = &other.value && let Some(a) = self.literal_text() {
+            return a.same_stored_value(b);
+        }
         match *self {
             Self::Number(n) => other.formula.is_none() && other.value == Value::Number(n),
             Self::Value(v) => other.formula.is_none() && other.value == *v,
@@ -5506,6 +5518,9 @@ pub struct Store {
     /// but NOT when `set_formula_cache` updates a formula cell's cached result.
     pub(crate) input_version: CellVersion,
     len: usize,
+    // get_mut lends an ordinary &mut Cell. Until the next occupancy-changing
+    // operation, this coordinate may have become blank behind the stored count.
+    borrowed_cell: Option<CellRef>,
     formula_count: OnceLock<usize>,
     // Valid for this snapshot. Removing a boundary cell invalidates it until the next read.
     bounds: OnceLock<Option<(u32, u32, u32, u32)>>,
@@ -5520,6 +5535,7 @@ impl Default for Store {
             version: CellVersion::default(),
             input_version: CellVersion::default(),
             len: 0,
+            borrowed_cell: None,
             formula_count: OnceLock::from(0usize),
             bounds: OnceLock::new(),
         }
@@ -5810,7 +5826,23 @@ impl Store {
     }
 
     pub fn len(&self) -> usize {
-        self.len
+        self.len - usize::from(self.borrowed_cell.is_some_and(|k| !self.contains(k.row, k.col)))
+    }
+
+    fn finish_cell_edit(&mut self) {
+        let Some(k) = self.borrowed_cell.take() else { return };
+        if self.contains(k.row, k.col) {
+            return;
+        }
+        self.len -= 1;
+        let pi = k.row / PAGE_ROWS;
+        if self.page(pi).and_then(|page| page.cols.get(k.col)).is_some_and(|s| s.is_empty()) {
+            let page = self.page_mut_existing(pi).unwrap();
+            page.cols.remove(k.col);
+            if page.is_empty() {
+                self.remove_page(pi);
+            }
+        }
     }
 
     /// 诊断用：返回 (页数, 实际已分配列块数, 这些槽位里的容量总数)。
@@ -5829,7 +5861,7 @@ impl Store {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len() == 0
     }
 
     #[inline]
@@ -5844,6 +5876,7 @@ impl Store {
         self.page_bits.clear();
         self.far_pages = None;
         self.len = 0;
+        self.borrowed_cell = None;
         self.formula_count = OnceLock::from(0usize);
         self.bounds.take();
     }
@@ -5909,6 +5942,7 @@ impl Store {
     }
 
     pub fn get_mut(&mut self, r: u32, c: u32) -> Option<&mut Cell> {
+        self.finish_cell_edit();
         let (pi, ro) = Self::split(r);
         if !self.page(pi).is_some_and(|p| p.contains(ro, c)) {
             return None;
@@ -5917,6 +5951,7 @@ impl Store {
         self.formula_count.take();
         Self::invalidate_boundary(&mut self.bounds, r, c);
         self.bump_input_and_version();
+        self.borrowed_cell = Some(CellRef::new(r, c));
         let page = self.page_mut_existing(pi)?;
         page.may_have_qualified_formula = true;
         page.may_have_formula = true;
@@ -5930,6 +5965,7 @@ impl Store {
     }
 
     pub(crate) fn set_formula_cache(&mut self, r: u32, c: u32, value: Value) {
+        self.finish_cell_edit();
         let (pi, ro) = Self::split(r);
         let page = if (pi as usize) < self.pages.len() {
             let Some(arc) = self.pages[pi as usize].as_mut() else {
@@ -6004,6 +6040,7 @@ impl Store {
         c2: u32,
         cleared: &mut CellJournal,
     ) -> usize {
+        self.finish_cell_edit();
         if r1 > r2 || c1 > c2 || self.len == 0 {
             return 0;
         }
@@ -6185,6 +6222,7 @@ impl Store {
     /// 写入单元格；cell 为空白时等价于删除
     #[inline]
     pub fn set(&mut self, r: u32, c: u32, cell: Cell) {
+        self.finish_cell_edit();
         if cell.is_blank() {
             if self.remove(r, c).is_none() {
                 self.bump_input_and_version();
@@ -6225,6 +6263,7 @@ impl Store {
     }
 
     pub fn remove(&mut self, r: u32, c: u32) -> Option<Cell> {
+        self.finish_cell_edit();
         let (pi, ro) = Self::split(r);
         if !self.page(pi).is_some_and(|p| p.contains(ro, c)) {
             return None;
@@ -6663,6 +6702,7 @@ impl Store {
         map: impl Fn(u32) -> Option<u32>,
         cleared: &mut CellJournal,
     ) {
+        self.finish_cell_edit();
         if self.len == 0 {
             return;
         }
@@ -7073,6 +7113,7 @@ impl Store {
         map: impl Fn(u32) -> u32,
         cleared: &mut CellJournal,
     ) {
+        self.finish_cell_edit();
         if lo >= hi || self.len == 0 {
             return;
         }
@@ -7507,6 +7548,7 @@ impl Store {
         c2: u32,
         cleared: &mut CellJournal,
     ) -> usize {
+        self.finish_cell_edit();
         if r1 > r2 || c1 > c2 || self.len == 0 {
             return 0;
         }
@@ -7590,6 +7632,7 @@ impl Store {
         delete: bool,
         cleared: &mut CellJournal,
     ) {
+        self.finish_cell_edit();
         if n == 0 || c1 > c2 || self.len == 0 {
             return;
         }
@@ -7844,41 +7887,7 @@ impl Store {
             Some((pi, Arc::new(new_page)))
         };
 
-        let updates: Vec<(u32, Arc<Page>)> = if candidate_pages.len() >= 16 {
-            let n_threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .min(8)
-                .min(candidate_pages.len());
-            let chunk_size = candidate_pages.len().div_ceil(n_threads);
-            let mut all = Vec::new();
-            std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(n_threads);
-                for chunk in candidate_pages.chunks(chunk_size) {
-                    let proc_ref = &process_page;
-                    handles.push(s.spawn(move || {
-                        let mut local = Vec::new();
-                        for &(pi, page) in chunk {
-                            if let Some(upd) = proc_ref(pi, page) {
-                                local.push(upd);
-                            }
-                        }
-                        local
-                    }));
-                }
-                for h in handles {
-                    if let Ok(local) = h.join() {
-                        all.extend(local);
-                    }
-                }
-            });
-            all
-        } else {
-            candidate_pages
-                .iter()
-                .filter_map(|&(pi, page)| process_page(pi, page))
-                .collect()
-        };
+        let updates = build_remapped_pages(&candidate_pages, |&(pi, page)| process_page(pi, page));
 
         if updates.is_empty() {
             return false;
@@ -7909,6 +7918,7 @@ impl Store {
         mut columns: Vec<GatheredColumn>,
         cleared: &mut CellJournal,
     ) {
+        self.finish_cell_edit();
         if columns.is_empty() || p_lo > p_hi {
             return;
         }
@@ -8593,11 +8603,10 @@ impl Store {
                     }));
                 }
                 for h in handles {
-                    if let Ok(local) = h.join() {
-                        for br in local {
-                            sum_changed += br.changed_cells;
-                            per_col[br.col_idx].push(br);
-                        }
+                    let local = h.join().unwrap_or_else(|err| std::panic::resume_unwind(err));
+                    for br in local {
+                        sum_changed += br.changed_cells;
+                        per_col[br.col_idx].push(br);
                     }
                 }
             });
@@ -8722,7 +8731,7 @@ impl Store {
 
     /// 稀疏保护：某页实际使用的格子占比过低时报告出来（调参用）
     pub fn dense_stats(&self) -> (usize, usize) {
-        let used = self.len;
+        let used = self.len();
         let alloc: usize = self
             .iter_pages()
             .map(|(_, p)| p.cols.iter_entries().map(|(_, c)| c.len()).sum::<usize>())
@@ -9466,6 +9475,9 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod state_machine;
 
 #[cfg(test)]
 mod wave5_storage_tests {

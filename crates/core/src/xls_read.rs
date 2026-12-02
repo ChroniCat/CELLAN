@@ -7,6 +7,8 @@
 //!   样式（`PALETTE`/`FONT`/`FORMAT`/`XF`/`XFExt`）、行列宽/高/隐藏/冻结/合并/超链接/保护/批注与兼容诊断；
 //! - 保留旧入口 `read_stream` / `load` / `load_from_stream` / `read_calc_manual*` / `read_date1904` 完全兼容。
 
+use crate::biff_text::{BiffPhonetics, BiffText, TextFonts, checked_runs};
+use crate::cell_text::CellText;
 use crate::model::{Cell, CellRef, Sheet, SheetVisibility, Value, Workbook};
 use crate::richtext::RichRun;
 use crate::xls_formula::{
@@ -15,7 +17,8 @@ use crate::xls_formula::{
 };
 use crate::xls_layout::{SCL, WINDOW2};
 use crate::xls_style::{BiffStyleBuilder, ResolvedFont};
-use anyhow::{Result, bail};
+use crate::xls_validation::{DVAL, DV};
+use anyhow::{Context, Result, bail, ensure};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -75,6 +78,107 @@ fn u32le(b: &[u8], i: usize) -> Option<u32> {
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+fn is_biff8_workbook(stream: &[u8]) -> bool {
+    u16le(stream, 0) == Some(BOF)
+        && u16le(stream, 4) == Some(0x0600)
+        && u16le(stream, 6) == Some(0x0005)
+}
+
+fn check_sheet_bounds(
+    start: usize,
+    limit: usize,
+    globals_end: usize,
+    stream_len: usize,
+) -> Result<()> {
+    ensure!(
+        globals_end <= start && start < limit && limit <= stream_len,
+        "工作表偏移错误"
+    );
+    Ok(())
+}
+
+fn check_sheet_bof(stream: &[u8], start: usize, worksheet: bool) -> Result<()> {
+    ensure!(
+        u16le(stream, start) == Some(BOF)
+            && u16le(stream, start + 2).is_some_and(|len| len >= 4)
+            && u16le(stream, start + 4) == Some(0x0600)
+            && (!worksheet || u16le(stream, start + 6) == Some(0x0010)),
+        "工作表 BOF 与 BOUNDSHEET 不匹配"
+    );
+    Ok(())
+}
+
+fn next_record<'a>(stream: &'a [u8], pos: &mut usize) -> Result<(u16, &'a [u8])> {
+    let typ = u16le(stream, *pos).context("BIFF8 子流截断或缺少 EOF")?;
+    let len = u16le(stream, *pos + 2).context("BIFF8 记录头不完整")?;
+    let start = *pos + 4;
+    let end = start + usize::from(len);
+    let body = stream.get(start..end).context("BIFF8 记录体不完整")?;
+    *pos = end;
+    Ok((typ, body))
+}
+
+fn scan_sheet_records(
+    stream: &[u8],
+    start: usize,
+    worksheet: bool,
+    mut visit: impl FnMut(u16, &[u8]),
+) -> Result<()> {
+    check_sheet_bof(stream, start, worksheet)?;
+    let mut pos = start;
+    let mut depth = 0usize;
+    loop {
+        let (typ, body) = next_record(stream, &mut pos)?;
+        visit(typ, body);
+        match typ {
+            BOF => depth += 1,
+            EOF => {
+                ensure!(body.is_empty(), "工作表 EOF 记录长度错误");
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The compatibility readers can return partial data from a truncated worksheet.
+/// Check the record envelopes before sending a BIFF8 stream to one of those readers.
+pub(crate) fn validate_biff8_for_fallback(stream: &[u8]) -> Result<()> {
+    if !is_biff8_workbook(stream) {
+        return Ok(());
+    }
+    let mut slots = Vec::new();
+    let mut pos = 0;
+    loop {
+        let start = pos;
+        let (typ, body) = next_record(stream, &mut pos)?;
+        match typ {
+            BOF => ensure!(body.len() >= 4 && start == 0, "工作簿全局记录不完整"),
+            BOUNDSHEET => {
+                ensure!(body.len() >= 8, "工作表 BOUNDSHEET 不完整");
+                slots.push((u32le(body, 0).unwrap() as usize, body[5] == 0));
+            }
+            EOF => {
+                ensure!(body.is_empty(), "工作簿全局记录不完整");
+                break;
+            }
+            _ => {}
+        }
+    }
+    ensure!(!slots.is_empty(), "没有 BOUNDSHEET");
+    slots.sort_unstable_by_key(|slot| slot.0);
+    let globals_end = pos;
+    for (idx, &(start, worksheet)) in slots.iter().enumerate() {
+        let limit = slots.get(idx + 1).map_or(stream.len(), |slot| slot.0);
+        check_sheet_bounds(start, limit, globals_end, stream.len())?;
+        scan_sheet_records(&stream[..limit], start, worksheet, |_, _| {})?;
+    }
+    Ok(())
+}
+
 /// BIFF8 8-bit 压缩字符串按 MS-XLS 规范为 ISO-8859-1（逐字节零扩展为码点），不能用 UTF-8 lossy。
 #[inline]
 fn decode_latin1(raw: &[u8]) -> String {
@@ -115,9 +219,12 @@ fn rk_value(rk: u32) -> f64 {
 pub(crate) fn biff_unmodeled_feature(id: u16, body: &[u8]) -> Option<&'static str> {
     match id {
         0x01B0 | 0x01B1 | 0x0879 | 0x087A => Some("条件格式"),
-        0x01B2 | 0x01BE => Some("数据验证"),
+        // Compatibility readers do not populate Sheet::dv. Only the full native
+        // reader below may clear this diagnostic after decoding the collection.
+        DVAL | DV => Some("数据验证"),
         0x00EC | 0x005D => Some("图形、图表或嵌入对象"),
         0x001C => Some("批注"),
+        RSTRING => Some("RSTRING 分段格式"),
         0x00B0 => Some("数据透视表"),
         0x009B | 0x009D | 0x009E | 0x087E => Some("筛选条件"),
         0x01B8 if crate::xls_hyperlink::decode(body).is_none() => Some("复杂超链接"),
@@ -226,136 +333,28 @@ pub struct BiffPreflight {
     pub xf_count: usize,
 }
 
-/// 零分配快速检查 SST + CONTINUE 中是否存在富文本运行（`flags & 0x08 != 0 && c_run > 0`）。
-fn sst_has_rich_runs(stream: &[u8], start: usize, len: usize) -> (bool, usize) {
-    let mut chunks: Vec<&[u8]> = Vec::with_capacity(4);
-    let end0 = (start + len).min(stream.len());
-    if start >= end0 {
-        return (false, end0);
+/// Scan SST headers without materializing text, fonts or phonetic data. The
+/// record cursor still follows compression changes when skipping character data.
+/// An incomplete scan cannot rule out later resources before an Office conversion.
+pub(crate) fn sst_has_character_resources(stream: &[u8], start: usize, len: usize) -> (bool, usize) {
+    if start > stream.len() {
+        return (true, stream.len());
     }
-    chunks.push(&stream[start..end0]);
-    let mut i = end0;
-    while i + 4 <= stream.len() {
-        let t = u16le(stream, i).unwrap();
-        if t != CONTINUE {
-            break;
-        }
-        let l = u16le(stream, i + 2).unwrap() as usize;
-        let s = (i + 4).min(stream.len());
-        let e = (i + 4 + l).min(stream.len());
-        chunks.push(&stream[s..e]);
-        i = e;
-    }
-    if chunks[0].len() < 8 {
-        return (false, i);
-    }
-    let unique = u32le(chunks[0], 4).unwrap_or(0) as usize;
-    let mut ci = 0usize;
-    let mut off = 8usize;
-
-    let advance = |chunks: &[&[u8]], ci: &mut usize, off: &mut usize| -> bool {
-        while *ci < chunks.len() && *off >= chunks[*ci].len() {
-            *ci += 1;
-            *off = 0;
-        }
-        *ci < chunks.len()
+    let mut input = StringChunks::new(stream, start, len, 8);
+    let Some(unique) = u32le(input.chunks[0], 4) else {
+        return (true, input.after);
     };
-    let read_u8 = |chunks: &[&[u8]], ci: &mut usize, off: &mut usize| -> Option<u8> {
-        if !advance(chunks, ci, off) {
-            return None;
-        }
-        let b = chunks[*ci][*off];
-        *off += 1;
-        Some(b)
-    };
-    let read_u16 = |chunks: &[&[u8]], ci: &mut usize, off: &mut usize| -> Option<u16> {
-        Some(u16::from_le_bytes([
-            read_u8(chunks, ci, off)?,
-            read_u8(chunks, ci, off)?,
-        ]))
-    };
-    let read_u32 = |chunks: &[&[u8]], ci: &mut usize, off: &mut usize| -> Option<u32> {
-        Some(u32::from_le_bytes([
-            read_u8(chunks, ci, off)?,
-            read_u8(chunks, ci, off)?,
-            read_u8(chunks, ci, off)?,
-            read_u8(chunks, ci, off)?,
-        ]))
-    };
-    let skip_raw = |chunks: &[&[u8]], ci: &mut usize, off: &mut usize, mut n: usize| -> bool {
-        while n > 0 {
-            if !advance(chunks, ci, off) {
-                return false;
-            }
-            let take = (chunks[*ci].len() - *off).min(n);
-            *off += take;
-            n -= take;
-        }
-        true
-    };
-
     for _ in 0..unique {
-        if !advance(&chunks, &mut ci, &mut off) {
-            break;
+        let Some(cch) = input.word() else { return (true, input.after) };
+        let Some(flags) = input.byte() else { return (true, input.after) };
+        if flags & !0x09 != 0 || cch > 32767 || flags & 8 != 0 && input.word() != Some(0) {
+            return (true, input.after);
         }
-        let Some(cch) = read_u16(&chunks, &mut ci, &mut off) else {
-            break;
-        };
-        let Some(flags) = read_u8(&chunks, &mut ci, &mut off) else {
-            break;
-        };
-        let mut is_utf16 = (flags & 0x01) != 0;
-        let has_ext = (flags & 0x04) != 0;
-        let has_rich = (flags & 0x08) != 0;
-        let rich_runs = if has_rich {
-            match read_u16(&chunks, &mut ci, &mut off) {
-                Some(v) => v as usize,
-                None => break,
-            }
-        } else {
-            0
-        };
-        if rich_runs > 0 {
-            return (true, i);
-        }
-        let ext_len = if has_ext {
-            match read_u32(&chunks, &mut ci, &mut off) {
-                Some(v) => v as usize,
-                None => break,
-            }
-        } else {
-            0
-        };
-        let mut rem = cch as usize;
-        while rem > 0 {
-            if off >= chunks[ci].len() {
-                if !advance(&chunks, &mut ci, &mut off) {
-                    return (false, i);
-                }
-                let cont_flags = chunks[ci][off];
-                off += 1;
-                is_utf16 = (cont_flags & 0x01) != 0;
-                continue;
-            }
-            let avail = chunks[ci].len() - off;
-            if is_utf16 {
-                let take_chars = (avail / 2).min(rem);
-                if take_chars == 0 {
-                    return (false, i);
-                }
-                off += take_chars * 2;
-                rem -= take_chars;
-            } else {
-                let take_chars = avail.min(rem);
-                off += take_chars;
-                rem -= take_chars;
-            }
-        }
-        if !skip_raw(&chunks, &mut ci, &mut off, ext_len) {
-            break;
+        if input.walk_chars(usize::from(cch), flags & 1 != 0, |_, _| {}).is_none() {
+            return (true, input.after);
         }
     }
-    (false, i)
+    (!input.complete || input.remaining_chunk().is_some(), input.after)
 }
 
 /// 超轻量单遍 BIFF8 预检：不分配单元格/SST/样式，快速提取路由所需全部信号。
@@ -376,6 +375,8 @@ pub fn preflight_biff_stream(stream: &[u8]) -> BiffPreflight {
     let mut in_globals = true;
     let mut saw_calcmode = false;
     let mut stream_depth = 0u32;
+    let mut validations = crate::xls_validation::Collection::default();
+    let mut worksheet = false;
     let mut i = 0usize;
     while i + 4 <= stream.len() {
         let typ = u16le(stream, i).unwrap();
@@ -389,7 +390,14 @@ pub fn preflight_biff_stream(stream: &[u8]) -> BiffPreflight {
         };
         let body = &stream[body_start..body_end];
 
-        if let Some(item) = biff_unmodeled_feature(typ, body) {
+        if !validations.observe(typ, body) {
+            missing.insert("数据验证");
+        }
+        if matches!(typ, DVAL | DV) {
+            if !worksheet || stream_depth != 1 || !crate::xls_validation::modeled_record(typ, body) {
+                missing.insert("数据验证");
+            }
+        } else if let Some(item) = biff_unmodeled_feature(typ, body) {
             missing.insert(item);
         }
 
@@ -426,7 +434,7 @@ pub fn preflight_biff_stream(stream: &[u8]) -> BiffPreflight {
                     out.has_external_links = true;
                 }
                 SST => {
-                    let (has_rich, after) = sst_has_rich_runs(stream, body_start, len);
+                    let (has_rich, after) = sst_has_character_resources(stream, body_start, len);
                     if has_rich {
                         out.has_rich_sst = true;
                     }
@@ -437,7 +445,13 @@ pub fn preflight_biff_stream(stream: &[u8]) -> BiffPreflight {
             }
         } else {
             match typ {
-                BOF => stream_depth += 1,
+                BOF => {
+                    if stream_depth == 0 {
+                        validations = Default::default();
+                        worksheet = u16le(body, 2) == Some(0x0010);
+                    }
+                    stream_depth += 1;
+                }
                 EOF => {
                     if stream_depth > 0 {
                         stream_depth -= 1;
@@ -460,6 +474,9 @@ pub fn preflight_biff_stream(stream: &[u8]) -> BiffPreflight {
         i = body_end;
     }
 
+    if !validations.observe(EOF, &[]) {
+        missing.insert("数据验证");
+    }
     out.missing_features = missing.into_iter().collect();
     out.has_unmodeled = !out.missing_features.is_empty();
     out
@@ -468,6 +485,8 @@ pub fn preflight_biff_stream(stream: &[u8]) -> BiffPreflight {
 /// 原生稀疏单遍 BIFF8 加载结果。
 pub struct BiffLoadResult {
     pub workbook: Workbook,
+    /// All SST and RSTRING values, run tables, referenced fonts and ExtRst data were recovered.
+    pub(crate) text_complete: bool,
     /// 与 `diagnose_biff` 完全一致的未建模特性清单
     pub missing_features: Vec<&'static str>,
     /// 全部公式是否都成功原生解码（无未知 Ptg / 模拟运算表 / 残缺栈）
@@ -536,230 +555,256 @@ fn read_continued_xl_unicode_string(
         return (Some(s), body_end);
     }
 
-    let mut chunks: Vec<&[u8]> = Vec::with_capacity(4);
-    chunks.push(&stream[body_start..body_end]);
-    let mut next = body_end;
-    while next + 4 <= stream.len() && u16le(stream, next) == Some(CONTINUE) {
-        let clen = u16le(stream, next + 2).unwrap() as usize;
-        let cs = (next + 4).min(stream.len());
-        let ce = (cs + clen).min(stream.len());
-        chunks.push(&stream[cs..ce]);
-        next = ce;
-    }
-    let first = chunks[0];
-    let Some(cch) = u16le(first, body_off).map(usize::from) else {
-        return (None, next);
-    };
-    let Some(&flags) = first.get(body_off + 2) else {
-        return (None, next);
-    };
-    let mut is_utf16 = (flags & 1) != 0;
-    let mut ci = 0usize;
-    let mut off = body_off + 3;
-    let mut rem = cch;
-    let mut s = String::with_capacity(rem.min(4096));
-    while rem > 0 {
-        while ci < chunks.len() && off >= chunks[ci].len() {
-            ci += 1;
-            off = 0;
-            if ci < chunks.len() && !chunks[ci].is_empty() {
-                is_utf16 = (chunks[ci][0] & 1) != 0;
-                off = 1;
-            }
-        }
-        if ci >= chunks.len() {
-            return (None, next);
-        }
-        let avail = chunks[ci].len() - off;
-        if is_utf16 {
-            let take = (avail / 2).min(rem);
-            if take == 0 {
-                return (None, next);
-            }
-            s.push_str(&decode_utf16le(&chunks[ci][off..off + take * 2], u16_scratch));
-            off += take * 2;
-            rem -= take;
-        } else {
-            let take = avail.min(rem);
-            for &b in &chunks[ci][off..off + take] {
-                s.push(char::from(b));
-            }
-            off += take;
-            rem -= take;
-        }
-    }
-    (Some(s), next)
+    let mut input = StringChunks::new(stream, body_start, len, body_off);
+    let text = input.word().and_then(|cch| {
+        let flags = input.byte()?;
+        input.chars(usize::from(cch), flags & 1 != 0, u16_scratch)
+    });
+    (text, input.after)
 }
 
-/// 解析 SST + CONTINUE：返回 `(Arc<str> 列表, 含富文本条目的 FormatRun 映射, 消费后的流偏移)`。
-fn parse_sst_full(
-    stream: &[u8],
-    start: usize,
-    len: usize,
-) -> (Vec<Arc<str>>, HashMap<usize, Vec<(u16, u16)>>, usize) {
-    let mut chunks: Vec<&[u8]> = Vec::with_capacity(4);
-    let end0 = (start + len).min(stream.len());
-    if start >= end0 {
-        return (Vec::new(), HashMap::new(), end0);
-    }
-    chunks.push(&stream[start..end0]);
-    let mut i = end0;
-    while i + 4 <= stream.len() {
-        let t = u16le(stream, i).unwrap();
-        if t != CONTINUE {
-            break;
-        }
-        let l = u16le(stream, i + 2).unwrap() as usize;
-        let s = (i + 4).min(stream.len());
-        let e = (i + 4 + l).min(stream.len());
-        chunks.push(&stream[s..e]);
-        i = e;
-    }
-    if chunks[0].len() < 8 {
-        return (Vec::new(), HashMap::new(), i);
-    }
-    let unique = u32le(chunks[0], 4).unwrap_or(0) as usize;
-    let mut out: Vec<Arc<str>> = Vec::with_capacity(unique.min(65_536));
-    let mut rich_map: HashMap<usize, Vec<(u16, u16)>> = HashMap::new();
-    let mut u16_buf: Vec<u16> = Vec::with_capacity(256);
-    let mut ci = 0usize;
-    let mut off = 8usize;
+/// Character data can change compression mode at CONTINUE. Formatting runs and
+/// ExtRst use raw bytes at exactly the same boundary, without a compression flag.
+struct StringChunks<'a> {
+    chunks: Vec<&'a [u8]>,
+    at: usize,
+    offset: usize,
+    after: usize,
+    complete: bool,
+}
 
-    let advance_if_end = |chunks: &[&[u8]], ci: &mut usize, off: &mut usize| -> bool {
-        while *ci < chunks.len() && *off >= chunks[*ci].len() {
-            *ci += 1;
-            *off = 0;
+impl<'a> StringChunks<'a> {
+    fn new(stream: &'a [u8], start: usize, len: usize, offset: usize) -> Self {
+        let end = start.saturating_add(len).min(stream.len());
+        let mut chunks = vec![&stream[start..end]];
+        let mut after = end;
+        let mut complete = end - start == len && len <= 8224;
+        while u16le(stream, after) == Some(CONTINUE) {
+            let Some(length) = u16le(stream, after + 2) else {
+                complete = false;
+                break;
+            };
+            let start = after + 4;
+            let len = usize::from(length);
+            after = (start + len).min(stream.len());
+            complete &= after - start == len && len <= 8224;
+            chunks.push(&stream[start..after]);
         }
-        *ci < chunks.len()
-    };
-    let read_u8_raw = |chunks: &[&[u8]], ci: &mut usize, off: &mut usize| -> Option<u8> {
-        if !advance_if_end(chunks, ci, off) {
-            return None;
+        Self { chunks, at: 0, offset, after, complete }
+    }
+
+    fn remaining_chunk(&mut self) -> Option<&'a [u8]> {
+        while self.offset == self.chunks.get(self.at)?.len() {
+            self.at += 1;
+            self.offset = 0;
         }
-        let b = chunks[*ci][*off];
-        *off += 1;
+        self.chunks.get(self.at)?.get(self.offset..)
+    }
+
+    fn byte(&mut self) -> Option<u8> {
+        let b = *self.remaining_chunk()?.first()?;
+        self.offset += 1;
         Some(b)
-    };
-    let read_u16_raw = |chunks: &[&[u8]], ci: &mut usize, off: &mut usize| -> Option<u16> {
-        let b0 = read_u8_raw(chunks, ci, off)?;
-        let b1 = read_u8_raw(chunks, ci, off)?;
-        Some(u16::from_le_bytes([b0, b1]))
-    };
-    let read_u32_raw = |chunks: &[&[u8]], ci: &mut usize, off: &mut usize| -> Option<u32> {
-        let b0 = read_u8_raw(chunks, ci, off)?;
-        let b1 = read_u8_raw(chunks, ci, off)?;
-        let b2 = read_u8_raw(chunks, ci, off)?;
-        let b3 = read_u8_raw(chunks, ci, off)?;
-        Some(u32::from_le_bytes([b0, b1, b2, b3]))
-    };
-    let skip_raw = |chunks: &[&[u8]], ci: &mut usize, off: &mut usize, mut n: usize| -> bool {
-        while n > 0 {
-            if !advance_if_end(chunks, ci, off) {
-                return false;
-            }
-            let avail = chunks[*ci].len() - *off;
-            let take = avail.min(n);
-            *off += take;
-            n -= take;
-        }
-        true
-    };
+    }
 
-    while out.len() < unique {
-        if !advance_if_end(&chunks, &mut ci, &mut off) {
-            break;
-        }
-        let Some(cch) = read_u16_raw(&chunks, &mut ci, &mut off) else {
-            break;
-        };
-        let Some(flags) = read_u8_raw(&chunks, &mut ci, &mut off) else {
-            break;
-        };
-        let mut is_utf16 = (flags & 0x01) != 0;
-        let has_ext = (flags & 0x04) != 0;
-        let has_rich = (flags & 0x08) != 0;
-        let rich_runs = if has_rich {
-            match read_u16_raw(&chunks, &mut ci, &mut off) {
-                Some(v) => v as usize,
-                None => break,
-            }
-        } else {
-            0
-        };
-        let ext_len = if has_ext {
-            match read_u32_raw(&chunks, &mut ci, &mut off) {
-                Some(v) => v as usize,
-                None => break,
-            }
-        } else {
-            0
-        };
+    fn word(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes([self.byte()?, self.byte()?]))
+    }
 
-        let mut rem = cch as usize;
-        let mut s = String::with_capacity(rem.min(4096));
-        let mut ok = true;
-        while rem > 0 {
-            if off >= chunks[ci].len() {
-                if !advance_if_end(&chunks, &mut ci, &mut off) {
-                    ok = false;
-                    break;
+    fn dword(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes([self.byte()?, self.byte()?, self.byte()?, self.byte()?]))
+    }
+
+    fn bytes(&mut self, mut count: usize) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        while count > 0 {
+            let raw = self.remaining_chunk()?;
+            let take = raw.len().min(count);
+            bytes.extend_from_slice(&raw[..take]);
+            self.offset += take;
+            count -= take;
+        }
+        Some(bytes)
+    }
+
+    fn runs(&mut self, count: usize) -> Option<Vec<(u16, u16)>> {
+        let mut runs = Vec::with_capacity(count.min(1024));
+        for _ in 0..count {
+            runs.push((self.word()?, self.word()?));
+        }
+        Some(runs)
+    }
+
+    fn walk_chars(&mut self, mut count: usize, mut wide: bool, mut take: impl FnMut(&[u8], bool)) -> Option<()> {
+        while count > 0 {
+            let raw = self.chunks.get(self.at)?.get(self.offset..)?;
+            if raw.is_empty() {
+                self.at += 1;
+                let next = self.chunks.get(self.at)?;
+                self.offset = 0;
+                if let Some(&flags) = next.first() {
+                    self.complete &= flags <= 1;
+                    wide = flags & 1 != 0;
+                    self.offset = 1;
                 }
-                let cont_flags = chunks[ci][off];
-                off += 1;
-                is_utf16 = (cont_flags & 0x01) != 0;
                 continue;
             }
-            let avail = chunks[ci].len() - off;
-            if is_utf16 {
-                let take_chars = (avail / 2).min(rem);
-                if take_chars == 0 {
-                    ok = false;
-                    break;
-                }
-                s.push_str(&decode_utf16le(&chunks[ci][off..off + take_chars * 2], &mut u16_buf));
-                off += take_chars * 2;
-                rem -= take_chars;
-            } else {
-                let take_chars = avail.min(rem);
-                for &b in &chunks[ci][off..off + take_chars] {
-                    s.push(char::from(b));
-                }
-                off += take_chars;
-                rem -= take_chars;
+            let width = if wide { 2 } else { 1 };
+            let n = (raw.len() / width).min(count);
+            if n == 0 {
+                return None;
             }
+            take(&raw[..n * width], wide);
+            self.offset += n * width;
+            count -= n;
         }
-        if !ok {
-            break;
-        }
-        if rich_runs > 0 {
-            let mut runs = Vec::with_capacity(rich_runs.min(1024));
-            let mut runs_ok = true;
-            for _ in 0..rich_runs {
-                let (Some(ich), Some(ifnt)) = (
-                    read_u16_raw(&chunks, &mut ci, &mut off),
-                    read_u16_raw(&chunks, &mut ci, &mut off),
-                ) else {
-                    runs_ok = false;
-                    break;
-                };
-                runs.push((ich, ifnt));
-            }
-            if !runs_ok {
-                break;
-            }
-            if !runs.is_empty() {
-                rich_map.insert(out.len(), runs);
-            }
-        }
-        if ext_len > 0 && !skip_raw(&chunks, &mut ci, &mut off, ext_len) {
-            break;
-        }
-        out.push(Arc::from(s));
+        Some(())
     }
-    (out, rich_map, i)
+
+    fn chars(&mut self, count: usize, wide: bool, scratch: &mut Vec<u16>) -> Option<String> {
+        let raw = self.chunks.get(self.at)?.get(self.offset..)?;
+        if !wide && let Some(all) = raw.get(..count) {
+            self.offset += count;
+            return Some(decode_latin1(all));
+        }
+        scratch.clear();
+        self.walk_chars(count, wide, |raw, wide| {
+            if wide {
+                scratch.extend(raw.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])));
+            } else {
+                scratch.extend(raw.iter().copied().map(u16::from));
+            }
+        })?;
+        Some(String::from_utf16(scratch).unwrap_or_else(|_| {
+            self.complete = false;
+            String::from_utf16_lossy(scratch)
+        }))
+    }
 }
 
-fn build_rich_runs(text: &str, raw_runs: &[(u16, u16)], fonts: &[ResolvedFont]) -> Option<Vec<RichRun>> {
+#[derive(Default)]
+pub(crate) struct RawTextFormat {
+    pub(crate) runs: Vec<(u16, u16)>,
+    pub(crate) extension: Option<Vec<u8>>,
+}
+
+#[derive(Default)]
+pub(crate) struct ParsedSst {
+    pub(crate) texts: Vec<Arc<str>>,
+    pub(crate) formats: HashMap<usize, RawTextFormat>,
+    pub(crate) incomplete: bool,
+}
+
+pub(crate) fn parse_sst_full(stream: &[u8], start: usize, len: usize) -> (ParsedSst, usize) {
+    let mut input = StringChunks::new(stream, start, len, 8);
+    let mut parsed = ParsedSst::default();
+    let Some(unique) = u32le(input.chunks[0], 4) else {
+        parsed.incomplete = true;
+        return (parsed, input.after);
+    };
+    let mut scratch = Vec::new();
+    parsed.texts.reserve((unique as usize).min(65_536));
+    for index in 0..unique as usize {
+        let Some(cch) = input.word() else { break };
+        let Some(flags) = input.byte() else { break };
+        input.complete &= flags & !0x0d == 0 && cch <= 32767;
+        let runs = if flags & 8 != 0 {
+            let Some(n) = input.word() else { break };
+            usize::from(n)
+        } else { 0 };
+        let ext = if flags & 4 != 0 {
+            let Some(n) = input.dword() else { break };
+            // ExtRst::cb counts the payload after the four-byte header.
+            if !(4..=u32::from(u16::MAX) + 4).contains(&n) { break }
+            n as usize
+        } else { 0 };
+        let Some(text) = input.chars(usize::from(cch), flags & 1 != 0, &mut scratch) else { break };
+        if runs > 0 || ext > 0 {
+            let Some(table) = input.runs(runs) else { break };
+            let extension = if ext > 0 {
+                let Some(bytes) = input.bytes(ext) else { break };
+                Some(bytes)
+            } else { None };
+            parsed.formats.insert(index, RawTextFormat { runs: table, extension });
+        }
+        parsed.texts.push(Arc::from(text));
+    }
+    parsed.incomplete = !input.complete || parsed.texts.len() != unique as usize
+        || input.remaining_chunk().is_some();
+    (parsed, input.after)
+}
+
+#[cfg(test)]
+#[path = "../tests/support/stress.rs"]
+mod text_stress;
+
+#[cfg(test)]
+mod character_resource_tests {
+    use super::*;
+
+    fn continuation(stream: &mut Vec<u8>, bytes: &[u8]) {
+        stream.extend(CONTINUE.to_le_bytes());
+        stream.extend((bytes.len() as u16).to_le_bytes());
+        stream.extend(bytes);
+    }
+
+    #[test]
+    fn preflight_requires_a_complete_scan_to_rule_out_character_resources() {
+        let mut sst = vec![1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, b'A'];
+        assert!(!sst_has_character_resources(&sst, 0, sst.len()).0);
+        sst.pop();
+        assert!(sst_has_character_resources(&sst, 0, sst.len()).0);
+        sst[10] = 4;
+        sst.extend([0; 4]);
+        assert!(sst_has_character_resources(&sst, 0, sst.len()).0);
+        assert!(parse_sst_full(&sst, 0, sst.len()).0.incomplete);
+    }
+
+    #[test]
+    fn continued_text_uses_flags_only_in_characters_and_keeps_all_format_bytes() {
+        let text = "日🌱本";
+        let chars: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let ext: Vec<_> = [1u16, 24, 0, 0x37, 1, 4, 4].into_iter()
+            .chain("に🌱ん".encode_utf16()).chain([0, 0, 4])
+            .flat_map(u16::to_le_bytes).collect();
+        let formats: Vec<_> = [1u16, 5, 3, 1].into_iter().flat_map(u16::to_le_bytes)
+            .chain(ext.iter().copied()).collect();
+        for seed in 0..text_stress::count("CELLAN_STRESS_SEEDS", 4) {
+            let mut rng = text_stress::Rng::new(seed);
+            for _ in 0..text_stress::count("CELLAN_STRESS_STEPS", 16) {
+                let split = 2 * rng.below(5);
+                let mut stream = vec![2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, b'A', 4, 0, 13, 2, 0];
+                stream.extend((ext.len() as u32).to_le_bytes());
+                stream.extend(&chars[..split]);
+                let first_len = stream.len();
+                if split < chars.len() {
+                    let mut next = vec![1];
+                    next.extend(&chars[split..]);
+                    continuation(&mut stream, &next);
+                }
+                let mut rest = formats.as_slice();
+                while !rest.is_empty() {
+                    let n = rest.len().min(1 + rng.below(12));
+                    continuation(&mut stream, &rest[..n]);
+                    rest = &rest[n..];
+                }
+                assert_eq!(sst_has_character_resources(&stream, 0, first_len), (true, stream.len()));
+                let (parsed, after) = parse_sst_full(&stream, 0, first_len);
+                assert_eq!(after, stream.len());
+                assert!(!parsed.incomplete, "seed {seed}");
+                assert_eq!(parsed.texts[1].as_ref(), text);
+                assert_eq!(&parsed.formats[&1].runs, &[(1, 5), (3, 1)]);
+                assert_eq!(parsed.formats[&1].extension.as_ref(), Some(&ext));
+                stream.pop();
+                assert!(parse_sst_full(&stream, 0, first_len).0.incomplete);
+            }
+        }
+    }
+}
+
+fn build_rich_runs(
+    text: &str, raw_runs: &[(u16, u16)], fonts: &[ResolvedFont], source: &TextFonts<'_>,
+) -> Option<Vec<RichRun>> {
     if text.is_empty() || raw_runs.is_empty() {
         return None;
     }
@@ -797,9 +842,9 @@ fn build_rich_runs(text: &str, raw_runs: &[(u16, u16)], fonts: &[ResolvedFont]) 
             continue;
         }
         let seg = text[sb..eb].to_string();
-        if let Some(f) = fonts.get(usize::from(ifnt)) {
+        if let Some(f) = fonts.get(source.projection_index(ifnt).unwrap_or(usize::from(ifnt))) {
             let size = if f.height_twips > 0 {
-                Some((f.height_twips as f32 / 20.0 * 4.0).round() / 4.0)
+                Some(f32::from(f.height_twips) / 20.0)
             } else {
                 None
             };
@@ -809,8 +854,8 @@ fn build_rich_runs(text: &str, raw_runs: &[(u16, u16)], fonts: &[ResolvedFont]) 
                 italic: f.italic,
                 underline: f.underline,
                 strikethrough: f.strikethrough,
-                vert_align: 0,
-                color: if f.color != [0, 0, 0] { Some(f.color) } else { None },
+                vert_align: f.vert_align,
+                color: (!f.automatic_color).then_some(f.color),
                 size,
                 font: (!f.norm_name.is_empty()).then(|| f.norm_name.clone()),
             });
@@ -827,32 +872,126 @@ fn build_rich_runs(text: &str, raw_runs: &[(u16, u16)], fonts: &[ResolvedFont]) 
     Some(out)
 }
 
+enum TextFormat {
+    Projected(Vec<RichRun>),
+    Source(Arc<BiffText>),
+}
+
+impl TextFormat {
+    fn read(
+        text: &str,
+        runs: &[(u16, u16)],
+        extension: Option<Vec<u8>>,
+        fonts: &mut TextFonts<'_>,
+        resolved: &[ResolvedFont],
+        missing: &mut BTreeSet<&'static str>,
+        retain_fonts: bool,
+    ) -> Self {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let Some(runs) = checked_runs(&units, runs) else {
+            missing.insert("无效的字符格式范围");
+            return Self::Projected(build_rich_runs(text, runs, resolved, fonts).unwrap_or_default());
+        };
+        let projection = build_rich_runs(text, runs, resolved, fonts).unwrap_or_default();
+        let mut source_runs = Vec::with_capacity(runs.len());
+        let mut special = false;
+        for &(offset, index) in runs {
+            let Some(font) = fonts.get(index) else {
+                missing.insert("无效的分段字体引用");
+                return Self::Projected(projection);
+            };
+            special |= font.has_unmodeled();
+            source_runs.push((offset, font));
+        }
+        let phonetics = if let Some(bytes) = extension {
+            let Some(phonetics) = BiffPhonetics::read(bytes, &units, fonts) else {
+                missing.insert("未完整读取的共享字符串注音");
+                return Self::Projected(projection);
+            };
+            Some(phonetics)
+        } else { None };
+        if special || phonetics.is_some() || (retain_fonts && !source_runs.is_empty()) {
+            Self::Source(Arc::new(BiffText { runs: source_runs, phonetics, projection }))
+        } else {
+            Self::Projected(projection)
+        }
+    }
+}
+
+fn set_formatted_text(sh: &mut Sheet, r: u32, c: u32, text: &Arc<str>, format: Option<&TextFormat>) {
+    let (cell_text, rich): (_, &[RichRun]) = match format {
+        Some(TextFormat::Source(source)) => (
+            CellText::with_biff_text(Arc::clone(text), Arc::clone(source)),
+            &source.projection,
+        ),
+        Some(TextFormat::Projected(runs)) => (CellText::from(Arc::clone(text)), runs),
+        None => (CellText::from(Arc::clone(text)), &[]),
+    };
+    if !text.is_empty() || cell_text.biff_text().is_some() {
+        sh.set(r, c, Cell { value: Value::Text(cell_text), formula: None });
+    }
+    if !rich.is_empty() {
+        sh.rich.insert((r, c), rich.to_vec());
+    }
+}
+
+// A cell's default XF can override its row or column XF, even on BLANK records.
+#[inline]
+fn set_biff_cell_style(sheet: &mut Sheet, row: u32, col: u32, style: u16) {
+    if style != 0 || sheet.row_styles.contains_key(&row) || sheet.col_styles.contains_key(&col) {
+        sheet.styles.insert(CellRef::new(row, col), style);
+    }
+}
+
 /// 快速、稀疏、单流两趟（Globals + 逐表线性扫描）原生 BIFF8 加载器。
-/// 仅在非 BIFF8（如 BIFF2-5）或无合法 BOUNDSHEET 时返回 `Err`，供调用方安全回退 `calamine`。
+/// 兼容读取器只可接收结构完整的 BIFF8 工作簿，旧版 BIFF 单独走兼容路径。
 pub fn load_biff_fast_stream(
     path: &Path,
     stream: &[u8],
     has_vba: bool,
     cancelled: Option<&dyn Fn() -> bool>,
 ) -> Result<BiffLoadResult> {
-    if stream.len() < 8 {
-        bail!("BIFF8 流过短");
+    try_load_biff8(path, stream, has_vba, cancelled)?
+        .ok_or_else(|| anyhow::anyhow!("不是 BIFF8 工作簿或没有普通工作表"))
+}
+
+/// Only unsupported input may go on to a compatibility reader. A recognized
+/// workbook with broken record boundaries returns its original parse error.
+pub(crate) fn try_load_biff8(
+    path: &Path,
+    stream: &[u8],
+    has_vba: bool,
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> Result<Option<BiffLoadResult>> {
+    read_biff8(path, stream, has_vba, cancelled, false)
+}
+
+/// For staged saves, keep even ordinary run fonts so a user can explicitly
+/// remove the last unmodeled attribute and still have the resulting FONT verified.
+pub(crate) fn read_biff8_character_fonts(path: &Path, stream: &[u8]) -> Result<Workbook> {
+    Ok(read_biff8(path, stream, false, None, true)?
+        .context("未找到 BIFF8 工作簿")?.workbook)
+}
+
+fn read_biff8(
+    path: &Path,
+    stream: &[u8],
+    has_vba: bool,
+    cancelled: Option<&dyn Fn() -> bool>,
+    retain_fonts: bool,
+) -> Result<Option<BiffLoadResult>> {
+    if !is_biff8_workbook(stream) {
+        return Ok(None);
     }
-    let first_id = u16le(stream, 0).unwrap_or(0);
-    let first_len = u16le(stream, 2).unwrap_or(0) as usize;
-    if first_id != BOF
-        || first_len < 4
-        || u16le(stream, 4) != Some(0x0600)
-        || u16le(stream, 6) != Some(0x0005)
-    {
-        bail!("不是 BIFF8 工作簿流");
-    }
+    ensure!(u16le(stream, 2).is_some_and(|len| len >= 4), "工作簿 BOF 不完整");
 
     let mut missing: BTreeSet<&'static str> = BTreeSet::new();
+    let mut text_issues = BTreeSet::new();
     let mut style_builder = BiffStyleBuilder::new();
     let mut formula_ctx = DecodeContext::default();
-    let mut sst: Vec<Arc<str>> = Vec::new();
-    let mut sst_rich: HashMap<usize, Vec<(u16, u16)>> = HashMap::new();
+    let mut sst = ParsedSst::default();
+    let mut saw_sst = false;
+    let mut text_fonts = TextFonts::default();
 
     struct SheetSlot {
         bof_offset: usize,
@@ -886,12 +1025,18 @@ pub fn load_biff_fast_stream(
         };
         let body = &stream[body_start..body_end];
 
-        if let Some(item) = biff_unmodeled_feature(typ, body) {
+        text_fonts.observe(typ, body);
+        if typ == RSTRING {
+            text_issues.insert("RSTRING 分段格式");
+        } else if matches!(typ, DVAL | DV) {
+            missing.insert("数据验证");
+        } else if let Some(item) = biff_unmodeled_feature(typ, body) {
             missing.insert(item);
         }
 
         match typ {
             EOF => break,
+            BOF if i != 0 => bail!("工作簿全局记录不完整"),
             DATEMODE if body.len() >= 2 => {
                 date1904 = u16le(body, 0) == Some(1);
             }
@@ -940,7 +1085,8 @@ pub fn load_biff_fast_stream(
                     recalc_id_nonzero = false;
                 }
             }
-            BOUNDSHEET if body.len() >= 8 => {
+            BOUNDSHEET => {
+                ensure!(body.len() >= 8, "工作表 BOUNDSHEET 不完整");
                 let pos = u32le(body, 0).unwrap_or(0) as usize;
                 let vis = match body[4] & 3 {
                     1 => SheetVisibility::Hidden,
@@ -1001,9 +1147,12 @@ pub fn load_biff_fast_stream(
                 }
             }
             SST => {
-                let (parsed_sst, parsed_rich, after) = parse_sst_full(stream, body_start, len);
-                sst = parsed_sst;
-                sst_rich = parsed_rich;
+                let (parsed, after) = parse_sst_full(stream, body_start, len);
+                if parsed.incomplete || saw_sst {
+                    text_issues.insert("未完整读取的共享字符串");
+                }
+                saw_sst = true;
+                sst = parsed;
                 i = after;
                 continue;
             }
@@ -1012,9 +1161,14 @@ pub fn load_biff_fast_stream(
         i = body_end;
     }
 
-    if ws_meta.is_empty() {
-        bail!("没有普通工作表 BOUNDSHEET");
+    if u16le(stream, i) != Some(EOF) || u16le(stream, i + 2) != Some(0) {
+        bail!("工作簿全局记录不完整");
     }
+    if ws_meta.is_empty() {
+        validate_biff8_for_fallback(stream)?;
+        return Ok(None);
+    }
+    let globals_end = i + 4;
 
     let mut wb = Workbook::new_blank();
     wb.compatibility_version = 1;
@@ -1033,6 +1187,13 @@ pub fn load_biff_fast_stream(
     wb.file_sharing = file_sharing;
 
     let (xf_ids, resolved_fonts) = style_builder.finish_interned(&mut wb.styles);
+    let mut sst_formats = HashMap::with_capacity(sst.formats.len());
+    for (index, raw) in sst.formats {
+        if let Some(text) = sst.texts.get(index) {
+            let format = TextFormat::read(text, &raw.runs, raw.extension, &mut text_fonts, &resolved_fonts, &mut text_issues, retain_fonts);
+            sst_formats.insert(index, format);
+        }
+    }
     let style_id = |ixfe: u16| -> u16 { xf_ids.get(ixfe as usize).copied().unwrap_or(0) };
 
     wb.sheets.clear();
@@ -1057,42 +1218,43 @@ pub fn load_biff_fast_stream(
 
     let mut formula_scratch = DecodeScratch::new();
     let mut note_state = crate::notes::XlsSheetNoteState::default();
-    let mut sst_rich_cache: HashMap<usize, Option<Vec<RichRun>>> = HashMap::new();
 
     // ---- Pass 2: Single linear pass per substream ----
     for slot_idx in 0..all_slots.len() {
         if cancelled.is_some_and(|f| f()) {
             bail!("已取消打开");
         }
-        let start = all_slots[slot_idx].bof_offset.min(stream.len());
+        let start = all_slots[slot_idx].bof_offset;
         let limit = all_slots
             .get(slot_idx + 1)
-            .map(|s| s.bof_offset.min(stream.len()))
+            .map(|s| s.bof_offset)
             .unwrap_or(stream.len());
+        check_sheet_bounds(start, limit, globals_end, stream.len())?;
+        // Continuation readers must stop at the same boundary as the record loop.
+        let stream = &stream[..limit];
 
         let Some(ws_idx) = all_slots[slot_idx].ws_idx else {
             // Non-worksheet substream (chartsheet/macro): still collect unmodeled diagnostics.
-            let mut p = start;
-            while p + 4 <= limit {
-                let typ = u16le(stream, p).unwrap();
-                let len = u16le(stream, p + 2).unwrap() as usize;
-                let bs = p + 4;
-                let Some(be) = bs.checked_add(len).filter(|&e| e <= limit) else {
-                    break;
-                };
-                if let Some(item) = biff_unmodeled_feature(typ, &stream[bs..be]) {
+            scan_sheet_records(stream, start, false, |typ, body| {
+                if typ == RSTRING {
+                    text_issues.insert("RSTRING 分段格式");
+                } else if matches!(typ, DVAL | DV) {
+                    missing.insert("数据验证");
+                } else if let Some(item) = biff_unmodeled_feature(typ, body) {
                     missing.insert(item);
                 }
-                p = be;
-            }
+            })?;
             continue;
         };
 
+        check_sheet_bof(stream, start, true)?;
         let sh = &mut wb.sheets[ws_idx];
         note_state.reset();
         let mut frozen = false;
         let mut windows_seen = 0;
         let mut stream_depth = 0u32;
+        let mut saw_worksheet_eof = false;
+        let mut validations = crate::xls_validation::Collection::default();
         let mut col_widths: Vec<(u32, f32)> = Vec::new();
         let mut row_heights: Vec<(u32, f32)> = Vec::new();
         let mut hidden_cols: Vec<(u32, u32)> = Vec::new();
@@ -1104,18 +1266,29 @@ pub fn load_biff_fast_stream(
 
         let mut p = start;
         while p + 4 <= limit {
-            let typ = u16le(stream, p).unwrap();
-            let len = u16le(stream, p + 2).unwrap() as usize;
+            let bs = p + 4;
+            let mut be = p;
+            let (typ, body) = next_record(stream, &mut be)?;
+            let len = body.len();
             if typ == 0 && len == 0 && stream[p..limit].iter().all(|&b| b == 0) {
                 break;
             }
-            let bs = p + 4;
-            let Some(be) = bs.checked_add(len).filter(|&e| e <= stream.len()) else {
-                break;
-            };
-            let body = &stream[bs..be];
 
-            if let Some(item) = biff_unmodeled_feature(typ, body) {
+            let valid_collection = validations.observe(typ, body);
+            if !valid_collection {
+                missing.insert("数据验证");
+            }
+            if matches!(typ, DVAL | DV) {
+                if stream_depth != 1 {
+                    missing.insert("数据验证");
+                }
+            } else if typ == RSTRING {
+                if stream_depth != 1 || body.len() < 8 {
+                    text_issues.insert("RSTRING 分段格式");
+                }
+            } else if typ == LABELSST && body.len() < 10 {
+                text_issues.insert("无效的共享字符串索引");
+            } else if let Some(item) = biff_unmodeled_feature(typ, body) {
                 missing.insert(item);
             }
 
@@ -1125,13 +1298,14 @@ pub fn load_biff_fast_stream(
                 continue;
             }
             if typ == EOF {
+                ensure!(len == 0, "工作表 EOF 记录长度错误");
                 if stream_depth > 1 {
                     stream_depth -= 1;
                     p = be;
                     continue;
                 }
                 if stream_depth == 1 {
-                    // Top-level worksheet EOF reached.
+                    saw_worksheet_eof = true;
                     break;
                 }
                 p = be;
@@ -1151,6 +1325,13 @@ pub fn load_biff_fast_stream(
             }
 
             match typ {
+                DV if valid_collection => {
+                    if let Some(rule) = crate::xls_validation::decode(body, &formula_ctx, &mut formula_scratch) {
+                        sh.dv.push(rule);
+                    } else {
+                        missing.insert("数据验证");
+                    }
+                }
                 CALCMODE if !saw_calcmode && body.len() >= 2 => {
                     calc_manual = u16le(body, 0) == Some(0);
                     saw_calcmode = true;
@@ -1162,9 +1343,7 @@ pub fn load_biff_fast_stream(
                     let r = u16le(body, 0).unwrap() as u32;
                     let c = u16le(body, 2).unwrap() as u32;
                     let sid = style_id(u16le(body, 4).unwrap());
-                    if sid != 0 {
-                        sh.styles.insert(CellRef::new(r, c), sid);
-                    }
+                    set_biff_cell_style(sh, r, c, sid);
                     let v = f64::from_le_bytes(body[6..14].try_into().unwrap());
                     sh.set(r, c, Cell { value: Value::Number(v), formula: None });
                 }
@@ -1172,9 +1351,7 @@ pub fn load_biff_fast_stream(
                     let r = u16le(body, 0).unwrap() as u32;
                     let c = u16le(body, 2).unwrap() as u32;
                     let sid = style_id(u16le(body, 4).unwrap());
-                    if sid != 0 {
-                        sh.styles.insert(CellRef::new(r, c), sid);
-                    }
+                    set_biff_cell_style(sh, r, c, sid);
                     let rk = u32le(body, 6).unwrap();
                     sh.set(r, c, Cell { value: Value::Number(rk_value(rk)), formula: None });
                 }
@@ -1187,9 +1364,7 @@ pub fn load_biff_fast_stream(
                     for k in 0..n {
                         let c = c1 + k as u32;
                         let sid = style_id(u16le(body, 4 + k * 6).unwrap());
-                        if sid != 0 {
-                            sh.styles.insert(CellRef::new(r, c), sid);
-                        }
+                        set_biff_cell_style(sh, r, c, sid);
                         if let Some(rk) = u32le(body, 4 + k * 6 + 2) {
                             sh.set(r, c, Cell { value: Value::Number(rk_value(rk)), formula: None });
                         }
@@ -1199,40 +1374,42 @@ pub fn load_biff_fast_stream(
                     let r = u16le(body, 0).unwrap() as u32;
                     let c = u16le(body, 2).unwrap() as u32;
                     let sid = style_id(u16le(body, 4).unwrap());
-                    if sid != 0 {
-                        sh.styles.insert(CellRef::new(r, c), sid);
-                    }
+                    set_biff_cell_style(sh, r, c, sid);
                     let idx = u32le(body, 6).unwrap() as usize;
-                    values_complete &= idx < sst.len();
-                    if let Some(s) = sst.get(idx) {
-                        if !s.is_empty() {
-                            sh.set(
-                                r,
-                                c,
-                                Cell {
-                                    value: Value::text(Arc::clone(s)),
-                                    formula: None,
-                                },
-                            );
-                            if sst_rich.contains_key(&idx) {
-                                let built = sst_rich_cache.entry(idx).or_insert_with(|| {
-                                    sst_rich
-                                        .get(&idx)
-                                        .and_then(|runs| build_rich_runs(s, runs, &resolved_fonts))
-                                });
-                                if let Some(runs) = built {
-                                    sh.rich.insert((r, c), runs.clone());
-                                }
-                            }
-                        }
+                    values_complete &= idx < sst.texts.len();
+                    if let Some(text) = sst.texts.get(idx) {
+                        set_formatted_text(sh, r, c, text, sst_formats.get(&idx));
+                    } else {
+                        text_issues.insert("无效的共享字符串索引");
                     }
                 }
                 LABEL | RSTRING if body.len() >= 8 => {
                     let r = u16le(body, 0).unwrap() as u32;
                     let c = u16le(body, 2).unwrap() as u32;
                     let sid = style_id(u16le(body, 4).unwrap());
-                    if sid != 0 {
-                        sh.styles.insert(CellRef::new(r, c), sid);
+                    set_biff_cell_style(sh, r, c, sid);
+                    if typ == RSTRING {
+                        let mut input = StringChunks::new(stream, bs, len, 6);
+                        let text = input.word().and_then(|cch| {
+                            let flags = input.byte()?;
+                            input.complete &= flags <= 1 && cch <= 32767;
+                            input.chars(usize::from(cch), flags & 1 != 0, &mut u16_scratch)
+                        });
+                        values_complete &= text.is_some() && input.complete;
+                        let table = input.word().and_then(|n| input.runs(usize::from(n)));
+                        let format = if let (Some(text), Some(table)) = (&text, &table)
+                            && input.complete && input.remaining_chunk().is_none()
+                        {
+                            Some(TextFormat::read(text, table, None, &mut text_fonts, &resolved_fonts, &mut text_issues, retain_fonts))
+                        } else {
+                            text_issues.insert("RSTRING 分段格式");
+                            None
+                        };
+                        if let Some(text) = text {
+                            set_formatted_text(sh, r, c, &Arc::from(text), format.as_ref());
+                        }
+                        p = input.after;
+                        continue;
                     }
                     let (text_opt, after) =
                         read_continued_xl_unicode_string(stream, bs, len, 6, &mut u16_scratch);
@@ -1249,9 +1426,7 @@ pub fn load_biff_fast_stream(
                     let r = u16le(body, 0).unwrap() as u32;
                     let c = u16le(body, 2).unwrap() as u32;
                     let sid = style_id(u16le(body, 4).unwrap());
-                    if sid != 0 {
-                        sh.styles.insert(CellRef::new(r, c), sid);
-                    }
+                    set_biff_cell_style(sh, r, c, sid);
                     if body[7] == 0 {
                         values_complete &= body[6] <= 1;
                         sh.set(r, c, Cell { value: Value::Bool(body[6] != 0), formula: None });
@@ -1266,9 +1441,7 @@ pub fn load_biff_fast_stream(
                     let r = u16le(body, 0).unwrap() as u32;
                     let c = u16le(body, 2).unwrap() as u32;
                     let sid = style_id(u16le(body, 4).unwrap());
-                    if sid != 0 {
-                        sh.styles.insert(CellRef::new(r, c), sid);
-                    }
+                    set_biff_cell_style(sh, r, c, sid);
                 }
                 MULBLANK if body.len() >= 6 => {
                     let r = u16le(body, 0).unwrap() as u32;
@@ -1278,9 +1451,7 @@ pub fn load_biff_fast_stream(
                         && u16le(body, body.len() - 2).map(u32::from) == Some(c1 + n as u32 - 1);
                     for k in 0..n {
                         let sid = style_id(u16le(body, 4 + k * 2).unwrap());
-                        if sid != 0 {
-                            sh.styles.insert(CellRef::new(r, c1 + k as u32), sid);
-                        }
+                        set_biff_cell_style(sh, r, c1 + k as u32, sid);
                     }
                 }
                 FORMULA if body.len() >= 14 => {
@@ -1288,9 +1459,7 @@ pub fn load_biff_fast_stream(
                     let r = u16le(&payload, 0).unwrap() as u32;
                     let c = u16le(&payload, 2).unwrap() as u32;
                     let sid = style_id(u16le(&payload, 4).unwrap());
-                    if sid != 0 {
-                        sh.styles.insert(CellRef::new(r, c), sid);
-                    }
+                    set_biff_cell_style(sh, r, c, sid);
                     if payload.len() >= 16 {
                         let grbit = u16le(&payload, 14).unwrap();
                         if grbit & 0x0003 != 0 {
@@ -1606,6 +1775,9 @@ pub fn load_biff_fast_stream(
             p = be;
         }
 
+        if !saw_worksheet_eof {
+            bail!("工作表子流截断或缺少 EOF");
+        }
         if pending_string.take().is_some() {
             missing_cached_string = true;
         }
@@ -1710,8 +1882,14 @@ pub fn load_biff_fast_stream(
         && formulas_complete
         && !missing_cached_string;
 
-    Ok(BiffLoadResult {
+    let text_complete = text_issues.is_empty();
+    missing.extend(text_issues);
+    if !values_complete {
+        missing.insert("未完整读取的单元格值或样式记录");
+    }
+    Ok(Some(BiffLoadResult {
         workbook: wb,
+        text_complete,
         missing_features: missing.into_iter().collect(),
         formulas_complete,
         values_complete: values_complete && !missing_cached_string,
@@ -1720,10 +1898,11 @@ pub fn load_biff_fast_stream(
         formula_issues,
         cache_declared_current,
         dirty_formulas,
-    })
+    }))
 }
 
 pub fn read_stream(stream: &[u8]) -> Result<Vec<SheetData>> {
+    validate_biff8_for_fallback(stream)?;
     // 表名 + BOF 偏移（仅扫 Globals 区段）
     let mut bounds: Vec<(u32, String)> = Vec::new();
     let mut sst: Vec<Arc<str>> = Vec::new();
@@ -1758,8 +1937,8 @@ pub fn read_stream(stream: &[u8]) -> Result<Vec<SheetData>> {
             bounds.push((pos, name));
         }
         if t == SST {
-            let (parsed, _, after) = parse_sst_full(stream, bs, l);
-            sst = parsed;
+            let (parsed, after) = parse_sst_full(stream, bs, l);
+            sst = parsed.texts;
             i = after;
             continue;
         }
@@ -1978,12 +2157,7 @@ pub(crate) fn has_vba_project(path: &Path) -> Result<bool> {
 /// 读一个 .xls 文件（单次 CFB 打开 → 原生稀疏 BIFF8 加载器）
 pub fn load(path: &Path) -> Result<Workbook> {
     if let Some(container) = crate::cfb::read_biff_container_file(path, false) {
-        if let Ok(res) = load_biff_fast_stream(path, &container.stream, container.has_vba, None) {
-            return Ok(res.workbook);
-        }
-        let mut wb = load_from_stream(path, &container.stream)?;
-        wb.has_vba = container.has_vba;
-        return Ok(wb);
+        return load_stream_with_vba(path, &container.stream, container.has_vba);
     }
     let bytes = std::fs::read(path)?;
     let cf = crate::cfb::Compound::open(bytes)?;
@@ -1995,16 +2169,15 @@ pub fn load(path: &Path) -> Result<Workbook> {
         .entries
         .iter()
         .any(|e| e.kind == 1 && e.name.eq_ignore_ascii_case("_VBA_PROJECT_CUR"));
-    if let Ok(res) = load_biff_fast_stream(path, &stream, has_vba, None) {
-        return Ok(res.workbook);
-    }
-    let mut wb = load_from_stream(path, &stream)?;
-    wb.has_vba = has_vba;
-    Ok(wb)
+    load_stream_with_vba(path, &stream, has_vba)
 }
 
 pub fn load_from_stream(path: &Path, stream: &[u8]) -> Result<Workbook> {
-    if let Ok(res) = load_biff_fast_stream(path, stream, false, None) {
+    load_stream_with_vba(path, stream, false)
+}
+
+fn load_stream_with_vba(path: &Path, stream: &[u8], has_vba: bool) -> Result<Workbook> {
+    if let Some(res) = try_load_biff8(path, stream, has_vba, None)? {
         return Ok(res.workbook);
     }
     let parsed = read_stream(stream)?;
@@ -2013,6 +2186,7 @@ pub fn load_from_stream(path: &Path, stream: &[u8]) -> Result<Workbook> {
 
     let mut wb = Workbook::new_blank();
     wb.compatibility_version = 1;
+    wb.has_vba = has_vba;
     wb.calc_manual = calc_manual;
     wb.precision_as_displayed = precision_as_displayed(stream);
     if date1904 {
