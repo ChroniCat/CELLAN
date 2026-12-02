@@ -194,7 +194,7 @@ fn load_legacy_sheet(
     match reader.worksheet_range(&name) {
         Ok(range) => {
             let (r0, c0) = range.start().unwrap_or((0, 0));
-            for (row, col, data) in range.cells() {
+            for (row, col, data) in range.used_cells() {
                 let value = data_to_value(data, sys);
                 if !value.is_empty() {
                     sheet.set(r0 + row as u32, c0 + col as u32, Cell { value, formula: None });
@@ -224,7 +224,7 @@ fn load_legacy_sheet(
     match reader.worksheet_formula(&name) {
         Ok(range) => {
             let (r0, c0) = range.start().unwrap_or((0, 0));
-            for (row, col, f) in range.cells().filter(|(_, _, f)| !f.is_empty()) {
+            for (row, col, f) in range.used_cells().filter(|(_, _, f)| !f.is_empty()) {
                 let r = r0 + row as u32;
                 let c = c0 + col as u32;
                 let mut cell = sheet.get(r, c).map(|c| c.into_owned()).unwrap_or_default();
@@ -366,12 +366,19 @@ pub const LOAD_KIND_OOXML: u8 = 3;
 
 pub const LOAD_CANCELLED_ERR: &str = "LOAD_CANCELLED";
 
-/// 异步打开工作簿时的字节级进度与取消控制柄。
+pub const LOAD_STAGE_NONE: u8 = 0;
+pub const LOAD_STAGE_READING: u8 = 1;
+pub const LOAD_STAGE_OFFICE_CONVERT: u8 = 2;
+pub const LOAD_STAGE_PARSING: u8 = 3;
+pub const LOAD_STAGE_VERIFYING: u8 = 4;
+
+/// 异步打开工作簿时的字节级进度、阶段提示与取消控制柄。
 #[derive(Debug, Default)]
 pub struct LoadControl {
     pub done: std::sync::atomic::AtomicU64,
     pub total: std::sync::atomic::AtomicU64,
     pub cancel: std::sync::atomic::AtomicBool,
+    pub stage: std::sync::atomic::AtomicU8,
 }
 
 impl LoadControl {
@@ -385,6 +392,24 @@ impl LoadControl {
 
     pub fn is_cancelled(&self) -> bool {
         self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_stage(&self, stage: u8) {
+        self.stage.store(stage, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn stage(&self) -> u8 {
+        self.stage.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn stage_label(&self) -> Option<&'static str> {
+        match self.stage() {
+            LOAD_STAGE_READING => Some("正在读取工作簿结构"),
+            LOAD_STAGE_OFFICE_CONVERT => Some("正在调用本机 Office 转换原生格式"),
+            LOAD_STAGE_PARSING => Some("正在解析工作表数据"),
+            LOAD_STAGE_VERIFYING => Some("正在核验工作簿完整性"),
+            _ => None,
+        }
     }
 
     pub fn progress(&self) -> Option<f32> {
@@ -449,8 +474,112 @@ pub fn load_diag_with_control(
     wb.path = Some(path.to_owned());
     wb.document_signature_source = Some(digest);
     if let Some(s) = wb.office_source.as_mut() {
-        std::sync::Arc::make_mut(s).original_digest = digest;
+        let s = std::sync::Arc::make_mut(s);
+        s.original_digest = digest;
+        if !s.has_normalized {
+            s.normalized = path.to_owned();
+        }
     }
+    Ok((wb, diag))
+}
+
+/// Native BIFF8 loader driven by the already-read `BiffPreflight::wb_stream`
+/// (zero redundant CFB opens).
+///
+/// INTEGRATION HOOK(@biff-core): When merging `codex/perf-xls-biff`, replace
+/// the calamine/fallback body below with `crate::xls_read::load_biff_fast_stream(path, &pf.wb_stream, pf.has_vba, ...)`
+/// (falling back to calamine only if `load_biff_fast_stream` returns `Err`, e.g. BIFF5),
+/// and wire `BiffLoadResult::{cache_declared_current, dirty_formulas}` into `diag.open_formula_cache`.
+fn load_biff_native_stream(
+    path: &Path,
+    pf: &crate::office_compat::BiffPreflight,
+    ctrl: Option<std::sync::Arc<LoadControl>>,
+) -> Result<(Workbook, LoadDiag)> {
+    if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
+        anyhow::bail!(LOAD_CANCELLED_ERR);
+    }
+    if injected(&INJECT_WORKER_PANIC, path) {
+        panic!("注入：主加载线程 panic");
+    }
+    if let Some(c) = ctrl.as_deref() {
+        c.set_stage(LOAD_STAGE_PARSING);
+    }
+    if pf.uses_default_password {
+        return load_rust(path, ctrl);
+    }
+    let stream = &pf.wb_stream;
+    let mut diag = LoadDiag::default();
+    let mut reader = match open_workbook_auto(path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[load] calamine 打不开，改用内置 BIFF 读取器：{e}");
+            set_load_kind(LOAD_KIND_BIFF_BUILTIN);
+            let mut wb = crate::xls_read::load_from_stream(path, stream)?;
+            wb.has_vba = pf.has_vba;
+            apply_xls_meta_stream(stream, &mut wb);
+            if pf.needs_office {
+                if let Ok(all) = crate::notes::load_notes(path) {
+                    for sheet in wb.sheets.iter_mut() {
+                        if let Some(list) = all.get(&sheet.name) {
+                            for n in list.iter() {
+                                sheet
+                                    .notes
+                                    .insert(crate::model::CellRef::new(n.r, n.c), n.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            binary::diagnose_biff(stream, &mut diag);
+            wb.load_incomplete = diag.has_fatal();
+            return Ok((wb, diag));
+        }
+    };
+    set_load_kind(LOAD_KIND_BIFF_CALAMINE);
+    let names = reader.sheet_names();
+    let date_system = if crate::xls_read::read_date1904(stream) {
+        crate::model::DateSystem::D1904
+    } else {
+        crate::model::DateSystem::D1900
+    };
+    let mut wb = Workbook::new_blank();
+    wb.path = Some(path.to_path_buf());
+    wb.has_vba = pf.has_vba;
+    wb.date_system = date_system;
+    wb.calc_manual = pf.calc_manual;
+    wb.precision_as_displayed = crate::xls_read::precision_as_displayed(stream);
+    wb.sheets.clear();
+    for name in &names {
+        if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
+            anyhow::bail!(LOAD_CANCELLED_ERR);
+        }
+        let mut sheet = Sheet::new(name.clone());
+        sheet.loading = true;
+        load_legacy_sheet(&mut reader, &mut sheet, &mut wb.styles, wb.date_system, &mut diag);
+        sheet.loading = false;
+        sheet.edited = false;
+        wb.sheets.push(sheet);
+    }
+    if wb.sheets.is_empty() {
+        wb.sheets.push(Sheet::new("Sheet1"));
+    }
+    binary::diagnose_biff(stream, &mut diag);
+    apply_xls_meta_stream(stream, &mut wb);
+    if pf.needs_office {
+        if let Ok(all) = crate::notes::load_notes(path) {
+            for sheet in wb.sheets.iter_mut() {
+                if let Some(list) = all.get(&sheet.name) {
+                    for n in list.iter() {
+                        sheet
+                            .notes
+                            .insert(crate::model::CellRef::new(n.r, n.c), n.clone());
+                    }
+                }
+            }
+        }
+    }
+    wb.load_incomplete = diag.has_fatal();
+    mark_uncalculated_import(&mut wb, pf.has_uncalced);
     Ok((wb, diag))
 }
 
@@ -458,12 +587,126 @@ fn load_document_contents(
     path: &Path,
     ctrl: Option<std::sync::Arc<LoadControl>>,
 ) -> Result<(Workbook, LoadDiag)> {
+    if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
+        anyhow::bail!(LOAD_CANCELLED_ERR);
+    }
+    let office_enabled = crate::office_compat::enabled();
     let biff = biff8::is_container(path);
+    if biff {
+        if let Some(c) = ctrl.as_deref() {
+            c.set_stage(LOAD_STAGE_READING);
+        }
+        if let Some(pf) = crate::office_compat::preflight_biff(path)? {
+            if pf.is_password_encrypted {
+                anyhow::bail!(
+                    "这个工作簿设置了打开密码（Office 加密），请提供打开密码"
+                );
+            }
+            let mut office_attempted = false;
+            let mut office_error: Option<anyhow::Error> = None;
+
+            // Complex BIFF8 (.xls with rich objects/VBA/attachments/ETExtData, or .et/.ett):
+            // route straight into preflighted pure-Rust COM without a throwaway `load_rust`.
+            if office_enabled && pf.can_use_office_directly() && !pf.is_clean_native_xls() {
+                office_attempted = true;
+                match office::load_preflighted(path, &pf, ctrl.clone()) {
+                    Ok(result) => return Ok(result),
+                    Err(e) if is_load_cancelled_err(&e) => return Err(e),
+                    Err(e) => office_error = Some(e),
+                }
+            }
+
+            // Fast Native Path (clean plain .xls) or fallback when Office is disabled/unavailable.
+            let (mut wb, mut diag) = load_biff_native_stream(path, &pf, ctrl.clone())?;
+
+            // If Office is enabled and we haven't tried it yet:
+            // - Clean native .xls skips Office COM completely and attaches a lazy simple_biff_source.
+            // - Otherwise (unexpected fatal diag, lossy feature, or incomplete formula scan),
+            //   run Office conversion now as a safety fallback.
+            if office_enabled && !office_attempted {
+                let clean_native = pf.is_clean_native_xls()
+                    && !diag.has_fatal()
+                    && !pf.has_file_sharing
+                    && wb.file_sharing.is_none()
+                    && wb.names.is_empty()
+                    && wb.links.is_empty()
+                    && wb.sources.is_empty()
+                    && wb.external_pivots.is_empty()
+                    && crate::xls_write::lossy_features(&wb).is_empty();
+                if clean_native {
+                    anyhow::ensure!(
+                        binary::native::digest(path)? == pf.digest,
+                        "打开期间来源已变化，请重新打开"
+                    );
+                    wb.office_source = Some(std::sync::Arc::new(
+                        crate::office_compat::Source::lazy_simple_biff(
+                            pf.digest,
+                            path.to_path_buf(),
+                        ),
+                    ));
+                    wb.load_incomplete = false;
+                    return Ok((wb, diag));
+                }
+                if pf.inspect_stream.is_ok() {
+                    match office::load(path, &wb, ctrl.clone()) {
+                        Ok(result) => return Ok(result),
+                        Err(e) if is_load_cancelled_err(&e) => return Err(e),
+                        Err(e) => office_error = Some(e),
+                    }
+                }
+            }
+
+            if let Some(e) = office_error {
+                if diag.has_fatal() {
+                    if let Some(first) = diag.problems.first_mut() {
+                        first.detail.push_str(&format!(" 本机转换未完成：{e}"));
+                    }
+                } else if pf.format != 56 || !crate::xls_write::lossy_features(&wb).is_empty() {
+                    diag.push(None, "", "原生转换未完成", e.to_string(), true);
+                }
+            }
+            let opaque = pf.inspect_raw.is_err();
+            if let Err(e) = &pf.inspect_raw {
+                diag.push(None, "Workbook", "原生部件未完整建模", e.to_string(), true);
+            }
+            anyhow::ensure!(
+                binary::native::digest(path)? == pf.digest,
+                "打开期间来源已变化，请重新打开"
+            );
+            if (opaque || wb.has_vba || diag.has_fatal()) && biff8::known_diagnostics(&diag) {
+                match biff8::check_source(path) {
+                    Ok(()) => {
+                        wb.biff8_source = Some(pf.digest);
+                        diag.push(
+                            None,
+                            "Workbook",
+                            "BIFF8 原包写回",
+                            "已保留原文件。普通工作表中可原位更新符合原记录布局的数值、布尔值和文本；其他编辑需另存。".into(),
+                            false,
+                        );
+                    }
+                    Err(e) => diag.push(None, "Workbook", "原格式写回受限", e.to_string(), true),
+                }
+            }
+            if wb.biff8_source.is_none()
+                && wb.office_source.is_none()
+                && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xls"))
+            {
+                let mut source = retain_package(path, std::fs::File::open(path)?)?;
+                anyhow::ensure!(source.digest == pf.digest, "打开期间 XLS 原件已变化，请重新打开");
+                source.ooxml_template = false;
+                wb.package_revision.set(Some(source));
+            }
+            wb.load_incomplete = diag.has_fatal();
+            return Ok((wb, diag));
+        }
+    }
+
     let source_digest = biff.then(|| binary::native::digest(path)).transpose()?;
     let (mut wb, mut diag) = load_rust(path, ctrl.clone())?;
     let inspection = biff.then(|| crate::office_compat::inspect(path));
     let opaque = inspection.as_ref().is_some_and(Result::is_err);
-    if crate::office_compat::enabled() && crate::office_compat::format(path).is_some() {
+    if office_enabled && crate::office_compat::format(path).is_some() {
         match office::load(path,&wb,ctrl) {
             Ok(result) => return Ok(result),
             Err(e) if is_load_cancelled_err(&e) => return Err(e),
@@ -2850,7 +3093,7 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
         SaveReceipt {xlsb_source:Some(digest), ..Default::default()}
     } else if is_xls {
         crate::xls_write::write_atomic_payload(&staged,wb)?;
-        office::simple_biff_receipt(&staged,wb)?
+        office::simple_biff_receipt(&staged,path,wb)?
     } else {
         write_ooxml_with_cache(
             &staged,
@@ -2873,6 +3116,7 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
     let verified_encrypted_len = (!corrupt_injected)
         .then(|| pending_decrypted_cache.as_ref().and_then(|(_, _, meta)| *meta).map(|(len, _)| len))
         .flatten();
+    let mut verified_staged_digest: Option<[u8; 32]> = None;
     if let Some(expected_len) = verified_encrypted_len {
         let actual_len = std::fs::metadata(&staged)
             .with_context(|| format!("读取保存产物元数据失败：{}", staged.display()))?
@@ -2884,16 +3128,22 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
             ));
         }
     } else if patch_biff {
-        anyhow::ensure!(Some(binary::native::digest(&staged)?) == receipt.biff8_source, "BIFF8 暂存文件校验失败");
+        let d = binary::native::digest(&staged)?;
+        anyhow::ensure!(Some(d) == receipt.biff8_source, "BIFF8 暂存文件校验失败");
+        verified_staged_digest = Some(d);
     } else if is_xls && !provider && wb.encryption.is_some(){
         let plain=crate::crypto::decrypt(&staged,&wb.encryption.as_ref().unwrap().password)?;
         let package=crate::cfb::Compound::open(plain)?;
         let stream=package.stream_by_path("Workbook").context("加密 XLS 缺工作簿流")?;
         crate::xls_read::read_stream(&stream)?;
     } else if let Some(source)=receipt.office_source.as_ref() {
-        anyhow::ensure!(binary::native::digest(&staged)?==source.original_digest,"原生暂存文件校验失败");
+        let d = binary::native::digest(&staged)?;
+        anyhow::ensure!(d == source.original_digest,"原生暂存文件校验失败");
+        verified_staged_digest = Some(d);
     } else if is_xlsb {
-        anyhow::ensure!(Some(binary::native::digest(&staged)?)==receipt.xlsb_source,"XLSB 暂存文件校验失败");
+        let d = binary::native::digest(&staged)?;
+        anyhow::ensure!(Some(d) == receipt.xlsb_source,"XLSB 暂存文件校验失败");
+        verified_staged_digest = Some(d);
     } else if let Err(e) = verify_saved_package_against(&staged, verify_trusted) {
         return Err(e.context(format!("保存产物完整性校验失败，未覆盖 {}", path.display())));
     }
@@ -2985,6 +3235,8 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
             receipt.package_revision = Some(source);
             digest
         }
+    } else if let Some(d) = verified_staged_digest {
+        d
     } else {
         binary::native::digest(&staged)?
     };
@@ -4031,10 +4283,9 @@ pub fn load_with_password_diag_with_control(
     if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
         anyhow::bail!(LOAD_CANCELLED_ERR);
     }
-    let native_digest=if crate::office_compat::enabled() && crate::office_compat::format(path).is_some() {
-        Some(binary::native::digest(path)?)
-    }else{None};
     let (plain, len, fp, encrypted_digest) = crate::crypto::decrypt_with_fingerprint(path, password)?;
+    let native_digest = (crate::office_compat::enabled() && crate::office_compat::format(path).is_some())
+        .then_some(encrypted_digest);
     if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
         anyhow::bail!(LOAD_CANCELLED_ERR);
     }
@@ -4068,6 +4319,9 @@ pub fn load_with_password_diag_with_control(
         let digest=binary::native::digest(path)?;
         anyhow::ensure!(Some(digest)==native_digest,"打开期间来源已变化，请重新打开");
         src.original_digest=digest;
+        if !src.has_normalized {
+            src.normalized = path.to_path_buf();
+        }
         if matches!(crate::office_compat::format(path), Some(56 | 65521 | 65522)) {
             src.password_mode=crate::crypto::biff::password_mode(path)?;
             if let Some(message)=crate::xls_write::legacy_encryption_upgrade(&wb) {
@@ -4193,11 +4447,15 @@ fn refuse_overwrite_of_source(wb: &Workbook, target: &Path) -> Result<()> {
             return Ok(());
         }
     }
+    if let Some(source) = wb.office_source.as_ref()
+        && wb.path.as_deref().is_some_and(|p| same_file(p, target))
+    {
+        anyhow::ensure!(
+            binary::native::digest(target)? == source.original_digest,
+            "原文件已被其他进程修改，请重新打开或另存副本"
+        );
+    }
     if office::uses_provider(wb,target) {
-        if let Some(source)=wb.office_source.as_ref()
-            && wb.path.as_deref().is_some_and(|p|same_file(p,target)) {
-            anyhow::ensure!(binary::native::digest(target)?==source.original_digest,"原文件已被其他进程修改，请重新打开或另存副本");
-        }
         return crate::office_compat::check_model(wb)
     }
     if target.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("xlsb")){
@@ -4433,7 +4691,7 @@ fn save_plain_base(
         None
     } else {
         base_override.filter(|p| p.exists()).map(Path::to_path_buf)
-            .or_else(|| input.office_source.as_ref().map(|s| s.normalized.clone()).filter(|p| p.exists()))
+            .or_else(|| input.office_source.as_ref().and_then(|s| s.normalized_path()).filter(|p| p.exists()).map(Path::to_path_buf))
             .or_else(|| input.decrypted.as_ref().filter(|p| p.exists()).cloned())
             .or_else(|| {
                 input

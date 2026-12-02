@@ -1,7 +1,7 @@
 //! Optional desktop conversion of passive workbooks with an isolated Office instance.
 use crate::{Workbook, xlsx::LoadControl};
 use anyhow::{Context, Result, ensure};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -12,6 +12,9 @@ use std::sync::{
 mod records;
 #[path = "office_attachments.rs"]
 pub(crate) mod attachments;
+#[cfg(windows)]
+#[path = "office_com_win.rs"]
+pub(crate) mod com_win;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 pub fn enable() {
@@ -33,11 +36,12 @@ pub(crate) fn format(path: &Path) -> Option<i32> {
 pub struct Source {
     pub(crate) original_digest: [u8; 32],
     pub(crate) normalized: PathBuf,
+    pub(crate) has_normalized: bool,
     pub(crate) attachments: Option<Arc<attachments::Original>>,
     pub(crate) simple_biff_source: bool,
     pub(crate) wps_origin: bool,
     pub(crate) password_mode: Option<crate::crypto::biff::PasswordMode>,
-    pub(crate) _directory: Arc<tempfile::TempDir>,
+    pub(crate) _directory: Option<Arc<tempfile::TempDir>>,
 }
 
 pub(crate) fn has_wps_extension(path: &Path) -> bool {
@@ -46,7 +50,33 @@ pub(crate) fn has_wps_extension(path: &Path) -> bool {
 
 impl Source {
     /// The original container carries private attachments or an unchanged VBA project.
-    pub fn has_private_parts(&self) -> bool { self.attachments.is_some() }
+    pub fn has_private_parts(&self) -> bool {
+        self.attachments.is_some()
+    }
+
+    /// O(1) hint for app-layer autosave/UI: true when this `.xls` was opened on
+    /// the fast native BIFF8 path and clean saves use fast native `xls_write`
+    /// rather than invoking Office COM.
+    pub fn is_fast_native(&self) -> bool {
+        self.simple_biff_source && self.attachments.is_none()
+    }
+
+    pub(crate) fn normalized_path(&self) -> Option<&Path> {
+        self.has_normalized.then_some(self.normalized.as_path())
+    }
+
+    pub(crate) fn lazy_simple_biff(original_digest: [u8; 32], source_path: PathBuf) -> Self {
+        Self {
+            original_digest,
+            normalized: source_path,
+            has_normalized: false,
+            attachments: None,
+            simple_biff_source: true,
+            wps_origin: false,
+            password_mode: None,
+            _directory: None,
+        }
+    }
 }
 
 fn passive_formula(s: &str) -> bool {
@@ -473,6 +503,784 @@ fn inherited_width_ranges(source: &Path) -> Result<Vec<(String, String)>> {
 }
 
 #[cfg(windows)]
+pub(crate) use com_win::ConvertReport;
+
+/// Result of a single-read CFB + BIFF8 preflight for `.xls`/`.et`/`.ett` files.
+/// Replaces up to 16 redundant file opens, 3 SHA-256 digests, and 3 full-stream
+/// `office_compat::inspect` passes with one linear pass in memory.
+pub(crate) struct BiffPreflight {
+    pub(crate) format: i32,
+    pub(crate) digest: [u8; 32],
+    /// Raw container bytes cached when `<= 64 MiB` so `office::load` can write
+    /// its private scratch copy without re-reading the source file from disk.
+    pub(crate) raw_bytes: Option<Vec<u8>>,
+    /// Decrypted (VelvetSweatshop if applicable) `Workbook`/`Book` stream bytes.
+    pub(crate) wb_stream: Vec<u8>,
+    pub(crate) is_biff8: bool,
+    pub(crate) is_password_encrypted: bool,
+    pub(crate) uses_default_password: bool,
+    pub(crate) has_vba: bool,
+    pub(crate) has_wps_ext: bool,
+    pub(crate) has_extra_streams: bool,
+    pub(crate) calc_manual: bool,
+    pub(crate) has_file_sharing: bool,
+    /// True iff BIFF8 globals contain a single valid non-zero RECALCID (0x01C1)
+    /// and no UNCALCED (0x005E) record was encountered.
+    pub(crate) biff_cache_current: bool,
+    pub(crate) has_uncalced: bool,
+    /// True if the workbook contains BIFF8 `SHRFMLA` (`0x04BC`) shared-formula records.
+    /// `calamine` 0.38 silently drops shared formulas; keep this guard until `@biff-core`'s
+    /// single-pass `xls_read::load_biff_fast_stream` (which decodes `SHRFMLA`) is wired.
+    pub(crate) has_shared_formulas: bool,
+    /// True if the workbook stream contains features (CF/DV/charts/drawings/notes/
+    /// pivots/filters/arrays/rich text/user-defined names/complex links/tab colors/outlines)
+    /// that require Office COM conversion for full fidelity.
+    pub(crate) needs_office: bool,
+    /// True if pre-Office BIFF8 token scan detected a forbidden external-call
+    /// function (`CALL`, `REGISTER`, `EXEC`, `RTD`, `RUN`, `EVALUATE`, `|`).
+    pub(crate) has_unsafe_formula: bool,
+    /// True if any BIFF8 formula contained an unrecognized Ptg token so we must
+    /// fall back to `load_rust` + `check_project_model` before invoking Office.
+    pub(crate) formula_scan_incomplete: bool,
+    /// Equivalent to `office_compat::inspect(path)` (before stripping extra streams / VBA).
+    pub(crate) inspect_raw: Result<()>,
+    /// Equivalent to `office_compat::inspect_project(projected, has_vba)` on the workbook stream.
+    pub(crate) inspect_stream: Result<()>,
+}
+
+impl BiffPreflight {
+    /// True when the file is eligible for direct preflighted `office::load` without
+    /// running a throwaway `load_rust` first.
+    pub(crate) fn can_use_office_directly(&self) -> bool {
+        !self.is_password_encrypted
+            && self.inspect_stream.is_ok()
+            && !self.has_file_sharing
+            && !self.has_unsafe_formula
+            && !self.formula_scan_incomplete
+    }
+
+    /// True when this `.xls` is a clean plain BIFF8 workbook that should take
+    /// the Fast Native Path and skip Office COM completely on open.
+    ///
+    /// INTEGRATION HOOK(@biff-core): Once `load_biff_native_stream` calls
+    /// `xls_read::load_biff_fast_stream` (which decodes `SHRFMLA` completely and
+    /// reports `formulas_complete`), remove `!self.has_shared_formulas` here so
+    /// clean `.xls` files with shared formulas (`simple_medium.xls`, `sparse_outlier.xls`,
+    /// `large_data.xls`) also take the Fast Native Path with 100% formula fidelity.
+    pub(crate) fn is_clean_native_xls(&self) -> bool {
+        self.format == 56
+            && self.is_biff8
+            && !self.is_password_encrypted
+            && !self.has_vba
+            && !self.has_extra_streams
+            && !self.has_wps_ext
+            && !self.has_shared_formulas
+            && !self.needs_office
+            && self.inspect_raw.is_ok()
+    }
+}
+
+fn forbidden_biff_func(iftab: u16) -> bool {
+    matches!(
+        iftab,
+        17   // RUN
+        | 110 // EXEC
+        | 149 // REGISTER
+        | 150 // CALL
+        | 257 // EVALUATE
+        | 267 // REGISTER.ID
+        | 379 // RTD
+    )
+}
+
+/// Walk a BIFF8 `rgce` formula token stream to verify it contains no forbidden
+/// external-call functions or DDE `|` characters before passing the file to Office.
+/// Returns `Some(true)` if 100% scanned & passive, `Some(false)` if an unsafe
+/// construct was found, or `None` if an unrecognized/truncated Ptg was encountered.
+fn rgce_is_passive(rgce: &[u8]) -> Option<bool> {
+    let mut i = 0usize;
+    while i < rgce.len() {
+        let ptg = rgce[i];
+        i += 1;
+        let skip = match ptg {
+            0x01 | 0x02 => 4,       // PtgExp, PtgTbl
+            0x03..=0x16 => 0,       // operators, PtgParen, PtgMissArg
+            0x17 => {
+                // PtgStr: cch (1) + flags (1) + chars
+                let cch = usize::from(*rgce.get(i)?);
+                let flags = *rgce.get(i + 1)?;
+                let wide = (flags & 1) != 0;
+                let char_bytes = cch.checked_mul(if wide { 2 } else { 1 })?;
+                let slice = rgce.get(i + 2..i + 2 + char_bytes)?;
+                if wide {
+                    if slice
+                        .chunks_exact(2)
+                        .any(|u| u16::from_le_bytes([u[0], u[1]]) == u16::from(b'|'))
+                    {
+                        return Some(false);
+                    }
+                } else if slice.contains(&b'|') {
+                    return Some(false);
+                }
+                2 + char_bytes
+            }
+            0x18 => {
+                // PtgExtend
+                let etpg = *rgce.get(i)?;
+                match etpg {
+                    0x19 => 13, // PtgList (1 + 12)
+                    _ => return None,
+                }
+            }
+            0x19 => {
+                // PtgAttr: grbit (1) + wAttr (2) + optional jump table for bitFAttrChoose (0x04)
+                let grbit = *rgce.get(i)?;
+                let w_attr = u16::from_le_bytes([*rgce.get(i + 1)?, *rgce.get(i + 2)?]);
+                if (grbit & 0x04) != 0 {
+                    3 + (usize::from(w_attr) + 1) * 2
+                } else {
+                    3
+                }
+            }
+            0x1C | 0x1D => 1, // PtgErr, PtgBool
+            0x1E => 2,        // PtgInt
+            0x1F => 8,        // PtgNum
+            0x20..=0x7F => {
+                let base = (ptg & 0x1F) | 0x20;
+                match base {
+                    0x20 => 7, // PtgArray
+                    0x21 => {
+                        // PtgFunc: iftab (u16)
+                        let iftab = u16::from_le_bytes([*rgce.get(i)?, *rgce.get(i + 1)?]);
+                        if forbidden_biff_func(iftab) {
+                            return Some(false);
+                        }
+                        2
+                    }
+                    0x22 => {
+                        // PtgFuncVar: cargs (u8) + iftab (u16, low 15 bits)
+                        let iftab =
+                            u16::from_le_bytes([*rgce.get(i + 1)?, *rgce.get(i + 2)?]) & 0x7FFF;
+                        if forbidden_biff_func(iftab) {
+                            return Some(false);
+                        }
+                        3
+                    }
+                    0x23 => 4, // PtgName
+                    0x24 => 4, // PtgRef
+                    0x25 => 8, // PtgArea
+                    0x26 | 0x27 | 0x28 => 6, // PtgMemArea, PtgMemErr, PtgMemNoMem
+                    0x29 => 2, // PtgMemFunc
+                    0x2A => 4, // PtgRefErr
+                    0x2B => 8, // PtgAreaErr
+                    0x2C => 4, // PtgRefN
+                    0x2D => 8, // PtgAreaN
+                    0x2E | 0x2F => 2, // PtgMemAreaN, PtgMemNoMemN
+                    0x39 => 6, // PtgNameX
+                    0x3A | 0x3C => 6, // PtgRef3d, PtgRefErr3d
+                    0x3B | 0x3D => 10, // PtgArea3d, PtgAreaErr3d
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        i = i.checked_add(skip)?;
+        if i > rgce.len() {
+            return None;
+        }
+    }
+    Some(true)
+}
+
+/// Zero-allocation scan over a BIFF8 `SST` (0x00FC) + trailing `CONTINUE` (0x003C)
+/// records to detect whether any shared string carries rich-text formatting runs.
+/// Returns `true` conservatively if any rich run is found or if SST framing is malformed.
+fn sst_has_rich_text(stream: &[u8], sst_rec_offset: usize) -> bool {
+    let mut chunks: Vec<&[u8]> = Vec::new();
+    let mut pos = sst_rec_offset;
+    let mut first = true;
+    while let Some(head) = stream.get(pos..pos + 4) {
+        let tag = u16::from_le_bytes([head[0], head[1]]);
+        let len = usize::from(u16::from_le_bytes([head[2], head[3]]));
+        if first {
+            if tag != 0x00FC {
+                return false;
+            }
+            first = false;
+        } else if tag != 0x003C {
+            break;
+        }
+        let end = pos + 4 + len;
+        let Some(body) = stream.get(pos + 4..end) else {
+            return true;
+        };
+        chunks.push(body);
+        pos = end;
+    }
+    if chunks.is_empty() || chunks[0].len() < 8 {
+        return true;
+    }
+    let unique = u32::from_le_bytes([chunks[0][4], chunks[0][5], chunks[0][6], chunks[0][7]]) as usize;
+    let mut ci = 0usize;
+    let mut off = 8usize;
+
+    let read_exact = |ci: &mut usize, off: &mut usize, dst: &mut [u8]| -> bool {
+        let mut written = 0usize;
+        while written < dst.len() {
+            while *ci < chunks.len() && *off >= chunks[*ci].len() {
+                *ci += 1;
+                *off = 0;
+            }
+            if *ci >= chunks.len() {
+                return false;
+            }
+            let avail = chunks[*ci].len() - *off;
+            let take = avail.min(dst.len() - written);
+            dst[written..written + take].copy_from_slice(&chunks[*ci][*off..*off + take]);
+            *off += take;
+            written += take;
+        }
+        true
+    };
+
+    let skip_raw = |ci: &mut usize, off: &mut usize, mut n: usize| -> bool {
+        while n > 0 {
+            while *ci < chunks.len() && *off >= chunks[*ci].len() {
+                *ci += 1;
+                *off = 0;
+            }
+            if *ci >= chunks.len() {
+                return false;
+            }
+            let avail = chunks[*ci].len() - *off;
+            let take = avail.min(n);
+            *off += take;
+            n -= take;
+        }
+        true
+    };
+
+    for _ in 0..unique {
+        while ci < chunks.len() && off >= chunks[ci].len() {
+            ci += 1;
+            off = 0;
+        }
+        if ci >= chunks.len() {
+            return true;
+        }
+        let mut hdr = [0u8; 3];
+        if !read_exact(&mut ci, &mut off, &mut hdr) {
+            return true;
+        }
+        let mut rem_chars = usize::from(u16::from_le_bytes([hdr[0], hdr[1]]));
+        let flags = hdr[2];
+        let mut wide = (flags & 0x01) != 0;
+        let has_ext = (flags & 0x04) != 0;
+        let has_rich = (flags & 0x08) != 0;
+        let mut c_run = 0usize;
+        if has_rich {
+            let mut b = [0u8; 2];
+            if !read_exact(&mut ci, &mut off, &mut b) {
+                return true;
+            }
+            c_run = usize::from(u16::from_le_bytes(b));
+            if c_run > 0 {
+                return true;
+            }
+        }
+        let mut cb_ext = 0usize;
+        if has_ext {
+            let mut b = [0u8; 4];
+            if !read_exact(&mut ci, &mut off, &mut b) {
+                return true;
+            }
+            cb_ext = u32::from_le_bytes(b) as usize;
+        }
+        while rem_chars > 0 {
+            if off >= chunks[ci].len() {
+                ci += 1;
+                if ci >= chunks.len() || chunks[ci].is_empty() {
+                    return true;
+                }
+                // CONTINUE splitting inside character data begins with 1-byte grbit.
+                wide = (chunks[ci][0] & 0x01) != 0;
+                off = 1;
+            }
+            let char_size = if wide { 2 } else { 1 };
+            let avail_bytes = chunks[ci].len() - off;
+            let avail_chars = avail_bytes / char_size;
+            if avail_chars == 0 {
+                return true;
+            }
+            let take = rem_chars.min(avail_chars);
+            off += take * char_size;
+            rem_chars -= take;
+        }
+        if c_run > 0 && !skip_raw(&mut ci, &mut off, c_run * 4) {
+            return true;
+        }
+        if cb_ext > 0 && !skip_raw(&mut ci, &mut off, cb_ext) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Single-read preflight for BIFF8 CFB containers (`.xls`, `.et`, `.ett`).
+pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
+    use sha2::{Digest, Sha256};
+
+    let Some(fmt) = format(path) else {
+        return Ok(None);
+    };
+    if !matches!(fmt, 56 | 65521 | 65522) {
+        return Ok(None);
+    }
+    let meta = std::fs::metadata(path)?;
+    if meta.len() < 8 {
+        return Ok(None);
+    }
+    const MAX_INMEM_BYTES: u64 = 64 * 1024 * 1024;
+    let (raw_bytes, digest) = if meta.len() <= MAX_INMEM_BYTES {
+        let bytes = std::fs::read(path)?;
+        if !bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
+            return Ok(None);
+        }
+        let d: [u8; 32] = Sha256::digest(&bytes).into();
+        (Some(bytes), d)
+    } else {
+        if !crate::crypto::has_magic(path, &[0xD0, 0xCF, 0x11, 0xE0]) {
+            return Ok(None);
+        }
+        let mut f = std::fs::File::open(path)?;
+        let mut h = Sha256::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+        }
+        (None, h.finalize().into())
+    };
+
+    enum CfbSource {
+        Mem(cfb::CompoundFile<std::io::Cursor<Vec<u8>>>),
+        File(cfb::CompoundFile<std::fs::File>),
+    }
+    let mut cf_box = match &raw_bytes {
+        Some(b) => match cfb::CompoundFile::open(std::io::Cursor::new(b.clone())) {
+            Ok(cf) => CfbSource::Mem(cf),
+            Err(_) => return Ok(None),
+        },
+        None => match cfb::CompoundFile::open(std::fs::File::open(path)?) {
+            Ok(cf) => CfbSource::File(cf),
+            Err(_) => return Ok(None),
+        },
+    };
+
+    fn run_on_cf<F: Read + std::io::Seek>(
+        cf: &mut cfb::CompoundFile<F>,
+        fmt: i32,
+        digest: [u8; 32],
+        raw_bytes: Option<Vec<u8>>,
+    ) -> Result<BiffPreflight> {
+        let unsigned_res = crate::xlsx::ensure_unsigned_biff(cf);
+        let has_encrypted_pkg = cf.exists("/EncryptedPackage") || cf.exists("/\u{6}DataSpaces");
+
+        let mut has_vba = false;
+        let mut has_extra_streams = false;
+        let mut unknown_stream_err: Option<anyhow::Error> = None;
+
+        for e in cf.walk() {
+            if e.path() == Path::new("/") {
+                continue;
+            }
+            if attachments::project_path(e.path()) {
+                has_vba = true;
+            }
+            if e.path().parent() == Some(Path::new("/"))
+                && !attachments::core_stream(e.path())
+                && !attachments::project_path(e.path())
+            {
+                has_extra_streams = true;
+            }
+            if e.is_stream() {
+                let name = e.name().to_ascii_lowercase();
+                let is_core = matches!(
+                    name.as_str(),
+                    "workbook"
+                        | "book"
+                        | "\u{1}compobj"
+                        | "etextdata"
+                        | "\u{5}summaryinformation"
+                        | "\u{5}documentsummaryinformation"
+                ) && e.path().parent() == Some(Path::new("/"));
+                if !is_core && unknown_stream_err.is_none() {
+                    unknown_stream_err = Some(anyhow::anyhow!("文件含额外嵌入流，无法核验转换"));
+                }
+            }
+        }
+
+        let has_wps_ext = cf.is_stream("ETExtData");
+        let wps_ext_res = if has_wps_ext {
+            match cf.open_stream("ETExtData") {
+                Ok(mut s) => Some(records::inspect_wps_extension(&mut s)),
+                Err(e) => Some(Err(e.into())),
+            }
+        } else {
+            None
+        };
+
+        if has_encrypted_pkg {
+            return Ok(BiffPreflight {
+                format: fmt,
+                digest,
+                raw_bytes,
+                wb_stream: Vec::new(),
+                is_biff8: false,
+                is_password_encrypted: true,
+                uses_default_password: false,
+                has_vba,
+                has_wps_ext,
+                has_extra_streams,
+                calc_manual: false,
+                has_file_sharing: false,
+                biff_cache_current: false,
+                has_uncalced: false,
+                has_shared_formulas: false,
+                needs_office: false,
+                has_unsafe_formula: false,
+                formula_scan_incomplete: false,
+                inspect_raw: Err(anyhow::anyhow!("工作簿已加密")),
+                inspect_stream: Err(anyhow::anyhow!("工作簿已加密")),
+            });
+        }
+
+        let part = if cf.exists("Workbook") {
+            "Workbook"
+        } else if cf.exists("Book") {
+            "Book"
+        } else {
+            return Ok(BiffPreflight {
+                format: fmt,
+                digest,
+                raw_bytes,
+                wb_stream: Vec::new(),
+                is_biff8: false,
+                is_password_encrypted: false,
+                uses_default_password: false,
+                has_vba,
+                has_wps_ext,
+                has_extra_streams,
+                calc_manual: false,
+                has_file_sharing: false,
+                biff_cache_current: false,
+                has_uncalced: false,
+                has_shared_formulas: false,
+                needs_office: false,
+                has_unsafe_formula: false,
+                formula_scan_incomplete: false,
+                inspect_raw: Err(anyhow::anyhow!("缺少 Workbook 流")),
+                inspect_stream: Err(anyhow::anyhow!("缺少 Workbook 流")),
+            });
+        };
+
+        let mut wb_stream = Vec::new();
+        cf.open_stream(part)?.read_to_end(&mut wb_stream)?;
+
+        // Check FILEPASS (0x002F) in globals and handle MS-XLS default VelvetSweatshop decryption.
+        let mut is_password_encrypted = false;
+        let mut uses_default_password = false;
+        let has_filepass = {
+            let mut off = 0usize;
+            let mut found = false;
+            while let Some(head) = wb_stream.get(off..off + 4) {
+                let tag = u16::from_le_bytes([head[0], head[1]]);
+                let sz = usize::from(u16::from_le_bytes([head[2], head[3]]));
+                if tag == 0x000A {
+                    break;
+                }
+                if tag == 0x002F {
+                    found = true;
+                    break;
+                }
+                off = off.saturating_add(4 + sz);
+            }
+            found
+        };
+        if has_filepass {
+            match crate::crypto::biff::decrypt_workbook_stream_if_default(&mut wb_stream) {
+                Ok(()) => uses_default_password = true,
+                Err(_) => is_password_encrypted = true,
+            }
+        }
+
+        let is_biff8 = wb_stream.len() >= 10
+            && u16::from_le_bytes([wb_stream[0], wb_stream[1]]) == 0x0809
+            && u16::from_le_bytes([wb_stream[4], wb_stream[5]]) == 0x0600
+            && u16::from_le_bytes([wb_stream[6], wb_stream[7]]) == 5;
+
+        let mut stream_err: Option<anyhow::Error> = unsigned_res.err();
+        let mut wps_ext_info = None;
+        if let Some(res) = wps_ext_res {
+            match res {
+                Ok(info) => wps_ext_info = Some(info),
+                Err(e) => {
+                    if stream_err.is_none() {
+                        stream_err = Some(e);
+                    }
+                }
+            }
+        }
+
+        let mut offset = 0usize;
+        let mut bof_depth = 0u32;
+        let mut in_globals = false;
+        let mut seen_globals = false;
+        let mut xf_count = 0usize;
+        let mut sheet_count = 0usize;
+        let mut saw_calcmode = false;
+        let mut calc_manual = false;
+        let mut has_file_sharing = false;
+        let mut recalc_id_count = 0u32;
+        let mut has_valid_recalc_id = false;
+        let mut has_uncalced = false;
+        let mut has_shared_formulas = false;
+        let mut needs_office = false;
+        let mut has_unsafe_formula = false;
+        let mut formula_scan_incomplete = false;
+
+        if !is_password_encrypted {
+            while let Some(head) = wb_stream.get(offset..offset + 4) {
+                let tag = u16::from_le_bytes([head[0], head[1]]);
+                let size = usize::from(u16::from_le_bytes([head[2], head[3]]));
+                if tag == 0 && wb_stream[offset..].iter().all(|b| *b == 0) {
+                    break;
+                }
+                if !records::biff8(tag) && stream_err.is_none() {
+                    stream_err = Some(anyhow::anyhow!(
+                        "工作簿数据流含未识别的 BIFF8 记录 0x{tag:04X}，无法迁移其中的位置引用"
+                    ));
+                }
+                let end = offset + 4 + size;
+                let Some(body) = wb_stream.get(offset + 4..end) else {
+                    if stream_err.is_none() {
+                        stream_err = Some(anyhow::anyhow!("BIFF 记录不完整"));
+                    }
+                    break;
+                };
+
+                if tag == 0x0809 {
+                    bof_depth += 1;
+                    if bof_depth == 1 && !seen_globals {
+                        in_globals = true;
+                        seen_globals = true;
+                    }
+                } else if tag == 0x000A {
+                    if bof_depth == 1 && in_globals {
+                        in_globals = false;
+                    }
+                    bof_depth = bof_depth.saturating_sub(1);
+                }
+
+                if in_globals && bof_depth == 1 {
+                    match tag {
+                        0x00E0 => xf_count += 1,
+                        0x0085 => sheet_count += 1,
+                        0x005B => has_file_sharing = true,
+                        0x01C1 => {
+                            recalc_id_count += 1;
+                            if body.len() == 8
+                                && body[..4] == [0xC1, 1, 0, 0]
+                                && u32::from_le_bytes([body[4], body[5], body[6], body[7]]) != 0
+                            {
+                                has_valid_recalc_id = true;
+                            }
+                        }
+                        0x00FC if !needs_office => {
+                            if sst_has_rich_text(&wb_stream, offset) {
+                                needs_office = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                if tag == 0x000D && !saw_calcmode && body.len() >= 2 {
+                    saw_calcmode = true;
+                    calc_manual = u16::from_le_bytes([body[0], body[1]]) == 0;
+                } else if tag == 0x005E {
+                    has_uncalced = true;
+                }
+
+                // Security & structural validation matching `inspect_project`.
+                match tag {
+                    0x0085 if body.get(5) != Some(&0) => {
+                        if stream_err.is_none() {
+                            stream_err = Some(anyhow::anyhow!("只支持普通工作表"));
+                        }
+                    }
+                    0x01AE if !(body.len() == 4 && body[2..] == [1, 4]) => {
+                        if stream_err.is_none() {
+                            stream_err = Some(anyhow::anyhow!("文件含外部或加载项引用"));
+                        }
+                    }
+                    0x0018 if body.len() >= 2 => {
+                        let is_xlfn = is_future_function_name(body);
+                        if body[0] & 0x0E != 0 && !is_xlfn {
+                            if stream_err.is_none() {
+                                stream_err = Some(anyhow::anyhow!("文件含宏定义名称"));
+                            }
+                        }
+                        if !is_xlfn {
+                            needs_office = true;
+                            // Scan defined name formula tokens for passive check.
+                            if body.len() >= 15 {
+                                let cch = usize::from(body[3]);
+                                let cce = usize::from(u16::from_le_bytes([body[4], body[5]]));
+                                let wide = (body[14] & 1) != 0;
+                                let nb = cch.saturating_mul(if wide { 2 } else { 1 });
+                                if let Some(rgce) = body.get(15 + nb..15 + nb + cce) {
+                                    match rgce_is_passive(rgce) {
+                                        Some(true) => {}
+                                        Some(false) => has_unsafe_formula = true,
+                                        None => formula_scan_incomplete = true,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    0x00D3 if has_vba && body.is_empty() => {}
+                    0x0050 | 0x0051 | 0x0052 | 0x00D3 | 0x01AD | 0x01B5 | 0x0876 | 0x0801 => {
+                        if stream_err.is_none() {
+                            stream_err = Some(anyhow::anyhow!("文件含外部查询、链接或宏"));
+                        }
+                    }
+                    // Pre-Office passive formula scan for FORMULA / SHRFMLA / ARRAY.
+                    0x0006 if body.len() >= 22 => {
+                        let cce = usize::from(u16::from_le_bytes([body[20], body[21]]));
+                        if let Some(rgce) = body.get(22..22 + cce) {
+                            match rgce_is_passive(rgce) {
+                                Some(true) => {}
+                                Some(false) => has_unsafe_formula = true,
+                                None => formula_scan_incomplete = true,
+                            }
+                        }
+                    }
+                    0x04BC if body.len() >= 10 => {
+                        has_shared_formulas = true;
+                        let cce = usize::from(u16::from_le_bytes([body[8], body[9]]));
+                        if let Some(rgce) = body.get(10..10 + cce) {
+                            match rgce_is_passive(rgce) {
+                                Some(true) => {}
+                                Some(false) => has_unsafe_formula = true,
+                                None => formula_scan_incomplete = true,
+                            }
+                        }
+                    }
+                    0x0221 if body.len() >= 14 => {
+                        needs_office = true;
+                        let cce = usize::from(u16::from_le_bytes([body[12], body[13]]));
+                        if let Some(rgce) = body.get(14..14 + cce) {
+                            match rgce_is_passive(rgce) {
+                                Some(true) => {}
+                                Some(false) => has_unsafe_formula = true,
+                                None => formula_scan_incomplete = true,
+                            }
+                        }
+                    }
+                    // Unmodeled BIFF8 feature records requiring Office conversion.
+                    0x01B0 | 0x01B1 | 0x0879 | 0x087A // CF / CF12
+                    | 0x01B2 | 0x01BE                 // DVAL / DV
+                    | 0x00EC | 0x005D                 // MSODRAWING / OBJ (charts, shapes, drawings)
+                    | 0x001C                          // NOTE (comments)
+                    | 0x00B0                          // SXVIEW (pivot tables)
+                    | 0x009B | 0x009D | 0x009E | 0x087E // AutoFilter
+                    | 0x0800                          // HLINKTOOLTIP
+                    | 0x0236                          // TABLE (data table)
+                    | 0x00D6                          // RSTRING (rich string cell)
+                    => {
+                        needs_office = true;
+                    }
+                    0x01B8 if crate::xls_hyperlink::decode(body).is_none() => {
+                        needs_office = true;
+                    }
+                    0x0080 if body.len() >= 8 && body[..8].iter().any(|&b| b != 0) => {
+                        // GUTS with non-zero outline grouping levels.
+                        needs_office = true;
+                    }
+                    0x0862 if body.len() >= 20 => {
+                        // SHEETEXT: icvPlain at offset 16..18; 0x7F means automatic/no tab color.
+                        let icv = u16::from_le_bytes([body[16], body[17]]) & 0x007F;
+                        if icv != 0x7F {
+                            needs_office = true;
+                        }
+                    }
+                    _ => {}
+                }
+
+                offset = end;
+            }
+
+            if let Some(ext) = wps_ext_info {
+                if !(ext.xf_count == xf_count
+                    && (ext.sheet_count == 0 || ext.sheet_count == sheet_count))
+                {
+                    if stream_err.is_none() {
+                        stream_err = Some(anyhow::anyhow!(
+                            "WPS 扩展流与工作簿样式或工作表数量不匹配，无法验证其中的位置引用"
+                        ));
+                    }
+                }
+            }
+        }
+
+        let inspect_stream = match stream_err {
+            Some(e) => Err(anyhow::anyhow!("{e}")),
+            None => Ok(()),
+        };
+        let inspect_raw = match unknown_stream_err {
+            Some(e) => Err(e),
+            None => match &inspect_stream {
+                Ok(()) => Ok(()),
+                Err(e) => Err(anyhow::anyhow!("{e}")),
+            },
+        };
+
+        Ok(BiffPreflight {
+            format: fmt,
+            digest,
+            raw_bytes,
+            wb_stream,
+            is_biff8,
+            is_password_encrypted,
+            uses_default_password,
+            has_vba,
+            has_wps_ext,
+            has_extra_streams,
+            calc_manual,
+            has_file_sharing,
+            biff_cache_current: recalc_id_count == 1 && has_valid_recalc_id && !has_uncalced,
+            has_uncalced,
+            has_shared_formulas,
+            needs_office,
+            has_unsafe_formula,
+            formula_scan_incomplete,
+            inspect_raw,
+            inspect_stream,
+        })
+    }
+
+    let pf = match &mut cf_box {
+        CfbSource::Mem(cf) => run_on_cf(cf, fmt, digest, raw_bytes)?,
+        CfbSource::File(cf) => run_on_cf(cf, fmt, digest, raw_bytes)?,
+    };
+    Ok(Some(pf))
+}
+
+#[cfg(windows)]
 pub(crate) fn convert(
     source: &Path,
     target: &Path,
@@ -485,39 +1293,39 @@ pub(crate) fn convert(
     wps_origin: bool,
     control: Option<&LoadControl>,
 ) -> Result<()> {
-    use base64::Engine;
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-    let script = concat!(
-        include_str!("office_instance.ps1"),
-        "\n",
-        include_str!("office_convert.ps1")
-    );
-    let script = base64::engine::general_purpose::STANDARD.encode(
-        script
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect::<Vec<_>>(),
-    );
-    let shell =
-        PathBuf::from(std::env::var_os("SystemRoot").context("无法定位 Windows PowerShell")?)
-            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
-    let widths = if echo.is_some() { inherited_width_ranges(source)? } else { Vec::new() };
-    let mut child = Command::new(shell)
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-EncodedCommand",
-            &script,
-        ])
-        .creation_flags(0x08000000)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("无法启动本机 Office 转换器")?;
+    convert_with_report(
+        source,
+        target,
+        echo,
+        native,
+        output,
+        password,
+        manual,
+        project,
+        wps_origin,
+        control,
+    )
+    .map(|_| ())
+}
+
+#[cfg(windows)]
+pub(crate) fn convert_with_report(
+    source: &Path,
+    target: &Path,
+    echo: Option<&Path>,
+    native: i32,
+    output: i32,
+    password: &str,
+    manual: bool,
+    project: bool,
+    wps_origin: bool,
+    control: Option<&LoadControl>,
+) -> Result<ConvertReport> {
+    let widths = if echo.is_some() {
+        inherited_width_ranges(source)?
+    } else {
+        Vec::new()
+    };
     let (provider, fallback_provider) = if native > 65000 {
         ("Ket.Application", None)
     } else if native == 56 && wps_origin {
@@ -527,47 +1335,25 @@ pub(crate) fn convert(
     } else {
         ("Excel.Application", None)
     };
-    let req = serde_json::json!({"source":source,"target":target,"echo":echo,"inheritedWidths":widths,"format":output,"password":password,"manual":manual,"project":project,"provider":provider,"fallbackProvider":fallback_provider});
-    let write = (|| -> Result<()> {
-        let mut pipe = child.stdin.take().context("转换通道不可用")?;
-        serde_json::to_writer(&mut pipe, &req)?;
-        pipe.flush()?;
-        Ok(())
-    })();
-    if let Err(e) = write {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(e);
-    }
-    let start = Instant::now();
-    loop {
-        if child.try_wait()?.is_some() {
-            break;
-        }
-        if control.is_some_and(LoadControl::is_cancelled)
-            || start.elapsed() > Duration::from_secs(90)
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            if control.is_some_and(LoadControl::is_cancelled) {
-                anyhow::bail!(crate::xlsx::LOAD_CANCELLED_ERR)
-            }
-            anyhow::bail!("本机 Office 转换超时");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let result = child.wait_with_output()?;
-    ensure!(
-        result.status.success() && String::from_utf8_lossy(&result.stdout).trim() == "OK",
-        "本机 Office 转换失败，原件保留。{}",
-        String::from_utf8_lossy(&result.stderr)
-            .trim()
-            .chars()
-            .take(450)
-            .collect::<String>()
-    );
-    Ok(())
+    com_win::convert(
+        com_win::ConvertRequest {
+            source: source.to_path_buf(),
+            target: target.to_path_buf(),
+            echo: echo.map(Path::to_path_buf),
+            inherited_widths: widths,
+            output_format: output,
+            password: password.to_owned(),
+            manual,
+            project,
+            provider: provider.to_owned(),
+            fallback_provider: fallback_provider.map(str::to_owned),
+        },
+        control,
+    )
 }
+#[cfg(not(windows))]
+pub(crate) struct ConvertReport;
+
 #[cfg(not(windows))]
 pub(crate) fn convert(
     _: &Path,
@@ -581,6 +1367,22 @@ pub(crate) fn convert(
     _: bool,
     _: Option<&LoadControl>,
 ) -> Result<()> {
+    anyhow::bail!("此系统无本机 Office 转换器")
+}
+
+#[cfg(not(windows))]
+pub(crate) fn convert_with_report(
+    _: &Path,
+    _: &Path,
+    _: Option<&Path>,
+    _: i32,
+    _: i32,
+    _: &str,
+    _: bool,
+    _: bool,
+    _: bool,
+    _: Option<&LoadControl>,
+) -> Result<ConvertReport> {
     anyhow::bail!("此系统无本机 Office 转换器")
 }
 
@@ -633,6 +1435,7 @@ pub(crate) fn restrict_scratch(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     fn build_minimal_wps_cfb(path: &Path, wb_xfs: u16, ext_xfs: u16, wb_sheets: u16, ext_sheets: u16) {
         let mut cf = cfb::create(path).unwrap();
