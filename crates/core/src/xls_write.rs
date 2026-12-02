@@ -1212,6 +1212,12 @@ fn sheet_stream(
     for (&(r,c),link) in sheet.hyperlinks.iter() {
         if let Some(data)=crate::xls_hyperlink::encode(r,c,link){rec(&mut out,0x01b8,&data);}
     }
+    if !sheet.dv.is_empty() {
+        let mut compiler = crate::xls_formula::Compiler {
+            sheets: all_sheets, cur_sheet: sheet_index, externs, names, books, extra: Vec::new(),
+        };
+        crate::xls_validation::write(&sheet.dv, &mut compiler, |id, body| rec(&mut out, id, body))?;
+    }
     // Excel 自己把 PROTECT/PASSWORD 放在工作表流末尾（EOF 之前）；放前面会被判损坏。
     if let Some(p) = sheet.protection.as_ref().filter(|p| p.sheet) {
         // BIFF8 与 Excel 实测都只写 fLocked=1；对象/方案保护是另外的记录，
@@ -1233,7 +1239,6 @@ fn sheet_stream(
 pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
     let mut warns = Vec::new();
     let mut has_cf = false;
-    let mut has_dv = false;
     let mut has_sparks = false;
     let mut has_tables = false;
     let mut has_charts = false;
@@ -1252,7 +1257,6 @@ pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
             over_bounds = true;
         }
         has_cf |= !sh.cf.blocks.is_empty();
-        has_dv |= !sh.dv.is_empty();
         has_sparks |= !sh.sparklines.is_empty();
         has_tables |= !sh.tables.is_empty();
         has_charts |= !sh.charts.is_empty();
@@ -1281,8 +1285,8 @@ pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
     if has_cf {
         warns.push("条件格式规则在旧版 .xls 中不会被保留".into());
     }
-    if has_dv {
-        warns.push("数据验证规则在旧版 .xls 中不会被保留".into());
+    if !crate::xls_validation::can_write(wb) {
+        warns.push("部分数据验证规则无法由原生 .xls 写入器完整保存".into());
     }
     if has_tables {
         warns.push("超级表（ListObject）将降级为普通单元格区域".into());

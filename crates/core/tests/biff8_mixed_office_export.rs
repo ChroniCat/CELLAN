@@ -36,6 +36,12 @@ function Verify($path, $row, $number, $charsetFixture=$false) {
         }
         $validation=$s.Cells.Item(($row+1),2).Validation
         Confirm ($validation.Type -eq 3 -and ($validation.Formula1 -replace ';',',') -ceq 'Yes,No' -and $validation.InCellDropdown) 'Dropdown location and choices'
+        if (-not $charsetFixture -or $Mode -eq 'charset-cf-saved') {
+            $rules=$s.Cells.Item(($row+3),4).FormatConditions
+            Confirm ($rules.Count -eq 1) 'Conditional format moved to the correct cell'
+            $rule=$rules.Item(1)
+            Confirm ($rule.Type -eq 1 -and $rule.Operator -eq 5 -and $rule.Formula1.TrimStart('=') -eq '7' -and $rule.Font.Bold) 'Conditional format predicate and bold'
+        }
         if ($row -eq 2) {
             Confirm ($null -eq $s.Cells.Item(1,1).Value2) 'Old A1 should be empty'
             $oldType=$null
@@ -64,6 +70,8 @@ try {
             $null=$a.Phonetics.Add(2,1,$hon)
             $s.Range('B1').Value2=[double]42
             $s.Range('B2').Validation.Add(3,1,1,'Yes,No')
+            $rule=$s.Range('D4').FormatConditions.Add(1,5,'7')
+            $rule.Font.Bold=$true
             if ($DoubleUnderline) {
                 $c=$s.Range('C1')
                 $c.Value2='AB'
@@ -74,7 +82,7 @@ try {
         Verify $Original 1 42
     } elseif ($Mode -eq 'charset-original') {
         Verify $Original 1 42 $true
-    } elseif ($Mode -eq 'charset-saved') {
+    } elseif ($Mode -eq 'charset-saved' -or $Mode -eq 'charset-cf-saved') {
         Verify $Original 2 43 $true
     } else {
         Verify $Original 1 43
@@ -314,23 +322,36 @@ fn mixed_excel_validation_and_phonetics_survive_an_overwrite_and_a_structural_sa
 
 #[test]
 #[ignore = "requires an installed desktop Excel; run this test binary separately with --ignored"]
-fn mixed_excel_charset_134_survives_a_row_insert_or_the_source_is_unchanged() {
-    // Native DoubleUnderline input plus the DVAL/DV list records from metadata.xls.
-    // Excel can retain the visible underline while changing the FONT charset to zero.
-    const FIXTURE: &[u8] =
-        include_bytes!("fixtures/office-compat/gb2312-double-underline-validation.xls");
+fn mixed_excel_charset_134_survives_insert_overwrite_and_save_as() {
+    office_compat::enable();
+    for (fixture, provider) in [
+        (
+            include_bytes!("fixtures/office-compat/gb2312-double-underline-validation.xls")
+                .as_slice(),
+            false,
+        ),
+        (
+            include_bytes!("fixtures/office-compat/gb2312-double-underline-validation-cf.xls")
+                .as_slice(),
+            true,
+        ),
+    ] {
+        charset_roundtrip(fixture, provider);
+    }
+}
+
+fn charset_roundtrip(fixture: &[u8], provider: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("charset.xls");
-    std::fs::write(&path, FIXTURE).unwrap();
+    std::fs::write(&path, fixture).unwrap();
     verify_gb2312(&path, 0, 42.0);
-    office_compat::enable();
     let (mut book, diag) = xlsx::load_diag(&path).unwrap();
     assert!(
         !diag.has_fatal()
             && book
                 .office_source
                 .as_ref()
-                .is_some_and(|s| !s.is_fast_native()),
+                .is_some_and(|s| s.is_fast_native() != provider),
         "{}",
         diag.summary()
     );
@@ -348,30 +369,24 @@ fn mixed_excel_charset_134_survives_a_row_insert_or_the_source_is_unchanged() {
         0,
         &structural::Structural::InsertRows { at: 0, n: 1 },
     );
-    match xlsx::save_atomic(&path, &book) {
-        Ok(()) => {
-            verify_gb2312(&path, 1, 43.0);
-            excel(dir.path(), "charset-saved", &path, &path, false);
-            println!("Office round-tripped charset 134 after the row insert.");
-        }
-        Err(error) => {
-            assert_eq!(
-                std::fs::read(&path).unwrap(),
-                FIXTURE,
-                "a rejected save changed the original BIFF workbook"
-            );
-            assert_eq!(
-                error.root_cause().to_string(),
-                format!(
-                    "{}!A2 的来源字体或注音未能通过 .xls 复开核验，原文件已保留",
-                    book.sheets[0].name
-                ),
-                "unexpected error: {error:#}"
-            );
-            excel(dir.path(), "charset-original", &path, &path, false);
-            println!(
-                "The staged character-format check rejected the row insert and preserved the original: {error:#}"
-            );
-        }
-    }
+    let receipt = xlsx::save_atomic_with_receipt(&path, &book).unwrap();
+    receipt.apply_to(&mut book);
+    verify_gb2312(&path, 1, 43.0);
+    let original = std::fs::read(&path).unwrap();
+    let reopened = xlsx::load(&path).unwrap();
+    let copy = dir.path().join("another.xls");
+    xlsx::save_atomic(&copy, &reopened).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    verify_gb2312(&copy, 1, 43.0);
+    excel(
+        dir.path(),
+        if provider {
+            "charset-cf-saved"
+        } else {
+            "charset-saved"
+        },
+        &copy,
+        &copy,
+        false,
+    );
 }

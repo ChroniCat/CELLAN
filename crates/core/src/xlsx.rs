@@ -656,6 +656,24 @@ fn load_document_contents(
             // Fast Native Path (clean plain .xls) or fallback when Office is disabled/unavailable.
             let (mut wb, mut diag, text_complete) = load_biff_native_stream(path, &pf, ctrl.clone())?;
 
+            // Without a converter, a fully modeled validation workbook may still
+            // have passive CFB properties. Retain its original container so that
+            // native writes replace only Workbook, including on later Save As.
+            if (!office_enabled || office_attempted) && pf.native_validation_properties && text_complete
+                && !diag.has_fatal() && wb.protection.is_none() && wb.file_sharing.is_none()
+                && wb.sheets.iter().all(|s| s.protection.is_none())
+                && wb.names.is_empty() && wb.links.is_empty() && wb.sources.is_empty() && wb.external_pivots.is_empty()
+                && crate::xls_write::lossy_features(&wb).is_empty()
+            {
+                let mut source = crate::office_compat::Source::lazy_simple_biff(pf.digest, path.to_path_buf());
+                source.native_properties = Some(crate::office_compat::attachments::Original::capture_native_properties(
+                    path, pf.raw_bytes.as_deref(), pf.digest,
+                )?);
+                anyhow::ensure!(binary::native::digest(path)? == pf.digest, "打开期间来源已变化，请重新打开");
+                wb.office_source = Some(std::sync::Arc::new(source));
+                return Ok((wb, diag));
+            }
+
             // If Office is enabled and we haven't tried it yet:
             // - Clean native .xls skips Office COM completely and attaches a lazy simple_biff_source.
             // - Otherwise (unexpected fatal diag, lossy feature, or incomplete formula scan),

@@ -16,6 +16,7 @@ use crate::xls_formula::{
     parse_name_record, parse_supbook,
 };
 use crate::xls_style::{BiffStyleBuilder, ResolvedFont};
+use crate::xls_validation::{DVAL, DV};
 use anyhow::{Context, Result, bail, ensure};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
@@ -218,7 +219,9 @@ fn rk_value(rk: u32) -> f64 {
 pub(crate) fn biff_unmodeled_feature(id: u16, body: &[u8]) -> Option<&'static str> {
     match id {
         0x01B0 | 0x01B1 | 0x0879 | 0x087A => Some("条件格式"),
-        0x01B2 | 0x01BE => Some("数据验证"),
+        // Compatibility readers do not populate Sheet::dv. Only the full native
+        // reader below may clear this diagnostic after decoding the collection.
+        DVAL | DV => Some("数据验证"),
         0x00EC | 0x005D => Some("图形、图表或嵌入对象"),
         0x001C => Some("批注"),
         RSTRING => Some("RSTRING 分段格式"),
@@ -372,6 +375,8 @@ pub fn preflight_biff_stream(stream: &[u8]) -> BiffPreflight {
     let mut in_globals = true;
     let mut saw_calcmode = false;
     let mut stream_depth = 0u32;
+    let mut validations = crate::xls_validation::Collection::default();
+    let mut worksheet = false;
     let mut i = 0usize;
     while i + 4 <= stream.len() {
         let typ = u16le(stream, i).unwrap();
@@ -385,7 +390,14 @@ pub fn preflight_biff_stream(stream: &[u8]) -> BiffPreflight {
         };
         let body = &stream[body_start..body_end];
 
-        if let Some(item) = biff_unmodeled_feature(typ, body) {
+        if !validations.observe(typ, body) {
+            missing.insert("数据验证");
+        }
+        if matches!(typ, DVAL | DV) {
+            if !worksheet || stream_depth != 1 || !crate::xls_validation::modeled_record(typ, body) {
+                missing.insert("数据验证");
+            }
+        } else if let Some(item) = biff_unmodeled_feature(typ, body) {
             missing.insert(item);
         }
 
@@ -433,7 +445,13 @@ pub fn preflight_biff_stream(stream: &[u8]) -> BiffPreflight {
             }
         } else {
             match typ {
-                BOF => stream_depth += 1,
+                BOF => {
+                    if stream_depth == 0 {
+                        validations = Default::default();
+                        worksheet = u16le(body, 2) == Some(0x0010);
+                    }
+                    stream_depth += 1;
+                }
                 EOF => {
                     if stream_depth > 0 {
                         stream_depth -= 1;
@@ -456,6 +474,9 @@ pub fn preflight_biff_stream(stream: &[u8]) -> BiffPreflight {
         i = body_end;
     }
 
+    if !validations.observe(EOF, &[]) {
+        missing.insert("数据验证");
+    }
     out.missing_features = missing.into_iter().collect();
     out.has_unmodeled = !out.missing_features.is_empty();
     out
@@ -1003,6 +1024,8 @@ fn read_biff8(
         text_fonts.observe(typ, body);
         if typ == RSTRING {
             text_issues.insert("RSTRING 分段格式");
+        } else if matches!(typ, DVAL | DV) {
+            missing.insert("数据验证");
         } else if let Some(item) = biff_unmodeled_feature(typ, body) {
             missing.insert(item);
         }
@@ -1210,6 +1233,8 @@ fn read_biff8(
             scan_sheet_records(stream, start, false, |typ, body| {
                 if typ == RSTRING {
                     text_issues.insert("RSTRING 分段格式");
+                } else if matches!(typ, DVAL | DV) {
+                    missing.insert("数据验证");
                 } else if let Some(item) = biff_unmodeled_feature(typ, body) {
                     missing.insert(item);
                 }
@@ -1223,6 +1248,7 @@ fn read_biff8(
         let mut frozen = false;
         let mut stream_depth = 0u32;
         let mut saw_worksheet_eof = false;
+        let mut validations = crate::xls_validation::Collection::default();
         let mut col_widths: Vec<(u32, f32)> = Vec::new();
         let mut row_heights: Vec<(u32, f32)> = Vec::new();
         let mut hidden_cols: Vec<(u32, u32)> = Vec::new();
@@ -1242,7 +1268,15 @@ fn read_biff8(
                 break;
             }
 
-            if typ == RSTRING {
+            let valid_collection = validations.observe(typ, body);
+            if !valid_collection {
+                missing.insert("数据验证");
+            }
+            if matches!(typ, DVAL | DV) {
+                if stream_depth != 1 {
+                    missing.insert("数据验证");
+                }
+            } else if typ == RSTRING {
                 if stream_depth != 1 || body.len() < 8 {
                     text_issues.insert("RSTRING 分段格式");
                 }
@@ -1285,6 +1319,13 @@ fn read_biff8(
             }
 
             match typ {
+                DV if valid_collection => {
+                    if let Some(rule) = crate::xls_validation::decode(body, &formula_ctx, &mut formula_scratch) {
+                        sh.dv.push(rule);
+                    } else {
+                        missing.insert("数据验证");
+                    }
+                }
                 CALCMODE if !saw_calcmode && body.len() >= 2 => {
                     calc_manual = u16le(body, 0) == Some(0);
                     saw_calcmode = true;

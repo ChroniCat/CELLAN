@@ -38,6 +38,9 @@ pub struct Source {
     pub(crate) normalized: PathBuf,
     pub(crate) has_normalized: bool,
     pub(crate) attachments: Option<Arc<attachments::Original>>,
+    /// A passive CFB carrying only Workbook and document properties, captured
+    /// when a fully modeled validation workbook is opened without desktop Office.
+    pub(crate) native_properties: Option<Arc<attachments::Original>>,
     pub(crate) simple_biff_source: bool,
     pub(crate) wps_origin: bool,
     pub(crate) password_mode: Option<crate::crypto::biff::PasswordMode>,
@@ -71,6 +74,7 @@ impl Source {
             normalized: source_path,
             has_normalized: false,
             attachments: None,
+            native_properties: None,
             simple_biff_source: true,
             wps_origin: false,
             password_mode: None,
@@ -522,6 +526,7 @@ pub(crate) struct BiffPreflight {
     pub(crate) has_vba: bool,
     pub(crate) has_wps_ext: bool,
     pub(crate) has_extra_streams: bool,
+    pub(crate) native_validation_properties: bool,
     pub(crate) calc_manual: bool,
     pub(crate) has_file_sharing: bool,
     /// True iff BIFF8 globals contain a single valid non-zero RECALCID (0x01C1)
@@ -606,7 +611,7 @@ fn decode_biff_chars(slice: &[u8], wide: bool) -> String {
 /// external-call functions or DDE `|` characters before passing the file to Office.
 /// Returns `Some(true)` if 100% scanned & passive, `Some(false)` if an unsafe
 /// construct was found, or `None` if an unrecognized/truncated Ptg was encountered.
-fn rgce_is_passive(rgce: &[u8]) -> Option<bool> {
+pub(crate) fn rgce_is_passive(rgce: &[u8]) -> Option<bool> {
     let mut i = 0usize;
     while i < rgce.len() {
         let ptg = rgce[i];
@@ -754,12 +759,22 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
 
         let mut has_vba = false;
         let mut has_extra_streams = false;
+        let mut has_document_properties = false;
+        let mut property_container_only = true;
+        let mut workbook_stream_count = 0;
         let mut unknown_stream_err: Option<anyhow::Error> = None;
 
         for e in cf.walk() {
             if e.path() == Path::new("/") {
                 continue;
             }
+            let is_workbook_stream = e.is_stream() && e.path().parent() == Some(Path::new("/"))
+                && (e.name().eq_ignore_ascii_case("Workbook") || e.name().eq_ignore_ascii_case("Book"));
+            workbook_stream_count += usize::from(is_workbook_stream);
+            property_container_only &= is_workbook_stream || (e.is_stream()
+                && e.path().parent() == Some(Path::new("/"))
+                && (e.name().eq_ignore_ascii_case("\u{5}SummaryInformation")
+                    || e.name().eq_ignore_ascii_case("\u{5}DocumentSummaryInformation")));
             if attachments::project_path(e.path()) {
                 has_vba = true;
             }
@@ -770,6 +785,7 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                 has_extra_streams = true;
             }
             if e.is_stream() {
+                has_document_properties |= e.len() > 0 && attachments::document_property_stream(e.path());
                 let name = e.name().to_ascii_lowercase();
                 let is_core = matches!(
                     name.as_str(),
@@ -815,6 +831,7 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                 has_shared_formulas: false,
                 needs_office: false,
                 has_character_resources: false,
+                native_validation_properties: false,
                 has_unsafe_formula: false,
                 formula_scan_incomplete: false,
                 inspect_raw: Err(anyhow::anyhow!("工作簿已加密")),
@@ -845,6 +862,7 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                 has_shared_formulas: false,
                 needs_office: false,
                 has_character_resources: false,
+                native_validation_properties: false,
                 has_unsafe_formula: false,
                 formula_scan_incomplete: false,
                 inspect_raw: Err(anyhow::anyhow!("缺少 Workbook 流")),
@@ -915,6 +933,7 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
         let mut has_shared_formulas = false;
         let mut needs_office = false;
         let mut has_character_resources = false;
+        let mut has_validation_records = false;
         let mut has_unsafe_formula = false;
         let mut formula_scan_incomplete = false;
 
@@ -981,6 +1000,7 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                     has_uncalced = true;
                 }
 
+                has_validation_records |= matches!(tag, crate::xls_validation::DV | crate::xls_validation::DVAL);
                 // Security & structural validation matching `inspect_project`.
                 match tag {
                     0x00d6 => has_character_resources = true,
@@ -1089,9 +1109,24 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                             }
                         }
                     }
+                    0x01B2 | 0x01BE => {
+                        needs_office |= !crate::xls_validation::modeled_record(tag, body);
+                        if tag == 0x01BE {
+                            if let Some(formulas) = crate::xls_validation::formula_tokens(body) {
+                                for tokens in formulas.into_iter().filter(|v| !v.is_empty()) {
+                                    match rgce_is_passive(tokens) {
+                                        Some(true) => {}
+                                        Some(false) => has_unsafe_formula = true,
+                                        None => formula_scan_incomplete = true,
+                                    }
+                                }
+                            } else {
+                                formula_scan_incomplete = true;
+                            }
+                        }
+                    }
                     // Unmodeled BIFF8 feature records requiring Office conversion.
                     0x01B0 | 0x01B1 | 0x0879 | 0x087A // CF / CF12
-                    | 0x01B2 | 0x01BE                 // DVAL / DV
                     | 0x00EC | 0x005D                 // MSODRAWING / OBJ (charts, shapes, drawings)
                     | 0x001C                          // NOTE (comments)
                     | 0x00B0                          // SXVIEW (pivot tables)
@@ -1138,6 +1173,18 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
             Some(e) => Err(anyhow::anyhow!("{e}")),
             None => Ok(()),
         };
+        // Native BIFF reconstruction writes a Workbook-only CFB. A workbook which
+        // formerly needed Office for its validation must retain its other streams.
+        // The original-container Office and offline patch paths both preserve them.
+        let validation_properties = fmt == 56 && has_validation_records && has_document_properties;
+        let native_validation_properties = validation_properties && property_container_only
+            && workbook_stream_count == 1 && is_biff8 && !is_password_encrypted && !uses_default_password
+            && !has_file_sharing && !needs_office && !has_unsafe_formula && !formula_scan_incomplete
+            && inspect_stream.is_ok() && unknown_stream_err.is_none();
+        if validation_properties {
+            has_extra_streams = true;
+            unknown_stream_err.get_or_insert_with(|| anyhow::anyhow!("原件含须随数据验证工作簿保留的 OLE 文档属性流"));
+        }
         let inspect_raw = match unknown_stream_err {
             Some(e) => Err(e),
             None => match &inspect_stream {
@@ -1163,6 +1210,7 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
             has_uncalced,
             has_shared_formulas,
             needs_office,
+            native_validation_properties,
             has_character_resources,
             has_unsafe_formula,
             formula_scan_incomplete,

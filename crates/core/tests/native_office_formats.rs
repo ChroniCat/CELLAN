@@ -151,7 +151,7 @@ fn legacy_xor_keeps_password_when_upgrading_a_rich_xls_in_place() {
     let reopened = xlsx::load_with_password(&copy, password).unwrap();
     assert_eq!(reopened.sheet(0).notes[&key], wb.sheet(0).notes[&key]);
 
-    // An editable validation rule still needs the Office provider on this branch.
+    // Editable BIFF validations can use the native writer and the original cipher.
     wb.sheet_mut(0).dv.push(sheetcore::dv::DataValidation {
         ranges: vec![(0, 0, 0, 0)],
         kind: sheetcore::dv::DvKind::Whole,
@@ -160,6 +160,20 @@ fn legacy_xor_keeps_password_when_upgrading_a_rich_xls_in_place() {
         ..Default::default()
     });
     wb.sheet_mut(0).dv_dirty = true;
+    let native_dv = dir.path().join("native-dv.xls");
+    xlsx::save_atomic(&native_dv, &wb).unwrap();
+    assert_eq!(filepass(&native_dv), filepass(&path));
+    assert_eq!(xlsx::load_with_password(&native_dv, password).unwrap().sheet(0).dv, wb.sheet(0).dv);
+
+    // Conditional formatting still exercises the provider and its password-family check.
+    use sheetcore::cf::{CfBlock, CfKind, CfOp, CfRule, Dxf};
+    let sheet = wb.sheet_mut(0);
+    sheet.cf.dxfs.push(Dxf { bold: true, ..Default::default() });
+    sheet.cf.blocks.push(CfBlock {
+        ranges: vec![(0,0,0,0)],
+        rules: vec![CfRule { kind: CfKind::CellIs { op: CfOp::Greater, a: "7".into(), b: String::new(), dxf: 0 }, stop: false, priority: 1 }],
+    });
+    sheet.cf_dirty = true;
     assert!(
         sheetcore::xls_write::compatibility_warnings(&wb)
             .iter()
@@ -176,6 +190,7 @@ fn legacy_xor_keeps_password_when_upgrading_a_rich_xls_in_place() {
     assert_eq!(actual.sheet(0).notes[&key].text, "已复核");
     assert_eq!(actual.sheet(0).value(0, 0), Value::Number(77.));
     assert_eq!(actual.sheet(0).dv.len(), 1);
+    assert_eq!(actual.sheet(0).cf.blocks.len(), 1);
     let header = filepass(&path);
     assert_eq!(&header[..6], &[1, 0, 4, 0, 2, 0]);
     assert_eq!(u32::from_le_bytes(header[30..34].try_into().unwrap()), 128);
