@@ -63,16 +63,20 @@ fn next(b: &[u8], pos: &mut usize) -> Result<Option<(u16, Range<usize>)>> {
 }
 
 pub(in crate::xlsx) fn rk(value: f64) -> Option<u32> {
+    if !value.is_finite() {
+        return None;
+    }
     for (scaled, bit) in [(value, 0u32), (value * 100., 1u32)] {
         let integer = scaled.round();
-        if integer.is_finite()
-            && (-536870912. ..=536870911.).contains(&integer)
-            && (if bit == 1 { integer / 100. } else { integer }) == value
-        {
-            return Some(((integer as i32 as u32) << 2) | 2 | bit);
+        if (-536870912. ..=536870911.).contains(&integer) {
+            let stored = integer as i32;
+            let decoded = if bit == 1 { f64::from(stored) / 100.0 } else { f64::from(stored) };
+            if decoded.to_bits() == value.to_bits() {
+                return Some(((stored as u32) << 2) | 2 | bit);
+            }
         }
         let bits = scaled.to_bits();
-        if bits & 0x3_ffff_ffff == 0 && (if bit == 1 { scaled / 100. } else { scaled }) == value {
+        if bits & 0x3_ffff_ffff == 0 && (if bit == 1 { scaled / 100. } else { scaled }).to_bits() == value.to_bits() {
             return Some((bits >> 32) as u32 | bit);
         }
     }

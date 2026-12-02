@@ -403,7 +403,7 @@ fn changes(before: &Sheet, after: &Sheet) -> Result<HashMap<Pos, Value>> {
         if c.formula().is_none() {
             let cv = c.value();
             let ov = old.value();
-            if cv.as_ref() != ov.as_ref() {
+            if !cv.same_stored_value(&ov) {
                 result.insert((pos.row, pos.col), cv.into_owned());
             }
         }
@@ -480,6 +480,7 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
         ensure!(
             wb.sheets.len() == base.sheets.len()
                 && wb.date_system == base.date_system
+                && wb.precision_as_displayed == base.precision_as_displayed
                 && wb.calc_manual == base.calc_manual
                 && wb.calc_iterate == base.calc_iterate
                 && wb.calc_max_iterations == base.calc_max_iterations
