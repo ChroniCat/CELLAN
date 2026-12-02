@@ -270,14 +270,15 @@ fn p0_6_groupby_pivotby_whole_column_no_self_spill_pollution() {
         s.set(0, 5, f("=PIVOTBY(A:A, B:B, C:C, SUM, 3)"));
     }
     recalc_all_force(&mut wb_p);
-    assert_eq!(wb_p.sheet(0).value(2, 5), Value::Text("销售部".into()));
-    assert_eq!(wb_p.sheet(0).value(2, 6), Value::Number(200.0));
-    assert_eq!(wb_p.sheet(0).value(4, 5), Value::Empty);
+    assert_eq!(wb_p.sheet(0).value(0, 6), Value::Text("季度".into()));
+    assert_eq!(wb_p.sheet(0).value(3, 5), Value::Text("销售部".into()));
+    assert_eq!(wb_p.sheet(0).value(3, 6), Value::Number(200.0));
+    assert_eq!(wb_p.sheet(0).value(5, 5), Value::Empty);
     wb_p.sheet_mut(0).set(1, 2, num(350.0));
     recalc_all_force(&mut wb_p);
-    assert_eq!(wb_p.sheet(0).value(2, 6), Value::Number(350.0));
+    assert_eq!(wb_p.sheet(0).value(3, 6), Value::Number(350.0));
     assert_eq!(
-        wb_p.sheet(0).value(4, 5),
+        wb_p.sheet(0).value(5, 5),
         Value::Empty,
         "PIVOTBY must not pollute itself with a blank row on Recalc 2"
     );

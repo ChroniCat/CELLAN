@@ -504,36 +504,6 @@ fn is_lambda_node(node: &Node) -> bool {
     matches!(node, Node::Func(f, _) if f.as_str().eq_ignore_ascii_case("LAMBDA"))
 }
 
-fn is_eta_builtin_name(
-    raw: &str,
-    group_only: bool,
-    wb: &Workbook,
-    sheet: usize,
-    env: &[(String, Node)],
-) -> bool {
-    let upper = raw.to_ascii_uppercase();
-    let explicit_eta = upper.starts_with("_XLETA.");
-    let stripped = upper.strip_prefix("_XLETA.").unwrap_or(&upper);
-    let builtin = stripped.strip_prefix("_XLFN.").unwrap_or(stripped);
-    let matched = if group_only {
-        crate::is_group_reducer(builtin) || builtin == "MODE.SNGL"
-    } else {
-        super::func_id::FuncId::from_upper(builtin).is_known_builtin()
-            || super::functions::listed_builtin(builtin)
-            || crate::is_group_reducer(builtin)
-    };
-    if !matched {
-        return false;
-    }
-    if explicit_eta {
-        return true;
-    }
-    if env.iter().any(|(n, _)| n.eq_ignore_ascii_case(raw)) {
-        return false;
-    }
-    super::named_definition(wb, raw, sheet, false).is_none()
-}
-
 fn find_redex_inner(
     node: &Node,
     wb: &Workbook,
@@ -777,22 +747,9 @@ fn find_redex_inner(
                 if name.id().preserves_scalar_reference() && can_return_reference(a) {
                     continue;
                 }
-                if group_reducer_idx == Some(i) {
-                    if matches!(a, Node::Name(raw) if is_eta_builtin_name(raw, true, wb, sheet, env))
-                        || matches!(
-                            a,
-                            Node::Func(f, _)
-                                if f.as_str().eq_ignore_ascii_case("HSTACK")
-                                    || f.as_str().eq_ignore_ascii_case("VSTACK")
-                        )
-                    {
-                        continue;
-                    }
-                }
-                if lambda_helper_eta
-                    && i + 1 == args.len()
-                    && matches!(a, Node::Name(raw) if is_eta_builtin_name(raw, false, wb, sheet, env))
-                {
+                // A scalar step cannot represent a closure or an eta-reduced
+                // name. Let its caller resolve and apply it in the same step.
+                if group_reducer_idx == Some(i) || (lambda_helper_eta && i + 1 == args.len()) {
                     continue;
                 }
                 if let Node::Range(r1, r2) = a {

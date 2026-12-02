@@ -254,7 +254,6 @@ impl Axis {
     fn ordered(
         &self,
         depth: i32,
-        auto_depth: bool,
         sort: &[i32],
         table: bool,
         metric: &std::collections::HashMap<(Key, usize), FValue>,
@@ -290,6 +289,15 @@ impl Axis {
             v
         };
         leaves.sort_by(|a, b| {
+            if !table && self.levels > 1 && let [order] = sort
+                && let Some(index) = (order.unsigned_abs() as usize).checked_sub(self.levels + 1)
+                && let Some(level) = a.iter().zip(b).position(|(a, b)| a != b)
+            {
+                let left = &metric[&(a[..=level].to_vec(), index)];
+                let right = &metric[&(b[..=level].to_vec(), index)];
+                return sort_cmp_fvalue_dir(left, right, *order < 0)
+                    .then_with(|| cmp(a, b, level));
+            }
             for &field in &fields {
                 let desc = field < 0;
                 let idx = field.unsigned_abs() as usize - 1;
@@ -316,22 +324,13 @@ impl Axis {
         if depth == 0 || self.levels == 0 {
             return leaves;
         }
-        let mut child_counts = std::collections::HashMap::new();
-        if auto_depth && self.levels > 1 {
-            for key in self.labels.keys().filter(|key| key.len() > 1) {
-                *child_counts.entry(&key[..key.len() - 1]).or_insert(0_usize) += 1;
-            }
-        }
         let mut out = Vec::new();
         let count = depth.unsigned_abs() as usize;
         if depth < 0 {
             out.push(vec![]);
         }
         for (i, key) in leaves.iter().enumerate() {
-            let subtotal = (1..self.levels).filter(|&n| {
-                n < count
-                    && (!auto_depth || child_counts.get(&key[..n]).copied().unwrap_or(0) > 1)
-            });
+            let subtotal = 1..count.min(self.levels);
             if depth < 0 {
                 for n in subtotal.clone() {
                     if i == 0 || leaves[i - 1][..n] != key[..n] {
@@ -361,12 +360,6 @@ impl Axis {
         result.resize(self.levels, FValue::text(""));
         result
     }
-}
-
-#[derive(Clone)]
-enum Reducer {
-    Builtin(String),
-    Lambda(std::sync::Arc<value::LambdaVal>),
 }
 
 impl Calc<'_> {
@@ -417,28 +410,67 @@ impl Calc<'_> {
             })
             .collect()
     }
-    fn grouped_reducer(&mut self, node: &Node, si: usize) -> Result<Reducer, ErrKind> {
-        if let Node::Name(name) = node {
-            let upper = name.to_ascii_uppercase();
-            let builtin = upper.strip_prefix("_XLETA.").unwrap_or(&upper);
-            let builtin = builtin.strip_prefix("_XLFN.").unwrap_or(builtin);
-            if crate::is_group_reducer(builtin) || builtin == "MODE.SNGL" {
-                if !upper.starts_with("_XLETA.")
-                    && let FValue::Lambda(lambda) = self.eval_node(node, si)
-                {
-                    return Ok(Reducer::Lambda(lambda));
-                }
-                return Ok(Reducer::Builtin(builtin.to_owned()));
+    fn group_callbacks(&mut self, node: &Node, si: usize) -> Result<(Vec<Callback>, Vec<FValue>, bool), ErrKind> {
+        fn stack(node: &Node) -> Option<(bool, &[Node])> {
+            match node {
+                Node::Func(name, args) if matches!(name.as_str(), "HSTACK" | "VSTACK") =>
+                    Some((name.as_str() == "VSTACK", args)),
+                _ => None,
             }
         }
-        if let FValue::Lambda(l) = self.eval_node(node, si) {
-            return Ok(Reducer::Lambda(l));
+        let outer = stack(node);
+        let (mut vertical, lines) = outer.unwrap_or((false, std::slice::from_ref(node)));
+        let mut reducers = Vec::new();
+        let mut labels = Vec::new();
+        let mut function_vector = None;
+        for line in lines {
+            let inner = stack(line);
+            let items = inner.map_or(std::slice::from_ref(line), |(_, args)| args);
+            let before = reducers.len();
+            for item in items {
+                match self.resolve_callback(item, si, true)? {
+                    Callback::Label(FValue::Array(a)) => {
+                        if a.rows > 1 && a.cols > 1 { return Err(ErrKind::Value); }
+                        for cell in a.data.iter() {
+                            match cell {
+                                FValue::Error(e) => return Err(*e),
+                                FValue::Lambda(l) => reducers.push(Callback::Lambda(l.clone())),
+                                value => labels.push(value.clone()),
+                            }
+                        }
+                    }
+                    Callback::Label(value) => labels.push(value),
+                    function => reducers.push(function),
+                }
+            }
+            if reducers.len() > before && let Some((orientation, _)) = inner {
+                function_vector = Some(orientation);
+            }
         }
-        Err(ErrKind::Value)
+        if reducers.is_empty() { return Err(ErrKind::Value); }
+        if labels.is_empty() {
+            vertical &= reducers.len() > 1;
+            if reducers.len() > 1 {
+                labels.extend(reducers.iter().map(|function| match function {
+                    Callback::Builtin(n) => FValue::text(n.as_str()),
+                    _ => FValue::text("自定义"),
+                }));
+            }
+        } else {
+            // Functions and their captions may form adjacent rows or columns.
+            // A single labelled function needs the opposite orientation from
+            // the stack that pairs it with its caption.
+            if reducers.len() == 1 { vertical = !vertical; }
+            else if let Some(orientation) = function_vector { vertical = orientation; }
+            let padding = if function_vector.is_none() { labels[0].clone() } else { FValue::Error(ErrKind::Na) };
+            labels.resize(reducers.len(), padding);
+        }
+        Ok((reducers, labels, vertical))
     }
+
     fn grouped_reduce(
         &mut self,
-        reducer: &Reducer,
+        reducer: &Callback,
         rows: &[usize],
         total: &[usize],
         values: &[FValue],
@@ -456,14 +488,15 @@ impl Calc<'_> {
             )))
         };
         let raw = match reducer {
-            Reducer::Builtin(f) => {
+            Callback::Label(_) => return Err(ErrKind::Value),
+            Callback::Builtin(f) => {
                 let mut args = vec![Arg::Val(arg(rows))];
-                if f == "PERCENTOF" {
+                if f.as_str() == "PERCENTOF" {
                     args.push(Arg::Val(arg(total)));
                 }
-                functions::call_id_in(self.ctx, FuncId::from_upper(f), f, &args)
+                functions::call_id_in(self.ctx, f.id(), f.as_str(), &args)
             }
-            Reducer::Lambda(l) => {
+            Callback::Lambda(l) => {
                 let mut args = vec![arg(rows)];
                 if l.params.len() == 2 {
                     args.push(arg(total));
@@ -585,8 +618,9 @@ impl Calc<'_> {
         if let Some(er) = exact_rows {
             self.crop_exact_rows = Some(er);
         }
+        let row_axis_omitted = pivot && matches!(nodes[0], Node::Empty);
         let rows = self.operand_block(&nodes[0], si);
-        let cols = pivot.then(|| self.operand_block(&nodes[1], si));
+        let cols = (pivot && !matches!(nodes[1], Node::Empty)).then(|| self.operand_block(&nodes[1], si));
         let values = self.operand_block(&nodes[1 + offset], si);
         self.crop_exact_rows = prev_exact;
 
@@ -603,7 +637,7 @@ impl Calc<'_> {
         if exact_rows.is_some() {
             let mut raw_h: Option<usize> = None;
             for &n in &data_nodes[..if pivot { 3 } else { 2 }] {
-                if let Some((h, _)) = self.node_uncropped_dims(n, si) {
+                if !matches!(n, Node::Empty) && let Some((h, _)) = self.node_uncropped_dims(n, si) {
                     if let Some(prev) = raw_h {
                         if prev != h {
                             return Err(ErrKind::Value);
@@ -614,15 +648,15 @@ impl Calc<'_> {
                 }
             }
         }
-        let (height, nr) = functions::range_dims(&rows);
+        let (hv, nv) = functions::range_dims(&values);
+        let (height, nr) = if row_axis_omitted { (hv, 0) } else { functions::range_dims(&rows) };
         let nc = cols
             .as_ref()
             .map(|v| functions::range_dims(v).1)
             .unwrap_or_default();
-        let (hv, nv) = functions::range_dims(&values);
         if height != hv
             || height == 0
-            || nr == 0
+            || (nr == 0 && !row_axis_omitted)
             || nv == 0
             || cols
                 .as_ref()
@@ -630,21 +664,15 @@ impl Calc<'_> {
         {
             return Err(ErrKind::Value);
         }
-        let reducer_node = &nodes[2 + offset];
-        let vertical = matches!(reducer_node,Node::Func(f,_) if f.as_str()=="VSTACK");
-        let mut reducers = Vec::new();
-        if let Node::Func(f, args) = reducer_node
-            && matches!(f.as_str(), "HSTACK" | "VSTACK")
-        {
-            for n in args {
-                reducers.push(self.grouped_reducer(n, si)?);
-            }
-        } else {
-            reducers.push(self.grouped_reducer(reducer_node, si)?);
-        }
-        if reducers.is_empty() {
+        let (reducers, captions, vertical) = self.group_callbacks(&nodes[2 + offset], si)?;
+        if nv > 1 && reducers.len() > 1 && nv != reducers.len() {
             return Err(ErrKind::Value);
         }
+        // A singleton broadcasts. With multiple value columns and multiple
+        // functions, the nth column is aggregated by the nth function.
+        let measures = nv.max(reducers.len());
+        let measure = |i: usize| (i % nv, &reducers[i % reducers.len()]);
+        let function_header = !vertical && !captions.is_empty();
         // P1-9: explicit `field_headers = -1` must return #VALUE!; only omitted defaults to auto-detect (-1).
         let headers_omitted = nodes
             .get(3 + offset)
@@ -663,7 +691,7 @@ impl Calc<'_> {
                 && height > 1
                 && matches!(values.slice()[0], FValue::Text(_))
                 && matches!(values.slice()[nv], FValue::Number(_));
-        let show_header = matches!(headers, 2 | 3) || headers == -1 && input_header && (nr > 1 || nc > 1);
+        let show_header = matches!(headers, 2 | 3) || headers == -1 && input_header && function_header;
         let table = if pivot {
             false
         } else {
@@ -673,30 +701,26 @@ impl Calc<'_> {
                 _ => return Err(ErrKind::Value),
             }
         };
-        let rd = self.grouped_integer(
-            nodes,
-            4 + offset,
-            si,
-            if table { 1 } else { nr as i32 },
-        )?;
+        let rs = self.grouped_sort(nodes, 5 + offset, si, nr, measures)?;
+        let cs = if pivot { self.grouped_sort(nodes, 8, si, nc, measures)? } else { vec![] };
+        // Automatic totals show a grand total. A value sort also needs
+        // the hierarchical subtotals for the metric at each grouping level.
+        let auto_depth = |fields: usize, sort: &[i32]| {
+            if !table && sort.iter().any(|i| i.unsigned_abs() as usize > fields) { fields as i32 }
+            else { i32::from(fields != 0) }
+        };
+        let rd = self.grouped_integer(nodes, 4 + offset, si, auto_depth(nr, &rs))?;
         let cd = if pivot {
-            self.grouped_integer(nodes, 7, si, nc as i32)?
+            self.grouped_integer(nodes, 7, si, auto_depth(nc, &cs))?
         } else {
             0
         };
-        if rd.unsigned_abs() as usize > nr
-            || cd.unsigned_abs() as usize > nc
+        if (nr != 0 && rd.unsigned_abs() as usize > nr)
+            || (nc != 0 && cd.unsigned_abs() as usize > nc)
             || table && rd.abs() > 1
         {
             return Err(ErrKind::Value);
         }
-        let sort_val_cols = if vertical { nv } else { nv * reducers.len() };
-        let rs = self.grouped_sort(nodes, 5 + offset, si, nr, sort_val_cols)?;
-        let cs = if pivot {
-            self.grouped_sort(nodes, 8, si, nc, sort_val_cols)?
-        } else {
-            vec![]
-        };
         let mask = mask_node.map(|n| {
             let prev = self.crop_exact_rows;
             if let Some(er) = exact_rows {
@@ -773,12 +797,8 @@ impl Calc<'_> {
                 .iter()
                 .filter_map(|n| (n.unsigned_abs() as usize).checked_sub(axis.levels + 1))
             {
-                let (val_col, red_idx) = if vertical {
-                    (idx, 0)
-                } else {
-                    (idx / reducers.len(), idx % reducers.len())
-                };
-                for k in axis.labels.keys().filter(|k| k.len() == axis.levels) {
+                let (val_col, reducer) = measure(idx);
+                for k in axis.labels.keys().filter(|k| !k.is_empty() && (k.len() == axis.levels || sort.len() == 1)) {
                     let pair = if is_row {
                         (k.clone(), vec![])
                     } else {
@@ -787,7 +807,7 @@ impl Calc<'_> {
                     metric.insert(
                         (k.clone(), idx),
                         self.grouped_reduce(
-                            &reducers[red_idx],
+                            reducer,
                             &buckets[&pair],
                             &buckets[&(vec![], vec![])],
                             values.slice(),
@@ -799,125 +819,60 @@ impl Calc<'_> {
                 }
             }
         }
-        let automatic = |idx: usize| nodes.get(idx).is_none_or(|n| matches!(n, Node::Empty));
-        let rkeys = row_axis.ordered(rd, automatic(4 + offset), &rs, table, &rm);
-        let ckeys = col_axis.ordered(cd, automatic(7), &cs, false, &cm);
-        let vlabel = usize::from(vertical && reducers.len() > 1);
-        let hmult = if vertical { 1 } else { reducers.len() };
-        let vmult = if vertical { reducers.len() } else { 1 };
-        let nout = nv
-            .checked_mul(hmult)
-            .and_then(|n| n.checked_mul(ckeys.len()))
-            .and_then(|n| n.checked_add(nr + vlabel))
-            .ok_or(ErrKind::Num)?;
-        let out_rows = rkeys
-            .len()
-            .checked_mul(vmult)
-            .and_then(|n| n.checked_add(nc + 1))
-            .ok_or(ErrKind::Num)?;
+        let rkeys = row_axis.ordered(rd, &rs, table, &rm);
+        let ckeys = col_axis.ordered(cd, &cs, false, &cm);
+        let row_fields = nr + usize::from(vertical);
+        let measures_down = if vertical { measures } else { 1 };
+        let measures_across = if vertical { 1 } else { measures };
+        let column_caption = cols.is_some() && show_header;
+        let header_rows = nc + usize::from(column_caption)
+            + usize::from(function_header) + usize::from(show_header);
+        let nout = ckeys.len().checked_mul(measures_across)
+            .and_then(|n| n.checked_add(row_fields)).ok_or(ErrKind::Num)?;
+        let out_rows = rkeys.len().checked_mul(measures_down)
+            .and_then(|n| n.checked_add(header_rows)).ok_or(ErrKind::Num)?;
         if nout > 16_384 || nout.saturating_mul(out_rows) > 4_000_000 {
             return Err(ErrKind::Num);
         }
-        let mut output = Vec::new();
-        let field_names = |arg: &Arg, n: usize| -> Vec<FValue> {
-            (0..n)
-                .map(|c| {
-                    if input_header {
-                        arg.slice()[c].clone()
-                    } else {
-                        FValue::text(format!("Field{}", c + 1))
-                    }
-                })
-                .collect()
+        let mut output = Vec::with_capacity(out_rows);
+        let field = |arg: &Arg, c: usize, role: &str| {
+            if input_header { arg.slice()[c].clone() }
+            else { FValue::text(format!("{role} {}", c + 1)) }
         };
-        fn reducer_name(r: &Reducer) -> &str {
-            match r {
-                Reducer::Builtin(n) => n.as_str(),
-                Reducer::Lambda(_) => "LAMBDA",
+        if let Some(cols) = &cols {
+            if column_caption {
+                let mut line = vec![FValue::text(""); nout];
+                let names = (0..nc).map(|c| field(cols, c, "列字段")).collect::<Vec<_>>();
+                line[row_fields] = if nc == 1 { names[0].clone() } else {
+                    FValue::text(names.iter().map(FValue::display).collect::<Vec<_>>().join(","))
+                };
+                output.push(line);
             }
-        }
-        if pivot {
             for level in 0..nc {
-                let mut line = vec![FValue::text(""); nr + vlabel];
+                let mut line = vec![FValue::text(""); row_fields];
                 for ck in &ckeys {
-                    line.extend(std::iter::repeat_n(
-                        col_axis.label(ck)[level].clone(),
-                        nv * hmult,
-                    ));
+                    line.extend(std::iter::repeat_n(col_axis.label(ck)[level].clone(), measures_across));
                 }
                 output.push(line);
             }
         }
-        // A horizontal function vector generates a function-name header even when the
-        // input has no headers. Explicit field_headers continues to control field captions.
-        let function_header = headers == -1 && !vertical && reducers.len() > 1;
-        if show_header || function_header || (pivot && nv * hmult > 1) {
-            let mut line = if function_header && !show_header {
-                vec![FValue::text(""); nr]
-            } else {
-                field_names(&rows, nr)
-            };
-            if vlabel == 1 {
-                line.push(FValue::text(""));
-            }
+        if function_header {
+            let mut line = vec![FValue::text(""); row_fields];
             for _ in &ckeys {
-                for v in field_names(&values, nv) {
-                    if vertical {
-                        line.push(v);
-                    } else {
-                        for r in &reducers {
-                            line.push(if reducers.len() == 1 {
-                                v.clone()
-                            } else {
-                                let f = reducer_name(r);
-                                if function_header && !show_header {
-                                    FValue::text(f)
-                                } else {
-                                    FValue::text(format!("{} {f}", v.display()))
-                                }
-                            });
-                        }
-                    }
-                }
+                line.extend((0..measures_across).map(|i| captions[i % captions.len()].clone()));
             }
             output.push(line);
         }
+        if show_header {
+            let mut line: Vec<_> = (0..nr).map(|c| field(&rows, c, "行字段")).collect();
+            if vertical { line.push(FValue::text("")); }
+            line.extend((0..nout - row_fields).map(|i| field(&values, i % nv, "值")));
+            output.push(line);
+        }
         for rk in rkeys {
-            if vertical && reducers.len() > 1 {
-                for reducer in &reducers {
-                    let mut line = row_axis.label(&rk);
-                    line.push(FValue::text(reducer_name(reducer)));
-                    for ck in &ckeys {
-                        let pair = (rk.clone(), ck.clone());
-                        let index = buckets.get(&pair).map_or(&[][..], Vec::as_slice);
-                        let total = match relative {
-                            0 => (vec![], ck.clone()),
-                            1 => (rk.clone(), vec![]),
-                            2 => (vec![], vec![]),
-                            3 => (rk.clone(), ck[..ck.len().saturating_sub(1)].to_vec()),
-                            _ => (rk[..rk.len().saturating_sub(1)].to_vec(), ck.clone()),
-                        };
-                        let total = buckets.get(&total).map_or(&[][..], Vec::as_slice);
-                        for c in 0..nv {
-                            if index.is_empty() {
-                                line.push(FValue::text(""));
-                                continue;
-                            }
-                            line.push(self.grouped_reduce(
-                                reducer,
-                                index,
-                                total,
-                                values.slice(),
-                                nv,
-                                c,
-                                si,
-                            )?);
-                        }
-                    }
-                    output.push(line);
-                }
-            } else {
+            for down in 0..measures_down {
                 let mut line = row_axis.label(&rk);
+                if vertical { line.push(captions[down % captions.len()].clone()); }
                 for ck in &ckeys {
                     let pair = (rk.clone(), ck.clone());
                     let index = buckets.get(&pair).map_or(&[][..], Vec::as_slice);
@@ -929,22 +884,11 @@ impl Calc<'_> {
                         _ => (rk[..rk.len().saturating_sub(1)].to_vec(), ck.clone()),
                     };
                     let total = buckets.get(&total).map_or(&[][..], Vec::as_slice);
-                    for c in 0..nv {
-                        for reducer in &reducers {
-                            if index.is_empty() {
-                                line.push(FValue::text(""));
-                                continue;
-                            }
-                            line.push(self.grouped_reduce(
-                                reducer,
-                                index,
-                                total,
-                                values.slice(),
-                                nv,
-                                c,
-                                si,
-                            )?);
-                        }
+                    for across in 0..measures_across {
+                        let (c, reducer) = measure(down + across);
+                        line.push(if index.is_empty() { FValue::text("") } else {
+                            self.grouped_reduce(reducer, index, total, values.slice(), nv, c, si)?
+                        });
                     }
                 }
                 output.push(line);

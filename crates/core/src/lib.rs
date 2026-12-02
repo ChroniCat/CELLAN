@@ -365,9 +365,14 @@ fn looks_like_a1_cell_name(s: &str) -> bool {
         .is_some_and(|r| r >= 1 && r <= crate::sync::MAX_ROWS)
 }
 
-/// 收集工作簿里所有表格的 `name`/`display`（大小写去重，排除形如单元格地址的非法名），
-/// 供 OOXML 保存时把裸表名 `Table1` 规范写成 `Table1[]`（Excel 16 打开裸表名会报 `#NAME?`）。
-pub(crate) fn collect_table_names(wb: &crate::model::Workbook) -> Vec<String> {
+/// Worksheet table names and defined names that affect formula serialization.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FormulaNames {
+    pub tables: Vec<String>,
+    defined_reducers: std::collections::HashSet<String>,
+}
+
+pub(crate) fn collect_formula_names(wb: &crate::model::Workbook) -> FormulaNames {
     let mut out = Vec::new();
     for s in &wb.sheets {
         for t in &s.tables {
@@ -381,7 +386,14 @@ pub(crate) fn collect_table_names(wb: &crate::model::Workbook) -> Vec<String> {
             }
         }
     }
-    out
+    // Keep unqualified references when this workbook defines the same name.
+    // Scope is resolved on the calling sheet; writing a built-in qualifier
+    // would discard the binding both here and after moving the formula.
+    let defined_reducers = wb.defined_names().iter()
+        .map(|(name, _, _)| name.to_ascii_uppercase())
+        .filter(|name| is_group_reducer(name))
+        .collect();
+    FormulaNames { tables: out, defined_reducers }
 }
 
 fn spill_ref_start(text: &str, hash: usize, last_squote: Option<(usize, usize)>) -> Option<usize> {
@@ -743,12 +755,16 @@ fn rewrite_anchorarray_to_spill(text: &str) -> std::borrow::Cow<'_, str> {
 /// 溢出引用 `<ref>#` 写为 `_xlfn.ANCHORARRAY(<ref>)`。
 /// 只改引号与结构化引用方括号之外的标识符；已带前缀的不再重复加。传入的公式不带开头的 `=`。
 pub fn add_fn_prefixes(text: &str) -> String {
-    add_fn_prefixes_with_tables(text, &[])
+    add_fn_prefixes_with_names(text, &FormulaNames::default())
 }
 
 /// 与 `add_fn_prefixes` 相同，额外把工作簿内裸表名（如 `SUM(Table1)`）规范为 OOXML 要求的
 /// `Table1[]`（Excel 16 对不带 `[]` 的裸表名会直接报 `#NAME?`）。
-pub(crate) fn add_fn_prefixes_with_tables(text: &str, table_names: &[String]) -> String {
+pub(crate) fn add_fn_prefixes_with_names(text: &str, formula_names: &crate::FormulaNames) -> String {
+    qualify_formula(text, formula_names, true)
+}
+
+fn qualify_formula(text: &str, formula_names: &crate::FormulaNames, qualify_reducers: bool) -> String {
     let text = lambda_optional::encode(text);
     let chars: Vec<char> = text.chars().collect();
     let mask = formula_code_mask(&chars);
@@ -788,7 +804,7 @@ pub(crate) fn add_fn_prefixes_with_tables(text: &str, table_names: &[String]) ->
             if chars.get(k) == Some(&'(') && !named_lambdas.is_empty() {
                 named_calls.push((i, k, name.clone()));
             }
-            if k < chars.len() && chars[k] == '(' && matches!(function, "GROUPBY" | "PIVOTBY") {
+            if qualify_reducers && k < chars.len() && chars[k] == '(' && matches!(function, "GROUPBY" | "PIVOTBY") {
                 let args = formula_call_args(&chars, &mask, k);
                 if let Some(&arg) = args.get(if function == "GROUPBY" { 2 } else { 3 }) {
                     mark_group_reducers(&chars, &mask, arg, &mut group_reducers);
@@ -910,7 +926,7 @@ pub(crate) fn add_fn_prefixes_with_tables(text: &str, table_names: &[String]) ->
                 // 已经是文件形式
             } else if is_param {
                 out.push_str("_xlpm.");
-            } else if group_reducers.contains(&i) {
+            } else if group_reducers.contains(&i) && !formula_names.defined_reducers.contains(&upper) {
                 if XLWS_FUNCTIONS.contains(&upper.as_str()) {
                     out.push_str("_xleta._xlfn._xlws.");
                 } else if XLFN_FUNCTIONS.binary_search(&upper.as_str()).is_ok() {
@@ -922,13 +938,13 @@ pub(crate) fn add_fn_prefixes_with_tables(text: &str, table_names: &[String]) ->
                 out.push_str("_xlfn._xlws.");
             } else if is_call && XLFN_FUNCTIONS.binary_search(&upper.as_str()).is_ok() {
                 out.push_str("_xlfn.");
-            } else if !table_names.is_empty()
+            } else if !formula_names.tables.is_empty()
                 && !is_call
                 && !has_brackets
                 && !before_sheet_bang
                 && !after_sheet_bang
                 && !in_col_range
-                && table_names.iter().any(|t| t.eq_ignore_ascii_case(&name))
+                && formula_names.tables.iter().any(|t| t.eq_ignore_ascii_case(&name))
             {
                 qualify_bare_table = true;
             }
@@ -1190,12 +1206,15 @@ fn normalize_formula_impl(text: &str, preserve_bindings: bool) -> std::borrow::C
 fn strip_file_qualifiers(text: &str, preserve_bindings: bool) -> std::borrow::Cow<'_, str> {
     let chars: Vec<char> = text.chars().collect();
     let mask = formula_code_mask(&chars);
-    let track_callees = preserve_bindings
+    let track_bindings = preserve_bindings
         && text.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"_xlpm.") || w.eq_ignore_ascii_case(b"_xlop."));
     let optionals = if text.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"_xlop.")) {
         lambda_optional::declarations(&chars, &mask)
     } else { Vec::new() };
-    let mut calls = std::collections::HashSet::new();
+    // It is safe to hide a local qualifier only if every use is bound and the
+    // formula does not also use that spelling for a workbook name.
+    let mut protected = std::collections::HashSet::new();
+    let mut local_scopes = std::collections::HashMap::<String, Vec<std::ops::Range<usize>>>::new();
     let mut prefixes = Vec::new();
     let mut i = 0;
     while i < chars.len() {
@@ -1214,10 +1233,33 @@ fn strip_file_qualifiers(text: &str, preserve_bindings: bool) -> std::borrow::Co
             continue;
         }
         let is_call = next == Some(&'(');
-        if chars[start] != '_' && !(track_callees && is_call) {
+        if chars[start] != '_' && !track_bindings {
             continue;
         }
         let token = chars[start..i].iter().collect::<String>().to_ascii_uppercase();
+        if track_bindings {
+            let function = token.strip_prefix("_XLFN.").unwrap_or(&token);
+            if is_call && matches!(function, "LET" | "LAMBDA") {
+                let open = i + chars[i..].iter().take_while(|c| c.is_whitespace()).count();
+                let args = formula_call_args(&chars, &mask, open);
+                if let Some(&(_, end)) = args.last() {
+                    for (pos, &(s, e)) in args.iter().take(args.len() - 1).enumerate() {
+                        if function == "LET" && pos % 2 != 0 { continue; }
+                        let decl: String = chars[s..e].iter().collect();
+                        let decl = decl.trim().to_ascii_uppercase();
+                        let name = decl.strip_prefix("_XLOP.").unwrap_or(&decl);
+                        let name = name.strip_prefix("_XLPM.").unwrap_or(name);
+                        let scopes = local_scopes.entry(name.to_owned()).or_default();
+                        scopes.push(s..e);
+                        let first_use = if function == "LET" { pos + 2 } else { args.len() - 1 };
+                        if let Some(&(first, _)) = args.get(first_use) { scopes.push(first..end); }
+                    }
+                }
+            }
+            if !token.starts_with("_XLPM.") && !token.starts_with("_XLOP.") {
+                protected.insert(token.clone());
+            }
+        }
         if token.starts_with("_XLOP.") && optionals.binary_search(&(start, i)).is_ok() {
             let prefix = if token.starts_with("_XLOP._XLPM.") { 12 } else { 6 };
             prefixes.push((start, start + prefix, Some(token[prefix..].to_owned()), Some(i)));
@@ -1225,6 +1267,16 @@ fn strip_file_qualifiers(text: &str, preserve_bindings: bool) -> std::borrow::Co
         }
         let local = token.strip_prefix("_XLPM.");
         let eta = token.strip_prefix("_XLETA.");
+        if preserve_bindings && let Some(name) = local && is_known_builtin_func(name) {
+            // Raw SUM, _xlpm.SUM and _xleta.SUM can coexist in the same input.
+            // Keep the explicit local declaration and uses distinct from both.
+            continue;
+        }
+        // An explicitly qualified reducer still means the built-in when a
+        // same-named LET binding or workbook name is visible at this call.
+        if eta.is_some() && preserve_bindings {
+            continue;
+        }
         let mut name = local.or(eta).unwrap_or(&token);
         if local.is_none() {
             while let Some(inner) = name.strip_prefix("_XLFN.")
@@ -1237,8 +1289,8 @@ fn strip_file_qualifiers(text: &str, preserve_bindings: bool) -> std::borrow::Co
         if !name.chars().next().is_some_and(formula_id_start) {
             continue;
         }
-        if track_callees && is_call && is_known_builtin_func(name) {
-            calls.insert(name.to_owned());
+        if track_bindings && is_call && is_known_builtin_func(name) {
+            protected.insert(name.to_owned());
         }
         if token.len() != name.len() && (local.is_some() || eta.is_some() || is_call) {
             // All removed prefixes are ASCII, so their byte and character lengths agree.
@@ -1248,13 +1300,22 @@ fn strip_file_qualifiers(text: &str, preserve_bindings: bool) -> std::borrow::Co
     if prefixes.is_empty() {
         return std::borrow::Cow::Borrowed(text);
     }
+    if track_bindings {
+        for (start, _, name, _) in &prefixes {
+            if let Some(name) = name
+                && !local_scopes.get(name).is_some_and(|ranges| ranges.iter().any(|r| r.contains(start)))
+            {
+                protected.insert(name.clone());
+            }
+        }
+    }
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
     for (start, end, local, optional_end) in prefixes {
         if let Some(last) = optional_end {
             out.extend(&chars[copied..start]);
             out.push('[');
-            if local.as_ref().is_some_and(|name| calls.contains(name)) { out.push_str("_xlpm."); }
+            if local.as_ref().is_some_and(|name| protected.contains(name)) { out.push_str("_xlpm."); }
             out.extend(&chars[end..last]);
             out.push(']');
             copied = last;
@@ -1262,7 +1323,7 @@ fn strip_file_qualifiers(text: &str, preserve_bindings: bool) -> std::borrow::Co
         }
         // Retain the declaration and every explicitly local use of a colliding
         // name, including definitions whose eventual callers are in other cells.
-        if local.as_ref().is_some_and(|name| calls.contains(name)) {
+        if local.as_ref().is_some_and(|name| protected.contains(name)) {
             continue;
         }
         out.extend(&chars[copied..start]);

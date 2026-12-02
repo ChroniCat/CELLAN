@@ -1480,20 +1480,13 @@ impl Walker<'_> {
             return;
         }
         if let Node::Name(raw) = node {
-            let upper = raw.to_ascii_uppercase();
-            let explicit_eta = upper.starts_with("_XLETA.");
-            let stripped = upper.strip_prefix("_XLETA.").unwrap_or(&upper);
-            let builtin = stripped.strip_prefix("_XLFN.").unwrap_or(stripped);
-            let is_builtin = if group_mode {
-                crate::is_group_reducer(builtin) || builtin == "MODE.SNGL"
-            } else {
-                FuncId::from_upper(builtin).is_known_builtin()
-                    || super::functions::listed_builtin(builtin)
-                    || crate::is_group_reducer(builtin)
-            };
-            if is_builtin {
-                if !explicit_eta
-                    && !self.bound.iter().rev().any(|v| v.eq_ignore_ascii_case(raw))
+            // Explicit built-ins and lexical parameters cannot refer to a
+            // workbook definition. LET has already visited the bound value.
+            if raw.starts_with("_XLETA.") || raw.starts_with("_XLPM.") {
+                return;
+            }
+            if super::callback_builtin(raw, group_mode).is_some() {
+                if !self.bound.iter().rev().any(|v| v.eq_ignore_ascii_case(raw))
                     && let Some(index) = self.resolve_name(raw, si, false)
                 {
                     self.definition(si, index);

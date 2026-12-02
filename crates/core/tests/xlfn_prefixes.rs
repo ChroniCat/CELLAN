@@ -130,6 +130,50 @@ fn a_local_reducer_name_only_applies_within_its_let_binding() {
 }
 
 #[test]
+fn saved_reducers_keep_workbook_local_and_builtin_bindings_distinct() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reducers.xlsx");
+    let mut wb = Workbook::new_blank();
+    wb.names.push(("SUM".into(), None, "LAMBDA(v,731)".into()));
+    let formulas = [
+        ("=INDEX(GROUPBY({1;1},{3;4},SUM,0,0),1,2)", 731.0),
+        ("=INDEX(GROUPBY({1;1},{3;4},_xleta.SUM,0,0),1,2)", 7.0),
+        ("=LET(SUM,LAMBDA(v,739),INDEX(GROUPBY({1;1},{3;4},SUM,0,0),1,2))", 739.0),
+    ];
+    for (row, (formula, _)) in formulas.iter().enumerate() {
+        wb.sheets[0].set(row as u32, 0, Cell { value: Value::Empty, formula: Some((*formula).into()) });
+    }
+    sheetcore::formula::recalc_all_force(&mut wb);
+    sheetcore::xlsx::save(&path, &wb).unwrap();
+    let xml = String::from_utf8(sheetcore::xlsx::read_part(&path, "xl/worksheets/sheet1.xml").unwrap()).unwrap();
+    for binding in ["SUM", "_xleta.SUM", "_xlpm.SUM"] {
+        assert!(xml.contains(&format!("{{3;4}},{binding},0,0)")), "{binding}: {xml}");
+    }
+    let mut loaded = sheetcore::xlsx::load(&path).unwrap();
+    sheetcore::formula::recalc_all_force(&mut loaded);
+    for (row, (_, expected)) in formulas.iter().enumerate() {
+        assert_eq!(loaded.sheets[0].value(row as u32, 0), Value::Number(*expected));
+    }
+}
+
+#[test]
+fn raw_workbook_names_do_not_capture_same_named_local_bindings() {
+    use sheetcore::formula::{eval_formula, ErrKind, FValue};
+    let mut wb = Workbook::new_blank();
+    wb.names.push(("NamedN".into(), None, "731".into()));
+    for (file, expected) in [
+        ("_xlfn.LET(_xlpm.NamedN,739,NamedN)", FValue::Number(731.0)),
+        ("_xlfn.LET(_xlpm.NamedN,739,_xlpm.NamedN)", FValue::Number(739.0)),
+        ("_xlfn.LET(_xlpm.NamedN,739,_xlpm.NamedN)+_xlpm.NamedN", FValue::Error(ErrKind::Name)),
+        ("_xlpm.NamedN", FValue::Error(ErrKind::Name)),
+    ] {
+        let model = formula_from_ooxml(file);
+        assert_eq!(eval_formula(&wb, 0, &model), expected, "{file}");
+        assert_eq!(add_fn_prefixes(&model), file);
+    }
+}
+
+#[test]
 fn prefix_table_is_sorted_for_binary_search() {
     // add_fn_prefixes 用二分查找；名单乱序会让部分函数漏加前缀
     let probe = ["ACOT", "BINOM.DIST.RANGE", "CONCAT", "FORECAST.ETS.STAT", "T.DIST.2T", "Z.TEST"];

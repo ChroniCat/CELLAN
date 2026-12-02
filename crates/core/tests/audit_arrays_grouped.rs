@@ -598,10 +598,11 @@ fn da23_groupby_and_pivotby_fixes() {
 
     // (a) HSTACK(SUM, COUNT) with sort_order = -3 sorts by COUNT descending (North=3, East=1, South=1)
     let (r, c, d) = as_arr(eval(&wb, "=GROUPBY(A1:A5,B1:B5,HSTACK(SUM,COUNT),0,0,-3)"));
-    assert_eq!((r, c), (3, 3));
-    assert_eq!(d[0], FValue::text("North"));
-    assert_eq!(d[1], FValue::Number(35.0));
-    assert_eq!(d[2], FValue::Number(3.0));
+    assert_eq!((r, c), (4, 3));
+    assert_eq!(&d[..3], &[FValue::text(""), FValue::text("SUM"), FValue::text("COUNT")]);
+    assert_eq!(d[3], FValue::text("North"));
+    assert_eq!(d[4], FValue::Number(35.0));
+    assert_eq!(d[5], FValue::Number(3.0));
 
     // (a2) Multi-key sort_order {1, -3} on 2 row fields + 1 value field
     let mut wb2 = Workbook::new_blank();
@@ -668,10 +669,13 @@ fn da23_groupby_and_pivotby_fixes() {
     assert_eq!(d[(r - 1) * 4], FValue::text("总计"));
     assert_eq!(d[(r - 1) * 4 + 3], FValue::Number(75.0));
 
-    // Automatic totals include useful hierarchy levels.
-    let (r_auto, c_auto, _) = as_arr(eval(&wb3, "=GROUPBY(A1:C4,D1:D4,SUM,0)"));
-    assert_eq!(c_auto, 4);
-    assert!(r_auto >= 6);
+    // A default key sort only adds the grand total. A value sort also
+    // needs subtotal rows for the multi-level hierarchy.
+    let (r_auto, c_auto, auto) = as_arr(eval(&wb3, "=GROUPBY(A1:C4,D1:D4,SUM,0)"));
+    assert_eq!((r_auto, c_auto), (5, 4));
+    assert_eq!(auto[19], FValue::Number(75.0));
+    let (sorted_rows, _, _) = as_arr(eval(&wb3, "=GROUPBY(A1:C4,D1:D4,SUM,0,,4)"));
+    assert!(sorted_rows > r_auto);
 
     // (c) Header auto-detect when row 2 value is blank
     let mut wb4 = Workbook::new_blank();

@@ -170,6 +170,10 @@ fn encode(_cp: u32, first: u16) -> u16 {
 
 static SYSTEM_PAGES: LazyLock<CodePages> = LazyLock::new(system_pages);
 
+pub(super) fn japanese_width() -> bool {
+    SYSTEM_PAGES.legacy == 932
+}
+
 pub(super) fn character(code: i64) -> Option<char> {
     SYSTEM_PAGES.character(code)
 }

@@ -184,18 +184,30 @@ fn p2_3_textbefore_textafter_textsplit_empty_and_blank_fallback() {
     assert_err(&wb, r#"=TEXTBEFORE("", "-", 2)"#, ErrKind::Value);
     assert_err(&wb, r#"=TEXTAFTER("", "-", -2)"#, ErrKind::Value);
     assert_err(&wb, r#"=TEXTBEFORE("", "-", 0)"#, ErrKind::Value);
-    // |instance_num| == 1 on empty text keeps #N/A or if_not_found.
+    // WPS rejects occurrences on explicit empty text before considering a fallback.
     assert_err(&wb, r#"=TEXTBEFORE("", "-")"#, ErrKind::Na);
-    assert_text(&wb, r#"=TEXTBEFORE("", "-", 1, 0, 0, "miss")"#, "miss");
+    assert_err(&wb, r#"=TEXTBEFORE("", "-", 1, 0, 0, "miss")"#, ErrKind::Value);
+    assert_err(&wb, r#"=TEXTAFTER("", "-", -1, 0, 1, "miss")"#, ErrKind::Value);
+    assert_text(&wb, r#"=TEXTBEFORE("a", "", -2)"#, "a");
+    assert_text(&wb, r#"=TEXTAFTER("a", "", 2)"#, "a");
+    assert_text(&wb, r#"=TEXTBEFORE("", "", 2)"#, "");
+    assert_err(&wb, r#"=TEXTAFTER("", "", 0)"#, ErrKind::Value);
 
-    // Blank cell ref for if_not_found / pad_with yields 0 (not #N/A).
+    assert_text(&wb, r#"=TEXTBEFORE("abc","abcd",,0,1,"miss")"#, "miss");
+    assert_err(&wb, r#"=TEXTBEFORE("abc","abcd",1,0,1,"miss")"#, ErrKind::Value);
+    assert_text(&wb, r#"=TEXTBEFORE("abcbc",{"bc","c"},-2)"#, "abc");
+    assert_text(&wb, r#"=TEXTBEFORE("xabcabc",{"bc","c"},-3)"#, "xab");
+    assert_text(&wb, r#"=TEXTAFTER("a-b-c","-",-1.2)"#, "b-c");
+    assert_err(&wb, r#"=TEXTBEFORE("abc","x",A1)"#, ErrKind::Value);
+    assert_err(&wb, r#"=TEXTBEFORE("abc","x",1,0,0,)"#, ErrKind::Na);
+    // A blank fallback cell supplies empty text to the two extraction functions.
     assert_eq!(
         eval(&wb, r#"=TEXTBEFORE("abc", "-", 1, 0, 0, A1)"#),
-        FValue::Number(0.0)
+        FValue::Text("".into())
     );
     assert_eq!(
         eval(&wb, r#"=TEXTAFTER("abc", "-", 1, 0, 0, A1)"#),
-        FValue::Number(0.0)
+        FValue::Text("".into())
     );
     assert_err(&wb, r#"=TEXTBEFORE("abc", "-", 1, 0, 0)"#, ErrKind::Na);
     assert_text(&wb, r#"=TEXTBEFORE("abc", "-", 1, 0, 0, "")"#, "");

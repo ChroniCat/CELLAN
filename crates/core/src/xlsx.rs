@@ -4508,9 +4508,9 @@ fn save_plain_at(
     }
 
     // 自定义名称（新建簿绕过 write_direct 时骨架不含 definedNames，需同步写出）
-    let table_names = crate::collect_table_names(wb);
+    let formula_names = crate::collect_formula_names(wb);
     if wb.names_dirty || (fresh_base && !wb.names.is_empty()) {
-        crate::patch::write_user_names_with_tables(path, &wb.names, &table_names)
+        crate::patch::write_user_names_with_tables(path, &wb.names, &formula_names)
             .context("名称回写失败")?;
     }
 
@@ -4559,7 +4559,7 @@ fn save_plain_at(
             {
                 must_save!(
                     "table-attach",
-                    crate::table::attach_with_tables(path, &sheet.name, &sheet.tables, &table_names)
+                    crate::table::attach_with_tables(path, &sheet.name, &sheet.tables, &formula_names)
                 );
             }
         }
@@ -4991,14 +4991,14 @@ fn apply_cf_patch(
         }
         sheet_dxf_maps.push(map);
     }
-    let table_names = crate::collect_table_names(wb);
+    let formula_names = crate::collect_formula_names(wb);
     for (si, sheet) in wb.sheets.iter().enumerate() {
         if let Some(t) = targets.get(&sheet.name) {
             let cf = if do_cf {
                 let map = &sheet_dxf_maps[si];
                 let identity = map.iter().enumerate().all(|(i, &m)| i == m);
                 if identity {
-                    crate::patch::cf_blocks_xml_with_tables(&sheet.cf.blocks, &table_names)
+                    crate::patch::cf_blocks_xml_with_tables(&sheet.cf.blocks, &formula_names)
                 } else {
                     let mut remapped = sheet.cf.blocks.clone();
                     for blk in &mut remapped {
@@ -5006,13 +5006,13 @@ fn apply_cf_patch(
                             rule.kind.remap_dxf(map);
                         }
                     }
-                    crate::patch::cf_blocks_xml_with_tables(&remapped, &table_names)
+                    crate::patch::cf_blocks_xml_with_tables(&remapped, &formula_names)
                 }
             } else {
                 String::new()
             };
             let dv = if do_dv {
-                crate::patch::dv_xml_with_tables(&sheet.dv, &table_names)
+                crate::patch::dv_xml_with_tables(&sheet.dv, &formula_names)
             } else {
                 String::new()
             };

@@ -328,7 +328,7 @@ fn excel_eta_reduced_aggregations_round_trip_and_recalculate() {
 }
 
 #[test]
-fn pivotby_auto_depth_only_subtotals_groups_with_distinct_children() {
+fn pivotby_default_key_sort_only_adds_the_grand_total() {
     let mut w=Workbook::new_blank();
     for (r,(parent,child,metric,v)) in [("A",1.,"x",10.),("B",2.,"y",20.),("B",3.,"y",30.)].into_iter().enumerate() {
         for (c,val) in [Value::Text(parent.into()),Value::Number(child),Value::Text(metric.into()),Value::Number(v)].into_iter().enumerate() {
@@ -342,8 +342,10 @@ fn pivotby_auto_depth_only_subtotals_groups_with_distinct_children() {
     assert_eq!(sh.value(1,7),Value::Number(1.));
     assert_eq!(sh.value(1,9),Value::Text("".into()));
     assert_eq!(sh.value(2,7),Value::Number(2.));
-    assert_eq!(sh.value(4,10),Value::Number(50.));
-    assert_eq!(sh.value(5,10),Value::Number(60.));
+    assert_eq!(sh.value(3,7),Value::Number(3.));
+    assert_eq!(sh.value(4,6),Value::Text("总计".into()));
+    assert_eq!(sh.value(4,10),Value::Number(60.));
+    assert_eq!(sh.value(5,10),Value::Empty);
 }
 
 #[test]

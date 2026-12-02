@@ -8,6 +8,7 @@ mod byte_text;
 mod casing;
 mod number_text;
 mod text_positions;
+mod width;
 pub mod array;
 mod array_prefix;
 pub(crate) mod compiled;
@@ -2029,6 +2030,21 @@ impl Drop for Calc<'_> {
     }
 }
 
+enum Callback {
+    Builtin(FuncName),
+    Lambda(std::sync::Arc<value::LambdaVal>),
+    Label(FValue),
+}
+
+fn callback_builtin(raw: &str, group: bool) -> Option<&str> {
+    let stripped = raw.strip_prefix("_XLETA.").unwrap_or(raw);
+    let stripped = stripped.strip_prefix("_XLFN.").unwrap_or(stripped);
+    let name = stripped.strip_prefix("_XLWS.").unwrap_or(stripped);
+    let known = crate::is_group_reducer(name) || name == "MODE.SNGL"
+        || (!group && (FuncId::from_upper(name).is_known_builtin() || functions::listed_builtin(name)));
+    known.then_some(name)
+}
+
 impl<'a> Calc<'a> {
     pub fn new(wb: &'a Workbook) -> Self {
         let prev_system = functions::current_date_system();
@@ -2644,10 +2660,6 @@ impl<'a> Calc<'a> {
         self.env_extra = saved_extra;
         self.active_names.remove(&key);
         value
-    }
-
-    fn call_named_lambda(&mut self, name: &str, si: usize, scoped: bool, args: &[Arg]) -> FValue {
-        self.call_named_lambda_omitted(name, si, scoped, args, &[])
     }
 
     fn call_named_lambda_omitted(
@@ -4610,26 +4622,12 @@ impl<'a> Calc<'a> {
                     }
                     _ => unreachable!(),
                 };
-                let lam = nodes.last().unwrap();
-                let lam_val = match self.eval_node(lam, si) {
-                    FValue::Lambda(l) => Some(l),
-                    _ => None,
+                let callback = match self.resolve_callback(nodes.last().unwrap(), si, false) {
+                    Ok(callback) => callback,
+                    Err(e) => return FValue::Error(e),
                 };
-                if let Some(ref l) = lam_val {
-                    if l.params.len() != expected_params {
-                        return FValue::Error(ErrKind::Value);
-                    }
-                } else if let Node::Func(n, parts) = lam
-                    && n.id() == FuncId::Lambda
-                {
-                    if parts.len() != expected_params + 1
-                        || parts[..expected_params]
-                            .iter()
-                            .any(|p| !matches!(p, Node::Name(_)))
-                    {
-                        return FValue::Error(ErrKind::Value);
-                    }
-                } else if !matches!(lam, Node::Name(_)) {
+                if matches!(&callback, Callback::Label(_))
+                    || matches!(&callback, Callback::Lambda(l) if l.params.len() != expected_params) {
                     return FValue::Error(ErrKind::Value);
                 }
 
@@ -4672,10 +4670,7 @@ impl<'a> Calc<'a> {
                                 for (blk, &(br, bc)) in blocks.iter().zip(&dims) {
                                     call_vals.push(broadcast_get(blk.slice(), br, bc, r, c));
                                 }
-                                let v = match &lam_val {
-                                    Some(l) => self.apply_lambda_val(l, call_vals, si),
-                                    None => self.apply_lambda(lam, call_vals, si),
-                                };
+                                let v = self.apply_callback(&callback, call_vals, si);
                                 match unbox_nested(v) {
                                     Ok(cell) => out.push(cell),
                                     Err(e) => return FValue::Error(e),
@@ -4689,10 +4684,7 @@ impl<'a> Calc<'a> {
                         let input = self.operand_block(&nodes[1], si);
                         let vals = input.slice();
                         for v in vals {
-                            acc = match &lam_val {
-                                Some(l) => self.apply_lambda_val(l, vec![acc, v.clone()], si),
-                                None => self.apply_lambda(lam, vec![acc, v.clone()], si),
-                            };
+                            acc = self.apply_callback(&callback, vec![acc, v.clone()], si);
                         }
                         acc
                     }
@@ -4704,10 +4696,7 @@ impl<'a> Calc<'a> {
                         let mut acc = init;
                         let mut out = Vec::with_capacity(vals.len());
                         for v in vals {
-                            let step = match &lam_val {
-                                Some(l) => self.apply_lambda_val(l, vec![acc, v.clone()], si),
-                                None => self.apply_lambda(lam, vec![acc, v.clone()], si),
-                            };
+                            let step = self.apply_callback(&callback, vec![acc, v.clone()], si);
                             match unbox_nested(step) {
                                 Ok(cell) => {
                                     acc = cell.clone();
@@ -4752,10 +4741,7 @@ impl<'a> Calc<'a> {
                                     FValue::number((r + 1) as f64),
                                     FValue::number((c + 1) as f64),
                                 ];
-                                let step = match &lam_val {
-                                    Some(l) => self.apply_lambda_val(l, cv, si),
-                                    None => self.apply_lambda(lam, cv, si),
-                                };
+                                let step = self.apply_callback(&callback, cv, si);
                                 match unbox_nested(step) {
                                     Ok(cell) => data.push(cell),
                                     Err(e) => return FValue::Error(e),
@@ -4778,10 +4764,7 @@ impl<'a> Calc<'a> {
                         for r in 0..rows {
                             let row: Vec<FValue> = (0..cols).map(|c| data[r * cols + c].clone()).collect();
                             let arg = FValue::Array(std::sync::Arc::new(value::Array::new(1, cols, row)));
-                            let step = match &lam_val {
-                                Some(l) => self.apply_lambda_val(l, vec![arg], si),
-                                None => self.apply_lambda(lam, vec![arg], si),
-                            };
+                            let step = self.apply_callback(&callback, vec![arg], si);
                             match unbox_nested(step) {
                                 Ok(cell) => out.push(cell),
                                 Err(e) => return FValue::Error(e),
@@ -4803,10 +4786,7 @@ impl<'a> Calc<'a> {
                         for c in 0..cols {
                             let col: Vec<FValue> = (0..rows).map(|r| data[r * cols + c].clone()).collect();
                             let arg = FValue::Array(std::sync::Arc::new(value::Array::new(rows, 1, col)));
-                            let step = match &lam_val {
-                                Some(l) => self.apply_lambda_val(l, vec![arg], si),
-                                None => self.apply_lambda(lam, vec![arg], si),
-                            };
+                            let step = self.apply_callback(&callback, vec![arg], si);
                             match unbox_nested(step) {
                                 Ok(cell) => out.push(cell),
                                 Err(e) => return FValue::Error(e),
@@ -6494,8 +6474,18 @@ impl<'a> Calc<'a> {
         {
             return db_res;
         }
-        let args = self.function_args(id, nodes, si);
+        let mut args = self.function_args(id, nodes, si);
         if self.requested.is_some() { return FValue::Error(ErrKind::Ref); }
+        if matches!(name.as_str(), "TEXTBEFORE" | "TEXTAFTER") {
+            // A trailing comma omits the fallback. A supplied empty cell is a
+            // real argument, both here and in the occurrence position.
+            if matches!(nodes.get(5), Some(Node::Empty)) { args.truncate(5); }
+            if !matches!(nodes.get(2), None | Some(Node::Empty))
+                && let Some(arg @ Arg::Val(FValue::Empty)) = args.get_mut(2)
+            {
+                *arg = Arg::Val(FValue::Number(0.0));
+            }
+        }
         let t0 = profile_enabled().then(std::time::Instant::now);
         let should_lift = if matches!(id, FuncId::N | FuncId::T) {
             // Excel: N(A1:A3) / T(A1:A2) 对区域引用返回标量，仅对内存数组常量 `{1;2;3}` 提升（`TDF-27`）
@@ -10933,34 +10923,46 @@ impl<'a> Calc<'a> {
         out
     }
 
-    /// 应用 LAMBDA：把实参绑定到形参后求值函数体（也支持 eta-reduced 内置函数名，如 `BYROW(A1:B2, SUM)`）
-    fn apply_lambda(&mut self, lam: &Node, vals: Vec<FValue>, si: usize) -> FValue {
-        if let Node::Func(n, _) = lam && n.id() == FuncId::Lambda {
-            return match self.eval_node(lam, si) {
-                FValue::Lambda(function) => self.apply_lambda_val(&function, vals, si),
-                error @ FValue::Error(_) => error,
-                _ => FValue::Error(ErrKind::Value),
-            };
+    fn resolve_callback(&mut self, node: &Node, si: usize, group: bool) -> Result<Callback, ErrKind> {
+        let value = if let Node::Name(raw) = node {
+            let builtin = || callback_builtin(raw, group)
+                .map(|name| Callback::Builtin(FuncName::from_upper(name))).ok_or(ErrKind::Name);
+            // The parser uppercases names. OOXML distinguishes an explicit
+            // built-in, a lexical parameter, and an ordinary defined name.
+            if raw.starts_with("_XLETA.") {
+                return builtin();
+            }
+            if let Some(local) = self.env_stack.iter().rev().find_map(|frame| frame.get(raw)) {
+                local.clone()
+            } else if raw.starts_with("_XLPM.") {
+                return Err(ErrKind::Name);
+            } else if let Some(index) = self.defined_name_index(raw, si, false) {
+                self.eval_definition(index, si, None)
+            } else {
+                return builtin();
+            }
+        } else {
+            self.eval_node(node, si)
+        };
+        match value {
+            FValue::Lambda(lambda) => Ok(Callback::Lambda(lambda)),
+            FValue::Error(e) => Err(e),
+            scalar => Ok(Callback::Label(scalar)),
         }
-        // Eta-reduced 内置函数支持（如 `BYROW(A1:B2, SUM)`、`SCAN(0, A1:A3, SUM)`，`DA-28`）
-        if let Node::Name(fn_raw) = lam {
-            let fname = FuncName::from_raw(fn_raw);
-            let args: Vec<Arg> = vals
-                .into_iter()
-                .map(|v| match v {
-                    FValue::Array(a) => Arg::Range {
-                        rows: a.rows,
-                        cols: a.cols,
-                        values: a.data.clone(),
-                    },
-                    other => Arg::Val(other),
-                })
-                .collect();
-            return functions::call_by_id_in(self.ctx, fname.id(), fname.as_str(), &args, &mut || {
-                self.call_named_lambda(fname.as_str(), si, false, &args)
-            });
+    }
+
+    fn apply_callback(&mut self, callback: &Callback, vals: Vec<FValue>, si: usize) -> FValue {
+        match callback {
+            Callback::Label(_) => FValue::Error(ErrKind::Value),
+            Callback::Lambda(lambda) => self.apply_lambda_val(lambda, vals, si),
+            Callback::Builtin(name) => {
+                let args: Vec<Arg> = vals.into_iter().map(|v| match v {
+                    FValue::Array(a) => Arg::Range { rows: a.rows, cols: a.cols, values: a.data.clone() },
+                    scalar => Arg::Val(scalar),
+                }).collect();
+                functions::call_id_in(self.ctx, name.id(), name.as_str(), &args)
+            }
         }
-        FValue::Error(ErrKind::Value)
     }
 
     /// 二元运算的操作数一律当成二维块：区域/数组保留 rows×cols，标量是 1×1。

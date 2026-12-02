@@ -107,14 +107,30 @@ fn from_units(units: &[u32]) -> CellText {
     CellText::from_utf16(utf16)
 }
 
-fn fold(unit: u32, mut push: impl FnMut(u32)) {
-    if let Some(c) = char::from_u32(unit) {
-        for lower in c.to_lowercase() {
-            push(lower as u32);
-        }
-    } else {
-        push(unit); // A UTF-16 surrogate has no case mapping.
+fn search_case_equal(left: u32, right: u32) -> bool {
+    if left == right { return true; }
+    if left < 128 && right < 128 {
+        return (left as u8).eq_ignore_ascii_case(&(right as u8));
     }
+    let (Some(a), Some(b)) = (char::from_u32(left), char::from_u32(right)) else {
+        return false; // Different unpaired UTF-16 units.
+    };
+    // Excel matches one workbook position at a time, using Windows' case
+    // comparison. Thus final sigma matches sigma but dotted I does not match i.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringEx, NORM_IGNORECASE};
+        let (mut x, mut y) = ([0; 2], [0; 2]);
+        let (x, y) = (a.encode_utf16(&mut x), b.encode_utf16(&mut y));
+        unsafe {
+            CompareStringEx(
+                std::ptr::null(), NORM_IGNORECASE, x.as_ptr(), x.len() as i32,
+                y.as_ptr(), y.len() as i32, std::ptr::null(), std::ptr::null(), 0,
+            ) == CSTR_EQUAL
+        }
+    }
+    #[cfg(not(windows))]
+    { a.to_lowercase().eq(b.to_lowercase()) }
 }
 
 fn wildcard_position(hay: &[u32], pat: &[u32]) -> Option<usize> {
@@ -136,30 +152,18 @@ fn wildcard_position(hay: &[u32], pat: &[u32]) -> Option<usize> {
             Some('?') => tokens.push(Token::Any),
             Some('~') => {
                 if let Some(escaped) = pattern.next() {
-                    fold(escaped, |c| tokens.push(Token::Literal(c)));
+                    tokens.push(Token::Literal(escaped));
                 }
             }
-            _ => fold(unit, |c| tokens.push(Token::Literal(c))),
+            _ => tokens.push(Token::Literal(unit)),
         }
     }
     if tokens.is_empty() || matches!(tokens.as_slice(), [Token::Star]) {
         return Some(0);
     }
 
-    let mut folded = Vec::with_capacity(hay.len());
-    let mut boundaries = Vec::with_capacity(hay.len() + 1);
-    for &unit in hay {
-        boundaries.push(folded.len());
-        fold(unit, |c| folded.push(c));
-    }
-    boundaries.push(folded.len());
-    let next_unit = |index: usize| {
-        boundaries
-            .get(boundaries.partition_point(|&pos| pos <= index))
-            .copied()
-    };
-    for (start, &offset) in boundaries.iter().enumerate() {
-        let (mut text, mut pattern) = (offset, 0);
+    for start in 0..=hay.len() {
+        let (mut text, mut pattern) = (start, 0);
         let mut star = None;
         loop {
             match tokens.get(pattern) {
@@ -169,12 +173,12 @@ fn wildcard_position(hay: &[u32], pat: &[u32]) -> Option<usize> {
                     star = Some((text, pattern));
                     continue;
                 }
-                Some(Token::Any) if text < folded.len() => {
-                    text = next_unit(text).unwrap();
+                Some(Token::Any) if text < hay.len() => {
+                    text += 1;
                     pattern += 1;
                     continue;
                 }
-                Some(Token::Literal(c)) if folded.get(text) == Some(c) => {
+                Some(Token::Literal(c)) if hay.get(text).is_some_and(|&t| search_case_equal(*c, t)) => {
                     text += 1;
                     pattern += 1;
                     continue;
@@ -184,9 +188,10 @@ fn wildcard_position(hay: &[u32], pat: &[u32]) -> Option<usize> {
             let Some((star_start, after_star)) = star else {
                 break;
             };
-            let Some(next) = next_unit(star_start) else {
+            if star_start == hay.len() {
                 break;
-            };
+            }
+            let next = star_start + 1;
             star = Some((next, after_star));
             text = next;
             pattern = after_star;

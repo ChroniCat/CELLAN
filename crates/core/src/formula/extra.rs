@@ -3,6 +3,7 @@
 
 use super::dist;
 mod bessel;
+mod binomial_inverse;
 mod regex;
 use super::functions::{
     arg, current_date_system, date_to_serial_in, first_numbers, int_arg, match_criteria, num,
@@ -649,24 +650,6 @@ fn format_value_to_text(v: &FValue, strict: bool) -> String {
 }
 
 
-pub(super) fn dbcs(args: &[Arg]) -> Result<FValue, ErrKind> {
-    let s = text(args, 0)?;
-    let out: String = s
-        .chars()
-        .map(|c| {
-            let u = c as u32;
-            if (0x21..=0x7E).contains(&u) {
-                char::from_u32(u + 0xFEE0).unwrap_or(c)
-            } else if u == 0x20 {
-                '\u{3000}'
-            } else {
-                c
-            }
-        })
-        .collect();
-    Ok(FValue::Text(out.into()))
-}
-
 fn thai_group_under_million(n: u64) -> String {
     const DIGITS: [&str; 10] = [
         "", "หนึ่ง", "สอง", "สาม", "สี่", "ห้า", "หก", "เจ็ด", "แปด", "เก้า",
@@ -870,14 +853,14 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             }
             // Excel treats the zero-success endpoint strictly. Interior
             // quantiles use the inclusive comparison against their CDF.
-            if n == 0.0 || alpha < binom_cdf(0.0, n, p) {
+            if n == 0.0 || binomial_inverse::reaches(0.0, n, p, alpha) {
                 return Ok(FValue::number(0.0));
             }
             let (mut lo, mut hi) = (1.0, n);
             while lo < hi {
                 let mid = (lo + (hi - lo) / 2.0).floor();
                 if mid >= hi { break; }
-                if binom_cdf(mid, n, p) >= alpha {
+                if binomial_inverse::reaches(mid, n, p, alpha) {
                     hi = mid;
                 } else {
                     let next = mid + 1.0;
@@ -1915,11 +1898,11 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "TEXTBEFORE" | "TEXTAFTER" => r(|| {
             let text_arg = args.first().ok_or(ErrKind::Value)?;
-            let delims: Vec<String> = {
+            let delims: Vec<Vec<u16>> = {
                 let d_arg = args.get(1).ok_or(ErrKind::Value)?;
                 let mut out = Vec::new();
                 for v in d_arg.slice() {
-                    out.push(v.to_text()?);
+                    out.push(v.cell_text()?.utf16().into_owned());
                 }
                 if out.is_empty() {
                     return Err(ErrKind::Value);
@@ -1927,18 +1910,20 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 out
             };
             let has_empty_delim = delims.iter().any(|d| d.is_empty());
+            let shortest = delims.iter().map(Vec::len).min().unwrap();
             let empty_arg = Arg::Val(FValue::Empty);
             let inst_arg = args.get(2).unwrap_or(&empty_arg);
+            let implicit_instance = matches!(inst_arg, Arg::Val(FValue::Empty));
             let mm_arg = args.get(3).unwrap_or(&empty_arg);
             let me_arg = args.get(4).unwrap_or(&empty_arg);
             let has_nf = args.get(5).is_some();
             let nf_arg = args.get(5).unwrap_or(&empty_arg);
 
             let eval_one = |vals: &[&FValue]| -> Result<FValue, ErrKind> {
-                let s = vals[0].to_text()?;
+                let text = vals[0].cell_text()?;
                 let inst = match vals[1] {
-                    FValue::Empty => 1i64,
-                    v => v.to_number()?.trunc() as i64,
+                    FValue::Empty => i64::from(implicit_instance),
+                    v => v.to_number()?.floor() as i64,
                 };
                 let match_mode = match vals[2] {
                     FValue::Empty => 0i64,
@@ -1951,65 +1936,46 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 if (match_mode != 0 && match_mode != 1) || (match_end != 0 && match_end != 1) {
                     return Err(ErrKind::Value);
                 }
-                if inst == 0 || inst.unsigned_abs() as usize > s.chars().count().max(1) {
+                if inst == 0 {
                     return Err(ErrKind::Value);
+                }
+                // An empty delimiter matches immediately in either direction, even
+                // when the requested occurrence exceeds the source length.
+                if has_empty_delim {
+                    return Ok(FValue::Text(if (name == "TEXTBEFORE") == (inst > 0) {
+                        "".into()
+                    } else {
+                        text
+                    }));
                 }
                 let fallback = || -> Result<FValue, ErrKind> {
                     if has_nf {
                         Ok(match vals[4] {
-                            FValue::Empty => FValue::number(0.0),
+                            FValue::Empty => FValue::Text("".into()),
                             other => other.clone(),
                         })
                     } else {
                         Err(ErrKind::Na)
                     }
                 };
-                if has_empty_delim {
-                    return Ok(FValue::Text(if (name == "TEXTBEFORE") == (inst > 0) {
-                        "".into()
-                    } else {
-                        s.into()
-                    }));
+                // An explicitly requested occurrence must fit a possible start
+                // position. Omission takes the normal no-match path instead.
+                let units = text.utf16();
+                let positions = (units.len() + 1).saturating_sub(shortest);
+                let wanted = inst.unsigned_abs();
+                if wanted > positions as u64 {
+                    return if implicit_instance { fallback() } else { Err(ErrKind::Value) };
                 }
                 let ci = match_mode == 1;
-                let matches = find_delim_matches(&s, &delims, ci);
-                if inst > 0 {
-                    let k = inst as usize;
-                    if k <= matches.len() {
-                        let (start, end) = matches[k - 1];
-                        return Ok(FValue::Text(if name == "TEXTBEFORE" {
-                            s[..start].into()
-                        } else {
-                            s[end..].into()
-                        }));
-                    }
-                    if match_end == 1 && k == matches.len() + 1 {
-                        return Ok(FValue::Text(if name == "TEXTBEFORE" {
-                            s.into()
-                        } else {
-                            "".into()
-                        }));
-                    }
-                    fallback()
-                } else {
-                    let k = inst.unsigned_abs() as usize;
-                    if k <= matches.len() {
-                        let (start, end) = matches[matches.len() - k];
-                        return Ok(FValue::Text(if name == "TEXTBEFORE" {
-                            s[..start].into()
-                        } else {
-                            s[end..].into()
-                        }));
-                    }
-                    if match_end == 1 && k == matches.len() + 1 {
-                        return Ok(FValue::Text(if name == "TEXTBEFORE" {
-                            "".into()
-                        } else {
-                            s.into()
-                        }));
-                    }
-                    fallback()
+                let (count, found) = find_delim_occurrence(&units, &delims, ci, inst);
+                if let Some((start, end)) = found {
+                    let slice = if name == "TEXTBEFORE" { &units[..start] } else { &units[end..] };
+                    return Ok(FValue::Text(crate::model::CellText::from_utf16(slice.to_vec())));
                 }
+                if match_end == 1 && wanted == count + 1 {
+                    return Ok(FValue::Text(if (name == "TEXTBEFORE") == (inst > 0) { text } else { "".into() }));
+                }
+                fallback()
             };
             lift_broadcast_args(&[text_arg, inst_arg, mm_arg, me_arg, nf_arg], eval_one)
         }),
@@ -3274,24 +3240,11 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 .collect();
             Ok(FValue::Text(cleaned.into()))
         }),
-        "ASC" => r(|| {
-            let s = text(args, 0)?;
-            let out: String = s
-                .chars()
-                .map(|c| {
-                    let u = c as u32;
-                    if (0xFF01..=0xFF5E).contains(&u) {
-                        char::from_u32(u - 0xFEE0).unwrap_or(c)
-                    } else if u == 0x3000 {
-                        ' '
-                    } else {
-                        c
-                    }
-                })
-                .collect();
-            Ok(FValue::Text(out.as_str().into()))
+        "ASC" | "DBCS" | "WIDECHAR" | "JIS" => r(|| {
+            let s = args.first().ok_or(ErrKind::Value)?.first().cell_text()?;
+            let japanese = matches!(name, "WIDECHAR" | "JIS") || super::ansi::japanese_width();
+            Ok(FValue::Text(super::width::convert(&s, name != "ASC", japanese)))
         }),
-        "DBCS" | "WIDECHAR" | "JIS" => r(|| dbcs(args)),
         "BAHTTEXT" => r(|| bahttext(args)),
         "DOLLAR" | "RMB" | "FIXED" => r(|| {
             let v = num(args, 0)?;
@@ -3956,9 +3909,20 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if times.len() < 2 {
                 return Err(ErrKind::Div0);
             }
+            let option_offset = match name {
+                "FORECAST.ETS.SEASONALITY" => 2,
+                "FORECAST.ETS.CONFINT" => 5,
+                _ => 4,
+            };
+            let completion = opt_num(args, option_offset, 1.0)?;
+            let aggregation = opt_num(args, option_offset + 1, 1.0)?;
+            if !matches!(completion, 0.0 | 1.0) || aggregation.fract() != 0.0
+                || !(1.0..=7.0).contains(&aggregation) {
+                return Err(ErrKind::Num);
+            }
             let mut observations: Vec<_> = times.into_iter().zip(vals).collect();
             observations.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let (times, vals): (Vec<_>, Vec<_>) = observations.into_iter().unzip();
+            let (times, vals) = ets_aggregate(&mut observations, aggregation as u8);
             let mut gaps: Vec<_> = times.windows(2).map(|w| w[1] - w[0]).filter(|gap| *gap > 0.0).collect();
             if gaps.is_empty() {
                 return Err(ErrKind::Num);
@@ -3973,27 +3937,24 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 return Err(ErrKind::Num);
             }
             let step_statistic = name == "FORECAST.ETS.STAT" && num(args, 2)? == 8.0;
-            if step_statistic {
-                let completion = opt_num(args, 4, 1.0)?;
-                let aggregation = opt_num(args, 5, 1.0)?;
-                if !matches!(completion, 0.0 | 1.0) || aggregation.fract() != 0.0
-                    || !(1.0..=7.0).contains(&aggregation) {
-                    return Err(ErrKind::Num);
-                }
-            }
-            // On an exact grid, a missing interval is an integer multiple of the
-            // base interval. All four functions must enforce the same coverage.
-            let aligned = gaps.iter().all(|&gap| gap % gaps[0] == 0.0);
-            let step = if step_statistic || aligned {
-                ets_timeline_step(&gaps, times[times.len() - 1] - times[0])?
-            } else {
-                gaps[(gaps.len() - 1) / 2]
-            };
+            let step = ets_timeline_step(&gaps, &times)?;
             if step_statistic {
                 return Ok(FValue::number(step));
             }
+            let calendar = ets_calendar_months(&times, &gaps);
+            let span = times[times.len() - 1] - times[0];
+            let vals = if calendar.is_none() && (span / step).round() > (times.len() - 1) as f64 {
+                ets_complete_grid(&times, &vals, step, completion == 1.0)
+            } else {
+                vals
+            };
             let period = if season_arg >= 2.0 {
-                season_arg as usize
+                let requested = season_arg as usize;
+                if requested < vals.len() * 7 / 10 {
+                    requested
+                } else {
+                    1
+                }
             } else if season_arg == 0.0 {
                 1
             } else {
@@ -4010,19 +3971,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if name == "FORECAST.ETS" {
                 let target = num(args, 0)?;
                 if target < times[0] { return Err(ErrKind::Num); }
-                let last = times[times.len() - 1];
-                // Subtracting rounded date serials can produce slightly different
-                // intervals on a regular grid. Irregular timelines still use their
-                // separately inferred discrete step.
-                let magnitude = times[0].abs().max(last.abs());
-                let regular = times.len() == gaps.len() + 1
-                    && gaps[gaps.len() - 1] - gaps[0] <= 4.0 * f64::EPSILON * magnitude;
-                let raw = (target - last) / step;
-                let h = if regular {
-                    ets_annual_horizon(sys, times[0], last, step, target).unwrap_or(raw)
-                } else {
-                    raw.round().max(0.0)
-                };
+                let h = ets_horizon(sys, times[times.len() - 1], calendar, step, target);
                 return Ok(FValue::number(ets_predict(&fit, period, h)));
             }
 
@@ -4032,13 +3981,13 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                     Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => a.first().to_number()?,
                     _ => 0.95,
                 };
-                if conf <= 0.0 || conf >= 1.0 {
+                let h = ets_horizon(sys, times[times.len() - 1], calendar, step, target);
+                if !(0.0..1.0).contains(&conf) || h == 0.0 || h <= -1.0 {
                     return Err(ErrKind::Num);
                 }
+                if h < 0.0 { return Ok(FValue::number(0.0)); }
                 let z = super::dist::norm_inv(0.5 + conf / 2.0);
-                let rmse = fit.rmse.max(0.0);
-                let h = ((target - times[times.len() - 1]) / step).round().max(1.0);
-                return Ok(FValue::number(z * rmse * h.sqrt()));
+                return Ok(FValue::number(z * fit.innovation_rmse * ets_forecast_variance(&fit, h).sqrt()));
             }
 
             // FORECAST.ETS.STAT
@@ -4958,35 +4907,78 @@ struct EtsFit {
     season: Vec<f64>,
     mae: f64,
     rmse: f64,
+    innovation_rmse: f64,
     mase: f64,
     smape: f64,
     n: usize,
 }
 
-fn ets_timeline_step(gaps: &[f64], span: f64) -> Result<f64, ErrKind> {
-    // The reported step must be supported by a majority of positive gaps.
-    // Excel also groups nearby gaps (a pair at a ratio of 1.12 is distinct).
-    let half = gaps.len() / 2;
-    let median = gaps[(gaps.len() - 1) / 2];
-    let mut candidates = gaps.windows(half + 1).filter(|window| {
-        window[half] - window[0] < 0.12 * window[0] || window[half] == window[0]
-    });
-    let first = candidates.next().ok_or(ErrKind::Num)?[0];
-    let last = candidates.last().map_or(first, |window| window[0]);
-    let step = if gaps.partition_point(|&g| g <= median) - gaps.partition_point(|&g| g < median) > half {
-        median
-    } else if gaps[gaps.len() - 1] - gaps[0] < 0.12 * gaps[0] {
-        gaps[0]
-    } else {
-        median.clamp(first, last)
-    };
-    let expected_points = (span / step).round() + 1.0;
-    if ((gaps.len() + 1) as f64) < 0.7 * expected_points {
-        Err(ErrKind::Num)
-    } else {
-        Ok(step)
+fn ets_aggregate(observations: &mut [(f64, f64)], aggregation: u8) -> (Vec<f64>, Vec<f64>) {
+    let mut times = Vec::with_capacity(observations.len());
+    let mut values = Vec::with_capacity(observations.len());
+    for group in observations.chunk_by_mut(|a, b| a.0 == b.0) {
+        times.push(group[0].0);
+        let count = group.len() as f64;
+        let value = match aggregation {
+            2 | 3 => count,
+            4 => group.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max),
+            5 => {
+                group.sort_by(|a, b| a.1.total_cmp(&b.1));
+                let mid = group.len() / 2;
+                if group.len() % 2 == 1 { group[mid].1 } else { group[mid - 1].1 * 0.5 + group[mid].1 * 0.5 }
+            }
+            6 => group.iter().map(|p| p.1).fold(f64::INFINITY, f64::min),
+            7 => group.iter().map(|p| p.1).sum(),
+            _ => group.iter().map(|p| p.1).sum::<f64>() / count,
+        };
+        values.push(value);
     }
+    (times, values)
 }
+
+fn ets_complete_grid(times: &[f64], values: &[f64], step: f64, interpolate: bool) -> Vec<f64> {
+    let mut filled = vec![values[0]];
+    // Measure offsets from the first observation. Rounding each individual
+    // gap would discard accumulated drift and miss genuine empty slots.
+    let mut previous = 0;
+    for (&time, pair) in times[1..].iter().zip(values.windows(2)) {
+        let position = (((time - times[0]) / step).round() as usize).max(previous + 1);
+        let slots = position - previous;
+        previous = position;
+        for j in 1..slots {
+            let weight = j as f64 / slots as f64;
+            filled.push(if interpolate { (1.0 - weight) * pair[0] + weight * pair[1] } else { 0.0 });
+        }
+        filled.push(pair[1]);
+    }
+    filled
+}
+
+fn ets_forecast_variance(fit: &EtsFit, h: f64) -> f64 {
+    // Each new innovation acts on all later levels and trends, and returns
+    // to its own seasonal phase. Interpolate variance for fractional steps.
+    let variance = |periods: f64| {
+        if periods == 0.0 { return 0.0; }
+        let k = periods - 1.0;
+        let a = fit.alpha;
+        let b = fit.beta;
+        let mut total = 1.0 + k * (a * a + (k + 1.0) * b * (a + (2.0 * k + 1.0) * b / 6.0));
+        let m = fit.season.len() as f64;
+        if m > 1.0 {
+            let cycles = (k / m).floor();
+            let g = fit.gamma;
+            total += cycles * g * (g + 2.0 * a + b * m * (cycles + 1.0));
+        }
+        total
+    };
+    let lower = h.floor();
+    let frac = h - lower;
+    let base = variance(lower);
+    if frac == 0.0 { base } else { base + frac * (variance(lower + 1.0) - base) }
+}
+
+mod ets_step;
+use ets_step::ets_timeline_step;
 
 fn detect_seasonality(vals: &[f64]) -> usize {
     let n = vals.len();
@@ -5022,6 +5014,36 @@ fn detect_seasonality(vals: &[f64]) -> usize {
     if total <= n as f64 * (8.0 * f64::EPSILON).powi(2) {
         return 1;
     }
+    // For short histories the native detector resolves a period from the
+    // strongest Fourier bin. At ten observations the first and last samples
+    // enter the raised-cosine taper with weight 1/2.
+    if n <= 10 {
+        if n == 10 {
+            dev[0] *= 0.5;
+            dev[n - 1] *= 0.5;
+        }
+        let (mut peak, mut runner_up, mut frequency) = (0.0, 0.0, 1);
+        for k in 1..=n / 2 {
+            let angle = std::f64::consts::TAU * k as f64 / n as f64;
+            let (mut re, mut im) = (0.0, 0.0);
+            for (j, &v) in dev.iter().enumerate() {
+                let (sin, cos) = (angle * j as f64).sin_cos();
+                re += v * cos;
+                im += v * sin;
+            }
+            let power = re * re + im * im;
+            if power > peak {
+                runner_up = peak;
+                peak = power;
+                frequency = k;
+            } else if power > runner_up {
+                runner_up = power;
+            }
+        }
+        // Round the period to the nearest integer, breaking half ties down.
+        let p = (2 * n + frequency - 1) / (2 * frequency);
+        return if 5 * p <= 2 * n && peak > runner_up * (2.0 - 3.0 / n as f64) { p } else { 1 };
+    }
     // Choose the first significant local peak, with observations beyond two
     // full cycles. Check both neighboring lags even at the search bounds.
     let acf = |lag: usize| {
@@ -5042,130 +5064,51 @@ fn detect_seasonality(vals: &[f64]) -> usize {
     1
 }
 
-fn ets_run(vals: &[f64], period: usize, alpha: f64, beta: f64, gamma: f64) -> (Vec<f64>, f64, f64, Vec<f64>) {
-    let m = period.max(1);
-    let n = vals.len();
-    let init_level = if n >= m {
-        vals[..m].iter().sum::<f64>() / m as f64
-    } else {
-        vals[0]
-    };
-    let init_trend = if n >= 2 * m {
-        (vals[m..2 * m].iter().sum::<f64>() - vals[..m].iter().sum::<f64>()) / (m * m) as f64
-    } else {
-        0.0
-    };
-    let midpoint = (m - 1) as f64 / 2.0;
-    let mut season = vec![0.0; m];
-    if m > 1 {
-        // Remove the cycle mean and the trend within each cycle.
-        let mut acc = vec![0.0; m];
-        let mut cnt = vec![0.0; m];
-        let cycles = n / m;
-        for c in 0..cycles.max(1) {
-            let lo = c * m;
-            let hi = ((c + 1) * m).min(n);
-            if hi <= lo {
-                break;
-            }
-            let cm = vals[lo..hi].iter().sum::<f64>() / (hi - lo) as f64;
-            for i in lo..hi {
-                acc[i % m] += vals[i] - cm - (i as f64 - lo as f64 - midpoint) * init_trend;
-                cnt[i % m] += 1.0;
-            }
-        }
-        for i in 0..m {
-            season[i] = if cnt[i] > 0.0 { acc[i] / cnt[i] } else { 0.0 };
-        }
-        // 季节项均值归零
-        let sm = season.iter().sum::<f64>() / m as f64;
-        for x in season.iter_mut() {
-            *x -= sm;
-        }
-    }
-    // The first cycle mean is at its midpoint. The initial level precedes t=0.
-    let mut level = init_level - (midpoint + 1.0) * init_trend;
-    let mut trend = init_trend;
-    let mut fitted = Vec::with_capacity(n);
-    for t in 0..n {
-        let s = if m > 1 { season[t % m] } else { 0.0 };
-        let pred = level + trend + s;
-        fitted.push(pred);
-        let innovation = vals[t] - pred;
-        let correction = alpha * innovation;
-        let new_level = level + trend + correction;
-        let new_trend = trend + beta * correction;
-        if m > 1 {
-            season[t % m] = s + gamma * (innovation - correction);
-        }
-        level = new_level;
-        trend = new_trend;
-    }
-    (fitted, level, trend, season)
-}
+mod ets_model;
+use ets_model::ets_fit;
 
-fn ets_fit(vals: &[f64], period: usize) -> Result<EtsFit, ErrKind> {
-    let m = period.max(1);
-    if vals.len() < m + 2 {
-        return Err(ErrKind::Num);
-    }
-    // 粗网格搜索平滑系数，目标是 SSE 最小
-    let mut best = (f64::INFINITY, 0.3, 0.1, 0.3);
-    let grid: Vec<f64> = (1..=19).map(|i| i as f64 * 0.05).collect();
-    for a in grid.iter().copied() {
-        for b in grid.iter().copied() {
-            for g in if m > 1 { grid.clone() } else { vec![0.0] } {
-                let (fitted, _, _, _) = ets_run(vals, m, a, b, g);
-                let sse: f64 = fitted.iter().zip(vals).map(|(f, v)| (v - f).powi(2)).sum();
-                if sse < best.0 {
-                    best = (sse, a, b, g);
-                }
-            }
-        }
-    }
-    let (_, alpha, beta, gamma) = best;
-    let (fitted, level, trend, season) = ets_run(vals, m, alpha, beta, gamma);
-
-    // 误差指标：跳过前 m 期（季节初始化不准）
-    let start = m.min(vals.len() - 1);
-    let errs: Vec<f64> = (start..vals.len()).map(|i| vals[i] - fitted[i]).collect();
-    let n = errs.len().max(1) as f64;
-    let mae = errs.iter().map(|e| e.abs()).sum::<f64>() / n;
-    let rmse = (errs.iter().map(|e| e * e).sum::<f64>() / n).sqrt();
-    let smape = (start..vals.len())
-        .map(|i| {
-            let denom = (vals[i].abs() + fitted[i].abs()).max(1e-9);
-            2.0 * (vals[i] - fitted[i]).abs() / denom
-        })
-        .sum::<f64>()
-        / n;
-    // MASE：相对于「上一步预测」的朴素误差
-    let naive: f64 = (1..vals.len())
-        .map(|i| (vals[i] - vals[i - 1]).abs())
-        .sum::<f64>()
-        / (vals.len() - 1).max(1) as f64;
-    let mase = if naive > 0.0 { mae / naive } else { 0.0 };
-    Ok(EtsFit { alpha, beta, gamma, level, trend, season, mae, rmse, mase, smape, n: vals.len() })
-}
-
-/// Excel recognizes regularly spaced observations close to whole years as a
-/// calendar timeline. Reported STAT step sizes remain in days.
-fn ets_annual_horizon(sys: DateSystem, first: f64, last: f64, step: f64, target: f64) -> Option<f64> {
+/// Calendar forecasts advance from the final observation. STAT(8) still
+/// reports a physical interval in days, including on a calendar axis.
+fn ets_calendar_months(times: &[f64], gaps: &[f64]) -> Option<i32> {
+    if times[0] < 0.0 { return None; }
+    let step = 0.5 * gaps[(gaps.len() - 1) / 2] + 0.5 * gaps[gaps.len() / 2];
     let years = (step / 365.25).round() as i32;
-    if !(1..=100).contains(&years) || first < 0.0 { return None; }
-    // The inclusive recognition band was verified against Excel 2021 at both
-    // ends, including the powers-of-two transitions and the 100-year limit.
-    let nominal_days = (365.25 * years as f64).floor();
-    let radius = (2 + years.ilog2()) as f64;
-    if (step - nominal_days).abs() > radius { return None; }
-    let (y, m, d) = serial_to_date_in(sys, last)?;
-    let (target_year, _, _) = serial_to_date_in(sys, target)?;
-    // Adding years to a leap day rolls over to March 1 in a non-leap year.
-    let anniversary = |periods| {
-        date_to_serial_in(sys, y + periods * years, m, 1)
-            .map(|month_start| month_start + (d - 1) as f64 + last.fract())
+    let months = if (1..=100).contains(&years)
+        && (step - (365.25 * years as f64).floor()).abs() <= (2 + years.ilog2()) as f64 {
+        12 * years
+    } else {
+        let (min, max) = (gaps[0], gaps[gaps.len() - 1]);
+        let n = times.len();
+        // Repeated identical day counts stop identifying a monthly/quarterly
+        // calendar once there is sufficient history to distinguish the two.
+        if min == max {
+            if n <= 4 && (30.0..=31.0).contains(&step) { 1 }
+            else if (n <= 3 && (90.0..=92.0).contains(&step))
+                || (n == 4 && step > 90.5 && step <= 92.0) { 3 }
+            else if n <= 3 && (181.5..=184.5).contains(&step) { 6 }
+            else { return None; }
+        } else if (28.0..=31.0).contains(&min) && max <= 32.0 && (30.0..=31.0).contains(&step) { 1 }
+        else if min >= 88.0 && max <= 93.0 && (90.0..=92.0).contains(&step) { 3 }
+        else if min >= 180.0 && max <= 185.0 && (181.5..=184.5).contains(&step) { 6 }
+        else { return None; }
     };
-    let mut periods = (target_year - y).div_euclid(years);
+    Some(months)
+}
+
+fn ets_calendar_horizon(sys: DateSystem, last: f64, target: f64, months: i32) -> Option<f64> {
+    let (y, m, d) = serial_to_date_in(sys, last)?;
+    let (target_year, target_month, _) = serial_to_date_in(sys, target)?;
+    let origin_month = y * 12 + m as i32 - 1;
+    // Excel constructs each anniversary from a calendar time at whole-second
+    // resolution. The requested target keeps its original fractional day.
+    let time_of_day = (last.fract() * 86_400.0).round() / 86_400.0;
+    // Preserve the day offset including rollovers, such as leap day to March 1.
+    let anniversary = |periods| {
+        let month: i32 = origin_month + periods * months;
+        date_to_serial_in(sys, month.div_euclid(12), (month.rem_euclid(12) + 1) as u32, 1)
+            .map(|month_start| month_start + (d - 1) as f64 + time_of_day)
+    };
+    let mut periods = (target_year * 12 + target_month as i32 - 1 - origin_month).div_euclid(months);
     let mut lower = anniversary(periods)?;
     if target < lower {
         periods -= 1;
@@ -5175,11 +5118,23 @@ fn ets_annual_horizon(sys: DateSystem, first: f64, last: f64, step: f64, target:
     Some(periods as f64 + (target - lower) / (upper - lower))
 }
 
+fn ets_horizon(sys: DateSystem, last: f64, calendar: Option<i32>, step: f64, target: f64) -> f64 {
+    if let Some(h) = calendar.and_then(|m| ets_calendar_horizon(sys, last, target, m)) { return h; }
+    let h = (target - last) / step;
+    // Numeric timelines recognize targets within one thousandth of a period
+    // as grid points. Calendar intervals interpolate their exact day offsets.
+    let whole = h.round();
+    if (h - whole).abs() < 0.001 { whole } else { h }
+}
+
 fn ets_predict(fit: &EtsFit, period: usize, h: f64) -> f64 {
     let s = if period > 1 {
-        let phase = (h.floor() % period as f64) as i64;
+        // Historical fractions extend the next seasonal segment backwards from
+        // the integer horizon nearest zero, using the same slope as its forecast.
+        let whole = h.trunc();
+        let phase = (whole % period as f64) as i64;
         let index = ((fit.n % period) as i64 - 1 + phase).rem_euclid(period as i64) as usize;
-        let fraction = h - h.floor();
+        let fraction = h - whole;
         fit.season[index] * (1.0 - fraction) + fit.season[(index + 1) % period] * fraction
     } else {
         0.0
@@ -5442,59 +5397,45 @@ fn from_roman(s: &str) -> Option<i64> {
 
 // ---------------------------------------------------------------- Gap #6 辅助：多分隔符 / 多元 OLS / DBCS / 中文数字
 
-fn find_delim_matches(s: &str, delims: &[String], ci: bool) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    let s_low = ci.then(|| s.to_lowercase());
-    let d_lows: Vec<String> = if ci {
-        delims.iter().map(|d| d.to_lowercase()).collect()
-    } else {
-        Vec::new()
-    };
-    while i < s.len() {
-        let mut best_len = 0usize;
-        if ci {
-            // 按字符边界定位，避免 Unicode 大小写字节长度不一致
-            let rem = &s[i..];
-            for (di, d) in delims.iter().enumerate() {
-                if d.is_empty() {
-                    continue;
-                }
-                let dc = d.chars().count();
-                let mut end_b = 0usize;
-                let mut cnt = 0usize;
-                for (bi, ch) in rem.char_indices() {
-                    if cnt == dc {
-                        break;
-                    }
-                    end_b = bi + ch.len_utf8();
-                    cnt += 1;
-                }
-                if cnt == dc && rem[..end_b].to_lowercase() == d_lows[di] && end_b > best_len {
-                    best_len = end_b;
-                }
-            }
-            let _ = &s_low;
-        } else {
-            let rem = &s[i..];
-            for d in delims {
-                if !d.is_empty() && rem.starts_with(d.as_str()) && d.len() > best_len {
-                    best_len = d.len();
-                }
-            }
+fn find_delim_occurrence(
+    text: &[u16], delims: &[Vec<u16>], ignore_case: bool, instance: i64,
+) -> (u64, Option<(usize, usize)>) {
+    let reverse = instance < 0;
+    let mut starts = 0..text.len();
+    let mut count = 0;
+    while let Some(start) = if reverse { starts.next_back() } else { starts.next() } {
+        let rest = &text[start..];
+        let length = delims.iter().filter_map(|d| {
+            let candidate = rest.get(..d.len())?;
+            (candidate == d || (ignore_case && delimiter_equal_ci(candidate, d))).then_some(d.len())
+        }).max();
+        let Some(length) = length else { continue };
+        count += 1;
+        if count == instance.unsigned_abs() {
+            return (count, Some((start, start + length)));
         }
-        if best_len > 0 {
-            out.push((i, i + best_len));
-            i += best_len;
-        } else if let Some(ch) = s[i..].chars().next() {
-            i += ch.len_utf8();
+        if reverse {
+            starts.end = (start + 1).saturating_sub(length);
         } else {
-            break;
+            starts.start = start + length;
         }
     }
-    out
+    (count, None)
 }
 
+fn delimiter_equal_ci(left: &[u16], right: &[u16]) -> bool {
+    // Decode valid surrogate pairs for case mapping, but match a lone
+    // surrogate only to that same code unit. It is distinct from U+FFFD.
+    let mut text = char::decode_utf16(left.iter().copied());
+    for pattern in char::decode_utf16(right.iter().copied()) {
+        match (text.next(), pattern) {
+            (Some(Ok(a)), Ok(b)) if a.to_lowercase().eq(b.to_lowercase()) => (),
+            (Some(Err(a)), Err(b)) if a.unpaired_surrogate() == b.unpaired_surrogate() => (),
+            _ => return false,
+        }
+    }
+    text.next().is_none()
+}
 
 fn format_cn_digits(n: u64) -> String {
     const DIG: [char; 10] = ['〇', '一', '二', '三', '四', '五', '六', '七', '八', '九'];

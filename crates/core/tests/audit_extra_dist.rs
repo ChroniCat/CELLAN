@@ -392,7 +392,7 @@ fn da8_da16_da24_da27_lr24_tdf28_text_and_dynamic_arrays() {
 
     // DA-24: TEXTBEFORE / TEXTAFTER
     assert_err(&wb, "=TEXTBEFORE(\"\", \",\")", ErrKind::Na);
-    assert_text(&wb, "=TEXTBEFORE(\"\", \",\", 1, 0, 0, \"miss\")", "miss");
+    assert_err(&wb, "=TEXTBEFORE(\"\", \",\", 1, 0, 0, \"miss\")", ErrKind::Value);
     assert_err(&wb, "=TEXTBEFORE(\"abc\", \",\", -5)", ErrKind::Value);
     assert_err(&wb, "=TEXTBEFORE(\"a-b\", \"-\", 1, 2)", ErrKind::Value);
     assert_err(&wb, "=TEXTBEFORE(\"a-b\", \"-\", 1, 0, 2)", ErrKind::Value);

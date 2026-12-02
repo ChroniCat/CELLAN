@@ -118,8 +118,15 @@ fn decode_xstring(s: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-fn encode_formula_xml(raw: &str, table_names: &[String]) -> String {
-    let formula = crate::add_fn_prefixes_with_tables(raw.strip_prefix('=').unwrap_or(raw), table_names);
+fn encode_formula_xml(raw: &str, formula_names: &crate::FormulaNames, source_formula: Option<&str>) -> String {
+    let raw = raw.strip_prefix('=').unwrap_or(raw);
+    let formula = match source_formula {
+        // Old producers also wrote bare GROUPBY/PIVOTBY reducers. Preserve
+        // that binding on a cache-only rewrite; qualify new or edited formulas.
+        Some(source) if crate::formula_from_ooxml(source) == raw
+            && crate::qualify_formula(source, formula_names, false) == source => Cow::Borrowed(source),
+        _ => Cow::Owned(crate::add_fn_prefixes_with_names(raw, formula_names)),
+    };
     let mut out = String::with_capacity(formula.len() + 8);
     for ch in formula.chars() {
         match ch {
@@ -362,7 +369,7 @@ fn minimal_sheet_shell_xml(sheet: &Sheet, tab_selected: bool) -> String {
     )
 }
 
-fn direct_sheet_shell_xml(sheet: &Sheet, tab_selected: bool, table_names: &[String]) -> Result<String> {
+fn direct_sheet_shell_xml(sheet: &Sheet, tab_selected: bool, formula_names: &crate::FormulaNames) -> Result<String> {
     use std::fmt::Write as _;
     let sel = if tab_selected { " tabSelected=\"1\"" } else { "" };
     let merges = build_merge_cells_xml(&sheet.merges, "");
@@ -474,13 +481,13 @@ fn direct_sheet_shell_xml(sheet: &Sheet, tab_selected: bool, table_names: &[Stri
     if !sheet.cf.blocks.is_empty() && sheet.cf.dxfs.is_empty() {
         shell = crate::patch::insert_cf(
             &shell,
-            &crate::patch::cf_blocks_xml_with_tables(&sheet.cf.blocks, table_names),
+            &crate::patch::cf_blocks_xml_with_tables(&sheet.cf.blocks, formula_names),
         );
     }
     if !sheet.dv.is_empty() {
         shell = crate::patch::insert_dv(
             &shell,
-            &crate::patch::dv_xml_with_tables(&sheet.dv, table_names),
+            &crate::patch::dv_xml_with_tables(&sheet.dv, formula_names),
         );
     }
     if sheet.page != crate::page::PageSetup::default() {
@@ -606,13 +613,13 @@ fn build_fresh_package_xmls(
     wb_xml.push_str("</sheets>");
 
     if include_direct_workbook_meta {
-        let table_names = crate::collect_table_names(wb);
+        let formula_names = crate::collect_formula_names(wb);
         let mut defs = String::new();
         for (name, local, text) in &wb.names {
             if name == crate::patch::MANUAL_HIDDEN_NAME {
                 continue;
             }
-            let body = crate::add_fn_prefixes_with_tables(text.trim_start_matches('='), &table_names);
+            let body = crate::add_fn_prefixes_with_names(text.trim_start_matches('='), &formula_names);
             match local {
                 Some(i) => {
                     let _ = write!(
@@ -3354,7 +3361,7 @@ fn push_scalar_formula_tag(
     key: CellRef,
     f_raw: &str,
     shared: Option<&SharedFormulaPlan>,
-    table_names: &[String],
+    formula_names: &crate::FormulaNames,
 ) {
     match shared.and_then(|sp| sp.lookup(key)) {
         Some(SharedCell::Master { r_end, si }) => {
@@ -3365,7 +3372,7 @@ fn push_scalar_formula_tag(
             buf.extend_from_slice(b"\" si=\"");
             push_u32(buf, si);
             buf.extend_from_slice(b"\">");
-            push_formula_xml_bytes(buf, f_raw, table_names);
+            push_formula_xml_bytes(buf, f_raw, formula_names);
             buf.extend_from_slice(b"</f>");
         }
         Some(SharedCell::Child { si }) => {
@@ -3375,14 +3382,14 @@ fn push_scalar_formula_tag(
         }
         None => {
             buf.extend_from_slice(b"<f>");
-            push_formula_xml_bytes(buf, f_raw, table_names);
+            push_formula_xml_bytes(buf, f_raw, formula_names);
             buf.extend_from_slice(b"</f>");
         }
     }
 }
 
-fn push_formula_xml_bytes(buf: &mut Vec<u8>, raw: &str, table_names: &[String]) {
-    let formula = crate::add_fn_prefixes_with_tables(raw.strip_prefix('=').unwrap_or(raw), table_names);
+fn push_formula_xml_bytes(buf: &mut Vec<u8>, raw: &str, formula_names: &crate::FormulaNames) {
+    let formula = crate::add_fn_prefixes_with_names(raw.strip_prefix('=').unwrap_or(raw), formula_names);
     if formula
         .bytes()
         .all(|b| b >= 0x20 && !matches!(b, b'&' | b'<' | b'>'))
@@ -3423,7 +3430,8 @@ fn write_value_buf(
     prefix: &str,
     cm_index: Option<u32>,
     shared: Option<&SharedFormulaPlan>,
-    table_names: &[String],
+    formula_names: &crate::FormulaNames,
+    source_formula: Option<&str>,
 ) -> Result<()> {
     let runs = if sheet.rich.is_empty() {
         None
@@ -3541,7 +3549,7 @@ fn write_value_buf(
     }
 
     // Fast path for unprefixed ordinary scalar formula cells (no CSE array / spill shape / dynamic meta).
-    if prefix.is_empty()
+    if source_formula.is_none() && prefix.is_empty()
         && let crate::store::CellView::Cell(cell_ref) = cell
         && let Some(f_raw) = cell_ref.formula.as_deref()
         && !crate::formula::is_table_formula(f_raw)
@@ -3559,25 +3567,25 @@ fn write_value_buf(
         match &cell_ref.value {
             Value::Empty => {
                 buf.extend_from_slice(b"\">");
-                push_scalar_formula_tag(buf, key, f_raw, shared, table_names);
+                push_scalar_formula_tag(buf, key, f_raw, shared, formula_names);
                 buf.extend_from_slice(b"</c>");
             }
             Value::Number(n) => {
                 if n.is_finite() {
                     buf.extend_from_slice(b"\">");
-                    push_scalar_formula_tag(buf, key, f_raw, shared, table_names);
+                    push_scalar_formula_tag(buf, key, f_raw, shared, formula_names);
                     buf.extend_from_slice(b"<v>");
                     push_f64_xml(buf, *n);
                     buf.extend_from_slice(b"</v></c>");
                 } else {
                     buf.extend_from_slice(b"\" t=\"e\">");
-                    push_scalar_formula_tag(buf, key, f_raw, shared, table_names);
+                    push_scalar_formula_tag(buf, key, f_raw, shared, formula_names);
                     buf.extend_from_slice(b"<v>#NUM!</v></c>");
                 }
             }
             Value::Bool(b) => {
                 buf.extend_from_slice(b"\" t=\"b\">");
-                push_scalar_formula_tag(buf, key, f_raw, shared, table_names);
+                push_scalar_formula_tag(buf, key, f_raw, shared, formula_names);
                 buf.extend_from_slice(if *b {
                     b"<v>1</v></c>"
                 } else {
@@ -3586,14 +3594,14 @@ fn write_value_buf(
             }
             Value::Error(e) => {
                 buf.extend_from_slice(b"\" t=\"e\">");
-                push_scalar_formula_tag(buf, key, f_raw, shared, table_names);
+                push_scalar_formula_tag(buf, key, f_raw, shared, formula_names);
                 buf.extend_from_slice(b"<v>");
                 buf.extend_from_slice(e.text().as_bytes());
                 buf.extend_from_slice(b"</v></c>");
             }
             Value::Text(s) => {
                 buf.extend_from_slice(b"\" t=\"str\">");
-                push_scalar_formula_tag(buf, key, f_raw, shared, table_names);
+                push_scalar_formula_tag(buf, key, f_raw, shared, formula_names);
                 buf.extend_from_slice(b"<v>");
                 buf.extend_from_slice(encode_cell_text_xml(s).as_bytes());
                 buf.extend_from_slice(b"</v></c>");
@@ -3689,7 +3697,7 @@ fn write_value_buf(
 
     // Formula cell (scalar, fixed CSE array, or dynamic spill array).
     let f_raw = cell.formula.as_deref().unwrap();
-    let f_xml = encode_formula_xml(f_raw, table_names);
+    let f_xml = encode_formula_xml(f_raw, formula_names, source_formula);
     let shape = sheet
         .spill_shapes
         .get(&key)
@@ -4080,7 +4088,7 @@ fn write_band_rows_streaming(
     r1: u32,
     r2: u32,
     shared: Option<&SharedFormulaPlan>,
-    table_names: &[String],
+    formula_names: &crate::FormulaNames,
 ) -> Result<()> {
     let lookup_xf = |id: u16| -> Result<u16> {
         direct_xf
@@ -4142,7 +4150,7 @@ fn write_band_rows_streaming(
             } else {
                 None
             };
-            write_value_buf(buf, sheet, arrays, sst, key, cell, xf, "", Some(1), shared, table_names)?;
+            write_value_buf(buf, sheet, arrays, sst, key, cell, xf, "", Some(1), shared, formula_names, None)?;
         }
         if open_row.is_some() {
             buf.extend_from_slice(b"</row>");
@@ -4226,7 +4234,7 @@ fn write_band_rows_streaming(
                 for (key, cell_opt, explicit) in row_entries_buf.drain(..) {
                     if let Some(cell) = cell_opt {
                         let xf = xf_for(key, explicit)?;
-                        write_value_buf(buf, sheet, arrays, sst, key, cell, xf, "", Some(1), shared, table_names)?;
+                        write_value_buf(buf, sheet, arrays, sst, key, cell, xf, "", Some(1), shared, formula_names, None)?;
                     } else if let Some(id) = explicit {
                         let xf = lookup_xf(id)?;
                         write_styled_blank_buf(buf, key, xf, "");
@@ -4278,7 +4286,7 @@ fn write_sheet(
     sheet: &Sheet,
     sst: Option<SheetSstLookup<'_>>,
     direct_xf: Option<&[Option<u16>]>,
-    table_names: &[String],
+    formula_names: &crate::FormulaNames,
 ) -> Result<()> {
     // Only the sparse, freshly generated template is parsed. Values are merged
     // from the ordered model iterator without materializing a second cell store.
@@ -4425,7 +4433,7 @@ fn write_sheet(
                 top_r,
                 bot_r,
                 shared.as_ref(),
-                table_names,
+                formula_names,
             )?;
         }
         buf.extend_from_slice(b"</sheetData>");
@@ -4564,7 +4572,7 @@ fn write_sheet(
                     Some(xf) => Some(xf),
                     None => xf_for(key, explicit)?,
                 };
-                write_value_buf(buf, sheet, &arrays, sst, key, cell, xf, "", Some(1), shared.as_ref(), table_names)?;
+                write_value_buf(buf, sheet, &arrays, sst, key, cell, xf, "", Some(1), shared.as_ref(), formula_names, None)?;
             } else if let Some(id) = explicit {
                 if id != 0
                     || sheet.row_styles.contains_key(&key.row)
@@ -4638,7 +4646,8 @@ fn write_sheet(
                     "",
                     Some(1),
                     shared.as_ref(),
-                    table_names,
+                    formula_names,
+                    None,
                 )?;
             }
         }
@@ -4703,7 +4712,7 @@ pub(super) fn write_sheet_parallel_zip(
     sheet: &Sheet,
     sst: Option<SheetSstLookup<'_>>,
     direct_xf: &[Option<u16>],
-    table_names: &[String],
+    formula_names: &crate::FormulaNames,
 ) -> Result<Option<(Vec<u8>, Option<(u32, u64)>)>> {
     let est_work = sheet_estimated_work(sheet);
     if est_work < 32_768 {
@@ -4826,7 +4835,7 @@ pub(super) fn write_sheet_parallel_zip(
                     let mut buf = Vec::with_capacity(256 * 1024);
                     write_band_rows_streaming(
                         &mut buf, Some(&mut band), sheet, arrays_ref, sst, direct_xf,
-                        row_xfs_ref, row_levels_ref, r1, r2, shared_ref, table_names,
+                        row_xfs_ref, row_levels_ref, r1, r2, shared_ref, formula_names,
                     )?;
                     band.write_all(&buf)?;
                     if is_last {
@@ -4867,7 +4876,7 @@ pub(super) fn write_sheet_parallel_zip(
 /// Write a brand-new plain (unstyled, feature-free) worksheet directly for `xlsx_delta`.
 pub(super) fn write_plain_new_sheet(
     sheet: &Sheet,
-    table_names: &[String],
+    formula_names: &crate::FormulaNames,
     out: &mut dyn Write,
 ) -> Result<Option<(u32, u64)>> {
     let mut vw = VerifiedXmlWriter::new(out);
@@ -4909,7 +4918,8 @@ pub(super) fn write_plain_new_sheet(
                 "",
                 None,
                 shared_plan.as_ref(),
-                table_names,
+                formula_names,
+                None,
             )?;
             if buf.len() >= 128 * 1024 {
                 vw.write_all(&buf)?;
@@ -4986,11 +4996,11 @@ pub(super) fn write_direct(path: &Path, wb: &Workbook) -> Result<FreshResult> {
 
     // Pre-build shells; sheets >= 32,768 use intra-sheet parallel XML+deflate (`write_sheet_parallel_zip`),
     // while multiple smaller sheets run in parallel across sheets!
-    let table_names = crate::collect_table_names(wb);
-    let table_names_ref = table_names.as_slice();
+    let formula_names = crate::collect_formula_names(wb);
+    let formula_names_ref = &formula_names;
     let mut shells: Vec<String> = Vec::with_capacity(ordered_sheets.len());
     for (idx, &(_, sheet)) in ordered_sheets.iter().enumerate() {
-        shells.push(direct_sheet_shell_xml(sheet, idx == 0, table_names_ref)?);
+        shells.push(direct_sheet_shell_xml(sheet, idx == 0, formula_names_ref)?);
     }
 
     let mut parallel_minis: HashMap<String, Vec<u8>> = HashMap::new();
@@ -5000,7 +5010,7 @@ pub(super) fn write_direct(path: &Path, wb: &Workbook) -> Result<FreshResult> {
         if sheet_estimated_work(sheet) >= 32_768 {
             let sheet_sst = fresh_sst.as_ref().map(|s| s.map_for(sheet));
             if let Some((mini, sig)) =
-                write_sheet_parallel_zip(part, shell, sheet, sheet_sst, direct_xf, table_names_ref)?
+                write_sheet_parallel_zip(part, shell, sheet, sheet_sst, direct_xf, formula_names_ref)?
             {
                 if let Some(s) = sig {
                     trusted_parts.insert(part.to_owned(), s);
@@ -5049,7 +5059,7 @@ pub(super) fn write_direct(path: &Path, wb: &Workbook) -> Result<FreshResult> {
                             sheet,
                             sst_ref.map(|s| s.map_for(sheet)),
                             Some(direct_xf),
-                            table_names_ref,
+                            formula_names_ref,
                         )?;
                         let sig = vw.finish(Some("worksheet"))?;
                         zw.finish()?.flush()?;
@@ -5109,7 +5119,7 @@ pub(super) fn write_direct(path: &Path, wb: &Workbook) -> Result<FreshResult> {
             let sheet_sst = fresh_sst.as_ref().map(|s| s.map_for(sheet));
             out.start_file(part, meta_opts)?;
             let mut vw = VerifiedXmlWriter::new(&mut out);
-            write_sheet(&mut vw, shell, sheet, sheet_sst, Some(direct_xf), table_names_ref)?;
+            write_sheet(&mut vw, shell, sheet, sheet_sst, Some(direct_xf), formula_names_ref)?;
             if let Some(s) = vw.finish(Some("worksheet"))? {
                 trusted_parts.insert(part.to_owned(), s);
             }
@@ -5176,8 +5186,8 @@ pub(super) fn write(
 
     // Use intra-sheet parallel XML+deflate for large sheets (>= 32,768), and sheet-level
     // parallelism for remaining sheets!
-    let table_names = crate::collect_table_names(wb);
-    let table_names_ref = table_names.as_slice();
+    let formula_names = crate::collect_formula_names(wb);
+    let formula_names_ref = &formula_names;
     let mut parallel_minis: HashMap<String, Vec<u8>> = HashMap::new();
     let mut parallel_parts: HashMap<String, tempfile::TempPath> = HashMap::new();
     let mut small_jobs: Vec<(String, String, &Sheet)> = Vec::new();
@@ -5187,7 +5197,7 @@ pub(super) fn write(
             if let Some(dxf) = direct_xf
                 && sheet_estimated_work(sheet) >= 32_768
                 && let Some((mini, sig)) =
-                    write_sheet_parallel_zip(part, &shell, sheet, sst_ref.map(|s| s.map_for(sheet)), dxf, table_names_ref)?
+                    write_sheet_parallel_zip(part, &shell, sheet, sst_ref.map(|s| s.map_for(sheet)), dxf, formula_names_ref)?
             {
                 if let Some(s) = sig {
                     trusted_parts.insert(part.to_owned(), s);
@@ -5234,7 +5244,7 @@ pub(super) fn write(
                             sheet,
                             sst_ref.map(|s| s.map_for(sheet)),
                             direct_xf,
-                            table_names_ref,
+                            formula_names_ref,
                         )?;
                         let sig = vw.finish(Some("worksheet"))?;
                         zw.finish()?.flush()?;
@@ -5270,7 +5280,7 @@ pub(super) fn write(
                 let sheet_sst = sst_ref.map(|s| s.map_for(sheet));
                 if let Some(dxf) = direct_xf
                     && let Some((mini, sig)) =
-                        write_sheet_parallel_zip(&part, &shell, sheet, sheet_sst, dxf, table_names_ref)?
+                        write_sheet_parallel_zip(&part, &shell, sheet, sheet_sst, dxf, formula_names_ref)?
                 {
                     let mut mini_zip = ZipArchive::new(std::io::Cursor::new(mini))?;
                     out.raw_copy_file(mini_zip.by_index_raw(0)?)?;
@@ -5285,7 +5295,7 @@ pub(super) fn write(
                             .compression_level(Some(2)),
                     )?;
                     let mut vw = VerifiedXmlWriter::new(&mut out);
-                    write_sheet(&mut vw, &shell, sheet, sheet_sst, direct_xf, table_names_ref)?;
+                    write_sheet(&mut vw, &shell, sheet, sheet_sst, direct_xf, formula_names_ref)?;
                     if let Some(s) = vw.finish(Some("worksheet"))? {
                         trusted_parts.insert(part, s);
                     }
@@ -5382,6 +5392,7 @@ struct ScannedBaseSheet {
     orig_row_tags: BTreeMap<u32, String>,
     orig_row_xf: HashMap<u32, u16>,
     orig_cell_xf: HashMap<CellRef, u16>,
+    group_formulas: HashMap<CellRef, String>,
 }
 
 fn scan_base_sheet(xml: &str, need_cell_xf: bool) -> Result<ScannedBaseSheet> {
@@ -5400,6 +5411,10 @@ fn scan_base_sheet(xml: &str, need_cell_xf: bool) -> Result<ScannedBaseSheet> {
     let mut orig_row_tags: BTreeMap<u32, String> = BTreeMap::new();
     let mut orig_row_xf: HashMap<u32, u16> = HashMap::new();
     let mut orig_cell_xf: HashMap<CellRef, u16> = HashMap::new();
+    let mut group_formulas = HashMap::new();
+    // Read original cell addresses for formulas on sheets that use grouping.
+    let has_groups = xml_contains_group_function(xml);
+    let mut cur_cell = None;
 
     loop {
         let start = reader.buffer_position() as usize;
@@ -5500,7 +5515,7 @@ fn scan_base_sheet(xml: &str, need_cell_xf: bool) -> Result<ScannedBaseSheet> {
                         depth = 3;
                     }
                 } else if in_sheet_data && depth == 3 && e.local_name().as_ref() == "c" {
-                    if need_cell_xf {
+                    if need_cell_xf || has_groups {
                         let mut parsed_ref: Option<(u32, u32)> = None;
                         let mut cell_s: Option<u16> = None;
                         for a in e.attributes().flatten() {
@@ -5528,12 +5543,19 @@ fn scan_base_sheet(xml: &str, need_cell_xf: bool) -> Result<ScannedBaseSheet> {
                                 (r, c)
                             }
                         };
-                        if let Some(xf) = cell_s {
-                            orig_cell_xf.insert(CellRef::new(r, c), xf);
+                        let key = CellRef::new(r, c);
+                        cur_cell = Some(key);
+                        if need_cell_xf && let Some(xf) = cell_s {
+                            orig_cell_xf.insert(key, xf);
                         }
                     }
                     if !empty {
                         depth = 4;
+                    }
+                } else if has_groups && in_sheet_data && depth == 4 && !empty && e.local_name().as_ref() == "f" {
+                    let body = reader.read_text(e.name())?;
+                    if xml_contains_group_function(&body) && let Some(key) = cur_cell {
+                        group_formulas.insert(key, quick_xml::escape::unescape(&body)?.into_owned());
                     }
                 } else if !empty {
                     depth += 1;
@@ -5575,6 +5597,17 @@ fn scan_base_sheet(xml: &str, need_cell_xf: bool) -> Result<ScannedBaseSheet> {
         orig_row_tags,
         orig_row_xf,
         orig_cell_xf,
+        group_formulas,
+    })
+}
+
+fn xml_contains_group_function(xml: &str) -> bool {
+    // Scan only identifiers immediately preceding a call, including mixed case.
+    xml.match_indices('(').any(|(i, _)| {
+        let prefix = xml[..i].trim_end().as_bytes();
+        [b"GROUPBY".as_slice(), b"PIVOTBY"].iter()
+            .any(|name| prefix.get(prefix.len().saturating_sub(name.len())..)
+                .is_some_and(|s| s.eq_ignore_ascii_case(name)))
     })
 }
 
@@ -5655,7 +5688,7 @@ fn write_rebuilt_sheet(
     style_appender: &mut Option<StyleAppender>,
     base_styles_xml: &mut Option<String>,
 ) -> Result<()> {
-    let table_names = crate::collect_table_names(wb);
+    let formula_names = crate::collect_formula_names(wb);
     let need_cell_xf = !sheet.styles.is_empty()
         || sheet.styles_dirty
         || !sheet.style_edits.is_empty()
@@ -5884,7 +5917,8 @@ fn write_rebuilt_sheet(
                 }
                 let xf = resolve_cell_xf(explicit, &mut resolve_new_xf)?;
                 write_value_buf(
-                    &mut buf, sheet, &arrays, sst, key, cell, xf, prefix, cm_index, None, &table_names,
+                    &mut buf, sheet, &arrays, sst, key, cell, xf, prefix, cm_index, None, &formula_names,
+                    scanned.group_formulas.get(&key).map(String::as_str),
                 )?;
             } else if let Some(sid) = explicit {
                 let keep_raw_blank = !sheet.style_edits.contains(&key)
@@ -6693,7 +6727,7 @@ mod tests {
             });
         }
         let shell = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#;
-        let (zip, signature) = write_sheet_parallel_zip("sheet.xml", shell, sheet, None, &[], &[])
+        let (zip, signature) = write_sheet_parallel_zip("sheet.xml", shell, sheet, None, &[], &crate::FormulaNames::default())
             .unwrap().expect("parallel bands");
         let mut xml = Vec::new();
         let mut archive = ZipArchive::new(Cursor::new(zip)).unwrap();

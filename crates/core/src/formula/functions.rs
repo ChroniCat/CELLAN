@@ -3282,8 +3282,8 @@ pub(super) fn call_by_id_in(
             let length = TextPositions::new(ctx.compatibility_version).len(&text);
             Ok(FValue::number(length as f64))
         })),
-        FuncId::Left => r(|| lift_args(args, 2, |v| {
-            let s = v.first().copied().unwrap_or(&FValue::Empty).to_text()?;
+        FuncId::Left | FuncId::Right => r(|| lift_args(args, 2, |v| {
+            let s = v.first().copied().unwrap_or(&FValue::Empty).cell_text()?;
             let nf = match v.get(1) {
                 None => 1.0,
                 Some(x) => x.to_number()?,
@@ -3291,22 +3291,22 @@ pub(super) fn call_by_id_in(
             if !nf.is_finite() || nf < 0.0 {
                 return Err(ErrKind::Value);
             }
-            let n = nf.trunc().min(s.len() as f64) as usize;
-            Ok(FValue::Text(s.chars().take(n).collect::<String>().into()))
-        })),
-        FuncId::Right => r(|| lift_args(args, 2, |v| {
-            let s = v.first().copied().unwrap_or(&FValue::Empty).to_text()?;
-            let nf = match v.get(1) {
-                None => 1.0,
-                Some(x) => x.to_number()?,
-            };
-            if !nf.is_finite() || nf < 0.0 {
-                return Err(ErrKind::Value);
+            let n = nf as usize;
+            if n >= s.len() {
+                return Ok(FValue::Text(s));
             }
-            let n = nf.trunc().min(s.len() as f64) as usize;
-            let len = s.chars().count();
-            let skip = len.saturating_sub(n);
-            Ok(FValue::Text(s.chars().skip(skip).collect::<String>().into()))
+            let slice = if s.unpaired_units().is_some() {
+                // LEFT/RIGHT count a valid surrogate pair as one in both
+                // compatibility versions. A lone unit is also one position.
+                let positions = TextPositions::new(2);
+                let start = if id == FuncId::Left { 0 } else { positions.len(&s).saturating_sub(n) };
+                positions.mid(&s, start, n)
+            } else if id == FuncId::Left {
+                s.chars().take(n).collect::<String>().into()
+            } else {
+                s.chars().skip(s.chars().count().saturating_sub(n)).collect::<String>().into()
+            };
+            Ok(FValue::Text(slice))
         })),
         FuncId::Mid => r(|| lift_args(args, 3, |v| {
             let s = v.first().copied().unwrap_or(&FValue::Empty).cell_text()?;

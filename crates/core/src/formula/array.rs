@@ -501,7 +501,9 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
             filter(args, super::functions::range_dims(source), super::functions::range_dims(include))
         }),
         "TAKE" | "DROP" => r(|| {
-            let (rows, cols, data) = args.first().ok_or(ErrKind::Value)?.grid_slice();
+            let array = args.first().ok_or(ErrKind::Value)?;
+            if let Arg::Val(FValue::Error(e)) = array { return Err(*e); }
+            let (rows, cols, data) = array.grid_slice();
             if args.len() < 2 {
                 return Err(ErrKind::Value);
             }

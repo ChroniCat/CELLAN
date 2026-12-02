@@ -306,10 +306,10 @@ pub fn table_xml(t: &Table, id: u32) -> String {
             self_names.push(raw.to_string());
         }
     }
-    table_xml_with_tables(t, id, &self_names)
+    table_xml_with_tables(t, id, &crate::FormulaNames { tables: self_names, ..Default::default() })
 }
 
-pub(crate) fn table_xml_with_tables(t: &Table, id: u32, table_names: &[String]) -> String {
+pub(crate) fn table_xml_with_tables(t: &Table, id: u32, formula_names: &crate::FormulaNames) -> String {
     let mut cols = String::new();
     let ids = t.stable_column_ids();
     for (i, name) in t.columns.iter().enumerate() {
@@ -339,7 +339,7 @@ pub(crate) fn table_xml_with_tables(t: &Table, id: u32, table_names: &[String]) 
         if let Some(formula) = t.calculated_columns.get(name) {
             cols.truncate(cols.len() - 2); // Replace the empty-element terminator with the column body.
             cols.push_str("><calculatedColumnFormula>");
-            let prefixed = crate::add_fn_prefixes_with_tables(formula.trim_start_matches('='), table_names);
+            let prefixed = crate::add_fn_prefixes_with_names(formula.trim_start_matches('='), formula_names);
             cols.push_str(&esc(&prefixed));
             cols.push_str("</calculatedColumnFormula></tableColumn>");
         }
@@ -391,14 +391,14 @@ pub fn attach(path: &Path, sheet_name: &str, tables: &[Table]) -> anyhow::Result
             }
         }
     }
-    attach_with_tables(path, sheet_name, tables, &names)
+    attach_with_tables(path, sheet_name, tables, &crate::FormulaNames { tables: names, ..Default::default() })
 }
 
 pub(crate) fn attach_with_tables(
     path: &Path,
     sheet_name: &str,
     tables: &[Table],
-    table_names: &[String],
+    formula_names: &crate::FormulaNames,
 ) -> anyhow::Result<()> {
     if tables.is_empty() {
         return Ok(());
@@ -431,7 +431,7 @@ pub(crate) fn attach_with_tables(
     for (i, t) in tables.iter().enumerate() {
         let id = next_id + i as u32;
         let rid = format!("rIdTable{id}");
-        parts.push((format!("xl/tables/table{id}.xml"), table_xml_with_tables(t, id, table_names)));
+        parts.push((format!("xl/tables/table{id}.xml"), table_xml_with_tables(t, id, formula_names)));
         refs.push_str(&format!(
             "<Relationship Id=\"{rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table\" Target=\"../tables/table{id}.xml\"/>"
         ));
