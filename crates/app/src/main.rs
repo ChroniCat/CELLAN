@@ -2097,6 +2097,7 @@ struct ParkedDoc {
     title: String,
     /// 这份文档自己的加载诊断：切回来不能拿别的文档的诊断顶替
     load_diag: Option<sheetcore::xlsx::LoadDiag>,
+    show_load_diag: bool,
     wb: Workbook,
     undo: sheetcore::undo::UndoStack,
     deps: std::sync::Arc<sheetcore::formula::deps::Deps>,
@@ -4021,7 +4022,14 @@ impl SheetApp {
         });
     }
 
-    /// 打开不完整时的「加载问题」窗口：把每处问题、丢了什么、在哪个部件都列出来。
+    fn should_open_load_diag(wb: &Workbook, diag: &sheetcore::xlsx::LoadDiag) -> bool {
+        if diag.has_fatal() {
+            return !sheetcore::xlsx::is_preserved_biff_reference_warning(wb, diag);
+        }
+        diag.problems.iter().any(|p| p.what == "兼容提示")
+    }
+
+    /// 工作簿读取问题及原格式保存限制。
     fn load_diag_ui(&mut self, ctx: &egui::Context) {
         let Some(diag) = self.load_diag.clone() else {
             self.show_load_diag = false;
@@ -4037,6 +4045,7 @@ impl SheetApp {
         let mut open = self.show_load_diag;
         let mut close = false;
         let fatal = diag.problems.iter().filter(|p| p.fatal).count();
+        let preserved_refs = sheetcore::xlsx::is_preserved_biff_reference_warning(&self.wb, &diag);
         let compat_inplace = sheetcore::xlsx::can_save_compat_diagnostics(&self.wb, &diag);
         ui_kit::window(ctx, "工作簿加载诊断", 560.0)
             .open(&mut open)
@@ -4044,7 +4053,14 @@ impl SheetApp {
             .default_width(560.0)
             .show(ctx, |ui| {
                 // UI-29.3：统一状态条（错误红 / 警告琥珀），不再各写一个 colored_label
-                if fatal > 0 && compat_inplace {
+                if preserved_refs {
+                    ui_kit::state_banner(
+                        ui,
+                        ui_kit::StateKind::Info,
+                        "原文件已保留，部分编辑需另存为",
+                        "打开时保持外部引用和加载项离线。如果缺少计算所需的来源值，公式显示上次保存的结果。部分对象或定义名称仅保留在原文件中。符合原记录布局的数值、布尔值和文本可直接保存，其他改动请另存为副本。",
+                    );
+                } else if fatal > 0 && compat_inplace {
                     ui_kit::state_banner(
                         ui,
                         ui_kit::StateKind::Warn,
@@ -4078,11 +4094,16 @@ impl SheetApp {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                     for p in &diag.problems {
+                        let qualifier = match (p.fatal, preserved_refs) {
+                            (true, true) => "（原格式保存限制）",
+                            (true, false) => "（致命）",
+                            _ => "",
+                        };
                         let head = format!(
-                            "{}{} · {}",
+                            "{}{}{}",
                             p.sheet.as_deref().map(|s| format!("[{s}] ")).unwrap_or_default(),
                             p.what,
-                            if p.fatal { "（致命）" } else { "" }
+                            qualifier
                         );
                         ui.label(egui::RichText::new(head).strong());
                         ui.label(format!("部件：{}", p.part));
@@ -4095,7 +4116,8 @@ impl SheetApp {
                     if ui_kit::primary_button(ui, "关闭").clicked() {
                         close = true;
                     }
-                    if ui_kit::secondary_button(ui, "另存抢救副本…").clicked() {
+                    let save_label = if preserved_refs { "另存为副本…" } else { "另存抢救副本…" };
+                    if ui_kit::secondary_button(ui, save_label).clicked() {
                         self.save(true);
                         self.show_load_diag = false;
                         close = true;
@@ -4297,12 +4319,9 @@ impl SheetApp {
                     }
                     self.bg_recalc_rx = None;
                     self.wb_base_hash = base_hash;
-                    let compat = diag.problems.iter().any(|p| !p.fatal && p.what == "兼容提示");
+                    self.show_load_diag = Self::should_open_load_diag(&wb, &diag);
                     self.load_diag = if diag.is_complete() { None } else { Some(*diag) };
-                    if self.load_diag.as_ref().is_some_and(|d| d.has_fatal()) || compat {
-                        self.status = self.load_diag.as_ref().map(|d| d.summary()).unwrap_or_default();
-                        self.show_load_diag = true;
-                    }
+                    self.clear_notice_tag("load_incomplete");
                     let old_wb = std::mem::replace(&mut self.wb, *wb);
                     drop_large_workbook_and_collect(old_wb);
                     self.tasks.open_recalc_revs = self.wb.sheets.iter().map(|s| s.cell_revision()).collect();
@@ -4386,7 +4405,7 @@ impl SheetApp {
                         }
                     }
                     // 不完整时必须压过普通提示：用户第一眼就要知道这份文件没读全，并挂上持久警告横幅
-                    if let Some(diag) = self.load_diag.as_ref().filter(|d| d.has_fatal()) {
+                    if let Some(diag) = self.load_diag.as_ref().filter(|d| self.show_load_diag && d.has_fatal()) {
                         let summary = diag.summary();
                         let compat_inplace =
                             sheetcore::xlsx::can_save_compat_diagnostics(&self.wb, diag);
@@ -4414,7 +4433,6 @@ impl SheetApp {
                             tag: Some("load_incomplete"),
                             target_doc_uid: Some(self.doc_uid),
                         });
-                        self.show_load_diag = true;
                     }
                     eprintln!(
                         "[open] 已显示缓存值 {n} 格，距启动 {}ms",
@@ -5444,7 +5462,12 @@ impl SheetApp {
                             self.deps_built = true;
                             self.wb.mark_recalc_synced();
                             if !self.manual_calc && self.wb.sheets.iter().any(|sh| sh.has_formulas()) {
-                                self.status = "已打开，已复用公式缓存".into();
+                                self.status = if self.wb.calc_pending && self.load_diag.as_ref()
+                                    .is_some_and(|d| sheetcore::xlsx::is_preserved_biff_reference_warning(&self.wb, d)) {
+                                    "已显示上次保存的结果，外部公式输入不全，尚未重算".into()
+                                } else {
+                                    "已打开，已复用公式缓存".into()
+                                };
                             }
                         } else {
                             let same_sheet_count =
@@ -5616,8 +5639,10 @@ impl SheetApp {
                     self.tasks.busy = false;
                     finished = true;
                     let n: usize = self.wb.sheets.iter().map(|s| s.len()).sum();
-                    self.status = if self.load_diag.as_ref().is_some_and(|d| d.has_fatal()) {
-                        self.load_diag.as_ref().map(|d| d.summary()).unwrap_or_default()
+                    self.status = if let Some(diag) = self.load_diag.as_ref().filter(|d|
+                        d.has_fatal() && !sheetcore::xlsx::is_preserved_biff_reference_warning(&self.wb, d)
+                    ) {
+                        diag.summary()
                     } else if !xlinks_auto_updated.is_empty() {
                         format!(
                             "已打开并自动同步外部链接：{}（共 {} 个非空格）",
@@ -5789,6 +5814,10 @@ impl SheetApp {
                         doc.tasks.open_label = None;
                         doc.tasks.clear_open_ctrl();
                         doc.wb_base_hash = base_hash;
+                        doc.show_load_diag = Self::should_open_load_diag(&wb, &diag);
+                        if doc.notice.as_ref().is_some_and(|n| n.tag == Some("load_incomplete")) {
+                            doc.notice = None;
+                        }
                         doc.load_diag = if diag.is_complete() { None } else { Some(*diag) };
                         let old_wb = std::mem::replace(&mut doc.wb, *wb);
                         drop_large_workbook_and_collect(old_wb);
@@ -6519,6 +6548,7 @@ impl SheetApp {
                     if self.wb.path.as_deref() == Some(path.as_path()) {
                         if self.wb.xlsb_source.is_none() && self.wb.biff8_source.is_none() {
                             self.load_diag = None;
+                            self.show_load_diag = false;
                             self.wb.load_incomplete = false;
                         }
                         if let (Some(net), Some((clock, cursor))) = (&self.net, saved_host) {
@@ -6620,6 +6650,7 @@ impl SheetApp {
                         if doc.wb.path.as_deref() == Some(path.as_path()) {
                             if doc.wb.xlsb_source.is_none() && doc.wb.biff8_source.is_none() {
                                 doc.load_diag = None;
+                                doc.show_load_diag = false;
                                 doc.wb.load_incomplete = false;
                             }
                         }
@@ -31284,6 +31315,7 @@ fn elide(s: &str, max_chars: usize) -> String {
         self.auto_share = default_auto_share();
         self.manual_calc = false;
         self.load_diag = None;
+        self.show_load_diag = false;
         self.rev.clear();
         self.reset_editor_state();
         self.audit_state = audit_ui::DocAuditState::new_for_blank(&self.wb);
@@ -32995,6 +33027,7 @@ fn elide(s: &str, max_chars: usize) -> String {
         Box::new(ParkedDoc {
             title,
             load_diag: self.load_diag.take(),
+            show_load_diag: std::mem::take(&mut self.show_load_diag),
             wb: std::mem::replace(&mut self.wb, Workbook::new_blank()),
             undo: std::mem::replace(&mut self.undo, sheetcore::undo::UndoStack::new()),
             deps: std::mem::take(&mut self.deps),
@@ -33054,6 +33087,7 @@ fn elide(s: &str, max_chars: usize) -> String {
         self.wb = doc.wb;
         self.manual_calc = self.wb.calc_manual;
         self.load_diag = doc.load_diag;
+        self.show_load_diag = doc.show_load_diag;
         self.undo = doc.undo;
         self.set_deps(doc.deps);
         self.deps_built = doc.deps_built;
@@ -33389,6 +33423,7 @@ fn elide(s: &str, max_chars: usize) -> String {
             self.wb_base_hash.clear();
             self.manual_calc = false;
             self.load_diag = None;
+            self.show_load_diag = false;
             self.rev.clear();
             self.tasks = DocumentTasks::default();
             self.reset_editor_state();
@@ -36723,8 +36758,14 @@ impl eframe::App for SheetApp {
                         }
                         if let Some(d) = self.load_diag.as_ref().filter(|d| !d.is_complete()) {
                             ui.add_space(8.0);
-                            let fatal_cnt = d.problems.iter().filter(|p| p.fatal).count();
-                            let (tag, col) = if fatal_cnt > 0 {
+                            let (tag, col) = if sheetcore::xlsx::is_preserved_biff_reference_warning(&self.wb, d) {
+                                let label = if self.wb.calc_pending {
+                                    "公式待重算 · 原格式保存限制"
+                                } else {
+                                    "原格式保存限制"
+                                };
+                                (label.into(), status_pal.text)
+                            } else if d.has_fatal() {
                                 (
                                     format!("加载问题 {}", d.problems.len()),
                                     status_pal.err_fg,

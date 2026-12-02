@@ -1372,6 +1372,43 @@ pub fn parse_supbook(body: &[u8]) -> DecodedSupBook {
     DecodedSupBook::External { file, sheets }
 }
 
+/// Strict subset of MS-XLS 2.4.271 suitable for a non-modal preservation notice.
+/// The formula decoder is intentionally more tolerant of partial sheet lists.
+pub(crate) fn is_preservable_supbook(body: &[u8]) -> bool {
+    if body == [1, 0, 1, 0x3a] {
+        return true; // Add-in.
+    }
+    let Some(sheet_count) = dec_u16(body, 0) else { return false };
+    if !matches!(dec_u16(body, 2), Some(1..=255)) || !matches!(body.get(4), Some(0 | 1)) {
+        return false;
+    }
+    let Some((path, used)) = read_xl_unicode_string(body, 2) else { return false };
+    // A single space denotes an unused link. DDE/OLE use a server/item path
+    // (and no sheets). Do not classify these or ambiguous control sequences.
+    if path != " " {
+        let file = path.strip_prefix('\u{1}').unwrap_or(&path);
+        if sheet_count == 0 || file.is_empty()
+            || file.contains(['\0', '\u{fffd}', '|'])
+            || file.chars().any(|c| c.is_control()
+                && !(path.starts_with('\u{1}') && matches!(c, '\u{1}'..='\u{8}')))
+        {
+            return false;
+        }
+    }
+    let mut offset = 2 + used;
+    for _ in 0..sheet_count {
+        if !matches!(body.get(offset + 2), Some(0 | 1)) {
+            return false;
+        }
+        let Some((sheet, used)) = read_xl_unicode_string(body, offset) else { return false };
+        if sheet.is_empty() || sheet.contains('\u{fffd}') || sheet.chars().any(char::is_control) {
+            return false;
+        }
+        offset += used;
+    }
+    offset == body.len()
+}
+
 pub fn parse_externsheet(body: &[u8], out: &mut Vec<DecodedExternSheet>) {
     let Some(count) = dec_u16(body, 0) else {
         return;
@@ -1452,6 +1489,9 @@ pub struct DecodeScratch {
     args: Vec<usize>,
     buf: String,
     tmp: String,
+    /// Accumulated across decoded cell formulas, including expanded shared formulas.
+    pub(crate) uses_external_operand: bool,
+    pub(crate) uses_addin_operand: bool,
 }
 
 impl DecodeScratch {
@@ -1461,6 +1501,8 @@ impl DecodeScratch {
             args: Vec::with_capacity(16),
             buf: String::with_capacity(128),
             tmp: String::with_capacity(128),
+            uses_external_operand: false,
+            uses_addin_operand: false,
         }
     }
 }
@@ -1579,7 +1621,7 @@ fn push_f64(n: f64, out: &mut String) -> Result<()> {
 }
 
 impl DecodeContext {
-    fn push_extern_sheet_prefix(&self, ixti: u16, out: &mut String) -> Result<bool> {
+    fn push_extern_sheet_prefix(&self, ixti: u16, out: &mut String, uses_external: &mut bool) -> Result<bool> {
         let Some(xti) = self.extern_sheets.get(usize::from(ixti)) else {
             return Ok(false);
         };
@@ -1625,6 +1667,7 @@ impl DecodeContext {
                 Ok(true)
             }
             DecodedSupBook::External { file, sheets } => {
+                *uses_external = true;
                 if xti.first_sheet < 0 || xti.last_sheet < 0 {
                     return Ok(false);
                 }
@@ -2049,9 +2092,13 @@ impl DecodeContext {
                             else {
                                 bail!("BIFF8 PtgNameX AddIn 名称 {name_idx} 越界");
                             };
+                            if !scratch.uses_addin_operand && !crate::formula::supports_biff_addin_name(name) {
+                                scratch.uses_addin_operand = true;
+                            }
                             buf.push_str(name);
                         }
                         Some(DecodedSupBook::External { file, .. }) => {
+                            scratch.uses_external_operand = true;
                             let Some(name) = name_idx
                                 .checked_sub(1)
                                 .and_then(|k| self.extern_names.get(sup_idx)?.get(usize::from(k)))
@@ -2212,7 +2259,7 @@ impl DecodeContext {
                         (rw_raw, col_word & 0x3FFF)
                     };
                     stack.push(buf.len());
-                    if self.push_extern_sheet_prefix(ixti, buf)? {
+                    if self.push_extern_sheet_prefix(ixti, buf, &mut scratch.uses_external_operand)? {
                         push_cell_ref(row, col, !row_rel, !col_rel, buf);
                     } else {
                         buf.push_str("#REF!");
@@ -2245,7 +2292,7 @@ impl DecodeContext {
                         (r1_raw, c1_w & 0x3FFF, r2_raw, c2_w & 0x3FFF)
                     };
                     stack.push(buf.len());
-                    if self.push_extern_sheet_prefix(ixti, buf)? {
+                    if self.push_extern_sheet_prefix(ixti, buf, &mut scratch.uses_external_operand)? {
                         push_cell_ref(r1, c1, !r1_rel, !c1_rel, buf);
                         buf.push(':');
                         push_cell_ref(r2, c2, !r2_rel, !c2_rel, buf);
@@ -2261,7 +2308,7 @@ impl DecodeContext {
                     let ixti = dec_u16(rgce, i).unwrap();
                     i += 6;
                     stack.push(buf.len());
-                    let _ = self.push_extern_sheet_prefix(ixti, buf)?;
+                    let _ = self.push_extern_sheet_prefix(ixti, buf, &mut scratch.uses_external_operand)?;
                     buf.push_str("#REF!");
                 }
                 0x3D | 0x5D | 0x7D => {
@@ -2272,7 +2319,7 @@ impl DecodeContext {
                     let ixti = dec_u16(rgce, i).unwrap();
                     i += 10;
                     stack.push(buf.len());
-                    let _ = self.push_extern_sheet_prefix(ixti, buf)?;
+                    let _ = self.push_extern_sheet_prefix(ixti, buf, &mut scratch.uses_external_operand)?;
                     buf.push_str("#REF!");
                 }
                 0x26 | 0x46 | 0x66 | 0x2E | 0x4E | 0x6E | 0x2F | 0x4F | 0x6F => {

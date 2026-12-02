@@ -1212,6 +1212,50 @@ fn compatibility_warning_is_visible_on_open() {
 
 
 #[test]
+fn preserved_biff_references_keep_diagnostics_in_the_owning_tab() {
+    let env = crate::test_env::TestEnv::new("xls-reference-diagnostics");
+    let path = env.path("reference.xls");
+    let mut source = book(7.0);
+    source.sheets[0].set(0, 1, Cell {
+        formula: Some("=IFERROR(A1,0)".into()),
+        value: Value::Number(7.0),
+    });
+    sheetcore::xls_write::write(&path, &source).unwrap();
+    let (wb, diag) = sheetcore::xlsx::load_diag(&path).unwrap();
+    assert!(sheetcore::xlsx::is_preserved_biff_reference_warning(&wb, &diag), "{diag:?}");
+
+    let mut app = app();
+    app.has_open_workbook = true;
+    let (tx, rx) = mpsc::channel();
+    app.tasks.open_rx = Some(rx);
+    tx.send(OpenMsg::Loaded(Box::new(wb.clone()), true, Box::new(diag.clone()), String::new())).unwrap();
+    app.poll_open();
+    assert!(!app.show_load_diag);
+    assert!(!app.notice.as_ref().is_some_and(|n| n.tag == Some("load_incomplete")));
+    assert_eq!(app.load_diag.as_ref(), Some(&diag));
+    tx.send(OpenMsg::Recalced(Box::new(wb.clone()), Box::new(sheetcore::formula::deps::Deps::empty()))).unwrap();
+    app.poll_open();
+    assert!(!app.status.contains("会丢数据"), "{}", app.status);
+    assert!(app.wb.load_incomplete);
+
+    // A second workbook reports a separate read failure while its tab is parked.
+    app.open_in_new_tab(PathBuf::new());
+    let (tx, rx) = mpsc::channel();
+    app.tasks.open_rx = Some(rx);
+    app.switch_tab(0);
+    let mut damaged = diag.clone();
+    damaged.push(None, "Workbook", "读取失败", "工作表内容无法完整读入".into(), true);
+    tx.send(OpenMsg::Loaded(Box::new(wb), false, Box::new(damaged), String::new())).unwrap();
+    app.poll_open();
+    assert!(!app.show_load_diag);
+    app.switch_tab(1);
+    assert!(app.show_load_diag);
+    app.switch_tab(0);
+    assert!(!app.show_load_diag);
+    assert_eq!(app.load_diag.as_ref(), Some(&diag));
+}
+
+#[test]
 fn load_diag_close_button_and_window_open_dismiss_modal() {
     let mut app = app();
     let mut diag = sheetcore::xlsx::LoadDiag::default();

@@ -172,7 +172,7 @@ pub struct SheetData {
 }
 
 /// BIFF8 错误码 → ErrKind（与 xls_write::biff_error_code 互为反函数）
-fn err_kind_from_biff(code: u8) -> Option<crate::formula::ErrKind> {
+pub(crate) fn err_kind_from_biff(code: u8) -> Option<crate::formula::ErrKind> {
     use crate::formula::ErrKind as K;
     Some(match code {
         0x00 => K::Null,
@@ -472,6 +472,10 @@ pub struct BiffLoadResult {
     pub missing_features: Vec<&'static str>,
     /// 全部公式是否都成功原生解码（无未知 Ptg / 模拟运算表 / 残缺栈）
     pub formulas_complete: bool,
+    /// False if an expected cell value or formula cache entry could not be decoded.
+    pub(crate) values_complete: bool,
+    pub(crate) uses_biff_external_operand: bool,
+    pub(crate) uses_biff_addin_operand: bool,
     /// 未能原生解码的公式单元格明细 `(sheet_name, row, col, reason)`
     pub formula_issues: Vec<(String, u32, u32, String)>,
     /// 当且仅当 `RECALCID != 0`（单次出现）、无 `UNCALCED`、公式全部解码且全部缓存值完整时为 true
@@ -1049,6 +1053,7 @@ pub fn load_biff_fast_stream(
     let mut dirty_formulas: Vec<(usize, u32, u32)> = Vec::new();
     let mut saw_uncalced = false;
     let mut missing_cached_string = false;
+    let mut values_complete = true;
 
     let mut formula_scratch = DecodeScratch::new();
     let mut note_state = crate::notes::XlsSheetNoteState::default();
@@ -1176,6 +1181,8 @@ pub fn load_biff_fast_stream(
                     let r = u16le(body, 0).unwrap() as u32;
                     let c1 = u16le(body, 2).unwrap() as u32;
                     let n = (body.len().saturating_sub(6)) / 6;
+                    values_complete &= n > 0 && (body.len() - 6) % 6 == 0
+                        && u16le(body, body.len() - 2).map(u32::from) == Some(c1 + n as u32 - 1);
                     for k in 0..n {
                         let c = c1 + k as u32;
                         let sid = style_id(u16le(body, 4 + k * 6).unwrap());
@@ -1195,6 +1202,7 @@ pub fn load_biff_fast_stream(
                         sh.styles.insert(CellRef::new(r, c), sid);
                     }
                     let idx = u32le(body, 6).unwrap() as usize;
+                    values_complete &= idx < sst.len();
                     if let Some(s) = sst.get(idx) {
                         if !s.is_empty() {
                             sh.set(
@@ -1227,6 +1235,7 @@ pub fn load_biff_fast_stream(
                     }
                     let (text_opt, after) =
                         read_continued_xl_unicode_string(stream, bs, len, 6, &mut u16_scratch);
+                    values_complete &= text_opt.is_some();
                     if let Some(text) = text_opt
                         && !text.is_empty()
                     {
@@ -1243,9 +1252,13 @@ pub fn load_biff_fast_stream(
                         sh.styles.insert(CellRef::new(r, c), sid);
                     }
                     if body[7] == 0 {
+                        values_complete &= body[6] <= 1;
                         sh.set(r, c, Cell { value: Value::Bool(body[6] != 0), formula: None });
                     } else if let Some(k) = err_kind_from_biff(body[6]) {
+                        values_complete &= body[7] == 1;
                         sh.set(r, c, Cell { value: Value::Error(k), formula: None });
+                    } else {
+                        values_complete = false;
                     }
                 }
                 BLANK if body.len() >= 6 => {
@@ -1260,6 +1273,8 @@ pub fn load_biff_fast_stream(
                     let r = u16le(body, 0).unwrap() as u32;
                     let c1 = u16le(body, 2).unwrap() as u32;
                     let n = (body.len().saturating_sub(6)) / 2;
+                    values_complete &= n > 0 && (body.len() - 6) % 2 == 0
+                        && u16le(body, body.len() - 2).map(u32::from) == Some(c1 + n as u32 - 1);
                     for k in 0..n {
                         let sid = style_id(u16le(body, 4 + k * 2).unwrap());
                         if sid != 0 {
@@ -1575,6 +1590,10 @@ pub fn load_biff_fast_stream(
                 0x005D | 0x01B6 | CONTINUE | 0x001C => {
                     note_state.feed(typ, body);
                 }
+                NUMBER | RK | MULRK | LABELSST | LABEL | BOOLERR | BLANK | MULBLANK | FORMULA => {
+                    // The guarded decode arms above skip records shorter than their cell fields.
+                    values_complete = false;
+                }
                 _ => {}
             }
             p = be;
@@ -1688,6 +1707,9 @@ pub fn load_biff_fast_stream(
         workbook: wb,
         missing_features: missing.into_iter().collect(),
         formulas_complete,
+        values_complete: values_complete && !missing_cached_string,
+        uses_biff_external_operand: formula_scratch.uses_external_operand,
+        uses_biff_addin_operand: formula_scratch.uses_addin_operand,
         formula_issues,
         cache_declared_current,
         dirty_formulas,

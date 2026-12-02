@@ -162,6 +162,109 @@ fn completed_xlsx_reuses_cached_results() {
 }
 
 #[test]
+fn preserved_biff_reference_opens_offline_with_its_saved_result() {
+    let env = TestEnv::new("open-xls-offline-reference");
+    let path = env.path("linked.xls");
+    let mut book = Workbook::new_blank();
+    book.path = Some(path.clone());
+    book.links.push(sheetcore::xlinks::ExternalBook {
+        index: 1,
+        target: "rates.xls".into(),
+        sheets: vec!["Rates".into()],
+        ..Default::default()
+    });
+    for (col, formula, saved) in [(0, "='[rates.xls]Rates'!$A$1", 42.0), (1, "=A1+1", 43.0)] {
+        book.sheets[0].set(0, col, Cell {
+            formula: Some(formula.into()),
+            value: Value::Number(saved),
+        });
+    }
+    book.sheets[0].set(0, 2, Cell { value: Value::Number(12.25), formula: None });
+    book.sheets[0].set(0, 3, Cell {
+        formula: Some("=B1+C1".into()),
+        value: Value::Number(55.25),
+    });
+    book.mark_recalc_synced();
+    sheetcore::xls_write::write(&path, &book).unwrap();
+    let no_inputs = env.path("no-offline-inputs.xls");
+    std::fs::copy(&path, &no_inputs).unwrap();
+    let (mut retained, _) = sheetcore::xlsx::load_diag(&no_inputs).unwrap();
+    retained.sheets[0].set(0, 2, Cell { value: Value::Number(14.25), formula: None });
+    sheetcore::xlsx::save_atomic(&no_inputs, &retained).unwrap();
+    {
+        let (mut app, ctx) = start_open(&no_inputs);
+        settle(&mut app, &ctx, &no_inputs);
+        assert!(!app.show_load_diag && app.wb.calc_pending);
+        assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(42.0));
+        assert_eq!(app.wb.sheets[0].value(0, 3), Value::Number(55.25));
+        assert!(app.status.contains("尚未重算"), "{}", app.status);
+    }
+    // Add Excel's saved copy of Rates!A1 to the external SUPBOOK. CELLAN's fresh
+    // writer emits the reference and cached formula result, but no XCT/CRN.
+    let mut stream = sheetcore::cfb::read_workbook_stream_file(&path).unwrap();
+    let mut cache = vec![0x59, 0, 4, 0, 1, 0, 0, 0, 0x5a, 0, 13, 0, 0, 0, 0, 0, 1];
+    cache.extend_from_slice(&42.0f64.to_le_bytes());
+    let mut offset = 0;
+    loop {
+        let tag = u16::from_le_bytes(stream[offset..offset + 2].try_into().unwrap());
+        let len = usize::from(u16::from_le_bytes(stream[offset + 2..offset + 4].try_into().unwrap()));
+        let body = offset + 4;
+        offset = body + len;
+        if tag == 0x0085 { // The worksheet moves when its globals grow.
+            let start = u32::from_le_bytes(stream[body..body + 4].try_into().unwrap());
+            stream[body..body + 4].copy_from_slice(&(start + cache.len() as u32).to_le_bytes());
+        }
+        if tag == 0x01ae && len > 4 {
+            stream.splice(offset..offset, cache);
+            break;
+        }
+        assert_ne!(tag, 0x000a, "missing external SUPBOOK");
+    }
+    sheetcore::ole_write::write(&path, &stream).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let (mut app, ctx) = start_open(&path);
+    settle(&mut app, &ctx, &path);
+    assert!(app.wb.load_incomplete && !app.show_load_diag);
+    assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(42.0));
+    assert_eq!(app.wb.sheets[0].value(0, 1), Value::Number(43.0));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    drop(app);
+
+    // An in-place value edit invalidates the file's calculation ID. The next open
+    // must recalculate the local total using the offline source value.
+    let (mut retained, _) = sheetcore::xlsx::load_diag(&path).unwrap();
+    retained.sheets[0].set(0, 2, Cell { value: Value::Number(14.25), formula: None });
+    sheetcore::xlsx::save_atomic(&path, &retained).unwrap();
+    let (mut app, ctx) = start_open(&path);
+    settle(&mut app, &ctx, &path);
+    assert!(!app.show_load_diag && app.wb.links.is_empty());
+    assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(42.0));
+    assert_eq!(app.wb.sheets[0].value(0, 3), Value::Number(57.25));
+}
+
+#[test]
+fn preserved_biff_reference_rechecks_local_formulas_after_in_place_edit() {
+    let env = TestEnv::new("open-xls-recheck-reference");
+    let path = env.path("add-in.xls");
+    let mut book = Workbook::new_blank();
+    book.sheets[0].set(0, 0, Cell { value: Value::Number(12.25), formula: None });
+    book.sheets[0].set(0, 1, Cell {
+        formula: Some("=IFERROR(A1*2,0)".into()),
+        value: Value::Number(24.5),
+    });
+    book.mark_recalc_synced();
+    sheetcore::xls_write::write(&path, &book).unwrap();
+    let (mut retained, diag) = sheetcore::xlsx::load_diag(&path).unwrap();
+    assert!(sheetcore::xlsx::is_preserved_biff_reference_warning(&retained, &diag));
+    retained.sheets[0].set(0, 0, Cell { value: Value::Number(14.25), formula: None });
+    sheetcore::xlsx::save_atomic(&path, &retained).unwrap();
+    let (mut app, ctx) = start_open(&path);
+    settle(&mut app, &ctx, &path);
+    assert!(!app.show_load_diag);
+    assert_eq!(app.wb.sheets[0].value(0, 1), Value::Number(28.5));
+}
+
+#[test]
 fn unchanged_local_link_keeps_independent_cache_after_refresh() {
     let env = TestEnv::new("open-formula-unchanged-link");
     let mut source = Workbook::new_blank();

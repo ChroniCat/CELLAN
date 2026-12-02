@@ -9,6 +9,22 @@ use sheetcore::{Workbook, xlsx::LoadDiag};
 
 use super::{OpenAuxData, OpenMsg};
 
+fn calculate_with_open_inputs(
+    wb: &mut Workbook,
+    inputs: Vec<sheetcore::xlinks::ExternalBook>,
+    calculate: impl FnOnce(&mut Workbook),
+) {
+    if inputs.is_empty() {
+        calculate(wb);
+        return;
+    }
+    // These are cache entries from the original BIFF8 records, not live links to publish
+    // to the grid, refresh from disk, or include in a later save.
+    let original = std::mem::replace(&mut wb.links, inputs);
+    calculate(wb);
+    wb.links = original;
+}
+
 pub(super) struct OpenAuxConfig {
     pub aux_tx: Sender<OpenAuxData>,
     pub path: Option<PathBuf>,
@@ -126,14 +142,29 @@ pub(super) fn finish_open_with_aux(
     aux: Option<OpenAuxConfig>,
 ) {
     let has_formulas = wb.sheets.iter().any(|s| s.has_formulas());
-    let automatic = !wb.calc_manual && has_formulas;
+    let preserved_references = sheetcore::xlsx::is_preserved_biff_reference_warning(&wb, &diag);
+    let cache = &diag.open_formula_cache;
+    let unavailable_input = preserved_references
+        && (cache.uses_biff_addin_operand
+            || (cache.uses_biff_external_operand && cache.offline_biff_inputs.is_empty()));
+    if unavailable_input && has_formulas && !wb.calc_manual {
+        // A cached formula result is still useful for viewing. Without its inputs it
+        // cannot be certified or recalculated, including formulas that depend on it.
+        wb.calc_pending = true;
+        wb.calc_pending_sheets.extend(wb.sheets.iter().enumerate()
+            .filter(|(_, sheet)| sheet.has_formulas()).map(|(index, _)| index));
+    }
+    let automatic = !wb.calc_manual && has_formulas && !unavailable_input;
     let can_check_cache = automatic
         && !wb.calc_pending
-        && !wb.load_incomplete
-        && diag_allows_cached_open(&diag)
+        && (preserved_references || (!wb.load_incomplete && diag_allows_cached_open(&diag)))
         && diag.open_formula_cache.declared_current
         && std::env::var_os("SC_FORCE_RECALC").is_none();
     let dirty = std::mem::take(&mut diag.open_formula_cache.dirty_formulas);
+    let mut offline_inputs = std::mem::take(&mut diag.open_formula_cache.offline_biff_inputs);
+    if !preserved_references {
+        offline_inputs.clear();
+    }
     let aux_path = aux
         .as_ref()
         .and_then(|c| c.path.as_deref())
@@ -182,7 +213,8 @@ pub(super) fn finish_open_with_aux(
         std::thread::spawn(move || run_open_aux(cfg, wb_aux))
     }));
 
-    let links_current = wb.links.is_empty() || {
+    // The external references in a retained BIFF8 file are opened offline.
+    let links_current = preserved_references || wb.links.is_empty() || {
         let (report, changed, skipped) = sheetcore::xlinks::refresh_auto_safe(&mut wb);
         report.failed.is_empty() && changed.is_empty() && skipped == 0
     };
@@ -194,7 +226,7 @@ pub(super) fn finish_open_with_aux(
     }
 
     if can_check_cache && links_current {
-        let (mut deps, plan) = Deps::build_for_cached_open(&wb, dirty);
+        let (mut deps, plan) = Deps::plan_loaded_formula_cache(&wb, dirty);
         match plan {
             OpenRecalc::Reuse => {
                 aux_guard.join_now();
@@ -202,7 +234,9 @@ pub(super) fn finish_open_with_aux(
                 return;
             }
             OpenRecalc::Dirty(seeds) => {
-                formula::recalc_dirty(&mut wb, &deps, &seeds);
+                calculate_with_open_inputs(&mut wb, offline_inputs, |wb| {
+                    formula::recalc_dirty(wb, &deps, &seeds);
+                });
                 // A scalar cached on disk can spill once its input is updated.
                 for (si, sheet) in wb.sheets.iter().enumerate() {
                     for anchor in sheet.spill_shapes.keys() {
@@ -217,7 +251,7 @@ pub(super) fn finish_open_with_aux(
             OpenRecalc::Full => {}
         }
     }
-    formula::recalc_all(&mut wb);
+    calculate_with_open_inputs(&mut wb, offline_inputs, formula::recalc_all);
     let deps = Deps::build_after_recalc(&wb);
     aux_guard.join_now();
     let _ = tx.send(OpenMsg::Recalced(Box::new(wb), Box::new(deps)));
