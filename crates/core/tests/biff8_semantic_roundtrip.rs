@@ -302,3 +302,47 @@ fn generated_rich_text_and_notes_preserve_continuation_boundaries() {
         );
     }
 }
+
+#[test]
+fn text_limit_counts_utf16_for_values_and_formula_caches_before_replacing_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("boundary.xls");
+    let mut book = Workbook::new_blank();
+    let legal = format!("{}🧾", "账".repeat(32_765));
+    for (row, formula) in [(0, None), (1, Some("=A1".into()))] {
+        book.sheets[0].set(
+            row,
+            0,
+            Cell {
+                value: Value::Text(legal.clone().into()),
+                formula,
+            },
+        );
+    }
+    xls_write::write(&target, &book).unwrap();
+    let saved = std::fs::read(&target).unwrap();
+    let loaded = xls_read::load(&target).unwrap();
+    for row in 0..2 {
+        assert_eq!(
+            loaded.sheets[0].value(row, 0),
+            Value::Text(legal.clone().into())
+        );
+    }
+    for (row, text, formula) in [
+        (0, "a".repeat(65_536), None),
+        (1, format!("{legal}x"), Some("=A1".into())),
+    ] {
+        let mut invalid = book.clone();
+        invalid.sheets[0].set(
+            row,
+            0,
+            Cell {
+                value: Value::Text(text.into()),
+                formula,
+            },
+        );
+        let err = xls_write::write(&target, &invalid).unwrap_err();
+        assert!(format!("{err:#}").contains("32767"), "{err:#}");
+        assert_eq!(std::fs::read(&target).unwrap(), saved);
+    }
+}

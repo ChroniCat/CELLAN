@@ -317,20 +317,29 @@ impl<'a> XlsSst<'a> {
         }
     }
 
-    fn from_workbook(wb: &'a Workbook) -> Self {
+    fn from_workbook(wb: &'a Workbook) -> Result<Self> {
         let mut counts: FxHashMap<&'a str, u32> = FxHashMap::default();
         let mut sst = Self::default();
         // 单遍扫描所有非公式文本单元格：首次超 255 字符或第 2 次出现立即晋升入 SST
         for sh in &wb.sheets {
-            for (_, cell) in sh.iter_views() {
-                let s: &'a str = match cell {
-                    crate::store::CellView::Value(Value::Text(t)) => t.as_ref(),
-                    crate::store::CellView::Cell(c) if c.formula.is_none() => match &c.value {
-                        Value::Text(t) => t.as_ref(),
+            for (pos, cell) in sh.iter_views() {
+                let (s, formula_cache): (&'a str, bool) = match cell {
+                    crate::store::CellView::Value(Value::Text(t)) => (t.as_ref(), false),
+                    crate::store::CellView::Cell(c) => match &c.value {
+                        Value::Text(t) => (t.as_ref(), c.formula.is_some()),
                         _ => continue,
                     },
                     _ => continue,
                 };
+                // Both SST text and the STRING following a FORMULA have the
+                // same 32,767 UTF-16 unit limit. Check before writing either.
+                if s.len() > 32_767 && s.encode_utf16().nth(32_767).is_some() {
+                    bail!("{}!{} 的文本超过 .xls 的 32767 个 UTF-16 码元上限",
+                        sh.name, crate::model::cell_name(pos.row, pos.col));
+                }
+                if formula_cache {
+                    continue;
+                }
                 let cnt = counts.entry(s).or_insert(0);
                 *cnt += 1;
                 if *cnt == 1 {
@@ -352,7 +361,7 @@ impl<'a> XlsSst<'a> {
                 sst.total_refs = sst.total_refs.saturating_add(cnt);
             }
         }
-        sst
+        Ok(sst)
     }
 
     #[inline]
@@ -372,10 +381,10 @@ impl<'a> XlsSst<'a> {
             let wide = !s.is_ascii();
             let bytes = if wide {
                 encoded.clear();
-                encoded.extend(s.encode_utf16().take(u16::MAX as usize).flat_map(u16::to_le_bytes));
+                encoded.extend(s.encode_utf16().flat_map(u16::to_le_bytes));
                 encoded.as_slice()
             } else {
-                &s.as_bytes()[..s.len().min(u16::MAX as usize)]
+                s.as_bytes()
             };
             let unit_bytes = if wide { 2 } else { 1 };
             // Keep normal strings in one record. For a long string, keep its
@@ -1307,7 +1316,7 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
         names.set_rgce(idx, rgce);
     }
 
-    let sst = XlsSst::from_workbook(wb);
+    let sst = XlsSst::from_workbook(wb)?;
     for (i, s) in wb.sheets.iter().enumerate() {
         let stream = sheet_stream(
             s,
