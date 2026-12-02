@@ -48,10 +48,14 @@ fn bare_lambda_displays_as_error() {
 }
 
 #[test]
-fn missing_argument_is_omitted() {
-    // ISOMITTED 判断缺省参数
+fn arity_and_explicitly_omitted_arguments() {
+    assert_eq!(eval("LAMBDA(a,b,a+b)(1)").display(), "#VALUE!");
+    assert_eq!(eval("LET(f,LAMBDA(a,b,ISOMITTED(b)),f(1))").display(), "#VALUE!");
+    assert_eq!(eval("LAMBDA(42)()"), FValue::Number(42.0));
+    assert_eq!(eval("LAMBDA(a,b,ISOMITTED(a))(,2)"), FValue::Bool(true));
+    assert_eq!(eval("MAP({1,2},LAMBDA(a,b,a))").display(), "#VALUE!");
     assert_eq!(
-        eval("LET(f,LAMBDA(a,b,IF(ISOMITTED(b),-1,b)),f(1))"),
+        eval("LET(f,LAMBDA(a,b,IF(ISOMITTED(b),-1,b)),f(1,))"),
         FValue::Number(-1.0)
     );
     assert_eq!(

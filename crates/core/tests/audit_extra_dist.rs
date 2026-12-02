@@ -456,7 +456,7 @@ fn tdf11_tdf12_tdf14_tdf20_tdf22_tdf25_text_date_and_dbcs() {
     assert_text(&wb, "=FIXED(-0.001, 2)", "0.00");
     assert_text(&wb, "=FIXED(1234.5, , TRUE)", "1234.50");
     assert_err(&wb, "=FIXED(1234, 2, 1/0)", ErrKind::Div0);
-    assert_text(&wb, "=DOLLAR(1234.567, -2)", "¥1,200");
+    assert_eq!(eval(&wb, "=DOLLAR(1234.567,-2)"), eval(&wb, "=DOLLAR(1200,0)"));
     assert_text(&wb, "=RMB(1234.56)", "¥1,234.56");
 
     // TDF-20: DAYS360 US Feb-EOM rule & arg-2 error propagation
@@ -631,4 +631,91 @@ fn excel_2021_engineering_functions_and_discrete_quantiles() {
     assert_num_near(&wb, "=BINOM.INV(4,0.5,BINOM.DIST(1,4,0.5,TRUE))", 1.0, 0.0);
     assert_num_near(&wb, "=BINOM.INV(1025,0.5,0.5-1E-12)", 512.0, 0.0);
     assert_num_near(&wb, "=BINOM.INV(1025,0.5,0.5+1E-12)", 513.0, 0.0);
+}
+
+#[test]
+fn bit_operands_and_outputs_are_unsigned_48_bit_integers() {
+    let wb = Workbook::new_blank();
+    for op in ["BITAND", "BITOR", "BITXOR", "BITLSHIFT", "BITRSHIFT"] {
+        for n in ["-0.5", "3.8", "2^48", "2^48-0.5"] {
+            assert_err(&wb, &format!("={op}({n},0)"), ErrKind::Num);
+        }
+        assert_err(&wb, &format!("={op}(NA(),1)"), ErrKind::Na);
+        assert_err(&wb, &format!("={op}(-1,NA())"), ErrKind::Na);
+        assert_err(&wb, &format!("={op}(0.5,1/0)"), ErrKind::Div0);
+    }
+    for op in ["BITAND", "BITOR", "BITXOR"] {
+        assert_err(&wb, &format!("={op}(1,3.2)"), ErrKind::Num);
+    }
+    for f in ["=BITLSHIFT(2^40,8)", "=BITRSHIFT(2^40,-8)", "=BITLSHIFT(1,-1E100)"] {
+        assert_err(&wb, f, ErrKind::Num);
+    }
+    assert_num_near(&wb, "=BITLSHIFT(0,1E100)", 0.0, 0.0);
+    assert_err(&wb, "=BITRSHIFT(0,NA())", ErrKind::Na);
+    assert_num_near(&wb, "=BITLSHIFT(1,47)", (1u64 << 47) as f64, 0.0);
+    assert_num_near(&wb, "=BITRSHIFT(2^48-1,47)", 1.0, 0.0);
+    assert_num_near(&wb, "=BITRSHIFT(8,-1.9)", 16.0, 0.0);
+}
+
+#[test]
+fn seriessum_validates_coefficients_and_zero_to_nonpositive_powers() {
+    let mut wb = Workbook::new_blank();
+    set_num(&mut wb, 1, 0, 3.0);
+    set_text(&mut wb, 1, 1, "3");
+    for f in ["=SERIESSUM(0,0,1,{0,2})", "=SERIESSUM(0,2,-1,{3,2,0})", "=SERIESSUM(0,0,1,A1)"] {
+        assert_err(&wb, f, ErrKind::Num);
+    }
+    assert_err(&wb, "=SERIESSUM(2,1,1,{TRUE,4})", ErrKind::Value);
+    assert_err(&wb, "=SERIESSUM(2,1,1,B1:B3)", ErrKind::Value);
+    assert_err(&wb, "=SERIESSUM(0,0,1,{1,#N/A})", ErrKind::Num);
+    assert_err(&wb, "=SERIESSUM(0,0,1,{#N/A,1})", ErrKind::Na);
+    assert_num_near(&wb, "=SERIESSUM(2,1,1,A1:A3)", 6.0, 0.0);
+    assert_num_near(&wb, "=SERIESSUM(2,1,1,B2)", 6.0, 0.0);
+    assert_num_near(&wb, "=SERIESSUM(0,0,1,C1:C3)", 0.0, 0.0);
+    assert_num_near(&wb, "=SERIESSUM(0,1,0,{1,2})", 0.0, 0.0);
+    assert_num_near(&wb, "=SERIESSUM(2,1,1,{1,2;3,4})", 98.0, 0.0);
+}
+
+#[test]
+fn address_r1c1_accepts_signed_relative_offsets() {
+    let wb = Workbook::new_blank();
+    for (expr, expected) in [
+        ("=ADDRESS(0,0,4,FALSE)", "RC"),
+        ("=ADDRESS(3,-2,2,FALSE)", "R3C[-2]"),
+        ("=ADDRESS(-2,3,3,FALSE)", "R[-2]C3"),
+        ("=ADDRESS(-0.1,-1.1,4,FALSE)", "R[-1]C[-2]"),
+        ("=ADDRESS(-1048575,16383,4,FALSE)", "R[-1048575]C[16383]"),
+        ("=ADDRESS(1048576,16384,1,FALSE)", "R1048576C16384"),
+    ] {
+        assert_text(&wb, expr, expected);
+    }
+    assert_err(&wb, "=ADDRESS(1,1,10,TRUE,NA())", ErrKind::Na);
+    assert_err(&wb, "=ADDRESS(-1048575.4,1,3,FALSE)", ErrKind::Value);
+    for expr in ["=ADDRESS(0,1,2,FALSE)", "=ADDRESS(2,-1,3,FALSE)", "=ADDRESS(0,0,4,TRUE)",
+                 "=ADDRESS(-1048576,0,4,FALSE)", "=ADDRESS(1,16384,4,FALSE)"] {
+        assert_err(&wb, expr, ErrKind::Value);
+    }
+}
+
+#[test]
+fn strict_text_and_url_escaping() {
+    let wb = Workbook::new_blank();
+    assert_text(&wb, r#"=VALUETOTEXT("a""b",1)"#, r#""a""b""#);
+    assert_text(&wb, r#"=VALUETOTEXT("a""b",0)"#, r#"a"b"#);
+    assert_text(&wb, r#"=ARRAYTOTEXT({"a""b",3},1)"#, r#"{"a""b",3}"#);
+    assert_text(&wb, r#"=ENCODEURL("~-_. 中")"#, "%7E-_.%20%E4%B8%AD");
+}
+
+#[test]
+fn binomial_inverse_resolves_adjacent_representable_quantiles() {
+    let wb = Workbook::new_blank();
+    for name in ["BINOM.INV", "CRITBINOM"] {
+        for n in [21, 29, 101, 255, 257, 1025] {
+            // At the center of an odd symmetric distribution, the lower
+            // half of the outcomes has mass exactly 1/2 by symmetry.
+            for (alpha, k) in [("0.5-2^-54", n / 2), ("0.5", n / 2), ("0.5+2^-53", n / 2 + 1)] {
+                assert_num_near(&wb, &format!("={name}({n},0.5,{alpha})"), k as f64, 0.0);
+            }
+        }
+    }
 }

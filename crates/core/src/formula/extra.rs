@@ -3,49 +3,20 @@
 
 use super::dist;
 mod bessel;
+mod regex;
 use super::functions::{
     arg, current_date_system, date_to_serial_in, first_numbers, int_arg, match_criteria, num,
     numbers, opt_num, r, range_dims, range_get, serial_to_date_in, text,
 };
 use super::{Arg, ErrKind, FValue};
 use crate::model::DateSystem;
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::Arc;
 
-type CompiledRegex = Result<Arc<regex::Regex>, ErrKind>;
-
-static REGEX_CACHE: LazyLock<RwLock<std::collections::HashMap<String, CompiledRegex>>> =
-    LazyLock::new(|| RwLock::new(std::collections::HashMap::new()));
-
-thread_local! {
-    static LAST_REGEX: std::cell::RefCell<Option<(String, CompiledRegex)>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-fn cached_regex(pat: &str) -> CompiledRegex {
-    if pat.len() > 2048 {
-        return regex::Regex::new(pat).map(Arc::new).map_err(|_| ErrKind::Value);
+fn regex_option(args: &[Arg], i: usize) -> Result<i64, ErrKind> {
+    match args.get(i) {
+        Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, i),
+        _ => Ok(0),
     }
-    LAST_REGEX.with(|slot| {
-        if let Some((last_pat, res)) = slot.borrow().as_ref()
-            && last_pat == pat
-        {
-            return res.clone();
-        }
-        if let Some(res) = REGEX_CACHE.read().unwrap().get(pat).cloned() {
-            *slot.borrow_mut() = Some((pat.to_owned(), res.clone()));
-            return res;
-        }
-        let compiled = regex::Regex::new(pat).map(Arc::new).map_err(|_| ErrKind::Value);
-        {
-            let mut map = REGEX_CACHE.write().unwrap();
-            if map.len() >= 256 {
-                map.clear();
-            }
-            map.insert(pat.to_owned(), compiled.clone());
-        }
-        *slot.borrow_mut() = Some((pat.to_owned(), compiled.clone()));
-        compiled
-    })
 }
 
 /// 双参数分布的统一入口：Excel 的 cumulative 是第三个参数
@@ -273,7 +244,10 @@ fn binom_cdf(k: f64, n: f64, p: f64) -> f64 {
     if k >= n || p == 0.0 { return 1.0; }
     if p == 1.0 { return 0.0; }
     if k == 0.0 { return (n * (-p).ln_1p()).exp(); }
-    if n > 256.0 {
+    // In the interior both beta shapes admit the Stirling expansion used by
+    // binomial_beta_cdf. Summing rounded log masses here can put a symmetric
+    // CDF below one half and moves its discrete inverse by a whole trial.
+    if n > 256.0 || (k + 1.0 >= 8.0 && n - k >= 8.0) {
         return dist::binomial_beta_cdf(k, n, p);
     }
     let upper = k + 0.5 > n * p;
@@ -646,24 +620,14 @@ fn days360_count(sys: DateSystem, start: f64, end: f64, european: bool) -> Resul
     Ok((y2 as i64 - y1 as i64) * 360 + (m2 as i64 - m1 as i64) * 30 + (dd2 - dd1))
 }
 
-fn round_half_away(x: f64, dec: i32) -> f64 {
-    if !x.is_finite() || x == 0.0 {
-        return 0.0;
-    }
-    let out = if dec >= 0 {
-        if dec > 300 {
-            x
-        } else {
-            let f = 10f64.powi(dec);
-            super::functions::round_sig15(x * f).round() / f
-        }
-    } else if dec < -308 {
-        0.0
+const MAX_BIT_OPERAND: u64 = (1 << 48) - 1;
+
+fn bit_operand(n: f64) -> Result<u64, ErrKind> {
+    if (0.0..=MAX_BIT_OPERAND as f64).contains(&n) && n.fract() == 0.0 {
+        Ok(n as u64)
     } else {
-        let f = 10f64.powi(-dec);
-        super::functions::round_sig15(x / f).round() * f
-    };
-    if out == 0.0 { 0.0 } else { out }
+        Err(ErrKind::Num)
+    }
 }
 
 fn format_value_to_text(v: &FValue, strict: bool) -> String {
@@ -676,7 +640,7 @@ fn format_value_to_text(v: &FValue, strict: bool) -> String {
         FValue::Lambda(_) => "#CALC!".into(),
         FValue::Text(s) => {
             if strict {
-                format!("\"{s}\"")
+                format!("\"{}\"", s.replace('"', "\"\""))
             } else {
                 s.to_string()
             }
@@ -684,39 +648,6 @@ fn format_value_to_text(v: &FValue, strict: bool) -> String {
     }
 }
 
-pub(super) fn replaceb(args: &[Arg]) -> Result<FValue, ErrKind> {
-    let old_text = text(args, 0)?;
-    let start = int_arg(args, 1)?;
-    let count = int_arg(args, 2)?;
-    let new_text = text(args, 3)?;
-    if start < 1 || count < 0 {
-        return Err(ErrKind::Value);
-    }
-    let start_b = (start - 1) as usize;
-    let end_b = start_b.saturating_add(count as usize);
-    let mut prefix = String::new();
-    let mut suffix = String::new();
-    let mut pos = 0usize;
-    for ch in old_text.chars() {
-        let w = dbcs_char_bytes(ch);
-        let next = pos + w;
-        if next <= start_b {
-            prefix.push(ch);
-        } else if pos >= end_b {
-            suffix.push(ch);
-        } else {
-            // 字符与替换区间 [start_b, end_b) 相交
-            if pos < start_b {
-                prefix.push(' ');
-            }
-            if next > end_b {
-                suffix.push(' ');
-            }
-        }
-        pos = next;
-    }
-    Ok(FValue::Text(format!("{prefix}{new_text}{suffix}").into()))
-}
 
 pub(super) fn dbcs(args: &[Arg]) -> Result<FValue, ErrKind> {
     let s = text(args, 0)?;
@@ -1414,53 +1345,39 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         | "HEX2BIN" | "HEX2OCT" | "DEC2BIN" | "DEC2HEX" | "DEC2OCT" => {
             r(|| base_convert(name, args))
         }
-        "BITAND" => r(|| {
-            let a = num(args, 0)? as i64;
-            let b = num(args, 1)? as i64;
-            if a < 0 || b < 0 {
-                return Err(ErrKind::Num);
-            }
-            Ok(FValue::number((a & b) as f64))
+        "BITAND" | "BITOR" | "BITXOR" => r(|| {
+            let a = num(args, 0)?;
+            let b = num(args, 1)?;
+            let (a, b) = (bit_operand(a)?, bit_operand(b)?);
+            let value = match name {
+                "BITAND" => a & b,
+                "BITOR" => a | b,
+                _ => a ^ b,
+            };
+            Ok(FValue::Number(value as f64))
         }),
-        "BITOR" => r(|| {
-            let a = num(args, 0)? as i64;
-            let b = num(args, 1)? as i64;
-            if a < 0 || b < 0 {
+        "BITLSHIFT" | "BITRSHIFT" => r(|| {
+            let a = num(args, 0)?;
+            let shift = int_arg(args, 1)?;
+            let a = bit_operand(a)?;
+            // Both native engines short-circuit zero after coercing the shift.
+            if a == 0 {
+                return Ok(FValue::Number(0.0));
+            }
+            let count = shift.unsigned_abs();
+            if count > 53 {
                 return Err(ErrKind::Num);
             }
-            Ok(FValue::number((a | b) as f64))
-        }),
-        "BITXOR" => r(|| {
-            let a = num(args, 0)? as i64;
-            let b = num(args, 1)? as i64;
-            if a < 0 || b < 0 {
-                return Err(ErrKind::Num);
-            }
-            Ok(FValue::number((a ^ b) as f64))
-        }),
-        "BITLSHIFT" => r(|| {
-            let a = num(args, 0)? as i64;
-            let s = int_arg(args, 1)?;
-            if a < 0 || s.abs() > 53 {
-                return Err(ErrKind::Num);
-            }
-            Ok(FValue::number(if s >= 0 {
-                (a << s) as f64
+            let left = (name == "BITLSHIFT") == (shift >= 0);
+            let value = if left {
+                if a > MAX_BIT_OPERAND >> count {
+                    return Err(ErrKind::Num);
+                }
+                a << count
             } else {
-                (a >> (-s)) as f64
-            }))
-        }),
-        "BITRSHIFT" => r(|| {
-            let a = num(args, 0)? as i64;
-            let s = int_arg(args, 1)?;
-            if a < 0 || s.abs() > 53 {
-                return Err(ErrKind::Num);
-            }
-            Ok(FValue::number(if s >= 0 {
-                (a >> s) as f64
-            } else {
-                (a << (-s)) as f64
-            }))
+                a >> count
+            };
+            Ok(FValue::Number(value as f64))
         }),
         "DELTA" => r(|| {
             let a = num(args, 0)?;
@@ -1896,10 +1813,25 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let x = num(args, 0)?;
             let n = num(args, 1)?;
             let m = num(args, 2)?;
-            let coeffs = args.get(3).ok_or(ErrKind::Value)?.numbers()?;
+            let coeffs = args.get(3).ok_or(ErrKind::Value)?;
+            let values = coeffs.slice();
+            let scalar = !matches!(coeffs, Arg::Val(FValue::Array(_))) && values.len() == 1;
+            let mut term = 0usize;
             let mut s = 0.0;
-            for (i, a) in coeffs.iter().enumerate() {
-                s += a * x.powf(n + i as f64 * m);
+            for value in values {
+                let a = match value {
+                    FValue::Number(a) => *a,
+                    FValue::Empty if !scalar => continue,
+                    FValue::Empty | FValue::Text(_) if scalar => value.to_number()?,
+                    FValue::Error(e) => return Err(*e),
+                    _ => return Err(ErrKind::Value),
+                };
+                let exponent = n + term as f64 * m;
+                if x == 0.0 && exponent <= 0.0 {
+                    return Err(ErrKind::Num);
+                }
+                s += a * x.powf(exponent);
+                term += 1;
             }
             Ok(FValue::number(s))
         }),
@@ -2940,7 +2872,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let mut out = String::new();
             for b in s.bytes() {
                 match b {
-                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
                         out.push(b as char)
                     }
                     _ => out.push_str(&format!("%{b:02X}")),
@@ -3385,7 +3317,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         "DOLLAR" | "RMB" | "FIXED" => r(|| {
             let v = num(args, 0)?;
             let dec = match args.get(1) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 1)? as i32,
+                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 1)?,
                 _ => 2,
             };
             let no_commas = if name == "FIXED" {
@@ -3396,34 +3328,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             } else {
                 false
             };
-            let rounded = round_half_away(v, dec);
-            let is_neg = rounded < 0.0;
-            let body = format!("{:.*}", dec.max(0) as usize, rounded.abs());
-            let (int_part, frac) = match body.split_once('.') {
-                Some((i, f)) => (i.to_string(), Some(f.to_string())),
-                None => (body.clone(), None),
-            };
-            let mut grouped = String::new();
-            let chars: Vec<char> = int_part.chars().collect();
-            for (i, ch) in chars.iter().enumerate() {
-                if i > 0 && !no_commas && (chars.len() - i) % 3 == 0 {
-                    grouped.push(',');
-                }
-                grouped.push(*ch);
-            }
-            let mut out = String::new();
-            if is_neg {
-                out.push('-');
-            }
-            if matches!(name, "DOLLAR" | "RMB") {
-                out.push('¥');
-            }
-            out.push_str(&grouped);
-            if let Some(f) = frac {
-                out.push('.');
-                out.push_str(&f);
-            }
-            Ok(FValue::Text(out.as_str().into()))
+            Ok(FValue::Text(super::number_text::format(name, v, dec, no_commas)?.into()))
         }),
         "NUMBERVALUE" => r(|| {
             let s = text(args, 0)?;
@@ -3732,223 +3637,87 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
 
         // ============================ 正则（Excel 365 全可选参数）
         "REGEXTEST" => r(|| {
-            let text_ = text(args, 0)?;
-            let pat = text(args, 1)?;
-            let ci = match args.get(2) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 2)? == 1,
-                _ => false,
-            };
-            let eff_pat = if ci { format!("(?i){pat}") } else { pat };
-            let re = cached_regex(&eff_pat)?;
-            Ok(FValue::Bool(re.is_match(&text_)))
+            let subject = text(args, 0)?;
+            let pattern = regex::compile(&text(args, 1)?, regex_option(args, 2)? == 1)?;
+            Ok(FValue::Bool(pattern.matches(&subject)?.next()?))
         }),
         "REGEXEXTRACT" => r(|| {
-            let text_ = text(args, 0)?;
-            let pat = text(args, 1)?;
-            let return_mode = match args.get(2) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 2)?,
-                _ => 0,
-            };
-            let ci = match args.get(3) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 3)? == 1,
-                _ => false,
-            };
-            let eff_pat = if ci { format!("(?i){pat}") } else { pat };
-            let re = cached_regex(&eff_pat)?;
-            match return_mode {
-                0 => match re.find(&text_) {
-                    Some(m) => Ok(FValue::Text(m.as_str().into())),
-                    None => Err(ErrKind::Na),
+            let subject = text(args, 0)?;
+            let pattern = regex::compile(&text(args, 1)?, regex_option(args, 3)? == 1)?;
+            let mut matches = pattern.matches(&subject)?;
+            let mode = regex_option(args, 2)?;
+            if !(0..=2).contains(&mode) {
+                return Err(ErrKind::Value);
+            }
+            if !matches.next()? {
+                return Err(ErrKind::Na);
+            }
+            let value = |s: &str| FValue::Text(s.into());
+            let mut hits = Vec::new();
+            match mode {
+                0 => return Ok(value(matches.group(0)?)),
+                1 => loop {
+                    hits.push(value(matches.group(0)?));
+                    if !matches.next()? {
+                        break;
+                    }
                 },
-                1 => {
-                    let hits: Vec<FValue> = re
-                        .find_iter(&text_)
-                        .map(|m| FValue::Text(m.as_str().into()))
-                        .collect();
-                    if hits.is_empty() {
-                        Err(ErrKind::Na)
-                    } else if hits.len() == 1 {
-                        Ok(hits.into_iter().next().unwrap())
-                    } else {
-                        Ok(FValue::Array(Arc::new(super::value::Array::new(1, hits.len(), hits))))
+                _ => {
+                    let groups = matches.group_count();
+                    for i in usize::from(groups > 1)..groups {
+                        hits.push(value(matches.group(i)?));
                     }
                 }
-                2 => match re.captures(&text_) {
-                    Some(caps) => {
-                        let start = if caps.len() > 1 { 1 } else { 0 };
-                        let groups: Vec<FValue> = (start..caps.len())
-                            .map(|i| FValue::Text(caps.get(i).map(|m| m.as_str()).unwrap_or_default().into()))
-                            .collect();
-                        if groups.len() == 1 {
-                            Ok(groups.into_iter().next().unwrap())
-                        } else {
-                            Ok(FValue::Array(Arc::new(super::value::Array::new(
-                                1,
-                                groups.len(),
-                                groups,
-                            ))))
-                        }
-                    }
-                    None => Err(ErrKind::Na),
-                },
-                _ => Err(ErrKind::Value),
+            }
+            if hits.len() == 1 {
+                Ok(hits.pop().unwrap())
+            } else {
+                let (rows, cols) = if mode == 1 { (hits.len(), 1) } else { (1, hits.len()) };
+                Ok(FValue::Array(Arc::new(super::value::Array::new(rows, cols, hits))))
             }
         }),
         "REGEXREPLACE" => r(|| {
-            let text_ = text(args, 0)?;
-            let pat = text(args, 1)?;
-            let rep = text(args, 2)?;
-            let occurrence = match args.get(3) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 3)?,
-                _ => 0,
-            };
-            let ci = match args.get(4) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 4)? == 1,
-                _ => false,
-            };
-            let eff_pat = if ci { format!("(?i){pat}") } else { pat };
-            let re = cached_regex(&eff_pat)?;
-            if occurrence == 0 {
-                return Ok(FValue::Text(re.replace_all(&text_, rep.as_str()).as_ref().into()));
-            }
-            let caps_list: Vec<regex::Captures<'_>> = re.captures_iter(&text_).collect();
-            let target_idx = if occurrence > 0 {
-                let k = (occurrence - 1) as usize;
-                (k < caps_list.len()).then_some(k)
-            } else {
-                let k = occurrence.unsigned_abs() as usize;
-                (k > 0 && k <= caps_list.len()).then(|| caps_list.len() - k)
-            };
-            let Some(ti) = target_idx else {
-                return Ok(FValue::Text(text_.into()));
-            };
-            let caps = &caps_list[ti];
-            let m = caps.get(0).unwrap();
-            let mut expanded = String::new();
-            caps.expand(&rep, &mut expanded);
-            let mut out = String::with_capacity(text_.len() + expanded.len());
-            out.push_str(&text_[..m.start()]);
-            out.push_str(&expanded);
-            out.push_str(&text_[m.end()..]);
-            Ok(FValue::Text(out.into()))
+            let subject = text(args, 0)?;
+            let pattern = regex::compile(&text(args, 1)?, regex_option(args, 4)? == 1)?;
+            let replacement = text(args, 2)?;
+            let result = pattern.matches(&subject)?.replace(&replacement, regex_option(args, 3)?)?;
+            Ok(FValue::Text(result.into()))
         }),
 
         // ============================ DBCS 双字节文本函数（中文财务常用）
         "LENB" => r(|| {
-            let s = text(args, 0)?;
-            let n: usize = s.chars().map(dbcs_char_bytes).sum();
+            let n = super::ansi::byte_length(&arg(args, 0).cell_text()?);
             Ok(FValue::number(n as f64))
         }),
-        "LEFTB" => r(|| {
-            let s = text(args, 0)?;
-            let n = match args.get(1) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 1)?,
-                _ => 1,
-            };
-            if n < 0 {
-                return Err(ErrKind::Value);
-            }
-            let mut budget = n as usize;
-            let mut out = String::new();
-            for ch in s.chars() {
-                let w = dbcs_char_bytes(ch);
-                if w > budget {
-                    break;
-                }
-                out.push(ch);
-                budget -= w;
-            }
-            Ok(FValue::Text(out.into()))
+        "LEFTB" | "RIGHTB" => r(|| {
+            let count = opt_num(args, 1, 1.0)?.trunc() as i64;
+            if count < 0 { return Err(ErrKind::Value); }
+            let text = arg(args, 0).cell_text()?;
+            let positions = super::byte_text::ByteText::new(&text);
+            Ok(FValue::Text(positions.edge(count as usize, name == "RIGHTB")))
         }),
-        "RIGHTB" => r(|| {
-            let s = text(args, 0)?;
-            let n = match args.get(1) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 1)?,
-                _ => 1,
-            };
-            if n < 0 {
-                return Err(ErrKind::Value);
-            }
-            let mut budget = n as usize;
-            let mut rev = Vec::new();
-            for ch in s.chars().rev() {
-                let w = dbcs_char_bytes(ch);
-                if w > budget {
-                    break;
-                }
-                rev.push(ch);
-                budget -= w;
-            }
-            rev.reverse();
-            Ok(FValue::Text(rev.into_iter().collect::<String>().into()))
-        }),
-        "MIDB" => r(|| {
-            let s = text(args, 0)?;
-            let start = int_arg(args, 1)?;
+        "MIDB" | "REPLACEB" => r(|| {
+            let text = arg(args, 0).cell_text()?;
+            let at = int_arg(args, 1)?;
             let count = int_arg(args, 2)?;
-            if start < 1 || count < 0 {
-                return Err(ErrKind::Value);
-            }
-            let start_b = (start - 1) as usize;
-            let end_b = start_b.saturating_add(count as usize);
-            let mut pos = 0usize;
-            let mut out = String::new();
-            for ch in s.chars() {
-                let w = dbcs_char_bytes(ch);
-                let next = pos + w;
-                if pos >= start_b && next <= end_b {
-                    out.push(ch);
-                } else if pos < start_b && next > start_b && end_b > start_b {
-                    // 半个双字节字符起始：Excel 补一个空格
-                    out.push(' ');
-                } else if pos >= start_b && pos < end_b && next > end_b {
-                    // 半个双字节字符结尾：Excel 补一个空格
-                    out.push(' ');
-                }
-                pos = next;
-                if pos >= end_b {
-                    break;
-                }
-            }
-            Ok(FValue::Text(out.into()))
-        }),
-        "REPLACEB" => r(|| replaceb(args)),
-        "FINDB" | "SEARCHB" => r(|| {
-            let needle = text(args, 0)?;
-            let hay = text(args, 1)?;
-            let start = match args.get(2) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 2)?,
-                _ => 1,
-            };
-            if start < 1 {
-                return Err(ErrKind::Value);
-            }
-            let start_b = (start - 1) as usize;
-            let mut pos_b = 0usize;
-            let mut byte_idx = hay.len();
-            for (bi, ch) in hay.char_indices() {
-                if pos_b >= start_b {
-                    byte_idx = bi;
-                    break;
-                }
-                pos_b += dbcs_char_bytes(ch);
-            }
-            if pos_b < start_b {
-                return Err(ErrKind::Value);
-            }
-            let sub = &hay[byte_idx..];
-            let found_rel = if name == "FINDB" {
-                sub.find(&needle)
+            if at < 1 || count < 0 { return Err(ErrKind::Value); }
+            let positions = super::byte_text::ByteText::new(&text);
+            let start = (at - 1) as usize;
+            let result = if name == "MIDB" {
+                positions.slice(start, count as usize)
             } else {
-                find_ci_wildcard(sub, &needle)
+                positions.replace(start, count as usize, &arg(args, 3).cell_text()?)
             };
-            match found_rel {
-                Some(rel) => {
-                    let prefix_b: usize = hay[..byte_idx + rel].chars().map(dbcs_char_bytes).sum();
-                    Ok(FValue::number((prefix_b + 1) as f64))
-                }
-                None => Err(ErrKind::Value),
-            }
+            Ok(FValue::Text(result))
+        }),
+        "FINDB" | "SEARCHB" => r(|| {
+            let needle = arg(args, 0).cell_text()?;
+            let hay = arg(args, 1).cell_text()?;
+            let at = opt_num(args, 2, 1.0)?.trunc() as i64;
+            if at < 1 { return Err(ErrKind::Value); }
+            let positions = super::byte_text::ByteText::new(&hay);
+            let found = positions.find(&needle, (at-1) as usize, name == "SEARCHB").ok_or(ErrKind::Value)?;
+            Ok(FValue::number((found+1) as f64))
         }),
 
         // ============================ 中文数字转换（财务常用 NUMBERSTRING）
@@ -4216,7 +3985,6 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 return Err(ErrKind::Num);
             }
             gaps.sort_by(f64::total_cmp);
-            let step = gaps[(gaps.len() - 1) / 2];
             let season_arg = match name {
                 "FORECAST.ETS.SEASONALITY" => 1.0,
                 "FORECAST.ETS.CONFINT" => opt_num(args, 4, 1.0)?,
@@ -4225,34 +3993,24 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if season_arg.fract() != 0.0 || !(0.0..=8784.0).contains(&season_arg) {
                 return Err(ErrKind::Num);
             }
-            if name == "FORECAST.ETS.STAT" && num(args, 2)? == 8.0 {
+            let step_statistic = name == "FORECAST.ETS.STAT" && num(args, 2)? == 8.0;
+            if step_statistic {
                 let completion = opt_num(args, 4, 1.0)?;
                 let aggregation = opt_num(args, 5, 1.0)?;
                 if !matches!(completion, 0.0 | 1.0) || aggregation.fract() != 0.0
                     || !(1.0..=7.0).contains(&aggregation) {
                     return Err(ErrKind::Num);
                 }
-                // The reported time step must be supported by a majority of
-                // observed, nonduplicate intervals. Excel also groups close
-                // intervals (a pair at a ratio of 1.12 is already distinct).
-                let half = gaps.len() / 2;
-                let mut candidates = gaps.windows(half + 1).filter(|window| {
-                    window[half] - window[0] < 0.12 * window[0] || window[half] == window[0]
-                });
-                let first = candidates.next().ok_or(ErrKind::Num)?[0];
-                let last = candidates.last().map_or(first, |window| window[0]);
-                let step = if gaps.partition_point(|&g| g <= step) - gaps.partition_point(|&g| g < step) > half {
-                    step
-                } else if gaps[gaps.len() - 1] - gaps[0] < 0.12 * gaps[0] {
-                    gaps[0]
-                } else {
-                    step.clamp(first, last)
-                };
-                let span = times[times.len() - 1] - times[0];
-                let expected_points = (span / step).round() + 1.0;
-                if ((gaps.len() + 1) as f64) < 0.7 * expected_points {
-                    return Err(ErrKind::Num);
-                }
+            }
+            // On an exact grid, a missing interval is an integer multiple of the
+            // base interval. All four functions must enforce the same coverage.
+            let aligned = gaps.iter().all(|&gap| gap % gaps[0] == 0.0);
+            let step = if step_statistic || aligned {
+                ets_timeline_step(&gaps, times[times.len() - 1] - times[0])?
+            } else {
+                gaps[(gaps.len() - 1) / 2]
+            };
+            if step_statistic {
                 return Ok(FValue::number(step));
             }
             let period = if season_arg >= 2.0 {
@@ -4264,14 +4022,28 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             };
 
             if name == "FORECAST.ETS.SEASONALITY" {
-                return Ok(FValue::number(period as f64));
+                // Internally a fit with one seasonal slot is nonseasonal.
+                return Ok(FValue::number(if period == 1 { 0.0 } else { period as f64 }));
             }
 
             let fit = ets_fit(&vals, period)?;
 
             if name == "FORECAST.ETS" {
                 let target = num(args, 0)?;
-                let h = ((target - times[times.len() - 1]) / step).round().max(0.0) as usize;
+                if target < times[0] { return Err(ErrKind::Num); }
+                let last = times[times.len() - 1];
+                // Subtracting rounded date serials can produce slightly different
+                // intervals on a regular grid. Irregular timelines still use their
+                // separately inferred discrete step.
+                let magnitude = times[0].abs().max(last.abs());
+                let regular = times.len() == gaps.len() + 1
+                    && gaps[gaps.len() - 1] - gaps[0] <= 4.0 * f64::EPSILON * magnitude;
+                let raw = (target - last) / step;
+                let h = if regular {
+                    ets_annual_horizon(sys, times[0], last, step, target).unwrap_or(raw)
+                } else {
+                    raw.round().max(0.0)
+                };
                 return Ok(FValue::number(ets_predict(&fit, period, h)));
             }
 
@@ -5212,43 +4984,81 @@ struct EtsFit {
     n: usize,
 }
 
-/// 用自相关找季节长度：先去掉线性趋势，再取第一个显著局部峰
+fn ets_timeline_step(gaps: &[f64], span: f64) -> Result<f64, ErrKind> {
+    // The reported step must be supported by a majority of positive gaps.
+    // Excel also groups nearby gaps (a pair at a ratio of 1.12 is distinct).
+    let half = gaps.len() / 2;
+    let median = gaps[(gaps.len() - 1) / 2];
+    let mut candidates = gaps.windows(half + 1).filter(|window| {
+        window[half] - window[0] < 0.12 * window[0] || window[half] == window[0]
+    });
+    let first = candidates.next().ok_or(ErrKind::Num)?[0];
+    let last = candidates.last().map_or(first, |window| window[0]);
+    let step = if gaps.partition_point(|&g| g <= median) - gaps.partition_point(|&g| g < median) > half {
+        median
+    } else if gaps[gaps.len() - 1] - gaps[0] < 0.12 * gaps[0] {
+        gaps[0]
+    } else {
+        median.clamp(first, last)
+    };
+    let expected_points = (span / step).round() + 1.0;
+    if ((gaps.len() + 1) as f64) < 0.7 * expected_points {
+        Err(ErrKind::Num)
+    } else {
+        Ok(step)
+    }
+}
+
 fn detect_seasonality(vals: &[f64]) -> usize {
     let n = vals.len();
-    if n < 8 {
+    if n < 5 {
         return 1;
     }
-    // 最小二乘去趋势
-    let xs: Vec<f64> = (0..n).map(|i| i as f64).collect();
-    let mx = xs.iter().sum::<f64>() / n as f64;
-    let my = vals.iter().sum::<f64>() / n as f64;
+    // Normalize before removing the linear trend. The period is invariant to
+    // the units of the observations and the mean square of the residuals can
+    // otherwise underflow for a perfectly periodic, low-amplitude series.
+    let (min, max) = vals.iter().fold((f64::INFINITY, f64::NEG_INFINITY),
+        |(min, max), &y| (min.min(y), max.max(y)));
+    if min == max { return 1; }
+    let span = max - min;
+    let mut dev: Vec<_> = vals.iter().map(|&y| if span.is_finite() {
+        (y - min) / span
+    } else {
+        (y * 0.5 - min * 0.5) / (max * 0.5 - min * 0.5)
+    }).collect();
+    let mx = (n - 1) as f64 / 2.0;
+    let my = dev.iter().sum::<f64>() / n as f64;
     let mut num = 0.0;
     let mut den = 0.0;
-    for i in 0..n {
-        num += (xs[i] - mx) * (vals[i] - my);
-        den += (xs[i] - mx).powi(2);
+    for (i, &y) in dev.iter().enumerate() {
+        let x = i as f64 - mx;
+        num += x * (y - my);
+        den += x * x;
     }
-    let slope = if den > 0.0 { num / den } else { 0.0 };
-    let dev: Vec<f64> = (0..n).map(|i| vals[i] - (my + slope * (xs[i] - mx))).collect();
+    let slope = num / den;
+    for (i, y) in dev.iter_mut().enumerate() {
+        *y -= my + slope * (i as f64 - mx);
+    }
     let total: f64 = dev.iter().map(|d| d * d).sum();
-    if total <= 1e-12 {
+    if total <= n as f64 * (8.0 * f64::EPSILON).powi(2) {
         return 1;
     }
-    let max_lag = (n / 2).max(3);
-    let mut r = vec![0.0; max_lag + 2];
-    for lag in 2..=max_lag {
+    // Choose the first significant local peak, with observations beyond two
+    // full cycles. Check both neighboring lags even at the search bounds.
+    let acf = |lag: usize| {
         let mut acc = 0.0;
         for i in 0..(n - lag) {
             acc += dev[i] * dev[i + lag];
         }
-        r[lag] = acc / total;
-    }
-    for lag in 3..=max_lag {
-        let left = r[lag - 1];
-        let right = if lag + 1 <= max_lag { r[lag + 1] } else { -1.0 };
-        if r[lag] >= left && r[lag] > right && r[lag] > 0.3 {
+        acc / total
+    };
+    let (mut left, mut peak) = (acf(1), acf(2));
+    for lag in 2..=((n - 1) / 2).min(8784) {
+        let right = acf(lag + 1);
+        if peak > 0.3 && peak >= left && peak > right {
             return lag;
         }
+        (left, peak) = (peak, right);
     }
     1
 }
@@ -5359,15 +5169,43 @@ fn ets_fit(vals: &[f64], period: usize) -> Result<EtsFit, ErrKind> {
     Ok(EtsFit { alpha, beta, gamma, level, trend, season, mae, rmse, mase, smape, n: vals.len() })
 }
 
-fn ets_predict(fit: &EtsFit, period: usize, h: usize) -> f64 {
-    let m = period.max(1);
-    let s = if m > 1 {
-        // 观测索引是 0..n-1，第 h 步对应索引 n-1+h
-        fit.season[(fit.n + h - 1) % m]
+/// Excel recognizes regularly spaced observations close to whole years as a
+/// calendar timeline. Reported STAT step sizes remain in days.
+fn ets_annual_horizon(sys: DateSystem, first: f64, last: f64, step: f64, target: f64) -> Option<f64> {
+    let years = (step / 365.25).round() as i32;
+    if !(1..=100).contains(&years) || first < 0.0 { return None; }
+    // The inclusive recognition band was verified against Excel 2021 at both
+    // ends, including the powers-of-two transitions and the 100-year limit.
+    let nominal_days = (365.25 * years as f64).floor();
+    let radius = (2 + years.ilog2()) as f64;
+    if (step - nominal_days).abs() > radius { return None; }
+    let (y, m, d) = serial_to_date_in(sys, last)?;
+    let (target_year, _, _) = serial_to_date_in(sys, target)?;
+    // Adding years to a leap day rolls over to March 1 in a non-leap year.
+    let anniversary = |periods| {
+        date_to_serial_in(sys, y + periods * years, m, 1)
+            .map(|month_start| month_start + (d - 1) as f64 + last.fract())
+    };
+    let mut periods = (target_year - y).div_euclid(years);
+    let mut lower = anniversary(periods)?;
+    if target < lower {
+        periods -= 1;
+        lower = anniversary(periods)?;
+    }
+    let upper = anniversary(periods + 1)?;
+    Some(periods as f64 + (target - lower) / (upper - lower))
+}
+
+fn ets_predict(fit: &EtsFit, period: usize, h: f64) -> f64 {
+    let s = if period > 1 {
+        let phase = (h.floor() % period as f64) as i64;
+        let index = ((fit.n % period) as i64 - 1 + phase).rem_euclid(period as i64) as usize;
+        let fraction = h - h.floor();
+        fit.season[index] * (1.0 - fraction) + fit.season[(index + 1) % period] * fraction
     } else {
         0.0
     };
-    fit.level + (h as f64) * fit.trend + s
+    fit.level + h * fit.trend + s
 }
 
 // ---------------------------------------------------------------- 回归辅助
@@ -5678,48 +5516,6 @@ fn find_delim_matches(s: &str, delims: &[String], ci: bool) -> Vec<(usize, usize
     out
 }
 
-#[inline]
-fn dbcs_char_bytes(c: char) -> usize {
-    if (c as u32) <= 0x7F { 1 } else { 2 }
-}
-
-fn find_ci_wildcard(hay: &str, needle: &str) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-    let h_chars: Vec<(usize, char)> = hay.char_indices().collect();
-    let n_low: Vec<char> = needle.to_lowercase().chars().collect();
-    if !needle.contains('*') && !needle.contains('?') && !needle.contains('~') {
-        let h_low: Vec<char> = h_chars
-            .iter()
-            .map(|(_, c)| c.to_lowercase().next().unwrap_or(*c))
-            .collect();
-        if n_low.len() > h_low.len() {
-            return None;
-        }
-        for i in 0..=h_low.len() - n_low.len() {
-            if h_low[i..i + n_low.len()] == n_low[..] {
-                return Some(h_chars[i].0);
-            }
-        }
-        return None;
-    }
-    // 通配符匹配：从每个起始字符尝试；若尾部有奇数个 `~`，先补 `~` 避免吞掉附加的 `*`
-    let trailing_tildes = needle.chars().rev().take_while(|&c| c == '~').count();
-    let pat_any = if trailing_tildes % 2 == 1 {
-        format!("{needle}~*")
-    } else {
-        format!("{needle}*")
-    };
-    for i in 0..=h_chars.len() {
-        let bi = h_chars.get(i).map_or(hay.len(), |(b, _)| *b);
-        let suffix = &hay[bi..];
-        if super::functions::wildcard_match_ci(&pat_any, suffix) {
-            return Some(bi);
-        }
-    }
-    None
-}
 
 fn format_cn_digits(n: u64) -> String {
     const DIG: [char; 10] = ['〇', '一', '二', '三', '四', '五', '六', '七', '八', '九'];

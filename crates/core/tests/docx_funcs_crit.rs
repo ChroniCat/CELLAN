@@ -91,9 +91,11 @@ fn p0_1_and_p1_13_double_unary_arithmetic_and_value_formatted_numbers() {
     assert_num(eval_formula(&wb, 0, r#"=VALUE("1,234.56")"#), 1234.56, "VALUE comma");
     assert_num(eval_formula(&wb, 0, r#"=VALUE("12.5%")"#), 0.125, "VALUE pct");
     assert_num(eval_formula(&wb, 0, r#"=VALUE("(123.45)")"#), -123.45, "VALUE parens");
-    assert_num(eval_formula(&wb, 0, r#"=VALUE("$1,234.56")"#), 1234.56, "VALUE dollar");
-    assert_num(eval_formula(&wb, 0, r#"=VALUE("¥1,234.56")"#), 1234.56, "VALUE yen");
-    assert_num(eval_formula(&wb, 0, r#"=VALUE("￥1,234.56")"#), 1234.56, "VALUE fullwidth yen");
+    assert_num(eval_formula(&wb, 0, r#"=VALUE("€-  100")"#), -100.0, "VALUE space after sign");
+
+    assert_err(eval_formula(&wb, 0, "=VALUE(\"-\t1\")"), ErrKind::Value, "VALUE tab after sign");
+    assert_num(eval_formula(&wb, 0, r#"=VALUE("€1,234.56")"#), 1234.56, "VALUE euro prefix");
+    assert_num(eval_formula(&wb, 0, r#"=VALUE("(1,234.56 €)")"#), -1234.56, "VALUE euro suffix");
     assert_num(eval_formula(&wb, 0, r#"=VALUE("2024-01-15")"#), 45306.0, "VALUE date");
     assert_num(eval_formula(&wb, 0, "=VALUE(Z9)"), 0.0, "VALUE blank");
     assert_err(eval_formula(&wb, 0, "=VALUE(TRUE)"), ErrKind::Value, "VALUE(TRUE)");

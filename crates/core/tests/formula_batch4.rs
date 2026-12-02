@@ -210,7 +210,7 @@ fn math_text_date_extras() {
     close(num(&wb, "=PERMUTATIONA(3,2)"), 9.0, 1e-9);
     close(num(&wb, "=BINOM.DIST.RANGE(10,0.5,3,5)"), 0.568359375, 1e-12);
     assert_eq!(d("=FIXED(1234.567,1)"), "1,234.6");
-    assert_eq!(d("=DOLLAR(1234.5)"), "¥1,234.50");
+    assert_eq!(d("=DOLLAR(1234.5)"), d("=DOLLAR(1234.5,2)"));
     close(num(&wb, "=NUMBERVALUE(\"1.234,56\",\",\",\".\")"), 1234.56, 1e-9);
     assert_eq!(d("=DATEVALUE(\"2026-11-06\")"), "46332");
     assert_eq!(d("=DATEVALUE(\"2026年11月6日\")"), "46332");
@@ -373,4 +373,46 @@ fn forecast_ets() {
     // 无噪声数据应完美拟合
     close(num(&wb, "=FORECAST.ETS.STAT(B1:B36,A1:A36,7,12)"), 0.0, 1e-6);
     assert!(num(&wb, "=FORECAST.ETS.CONFINT(37,B1:B36,A1:A36,0.95,12)").abs() < 1e-6);
+}
+
+#[test]
+fn forecast_ets_detects_cycles_independently_of_scale_and_rejects_sparse_grids() {
+    let wb = Workbook::new_blank();
+    let timeline = "{0,1,2,3,4,5,6,7,8,9,10,11}";
+    for (values, period) in [
+        ("{5,5,5,5,5,5,5,5,5,5,5,5}", 0.0),
+        ("{0,1,2,3,4,5,6,7,8,9,10,11}", 0.0),
+        ("{0,2,0,2,0,2,0,2,0,2,0,2}", 2.0),
+        ("{0,0,0,2E-7,0,0,0,2E-7,0,0,0,2E-7}", 4.0),
+    ] {
+        let f = format!("=FORECAST.ETS.SEASONALITY({values},{timeline})");
+        assert_eq!(num(&wb, &f), period, "{f}");
+    }
+    assert_eq!(num(&wb, "=FORECAST.ETS.SEASONALITY({0,0,0,2,0,0,0,2},{0,1,2,3,4,5,6,7})"), 0.0);
+    // Three missing observations on an eight-slot grid exceed the limit.
+    for f in [
+        "=FORECAST.ETS.SEASONALITY({1,5,2,7,3},{0,1,2,3,7})",
+        "=FORECAST.ETS.STAT({1,5,2,7,3},{0,1,2,3,7},1,0)",
+        "=FORECAST.ETS(8,{1,5,2,7,3},{0,1,2,3,7},0)",
+        "=FORECAST.ETS.CONFINT(8,{1,5,2,7,3},{0,1,2,3,7},0.95,0)",
+    ] {
+        assert_eq!(formula::eval_formula(&wb, 0, f).display(), "#NUM!", "{f}");
+    }
+}
+
+#[test]
+fn forecast_ets_interpolates_numeric_and_calendar_timelines() {
+    let wb = Workbook::new_blank();
+    let y = "{10,12,14,16,18,20,22,24,26,28,30,32}";
+    let yearly = "{1,366,731,1096,1461,1826,2191,2556,2921,3286,3651,4016}";
+    // The three calendar intervals following this anchor span 1,096 days.
+    close(num(&wb, &format!("=FORECAST.ETS(5111,{y},{yearly},0)")), 38.0 - 2.0 / 365.0, 1e-12);
+    close(num(&wb, "=FORECAST.ETS(11.5,{1,3,5,7,9},{2,4,6,8,10},0)"), 10.5, 1e-12);
+    close(num(&wb, "=FORECAST.ETS(5,{1,3,5,7,9},{2,4,6,8,10},0)"), 4.0, 1e-12);
+    assert_eq!(formula::eval_formula(&wb, 0, "=FORECAST.ETS(1,{1,3,5,7,9},{2,4,6,8,10},0)").display(), "#NUM!");
+
+    // Seasonality affects each of the two neighboring forecasts before interpolation.
+    let periodic = "{1,1,-1,-1,1,1,-1,-1,1,1,-1,-1,1,1,-1,-1}";
+    let grid = "{0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}";
+    close(num(&wb, &format!("=FORECAST.ETS(15.25,{periodic},{grid},4)")), -0.5, 1e-12);
 }

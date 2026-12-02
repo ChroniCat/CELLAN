@@ -7326,7 +7326,13 @@ impl SheetApp {
 
     /// 无界面自检：导入 CSV + 刷新
     fn b4_probe(&mut self) {
-        if std::env::var("SC_B4").is_err() || self.tasks.open_rx.is_some() || self.b4_done {
+        if std::env::var("SC_B4").is_ok() {
+            self.run_csv_refresh_probe();
+        }
+    }
+
+    fn run_csv_refresh_probe(&mut self) {
+        if self.tasks.open_rx.is_some() || self.b4_done {
             return;
         }
         let Some(dir) = Self::probe_dir() else { return };
@@ -17676,20 +17682,74 @@ fn clear_values(&mut self) {
 
     /// Shift+拖动：把选区「插」到目标位置（整行下移 / 整列右移），Excel 的 shift 拖放
     fn shift_insert_by(&mut self, dr: i64, dc: i64) {
+        let (r1, c1, r2, c2) = self.sel_rect();
+        let offset = |start: u32, delta: i64| {
+            i64::from(start)
+                .saturating_add(delta)
+                .clamp(0, i64::from(u32::MAX)) as u32
+        };
+        let (nr1, nc1) = (offset(r1, dr), offset(c1, dc));
+        let vertical = dr.unsigned_abs() >= dc.unsigned_abs();
+        let (height, width) = (r2 - r1 + 1, c2 - c1 + 1);
+        let too_large = u64::from(height) * u64::from(width) > 200_000;
+        let (dst_r1, dst_c1) = if vertical { (nr1, c1) } else { (r1, nc1) };
+        let splits_source = if vertical {
+            (r1..=r2).contains(&nr1)
+        } else {
+            (c1..=c2).contains(&nc1)
+        };
+        let post_r = r1 + if vertical && nr1 <= r1 { height } else { 0 };
+        let post_c = c1 + if !vertical && nc1 <= c1 { width } else { 0 };
+        let fits = |r, c| {
+            r < sheetcore::sync::MAX_ROWS.saturating_sub(height - 1)
+                && c < sheetcore::sync::MAX_COLS.saturating_sub(width - 1)
+        };
+        let target_fits = fits(dst_r1, dst_c1);
+        let source_fits = fits(post_r, post_c);
         if self.net.is_some() || self.room_lost {
             self.status = "当前协作房间不能原子提交插入并移动，请使用整行/整列拖动或普通剪切".into();
+            if too_large || splits_source || !target_fits || !source_fits {
+                return;
+            }
+            // The move writes its source and the insertion shifts the whole sheet
+            // below/right of the boundary, including leased but empty cells.
+            let last_row = sheetcore::sync::MAX_ROWS - 1;
+            let last_col = sheetcore::sync::MAX_COLS - 1;
+            let shifted = if vertical {
+                (nr1, 0, last_row, last_col)
+            } else {
+                (0, nc1, last_row, last_col)
+            };
+            let sheet = self.sheet_idx;
+            let site = self.net.as_ref().map(|net| net.site)
+                .or_else(|| self.peer.as_ref().map(|peer| peer.site))
+                .unwrap_or(0);
+            let now = self.lock_now();
+            for rect in [(r1, c1, r2, c2), shifted] {
+                let host = self.net.as_ref().and_then(|net| net.host_lock_conflict_rect(sheet, rect));
+                if let Some((0, message, _, _)) = &host {
+                    self.status = message.clone();
+                    return;
+                }
+                let holder = host.map(|(_, name, row, col)| (name, row, col)).or_else(|| {
+                    self.locks
+                        .conflicts_rect(sheet, rect.0, rect.1, rect.2, rect.3, site, now)
+                        .map(|((row, col), lease)| (lease.name.clone(), row, col))
+                });
+                if let Some((name, row, col)) = holder {
+                    self.status = format!("{name} 正在编辑 {}，不能插入并移动", cell_name(row, col));
+                    return;
+                }
+            }
             return;
         }
         if self.edit_blocked() {
             return;
         }
-        let (r1, c1, r2, c2) = self.sel_rect();
-        if (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64 > 200_000 {
+        if too_large {
             self.status = "移动选区过大（超过 20 万格），操作已取消".into();
             return;
         }
-        let nr1 = (r1 as i64 + dr).max(0) as u32;
-        let nc1 = (c1 as i64 + dc).max(0) as u32;
         if (nr1, nc1) == (r1, c1) {
             return;
         }
@@ -17697,7 +17757,6 @@ fn clear_values(&mut self) {
         if nr1 >= r1 && nr1 <= r2 && nc1 >= c1 && nc1 <= c2 {
             return;
         }
-        let vertical = dr.abs() >= dc.abs();
         let mut gate = sheetcore::undo::rect_keys(r1, c1, r2, c2);
         for (k, _) in self.wb.sheet(self.sheet_idx).iter() {
             if (vertical && k.row >= nr1) || (!vertical && k.col >= nc1) {
@@ -17724,12 +17783,12 @@ fn clear_values(&mut self) {
         let op = if vertical {
             sheetcore::structural::Structural::InsertRows {
                 at: nr1,
-                n: r2 - r1 + 1,
+                n: height,
             }
         } else {
             sheetcore::structural::Structural::InsertCols {
                 at: nc1,
-                n: c2 - c1 + 1,
+                n: width,
             }
         };
         if let Err(err) = sheetcore::tx::WorkbookTx::preflight(
@@ -17739,22 +17798,15 @@ fn clear_values(&mut self) {
             self.status = err.message().into();
             return;
         }
-        let height = r2 - r1 + 1;
-        let width = c2 - c1 + 1;
-        let (dst_r1, dst_c1) = if vertical { (nr1, c1) } else { (r1, nc1) };
-        if dst_r1 >= sheetcore::sync::MAX_ROWS.saturating_sub(height - 1)
-            || dst_c1 >= sheetcore::sync::MAX_COLS.saturating_sub(width - 1) {
+        if !target_fits {
             self.status = "移动目标超出工作表边界".into();
             return;
         }
         // Inserting inside the selected rows/columns would split the source rectangle.
-        if (vertical && (r1..=r2).contains(&dst_r1)) || (!vertical && (c1..=c2).contains(&dst_c1)) {
+        if splits_source {
             return;
         }
-        let post_r = r1 + if vertical && nr1 <= r1 { height } else { 0 };
-        let post_c = c1 + if !vertical && nc1 <= c1 { width } else { 0 };
-        if post_r >= sheetcore::sync::MAX_ROWS.saturating_sub(height - 1)
-            || post_c >= sheetcore::sync::MAX_COLS.saturating_sub(width - 1) {
+        if !source_fits {
             self.status = "插入后源选区超出工作表边界".into();
             return;
         }
@@ -17775,14 +17827,22 @@ fn clear_values(&mut self) {
         let after = before.capture_after(&self.wb);
         let label = if vertical { "插入行并移动" } else { "插入列并移动" };
         let (focus_row, focus_col) = old_selection.0;
-        self.undo.push_structure(label, before, after, (idx, focus_row, focus_col));
+        self.commit_structure_tx(
+            label,
+            (idx, focus_row, focus_col),
+            before,
+            after,
+            sheetcore::tx::TxEffects {
+                recalc: sheetcore::tx::RecalcScope::Full,
+                invalidate_deps: true,
+                invalidate_render_caches: true,
+                coord_changed: true,
+                structural: true,
+                touched_sheets: vec![idx],
+                ..Default::default()
+            },
+        );
         let (dst_r2, dst_c2) = (dst_r1 + height - 1, dst_c1 + width - 1);
-        self.recalc_all_and_deps_adaptive();
-        self.cf_stats_gen = u64::MAX;
-        self.invalid_gen = u64::MAX;
-        self.tasks.last_edit = Some(std::time::Instant::now());
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.wb.dirty = true;
         self.sel = (dst_r1, dst_c1);
         self.sel_end = (dst_r2, dst_c2);
         self.status = format!(

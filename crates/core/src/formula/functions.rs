@@ -3606,27 +3606,9 @@ pub(super) fn call_by_id_in(
             let positions = TextPositions::new(ctx.compatibility_version);
             Ok(FValue::Text(positions.mid(&s, start_f as usize - 1, n_f as usize)))
         })),
-        FuncId::Lower => r(|| lift_unary(args, |v| Ok(FValue::Text(v.to_text()?.to_lowercase().into())))),
-        FuncId::Upper => r(|| lift_unary(args, |v| Ok(FValue::Text(v.to_text()?.to_uppercase().into())))),
-        FuncId::Proper => r(|| lift_unary(args, |v| {
-            let s = v.to_text()?;
-            let mut out = String::new();
-            let mut cap = true;
-            for ch in s.chars() {
-                if ch.is_alphabetic() {
-                    if cap {
-                        out.extend(ch.to_uppercase());
-                    } else {
-                        out.extend(ch.to_lowercase());
-                    }
-                    cap = false;
-                } else {
-                    out.push(ch);
-                    cap = true;
-                }
-            }
-            Ok(FValue::Text(out.into()))
-        })),
+        FuncId::Lower => r(|| lift_unary(args, |v| Ok(FValue::Text(super::casing::lower(&v.cell_text()?))))),
+        FuncId::Upper => r(|| lift_unary(args, |v| Ok(FValue::Text(super::casing::upper(&v.cell_text()?))))),
+        FuncId::Proper => r(|| lift_unary(args, |v| Ok(FValue::Text(super::casing::proper(&v.cell_text()?))))),
         FuncId::Trim => r(|| lift_unary(args, |v| {
             let s = v.to_text()?;
             // Excel TRIM 仅去除首尾并压缩连续 ASCII 空格 (0x20) 及 CJK 全角空格 (U+3000)，保留 \n/\t/NBSP
@@ -3805,7 +3787,7 @@ pub(super) fn call_by_id_in(
             FValue::Empty => Ok(FValue::number(0.0)),
             FValue::Number(n) => Ok(FValue::number(*n)),
             FValue::Text(s) => {
-                if let Some(n) = super::value::parse_excel_formatted_number(s) {
+                if let Some(n) = super::value::parse_value_number(s) {
                     return Ok(FValue::number(n));
                 }
                 let raw = s.trim();

@@ -1,6 +1,9 @@
 //! CHAR/CODE operate on Windows character codes. UNICHAR/UNICODE use scalar values.
 use std::sync::LazyLock;
 
+#[cfg(windows)]
+mod zh_sg_width;
+
 struct CodePages {
     ansi: u32,
     legacy: u32,
@@ -173,6 +176,89 @@ pub(super) fn character(code: i64) -> Option<char> {
 
 pub(super) fn code(first: u16) -> u16 {
     SYSTEM_PAGES.code(first)
+}
+
+/// LENB counts the actual bytes of the whole string in the system ANSI page.
+/// This differs from the one/two-position accounting used by the B slice functions.
+pub(super) fn byte_length(text: &crate::model::CellText) -> usize {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::WideCharToMultiByte;
+        if text.is_empty() || text.is_ascii() || SYSTEM_PAGES.ansi == 65001 {
+            // CellText's display encodes each unpaired UTF-16 unit as U+FFFD,
+            // exactly as non-strict WideCharToMultiByte(CP_UTF8) does.
+            return text.len();
+        }
+        let units = text.utf16();
+        let n = unsafe {
+            WideCharToMultiByte(SYSTEM_PAGES.ansi, 0, units.as_ptr(), units.len() as i32,
+                std::ptr::null_mut(), 0, std::ptr::null(), std::ptr::null_mut())
+        };
+        n as usize
+    }
+    #[cfg(not(windows))]
+    text.chars().map(|ch| if ch.is_ascii() { 1 } else { 2 }).sum()
+}
+
+/// Whether a BMP code unit occupies two legacy worksheet positions. Both halves
+/// of a surrogate pair are single UTF-16 positions for MIDB, FINDB and REPLACEB.
+pub(super) fn position_width(unit: u16) -> usize {
+    if unit < 0xa0 || (0xd800..=0xdfff).contains(&unit) { return 1; }
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+        if !SYSTEM_PAGES.dbcs() { return 1; }
+        // The repertoire does not change during a calculation. Avoid repeating
+        // native code-page conversions for every occurrence of the same letter.
+        static WIDTHS: [AtomicU8; 65536] = [const { AtomicU8::new(0) }; 65536];
+        let cached = &WIDTHS[usize::from(unit)];
+        let width = cached.load(Relaxed);
+        if width != 0 { return usize::from(width); }
+        let wide = if *MEASURED_ZH_SG {
+            zh_sg_width::wide(unit)
+        } else {
+            legacy_wide(unit)
+        };
+        let width = if wide { 2 } else { 1 };
+        cached.store(width, Relaxed);
+        usize::from(width)
+    }
+    #[cfg(not(windows))]
+    { 2 }
+}
+
+#[cfg(windows)]
+static MEASURED_ZH_SG: LazyLock<bool> = LazyLock::new(|| {
+    use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
+    if SYSTEM_PAGES.ansi != 65001 || SYSTEM_PAGES.legacy != 936 {
+        return false;
+    }
+    let mut locale = [0u16; 85];
+    let n = unsafe { GetUserDefaultLocaleName(locale.as_mut_ptr(), locale.len() as i32) };
+    n > 1 && String::from_utf16_lossy(&locale[..n as usize - 1]).eq_ignore_ascii_case("zh-SG")
+});
+
+#[cfg(windows)]
+fn legacy_wide(unit: u16) -> bool {
+    use windows_sys::Win32::Globalization::{GetStringTypeW, CT_CTYPE3, C3_IDEOGRAPH, MultiByteToWideChar, WideCharToMultiByte};
+    // The historical width repertoire includes the BMP unified ideograph blocks;
+    // supplementary ideographs are processed as surrogate pairs.
+    if matches!(unit, 0x3400..=0x4dbf | 0x4e00..=0x9fff) { return true; }
+    let mut kind = 0u16;
+    unsafe { GetStringTypeW(CT_CTYPE3, &unit, 1, &mut kind); }
+    if u32::from(kind) & C3_IDEOGRAPH != 0 { return true; }
+    // Characters present in the legacy Western and East Asian code sets use two
+    // positions on our DBCS Excel profile. Best-fit transliterations do not qualify.
+    for page in [1252, 936, 932, 949, 950, 1361, 54936] {
+        let mut bytes = [0; 4];
+        let n = unsafe { WideCharToMultiByte(page, 0, &unit, 1, bytes.as_mut_ptr(), 4,
+            std::ptr::null(), std::ptr::null_mut()) };
+        if !(1..=2).contains(&n) { continue; }
+        let mut decoded = 0;
+        let len = unsafe { MultiByteToWideChar(page, 0, bytes.as_ptr(), n, &mut decoded, 1) };
+        if len == 1 && decoded == unit { return true; }
+    }
+    false
 }
 
 #[cfg(test)]
