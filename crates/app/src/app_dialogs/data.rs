@@ -1472,7 +1472,21 @@ impl SheetApp {
         // -------- 应用
         if let Some(asc) = sort_req {
             if let Some((r1, c1, r2, c2)) = filter_range {
-                self.sort_region((r1, c1, r2, c2), col, asc);
+                if let Some(expanded_rect) = self.sort_expand_candidate((r1, c1, r2, c2), (r1, col)) {
+                    self.sort_warn_dlg = Some(crate::SortWarnDlg {
+                        owner: (self.doc_uid, self.wb.sheet(self.sheet_idx).identity),
+                        current_rect: (r1, c1, r2, c2),
+                        expanded_rect,
+                        action: crate::SortWarnAction::FilterDrop {
+                            header_row: r1,
+                            col,
+                            asc,
+                        },
+                        expand: true,
+                    });
+                } else if r2 > r1 {
+                    self.sort_region_data_only((r1 + 1, c1, r2, c2), col, asc);
+                }
             }
             self.filter_popup = None;
             return;

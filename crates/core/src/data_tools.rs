@@ -1795,7 +1795,8 @@ pub fn plan_sort_multi_with_context(
     }
     // 垂直排序（含颜色排序键）
     if header {
-        r1 = r1.saturating_add(1);
+        let skip = crate::sort_filter::sort_header_rows(sheet, (r1, c1, r2, c2)).max(1);
+        r1 = r1.saturating_add(skip);
     }
     if r2 <= r1 || c2 < c1 || keys.is_empty() {
         return Ok(RowChanges::default());
@@ -1947,7 +1948,8 @@ fn multi_sort_order(sheet: &Sheet, region: (u32,u32,u32,u32), keys: &[SortKey], 
                     -> Result<Option<LinePermutation>,String> {
     let (mut r1, c1, mut r2, mut c2) = region;
     if header {
-        r1 = r1.saturating_add(1);
+        let skip = crate::sort_filter::sort_header_rows(sheet, (r1, c1, r2, c2)).max(1);
+        r1 = r1.saturating_add(skip);
     }
     if r2 <= r1 || c2 < c1 || keys.is_empty() {
         return Ok(None);

@@ -207,6 +207,25 @@ pub(crate) struct ShiftCellsDlg {
     pub(crate) choice: u8,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum SortWarnAction {
+    Quick { col: u32, asc: bool },
+    Multi { orig_col: u32 },
+    /// 从单列/局部筛选下拉里触发的排序：保留已知筛选表头行
+    FilterDrop { header_row: u32, col: u32, asc: bool },
+}
+
+/// WPS/Excel 同款「排序提醒」：选中局部列且左右存在相邻数据时，询问扩展到整表还是仅排当前选区。
+#[derive(Clone, Debug)]
+pub(crate) struct SortWarnDlg {
+    pub(crate) owner: (u64, u64),
+    pub(crate) current_rect: (u32, u32, u32, u32),
+    pub(crate) expanded_rect: (u32, u32, u32, u32),
+    pub(crate) action: SortWarnAction,
+    /// true = 扩展选定区域（默认推荐），false = 以当前选定区域排序
+    pub(crate) expand: bool,
+}
+
 pub(crate) struct EvalFormulaDlg {
     pub(crate) sheet_idx: usize,
     pub(crate) row: u32,
@@ -1806,6 +1825,8 @@ struct SheetApp {
     fill_drag: Option<(usize, u32, u32)>,
     /// 数据工具对话框：0=排序 1=分列
     data_dlg: Option<DataDlg>,
+    /// WPS/Excel 同款「排序提醒」对话框（选区周围存在相邻未选列时弹出）
+    sort_warn_dlg: Option<SortWarnDlg>,
     /// 分列覆盖二次确认：(文档代号, 会覆盖的格子数)
     split_confirm: Option<(u64, usize)>,
     /// 删除重复对话框：区域、表头、参与比较的列
@@ -3160,6 +3181,7 @@ impl SheetApp {
             rename_sheet: None,
             fill_drag: None,
             data_dlg: None,
+            sort_warn_dlg: None,
             split_confirm: None,
             dedup_dlg: None,
             palette_open: false,
@@ -3535,6 +3557,7 @@ impl SheetApp {
             || self.csv_job.is_some()
             || self.pw_prompt.is_some()
             || self.dv_alert.is_some()
+            || self.sort_warn_dlg.is_some()
             || self.tab_close_confirm.is_some()
             || self.tasks.open_path.is_some()
         {
@@ -10191,6 +10214,11 @@ impl SheetApp {
     }
 
     fn open_data_dlg(&mut self, tab: u8) {
+        self.open_data_dlg_with_col(tab, None);
+    }
+
+    fn open_data_dlg_with_col(&mut self, tab: u8, preferred_col: Option<u32>) {
+        let orig_col = preferred_col.unwrap_or(self.sel.1);
         let raw = self.sel_rect();
         let (r1, c1, r2, c2) =
             if tab == 0 && raw.0 == raw.2 && raw.1 == raw.3 {
@@ -10215,8 +10243,18 @@ impl SheetApp {
                     .unwrap_or((raw.0, raw.1, raw.0, raw.3.min(raw.1 + 255)))
             };
         let c2_ui = c2.min(c1 + 255);
-        let header = sheetcore::sort_filter::has_header(self.wb.sheet(self.sheet_idx), r1, c1, r2, c2_ui);
-        let keys = (c1..=c2_ui).map(|c| (c, true, c == c1)).collect();
+        let header = sheetcore::sort_filter::sort_header_rows(
+            self.wb.sheet(self.sheet_idx),
+            (r1, c1, r2, c2_ui),
+        ) > 0;
+        let primary_col = orig_col.clamp(c1, c2_ui);
+        let mut keys = Vec::with_capacity((c2_ui - c1 + 1) as usize);
+        keys.push((primary_col, true, true));
+        for c in c1..=c2_ui {
+            if c != primary_col {
+                keys.push((c, true, false));
+            }
+        }
         self.data_dlg = Some(DataDlg {
             tab,
             keys,
@@ -12537,18 +12575,85 @@ impl SheetApp {
         self.cf_mgr = open;
     }
 
+    fn sort_warn_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.sort_warn_dlg.take() else { return };
+        let sh = self.wb.sheet(self.sheet_idx);
+        if dlg.owner != (self.doc_uid, sh.identity) {
+            return;
+        }
+        let mut open = true;
+        let mut run = false;
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            open = false;
+        }
+        let (er1, ec1, er2, ec2) = dlg.expanded_rect;
+        let (cr1, cc1, cr2, cc2) = dlg.current_rect;
+        let expand_range = format!("{}:{}", cell_name(er1, ec1), cell_name(er2, ec2));
+        let cur_range = format!("{}:{}", cell_name(cr1, cc1), cell_name(cr2, cc2));
+        let primary_lbl = if matches!(dlg.action, SortWarnAction::Multi { .. }) {
+            "确定"
+        } else {
+            "排序"
+        };
+        ui_kit::window(ctx, "排序提醒", 420.0)
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label("在所选区域周围发现相邻数据。由于未选定这些数据，它们不会随当前选区一起重排。您希望如何操作？");
+                ui.add_space(6.0);
+                ui.radio_value(
+                    &mut dlg.expand,
+                    true,
+                    format!("扩展选定区域（{expand_range}，推荐：整行联动）"),
+                );
+                ui.radio_value(
+                    &mut dlg.expand,
+                    false,
+                    format!("以当前选定区域排序（仅 {cur_range}）"),
+                );
+                ui.add_space(4.0);
+                ui.separator();
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                        open = false;
+                    }
+                    if ui_kit::primary_button(ui, primary_lbl).clicked() {
+                        run = true;
+                    }
+                });
+            });
+        if run {
+            self.apply_sort_warn(dlg);
+        } else if open {
+            self.sort_warn_dlg = Some(dlg);
+        }
+    }
+
     fn data_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut dlg) = self.data_dlg.take() else { return };
         let mut open = true;
         let mut run = false;
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            open = false;
+        }
         let title = if dlg.tab == 0 { "多级排序" } else { "分列" };
+        let header_label_row = if dlg.tab == 0 && dlg.header {
+            let sh = self.wb.sheet(self.sheet_idx);
+            let rect = sheetcore::data_tools::record_move_bounds(sh, self.sel_rect())
+                .unwrap_or_else(|| self.sel_rect());
+            let skip = sheetcore::sort_filter::sort_header_rows(sh, rect);
+            Some(rect.0.saturating_add(skip.saturating_sub(1)))
+        } else {
+            None
+        };
         ui_kit::window(ctx, title, 420.0)
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
             .show(ctx, |ui| {
                 if dlg.tab == 0 {
-                    ui.checkbox(&mut dlg.header, "首行是标题");
+                    ui.checkbox(&mut dlg.header, "数据包含标题");
                     ui.checkbox(&mut dlg.sort_by_row, "按行排序（以光标所在行为关键字，重排各列）");
                     if dlg.sort_by_row {
                         ui.label(egui::RichText::new("Excel 里关键字行在「选项→按行排序」里选；这里用光标所在行代替").weak());
@@ -12557,32 +12662,58 @@ impl SheetApp {
                     ui.label("按从上到下的顺序比较，可调级别：");
                     let mut up: Option<usize> = None;
                     let mut down: Option<usize> = None;
-                    for i in 0..dlg.keys.len() {
-                        let (c, asc, on) = &mut dlg.keys[i];
-                        let cid = *c;
-                        let mut is_on = *on;
-                        let mut is_asc = *asc;
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut is_on, format!("{} 列", cell_name(0, cid).trim_end_matches('1')));
-                            egui::ComboBox::from_id_salt(format!("ord{cid}"))
-                                .selected_text(if is_asc { "升序" } else { "降序" })
-                                .width(70.0)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut is_asc, true, "升序");
-                                    ui.selectable_value(&mut is_asc, false, "降序");
+                    egui::ScrollArea::vertical()
+                        .id_salt("sort_keys_scroll")
+                        .max_height(240.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for i in 0..dlg.keys.len() {
+                                let (c, asc, on) = &mut dlg.keys[i];
+                                let cid = *c;
+                                let mut is_on = *on;
+                                let mut is_asc = *asc;
+                                let col_text = if let Some(hr) = header_label_row {
+                                    let sh = self.wb.sheet(self.sheet_idx);
+                                    let (sr, sc) = sh
+                                        .merges
+                                        .iter()
+                                        .find(|&&(mr1, mc1, mr2, mc2)| {
+                                            hr >= mr1 && hr <= mr2 && cid >= mc1 && cid <= mc2
+                                        })
+                                        .map(|&(mr1, mc1, _, _)| (mr1, mc1))
+                                        .unwrap_or((hr, cid));
+                                    let name = self.wb.display_cell(self.sheet_idx, sr, sc);
+                                    let name = name.trim();
+                                    if name.is_empty() {
+                                        format!("{} 列", col_label(cid))
+                                    } else {
+                                        format!("{} 列（{}）", col_label(cid), name)
+                                    }
+                                } else {
+                                    format!("{} 列", col_label(cid))
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut is_on, col_text);
+                                    egui::ComboBox::from_id_salt(format!("ord{cid}"))
+                                        .selected_text(if is_asc { "升序" } else { "降序" })
+                                        .width(70.0)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut is_asc, true, "升序");
+                                            ui.selectable_value(&mut is_asc, false, "降序");
+                                        });
+                                    if ui.add_enabled(is_on && i > 0, egui::Button::new("↑").small()).clicked() {
+                                        up = Some(i);
+                                    }
+                                    if ui
+                                        .add_enabled(is_on && i + 1 < dlg.keys.len(), egui::Button::new("↓").small())
+                                        .clicked()
+                                    {
+                                        down = Some(i);
+                                    }
                                 });
-                            if ui.add_enabled(is_on && i > 0, egui::Button::new("↑").small()).clicked() {
-                                up = Some(i);
-                            }
-                            if ui
-                                .add_enabled(is_on && i + 1 < dlg.keys.len(), egui::Button::new("↓").small())
-                                .clicked()
-                            {
-                                down = Some(i);
+                                dlg.keys[i] = (cid, is_asc, is_on);
                             }
                         });
-                        dlg.keys[i] = (cid, is_asc, is_on);
-                    }
                     if let Some(i) = up {
                         dlg.keys.swap(i, i - 1);
                     }
@@ -28421,13 +28552,142 @@ impl SheetApp {
 
 
 
+    pub(crate) fn sort_expand_candidate(
+        &self,
+        current_rect: (u32, u32, u32, u32),
+        seed_cell: (u32, u32),
+    ) -> Option<(u32, u32, u32, u32)> {
+        let sheet = self.wb.sheet(self.sheet_idx);
+        let (r1, c1, r2, c2) = current_rect;
+        let is_nonempty = |rr: u32, cc: u32| {
+            sheet.get_view(rr, cc).is_some_and(|v| {
+                v.formula().is_some()
+                    || match v.value().as_ref() {
+                        sheetcore::Value::Empty => false,
+                        sheetcore::Value::Text(s) => !s.trim().is_empty(),
+                        _ => true,
+                    }
+            })
+        };
+        let seed = if is_nonempty(seed_cell.0, seed_cell.1) {
+            seed_cell
+        } else {
+            let seed_r = sheetcore::sort_filter::first_nonempty_row_in_cols(sheet, r1, r2, c1, c2)
+                .unwrap_or(r1);
+            (seed_r, c1)
+        };
+        let reg = Self::current_region_fast(sheet, seed.0, seed.1);
+        let expanded = (
+            reg.0.min(r1),
+            reg.1.min(c1),
+            reg.2.max(r2),
+            reg.3.max(c2),
+        );
+        (expanded.1 < c1 || expanded.3 > c2).then_some(expanded)
+    }
+
+    fn sort_warn_candidates(&self) -> Option<((u32, u32, u32, u32), (u32, u32, u32, u32))> {
+        let raw = self.sel_rect();
+        let sheet = self.wb.sheet(self.sheet_idx);
+        let single_merged = sheet
+            .merges
+            .iter()
+            .any(|&(mr1, mc1, mr2, mc2)| mr1 == raw.0 && mc1 == raw.1 && mr2 == raw.2 && mc2 == raw.3);
+        if (raw.0 == raw.2 && raw.1 == raw.3) || single_merged {
+            return None;
+        }
+        let current_rect = sheetcore::data_tools::record_move_bounds(sheet, raw)?;
+        let expanded_rect = self.sort_expand_candidate(current_rect, self.sel)?;
+        Some((current_rect, expanded_rect))
+    }
+
+    pub(crate) fn apply_sort_warn(&mut self, dlg: SortWarnDlg) {
+        let target = if dlg.expand { dlg.expanded_rect } else { dlg.current_rect };
+        if dlg.expand {
+            self.sel = (target.0, target.1);
+            self.sel_end = (target.2, target.3);
+        }
+        match dlg.action {
+            SortWarnAction::Quick { col, asc } => {
+                self.sort_region(target, col, asc);
+            }
+            SortWarnAction::Multi { orig_col } => {
+                self.open_data_dlg_with_col(0, Some(orig_col));
+            }
+            SortWarnAction::FilterDrop { header_row, col, asc } => {
+                if dlg.expand {
+                    let sheet = self.wb.sheet(self.sheet_idx);
+                    let auto_top = target
+                        .0
+                        .saturating_add(sheetcore::sort_filter::sort_header_rows(sheet, target));
+                    let data_top = (header_row + 1).max(auto_top);
+                    self.sort_region_data_only((data_top, target.1, target.2, target.3), col, asc);
+                } else {
+                    self.sort_region_data_only((header_row + 1, target.1, target.2, target.3), col, asc);
+                }
+            }
+        }
+    }
+
+    /// UI 入口（功能区/右键菜单）：局部列周围有相邻数据时按 WPS 弹出「排序提醒」，否则直接排序。
+    pub(crate) fn request_sort(&mut self, col: u32, asc: bool) {
+        if let Some((current_rect, expanded_rect)) = self.sort_warn_candidates() {
+            if self.rect_overlaps_any_pivot(self.sheet_idx, current_rect) {
+                self.status = "数据透视表请使用表内 ▾ 筛选箭头或右键「透视排序」进行排序".into();
+                return;
+            }
+            self.sort_warn_dlg = Some(SortWarnDlg {
+                owner: (self.doc_uid, self.wb.sheet(self.sheet_idx).identity),
+                current_rect,
+                expanded_rect,
+                action: SortWarnAction::Quick { col, asc },
+                expand: true,
+            });
+            return;
+        }
+        self.do_sort(col, asc);
+    }
+
+    /// UI 入口（功能区/右键菜单「自定义排序…」）：局部列周围有相邻数据时先弹 WPS「排序提醒」。
+    pub(crate) fn request_multi_sort(&mut self) {
+        let orig_col = self.sel.1;
+        if let Some((current_rect, expanded_rect)) = self.sort_warn_candidates() {
+            self.sort_warn_dlg = Some(SortWarnDlg {
+                owner: (self.doc_uid, self.wb.sheet(self.sheet_idx).identity),
+                current_rect,
+                expanded_rect,
+                action: SortWarnAction::Multi { orig_col },
+                expand: true,
+            });
+            return;
+        }
+        self.open_data_dlg_with_col(0, Some(orig_col));
+    }
+
     fn do_sort(&mut self, col: u32, asc: bool) {
         let (r, c) = self.sel;
         let sheet = self.wb.sheet(self.sheet_idx);
-        let mut region = Self::current_region_fast(sheet, r, c);
-        if self.sel != self.sel_end
-            && let Some((r1,c1,r2,c2)) = sheetcore::data_tools::record_move_bounds(sheet, self.sel_rect())
-        {
+        let bounded = (self.sel != self.sel_end)
+            .then(|| sheetcore::data_tools::record_move_bounds(sheet, self.sel_rect()))
+            .flatten();
+        let (seed_r, seed_c) = if sheet.get_view(r, c).is_some_and(|v| {
+            v.formula().is_some()
+                || match v.value().as_ref() {
+                    sheetcore::Value::Empty => false,
+                    sheetcore::Value::Text(s) => !s.trim().is_empty(),
+                    _ => true,
+                }
+        }) {
+            (r, c)
+        } else if let Some((br1, bc1, br2, bc2)) = bounded {
+            let sr = sheetcore::sort_filter::first_nonempty_row_in_cols(sheet, br1, br2, bc1, bc2)
+                .unwrap_or(r);
+            (sr, c.clamp(bc1, bc2))
+        } else {
+            (r, c)
+        };
+        let mut region = Self::current_region_fast(sheet, seed_r, seed_c);
+        if let Some((r1, c1, r2, c2)) = bounded {
             region = (region.0.min(r1), region.1.min(c1), region.2.max(r2), region.3.max(c2));
         }
         self.sort_region(region, col, asc);
@@ -28438,7 +28698,15 @@ impl SheetApp {
             self.status = "数据透视表请使用表内 ▾ 筛选箭头或右键「透视排序」进行排序".into();
             return;
         }
-        self.run_reorder(region, data_reorder::Operation::Rows { col, asc });
+        self.run_reorder(region, data_reorder::Operation::Rows { col, asc, detect_header: true });
+    }
+
+    pub(crate) fn sort_region_data_only(&mut self, data_region: (u32, u32, u32, u32), col: u32, asc: bool) {
+        if self.rect_overlaps_any_pivot(self.sheet_idx, data_region) {
+            self.status = "数据透视表请使用表内 ▾ 筛选箭头或右键「透视排序」进行排序".into();
+            return;
+        }
+        self.run_reorder(data_region, data_reorder::Operation::Rows { col, asc, detect_header: false });
     }
 
     /// 只清除筛选条件：保留筛选器（表头箭头仍在），恢复被筛选隐藏的行；
@@ -28628,6 +28896,7 @@ impl SheetApp {
         sheet.filter = Some(sheetcore::sort_filter::Filter::new(r1, c1, r2, c2));
         sheet.filter_dirty = true;
         self.record_filter_undo("启用自动筛选", before_filter, before_hidden);
+        self.clear_notice_tag("filter_err");
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.status = "已启用筛选：点表头的箭头选择要显示的值".into();
@@ -30854,10 +31123,10 @@ impl SheetApp {
             CtxAct::DisableFilter => {
                 self.disable_filter();
             }
-            CtxAct::SortAsc => self.do_sort(self.sel.1, true),
-            CtxAct::SortDesc => self.do_sort(self.sel.1, false),
+            CtxAct::SortAsc => self.request_sort(self.sel.1, true),
+            CtxAct::SortDesc => self.request_sort(self.sel.1, false),
             CtxAct::SortCustom => {
-                self.open_data_dlg(0);
+                self.request_multi_sort();
             }
             CtxAct::FormatCells => self.open_format_dialog(),
             CtxAct::Hyperlink => {
@@ -34714,6 +34983,7 @@ impl eframe::App for SheetApp {
         // 模态对话框打开时网格只画不响应；查找/替换、监视窗口与协作面板为非模态悬浮窗，不锁死主网格。
         self.dialog_modal = self.note_edit.is_some()
             || self.dv_alert.is_some()
+            || self.sort_warn_dlg.is_some()
             || self.fmt_dlg
             || self.profile_open
             || self.about_open
@@ -35242,6 +35512,7 @@ impl eframe::App for SheetApp {
         self.poll_navigation(ctx);
         self.find_dialog(ctx);
         self.find_all_window(ctx);
+        self.sort_warn_dialog(ctx);
         self.data_dialog(ctx);
         self.cf_manager(ctx);
         self.cf_quick_window(ctx);

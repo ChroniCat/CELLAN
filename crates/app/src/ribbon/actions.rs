@@ -1271,14 +1271,14 @@ impl SheetApp {
             "RefreshImport" => self.refresh_import(),
             "SortAscending" => {
                 let c = self.sel.1;
-                self.do_sort(c, true);
+                self.request_sort(c, true);
             }
             "SortDescending" => {
                 let c = self.sel.1;
-                self.do_sort(c, false);
+                self.request_sort(c, false);
             }
             "Filter" => self.start_filter(),
-            "MultiSort" => self.open_data_dlg(0),
+            "MultiSort" => self.request_multi_sort(),
             "RemoveDuplicates" => self.open_dedup_dialog(),
             // ---------------------------------------------------- 数据分析四件套
             "ForecastSheet" => {
