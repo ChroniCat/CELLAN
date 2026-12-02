@@ -39,6 +39,7 @@ pub(crate) struct SourceCells {
     spilled: crate::model::CellSet<CellRef>,
     clean_shell: Option<Arc<str>>,
     sst_arcs: Option<Arc<[Arc<str>]>>,
+    non_canonical_xfs: Option<Arc<CellStyles>>,
 }
 
 type Rect = (u32, u32, u32, u32);
@@ -85,6 +86,8 @@ pub(super) struct StyleMap {
     // Only a unique original cellXf can be reused: distinct raw XFs may
     // collapse to one modeled style (e.g. unmodeled alignment properties).
     xfs: HashMap<u16, Option<u16>>,
+    // Canonical (first/default) raw XF per modeled style ID, matching `SourceCells::non_canonical_xfs`.
+    canonical_xfs: HashMap<u16, u16>,
     derived_from: HashMap<u16, Option<u16>>,
     // umya may materialize a default font/alignment. These XF numbers are
     // candidates only for editing the existing cell, never for assigning a
@@ -95,6 +98,25 @@ pub(super) struct StyleMap {
 
 impl StyleMap {
     pub(super) fn new(ids: &HashMap<u16, u16>, styles: &StyleTable) -> Arc<Self> {
+        let mut canonical_xfs = HashMap::new();
+        for (&xf, &id) in ids {
+            canonical_xfs
+                .entry(id)
+                .and_modify(|cur: &mut u16| {
+                    if xf < *cur {
+                        *cur = xf;
+                    }
+                })
+                .or_insert(xf);
+        }
+        Self::with_canonical(ids, canonical_xfs, styles)
+    }
+
+    pub(super) fn with_canonical(
+        ids: &HashMap<u16, u16>,
+        canonical_xfs: HashMap<u16, u16>,
+        styles: &StyleTable,
+    ) -> Arc<Self> {
         let mut xfs = HashMap::new();
         for (&xf, &id) in ids {
             xfs.entry(id)
@@ -103,10 +125,27 @@ impl StyleMap {
         }
         Arc::new(Self {
             xfs,
+            canonical_xfs,
             derived_from: HashMap::new(),
             origin_only: HashMap::new(),
             original: styles.clone(),
         })
+    }
+
+    pub(super) fn has_only_direct_map(&self) -> bool {
+        self.derived_from.is_empty() && self.origin_only.is_empty()
+    }
+
+    pub(super) fn canonical_xf(&self, id: u16, current: &StyleTable) -> Option<u16> {
+        self.unchanged(id, current)
+            .then(|| self.canonical_xfs.get(&id).copied())
+            .flatten()
+    }
+
+    pub(super) fn has_ambiguous_entries(&self) -> bool {
+        !self.has_only_direct_map()
+            || self.xfs.get(&0) != Some(&Some(0))
+            || self.xfs.values().any(|v| v.is_none())
     }
 
     pub(super) fn recovered(
@@ -377,9 +416,29 @@ impl SourceCells {
     }
 
     fn original_xf(&self, sheet: &Sheet, key: CellRef, styles: &StyleTable) -> Option<(u16, u16)> {
-        match self.styles.get(&key).copied() {
-            Some(id) => Some((id, self.style_map.as_ref()?.editing_origin(id, styles)?)),
-            None if !sheet.row_styles.contains_key(&key.row) && !sheet.col_styles.contains_key(&key.col) => Some((0, 0)),
+        let base_sid = self.styles.get(&key).copied();
+        if let Some(nc) = self.non_canonical_xfs.as_deref()
+            && let Some(&raw_xf) = nc.get(&key)
+        {
+            let id = base_sid.unwrap_or(0);
+            if self.style_map.as_ref()?.unchanged(id, styles) {
+                return Some((id, raw_xf));
+            }
+        }
+        match base_sid {
+            Some(id) => {
+                let map = self.style_map.as_ref()?;
+                let origin = map.editing_origin(id, styles).or_else(|| {
+                    self.non_canonical_xfs
+                        .is_some()
+                        .then(|| map.canonical_xf(id, styles))
+                        .flatten()
+                })?;
+                Some((id, origin))
+            }
+            None if !sheet.row_styles.contains_key(&key.row) && !sheet.col_styles.contains_key(&key.col) => {
+                Some((0, 0))
+            }
             None => None,
         }
     }
@@ -394,9 +453,23 @@ impl SourceCells {
         &mut self,
         clean_shell: Option<Arc<str>>,
         sst_arcs: Option<Arc<[Arc<str>]>>,
+        non_canonical_xfs: Option<Arc<CellStyles>>,
     ) {
         self.clean_shell = clean_shell;
         self.sst_arcs = sst_arcs;
+        self.non_canonical_xfs = non_canonical_xfs;
+    }
+
+    pub(super) fn clean_shell(&self) -> Option<&str> {
+        self.clean_shell.as_deref()
+    }
+
+    pub(super) fn non_canonical_xfs(&self) -> Option<&CellStyles> {
+        self.non_canonical_xfs.as_deref()
+    }
+
+    pub(super) fn style_map_ref(&self) -> Option<&StyleMap> {
+        self.style_map.as_deref()
     }
 
     pub(super) fn base_styles(&self) -> &CellStyles {
@@ -466,6 +539,14 @@ impl SourceCells {
         let keep_sst_arcs = prior
             .filter(|old| old.strings == strings)
             .and_then(|old| old.sst_arcs.clone());
+        let keep_non_canonical_xfs = prior
+            .filter(|old| {
+                old.style_part == style_part
+                    && !sheet.styles_dirty
+                    && sheet.style_edits.is_empty()
+                    && old.styles == sheet.styles
+            })
+            .and_then(|old| old.non_canonical_xfs.clone());
         Some(Self {
             layout: crate::patch::layout_xml::Baseline::capture(sheet),
             store,
@@ -483,6 +564,7 @@ impl SourceCells {
             spilled: sheet.spilled.clone(),
             clean_shell: keep_shell,
             sst_arcs: keep_sst_arcs,
+            non_canonical_xfs: keep_non_canonical_xfs,
         })
     }
 }
@@ -2028,6 +2110,11 @@ fn use_parallel_rewrite(changes: &Changes, sheet: &Sheet) -> bool {
         dirty > 4_096
     } else {
         dirty.saturating_mul(10) >= sheet.len()
+            || (dirty >= 16_384
+                && sheet
+                    .source_cells
+                    .as_ref()
+                    .is_some_and(|s| s.clean_shell.is_some()))
     }
 }
 
@@ -2052,8 +2139,9 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
         || !use_parallel_rewrite(changes, sheet)
         || !changes.styles.rows.is_empty()
         || !changes.styles.cols.is_empty()
-        || !changes.styles.updates.is_empty()
         || !changes.styles.dynamic.is_empty()
+        || (!changes.styles.updates.is_empty()
+            && (!sheet.row_styles.is_empty() || !sheet.col_styles.is_empty()))
         || changes.layout.is_some()
         || changes.freeze_edit
         || changes.filter_xml.is_some()
@@ -2068,34 +2156,43 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
     }
 
     let mut direct_xf: Vec<Option<u16>> = vec![Some(0)];
+    let mut canonical_xf_vec: Vec<Option<u16>> = Vec::new();
+    let mut style_unchanged_vec: Vec<bool> = Vec::new();
+    let mut use_orig_xf_ctx = false;
     let has_any_styles = !sheet.styles.is_empty()
         || !sheet.row_styles.is_empty()
         || !sheet.col_styles.is_empty()
+        || !changes.styles.updates.is_empty()
         || sheet
             .source_cells
             .as_ref()
             .is_some_and(|s| !s.styles.is_empty() || !s.row_styles.is_empty() || !s.col_styles.is_empty());
     if has_any_styles {
-        let Some(map) = sheet.source_cells.as_ref().and_then(|s| s.style_map.as_ref()) else {
+        let Some(source) = sheet.source_cells.as_ref() else {
+            return Ok(None);
+        };
+        let Some(map) = source.style_map.as_ref() else {
             return Ok(None);
         };
         if !map.derived_from.is_empty() || !map.origin_only.is_empty() {
             return Ok(None);
         }
-        direct_xf.resize(wb.styles.len().max(1), None);
+        let n_styles = wb.styles.len().max(1);
+        direct_xf.resize(n_styles, None);
         direct_xf[0] = Some(0);
         let mut any_ambiguous = false;
+        let mut zero_ambiguous = false;
         for (&sid, &opt) in &map.xfs {
             let Some(xf) = opt else {
                 if sid == 0 {
-                    return Ok(None);
+                    zero_ambiguous = true;
                 }
                 any_ambiguous = true;
                 continue;
             };
             if map.xf(sid, &wb.styles) != Some(xf) {
                 if sid == 0 {
-                    return Ok(None);
+                    zero_ambiguous = true;
                 }
                 any_ambiguous = true;
                 continue;
@@ -2106,23 +2203,85 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
             }
             direct_xf[idx] = Some(xf);
         }
-        if direct_xf[0] != Some(0) {
-            return Ok(None);
+        let all_style_edits_covered = sheet
+            .style_edits
+            .iter()
+            .all(|key| changes.styles.updates.contains_key(&key));
+        let styles_consistent = if changes.styles.updates.is_empty() {
+            sheet.styles == source.styles
+        } else {
+            sheet.styles_dirty || !sheet.style_edits.is_empty()
+        };
+        let can_orig_xf = source.non_canonical_xfs.is_some()
+            && sheet.row_styles.is_empty()
+            && sheet.col_styles.is_empty()
+            && all_style_edits_covered
+            && styles_consistent;
+        if !changes.styles.updates.is_empty() {
+            if !can_orig_xf {
+                return Ok(None);
+            }
+            use_orig_xf_ctx = true;
         }
-        if any_ambiguous || map.xfs.len() < wb.styles.len() {
-            // Only decline if THIS sheet actually references an ambiguous/unmapped style ID.
-            for &sid in sheet.row_styles.values().chain(sheet.col_styles.values()) {
-                if direct_xf.get(usize::from(sid)).copied().flatten().is_none() {
+        if zero_ambiguous || direct_xf[0] != Some(0) {
+            if !can_orig_xf {
+                return Ok(None);
+            }
+            use_orig_xf_ctx = true;
+        }
+        if use_orig_xf_ctx || any_ambiguous || map.xfs.len() < wb.styles.len() {
+            if can_orig_xf {
+                canonical_xf_vec.resize(n_styles, None);
+                style_unchanged_vec.resize(n_styles, false);
+                for sid in 0..n_styles as u16 {
+                    style_unchanged_vec[usize::from(sid)] = map.unchanged(sid, &wb.styles);
+                    canonical_xf_vec[usize::from(sid)] = map.canonical_xf(sid, &wb.styles);
+                }
+                let mut missing = false;
+                for (key, &sid) in sheet.styles.iter() {
+                    let idx = usize::from(sid);
+                    let ok = direct_xf.get(idx).copied().flatten().is_some()
+                        || (style_unchanged_vec.get(idx).copied().unwrap_or(false)
+                            && (sid == 0
+                                || canonical_xf_vec.get(idx).copied().flatten().is_some()))
+                        || changes.styles.updates.contains_key(&key);
+                    if !ok {
+                        missing = true;
+                        break;
+                    }
+                }
+                if missing {
                     return Ok(None);
                 }
-            }
-            for (_, &sid) in sheet.styles.iter() {
-                if direct_xf.get(usize::from(sid)).copied().flatten().is_none() {
-                    return Ok(None);
+                use_orig_xf_ctx = true;
+            } else {
+                // Only decline if THIS sheet actually references an ambiguous/unmapped style ID.
+                for &sid in sheet.row_styles.values().chain(sheet.col_styles.values()) {
+                    if direct_xf.get(usize::from(sid)).copied().flatten().is_none() {
+                        return Ok(None);
+                    }
+                }
+                for (_, &sid) in sheet.styles.iter() {
+                    if direct_xf.get(usize::from(sid)).copied().flatten().is_none() {
+                        return Ok(None);
+                    }
                 }
             }
         }
     }
+    let orig_xf_ctx = if use_orig_xf_ctx {
+        let source = sheet.source_cells.as_ref().unwrap();
+        Some(super::fresh::OrigXfContext {
+            base_styles: &source.styles,
+            non_canonical_xfs: source.non_canonical_xfs.as_deref().unwrap(),
+            canonical_xf: &canonical_xf_vec,
+            style_unchanged: &style_unchanged_vec,
+            style_edits: &sheet.style_edits,
+            xf_overrides: (!changes.styles.updates.is_empty()).then_some(&changes.styles.updates),
+        })
+    } else {
+        None
+    };
 
     // Build SST reverse-lookup once when `source.sst_arcs` is available so both the
     // zero-decompression `clean_shell` path and the decompressed fallback path keep
@@ -2147,93 +2306,119 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
         None
     };
 
+    fn extract_ws_prefix(xml: &str) -> Option<(&str, String)> {
+        let trimmed = xml.trim_start_matches('\u{feff}').trim_start();
+        let after_decl = if let Some(rest) = trimmed.strip_prefix("<?xml") {
+            let end_decl = rest.find("?>")?;
+            rest[end_decl + 2..].trim_start()
+        } else {
+            trimmed
+        };
+        let rest = after_decl.strip_prefix('<')?;
+        let name_end = rest
+            .bytes()
+            .position(|b| b.is_ascii_whitespace() || b == b'>' || b == b'/')?;
+        let root_qname = &rest[..name_end];
+        if !rest
+            .as_bytes()
+            .get(name_end)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+        {
+            return None;
+        }
+        match root_qname.split_once(':') {
+            Some((p, "worksheet")) if !p.is_empty() => Some((root_qname, format!("{p}:"))),
+            None if root_qname == "worksheet" => Some((root_qname, String::new())),
+            _ => None,
+        }
+    }
+
     // Zero-decompression fast path when `load_diag` captured a verified clean `<worksheet>` shell!
     if let Some(source) = sheet.source_cells.as_ref()
         && let Some(cached_shell) = source.clean_shell.as_deref()
-        && let Some(sd_pos) = cached_shell.find("<sheetData/>")
+        && let Some((root_qname, prefix)) = extract_ws_prefix(cached_shell)
     {
-        let header = &cached_shell[..sd_pos];
-        let footer = &cached_shell[sd_pos + "<sheetData/>".len()..];
-        let updated_header = super::fresh::update_dimension_in_header(
-            header,
-            "worksheet",
-            super::fresh::sheet_styled_bounds(sheet),
-        );
-        let mut shell = String::with_capacity(updated_header.len() + 12 + footer.len());
-        shell.push_str(&updated_header);
-        shell.push_str("<sheetData/>");
-        shell.push_str(footer);
+        let sd_empty = format!("<{prefix}sheetData/>");
+        if let Some(sd_pos) = cached_shell.find(&sd_empty) {
+            let header = &cached_shell[..sd_pos];
+            let footer = &cached_shell[sd_pos + sd_empty.len()..];
+            let updated_header = super::fresh::update_dimension_in_header(
+                header,
+                root_qname,
+                super::fresh::sheet_styled_bounds(sheet),
+            );
+            let mut shell =
+                String::with_capacity(updated_header.len() + sd_empty.len() + footer.len());
+            shell.push_str(&updated_header);
+            shell.push_str(&sd_empty);
+            shell.push_str(footer);
 
-        let used_sst_before = sst_exists
-            && if sst_arcs.is_some() {
-                changes.any_text_changed
-            } else {
-                true
+            let used_sst_before = sst_exists
+                && if sst_arcs.is_some() {
+                    changes.any_text_changed
+                } else {
+                    true
+                };
+            let Some((mini, sig)) = super::fresh::write_sheet_parallel_zip_bands_with_orig_xf(
+                part,
+                &shell,
+                sheet,
+                sst_lookup,
+                &direct_xf,
+                orig_xf_ctx.as_ref(),
+                formula_names,
+                max_bands,
+                Some(1),
+                sheet.col_styles_dirty,
+            )?
+            else {
+                return Ok(None);
             };
-        let Some((mini, sig)) = super::fresh::write_sheet_parallel_zip_bands(
-            part,
-            &shell,
-            sheet,
-            sst_lookup,
-            &direct_xf,
-            formula_names,
-            max_bands,
-        )?
-        else {
-            return Ok(None);
-        };
-        return Ok(Some((mini, sig, used_sst_before)));
+            return Ok(Some((mini, sig, used_sst_before)));
+        }
     }
 
     let base_xml = super::read_zip_text(zip, part)?;
-    let trimmed = base_xml.trim_start_matches('\u{feff}').trim_start();
-    let after_decl = if let Some(rest) = trimmed.strip_prefix("<?xml") {
-        let Some(end_decl) = rest.find("?>") else {
-            return Ok(None);
-        };
-        rest[end_decl + 2..].trim_start()
-    } else {
-        trimmed
-    };
-    if !after_decl.starts_with("<worksheet")
-        || !after_decl
-            .as_bytes()
-            .get("<worksheet".len())
-            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
-    {
+    let Some((root_qname, prefix)) = extract_ws_prefix(&base_xml) else {
         return Ok(None);
-    }
+    };
+    let sd_open = format!("<{prefix}sheetData");
+    let sd_open_bytes = sd_open.as_bytes();
+    let sd_empty = format!("<{prefix}sheetData/>");
+    let sd_close = format!("</{prefix}sheetData>");
 
     let bytes = base_xml.as_bytes();
-    let Some(sd_rel) = super::sheets::stream::simd_memchr(b'<', bytes).and_then(|_| {
+    let Some(sd_rel) = ({
         let mut search = 0usize;
-        while search + 10 <= bytes.len() {
-            let rel = super::sheets::stream::simd_memchr(b's', &bytes[search..])?;
+        let mut found = None;
+        while search + sd_open_bytes.len() <= bytes.len() {
+            let Some(rel) = super::sheets::stream::simd_memchr(b'<', &bytes[search..]) else {
+                break;
+            };
             let pos = search + rel;
-            if pos > 0
-                && bytes[pos - 1] == b'<'
-                && bytes[pos..].starts_with(b"sheetData")
+            if bytes[pos..].starts_with(sd_open_bytes)
                 && bytes
-                    .get(pos + 9)
+                    .get(pos + sd_open_bytes.len())
                     .is_some_and(|b| *b == b'>' || *b == b'/' || b.is_ascii_whitespace())
             {
-                return Some(pos - 1);
+                found = Some(pos);
+                break;
             }
             search = pos + 1;
         }
-        None
+        found
     }) else {
         return Ok(None);
     };
-    let Some(gt_rel) = super::sheets::stream::simd_memchr(b'>', &bytes[sd_rel + 10..]) else {
+    let Some(gt_rel) = super::sheets::stream::simd_memchr(b'>', &bytes[sd_rel + sd_open_bytes.len()..]) else {
         return Ok(None);
     };
-    let sd_gt = sd_rel + 10 + gt_rel;
+    let sd_gt = sd_rel + sd_open_bytes.len() + gt_rel;
     let header = &base_xml[..sd_rel];
     let (data_inner, footer) = if bytes[sd_gt - 1] == b'/' {
         (&[][..], &base_xml[sd_gt + 1..])
     } else {
-        let Some(close_pos) = base_xml.rfind("</sheetData>") else {
+        let Some(close_pos) = base_xml.rfind(&sd_close) else {
             return Ok(None);
         };
         if close_pos < sd_gt + 1 {
@@ -2241,7 +2426,7 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
         }
         (
             &bytes[sd_gt + 1..close_pos],
-            &base_xml[close_pos + "</sheetData>".len()..],
+            &base_xml[close_pos + sd_close.len()..],
         )
     };
 
@@ -2268,22 +2453,25 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
         };
     let updated_header = super::fresh::update_dimension_in_header(
         header,
-        "worksheet",
+        root_qname,
         super::fresh::sheet_styled_bounds(sheet),
     );
-    let mut shell = String::with_capacity(updated_header.len() + 12 + footer.len());
+    let mut shell = String::with_capacity(updated_header.len() + sd_empty.len() + footer.len());
     shell.push_str(&updated_header);
-    shell.push_str("<sheetData/>");
+    shell.push_str(&sd_empty);
     shell.push_str(footer);
 
-    let Some((mini, sig)) = super::fresh::write_sheet_parallel_zip_bands(
+    let Some((mini, sig)) = super::fresh::write_sheet_parallel_zip_bands_with_orig_xf(
         part,
         &shell,
         sheet,
         sst_lookup,
         &direct_xf,
+        orig_xf_ctx.as_ref(),
         formula_names,
         max_bands,
+        Some(1),
+        sheet.col_styles_dirty,
     )?
     else {
         return Ok(None);
@@ -2484,7 +2672,14 @@ pub(super) fn write_with_style_receipt(
         }
         let origin_only=old.origin_only.iter().filter(|(id,_)|old.unchanged(**id,&wb.styles))
             .map(|(&id,&origin)|(id,origin)).collect();
-        updated_map = Some(Arc::new(StyleMap { xfs: mapped, derived_from, origin_only, original: wb.styles.clone() }));
+        let mut canonical_xfs = old.canonical_xfs.clone();
+        canonical_xfs.retain(|&id, _| old.unchanged(id, &wb.styles));
+        for (&id, &opt) in &mapped {
+            if let Some(xf) = opt {
+                canonical_xfs.entry(id).or_insert(xf);
+            }
+        }
+        updated_map = Some(Arc::new(StyleMap { xfs: mapped, canonical_xfs, derived_from, origin_only, original: wb.styles.clone() }));
         let style_bytes = xml.into_bytes();
         let mut crc = flate2::Crc::new();
         crc.update(&style_bytes);
@@ -3725,6 +3920,31 @@ mod tests {
         style.italic = true;
         let id = wb.styles.intern(style);
         wb.sheets[0].set_style(0, 0, id);
+        let target = dir.path().join("resolved-via-non-canonical.xlsx");
+        assert!(
+            write_if_supported(&file, &target, &wb).unwrap(),
+            "exact per-cell non_canonical_xfs resolves A1's raw XF 1 safely"
+        );
+        let styles_out = crate::xlsx::read_zip_text(
+            &mut zip::ZipArchive::new(File::open(&target).unwrap()).unwrap(),
+            "xl/styles.xml",
+        )
+        .unwrap();
+        assert!(
+            styles_out.matches(r#"e:tag="left""#).count() == 2,
+            "derived XF for A1 must clone e:tag=\"left\" from raw XF 1: {styles_out}"
+        );
+        assert!(
+            styles_out.matches(r#"e:tag="right""#).count() == 1,
+            "B1's e:tag=\"right\" must remain untouched: {styles_out}"
+        );
+        let (reloaded, diag_re) = load_diag(&target).unwrap();
+        assert!(diag_re.is_complete());
+        assert!(reloaded.styles.get(reloaded.sheets[0].style_of(0, 0)).italic);
+        assert!(!reloaded.styles.get(reloaded.sheets[0].style_of(0, 1)).italic);
+
+        // Without per-cell non_canonical_xfs, raw XF 1 vs 2 is genuinely ambiguous and must reject.
+        wb.sheets[0].source_cells.as_mut().unwrap().non_canonical_xfs = None;
         let target = dir.path().join("ambiguous.xlsx");
         assert!(!write_if_supported(&file, &target, &wb).unwrap());
         assert!(!target.exists());

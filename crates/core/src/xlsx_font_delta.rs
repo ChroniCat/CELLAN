@@ -108,12 +108,24 @@ fn find_attr_value_range(xml: &str, tag_start: usize, tag_end: usize, target: &s
     None
 }
 
-fn parse_fragment(root_open: &str, raw: &str) -> Option<(String, usize)> {
-    let mut wrapped = String::with_capacity(root_open.len() + raw.len() + "</styleSheet>".len());
+fn parse_fragment(root_open: &str, root_qname: &str, raw: &str) -> Option<(String, usize)> {
+    let mut wrapped =
+        String::with_capacity(root_open.len() + raw.len() + root_qname.len() + 3);
     wrapped.push_str(root_open);
     wrapped.push_str(raw);
-    wrapped.push_str("</styleSheet>");
+    wrapped.push_str("</");
+    wrapped.push_str(root_qname);
+    wrapped.push('>');
     Some((wrapped, root_open.len()))
+}
+
+fn node_matches_ns_prefix(node: Node<'_, '_>, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        node.default_namespace() == Some(NS)
+    } else {
+        let p = prefix.trim_end_matches(':');
+        node.tag_name().namespace() == Some(NS) && node.lookup_namespace_uri(Some(p)) == Some(NS)
+    }
 }
 
 fn shift_range(r: Range<usize>, wrap_offset: usize, xml_start: usize) -> Range<usize> {
@@ -192,7 +204,7 @@ impl Paint {
         }
         Some(Self::Indexed(n.attribute("indexed")?.parse().ok()?))
     }
-    fn xml(self, tag: &str) -> Option<String> {
+    fn xml(self, prefix: &str, tag: &str) -> Option<String> {
         let attrs = match self {
             Self::Rgb(color) => format!("rgb=\"{}\"", argb(color)),
             Self::Indexed(i) if i <= 65 => format!("indexed=\"{i}\""),
@@ -201,7 +213,7 @@ impl Paint {
             }
             _ => return None,
         };
-        Some(format!("<{tag} {attrs}/>"))
+        Some(format!("<{prefix}{tag} {attrs}/>"))
     }
     fn model(
         color: Option<[u8; 3]>,
@@ -278,7 +290,7 @@ impl<'a> Pattern<'a> {
         }
         Some(out)
     }
-    fn xml(&self) -> Option<String> {
+    fn xml(&self, prefix: &str) -> Option<String> {
         if !matches!(
             self.kind,
             "none"
@@ -307,16 +319,22 @@ impl<'a> Pattern<'a> {
             .bg
             .or_else(|| (self.kind == "solid").then_some(Paint::Indexed(64)));
         if self.fg.is_none() && bg.is_none() {
-            return Some(format!("<fill><patternFill patternType=\"{}\"/></fill>", self.kind));
+            return Some(format!(
+                "<{prefix}fill><{prefix}patternFill patternType=\"{}\"/></{prefix}fill>",
+                self.kind
+            ));
         }
-        let mut out = format!("<fill><patternFill patternType=\"{}\">", self.kind);
+        let mut out = format!(
+            "<{prefix}fill><{prefix}patternFill patternType=\"{}\">",
+            self.kind
+        );
         if let Some(c) = self.fg {
-            out.push_str(&c.xml("fgColor")?);
+            out.push_str(&c.xml(prefix, "fgColor")?);
         }
         if let Some(c) = bg {
-            out.push_str(&c.xml("bgColor")?);
+            out.push_str(&c.xml(prefix, "bgColor")?);
         }
-        out.push_str("</patternFill></fill>");
+        out.push_str(&format!("</{prefix}patternFill></{prefix}fill>"));
         Some(out)
     }
 }
@@ -326,6 +344,7 @@ impl<'a> Pattern<'a> {
 fn border_variant(
     xml: &str,
     border: Node<'_, '_>,
+    prefix: &str,
     old: &CellStyle,
     new: &CellStyle,
 ) -> Option<String> {
@@ -342,12 +361,12 @@ fn border_variant(
         "none", "thin", "medium", "thick", "double", "dashed", "dotted", "hair",
         "dashDot", "dashDotDot", "mediumDashed", "mediumDashDot", "mediumDashDotDot", "slantDashDot",
     ];
-    if border.default_namespace() != Some(NS) {
+    if !node_matches_ns_prefix(border, prefix) {
         return None;
     }
     let range = border.range();
     let raw = &xml[range.clone()];
-    if !raw.starts_with("<border") {
+    if !raw.starts_with(&format!("<{prefix}border")) {
         return None;
     }
     let mut edits = Vec::new();
@@ -391,7 +410,7 @@ fn border_variant(
                     return None;
                 }
             }
-            format!("<{name}/>")
+            format!("<{prefix}{name}/>")
         } else {
             let color = if was.color == want.color && color.is_some() {
                 xml[color?.range()].to_owned()
@@ -399,9 +418,9 @@ fn border_variant(
                 if color.is_some_and(|c| !ordinary_border_color(c, was.color)) {
                     return None;
                 }
-                format!("<color rgb=\"{}\"/>", argb(want.color))
+                format!("<{prefix}color rgb=\"{}\"/>", argb(want.color))
             };
-            format!("<{name} style=\"{style}\">{color}</{name}>")
+            format!("<{prefix}{name} style=\"{style}\">{color}</{prefix}{name}>")
         };
         if let Some(side) = side {
             edits.push((side.range(), replacement));
@@ -420,7 +439,10 @@ fn border_variant(
     }
     if !end_insert.is_empty() {
         if raw.ends_with("/>") {
-            edits.push((range.end - 2..range.end, format!(">{end_insert}</border>")));
+            edits.push((
+                range.end - 2..range.end,
+                format!(">{end_insert}</{prefix}border>"),
+            ));
         } else {
             let pos = range.start + raw.rfind("</")?;
             edits.push((pos..pos, end_insert));
@@ -438,6 +460,7 @@ fn ordinary_border_color(c: Node<'_, '_>, expected: [u8; 3]) -> bool {
 }
 
 struct NumberFormats<'a> {
+    prefix: String,
     table: Option<Table<'a>>,
     before_fonts: usize,
     codes: HashMap<u16, String>,
@@ -492,8 +515,9 @@ impl<'a> NumberFormats<'a> {
         self.next = id.checked_add(1);
         self.codes.insert(id, canonical.into());
         let escaped = quick_xml::escape::escape(canonical);
+        let p = &self.prefix;
         self.added.push(format!(
-            "<numFmt numFmtId=\"{id}\" formatCode=\"{escaped}\"/>"
+            "<{p}numFmt numFmtId=\"{id}\" formatCode=\"{escaped}\"/>"
         ));
         Some(id)
     }
@@ -506,10 +530,11 @@ impl<'a> NumberFormats<'a> {
             table.added = self.added;
             table.changes(edits);
         } else {
+            let p = &self.prefix;
             edits.push((
                 self.before_fonts..self.before_fonts,
                 format!(
-                    "<numFmts count=\"{}\">{}</numFmts>",
+                    "<{p}numFmts count=\"{}\">{}</{p}numFmts>",
                     self.added.len(),
                     self.added.concat()
                 ),
@@ -581,6 +606,8 @@ impl<'a> Default for SectionSlot<'a> {
 pub(super) struct Styles<'a> {
     xml: &'a str,
     root_open: String,
+    root_qname: String,
+    prefix: String,
     fonts: Table<'a>,
     fills: Option<Table<'a>>,
     borders: Option<Table<'a>>,
@@ -598,6 +625,9 @@ impl<'a> Styles<'a> {
         let mut reader = Reader::from_str(xml);
         let mut depth = 0usize;
         let mut root_open = String::new();
+        let mut root_qname = String::new();
+        let mut prefix = String::new();
+        let mut ns_attr_key = String::new();
         let mut saw_root = false;
 
         let mut fonts_slot = SectionSlot::default();
@@ -639,31 +669,50 @@ impl<'a> Styles<'a> {
                     }
 
                     if depth == 0 {
-                        if saw_root || name != "styleSheet" {
+                        if saw_root {
                             return None;
                         }
-                        let mut default_ns_ok = false;
+                        let (pfx, local) = match name.split_once(':') {
+                            Some((p, l)) if !p.is_empty() => (p, l),
+                            None => ("", name),
+                            _ => return None,
+                        };
+                        if local != "styleSheet" || empty {
+                            return None;
+                        }
+                        ns_attr_key = if pfx.is_empty() {
+                            "xmlns".to_owned()
+                        } else {
+                            format!("xmlns:{pfx}")
+                        };
+                        let mut root_ns_ok = false;
                         for a in e.attributes() {
                             let a = a.ok()?;
-                            if a.key.as_ref() == "xmlns"
+                            if a.key.as_ref() == ns_attr_key.as_str()
                                 && quick_xml::escape::unescape(&a.value).ok().as_deref() == Some(NS)
                             {
-                                default_ns_ok = true;
+                                root_ns_ok = true;
                             }
                         }
-                        if !default_ns_ok || empty {
+                        if !root_ns_ok {
                             return None;
                         }
                         root_open = xml[start..end].to_owned();
+                        root_qname = name.to_owned();
+                        prefix = if pfx.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{pfx}:")
+                        };
                         saw_root = true;
                         depth = 1;
                     } else if depth == 1 {
-                        if let Some(sec) = Section::from_tag(name) {
+                        if let Some(sec) = name.strip_prefix(&prefix).and_then(Section::from_tag) {
                             let mut bad_ns = false;
                             let mut count_val: Option<usize> = None;
                             for a in e.attributes() {
                                 let a = a.ok()?;
-                                if a.key.as_ref() == "xmlns"
+                                if a.key.as_ref() == ns_attr_key.as_str()
                                     && quick_xml::escape::unescape(&a.value).ok().as_deref() != Some(NS)
                                 {
                                     bad_ns = true;
@@ -691,7 +740,8 @@ impl<'a> Styles<'a> {
                                     && count_val == Some(0)
                                     && count_range.is_some()
                                     && xml[start..end].ends_with("/>")
-                                    && xml[start..end].starts_with(&format!("<{}", sec.tag_name()));
+                                    && xml[start..end]
+                                        .starts_with(&format!("<{prefix}{}", sec.tag_name()));
                                 let slot = match sec {
                                     Section::NumFmts => &mut num_fmts_slot,
                                     Section::Fonts => &mut fonts_slot,
@@ -706,7 +756,7 @@ impl<'a> Styles<'a> {
                                         rows: Vec::new(),
                                         count: count_range.unwrap(),
                                         end: end - 2,
-                                        close_empty: Some(format!("</{}>", sec.tag_name())),
+                                        close_empty: Some(format!("</{prefix}{}>", sec.tag_name())),
                                         added: Vec::new(),
                                         lookup: None,
                                     });
@@ -726,7 +776,7 @@ impl<'a> Styles<'a> {
                     } else if depth == 2 {
                         if let Some((sec, _, _, _, ref mut rows, ref mut valid)) = active {
                             let item_name = sec.item_name();
-                            if name != item_name {
+                            if name.strip_prefix(&prefix) != Some(item_name) {
                                 *valid = false;
                             }
                             let mut bad_ns = false;
@@ -736,7 +786,7 @@ impl<'a> Styles<'a> {
                                 for a in e.attributes() {
                                     let a = a.ok()?;
                                     let k = a.key.as_ref();
-                                    if k == "xmlns" {
+                                    if k == ns_attr_key.as_str() {
                                         if quick_xml::escape::unescape(&a.value).ok().as_deref() != Some(NS) {
                                             bad_ns = true;
                                         }
@@ -782,7 +832,7 @@ impl<'a> Styles<'a> {
                             } else {
                                 for a in e.attributes() {
                                     let a = a.ok()?;
-                                    if a.key.as_ref() == "xmlns"
+                                    if a.key.as_ref() == ns_attr_key.as_str()
                                         && quick_xml::escape::unescape(&a.value).ok().as_deref() != Some(NS)
                                     {
                                         bad_ns = true;
@@ -808,7 +858,7 @@ impl<'a> Styles<'a> {
                 Event::End(_) => {
                     if depth == 2 && active.is_some() {
                         let (sec, _sec_start, count_range, count_val, rows, valid) = active.take().unwrap();
-                        let close = format!("</{}>", sec.tag_name());
+                        let close = format!("</{prefix}{}>", sec.tag_name());
                         if sec == Section::CellStyleXfs {
                             if cell_style_xfs_count_seen == 1 && valid {
                                 cell_style_xfs_rows = rows;
@@ -863,6 +913,7 @@ impl<'a> Styles<'a> {
             && (num_fmts_slot.seen == 0 || (num_fmts_slot.seen == 1 && num_fmts_slot.valid))
         {
             Some(NumberFormats {
+                prefix: prefix.clone(),
                 table: num_fmts_slot.table,
                 before_fonts: before_fonts?,
                 codes: num_fmt_codes,
@@ -877,6 +928,8 @@ impl<'a> Styles<'a> {
         Some(Self {
             xml,
             root_open,
+            root_qname,
+            prefix,
             fonts,
             fills,
             borders,
@@ -964,7 +1017,7 @@ impl<'a> Styles<'a> {
         if fill_changed {
             let original = self.component(base, "fillId", "applyFill")?;
             let fill_range = self.row_range("fills", original)?;
-            let (wrapped, _) = parse_fragment(&self.root_open, &self.xml[fill_range])?;
+            let (wrapped, _) = parse_fragment(&self.root_open, &self.root_qname, &self.xml[fill_range])?;
             let doc = Document::parse(&wrapped).ok()?;
             let fill_node = doc.root_element().first_element_child()?;
             let mut actual = Pattern::raw(fill_node)?;
@@ -978,18 +1031,18 @@ impl<'a> Styles<'a> {
             if actual != expected {
                 return None;
             }
-            let fill = Pattern::model(styles, id)?.xml()?;
+            let fill = Pattern::model(styles, id)?.xml(&self.prefix)?;
             fields.push(("fillId", self.fills.as_mut()?.intern(self.xml, fill)?));
             fields.push(("applyFill", 1));
         }
         if old.border != new.border {
             let original = self.component(base, "borderId", "applyBorder")?;
             let border_range = self.row_range("borders", original)?;
-            let (wrapped, wrap_off) = parse_fragment(&self.root_open, &self.xml[border_range])?;
+            let (wrapped, wrap_off) = parse_fragment(&self.root_open, &self.root_qname, &self.xml[border_range])?;
             let doc = Document::parse(&wrapped).ok()?;
             let border_node = doc.root_element().first_element_child()?;
             let _ = wrap_off;
-            let value = border_variant(&wrapped, border_node, old, new)?;
+            let value = border_variant(&wrapped, border_node, &self.prefix, old, new)?;
             fields.push(("borderId", self.borders.as_mut()?.intern(self.xml, value)?));
             fields.push(("applyBorder", 1));
         }
@@ -1010,7 +1063,7 @@ impl<'a> Styles<'a> {
 
     fn component(&self, base: u16, id: &str, apply: &str) -> Option<u16> {
         let xf_range = self.row_range("cellXfs", base)?;
-        let (wrapped, _) = parse_fragment(&self.root_open, &self.xml[xf_range])?;
+        let (wrapped, _) = parse_fragment(&self.root_open, &self.root_qname, &self.xml[xf_range])?;
         let doc = Document::parse(&wrapped).ok()?;
         let xf = doc.root_element().first_element_child()?;
         let local = xf.attribute(id).unwrap_or("0").parse().ok()?;
@@ -1024,7 +1077,7 @@ impl<'a> Styles<'a> {
             // Only the default component of the implicit Normal style is unambiguous.
             let inherited = match self.row_range("cellStyleXfs", parent) {
                 Some(prange) => {
-                    let (pw, _) = parse_fragment(&self.root_open, &self.xml[prange])?;
+                    let (pw, _) = parse_fragment(&self.root_open, &self.root_qname, &self.xml[prange])?;
                     let pdoc = Document::parse(&pw).ok()?;
                     let prow = pdoc.root_element().first_element_child()?;
                     prow.attribute(id).unwrap_or("0").parse::<u16>().ok()?
@@ -1050,12 +1103,13 @@ impl<'a> Styles<'a> {
         want_theme: Option<crate::style_theme::ThemeRef>,
     ) -> Option<u16> {
         let font_range = self.row_range("fonts", font_id)?;
-        let (wrapped, wrap_off) = parse_fragment(&self.root_open, &self.xml[font_range.clone()])?;
+        let (wrapped, wrap_off) = parse_fragment(&self.root_open, &self.root_qname, &self.xml[font_range.clone()])?;
         let doc = Document::parse(&wrapped).ok()?;
         let font = doc.root_element().first_element_child()?;
-        if font.default_namespace() != Some(NS) {
+        if !node_matches_ns_prefix(font, &self.prefix) {
             return None;
         }
+        let p = &self.prefix;
         let map_r = |r: Range<usize>| shift_range(r, wrap_off, font_range.start);
         let mut edits = Vec::new();
         let mut prefix = String::new();
@@ -1077,7 +1131,7 @@ impl<'a> Styles<'a> {
                 }
                 edits.push((map_r(attr.range_value()), escaped.to_string()));
             } else if old.font.is_empty() {
-                prefix.push_str(&format!("<name val=\"{escaped}\"/>"));
+                prefix.push_str(&format!("<{p}name val=\"{escaped}\"/>"));
             } else {
                 return None;
             }
@@ -1121,13 +1175,13 @@ impl<'a> Styles<'a> {
                 edits.push((
                     map_r(prop.range()),
                     if want {
-                        format!("<{name}/>")
+                        format!("<{p}{name}/>")
                     } else {
                         String::new()
                     },
                 ));
             } else if want {
-                prefix.push_str(&format!("<{name}/>"));
+                prefix.push_str(&format!("<{p}{name}/>"));
             }
         }
         if (old.underline, old.double_underline, old.accounting_underline) != (new.underline, new.double_underline, new.accounting_underline) {
@@ -1148,11 +1202,11 @@ impl<'a> Styles<'a> {
                 return None;
             }
             let replacement = match (new.underline, new.double_underline, new.accounting_underline) {
-                (true, true, false) => r#"<u val="double"/>"#,
-                (true, false, false) => "<u/>",
-                (true, true, true) => r#"<u val="doubleAccounting"/>"#,
-                (true, false, true) => r#"<u val="singleAccounting"/>"#,
-                _ => "",
+                (true, true, false) => format!("<{p}u val=\"double\"/>"),
+                (true, false, false) => format!("<{p}u/>"),
+                (true, true, true) => format!("<{p}u val=\"doubleAccounting\"/>"),
+                (true, false, true) => format!("<{p}u val=\"singleAccounting\"/>"),
+                _ => String::new(),
             };
             if let Some(prop) = prop {
                 if prop.children().any(|n| n.is_element())
@@ -1162,9 +1216,9 @@ impl<'a> Styles<'a> {
                 {
                     return None;
                 }
-                edits.push((map_r(prop.range()), replacement.to_owned()));
+                edits.push((map_r(prop.range()), replacement));
             } else {
-                prefix.push_str(replacement);
+                prefix.push_str(&replacement);
             }
         }
         if old.vert_align != new.vert_align {
@@ -1180,9 +1234,9 @@ impl<'a> Styles<'a> {
                 return None;
             }
             let replacement = match new.vert_align {
-                1 => r#"<vertAlign val="superscript"/>"#,
-                2 => r#"<vertAlign val="subscript"/>"#,
-                _ => "",
+                1 => format!("<{p}vertAlign val=\"superscript\"/>"),
+                2 => format!("<{p}vertAlign val=\"subscript\"/>"),
+                _ => String::new(),
             };
             if let Some(prop) = prop {
                 if prop.children().any(|n| n.is_element())
@@ -1192,9 +1246,9 @@ impl<'a> Styles<'a> {
                 {
                     return None;
                 }
-                edits.push((map_r(prop.range()), replacement.to_owned()));
+                edits.push((map_r(prop.range()), replacement));
             } else if !replacement.is_empty() {
-                prefix.push_str(replacement);
+                prefix.push_str(&replacement);
             }
         }
         let mut sizes = font.children().filter(|n| n.has_tag_name((NS, "sz")));
@@ -1212,7 +1266,7 @@ impl<'a> Styles<'a> {
             let was = was_theme.map_or(Paint::Rgb(old.color), |t| Paint::Theme(t.idx, t.tint));
             let want = want_theme.map_or(Paint::Rgb(new.color), |t| Paint::Theme(t.idx, t.tint));
             let mut colors = font.children().filter(|n| n.has_tag_name((NS, "color")));
-            let new_color = want.xml("color")?;
+            let new_color = want.xml(p, "color")?;
             if let Some(color) = colors.next() {
                 if colors.next().is_some() || Paint::read(color)? != was {
                     return None;
@@ -1257,7 +1311,7 @@ impl<'a> Styles<'a> {
                     return None;
                 }
                 if let Some(pr) = prange {
-                    let (pw, _) = parse_fragment(&self.root_open, &self.xml[pr])?;
+                    let (pw, _) = parse_fragment(&self.root_open, &self.root_qname, &self.xml[pr])?;
                     let pdoc = Document::parse(&pw).ok()?;
                     let prow = pdoc.root_element().first_element_child()?;
                     if prow.children().any(|n| n.has_tag_name((NS, "alignment"))) {
@@ -1365,19 +1419,21 @@ impl<'a> Styles<'a> {
             }
         }
         if !insert.is_empty() {
+            let p = &self.prefix;
             if let Some(alignment) = alignment {
                 let ar = map_r(alignment.range());
                 let raw = &self.xml[ar.clone()];
-                if !raw.starts_with("<alignment") {
+                let open = format!("<{p}alignment");
+                if !raw.starts_with(&open) {
                     return None;
                 }
-                let at = ar.start + "<alignment".len();
+                let at = ar.start + open.len();
                 edits.push((at..at, insert));
             } else {
-                let tag = format!("<alignment{insert}/>");
+                let tag = format!("<{p}alignment{insert}/>");
                 let raw = &self.xml[range.clone()];
                 if raw.ends_with("/>") {
-                    edits.push((range.end - 2..range.end, format!(">{tag}</xf>")));
+                    edits.push((range.end - 2..range.end, format!(">{tag}</{p}xf>")));
                 } else {
                     let mut reader = quick_xml::Reader::from_str(raw);
                     reader.read_event().ok()?;
@@ -1399,7 +1455,7 @@ impl<'a> Styles<'a> {
                     return None;
                 }
                 if let Some(pr) = prange {
-                    let (pw, _) = parse_fragment(&self.root_open, &self.xml[pr])?;
+                    let (pw, _) = parse_fragment(&self.root_open, &self.root_qname, &self.xml[pr])?;
                     let pdoc = Document::parse(&pw).ok()?;
                     let prow = pdoc.root_element().first_element_child()?;
                     if prow.children().any(|n| n.has_tag_name((NS, "protection"))) {
@@ -1436,13 +1492,13 @@ impl<'a> Styles<'a> {
         Some(())
     }
 
-    fn apply_protection_tag(raw_xf: &str, new: &CellStyle) -> Option<String> {
-        let wrapped = format!("<styleSheet xmlns=\"{NS}\">{raw_xf}</styleSheet>");
+    fn apply_protection_tag(&self, raw_xf: &str, new: &CellStyle) -> Option<String> {
+        let (wrapped, base) = parse_fragment(&self.root_open, &self.root_qname, raw_xf)?;
         let doc = Document::parse(&wrapped).ok()?;
         let xf = doc.root_element().first_element_child()?;
-        let base = "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">".len();
+        let p = &self.prefix;
         let tag = format!(
-            "<protection locked=\"{}\" hidden=\"{}\"/>",
+            "<{p}protection locked=\"{}\" hidden=\"{}\"/>",
             u8::from(new.locked),
             u8::from(new.hidden)
         );
@@ -1454,12 +1510,13 @@ impl<'a> Styles<'a> {
             out.push_str(&raw_xf[r.end - base..]);
             return Some(out);
         }
+        let close_xf = format!("</{p}xf>");
         if raw_xf.ends_with("/>") {
-            let mut out = String::with_capacity(raw_xf.len() + tag.len() + 6);
+            let mut out = String::with_capacity(raw_xf.len() + tag.len() + close_xf.len() + 1);
             out.push_str(&raw_xf[..raw_xf.len() - 2]);
             out.push('>');
             out.push_str(&tag);
-            out.push_str("</xf>");
+            out.push_str(&close_xf);
             return Some(out);
         }
         let at = if let Some(align) = xf.children().find(|n| n.has_tag_name((NS, "alignment"))) {
@@ -1467,7 +1524,7 @@ impl<'a> Styles<'a> {
         } else if let Some(ext) = xf.children().find(|n| n.has_tag_name((NS, "extLst"))) {
             ext.range().start - base
         } else {
-            raw_xf.rfind("</xf>")?
+            raw_xf.rfind(&close_xf)?
         };
         let mut out = String::with_capacity(raw_xf.len() + tag.len());
         out.push_str(&raw_xf[..at]);
@@ -1484,7 +1541,7 @@ impl<'a> Styles<'a> {
         new: &CellStyle,
     ) -> Option<u16> {
         let range = self.row_range("cellXfs", base)?;
-        let (wrapped, wrap_off) = parse_fragment(&self.root_open, &self.xml[range.clone()])?;
+        let (wrapped, wrap_off) = parse_fragment(&self.root_open, &self.root_qname, &self.xml[range.clone()])?;
         let doc = Document::parse(&wrapped).ok()?;
         let xf = doc.root_element().first_element_child()?;
         let map_r = |r: Range<usize>| shift_range(r, wrap_off, range.start);
@@ -1523,8 +1580,9 @@ impl<'a> Styles<'a> {
             }
         }
         if !attrs.is_empty() {
-            let name_end = range.start + "<xf".len();
-            if !self.xml[range.clone()].starts_with("<xf") {
+            let open = format!("<{}xf", self.prefix);
+            let name_end = range.start + open.len();
+            if !self.xml[range.clone()].starts_with(&open) {
                 return None;
             }
             // With a bare <xf/>, an added child expands the slash at the same
@@ -1533,7 +1591,7 @@ impl<'a> Styles<'a> {
         }
         let mut raw_xf = apply_edits(&self.xml[range.clone()], range.start, edits);
         if protection_changed {
-            raw_xf = Self::apply_protection_tag(&raw_xf, new)?;
+            raw_xf = self.apply_protection_tag(&raw_xf, new)?;
         }
         self.xfs.intern(self.xml, raw_xf)
     }
@@ -1610,5 +1668,33 @@ mod tests {
         ] {
             assert!(Styles::new(&raw).unwrap().resolve(0,0,target,&styles).is_none(), "{raw}");
         }
+    }
+
+    #[test]
+    fn prefixed_stylesheet_resolves_new_style_and_preserves_x_prefix() {
+        let xml = r#"<x:styleSheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:fonts count="1"><x:font><x:sz val="11"/><x:name val="Calibri"/></x:font></x:fonts><x:fills count="2"><x:fill><x:patternFill patternType="none"/></x:fill><x:fill><x:patternFill patternType="gray125"/></x:fill></x:fills><x:borders count="1"><x:border><x:left/><x:right/><x:top/><x:bottom/><x:diagonal/></x:border></x:borders><x:cellXfs count="1"><x:xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></x:cellXfs></x:styleSheet>"#;
+        let mut styles = StyleTable::new();
+        let id = styles.intern(CellStyle {
+            bold: true,
+            fill: Some([0xFF, 0xEE, 0xCC]),
+            wrap: true,
+            format: "¥#,##0.000".into(),
+            ..styles.get(0).clone()
+        });
+        let mut delta = Styles::new(xml).expect("prefixed styleSheet should parse");
+        let xf = delta.resolve(0, 0, id, &styles).expect("should append prefixed xf");
+        assert_eq!(xf, 1);
+        let (encoded, resolved) = delta.finish().expect("finish should succeed");
+        assert_eq!(resolved, vec![(0, id, 1)]);
+        assert!(encoded.contains("<x:font>"), "expected prefixed font element: {encoded}");
+        assert!(encoded.contains("<x:fill>"), "expected prefixed fill element: {encoded}");
+        assert!(encoded.contains("<x:numFmt "), "expected prefixed numFmt element: {encoded}");
+        assert!(encoded.contains("<x:alignment "), "expected prefixed alignment element: {encoded}");
+        let doc = Document::parse(&encoded).expect("output XML must be well-formed");
+        let xfs: Vec<_> = doc.descendants().filter(|n| n.has_tag_name((NS, "xf"))).collect();
+        assert_eq!(xfs.len(), 2);
+        assert_eq!(xfs[1].attribute("applyFont"), Some("1"));
+        assert_eq!(xfs[1].attribute("applyFill"), Some("1"));
+        assert_eq!(xfs[1].attribute("applyAlignment"), Some("1"));
     }
 }

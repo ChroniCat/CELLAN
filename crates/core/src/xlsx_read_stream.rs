@@ -374,28 +374,29 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
-/// Fast scan to the end of a non-nested element (`row` or `si`) starting after its opening `<tag...>`.
-/// Skips over `<c>`, `<v>`, `<f>`, `<t>`, etc. in a couple of instructions without parsing attributes,
-/// while still respecting XML comments and CDATA sections.
-fn find_matching_close(buf: &[u8], mut cursor: usize, local_target: &[u8]) -> Result<Option<usize>> {
-    if local_target == b"row" {
+/// Fast scan to the end of a non-nested element (`row` or `si`, with or without namespace prefix)
+/// starting after its opening `<tag...>`. Skips over `<c>`, `<v>`, `<f>`, `<t>`, etc. in a couple
+/// of instructions without parsing attributes, while still respecting XML comments and CDATA.
+fn find_matching_close(buf: &[u8], mut cursor: usize, raw_target: &[u8]) -> Result<Option<usize>> {
+    let local_target = local_tag_name(raw_target);
+    if !raw_target.is_empty() && raw_target.len() <= 29 {
+        let mut close_buf = [0u8; 32];
+        close_buf[0] = b'<';
+        close_buf[1] = b'/';
+        close_buf[2..2 + raw_target.len()].copy_from_slice(raw_target);
+        close_buf[2 + raw_target.len()] = b'>';
+        let close_len = raw_target.len() + 3;
+        let close_tag = &close_buf[..close_len];
+        let last = raw_target[raw_target.len() - 1];
+        let back = close_len - 2;
         let mut search = cursor;
-        while let Some(rel) = simd_memchr(b'w', &buf[search..]) {
-            let w = search + rel;
-            if w >= cursor + 4 && w + 1 < buf.len() && &buf[w - 4..w + 2] == b"</row>" {
-                if find_subslice(&buf[cursor..w - 4], b"<!").is_none() {
-                    return Ok(Some(w + 2));
-                }
-                break;
-            }
-            search = w + 1;
-        }
-    } else if local_target == b"si" {
-        let mut search = cursor;
-        while let Some(rel) = simd_memchr(b'i', &buf[search..]) {
+        while let Some(rel) = simd_memchr(last, &buf[search..]) {
             let idx = search + rel;
-            if idx >= cursor + 3 && idx + 1 < buf.len() && &buf[idx - 3..idx + 2] == b"</si>" {
-                if find_subslice(&buf[cursor..idx - 3], b"<!").is_none() {
+            if idx >= cursor + back
+                && idx + 1 < buf.len()
+                && &buf[idx - back..idx + 2] == close_tag
+            {
+                if find_subslice(&buf[cursor..idx - back], b"<!").is_none() {
                     return Ok(Some(idx + 2));
                 }
                 break;
@@ -572,38 +573,138 @@ fn empty_shared_arc() -> &'static std::sync::Arc<str> {
     EMPTY.get_or_init(|| std::sync::Arc::from(""))
 }
 
-/// Fast decode for standard `<si><t>...</t></si>` and `<si><t xml:space="preserve">...</t></si>`
+#[inline]
+fn strip_open_exact<'a>(bytes: &'a [u8], prefix: &[u8], local: &[u8]) -> Option<&'a [u8]> {
+    bytes
+        .strip_prefix(b"<")?
+        .strip_prefix(prefix)?
+        .strip_prefix(local)?
+        .strip_prefix(b">")
+}
+
+#[inline]
+fn strip_close_exact<'a>(bytes: &'a [u8], prefix: &[u8], local: &[u8]) -> Option<&'a [u8]> {
+    bytes
+        .strip_suffix(b">")?
+        .strip_suffix(local)?
+        .strip_suffix(prefix)?
+        .strip_suffix(b"</")
+}
+
+#[inline]
+fn starts_with_open_tag<'a>(bytes: &'a [u8], prefix: &[u8], local: &[u8]) -> Option<&'a [u8]> {
+    let rest = bytes
+        .strip_prefix(b"<")?
+        .strip_prefix(prefix)?
+        .strip_prefix(local)?;
+    let &next = rest.first()?;
+    if is_xml_ws(next) || next == b'>' || next == b'/' {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn starts_with_close_tag(bytes: &[u8], prefix: &[u8], local: &[u8]) -> bool {
+    bytes
+        .strip_prefix(b"</")
+        .and_then(|b| b.strip_prefix(prefix))
+        .and_then(|b| b.strip_prefix(local))
+        .is_some_and(|b| b.starts_with(b">"))
+}
+
+#[inline]
+fn starts_with_empty_tag(bytes: &[u8], prefix: &[u8], local: &[u8]) -> bool {
+    bytes
+        .strip_prefix(b"<")
+        .and_then(|b| b.strip_prefix(prefix))
+        .and_then(|b| b.strip_prefix(local))
+        .is_some_and(|b| b.starts_with(b"/>"))
+}
+
+#[inline]
+fn is_empty_or_void_elem(bytes: &[u8], prefix: &[u8], local: &[u8]) -> bool {
+    if let Some(rest) = bytes
+        .strip_prefix(b"<")
+        .and_then(|b| b.strip_prefix(prefix))
+        .and_then(|b| b.strip_prefix(local))
+    {
+        if rest == b"/>" {
+            return true;
+        }
+        if let Some(inner) = rest.strip_prefix(b">") {
+            return strip_close_exact(inner, prefix, local) == Some(b"");
+        }
+    }
+    false
+}
+
+/// Extract optional `prefix:` from `<prefix:local...` when `local` matches.
+#[inline]
+fn extract_tag_prefix<'a>(bytes: &'a [u8], local: &[u8]) -> Option<&'a [u8]> {
+    let rest = bytes.strip_prefix(b"<")?;
+    if rest.starts_with(local) {
+        return Some(b"");
+    }
+    let max_scan = rest.len().min(24);
+    for i in 1..max_scan {
+        let b = rest[i];
+        if b == b':' {
+            let after = &rest[i + 1..];
+            if after.starts_with(local) {
+                return Some(&rest[..=i]);
+            }
+            return None;
+        }
+        if is_xml_ws(b) || b == b'>' || b == b'/' || b == b'<' || b == b'=' {
+            return None;
+        }
+    }
+    None
+}
+
+/// Fast decode for standard `<si><t>...</t></si>` and `<x:si><x:t xml:space="preserve">...</x:t></x:si>`
 /// items that contain no nested XML tags, entities (`&`), or CR (`\r`).
 #[inline]
 fn try_fast_si_arc(
     si_bytes: &[u8],
     empty_arc: &std::sync::Arc<str>,
 ) -> Result<Option<crate::model::CellText>> {
-    if si_bytes == b"<si/>" || si_bytes == b"<si></si>" {
+    let Some(prefix) = extract_tag_prefix(si_bytes, b"si") else {
+        return Ok(None);
+    };
+    if is_empty_or_void_elem(si_bytes, prefix, b"si") {
         return Ok(Some(std::sync::Arc::clone(empty_arc).into()));
     }
-    let Some(body) = si_bytes
-        .strip_prefix(b"<si>")
-        .and_then(|b| b.strip_suffix(b"</si>"))
+    let Some(body) = strip_open_exact(si_bytes, prefix, b"si")
+        .and_then(|b| strip_close_exact(b, prefix, b"si"))
     else {
         return Ok(None);
     };
     let body = trim_ascii_ws(body);
-    if body == b"<t/>" || body == b"<t></t>" {
+    if is_empty_or_void_elem(body, prefix, b"t") {
         return Ok(Some(std::sync::Arc::clone(empty_arc).into()));
     }
-    let (inner, preserve) = if let Some(rest) = body.strip_prefix(b"<t>") {
-        let Some(inner) = rest.strip_suffix(b"</t>") else {
+    let Some(after_t) = body
+        .strip_prefix(b"<")
+        .and_then(|b| b.strip_prefix(prefix))
+        .and_then(|b| b.strip_prefix(b"t"))
+    else {
+        return Ok(None);
+    };
+    let (inner, preserve) = if let Some(rest) = after_t.strip_prefix(b">") {
+        let Some(inner) = strip_close_exact(rest, prefix, b"t") else {
             return Ok(None);
         };
         (inner, false)
-    } else if let Some(rest) = body.strip_prefix(b"<t xml:space=\"preserve\">") {
-        let Some(inner) = rest.strip_suffix(b"</t>") else {
+    } else if let Some(rest) = after_t.strip_prefix(b" xml:space=\"preserve\">") {
+        let Some(inner) = strip_close_exact(rest, prefix, b"t") else {
             return Ok(None);
         };
         (inner, true)
-    } else if let Some(rest) = body.strip_prefix(b"<t xml:space='preserve'>") {
-        let Some(inner) = rest.strip_suffix(b"</t>") else {
+    } else if let Some(rest) = after_t.strip_prefix(b" xml:space='preserve'>") {
+        let Some(inner) = strip_close_exact(rest, prefix, b"t") else {
             return Ok(None);
         };
         (inner, true)
@@ -858,15 +959,25 @@ pub(super) fn string_table(input: impl Read, table: &mut Strings) -> Result<()> 
                     let rel_item_end = if empty {
                         rel_end
                     } else {
+                        let raw_len = name_end - name_start;
+                        let mut raw_stack = [0u8; 32];
+                        let raw_heap;
+                        let raw_target: &[u8] = if raw_len <= raw_stack.len() {
+                            raw_stack[..raw_len].copy_from_slice(&sb.buf[name_start..name_end]);
+                            &raw_stack[..raw_len]
+                        } else {
+                            raw_heap = sb.buf[name_start..name_end].to_vec();
+                            &raw_heap
+                        };
                         let mut rel_search = rel_end;
                         loop {
                             if let Some(close_end) =
-                                find_matching_close(&sb.buf, sb.pos + rel_search, b"si")?
+                                find_matching_close(&sb.buf, sb.pos + rel_search, raw_target)?
                             {
                                 break close_end - sb.pos;
                             }
                             flush_si_batch(&sb.buf, &mut si_ranges, table, empty_arc)?;
-                            rel_search = sb.rem().len().saturating_sub(8).max(rel_end);
+                            rel_search = sb.rem().len().saturating_sub(raw_len + 8).max(rel_end);
                             ensure!(sb.fill_more()?, "sharedStrings.xml 条目未闭合");
                             sb.prefetch_window(SST_BATCH_BYTES);
                         }
@@ -940,6 +1051,7 @@ struct Rows {
     local: Loaded,
     cells: Vec<((u32, u32), crate::model::Cell)>,
     styles: Vec<(crate::model::CellRef, u16)>,
+    non_canon_xfs: Vec<(crate::model::CellRef, u16)>,
     row_layout: RowLayout,
     shared: Formulas,
     shell: String,
@@ -1117,6 +1229,64 @@ fn fast_unescape_xml_bytes<'a>(raw: &'a [u8], scratch: &'a mut String) -> Option
     Some(scratch.as_str())
 }
 
+const FAST_TEXT_INTERN_SLOTS: usize = 8192;
+const FAST_TEXT_INTERN_MAX_BYTES: usize = 256;
+
+/// Bounded per-worker direct-mapped string cache for non-SST `t="str"` and `t="inlineStr"` cells.
+/// Eliminates repeated `Arc<str>` heap allocations on low-cardinality text columns with O(1)
+/// lookup and fixed ~128 KB ceiling (zero allocation when a sheet has no non-SST strings).
+struct FastTextInterner {
+    slots: Vec<Option<crate::model::CellText>>,
+}
+
+impl FastTextInterner {
+    fn new() -> Self {
+        Self { slots: Vec::new() }
+    }
+
+    #[inline]
+    fn hash_bytes(bytes: &[u8]) -> usize {
+        const K: u64 = 0x517cc1b727220a95;
+        let mut h = (bytes.len() as u64).wrapping_mul(K);
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let v = u64::from_ne_bytes(c.try_into().unwrap());
+            h = (h.rotate_left(5) ^ v).wrapping_mul(K);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for &b in rem {
+                tail = (tail << 8) | u64::from(b);
+            }
+            h = (h.rotate_left(5) ^ tail).wrapping_mul(K);
+        }
+        (h ^ (h >> 32)) as usize
+    }
+
+    #[inline]
+    fn intern(&mut self, s: &str) -> crate::model::CellText {
+        if s.is_empty() {
+            return std::sync::Arc::clone(empty_shared_arc()).into();
+        }
+        if s.len() > FAST_TEXT_INTERN_MAX_BYTES || s.contains("_x") {
+            return office_cell_text(s);
+        }
+        if self.slots.is_empty() {
+            self.slots.resize(FAST_TEXT_INTERN_SLOTS, None);
+        }
+        let idx = Self::hash_bytes(s.as_bytes()) & (FAST_TEXT_INTERN_SLOTS - 1);
+        if let Some(existing) = &self.slots[idx]
+            && existing.as_ref() == s
+        {
+            return existing.clone();
+        }
+        let ct: crate::model::CellText = s.into();
+        self.slots[idx] = Some(ct.clone());
+        ct
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FastRow {
     Ok,
@@ -1127,19 +1297,22 @@ enum FastRow {
     FallbackChunk,
 }
 
-/// Fast raw-byte decoder for an individual `<row ...>...</row>` (including real Excel attributes
-/// like `spans="1:20"` / `x14ac:dyDescent="0.25"`, plain `<f>...</f>` formulas, standard XML
-/// entities, and shared `<f t="shared" ...>` masters/children). Returns `FallbackRow` on
-/// complex cells (array/dataTable/volatile formulas, numeric entities, inline strings, rich SST)
+/// Fast raw-byte decoder for an individual `<row ...>...</row>` or `<p:row ...>...</p:row>`
+/// (including real Excel attributes like `spans="1:20"` / `x14ac:dyDescent="0.25"`, plain
+/// `<f>...</f>` formulas, standard XML entities, plain `t="inlineStr"` cells, and shared
+/// `<f t="shared" ...>` masters/children). Returns `FallbackRow` on complex cells
+/// (array/dataTable/volatile formulas, numeric entities, rich inline strings, rich SST)
 /// so only that row uses `quick-xml`, or `FallbackChunk` if row numbering is implicit.
 #[allow(clippy::too_many_arguments)]
 fn try_fast_decode_row(
     row: &[u8],
+    prefix: &[u8],
     table: &Strings,
     lookup: &StyleLookup<'_>,
     col_has_xf: &[bool],
     cells: &mut Vec<((u32, u32), crate::model::Cell)>,
     styles: &mut Vec<(crate::model::CellRef, u16)>,
+    non_canon_xfs: &mut Vec<(crate::model::CellRef, u16)>,
     row_layout: &mut RowLayout,
     shared: &mut Formulas,
     shared_masters: &RwLock<SharedMasters>,
@@ -1147,19 +1320,14 @@ fn try_fast_decode_row(
     render_buf: &mut String,
     unesc_f_buf: &mut String,
     unesc_v_buf: &mut String,
+    text_interner: &mut FastTextInterner,
 ) -> FastRow {
-    if !row.starts_with(b"<row") {
-        return FastRow::FallbackChunk;
-    }
-    let Some(&after_name) = row.get(4) else {
-        return FastRow::FallbackChunk;
-    };
-    if !is_xml_ws(after_name) && after_name != b'>' && after_name != b'/' {
+    if starts_with_open_tag(row, prefix, b"row").is_none() {
         return FastRow::FallbackChunk;
     }
 
-    // Parse `<row ...>` open tag attributes
-    let mut i = 4usize;
+    // Parse `<{prefix}row ...>` open tag attributes
+    let mut i = 1 + prefix.len() + 3;
     let mut row_idx: Option<u32> = None;
     let mut ht = 0f32;
     let mut custom_ht = false;
@@ -1282,13 +1450,30 @@ fn try_fast_decode_row(
             FastRow::FallbackChunk
         };
     }
-    if row.len() < open_end + 6 || &row[row.len() - 6..] != b"</row>" {
+    let row_close_len = 6 + prefix.len();
+    if row.len() < open_end + row_close_len
+        || !starts_with_close_tag(&row[row.len() - row_close_len..], prefix, b"row")
+    {
         return FastRow::FallbackChunk;
     }
 
+    let c_open_len = 2 + prefix.len();
+    let c_close_len = 4 + prefix.len();
+    let f_open_len = 2 + prefix.len();
+    let f_close_len = 4 + prefix.len();
+    let v_open_len = 3 + prefix.len();
+    let v_empty_len = 4 + prefix.len();
+    let v_close_len = 4 + prefix.len();
+    let is_open_len = 4 + prefix.len();
+    let is_empty_len = 5 + prefix.len();
+    let is_close_len = 5 + prefix.len();
+    let t_open_len = 3 + prefix.len();
+    let t_empty_len = 4 + prefix.len();
+    let t_close_len = 4 + prefix.len();
+
     let mut row_masters: Vec<(u32, MasterSpec)> = Vec::new();
     let mut row_fc = false;
-    let body = &row[open_end..row.len() - 6];
+    let body = &row[open_end..row.len() - row_close_len];
     let mut p = 0usize;
     while p < body.len() {
         while p < body.len() && is_xml_ws(body[p]) {
@@ -1297,16 +1482,10 @@ fn try_fast_decode_row(
         if p >= body.len() {
             break;
         }
-        if !body[p..].starts_with(b"<c") {
+        if starts_with_open_tag(&body[p..], prefix, b"c").is_none() {
             return FastRow::FallbackRow;
         }
-        let Some(&after_c) = body.get(p + 2) else {
-            return FastRow::FallbackRow;
-        };
-        if !is_xml_ws(after_c) && after_c != b'>' && after_c != b'/' {
-            return FastRow::FallbackRow;
-        }
-        p += 2;
+        p += c_open_len;
         let mut here: Option<(u32, u32)> = None;
         let mut xf: Option<u16> = None;
         let mut typ: &[u8] = b"";
@@ -1379,7 +1558,7 @@ fn try_fast_decode_row(
                     xf = Some(s);
                 }
                 b"t" => {
-                    if !matches!(val, b"" | b"n" | b"s" | b"b" | b"str" | b"e") {
+                    if !matches!(val, b"" | b"n" | b"s" | b"b" | b"str" | b"e" | b"inlineStr") {
                         return FastRow::FallbackRow;
                     }
                     typ = val;
@@ -1392,10 +1571,14 @@ fn try_fast_decode_row(
             return FastRow::FallbackRow;
         };
         if let Some(raw_xf) = xf {
-            let id = lookup.resolve(raw_xf);
+            let (id, is_non_canon) = lookup.resolve_with_flag(raw_xf);
             let col_styled = col_has_xf.get(cc as usize).copied().unwrap_or(false);
+            let key = crate::model::CellRef::new(cr, cc);
             if raw_xf != 0 || id != 0 || row_has_xf || col_styled {
-                styles.push((crate::model::CellRef::new(cr, cc), id));
+                styles.push((key, id));
+            }
+            if is_non_canon {
+                non_canon_xfs.push((key, raw_xf));
             }
         }
         if c_empty {
@@ -1404,20 +1587,100 @@ fn try_fast_decode_row(
         while p < body.len() && is_xml_ws(body[p]) {
             p += 1;
         }
-        if body[p..].starts_with(b"</c>") {
-            p += 4;
+        if starts_with_close_tag(&body[p..], prefix, b"c") {
+            p += c_close_len;
+            continue;
+        }
+
+        if typ == b"inlineStr" {
+            let (is_raw, preserve): (&[u8], bool) = if starts_with_empty_tag(&body[p..], prefix, b"is") {
+                p += is_empty_len;
+                (b"", true)
+            } else if strip_open_exact(&body[p..], prefix, b"is").is_some() {
+                p += is_open_len;
+                while p < body.len() && is_xml_ws(body[p]) {
+                    p += 1;
+                }
+                if starts_with_close_tag(&body[p..], prefix, b"is") {
+                    p += is_close_len;
+                    (b"", true)
+                } else if starts_with_empty_tag(&body[p..], prefix, b"t") {
+                    p += t_empty_len;
+                    while p < body.len() && is_xml_ws(body[p]) {
+                        p += 1;
+                    }
+                    if !starts_with_close_tag(&body[p..], prefix, b"is") {
+                        return FastRow::FallbackRow;
+                    }
+                    p += is_close_len;
+                    (b"", true)
+                } else if let Some(after_t) = body[p..]
+                    .strip_prefix(b"<")
+                    .and_then(|b| b.strip_prefix(prefix))
+                    .and_then(|b| b.strip_prefix(b"t"))
+                {
+                    let (t_start, preserve) = if after_t.starts_with(b">") {
+                        (p + t_open_len, false)
+                    } else if after_t.starts_with(b" xml:space=\"preserve\">") {
+                        (p + t_open_len + " xml:space=\"preserve\"".len(), true)
+                    } else if after_t.starts_with(b" xml:space='preserve'>") {
+                        (p + t_open_len + " xml:space='preserve'".len(), true)
+                    } else {
+                        return FastRow::FallbackRow;
+                    };
+                    let Some(lt_rel) = simd_memchr(b'<', &body[t_start..]) else {
+                        return FastRow::FallbackRow;
+                    };
+                    let t_end = t_start + lt_rel;
+                    if !starts_with_close_tag(&body[t_end..], prefix, b"t") {
+                        return FastRow::FallbackRow;
+                    }
+                    p = t_end + t_close_len;
+                    while p < body.len() && is_xml_ws(body[p]) {
+                        p += 1;
+                    }
+                    if !starts_with_close_tag(&body[p..], prefix, b"is") {
+                        return FastRow::FallbackRow;
+                    }
+                    p += is_close_len;
+                    (&body[t_start..t_end], preserve)
+                } else {
+                    return FastRow::FallbackRow;
+                }
+            } else {
+                return FastRow::FallbackRow;
+            };
+            while p < body.len() && is_xml_ws(body[p]) {
+                p += 1;
+            }
+            if !starts_with_close_tag(&body[p..], prefix, b"c") {
+                return FastRow::FallbackRow;
+            }
+            p += c_close_len;
+            let Some(t_str) = fast_unescape_xml_bytes(is_raw, unesc_v_buf) else {
+                return FastRow::FallbackRow;
+            };
+            let trimmed = if preserve {
+                t_str
+            } else {
+                t_str.trim_matches([' ', '\t', '\r', '\n'])
+            };
+            let value = crate::model::Value::Text(text_interner.intern(trimmed));
+            cells.push((
+                (cr, cc),
+                crate::model::Cell {
+                    value,
+                    formula: None,
+                },
+            ));
             continue;
         }
 
         let mut formula: Option<std::sync::Arc<str>> = None;
         let mut saw_formula = false;
-        if body[p..].starts_with(b"<f")
-            && body
-                .get(p + 2)
-                .is_some_and(|&b| is_xml_ws(b) || b == b'>' || b == b'/')
-        {
+        if starts_with_open_tag(&body[p..], prefix, b"f").is_some() {
             saw_formula = true;
-            p += 2;
+            p += f_open_len;
             let mut f_type: Option<&[u8]> = None;
             let mut f_si: Option<u32> = None;
             let mut f_ref: Option<&[u8]> = None;
@@ -1505,10 +1768,10 @@ fn try_fast_decode_row(
                     return FastRow::FallbackRow;
                 };
                 let f_end = p + f_lt;
-                if !body[f_end..].starts_with(b"</f>") {
+                if !starts_with_close_tag(&body[f_end..], prefix, b"f") {
                     return FastRow::FallbackRow;
                 }
-                p = f_end + 4;
+                p = f_end + f_close_len;
                 &body[f_start..f_end]
             };
 
@@ -1601,8 +1864,8 @@ fn try_fast_decode_row(
             }
         }
 
-        if body[p..].starts_with(b"</c>") {
-            p += 4;
+        if starts_with_close_tag(&body[p..], prefix, b"c") {
+            p += c_close_len;
             if saw_formula {
                 row_fc = true;
             }
@@ -1618,20 +1881,20 @@ fn try_fast_decode_row(
             continue;
         }
 
-        let v_raw_bytes: &[u8] = if body[p..].starts_with(b"<v/>") {
-            p += 4;
+        let v_raw_bytes: &[u8] = if starts_with_empty_tag(&body[p..], prefix, b"v") {
+            p += v_empty_len;
             b""
-        } else if body[p..].starts_with(b"<v>") {
-            p += 3;
+        } else if strip_open_exact(&body[p..], prefix, b"v").is_some() {
+            p += v_open_len;
             let v_start = p;
             let Some(lt_rel) = simd_memchr(b'<', &body[p..]) else {
                 return FastRow::FallbackRow;
             };
             let v_end = p + lt_rel;
-            if !body[v_end..].starts_with(b"</v>") {
+            if !starts_with_close_tag(&body[v_end..], prefix, b"v") {
                 return FastRow::FallbackRow;
             }
-            p = v_end + 4;
+            p = v_end + v_close_len;
             &body[v_start..v_end]
         } else {
             return FastRow::FallbackRow;
@@ -1640,10 +1903,10 @@ fn try_fast_decode_row(
         while p < body.len() && is_xml_ws(body[p]) {
             p += 1;
         }
-        if !body[p..].starts_with(b"</c>") {
+        if !starts_with_close_tag(&body[p..], prefix, b"c") {
             return FastRow::FallbackRow;
         }
-        p += 4;
+        p += c_close_len;
 
         let Some(v_str) = fast_unescape_xml_bytes(v_raw_bytes, unesc_v_buf) else {
             return FastRow::FallbackRow;
@@ -1663,7 +1926,7 @@ fn try_fast_decode_row(
                 let Some(value) = table.text.value(id) else { return FastRow::FallbackRow; };
                 value
             }
-            b"str" => crate::model::Value::Text(office_cell_text(v_str)),
+            b"str" => crate::model::Value::Text(text_interner.intern(v_str)),
             b"e" if !v_bytes.is_empty() => match v_bytes {
                 b"#N/A" => crate::model::Value::Error(crate::formula::ErrKind::Na),
                 b"#VALUE!" => crate::model::Value::Error(crate::formula::ErrKind::Value),
@@ -1726,6 +1989,7 @@ fn try_fast_decode_row(
 }
 
 impl Rows {
+    #[allow(clippy::too_many_arguments)]
     fn decode(
         chunk: Chunk,
         table: &Strings,
@@ -1734,17 +1998,20 @@ impl Rows {
         shared_masters: &RwLock<SharedMasters>,
         name: &str,
         part: &str,
+        text_interner: &mut FastTextInterner,
     ) -> Result<Self> {
         let mut local = Loaded::empty(name, part);
         let mut cells = Vec::with_capacity(chunk.bytes.len() / 24);
         let mut styles = Vec::new();
+        let mut non_canon_xfs = Vec::new();
         let mut shared = Formulas::default();
         let mut shell = String::new();
 
-        // Try fast raw-byte row decoding whenever `style_lookup` is active (including real Excel
-        // rows with `spans="1:20"`, `x14ac:dyDescent="..."`, or plain `<f>...</f>` formulas).
-        // Any individual row containing shared/array formulas, entities, inline strings, rich SST
-        // items, or implicit cell coordinates falls back seamlessly to `parse_section`.
+        // Try fast raw-byte row decoding whenever `style_lookup` is active (including prefixed
+        // `<x:row>`, real Excel attributes like `spans="1:20"` / `x14ac:dyDescent="..."`, plain
+        // `<f>...</f>` formulas, and plain `t="inlineStr"` cells). Any individual row containing
+        // array/dataTable/volatile formulas, numeric entities, rich inline strings, rich SST items,
+        // or implicit cell coordinates falls back seamlessly to `parse_section`.
         let can_fast = style_lookup.is_some();
         let mut used_fast = false;
         let mut had_fallback_row = false;
@@ -1773,13 +2040,23 @@ impl Rows {
                 if pos >= bytes.len() {
                     break;
                 }
-                if !bytes[pos..].starts_with(b"<row") {
+                let Some(prefix) = extract_tag_prefix(&bytes[pos..], b"row") else {
+                    fast_ok = false;
+                    break;
+                };
+                let raw_name_len = prefix.len() + 3;
+                let Some(&after_row) = bytes.get(pos + 1 + raw_name_len) else {
+                    fast_ok = false;
+                    break;
+                };
+                if !is_xml_ws(after_row) && after_row != b'>' && after_row != b'/' {
                     fast_ok = false;
                     break;
                 }
-                // Find end of this `<row ...>` open tag with quote awareness.
+                let raw_row_name = &bytes[pos + 1..pos + 1 + raw_name_len];
+                // Find end of this `<{prefix}row ...>` open tag with quote awareness.
                 let open_slice = &bytes[pos..];
-                let mut ti = 4usize;
+                let mut ti = 1 + raw_name_len;
                 let mut quote = 0u8;
                 let mut open_gt_opt = None;
                 while ti < open_slice.len() {
@@ -1811,7 +2088,7 @@ impl Rows {
                 let row_end = if open_gt >= 1 && bytes[pos + open_gt - 1] == b'/' {
                     open_end
                 } else {
-                    let Ok(Some(e)) = find_matching_close(bytes, open_end, b"row") else {
+                    let Ok(Some(e)) = find_matching_close(bytes, open_end, raw_row_name) else {
                         fast_ok = false;
                         break;
                     };
@@ -1821,6 +2098,7 @@ impl Rows {
                 let saved_lens = (
                     cells.len(),
                     styles.len(),
+                    non_canon_xfs.len(),
                     row_layout.row_heights.len(),
                     row_layout.hidden_rows.len(),
                     row_layout.row_levels.len(),
@@ -1829,11 +2107,13 @@ impl Rows {
                 );
                 match try_fast_decode_row(
                     row_slice,
+                    prefix,
                     table,
                     lookup,
                     col_has_xf,
                     &mut cells,
                     &mut styles,
+                    &mut non_canon_xfs,
                     &mut row_layout,
                     &mut shared,
                     shared_masters,
@@ -1841,6 +2121,7 @@ impl Rows {
                     &mut render_buf,
                     &mut unesc_f_buf,
                     &mut unesc_v_buf,
+                    text_interner,
                 ) {
                     FastRow::Ok => {}
                     FastRow::OkNotClean => {
@@ -1854,11 +2135,12 @@ impl Rows {
                         had_fallback_row = true;
                         cells.truncate(saved_lens.0);
                         styles.truncate(saved_lens.1);
-                        row_layout.row_heights.truncate(saved_lens.2);
-                        row_layout.hidden_rows.truncate(saved_lens.3);
-                        row_layout.row_levels.truncate(saved_lens.4);
-                        row_layout.row_xfs.truncate(saved_lens.5);
-                        shared.children.truncate(saved_lens.6);
+                        non_canon_xfs.truncate(saved_lens.2);
+                        row_layout.row_heights.truncate(saved_lens.3);
+                        row_layout.hidden_rows.truncate(saved_lens.4);
+                        row_layout.row_levels.truncate(saved_lens.5);
+                        row_layout.row_xfs.truncate(saved_lens.6);
+                        shared.children.truncate(saved_lens.7);
                         let row_xml = std::str::from_utf8(row_slice)?;
                         let row_shell = parse_section(
                             row_xml,
@@ -1885,6 +2167,7 @@ impl Rows {
                 // Full clean rollback to `parse_section` for the whole chunk.
                 cells.clear();
                 styles.clear();
+                non_canon_xfs.clear();
                 shared = Formulas::default();
                 shell.clear();
                 local = Loaded::empty(name, part);
@@ -1937,10 +2220,14 @@ impl Rows {
         if styles.len() >= 64 {
             styles.sort_unstable_by_key(|&(k, _)| (k.row / crate::store::PAGE_ROWS, k.col, k.row));
         }
+        if non_canon_xfs.len() >= 64 {
+            non_canon_xfs.sort_unstable_by_key(|&(k, _)| (k.row / crate::store::PAGE_ROWS, k.col, k.row));
+        }
         Ok(Self {
             local,
             cells,
             styles,
+            non_canon_xfs,
             row_layout,
             shared,
             shell,
@@ -1958,6 +2245,14 @@ impl Rows {
         }
         for (key, id) in self.styles {
             out.sheet.styles.insert(key, id);
+        }
+        for (key, raw_xf) in self.non_canon_xfs {
+            out.non_canonical_xfs.insert(key, raw_xf);
+        }
+        if !self.local.non_canonical_xfs.is_empty() {
+            for (key, &raw_xf) in self.local.non_canonical_xfs.iter() {
+                out.non_canonical_xfs.insert(key, raw_xf);
+            }
         }
         out.xfs.extend(self.local.xfs);
         out.row_layout.extend(self.row_layout);
@@ -2088,7 +2383,7 @@ fn scan_worksheet_stream<R: Read>(
             }
             XmlSlice::CData { .. } => anyhow::bail!("工作表顶层含非法 CDATA"),
             XmlSlice::Start { end, name_start, name_end, empty } => {
-                // Fast zero-allocation branch for `<row>` inside `<sheetData>`.
+                // Fast zero-allocation branch for `<row>` / `<p:row>` inside `<sheetData>`.
                 if opened && !closed && in_data && local_tag_name(&sb.buf[name_start..name_end]) == b"row" {
                     let rel_end = end - sb.pos;
                     let r_idx = extract_row_attr(&sb.buf[sb.pos..end])?.unwrap_or(next_row);
@@ -2096,14 +2391,24 @@ fn scan_worksheet_stream<R: Read>(
                     let rel_row_end = if empty {
                         rel_end
                     } else {
+                        let raw_len = name_end - name_start;
+                        let mut raw_stack = [0u8; 32];
+                        let raw_heap;
+                        let raw_target: &[u8] = if raw_len <= raw_stack.len() {
+                            raw_stack[..raw_len].copy_from_slice(&sb.buf[name_start..name_end]);
+                            &raw_stack[..raw_len]
+                        } else {
+                            raw_heap = sb.buf[name_start..name_end].to_vec();
+                            &raw_heap
+                        };
                         let mut rel_search = rel_end;
                         loop {
                             if let Some(close_end) =
-                                find_matching_close(&sb.buf, sb.pos + rel_search, b"row")?
+                                find_matching_close(&sb.buf, sb.pos + rel_search, raw_target)?
                             {
                                 break close_end - sb.pos;
                             }
-                            rel_search = sb.rem().len().saturating_sub(12).max(rel_end);
+                            rel_search = sb.rem().len().saturating_sub(raw_len + 8).max(rel_end);
                             ensure!(sb.fill_more()?, "工作表 row 未闭合");
                         }
                     };
@@ -2241,33 +2546,45 @@ fn collapse_empty_sheet_data(shell: &str) -> Option<String> {
     } else {
         trimmed
     };
-    if !after_decl.starts_with("<worksheet")
-        || !after_decl
-            .as_bytes()
-            .get("<worksheet".len())
-            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+    let prefix_bytes = extract_tag_prefix(after_decl.as_bytes(), b"worksheet")?;
+    let ws_tag_len = 1 + prefix_bytes.len() + "worksheet".len();
+    if !after_decl
+        .as_bytes()
+        .get(ws_tag_len)
+        .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
     {
         return None;
     }
-    if shell.contains("<sheetData/>") {
+    let prefix = std::str::from_utf8(prefix_bytes).ok()?;
+    let sd_empty = format!("<{prefix}sheetData/>");
+    if shell.contains(&sd_empty) {
         return Some(shell.to_owned());
     }
-    let sd_pos = shell.find("<sheetData")?;
-    let after_sd = &shell[sd_pos + "<sheetData".len()..];
+    let sd_open = format!("<{prefix}sheetData");
+    let sd_pos = shell.find(&sd_open)?;
+    let after_sd = &shell[sd_pos + sd_open.len()..];
+    if !after_sd
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+    {
+        return None;
+    }
     let gt_rel = after_sd.find('>')?;
     let tag_attrs = &after_sd[..gt_rel];
     if tag_attrs.trim() == "/" {
         let mut out = String::with_capacity(shell.len());
         out.push_str(&shell[..sd_pos]);
-        out.push_str("<sheetData/>");
+        out.push_str(&sd_empty);
         out.push_str(&after_sd[gt_rel + 1..]);
         return Some(out);
     }
     if !tag_attrs.trim().is_empty() {
         return None;
     }
-    let inner_start = sd_pos + "<sheetData".len() + gt_rel + 1;
-    let close_pos = shell.rfind("</sheetData>")?;
+    let inner_start = sd_pos + sd_open.len() + gt_rel + 1;
+    let sd_close = format!("</{prefix}sheetData>");
+    let close_pos = shell.rfind(&sd_close)?;
     if close_pos < inner_start {
         return None;
     }
@@ -2277,10 +2594,10 @@ fn collapse_empty_sheet_data(shell: &str) -> Option<String> {
     {
         return None;
     }
-    let footer_start = close_pos + "</sheetData>".len();
-    let mut out = String::with_capacity(sd_pos + 12 + (shell.len() - footer_start));
+    let footer_start = close_pos + sd_close.len();
+    let mut out = String::with_capacity(sd_pos + sd_empty.len() + (shell.len() - footer_start));
     out.push_str(&shell[..sd_pos]);
-    out.push_str("<sheetData/>");
+    out.push_str(&sd_empty);
     out.push_str(&shell[footer_start..]);
     Some(out)
 }
@@ -2312,6 +2629,7 @@ pub(super) fn worksheet_with_styles(
     let part = out.sheet.source_part.clone().unwrap_or_default();
 
     if workers <= 1 {
+        let mut text_interner = FastTextInterner::new();
         scan_worksheet_stream(input, chunk_size.max(1), &col_has_xf, |item| match item {
             StreamItem::RowChunk(chunk) => {
                 let cols = col_has_xf.read().unwrap();
@@ -2323,6 +2641,7 @@ pub(super) fn worksheet_with_styles(
                     &shared_masters,
                     &name,
                     &part,
+                    &mut text_interner,
                 )?;
                 drop(cols);
                 rows.append(out, &mut shared, &mut shell)
@@ -2357,6 +2676,7 @@ pub(super) fn worksheet_with_styles(
             let col_has_xf = &col_has_xf;
             let shared_masters = &shared_masters;
             pool.spawn(move || {
+                let mut text_interner = FastTextInterner::new();
                 loop {
                     let next = rx_work.lock().unwrap().recv();
                     let Ok((seq, chunk)) = next else { break };
@@ -2369,6 +2689,7 @@ pub(super) fn worksheet_with_styles(
                         shared_masters,
                         name_ref,
                         part_ref,
+                        &mut text_interner,
                     );
                     if tx_done.send((seq, OrderedEvent::Rows(res))).is_err() {
                         break;

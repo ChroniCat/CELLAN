@@ -1137,18 +1137,48 @@ mod dv_tests {
 // 冻结窗格
 // ---------------------------------------------------------------------------
 
-/// 写入/清除 <pane>：没有就建成 <sheetView>…</sheetView>，有就先删掉旧的
+fn freeze_root_prefix(xml: &str) -> &str {
+    let trimmed = xml.trim_start_matches('\u{feff}').trim_start();
+    let after_decl = if let Some(rest) = trimmed.strip_prefix("<?xml") {
+        rest.find("?>").map_or(trimmed, |i| rest[i + 2..].trim_start())
+    } else {
+        trimmed
+    };
+    let Some(rest) = after_decl.strip_prefix('<') else {
+        return "";
+    };
+    let name_end = rest
+        .bytes()
+        .position(|b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
+        .unwrap_or(rest.len());
+    let qname = &rest[..name_end];
+    match qname.split_once(':') {
+        Some((p, "worksheet")) if !p.is_empty() => &qname[..p.len() + 1],
+        _ => "",
+    }
+}
+
+/// 写入/清除 <pane>：没有就建成 <sheetView>…</sheetView>，有就先删掉旧的（支持 `<x:worksheet>` 前缀）
 pub fn set_freeze_xml(xml: &str, freeze: Option<(u32, u32)>) -> String {
+    let pfx = freeze_root_prefix(xml);
+    let pane_open = format!("<{pfx}pane");
+    let pane_close = format!("</{pfx}pane>");
     // 先去掉已有的 pane
     let mut base = String::with_capacity(xml.len());
     {
         let mut rest = xml;
-        while let Some(i) = rest.find("<pane") {
+        while let Some(i) = rest.find(&pane_open) {
+            let after_name = rest[i + pane_open.len()..].chars().next();
+            if !matches!(after_name, Some(' ') | Some('>') | Some('/')) {
+                base.push_str(&rest[..i + pane_open.len()]);
+                rest = &rest[i + pane_open.len()..];
+                continue;
+            }
             base.push_str(&rest[..i]);
             if let Some(e) = rest[i..].find("/>") {
                 rest = &rest[i + e + 2..];
-            } else if let Some(e) = rest[i..].find("</pane>") {
-                rest = &rest[i + e + 7..];
+            } else if let Some(e) = rest[i..].find(&pane_close) {
+                rest = &rest[i + e + pane_close.len()..];
             } else {
                 rest = "";
             }
@@ -1160,16 +1190,17 @@ pub fn set_freeze_xml(xml: &str, freeze: Option<(u32, u32)>) -> String {
         return base;
     }
     let pane = format!(
-        "<pane xSplit=\"{cols}\" ySplit=\"{rows}\" topLeftCell=\"{}{}\" activePane=\"bottomRight\" state=\"frozen\"/>",
+        "<{pfx}pane xSplit=\"{cols}\" ySplit=\"{rows}\" topLeftCell=\"{}{}\" activePane=\"bottomRight\" state=\"frozen\"/>",
         crate::model::col_label(cols),
         rows + 1
     );
     // 找第一个 <sheetView（注意别匹配到 <sheetViews>）
+    let sv_open = format!("<{pfx}sheetView");
     let mut found = None;
     let mut from = 0;
-    while let Some(rel) = base[from..].find("<sheetView") {
+    while let Some(rel) = base[from..].find(&sv_open) {
         let i = from + rel;
-        let after = base[i + "<sheetView".len()..].chars().next();
+        let after = base[i + sv_open.len()..].chars().next();
         if matches!(after, Some(' ') | Some('>') | Some('/')) {
             found = Some(i);
             break;
@@ -1179,13 +1210,16 @@ pub fn set_freeze_xml(xml: &str, freeze: Option<(u32, u32)>) -> String {
     let Some(i) = found else {
         // 新工作簿的 sheet XML 没有 <sheetViews>：以前直接放弃，冻结窗格
         // 在新文件上保存后等于没设。这里按 schema 顺序补出来。
+        let sf_tag = format!("<{pfx}sheetFormatPr");
+        let cols_tag = format!("<{pfx}cols");
+        let sd_tag = format!("<{pfx}sheetData");
         let anchor = base
-            .find("<sheetFormatPr")
-            .or_else(|| base.find("<cols"))
-            .or_else(|| base.find("<sheetData"));
+            .find(&sf_tag)
+            .or_else(|| base.find(&cols_tag))
+            .or_else(|| base.find(&sd_tag));
         let Some(at) = anchor else { return base };
         let block = format!(
-            "<sheetViews><sheetView workbookViewId=\"0\">{pane}</sheetView></sheetViews>"
+            "<{pfx}sheetViews><{pfx}sheetView workbookViewId=\"0\">{pane}</{pfx}sheetView></{pfx}sheetViews>"
         );
         let mut out = String::with_capacity(base.len() + block.len());
         out.push_str(&base[..at]);
@@ -1197,11 +1231,12 @@ pub fn set_freeze_xml(xml: &str, freeze: Option<(u32, u32)>) -> String {
     let gt = i + gt_rel;
     let self_closing = gt > i && base[..gt].ends_with('/');
     if self_closing {
-        let mut out = String::with_capacity(base.len() + pane.len() + 20);
+        let sv_close = format!("</{pfx}sheetView>");
+        let mut out = String::with_capacity(base.len() + pane.len() + sv_close.len() + 4);
         out.push_str(&base[..gt - 1]);
         out.push('>');
         out.push_str(&pane);
-        out.push_str("</sheetView>");
+        out.push_str(&sv_close);
         out.push_str(&base[gt + 1..]);
         return out;
     }
@@ -3165,10 +3200,29 @@ pub fn apply_ignored_errors(path: &std::path::Path, wb: &crate::model::Workbook)
 
 /// 保存收尾：把列宽/行高/隐藏状态补进 sheet XML
 pub fn apply_layout(path: &std::path::Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
-    if !wb.sheets.iter().any(|s| s.layout_dirty) { return Ok(()); }
+    apply_layout_except(path, wb, &std::collections::HashSet::new())
+}
+
+/// 保存收尾：把列宽/行高/隐藏状态补进 sheet XML，跳过已在流式重建中写入布局的工作表
+pub(crate) fn apply_layout_except(
+    path: &std::path::Path,
+    wb: &crate::model::Workbook,
+    handled: &std::collections::HashSet<u64>,
+) -> anyhow::Result<()> {
+    if !wb
+        .sheets
+        .iter()
+        .any(|s| s.layout_dirty && !handled.contains(&s.identity))
+    {
+        return Ok(());
+    }
     let targets = sheet_targets(path)?;
     let mut changes = std::collections::HashMap::new();
-    for sheet in wb.sheets.iter().filter(|s| s.layout_dirty) {
+    for sheet in wb
+        .sheets
+        .iter()
+        .filter(|s| s.layout_dirty && !handled.contains(&s.identity))
+    {
         let part = targets.get(&sheet.name).with_context(|| format!("缺少工作表 {}", sheet.name))?;
         changes.insert(part.clone(), layout_xml::Changes::from_sheet(sheet, sheet.source_cells.as_ref().map(|s| &s.layout)));
     }

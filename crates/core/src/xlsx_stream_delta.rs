@@ -466,24 +466,33 @@ fn parse_row_r_attr(tag_inner: &[u8]) -> Option<u32> {
 /// Find the end offset (exclusive, right after `</row>`) inside `slice` (which starts immediately
 /// after `<row ...>`). Returns `Ok(Some(end))` when found, `Ok(None)` if more bytes are needed,
 /// or `Err(())` if malformed/nested markup is encountered.
-fn find_row_close(slice: &[u8], scan_from: usize) -> std::result::Result<Option<usize>, ()> {
+fn find_row_close(
+    slice: &[u8],
+    scan_from: usize,
+    open_tag: &[u8],
+    close_tag: &[u8],
+) -> std::result::Result<Option<usize>, ()> {
+    let w_off = close_tag.len() - 2; // index of 'w' inside `</{prefix}row>`
     let mut search = scan_from;
     while let Some(rel) = super::super::sheets::stream::simd_memchr(b'w', &slice[search..]) {
         let w = search + rel;
-        if w >= 4 && w + 1 < slice.len() && &slice[w - 4..w + 2] == b"</row>" {
+        if w >= w_off
+            && w + 1 < slice.len()
+            && &slice[w - w_off..w + 2] == close_tag
+        {
             let end = w + 2;
             // Fast path: if no '!' appears in the row body, neither comments nor CDATA exist.
-            if super::super::sheets::stream::simd_memchr(b'!', &slice[..w - 4]).is_none() {
+            if super::super::sheets::stream::simd_memchr(b'!', &slice[..w - w_off]).is_none() {
                 return Ok(Some(end));
             }
-            return find_row_close_aware(slice);
+            return find_row_close_aware(slice, open_tag, close_tag);
         }
         search = w + 1;
     }
     if let Some(mut excl) = super::super::sheets::stream::simd_memchr(b'!', slice) {
         loop {
             if excl > 0 && slice[excl - 1] == b'<' {
-                return find_row_close_aware(slice);
+                return find_row_close_aware(slice, open_tag, close_tag);
             }
             let next = excl + 1;
             if next >= slice.len() {
@@ -498,16 +507,22 @@ fn find_row_close(slice: &[u8], scan_from: usize) -> std::result::Result<Option<
     Ok(None)
 }
 
-fn find_row_close_aware(slice: &[u8]) -> std::result::Result<Option<usize>, ()> {
+fn find_row_close_aware(
+    slice: &[u8],
+    open_tag: &[u8],
+    close_tag: &[u8],
+) -> std::result::Result<Option<usize>, ()> {
     let mut i = 0usize;
     let len = slice.len();
+    let clen = close_tag.len();
+    let olen = open_tag.len();
     while i < len {
         let Some(rel) = super::super::sheets::stream::simd_memchr(b'<', &slice[i..]) else {
             return Ok(None);
         };
         i += rel;
-        if i + 6 <= len && &slice[i..i + 6] == b"</row>" {
-            return Ok(Some(i + 6));
+        if i + clen <= len && &slice[i..i + clen] == close_tag {
+            return Ok(Some(i + clen));
         }
         if slice[i..].starts_with(b"<!--") {
             if let Some(end_rel) = slice[i + 4..].windows(3).position(|w| w == b"-->") {
@@ -523,9 +538,9 @@ fn find_row_close_aware(slice: &[u8]) -> std::result::Result<Option<usize>, ()> 
             }
             return Ok(None);
         }
-        if slice[i..].starts_with(b"<row")
+        if slice[i..].starts_with(open_tag)
             && slice
-                .get(i + 4)
+                .get(i + olen)
                 .is_some_and(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/'))
         {
             return Err(());
@@ -539,6 +554,7 @@ fn find_row_close_aware(slice: &[u8]) -> std::result::Result<Option<usize>, ()> 
 fn stream_sheet_data_fast<R: Read>(
     mut win: Window<R>,
     out: &mut impl Write,
+    prefix: &str,
     sheet: &Sheet,
     base: &Store,
     keys: &mut BTreeSet<CellRef>,
@@ -548,6 +564,14 @@ fn stream_sheet_data_fast<R: Read>(
     changed_sst: &mut bool,
     shared_state: &mut SharedFormulaState,
 ) -> Result<FastSheetOutcome<R>> {
+    let sd_close_s = format!("</{prefix}sheetData>");
+    let row_open_s = format!("<{prefix}row");
+    let row_close_s = format!("</{prefix}row>");
+    let sd_close = sd_close_s.as_bytes();
+    let row_open = row_open_s.as_bytes();
+    let row_close = row_close_s.as_bytes();
+    let min_peek = sd_close.len().max(row_open.len() + 1);
+
     let mut buf = Vec::with_capacity(512 * 1024);
     buf.extend_from_slice(&win.bytes[win.first..]);
     win.bytes.clear();
@@ -587,7 +611,7 @@ fn stream_sheet_data_fast<R: Read>(
             while pos < buf.len() && buf[pos].is_ascii_whitespace() {
                 pos += 1;
             }
-            if buf.len() - pos >= 12 {
+            if buf.len() - pos >= min_peek {
                 break;
             }
             if !refill(&mut buf, &mut pos, &mut copy_start, &mut win, out)? {
@@ -597,13 +621,13 @@ fn stream_sheet_data_fast<R: Read>(
         if pos >= buf.len() {
             return Ok(FastSheetOutcome::Declined);
         }
-        if buf[pos..].starts_with(b"</sheetData>") {
+        if buf[pos..].starts_with(sd_close) {
             if pos > copy_start {
                 out.write_all(&buf[copy_start..pos])?;
             }
             if !missing_rows(
                 out,
-                "",
+                prefix,
                 u32::MAX,
                 keys,
                 axis_rows,
@@ -615,8 +639,8 @@ fn stream_sheet_data_fast<R: Read>(
             )? {
                 return Ok(FastSheetOutcome::Declined);
             }
-            out.write_all(b"</sheetData>")?;
-            pos += b"</sheetData>".len();
+            out.write_all(sd_close)?;
+            pos += sd_close.len();
             win.bytes.extend_from_slice(&buf[pos..]);
             win.first = 0;
             return Ok(FastSheetOutcome::FinishedSheetData(win));
@@ -637,18 +661,18 @@ fn stream_sheet_data_fast<R: Read>(
             }
             continue;
         }
-        if !(buf[pos..].starts_with(b"<row")
+        if !(buf[pos..].starts_with(row_open)
             && matches!(
-                buf.get(pos + 4).copied(),
+                buf.get(pos + row_open.len()).copied(),
                 Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
             ))
         {
             return Ok(FastSheetOutcome::Declined);
         }
 
-        // Find end of `<row ...>` open tag
+        // Find end of `<row ...>` / `<x:row ...>` open tag
         let open_end = {
-            let mut scan = pos + 4;
+            let mut scan = pos + row_open.len();
             let mut quote: Option<u8> = None;
             loop {
                 let mut found = None;
@@ -685,7 +709,7 @@ fn stream_sheet_data_fast<R: Read>(
         };
 
         let is_empty = buf[open_end - 2] == b'/';
-        let Some(r) = parse_row_r_attr(&buf[pos + 4..open_end]) else {
+        let Some(r) = parse_row_r_attr(&buf[pos + row_open.len()..open_end]) else {
             return Ok(FastSheetOutcome::Declined);
         };
         if last_row.is_some_and(|p| p >= r) {
@@ -702,7 +726,7 @@ fn stream_sheet_data_fast<R: Read>(
             }
             if !missing_rows(
                 out,
-                "",
+                prefix,
                 r,
                 keys,
                 axis_rows,
@@ -727,11 +751,11 @@ fn stream_sheet_data_fast<R: Read>(
         } else {
             let mut scan_rel = 0usize;
             loop {
-                match find_row_close(&buf[pos + tag_len..], scan_rel) {
+                match find_row_close(&buf[pos + tag_len..], scan_rel, row_open, row_close) {
                     Ok(Some(rel_end)) => break pos + tag_len + rel_end,
                     Ok(None) => {
                         let body_len = buf.len() - (pos + tag_len);
-                        scan_rel = body_len.saturating_sub(6);
+                        scan_rel = body_len.saturating_sub(row_close.len());
                         if !refill(&mut buf, &mut pos, &mut copy_start, &mut win, out)? {
                             return Ok(FastSheetOutcome::Declined);
                         }
@@ -783,10 +807,10 @@ fn stream_sheet_data_fast<R: Read>(
             }
             let raw_xml = std::str::from_utf8(raw)?;
             let normalized;
-            let xml = if !raw_xml.contains("xmlns") {
+            let xml = if prefix.is_empty() && !raw_xml.contains("xmlns") {
                 raw_xml
             } else {
-                let Some(adapted) = rebind(raw_xml, "", "") else {
+                let Some(adapted) = rebind(raw_xml, prefix, "") else {
                     return Ok(FastSheetOutcome::Declined);
                 };
                 normalized = adapted;
@@ -804,7 +828,16 @@ fn stream_sheet_data_fast<R: Read>(
             ) else {
                 return Ok(FastSheetOutcome::Declined);
             };
-            write_spans(out, xml, &edits)?;
+            if prefix.is_empty() {
+                write_spans(out, xml, &edits)?;
+            } else {
+                let mut row = Vec::new();
+                write_spans(&mut row, xml, &edits)?;
+                let Some(tagged) = rebind(std::str::from_utf8(&row)?, "", prefix) else {
+                    return Ok(FastSheetOutcome::Declined);
+                };
+                out.write_all(tagged.as_bytes())?;
+            }
         } else {
             out.write_all(raw)?;
         }
@@ -949,15 +982,7 @@ pub(super) fn worksheet(
                 if let Some((p,_)) = e.name().as_ref().split_once(':') {
                     prefix = format!("{p}:");
                     binding = format!("xmlns:{p}");
-                    if !styles.cols.is_empty()
-                        || !axis_rows.is_empty()
-                        || !layout_rows.is_empty()
-                        || !layout_cols.is_empty()
-                        || sheet.merges_dirty
-                        || freeze_edit
-                        || filter_xml.is_some()
-                        || page_edit
-                    {
+                    if need_suffix_patch {
                         return Ok(false);
                     }
                 }
@@ -1006,23 +1031,32 @@ pub(super) fn worksheet(
                 if attr(e,&binding).is_some_and(|uri| uri != root_uri) { return Ok(false); }
                 if let Some(header_bytes) = header.take() {
                     let mut hdr = std::str::from_utf8(&header_bytes)?.to_owned();
+                    let root_qname = format!("{prefix}worksheet");
                     if !styles.cols.is_empty() {
-                        let Ok(styled) = crate::patch::layout_xml::styled_columns(&hdr, &styles.cols) else {
+                        let Ok(styled) = crate::patch::layout_xml::styled_columns_root(
+                            &hdr,
+                            &root_qname,
+                            &styles.cols,
+                        ) else {
                             return Ok(false);
                         };
                         hdr = styled;
                     }
                     if !layout_cols.is_empty() {
-                        let Ok(updated) = crate::patch::layout_xml::apply_header(&hdr, &layout_cols) else {
+                        let Ok(updated) = crate::patch::layout_xml::apply_header_root(
+                            &hdr,
+                            &root_qname,
+                            &layout_cols,
+                        ) else {
                             return Ok(false);
                         };
                         hdr = updated;
                     }
                     if freeze_edit {
-                        let sentinel = "<sheetData/></worksheet>";
+                        let sentinel = format!("<{prefix}sheetData/></{root_qname}>");
                         let wrapped = format!("{hdr}{sentinel}");
                         let updated = crate::patch::set_freeze_xml(&wrapped, sheet.freeze);
-                        let Some(stripped) = updated.strip_suffix(sentinel) else {
+                        let Some(stripped) = updated.strip_suffix(&sentinel) else {
                             return Ok(false);
                         };
                         hdr = stripped.to_owned();
@@ -1076,12 +1110,13 @@ pub(super) fn worksheet(
                         fast_forward_suffix = true;
                         break;
                     }
-                } else if prefix.is_empty() {
+                } else if prefix.is_empty() || !need_suffix_patch {
                     let end = reader.buffer_position();
                     out.write_all(reader.get_mut().through(end)?)?;
                     return match stream_sheet_data_fast(
                         reader.into_inner(),
                         out,
+                        &prefix,
                         sheet,
                         base,
                         &mut keys,

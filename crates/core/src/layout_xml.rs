@@ -652,6 +652,14 @@ pub(crate) fn apply_header(header: &str, changes: &BTreeMap<u32, Change>) -> Res
     columns(header, "worksheet", changes)
 }
 
+pub(crate) fn apply_header_root(
+    header: &str,
+    root_name: &str,
+    changes: &BTreeMap<u32, Change>,
+) -> Result<String> {
+    columns(header, root_name, changes)
+}
+
 pub(crate) fn update_row_tag(tag: &str, change: &Change) -> Result<String> {
     update_tag(tag, &change.attrs(true))
 }
@@ -800,6 +808,58 @@ fn patch_rows(xml: &str, changes: &Changes, unordered: bool) -> Result<String> {
     }
 }
 
+/// Locate `<worksheet ...>` / `<p:worksheet ...>` root qname and the matching `<sheetData` /
+/// `<p:sheetData` opening tag offset without scanning the `<sheetData>` body.
+fn find_header_sheet_data(bytes: &[u8]) -> Option<(&str, usize)> {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if bytes[i..].starts_with(b"<?") {
+            let end = bytes[i + 2..].windows(2).position(|w| w == b"?>")?;
+            i += 2 + end + 2;
+        } else if bytes[i..].starts_with(b"<!--") {
+            let end = bytes[i + 4..].windows(3).position(|w| w == b"-->")?;
+            i += 4 + end + 3;
+        } else {
+            break;
+        }
+    }
+    if bytes.get(i) != Some(&b'<') {
+        return None;
+    }
+    let name_start = i + 1;
+    let mut name_end = name_start;
+    while name_end < bytes.len()
+        && !matches!(bytes[name_end], b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
+    {
+        name_end += 1;
+    }
+    let root_name = std::str::from_utf8(&bytes[name_start..name_end]).ok()?;
+    let prefix = match root_name.split_once(':') {
+        Some((p, "worksheet")) if !p.is_empty() => p,
+        None if root_name == "worksheet" => "",
+        _ => return None,
+    };
+    let needle = if prefix.is_empty() {
+        "<sheetData".to_owned()
+    } else {
+        format!("<{prefix}:sheetData")
+    };
+    let nb = needle.as_bytes();
+    let rel = bytes[name_end..].windows(nb.len()).position(|w| w == nb)?;
+    let sd_pos = name_end + rel;
+    if matches!(
+        bytes.get(sd_pos + nb.len()),
+        Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+    ) {
+        Some((root_name, sd_pos))
+    } else {
+        None
+    }
+}
+
 pub(super) fn apply_bytes(raw: &[u8], changes: &Changes) -> Result<Option<Vec<u8>>> {
     let little = raw.starts_with(&[0xff, 0xfe]) || raw.starts_with(b"<\0");
     let big = raw.starts_with(&[0xfe, 0xff]) || raw.starts_with(b"\0<");
@@ -838,22 +898,18 @@ pub(super) fn apply_bytes(raw: &[u8], changes: &Changes) -> Result<Option<Vec<u8
     }
     // Fast header-only path when only columns changed: never allocate or re-scan a 200MB sheetData body!
     if changes.rows.is_empty() {
-        if let Some(rel) = bytes.windows(10).position(|w| w == b"<sheetData") {
-            if matches!(bytes.get(rel + 10), Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
-                if let Ok(header_str) = std::str::from_utf8(&bytes[..rel]) {
-                    if header_str.starts_with("<?xml") || header_str.trim_start().starts_with("<worksheet") {
-                        if let Ok(new_header) = columns(header_str, "worksheet", &changes.cols) {
-                            if new_header == header_str {
-                                return Ok(None);
-                            }
-                            let tail = &bytes[rel..];
-                            let mut out = Vec::with_capacity(bom.len() + new_header.len() + tail.len());
-                            out.extend_from_slice(bom);
-                            out.extend_from_slice(new_header.as_bytes());
-                            out.extend_from_slice(tail);
-                            return Ok(Some(out));
-                        }
+        if let Some((root_name, sd_rel)) = find_header_sheet_data(bytes) {
+            if let Ok(header_str) = std::str::from_utf8(&bytes[..sd_rel]) {
+                if let Ok(new_header) = columns(header_str, root_name, &changes.cols) {
+                    if new_header == header_str {
+                        return Ok(None);
                     }
+                    let tail = &bytes[sd_rel..];
+                    let mut out = Vec::with_capacity(bom.len() + new_header.len() + tail.len());
+                    out.extend_from_slice(bom);
+                    out.extend_from_slice(new_header.as_bytes());
+                    out.extend_from_slice(tail);
+                    return Ok(Some(out));
                 }
             }
         }

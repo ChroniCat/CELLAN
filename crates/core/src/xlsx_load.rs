@@ -18,7 +18,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicU16, Ordering},
+        atomic::{AtomicU8, AtomicU16, Ordering},
     },
 };
 
@@ -1522,7 +1522,9 @@ pub(super) fn header<R: Read + Seek>(
 /// exact `StyleTable` and `StyleMap` uniqueness semantics while eliminating `Loaded::xfs`.
 pub(super) struct StyleLookup<'a> {
     cache: Vec<AtomicU16>,
-    inner: Mutex<(crate::style::StyleTable, HashMap<u16, u16>)>,
+    /// 0 = unset, 1 = canonical raw XF for its modeled style ID, 2 = non-canonical duplicate XF.
+    canonical_cache: Vec<AtomicU8>,
+    inner: Mutex<(crate::style::StyleTable, HashMap<u16, u16>, HashMap<u16, u16>)>,
     parsed: &'a ParsedStylesBook,
 }
 
@@ -1534,33 +1536,47 @@ impl<'a> StyleLookup<'a> {
     ) -> Self {
         let cap = parsed.xf_count().saturating_add(16).max(64);
         let cache: Vec<AtomicU16> = (0..cap).map(|_| AtomicU16::new(u16::MAX)).collect();
-        for (&xf, &id) in &ids {
+        let canonical_cache: Vec<AtomicU8> = (0..cap).map(|_| AtomicU8::new(0)).collect();
+        let mut canonical_xf: HashMap<u16, u16> = HashMap::new();
+        let mut sorted_ids: Vec<(u16, u16)> = ids.iter().map(|(&xf, &id)| (xf, id)).collect();
+        sorted_ids.sort_unstable_by_key(|&(xf, _)| xf);
+        for (xf, id) in sorted_ids {
+            let canon = *canonical_xf.entry(id).or_insert(xf);
+            let is_non_canon = canon != xf;
+            if let Some(cslot) = canonical_cache.get(xf as usize) {
+                cslot.store(if is_non_canon { 2 } else { 1 }, Ordering::Relaxed);
+            }
             if let Some(slot) = cache.get(xf as usize) {
                 slot.store(id, Ordering::Relaxed);
             }
         }
         Self {
             cache,
-            inner: Mutex::new((styles, ids)),
+            canonical_cache,
+            inner: Mutex::new((styles, ids, canonical_xf)),
             parsed,
         }
     }
 
+    /// Resolve `raw_xf -> (modeled_style_id, is_non_canonical_raw_xf)`.
     #[inline]
-    pub(super) fn resolve(&self, xf: u16) -> u16 {
+    pub(super) fn resolve_with_flag(&self, xf: u16) -> (u16, bool) {
         if let Some(slot) = self.cache.get(xf as usize) {
             let id = slot.load(Ordering::Acquire);
             if id != u16::MAX {
-                return id;
+                let flag = self.canonical_cache[xf as usize].load(Ordering::Relaxed);
+                if flag != 0 {
+                    return (id, flag == 2);
+                }
             }
         }
         self.resolve_slow(xf)
     }
 
     #[cold]
-    fn resolve_slow(&self, xf: u16) -> u16 {
+    fn resolve_slow(&self, xf: u16) -> (u16, bool) {
         let mut guard = self.inner.lock().unwrap();
-        let (styles, ids) = &mut *guard;
+        let (styles, ids, canonical_xf) = &mut *guard;
         let id = *ids.entry(xf).or_insert_with(|| {
             let (cs, theme_xf, pattern, quote) = self.parsed.resolve_xf(xf as usize);
             let id = styles.intern(cs);
@@ -1575,13 +1591,18 @@ impl<'a> StyleLookup<'a> {
             }
             id
         });
+        let canon = *canonical_xf.entry(id).or_insert(xf);
+        let is_non_canon = canon != xf;
+        if let Some(cslot) = self.canonical_cache.get(xf as usize) {
+            cslot.store(if is_non_canon { 2 } else { 1 }, Ordering::Relaxed);
+        }
         if let Some(slot) = self.cache.get(xf as usize) {
             slot.store(id, Ordering::Release);
         }
-        id
+        (id, is_non_canon)
     }
 
-    pub(super) fn into_inner(self) -> (crate::style::StyleTable, HashMap<u16, u16>) {
+    pub(super) fn into_inner(self) -> (crate::style::StyleTable, HashMap<u16, u16>, HashMap<u16, u16>) {
         self.inner.into_inner().unwrap()
     }
 }
@@ -1696,7 +1717,8 @@ fn content<'a>(r: &mut Reader<&'a [u8]>) -> Result<Cow<'a, str>> {
 }
 
 fn string_item(r: &mut Reader<&[u8]>) -> Result<(crate::model::CellText, Vec<RichRun>)> {
-    let mut text = crate::cell_text::CellTextBuffer::default();
+    let mut first: Option<crate::model::CellText> = None;
+    let mut text: Option<crate::cell_text::CellTextBuffer> = None;
     let mut runs = Vec::new();
     let mut run: Option<RichRun> = None;
     let mut in_props = false;
@@ -1720,9 +1742,18 @@ fn string_item(r: &mut Reader<&[u8]>) -> Result<(crate::model::CellText, Vec<Ric
                         } else {
                             value.trim_matches([' ', '\t', '\r', '\n'])
                         });
-                        text.push(&value);
                         if let Some(run) = &mut run {
                             run.text.push_str(&value);
+                        }
+                        if let Some(buf) = &mut text {
+                            buf.push(&value);
+                        } else if let Some(prev) = first.take() {
+                            let mut buf = crate::cell_text::CellTextBuffer::default();
+                            buf.push(&prev);
+                            buf.push(&value);
+                            text = Some(buf);
+                        } else {
+                            first = Some(value);
                         }
                     }
                     prop if in_props => {
@@ -1765,7 +1796,14 @@ fn string_item(r: &mut Reader<&[u8]>) -> Result<(crate::model::CellText, Vec<Ric
                     if runs.iter().all(RichRun::is_plain) {
                         runs.clear();
                     }
-                    return Ok((text.finish(), runs));
+                    let out = if let Some(buf) = text {
+                        buf.finish()
+                    } else if let Some(one) = first {
+                        one
+                    } else {
+                        crate::model::CellText::default()
+                    };
+                    return Ok((out, runs));
                 }
                 "r" => {
                     if let Some(run) = run.take() {
@@ -1883,6 +1921,7 @@ pub(super) struct Loaded {
     pub all_rows_clean: bool,
     pub clean_shell: Option<Arc<str>>,
     pub sst_arcs: Option<Arc<[Arc<str>]>>,
+    pub non_canonical_xfs: crate::store::CellStyles,
 }
 
 #[derive(Clone)]
@@ -2371,7 +2410,7 @@ fn parse_section(
                         );
                         if let Some(raw_xf) = xf {
                             if let Some(lookup) = style_lookup {
-                                let id = lookup.resolve(raw_xf);
+                                let (id, is_non_canon) = lookup.resolve_with_flag(raw_xf);
                                 let col_styled = col_has_xf_hint
                                     .get(here.1 as usize)
                                     .copied()
@@ -2380,13 +2419,16 @@ fn parse_section(
                                         .get(here.1 as usize)
                                         .copied()
                                         .unwrap_or(false);
+                                let key = CellRef::new(here.0, here.1);
                                 if raw_xf != 0 || id != 0 || row_has_xf || col_styled {
-                                    let key = CellRef::new(here.0, here.1);
                                     if let Some((_, ref mut styles)) = batch_out {
                                         styles.push((key, id));
                                     } else {
                                         dst.sheet.styles.insert(key, id);
                                     }
+                                }
+                                if is_non_canon {
+                                    dst.non_canonical_xfs.insert(key, raw_xf);
                                 }
                             } else {
                                 dst.xfs.push((here.0, here.1, raw_xf));
@@ -2543,6 +2585,7 @@ impl Loaded {
             all_rows_clean: true,
             clean_shell: None,
             sst_arcs: None,
+            non_canonical_xfs: crate::store::CellStyles::default(),
         }
     }
 }

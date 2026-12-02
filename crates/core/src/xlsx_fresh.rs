@@ -262,6 +262,77 @@ fn build_merge_cells_xml(merges: &[(u32, u32, u32, u32)], prefix: &str) -> Strin
     out
 }
 
+fn filter_xml_for_sheet(sheet: &Sheet) -> String {
+    match sheet.filter.as_ref() {
+        Some(f)
+            if !sheet.tables.iter().any(|t| {
+                t.header_row
+                    && t.range.0 <= f.range.0
+                    && t.range.1 <= f.range.1
+                    && t.range.2 >= f.range.2
+                    && t.range.3 >= f.range.3
+            }) =>
+        {
+            crate::patch::auto_filter_xml(f)
+        }
+        _ => String::new(),
+    }
+}
+
+fn patch_auto_filter(
+    root_open_tag: &str,
+    footer: &str,
+    af_xml: &str,
+    prefix: &str,
+) -> String {
+    let wrapped = format!("{root_open_tag}{footer}");
+    let Ok(doc) = roxmltree::Document::parse(&wrapped) else {
+        return footer.to_owned();
+    };
+    let offset = root_open_tag.len();
+    let root = doc.root_element();
+    let mut remove_ranges: Vec<Range<usize>> = Vec::new();
+    for ch in root.children().filter(|n| n.is_element()) {
+        if ch.tag_name().name() == "autoFilter" {
+            let r = ch.range();
+            remove_ranges.push((r.start - offset)..(r.end - offset));
+        }
+    }
+    let mut out = footer.to_owned();
+    for r in remove_ranges.into_iter().rev() {
+        out.replace_range(r, "");
+    }
+    if af_xml.is_empty() {
+        return out;
+    }
+    let mut block = af_xml.to_owned();
+    if !prefix.is_empty() && block.starts_with("<autoFilter") && !block.contains("xmlns=") {
+        block.insert_str(
+            "<autoFilter".len(),
+            " xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"",
+        );
+    }
+    let wrapped2 = format!("{root_open_tag}{out}");
+    let Ok(doc2) = roxmltree::Document::parse(&wrapped2) else {
+        return out;
+    };
+    let root2 = doc2.root_element();
+    let insert_at = root2
+        .children()
+        .filter(|n| n.is_element())
+        .find(|n| {
+            !matches!(
+                n.tag_name().name(),
+                "sheetCalcPr" | "sheetProtection" | "protectedRanges" | "scenarios"
+            )
+        })
+        .map(|n| n.range().start - offset)
+        .or_else(|| out.rfind("</"))
+        .unwrap_or(out.len());
+    out.insert_str(insert_at, &block);
+    out
+}
+
 fn patch_merge_cells(
     root_open_tag: &str,
     footer: &str,
@@ -796,6 +867,18 @@ const SST_CONTENT_TYPE: &str =
 pub(super) struct FreshResult {
     pub(super) styles: Option<super::delta::SavedStyles>,
     pub(super) trusted_parts: HashMap<String, (u32, u64)>,
+    pub(super) handled_layout_sheets: HashSet<u64>,
+    pub(super) handled_filter_sheets: HashSet<u64>,
+    pub(super) handled_freeze_sheets: HashSet<u64>,
+}
+
+pub(super) struct OrigXfContext<'a> {
+    pub(super) base_styles: &'a crate::store::CellStyles,
+    pub(super) non_canonical_xfs: &'a crate::store::CellStyles,
+    pub(super) canonical_xf: &'a [Option<u16>],
+    pub(super) style_unchanged: &'a [bool],
+    pub(super) style_edits: &'a crate::model::CellJournal,
+    pub(super) xf_overrides: Option<&'a HashMap<CellRef, Option<u16>>>,
 }
 
 /// Standard zlib GF(2) CRC-32 combination (`crc32(A || B)` from `crc32(A)`, `crc32(B)`, `B.len()`).
@@ -4059,6 +4142,7 @@ impl<'a> RowMetaCursor<'a> {
 #[inline]
 fn write_row_open_tag(
     buf: &mut Vec<u8>,
+    prefix: &str,
     r: u32,
     ht: Option<f32>,
     hidden: bool,
@@ -4066,7 +4150,9 @@ fn write_row_open_tag(
     row_lv: Option<u8>,
     self_closing: bool,
 ) {
-    buf.extend_from_slice(b"<row r=\"");
+    buf.push(b'<');
+    buf.extend_from_slice(prefix.as_bytes());
+    buf.extend_from_slice(b"row r=\"");
     push_u32(buf, r + 1);
     buf.push(b'"');
     if let Some(xf) = row_xf {
@@ -4094,6 +4180,12 @@ fn write_row_open_tag(
     }
 }
 
+#[inline]
+fn style_page_get(pg: Option<&std::sync::Arc<crate::store::StylePage>>, r: u32, c: u32) -> Option<u16> {
+    pg.and_then(|p| p.cols.get(c))
+        .and_then(|col| col.get(r % crate::store::PAGE_ROWS).copied())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_band_rows_streaming(
     buf: &mut Vec<u8>,
@@ -4102,12 +4194,15 @@ fn write_band_rows_streaming(
     arrays: &HashMap<CellRef, (u32, u32, u32, u32)>,
     sst: Option<SheetSstLookup<'_>>,
     direct_xf: &[Option<u16>],
+    orig_xf: Option<&OrigXfContext<'_>>,
     row_xfs: &[(u32, u16)],
     row_levels: &[(u32, u8)],
     r1: u32,
     r2: u32,
     shared: Option<&SharedFormulaPlan>,
     formula_names: &crate::FormulaNames,
+    prefix: &str,
+    cm_index: Option<u32>,
 ) -> Result<()> {
     let lookup_xf = |id: u16| -> Result<u16> {
         direct_xf
@@ -4117,7 +4212,11 @@ fn write_band_rows_streaming(
             .context("直接样式表缺少单元格样式")
     };
     let has_row_or_col_styles = !sheet.row_styles.is_empty() || !sheet.col_styles.is_empty();
-    let xf_for = |key: CellRef, explicit: Option<u16>| -> Result<Option<u16>> {
+    let xf_for = |key: CellRef,
+                  explicit: Option<u16>,
+                  base_page: Option<&std::sync::Arc<crate::store::StylePage>>,
+                  nc_page: Option<&std::sync::Arc<crate::store::StylePage>>|
+     -> Result<Option<u16>> {
         let inherited = if !has_row_or_col_styles {
             None
         } else {
@@ -4127,6 +4226,39 @@ fn write_band_rows_streaming(
                 .or_else(|| sheet.col_styles.get(&key.col))
                 .copied()
         };
+        if let Some(ctx) = orig_xf {
+            if let Some(overrides) = ctx.xf_overrides
+                && let Some(&ov) = overrides.get(&key)
+            {
+                return Ok(ov);
+            }
+            if explicit.is_some() || style_page_get(nc_page, key.row, key.col).is_some() {
+                let sid = explicit.unwrap_or(0);
+                let base_sid = style_page_get(base_page, key.row, key.col);
+                let unchanged = !ctx.style_edits.contains(&key)
+                    && ctx
+                        .style_unchanged
+                        .get(usize::from(sid))
+                        .copied()
+                        .unwrap_or(false)
+                    && (base_sid == explicit || (sid == 0 && base_sid.unwrap_or(0) == 0));
+                if unchanged {
+                    if let Some(raw) = style_page_get(nc_page, key.row, key.col) {
+                        return Ok(Some(raw));
+                    }
+                    if sid == 0 {
+                        return Ok(inherited.map(|_| 0));
+                    }
+                    if let Some(canon) = ctx.canonical_xf.get(usize::from(sid)).copied().flatten() {
+                        return Ok(Some(canon));
+                    }
+                }
+                if sid == 0 {
+                    return Ok(inherited.map(|_| 0));
+                }
+                return Ok(Some(lookup_xf(sid)?));
+            }
+        }
         let sid = explicit.or(inherited);
         match sid {
             None => Ok(None),
@@ -4136,6 +4268,7 @@ fn write_band_rows_streaming(
     };
 
     let plain_grid = sheet.styles.is_empty()
+        && orig_xf.is_none()
         && row_xfs.is_empty()
         && row_levels.is_empty()
         && sheet.rows.spans().is_empty()
@@ -4147,7 +4280,9 @@ fn write_band_rows_streaming(
         for (key, cell) in sheet.cells().iter_rect_views((r1, 0, r2, u32::MAX)) {
             if open_row != Some(key.row) {
                 if open_row.is_some() {
-                    buf.extend_from_slice(b"</row>");
+                    buf.extend_from_slice(b"</");
+                    buf.extend_from_slice(prefix.as_bytes());
+                    buf.extend_from_slice(b"row>");
                     if let Some(w) = flush_to.as_deref_mut()
                         && buf.len() >= 128 * 1024
                     {
@@ -4155,7 +4290,9 @@ fn write_band_rows_streaming(
                         buf.clear();
                     }
                 }
-                buf.extend_from_slice(b"<row r=\"");
+                buf.push(b'<');
+                buf.extend_from_slice(prefix.as_bytes());
+                buf.extend_from_slice(b"row r=\"");
                 push_u32(buf, key.row + 1);
                 buf.extend_from_slice(b"\">");
                 open_row = Some(key.row);
@@ -4169,10 +4306,12 @@ fn write_band_rows_streaming(
             } else {
                 None
             };
-            write_value_buf(buf, sheet, arrays, sst, key, cell, xf, "", Some(1), shared, formula_names, None)?;
+            write_value_buf(buf, sheet, arrays, sst, key, cell, xf, prefix, cm_index, shared, formula_names, None)?;
         }
         if open_row.is_some() {
-            buf.extend_from_slice(b"</row>");
+            buf.extend_from_slice(b"</");
+            buf.extend_from_slice(prefix.as_bytes());
+            buf.extend_from_slice(b"row>");
         }
         return Ok(());
     }
@@ -4191,6 +4330,8 @@ fn write_band_rows_streaming(
         if ps > pe {
             continue;
         }
+        let base_page = orig_xf.and_then(|ctx| ctx.base_styles.page(p));
+        let nc_page = orig_xf.and_then(|ctx| ctx.non_canonical_xfs.page(p));
         page_styles.clear();
         if has_cell_styles {
             page_styles.extend(sheet.styles.iter_rect((ps, 0, pe, u32::MAX)));
@@ -4233,33 +4374,56 @@ fn write_band_rows_streaming(
                 } else {
                     None
                 };
+                let key = CellRef::new(r, col);
+                let keep_raw_blank = cell_opt.is_none()
+                    && explicit.is_some_and(|sid| {
+                        orig_xf.is_some_and(|ctx| {
+                            if let Some(ov) = ctx.xf_overrides
+                                && let Some(&ov_xf) = ov.get(&key)
+                            {
+                                return ov_xf.is_some_and(|raw| raw != 0);
+                            }
+                            !ctx.style_edits.contains(&key)
+                                && ctx
+                                    .style_unchanged
+                                    .get(usize::from(sid))
+                                    .copied()
+                                    .unwrap_or(false)
+                                && style_page_get(base_page, r, col) == Some(sid)
+                                && style_page_get(nc_page, r, col).is_some_and(|raw| raw != 0)
+                        })
+                    });
                 if cell_opt.is_some()
+                    || keep_raw_blank
                     || explicit.is_some_and(|id| {
                         id != 0
                             || sheet.row_styles.contains_key(&r)
                             || sheet.col_styles.contains_key(&col)
                     })
                 {
-                    row_entries_buf.push((CellRef::new(r, col), cell_opt, explicit));
+                    row_entries_buf.push((key, cell_opt, explicit));
                 }
             }
 
             if row_entries_buf.is_empty() {
                 if ht.is_some() || hidden || row_xf.is_some() || row_lv.is_some_and(|l| l > 0) {
-                    write_row_open_tag(buf, r, ht, hidden, row_xf, row_lv, true);
+                    write_row_open_tag(buf, prefix, r, ht, hidden, row_xf, row_lv, true);
                 }
             } else {
-                write_row_open_tag(buf, r, ht, hidden, row_xf, row_lv, false);
+                write_row_open_tag(buf, prefix, r, ht, hidden, row_xf, row_lv, false);
                 for (key, cell_opt, explicit) in row_entries_buf.drain(..) {
                     if let Some(cell) = cell_opt {
-                        let xf = xf_for(key, explicit)?;
-                        write_value_buf(buf, sheet, arrays, sst, key, cell, xf, "", Some(1), shared, formula_names, None)?;
+                        let xf = xf_for(key, explicit, base_page, nc_page)?;
+                        write_value_buf(buf, sheet, arrays, sst, key, cell, xf, prefix, cm_index, shared, formula_names, None)?;
                     } else if let Some(id) = explicit {
-                        let xf = lookup_xf(id)?;
-                        write_styled_blank_buf(buf, key, xf, "");
+                        if let Some(xf) = xf_for(key, Some(id), base_page, nc_page)? {
+                            write_styled_blank_buf(buf, key, xf, prefix);
+                        }
                     }
                 }
-                buf.extend_from_slice(b"</row>");
+                buf.extend_from_slice(b"</");
+                buf.extend_from_slice(prefix.as_bytes());
+                buf.extend_from_slice(b"row>");
             }
 
             if let Some(w) = flush_to.as_deref_mut()
@@ -4447,12 +4611,15 @@ fn write_sheet(
                 &arrays,
                 sst,
                 dxf,
+                None,
                 &row_xfs,
                 &row_levels,
                 top_r,
                 bot_r,
                 shared.as_ref(),
                 formula_names,
+                "",
+                Some(1),
             )?;
         }
         buf.extend_from_slice(b"</sheetData>");
@@ -4745,6 +4912,33 @@ pub(super) fn write_sheet_parallel_zip_bands(
     formula_names: &crate::FormulaNames,
     max_bands: usize,
 ) -> Result<Option<(Vec<u8>, Option<(u32, u64)>)>> {
+    write_sheet_parallel_zip_bands_with_orig_xf(
+        part,
+        shell,
+        sheet,
+        sst,
+        direct_xf,
+        None,
+        formula_names,
+        max_bands,
+        Some(1),
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_sheet_parallel_zip_bands_with_orig_xf(
+    part: &str,
+    shell: &str,
+    sheet: &Sheet,
+    sst: Option<SheetSstLookup<'_>>,
+    direct_xf: &[Option<u16>],
+    orig_xf: Option<&OrigXfContext<'_>>,
+    formula_names: &crate::FormulaNames,
+    max_bands: usize,
+    cm_index: Option<u32>,
+    update_col_styles: bool,
+) -> Result<Option<(Vec<u8>, Option<(u32, u64)>)>> {
     let est_work = sheet_estimated_work(sheet);
     if est_work < 32_768 {
         return Ok(None);
@@ -4755,6 +4949,24 @@ pub(super) fn write_sheet_parallel_zip_bands(
         .tag_name()
         .namespace()
         .context("新建工作表缺少命名空间")?;
+    let root_raw = &shell[root.range()];
+    let root_qname = root_raw
+        .strip_prefix('<')
+        .and_then(|s| {
+            let end = s
+                .bytes()
+                .position(|b| b.is_ascii_whitespace() || b == b'>' || b == b'/')?;
+            Some(&s[..end])
+        })
+        .unwrap_or("worksheet");
+    let prefix_owned = root_qname
+        .split_once(':')
+        .map(|(p, _)| format!("{p}:"))
+        .unwrap_or_default();
+    let prefix = prefix_owned.as_str();
+    let sd_empty = format!("<{prefix}sheetData/>");
+    let sd_open = format!("<{prefix}sheetData>");
+    let sd_close = format!("</{prefix}sheetData>");
     let dimension = root
         .children()
         .find(|n| n.has_tag_name((namespace, "dimension")))
@@ -4802,18 +5014,18 @@ pub(super) fn write_sheet_parallel_zip_bands(
     } else {
         shell[..data.range().start].to_owned()
     };
-    if !sheet.col_styles.is_empty() {
+    if update_col_styles && !sheet.col_styles.is_empty() {
         let mut col_updates: BTreeMap<u32, Option<u16>> = BTreeMap::new();
         for (&col, &sid) in sheet.col_styles.iter() {
             col_updates.insert(col, Some(lookup_xf(sid)?));
         }
-        header = crate::patch::layout_xml::styled_columns(&header, &col_updates)?;
+        header = crate::patch::layout_xml::styled_columns_root(&header, root_qname, &col_updates)?;
     }
     let footer = &shell[data.range().end..];
 
     let mut shell_check = XmlCheckState::new_document();
     shell_check.feed(header.as_bytes());
-    shell_check.feed(b"<sheetData/>");
+    shell_check.feed(sd_empty.as_bytes());
     shell_check.feed(footer.as_bytes());
     let shell_ok = shell_check.finish_document(Some("worksheet"));
 
@@ -4829,11 +5041,13 @@ pub(super) fn write_sheet_parallel_zip_bands(
     let arrays_ref = &arrays;
     let shared_plan = SharedFormulaPlan::build(sheet, arrays_ref);
     let shared_ref = shared_plan.as_ref();
+    let sd_open_ref = sd_open.as_bytes();
+    let sd_close_ref = sd_close.as_bytes();
 
     if workers == 1 {
         let mut band = DeflatedSheetBand::new();
         band.append(header_ref.as_bytes())?;
-        band.append(b"<sheetData>")?;
+        band.append(sd_open_ref)?;
         let mut buf = Vec::with_capacity(256 * 1024);
         write_band_rows_streaming(
             &mut buf,
@@ -4842,15 +5056,18 @@ pub(super) fn write_sheet_parallel_zip_bands(
             arrays_ref,
             sst,
             direct_xf,
+            orig_xf,
             row_xfs_ref,
             row_levels_ref,
             top,
             bottom,
             shared_ref,
             formula_names,
+            prefix,
+            cm_index,
         )?;
         band.write_all(&buf)?;
-        band.append(b"</sheetData>")?;
+        band.append(sd_close_ref)?;
         band.append(footer.as_bytes())?;
         let (comp, crc, raw_len, frag_ok) = band.finish(true)?;
         let mini = build_single_entry_zip(part, crc, raw_len, &[comp])?;
@@ -4875,7 +5092,7 @@ pub(super) fn write_sheet_parallel_zip_bands(
     if bands.len() < 2 {
         let mut band = DeflatedSheetBand::new();
         band.append(header_ref.as_bytes())?;
-        band.append(b"<sheetData>")?;
+        band.append(sd_open_ref)?;
         let mut buf = Vec::with_capacity(256 * 1024);
         write_band_rows_streaming(
             &mut buf,
@@ -4884,15 +5101,18 @@ pub(super) fn write_sheet_parallel_zip_bands(
             arrays_ref,
             sst,
             direct_xf,
+            orig_xf,
             row_xfs_ref,
             row_levels_ref,
             top,
             bottom,
             shared_ref,
             formula_names,
+            prefix,
+            cm_index,
         )?;
         band.write_all(&buf)?;
-        band.append(b"</sheetData>")?;
+        band.append(sd_close_ref)?;
         band.append(footer.as_bytes())?;
         let (comp, crc, raw_len, frag_ok) = band.finish(true)?;
         let mini = build_single_entry_zip(part, crc, raw_len, &[comp])?;
@@ -4913,16 +5133,17 @@ pub(super) fn write_sheet_parallel_zip_bands(
                     let mut band = DeflatedSheetBand::new();
                     if is_first {
                         band.append(header_ref.as_bytes())?;
-                        band.append(b"<sheetData>")?;
+                        band.append(sd_open_ref)?;
                     }
                     let mut buf = Vec::with_capacity(256 * 1024);
                     write_band_rows_streaming(
-                        &mut buf, Some(&mut band), sheet, arrays_ref, sst, direct_xf,
+                        &mut buf, Some(&mut band), sheet, arrays_ref, sst, direct_xf, orig_xf,
                         row_xfs_ref, row_levels_ref, r1, r2, shared_ref, formula_names,
+                        prefix, cm_index,
                     )?;
                     band.write_all(&buf)?;
                     if is_last {
-                        band.append(b"</sheetData>")?;
+                        band.append(sd_close_ref)?;
                         band.append(footer.as_bytes())?;
                     }
                     let (comp, crc, raw_len, frag_ok) = band.finish(is_last)?;
@@ -5269,6 +5490,9 @@ pub(super) fn write_direct(path: &Path, wb: &Workbook) -> Result<FreshResult> {
     Ok(FreshResult {
         styles: Some(fresh_styles.saved),
         trusted_parts,
+        handled_layout_sheets: HashSet::new(),
+        handled_filter_sheets: HashSet::new(),
+        handled_freeze_sheets: HashSet::new(),
     })
 }
 
@@ -5584,6 +5808,9 @@ pub(super) fn write(
     Ok(FreshResult {
         styles: fresh_styles.map(|s| s.saved),
         trusted_parts,
+        handled_layout_sheets: HashSet::new(),
+        handled_filter_sheets: HashSet::new(),
+        handled_freeze_sheets: HashSet::new(),
     })
 }
 
@@ -5882,6 +6109,289 @@ fn row_tag_has_non_r_attrs(open_tag: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn try_parallel_rebuild_from_clean_shell(
+    part: &str,
+    wb: &Workbook,
+    sheet: &Sheet,
+    sst: Option<SheetSstLookup<'_>>,
+    cm_index: Option<u32>,
+    formula_names: &crate::FormulaNames,
+    style_appender: &mut Option<StyleAppender>,
+    base_styles_xml: &mut Option<String>,
+) -> Result<Option<(Vec<u8>, Option<(u32, u64)>, bool, bool, bool)>> {
+    if sheet.source_part.as_deref() != Some(part)
+        || sheet.source_needs_dom_repair
+        || !sheet.arrays.is_empty()
+        || !sheet.declared_dynamic_formulas.is_empty()
+        || !sheet.spilled.is_empty()
+        || !sheet.rich.is_empty()
+        || has_dynamic(sheet)
+        || sheet_estimated_work(sheet) < 32_768
+    {
+        return Ok(None);
+    }
+    let Some(src) = sheet.source_cells.as_ref() else {
+        return Ok(None);
+    };
+    let Some(cached_shell) = src.clean_shell() else {
+        return Ok(None);
+    };
+    if sheet.has_formulas()
+        && sheet
+            .formula_cells()
+            .any(|(_, c)| c.formula.as_deref().is_some_and(xml_contains_group_function))
+    {
+        return Ok(None);
+    }
+
+    // Parse root tag + split `<{prefix}sheetData/>` out of the small cached shell (~2 KB).
+    let trimmed = cached_shell.trim_start_matches('\u{feff}').trim_start();
+    let after_decl = if let Some(rest) = trimmed.strip_prefix("<?xml") {
+        let Some(end_decl) = rest.find("?>") else {
+            return Ok(None);
+        };
+        rest[end_decl + 2..].trim_start()
+    } else {
+        trimmed
+    };
+    let Some(after_lt) = after_decl.strip_prefix('<') else {
+        return Ok(None);
+    };
+    let Some(name_end) = after_lt
+        .bytes()
+        .position(|b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
+    else {
+        return Ok(None);
+    };
+    let root_qname = &after_lt[..name_end];
+    let prefix_owned = match root_qname.split_once(':') {
+        Some((p, "worksheet")) if !p.is_empty() => format!("{p}:"),
+        None if root_qname == "worksheet" => String::new(),
+        _ => return Ok(None),
+    };
+    let prefix = prefix_owned.as_str();
+    let Some(root_gt) = after_decl.find('>') else {
+        return Ok(None);
+    };
+    if after_decl.as_bytes()[root_gt.saturating_sub(1)] == b'/' {
+        return Ok(None);
+    }
+    let root_open_tag = &after_decl[..=root_gt];
+    let sd_empty = format!("<{prefix}sheetData/>");
+    let Some(sd_pos) = cached_shell.find(&sd_empty) else {
+        return Ok(None);
+    };
+
+    // Resolve direct_xf + optional OrigXfContext (zero decompression of 100MB base XML!).
+    let n_styles = wb.styles.len().max(1);
+    let mut direct_xf: Vec<Option<u16>> = vec![None; n_styles];
+    direct_xf[0] = Some(0);
+    let mut canonical_xf_vec: Vec<Option<u16>> = Vec::new();
+    let mut style_unchanged_vec: Vec<bool> = Vec::new();
+    let mut use_orig_xf_ctx = false;
+
+    let has_any_styles = !sheet.styles.is_empty()
+        || !sheet.row_styles.is_empty()
+        || !sheet.col_styles.is_empty()
+        || !src.base_styles().is_empty()
+        || !src.row_styles.is_empty()
+        || !src.col_styles.is_empty();
+
+    let resolve_new_xf = |sid: u16,
+                              appender: &mut Option<StyleAppender>,
+                              base_styles: &mut Option<String>|
+     -> Result<u16> {
+        if let Some(xf) = src.existing_xf(sid, &wb.styles) {
+            return Ok(xf);
+        }
+        if appender.is_none() {
+            let xml = base_styles
+                .take()
+                .unwrap_or_else(|| minimal_styles_xml().to_owned());
+            *appender = Some(StyleAppender::new(xml)?);
+        }
+        appender.as_mut().unwrap().intern_style(wb, sid)
+    };
+
+    if has_any_styles {
+        let Some(map) = src.style_map_ref() else {
+            return Ok(None);
+        };
+        if !map.has_only_direct_map() {
+            return Ok(None);
+        }
+        for sid in 0..n_styles as u16 {
+            if let Some(xf) = src.existing_xf(sid, &wb.styles) {
+                direct_xf[usize::from(sid)] = Some(xf);
+            }
+        }
+        if src.non_canonical_xfs().is_some() {
+            canonical_xf_vec.resize(n_styles, None);
+            style_unchanged_vec.resize(n_styles, false);
+            for sid in 0..n_styles as u16 {
+                style_unchanged_vec[usize::from(sid)] = src.style_unchanged(sid, &wb.styles);
+                canonical_xf_vec[usize::from(sid)] = map.canonical_xf(sid, &wb.styles);
+            }
+            use_orig_xf_ctx = true;
+            // Only intern `direct_xf[sid]` for style IDs that can actually take the changed/new path.
+            let cells_may_need_direct =
+                sheet.styles != *src.base_styles() || !sheet.style_edits.is_empty();
+            let mut need_direct = vec![false; n_styles];
+            for &sid in sheet.row_styles.values().chain(sheet.col_styles.values()) {
+                let idx = usize::from(sid);
+                if idx < n_styles && direct_xf[idx].is_none() {
+                    need_direct[idx] = true;
+                }
+            }
+            if cells_may_need_direct {
+                for (_, &sid) in sheet.styles.iter() {
+                    let idx = usize::from(sid);
+                    if idx < n_styles && direct_xf[idx].is_none() {
+                        need_direct[idx] = true;
+                    }
+                }
+            }
+            for sid in 1..n_styles as u16 {
+                if need_direct[usize::from(sid)] {
+                    direct_xf[usize::from(sid)] =
+                        Some(resolve_new_xf(sid, style_appender, base_styles_xml)?);
+                }
+            }
+            direct_xf[0] = Some(0);
+        } else {
+            if map.has_ambiguous_entries() {
+                return Ok(None);
+            }
+            let mut need_direct = vec![false; n_styles];
+            for &sid in sheet.row_styles.values().chain(sheet.col_styles.values()) {
+                let idx = usize::from(sid);
+                if idx < n_styles && direct_xf[idx].is_none() {
+                    need_direct[idx] = true;
+                }
+            }
+            for (_, &sid) in sheet.styles.iter() {
+                let idx = usize::from(sid);
+                if idx < n_styles && direct_xf[idx].is_none() {
+                    need_direct[idx] = true;
+                }
+            }
+            for sid in 1..n_styles as u16 {
+                if need_direct[usize::from(sid)] {
+                    direct_xf[usize::from(sid)] =
+                        Some(resolve_new_xf(sid, style_appender, base_styles_xml)?);
+                }
+            }
+            direct_xf[0] = Some(0);
+        }
+    }
+
+    let mut header = cached_shell[..sd_pos].to_owned();
+    let mut footer = cached_shell[sd_pos + sd_empty.len()..].to_owned();
+
+    if sheet.col_styles_dirty {
+        header = crate::patch::layout_xml::repair_column_bounds(&header)?;
+        header = crate::patch::layout_xml::strip_col_children(&header)?;
+        let orig_col_xf = collect_orig_col_xfs(&header, root_qname, &sheet.col_styles);
+        let mut col_updates: BTreeMap<u32, Option<u16>> = BTreeMap::new();
+        for &c in src.col_styles.keys() {
+            if !sheet.col_styles.contains_key(&c) {
+                col_updates.insert(c, None);
+            }
+        }
+        for (&c, &sid) in &sheet.col_styles {
+            let unchanged = src.col_styles.get(&c) == Some(&sid)
+                && src.style_unchanged(sid, &wb.styles);
+            if !(unchanged && orig_col_xf.contains_key(&c)) {
+                let xf = direct_xf
+                    .get(usize::from(sid))
+                    .copied()
+                    .flatten()
+                    .unwrap_or(0);
+                col_updates.insert(c, Some(xf));
+            }
+        }
+        if !col_updates.is_empty() {
+            header = crate::patch::layout_xml::styled_columns_root(&header, root_qname, &col_updates)?;
+        }
+    }
+
+    let handled_layout = sheet.layout_dirty;
+    if sheet.layout_dirty {
+        let layout_changes = crate::patch::layout_xml::Changes::diff_from_sheet(sheet, &src.layout);
+        if !layout_changes.cols.is_empty() {
+            header = crate::patch::layout_xml::apply_header_root(
+                &header,
+                root_qname,
+                &layout_changes.cols,
+            )?;
+        }
+    }
+
+    header = update_dimension_in_header(&header, root_qname, sheet_styled_bounds(sheet));
+
+    let mut handled_freeze = false;
+    if sheet.freeze_dirty {
+        let sentinel = format!("{sd_empty}</{root_qname}>");
+        let wrapped = format!("{header}{sentinel}");
+        let updated = crate::patch::set_freeze_xml(&wrapped, sheet.freeze);
+        if let Some(stripped) = updated.strip_suffix(&sentinel) {
+            header = stripped.to_owned();
+            handled_freeze = true;
+        }
+    }
+
+    if sheet.merges_dirty {
+        footer = patch_merge_cells(root_open_tag, &footer, &sheet.merges, prefix);
+    }
+
+    let has_color_filter = sheet
+        .filter
+        .as_ref()
+        .is_some_and(|f| !f.color_filters.is_empty());
+    let handled_filter = sheet.filter_dirty && !has_color_filter;
+    if handled_filter {
+        let af_xml = filter_xml_for_sheet(sheet);
+        footer = patch_auto_filter(root_open_tag, &footer, &af_xml, prefix);
+    }
+
+    let mut shell = String::with_capacity(header.len() + sd_empty.len() + footer.len());
+    shell.push_str(&header);
+    shell.push_str(&sd_empty);
+    shell.push_str(&footer);
+
+    let orig_xf_ctx = if use_orig_xf_ctx {
+        Some(OrigXfContext {
+            base_styles: src.base_styles(),
+            non_canonical_xfs: src.non_canonical_xfs().unwrap(),
+            canonical_xf: &canonical_xf_vec,
+            style_unchanged: &style_unchanged_vec,
+            style_edits: &sheet.style_edits,
+            xf_overrides: None,
+        })
+    } else {
+        None
+    };
+
+    let Some((mini, sig)) = write_sheet_parallel_zip_bands_with_orig_xf(
+        part,
+        &shell,
+        sheet,
+        sst,
+        &direct_xf,
+        orig_xf_ctx.as_ref(),
+        formula_names,
+        8,
+        cm_index,
+        false,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    Ok(Some((mini, sig, handled_layout, handled_filter, handled_freeze)))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_rebuilt_sheet(
     mut out: impl Write,
     base_xml: &str,
@@ -5892,21 +6402,21 @@ fn write_rebuilt_sheet(
     cm_index: Option<u32>,
     style_appender: &mut Option<StyleAppender>,
     base_styles_xml: &mut Option<String>,
-) -> Result<()> {
+) -> Result<(bool, bool)> {
     let formula_names = crate::collect_formula_names(wb);
-    let need_cell_xf = !sheet.styles.is_empty()
-        || sheet.styles_dirty
-        || !sheet.style_edits.is_empty()
-        || sheet
-            .source_cells
-            .as_ref()
-            .is_some_and(|s| !s.base_styles().is_empty());
-    let scanned = scan_base_sheet(base_xml, need_cell_xf)?;
-    let prefix = scanned.prefix.as_str();
     let src = sheet
         .source_cells
         .as_ref()
         .filter(|_| sheet.source_part.as_deref() == Some(part));
+    let need_cell_xf = src.is_some_and(|s| {
+        (!sheet.styles.is_empty()
+            || sheet.styles_dirty
+            || !sheet.style_edits.is_empty()
+            || !s.base_styles().is_empty())
+            && s.style_map_ref().is_none_or(|m| m.has_ambiguous_entries())
+    });
+    let scanned = scan_base_sheet(base_xml, need_cell_xf)?;
+    let prefix = scanned.prefix.as_str();
     let is_new_sheet = sheet.source_part.is_none();
 
     let mut resolve_new_xf = |sid: u16| -> Result<u16> {
@@ -5970,11 +6480,38 @@ fn write_rebuilt_sheet(
             crate::patch::layout_xml::styled_columns_root(&header, &scanned.root_qname, &col_updates)?;
     }
 
+    let has_color_filter = sheet
+        .filter
+        .as_ref()
+        .is_some_and(|f| !f.color_filters.is_empty());
+    let handled_filter = sheet.filter_dirty && !has_color_filter;
+    let handled_layout = sheet.layout_dirty;
+    let layout_changes = if handled_layout || handled_filter {
+        if let Some(s) = src {
+            crate::patch::layout_xml::Changes::diff_from_sheet(sheet, &s.layout)
+        } else {
+            crate::patch::layout_xml::Changes::from_sheet(sheet, None)
+        }
+    } else {
+        crate::patch::layout_xml::Changes::default()
+    };
+    if !layout_changes.cols.is_empty() {
+        header = crate::patch::layout_xml::apply_header_root(
+            &header,
+            &scanned.root_qname,
+            &layout_changes.cols,
+        )?;
+    }
+
     let bounds = sheet_styled_bounds(sheet);
     header = update_dimension_in_header(&header, &scanned.root_qname, bounds);
 
     if sheet.merges_dirty || (is_new_sheet && !sheet.merges.is_empty()) {
         footer = patch_merge_cells(&scanned.root_open_tag, &footer, &sheet.merges, prefix);
+    }
+    if handled_filter {
+        let af_xml = filter_xml_for_sheet(sheet);
+        footer = patch_auto_filter(&scanned.root_open_tag, &footer, &af_xml, prefix);
     }
 
     // Resolve row_styles XFs up front.
@@ -6003,13 +6540,16 @@ fn write_rebuilt_sheet(
 
     let mut orig_rows = scanned.orig_row_tags.into_iter().peekable();
     let mut style_rows = row_xf_map.iter().peekable();
+    let mut layout_rows = layout_changes.rows.into_iter().peekable();
     let mut cell_iter = sheet.iter_with_styles().peekable();
+    let row_qname = format!("{prefix}row");
 
     loop {
         let cell_r = cell_iter.peek().map_or(u32::MAX, |(k, _, _)| k.row);
         let style_r = style_rows.peek().map_or(u32::MAX, |&(&r, _)| r);
         let orig_r = orig_rows.peek().map_or(u32::MAX, |&(r, _)| r);
-        let r = cell_r.min(style_r).min(orig_r);
+        let layout_r = layout_rows.peek().map_or(u32::MAX, |&(r, _)| r);
+        let r = cell_r.min(style_r).min(orig_r).min(layout_r);
         if r == u32::MAX {
             break;
         }
@@ -6025,9 +6565,14 @@ fn write_rebuilt_sheet(
         } else {
             None
         };
+        let layout_ch = if r == layout_r {
+            Some(layout_rows.next().unwrap().1)
+        } else {
+            None
+        };
 
         // Determine row opening tag (preserving original ht/hidden/outline/vendor attrs).
-        let open_tag = if let Some(tag) = orig_tag {
+        let mut open_tag = if let Some(tag) = orig_tag {
             if let Some(xf) = row_xf {
                 if scanned.orig_row_xf.get(&r) == Some(&xf) && !sheet.row_styles_dirty {
                     Some(tag)
@@ -6055,12 +6600,29 @@ fn write_rebuilt_sheet(
             None
         };
 
+        if let Some(ch) = layout_ch {
+            open_tag = if let Some(tag) = open_tag {
+                let updated = crate::patch::layout_xml::update_row_tag(&tag, &ch)?;
+                if has_cells || row_tag_has_non_r_attrs(&updated) {
+                    Some(updated)
+                } else {
+                    None
+                }
+            } else if ch.needs_record() {
+                Some(crate::patch::layout_xml::new_row_record(&row_qname, r, &ch)?)
+            } else {
+                None
+            };
+        }
+
         let Some(open_tag) = open_tag else {
             continue;
         };
 
         if !has_cells {
-            if let Some(stem) = open_tag.strip_suffix('>') {
+            if open_tag.ends_with("/>") {
+                buf.extend_from_slice(open_tag.as_bytes());
+            } else if let Some(stem) = open_tag.strip_suffix('>') {
                 buf.extend_from_slice(stem.as_bytes());
                 buf.extend_from_slice(b"/>");
             } else {
@@ -6156,7 +6718,7 @@ fn write_rebuilt_sheet(
     buf.extend_from_slice(footer.as_bytes());
     out.write_all(&buf)?;
     out.flush()?;
-    Ok(())
+    Ok((handled_layout, handled_filter))
 }
 
 /// Pure native streaming repackager for existing OOXML workbooks when `xlsx_delta`
@@ -6301,19 +6863,54 @@ pub(super) fn rebuild_from_base(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
 
-    // Pre-write rebuilt sheets into single-entry temp ZIPs so style_appender finishes
+    // Pre-write rebuilt sheets into single-entry ZIPs so style_appender finishes
     // BEFORE we emit xl/styles.xml (which can appear before sheets in the base ZIP!).
-    let mut rebuilt_zips: HashMap<String, tempfile::TempPath> =
+    enum RebuiltZip {
+        File(tempfile::TempPath),
+        Mem(Vec<u8>),
+    }
+    let formula_names = crate::collect_formula_names(wb);
+    let mut rebuilt_zips: HashMap<String, RebuiltZip> =
         HashMap::with_capacity(rebuild_ordered.len());
     let mut trusted_parts: HashMap<String, (u32, u64)> = HashMap::new();
+    let mut handled_layout_sheets: HashSet<u64> = HashSet::new();
+    let mut handled_filter_sheets: HashSet<u64> = HashSet::new();
+    let mut handled_freeze_sheets: HashSet<u64> = HashSet::new();
     for (part, sheet) in rebuild_ordered {
+        if let Some((mini, sig, h_layout, h_filter, h_freeze)) = try_parallel_rebuild_from_clean_shell(
+            &part,
+            wb,
+            sheet,
+            sst_ref.map(|s| s.map_for(sheet)),
+            cm_index,
+            &formula_names,
+            &mut style_appender,
+            &mut base_styles_xml,
+        )? {
+            if let Some(sig) = sig {
+                trusted_parts.insert(part.clone(), sig);
+            }
+            if h_layout {
+                handled_layout_sheets.insert(sheet.identity);
+            }
+            if h_filter {
+                handled_filter_sheets.insert(sheet.identity);
+            }
+            if h_freeze {
+                handled_freeze_sheets.insert(sheet.identity);
+            }
+            rebuilt_zips.insert(part, RebuiltZip::Mem(mini));
+            continue;
+        }
         let base_xml = super::read_zip_text(&mut zip, &part)?;
         let (f, tp) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
         let mut zw = ZipWriter::new(BufWriter::with_capacity(128 * 1024, f));
+        let mut h_layout = false;
+        let mut h_filter = false;
         if sheet_estimated_work(sheet) >= 32_768 || base_xml.len() >= 2 * 1024 * 1024 {
             if let Some(Some(sig)) =
                 write_parallel_deflate_entry(&mut zw, part.as_str(), 2, Some("worksheet"), |w| {
-                    write_rebuilt_sheet(
+                    let (hl, hf) = write_rebuilt_sheet(
                         w,
                         &base_xml,
                         &part,
@@ -6324,6 +6921,8 @@ pub(super) fn rebuild_from_base(
                         &mut style_appender,
                         &mut base_styles_xml,
                     )?;
+                    h_layout = hl;
+                    h_filter = hf;
                     Ok(true)
                 })?
             {
@@ -6337,7 +6936,7 @@ pub(super) fn rebuild_from_base(
                     .compression_level(Some(2)),
             )?;
             let mut vw = VerifiedXmlWriter::new(&mut zw);
-            write_rebuilt_sheet(
+            let (hl, hf) = write_rebuilt_sheet(
                 &mut vw,
                 &base_xml,
                 &part,
@@ -6348,12 +6947,20 @@ pub(super) fn rebuild_from_base(
                 &mut style_appender,
                 &mut base_styles_xml,
             )?;
+            h_layout = hl;
+            h_filter = hf;
             if let Some(sig) = vw.finish(Some("worksheet"))? {
                 trusted_parts.insert(part.clone(), sig);
             }
         }
+        if h_layout {
+            handled_layout_sheets.insert(sheet.identity);
+        }
+        if h_filter {
+            handled_filter_sheets.insert(sheet.identity);
+        }
         zw.finish()?.flush()?;
-        rebuilt_zips.insert(part, tp);
+        rebuilt_zips.insert(part, RebuiltZip::File(tp));
     }
 
     let updated_styles = style_appender.and_then(StyleAppender::finish);
@@ -6382,9 +6989,17 @@ pub(super) fn rebuild_from_base(
         if deleted_parts.contains(&part) {
             continue;
         }
-        if let Some(tp) = rebuilt_zips.remove(&part) {
-            let mut part_zip = ZipArchive::new(File::open(&tp)?)?;
-            out.raw_copy_file(part_zip.by_index_raw(0)?)?;
+        if let Some(rz) = rebuilt_zips.remove(&part) {
+            match rz {
+                RebuiltZip::File(tp) => {
+                    let mut part_zip = ZipArchive::new(File::open(&tp)?)?;
+                    out.raw_copy_file(part_zip.by_index_raw(0)?)?;
+                }
+                RebuiltZip::Mem(bytes) => {
+                    let mut part_zip = ZipArchive::new(std::io::Cursor::new(bytes))?;
+                    out.raw_copy_file(part_zip.by_index_raw(0)?)?;
+                }
+            }
             continue;
         }
         if let Some(SheetBucket::StagedGrid(staged)) = buckets.remove(&part) {
@@ -6452,6 +7067,9 @@ pub(super) fn rebuild_from_base(
     Ok(FreshResult {
         styles: None,
         trusted_parts,
+        handled_layout_sheets,
+        handled_filter_sheets,
+        handled_freeze_sheets,
     })
 }
 

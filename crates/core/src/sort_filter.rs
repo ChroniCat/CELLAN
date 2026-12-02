@@ -229,8 +229,10 @@ pub fn sort_range(
     col: u32,
     asc: bool,
 ) -> Result<(), String> {
-    let changes = plan_sort_axis(sheet, 0, (r1, c1, r2, c2), col, asc, false)?;
-    changes.apply(sheet);
+    let order = sort_order(sheet, (r1, c1, r2, c2), col, asc, false)?;
+    if !order.is_empty() {
+        crate::data_tools::apply_line_permutation(sheet, (r1, c1, r2, c2), order, false);
+    }
     Ok(())
 }
 
@@ -244,8 +246,10 @@ pub fn sort_range_by_row(
     row: u32,
     asc: bool,
 ) -> Result<(), String> {
-    let changes = plan_sort_axis(sheet, 0, (r1, c1, r2, c2), row, asc, true)?;
-    changes.apply(sheet);
+    let order = sort_order(sheet, (r1, c1, r2, c2), row, asc, true)?;
+    if !order.is_empty() {
+        crate::data_tools::apply_line_permutation(sheet, (r1, c1, r2, c2), order, true);
+    }
     Ok(())
 }
 
