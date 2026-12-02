@@ -94,6 +94,8 @@ mod document_tests;
 #[cfg(test)]
 mod open_formula_tests;
 #[cfg(test)]
+mod xls_perf_ux_tests;
+#[cfg(test)]
 mod edit_regression_tests;
 #[cfg(test)]
 mod wps_regression_tests;
@@ -2315,6 +2317,41 @@ enum OpenMsg {
     Failed(String),
 }
 
+fn open_load_stage_label(_ctrl: &sheetcore::xlsx::LoadControl) -> Option<&'static str> {
+    // WIRE(@office-pipe): _ctrl.stage_label()
+    None
+}
+
+fn open_display_name(label: &str) -> String {
+    let display_name = std::path::Path::new(label)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(label);
+    if display_name.chars().count() > 36 {
+        let mut s: String = display_name.chars().take(35).collect();
+        s.push('…');
+        s
+    } else {
+        display_name.to_string()
+    }
+}
+
+fn format_open_overlay<'a>(
+    label: &str,
+    stage: Option<&'a str>,
+    prog: Option<f32>,
+    secs: f32,
+) -> (&'a str, String) {
+    let title = stage.unwrap_or("正在打开");
+    let short_name = open_display_name(label);
+    let detail = match prog {
+        Some(p) => format!("{short_name}（{:.0}%，已等待 {secs:.1}s）", p * 100.0),
+        None => format!("{short_name}（已等待 {secs:.1}s）"),
+    };
+    (title, detail)
+}
+
 // ---------------------------------------------------------------- 右键菜单（Excel 365 样式）
 
 /// 清除的三种粒度（对应 Excel 清除内容 / 清除格式 / 清除全部）
@@ -3746,7 +3783,7 @@ impl SheetApp {
         self.tasks.open_label = Some(path.display().to_string());
         self.tasks.open_started = Some(std::time::Instant::now());
         self.tasks.open_path = Some(path.clone());
-        self.tasks.open_ctrl = Some(ctrl);
+        self.tasks.open_ctrl = Some(document_tasks::OpenControl::new(ctrl));
         self.status = format!("正在打开 {}…", path.display());
         std::thread::spawn(move || {
             // 所有可预见的损坏文件 / IO / ZIP / XML 错误均通过 `load_diag` 的 `Result::Err`
@@ -3850,7 +3887,7 @@ impl SheetApp {
         self.tasks.open_label = Some(path.display().to_string());
         self.tasks.open_started = Some(std::time::Instant::now());
         self.tasks.open_path = Some(path.clone());
-        self.tasks.open_ctrl = Some(ctrl);
+        self.tasks.open_ctrl = Some(document_tasks::OpenControl::new(ctrl));
         self.status = format!("正在解密 {}…", path.display());
         std::thread::spawn(move || {
             #[cfg(panic = "unwind")]
@@ -4253,6 +4290,7 @@ impl SheetApp {
                     // 文件缓存内容已到达前台：立即解除全屏「正在打开」点击遮罩，使双机瞬间可点选可编辑！
                     self.tasks.busy = false;
                     self.tasks.open_label = None;
+                    self.tasks.clear_open_ctrl();
                     self.deps_pending = false;
                     self.deps_built = false;
                     self.bg_deps_rx = None;
@@ -4310,7 +4348,17 @@ impl SheetApp {
                     }
                     if self.tasks.open_aux_pending {
                         let p = self.wb.path.clone();
-                        let fast_state = audit_ui::init_audit_state_fast(&mut self.wb, p.as_deref());
+                        let fast_state = if open_formulas::is_non_ooxml_audit_unsupported(p.as_deref())
+                            && self.wb.audit.log.is_none()
+                            && !self.wb.audit.has_anomaly()
+                        {
+                            audit_ui::DocAuditState {
+                                auto_enable_disabled: true,
+                                ..audit_ui::DocAuditState::default()
+                            }
+                        } else {
+                            audit_ui::init_audit_state_fast(&mut self.wb, p.as_deref())
+                        };
                         if let Some(old_base) = self.audit_state.baseline.take() {
                             drop_large_workbook_and_collect(*old_base);
                         }
@@ -5551,7 +5599,7 @@ impl SheetApp {
                         if let Some(log) = self.wb.audit.log.clone() {
                             log.bind_workbook_sheets(&mut self.wb);
                         }
-                        if !self.wb.dirty {
+                        if !self.wb.dirty && self.audit_state.baseline.is_some() {
                             audit_ui::replace_audit_baseline(
                                 &mut self.audit_state.baseline,
                                 Some(Box::new(self.wb.clone())),
@@ -5655,14 +5703,20 @@ impl SheetApp {
                         self.views = aux.views;
                     }
                     let path = self.wb.path.clone();
-                    let banner = audit_ui::apply_loaded_audit_verification(
+                    let skip_audit_apply = aux.audit_verification.is_none()
+                        && open_formulas::is_non_ooxml_audit_unsupported(path.as_deref())
+                        && self.wb.audit.log.is_none()
+                        && !self.wb.audit.has_anomaly();
+                    if skip_audit_apply {
+                        self.audit_state.auto_enable_disabled = true;
+                        self.audit_state.verification = None;
+                    } else if let Some(b) = audit_ui::apply_loaded_audit_verification(
                         &mut self.audit_state,
                         &self.wb,
                         path.as_deref(),
                         aux.audit_verification,
                         self.doc_uid,
-                    );
-                    if let Some(b) = banner {
+                    ) {
                         self.set_notice(b);
                     }
                     self.audit_state.rev_count_at_last_save = if self.wb.audit.log.is_some() {
@@ -5701,7 +5755,7 @@ impl SheetApp {
             self.tasks.open_label = None;
             self.tasks.open_started = None;
             self.tasks.open_path = None;
-            self.tasks.open_ctrl = None;
+            self.tasks.clear_open_ctrl();
             self.tasks.open_recalc_revs.clear();
         }
         // 轮询后台挂起标签的打开/重算进度，避免切去别的标签页时加载停滞
@@ -5738,6 +5792,7 @@ impl SheetApp {
                     OpenMsg::Loaded(wb, checking_formulas, diag, base_hash) => {
                         doc.tasks.busy = false;
                         doc.tasks.open_label = None;
+                        doc.tasks.clear_open_ctrl();
                         doc.wb_base_hash = base_hash;
                         doc.load_diag = if diag.is_complete() { None } else { Some(*diag) };
                         let old_wb = std::mem::replace(&mut doc.wb, *wb);
@@ -5762,7 +5817,17 @@ impl SheetApp {
                             if let Some(old_base) = doc.audit_state.baseline.take() {
                                 drop_large_workbook_and_collect(*old_base);
                             }
-                            doc.audit_state = audit_ui::init_audit_state_fast(&mut doc.wb, p_path.as_deref());
+                            doc.audit_state = if open_formulas::is_non_ooxml_audit_unsupported(p_path.as_deref())
+                                && doc.wb.audit.log.is_none()
+                                && !doc.wb.audit.has_anomaly()
+                            {
+                                audit_ui::DocAuditState {
+                                    auto_enable_disabled: true,
+                                    ..audit_ui::DocAuditState::default()
+                                }
+                            } else {
+                                audit_ui::init_audit_state_fast(&mut doc.wb, p_path.as_deref())
+                            };
                         } else {
                             if let Some(p) = p_path.as_deref() {
                                 recent::touch(p);
@@ -5826,7 +5891,7 @@ impl SheetApp {
                                     &mut doc.audit_state.baseline,
                                     Some(Box::new(doc.wb.clone())),
                                 );
-                            } else {
+                            } else if !doc.audit_state.auto_enable_disabled {
                                 let p_path = doc.wb.path.clone();
                                 let (audit_st, audit_banner) = audit_ui::init_audit_state_for_loaded(
                                     &mut doc.wb,
@@ -5923,13 +5988,23 @@ impl SheetApp {
                             doc.revisions = merged;
                         }
                         let p_path = doc.wb.path.clone();
-                        let banner = audit_ui::apply_loaded_audit_verification(
-                            &mut doc.audit_state,
-                            &doc.wb,
-                            p_path.as_deref(),
-                            aux.audit_verification,
-                            doc.doc_uid,
-                        );
+                        let skip_audit_apply = aux.audit_verification.is_none()
+                            && open_formulas::is_non_ooxml_audit_unsupported(p_path.as_deref())
+                            && doc.wb.audit.log.is_none()
+                            && !doc.wb.audit.has_anomaly();
+                        let banner = if skip_audit_apply {
+                            doc.audit_state.auto_enable_disabled = true;
+                            doc.audit_state.verification = None;
+                            None
+                        } else {
+                            audit_ui::apply_loaded_audit_verification(
+                                &mut doc.audit_state,
+                                &doc.wb,
+                                p_path.as_deref(),
+                                aux.audit_verification,
+                                doc.doc_uid,
+                            )
+                        };
                         doc.audit_state.rev_count_at_last_save = if doc.wb.audit.log.is_some() {
                             doc.revisions.len().saturating_sub(live_new_len)
                         } else {
@@ -5961,7 +6036,7 @@ impl SheetApp {
                 doc.tasks.open_label = None;
                 doc.tasks.open_started = None;
                 doc.tasks.open_path = None;
-                doc.tasks.open_ctrl = None;
+                doc.tasks.clear_open_ctrl();
                 doc.tasks.open_recalc_revs.clear();
             }
         }
@@ -6373,8 +6448,11 @@ impl SheetApp {
         }
         let original = !force_dialog && wb.path.as_ref() == Some(&path);
         let preserving_biff = wb.biff8_source.is_some()
-            && wb.path.as_deref().is_some_and(|source| sheetcore::xlsx::same_file(source, &path));
-        let xls_warns = if ext == "xls" && !preserving_biff {
+            && wb
+                .path
+                .as_deref()
+                .is_some_and(|source| source == path || sheetcore::xlsx::same_file(source, &path));
+        let xls_warns = if ext == "xls" && !preserving_biff && !tasks.automatic_history_save {
             sheetcore::xls_write::compatibility_warnings(wb)
         } else {
             Vec::new()
@@ -6799,9 +6877,9 @@ impl SheetApp {
         let mut action = 0;
         let title = self.tab_title(idx);
         let retry = self.close_save_error.is_some();
-        let has_saveable_path = match &self.tabs[idx] {
-            TabSlot::Active => self.wb.path.as_deref().is_some_and(|p| sheetcore::xlsx::can_save_document_to(&self.wb, p)),
-            TabSlot::Parked(doc) => doc.wb.path.as_deref().is_some_and(|p| sheetcore::xlsx::can_save_document_to(&doc.wb, p)),
+        let has_saveable_path = match &mut self.tabs[idx] {
+            TabSlot::Active => self.tasks.can_save_original(&self.wb),
+            TabSlot::Parked(doc) => doc.tasks.can_save_original(&doc.wb),
         };
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             action = 3;
@@ -36772,7 +36850,7 @@ impl eframe::App for SheetApp {
             }
         }
         }
-        // UI-29.3：加载/重算遮罩（保留顶部标题栏可切标签/关窗，显示真实字节百分比，并支持点击取消或按 Esc 取消）。
+        // UI-29.3：加载/重算遮罩（保留顶部标题栏可切标签/关窗，显示真实字节百分比、转换阶段，并支持点击取消或按 Esc 取消）。
         if self.tasks.busy && self.tasks.open_rx.is_some() {
             if let Some(label) = self.tasks.open_label.clone() {
                 let secs = self
@@ -36781,11 +36859,16 @@ impl eframe::App for SheetApp {
                     .map(|t| t.elapsed().as_secs_f32())
                     .unwrap_or(0.0);
                 let prog = self.tasks.open_ctrl.as_ref().and_then(|c| c.progress());
-                let detail = match prog {
-                    Some(p) => format!("{label}（{:.0}%，已等待 {secs:.1}s）", p * 100.0),
-                    None => format!("{label}（已等待 {secs:.1}s）"),
-                };
-                if ui_kit::loading_overlay_cancellable(ctx, "正在打开", &detail, prog, true) {
+                let stage = self.tasks.open_ctrl.as_deref().and_then(open_load_stage_label);
+                let (title, detail) = format_open_overlay(&label, stage, prog, secs);
+                if let Some(st) = stage {
+                    let short = open_display_name(&label);
+                    let next_status = format!("{st}：{short}…");
+                    if self.status != next_status {
+                        self.status = next_status;
+                    }
+                }
+                if ui_kit::loading_overlay_cancellable(ctx, title, &detail, prog, true) {
                     if let Some(ctrl) = self.tasks.open_ctrl.take() {
                         ctrl.cancel();
                     }
@@ -36793,6 +36876,7 @@ impl eframe::App for SheetApp {
                     self.tasks.open_rx = None;
                     self.tasks.open_aux_rx = None;
                     self.tasks.open_aux_pending = false;
+                    self.tasks.base_hash_rx = None;
                     self.tasks.open_baseline_fp = None;
                     self.tasks.open_tracked_revs.clear();
                     self.tasks.open_label = None;
