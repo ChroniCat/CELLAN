@@ -5703,14 +5703,20 @@ impl SheetApp {
                         self.views = aux.views;
                     }
                     let path = self.wb.path.clone();
-                    let banner = audit_ui::apply_loaded_audit_verification(
+                    let skip_audit_apply = aux.audit_verification.is_none()
+                        && open_formulas::is_non_ooxml_audit_unsupported(path.as_deref())
+                        && self.wb.audit.log.is_none()
+                        && !self.wb.audit.has_anomaly();
+                    if skip_audit_apply {
+                        self.audit_state.auto_enable_disabled = true;
+                        self.audit_state.verification = None;
+                    } else if let Some(b) = audit_ui::apply_loaded_audit_verification(
                         &mut self.audit_state,
                         &self.wb,
                         path.as_deref(),
                         aux.audit_verification,
                         self.doc_uid,
-                    );
-                    if let Some(b) = banner {
+                    ) {
                         self.set_notice(b);
                     }
                     self.audit_state.rev_count_at_last_save = if self.wb.audit.log.is_some() {
@@ -5982,13 +5988,23 @@ impl SheetApp {
                             doc.revisions = merged;
                         }
                         let p_path = doc.wb.path.clone();
-                        let banner = audit_ui::apply_loaded_audit_verification(
-                            &mut doc.audit_state,
-                            &doc.wb,
-                            p_path.as_deref(),
-                            aux.audit_verification,
-                            doc.doc_uid,
-                        );
+                        let skip_audit_apply = aux.audit_verification.is_none()
+                            && open_formulas::is_non_ooxml_audit_unsupported(p_path.as_deref())
+                            && doc.wb.audit.log.is_none()
+                            && !doc.wb.audit.has_anomaly();
+                        let banner = if skip_audit_apply {
+                            doc.audit_state.auto_enable_disabled = true;
+                            doc.audit_state.verification = None;
+                            None
+                        } else {
+                            audit_ui::apply_loaded_audit_verification(
+                                &mut doc.audit_state,
+                                &doc.wb,
+                                p_path.as_deref(),
+                                aux.audit_verification,
+                                doc.doc_uid,
+                            )
+                        };
                         doc.audit_state.rev_count_at_last_save = if doc.wb.audit.log.is_some() {
                             doc.revisions.len().saturating_sub(live_new_len)
                         } else {

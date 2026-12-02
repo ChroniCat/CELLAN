@@ -232,6 +232,67 @@ fn xls_open_skips_audit_baseline_clone_and_dpapi_identity_io() {
 }
 
 #[test]
+fn non_ooxml_xlsb_and_ods_keep_audit_disabled_after_open_aux_drains() {
+    let env = TestEnv::new("non-ooxml-aux-audit-disabled");
+    let xlsb_path = env.path("source.xlsb");
+    std::fs::write(
+        &xlsb_path,
+        include_bytes!("../../core/tests/fixtures/office-compat/real.xlsb"),
+    )
+    .unwrap();
+    let ods_path = env.path("budget.ods");
+    std::fs::write(
+        &ods_path,
+        include_bytes!("../../core/tests/fixtures/import-budget.ods"),
+    )
+    .unwrap();
+
+    // 1. Active tab opening .xlsb: open_aux_rx draining must NOT clear auto_enable_disabled.
+    let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+    app.open_path(xlsb_path.clone());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while (app.tasks.open_rx.is_some() || app.tasks.open_aux_rx.is_some())
+        && Instant::now() < deadline
+    {
+        app.poll_open();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.tasks.open_rx.is_none() && app.tasks.open_aux_rx.is_none());
+    assert!(app.audit_state.baseline.is_none());
+    assert!(
+        app.audit_state.auto_enable_disabled && !app.audit_state.tracking_active(&app.wb),
+        ".xlsb must keep auto_enable_disabled=true after OpenAuxData drains"
+    );
+    assert!(app.audit_state.verification.is_none());
+
+    // 2. Parked tab opening .ods: open_aux_rx draining while parked must also keep it disabled.
+    app.open_path(ods_path.clone());
+    app.open_in_new_tab(PathBuf::new());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        app.poll_open();
+        let TabSlot::Parked(doc) = &app.tabs[0] else {
+            panic!("tab 0 should be parked");
+        };
+        if doc.tasks.open_rx.is_none() && doc.tasks.open_aux_rx.is_none() {
+            assert!(doc.audit_state.baseline.is_none());
+            assert!(
+                doc.audit_state.auto_enable_disabled && !doc.audit_state.tracking_active(&doc.wb),
+                "parked .ods must keep auto_enable_disabled=true after OpenAuxData drains"
+            );
+            assert!(doc.audit_state.verification.is_none());
+            break;
+        }
+        assert!(Instant::now() < deadline, "parked .ods open timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !env.profile().join("CELLAN").join("audit_identity.dpapi").exists(),
+        ".xlsb / .ods opens must not touch DPAPI/CNG device keypair on disk"
+    );
+}
+
+#[test]
 fn open_formula_cache_reuse_honors_declared_current_and_nonfatal_notices() {
     let make_wb = || {
         let mut wb = Workbook::new_blank();
