@@ -9,6 +9,8 @@
 //! 短且唯一的纯文本用 LABEL 内联。重复、较长或带分段字体的文本存入 SST，按 BIFF8 记录上限续写。
 
 mod notes;
+mod text_resources;
+use text_resources::{FontRecords, StringFormat};
 
 use crate::model::{Sheet, Value, Workbook};
 use crate::style::CellStyle;
@@ -16,7 +18,6 @@ use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::path::Path;
-use std::sync::Arc;
 
 #[derive(Default)]
 struct FxHasher(u64);
@@ -313,7 +314,7 @@ struct XlsSst<'a> {
     entries: Vec<&'a str>,
     // Keep the common plain-string entry pointer-sized. Only rich entries
     // carry formatting and only their cells need a position-specific SST ID.
-    formats: FxHashMap<u32, Arc<[(u16, u16)]>>,
+    formats: FxHashMap<u32, StringFormat>,
     rich_cells: FxHashMap<(usize, u32, u32), u32>,
     total_refs: u32,
 }
@@ -329,20 +330,22 @@ impl<'a> XlsSst<'a> {
 
     fn from_workbook(wb: &'a Workbook, tables: &mut Tables) -> Result<Self> {
         let mut rich_ids = FxHashMap::default();
+        let mut source_ids = FxHashMap::default();
         let mut counts: FxHashMap<&'a str, u32> = FxHashMap::default();
         let mut sst = Self::default();
         // 单遍扫描所有非公式文本单元格：首次超 255 字符或第 2 次出现立即晋升入 SST
         for (si, sh) in wb.sheets.iter().enumerate() {
             let mut rich_count = 0;
             for (pos, cell) in sh.iter_views() {
-                let (s, formula_cache): (&'a str, bool) = match cell {
-                    crate::store::CellView::Value(Value::Text(t)) => (t.as_ref(), false),
+                let (cell_text, formula_cache) = match cell {
+                    crate::store::CellView::Value(Value::Text(t)) => (t, false),
                     crate::store::CellView::Cell(c) => match &c.value {
-                        Value::Text(t) => (t.as_ref(), c.formula.is_some()),
+                        Value::Text(t) => (t, c.formula.is_some()),
                         _ => continue,
                     },
                     _ => continue,
                 };
+                let s: &'a str = cell_text.as_ref();
                 // Both SST text and the STRING following a FORMULA have the
                 // same 32,767 UTF-16 unit limit. Check before writing either.
                 if s.len() > 32_767 && s.encode_utf16().nth(32_767).is_some() {
@@ -352,19 +355,39 @@ impl<'a> XlsSst<'a> {
                 if formula_cache {
                     continue;
                 }
-                if !sh.rich.is_empty() && let Some(runs) = sh.rich.get(&(pos.row, pos.col)) {
-                    rich_count += 1;
-                    let formats = tables.rich_formats(s, runs, wb.styles.get(0)).with_context(|| {
-                        format!("{}!{} 的富文本无法写入 .xls", sh.name, crate::model::cell_name(pos.row, pos.col))
-                    })?;
-                    if !formats.is_empty() {
-                        let formats: Arc<[(u16, u16)]> = formats.into();
-                        let id = *rich_ids.entry((s, formats.clone())).or_insert_with(|| {
-                            let id = sst.entries.len() as u32;
-                            sst.entries.push(s);
-                            sst.formats.insert(id, formats);
-                            id
-                        });
+                let runs = if sh.rich.is_empty() { None } else { sh.rich.get(&(pos.row, pos.col)).map(Vec::as_slice) };
+                rich_count += usize::from(runs.is_some());
+                let source = cell_text.biff_text();
+                if runs.is_some() || source.is_some() {
+                    let unchanged = source.filter(|f| runs.unwrap_or_default() == f.projection);
+                    // An unchanged imported SST entry can be used by thousands of cells.
+                    // Both allocations live in the borrowed workbook for the whole scan.
+                    let source_key = unchanged.map(|f| (std::ptr::from_ref(f), std::ptr::from_ref(s)));
+                    let existing = source_key.and_then(|key| source_ids.get(&key).copied());
+                    let id = if let Some(id) = existing {
+                        Some(id)
+                    } else {
+                        let normal = wb.styles.get(0);
+                        let formatting = match source {
+                            Some(f) => StringFormat::from_source(tables, s, f, runs, normal),
+                            None => tables.rich_formats(s, runs.unwrap_or_default(), normal, &[])
+                                .map(StringFormat::from_runs),
+                        }.with_context(|| format!("{}!{} 的富文本无法写入 .xls",
+                            sh.name, crate::model::cell_name(pos.row, pos.col)))?;
+                        if formatting.runs.is_empty() && formatting.phonetics.is_none() {
+                            None
+                        } else {
+                            let id = *rich_ids.entry((s, formatting.clone())).or_insert_with(|| {
+                                let id = sst.entries.len() as u32;
+                                sst.entries.push(s);
+                                sst.formats.insert(id, formatting);
+                                id
+                            });
+                            if let Some(key) = source_key { source_ids.insert(key, id); }
+                            Some(id)
+                        }
+                    };
+                    if let Some(id) = id {
                         sst.rich_cells.insert((si, pos.row, pos.col), id);
                         sst.total_refs = sst.total_refs.checked_add(1).context("共享字符串引用过多")?;
                         continue;
@@ -410,8 +433,10 @@ impl<'a> XlsSst<'a> {
         push_u32(out, self.total_refs);
         push_u32(out, self.entries.len() as u32);
         for (index, &s) in self.entries.iter().enumerate() {
-            let formats = self.formats.get(&(index as u32)).map(Arc::as_ref).unwrap_or_default();
-            let header_len = if formats.is_empty() { 3 } else { 5 };
+            let formatting = self.formats.get(&(index as u32));
+            let formats = formatting.map(|f| f.runs.as_ref()).unwrap_or_default();
+            let phonetics = formatting.and_then(|f| f.phonetics.as_ref());
+            let header_len = 3 + 2 * usize::from(!formats.is_empty()) + 4 * usize::from(phonetics.is_some());
             let wide = !s.is_ascii();
             let bytes = if wide {
                 encoded.clear();
@@ -433,9 +458,12 @@ impl<'a> XlsSst<'a> {
                 rec_start = begin_rec(out, CONTINUE);
             }
             push_u16(out, (bytes.len() / unit_bytes) as u16);
-            out.push(u8::from(wide) | if formats.is_empty() { 0 } else { 0x08 });
+            out.push(u8::from(wide) | (u8::from(!formats.is_empty()) << 3) | (u8::from(phonetics.is_some()) << 2));
             if !formats.is_empty() {
                 push_u16(out, formats.len() as u16);
+            }
+            if let Some(extension) = phonetics {
+                push_u32(out, extension.len());
             }
             write_continued_chars(out, &mut rec_start, bytes, wide);
             // FormatRun is four bytes. Only a continuation within character
@@ -447,6 +475,9 @@ impl<'a> XlsSst<'a> {
                 }
                 push_u16(out, offset);
                 push_u16(out, font);
+            }
+            if let Some(extension) = phonetics {
+                extension.write(out, &mut rec_start);
             }
         }
         end_rec(out, rec_start);
@@ -615,7 +646,7 @@ struct Tables {
     base_fonts: u16,
     base_xfs: u16,
     palette: Palette,
-    fonts: Vec<FontKey>,
+    fonts: FontRecords,
     font_ids: HashMap<FontKey, u16>,
     formats: Vec<(u16, String)>,
     format_ids: HashMap<String, u16>,
@@ -630,7 +661,7 @@ impl Tables {
             base_fonts,
             base_xfs,
             palette: Palette::new(),
-            fonts: Vec::new(),
+            fonts: FontRecords::default(),
             font_ids: HashMap::new(),
             formats: Vec::new(),
             format_ids: HashMap::new(),
@@ -655,10 +686,7 @@ impl Tables {
         if let Some(id) = self.font_ids.get(&key) {
             return *id;
         }
-        // BIFF FontIndex skips 4. The complete table is checked before serialization.
-        let ordinal = usize::from(self.base_fonts) + self.fonts.len();
-        let id = u16::try_from(ordinal + usize::from(ordinal >= 4)).unwrap_or(u16::MAX);
-        self.fonts.push(key.clone());
+        let id = self.fonts.add(self.base_fonts, font_body(&key));
         self.font_ids.insert(key, id);
         id
     }
@@ -668,9 +696,11 @@ impl Tables {
         text: &str,
         runs: &[crate::richtext::RichRun],
         normal: &CellStyle,
+        preserved: &[(u16,u16)],
     ) -> Result<Vec<(u16, u16)>> {
         let mut formats = Vec::new();
         let mut remaining = text;
+        let mut preserved = preserved.iter().copied().peekable();
         let mut offset = 0u16;
         for run in runs.iter().filter(|r| !r.text.is_empty()) {
             remaining = remaining
@@ -681,6 +711,10 @@ impl Tables {
             let plain = run.is_plain();
             let start = offset;
             offset += run.text.encode_utf16().count() as u16;
+            if let Some(saved) = preserved.next_if(|(at,_)| *at == start) {
+                formats.push(saved);
+                continue;
+            }
             if plain && formats.is_empty() {
                 continue;
             }
@@ -717,6 +751,7 @@ impl Tables {
             formats.push((start, font));
         }
         anyhow::ensure!(remaining.is_empty(), "富文本内容与单元格文本不一致");
+        anyhow::ensure!(preserved.next().is_none(), "源分段字体无法对应到当前文本");
         Ok(formats)
     }
 
@@ -783,7 +818,7 @@ impl Tables {
 
 }
 
-fn font_record(f: &FontKey) -> Vec<u8> {
+fn font_body(f: &FontKey) -> Vec<u8> {
     let mut b = Vec::new();
     b.extend_from_slice(&f.size.to_le_bytes());
     let flags = u16::from(f.bold) | (u16::from(f.italic) << 1)
@@ -801,20 +836,12 @@ fn font_record(f: &FontKey) -> Vec<u8> {
     for u in f.name.encode_utf16() {
         b.extend_from_slice(&u.to_le_bytes());
     }
-    rec_body(FONT, b)
+    b
 }
 
 fn rec_body(typ: u16, body: Vec<u8>) -> Vec<u8> {
     let mut out = Vec::new();
     rec(&mut out, typ, &body);
-    out
-}
-
-fn font_record_abs(f: &FontKey, base: u16) -> Vec<u8> {
-    let mut out = font_record(f);
-    // 字体记录本身不带索引，基址只影响引用方；这里保留函数以便以后加扩展
-    let _ = base;
-    out.shrink_to_fit();
     out
 }
 
@@ -1489,7 +1516,7 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
         rc[4..8].copy_from_slice(&191029u32.to_le_bytes());
         rec(&mut g, RECALCID, &rc);
     }
-    anyhow::ensure!(usize::from(tables.base_fonts) + tables.fonts.len() <= 1022,
+    anyhow::ensure!(usize::from(tables.base_fonts) + tables.fonts.added.len() <= 1022,
         "工作簿超出 .xls 的字体索引上限 1022");
     anyhow::ensure!(sst.rich_cells.is_empty() || !tables.palette.approximated,
         "调色板不足以精确保存此 .xls 工作簿的所有颜色");
@@ -1503,15 +1530,15 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
     }
     g.extend_from_slice(TPL_FONTS_XFS);
 
-    let (base_fonts, base_xfs) = (tables.base_fonts, tables.base_xfs);
+    let base_xfs = tables.base_xfs;
     for (id, code) in &tables.formats {
         let mut b = Vec::with_capacity(5 + code.len() * 2);
         b.extend_from_slice(&w16(*id));
         push_unicode_str(&mut b, code);
         rec(&mut g, FORMAT, &b);
     }
-    for f in &tables.fonts {
-        g.extend_from_slice(&font_record_abs(f, base_fonts));
+    for body in &tables.fonts.added {
+        rec(&mut g, FONT, body);
     }
     for x in &tables.xfs {
         g.extend_from_slice(&xf_record_abs(x, base_xfs));

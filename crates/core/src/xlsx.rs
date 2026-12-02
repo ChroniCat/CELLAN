@@ -5,6 +5,8 @@ mod ods_formula;
 mod binary;
 #[path = "biff8_native.rs"]
 mod biff8;
+#[path = "xlsx_biff_text.rs"]
+mod biff_text_io;
 pub(crate) use biff8::ensure_unsigned as ensure_unsigned_biff;
 pub(crate) use biff8::check_source as check_detached_biff_source;
 #[path = "xlsx_office.rs"]
@@ -491,7 +493,7 @@ fn load_biff_native_stream(
     path: &Path,
     pf: &crate::office_compat::BiffPreflight,
     ctrl: Option<std::sync::Arc<LoadControl>>,
-) -> Result<(Workbook, LoadDiag)> {
+) -> Result<(Workbook, LoadDiag, bool)> {
     if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
         anyhow::bail!(LOAD_CANCELLED_ERR);
     }
@@ -529,14 +531,14 @@ fn load_biff_native_stream(
             diag.open_formula_cache.dirty_formulas = res.dirty_formulas;
             wb.load_incomplete = diag.has_fatal();
             mark_uncalculated_import(&mut wb, pf.has_uncalced);
-            return Ok((wb, diag));
+            return Ok((wb, diag, res.text_complete));
         }
         Err(_) if cancel_fn() => anyhow::bail!(LOAD_CANCELLED_ERR),
         Err(e) => return Err(e),
         Ok(None) => {}
     }
     if pf.uses_default_password {
-        return load_rust(path, ctrl);
+        return load_rust(path, ctrl).map(|(wb, diag)| (wb, diag, true));
     }
     let mut diag = LoadDiag::default();
     let mut reader = match open_workbook_auto(path) {
@@ -562,7 +564,7 @@ fn load_biff_native_stream(
             }
             binary::diagnose_biff(stream, &mut diag);
             wb.load_incomplete = diag.has_fatal();
-            return Ok((wb, diag));
+            return Ok((wb, diag, true));
         }
     };
     set_load_kind(LOAD_KIND_BIFF_CALAMINE);
@@ -610,7 +612,7 @@ fn load_biff_native_stream(
     }
     wb.load_incomplete = diag.has_fatal();
     mark_uncalculated_import(&mut wb, pf.has_uncalced);
-    Ok((wb, diag))
+    Ok((wb, diag, true))
 }
 
 fn load_document_contents(
@@ -648,13 +650,13 @@ fn load_document_contents(
             }
 
             // Fast Native Path (clean plain .xls) or fallback when Office is disabled/unavailable.
-            let (mut wb, mut diag) = load_biff_native_stream(path, &pf, ctrl.clone())?;
+            let (mut wb, mut diag, text_complete) = load_biff_native_stream(path, &pf, ctrl.clone())?;
 
             // If Office is enabled and we haven't tried it yet:
             // - Clean native .xls skips Office COM completely and attaches a lazy simple_biff_source.
             // - Otherwise (unexpected fatal diag, lossy feature, or incomplete formula scan),
             //   run Office conversion now as a safety fallback.
-            if office_enabled && !office_attempted {
+            if office_enabled && !office_attempted && text_complete {
                 let clean_native = pf.is_clean_native_xls()
                     && !diag.has_fatal()
                     && !pf.has_file_sharing
@@ -2191,7 +2193,7 @@ fn package_receipt(path: &Path, wb: &Workbook, write: CellWrite) -> Result<SaveR
 /// 覆盖：ZIP 能打开、每个条目 CRC 读通、必需部件齐全、[Content_Types].xml 声明的部件全在、
 /// workbook.xml.rels 里的工作表目标全在、这几个关键 XML 良构。XLS 走对应的 CFB 读取路径。
 pub fn verify_saved_package(path: &Path) -> Result<()> {
-    verify_saved_package_against(path, None)
+    verify_saved_package_against(path, None, None)
 }
 
 fn collect_trusted_signatures(wb: &Workbook) -> std::collections::HashMap<String, (u32, u64)> {
@@ -2247,6 +2249,7 @@ fn collect_trusted_signatures(wb: &Workbook) -> std::collections::HashMap<String
 fn verify_saved_package_against(
     path: &Path,
     trusted: Option<&std::collections::HashMap<String, (u32, u64)>>,
+    expected_biff: Option<&Workbook>,
 ) -> Result<()> {
     use std::io::{Read, Seek};
     // 不能靠扩展名判断类型：调用方传进来的常常是临时文件（.~a.xls.saving-1234），
@@ -2306,7 +2309,10 @@ fn verify_saved_package_against(
                     seen_eof = rec_id == 0x000A;
                     off += 4 + rec_len;
                 }
-                crate::xls_read::load_from_stream(path, &wb_stream)?;
+                let reopened = crate::xls_read::load_from_stream(path, &wb_stream)?;
+                if let Some(expected) = expected_biff {
+                    biff_text_io::verify(expected, &reopened)?;
+                }
                 return Ok(());
             }
         }
@@ -3183,16 +3189,20 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
         let plain=crate::crypto::decrypt(&staged,&wb.encryption.as_ref().unwrap().password)?;
         let package=crate::cfb::Compound::open(plain)?;
         let stream=package.stream_by_path("Workbook").context("加密 XLS 缺工作簿流")?;
-        crate::xls_read::read_stream(&stream)?;
+        let reopened = crate::xls_read::load_biff_fast_stream(&staged, &stream, false, None)?;
+        biff_text_io::verify(wb, &reopened.workbook)?;
     } else if let Some(source)=receipt.office_source.as_ref() {
         let d = binary::native::digest(&staged)?;
         anyhow::ensure!(d == source.original_digest,"原生暂存文件校验失败");
+        if is_xls {
+            biff_text_io::verify_provider_output(&staged, wb)?;
+        }
         verified_staged_digest = Some(d);
     } else if is_xlsb {
         let d = binary::native::digest(&staged)?;
         anyhow::ensure!(Some(d) == receipt.xlsb_source,"XLSB 暂存文件校验失败");
         verified_staged_digest = Some(d);
-    } else if let Err(e) = verify_saved_package_against(&staged, verify_trusted) {
+    } else if let Err(e) = verify_saved_package_against(&staged, verify_trusted, is_xls.then_some(wb.as_ref())) {
         return Err(e.context(format!("保存产物完整性校验失败，未覆盖 {}", path.display())));
     }
 
@@ -3916,7 +3926,7 @@ fn write_ooxml_with_cache(
         map.extend(write.trusted_parts.iter().map(|(k, &v)| (k.clone(), v)));
         map
     });
-    verify_saved_package_against(output, pre_encrypt_trusted.as_ref())
+    verify_saved_package_against(output, pre_encrypt_trusted.as_ref(), None)
         .context("加密前的临时明文未通过完整性校验")?;
     let receipt = package_receipt(output, wb, write)?;
     let bytes = std::fs::read(output).context("读取临时明文失败")?;

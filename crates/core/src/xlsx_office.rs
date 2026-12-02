@@ -186,6 +186,12 @@ pub(super) fn load_preflighted(
     }
     mark_uncalculated_import(&mut wb, pf.has_uncalced);
     verify_open_report(&wb, &normalized, pf.has_vba, &report)?;
+    if pf.is_biff8 && pf.has_character_resources {
+        let cancelled = || ctrl.as_deref().is_some_and(LoadControl::is_cancelled);
+        let source = crate::xls_read::load_biff_fast_stream(path, &pf.wb_stream, pf.has_vba, Some(&cancelled))?;
+        anyhow::ensure!(source.text_complete, "来源 BIFF 字符数据不完整，需保留原包");
+        biff_text_io::attach(&source.workbook, &mut wb)?;
+    }
     anyhow::ensure!(
         binary::native::digest(path)? == pf.digest,
         "打开期间来源已变化，请重新打开"
@@ -280,6 +286,7 @@ pub(super) fn load(
     wb.calc_manual = raw.calc_manual;
     mark_uncalculated_import(&mut wb, false);
     verify_open_report(&wb, &normalized, raw.has_vba, &report)?;
+    biff_text_io::attach(raw, &mut wb)?;
     anyhow::ensure!(
         binary::native::digest(path)? == digest,
         "打开期间来源已变化，请重新打开"

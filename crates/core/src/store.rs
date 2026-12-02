@@ -3001,14 +3001,14 @@ fn dict_lookup_or_insert(dict: &mut Vec<Value>, text: &crate::model::CellText) -
     // Fast 1-slot MRU check on the most recently inserted dictionary entry.
     if dict.len() > 1
         && let Value::Text(last) = &dict[dict.len() - 1]
-        && Arc::ptr_eq(last, text)
+        && last.shares_storage(text)
     {
         return Some((dict.len() - 1) as u8);
     }
     // Pointer equality pass first (nanoseconds for interned/SST strings).
     for (idx, item) in dict.iter().enumerate().skip(1) {
         if let Value::Text(existing) = item
-            && Arc::ptr_eq(existing, text)
+            && existing.shares_storage(text)
         {
             return Some(idx as u8);
         }
@@ -3016,7 +3016,7 @@ fn dict_lookup_or_insert(dict: &mut Vec<Value>, text: &crate::model::CellText) -
     // Content equality fallback.
     for (idx, item) in dict.iter().enumerate().skip(1) {
         if let Value::Text(existing) = item
-            && existing == text
+            && existing.same_stored_value(text)
         {
             return Some(idx as u8);
         }
@@ -4414,6 +4414,15 @@ pub enum CellView<'a> {
 
 impl<'a> CellView<'a> {
     #[inline]
+    pub(crate) fn literal_text(&self) -> Option<&'a crate::model::CellText> {
+        match *self {
+            Self::Value(Value::Text(t)) => Some(t),
+            Self::Cell(Cell { value: Value::Text(t), formula: None }) => Some(t),
+            _ => None,
+        }
+    }
+
+    #[inline]
     pub fn value(&self) -> Cow<'a, Value> {
         match *self {
             Self::Number(n) => Cow::Owned(Value::Number(n)),
@@ -4543,6 +4552,9 @@ impl<'a> CellView<'a> {
 
     #[inline]
     pub fn eq_cell(&self, other: &Cell) -> bool {
+        if other.formula.is_none() && let Value::Text(b) = &other.value && let Some(a) = self.literal_text() {
+            return a.same_stored_value(b);
+        }
         match *self {
             Self::Number(n) => other.formula.is_none() && other.value == Value::Number(n),
             Self::Value(v) => other.formula.is_none() && other.value == *v,

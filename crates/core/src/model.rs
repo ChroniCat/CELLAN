@@ -205,6 +205,7 @@ impl Value {
     pub(crate) fn same_stored_value(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Number(a), Self::Number(b)) => a.to_bits() == b.to_bits(),
+            (Self::Text(a), Self::Text(b)) => a.same_stored_value(b),
             (a, b) => a == b,
         }
     }
@@ -265,6 +266,13 @@ pub struct Cell {
 }
 
 impl Cell {
+    pub(crate) fn biff_text(&self) -> Option<&crate::biff_text::BiffText> {
+        match (&self.formula, &self.value) {
+            (None, Value::Text(t)) => t.biff_text(),
+            _ => None,
+        }
+    }
+
     /// Formula caches are calculated state. Compare only the editable input.
     pub fn same_input(&self, other: &Self) -> bool {
         if self.formula.is_some() || other.formula.is_some() {
@@ -276,6 +284,28 @@ impl Cell {
     pub fn is_blank(&self) -> bool {
         self.value.is_empty() && self.formula.is_none()
     }
+}
+
+// Source formatting follows the literal through moves and copies. Reassigning
+// the same literal keeps any explicit formatting edits already made to the cell.
+fn replacement_projection(
+    before: Option<&crate::biff_text::BiffText>,
+    after: Option<&crate::biff_text::BiffText>,
+) -> Option<Vec<crate::richtext::RichRun>> {
+    match (before, after) {
+        (None, None) => None,
+        (Some(a), Some(b)) if std::ptr::eq(a, b) || a == b => None,
+        (_, Some(b)) => Some(b.projection.clone()),
+        (Some(_), None) => Some(Vec::new()),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum BorrowedCellMetadata {
+    Existing(Box<(CellRef, Cell)>),
+    // The caller may assign a literal copied from a different workbook through
+    // &mut Cell. Remember the address without allocating a snapshot of an ordinary cell.
+    CheckIncoming(CellRef),
 }
 
 /// Rarely edited per-cell metadata shared by save, calculation and undo snapshots.
@@ -874,7 +904,7 @@ pub struct Sheet {
     pub spilled: CellSet<CellRef>,
     // Raw mutation cannot report its result until the borrow ends. Only the
     // most recent borrow with input-dependent metadata needs its original value.
-    pub(crate) borrowed_metadata_cell: Option<Box<(CellRef, Cell)>>,
+    pub(crate) borrowed_metadata_cell: Option<BorrowedCellMetadata>,
     /// Allows ordinary saves to skip inspecting cached spill rectangles.
     pub(crate) spill_tail_overwritten: bool,
     /// 动态数组锚点 → 本次重算写回的精确形状 (rows, cols)。1×1 也记录；
@@ -1249,8 +1279,8 @@ impl Sheet {
     pub fn is_declared_dynamic_formula(&self, row: u32, col: u32) -> bool {
         let key = CellRef::new(row, col);
         self.declared_dynamic_formulas.contains(&key)
-            && !self.borrowed_metadata_cell.as_deref().is_some_and(|(pending, before)|
-                *pending == key && before.formula.as_deref() != self.formula_of(row, col))
+            && !matches!(&self.borrowed_metadata_cell, Some(BorrowedCellMetadata::Existing(entry))
+                if entry.0 == key && entry.1.formula.as_deref() != self.formula_of(row, col))
     }
 
     /// Clipboard and history replace the input declaration even for identical formula text.
@@ -1304,27 +1334,44 @@ impl Sheet {
         let cell = self.cells.get_mut(r, c)?;
         let key = CellRef::new(r, c);
         if !self.loading && (self.spilled.contains(&key) || self.declared_dynamic_formulas.contains(&key)
-            || self.rich.contains_key(&(r, c))) {
-            self.borrowed_metadata_cell = Some(Box::new((key, cell.clone())));
+            || self.rich.contains_key(&(r, c)) || cell.biff_text().is_some()) {
+            self.borrowed_metadata_cell = Some(BorrowedCellMetadata::Existing(Box::new((key, cell.clone()))));
+        } else if !self.loading {
+            self.borrowed_metadata_cell = Some(BorrowedCellMetadata::CheckIncoming(key));
         }
         Some(cell)
     }
 
     pub(crate) fn changed_metadata_cell(&self) -> Option<CellRef> {
-        let (key, before) = self.borrowed_metadata_cell.as_deref()?;
-        let current = self.get(key.row, key.col);
-        current.is_none_or(|cell| !before.same_input(&cell)).then_some(*key)
+        match self.borrowed_metadata_cell.as_ref()? {
+            BorrowedCellMetadata::CheckIncoming(key) => self.get_view(key.row, key.col)
+                .and_then(|v| v.literal_text()).and_then(CellText::biff_text).map(|_| *key),
+            BorrowedCellMetadata::Existing(entry) => {
+                let (key, before) = entry.as_ref();
+                self.get(key.row, key.col).is_none_or(|cell| !before.same_input(&cell)).then_some(*key)
+            }
+        }
     }
 
     pub(crate) fn finish_metadata_cell_edit(&mut self) {
         let Some(pending) = self.borrowed_metadata_cell.take() else { return };
-        let (key, before) = *pending;
+        let (key, before) = match pending {
+            BorrowedCellMetadata::Existing(entry) => *entry,
+            BorrowedCellMetadata::CheckIncoming(key) => {
+                if let Some(source) = self.get_view(key.row, key.col).and_then(|v| v.literal_text()).and_then(CellText::biff_text) {
+                    self.set_biff_projection((key.row, key.col), source.projection.clone());
+                    self.edited = true;
+                }
+                return;
+            }
+        };
         let current = self.get(key.row, key.col);
         if current.as_deref().is_some_and(|cell| before.same_input(cell)) { return; }
 
         let changed_formula = before.formula.as_deref() != current.as_deref().and_then(|cell| cell.formula.as_deref());
         let blank = current.as_deref().is_none_or(Cell::is_blank);
         let pos = (key.row, key.col);
+        let projection = replacement_projection(before.biff_text(), current.as_deref().and_then(Cell::biff_text));
         let discard_rich = self.rich.get(&pos).is_some_and(|runs| {
             !matches!(current.as_deref(), Some(Cell { value: Value::Text(text), formula: None })
                 if crate::richtext::runs_text(runs) == text.as_ref())
@@ -1336,6 +1383,9 @@ impl Sheet {
         if discard_rich {
             self.rich.remove(&pos);
             self.rich_dirty = true;
+        }
+        if let Some(runs) = projection {
+            self.set_biff_projection(pos, runs);
         }
         if blank { self.cleared.insert(key); }
     }
@@ -1435,6 +1485,15 @@ impl Sheet {
         self.cells.contains(r, c)
     }
 
+    fn set_biff_projection(&mut self, pos: (u32, u32), runs: Vec<crate::richtext::RichRun>) {
+        if runs.is_empty() {
+            self.rich_dirty |= self.rich.remove(&pos).is_some();
+        } else if self.rich.get(&pos) != Some(&runs) {
+            self.rich.insert(pos, runs);
+            self.rich_dirty = true;
+        }
+    }
+
     pub fn set(&mut self, r: u32, c: u32, cell: Cell) {
         self.finish_metadata_cell_edit();
         if r >= crate::sync::MAX_ROWS || c >= crate::sync::MAX_COLS {
@@ -1464,12 +1523,15 @@ impl Sheet {
             }
             return;
         }
-        if !self.loading && !self.rich.is_empty() {
-            let keep_rich = match (&cell.value, &cell.formula, self.rich.get(&(r, c))) {
-                (Value::Text(t), None, Some(runs)) => crate::richtext::runs_text(runs) == t.as_ref(),
-                _ => false,
-            };
-            if !keep_rich && self.rich.remove(&(r, c)).is_some() {
+        let pos = (r, c);
+        if !self.loading && (cell.biff_text().is_some() || self.rich.contains_key(&pos)) {
+            let previous = self.get_view(r, c).and_then(|v| v.literal_text()).and_then(CellText::biff_text);
+            if let Some(runs) = replacement_projection(previous, cell.biff_text()) {
+                self.set_biff_projection(pos, runs);
+            } else if self.rich.get(&pos).is_some_and(|runs| {
+                !matches!((&cell.formula, &cell.value), (None, Value::Text(t)) if crate::richtext::runs_text(runs) == t.as_ref())
+            }) {
+                self.rich.remove(&pos);
                 self.rich_dirty = true;
             }
         }

@@ -123,7 +123,6 @@ pub(crate) struct ResolvedFont {
     pub name: String,
     pub norm_name: String,
     pub automatic_color: bool,
-    pub unmodeled_rich: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -268,7 +267,6 @@ impl BiffStyleBuilder {
             .map(|f| {
                 let norm_name = crate::style::normalize_font(&f.name);
                 ResolvedFont {
-                    unmodeled_rich: f.unmodeled_rich,
                     height_twips: f.height_twips,
                     bold: f.bold,
                     italic: f.italic,
@@ -628,6 +626,14 @@ pub fn parse(stream: &[u8]) -> XlsStyles {
         i = next;
     }
     out
+}
+
+pub(crate) fn unmodeled_text_font(body: &[u8]) -> Option<bool> {
+    let font = parse_raw_font(body)?;
+    // Ordinary RichRun export normalizes family names and reassigns fixed
+    // colors to palette entries. Preserve the original FONT in these cases.
+    Some(font.unmodeled_rich || font.name != crate::style::normalize_font(&font.name)
+        || !matches!(font.icv, 8..=63 | 0x7fff))
 }
 
 fn parse_raw_font(b: &[u8]) -> Option<RawFontRec> {
