@@ -53,7 +53,26 @@ impl StringFormat {
                 .collect::<Result<Vec<_>>>()?
         } else if !current.is_empty() || source.has_unmodeled_runs() {
             let replacements = if source.has_unmodeled_runs() {
-                preserved_spans(tables, source, current)?
+                let end = u16::try_from(text.encode_utf16().count())?;
+                source
+                    .edited_special_fonts(current, end)?
+                    .into_iter()
+                    .map(|(start, _, font)| {
+                        let id = match font {
+                            std::borrow::Cow::Borrowed(f) => {
+                                tables
+                                    .fonts
+                                    .import(f, &mut tables.palette, tables.base_fonts)?
+                            }
+                            std::borrow::Cow::Owned(f) => tables.fonts.import_value(
+                                &f,
+                                &mut tables.palette,
+                                tables.base_fonts,
+                            )?,
+                        };
+                        Ok((start, id))
+                    })
+                    .collect::<Result<Vec<_>>>()?
             } else {
                 Vec::new()
             };
@@ -71,53 +90,6 @@ impl StringFormat {
             phonetics,
         })
     }
-}
-
-/// Keep each source-only font if its projected range is intact. An edit to another
-/// range can then use an ordinary FONT without discarding properties in this range.
-fn preserved_spans(
-    tables: &mut Tables,
-    source: &BiffText,
-    current: &[RichRun],
-) -> Result<Vec<(u16, u16)>> {
-    fn positions(runs: &[RichRun]) -> Vec<(usize, &RichRun)> {
-        let mut start = 0;
-        runs.iter()
-            .filter(|r| !r.text.is_empty())
-            .map(|run| {
-                let position = start;
-                start += run.text.encode_utf16().count();
-                (position, run)
-            })
-            .collect()
-    }
-    let original = positions(&source.projection);
-    let edited = positions(current);
-    let mut result = Vec::new();
-    for (start, font) in &source.runs {
-        if !font.has_unmodeled() {
-            continue;
-        }
-        let find = |runs: &[(usize, &RichRun)]| {
-            runs.binary_search_by_key(&usize::from(*start), |(pos, _)| *pos)
-                .ok()
-        };
-        let matched = find(&original)
-            .zip(find(&edited))
-            .is_some_and(|(a, b)| original[a].1 == edited[b].1);
-        ensure!(
-            matched,
-            "第 {} 个 UTF-16 码元起的分段含专有字体属性，修改后的分段无法保留原字体。请明确替换整格文本",
-            usize::from(*start) + 1
-        );
-        result.push((
-            *start,
-            tables
-                .fonts
-                .import(font, &mut tables.palette, tables.base_fonts)?,
-        ));
-    }
-    Ok(result)
 }
 
 /// Keep numeric FONT indices cheap on the usual worksheet-style path. The
@@ -152,11 +124,18 @@ impl FontRecords {
         id
     }
 
-    fn import(&mut self, source: &Arc<BiffFont>, palette: &mut Palette, base: u16) -> Result<u16> {
-        let identity = Arc::as_ptr(source);
+    // Only workbook-owned fonts have stable addresses across the entire export.
+    fn import(&mut self, source: &BiffFont, palette: &mut Palette, base: u16) -> Result<u16> {
+        let identity = std::ptr::from_ref(source);
         if let Some(&id) = self.by_source.get(&identity) {
             return Ok(id);
         }
+        let id = self.import_value(source, palette, base)?;
+        self.by_source.insert(identity, id);
+        Ok(id)
+    }
+
+    fn import_value(&mut self, source: &BiffFont, palette: &mut Palette, base: u16) -> Result<u16> {
         self.by_body.get_or_insert_with(|| {
             let mut map = HashMap::new();
             let mut bytes = TPL_FONTS_XFS;
@@ -195,7 +174,6 @@ impl FontRecords {
         }
         let id = self.add(base, body);
         ensure!(id <= 1022, "工作簿超出 .xls 的字体索引上限 1022");
-        self.by_source.insert(identity, id);
         Ok(id)
     }
 }
@@ -276,6 +254,31 @@ mod stress;
 mod tests {
     use super::*;
     use crate::xls_write::SST;
+
+    #[test]
+    fn temporary_edited_fonts_are_deduplicated_by_bytes() {
+        let body = [
+            220, 0, 4, 0, 0xff, 0x7f, 0x90, 1, 0, 0, 2, 2, 0x80, 0, 1, 1, b'A', 0,
+        ];
+        let mut source = crate::biff_text::TextFonts::default();
+        source.observe(FONT, &body);
+        let mut temp = source.get(0).unwrap().as_ref().clone();
+        let mut tables = Tables::new();
+        let mut import = |font: &BiffFont| {
+            tables
+                .fonts
+                .import_value(font, &mut tables.palette, tables.base_fonts)
+                .unwrap()
+        };
+        temp.body[2] |= 2;
+        let italic = import(&temp);
+        temp.body[2] ^= 2 | 8;
+        let strike = import(&temp);
+        temp.body[2] ^= 2 | 8;
+        assert_ne!(italic, strike);
+        assert_eq!(import(&temp), italic);
+        assert_eq!(tables.fonts.added.len(), 2);
+    }
 
     #[test]
     fn ext_rst_continuations_preserve_the_raw_bytes_and_character_boundaries() {

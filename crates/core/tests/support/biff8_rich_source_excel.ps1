@@ -11,9 +11,13 @@ function CheckCell($cell, $kind) {
     $first = $cell.Characters(1, 1).Font
     $second = $cell.Characters(2, 1).Font
     Check ($first.Underline -eq -4142) "unexpected underline on first character"
-    $underline = switch ($kind) { 'DoubleUnderline' { -4119 } 'InlineRich' { 2 } default { -4142 } }
+    $underline = switch ($kind) { 'DoubleUnderline' { -4119 } 'EditedDouble' { -4119 } 'InlineRich' { 2 } default { -4142 } }
     Check ($second.Underline -eq $underline) "second character underline at $($cell.Address())"
-    Check ([bool]$second.Bold -eq ($kind -eq 'StyledPhonetic')) "bold range"
+    Check ([bool]$second.Bold -eq ($kind -in @('StyledPhonetic','EditedDouble'))) "bold range"
+    if ($kind -eq 'EditedDouble') {
+        Check ($first.Bold -and -not $first.Italic -and -not $first.Strikethrough) 'neighboring font'
+        Check ($second.Italic -and $second.Strikethrough) 'edited italic and strikethrough flags'
+    }
     if ($kind -in @('Phonetic', 'StyledPhonetic')) {
         Check ($cell.Phonetics.Count -eq 2) 'expected two pronunciation guides'
         $a = $cell.Phonetics.Item(1)
@@ -51,7 +55,7 @@ try {
         CheckCell $book.Worksheets.Item('Import1').Range('A1') 'DoubleUnderline'
         CheckCell $book.Worksheets.Item('Import2').Range('A1') 'Phonetic'
         CheckCell $book.Worksheets.Item('Import2').Range('B1') 'DoubleUnderline'
-    } elseif ($Scenario -eq 'StyledPhonetic') {
+    } elseif ($Scenario -in @('StyledPhonetic','EditedDouble')) {
         CheckCell $sheet.Range('A1') $Scenario
     } else {
         CheckCell $sheet.Range('C5') $Scenario

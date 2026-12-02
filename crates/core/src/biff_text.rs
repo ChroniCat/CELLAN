@@ -37,6 +37,94 @@ impl BiffText {
     pub(crate) fn has_unmodeled_runs(&self) -> bool {
         self.runs.iter().any(|(_, font)| font.has_unmodeled())
     }
+
+    /// Resolve source-only font spans for both the writer and its read-back check.
+    /// Unchanged fonts are borrowed. An emphasis edit copies precisely one FONT.
+    pub(crate) fn edited_special_fonts(
+        &self,
+        current: &[RichRun],
+        end: u16,
+    ) -> anyhow::Result<Vec<(u16, u16, std::borrow::Cow<'_, BiffFont>)>> {
+        use std::borrow::Cow;
+        let mut special: Vec<_> = self
+            .runs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (start, font))| {
+                let next = self.runs.get(i + 1).map_or(end, |run| run.0);
+                font.has_unmodeled()
+                    .then_some((*start, next, Cow::Borrowed(font.as_ref())))
+            })
+            .collect();
+        if special.is_empty() || current == self.projection {
+            return Ok(special);
+        }
+
+        fn positions(runs: &[RichRun]) -> Vec<(usize, &RichRun)> {
+            let mut at = 0;
+            runs.iter()
+                .filter(|run| !run.text.is_empty())
+                .map(|run| {
+                    let start = at;
+                    at += run.text.encode_utf16().count();
+                    (start, run)
+                })
+                .collect()
+        }
+        let original = positions(&self.projection);
+        let edited = positions(current);
+        for (start, stop, font) in &mut special {
+            let start = usize::from(*start);
+            let stop = usize::from(*stop);
+            let lookup =
+                |runs: &[(usize, &RichRun)]| runs.binary_search_by_key(&start, |(at, _)| *at).ok();
+            let pair = lookup(&original)
+                .zip(lookup(&edited))
+                .map(|(a, b)| (original[a].1, edited[b].1));
+            let (before, after) = pair
+                .filter(|(a, b)| a.text == b.text && start + a.text.encode_utf16().count() == stop)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "第 {} 个 UTF-16 码元起的分段文字或边界已变，无法保留源字体属性",
+                        start + 1
+                    )
+                })?;
+            if before == after {
+                continue;
+            }
+            anyhow::ensure!(
+                before.underline == after.underline
+                    && before.vert_align == after.vert_align
+                    && before.color == after.color
+                    && before.size == after.size
+                    && before.font == after.font,
+                "第 {} 个 UTF-16 码元起的分段具有源字体属性，无法无损合并当前格式修改",
+                start + 1
+            );
+            let changed = font.to_mut();
+            anyhow::ensure!(changed.body.len() >= 16, "源 FONT 记录不完整");
+            if before.bold != after.bold {
+                let weight = u16::from_le_bytes([changed.body[6], changed.body[7]]);
+                anyhow::ensure!(
+                    matches!(weight, 400 | 700),
+                    "第 {} 个 UTF-16 码元起的字体字重为 {}，无法无损切换粗体",
+                    start + 1,
+                    weight
+                );
+                let weight: u16 = if after.bold { 700 } else { 400 };
+                changed.body[6..8].copy_from_slice(&weight.to_le_bytes());
+            }
+            // MS-XLS Font uses flags bit 1 for italic and bit 3 for strikeout.
+            // Weight is independent; leave the unused flag bit 0 as it was.
+            if before.italic != after.italic {
+                changed.body[2] = (changed.body[2] & !0x02) | (u8::from(after.italic) << 1);
+            }
+            if before.strikethrough != after.strikethrough {
+                changed.body[2] = (changed.body[2] & !0x08) | (u8::from(after.strikethrough) << 3);
+            }
+        }
+        Ok(special)
+    }
 }
 
 fn word(input: &[u8], at: usize) -> Option<u16> {
@@ -226,6 +314,65 @@ mod character_resource_tests {
         ];
         font[4..6].copy_from_slice(&icv.to_le_bytes());
         font
+    }
+
+    #[test]
+    fn emphasis_edits_only_change_their_fields_in_a_source_font() {
+        use std::borrow::Cow;
+        let mut body = font(0);
+        body[2] = 0x55; // An unused bit, underline, outline and condense.
+        body[12] = 0x80; // SHIFTJIS_CHARSET
+        let rgb = [61, 137, 229];
+        let source_font = BiffFont {
+            body: body.clone(),
+            palette_rgb: Some(rgb),
+            unmodeled: true,
+        };
+        let plain = RichRun::plain("🌱");
+        let base = RichRun {
+            underline: true,
+            color: Some(rgb),
+            ..RichRun::plain("字")
+        };
+        let mut source = BiffText {
+            runs: vec![(2, Arc::new(source_font))],
+            phonetics: None,
+            projection: vec![plain, base],
+        };
+        let baseline = source.projection.clone();
+        assert!(matches!(
+            &source.edited_special_fonts(&baseline, 3).unwrap()[0].2,
+            Cow::Borrowed(_)
+        ));
+        let toggled = RichRun {
+            bold: true,
+            italic: true,
+            strikethrough: true,
+            ..baseline[1].clone()
+        };
+        let mut updated = vec![baseline[0].clone(), toggled];
+        let mut expected = body.clone();
+        expected[2] |= 0x0a;
+        expected[6..8].copy_from_slice(&700u16.to_le_bytes());
+        let output = source
+            .edited_special_fonts(&updated, 3)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!((output.0, output.1), (2, 3));
+        assert_eq!(output.2.body, expected);
+        assert_eq!(output.2.palette_rgb, Some(rgb));
+        source.runs[0].1 = Arc::new(output.2.into_owned());
+        source.projection = updated.clone();
+        let restored = source.edited_special_fonts(&baseline, 3).unwrap();
+        assert_eq!(restored[0].2.body, body);
+        Arc::make_mut(&mut source.runs[0].1).body[6..8].copy_from_slice(&725u16.to_le_bytes());
+        updated[1].italic = false;
+        let italic_only = source.edited_special_fonts(&updated, 3).unwrap();
+        assert_eq!(word(&italic_only[0].2.body, 6), Some(725));
+        updated[1].bold = false;
+        let error = source.edited_special_fonts(&updated, 3).unwrap_err();
+        assert!(error.to_string().contains("725"));
     }
 
     #[test]

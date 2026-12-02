@@ -3,9 +3,9 @@
 use crate::biff_text::{BiffFont, BiffText};
 use crate::model::{Cell, CellRef, CellText, Value, Workbook, cell_name};
 use anyhow::{Context, Result, ensure};
-use std::{path::Path, sync::Arc};
+use std::path::Path;
 
-fn literals(book: &Workbook) -> impl Iterator<Item = (usize, CellRef, &CellText, &BiffText)> {
+pub(super) fn literals(book: &Workbook) -> impl Iterator<Item = (usize, CellRef, &CellText, &BiffText)> {
     book.sheets.iter().enumerate().flat_map(|(si, sheet)| {
         sheet.iter_views().filter_map(move |(pos, view)| {
             let text = view.literal_text()?;
@@ -55,20 +55,34 @@ pub(super) fn attach(source: &Workbook, normalized: &mut Workbook) -> Result<()>
     Ok(())
 }
 
-fn special_spans(source: &BiffText, end: u16) -> impl Iterator<Item = (u16, u16, &Arc<BiffFont>)> {
+fn special_spans(source: &BiffText, end: u16) -> impl Iterator<Item = (u16, u16, &BiffFont)> {
     source
         .runs
         .iter()
         .enumerate()
         .filter_map(move |(i, (start, font))| {
             let next = source.runs.get(i + 1).map_or(end, |run| run.0);
-            font.has_unmodeled().then_some((*start, next, font))
+            font.has_unmodeled()
+                .then_some((*start, next, font.as_ref()))
         })
 }
 
 pub(super) fn verify(model: &Workbook, saved: &Workbook) -> Result<()> {
     for (si, pos, text, source) in literals(model) {
         let sheet = &model.sheets[si];
+        let end = u16::try_from(text.encode_utf16().count()).context(".xls 字符串超长")?;
+        let current = sheet
+            .rich
+            .get(&(pos.row, pos.col))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let expected_fonts = source.edited_special_fonts(current, end).with_context(|| {
+            format!(
+                "{}!{} 的原始字符范围与编辑不相符",
+                sheet.name,
+                cell_name(pos.row, pos.col)
+            )
+        })?;
         let saved_text = saved
             .sheets
             .get(si)
@@ -79,9 +93,11 @@ pub(super) fn verify(model: &Workbook, saved: &Workbook) -> Result<()> {
             .filter(|t| *t == text)
             .and_then(CellText::biff_text)
             .is_some_and(|out| {
-                let end = text.encode_utf16().count() as u16;
                 source.phonetics == out.phonetics
-                    && special_spans(source, end).eq(special_spans(out, end))
+                    && expected_fonts
+                        .iter()
+                        .map(|(a, b, f)| (*a, *b, f.as_ref()))
+                        .eq(special_spans(out, end))
             });
         ensure!(
             matches,
@@ -113,6 +129,7 @@ mod tests {
     use super::*;
     use crate::biff_text::{BiffPhonetics, TextFonts};
     use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::sync::Arc;
 
     fn annotated(reading: u16) -> CellText {
         let mut fonts = TextFonts::default();

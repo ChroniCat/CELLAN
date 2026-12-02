@@ -359,7 +359,7 @@ fn authored_bold_over_a_phonetic_string_preserves_both_guides() {
 }
 
 #[test]
-fn editing_a_source_run_preserves_its_double_underline_or_preserves_the_original_file() {
+fn editing_bold_on_the_same_source_run_preserves_its_double_underline() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("double.xls");
     fixture(&path, Source::DoubleUnderline);
@@ -370,15 +370,38 @@ fn editing_a_source_run_preserves_its_double_underline_or_preserves_the_original
     xlsx::save_atomic(&path, &book).unwrap();
     assert_eq!(texts(&path, 0)[&(0, 0)].styles, [(0, true), (2, false)]);
 
+    let mut book = xlsx::load(&path).unwrap();
+    let run = &mut book.sheets[0].rich.get_mut(&(0, 0)).unwrap()[1];
+    run.bold = true;
+    run.italic = true;
+    run.strikethrough = true;
+    book.sheets[0].rich_dirty = true;
+    xlsx::save_atomic(&path, &book).unwrap();
+    assert_eq!(texts(&path, 0)[&(0, 0)].styles, [(0, true), (2, true)]);
+    let saved = xlsx::load(&path).unwrap();
+    let runs = &saved.sheets[0].rich[&(0, 0)];
+    assert!(!runs[0].italic && !runs[0].strikethrough);
+    assert!(runs[1].italic && runs[1].strikethrough);
+    check_excel(&path, "EditedDouble");
+}
+
+#[test]
+fn merging_original_font_ranges_refuses_to_discard_the_special_font() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ambiguous.xls");
+    fixture(&path, Source::DoubleUnderline);
     let before = std::fs::read(&path).unwrap();
     let mut book = xlsx::load(&path).unwrap();
-    book.sheets[0].rich.get_mut(&(0, 0)).unwrap()[1].bold = true;
+    book.sheets[0].rich.insert(
+        (0, 0),
+        vec![RichRun {
+            bold: true,
+            ..RichRun::plain("日本")
+        }],
+    );
     book.sheets[0].rich_dirty = true;
-    if xlsx::save_atomic(&path, &book).is_ok() {
-        assert_eq!(texts(&path, 0)[&(0, 0)].styles, [(0, true), (2, true)]);
-    } else {
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-    }
+    assert!(xlsx::save_atomic(&path, &book).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
 #[test]
