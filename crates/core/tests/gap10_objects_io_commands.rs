@@ -202,8 +202,21 @@ fn structural_shift_updates_internal_hyperlink_targets_and_csv_xls_io() {
     let (decoded, _, _) = encoding_rs::GB18030.decode(&gbk_bytes);
     assert_eq!(decoded, "科目名称|1234.5\n");
 
-    // .xls 兼容性预警
-    wb2.sheets[0].notes.insert(CellRef::new(0, 0), Note { r: 0, c: 0, text: "n".into(), author: "a".into() });
-    let warns = sheetcore::xls_write::compatibility_warnings(&wb2);
-    assert!(warns.iter().any(|w| w.contains("批注")));
+    // 传统批注可以随单元格值一起导出到 .xls。
+    let key = CellRef::new(0, 0);
+    let note = Note { r: 0, c: 0, text: "已核对".into(), author: "李".into() };
+    wb2.sheets[0].notes.insert(key, note.clone());
+    assert!(sheetcore::xls_write::compatibility_warnings(&wb2).is_empty());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("科目.xls");
+    sheetcore::xlsx::save_atomic(&path, &wb2).unwrap();
+    let mut saved = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(saved.sheets[0].notes.get(&key), Some(&note));
+    assert_eq!(saved.sheets[0].value(0, 0), Value::Text("科目名称".into()));
+    saved.sheets[0].notes.get_mut(&key).unwrap().text = "已复核".into();
+    saved.sheets[0].notes_dirty = true;
+    let copy = dir.path().join("科目复核.xls");
+    sheetcore::xlsx::save_atomic(&copy, &saved).unwrap();
+    assert_eq!(sheetcore::xlsx::load(&copy).unwrap().sheets[0].notes[&key].text, "已复核");
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheets[0].notes[&key], note);
 }

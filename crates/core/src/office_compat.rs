@@ -702,7 +702,7 @@ fn rgce_is_passive(rgce: &[u8]) -> Option<bool> {
 
 /// Zero-allocation scan over a BIFF8 `SST` (0x00FC) + trailing `CONTINUE` (0x003C)
 /// records to detect whether any shared string carries rich-text formatting runs.
-/// Returns `true` conservatively if any rich run is found or if SST framing is malformed.
+/// Rich runs, phonetic guides and unreadable SST data require the Office import path.
 fn sst_has_rich_text(stream: &[u8], sst_rec_offset: usize) -> bool {
     let mut chunks: Vec<&[u8]> = Vec::new();
     let mut pos = sst_rec_offset;
@@ -751,23 +751,6 @@ fn sst_has_rich_text(stream: &[u8], sst_rec_offset: usize) -> bool {
         true
     };
 
-    let skip_raw = |ci: &mut usize, off: &mut usize, mut n: usize| -> bool {
-        while n > 0 {
-            while *ci < chunks.len() && *off >= chunks[*ci].len() {
-                *ci += 1;
-                *off = 0;
-            }
-            if *ci >= chunks.len() {
-                return false;
-            }
-            let avail = chunks[*ci].len() - *off;
-            let take = avail.min(n);
-            *off += take;
-            n -= take;
-        }
-        true
-    };
-
     for _ in 0..unique {
         while ci < chunks.len() && off >= chunks[ci].len() {
             ci += 1;
@@ -783,26 +766,17 @@ fn sst_has_rich_text(stream: &[u8], sst_rec_offset: usize) -> bool {
         let mut rem_chars = usize::from(u16::from_le_bytes([hdr[0], hdr[1]]));
         let flags = hdr[2];
         let mut wide = (flags & 0x01) != 0;
-        let has_ext = (flags & 0x04) != 0;
-        let has_rich = (flags & 0x08) != 0;
-        let mut c_run = 0usize;
-        if has_rich {
+        if flags & 0x04 != 0 {
+            return true;
+        }
+        if flags & 0x08 != 0 {
             let mut b = [0u8; 2];
             if !read_exact(&mut ci, &mut off, &mut b) {
                 return true;
             }
-            c_run = usize::from(u16::from_le_bytes(b));
-            if c_run > 0 {
+            if u16::from_le_bytes(b) != 0 {
                 return true;
             }
-        }
-        let mut cb_ext = 0usize;
-        if has_ext {
-            let mut b = [0u8; 4];
-            if !read_exact(&mut ci, &mut off, &mut b) {
-                return true;
-            }
-            cb_ext = u32::from_le_bytes(b) as usize;
         }
         while rem_chars > 0 {
             if off >= chunks[ci].len() {
@@ -823,12 +797,6 @@ fn sst_has_rich_text(stream: &[u8], sst_rec_offset: usize) -> bool {
             let take = rem_chars.min(avail_chars);
             off += take * char_size;
             rem_chars -= take;
-        }
-        if c_run > 0 && !skip_raw(&mut ci, &mut off, c_run * 4) {
-            return true;
-        }
-        if cb_ext > 0 && !skip_raw(&mut ci, &mut off, cb_ext) {
-            return true;
         }
     }
     false

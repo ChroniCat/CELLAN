@@ -1091,11 +1091,7 @@ fn read_biff_unicode(b: &[u8], at: usize) -> Option<String> {
     let flags = *b.get(at + 2)?;
     let wide = flags & 1 != 0;
     let byte_len = if wide { cch * 2 } else { cch };
-    let end = (at + 3 + byte_len).min(b.len());
-    if at + 3 > end {
-        return None;
-    }
-    let raw = &b[at + 3..end];
+    let raw = b.get(at + 3..at + 3 + byte_len)?;
     let s = if wide {
         let units: Vec<u16> = raw
             .chunks(2)
@@ -1105,7 +1101,7 @@ fn read_biff_unicode(b: &[u8], at: usize) -> Option<String> {
     } else {
         raw.iter().map(|&ch| ch as char).collect()
     };
-    Some(s.trim_matches('\0').trim().to_string())
+    Some(s)
 }
 
 /// 单表 BIFF8 批注（OBJ + TXO + CONTINUE + NOTE）状态机，供 `parse_xls_notes_stream` 与
@@ -1212,18 +1208,13 @@ impl XlsSheetNoteState {
         }
         let mut sheet_notes = Vec::with_capacity(self.raw_notes.len());
         for (r, c, id_obj, author, inline_txt) in self.raw_notes.drain(..) {
-            let txt = self
-                .obj_texts
-                .get(&id_obj)
-                .cloned()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(inline_txt);
-            let txt = normalize_note_text(&txt);
-            if !txt.is_empty() {
+            // An empty TxO still represents an authored comment on this cell.
+            if let Some(text) = self.obj_texts.get(&id_obj).cloned()
+                .or_else(|| (!inline_txt.is_empty()).then_some(inline_txt)) {
                 sheet_notes.push(Note {
                     r,
                     c,
-                    text: txt,
+                    text,
                     author,
                 });
             }

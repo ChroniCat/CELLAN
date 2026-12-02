@@ -219,6 +219,7 @@ pub(crate) fn biff_unmodeled_feature(id: u16, body: &[u8]) -> Option<&'static st
         0x01B2 | 0x01BE => Some("数据验证"),
         0x00EC | 0x005D => Some("图形、图表或嵌入对象"),
         0x001C => Some("批注"),
+        RSTRING => Some("RSTRING 分段格式"),
         0x00B0 => Some("数据透视表"),
         0x009B | 0x009D | 0x009E | 0x087E => Some("筛选条件"),
         0x01B8 if crate::xls_hyperlink::decode(body).is_none() => Some("复杂超链接"),
@@ -703,16 +704,24 @@ fn read_chunked_chars(
     Some(String::from_utf16_lossy(scratch))
 }
 
-/// 解析 SST + CONTINUE：返回 `(Arc<str> 列表, 含富文本条目的 FormatRun 映射, 消费后的流偏移)`。
+#[derive(Default)]
+struct ParsedSst {
+    texts: Vec<Arc<str>>,
+    runs: HashMap<usize, Vec<(u16, u16)>>,
+    has_phonetics: bool,
+    incomplete: bool,
+}
+
+/// Parse SST and its CONTINUE records, retaining information needed for safe write-back.
 fn parse_sst_full(
     stream: &[u8],
     start: usize,
     len: usize,
-) -> (Vec<Arc<str>>, HashMap<usize, Vec<(u16, u16)>>, usize) {
+) -> (ParsedSst, usize) {
     let mut chunks: Vec<&[u8]> = Vec::with_capacity(4);
     let end0 = (start + len).min(stream.len());
     if start >= end0 {
-        return (Vec::new(), HashMap::new(), end0);
+        return (ParsedSst { incomplete: true, ..Default::default() }, end0);
     }
     chunks.push(&stream[start..end0]);
     let mut i = end0;
@@ -728,11 +737,12 @@ fn parse_sst_full(
         i = e;
     }
     if chunks[0].len() < 8 {
-        return (Vec::new(), HashMap::new(), i);
+        return (ParsedSst { incomplete: true, ..Default::default() }, i);
     }
     let unique = u32le(chunks[0], 4).unwrap_or(0) as usize;
     let mut out: Vec<Arc<str>> = Vec::with_capacity(unique.min(65_536));
     let mut rich_map: HashMap<usize, Vec<(u16, u16)>> = HashMap::new();
+    let mut has_phonetics = false;
     let mut u16_buf: Vec<u16> = Vec::with_capacity(256);
     let mut ci = 0usize;
     let mut off = 8usize;
@@ -806,6 +816,7 @@ fn parse_sst_full(
         } else {
             0
         };
+        has_phonetics |= ext_len != 0;
 
         let Some(s) = read_chunked_chars(&chunks, &mut ci, &mut off, usize::from(cch), is_utf16, &mut u16_buf) else {
             break;
@@ -835,7 +846,8 @@ fn parse_sst_full(
         }
         out.push(Arc::from(s));
     }
-    (out, rich_map, i)
+    let incomplete = out.len() != unique;
+    (ParsedSst { texts: out, runs: rich_map, has_phonetics, incomplete }, i)
 }
 
 fn build_rich_runs(text: &str, raw_runs: &[(u16, u16)], fonts: &[ResolvedFont]) -> Option<Vec<RichRun>> {
@@ -878,7 +890,7 @@ fn build_rich_runs(text: &str, raw_runs: &[(u16, u16)], fonts: &[ResolvedFont]) 
         let seg = text[sb..eb].to_string();
         if let Some(f) = fonts.get(usize::from(ifnt)) {
             let size = if f.height_twips > 0 {
-                Some((f.height_twips as f32 / 20.0 * 4.0).round() / 4.0)
+                Some(f32::from(f.height_twips) / 20.0)
             } else {
                 None
             };
@@ -889,7 +901,7 @@ fn build_rich_runs(text: &str, raw_runs: &[(u16, u16)], fonts: &[ResolvedFont]) 
                 underline: f.underline,
                 strikethrough: f.strikethrough,
                 vert_align: f.vert_align,
-                color: if f.color != [0, 0, 0] { Some(f.color) } else { None },
+                color: (!f.automatic_color).then_some(f.color),
                 size,
                 font: (!f.norm_name.is_empty()).then(|| f.norm_name.clone()),
             });
@@ -1094,9 +1106,15 @@ pub(crate) fn try_load_biff8(
                 }
             }
             SST => {
-                let (parsed_sst, parsed_rich, after) = parse_sst_full(stream, body_start, len);
-                sst = parsed_sst;
-                sst_rich = parsed_rich;
+                let (parsed, after) = parse_sst_full(stream, body_start, len);
+                if parsed.has_phonetics {
+                    missing.insert("共享字符串注音");
+                }
+                if parsed.incomplete {
+                    missing.insert("未完整读取的共享字符串");
+                }
+                sst = parsed.texts;
+                sst_rich = parsed.runs;
                 i = after;
                 continue;
             }
@@ -1131,6 +1149,11 @@ pub(crate) fn try_load_biff8(
     wb.file_sharing = file_sharing;
 
     let (xf_ids, resolved_fonts) = style_builder.finish_interned(&mut wb.styles);
+    if sst_rich.values().flatten().any(|&(_, index)| {
+        index == 4 || resolved_fonts.get(usize::from(index)).is_none_or(|font| font.unmodeled_rich)
+    }) {
+        missing.insert("特殊分段字体属性");
+    }
     let style_id = |ixfe: u16| -> u16 { xf_ids.get(ixfe as usize).copied().unwrap_or(0) };
 
     wb.sheets.clear();
@@ -1812,8 +1835,8 @@ pub fn read_stream(stream: &[u8]) -> Result<Vec<SheetData>> {
             bounds.push((pos, name));
         }
         if t == SST {
-            let (parsed, _, after) = parse_sst_full(stream, bs, l);
-            sst = parsed;
+            let (parsed, after) = parse_sst_full(stream, bs, l);
+            sst = parsed.texts;
             i = after;
             continue;
         }

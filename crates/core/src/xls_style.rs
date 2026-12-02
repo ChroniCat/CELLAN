@@ -105,6 +105,10 @@ fn lookup_palette(palette: &[[u8; 3]; 64], idx: u16) -> [u8; 3] {
     }
 }
 
+// FONT family and charset emitted by the native BIFF8 writer.
+pub(crate) const FONT_FAMILY: u8 = 2;
+pub(crate) const FONT_CHARSET: u8 = 0x86;
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ResolvedFont {
     pub height_twips: u16,
@@ -118,10 +122,13 @@ pub(crate) struct ResolvedFont {
     pub color: [u8; 3],
     pub name: String,
     pub norm_name: String,
+    pub automatic_color: bool,
+    pub unmodeled_rich: bool,
 }
 
 #[derive(Clone, Debug, Default)]
 struct RawFontRec {
+    unmodeled_rich: bool,
     height_twips: u16,
     bold: bool,
     italic: bool,
@@ -261,6 +268,7 @@ impl BiffStyleBuilder {
             .map(|f| {
                 let norm_name = crate::style::normalize_font(&f.name);
                 ResolvedFont {
+                    unmodeled_rich: f.unmodeled_rich,
                     height_twips: f.height_twips,
                     bold: f.bold,
                     italic: f.italic,
@@ -270,6 +278,7 @@ impl BiffStyleBuilder {
                     strikethrough: f.strikethrough,
                     vert_align: f.vert_align,
                     color: lookup_palette(&palette, f.icv),
+                    automatic_color: matches!(f.icv, 0x40 | 0x7fff),
                     name: f.name,
                     norm_name,
                 }
@@ -644,8 +653,18 @@ fn parse_raw_font(b: &[u8]) -> Option<RawFontRec> {
         String::from_utf16_lossy(&units)
     };
     Some(RawFontRec {
+        // A RichRun models a single underline, normal/bold weight and an RGB color.
+        // Keep foreign charset, font family and other character formatting in the source.
+        unmodeled_rich: grbit & 0xf0 != 0
+            || !(20..=8191).contains(&height)
+            || !matches!(weight, 400 | 700)
+            || !matches!(uls, 0 | 1)
+            || u16le(b, 8)? > 2
+            || !matches!(icv, 0..=64 | 0x7fff)
+            || b[11] != FONT_FAMILY
+            || b[12] != FONT_CHARSET,
         height_twips: height,
-        bold: grbit & 1 != 0 || weight >= 700,
+        bold: weight >= 700,
         italic: grbit & 2 != 0,
         strikethrough: grbit & 8 != 0,
         vert_align: match u16le(b, 8) { Some(v @ 1..=2) => v as u8, _ => 0 },
@@ -907,6 +926,19 @@ mod tests {
 
     fn font(height: u16, grbit: u16, weight: u16, name: &str) -> Vec<u8> {
         font_with_color(height, grbit, 0x7FFF, weight, name)
+    }
+
+    #[test]
+    fn font_weight_ignores_unused_bit_and_zero_height_keeps_the_source() {
+        let mut record = font(220, 1, 400, "Arial");
+        let body = &mut record[4..];
+        body[11] = FONT_FAMILY;
+        body[12] = FONT_CHARSET;
+        let normal = parse_raw_font(body).unwrap();
+        assert!(!normal.bold);
+        assert!(!normal.unmodeled_rich);
+        body[..2].copy_from_slice(&0u16.to_le_bytes());
+        assert!(parse_raw_font(body).unwrap().unmodeled_rich);
     }
 
     fn boundsheet(offset: u32, name: &str) -> Vec<u8> {
