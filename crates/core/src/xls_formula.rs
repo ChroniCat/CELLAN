@@ -538,7 +538,7 @@ impl Compiler<'_> {
                         let child_cls = arg_class(&upper, i, ctx);
                         self.emit_ctx(a, child_cls, out)?;
                     }
-                    if (fixed != 0 && args.len() as u8 == fixed)
+                    if (fixed != 0 && args.len() == usize::from(fixed))
                         || (fixed == 0 && args.is_empty() && is_const_func(&upper))
                     {
                         out.push(match ret_cls {
@@ -1049,27 +1049,9 @@ fn lhs_needs_paren(parent: BinOp, lhs: &Node) -> bool {
 }
 
 fn rhs_needs_paren(parent: BinOp, rhs: &Node) -> bool {
-    let Node::Binary(r_op, ..) = rhs else {
-        return false;
-    };
-    let rp = binop_prec(*r_op);
-    let pp = binop_prec(parent);
-    if rp < pp {
-        return true;
-    }
-    rp == pp
-        && matches!(
-            parent,
-            BinOp::Sub | BinOp::FinalSub
-                | BinOp::Div
-                | BinOp::Pow
-                | BinOp::Lt
-                | BinOp::Le
-                | BinOp::Eq
-                | BinOp::Ge
-                | BinOp::Gt
-                | BinOp::Ne
-        )
+    // Equal-precedence operators parse left-to-right. Even + and * cannot
+    // regroup the right subtree without changing IEEE rounding or overflow.
+    matches!(rhs, Node::Binary(op, ..) if binop_prec(*op) <= binop_prec(parent))
 }
 
 fn binop_code(op: BinOp) -> u8 {
@@ -1445,10 +1427,22 @@ pub fn parse_name_record(body: &[u8]) -> Option<DecodedName> {
     })
 }
 
+#[derive(Clone, Copy)]
+struct Operand {
+    start: usize,
+    precedence: u8,
+}
+
+impl Operand {
+    fn atom(start: usize) -> Self {
+        Self { start, precedence: u8::MAX }
+    }
+}
+
 /// Reusable scratch buffers for zero-churn BIFF8 RPN formula decoding.
 #[derive(Default)]
 pub struct DecodeScratch {
-    stack: Vec<usize>,
+    stack: Vec<Operand>,
     args: Vec<usize>,
     buf: String,
     tmp: String,
@@ -1688,12 +1682,12 @@ impl DecodeContext {
                     bail!("不支持 BIFF8 模拟运算表 PtgTbl");
                 }
                 0x03..=0x11 => {
-                    let Some(rhs_start) = stack.pop() else {
+                    let Some(rhs) = stack.pop() else {
                         bail!("BIFF8 公式二元运算栈下溢");
                     };
-                    if stack.is_empty() {
+                    let Some(lhs) = stack.last_mut() else {
                         bail!("BIFF8 公式二元运算缺少左操作数");
-                    }
+                    };
                     let op = match ptg {
                         0x03 => "+",
                         0x04 => "-",
@@ -1713,39 +1707,56 @@ impl DecodeContext {
                         _ => unreachable!(),
                     };
                     tmp.clear();
-                    tmp.push_str(&buf[rhs_start..]);
-                    buf.truncate(rhs_start);
-                    buf.push_str(op);
-                    buf.push_str(tmp);
-                }
-                0x12 => {
-                    let Some(&start) = stack.last() else {
-                        bail!("BIFF8 公式一元加栈下溢");
+                    let precedence = match ptg {
+                        0x09..=0x0e => 1, // comparison
+                        0x08 => 2,        // concatenation
+                        0x03 | 0x04 => 3, // add/subtract
+                        0x05 | 0x06 => 4, // multiply/divide
+                        0x07 => 5,        // power
+                        0x10 => 8,        // union
+                        0x0f => 9,        // intersection
+                        _ => 10,          // range
                     };
-                    buf.insert(start, '+');
-                }
-                0x13 => {
-                    let Some(&start) = stack.last() else {
-                        bail!("BIFF8 公式一元减栈下溢");
-                    };
-                    buf.insert(start, '-');
-                }
-                0x14 => {
-                    if stack.is_empty() {
-                        bail!("BIFF8 公式百分号栈下溢");
+                    tmp.push_str(&buf[rhs.start..]);
+                    buf.truncate(rhs.start);
+                    if lhs.precedence < precedence {
+                        buf.insert(lhs.start, '(');
+                        buf.push(')');
                     }
-                    buf.push('%');
+                    buf.push_str(op);
+                    if rhs.precedence <= precedence {
+                        buf.push('(');
+                        buf.push_str(tmp);
+                        buf.push(')');
+                    } else {
+                        buf.push_str(tmp);
+                    }
+                    lhs.precedence = precedence;
                 }
-                0x15 => {
-                    let Some(&start) = stack.last() else {
-                        bail!("BIFF8 公式括号栈下溢");
+                0x12..=0x15 => {
+                    let Some(operand) = stack.last_mut() else {
+                        bail!("BIFF8 公式一元运算栈下溢");
                     };
-                    buf.insert(start, '(');
-                    buf.push(')');
+                    let precedence = match ptg {
+                        0x12 | 0x13 => 6,
+                        0x14 => 7, // postfix %
+                        _ => u8::MAX, // explicit PtgParen
+                    };
+                    if ptg == 0x15 || operand.precedence < precedence {
+                        buf.insert(operand.start, '(');
+                        buf.push(')');
+                    }
+                    match ptg {
+                        0x12 => buf.insert(operand.start, '+'),
+                        0x13 => buf.insert(operand.start, '-'),
+                        0x14 => buf.push('%'),
+                        _ => {}
+                    }
+                    operand.precedence = precedence;
                 }
                 0x16 => {
                     // PtgMissArg: empty argument placeholder
-                    stack.push(buf.len());
+                    stack.push(Operand::atom(buf.len()));
                 }
                 0x17 => {
                     // PtgStr: ShortXLUnicodeString
@@ -1753,7 +1764,7 @@ impl DecodeContext {
                         bail!("BIFF8 PtgStr 截断");
                     };
                     i += used;
-                    stack.push(buf.len());
+                    stack.push(Operand::atom(buf.len()));
                     push_quoted_str_literal(&s, buf);
                 }
                 0x18 => {
@@ -1781,9 +1792,11 @@ impl DecodeContext {
                         i += jump_bytes;
                     } else if grbit & 0x10 != 0 {
                         // bitAttrSum: single-arg SUM(...)
-                        let Some(&start) = stack.last() else {
+                        let Some(arg) = stack.last_mut() else {
                             bail!("BIFF8 PtgAttrSum 栈下溢");
                         };
+                        arg.precedence = u8::MAX;
+                        let start = arg.start;
                         tmp.clear();
                         tmp.push_str(&buf[start..]);
                         buf.truncate(start);
@@ -1801,7 +1814,7 @@ impl DecodeContext {
                     let Some(err_s) = biff_err_str(code) else {
                         bail!("BIFF8 未知错误码 0x{code:02X}");
                     };
-                    stack.push(buf.len());
+                    stack.push(Operand::atom(buf.len()));
                     buf.push_str(err_s);
                 }
                 0x1D => {
@@ -1809,7 +1822,7 @@ impl DecodeContext {
                         bail!("BIFF8 PtgBool 截断");
                     };
                     i += 1;
-                    stack.push(buf.len());
+                    stack.push(Operand::atom(buf.len()));
                     buf.push_str(if b == 0 { "FALSE" } else { "TRUE" });
                 }
                 0x1E => {
@@ -1817,7 +1830,7 @@ impl DecodeContext {
                         bail!("BIFF8 PtgInt 截断");
                     };
                     i += 2;
-                    stack.push(buf.len());
+                    stack.push(Operand::atom(buf.len()));
                     push_u32_decimal(u32::from(v), buf);
                 }
                 0x1F => {
@@ -1825,7 +1838,7 @@ impl DecodeContext {
                         bail!("BIFF8 PtgNum 截断");
                     };
                     i += 8;
-                    stack.push(buf.len());
+                    stack.push(Operand::atom(buf.len()));
                     push_f64(v, buf)?;
                 }
                 0x20 | 0x40 | 0x60 => {
@@ -1843,7 +1856,7 @@ impl DecodeContext {
                     rgcb_pos += 3;
                     let cols = usize::from(cols_m1) + 1;
                     let rows = usize::from(rows_m1) + 1;
-                    stack.push(buf.len());
+                    stack.push(Operand::atom(buf.len()));
                     buf.push('{');
                     for r in 0..rows {
                         if r > 0 {
@@ -1912,7 +1925,7 @@ impl DecodeContext {
                             bail!("BIFF8 PtgFuncVar 截断");
                         };
                         i += 3;
-                        (usize::from(ft & 0x7FFF), usize::from(cparams & 0x7F))
+                        (usize::from(ft & 0x7FFF), usize::from(cparams))
                     } else {
                         let Some(ft) = dec_u16(rgce, i) else {
                             bail!("BIFF8 PtgFunc 截断");
@@ -1938,14 +1951,14 @@ impl DecodeContext {
                         }
                         let base = stack.len() - argc;
                         args.clear();
-                        args.extend_from_slice(&stack[base..]);
+                        args.extend(stack[base..].iter().map(|operand| operand.start));
                         stack.truncate(base);
                         let start = args[0];
                         let total_len = buf.len() - start;
                         tmp.clear();
                         tmp.push_str(&buf[start..]);
                         buf.truncate(start);
-                        stack.push(buf.len());
+                        stack.push(Operand::atom(buf.len()));
                         let fn_end = if argc > 1 { args[1] - start } else { total_len };
                         buf.push_str(&tmp[..fn_end]);
                         buf.push('(');
@@ -1970,20 +1983,20 @@ impl DecodeContext {
                             bail!("BIFF8 空函数索引 {iftab}");
                         }
                         if argc == 0 {
-                            stack.push(buf.len());
+                            stack.push(Operand::atom(buf.len()));
                             buf.push_str(fn_name);
                             buf.push_str("()");
                         } else {
                             let base = stack.len() - argc;
                             args.clear();
-                            args.extend_from_slice(&stack[base..]);
+                            args.extend(stack[base..].iter().map(|operand| operand.start));
                             stack.truncate(base);
                             let start = args[0];
                             let total_len = buf.len() - start;
                             tmp.clear();
                             tmp.push_str(&buf[start..]);
                             buf.truncate(start);
-                            stack.push(buf.len());
+                            stack.push(Operand::atom(buf.len()));
                             buf.push_str(fn_name);
                             buf.push('(');
                             for k in 0..argc {
@@ -2014,7 +2027,7 @@ impl DecodeContext {
                     let Some(entry) = idx.checked_sub(1).and_then(|k| self.names.get(usize::from(k))) else {
                         bail!("BIFF8 PtgName 索引 {idx} 越界");
                     };
-                    stack.push(buf.len());
+                    stack.push(Operand::atom(buf.len()));
                     buf.push_str(&entry.name);
                 }
                 0x39 | 0x59 | 0x79 => {
@@ -2031,7 +2044,7 @@ impl DecodeContext {
                     };
                     let sup_idx = usize::from(xti.supbook);
                     let sup = self.supbooks.get(sup_idx);
-                    stack.push(buf.len());
+                    stack.push(Operand::atom(buf.len()));
                     match sup {
                         Some(DecodedSupBook::SelfBook) => {
                             let Some(entry) = name_idx
@@ -2092,7 +2105,7 @@ impl DecodeContext {
                     } else {
                         (rw_raw, col_word & 0x3FFF)
                     };
-                    stack.push(buf.len());
+                    stack.push(Operand::atom(buf.len()));
                     push_cell_ref(row, col, !row_rel, !col_rel, buf);
                 }
                 0x25 | 0x45 | 0x65 => {
@@ -2120,7 +2133,7 @@ impl DecodeContext {
                     } else {
                         (r1_raw, c1_w & 0x3FFF, r2_raw, c2_w & 0x3FFF)
                     };
-                    stack.push(buf.len());
+                    stack.push(Operand::atom(buf.len()));
                     push_cell_ref(r1, c1, !r1_rel, !c1_rel, buf);
                     buf.push(':');
                     push_cell_ref(r2, c2, !r2_rel, !c2_rel, buf);
@@ -2143,7 +2156,7 @@ impl DecodeContext {
                     } else {
                         col_word & 0x00FF
                     };
-                    stack.push(buf.len());
+                    stack.push(Operand::atom(buf.len()));
                     push_cell_ref(row, col, !row_rel, !col_rel, buf);
                 }
                 0x2D | 0x4D | 0x6D => {
@@ -2163,7 +2176,7 @@ impl DecodeContext {
                     let c1 = if c1_rel { u16::from((cell.1 as u8).wrapping_add(c1_w as u8)) } else { c1_w & 0x00FF };
                     let r2 = if r2_rel { (cell.0 as u16).wrapping_add(r2_raw) } else { r2_raw };
                     let c2 = if c2_rel { u16::from((cell.1 as u8).wrapping_add(c2_w as u8)) } else { c2_w & 0x00FF };
-                    stack.push(buf.len());
+                    stack.push(Operand::atom(buf.len()));
                     push_cell_ref(r1, c1, !r1_rel, !c1_rel, buf);
                     buf.push(':');
                     push_cell_ref(r2, c2, !r2_rel, !c2_rel, buf);
@@ -2174,7 +2187,7 @@ impl DecodeContext {
                         bail!("BIFF8 PtgRefErr 截断");
                     }
                     i += 4;
-                    stack.push(buf.len());
+                    stack.push(Operand::atom(buf.len()));
                     buf.push_str("#REF!");
                 }
                 0x2B | 0x4B | 0x6B => {
@@ -2183,7 +2196,7 @@ impl DecodeContext {
                         bail!("BIFF8 PtgAreaErr 截断");
                     }
                     i += 8;
-                    stack.push(buf.len());
+                    stack.push(Operand::atom(buf.len()));
                     buf.push_str("#REF!");
                 }
                 0x3A | 0x5A | 0x7A => {
@@ -2211,7 +2224,7 @@ impl DecodeContext {
                     } else {
                         (rw_raw, col_word & 0x3FFF)
                     };
-                    stack.push(buf.len());
+                    stack.push(Operand::atom(buf.len()));
                     if self.push_extern_sheet_prefix(ixti, buf)? {
                         push_cell_ref(row, col, !row_rel, !col_rel, buf);
                     } else {
@@ -2244,7 +2257,7 @@ impl DecodeContext {
                     } else {
                         (r1_raw, c1_w & 0x3FFF, r2_raw, c2_w & 0x3FFF)
                     };
-                    stack.push(buf.len());
+                    stack.push(Operand::atom(buf.len()));
                     if self.push_extern_sheet_prefix(ixti, buf)? {
                         push_cell_ref(r1, c1, !r1_rel, !c1_rel, buf);
                         buf.push(':');
@@ -2260,7 +2273,7 @@ impl DecodeContext {
                     }
                     let ixti = dec_u16(rgce, i).unwrap();
                     i += 6;
-                    stack.push(buf.len());
+                    stack.push(Operand::atom(buf.len()));
                     let _ = self.push_extern_sheet_prefix(ixti, buf)?;
                     buf.push_str("#REF!");
                 }
@@ -2271,7 +2284,7 @@ impl DecodeContext {
                     }
                     let ixti = dec_u16(rgce, i).unwrap();
                     i += 10;
-                    stack.push(buf.len());
+                    stack.push(Operand::atom(buf.len()));
                     let _ = self.push_extern_sheet_prefix(ixti, buf)?;
                     buf.push_str("#REF!");
                 }
@@ -2705,6 +2718,10 @@ pub(crate) fn try_shift_formula_rpn(
 }
 
 #[cfg(test)]
+#[path = "../tests/support/stress.rs"]
+mod stress;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::formula::parse;
@@ -2904,6 +2921,28 @@ mod tests {
         assert_eq!(BIFF8_FTAB_ARGC[165], 2);
         assert_eq!(BIFF8_FTAB[211], "LENB");
         assert_eq!(BIFF8_FTAB_ARGC[211], 1);
+    }
+
+    #[test]
+    fn randomized_row_shifts_match_recompilation() {
+        let mut fix = Fix::new();
+        let mut shifted = Vec::new();
+        for seed in 0..stress::count("CELLAN_STRESS_SEEDS", 8) {
+            let mut rng = stress::Rng::new(seed);
+            for step in 0..stress::count("CELLAN_STRESS_STEPS", 28) {
+                let first = 2 + rng.below(65_000);
+                let amount = 1 + rng.below(127);
+                let next = if step % 2 == 0 || first <= amount { first + amount } else { first - amount };
+                let col = crate::model::col_label(rng.below(256) as u32);
+                let formula = |r| format!("=SUM(T!${col}{r}:${col}{},${col}$1)", r + 1);
+                let base = formula(first);
+                let moved = formula(next);
+                let compiled = fix.go(&base[1..]).unwrap();
+                let slots = extract_rel_row_slots(&compiled).unwrap();
+                assert!(try_shift_formula_rpn(&base, &moved, &compiled, &slots, &mut shifted), "seed {seed} step {step}");
+                assert_eq!(shifted, fix.go(&moved[1..]).unwrap(), "seed {seed} step {step}");
+            }
+        }
     }
 
     #[test]
