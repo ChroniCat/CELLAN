@@ -583,14 +583,26 @@ impl BiffPreflight {
 fn forbidden_biff_func(iftab: u16) -> bool {
     matches!(
         iftab,
-        17   // RUN
-        | 110 // EXEC
+        110   // EXEC
         | 149 // REGISTER
         | 150 // CALL
         | 257 // EVALUATE
         | 267 // REGISTER.ID
         | 379 // RTD
     )
+}
+
+fn decode_biff_chars(slice: &[u8], wide: bool) -> String {
+    if wide {
+        String::from_utf16_lossy(
+            &slice
+                .chunks_exact(2)
+                .map(|u| u16::from_le_bytes([u[0], u[1]]))
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        slice.iter().map(|&b| char::from(b)).collect()
+    }
 }
 
 /// Walk a BIFF8 `rgce` formula token stream to verify it contains no forbidden
@@ -658,10 +670,12 @@ fn rgce_is_passive(rgce: &[u8]) -> Option<bool> {
                         2
                     }
                     0x22 => {
-                        // PtgFuncVar: cargs (u8) + iftab (u16, low 15 bits)
-                        let iftab =
-                            u16::from_le_bytes([*rgce.get(i + 1)?, *rgce.get(i + 2)?]) & 0x7FFF;
-                        if forbidden_biff_func(iftab) {
+                        // PtgFuncVar: cargs (u8) + tab (u16).
+                        // Bit 0x4000 (`fCE`) selects XLM command-equivalent `Cetab` functions
+                        // (such as `RUN` = `0x4000 | 17`), distinct from `Ftab[17]` (`TAN`).
+                        let raw_tab =
+                            u16::from_le_bytes([*rgce.get(i + 1)?, *rgce.get(i + 2)?]);
+                        if (raw_tab & 0x4000) != 0 || forbidden_biff_func(raw_tab & 0x3FFF) {
                             return Some(false);
                         }
                         3
@@ -865,26 +879,10 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
         (None, h.finalize().into())
     };
 
-    enum CfbSource {
-        Mem(cfb::CompoundFile<std::io::Cursor<Vec<u8>>>),
-        File(cfb::CompoundFile<std::fs::File>),
-    }
-    let mut cf_box = match &raw_bytes {
-        Some(b) => match cfb::CompoundFile::open(std::io::Cursor::new(b.clone())) {
-            Ok(cf) => CfbSource::Mem(cf),
-            Err(_) => return Ok(None),
-        },
-        None => match cfb::CompoundFile::open(std::fs::File::open(path)?) {
-            Ok(cf) => CfbSource::File(cf),
-            Err(_) => return Ok(None),
-        },
-    };
-
     fn run_on_cf<F: Read + std::io::Seek>(
         cf: &mut cfb::CompoundFile<F>,
         fmt: i32,
         digest: [u8; 32],
-        raw_bytes: Option<Vec<u8>>,
     ) -> Result<BiffPreflight> {
         let unsigned_res = crate::xlsx::ensure_unsigned_biff(cf);
         let has_encrypted_pkg = cf.exists("/EncryptedPackage") || cf.exists("/\u{6}DataSpaces");
@@ -937,7 +935,7 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
             return Ok(BiffPreflight {
                 format: fmt,
                 digest,
-                raw_bytes,
+                raw_bytes: None,
                 wb_stream: Vec::new(),
                 is_biff8: false,
                 is_password_encrypted: true,
@@ -966,7 +964,7 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
             return Ok(BiffPreflight {
                 format: fmt,
                 digest,
-                raw_bytes,
+                raw_bytes: None,
                 wb_stream: Vec::new(),
                 is_biff8: false,
                 is_password_encrypted: false,
@@ -1134,22 +1132,53 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                                 stream_err = Some(anyhow::anyhow!("文件含宏定义名称"));
                             }
                         }
-                        if !is_xlfn {
-                            needs_office = true;
-                            // Scan defined name formula tokens for passive check.
-                            if body.len() >= 15 {
-                                let cch = usize::from(body[3]);
-                                let cce = usize::from(u16::from_le_bytes([body[4], body[5]]));
-                                let wide = (body[14] & 1) != 0;
-                                let nb = cch.saturating_mul(if wide { 2 } else { 1 });
+                        if body.len() >= 15 {
+                            let cch = usize::from(body[3]);
+                            let cce = usize::from(u16::from_le_bytes([body[4], body[5]]));
+                            let wide = (body[14] & 1) != 0;
+                            let nb = cch.saturating_mul(if wide { 2 } else { 1 });
+                            if let Some(name_slice) = body.get(15..15 + nb) {
+                                let name = decode_biff_chars(name_slice, wide);
+                                if !passive_formula(&format!("{name}(")) {
+                                    has_unsafe_formula = true;
+                                }
+                            } else {
+                                formula_scan_incomplete = true;
+                            }
+                            if !is_xlfn {
+                                needs_office = true;
                                 if let Some(rgce) = body.get(15 + nb..15 + nb + cce) {
                                     match rgce_is_passive(rgce) {
                                         Some(true) => {}
                                         Some(false) => has_unsafe_formula = true,
                                         None => formula_scan_incomplete = true,
                                     }
+                                } else {
+                                    formula_scan_incomplete = true;
                                 }
                             }
+                        } else if !is_xlfn {
+                            needs_office = true;
+                            formula_scan_incomplete = true;
+                        }
+                    }
+                    0x0023 => {
+                        // EXTERNNAME (MS-XLS §2.4.105): flags(2) + body(4) + ShortXLUnicodeString(cch(1) + flags(1) + rgb)
+                        needs_office = true;
+                        if body.len() >= 8 {
+                            let cch = usize::from(body[6]);
+                            let wide = (body[7] & 1) != 0;
+                            let nb = cch.saturating_mul(if wide { 2 } else { 1 });
+                            if let Some(name_slice) = body.get(8..8 + nb) {
+                                let name = decode_biff_chars(name_slice, wide);
+                                if !passive_formula(&format!("{name}(")) {
+                                    has_unsafe_formula = true;
+                                }
+                            } else {
+                                formula_scan_incomplete = true;
+                            }
+                        } else {
+                            formula_scan_incomplete = true;
                         }
                     }
                     0x00D3 if has_vba && body.is_empty() => {}
@@ -1252,7 +1281,7 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
         Ok(BiffPreflight {
             format: fmt,
             digest,
-            raw_bytes,
+            raw_bytes: None,
             wb_stream,
             is_biff8,
             is_password_encrypted,
@@ -1273,10 +1302,17 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
         })
     }
 
-    let pf = match &mut cf_box {
-        CfbSource::Mem(cf) => run_on_cf(cf, fmt, digest, raw_bytes)?,
-        CfbSource::File(cf) => run_on_cf(cf, fmt, digest, raw_bytes)?,
+    let mut pf = match raw_bytes.as_deref() {
+        Some(b) => match cfb::CompoundFile::open(std::io::Cursor::new(b)) {
+            Ok(mut cf) => run_on_cf(&mut cf, fmt, digest)?,
+            Err(_) => return Ok(None),
+        },
+        None => match cfb::CompoundFile::open(std::fs::File::open(path)?) {
+            Ok(mut cf) => run_on_cf(&mut cf, fmt, digest)?,
+            Err(_) => return Ok(None),
+        },
     };
+    pf.raw_bytes = raw_bytes;
     Ok(Some(pf))
 }
 
@@ -1580,6 +1616,61 @@ mod tests {
             build_biff_with_name_record(&p, &body);
             assert!(inspect(&p).is_err(), "{file} must be rejected");
         }
+    }
+
+    #[test]
+    fn rgce_is_passive_allows_tan_and_blocks_xlm_cetab_run_and_unsafe_names() {
+        // Ftab[17] is TAN() — must pass both PtgFunc and PtgFuncVar!
+        let tan_func = [0x1E, 0x01, 0x00, 0x21, 17, 0];
+        assert_eq!(rgce_is_passive(&tan_func), Some(true));
+        let tan_funcvar = [0x1E, 0x01, 0x00, 0x22, 1, 17, 0];
+        assert_eq!(rgce_is_passive(&tan_funcvar), Some(true));
+
+        // Cetab[17] (fCE bit 0x4000 | 17) is XLM RUN() — must be blocked!
+        let run_cetab = [0x22, 1, 17, 0x40];
+        assert_eq!(rgce_is_passive(&run_cetab), Some(false));
+        // CALL(150) & RTD(379) — must be blocked!
+        let call_ftab = [0x22, 1, 150, 0];
+        assert_eq!(rgce_is_passive(&call_ftab), Some(false));
+        let rtd_ftab = [0x22, 2, (379u16 & 0xFF) as u8, (379u16 >> 8) as u8];
+        assert_eq!(rgce_is_passive(&rtd_ftab), Some(false));
+
+        // Normal-flag NAME (0x0018) with unsafe name "_xlfn.WEBSERVICE" must set has_unsafe_formula.
+        let dir = tempfile::tempdir().unwrap();
+        let ws_path = dir.path().join("normal_webservice.xls");
+        build_biff_with_name_record(
+            &ws_path,
+            &name_record_body(0x0000, 0, "_xlfn.WEBSERVICE", false, &[0x1c, 0x1d]),
+        );
+        let pf = preflight_biff(&ws_path).unwrap().unwrap();
+        assert!(pf.has_unsafe_formula && !pf.can_use_office_directly());
+
+        // EXTERNNAME (0x0023) with "SQL.REQUEST" must set has_unsafe_formula and needs_office.
+        let ext_path = dir.path().join("extern_sql_request.xls");
+        let push = |out: &mut Vec<u8>, tag: u16, body: &[u8]| {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            out.extend_from_slice(body);
+        };
+        let mut wb = Vec::new();
+        push(&mut wb, 0x0809, &[0; 16]);
+        let mut bs = vec![0u8; 10];
+        bs[6] = 2;
+        bs[8] = b'S';
+        bs[9] = b'1';
+        push(&mut wb, 0x0085, &bs);
+        let mut ext_name = vec![0u8; 6];
+        let sql = b"SQL.REQUEST";
+        ext_name.push(sql.len() as u8);
+        ext_name.push(0); // compressed 8-bit
+        ext_name.extend_from_slice(sql);
+        push(&mut wb, 0x0023, &ext_name);
+        push(&mut wb, 0x000A, &[]);
+        let mut cf = cfb::create(&ext_path).unwrap();
+        cf.create_stream("/Workbook").unwrap().write_all(&wb).unwrap();
+        drop(cf);
+        let pf_ext = preflight_biff(&ext_path).unwrap().unwrap();
+        assert!(pf_ext.needs_office && pf_ext.has_unsafe_formula && !pf_ext.can_use_office_directly());
     }
 
     #[test]

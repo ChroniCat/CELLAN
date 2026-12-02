@@ -177,14 +177,14 @@ pub(super) fn load_preflighted(
         diag.summary()
     );
     // Restore original BIFF8 calc_manual (COM stayed in xlCalculationManual on open
-    // to skip redundant Excel recalculation) and guard against synthetic calcId.
+    // to skip redundant Excel recalculation), guard against synthetic calcId, and
+    // re-run `mark_uncalculated_import` under the restored calc mode so empty cached
+    // formula cells are never missed.
     wb.calc_manual = pf.calc_manual;
     if !pf.biff_cache_current {
         diag.open_formula_cache.declared_current = false;
     }
-    if pf.has_uncalced {
-        mark_uncalculated_import(&mut wb, true);
-    }
+    mark_uncalculated_import(&mut wb, pf.has_uncalced);
     verify_open_report(&wb, &normalized, pf.has_vba, &report)?;
     anyhow::ensure!(
         binary::native::digest(path)? == pf.digest,
@@ -278,6 +278,7 @@ pub(super) fn load(
         diag.summary()
     );
     wb.calc_manual = raw.calc_manual;
+    mark_uncalculated_import(&mut wb, false);
     verify_open_report(&wb, &normalized, raw.has_vba, &report)?;
     anyhow::ensure!(
         binary::native::digest(path)? == digest,
