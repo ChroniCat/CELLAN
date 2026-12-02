@@ -4029,9 +4029,45 @@ fn ctx_menu_rows_match_excel_cell_menu() {
         ],
         "条目包含标准操作与 CELLAN 的修改溯源入口"
     );
-    // 四个子菜单
+    // 五个子菜单（含 WPS 竖线分栏「清除内容 | >」）
     let parents: Vec<&str> = rows.iter().filter(|r| !r.children.is_empty()).map(|r| r.label).collect();
-    assert_eq!(parents, ["插入", "删除", "筛选", "排序"]);
+    assert_eq!(parents, ["插入", "删除", "清除内容", "筛选", "排序"]);
+    // 「删除 >」对齐 WPS 五项
+    let del_row = rows.iter().find(|r| r.label == "删除").unwrap();
+    let del_labels: Vec<&str> = del_row.children.iter().filter(|r| !r.is_sep()).map(|r| r.label).collect();
+    assert_eq!(
+        del_labels,
+        ["右侧单元格左移", "下方单元格上移", "整行", "整列", "删除空行"]
+    );
+    // 「清除内容 | >」为竖线分栏项：左点直接清除内容，右点展开 11 项实用清除菜单
+    let clear_row = rows.iter().find(|r| r.label == "清除内容").unwrap();
+    assert!(clear_row.is_split(), "清除内容必须是分栏菜单项");
+    assert_eq!(clear_row.act, Some(CtxAct::ClearContents));
+    let clear_labels: Vec<&str> = clear_row.children.iter().filter(|r| !r.is_sep()).map(|r| r.label).collect();
+    assert_eq!(
+        clear_labels,
+        [
+            "清除全部",
+            "清除格式",
+            "清除内容",
+            "清除数据(保留公式)",
+            "清除公式(仅保留值)",
+            "清除重复值…",
+            "清除错误值",
+            "清除数据验证",
+            "清除批注",
+            "清除超链接",
+            "删除图片及文本框",
+        ]
+    );
+    // 行号 / 列标右键的「清除内容」也同步为分栏菜单项
+    for is_col in [false, true] {
+        let head = ctx_head_rows(is_col);
+        let hc = head.iter().find(|r| r.label == "清除内容").unwrap();
+        assert!(hc.is_split(), "行号/列标右键的清除内容也应为分栏菜单项");
+        let h_labels: Vec<&str> = hc.children.iter().filter(|r| !r.is_sep()).map(|r| r.label).collect();
+        assert_eq!(h_labels, clear_labels);
+    }
     // 粘贴选项图标条在「复制」和「选择性粘贴」之间
     let strip_at = rows.iter().position(|r| r.strip).unwrap();
     assert_eq!(rows[strip_at - 1].label, "粘贴");
@@ -17493,4 +17529,485 @@ fn excel_merged_cell_border_and_fill_handle_match_visual_bounds() {
         egui::CursorIcon::Crosshair
     );
     let _ = my0;
+}
+
+// ---------------------------------------------------------------- WPS 风格右键删除 & 清除内容分栏
+
+fn ctx_row_center_y(rows: &[CtxRow], target_idx: usize, menu_top: f32) -> f32 {
+    let mut y = menu_top + 4.0;
+    for (i, r) in rows.iter().enumerate() {
+        let h = if r.is_sep() {
+            8.0
+        } else if r.strip {
+            CTX_STRIP_H
+        } else {
+            CTX_ROW_H
+        };
+        if i == target_idx {
+            return y + h * 0.5;
+        }
+        y += h;
+    }
+    y
+}
+
+#[test]
+fn ctx_menu_split_clear_left_click_clears_directly_without_opening_submenu() {
+    let _env = crate::test_env::TestEnv::new("ctx-split-clear-left");
+    let ctx = egui::Context::default();
+    let mut app = app();
+    let bold_id = app.wb.styles.intern(sheetcore::style::CellStyle {
+        bold: true,
+        ..Default::default()
+    });
+    app.wb.sheets[0].set(0, 0, number(42.0));
+    app.wb.sheets[0].set_style(0, 0, bold_id);
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.ctx_menu = Some(CtxMenuState {
+        pos: egui::pos2(100.0, 40.0),
+        frame: 0,
+        sub: None,
+        kind: CtxKind::Cell,
+        idx: 0,
+        key: 0,
+        sub_key: 0,
+    });
+    run_ctx_menu(&mut app, &ctx, vec![]);
+    let menu_rect = app.ctx_rects[0];
+    let rows = app.cell_ctx_menu_rows();
+    let clear_idx = rows.iter().position(|r| r.label == "清除内容").unwrap();
+    let row_y = ctx_row_center_y(&rows, clear_idx, menu_rect.top());
+    let left_pt = egui::pos2(menu_rect.left() + 80.0, row_y);
+
+    // 鼠标移到竖线左侧：不得误弹清除子菜单（ctx_rects 仅含主菜单 + 浮动工具条，不含子菜单）
+    run_ctx_menu(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(menu_rect.left() + 20.0, row_y))]);
+    run_ctx_menu(&mut app, &ctx, vec![egui::Event::PointerMoved(left_pt)]);
+    assert_eq!(app.ctx_menu.as_ref().and_then(|m| m.sub), None, "悬停竖线左侧不应展开子菜单");
+    assert_eq!(app.ctx_rects.len(), 2, "未展开子菜单时只应有主菜单和浮动工具条");
+
+    // 点击竖线左侧：直接清除内容并关闭菜单，保留格式且一步可撤销
+    run_ctx_menu(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::PointerButton {
+                pos: left_pt,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: left_pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(app.ctx_menu.is_none(), "左半区点击直接执行后菜单关闭");
+    assert_eq!(app.wb.sheets[0].value(0, 0), Value::Empty, "左半区点击应直接清除内容");
+    assert!(app.wb.styles.get(app.wb.sheets[0].style_of(0, 0)).bold, "仅清除内容必须保留格式");
+    app.do_undo(false);
+    assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(42.0), "Ctrl+Z 应恢复原值");
+}
+
+#[test]
+fn ctx_menu_split_clear_right_zone_opens_submenu_and_runs_child() {
+    let _env = crate::test_env::TestEnv::new("ctx-split-clear-right");
+    let ctx = egui::Context::default();
+    let mut app = app();
+    let bold_id = app.wb.styles.intern(sheetcore::style::CellStyle {
+        bold: true,
+        ..Default::default()
+    });
+    app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(3.0), formula: Some("=1+2".into()) });
+    app.wb.sheets[0].set_style(0, 0, bold_id);
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.ctx_menu = Some(CtxMenuState {
+        pos: egui::pos2(80.0, 40.0),
+        frame: 0,
+        sub: None,
+        kind: CtxKind::Cell,
+        idx: 0,
+        key: 0,
+        sub_key: 0,
+    });
+    run_ctx_menu(&mut app, &ctx, vec![]);
+    let menu_rect = app.ctx_rects[0];
+    let rows = app.cell_ctx_menu_rows();
+    let clear_idx = rows.iter().position(|r| r.label == "清除内容").unwrap();
+    let row_y = ctx_row_center_y(&rows, clear_idx, menu_rect.top());
+    let right_pt = egui::pos2(menu_rect.right() - 14.0, row_y);
+
+    // 悬停竖线右侧 `>`：展开清除子菜单且不直接清除（ctx_rects = 主菜单 + 子菜单 + 浮动工具条）
+    run_ctx_menu(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(menu_rect.left() + 80.0, row_y))]);
+    run_ctx_menu(&mut app, &ctx, vec![egui::Event::PointerMoved(right_pt)]);
+    assert_eq!(app.ctx_menu.as_ref().and_then(|m| m.sub), Some(clear_idx), "悬停竖线右侧应展开子菜单");
+    assert_eq!(app.ctx_rects.len(), 3, "应同时渲染主菜单、清除子菜单与浮动工具条");
+    assert!(
+        app.ctx_rects[0].intersect(app.ctx_rects[1]).area() <= 0.0,
+        "清除子菜单不得遮挡主菜单"
+    );
+    assert!(app.wb.sheets[0].get(0, 0).unwrap().formula.is_some(), "悬停右侧不应改动单元格");
+
+    // 点击竖线右侧 `>`：保持子菜单展开，绝不触发直接清除
+    run_ctx_menu(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::PointerButton {
+                pos: right_pt,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: right_pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(app.ctx_menu.is_some(), "点击右侧触发区不应关闭菜单");
+    assert_eq!(app.ctx_menu.as_ref().and_then(|m| m.sub), Some(clear_idx));
+    assert!(app.wb.sheets[0].get(0, 0).unwrap().formula.is_some());
+
+    // 点击子菜单中的「清除公式(仅保留值)」
+    let sub_rect = app.ctx_rects[1];
+    let kids = &rows[clear_idx].children;
+    let keep_val_idx = kids.iter().position(|k| k.label == "清除公式(仅保留值)").unwrap();
+    let sub_y = ctx_row_center_y(kids, keep_val_idx, sub_rect.top());
+    let sub_pt = egui::pos2(sub_rect.center().x, sub_y);
+    run_ctx_menu(&mut app, &ctx, vec![egui::Event::PointerMoved(sub_pt)]);
+    run_ctx_menu(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::PointerButton {
+                pos: sub_pt,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: sub_pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(app.ctx_menu.is_none());
+    let cell = app.wb.sheets[0].get(0, 0).unwrap();
+    assert!(cell.formula.is_none(), "公式应被清除");
+    assert_eq!(cell.value, Value::Number(3.0), "计算值必须保留");
+    assert!(app.wb.styles.get(app.wb.sheets[0].style_of(0, 0)).bold, "格式必须保留");
+    app.do_undo(false);
+    assert_eq!(
+        app.wb.sheets[0].get(0, 0).and_then(|c| c.formula.clone()).as_deref(),
+        Some("=1+2"),
+        "撤销应还原公式"
+    );
+}
+
+#[test]
+fn ctx_menu_split_clear_keyboard_right_opens_sub_and_enter_runs_direct() {
+    let _env = crate::test_env::TestEnv::new("ctx-split-clear-keys");
+    let ctx = egui::Context::default();
+    let mut app = app();
+    app.wb.sheets[0].set(0, 0, number(99.0));
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    let rows = app.cell_ctx_menu_rows();
+    let clear_idx = rows.iter().position(|r| r.label == "清除内容").unwrap();
+    app.ctx_menu = Some(CtxMenuState {
+        pos: egui::pos2(100.0, 40.0),
+        frame: 0,
+        sub: None,
+        kind: CtxKind::Cell,
+        idx: 0,
+        key: clear_idx,
+        sub_key: 0,
+    });
+    run_ctx_menu(&mut app, &ctx, vec![]);
+
+    // 焦点在分栏行按 →：展开清除子菜单
+    run_ctx_menu(&mut app, &ctx, vec![key_event(egui::Key::ArrowRight, false)]);
+    assert_eq!(app.ctx_menu.as_ref().and_then(|m| m.sub), Some(clear_idx));
+    assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(99.0));
+
+    // 按 ← 收起子菜单
+    run_ctx_menu(&mut app, &ctx, vec![key_event(egui::Key::ArrowLeft, false)]);
+    assert_eq!(app.ctx_menu.as_ref().and_then(|m| m.sub), None);
+
+    // 再按 Enter：直接执行清除内容并关闭菜单
+    run_ctx_menu(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
+    assert!(app.ctx_menu.is_none());
+    assert_eq!(app.wb.sheets[0].value(0, 0), Value::Empty);
+}
+
+#[test]
+fn wps_delete_shift_left_up_and_empty_rows_support_single_undo() {
+    let _env = crate::test_env::TestEnv::new("wps-delete-submenu");
+    let ctx = egui::Context::default();
+    let mut app = app();
+    // 1) 右侧单元格左移
+    app.wb.sheets[0].set(0, 0, number(1.0));
+    app.wb.sheets[0].set(0, 1, number(2.0));
+    app.wb.sheets[0].set(0, 2, number(3.0));
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.ctx_menu_run(CtxAct::DeleteShiftLeft, 0, &ctx);
+    assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(2.0));
+    assert_eq!(app.wb.sheets[0].value(0, 1), Value::Number(3.0));
+    app.do_undo(false);
+    assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(1.0));
+
+    // 2) 下方单元格上移
+    app.wb.sheets[0].set(1, 0, number(10.0));
+    app.wb.sheets[0].set(2, 0, number(20.0));
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.ctx_menu_run(CtxAct::DeleteShiftUp, 0, &ctx);
+    assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(10.0));
+    assert_eq!(app.wb.sheets[0].value(1, 0), Value::Number(20.0));
+    app.do_undo(false);
+    assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(1.0));
+
+    // 3) 删除空行：含多段不连续空行、纵向合并保护行与筛选隐藏空行，单步撤销全部还原
+    let mut app2 = self::app();
+    {
+        let sh = app2.wb.sheet_mut(0);
+        sh.set(0, 0, text("标题"));
+        // row 1 空行（应删）
+        sh.set(2, 0, text("甲"));
+        // row 3, 4 空行（应删）
+        sh.set(5, 0, text("乙"));
+        // row 6..=7 纵向合并，值在 row 6，row 7 稀疏空（必须保留不破坏合并！）
+        sh.set(6, 0, text("纵向合并"));
+        sh.merges.push((6, 0, 7, 0));
+        // row 8 筛选隐藏的空行（必须保留）
+        sh.hidden_rows.insert(8);
+        sh.set(9, 0, text("尾行"));
+    }
+    // 多行选区 0..=2 时只删选区内的 row 1，不碰 row 3/4
+    app2.sel = (0, 0);
+    app2.sel_end = (2, 0);
+    app2.ctx_menu_run(CtxAct::DeleteEmptyRows, 0, &ctx);
+    assert_eq!(app2.wb.sheets[0].value(1, 0), Value::Text("甲".into()));
+    assert_eq!(app2.wb.sheets[0].value(2, 0), Value::Empty, "选区外空行不得被删");
+    app2.do_undo(false);
+    assert_eq!(app2.wb.sheets[0].value(2, 0), Value::Text("甲".into()), "撤销恢复 row 1");
+
+    // 单格选区时扫描全表数据区：一次删除 row 1、row 3、row 4（保留合并行 7 与筛选隐藏行 8）
+    app2.sel = (0, 0);
+    app2.sel_end = (0, 0);
+    app2.ctx_menu_run(CtxAct::DeleteEmptyRows, 0, &ctx);
+    assert_eq!(app2.wb.sheets[0].value(0, 0), Value::Text("标题".into()));
+    assert_eq!(app2.wb.sheets[0].value(1, 0), Value::Text("甲".into()));
+    assert_eq!(app2.wb.sheets[0].value(2, 0), Value::Text("乙".into()));
+    assert_eq!(app2.wb.sheets[0].value(3, 0), Value::Text("纵向合并".into()));
+    assert_eq!(app2.wb.sheets[0].merges, vec![(3, 0, 4, 0)], "纵向合并跨度必须完整保留");
+    assert!(app2.wb.sheets[0].hidden_rows.contains(&5), "筛选隐藏空行必须保留");
+    assert_eq!(app2.wb.sheets[0].value(6, 0), Value::Text("尾行".into()));
+
+    // 单步 Ctrl+Z 完整恢复所有被删空行
+    app2.do_undo(false);
+    assert_eq!(app2.wb.sheets[0].value(2, 0), Value::Text("甲".into()));
+    assert_eq!(app2.wb.sheets[0].value(5, 0), Value::Text("乙".into()));
+    assert_eq!(app2.wb.sheets[0].value(9, 0), Value::Text("尾行".into()));
+    assert_eq!(app2.wb.sheets[0].merges, vec![(6, 0, 7, 0)]);
+}
+
+#[test]
+fn wps_clear_data_formulas_errors_dv_links_objects_and_undo() {
+    let _env = crate::test_env::TestEnv::new("wps-clear-submenu");
+    let ctx = egui::Context::default();
+    let mut app = app();
+    let bold_id = app.wb.styles.intern(sheetcore::style::CellStyle {
+        bold: true,
+        ..Default::default()
+    });
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, number(10.0));
+        sh.set_style(0, 0, bold_id);
+        sh.set(1, 0, number(20.0));
+        sh.set(2, 0, Cell { value: Value::Number(30.0), formula: Some("=SUM(A1:A2)".into()) });
+        sh.set(3, 0, Cell { value: Value::Error(sheetcore::formula::ErrKind::Div0), formula: Some("=1/0".into()) });
+        sh.set_style(3, 0, bold_id);
+        sh.set(4, 0, Cell { value: Value::Error(sheetcore::formula::ErrKind::Na), formula: None });
+    }
+    app.recalc_all_and_deps_adaptive();
+
+    // 1) 清除错误值：只清 #DIV/0! 和 #N/A，保留格式和其他单元格，可撤销
+    app.sel = (0, 0);
+    app.sel_end = (4, 0);
+    app.ctx_menu_run(CtxAct::ClearErrors, 0, &ctx);
+    assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(10.0));
+    assert_eq!(app.wb.sheets[0].value(2, 0), Value::Number(30.0));
+    assert_eq!(app.wb.sheets[0].value(3, 0), Value::Empty);
+    assert_eq!(app.wb.sheets[0].value(4, 0), Value::Empty);
+    assert!(app.wb.styles.get(app.wb.sheets[0].style_of(3, 0)).bold);
+    app.do_undo(false);
+    assert_eq!(app.wb.sheets[0].value(3, 0), Value::Error(sheetcore::formula::ErrKind::Div0));
+    assert_eq!(app.wb.sheets[0].value(4, 0), Value::Error(sheetcore::formula::ErrKind::Na));
+
+    // 2) 清除数据(保留公式)：清 A1/A2，保留 A3 公式且自动重算为 0，格式保留，可撤销
+    app.sel = (0, 0);
+    app.sel_end = (2, 0);
+    app.ctx_menu_run(CtxAct::ClearDataKeepFormulas, 0, &ctx);
+    assert_eq!(app.wb.sheets[0].value(0, 0), Value::Empty);
+    assert_eq!(app.wb.sheets[0].value(1, 0), Value::Empty);
+    assert!(app.wb.styles.get(app.wb.sheets[0].style_of(0, 0)).bold);
+    assert_eq!(
+        app.wb.sheets[0].get(2, 0).and_then(|c| c.formula.clone()).as_deref(),
+        Some("=SUM(A1:A2)")
+    );
+    assert_eq!(app.wb.sheets[0].value(2, 0), Value::Number(0.0));
+    app.do_undo(false);
+    assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(10.0));
+    assert_eq!(app.wb.sheets[0].value(2, 0), Value::Number(30.0));
+
+    // 3) 清除公式(仅保留值)：A3 变为静态 30，改 A1 后 A3 不再变化，可撤销还原公式
+    app.sel = (0, 0);
+    app.sel_end = (2, 0);
+    app.ctx_menu_run(CtxAct::ClearFormulasKeepValues, 0, &ctx);
+    assert!(app.wb.sheets[0].get(2, 0).unwrap().formula.is_none());
+    assert_eq!(app.wb.sheets[0].value(2, 0), Value::Number(30.0));
+    app.do_undo(false);
+    assert_eq!(
+        app.wb.sheets[0].get(2, 0).and_then(|c| c.formula.clone()).as_deref(),
+        Some("=SUM(A1:A2)")
+    );
+
+    // 4) 动态灰态 + 清除数据验证 / 超链接 / 批注 + 一步撤销
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    let check_clear_child = |app: &SheetApp, act: CtxAct| -> bool {
+        let rows = app.cell_ctx_menu_rows();
+        let clear = rows.iter().find(|r| r.label == "清除内容").unwrap();
+        clear.children.iter().find(|k| k.act == Some(act)).unwrap().enabled
+    };
+    assert!(!check_clear_child(&app, CtxAct::ClearValidation));
+    assert!(!check_clear_child(&app, CtxAct::ClearComments));
+    assert!(!check_clear_child(&app, CtxAct::ClearHyperlinks));
+    assert!(!check_clear_child(&app, CtxAct::DeletePicturesAndTextBoxes));
+
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.dv.push(sheetcore::dv::DataValidation {
+            ranges: vec![(0, 0, 0, 0)],
+            ..Default::default()
+        });
+        sh.hyperlinks.insert(
+            (0, 0),
+            sheetcore::hyperlinks::Hyperlink {
+                target: "https://example.com".into(),
+                external: true,
+                ..Default::default()
+            },
+        );
+        sh.notes.insert(
+            sheetcore::model::CellRef::new(0, 0),
+            sheetcore::notes::Note {
+                r: 0,
+                c: 0,
+                text: "测试批注".into(),
+                author: "审".into(),
+            },
+        );
+    }
+    assert!(check_clear_child(&app, CtxAct::ClearValidation));
+    assert!(check_clear_child(&app, CtxAct::ClearComments));
+    assert!(check_clear_child(&app, CtxAct::ClearHyperlinks));
+
+    app.ctx_menu_run(CtxAct::ClearValidation, 0, &ctx);
+    assert!(app.wb.sheets[0].dv.is_empty());
+    app.do_undo(false);
+    assert_eq!(app.wb.sheets[0].dv.len(), 1, "清除数据验证可撤销");
+
+    app.ctx_menu_run(CtxAct::ClearHyperlinks, 0, &ctx);
+    assert!(app.wb.sheets[0].hyperlinks.is_empty());
+    app.do_undo(false);
+    assert_eq!(app.wb.sheets[0].hyperlinks.len(), 1, "清除超链接可撤销");
+
+    app.ctx_menu_run(CtxAct::ClearComments, 0, &ctx);
+    assert!(app.wb.sheets[0].notes.is_empty());
+    app.do_undo(false);
+    assert_eq!(app.wb.sheets[0].notes.len(), 1, "清除批注可撤销");
+
+    // 5) 删除图片及文本框：多格选区只删重叠对象，单格选区删全表，且单步撤销同时恢复两者
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.pictures.push(sheetcore::pic::Picture {
+            rect: (0, 0, 2, 2),
+            part: "xl/media/p1.png".into(),
+            ext: "png".into(),
+            name: "图1".into(),
+            ..Default::default()
+        });
+        sh.pictures.push(sheetcore::pic::Picture {
+            rect: (10, 5, 12, 7),
+            part: "xl/media/p2.png".into(),
+            ext: "png".into(),
+            name: "图2".into(),
+            ..Default::default()
+        });
+        sh.textboxes.push(sheetcore::textbox::TextBox {
+            id: 1,
+            name: "框1".into(),
+            from: (0, 0, 0, 0),
+            to: (2, 0, 2, 0),
+            text: "A".into(),
+            ..Default::default()
+        });
+        sh.textboxes.push(sheetcore::textbox::TextBox {
+            id: 2,
+            name: "框2".into(),
+            from: (5, 0, 10, 0),
+            to: (7, 0, 12, 0),
+            text: "B".into(),
+            ..Default::default()
+        });
+    }
+    app.sel = (0, 0);
+    app.sel_end = (3, 3);
+    assert!(check_clear_child(&app, CtxAct::DeletePicturesAndTextBoxes));
+    app.ctx_menu_run(CtxAct::DeletePicturesAndTextBoxes, 0, &ctx);
+    assert_eq!(app.wb.sheets[0].pictures.len(), 1, "只应删除选区内的图1");
+    assert_eq!(app.wb.sheets[0].textboxes.len(), 1, "只应删除选区内的框1");
+    app.do_undo(false);
+    assert_eq!(app.wb.sheets[0].pictures.len(), 2, "一步撤销应恢复图1");
+    assert_eq!(app.wb.sheets[0].textboxes.len(), 2, "一步撤销应同时恢复框1");
+
+    // 单格选区：删除当前工作表全部图片与文本框
+    app.sel = (4, 4);
+    app.sel_end = (4, 4);
+    assert!(check_clear_child(&app, CtxAct::DeletePicturesAndTextBoxes));
+    app.ctx_menu_run(CtxAct::DeletePicturesAndTextBoxes, 0, &ctx);
+    assert!(app.wb.sheets[0].pictures.is_empty());
+    assert!(app.wb.sheets[0].textboxes.is_empty());
+    app.do_undo(false);
+    assert_eq!(app.wb.sheets[0].pictures.len(), 2);
+    assert_eq!(app.wb.sheets[0].textboxes.len(), 2);
+
+    // 6) 清除重复值… 打开去重对话框
+    app.ctx_menu_run(CtxAct::ClearDuplicates, 0, &ctx);
+    assert!(app.dedup_dlg.is_some(), "清除重复值应打开去重对话框");
+
+    // 7) 行号右键菜单的「清除内容 | >」同样支持动态灰态与分栏展开
+    app.sel = (0, 0);
+    app.sel_end = (0, 16_383);
+    let head_rows = app.head_ctx_menu_rows(false);
+    let head_clear = head_rows.iter().find(|r| r.label == "清除内容").unwrap();
+    assert!(head_clear.is_split());
+    assert!(head_clear.enabled);
+    assert!(head_clear.children.iter().find(|k| k.act == Some(CtxAct::ClearComments)).unwrap().enabled);
+    assert!(head_clear.children.iter().find(|k| k.act == Some(CtxAct::ClearValidation)).unwrap().enabled);
+    assert!(head_clear.children.iter().find(|k| k.act == Some(CtxAct::ClearHyperlinks)).unwrap().enabled);
+    assert!(head_clear.children.iter().find(|k| k.act == Some(CtxAct::DeletePicturesAndTextBoxes)).unwrap().enabled);
 }

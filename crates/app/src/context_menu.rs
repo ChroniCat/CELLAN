@@ -6,12 +6,32 @@ use super::{
 };
 use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2};
 
+const SPLIT_ARROW_W: f32 = 24.0;
+const SPLIT_GAP: f32 = 3.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RowPart {
+    Full,
+    SplitMain,
+    SplitArrow,
+}
+
 #[derive(Default)]
 struct MenuResponse {
     rows: Vec<Rect>,
-    pointed: Option<usize>,
-    clicked: Option<usize>,
+    pointed: Option<(usize, RowPart)>,
+    clicked: Option<(usize, RowPart)>,
     paste: Option<CtxAct>,
+}
+
+fn split_zones(r: Rect) -> (Rect, Rect, f32, Rect, Rect) {
+    let bg = r.shrink2(Vec2::new(4.0, 1.0));
+    let arrow_bg = Rect::from_min_max(Pos2::new(bg.right() - SPLIT_ARROW_W, bg.top()), bg.max);
+    let divider_x = arrow_bg.left() - SPLIT_GAP * 0.5;
+    let main_bg = Rect::from_min_max(bg.min, Pos2::new(arrow_bg.left() - SPLIT_GAP, bg.bottom()));
+    let main_hit = Rect::from_min_max(r.min, Pos2::new(divider_x, r.bottom()));
+    let arrow_hit = Rect::from_min_max(Pos2::new(divider_x, r.top()), r.max);
+    (main_bg, arrow_bg, divider_x, main_hit, arrow_hit)
 }
 
 fn bounded_panel(anchor: Pos2, size: Vec2, bounds: Rect) -> Rect {
@@ -22,9 +42,15 @@ fn bounded_panel(anchor: Pos2, size: Vec2, bounds: Rect) -> Rect {
 fn child_width(rows: &[CtxRow]) -> f32 {
     if rows.iter().any(|row| !row.shortcut.is_empty()) {
         220.0
+    } else if rows.iter().any(|row| row.icon.is_some()) {
+        208.0
     } else {
         184.0
     }
+}
+
+fn first_focusable(rows: &[CtxRow]) -> usize {
+    next_ctx_row(rows, rows.len().saturating_sub(1), 1).unwrap_or(0)
 }
 
 fn opens_left(parent: Rect, bounds: Rect, width: f32) -> bool {
@@ -98,6 +124,7 @@ struct MenuPanel<'a> {
     opened: u64,
     rows: &'a [CtxRow],
     selected: usize,
+    open_child: Option<usize>,
     reveal: bool,
     child: bool,
     tab_color: Option<[u8; 3]>,
@@ -148,6 +175,17 @@ impl MenuPanel<'_> {
     fn paint_rows(&self, ui: &mut egui::Ui, result: &mut MenuResponse) {
         let pal = theme::palette();
         let pointer_moved = ui.input(|i| i.pointer.delta() != Vec2::ZERO);
+        let any_icon_or_color = self
+            .rows
+            .iter()
+            .any(|row| row.icon.is_some() || matches!(row.act, Some(CtxAct::TabColor(_))));
+        let inset = if self.child && !any_icon_or_color {
+            12.0
+        } else {
+            36.0
+        };
+        let ppp = ui.ctx().pixels_per_point();
+        let screen_bounds = ui.ctx().screen_rect().shrink(4.0);
         for (idx, row) in self.rows.iter().enumerate() {
             let height = if row.is_sep() {
                 8.0
@@ -168,39 +206,13 @@ impl MenuPanel<'_> {
                         egui::pos2(r.left() + 10.0, c),
                         egui::pos2(r.right() - 10.0, c),
                     ],
-                    Stroke::new(1.0 / ui.ctx().pixels_per_point(), pal.card_border),
+                    Stroke::new(1.0 / ppp, pal.card_border),
                 );
                 continue;
             }
             if row.strip {
                 result.paste = paste_strip(ui, r, row.enabled);
                 continue;
-            }
-            let resp = ui.interact(
-                r,
-                id,
-                if row.enabled {
-                    Sense::click()
-                } else {
-                    Sense::hover()
-                },
-            );
-            if resp.hovered() && pointer_moved {
-                result.pointed = Some(idx);
-            }
-            if row.enabled && resp.clicked() {
-                result.clicked = Some(idx);
-            }
-            let selected = self.selected == idx;
-            let row_hov = ui_kit::anim_hover(ui.ctx(), id.with("ctx_sel"), selected);
-            let row_bg = if row.enabled && resp.is_pointer_button_down_on() {
-                pal.pressed
-            } else {
-                ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, row_hov)
-            };
-            if row_bg != Color32::TRANSPARENT {
-                ui.painter()
-                    .rect_filled(r.shrink2(Vec2::new(4.0, 1.0)), 4.0, row_bg);
             }
             let fg = if row.enabled {
                 pal.text
@@ -214,6 +226,147 @@ impl MenuPanel<'_> {
             };
             let glyph =
                 Rect::from_center_size(r.left_center() + Vec2::new(20.0, 0.0), Vec2::splat(16.0));
+            let sense = if row.enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            };
+
+            if row.is_split() {
+                let (main_bg, arrow_bg, divider_x, main_hit, arrow_hit) = split_zones(r);
+                let main_resp = ui.interact(main_hit, id.with("split_main"), sense);
+                let arrow_resp = ui.interact(arrow_hit, id.with("split_arrow"), sense);
+                if pointer_moved {
+                    if arrow_resp.hovered() {
+                        result.pointed = Some((idx, RowPart::SplitArrow));
+                    } else if main_resp.hovered() {
+                        result.pointed = Some((idx, RowPart::SplitMain));
+                    }
+                }
+                if row.enabled {
+                    if arrow_resp.clicked() {
+                        result.clicked = Some((idx, RowPart::SplitArrow));
+                    } else if main_resp.clicked() {
+                        result.clicked = Some((idx, RowPart::SplitMain));
+                    }
+                }
+                let arrow_open = self.open_child == Some(idx);
+                let arrow_on = row.enabled && (arrow_resp.hovered() || arrow_open);
+                let main_on = row.enabled
+                    && (main_resp.hovered()
+                        || (self.selected == idx && !arrow_open && !arrow_resp.hovered()));
+                let main_hov = ui_kit::anim_hover(ui.ctx(), id.with("split_main_hov"), main_on);
+                let main_fill = if row.enabled && main_resp.is_pointer_button_down_on() {
+                    pal.pressed
+                } else {
+                    ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, main_hov)
+                };
+                if main_fill != Color32::TRANSPARENT {
+                    ui.painter().rect_filled(main_bg, 4.0, main_fill);
+                }
+                let arrow_hov = ui_kit::anim_hover(ui.ctx(), id.with("split_arrow_hov"), arrow_on);
+                let arrow_fill = if row.enabled && arrow_resp.is_pointer_button_down_on() {
+                    pal.pressed
+                } else {
+                    ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, arrow_hov)
+                };
+                if arrow_fill != Color32::TRANSPARENT {
+                    ui.painter().rect_filled(arrow_bg, 4.0, arrow_fill);
+                }
+                let div_color = if row.enabled {
+                    ui_kit::lerp_color(pal.card_border, pal.text_muted, 0.25)
+                } else {
+                    pal.card_border
+                };
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(divider_x, r.center().y - 7.0),
+                        Pos2::new(divider_x, r.center().y + 7.0),
+                    ],
+                    Stroke::new(1.0 / ppp, div_color),
+                );
+                if let Some(icon) = row.icon {
+                    if row.enabled {
+                        ui_icons::draw_excel(ui.painter(), glyph, icon, fg, true);
+                    } else {
+                        ui_icons::draw_mono(ui.painter(), glyph, icon, fg);
+                    }
+                }
+                let mut label = Rect::from_min_max(
+                    Pos2::new(r.left() + inset, r.top()),
+                    Pos2::new(main_bg.right() - 8.0, r.bottom()),
+                );
+                if !row.shortcut.is_empty() {
+                    let hint = ui.painter().text(
+                        label.right_center(),
+                        Align2::RIGHT_CENTER,
+                        row.shortcut,
+                        FontId::proportional(11.0),
+                        secondary,
+                    );
+                    label.max.x = hint.left() - 8.0;
+                }
+                paint_fitted_label(
+                    ui.painter(),
+                    label,
+                    row.label,
+                    FontId::proportional(12.0),
+                    fg,
+                );
+                let c = arrow_bg.center();
+                if opens_left(self.rect, screen_bounds, child_width(&row.children)) {
+                    ui.painter().add(egui::Shape::line(
+                        vec![
+                            c + Vec2::new(1.5, -2.5),
+                            c - Vec2::new(1.5, 0.0),
+                            c + Vec2::new(1.5, 2.5),
+                        ],
+                        Stroke::new(1.0_f32, secondary),
+                    ));
+                } else {
+                    ui_kit::caret_right(ui, c, secondary);
+                }
+                if ui_kit::is_accesskit_active(ui.ctx()) {
+                    let _ = ui.ctx().accesskit_node_builder(main_resp.id, |node| {
+                        node.set_role(egui::accesskit::Role::MenuItem);
+                        node.set_label(row.label);
+                        if !row.shortcut.is_empty() {
+                            node.set_keyboard_shortcut(row.shortcut);
+                        }
+                        if !row.enabled {
+                            node.set_disabled();
+                        }
+                    });
+                    let _ = ui.ctx().accesskit_node_builder(arrow_resp.id, |node| {
+                        node.set_role(egui::accesskit::Role::MenuItem);
+                        node.set_label(format!("{} 选项", row.label));
+                        node.set_has_popup(egui::accesskit::HasPopup::Menu);
+                        if !row.enabled {
+                            node.set_disabled();
+                        }
+                    });
+                }
+                continue;
+            }
+
+            let resp = ui.interact(r, id, sense);
+            if resp.hovered() && pointer_moved {
+                result.pointed = Some((idx, RowPart::Full));
+            }
+            if row.enabled && resp.clicked() {
+                result.clicked = Some((idx, RowPart::Full));
+            }
+            let selected = self.selected == idx;
+            let row_hov = ui_kit::anim_hover(ui.ctx(), id.with("ctx_sel"), selected);
+            let row_bg = if row.enabled && resp.is_pointer_button_down_on() {
+                pal.pressed
+            } else {
+                ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, row_hov)
+            };
+            if row_bg != Color32::TRANSPARENT {
+                ui.painter()
+                    .rect_filled(r.shrink2(Vec2::new(4.0, 1.0)), 4.0, row_bg);
+            }
             if let Some(icon) = row.icon {
                 if row.enabled {
                     ui_icons::draw_excel(ui.painter(), glyph, icon, fg, true);
@@ -244,32 +397,23 @@ impl MenuPanel<'_> {
                     );
                 }
             }
-            let inset = if self.child && !color_item && row.icon.is_none() {
-                12.0
-            } else {
-                36.0
-            };
             let mut label = r.shrink2(Vec2::new(12.0, 0.0));
             label.min.x = r.left() + inset;
             if !row.children.is_empty() {
-                let c = r.right_center() - Vec2::new(14.0, 0.0);
-                if opens_left(
-                    self.rect,
-                    ui.ctx().screen_rect().shrink(4.0),
-                    child_width(&row.children),
-                ) {
+                let c = r.right_center() - Vec2::new(16.0, 0.0);
+                if opens_left(self.rect, screen_bounds, child_width(&row.children)) {
                     ui.painter().add(egui::Shape::line(
                         vec![
                             c + Vec2::new(1.5, -2.5),
                             c - Vec2::new(1.5, 0.0),
                             c + Vec2::new(1.5, 2.5),
                         ],
-                        Stroke::new(1.0, secondary),
+                        Stroke::new(1.0_f32, secondary),
                     ));
                 } else {
                     ui_kit::caret_right(ui, c, secondary);
                 }
-                label.max.x -= 14.0;
+                label.max.x -= 16.0;
             } else if checked {
                 let c = r.right_center() - Vec2::new(15.0, 0.0);
                 ui.painter().add(egui::Shape::line(
@@ -392,11 +536,11 @@ impl SheetApp {
                             .and_then(|r| r.act);
                     }
                 } else if let Some(row) = rows.get(key).filter(|r| r.enabled) {
-                    if !row.children.is_empty() {
-                        child = Some(key);
-                        sub_key = 0;
-                    } else if pressed == Some(Key::Enter) {
+                    if pressed == Some(Key::Enter) && row.act.is_some() {
                         action = row.act;
+                    } else if !row.children.is_empty() {
+                        child = Some(key);
+                        sub_key = first_focusable(&row.children);
                     }
                 }
             }
@@ -416,21 +560,53 @@ impl SheetApp {
             opened,
             rows: &rows,
             selected: child.unwrap_or(key),
+            open_child: child,
             reveal: reveal_parent,
             child: false,
             tab_color,
         }
         .show(ctx);
         self.ctx_rects.push(parent);
-        if let Some(i) = root.clicked.or(root.pointed.filter(|_| pressed.is_none())) {
+        if let Some((i, part)) = root.clicked {
             key = i;
-            let next = (rows[i].enabled && !rows[i].children.is_empty()).then_some(i);
-            if next != child {
-                child = next;
-                sub_key = 0;
+            match part {
+                RowPart::SplitMain => {
+                    child = None;
+                    action = rows[i].act;
+                }
+                RowPart::SplitArrow => {
+                    let next = (rows[i].enabled && !rows[i].children.is_empty()).then_some(i);
+                    if next != child {
+                        child = next;
+                        sub_key = next.map_or(0, |n| first_focusable(&rows[n].children));
+                    }
+                }
+                RowPart::Full => {
+                    let next = (rows[i].enabled && !rows[i].children.is_empty()).then_some(i);
+                    if next != child {
+                        child = next;
+                        sub_key = next.map_or(0, |n| first_focusable(&rows[n].children));
+                    }
+                    action = rows[i].act;
+                }
             }
-            if root.clicked.is_some() {
-                action = rows[i].act;
+        } else if let Some((i, part)) = root.pointed.filter(|_| pressed.is_none()) {
+            key = i;
+            match part {
+                RowPart::SplitMain => {
+                    let keep_left_child = child == Some(i)
+                        && opens_left(parent, bounds, child_width(&rows[i].children));
+                    if !keep_left_child {
+                        child = None;
+                    }
+                }
+                RowPart::SplitArrow | RowPart::Full => {
+                    let next = (rows[i].enabled && !rows[i].children.is_empty()).then_some(i);
+                    if next != child {
+                        child = next;
+                        sub_key = next.map_or(0, |n| first_focusable(&rows[n].children));
+                    }
+                }
             }
         }
         if root.paste.is_some() {
@@ -440,6 +616,9 @@ impl SheetApp {
             let row_rect = root.rows[i];
             if row_rect.intersects(parent.shrink2(Vec2::new(0.0, 4.0))) {
                 let kids = &rows[i].children;
+                if !ctx_row_focusable(kids, sub_key) {
+                    sub_key = first_focusable(kids);
+                }
                 let width = child_width(kids);
                 let x = if opens_left(parent, bounds, width) {
                     parent.left() - width
@@ -457,16 +636,17 @@ impl SheetApp {
                     opened,
                     rows: kids,
                     selected: sub_key,
+                    open_child: None,
                     reveal: reveal_child,
                     child: true,
                     tab_color,
                 }
                 .show(ctx);
                 self.ctx_rects.push(panel);
-                if let Some(k) = result.pointed.filter(|_| pressed.is_none()) {
+                if let Some((k, _)) = result.pointed.filter(|_| pressed.is_none()) {
                     sub_key = k;
                 }
-                if let Some(k) = result.clicked {
+                if let Some((k, _)) = result.clicked {
                     action = kids[k].act;
                 }
             } else if !reveal_parent {
