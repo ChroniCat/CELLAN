@@ -55,7 +55,7 @@ impl StringFormat {
             let replacements = if source.has_unmodeled_runs() {
                 let end = u16::try_from(text.encode_utf16().count())?;
                 source
-                    .edited_special_fonts(current, end)?
+                    .edited_special_fonts(current, end, normal)?
                     .into_iter()
                     .map(|(start, _, font)| {
                         let id = match font {
@@ -76,7 +76,8 @@ impl StringFormat {
             } else {
                 Vec::new()
             };
-            tables.rich_formats(text, current, normal, &replacements)?
+            let aligned = source.split_edited_runs(current)?;
+            tables.rich_formats(text, &aligned, normal, &replacements)?
         } else {
             Vec::new()
         };
@@ -107,6 +108,14 @@ fn font_index(ordinal: usize) -> u16 {
 }
 
 impl FontRecords {
+    pub(super) fn from_existing(bodies: &[Vec<u8>]) -> Self {
+        let mut by_body = HashMap::new();
+        for (physical, body) in bodies.iter().enumerate() {
+            by_body.entry(Arc::from(body.as_slice())).or_insert(font_index(physical));
+        }
+        Self { by_body: Some(by_body), ..Self::default() }
+    }
+
     pub(super) fn add(&mut self, base: u16, body: Vec<u8>) -> u16 {
         if let Some(&id) = self
             .by_body
@@ -186,6 +195,21 @@ pub(super) struct PhoneticBytes {
 }
 
 impl PhoneticBytes {
+    /// An unrelated provider string retains its exact extension, including
+    /// its original workbook-local font. Only long extensions need boundaries.
+    pub(super) fn from_record(bytes: Vec<u8>) -> Result<Self> {
+        let (chars_end, runs_end) = if bytes.len() > MAX_BIFF_BODY {
+            let counts = bytes.get(8..12).context("长注音记录缺少边界")?;
+            let chars_end = 14 + 2 * usize::from(u16::from_le_bytes([counts[2], counts[3]]));
+            let runs_end = chars_end + 6 * usize::from(u16::from_le_bytes([counts[0], counts[1]]));
+            ensure!(runs_end <= bytes.len(), "长注音记录边界超出长度");
+            (chars_end, runs_end)
+        } else {
+            (0, 0)
+        };
+        Ok(Self { bytes: bytes.into(), chars_end, runs_end })
+    }
+
     fn new(source: &BiffPhonetics, tables: &mut Tables) -> Result<Self> {
         let mut bytes = source.bytes.clone();
         let header = bytes.get(..14).context("源注音 ExtRst 头不完整")?;

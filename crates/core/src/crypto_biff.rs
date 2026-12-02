@@ -217,6 +217,49 @@ pub(super) fn decrypt(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
     Ok(cf.into_inner().into_inner())
 }
 
+/// Edit only the Workbook stream of a private converter output. For encrypted
+/// BIFF, keep the original FILEPASS and re-encrypt at the new record offsets.
+pub(crate) fn rewrite_staged_stream(
+    path: &std::path::Path,
+    password: Option<&str>,
+    edit: impl FnOnce(&[u8], Option<(usize, usize)>) -> Result<Option<Vec<u8>>>,
+) -> Result<()> {
+    let mut package = cfb::open_rw(path)?;
+    let name = stream_name(&package).context("没有 BIFF 工作簿流")?;
+    let mut raw = Vec::new();
+    package.open_stream(name)?.read_to_end(&mut raw)?;
+    let cipher = if let Some(header) = filepass(&mut package) {
+        let key = verified_key(&header, password.unwrap_or(DEFAULT_PASSWORD))?;
+        let mut pos = 0;
+        while word(&raw, pos)? != FILEPASS {
+            pos += 4 + usize::from(word(&raw, pos + 2)?);
+        }
+        transform_stream(&mut raw, &key, false)?;
+        Some((pos, header, key))
+    } else {
+        ensure!(password.is_none(), "转换后的工作簿缺少打开密码记录");
+        None
+    };
+    let verified_header = cipher.as_ref().map(|(pos, bytes, _)| (*pos, bytes.len()));
+    let Some(mut updated) = edit(&raw, verified_header)? else { return Ok(()) };
+    if let Some((pos, header, key)) = cipher {
+        let len = header.len();
+        ensure!(word(&updated,pos)? == 0x003c && usize::from(word(&updated,pos+2)?) == len,
+            "工作簿密码记录位置改变");
+        let record = updated.get_mut(pos..pos + 4 + len).context("工作簿密码记录截断")?;
+        record[..2].copy_from_slice(&FILEPASS.to_le_bytes());
+        record[4..].copy_from_slice(&header);
+        transform_stream(&mut updated, &key, true)?;
+    }
+    let mut stream = package.open_stream(name)?;
+    stream.set_len(updated.len() as u64)?;
+    stream.rewind()?;
+    stream.write_all(&updated)?;
+    drop(stream);
+    package.flush()?;
+    Ok(())
+}
+
 fn transform_stream(raw: &mut [u8], key: &Key, encrypt: bool) -> Result<()> {
     let mut mask = Vec::new();
     if !matches!(key, Key::Xor(_)) {

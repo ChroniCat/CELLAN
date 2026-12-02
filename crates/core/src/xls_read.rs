@@ -658,19 +658,19 @@ impl<'a> StringChunks<'a> {
 }
 
 #[derive(Default)]
-struct RawTextFormat {
-    runs: Vec<(u16, u16)>,
-    extension: Option<Vec<u8>>,
+pub(crate) struct RawTextFormat {
+    pub(crate) runs: Vec<(u16, u16)>,
+    pub(crate) extension: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
-struct ParsedSst {
-    texts: Vec<Arc<str>>,
-    formats: HashMap<usize, RawTextFormat>,
-    incomplete: bool,
+pub(crate) struct ParsedSst {
+    pub(crate) texts: Vec<Arc<str>>,
+    pub(crate) formats: HashMap<usize, RawTextFormat>,
+    pub(crate) incomplete: bool,
 }
 
-fn parse_sst_full(stream: &[u8], start: usize, len: usize) -> (ParsedSst, usize) {
+pub(crate) fn parse_sst_full(stream: &[u8], start: usize, len: usize) -> (ParsedSst, usize) {
     let mut input = StringChunks::new(stream, start, len, 8);
     let mut parsed = ParsedSst::default();
     let Some(unique) = u32le(input.chunks[0], 4) else {
@@ -860,6 +860,7 @@ impl TextFormat {
         fonts: &mut TextFonts<'_>,
         resolved: &[ResolvedFont],
         missing: &mut BTreeSet<&'static str>,
+        retain_fonts: bool,
     ) -> Self {
         let units: Vec<u16> = text.encode_utf16().collect();
         let Some(runs) = checked_runs(&units, runs) else {
@@ -884,7 +885,7 @@ impl TextFormat {
             };
             Some(phonetics)
         } else { None };
-        if special || phonetics.is_some() {
+        if special || phonetics.is_some() || (retain_fonts && !source_runs.is_empty()) {
             Self::Source(Arc::new(BiffText { runs: source_runs, phonetics, projection }))
         } else {
             Self::Projected(projection)
@@ -936,6 +937,23 @@ pub(crate) fn try_load_biff8(
     stream: &[u8],
     has_vba: bool,
     cancelled: Option<&dyn Fn() -> bool>,
+) -> Result<Option<BiffLoadResult>> {
+    read_biff8(path, stream, has_vba, cancelled, false)
+}
+
+/// For staged saves, keep even ordinary run fonts so a user can explicitly
+/// remove the last unmodeled attribute and still have the resulting FONT verified.
+pub(crate) fn read_biff8_character_fonts(path: &Path, stream: &[u8]) -> Result<Workbook> {
+    Ok(read_biff8(path, stream, false, None, true)?
+        .context("未找到 BIFF8 工作簿")?.workbook)
+}
+
+fn read_biff8(
+    path: &Path,
+    stream: &[u8],
+    has_vba: bool,
+    cancelled: Option<&dyn Fn() -> bool>,
+    retain_fonts: bool,
 ) -> Result<Option<BiffLoadResult>> {
     if !is_biff8_workbook(stream) {
         return Ok(None);
@@ -1145,7 +1163,7 @@ pub(crate) fn try_load_biff8(
     let mut sst_formats = HashMap::with_capacity(sst.formats.len());
     for (index, raw) in sst.formats {
         if let Some(text) = sst.texts.get(index) {
-            let format = TextFormat::read(text, &raw.runs, raw.extension, &mut text_fonts, &resolved_fonts, &mut text_issues);
+            let format = TextFormat::read(text, &raw.runs, raw.extension, &mut text_fonts, &resolved_fonts, &mut text_issues, retain_fonts);
             sst_formats.insert(index, format);
         }
     }
@@ -1331,7 +1349,7 @@ pub(crate) fn try_load_biff8(
                         let format = if let (Some(text), Some(table)) = (&text, &table)
                             && input.complete && input.remaining_chunk().is_none()
                         {
-                            Some(TextFormat::read(text, table, None, &mut text_fonts, &resolved_fonts, &mut text_issues))
+                            Some(TextFormat::read(text, table, None, &mut text_fonts, &resolved_fonts, &mut text_issues, retain_fonts))
                         } else {
                             text_issues.insert("RSTRING 分段格式");
                             None

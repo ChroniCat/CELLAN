@@ -38,92 +38,236 @@ impl BiffText {
         self.runs.iter().any(|(_, font)| font.has_unmodeled())
     }
 
-    /// Resolve source-only font spans for both the writer and its read-back check.
-    /// Unchanged fonts are borrowed. An emphasis edit copies precisely one FONT.
+    /// Split an authored run only where the source FONT actually changes. The
+    /// usual aligned case borrows the original slice. UTF-8 byte cuts are found
+    /// in one forward pass and copying text is linear in the cell length.
+    pub(crate) fn split_edited_runs<'a>(
+        &self,
+        current: &'a [RichRun],
+    ) -> anyhow::Result<std::borrow::Cow<'a, [RichRun]>> {
+        use std::borrow::Cow;
+        if !self.has_unmodeled_runs() || self.projection == current {
+            return Ok(Cow::Borrowed(current));
+        }
+        let mut cuts = self.runs.iter().map(|r| usize::from(r.0)).peekable();
+        let mut split: Option<Vec<RichRun>> = None;
+        let mut offset = 0;
+        for (index, run) in current.iter().enumerate() {
+            let mut start = 0;
+            for (byte, ch) in run.text.char_indices() {
+                if let Some(&cut) = cuts.peek() {
+                    anyhow::ensure!(cut >= offset, "源字体边界落在 UTF-16 代理对中间");
+                    if cut == offset {
+                        cuts.next();
+                        if byte != 0 {
+                            split
+                                .get_or_insert_with(|| current[..index].to_vec())
+                                .push(run_piece(run, &run.text[start..byte]));
+                            start = byte;
+                        }
+                    }
+                }
+                offset += ch.len_utf16();
+            }
+            if let Some(output) = &mut split {
+                output.push(run_piece(run, &run.text[start..]));
+            }
+        }
+        Ok(split.map_or(Cow::Borrowed(current), Cow::Owned))
+    }
+
+    /// Intersect the source FONT ranges with both the original projection and
+    /// the user's ranges. The text must be unchanged; equal lengths alone would
+    /// incorrectly assign an original font to a replacement character.
     pub(crate) fn edited_special_fonts(
         &self,
         current: &[RichRun],
         end: u16,
+        normal: &crate::style::CellStyle,
     ) -> anyhow::Result<Vec<(u16, u16, std::borrow::Cow<'_, BiffFont>)>> {
         use std::borrow::Cow;
-        let mut special: Vec<_> = self
+        let source = self
             .runs
             .iter()
             .enumerate()
             .filter_map(|(i, (start, font))| {
-                let next = self.runs.get(i + 1).map_or(end, |run| run.0);
+                let stop = self.runs.get(i + 1).map_or(end, |r| r.0);
                 font.has_unmodeled()
-                    .then_some((*start, next, Cow::Borrowed(font.as_ref())))
-            })
-            .collect();
-        if special.is_empty() || current == self.projection {
-            return Ok(special);
+                    .then_some((*start, stop, font.as_ref()))
+            });
+        if !self.has_unmodeled_runs() || current == self.projection {
+            return Ok(source.map(|(a, b, f)| (a, b, Cow::Borrowed(f))).collect());
         }
+        let text_bytes = |runs: &[RichRun]| runs.iter().map(|r| r.text.len()).sum::<usize>();
+        anyhow::ensure!(
+            text_bytes(&self.projection) == text_bytes(current)
+                && self
+                    .projection
+                    .iter()
+                    .flat_map(|r| r.text.bytes())
+                    .eq(current.iter().flat_map(|r| r.text.bytes())),
+            "原始文字与当前富文本不一致，无法确定源字体的字符位置"
+        );
+        fn spans(runs: &[RichRun], end: u16) -> anyhow::Result<Vec<(u16, u16, &RichRun)>> {
+            let mut offset = 0u16;
+            let mut out = Vec::with_capacity(runs.len());
+            for run in runs.iter().filter(|run| !run.text.is_empty()) {
+                let width = u16::try_from(run.text.encode_utf16().count())?;
+                let next = offset
+                    .checked_add(width)
+                    .ok_or_else(|| anyhow::anyhow!("富文本字符数超过 BIFF8 上限"))?;
+                out.push((offset, next, run));
+                offset = next;
+            }
+            anyhow::ensure!(offset == end, "原始文字与当前单元格长度不一致");
+            Ok(out)
+        }
+        let original = spans(&self.projection, end)?;
+        let edited = spans(current, end)?;
+        let mut output = Vec::new();
+        let (mut old, mut new) = (0, 0);
+        for (mut start, stop, font) in source {
+            while start < stop {
+                while original.get(old).is_some_and(|r| r.1 <= start) {
+                    old += 1;
+                }
+                while edited.get(new).is_some_and(|r| r.1 <= start) {
+                    new += 1;
+                }
+                let &(os, oe, before) = original
+                    .get(old)
+                    .ok_or_else(|| anyhow::anyhow!("源字体的文字范围越界"))?;
+                let &(ns, ne, after) = edited
+                    .get(new)
+                    .ok_or_else(|| anyhow::anyhow!("当前文字的字体范围越界"))?;
+                let next = stop.min(oe).min(ne);
+                let merged = ns < os || ne > oe;
+                output.push((
+                    start,
+                    next,
+                    font.edited(before, after, merged, normal)?,
+                ));
+                start = next;
+            }
+        }
+        Ok(output)
+    }
+}
 
-        fn positions(runs: &[RichRun]) -> Vec<(usize, &RichRun)> {
-            let mut at = 0;
-            runs.iter()
-                .filter(|run| !run.text.is_empty())
-                .map(|run| {
-                    let start = at;
-                    at += run.text.encode_utf16().count();
-                    (start, run)
-                })
-                .collect()
-        }
-        let original = positions(&self.projection);
-        let edited = positions(current);
-        for (start, stop, font) in &mut special {
-            let start = usize::from(*start);
-            let stop = usize::from(*stop);
-            let lookup =
-                |runs: &[(usize, &RichRun)]| runs.binary_search_by_key(&start, |(at, _)| *at).ok();
-            let pair = lookup(&original)
-                .zip(lookup(&edited))
-                .map(|(a, b)| (original[a].1, edited[b].1));
-            let (before, after) = pair
-                .filter(|(a, b)| a.text == b.text && start + a.text.encode_utf16().count() == stop)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "第 {} 个 UTF-16 码元起的分段文字或边界已变，无法保留源字体属性",
-                        start + 1
-                    )
-                })?;
-            if before == after {
-                continue;
-            }
-            anyhow::ensure!(
-                before.underline == after.underline
-                    && before.vert_align == after.vert_align
-                    && before.color == after.color
-                    && before.size == after.size
-                    && before.font == after.font,
-                "第 {} 个 UTF-16 码元起的分段具有源字体属性，无法无损合并当前格式修改",
-                start + 1
-            );
-            let changed = font.to_mut();
-            anyhow::ensure!(changed.body.len() >= 16, "源 FONT 记录不完整");
-            if before.bold != after.bold {
-                let weight = u16::from_le_bytes([changed.body[6], changed.body[7]]);
-                anyhow::ensure!(
-                    matches!(weight, 400 | 700),
-                    "第 {} 个 UTF-16 码元起的字体字重为 {}，无法无损切换粗体",
-                    start + 1,
-                    weight
-                );
+fn run_piece(run: &RichRun, text: &str) -> RichRun {
+    RichRun {
+        text: text.to_owned(),
+        font: run.font.clone(),
+        size: run.size,
+        bold: run.bold,
+        italic: run.italic,
+        underline: run.underline,
+        strikethrough: run.strikethrough,
+        vert_align: run.vert_align,
+        color: run.color,
+    }
+}
+
+impl BiffFont {
+    fn edited(
+        &self,
+        before: &RichRun,
+        after: &RichRun,
+        merged: bool,
+        normal: &crate::style::CellStyle,
+    ) -> anyhow::Result<std::borrow::Cow<'_, Self>> {
+        use std::borrow::Cow;
+        let mut result = Cow::Borrowed(self);
+        anyhow::ensure!(self.body.len() >= 16, "源 FONT 记录不完整");
+        if before.bold != after.bold {
+            let weight = word(&self.body, 6).unwrap();
+            // A toggle within one source range explicitly replaces its exact
+            // weight. A merged range's single bool cannot identify which of
+            // the original nonstandard weights the user meant to replace.
+            if !merged || matches!(weight, 400 | 700) {
                 let weight: u16 = if after.bold { 700 } else { 400 };
-                changed.body[6..8].copy_from_slice(&weight.to_le_bytes());
-            }
-            // MS-XLS Font uses flags bit 1 for italic and bit 3 for strikeout.
-            // Weight is independent; leave the unused flag bit 0 as it was.
-            if before.italic != after.italic {
-                changed.body[2] = (changed.body[2] & !0x02) | (u8::from(after.italic) << 1);
-            }
-            if before.strikethrough != after.strikethrough {
-                changed.body[2] = (changed.body[2] & !0x08) | (u8::from(after.strikethrough) << 3);
+                result.to_mut().body[6..8].copy_from_slice(&weight.to_le_bytes());
             }
         }
-        Ok(special)
+        for (mask, old, new) in [
+            (0x02, before.italic, after.italic),
+            (0x08, before.strikethrough, after.strikethrough),
+        ] {
+            if old != new {
+                let flags = &mut result.to_mut().body[2];
+                if new {
+                    *flags |= mask;
+                } else {
+                    *flags &= !mask;
+                }
+            }
+        }
+        // A merged run with no underline declaration cannot describe the
+        // pre-existing double/accounting underline of only one source region.
+        // A toggle within one original region does identify the desired state.
+        if before.underline != after.underline
+            && (!merged || after.underline || matches!(self.body[10], 0 | 1))
+        {
+            let body = &mut result.to_mut().body;
+            body[10] = u8::from(after.underline);
+            body[2] = (body[2] & !0x04) | (u8::from(after.underline) << 2);
+        }
+        if before.vert_align != after.vert_align {
+            anyhow::ensure!(after.vert_align <= 2, "不支持的富文本上下标");
+            result.to_mut().body[8..10].copy_from_slice(&u16::from(after.vert_align).to_le_bytes());
+        }
+        if before.color != after.color && (!merged || after.color.is_some()) {
+            let font = result.to_mut();
+            font.palette_rgb = after.color;
+            let icv: u16 = if after.color.is_some() { 0 } else { 0x7fff };
+            font.body[4..6].copy_from_slice(&icv.to_le_bytes());
+        }
+        if before.size != after.size && (!merged || after.size.is_some()) {
+            let size = after.size.unwrap_or(if normal.size == 0.0 {
+                11.0
+            } else {
+                normal.size
+            });
+            let twips = (size * 20.).round();
+            anyhow::ensure!(
+                (20.0..=8191.0).contains(&twips) && twips / 20.0 == size,
+                "富文本字号无法用 .xls 的 1/20 磅单位表示"
+            );
+            result.to_mut().body[0..2].copy_from_slice(&(twips as u16).to_le_bytes());
+        }
+        if before.font != after.font && (!merged || after.font.is_some()) {
+            let name = after.font.as_deref().unwrap_or(if normal.font.is_empty() {
+                "宋体"
+            } else {
+                &normal.font
+            });
+            let count = name.encode_utf16().count();
+            anyhow::ensure!(
+                (1..=31).contains(&count) && !name.contains('\0'),
+                "字体名称必须为 1 至 31 个 UTF-16 码元且不能含空字符"
+            );
+            let body = &mut result.to_mut().body;
+            body.truncate(16);
+            body[14] = count as u8;
+            if body[15] == 0 && name.chars().all(|c| u32::from(c) <= 255) {
+                body.extend(name.chars().map(|c| c as u8));
+            } else {
+                body[15] = 1;
+                body.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+            }
+        }
+        if let Cow::Owned(font) = &mut result {
+            // Palette RGB is kept independently of its workbook-specific ICV.
+            // Classify the resulting font the same way a fresh import would.
+            let logical_icv = word(&font.body, 4).unwrap();
+            if font.palette_rgb.is_some() {
+                font.body[4] = 8;
+            }
+            font.unmodeled = crate::xls_style::unmodeled_text_font(&font.body)
+                .ok_or_else(|| anyhow::anyhow!("编辑后的 FONT 记录无效"))?;
+            font.body[4..6].copy_from_slice(&logical_icv.to_le_bytes());
+        }
+        Ok(result)
     }
 }
 
@@ -351,8 +495,9 @@ mod character_resource_tests {
             projection: vec![plain, base],
         };
         let baseline = source.projection.clone();
+        let normal = crate::style::CellStyle::default();
         assert!(matches!(
-            &source.edited_special_fonts(&baseline, 3).unwrap()[0].2,
+            &source.edited_special_fonts(&baseline, 3, &normal).unwrap()[0].2,
             Cow::Borrowed(_)
         ));
         let toggled = RichRun {
@@ -366,7 +511,7 @@ mod character_resource_tests {
         expected[2] |= 0x0a;
         expected[6..8].copy_from_slice(&700u16.to_le_bytes());
         let output = source
-            .edited_special_fonts(&updated, 3)
+            .edited_special_fonts(&updated, 3, &normal)
             .unwrap()
             .pop()
             .unwrap();
@@ -375,15 +520,58 @@ mod character_resource_tests {
         assert_eq!(output.2.palette_rgb, Some(rgb));
         source.runs[0].1 = Arc::new(output.2.into_owned());
         source.projection = updated.clone();
-        let restored = source.edited_special_fonts(&baseline, 3).unwrap();
+        let restored = source.edited_special_fonts(&baseline, 3, &normal).unwrap();
         assert_eq!(restored[0].2.body, body);
         Arc::make_mut(&mut source.runs[0].1).body[6..8].copy_from_slice(&725u16.to_le_bytes());
         updated[1].italic = false;
-        let italic_only = source.edited_special_fonts(&updated, 3).unwrap();
+        let italic_only = source.edited_special_fonts(&updated, 3, &normal).unwrap();
         assert_eq!(word(&italic_only[0].2.body, 6), Some(725));
         updated[1].bold = false;
-        let error = source.edited_special_fonts(&updated, 3).unwrap_err();
-        assert!(error.to_string().contains("725"));
+        let toggled_off = source.edited_special_fonts(&updated, 3, &normal).unwrap();
+        let mut with_normal_weight = italic_only[0].2.body.clone();
+        with_normal_weight[6..8].copy_from_slice(&400u16.to_le_bytes());
+        assert_eq!(toggled_off[0].2.body, with_normal_weight);
+    }
+
+    #[test]
+    fn clearing_font_and_size_uses_workbook_normal_but_keeps_charset_and_underline() {
+        let mut body = font(0x7fff);
+        body[12] = 0x80;
+        let mut fonts = TextFonts::default();
+        fonts.observe(0x31, &body);
+        let before = RichRun {
+            size: Some(10.0),
+            font: Some("A".into()),
+            underline: true,
+            ..RichRun::plain("x")
+        };
+        let source = BiffText {
+            runs: vec![(0, fonts.get(0).unwrap())],
+            phonetics: None,
+            projection: vec![before.clone()],
+        };
+        let normal = crate::style::CellStyle {
+            font: "仿宋".into(),
+            size: 17.5,
+            ..Default::default()
+        };
+        let after = RichRun {
+            font: None,
+            size: None,
+            ..before
+        };
+        let result = source.edited_special_fonts(&[after], 1, &normal).unwrap();
+        let got = &result[0].2.body;
+        assert_eq!(word(got, 0), Some(350));
+        assert_eq!(&got[2..14], &body[2..14]);
+        assert_eq!(&got[14..16], &[2, 1]);
+        assert_eq!(
+            &got[16..],
+            "仿宋"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

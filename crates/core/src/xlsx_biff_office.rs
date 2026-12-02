@@ -247,6 +247,7 @@ struct Literal<'a> {
     text: &'a str,
     source: &'a crate::biff_text::BiffText,
     rich: &'a [crate::richtext::RichRun],
+    normal: &'a crate::style::CellStyle,
 }
 
 fn check_text(string: Node<'_, '_>, expected: &str) -> Result<()> {
@@ -349,7 +350,13 @@ fn sheet_xml<'a>(
                 .map(|p| fonts.get(p.font.as_ref()).copied().context("缺少注音字体"))
                 .transpose()?;
             let is = bind(
-                inline_string(literal.text, literal.source, literal.rich, id)?,
+                inline_string(
+                    literal.text,
+                    literal.source,
+                    literal.rich,
+                    id,
+                    literal.normal,
+                )?,
                 "is",
                 ns,
             )?;
@@ -378,10 +385,15 @@ pub(super) fn restore(path: &Path, book: &Workbook) -> Result<()> {
             .get(&coord)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        sheets
-            .entry(&sheet.name)
-            .or_default()
-            .insert(coord, Literal { text, source, rich });
+        sheets.entry(&sheet.name).or_default().insert(
+            coord,
+            Literal {
+                text,
+                source,
+                rich,
+                normal: book.styles.get(0),
+            },
+        );
         if let Some(p) = &source.phonetics {
             fonts.push(p.font.as_ref());
         }
@@ -519,6 +531,7 @@ mod tests {
         let input = format!(
             r#"<p:worksheet xmlns:p="{MAIN}" xmlns:k="urn:foreign"><p:sheetData><p:row r="2"><p:c r="B2" s="7" k:a="keep" t="s"><p:v>3</p:v><p:extLst><k:keep/></p:extLst></p:c></p:row></p:sheetData></p:worksheet>"#
         );
+        let normal = crate::style::CellStyle::default();
         let cells = || {
             HashMap::from([(
                 (1, 1),
@@ -526,6 +539,7 @@ mod tests {
                     text: "a&b",
                     source: &source,
                     rich: &[],
+                    normal: &normal,
                 },
             )])
         };

@@ -9,7 +9,10 @@
 //! 短且唯一的纯文本用 LABEL 内联。重复、较长或带分段字体的文本存入 SST，按 BIFF8 记录上限续写。
 
 mod notes;
+mod office_resources;
+mod office_stream;
 mod text_resources;
+pub(crate) use office_resources::restore_provider_characters;
 use text_resources::{FontRecords, StringFormat};
 
 use crate::model::{Sheet, Value, Workbook};
@@ -425,6 +428,10 @@ impl<'a> XlsSst<'a> {
     }
 
     fn write_records(&self, out: &mut Vec<u8>) {
+        self.write_indexed(out, |_, _| {});
+    }
+
+    fn write_indexed(&self, out: &mut Vec<u8>, mut entry_at: impl FnMut(usize, usize)) {
         if self.entries.is_empty() {
             return;
         }
@@ -457,6 +464,7 @@ impl<'a> XlsSst<'a> {
                 end_rec(out, rec_start);
                 rec_start = begin_rec(out, CONTINUE);
             }
+            entry_at(out.len(), rec_start - 4);
             push_u16(out, (bytes.len() / unit_bytes) as u16);
             out.push(u8::from(wide) | (u8::from(!formats.is_empty()) << 3) | (u8::from(phonetics.is_some()) << 2));
             if !formats.is_empty() {

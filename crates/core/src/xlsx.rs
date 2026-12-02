@@ -2313,9 +2313,11 @@ fn verify_saved_package_against(
                     seen_eof = rec_id == 0x000A;
                     off += 4 + rec_len;
                 }
-                let reopened = crate::xls_read::load_from_stream(path, &wb_stream)?;
-                if let Some(expected) = expected_biff {
+                if let Some(expected) = expected_biff.filter(|b| biff_text_io::has_resources(b)) {
+                    let reopened = crate::xls_read::read_biff8_character_fonts(path, &wb_stream)?;
                     biff_text_io::verify(expected, &reopened)?;
+                } else {
+                    crate::xls_read::load_from_stream(path, &wb_stream)?;
                 }
                 return Ok(());
             }
@@ -3193,8 +3195,8 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
         let plain=crate::crypto::decrypt(&staged,&wb.encryption.as_ref().unwrap().password)?;
         let package=crate::cfb::Compound::open(plain)?;
         let stream=package.stream_by_path("Workbook").context("加密 XLS 缺工作簿流")?;
-        let reopened = crate::xls_read::load_biff_fast_stream(&staged, &stream, false, None)?;
-        biff_text_io::verify(wb, &reopened.workbook)?;
+        let reopened = crate::xls_read::read_biff8_character_fonts(&staged, &stream)?;
+        biff_text_io::verify(wb, &reopened)?;
     } else if let Some(source)=receipt.office_source.as_ref() {
         let d = binary::native::digest(&staged)?;
         anyhow::ensure!(d == source.original_digest,"原生暂存文件校验失败");

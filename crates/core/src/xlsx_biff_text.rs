@@ -57,19 +57,50 @@ pub(super) fn attach(source: &Workbook, normalized: &mut Workbook) -> Result<()>
     Ok(())
 }
 
-fn special_spans(source: &BiffText, end: u16) -> impl Iterator<Item = (u16, u16, &BiffFont)> {
-    source
-        .runs
-        .iter()
-        .enumerate()
-        .filter_map(move |(i, (start, font))| {
-            let next = source.runs.get(i + 1).map_or(end, |run| run.0);
-            font.has_unmodeled()
-                .then_some((*start, next, font.as_ref()))
-        })
+/// Compare the fonts covering each interval. Excel may join adjacent identical
+/// runs; the starts of the records alone do not determine the character style.
+fn same_fonts(
+    expected: &[(u16, u16, std::borrow::Cow<'_, BiffFont>)],
+    actual: &[(u16, std::sync::Arc<BiffFont>)],
+    end: u16,
+) -> bool {
+    let mut painted = expected.iter().peekable();
+    let mut written = actual.iter().peekable();
+    let mut font: Option<&BiffFont> = None;
+    let mut pos = 0;
+    while pos < end {
+        if written.peek().is_some_and(|(start, _)| *start == pos) {
+            font = written.next().map(|(_, f)| f.as_ref());
+        }
+        if painted.peek().is_some_and(|(_, stop, _)| *stop == pos) {
+            painted.next();
+        }
+        let expect = painted.peek().filter(|(start, _, _)| *start <= pos);
+        let matches = match expect {
+            Some((_, _, want)) => font == Some(want.as_ref()),
+            None => font.is_none_or(|f| !f.has_unmodeled()),
+        };
+        if !matches {
+            return false;
+        }
+        let next_expected = painted.peek().map_or(
+            end,
+            |(start, stop, _)| if *start > pos { *start } else { *stop },
+        );
+        let next = next_expected.min(written.peek().map_or(end, |(start, _)| *start));
+        if next <= pos {
+            return false;
+        }
+        pos = next;
+    }
+    true
 }
 
-pub(super) fn verify(model: &Workbook, saved: &Workbook) -> Result<()> {
+fn check_literals(
+    model: &Workbook,
+    saved: &Workbook,
+    mut mismatch: impl FnMut(usize, CellRef) -> Result<()>,
+) -> Result<()> {
     for (si, pos, text, source) in literals(model) {
         let sheet = &model.sheets[si];
         let end = u16::try_from(text.encode_utf16().count()).context(".xls 字符串超长")?;
@@ -78,41 +109,87 @@ pub(super) fn verify(model: &Workbook, saved: &Workbook) -> Result<()> {
             .get(&(pos.row, pos.col))
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let expected_fonts = source.edited_special_fonts(current, end).with_context(|| {
-            format!(
-                "{}!{} 的原始字符范围与编辑不相符",
-                sheet.name,
-                cell_name(pos.row, pos.col)
-            )
-        })?;
+        let expected_fonts = source
+            .edited_special_fonts(current, end, model.styles.get(0))
+            .with_context(|| {
+                format!(
+                    "{}!{} 的原始字符范围与编辑不相符",
+                    sheet.name,
+                    cell_name(pos.row, pos.col)
+                )
+            })?;
         let saved_text = saved
             .sheets
             .get(si)
             .filter(|s| s.name == sheet.name)
             .and_then(|s| s.get_view(pos.row, pos.col))
             .and_then(|v| v.literal_text());
-        let matches = saved_text
-            .filter(|t| *t == text)
-            .and_then(CellText::biff_text)
-            .is_some_and(|out| {
-                let phonetics_match = match (&source.phonetics, &out.phonetics) {
-                    (Some(a), Some(b)) => a.same_content(b),
-                    (a, b) => a.is_none() && b.is_none(),
-                };
-                phonetics_match
-                    && expected_fonts
-                        .iter()
-                        .map(|(a, b, f)| (*a, *b, f.as_ref()))
-                        .eq(special_spans(out, end))
-            });
         ensure!(
-            matches,
-            "{}!{} 的来源字体或注音未能通过 .xls 复开核验，原文件已保留",
+            saved_text == Some(text),
+            "{}!{} 的文字常量与实际文件不符",
             sheet.name,
             cell_name(pos.row, pos.col)
         );
+        let written = saved_text.and_then(CellText::biff_text);
+        let phonetics = written.and_then(|f| f.phonetics.as_ref());
+        let guides_match = match (source.phonetics.as_ref(), phonetics) {
+            (Some(a), Some(b)) => a.same_content(b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        if !guides_match
+            || !same_fonts(
+                &expected_fonts,
+                written.map_or(&[], |f| f.runs.as_slice()),
+                end,
+            )
+        {
+            mismatch(si, pos)?;
+        }
     }
     Ok(())
+}
+
+pub(super) fn verify(model: &Workbook, saved: &Workbook) -> Result<()> {
+    check_literals(model, saved, |si, pos| {
+        anyhow::bail!(
+            "{}!{} 的来源字体或注音未能通过 .xls 复开核验，原文件已保留",
+            model.sheets[si].name,
+            cell_name(pos.row, pos.col)
+        )
+    })
+}
+
+pub(super) fn finish_provider_output(staged: &Path, model: &Workbook) -> Result<()> {
+    if !has_resources(model) {
+        return Ok(());
+    }
+    crate::crypto::biff::rewrite_staged_stream(
+        staged,
+        model.encryption.as_ref().map(|s| s.password.as_str()),
+        |stream, verified_header| {
+            let saved = crate::xls_read::read_biff8_character_fonts(staged, stream)?;
+            let mut cells = std::collections::HashSet::new();
+            check_literals(model, &saved, |si, pos| {
+                cells.insert((si, pos));
+                Ok(())
+            })?;
+            if cells.is_empty() {
+                return Ok(None);
+            }
+            drop(saved);
+            let updated = crate::xls_write::restore_provider_characters(
+                stream,
+                model,
+                cells,
+                verified_header,
+            )?;
+            verify(
+                model,
+                &crate::xls_read::read_biff8_character_fonts(staged, &updated)?,
+            )?;
+            Ok(Some(updated))
+        },
+    )
 }
 
 pub(super) fn verify_provider_output(staged: &Path, model: &Workbook) -> Result<()> {
@@ -123,12 +200,21 @@ pub(super) fn verify_provider_output(staged: &Path, model: &Workbook) -> Result<
         let plain = crate::crypto::decrypt(staged, &settings.password)?;
         crate::cfb::Compound::open(plain)?.stream_by_path("Workbook")
     } else {
-        crate::cfb::read_workbook_stream_file(staged)
+        let mut bytes =
+            crate::cfb::read_workbook_stream_file(staged).context("缺少 BIFF 工作簿流")?;
+        crate::crypto::biff::decrypt_workbook_stream_if_default(&mut bytes)?;
+        Some(bytes)
     }
     .context("无法核验 .xls 来源字符资源")?;
-    let result = crate::xls_read::load_biff_fast_stream(staged, &stream, false, None)?;
-    verify(model, &result.workbook)
+    verify(
+        model,
+        &crate::xls_read::read_biff8_character_fonts(staged, &stream)?,
+    )
 }
+
+#[cfg(test)]
+#[path = "../tests/support/stress.rs"]
+mod stress;
 
 #[cfg(test)]
 mod tests {
@@ -199,6 +285,161 @@ mod tests {
         attach(&source, &mut normalized).unwrap();
         verify(&source, &normalized).unwrap();
         assert!(attach(&source, &mut book("本".into())).is_err());
+    }
+
+    #[test]
+    fn seeded_shared_sst_consumers_reopen_with_their_own_font() {
+        use std::sync::Arc;
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/office-compat/gb2312-double-underline-validation.xls");
+        let source = crate::xls_read::load(&fixture).unwrap();
+        let cell = source.sheets[0].get(0, 0).unwrap();
+        let Value::Text(text) = &cell.value else {
+            panic!("text fixture")
+        };
+        let charsets = [0, 128, 134, 204];
+        let variants: Vec<_> = charsets
+            .into_iter()
+            .map(|charset| {
+                let mut fmt = text.biff_text().unwrap().clone();
+                Arc::make_mut(&mut fmt.runs.last_mut().unwrap().1).body[12] = charset;
+                Cell {
+                    value: Value::Text(CellText::with_biff_text(Arc::from("日本"), Arc::new(fmt))),
+                    formula: None,
+                }
+            })
+            .collect();
+        let rows = u32::try_from(stress::count("CELLAN_STRESS_STEPS", 6)).unwrap();
+        let mut collapsed = Workbook::new_blank();
+        collapsed.sheets.push(crate::model::Sheet::new("Copy"));
+        for sheet in &mut collapsed.sheets {
+            for row in 0..rows {
+                sheet.set(row, 0, variants[0].clone());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pooled.xls");
+        crate::xls_write::write_atomic_payload(&file, &collapsed).unwrap();
+        let original = std::fs::read(&file).unwrap();
+        for seed in 0..stress::count("CELLAN_STRESS_SEEDS", 4) {
+            let mut rng = stress::Rng::new(seed);
+            let mut desired = collapsed.clone();
+            let mut expected = Vec::new();
+            for sheet in &mut desired.sheets {
+                for row in 0..rows {
+                    let variant = rng.below(variants.len());
+                    sheet.set(row, 0, variants[variant].clone());
+                    expected.push(charsets[variant]);
+                }
+            }
+            std::fs::write(&file, &original).unwrap();
+            finish_provider_output(&file, &desired)
+                .unwrap_or_else(|e| panic!("seed {seed}: {e:#}"));
+            let stream = crate::cfb::read_workbook_stream_file(&file).unwrap();
+            let actual = crate::xls_read::read_biff8_character_fonts(&file, &stream).unwrap();
+            let mut expected = expected.into_iter();
+            for sheet in &actual.sheets {
+                for row in 0..rows {
+                    let cell = sheet.get(row, 0).unwrap();
+                    let Value::Text(text) = &cell.value else {
+                        panic!("seed {seed}, row {row}")
+                    };
+                    assert_eq!(
+                        Some(text.biff_text().unwrap().runs.last().unwrap().1.body[12]),
+                        expected.next(),
+                        "seed {seed}, {} row {row}",
+                        sheet.name
+                    );
+                }
+            }
+            assert_eq!(expected.next(), None);
+        }
+    }
+
+    #[test]
+    fn shared_strings_split_by_destination_font_without_changing_neighbors_or_the_cipher() {
+        use std::{
+            io::{Read, Write},
+            sync::Arc,
+        };
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/office-compat/gb2312-double-underline-validation.xls");
+        let source = crate::xls_read::load(&fixture).unwrap();
+        let full = source.sheets[0].get(0, 0).unwrap().into_owned();
+        let Value::Text(literal) = &full.value else {
+            panic!("text fixture")
+        };
+        let mut substitute = literal.biff_text().unwrap().clone();
+        let (_, font) = substitute.runs.last_mut().unwrap();
+        Arc::make_mut(font).body[12] = 0;
+        let substitute = Cell {
+            value: Value::Text(CellText::with_biff_text(
+                Arc::from("日本"),
+                Arc::new(substitute),
+            )),
+            formula: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for password in [None, Some("font-test"), Some("VelvetSweatshop")] {
+            let path = dir.path().join("shared.xls");
+            let mut candidate = Workbook::new_blank();
+            candidate.encryption = password.map(|pw| crate::crypto::EncryptionSettings {
+                password: pw.into(),
+                spin: 100_000,
+            });
+            for col in 0..4 {
+                candidate.sheets[0].set(0, col, substitute.clone());
+            }
+            crate::xls_write::write_atomic_payload(&path, &candidate).unwrap();
+            let old_mode = crate::crypto::biff::password_mode(&path).unwrap();
+            let sentinel = b"contents owned by a different Office object";
+            {
+                let mut cf = cfb::open_rw(&path).unwrap();
+                cf.create_stream("Sibling")
+                    .unwrap()
+                    .write_all(sentinel)
+                    .unwrap();
+                cf.flush().unwrap();
+            }
+            let mut desired = candidate;
+            if password == Some("VelvetSweatshop") {
+                desired.encryption = None;
+            }
+            desired.sheets[0].set(0, 0, full.clone());
+            let mut heavier = literal.biff_text().unwrap().clone();
+            Arc::make_mut(&mut heavier.runs.last_mut().unwrap().1).body[6..8]
+                .copy_from_slice(&650u16.to_le_bytes());
+            desired.sheets[0].set(
+                0,
+                2,
+                Cell {
+                    value: Value::Text(CellText::with_biff_text(
+                        Arc::from("日本"),
+                        Arc::new(heavier),
+                    )),
+                    formula: None,
+                },
+            );
+            assert!(verify_provider_output(&path, &desired).is_err());
+            finish_provider_output(&path, &desired).unwrap();
+            verify_provider_output(&path, &desired).unwrap();
+            let saved_once = std::fs::read(&path).unwrap();
+            finish_provider_output(&path, &desired).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), saved_once);
+            assert_eq!(crate::crypto::biff::password_mode(&path).unwrap(), old_mode);
+            if let Some(password) = password {
+                assert!(crate::crypto::verify_password(&path, "wrong").is_err());
+                crate::crypto::verify_password(&path, password).unwrap();
+            }
+            let mut sibling = Vec::new();
+            cfb::open(&path)
+                .unwrap()
+                .open_stream("Sibling")
+                .unwrap()
+                .read_to_end(&mut sibling)
+                .unwrap();
+            assert_eq!(sibling, sentinel);
+        }
     }
 
     #[test]

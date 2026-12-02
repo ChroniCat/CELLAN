@@ -385,12 +385,37 @@ fn editing_bold_on_the_same_source_run_preserves_its_double_underline() {
     check_excel(&path, "EditedDouble");
 }
 
+/// Resolve every FormatRun in the first (short, non-phonetic) SST entry without
+/// using sheetcore's text reader. The FONT bytes retain charset, font options
+/// and underline detail that RichRun itself cannot express.
+fn first_format_fonts(path: &Path) -> Vec<(u16, Vec<u8>)> {
+    let stream = workbook_stream(path);
+    let fonts: Vec<_> = records(&stream)
+        .take_while(|r| r.1 != 10)
+        .filter(|r| r.1 == FONT)
+        .map(|r| r.2)
+        .collect();
+    let sst = first(&stream, SST).1;
+    let flags = sst[10];
+    assert_eq!(flags & 12, 8);
+    let count = usize::from(word(sst, 8));
+    let nr = usize::from(word(sst, 11));
+    let offset = 13 + count * (1 + usize::from(flags & 1));
+    sst[offset..offset + 4 * nr]
+        .chunks_exact(4)
+        .map(|run| {
+            let idx = usize::from(word(run, 2));
+            (word(run, 0), fonts[idx - usize::from(idx > 4)].to_vec())
+        })
+        .collect()
+}
+
 #[test]
-fn merging_original_font_ranges_refuses_to_discard_the_special_font() {
+fn merging_original_font_ranges_preserves_the_special_font_in_its_own_range() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("ambiguous.xls");
+    let path = dir.path().join("merged.xls");
     fixture(&path, Source::DoubleUnderline);
-    let before = std::fs::read(&path).unwrap();
+    let original = first_format_fonts(&path);
     let mut book = xlsx::load(&path).unwrap();
     book.sheets[0].rich.insert(
         (0, 0),
@@ -400,8 +425,315 @@ fn merging_original_font_ranges_refuses_to_discard_the_special_font() {
         }],
     );
     book.sheets[0].rich_dirty = true;
+    xlsx::save_atomic(&path, &book).unwrap();
+    assert_eq!(texts(&path, 0)[&(0, 0)].styles, [(0, true), (2, true)]);
+    let actual = first_format_fonts(&path);
+    assert_eq!(actual.iter().map(|r| r.0).collect::<Vec<_>>(), [0, 1]);
+    let mut expected = original[0].1.clone();
+    expected[6..8].copy_from_slice(&700u16.to_le_bytes());
+    assert_eq!(actual[1].1, expected);
+}
+
+#[test]
+fn a_merged_style_spans_two_distinct_hidden_fonts_without_reassigning_either() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("two-original-fonts.xls");
+    let mut book = Workbook::new_blank();
+    book.sheets[0].set(0, 0, cell(Value::text("🌱甲乙丙")));
+    let mut runs = Vec::new();
+    for (name, text) in [("Arial", "🌱甲"), ("等线", "乙丙")] {
+        runs.push(RichRun {
+            font: Some(name.into()),
+            underline: true,
+            ..RichRun::plain(text)
+        });
+    }
+    book.sheets[0].rich.insert((0, 0), runs);
+    xls_write::write(&path, &book).unwrap();
+    let mut bytes = workbook_stream(&path);
+    let (_, sst) = first(&bytes, SST);
+    assert_eq!(word(sst, 11), 2);
+    let font_ids = [word(sst, sst.len() - 6), word(sst, sst.len() - 2)];
+    for (i, id) in font_ids.into_iter().enumerate() {
+        let physical = usize::from(id) - usize::from(id > 4);
+        let at = records(&bytes)
+            .filter(|r| r.1 == FONT)
+            .nth(physical)
+            .unwrap()
+            .0
+            + 4;
+        bytes[at + 10] = [2, 0x21][i];
+        bytes[at + 12] = [0x80, 0x86][i];
+    }
+    store_stream(&path, &bytes);
+    let mut expected = first_format_fonts(&path);
+    assert_eq!(expected.iter().map(|r| r.0).collect::<Vec<_>>(), [0, 3]);
+    assert_ne!(expected[0].1, expected[1].1);
+    for (_, font) in &mut expected {
+        font[2] |= 2;
+    }
+    let mut book = xlsx::load(&path).unwrap();
+    book.sheets[0].rich.insert(
+        (0, 0),
+        vec![RichRun {
+            italic: true,
+            ..RichRun::plain("🌱甲乙丙")
+        }],
+    );
+    book.sheets[0].rich_dirty = true;
+    xlsx::save_atomic(&path, &book).unwrap();
+    assert_eq!(first_format_fonts(&path), expected);
+}
+
+#[test]
+fn explicit_weight_edits_and_undo_preserve_adjacent_nonstandard_fonts() {
+    use sheetcore::tx::{CellRichDelta, TxCommit, TxDelta};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("weights.xls");
+    let word_text = "甲𠀋乙";
+    let mut book = Workbook::new_blank();
+    book.sheets[0].set(0, 0, cell(Value::text(word_text)));
+    let runs = [("甲", "Arial"), ("𠀋", "等线"), ("乙", "Arial")].map(|(text, name)| RichRun {
+        font: Some(name.into()),
+        underline: true,
+        ..RichRun::plain(text)
+    });
+    book.sheets[0].rich.insert((0, 0), runs.to_vec());
+    xls_write::write(&path, &book).unwrap();
+
+    let mut bytes = workbook_stream(&path);
+    let (_, sst) = first(&bytes, SST);
+    assert_eq!(word(sst, 11), 3);
+    let ids = [word(sst, sst.len() - 10), word(sst, sst.len() - 6)];
+    assert_eq!(ids[0], word(sst, sst.len() - 2));
+    for (id, weight) in ids.into_iter().zip([500u16, 800]) {
+        let slot = usize::from(id) - usize::from(id > 4);
+        let at = records(&bytes).filter(|r| r.1 == FONT).nth(slot).unwrap().0 + 4;
+        bytes[at + 6..at + 8].copy_from_slice(&weight.to_le_bytes());
+        bytes[at + 10] = 2;
+        bytes[at + 12] = 0x86;
+    }
+    store_stream(&path, &bytes);
+    let original = first_format_fonts(&path);
+    assert_eq!(
+        original
+            .iter()
+            .map(|(i, f)| (*i, word(f, 6)))
+            .collect::<Vec<_>>(),
+        [(0, 500), (1, 800), (3, 500)]
+    );
+    let donor = xlsx::load(&path).unwrap();
+    let original_runs = &donor.sheets[0].rich[&(0, 0)];
+    assert_eq!(
+        original_runs.iter().map(|r| r.bold).collect::<Vec<_>>(),
+        [false, true, false]
+    );
+
+    for (i, weight) in [(0, 700u16), (1, 400)] {
+        let mut book = donor.clone();
+        let sh = &mut book.sheets[0];
+        let runs = sh.rich.get_mut(&(0, 0)).unwrap();
+        runs[i].bold = !runs[i].bold;
+        let after = runs.clone();
+        sh.rich_dirty = true;
+        let value = sh.get(0, 0).unwrap().into_owned();
+        let mut history = undo::UndoStack::new();
+        history.push_tx(TxCommit {
+            label: "粗体".into(),
+            focus: (0, 0, 0),
+            by_site: 0,
+            effects: Default::default(),
+            delta: TxDelta::CellBatch {
+                deltas: Vec::new(),
+                sheet_ids: vec![(0, sh.identity)],
+                overwritten_spills: Vec::new(),
+                rich: vec![CellRichDelta {
+                    sheet: 0,
+                    row: 0,
+                    col: 0,
+                    before_cell: value.clone(),
+                    after_cell: value,
+                    before_runs: Some(original_runs.clone()),
+                    after_runs: Some(after),
+                }],
+            },
+        });
+        let output = dir.path().join(format!("edited-{i}.xls"));
+        xlsx::save_atomic(&output, &book).unwrap();
+        let mut expected = original.clone();
+        expected[i].1[6..8].copy_from_slice(&weight.to_le_bytes());
+        assert_eq!(first_format_fonts(&output), expected);
+        history.undo_workbook(&mut book, |_, _, _, _| true).unwrap();
+        let reverted = dir.path().join(format!("undo-{i}.xls"));
+        xlsx::save_atomic(&reverted, &book).unwrap();
+        assert_eq!(first_format_fonts(&reverted), original);
+        history.redo_workbook(&mut book, |_, _, _, _| true).unwrap();
+        let reapplied = dir.path().join(format!("redo-{i}.xls"));
+        xlsx::save_atomic(&reapplied, &book).unwrap();
+        assert_eq!(first_format_fonts(&reapplied), expected);
+    }
+    for bold in [false, true] {
+        let mut book = donor.clone();
+        book.sheets[0].rich.insert(
+            (0, 0),
+            vec![RichRun {
+                italic: true,
+                bold,
+                ..RichRun::plain(word_text)
+            }],
+        );
+        book.sheets[0].rich_dirty = true;
+        let output = dir.path().join(format!("merged-{bold}.xls"));
+        xlsx::save_atomic(&output, &book).unwrap();
+        let mut expected = original.clone();
+        for (_, font) in &mut expected {
+            font[2] |= 2;
+        }
+        assert_eq!(first_format_fonts(&output), expected);
+    }
+}
+
+#[test]
+fn clearing_the_only_special_underline_can_reopen_as_an_ordinary_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("removed-double.xls");
+    fixture(&path, Source::DoubleUnderline);
+    let original = first_format_fonts(&path)[0].1.clone();
+    let mut book = xlsx::load(&path).unwrap();
+    book.sheets[0].rich.get_mut(&(0, 0)).unwrap()[1].underline = false;
+    book.sheets[0].rich_dirty = true;
+    xlsx::save_atomic(&path, &book).unwrap();
+    let mut expected = original;
+    expected[2] &= !0x04;
+    expected[10] = 0;
+    assert_eq!(first_format_fonts(&path), vec![(1, expected)]);
+    assert_eq!(texts(&path, 0)[&(0, 0)].styles, [(0, false), (0, false)]);
+    let saved = xlsx::load(&path).unwrap();
+    assert!(!saved.sheets[0].rich[&(0, 0)][1].underline);
+}
+
+#[test]
+fn splitting_a_special_font_preserves_its_raw_bits_and_utf16_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("split.xls");
+    let mut book = Workbook::new_blank();
+    book.sheets[0].set(0, 0, cell(Value::text("🌱日𠀋本")));
+    book.sheets[0].rich.insert(
+        (0, 0),
+        vec![
+            RichRun::plain("🌱"),
+            RichRun {
+                underline: true,
+                font: Some("Arial".into()),
+                ..RichRun::plain("日𠀋本")
+            },
+        ],
+    );
+    xls_write::write(&path, &book).unwrap();
+    let mut raw = workbook_stream(&path);
+    let (_, sst) = first(&raw, SST);
+    let index = usize::from(word(sst, sst.len() - 2));
+    let at = records(&raw)
+        .filter(|r| r.1 == FONT)
+        .nth(index - usize::from(index > 4))
+        .unwrap()
+        .0
+        + 4;
+    raw[at + 2] |= 0x10; // outline
+    raw[at + 10] = 0x22; // double accounting underline
+    raw[at + 12] = 0x80; // Shift-JIS charset
+    store_stream(&path, &raw);
+    let source_font = first_format_fonts(&path)[0].1.clone();
+    let model = xlsx::load(&path).unwrap();
+    for seed in 0..stress::count("CELLAN_STRESS_SEEDS", 6) {
+        let mut rng = stress::Rng::new(seed);
+        let mut book = model.clone();
+        let runs = book.sheets[0].rich.get_mut(&(0, 0)).unwrap();
+        let source = runs.pop().unwrap();
+        let rgb = [rng.next() as u8, rng.next() as u8, rng.next() as u8];
+        let size = 12.0 + rng.below(60) as f32 * 0.25;
+        let name = if rng.below(2) == 0 {
+            "Arial Unicode MS"
+        } else {
+            "等线"
+        };
+        let vertical = 1 + rng.below(2) as u8;
+        runs.push(RichRun {
+            text: "日".into(),
+            ..source.clone()
+        });
+        runs.push(RichRun {
+            text: "𠀋".into(),
+            bold: true,
+            italic: true,
+            strikethrough: true,
+            vert_align: vertical,
+            color: Some(rgb),
+            size: Some(size),
+            font: Some(name.into()),
+            ..source.clone()
+        });
+        runs.push(RichRun {
+            text: "本".into(),
+            ..source
+        });
+        book.sheets[0].rich_dirty = true;
+        let output = dir.path().join("written.xls");
+        xls_write::write(&output, &book).unwrap();
+        let actual = first_format_fonts(&output);
+        assert_eq!(
+            actual.iter().map(|r| r.0).collect::<Vec<_>>(),
+            [2, 3, 5],
+            "seed {seed}"
+        );
+        assert_eq!(actual[0].1, source_font);
+        assert_eq!(actual[2].1, source_font);
+        let b = &actual[1].1;
+        assert_eq!(word(b, 0), (size * 20.) as u16);
+        assert_eq!(b[2], source_font[2] | 0x0a);
+        assert_eq!(b[3], source_font[3]);
+        assert_eq!(word(b, 6), 700);
+        assert_eq!(word(b, 8), u16::from(vertical));
+        assert_eq!(&b[10..14], &source_font[10..14]);
+        let bytes = workbook_stream(&output);
+        let palette = first(&bytes, 0x92).1;
+        let offset = 2 + 4 * (usize::from(word(b, 4)) - 8);
+        assert_eq!(&palette[offset..offset + 3], &rgb);
+        let actual_name = if b[15] == 0 {
+            b[16..].iter().map(|&c| char::from(c)).collect()
+        } else {
+            String::from_utf16(
+                &b[16..]
+                    .chunks_exact(2)
+                    .map(|c| word(c, 0))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        assert_eq!(actual_name, name);
+        let loaded = xlsx::load(&output).unwrap();
+        let authored = &loaded.sheets[0].rich[&(0, 0)][2];
+        assert_eq!(authored.text, "𠀋");
+        assert_eq!(authored.color, Some(rgb));
+        assert_eq!(authored.size, Some(size));
+        if seed == 0 {
+            xlsx::save_atomic(&path, &book).unwrap();
+            assert_eq!(first_format_fonts(&path), actual);
+        }
+    }
+}
+
+#[test]
+fn source_fonts_cannot_be_assigned_to_replacement_text_of_the_same_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("different.xls");
+    fixture(&path, Source::DoubleUnderline);
+    let initial = std::fs::read(&path).unwrap();
+    let mut book = xlsx::load(&path).unwrap();
+    book.sheets[0].rich.get_mut(&(0, 0)).unwrap()[1].text = "木".into();
+    book.sheets[0].rich_dirty = true;
     assert!(xlsx::save_atomic(&path, &book).is_err());
-    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(std::fs::read(path).unwrap(), initial);
 }
 
 #[test]

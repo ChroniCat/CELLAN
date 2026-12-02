@@ -91,11 +91,9 @@ fn source_font(font: &BiffFont, is_run: bool) -> Result<String> {
         write!(out, "<family val=\"{}\"/>", body[11])?;
     }
     let weight = word(body, 6)?;
-    ensure!(
-        matches!(weight, 400 | 700),
-        "源 FONT 的字重 {weight} 无法无损写入 Office 中间文件"
-    );
-    if weight == 700 {
+    // SpreadsheetML represents weight with a boolean. The native FONT is
+    // serialized separately into the final BIFF stream after conversion.
+    if weight >= 700 {
         out.push_str("<b/>");
     }
     let flags = word(body, 2)?;
@@ -117,14 +115,15 @@ fn source_font(font: &BiffFont, is_run: bool) -> Result<String> {
         let code = word(body, 4)?;
         match code {
             0 => out.push_str("<color indexed=\"0\"/>"),
-            0x7fff if is_run => out.push_str("<color auto=\"1\"/>"),
-            0x7fff => {}
+            0x51 | 0x7fff if is_run => out.push_str("<color auto=\"1\"/>"),
+            0x51 | 0x7fff => {}
             _ => anyhow::bail!("源 FONT 的系统色 {code:#06x} 无法无损写入 Office 中间文件"),
         }
     }
     let twips = word(body, 0)?;
-    ensure!(twips > 0, "零字号源 FONT 无法无损写入 Office 中间文件");
-    write!(out, "<sz val=\"{}\"/>", f64::from(twips) / 20.0)?;
+    if twips > 0 {
+        write!(out, "<sz val=\"{}\"/>", f64::from(twips) / 20.0)?;
+    }
     let underline = match body[10] {
         0 => None,
         1 => Some("single"),
@@ -281,6 +280,7 @@ pub(super) fn inline_string(
     source: &BiffText,
     current: &[RichRun],
     phonetic_font: Option<u32>,
+    normal: &crate::style::CellStyle,
 ) -> Result<String> {
     let units: Vec<_> = text.encode_utf16().collect();
     ensure!(units.len() <= 32767, "BIFF 单元格字符数超过上限");
@@ -308,7 +308,8 @@ pub(super) fn inline_string(
             )?;
         }
     } else {
-        let special = source.edited_special_fonts(current, end)?;
+        let special = source.edited_special_fonts(current, end, normal)?;
+        let current = source.split_edited_runs(current)?;
         if special.is_empty() && current.iter().all(RichRun::is_plain) {
             text_element(&mut out, text);
         } else {
@@ -388,7 +389,7 @@ mod tests {
                     .unwrap(),
             ),
         };
-        let rendered = inline_string(base, &source, &[], Some(13)).unwrap();
+        let rendered = inline_string(base, &source, &[], Some(13), &Default::default()).unwrap();
         assert_eq!(
             rendered,
             concat!(
@@ -398,12 +399,13 @@ mod tests {
                 "<phoneticPr fontId=\"13\" type=\"noConversion\" alignment=\"left\"/></is>"
             )
         );
-        assert!(inline_string(base, &source, &[], None).is_err());
+        assert!(inline_string(base, &source, &[], None, &Default::default()).is_err());
         let styled = [RichRun {
             bold: true,
             ..RichRun::plain(base)
         }];
-        let rendered = inline_string(base, &source, &styled, Some(13)).unwrap();
+        let rendered =
+            inline_string(base, &source, &styled, Some(13), &Default::default()).unwrap();
         assert!(rendered.contains("<r><rPr><b/></rPr><t"));
         assert_eq!(rendered.matches("<rPh ").count(), 2);
     }
@@ -429,7 +431,7 @@ mod tests {
         let mut edited = projection;
         edited[0].bold = true;
         edited[1].italic = true;
-        let xml = inline_string("🌱<", &source, &edited, None).unwrap();
+        let xml = inline_string("🌱<", &source, &edited, None, &Default::default()).unwrap();
         assert!(xml.contains("<rPr><b/></rPr>"));
         assert!(xml.contains(
             "<rPr><rFont val=\"A&amp;&quot;\"/><charset val=\"128\"/><family val=\"2\"/><i/>"
@@ -442,24 +444,23 @@ mod tests {
         assert!(xml.contains("<sz val=\"9\"/>"));
         assert!(!xml.contains("<color "));
         assert!(xml.ends_with("<u val=\"doubleAccounting\"/></font>"));
-        assert!(inline_string("🌱<X", &source, &edited, None).is_err());
+        assert!(inline_string("🌱<X", &source, &edited, None, &Default::default()).is_err());
     }
 
     #[test]
-    fn protects_spreadsheet_escapes_and_rejects_unrepresentable_weights() {
+    fn protects_spreadsheet_escapes_and_projects_weight_for_the_office_intermediate() {
         assert_eq!(
             xstring("_x000D_\r\x01\t&"),
             "_x005F_x000D__x000D__x0001_&#9;&amp;"
         );
-        let mut body = font_body(2);
-        body[6..8].copy_from_slice(&650u16.to_le_bytes());
-        let mut fonts = TextFonts::default();
-        fonts.observe(0x31, &body);
-        assert!(
-            font_element(&fonts.get(0).unwrap())
-                .unwrap_err()
-                .to_string()
-                .contains("650")
-        );
+        for (weight, bold) in [(650u16, false), (800, true)] {
+            let mut body = font_body(2);
+            body[6..8].copy_from_slice(&weight.to_le_bytes());
+            let mut fonts = TextFonts::default();
+            fonts.observe(0x31, &body);
+            let source = fonts.get(0).unwrap();
+            assert_eq!(font_element(&source).unwrap().contains("<b/>"), bold);
+            assert_eq!(word(&source.body, 6).unwrap(), weight);
+        }
     }
 }

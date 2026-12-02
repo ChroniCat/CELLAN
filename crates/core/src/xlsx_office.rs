@@ -815,6 +815,9 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
     if let Some(original) = &attachments {
         original.restore(&output)?;
     }
+    if format == 56 {
+        biff_text_io::finish_provider_output(&output, wb)?;
+    }
     if format == 50
         && let Some(key) = &wb.encryption
     {
