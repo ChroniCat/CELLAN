@@ -1352,6 +1352,221 @@ fn push_number_canonical_buf(n: f64, out: &mut Vec<u8>) {
 }
 
 #[inline]
+fn push_cell_view_snap_canonical_buf(
+    v: Option<CellView<'_>>,
+    out: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+) {
+    let Some(v) = v else {
+        out.extend_from_slice(b"E;");
+        return;
+    };
+    if let Some(f) = v.formula() {
+        push_formula_canonical_buf(f, out, scratch);
+        return;
+    }
+    match v {
+        CellView::Number(n) => push_number_canonical_buf(n, out),
+        CellView::Value(val) => push_snap_value_canonical_buf(val, out, scratch),
+        CellView::Cell(c) => push_snap_value_canonical_buf(&c.value, out, scratch),
+    }
+}
+
+#[inline]
+fn push_snap_value_canonical_buf(val: &Value, out: &mut Vec<u8>, scratch: &mut Vec<u8>) {
+    match val {
+        Value::Empty => out.extend_from_slice(b"E;"),
+        Value::Number(n) => push_number_canonical_buf(*n, out),
+        Value::Bool(b) => out.extend_from_slice(if *b { b"B:1;" } else { b"B:0;" }),
+        Value::Error(e) => {
+            let txt = e.text();
+            out.extend_from_slice(b"X:");
+            out.extend_from_slice(&(txt.len() as u32).to_le_bytes());
+            out.extend_from_slice(txt.as_bytes());
+            out.push(b';');
+        }
+        Value::Text(s) => {
+            if s.is_empty() {
+                out.extend_from_slice(b"E;");
+                return;
+            }
+            let norm = normalize_cr_into(s, scratch);
+            if norm.is_empty() {
+                out.extend_from_slice(b"E;");
+            } else if norm.len() <= MAX_SNAP_TEXT_LEN {
+                out.extend_from_slice(b"S:");
+                out.extend_from_slice(&(norm.len() as u32).to_le_bytes());
+                out.extend_from_slice(norm.as_bytes());
+                out.push(b';');
+            } else {
+                let trunc = truncate_snap_text(norm);
+                out.extend_from_slice(b"S:");
+                out.extend_from_slice(&(trunc.len() as u32).to_le_bytes());
+                out.extend_from_slice(trunc.as_bytes());
+                out.push(b';');
+            }
+        }
+    }
+}
+
+/// 内存有界的 Blame 收集器：无论单次大操作改动 10 万还是 200 万格，
+/// 始终把内存控制在 `<= 2 * MAX_BLAME_ENTRIES`（约 4.8 MB），并保持与全量排序淘汰完全等价的语义。
+struct BoundedBlameCollector {
+    buf: Vec<(BlameRecord, usize)>,
+    sorted_so_far: bool,
+    last_key: Option<(u16, u32, u32)>,
+}
+
+impl BoundedBlameCollector {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap.min(MAX_BLAME_ENTRIES * 2)),
+            sorted_so_far: true,
+            last_key: None,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, rec: BlameRecord, order: usize) {
+        let key = (rec.sheet_idx, rec.row, rec.col);
+        if self.sorted_so_far {
+            if let Some(prev) = self.last_key {
+                if key < prev {
+                    self.sorted_so_far = false;
+                } else if key == prev {
+                    *self.buf.last_mut().unwrap() = (rec, order);
+                    return;
+                }
+            }
+            self.last_key = Some(key);
+        }
+        self.buf.push((rec, order));
+        if self.buf.len() >= MAX_BLAME_ENTRIES * 2 {
+            self.compact();
+        }
+    }
+
+    fn sort_and_dedup(&mut self) {
+        if self.sorted_so_far {
+            return;
+        }
+        self.buf
+            .sort_unstable_by_key(|(b, order)| ((b.sheet_idx, b.row, b.col), *order));
+        let mut write = 0usize;
+        for read in 0..self.buf.len() {
+            let item = self.buf[read];
+            if write > 0 {
+                let prev = &mut self.buf[write - 1];
+                if (prev.0.sheet_idx, prev.0.row, prev.0.col)
+                    == (item.0.sheet_idx, item.0.row, item.0.col)
+                {
+                    *prev = item;
+                    continue;
+                }
+            }
+            self.buf[write] = item;
+            write += 1;
+        }
+        self.buf.truncate(write);
+        self.sorted_so_far = true;
+        self.last_key = self
+            .buf
+            .last()
+            .map(|(b, _)| (b.sheet_idx, b.row, b.col));
+    }
+
+    fn compact(&mut self) {
+        self.sort_and_dedup();
+        if self.buf.len() > MAX_BLAME_ENTRIES {
+            let drop_n = self.buf.len() - MAX_BLAME_ENTRIES;
+            self.buf.drain(..drop_n);
+        }
+    }
+
+    fn finish_into(mut self, blame: &mut Vec<BlameRecord>, commit_seq: u64) {
+        if self.buf.is_empty() {
+            return;
+        }
+        self.sort_and_dedup();
+        // 当本轮去重后的新增 Blame 已不少于 MAX_BLAME_ENTRIES 且严格新于全部旧记录时，
+        // 全部旧 Blame 必然被淘汰，直接保留末尾 MAX_BLAME_ENTRIES 条即可，免去归并与 O(N) select_nth。
+        if self.buf.len() >= MAX_BLAME_ENTRIES && blame.iter().all(|b| b.seq < commit_seq) {
+            let start = self.buf.len() - MAX_BLAME_ENTRIES;
+            *blame = self.buf[start..].iter().map(|(r, _)| *r).collect();
+            return;
+        }
+        let dedup_updates: Vec<BlameRecord> = self.buf.into_iter().map(|(r, _)| r).collect();
+        // Fast path: when updates are tiny and all hit existing keys, update in place with O(K log N).
+        let mut all_in_place = dedup_updates.len() <= 64 && !blame.is_empty();
+        if all_in_place {
+            let mut positions = Vec::with_capacity(dedup_updates.len());
+            for rec in &dedup_updates {
+                match blame.binary_search_by_key(&(rec.sheet_idx, rec.row, rec.col), |b| {
+                    (b.sheet_idx, b.row, b.col)
+                }) {
+                    Ok(pos) => positions.push(pos),
+                    Err(_) => {
+                        all_in_place = false;
+                        break;
+                    }
+                }
+            }
+            if all_in_place {
+                for (pos, rec) in positions.into_iter().zip(dedup_updates) {
+                    blame[pos] = rec;
+                }
+                return;
+            }
+        }
+        let old = std::mem::take(blame);
+        let mut merged = Vec::with_capacity(old.len() + dedup_updates.len());
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < old.len() && j < dedup_updates.len() {
+            let ka = (old[i].sheet_idx, old[i].row, old[i].col);
+            let kb = (
+                dedup_updates[j].sheet_idx,
+                dedup_updates[j].row,
+                dedup_updates[j].col,
+            );
+            match ka.cmp(&kb) {
+                std::cmp::Ordering::Less => {
+                    merged.push(old[i]);
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    merged.push(dedup_updates[j]);
+                    j += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    merged.push(dedup_updates[j]);
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        merged.extend_from_slice(&old[i..]);
+        merged.extend_from_slice(&dedup_updates[j..]);
+        *blame = merged;
+        if blame.len() > MAX_BLAME_ENTRIES {
+            let excess = blame.len() - MAX_BLAME_ENTRIES;
+            let len = blame.len();
+            let mut by_age: Vec<usize> = (0..len).collect();
+            by_age.select_nth_unstable_by_key(excess - 1, |&i| (blame[i].seq, blame[i].ts_ms, i));
+            let mut drop_mask = vec![false; len];
+            for &i in &by_age[..excess] {
+                drop_mask[i] = true;
+            }
+            let mut idx = 0usize;
+            blame.retain(|_| {
+                let keep = !drop_mask[idx];
+                idx += 1;
+                keep
+            });
+        }
+    }
+}
+
+#[inline]
 fn push_value_canonical_buf(
     val: &Value,
     legacy_v1_lossy: bool,
@@ -1957,13 +2172,12 @@ pub fn compute_net_diff(
     )
 }
 
-/// 完整版净差计算：额外支持按合并区域精确归属作者（协作访客合并不再误归宿主）以及携带待落盘结构操作。
+/// 计算工作表/名称/保护/合并等元数据净变更（不含逐格正文）。
 #[allow(clippy::too_many_arguments)]
-pub fn compute_net_diff_full(
+fn compute_net_diff_metadata(
     baseline: &Workbook,
     current: &Workbook,
     default_author: &AuditAuthor,
-    cell_attributions: &HashMap<(u64, u32, u32), AuditAuthor>,
     merge_attributions: &HashMap<(u64, (u32, u32, u32, u32)), AuditAuthor>,
     extra_bulk_ops: &[(String, AuditAuthor, String, String)],
     structural_ops: &[(String, AuditAuthor, crate::structural::Structural)],
@@ -2090,10 +2304,8 @@ pub fn compute_net_diff_full(
         ));
     }
 
-    // 逐表比对
     for csh in &current.sheets {
         let Some(&bsh) = base_by_id.get(&csh.identity) else {
-            // 新建/复制的工作表
             delta.bulk_ops.push((
                 csh.name.clone(),
                 default_author.clone(),
@@ -2101,24 +2313,6 @@ pub fn compute_net_diff_full(
                 format!("新增工作表「{}」（{} 个非空格）", csh.name, csh.len()),
                 String::new(),
             ));
-            for (cref, view) in csh.iter_views() {
-                let after = AuditSnap::from_cell_view(Some(view));
-                if matches!(after, AuditSnap::Empty) {
-                    continue;
-                }
-                let author = cell_attributions
-                    .get(&(csh.identity, cref.row, cref.col))
-                    .unwrap_or(default_author)
-                    .clone();
-                delta.cells.push((
-                    csh.name.clone(),
-                    cref.row,
-                    cref.col,
-                    AuditSnap::Empty,
-                    after,
-                    author,
-                ));
-            }
             continue;
         };
 
@@ -2203,6 +2397,40 @@ pub fn compute_net_diff_full(
                 ));
             }
         }
+    }
+
+    delta
+}
+
+/// 逐页（CoW O(1) 跳过未改页）以零堆分配 `CellView` 流式回调每格净变更（严格保持 `(sheet, page, row, col)` 顺序）。
+fn stream_net_diff_cells<'a>(
+    baseline: &'a Workbook,
+    current: &'a Workbook,
+    default_author: &'a AuditAuthor,
+    cell_attributions: &'a HashMap<(u64, u32, u32), AuditAuthor>,
+    mut on_cell: impl FnMut(&'a Sheet, u32, u32, Option<CellView<'a>>, Option<CellView<'a>>, &'a AuditAuthor),
+) {
+    let base_by_id: HashMap<u64, &Sheet> = baseline.sheets.iter().map(|s| (s.identity, s)).collect();
+    let has_cell_attr = !cell_attributions.is_empty();
+    let mut page_diffs: Vec<(u32, u32)> = Vec::new();
+
+    for csh in &current.sheets {
+        let Some(&bsh) = base_by_id.get(&csh.identity) else {
+            for (cref, view) in csh.iter_views() {
+                if cell_view_is_empty(view) {
+                    continue;
+                }
+                let author = if has_cell_attr {
+                    cell_attributions
+                        .get(&(csh.identity, cref.row, cref.col))
+                        .unwrap_or(default_author)
+                } else {
+                    default_author
+                };
+                on_cell(csh, cref.row, cref.col, None, Some(view), author);
+            }
+            continue;
+        };
 
         // 页级跳过（CoW O(1) 比对！）
         let max_row_b = bsh.used_bounds().map(|b| b.2);
@@ -2216,7 +2444,6 @@ pub fn compute_net_diff_full(
             continue;
         };
         let last_page = max_row / PAGE_ROWS;
-        let mut page_diffs: Vec<(u32, u32, AuditSnap, AuditSnap)> = Vec::new();
         for page_idx in 0..=last_page {
             if bsh.same_page(csh, page_idx) {
                 continue;
@@ -2243,36 +2470,20 @@ pub fn compute_net_diff_full(
                                 let tz = bits.trailing_zeros();
                                 bits &= bits - 1;
                                 let ro = (w as u32) * 64 + tz;
-                                let row = base_row + ro;
                                 match (a.get_view(ro), b.get_view(ro)) {
                                     (Some(vb), Some(vc)) => {
                                         if !cells_audit_equal(vb, vc) {
-                                            page_diffs.push((
-                                                row,
-                                                col,
-                                                AuditSnap::from_cell_view(Some(vb)),
-                                                AuditSnap::from_cell_view(Some(vc)),
-                                            ));
+                                            page_diffs.push((ro, col));
                                         }
                                     }
                                     (Some(vb), None) => {
                                         if !cell_view_is_empty(vb) {
-                                            page_diffs.push((
-                                                row,
-                                                col,
-                                                AuditSnap::from_cell_view(Some(vb)),
-                                                AuditSnap::Empty,
-                                            ));
+                                            page_diffs.push((ro, col));
                                         }
                                     }
                                     (None, Some(vc)) => {
                                         if !cell_view_is_empty(vc) {
-                                            page_diffs.push((
-                                                row,
-                                                col,
-                                                AuditSnap::Empty,
-                                                AuditSnap::from_cell_view(Some(vc)),
-                                            ));
+                                            page_diffs.push((ro, col));
                                         }
                                     }
                                     (None, None) => {}
@@ -2290,12 +2501,7 @@ pub fn compute_net_diff_full(
                                 if let Some(vb) = a.get_view(ro)
                                     && !cell_view_is_empty(vb)
                                 {
-                                    page_diffs.push((
-                                        base_row + ro,
-                                        col,
-                                        AuditSnap::from_cell_view(Some(vb)),
-                                        AuditSnap::Empty,
-                                    ));
+                                    page_diffs.push((ro, col));
                                 }
                             }
                         }
@@ -2310,31 +2516,70 @@ pub fn compute_net_diff_full(
                                 if let Some(vc) = b.get_view(ro)
                                     && !cell_view_is_empty(vc)
                                 {
-                                    page_diffs.push((
-                                        base_row + ro,
-                                        col,
-                                        AuditSnap::Empty,
-                                        AuditSnap::from_cell_view(Some(vc)),
-                                    ));
+                                    page_diffs.push((ro, col));
                                 }
                             }
                         }
                     }
                 },
             );
-            page_diffs.sort_unstable_by_key(|&(r, c, _, _)| (r, c));
-            for (row, col, sb, sc) in page_diffs.drain(..) {
-                let author = cell_attributions
-                    .get(&(csh.identity, row, col))
-                    .unwrap_or(default_author)
-                    .clone();
-                delta
-                    .cells
-                    .push((csh.name.clone(), row, col, sb, sc, author));
+            page_diffs.sort_unstable();
+            for &(ro, col) in &page_diffs {
+                let row = base_row + ro;
+                let vb = bp
+                    .and_then(|p| p.cols.get(col))
+                    .and_then(|s| s.get_view(ro));
+                let vc = cp
+                    .and_then(|p| p.cols.get(col))
+                    .and_then(|s| s.get_view(ro));
+                let author = if has_cell_attr {
+                    cell_attributions
+                        .get(&(csh.identity, row, col))
+                        .unwrap_or(default_author)
+                } else {
+                    default_author
+                };
+                on_cell(csh, row, col, vb, vc, author);
             }
         }
     }
+}
 
+/// 完整版净差计算：额外支持按合并区域精确归属作者（协作访客合并不再误归宿主）以及携带待落盘结构操作。
+#[allow(clippy::too_many_arguments)]
+pub fn compute_net_diff_full(
+    baseline: &Workbook,
+    current: &Workbook,
+    default_author: &AuditAuthor,
+    cell_attributions: &HashMap<(u64, u32, u32), AuditAuthor>,
+    merge_attributions: &HashMap<(u64, (u32, u32, u32, u32)), AuditAuthor>,
+    extra_bulk_ops: &[(String, AuditAuthor, String, String)],
+    structural_ops: &[(String, AuditAuthor, crate::structural::Structural)],
+) -> PendingAuditDelta {
+    let mut delta = compute_net_diff_metadata(
+        baseline,
+        current,
+        default_author,
+        merge_attributions,
+        extra_bulk_ops,
+        structural_ops,
+    );
+    stream_net_diff_cells(
+        baseline,
+        current,
+        default_author,
+        cell_attributions,
+        |csh, row, col, vb, vc, author| {
+            delta.cells.push((
+                csh.name.clone(),
+                row,
+                col,
+                AuditSnap::from_cell_view(vb),
+                AuditSnap::from_cell_view(vc),
+                author.clone(),
+            ));
+        },
+    );
     delta
 }
 
@@ -2747,8 +2992,8 @@ impl AuditLog {
         let mut per_author_cells: HashMap<u16, Vec<(String, u32, u32, AuditSnap, AuditSnap)>> = HashMap::new();
         let mut per_author_has_bulk: HashSet<u16> = HashSet::new();
 
-        // 收集本次真实修改的 Blame 更新（避免每保存一次就重建 10 万节点 BTreeMap）
-        let mut blame_updates: Vec<(BlameRecord, usize)> = Vec::with_capacity(delta.cells.len());
+        // 收集本次真实修改的 Blame 更新（内存上限 2 * MAX_BLAME_ENTRIES，避免百万格操作爆内存）
+        let mut blame_collector = BoundedBlameCollector::with_capacity(delta.cells.len());
 
         for (idx, (sheet_name, row, col, before, after, author)) in delta.cells.iter().enumerate() {
             let si = resolve_slot(self, sheet_name);
@@ -2763,7 +3008,7 @@ impl AuditLog {
                     after.clone(),
                 ));
             }
-            blame_updates.push((
+            blame_collector.push(
                 BlameRecord {
                     sheet_idx: si,
                     row: *row,
@@ -2773,7 +3018,7 @@ impl AuditLog {
                     ts_ms,
                 },
                 idx,
-            ));
+            );
             if idx < MAX_COMMIT_CELLS {
                 kept_cells.push(AuditCellChange {
                     sheet_idx: si,
@@ -2921,127 +3166,340 @@ impl AuditLog {
         commit.sig_hex = keypair.sign_digest(&digest)?;
         self.commits.push(commit);
 
-        // 4. 归并有序 Blame（O(N + K) 双指针归并 / 小更新原位二分更新，消除 10 万节点 BTreeMap 重建）；
-        // 若超过 MAX_BLAME_ENTRIES，使用 O(N) select_nth 淘汰最老的 (seq, ts_ms)
-        if !blame_updates.is_empty() {
-            blame_updates.sort_unstable_by_key(|(b, order)| ((b.sheet_idx, b.row, b.col), *order));
-            let mut dedup_updates: Vec<BlameRecord> = Vec::with_capacity(blame_updates.len());
-            for (rec, _) in blame_updates {
-                if let Some(last) = dedup_updates.last_mut()
-                    && (last.sheet_idx, last.row, last.col) == (rec.sheet_idx, rec.row, rec.col)
-                {
-                    *last = rec;
-                } else {
-                    dedup_updates.push(rec);
-                }
-            }
-            // Fast path: when updates are tiny and all hit existing keys, update in place with O(K log N).
-            let mut all_in_place = dedup_updates.len() <= 64 && !self.blame.is_empty();
-            if all_in_place {
-                let mut positions = Vec::with_capacity(dedup_updates.len());
-                for rec in &dedup_updates {
-                    match self
-                        .blame
-                        .binary_search_by_key(&(rec.sheet_idx, rec.row, rec.col), |b| {
-                            (b.sheet_idx, b.row, b.col)
-                        }) {
-                        Ok(pos) => positions.push(pos),
-                        Err(_) => {
-                            all_in_place = false;
-                            break;
-                        }
-                    }
-                }
-                if all_in_place {
-                    for (pos, rec) in positions.into_iter().zip(dedup_updates) {
-                        self.blame[pos] = rec;
-                    }
-                } else {
-                    let old = std::mem::take(&mut self.blame);
-                    let mut merged = Vec::with_capacity(old.len() + dedup_updates.len());
-                    let (mut i, mut j) = (0usize, 0usize);
-                    while i < old.len() && j < dedup_updates.len() {
-                        let ka = (old[i].sheet_idx, old[i].row, old[i].col);
-                        let kb = (
-                            dedup_updates[j].sheet_idx,
-                            dedup_updates[j].row,
-                            dedup_updates[j].col,
-                        );
-                        match ka.cmp(&kb) {
-                            std::cmp::Ordering::Less => {
-                                merged.push(old[i]);
-                                i += 1;
-                            }
-                            std::cmp::Ordering::Greater => {
-                                merged.push(dedup_updates[j]);
-                                j += 1;
-                            }
-                            std::cmp::Ordering::Equal => {
-                                merged.push(dedup_updates[j]);
-                                i += 1;
-                                j += 1;
-                            }
-                        }
-                    }
-                    merged.extend_from_slice(&old[i..]);
-                    merged.extend_from_slice(&dedup_updates[j..]);
-                    self.blame = merged;
-                }
-            } else {
-                let old = std::mem::take(&mut self.blame);
-                let mut merged = Vec::with_capacity(old.len() + dedup_updates.len());
-                let (mut i, mut j) = (0usize, 0usize);
-                while i < old.len() && j < dedup_updates.len() {
-                    let ka = (old[i].sheet_idx, old[i].row, old[i].col);
-                    let kb = (
-                        dedup_updates[j].sheet_idx,
-                        dedup_updates[j].row,
-                        dedup_updates[j].col,
-                    );
-                    match ka.cmp(&kb) {
-                        std::cmp::Ordering::Less => {
-                            merged.push(old[i]);
-                            i += 1;
-                        }
-                        std::cmp::Ordering::Greater => {
-                            merged.push(dedup_updates[j]);
-                            j += 1;
-                        }
-                        std::cmp::Ordering::Equal => {
-                            merged.push(dedup_updates[j]);
-                            i += 1;
-                            j += 1;
-                        }
-                    }
-                }
-                merged.extend_from_slice(&old[i..]);
-                merged.extend_from_slice(&dedup_updates[j..]);
-                self.blame = merged;
-            }
-        }
-        if self.blame.len() > MAX_BLAME_ENTRIES {
-            let excess = self.blame.len() - MAX_BLAME_ENTRIES;
-            let len = self.blame.len();
-            let mut by_age: Vec<usize> = (0..len).collect();
-            by_age.select_nth_unstable_by_key(excess - 1, |&i| {
-                (self.blame[i].seq, self.blame[i].ts_ms, i)
-            });
-            let mut drop_mask = vec![false; len];
-            for &i in &by_age[..excess] {
-                drop_mask[i] = true;
-            }
-            let mut idx = 0usize;
-            self.blame.retain(|_| {
-                let keep = !drop_mask[idx];
-                idx += 1;
-                keep
-            });
-        }
+        // 4. 归并有序 Blame（内存有界、百万格批量操作 O(MAX_BLAME_ENTRIES)）
+        blame_collector.finish_into(&mut self.blame, seq);
 
         // 若超限，自动执行滚动折叠（保留链条连续性，同时产生可导出冷归档包）
         self.compact_if_needed(committer_idx, keypair, ts_ms)?;
 
         Ok(self.commits.last().expect("commit just pushed"))
+    }
+
+    /// 流式比对 `baseline` 与 `current` 并直接生成签名提交：
+    /// 绝不构造百万格 `PendingAuditDelta::cells`，超出 `MAX_COMMIT_CELLS` 的变更以零堆分配直接流式送入 SHA-256，
+    /// 并与 `compute_net_diff_full` + `append_commit_with_state_hash` 产生完全比特一致的 `commit_hash` / `overflow_digest` / `blame`。
+    /// 若无任何净变更且 `!force_commit && external_gap_hash.is_none()`，则不修改日志并返回 `Ok(None)`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_commit_from_diff_with_state_hash(
+        &mut self,
+        baseline: &Workbook,
+        current: &Workbook,
+        state_hash: String,
+        committer: AuditAuthor,
+        keypair: &AuditKeyPair,
+        action: &str,
+        cell_attributions: &HashMap<(u64, u32, u32), AuditAuthor>,
+        merge_attributions: &HashMap<(u64, (u32, u32, u32, u32)), AuditAuthor>,
+        extra_bulk_ops: &[(String, AuditAuthor, String, String)],
+        structural_ops: &[(String, AuditAuthor, crate::structural::Structural)],
+        co_signers_in: &[PeerAttestationInput],
+        external_gap_hash: Option<String>,
+        ts_ms: u64,
+        force_commit: bool,
+    ) -> Result<Option<&AuditCommit>> {
+        let prev_hash = self.head_hash().to_string();
+        let seq = self.head_seq().saturating_add(1);
+        let committer_ref = &committer;
+        let meta = compute_net_diff_metadata(
+            baseline,
+            current,
+            committer_ref,
+            merge_attributions,
+            extra_bulk_ops,
+            structural_ops,
+        );
+
+        let mut initialized = false;
+        let mut committer_idx = 0u16;
+        let mut live_by_name: HashMap<String, u16> = HashMap::new();
+        let mut prev_live: HashMap<String, u16> = HashMap::new();
+        let mut last_sheet_slot: Option<(u64, u16)> = None;
+
+        let mut total_cell_changes: usize = 0;
+        let mut kept_cells: Vec<AuditCellChange> = Vec::with_capacity(MAX_COMMIT_CELLS);
+        let mut overflow_hasher: Option<Sha256> = None;
+        let mut overflow_buf: Vec<u8> = Vec::new();
+        let mut canon_scratch: Vec<u8> = Vec::new();
+
+        let mut per_author_counts: HashMap<u16, u32> = HashMap::new();
+        let mut per_author_cells: HashMap<u16, Vec<(String, u32, u32, AuditSnap, AuditSnap)>> =
+            HashMap::new();
+        let mut per_author_has_bulk: HashSet<u16> = HashSet::new();
+        let mut blame_collector = BoundedBlameCollector::with_capacity(1024);
+
+        let ensure_init = |log: &mut AuditLog,
+                           initialized: &mut bool,
+                           committer_idx: &mut u16,
+                           live_by_name: &mut HashMap<String, u16>,
+                           prev_live: &mut HashMap<String, u16>| {
+            if *initialized {
+                return;
+            }
+            log.version = AUDIT_FORMAT_VERSION;
+            *committer_idx = log.intern_author(committer_ref.clone());
+            let (live, prev) = log.reconcile_sheet_slots(current, &meta.sheet_bindings);
+            *live_by_name = live;
+            *prev_live = prev;
+            for (sheet_name, _, op) in &meta.structural_ops {
+                let si = live_by_name
+                    .get(sheet_name)
+                    .copied()
+                    .or_else(|| prev_live.get(sheet_name).copied())
+                    .unwrap_or_else(|| log.intern_sheet(sheet_name));
+                log.apply_structural_shift_slot(si, op);
+            }
+            *initialized = true;
+        };
+
+        if !meta.bulk_ops.is_empty()
+            || !meta.structural_ops.is_empty()
+            || force_commit
+            || external_gap_hash.is_some()
+        {
+            ensure_init(
+                self,
+                &mut initialized,
+                &mut committer_idx,
+                &mut live_by_name,
+                &mut prev_live,
+            );
+        }
+
+        stream_net_diff_cells(
+            baseline,
+            current,
+            committer_ref,
+            cell_attributions,
+            |csh, row, col, vb, vc, author| {
+                if !initialized {
+                    ensure_init(
+                        self,
+                        &mut initialized,
+                        &mut committer_idx,
+                        &mut live_by_name,
+                        &mut prev_live,
+                    );
+                }
+                let si = if let Some((id, slot)) = last_sheet_slot
+                    && id == csh.identity
+                {
+                    slot
+                } else {
+                    let slot = live_by_name
+                        .get(&csh.name)
+                        .copied()
+                        .or_else(|| prev_live.get(&csh.name).copied())
+                        .unwrap_or_else(|| self.intern_sheet(&csh.name));
+                    last_sheet_slot = Some((csh.identity, slot));
+                    slot
+                };
+                let au = if std::ptr::eq(author, committer_ref) {
+                    committer_idx
+                } else {
+                    self.intern_author_ref(author)
+                };
+                let idx = total_cell_changes;
+                total_cell_changes += 1;
+
+                if au != committer_idx {
+                    *per_author_counts.entry(au).or_insert(0) += 1;
+                    per_author_cells.entry(au).or_default().push((
+                        csh.name.clone(),
+                        row,
+                        col,
+                        AuditSnap::from_cell_view(vb),
+                        AuditSnap::from_cell_view(vc),
+                    ));
+                }
+                blame_collector.push(
+                    BlameRecord {
+                        sheet_idx: si,
+                        row,
+                        col,
+                        author_idx: au,
+                        seq,
+                        ts_ms,
+                    },
+                    idx,
+                );
+                if idx < MAX_COMMIT_CELLS {
+                    kept_cells.push(AuditCellChange {
+                        sheet_idx: si,
+                        row,
+                        col,
+                        before: AuditSnap::from_cell_view(vb),
+                        after: AuditSnap::from_cell_view(vc),
+                        author_idx: au,
+                    });
+                } else {
+                    let h = overflow_hasher.get_or_insert_with(|| {
+                        overflow_buf.reserve(16 * 1024);
+                        let mut hasher = Sha256::new();
+                        hasher.update(b"CELLAN-AUDIT-OVERFLOW-V1\n");
+                        hasher
+                    });
+                    overflow_buf.extend_from_slice(&si.to_le_bytes());
+                    overflow_buf.extend_from_slice(&row.to_le_bytes());
+                    overflow_buf.extend_from_slice(&col.to_le_bytes());
+                    push_cell_view_snap_canonical_buf(vb, &mut overflow_buf, &mut canon_scratch);
+                    push_cell_view_snap_canonical_buf(vc, &mut overflow_buf, &mut canon_scratch);
+                    overflow_buf.extend_from_slice(&au.to_le_bytes());
+                    if overflow_buf.len() >= 16 * 1024 {
+                        h.update(&overflow_buf);
+                        overflow_buf.clear();
+                    }
+                }
+            },
+        );
+
+        if !initialized {
+            return Ok(None);
+        }
+        let overflow_digest = match overflow_hasher {
+            Some(mut h) => {
+                if !overflow_buf.is_empty() {
+                    h.update(&overflow_buf);
+                }
+                hex_encode(&h.finalize())
+            }
+            None => String::new(),
+        };
+
+        let resolve_slot = |log: &mut AuditLog, name: &str| -> u16 {
+            if let Some(&si) = live_by_name.get(name) {
+                return si;
+            }
+            if let Some(&si) = prev_live.get(name) {
+                return si;
+            }
+            log.intern_sheet(name)
+        };
+
+        let mut bulk_ops = Vec::with_capacity(meta.bulk_ops.len() + meta.structural_ops.len() + 1);
+        for (sheet_name, author, op) in &meta.structural_ops {
+            let si = resolve_slot(self, sheet_name);
+            let au = self.intern_author_ref(author);
+            if au != committer_idx {
+                per_author_counts.entry(au).or_insert(0);
+                per_author_has_bulk.insert(au);
+            }
+            bulk_ops.push(AuditBulkOp {
+                author_idx: au,
+                sheet_idx: si,
+                kind: "结构变更".into(),
+                summary: op.label(),
+                range_digest: String::new(),
+            });
+        }
+        for (sheet_name, author, kind, summary, range_digest) in &meta.bulk_ops {
+            let si = resolve_slot(self, sheet_name);
+            let au = self.intern_author_ref(author);
+            if au != committer_idx {
+                per_author_counts.entry(au).or_insert(0);
+                per_author_has_bulk.insert(au);
+            }
+            bulk_ops.push(AuditBulkOp {
+                author_idx: au,
+                sheet_idx: si,
+                kind: kind.clone(),
+                summary: summary.clone(),
+                range_digest: range_digest.clone(),
+            });
+        }
+        if total_cell_changes > MAX_COMMIT_CELLS {
+            let si = kept_cells.first().map(|c| c.sheet_idx).unwrap_or(0);
+            bulk_ops.push(AuditBulkOp {
+                author_idx: committer_idx,
+                sheet_idx: si,
+                kind: "批量截断摘要".into(),
+                summary: format!(
+                    "本次共变更 {} 格（已精确记录前 {} 格，其余 {} 格已以 SHA-256 锚定防篡改）",
+                    total_cell_changes,
+                    MAX_COMMIT_CELLS,
+                    total_cell_changes - MAX_COMMIT_CELLS
+                ),
+                range_digest: overflow_digest.clone(),
+            });
+        }
+
+        let mut attest_by_pubkey: HashMap<String, &PeerAttestationInput> = HashMap::new();
+        for inp in co_signers_in {
+            if !inp.author.pubkey_hex.is_empty() {
+                attest_by_pubkey.insert(inp.author.pubkey_hex.to_ascii_lowercase(), inp);
+            }
+        }
+        let mut co_signers = Vec::new();
+        for (au, cnt) in per_author_counts {
+            if au == committer_idx {
+                continue;
+            }
+            if cnt == 0 && !per_author_has_bulk.contains(&au) {
+                continue;
+            }
+            let expected_digest_bytes = per_author_cells
+                .get(&au)
+                .filter(|c| !c.is_empty())
+                .map(|c| author_contribution_digest(&self.doc_id, seq.saturating_sub(1), c))
+                .unwrap_or([0u8; 32]);
+            let expected_digest_hex = hex_encode(&expected_digest_bytes);
+            let author_pk = self
+                .author_of(au)
+                .map(|a| a.pubkey_hex.to_ascii_lowercase())
+                .unwrap_or_default();
+            let matched_attest = if cnt > 0 && !author_pk.is_empty() {
+                attest_by_pubkey.get(&author_pk).copied().filter(|inp| {
+                    inp.attested_by_peer
+                        && inp.changes_digest.eq_ignore_ascii_case(&expected_digest_hex)
+                        && verify_digest_hex(&author_pk, &expected_digest_bytes, &inp.sig_hex)
+                })
+            } else {
+                None
+            };
+            if let Some(inp) = matched_attest {
+                co_signers.push(CoSignerAttestation {
+                    author_idx: au,
+                    change_count: cnt,
+                    changes_digest: expected_digest_hex,
+                    sig_hex: inp.sig_hex.clone(),
+                    attested_by_peer: true,
+                });
+            } else {
+                co_signers.push(CoSignerAttestation {
+                    author_idx: au,
+                    change_count: cnt,
+                    changes_digest: expected_digest_hex,
+                    sig_hex: String::new(),
+                    attested_by_peer: false,
+                });
+            }
+        }
+        co_signers.sort_by_key(|c| c.author_idx);
+
+        let mut commit = AuditCommit {
+            seq,
+            ts_ms,
+            prev_hash,
+            state_hash,
+            external_gap_hash,
+            committer_idx,
+            action: action.to_string(),
+            cells: kept_cells,
+            total_cell_changes: total_cell_changes as u32,
+            overflow_digest,
+            bulk_ops,
+            co_signers,
+            commit_hash: String::new(),
+            sig_hex: String::new(),
+        };
+        let digest = commit.compute_hash(&self.doc_id);
+        commit.commit_hash = hex_encode(&digest);
+        commit.sig_hex = keypair.sign_digest(&digest)?;
+        self.commits.push(commit);
+
+        blame_collector.finish_into(&mut self.blame, seq);
+        self.compact_if_needed(committer_idx, keypair, ts_ms)?;
+
+        Ok(Some(self.commits.last().expect("commit just pushed")))
     }
 
     /// 检查提交数与压缩后字节体积是否超过硬上限；超出则将最老的一批提交折叠为带签名与 Merkle 根的 `AuditRollup`
@@ -6043,5 +6501,157 @@ mod tests {
         wb.sheets[0].set(0, 0, Cell { value: Value::Number(42.0), formula: None });
         assert_eq!(workbook_state_hash_inner(&wb, false), ref_hash(&wb, false));
         assert_eq!(workbook_state_hash_inner(&wb, true), ref_hash(&wb, true));
+    }
+
+    #[test]
+    fn streaming_append_commit_from_diff_matches_materialized_path_bit_for_bit() {
+        let kp_a = generate_keypair().unwrap();
+        let kp_b = generate_keypair().unwrap();
+        let author_a = test_author("Alice", &kp_a);
+        let author_b = test_author("Bob", &kp_b);
+
+        let mut base = Workbook::new_blank();
+        base.sheets[0].name = "Data".into();
+        base.sheets.push(Sheet::new("Extra"));
+        for r in 0..300u32 {
+            base.sheets[0].set(r, 0, Cell { value: Value::Number(r as f64), formula: None });
+            base.sheets[0].set(r, 1, Cell { value: Value::Text(format!("row_{r}").into()), formula: None });
+        }
+        base.sheets[0].set(0, 2, Cell { value: Value::Number(-0.0), formula: None });
+        base.sheets[0].set(1, 2, Cell { value: Value::Number(f64::NAN), formula: None });
+        base.sheets[0].set(2, 2, Cell { value: Value::Bool(true), formula: None });
+        base.sheets[0].set(3, 2, Cell { value: Value::Error(crate::formula::ErrKind::Div0), formula: None });
+        base.sheets[0].set(4, 2, Cell { value: Value::Number(10.0), formula: Some("=SUM(A1:A5)".into()) });
+
+        let mut cur = base.clone();
+        let long_text = "超长审计文本_".repeat(120);
+        assert!(long_text.len() > MAX_SNAP_TEXT_LEN);
+        let mut cell_attrs: HashMap<(u64, u32, u32), AuditAuthor> = HashMap::new();
+        let s0_id = cur.sheets[0].identity;
+        // Modify > MAX_COMMIT_CELLS (120) so overflow_digest + co_signers + blame are all exercised.
+        for r in 0..220u32 {
+            cur.sheets[0].set(r, 0, Cell { value: Value::Number((r as f64) * 1.5 + 0.125), formula: None });
+            if r % 3 == 0 {
+                cell_attrs.insert((s0_id, r, 0), author_b.clone());
+            }
+        }
+        cur.sheets[0].set(0, 1, Cell { value: Value::Text("多行\r\n文本\r结束".into()), formula: None });
+        cur.sheets[0].set(1, 1, Cell { value: Value::Text(long_text.into()), formula: None });
+        cur.sheets[0].set(2, 1, Cell { value: Value::Empty, formula: None });
+        cur.sheets[0].set(0, 2, Cell { value: Value::Number(f64::NAN), formula: None });
+        cur.sheets[0].set(1, 2, Cell { value: Value::Number(0.0), formula: None });
+        cur.sheets[0].set(4, 2, Cell { value: Value::Number(99.0), formula: Some("  = SUM(A1:A10)\r\n".into()) });
+        cur.sheets[0].merges.push((0, 0, 1, 1));
+        cur.sheets.remove(1);
+
+        let ts0 = 1_700_000_000_000u64;
+        let ts1 = 1_700_000_060_000u64;
+        let mut log_mat = AuditLog::enable(&base, author_a.clone(), &kp_a, ts0).unwrap();
+        let mut log_stream = log_mat.clone();
+        let state_hash = workbook_state_hash(&cur);
+
+        // Path A: legacy materialized compute_net_diff_full + append_commit_with_state_hash
+        let delta = compute_net_diff_full(
+            &base,
+            &cur,
+            &author_a,
+            &cell_attrs,
+            &HashMap::new(),
+            &[],
+            &[],
+        );
+        let c_mat = log_mat
+            .append_commit_with_state_hash(
+                &cur,
+                state_hash.clone(),
+                author_a.clone(),
+                &kp_a,
+                "保存修改",
+                &delta,
+                &[],
+                None,
+                ts1,
+            )
+            .unwrap()
+            .clone();
+
+        // Path B: zero-materialization streaming append_commit_from_diff_with_state_hash
+        let c_stream = log_stream
+            .append_commit_from_diff_with_state_hash(
+                &base,
+                &cur,
+                state_hash,
+                author_a,
+                &kp_a,
+                "保存修改",
+                &cell_attrs,
+                &HashMap::new(),
+                &[],
+                &[],
+                &[],
+                None,
+                ts1,
+                false,
+            )
+            .unwrap()
+            .expect("must append commit")
+            .clone();
+
+        assert_eq!(c_stream.seq, c_mat.seq);
+        assert_eq!(c_stream.prev_hash, c_mat.prev_hash);
+        assert_eq!(c_stream.state_hash, c_mat.state_hash);
+        assert_eq!(c_stream.total_cell_changes, c_mat.total_cell_changes);
+        assert_eq!(c_stream.cells, c_mat.cells);
+        assert_eq!(c_stream.overflow_digest, c_mat.overflow_digest);
+        assert_eq!(c_stream.bulk_ops, c_mat.bulk_ops);
+        assert_eq!(c_stream.co_signers, c_mat.co_signers);
+        assert_eq!(c_stream.commit_hash, c_mat.commit_hash);
+        assert_eq!(log_stream.blame, log_mat.blame);
+
+        let verify_stream = log_stream.verify_against_workbook(&cur);
+        let verify_mat = log_mat.verify_against_workbook(&cur);
+        assert_eq!(verify_stream.severity, verify_mat.severity);
+        assert_eq!(verify_stream.issues.len(), verify_mat.issues.len());
+        assert_ne!(verify_stream.severity, AuditSeverity::Tampered);
+        assert!(!verify_stream.issues.iter().any(|i| i.kind == AuditIssueKind::ExternalModification));
+    }
+
+    #[test]
+    fn bounded_blame_collector_caps_memory_and_matches_full_eviction() {
+        let mut blame: Vec<BlameRecord> = (0..1000u32)
+            .map(|r| BlameRecord {
+                sheet_idx: 0,
+                row: r,
+                col: 0,
+                author_idx: 0,
+                seq: 1,
+                ts_ms: 1000,
+            })
+            .collect();
+        // Exceed MAX_BLAME_ENTRIES in a single newer commit (seq=2, ts_ms=2000).
+        let total_new = MAX_BLAME_ENTRIES + 5_000;
+        let mut collector = BoundedBlameCollector::with_capacity(total_new);
+        for i in 0..total_new {
+            collector.push(
+                BlameRecord {
+                    sheet_idx: 0,
+                    row: i as u32,
+                    col: 1,
+                    author_idx: 1,
+                    seq: 2,
+                    ts_ms: 2000,
+                },
+                i,
+            );
+            assert!(
+                collector.buf.len() <= MAX_BLAME_ENTRIES * 2,
+                "collector must stay bounded during streaming"
+            );
+        }
+        collector.finish_into(&mut blame, 2);
+        assert_eq!(blame.len(), MAX_BLAME_ENTRIES);
+        assert!(blame.iter().all(|r| r.seq == 2 && r.ts_ms == 2000));
+        // Must remain strictly sorted by (sheet_idx, row, col).
+        assert!(blame.windows(2).all(|w| (w[0].sheet_idx, w[0].row, w[0].col) < (w[1].sheet_idx, w[1].row, w[1].col)));
     }
 }

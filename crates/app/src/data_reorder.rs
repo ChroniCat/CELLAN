@@ -1204,35 +1204,20 @@ impl SheetApp {
                     }
                     Operation::Multi { keys, header, horizontal, styles, cf_book } => {
                         sort_filter::validate_sort_region(&snapshot, rect)?;
-                        let needs_rich = *horizontal
-                            || styles.is_some()
-                            || keys.iter().any(|k| {
-                                !k.ignore_case
-                                    || matches!(
-                                        k.mode,
-                                        data_tools::SortMode::FillColor(_)
-                                            | data_tools::SortMode::FontColor(_) | data_tools::SortMode::Icon { .. }
-                                    )
-                            });
-                        if needs_rich {
-                            let changes = data_tools::plan_sort_multi_with_context(
-                                &snapshot,
-                                styles.as_deref(),
-                                cf_book.as_deref(),
-                                index,
-                                rect,
-                                keys,
-                                *header,
-                                *horizontal,
-                            )?;
-                            changes.apply(&mut prepared);
-                            return Ok((snapshot, prepared, PreparedChanges::Cells(changes)));
-                        }
-                        match data_tools::plan_large_sort_multi(&snapshot,index,rect,keys,*header)? {
+                        match data_tools::plan_large_sort_multi_with_context(
+                            &snapshot,
+                            styles.as_deref(),
+                            cf_book.as_deref(),
+                            index,
+                            rect,
+                            keys,
+                            *header,
+                            *horizontal,
+                        )? {
                             data_tools::MultiSortPlan::Compact(order) => Some(order),
                             data_tools::MultiSortPlan::Cells(changes) => {
                                 changes.apply(&mut prepared);
-                                return Ok((snapshot,prepared,PreparedChanges::Cells(changes)));
+                                return Ok((snapshot, prepared, PreparedChanges::Cells(changes)));
                             }
                         }
                     }

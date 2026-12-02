@@ -942,21 +942,42 @@ impl DocumentTasks {
                     let cur_state_hash = sheetcore::audit::workbook_state_hash(&snapshot);
                     let state_changed = existing_log.head_state_hash() != Some(cur_state_hash.as_str());
                     let mut effective_gap = ctx.external_gap_hash.clone();
-                    let delta = if let Some(base) = ctx.baseline.as_deref() {
-                        sheetcore::audit::compute_net_diff_full(
+                    if let Some(base) = ctx.baseline.as_deref() {
+                        let mut next_log = (**existing_log).clone();
+                        let commit_ts = now_ms.max(next_log.head().map(|c| c.ts_ms).unwrap_or(0));
+                        match next_log.append_commit_from_diff_with_state_hash(
                             base,
                             &snapshot,
-                            &ctx.committer,
+                            cur_state_hash,
+                            ctx.committer,
+                            &ctx.keypair,
+                            &ctx.action,
                             &ctx.cell_attributions,
                             &ctx.merge_attributions,
                             &ctx.bulk_ops,
                             &ctx.structural_ops,
-                        )
+                            &ctx.co_signers,
+                            effective_gap,
+                            commit_ts,
+                            state_changed,
+                        ) {
+                            Ok(Some(_)) => {
+                                next_log.bind_workbook_sheets(&mut snapshot);
+                                snapshot.audit.log = Some(std::sync::Arc::new(next_log));
+                                snapshot.audit.stripped_marker = None;
+                                snapshot.audit.parse_error = None;
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                let _ = tx.send(Err(format!("生成防篡改审计签名失败: {e:#}")));
+                                return;
+                            }
+                        }
                     } else {
                         // 防御性兜底：若基线意外缺失且正文状态已变更，绝不允许静默签出“0 格修改 / 核验通过”
-                        let mut d = sheetcore::audit::PendingAuditDelta::default();
+                        let mut delta = sheetcore::audit::PendingAuditDelta::default();
                         for (sheet_name, author, kind, summary) in &ctx.bulk_ops {
-                            d.bulk_ops.push((
+                            delta.bulk_ops.push((
                                 sheet_name.clone(),
                                 author.clone(),
                                 kind.clone(),
@@ -964,9 +985,9 @@ impl DocumentTasks {
                                 String::new(),
                             ));
                         }
-                        d.structural_ops.extend(ctx.structural_ops.iter().cloned());
+                        delta.structural_ops.extend(ctx.structural_ops.iter().cloned());
                         for sh in &snapshot.sheets {
-                            d.sheet_bindings.push(sheetcore::audit::SheetAuditBinding {
+                            delta.sheet_bindings.push(sheetcore::audit::SheetAuditBinding {
                                 identity: sh.identity,
                                 audit_slot_hint: sh.audit_sheet_idx,
                                 old_name: sh.audit_sheet_idx.map(|_| sh.name.clone()),
@@ -977,7 +998,7 @@ impl DocumentTasks {
                             if effective_gap.is_none() {
                                 effective_gap = Some(cur_state_hash.clone());
                             }
-                            d.bulk_ops.push((
+                            delta.bulk_ops.push((
                                 "(工作簿)".into(),
                                 ctx.committer.clone(),
                                 "恢复缺口".into(),
@@ -985,31 +1006,30 @@ impl DocumentTasks {
                                 String::new(),
                             ));
                         }
-                        d
-                    };
-                    if !delta.is_empty() || state_changed || effective_gap.is_some() {
-                        let mut next_log = (**existing_log).clone();
-                        let commit_ts = now_ms.max(next_log.head().map(|c| c.ts_ms).unwrap_or(0));
-                        match next_log.append_commit_with_state_hash(
-                            &snapshot,
-                            cur_state_hash,
-                            ctx.committer,
-                            &ctx.keypair,
-                            &ctx.action,
-                            &delta,
-                            &ctx.co_signers,
-                            effective_gap,
-                            commit_ts,
-                        ) {
-                            Ok(_) => {
-                                next_log.bind_workbook_sheets(&mut snapshot);
-                                snapshot.audit.log = Some(std::sync::Arc::new(next_log));
-                                snapshot.audit.stripped_marker = None;
-                                snapshot.audit.parse_error = None;
-                            }
-                            Err(e) => {
-                                let _ = tx.send(Err(format!("生成防篡改审计签名失败: {e:#}")));
-                                return;
+                        if !delta.is_empty() || state_changed || effective_gap.is_some() {
+                            let mut next_log = (**existing_log).clone();
+                            let commit_ts = now_ms.max(next_log.head().map(|c| c.ts_ms).unwrap_or(0));
+                            match next_log.append_commit_with_state_hash(
+                                &snapshot,
+                                cur_state_hash,
+                                ctx.committer,
+                                &ctx.keypair,
+                                &ctx.action,
+                                &delta,
+                                &ctx.co_signers,
+                                effective_gap,
+                                commit_ts,
+                            ) {
+                                Ok(_) => {
+                                    next_log.bind_workbook_sheets(&mut snapshot);
+                                    snapshot.audit.log = Some(std::sync::Arc::new(next_log));
+                                    snapshot.audit.stripped_marker = None;
+                                    snapshot.audit.parse_error = None;
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(Err(format!("生成防篡改审计签名失败: {e:#}")));
+                                    return;
+                                }
                             }
                         }
                     }

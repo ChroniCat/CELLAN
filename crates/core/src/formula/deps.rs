@@ -2431,6 +2431,45 @@ fn extract_flat_deps(
     }
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn is_structural_stable(
+    cell_value_empty: bool,
+    old_was_structural_sensitive: bool,
+    new_flags: u16,
+    old_compact: &[CompactRect],
+    new_compact: &[CompactRect],
+    sheet: usize,
+    shift: &crate::refs::Shift,
+    op: &crate::structural::Structural,
+) -> bool {
+    !cell_value_empty
+        && !old_was_structural_sensitive
+        && (new_flags & (DEP_FLAG_STRUCTURAL_SENSITIVE | DEP_FLAG_RUNTIME | DEP_FLAG_VOLATILE_REF))
+            == 0
+        && new_compact.len() == old_compact.len()
+        && old_compact.iter().zip(new_compact).all(|(r, n)| {
+            if r.is_point() {
+                let relocated = if r.sheet as usize == sheet {
+                    crate::sync::shift_structural_coord(r.r1, r.c1, op)
+                        .map(|(row, col)| (r.sheet, row, col))
+                } else {
+                    Some((r.sheet, r.r1, r.c1))
+                };
+                n.is_point()
+                    && relocated
+                        .is_some_and(|(s, row, col)| s == n.sheet && row == n.r1 && col == n.c1)
+            } else {
+                *r == *n
+                    && ((r.sheet as usize != sheet)
+                        || (match shift.axis {
+                            crate::refs::Axis::Row => r.r2,
+                            crate::refs::Axis::Col => r.c2,
+                        }) < shift.at)
+            }
+        })
+}
+
 impl Deps {
     pub fn build(wb: &crate::Workbook) -> Deps {
         Self::build_filtered(wb, None)
@@ -2980,7 +3019,7 @@ impl Deps {
         self.tombstones = 0;
     }
 
-    pub fn update_cell(&mut self, wb: &crate::Workbook, key: CellKey) {
+    fn remove_formula_key(&mut self, key: CellKey) {
         if let Some(old_len) = self.refs.remove_len(&key) {
             self.rect_count -= old_len;
         }
@@ -3010,6 +3049,65 @@ impl Deps {
         {
             self.tombstones += 1;
         }
+    }
+
+    fn apply_built_flags(&mut self, key: CellKey, flags: u16) {
+        if (flags & DEP_FLAG_INDIRECT_DEF) != 0 {
+            self.indirect_definitions.insert(key);
+        }
+        if (flags & DEP_FLAG_STRUCTURAL_SENSITIVE) != 0 {
+            self.structural_sensitive.insert(key);
+        }
+        if (flags & DEP_FLAG_VISIBILITY) != 0 {
+            self.visibility.insert(key);
+        }
+        if (flags & DEP_FLAG_SPILL_OP) != 0 {
+            self.has_spill_op_refs = true;
+        }
+        if (flags & DEP_FLAG_RUNTIME) != 0 {
+            self.runtime_refs.insert(key);
+        }
+        if (flags & DEP_FLAG_VOLATILE_REF) != 0 {
+            self.volatile_refs.insert(key);
+        }
+        if (flags & DEP_FLAG_VOLATILE) != 0 {
+            self.volatile.insert(key);
+            if (flags & DEP_FLAG_HAS_TODAY) != 0
+                && (flags & DEP_FLAG_HAS_OTHER_VOLATILE) == 0
+                && (flags & DEP_FLAG_VOLATILE_REF) == 0
+            {
+                self.today_only_cells.insert(key);
+            }
+        }
+    }
+
+    fn insert_built_incremental(&mut self, entry: BuiltEntry, rects: &[CompactRect]) {
+        let key = entry.key.to_key();
+        self.apply_built_flags(key, entry.flags);
+        if entry.rect_len == 0 {
+            return;
+        }
+        let rs = entry.rect_start as usize;
+        let re = rs + entry.rect_len as usize;
+        let slice = &rects[rs..re];
+        let id = self.alloc_slot(key);
+        self.formula_ids.insert(key, Some(id));
+        for &r in slice {
+            if r.is_point() {
+                self.points_by_col
+                    .get_or_default_mut((r.sheet, r.c1))
+                    .push_unsorted(r.r1, id);
+            } else {
+                self.register_area(r, id);
+            }
+        }
+        self.rect_count += slice.len();
+        self.refs
+            .insert(key, FormulaRefs::from_compact(slice.to_vec()));
+    }
+
+    pub fn update_cell(&mut self, wb: &crate::Workbook, key: CellKey) {
+        self.remove_formula_key(key);
         self.maybe_compact_tombstones();
 
         if let Some(cell) = wb.sheets.get(key.0).and_then(|s| s.get(key.1, key.2))
@@ -3144,6 +3242,213 @@ impl Deps {
         Some(next)
     }
 
+    /// Collect all existing formula keys (`old`) in `self` that are potentially affected by
+    /// `(sheet, op)` using the reverse point/area indexes and sorted CSR keys, avoiding an
+    /// $O(N_{\text{all formulas}})$ scan across unrelated sheets.
+    /// Returns `None` if `limit` is exceeded.
+    fn collect_structural_affected_old(
+        &self,
+        wb: &crate::Workbook,
+        sheet: usize,
+        op: &crate::structural::Structural,
+        limit: Option<usize>,
+    ) -> Option<FxHashSet<CellKey>> {
+        let shift = op.reference_shift();
+        let sheet_u32 = u32::try_from(sheet).ok()?;
+        let sheet_has_tables = wb.sheets.get(sheet).is_some_and(|s| !s.tables.is_empty());
+        let mut affected: FxHashSet<CellKey> = FxHashSet::default();
+        let push = |affected: &mut FxHashSet<CellKey>, key: CellKey| -> bool {
+            affected.insert(key);
+            limit.is_none_or(|lim| affected.len() <= lim)
+        };
+        let moves = |k: CellKey| -> bool {
+            k.0 == sheet
+                && crate::sync::shift_structural_coord(k.1, k.2, op) != Some((k.1, k.2))
+        };
+
+        // 1. Dynamic / volatile-ref formulas (INDIRECT, dynamic OFFSET, undefined names, etc.)
+        for &k in self.volatile_refs.iter() {
+            if !push(&mut affected, k) {
+                return None;
+            }
+        }
+
+        // 2. Structural-sensitive formulas on the edited sheet, referencing the edited sheet
+        //    (e.g. FORMULATEXT(EditedSheet!A1)), using tables on the edited sheet, or without
+        //    static rects. Formulas on other sheets with no reference to `sheet` are unaffected.
+        for &k in self.structural_sensitive.iter() {
+            let relevant = k.0 == sheet
+                || (sheet_has_tables && self.indirect_definitions.contains(&k))
+                || self.refs.get(&k).is_none_or(|refs| {
+                    refs.as_slice()
+                        .iter()
+                        .any(|r| r.sheet == sheet_u32)
+                });
+            if relevant && !push(&mut affected, k) {
+                return None;
+            }
+        }
+
+        // 3. Formulas located on `sheet` whose own coordinate moves or is deleted.
+        let base_keys = &self.refs.base_keys[..self.refs.base_len];
+        if !base_keys.is_empty() {
+            let lo = match shift.axis {
+                crate::refs::Axis::Row => {
+                    base_keys.partition_point(|ck| (ck.sheet, ck.row) < (sheet_u32, shift.at))
+                }
+                crate::refs::Axis::Col => base_keys.partition_point(|ck| ck.sheet < sheet_u32),
+            };
+            let hi = base_keys.partition_point(|ck| ck.sheet <= sheet_u32);
+            let has_ov = !self.refs.overlay.is_empty();
+            for &ck in &base_keys[lo..hi] {
+                if shift.axis == crate::refs::Axis::Col && ck.col < shift.at {
+                    continue;
+                }
+                let k = ck.to_key();
+                if has_ov && self.refs.overlay.get(&k).is_some_and(Option::is_none) {
+                    continue;
+                }
+                if moves(k) && !push(&mut affected, k) {
+                    return None;
+                }
+            }
+        }
+        if !self.refs.overlay.is_empty() {
+            for (&k, v) in self.refs.overlay.iter() {
+                if v.is_some() && moves(k) && !push(&mut affected, k) {
+                    return None;
+                }
+            }
+        }
+        for &k in self
+            .volatile
+            .iter()
+            .chain(self.visibility.iter())
+            .chain(self.indirect_definitions.iter())
+        {
+            if moves(k) && !push(&mut affected, k) {
+                return None;
+            }
+        }
+
+        // 4. Reverse point-reference index on `sheet` at coord >= shift.at.
+        for (&(s, c), col) in self.points_by_col.iter() {
+            if s != sheet_u32 {
+                continue;
+            }
+            match shift.axis {
+                crate::refs::Axis::Col => {
+                    if c < shift.at {
+                        continue;
+                    }
+                    for &(_, id) in col.sorted.iter().chain(col.unsorted.iter()) {
+                        if let Some(k) = self.slots.get(id)
+                            && !push(&mut affected, k)
+                        {
+                            return None;
+                        }
+                    }
+                }
+                crate::refs::Axis::Row => {
+                    let start = col.sorted.partition_point(|&(r, _)| r < shift.at);
+                    for &(_, id) in &col.sorted[start..] {
+                        if let Some(k) = self.slots.get(id)
+                            && !push(&mut affected, k)
+                        {
+                            return None;
+                        }
+                    }
+                    for &(r, id) in col.unsorted.iter() {
+                        if r >= shift.at
+                            && let Some(k) = self.slots.get(id)
+                            && !push(&mut affected, k)
+                        {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Reverse shared-area index on `sheet` where rect end >= shift.at.
+        let has_watches = !self.spill_watches.is_empty();
+        for i in 0..self.areas.len() {
+            let Some(area) = self.areas.get(i) else {
+                continue;
+            };
+            if area.rect.sheet != sheet_u32 {
+                continue;
+            }
+            let end = match shift.axis {
+                crate::refs::Axis::Row => area.rect.r2,
+                crate::refs::Axis::Col => area.rect.c2,
+            };
+            if end < shift.at {
+                continue;
+            }
+            let ok = area.visit_subscribers(&mut |id| {
+                if let Some(k) = self.slots.get(id)
+                    && (!has_watches || self.get_formula_id(k) == Some(id))
+                    && !push(&mut affected, k)
+                {
+                    return false;
+                }
+                true
+            });
+            if !ok {
+                return None;
+            }
+        }
+
+        Some(affected)
+    }
+
+    /// Incrementally synchronize `spill_watches` against `wb` without tombstoning unchanged watches.
+    fn sync_spill_watches_incremental(&mut self, wb: &crate::Workbook) {
+        let mut stale = Vec::new();
+        for &anchor in self.spill_watches.keys() {
+            let keep = wb.sheets.get(anchor.0).is_some_and(|sh| {
+                let cref = crate::CellRef::new(anchor.1, anchor.2);
+                sh.spill_shapes
+                    .get(&cref)
+                    .is_some_and(|&(h, w)| h > 1 || w > 1 || h == 0 || w == 0)
+                    || sh
+                        .get(anchor.1, anchor.2)
+                        .is_some_and(|c| c.formula.is_some() && super::is_cached_spill_error(&c.value))
+            });
+            if !keep {
+                stale.push(anchor);
+            }
+        }
+        for key in stale {
+            if let Some((old_id, _)) = self.spill_watches.remove(&key)
+                && self.slots.tombstone(old_id)
+            {
+                self.tombstones += 1;
+            }
+            self.untracked_spill_errors.remove(&key);
+        }
+        for (si, sh) in wb.sheets.iter().enumerate() {
+            for (&anchor, &(h, w)) in &sh.spill_shapes {
+                let key = (si, anchor.row, anchor.col);
+                if h > 1 || w > 1 {
+                    let expected = CompactRect::from_rect(Rect {
+                        sheet: si,
+                        r1: i64::from(anchor.row),
+                        c1: i64::from(anchor.col),
+                        r2: (i64::from(anchor.row) + i64::from(h) - 1).min(1_048_575),
+                        c2: (i64::from(anchor.col) + i64::from(w) - 1).min(16_383),
+                    });
+                    if self.spill_watches.get(&key).map(|(_, r)| *r) != expected {
+                        self.index_cell_spill(wb, key, false);
+                    }
+                } else if h == 0 || w == 0 {
+                    self.index_cell_spill(wb, key, true);
+                }
+            }
+        }
+    }
+
     /// Reindex a broad edit on the worker. A cached scalar remains valid when
     /// every point reference still denotes the very same cell and every multi-cell
     /// range lies on an unedited sheet or strictly before `shift.at`.
@@ -3157,11 +3462,9 @@ impl Deps {
         if !self.supports_structural(wb) {
             return None;
         }
-        let mut next = Self {
-            computed_baseline: true,
-            ..Default::default()
-        };
-        let mut seeds = Vec::new();
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         let shift = op.reference_shift();
         let relocate = |(si, r, c): CellKey| {
             if si == sheet {
@@ -3170,130 +3473,49 @@ impl Deps {
                 Some((si, r, c))
             }
         };
-        let has_tables = wb.sheets.iter().any(|s| !s.tables.is_empty());
-        let name_index = super::NameIndex::build_if_needed(wb);
-        let mut visited_old: FxHashSet<CellKey> = FxHashSet::default();
-        let mut visited_new: FxHashSet<CellKey> = FxHashSet::default();
-        let all_old = self
-            .refs
-            .keys()
-            .chain(self.structural_sensitive.iter().copied())
-            .chain(self.volatile.iter().copied())
-            .chain(self.volatile_refs.iter().copied());
-        for old in all_old {
-            if !visited_old.insert(old) {
-                continue;
-            }
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return None;
-            }
-            let Some(key) = relocate(old) else { continue };
-            visited_new.insert(key);
-            let old_compact = self.refs.get(&old).map(|r| r.as_slice()).unwrap_or(&[]);
-            if !self.structural_sensitive.contains(&old)
-                && !self.volatile_refs.contains(&old)
-                && key == old
-                && !old_compact.iter().any(|r| {
-                    r.sheet as usize == sheet
-                        && (match shift.axis {
-                            crate::refs::Axis::Row => r.r2,
-                            crate::refs::Axis::Col => r.c2,
-                        }) >= shift.at
-                })
-            {
-                next.insert_building(
-                    key,
-                    Dependencies {
-                        rects: old_compact.iter().copied().map(CompactRect::to_rect).collect(),
-                        volatile: self.volatile.contains(&old),
-                        volatile_ref: self.volatile_refs.contains(&old),
-                        visibility: self.visibility.contains(&old),
-                        indirect_definition: self.indirect_definitions.contains(&old),
-                        ..Default::default()
-                    },
-                );
-                continue;
-            }
-            let cell = wb.sheets[key.0].get(key.1, key.2)?;
-            let formula = cell.formula.as_ref()?;
-            let mut info = dependencies_arc(wb, name_index.as_ref(), has_tables, key, formula);
-            info.cached_spill_error = super::is_cached_spill_error(&cell.value);
-            let stable = cell.value != crate::Value::Empty
-                && !self.structural_sensitive.contains(&old)
-                && !info.structural_sensitive
-                && !info.runtime
-                && !info.volatile_ref
-                && info.rects.len() == old_compact.len()
-                && old_compact.iter().zip(&info.rects).all(|(r, n)| {
-                    if r.is_point() {
-                        n.r1 == n.r2
-                            && n.c1 == n.c2
-                            && relocate((r.sheet as usize, r.r1, r.c1)).is_some_and(
-                                |(s, row, col)| {
-                                    s == n.sheet && i64::from(row) == n.r1 && i64::from(col) == n.c1
-                                },
-                            )
-                    } else {
-                        let unchanged_rect = r.to_rect() == *n;
-                        let untouched_by_axis = (r.sheet as usize != sheet)
-                            || (match shift.axis {
-                                crate::refs::Axis::Row => r.r2,
-                                crate::refs::Axis::Col => r.c2,
-                            }) < shift.at;
-                        unchanged_rect && untouched_by_axis
-                    }
-                });
-            if !stable {
-                seeds.push(key);
-            }
-            next.insert_building(key, info);
-        }
 
-        // Row insertion inside a Table may fill calculated-column formulas into the newly
-        // inserted rows (see `Sheet::apply_table_row_fills`). Index and evaluate them too.
+        let affected_old = self.collect_structural_affected_old(wb, sheet, op, None)?;
+
+        // Newly filled Table calculated-column formulas on `sheet` (InsertRows only).
+        let mut table_new_keys: Vec<CellKey> = Vec::new();
         if let crate::structural::Structural::InsertRows { at, n } = *op
             && n > 0
             && let Some(sh) = wb.sheets.get(sheet)
             && !sh.tables.is_empty()
+            && sh.has_formulas()
         {
             let r_end = at.saturating_add(n - 1);
             for t in &sh.tables {
                 let (_, c1, _, c2) = t.range;
                 for (cref, cell) in sh.iter_rect((at, c1, r_end, c2)) {
-                    if let Some(f) = cell.formula.as_ref() {
-                        let key = (sheet, cref.row, cref.col);
-                        if visited_new.insert(key) {
-                            let mut info =
-                                dependencies_arc(wb, name_index.as_ref(), has_tables, key, f);
-                            info.cached_spill_error = super::is_cached_spill_error(&cell.value);
-                            seeds.push(key);
-                            next.insert_building(key, info);
-                        }
+                    if cell.formula.is_some() {
+                        table_new_keys.push((sheet, cref.row, cref.col));
                     }
                 }
             }
+            if table_new_keys.len() > 1 {
+                table_new_keys.sort_unstable();
+                table_new_keys.dedup();
+            }
         }
 
-        let mut blocked_spills = Vec::new();
-        for (si, sh) in wb.sheets.iter().enumerate() {
+        // Spill shapes and spill watches touching `shift` on `sheet`.
+        let mut spill_seeds: Vec<CellKey> = Vec::new();
+        let mut stale_watch_anchors: Vec<CellKey> = Vec::new();
+        if let Some(sh) = wb.sheets.get(sheet) {
             for (&anchor, &(h, w)) in &sh.spill_shapes {
-                let key = (si, anchor.row, anchor.col);
-                let touches_shift = si == sheet
-                    && (h == 0
-                        || w == 0
-                        || match shift.axis {
-                            crate::refs::Axis::Row => {
-                                anchor.row.saturating_add(h.saturating_sub(1)) >= shift.at
-                            }
-                            crate::refs::Axis::Col => {
-                                anchor.col.saturating_add(w.saturating_sub(1)) >= shift.at
-                            }
-                        });
+                let touches_shift = h == 0
+                    || w == 0
+                    || match shift.axis {
+                        crate::refs::Axis::Row => {
+                            anchor.row.saturating_add(h.saturating_sub(1)) >= shift.at
+                        }
+                        crate::refs::Axis::Col => {
+                            anchor.col.saturating_add(w.saturating_sub(1)) >= shift.at
+                        }
+                    };
                 if touches_shift {
-                    seeds.push(key);
-                }
-                if h == 0 || w == 0 {
-                    blocked_spills.push(key);
+                    spill_seeds.push((sheet, anchor.row, anchor.col));
                 }
             }
         }
@@ -3303,10 +3525,480 @@ impl Deps {
                     crate::refs::Axis::Row => watch_rect.r2,
                     crate::refs::Axis::Col => watch_rect.c2,
                 };
-                if end >= shift.at
-                    && let Some(new_anchor) = relocate(old_anchor)
+                if end >= shift.at {
+                    stale_watch_anchors.push(old_anchor);
+                    if let Some(new_anchor) = relocate(old_anchor) {
+                        spill_seeds.push(new_anchor);
+                    }
+                }
+            }
+        }
+
+        // Regime 1: Zero formulas, table fills, or spills affected -> O(1) clone!
+        if affected_old.is_empty()
+            && table_new_keys.is_empty()
+            && spill_seeds.is_empty()
+            && stale_watch_anchors.is_empty()
+        {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
+            return Some(self.clone());
+        }
+
+        let has_tables = wb.sheets.iter().any(|s| !s.tables.is_empty());
+        let sheet_index = super::SheetNameIndex::build_if_needed(wb);
+        let sheet_ix_ref = sheet_index.as_ref();
+        let name_index = super::NameIndex::build_if_needed(wb);
+        let name_ix_ref = name_index.as_ref();
+
+        // Regime 2: Localized incremental CoW update on a small affected subset.
+        if affected_old.len() <= 2_048 && affected_old.len().saturating_mul(4) <= self.slots.len()
+        {
+            let mut next = self.fork_isolated();
+            next.computed_baseline = true;
+            // Phase A: remove all affected old keys BEFORE inserting relocated keys so shifted
+            // coordinates never collide with each other.
+            for &old in &affected_old {
+                next.remove_formula_key(old);
+            }
+            for &old_anchor in &stale_watch_anchors {
+                if let Some((old_wid, _)) = next.spill_watches.remove(&old_anchor)
+                    && next.slots.tombstone(old_wid)
                 {
-                    seeds.push(new_anchor);
+                    next.tombstones += 1;
+                }
+            }
+            // Phase B: re-extract and insert relocated surviving formulas + new table formulas.
+            let mut seeds = spill_seeds;
+            let mut visited_new: FxHashSet<CellKey> = FxHashSet::default();
+            let mut rects_scratch: Vec<CompactRect> = Vec::with_capacity(16);
+            for &old in &affected_old {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return None;
+                }
+                let Some(key) = relocate(old) else {
+                    continue;
+                };
+                visited_new.insert(key);
+                let sh = &wb.sheets[key.0];
+                let formula = sh.formula_arc_of(key.1, key.2)?;
+                let val = sh.value_ref(key.1, key.2);
+                let is_spill_err = super::is_cached_spill_error(val.as_ref());
+                rects_scratch.clear();
+                let entry = extract_flat_deps(
+                    wb,
+                    sheet_ix_ref,
+                    name_ix_ref,
+                    has_tables,
+                    key,
+                    formula,
+                    is_spill_err,
+                    &mut rects_scratch,
+                );
+                let old_compact = self.refs.get(&old).map(|r| r.as_slice()).unwrap_or(&[]);
+                let stable = is_structural_stable(
+                    val.as_ref().is_empty(),
+                    self.structural_sensitive.contains(&old),
+                    entry.flags,
+                    old_compact,
+                    &rects_scratch,
+                    sheet,
+                    &shift,
+                    op,
+                );
+                if !stable {
+                    seeds.push(key);
+                }
+                next.insert_built_incremental(entry, &rects_scratch);
+            }
+            for &key in &table_new_keys {
+                if !visited_new.insert(key) {
+                    continue;
+                }
+                let sh = &wb.sheets[key.0];
+                if let Some(formula) = sh.formula_arc_of(key.1, key.2) {
+                    let val = sh.value_ref(key.1, key.2);
+                    let is_spill_err = super::is_cached_spill_error(val.as_ref());
+                    rects_scratch.clear();
+                    let entry = extract_flat_deps(
+                        wb,
+                        sheet_ix_ref,
+                        name_ix_ref,
+                        has_tables,
+                        key,
+                        formula,
+                        is_spill_err,
+                        &mut rects_scratch,
+                    );
+                    seeds.push(key);
+                    next.insert_built_incremental(entry, &rects_scratch);
+                }
+            }
+            next.sync_spill_watches_incremental(wb);
+            next.maybe_compact_tombstones();
+            if !super::recalc_dirty_cancelable(wb, &next, &seeds, cancel) {
+                return None;
+            }
+            next.sync_spill_watches_incremental(wb);
+            if !next.supports_structural(wb) {
+                return Some(Self::build_after_recalc(wb));
+            }
+            return Some(next);
+        }
+
+        // Regime 3: Broad shift -> parallel flat-CSR rebuild copying untouched rects verbatim
+        // without re-parsing untouched formulas.
+        struct StructuralJob<'a> {
+            old: Option<CellKey>,
+            new_key: CellKey,
+            formula: &'a Arc<str>,
+            val_empty: bool,
+            is_spill_err: bool,
+            old_struct_sens: bool,
+        }
+
+        let mut jobs: Vec<StructuralJob<'_>> =
+            Vec::with_capacity(affected_old.len() + table_new_keys.len());
+        let mut visited_new: FxHashSet<CellKey> = FxHashSet::default();
+        for &old in &affected_old {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
+            let Some(new_key) = relocate(old) else {
+                continue;
+            };
+            visited_new.insert(new_key);
+            let sh = &wb.sheets[new_key.0];
+            let formula = sh.formula_arc_of(new_key.1, new_key.2)?;
+            let val = sh.value_ref(new_key.1, new_key.2);
+            jobs.push(StructuralJob {
+                old: Some(old),
+                new_key,
+                formula,
+                val_empty: val.as_ref().is_empty(),
+                is_spill_err: super::is_cached_spill_error(val.as_ref()),
+                old_struct_sens: self.structural_sensitive.contains(&old),
+            });
+        }
+        for &key in &table_new_keys {
+            if !visited_new.insert(key) {
+                continue;
+            }
+            let sh = &wb.sheets[key.0];
+            if let Some(formula) = sh.formula_arc_of(key.1, key.2) {
+                let val = sh.value_ref(key.1, key.2);
+                jobs.push(StructuralJob {
+                    old: None,
+                    new_key: key,
+                    formula,
+                    val_empty: val.as_ref().is_empty(),
+                    is_spill_err: super::is_cached_spill_error(val.as_ref()),
+                    old_struct_sens: true,
+                });
+            }
+        }
+        jobs.sort_unstable_by_key(|j| j.new_key);
+
+        let mut seeds = spill_seeds;
+        let mut affected_entries: Vec<BuiltEntry> = Vec::with_capacity(jobs.len());
+        let mut affected_rects: Vec<CompactRect> = Vec::with_capacity(jobs.len().saturating_mul(2));
+
+        let workers = if jobs.len() >= 1_024 {
+            super::pool::max_workers()
+                .min(jobs.len().div_ceil(512))
+                .min(16)
+        } else {
+            1
+        };
+        if workers <= 1 {
+            for job in &jobs {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return None;
+                }
+                let entry = extract_flat_deps(
+                    wb,
+                    sheet_ix_ref,
+                    name_ix_ref,
+                    has_tables,
+                    job.new_key,
+                    job.formula,
+                    job.is_spill_err,
+                    &mut affected_rects,
+                );
+                let stable = if let Some(old) = job.old {
+                    let rs = entry.rect_start as usize;
+                    let re = rs + entry.rect_len as usize;
+                    let old_compact = self.refs.get(&old).map(|r| r.as_slice()).unwrap_or(&[]);
+                    is_structural_stable(
+                        job.val_empty,
+                        job.old_struct_sens,
+                        entry.flags,
+                        old_compact,
+                        &affected_rects[rs..re],
+                        sheet,
+                        &shift,
+                        op,
+                    )
+                } else {
+                    false
+                };
+                if !stable {
+                    seeds.push(job.new_key);
+                }
+                affected_entries.push(entry);
+            }
+        } else {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            const CHUNK: usize = 512;
+            let total_chunks = jobs.len().div_ceil(CHUNK);
+            let next_chunk = AtomicUsize::new(0);
+            let outputs: Vec<Mutex<(Vec<BuiltEntry>, Vec<CompactRect>, Vec<CellKey>)>> = (0
+                ..total_chunks)
+                .map(|_| Mutex::new((Vec::new(), Vec::new(), Vec::new())))
+                .collect();
+            let jobs_slice = jobs.as_slice();
+            super::pool::run_parallel(workers.min(total_chunks), |_| {
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let ci = next_chunk.fetch_add(1, Ordering::Relaxed);
+                    if ci >= total_chunks {
+                        break;
+                    }
+                    let start = ci * CHUNK;
+                    let end = (start + CHUNK).min(jobs_slice.len());
+                    let mut entries = Vec::with_capacity(end - start);
+                    let mut rects = Vec::with_capacity((end - start).saturating_mul(2));
+                    let mut local_seeds = Vec::new();
+                    for job in &jobs_slice[start..end] {
+                        let entry = extract_flat_deps(
+                            wb,
+                            sheet_ix_ref,
+                            name_ix_ref,
+                            has_tables,
+                            job.new_key,
+                            job.formula,
+                            job.is_spill_err,
+                            &mut rects,
+                        );
+                        let stable = if let Some(old) = job.old {
+                            let rs = entry.rect_start as usize;
+                            let re = rs + entry.rect_len as usize;
+                            let old_compact =
+                                self.refs.get(&old).map(|r| r.as_slice()).unwrap_or(&[]);
+                            is_structural_stable(
+                                job.val_empty,
+                                job.old_struct_sens,
+                                entry.flags,
+                                old_compact,
+                                &rects[rs..re],
+                                sheet,
+                                &shift,
+                                op,
+                            )
+                        } else {
+                            false
+                        };
+                        if !stable {
+                            local_seeds.push(job.new_key);
+                        }
+                        entries.push(entry);
+                    }
+                    *outputs[ci].lock().unwrap() = (entries, rects, local_seeds);
+                }
+            });
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            for chunk_mutex in outputs {
+                let (entries, rects, local_seeds) = chunk_mutex.into_inner().unwrap();
+                let rect_base = affected_rects.len() as u32;
+                affected_rects.extend_from_slice(&rects);
+                seeds.extend(local_seeds);
+                for mut e in entries {
+                    e.rect_start += rect_base;
+                    affected_entries.push(e);
+                }
+            }
+        }
+        drop(jobs);
+
+        // Assemble the new flat CSR graph by merging untouched surviving entries (Stream A) with
+        // newly extracted affected entries (Stream B) in strictly sorted CompactCellKey order.
+        let mut next = Self {
+            computed_baseline: true,
+            has_spill_op_refs: self.has_spill_op_refs,
+            ..Default::default()
+        };
+        for &k in self.volatile.iter() {
+            if !affected_old.contains(&k) {
+                next.volatile.insert(k);
+            }
+        }
+        for &k in self.today_only_cells.iter() {
+            if !affected_old.contains(&k) {
+                next.today_only_cells.insert(k);
+            }
+        }
+        for &k in self.structural_sensitive.iter() {
+            if !affected_old.contains(&k) {
+                next.structural_sensitive.insert(k);
+            }
+        }
+        for &k in self.visibility.iter() {
+            if !affected_old.contains(&k) {
+                next.visibility.insert(k);
+            }
+        }
+        for &k in self.indirect_definitions.iter() {
+            if !affected_old.contains(&k) {
+                next.indirect_definitions.insert(k);
+            }
+        }
+
+        let est_keys = self.refs.len().saturating_add(table_new_keys.len());
+        let mut base_keys: Vec<CompactCellKey> = Vec::with_capacity(est_keys);
+        let mut base_offsets: Vec<u32> = Vec::with_capacity(est_keys + 1);
+        let mut base_rects: Vec<CompactRect> = Vec::with_capacity(self.rect_count);
+
+        let mut emit_csr = |deps: &mut Deps, ck: CompactCellKey, slice: &[CompactRect]| {
+            if slice.is_empty() {
+                return;
+            }
+            let id = u32::try_from(base_keys.len()).expect("more than 2^32 indexed formulas");
+            base_keys.push(ck);
+            base_offsets.push(u32::try_from(base_rects.len()).expect("more than 2^32 dep rects"));
+            base_rects.extend_from_slice(slice);
+            for &r in slice {
+                if r.is_point() {
+                    deps.points_by_col
+                        .get_or_default_mut((r.sheet, r.c1))
+                        .push_bulk(r.r1, id);
+                } else {
+                    deps.register_area(r, id);
+                }
+            }
+            deps.rect_count += slice.len();
+        };
+
+        // Stream A: sorted untouched entries from `self.refs` (CSR base merged with small overlay).
+        let mut ov_live: Vec<(CompactCellKey, &[CompactRect])> = Vec::new();
+        if !self.refs.overlay.is_empty() {
+            for (&k, v) in self.refs.overlay.iter() {
+                if let Some(frefs) = v
+                    && !frefs.is_empty()
+                    && !affected_old.contains(&k)
+                {
+                    ov_live.push((CompactCellKey::from_key(k), frefs.as_slice()));
+                }
+            }
+            ov_live.sort_unstable_by_key(|&(ck, _)| ck);
+        }
+        let has_ov = !self.refs.overlay.is_empty();
+        let mut a_base_i = 0usize;
+        let mut a_ov_i = 0usize;
+        let next_stream_a = |a_base_i: &mut usize, a_ov_i: &mut usize| -> Option<(CompactCellKey, &[CompactRect])> {
+            while *a_base_i < self.refs.base_len {
+                let ck = self.refs.base_keys[*a_base_i];
+                let k = ck.to_key();
+                if (has_ov && self.refs.overlay.contains_key(&k)) || affected_old.contains(&k) {
+                    *a_base_i += 1;
+                    continue;
+                }
+                break;
+            }
+            let base_cand = (*a_base_i < self.refs.base_len).then(|| {
+                let ck = self.refs.base_keys[*a_base_i];
+                let s = self.refs.base_offsets[*a_base_i] as usize;
+                let e = self.refs.base_offsets[*a_base_i + 1] as usize;
+                (ck, &self.refs.base_rects[s..e])
+            });
+            let ov_cand = ov_live.get(*a_ov_i).copied();
+            match (base_cand, ov_cand) {
+                (Some(b), Some(o)) => {
+                    if b.0 <= o.0 {
+                        *a_base_i += 1;
+                        Some(b)
+                    } else {
+                        *a_ov_i += 1;
+                        Some(o)
+                    }
+                }
+                (Some(b), None) => {
+                    *a_base_i += 1;
+                    Some(b)
+                }
+                (None, Some(o)) => {
+                    *a_ov_i += 1;
+                    Some(o)
+                }
+                (None, None) => None,
+            }
+        };
+
+        let mut cur_a = next_stream_a(&mut a_base_i, &mut a_ov_i);
+        let mut b_i = 0usize;
+        let advance_b =
+            |next: &mut Deps, b_i: &mut usize| -> Option<(CompactCellKey, &[CompactRect])> {
+                while *b_i < affected_entries.len() {
+                    let entry = &affected_entries[*b_i];
+                    *b_i += 1;
+                    next.apply_built_flags(entry.key.to_key(), entry.flags);
+                    if entry.rect_len > 0 {
+                        let rs = entry.rect_start as usize;
+                        let re = rs + entry.rect_len as usize;
+                        return Some((entry.key, &affected_rects[rs..re]));
+                    }
+                }
+                None
+            };
+        let mut cur_b = advance_b(&mut next, &mut b_i);
+
+        loop {
+            match (cur_a, cur_b) {
+                (Some((ak, aslice)), Some((bk, bslice))) => {
+                    if ak < bk {
+                        emit_csr(&mut next, ak, aslice);
+                        cur_a = next_stream_a(&mut a_base_i, &mut a_ov_i);
+                    } else {
+                        emit_csr(&mut next, bk, bslice);
+                        cur_b = advance_b(&mut next, &mut b_i);
+                    }
+                }
+                (Some((ak, aslice)), None) => {
+                    emit_csr(&mut next, ak, aslice);
+                    cur_a = next_stream_a(&mut a_base_i, &mut a_ov_i);
+                }
+                (None, Some((bk, bslice))) => {
+                    emit_csr(&mut next, bk, bslice);
+                    cur_b = advance_b(&mut next, &mut b_i);
+                }
+                (None, None) => break,
+            }
+        }
+
+        if !base_keys.is_empty() {
+            base_offsets
+                .push(u32::try_from(base_rects.len()).expect("more than 2^32 dep rects"));
+        }
+        base_keys.shrink_to_fit();
+        base_offsets.shrink_to_fit();
+        base_rects.shrink_to_fit();
+        let base_len = base_keys.len();
+        let base_keys_arc = Arc::new(base_keys);
+        next.slots = SlotTable::from_sorted_base(base_keys_arc.clone());
+        next.refs = RefMap::from_csr(base_keys_arc, base_len, base_offsets, base_rects);
+        for area in next.areas.as_mut_slice_flushed() {
+            Arc::make_mut(&mut area.subscribers).shrink_to_fit();
+        }
+
+        let mut blocked_spills = Vec::new();
+        for (si, sh) in wb.sheets.iter().enumerate() {
+            for (&anchor, &(h, w)) in &sh.spill_shapes {
+                if h == 0 || w == 0 {
+                    blocked_spills.push((si, anchor.row, anchor.col));
                 }
             }
         }
@@ -3343,35 +4035,15 @@ impl Deps {
             return None;
         }
         let shift = op.reference_shift();
-        let mut slots = HashSet::new();
-        for key in self
-            .refs
-            .keys()
-            .chain(self.structural_sensitive.iter().copied())
-            .chain(self.volatile.iter().copied())
-            .chain(self.volatile_refs.iter().copied())
-        {
+        let affected_old = self.collect_structural_affected_old(wb, sheet, op, Some(limit))?;
+        let mut slots = HashSet::with_capacity(affected_old.len().saturating_mul(2));
+        for key in affected_old {
             let (si, row, col) = key;
             let moved = if si == sheet {
                 crate::sync::shift_structural_coord(row, col, op).map(|(r, c)| (si, r, c))
             } else {
                 Some(key)
             };
-            if moved == Some(key)
-                && !self.structural_sensitive.contains(&key)
-                && !self.volatile_refs.contains(&key)
-                && !self.refs.get(&key).is_some_and(|refs| {
-                    refs.as_slice().iter().any(|r| {
-                        r.sheet as usize == sheet
-                            && (match shift.axis {
-                                crate::refs::Axis::Row => r.r2,
-                                crate::refs::Axis::Col => r.c2,
-                            }) >= shift.at
-                    })
-                })
-            {
-                continue;
-            }
             slots.insert(key);
             slots.extend(moved);
             if slots.len() > limit {

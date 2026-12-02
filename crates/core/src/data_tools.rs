@@ -887,6 +887,285 @@ pub enum CompactSort {
     Mixed { source: Box<Sheet>, index: usize, region: (u32,u32,u32,u32), order: Vec<u32>, horizontal: bool, bytes: usize },
 }
 
+/// Return `Some(sid)` when every cell in `col` across `r1..=r2` resolves to the exact same
+/// style ID (allowing sort/reorder to skip per-row style diffing on uniform columns).
+fn uniform_col_style_in_range(sheet: &Sheet, col: u32, r1: u32, r2: u32) -> Option<u16> {
+    if !sheet.row_styles.is_empty() || r1 > r2 {
+        return None;
+    }
+    let fallback = sheet.col_styles.get(&col).copied().unwrap_or(0);
+    let p_lo = r1 / PAGE_ROWS;
+    let p_hi = r2 / PAGE_ROWS;
+    let mut expected: Option<u16> = None;
+    let mut check = |sid: u16| -> bool {
+        match expected {
+            Some(e) => e == sid,
+            None => {
+                expected = Some(sid);
+                true
+            }
+        }
+    };
+    for pi in p_lo..=p_hi {
+        let base = pi * PAGE_ROWS;
+        let lo = r1.saturating_sub(base);
+        let hi = (r2 - base).min(PAGE_ROWS - 1);
+        match sheet.styles.page_col(pi, col).map(Arc::as_ref) {
+            None => {
+                if !check(fallback) {
+                    return None;
+                }
+            }
+            Some(StyleColumn::Uniform(sid)) => {
+                if !check(*sid) {
+                    return None;
+                }
+            }
+            Some(sc @ StyleColumn::Sparse { .. }) => {
+                for ro in lo..=hi {
+                    let sid = sc.get(ro).copied().unwrap_or(fallback);
+                    if !check(sid) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    expected
+}
+
+#[inline]
+fn cell_views_eq(
+    a: Option<crate::store::CellView<'_>>,
+    b: Option<crate::store::CellView<'_>>,
+) -> bool {
+    use crate::store::CellView;
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            x.formula() == y.formula()
+                && match (x, y) {
+                    (CellView::Number(an), CellView::Number(bn)) => an == bn,
+                    (CellView::Value(av), CellView::Value(bv)) => av == bv,
+                    (CellView::Cell(ac), CellView::Cell(bc)) => ac.value == bc.value,
+                    _ => x.value().as_ref() == y.value().as_ref(),
+                }
+        }
+        _ => false,
+    }
+}
+
+/// Apply a row/column permutation directly to `sheet` using parallel columnar slab gather
+/// on dense regions (zero `CellDelta` materialization) and sparse `reorder_lines` fallback
+/// on ultra-sparse selections. Returns the number of moved lines.
+pub(crate) fn apply_line_permutation(
+    sheet: &mut Sheet,
+    region: (u32, u32, u32, u32),
+    order: Vec<u32>,
+    horizontal: bool,
+) -> usize {
+    let (r1, c1, r2, c2) = region;
+    if r1 > r2 || c1 > c2 || order.is_empty() {
+        return 0;
+    }
+    let first = if horizontal { c1 } else { r1 };
+    let moved_lines = order
+        .iter()
+        .enumerate()
+        .filter(|&(i, &src)| src != first + i as u32)
+        .count();
+    if moved_lines == 0 {
+        return 0;
+    }
+    let area = u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
+    let stored = (sheet.len() + sheet.styles.len()) as u64;
+    if area <= 4096 || area <= stored.saturating_mul(4) {
+        let source = sheet.search_snapshot();
+        apply_mixed_gather(&source, 0, region, &order, horizontal, sheet);
+    } else {
+        let changes = reorder_lines(sheet, 0, region, order, horizontal, false);
+        changes.apply(sheet);
+    }
+    moved_lines
+}
+
+fn apply_mixed_gather(
+    source: &Sheet,
+    sheet_idx: usize,
+    region: (u32, u32, u32, u32),
+    order: &[u32],
+    horizontal: bool,
+    sheet: &mut Sheet,
+) -> usize {
+    let (r1, c1, r2, c2) = region;
+    if r1 > r2 || c1 > c2 || order.is_empty() {
+        return 0;
+    }
+    if horizontal {
+        let changed = apply_horizontal_gather(source, sheet, region, order);
+        if !sheet.notes.is_empty()
+            || !sheet.threads.is_empty()
+            || !sheet.hyperlinks.is_empty()
+            || !sheet.rich.is_empty()
+        {
+            let note_edit = plan_reorder_notes(sheet, sheet_idx, region, order, true);
+            if !note_edit.is_empty() {
+                note_edit.apply_on_sheet(sheet, true);
+            }
+        }
+        return changed;
+    }
+    let (cells, cleared) = sheet.cells_and_cleared_mut();
+    let cell_changed = cells.gather_rows(
+        source.cells(),
+        region,
+        order,
+        &source.name,
+        cleared,
+    );
+    let has_styles = !source.styles.is_empty()
+        || !source.row_styles.is_empty()
+        || !source.col_styles.is_empty()
+        || !sheet.styles.is_empty();
+    let mut style_only_changed = 0usize;
+    if has_styles {
+        let p_lo = r1 / PAGE_ROWS;
+        let p_hi = r2 / PAGE_ROWS;
+        let n_pages = (p_hi - p_lo + 1) as usize;
+        let cols: Vec<u32> = (c1..=c2).collect();
+
+        let build_style_col = |col: u32| -> (u32, Vec<Option<Arc<StyleColumn>>>, Vec<(u32, [u64; 4])>, usize, bool) {
+            if uniform_col_style_in_range(source, col, r1, r2).is_some() {
+                return (col, Vec::new(), Vec::new(), 0, false);
+            }
+            let mut slabs = Vec::with_capacity(n_pages);
+            let mut edits = Vec::new();
+            let mut extra_changed = 0usize;
+            let mut col_changed = false;
+            let has_col_style = sheet.col_styles.contains_key(&col);
+            let has_row_styles = !sheet.row_styles.is_empty();
+
+            for page_idx in 0..n_pages {
+                let pi = p_lo + page_idx as u32;
+                let base = pi * PAGE_ROWS;
+                let lo = r1.saturating_sub(base) as usize;
+                let hi = (r2 - base).min(PAGE_ROWS - 1) as usize;
+                let mut dense = [None::<u16>; PAGE_ROWS as usize];
+                let old_sc = sheet.styles.page_col(pi, col);
+                if let Some(osc) = old_sc {
+                    for r in 0..lo {
+                        dense[r] = osc.get(r as u32).copied();
+                    }
+                    for r in (hi + 1)..PAGE_ROWS as usize {
+                        dense[r] = osc.get(r as u32).copied();
+                    }
+                }
+                let mut edit_mask = [0u64; 4];
+                for r_off in lo..=hi {
+                    let dst_r = base + r_off as u32;
+                    let src_r = order[(dst_r - r1) as usize];
+                    if dst_r == src_r {
+                        dense[r_off] =
+                            old_sc.and_then(|osc| osc.get(r_off as u32).copied());
+                        continue;
+                    }
+                    let before_st = source.style_of(dst_r, col);
+                    let after_st = source.style_of(src_r, col);
+                    if before_st != after_st {
+                        col_changed = true;
+                        edit_mask[r_off / 64] |= 1u64 << (r_off % 64);
+                        let explicit = (after_st != 0
+                            || has_col_style
+                            || (has_row_styles && sheet.row_styles.contains_key(&dst_r)))
+                        .then_some(after_st);
+                        dense[r_off] = explicit;
+                        let same_cell = match (source.get_view(dst_r, col), sheet.get_view(dst_r, col)) {
+                            (Some(a), Some(b)) => {
+                                a.formula() == b.formula()
+                                    && a.value().as_ref() == b.value().as_ref()
+                            }
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        if same_cell {
+                            extra_changed += 1;
+                        }
+                    } else {
+                        dense[r_off] =
+                            old_sc.and_then(|osc| osc.get(r_off as u32).copied());
+                    }
+                }
+                slabs.push(StyleColumn::from_dense(&dense));
+                if edit_mask != [0; 4] {
+                    edits.push((pi, edit_mask));
+                }
+            }
+            (col, slabs, edits, extra_changed, col_changed)
+        };
+
+        let area = u64::from(r2 - r1 + 1) * cols.len() as u64;
+        let results: Vec<_> = if area >= 16_384 && cols.len() >= 2 {
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(8)
+                .min(cols.len());
+            let chunk_size = cols.len().div_ceil(n_threads);
+            let mut all = Vec::with_capacity(cols.len());
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(n_threads);
+                for chunk in cols.chunks(chunk_size) {
+                    let f = &build_style_col;
+                    handles.push(s.spawn(move || {
+                        chunk.iter().map(|&c| f(c)).collect::<Vec<_>>()
+                    }));
+                }
+                for h in handles {
+                    if let Ok(local) = h.join() {
+                        all.extend(local);
+                    }
+                }
+            });
+            all
+        } else {
+            cols.iter().map(|&c| build_style_col(c)).collect()
+        };
+
+        let mut any_style_changed = false;
+        for (col, slabs, edits, extra, changed) in results {
+            style_only_changed += extra;
+            if changed {
+                any_style_changed = true;
+                sheet.styles.install_col_pages(col, p_lo, slabs);
+                for (pi, mask) in edits {
+                    sheet.style_edits.or_page_mask(pi, col, mask);
+                }
+            }
+        }
+        if any_style_changed {
+            sheet.bump_display_style_revision();
+            if !sheet.loading {
+                sheet.styles_dirty = true;
+            }
+        }
+    }
+    if !sheet.notes.is_empty()
+        || !sheet.threads.is_empty()
+        || !sheet.hyperlinks.is_empty()
+        || !sheet.rich.is_empty()
+    {
+        let note_edit = plan_reorder_notes(sheet, sheet_idx, region, order, false);
+        if !note_edit.is_empty() {
+            note_edit.apply_on_sheet(sheet, true);
+        }
+    }
+    let total = cell_changed + style_only_changed;
+    if total > 0 && !sheet.loading {
+        sheet.edited = true;
+    }
+    total
+}
+
 impl CompactSort {
     pub fn plan(source: &Sheet, index: usize, region: (u32,u32,u32,u32), key: u32, asc: bool,
                 horizontal: bool) -> Result<Option<Self>, String> {
@@ -927,168 +1206,12 @@ impl CompactSort {
             Self::Numeric(n) => n.apply_to_sheet(sheet),
             Self::Mixed {
                 source,
+                index,
                 region,
                 order,
                 horizontal,
                 ..
-            } => {
-                let (r1, c1, r2, c2) = *region;
-                if r1 > r2 || c1 > c2 || order.is_empty() {
-                    return 0;
-                }
-                if *horizontal {
-                    let changed = apply_horizontal_gather(source, sheet, *region, order);
-                    if !sheet.notes.is_empty() || !sheet.threads.is_empty() || !sheet.hyperlinks.is_empty() || !sheet.rich.is_empty() {
-                        let note_edit = plan_reorder_notes(sheet, self.sheet(), *region, order, true);
-                        if !note_edit.is_empty() {
-                            note_edit.apply_on_sheet(sheet, true);
-                        }
-                    }
-                    return changed;
-                }
-                let (cells, cleared) = sheet.cells_and_cleared_mut();
-                let cell_changed = cells.gather_rows(
-                    source.cells(),
-                    *region,
-                    order,
-                    &source.name,
-                    cleared,
-                );
-                let has_styles = !source.styles.is_empty()
-                    || !source.row_styles.is_empty()
-                    || !source.col_styles.is_empty()
-                    || !sheet.styles.is_empty();
-                let mut style_only_changed = 0usize;
-                if has_styles {
-                    let p_lo = r1 / PAGE_ROWS;
-                    let p_hi = r2 / PAGE_ROWS;
-                    let n_pages = (p_hi - p_lo + 1) as usize;
-                    let cols: Vec<u32> = (c1..=c2).collect();
-
-                    let build_style_col = |col: u32| -> (u32, Vec<Option<Arc<StyleColumn>>>, Vec<(u32, [u64; 4])>, usize, bool) {
-                        let mut slabs = Vec::with_capacity(n_pages);
-                        let mut edits = Vec::new();
-                        let mut extra_changed = 0usize;
-                        let mut col_changed = false;
-                        let has_col_style = sheet.col_styles.contains_key(&col);
-                        let has_row_styles = !sheet.row_styles.is_empty();
-
-                        for page_idx in 0..n_pages {
-                            let pi = p_lo + page_idx as u32;
-                            let base = pi * PAGE_ROWS;
-                            let lo = r1.saturating_sub(base) as usize;
-                            let hi = (r2 - base).min(PAGE_ROWS - 1) as usize;
-                            let mut dense = [None::<u16>; PAGE_ROWS as usize];
-                            let old_sc = sheet.styles.page_col(pi, col);
-                            if let Some(osc) = old_sc {
-                                for r in 0..lo {
-                                    dense[r] = osc.get(r as u32).copied();
-                                }
-                                for r in (hi + 1)..PAGE_ROWS as usize {
-                                    dense[r] = osc.get(r as u32).copied();
-                                }
-                            }
-                            let mut edit_mask = [0u64; 4];
-                            for r_off in lo..=hi {
-                                let dst_r = base + r_off as u32;
-                                let src_r = order[(dst_r - r1) as usize];
-                                if dst_r == src_r {
-                                    dense[r_off] =
-                                        old_sc.and_then(|osc| osc.get(r_off as u32).copied());
-                                    continue;
-                                }
-                                let before_st = source.style_of(dst_r, col);
-                                let after_st = source.style_of(src_r, col);
-                                if before_st != after_st {
-                                    col_changed = true;
-                                    edit_mask[r_off / 64] |= 1u64 << (r_off % 64);
-                                    let explicit = (after_st != 0
-                                        || has_col_style
-                                        || (has_row_styles && sheet.row_styles.contains_key(&dst_r)))
-                                    .then_some(after_st);
-                                    dense[r_off] = explicit;
-                                    let same_cell = match (source.get_view(dst_r, col), sheet.get_view(dst_r, col)) {
-                                        (Some(a), Some(b)) => {
-                                            a.formula() == b.formula()
-                                                && a.value().as_ref() == b.value().as_ref()
-                                        }
-                                        (None, None) => true,
-                                        _ => false,
-                                    };
-                                    if same_cell {
-                                        extra_changed += 1;
-                                    }
-                                } else {
-                                    dense[r_off] =
-                                        old_sc.and_then(|osc| osc.get(r_off as u32).copied());
-                                }
-                            }
-                            slabs.push(StyleColumn::from_dense(&dense));
-                            if edit_mask != [0; 4] {
-                                edits.push((pi, edit_mask));
-                            }
-                        }
-                        (col, slabs, edits, extra_changed, col_changed)
-                    };
-
-                    let area = u64::from(r2 - r1 + 1) * cols.len() as u64;
-                    let results: Vec<_> = if area >= 16_384 && cols.len() >= 2 {
-                        let n_threads = std::thread::available_parallelism()
-                            .map(|n| n.get())
-                            .unwrap_or(4)
-                            .min(8)
-                            .min(cols.len());
-                        let chunk_size = cols.len().div_ceil(n_threads);
-                        let mut all = Vec::with_capacity(cols.len());
-                        std::thread::scope(|s| {
-                            let mut handles = Vec::with_capacity(n_threads);
-                            for chunk in cols.chunks(chunk_size) {
-                                let f = &build_style_col;
-                                handles.push(s.spawn(move || {
-                                    chunk.iter().map(|&c| f(c)).collect::<Vec<_>>()
-                                }));
-                            }
-                            for h in handles {
-                                if let Ok(local) = h.join() {
-                                    all.extend(local);
-                                }
-                            }
-                        });
-                        all
-                    } else {
-                        cols.iter().map(|&c| build_style_col(c)).collect()
-                    };
-
-                    let mut any_style_changed = false;
-                    for (col, slabs, edits, extra, changed) in results {
-                        style_only_changed += extra;
-                        if changed {
-                            any_style_changed = true;
-                            sheet.styles.install_col_pages(col, p_lo, slabs);
-                            for (pi, mask) in edits {
-                                sheet.style_edits.or_page_mask(pi, col, mask);
-                            }
-                        }
-                    }
-                    if any_style_changed {
-                        sheet.bump_display_style_revision();
-                        if !sheet.loading {
-                            sheet.styles_dirty = true;
-                        }
-                    }
-                }
-                if !sheet.notes.is_empty() || !sheet.threads.is_empty() || !sheet.hyperlinks.is_empty() || !sheet.rich.is_empty() {
-                    let note_edit = plan_reorder_notes(sheet, self.sheet(), *region, order, false);
-                    if !note_edit.is_empty() {
-                        note_edit.apply_on_sheet(sheet, true);
-                    }
-                }
-                let total = cell_changed + style_only_changed;
-                if total > 0 && !sheet.loading {
-                    sheet.edited = true;
-                }
-                total
-            }
+            } => apply_mixed_gather(source, *index, *region, order, *horizontal, sheet),
         }
     }
 
@@ -1488,33 +1611,30 @@ fn reorder_delta_cached(
     }
     let coords = |line| if horizontal { (offset, line) } else { (line, offset) };
     let (row, col) = coords(dst);
-    let before = sheet.get(row, col);
+    let before = sheet.get_view(row, col);
     let before_style = sheet.style_of(row, col);
     let (source, after_style) = match src.map(coords) {
-        Some((r, c)) => (sheet.get(r, c), sheet.style_of(r, c)),
+        Some((r, c)) => (sheet.get_view(r, c), sheet.style_of(r, c)),
         None => (None, before_style),
     };
-    let translated = source
-        .as_deref()
-        .and_then(|cell| cell.formula.as_deref())
-        .map(|formula| {
-            let shift = i64::from(dst) - i64::from(src.unwrap());
-            let dr = if horizontal { 0 } else { shift };
-            let dc = if horizontal { shift } else { 0 };
-            if !formula.contains('!') {
-                fill_cache.translate(formula, dr, dc).into()
-            } else {
-                crate::refs::translate(formula, dr, dc, &sheet.name).into()
-            }
-        });
-    if translated.is_none() && before == source && before_style == after_style {
+    let translated: Option<Arc<str>> = source.and_then(|v| v.formula()).map(|formula| {
+        let shift = i64::from(dst) - i64::from(src.unwrap());
+        let dr = if horizontal { 0 } else { shift };
+        let dc = if horizontal { shift } else { 0 };
+        if !formula.contains('!') {
+            fill_cache.translate(formula, dr, dc).into()
+        } else {
+            crate::refs::translate(formula, dr, dc, &sheet.name).into()
+        }
+    });
+    if translated.is_none() && cell_views_eq(before, source) && before_style == after_style {
         return None;
     }
-    let mut after = source.map(|c| c.into_owned()).unwrap_or_default();
+    let mut after = source.map(|v| v.to_cell()).unwrap_or_default();
     if let Some(f) = translated {
         after.formula = Some(f);
     }
-    let before = before.map(|c| c.into_owned()).unwrap_or_default();
+    let before = before.map(|v| v.to_cell()).unwrap_or_default();
     if before != after || before_style != after_style {
         return Some(CellDelta {
             dynamic: None,
@@ -1573,37 +1693,169 @@ pub(crate) fn reorder_lines(
         return changes;
     }
 
-    let mut fill_cache = crate::refs::FillFormulas::default();
-    let mut collect = |dst: u32, offset: u32| {
-        let src = order.get((dst - first) as usize).copied();
-        if let Some(d) = reorder_delta_cached(
-            sheet,
-            sheet_idx,
-            dst,
-            src,
-            offset,
-            horizontal,
-            dedup,
-            &mut fill_cache,
-        ) {
-            changes.deltas.push(d);
-        }
-    };
-
-    // Dense data: one linear pass without a rectangle-sized source snapshot.
+    // Dense data: fast pre-fetched columnar slab indexing + parallel chunking on vertical regions.
     // Sparse data: only the union of occupied source/destination coordinates
     // can change, except where different inherited line styles cross.
     let area = lines as u64 * (end - start + 1) as u64;
     if area <= 4096 || area <= (sheet.len() + sheet.styles.len()) as u64 * 4 {
-        for dst in first..=last {
-            if order.get((dst - first) as usize) == Some(&dst) {
-                continue;
+        let width = (end - start + 1) as usize;
+        if !horizontal && width <= 256 {
+            let p_lo = r1 / PAGE_ROWS;
+            let p_hi = r2 / PAGE_ROWS;
+            let col_slabs: Vec<Vec<Option<&ColSlab>>> = (c1..=c2)
+                .map(|col| sheet.cells().col_page_slices(col, p_lo, p_hi))
+                .collect();
+            let col_uniform_style: Vec<Option<u16>> = (c1..=c2)
+                .map(|col| uniform_col_style_in_range(sheet, col, r1, r2))
+                .collect();
+            let has_formulas = sheet.cells().has_formulas();
+            let build_row_range = |dst_start: u32, dst_end: u32| -> Vec<CellDelta> {
+                let mut out = Vec::new();
+                let mut fill_cache = crate::refs::FillFormulas::default();
+                for dst in dst_start..=dst_end {
+                    let src = order.get((dst - r1) as usize).copied();
+                    if src == Some(dst) {
+                        continue;
+                    }
+                    let dp = ((dst / PAGE_ROWS) - p_lo) as usize;
+                    let dro = dst % PAGE_ROWS;
+                    let src_pos = src.map(|sr| (sr, ((sr / PAGE_ROWS) - p_lo) as usize, sr % PAGE_ROWS));
+                    for col_off in 0..width {
+                        let col = c1 + col_off as u32;
+                        let slabs = &col_slabs[col_off];
+                        let before = slabs[dp].and_then(|s| s.get_view(dro));
+                        let source = src_pos.and_then(|(_, sp, sro)| {
+                            slabs[sp].and_then(|s| s.get_view(sro))
+                        });
+                        let (before_style, after_style) = match col_uniform_style[col_off] {
+                            Some(sid) => (sid, sid),
+                            None => {
+                                let bs = sheet.style_of(dst, col);
+                                let as_ = match src_pos {
+                                    Some((sr, _, _)) => sheet.style_of(sr, col),
+                                    None => bs,
+                                };
+                                (bs, as_)
+                            }
+                        };
+                        let translated: Option<Arc<str>> = if has_formulas {
+                            source.and_then(|v| v.formula()).map(|formula| {
+                                let dr = i64::from(dst) - i64::from(src.unwrap());
+                                if !formula.contains('!') {
+                                    fill_cache.translate(formula, dr, 0).into()
+                                } else {
+                                    crate::refs::translate(formula, dr, 0, &sheet.name).into()
+                                }
+                            })
+                        } else {
+                            None
+                        };
+                        if translated.is_none()
+                            && before_style == after_style
+                            && cell_views_eq(before, source)
+                        {
+                            continue;
+                        }
+                        let mut after = source.map(|v| v.to_cell()).unwrap_or_default();
+                        if let Some(f) = translated {
+                            after.formula = Some(f);
+                        }
+                        let before_cell = before.map(|v| v.to_cell()).unwrap_or_default();
+                        if before_cell != after || before_style != after_style {
+                            out.push(CellDelta {
+                                dynamic: None,
+                                sheet: sheet_idx,
+                                row: dst,
+                                col,
+                                before: before_cell,
+                                after,
+                                before_style,
+                                after_style,
+                            });
+                        }
+                    }
+                }
+                out
+            };
+
+            if area >= 32_768 && lines >= 512 {
+                let n_threads = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(8)
+                    .min(lines / 256);
+                if n_threads >= 2 {
+                    let chunk_rows = (lines.div_ceil(n_threads)) as u32;
+                    let mut parts: Vec<Vec<CellDelta>> = Vec::with_capacity(n_threads);
+                    std::thread::scope(|s| {
+                        let mut handles = Vec::with_capacity(n_threads);
+                        let mut cur = r1;
+                        while cur <= r2 {
+                            let hi = cur.saturating_add(chunk_rows - 1).min(r2);
+                            let f = &build_row_range;
+                            handles.push(s.spawn(move || f(cur, hi)));
+                            if hi == r2 {
+                                break;
+                            }
+                            cur = hi + 1;
+                        }
+                        for h in handles {
+                            if let Ok(local) = h.join() {
+                                parts.push(local);
+                            }
+                        }
+                    });
+                    let total_deltas: usize = parts.iter().map(Vec::len).sum();
+                    changes.deltas.reserve(total_deltas);
+                    for part in parts {
+                        changes.deltas.extend(part);
+                    }
+                } else {
+                    changes.deltas = build_row_range(r1, r2);
+                }
+            } else {
+                changes.deltas = build_row_range(r1, r2);
             }
-            for offset in start..=end {
-                collect(dst, offset);
+        } else {
+            let mut fill_cache = crate::refs::FillFormulas::default();
+            for dst in first..=last {
+                if order.get((dst - first) as usize) == Some(&dst) {
+                    continue;
+                }
+                for offset in start..=end {
+                    let src = order.get((dst - first) as usize).copied();
+                    if let Some(d) = reorder_delta_cached(
+                        sheet,
+                        sheet_idx,
+                        dst,
+                        src,
+                        offset,
+                        horizontal,
+                        dedup,
+                        &mut fill_cache,
+                    ) {
+                        changes.deltas.push(d);
+                    }
+                }
             }
         }
     } else {
+        let mut fill_cache = crate::refs::FillFormulas::default();
+        let mut collect = |dst: u32, offset: u32| {
+            let src = order.get((dst - first) as usize).copied();
+            if let Some(d) = reorder_delta_cached(
+                sheet,
+                sheet_idx,
+                dst,
+                src,
+                offset,
+                horizontal,
+                dedup,
+                &mut fill_cache,
+            ) {
+                changes.deltas.push(d);
+            }
+        };
         let mut inverse = vec![None; lines];
         for (i, &src) in order.iter().enumerate() {
             inverse[(src - first) as usize] = Some(first + i as u32);
@@ -1664,13 +1916,37 @@ pub enum MultiSortPlan {
 
 pub fn plan_large_sort_multi(sheet: &Sheet, index: usize, region: (u32,u32,u32,u32),
                             keys: &[SortKey], header: bool) -> Result<MultiSortPlan,String> {
-    let Some((region,horizontal,order)) = multi_sort_order(sheet,region,keys,header)? else {
+    plan_large_sort_multi_with_context(sheet, None, None, index, region, keys, header, false)
+}
+
+/// 完整多级大表排序规划：对所有多级排序模式（含区分大小写、填充/字体颜色、图标集、按行水平排序）
+/// 在稠密大选区自动走 `CompactSort` 零 `CellDelta` 并行列聚集路径。
+#[allow(clippy::too_many_arguments)]
+pub fn plan_large_sort_multi_with_context(
+    sheet: &Sheet,
+    styles: Option<&crate::style::StyleTable>,
+    workbook: Option<&crate::Workbook>,
+    index: usize,
+    region: (u32, u32, u32, u32),
+    keys: &[SortKey],
+    header: bool,
+    horizontal: bool,
+) -> Result<MultiSortPlan, String> {
+    let Some((rect, horiz, order)) =
+        multi_sort_order_with_context(sheet, styles, workbook, index, region, keys, header, horizontal)?
+    else {
         return Ok(MultiSortPlan::Cells(RowChanges::default()));
     };
-    if CompactSort::retain_mixed_sheet(sheet,region) {
-        Ok(MultiSortPlan::Compact(CompactSort::mixed(sheet,index,(region,horizontal,order))))
+    if CompactSort::retain_mixed_sheet(sheet, rect) {
+        Ok(MultiSortPlan::Compact(CompactSort::mixed(
+            sheet,
+            index,
+            (rect, horiz, order),
+        )))
     } else {
-        Ok(MultiSortPlan::Cells(reorder_lines(sheet,index,region,order,horizontal,false)))
+        Ok(MultiSortPlan::Cells(reorder_lines(
+            sheet, index, rect, order, horiz, false,
+        )))
     }
 }
 
@@ -1702,13 +1978,29 @@ pub fn plan_sort_multi_with_context(
     header: bool,
     horizontal: bool,
 ) -> Result<RowChanges, String> {
+    Ok(
+        multi_sort_order_with_context(sheet, styles, workbook, index, region, keys, header, horizontal)?
+            .map_or_else(RowChanges::default, |(rect, horiz, order)| {
+                reorder_lines(sheet, index, rect, order, horiz, false)
+            }),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn multi_sort_order_with_context(
+    sheet: &Sheet,
+    styles: Option<&crate::style::StyleTable>,
+    workbook: Option<&crate::Workbook>,
+    index: usize,
+    region: (u32, u32, u32, u32),
+    keys: &[SortKey],
+    header: bool,
+    horizontal: bool,
+) -> Result<Option<LinePermutation>, String> {
     let needs_color_or_horiz = horizontal
         || keys.iter().any(|k| matches!(k.mode, SortMode::FillColor(_) | SortMode::FontColor(_) | SortMode::Icon { .. }));
     if !needs_color_or_horiz {
-        return Ok(multi_sort_order(sheet, region, keys, header)?.map_or_else(
-            RowChanges::default,
-            |(rect, horiz, order)| reorder_lines(sheet, index, rect, order, horiz, false),
-        ));
+        return multi_sort_order(sheet, region, keys, header);
     }
     let uses_cf = !sheet.cf.blocks.is_empty() && keys.iter().any(|k| matches!(k.mode,
         SortMode::Icon{..} | SortMode::FillColor(_) | SortMode::FontColor(_)));
@@ -1751,7 +2043,7 @@ pub fn plan_sort_multi_with_context(
             }
         }
         let Some((_, _, tr2, tc2)) = bound else {
-            return Ok(RowChanges::default());
+            return Ok(None);
         };
         r2 = r2.min(tr2);
         c2 = c2.min(tc2);
@@ -1761,12 +2053,12 @@ pub fn plan_sort_multi_with_context(
             c1 = c1.saturating_add(1);
         }
         if c2 <= c1 || r2 < r1 || keys.is_empty() {
-            return Ok(RowChanges::default());
+            return Ok(None);
         }
         crate::sort_filter::validate_sort_region(sheet, (r1, c1, r2, c2))?;
         let active: Vec<&SortKey> = keys.iter().filter(|k| (r1..=r2).contains(&k.col)).collect();
         if active.is_empty() {
-            return Ok(RowChanges::default());
+            return Ok(None);
         }
         let mut order: Vec<u32> = (c1..=c2).collect();
         let mut key_cache = crate::collate::SortKeyCache::new();
@@ -1791,19 +2083,19 @@ pub fn plan_sort_multi_with_context(
             Ordering::Equal
         });
         order = idxs.into_iter().map(|i| order[i]).collect();
-        return Ok(reorder_lines(sheet, index, (r1, c1, r2, c2), order, true, false));
+        return Ok(Some(((r1, c1, r2, c2), true, order)));
     }
     // 垂直排序（含颜色排序键）
     if header {
         r1 = r1.saturating_add(1);
     }
     if r2 <= r1 || c2 < c1 || keys.is_empty() {
-        return Ok(RowChanges::default());
+        return Ok(None);
     }
     crate::sort_filter::validate_sort_region(sheet, (r1, c1, r2, c2))?;
     let active: Vec<&SortKey> = keys.iter().filter(|k| (c1..=c2).contains(&k.col)).collect();
     if active.is_empty() {
-        return Ok(RowChanges::default());
+        return Ok(None);
     }
     let mut order: Vec<u32> = (r1..=r2).collect();
     let mut key_cache = crate::collate::SortKeyCache::new();
@@ -1827,7 +2119,7 @@ pub fn plan_sort_multi_with_context(
         Ordering::Equal
     });
     order = idxs.into_iter().map(|i| order[i]).collect();
-    Ok(reorder_lines(sheet, index, (r1, c1, r2, c2), order, false, false))
+    Ok(Some(((r1, c1, r2, c2), false, order)))
 }
 
 struct SortFormatting<'a> {
@@ -2040,9 +2332,10 @@ fn multi_sort_order(sheet: &Sheet, region: (u32,u32,u32,u32), keys: &[SortKey], 
 }
 
 pub fn sort_multi(sheet: &mut Sheet, region: (u32, u32, u32, u32), keys: &[SortKey], header: bool) -> usize {
-    let changes = plan_sort_multi(sheet, 0, region, keys, header).unwrap_or_default();
-    changes.apply(sheet);
-    changes.count
+    match multi_sort_order_with_context(sheet, None, None, 0, region, keys, header, false) {
+        Ok(Some((rect, horiz, order))) => apply_line_permutation(sheet, rect, order, horiz),
+        _ => 0,
+    }
 }
 
 #[inline]

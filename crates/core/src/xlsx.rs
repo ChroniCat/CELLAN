@@ -1159,8 +1159,10 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
         (
             Option<std::sync::Arc<str>>,
             Option<std::sync::Arc<[std::sync::Arc<str>]>>,
+            Option<std::sync::Arc<crate::store::CellStyles>>,
         ),
     > = std::collections::HashMap::new();
+    let mut canonical_style_xfs: Option<std::collections::HashMap<u16, u16>> = None;
     let mut layouts = std::collections::HashMap::new();
     if let Some(header) = &header {
         let style_lookup = sheets::StyleLookup::new(
@@ -1179,19 +1181,24 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
             zip_has_drawing || zip_has_sheet_rels,
             ctrl.as_deref(),
         );
-        let (styles_back, ids_back) = style_lookup.into_inner();
+        let (styles_back, ids_back, canon_back) = style_lookup.into_inner();
         wb.styles = styles_back;
         style_ids = ids_back;
+        canonical_style_xfs = Some(canon_back);
         let loaded = loaded_res?;
         for mut part in loaded {
             recalc_on_load |= part.full_calc_on_load;
             diag.take_sheet_diagnostics(wb.sheets.len(), &mut part);
-            if part.clean_shell.is_some() || part.sst_arcs.is_some() {
-                clean_fast_meta_outer.insert(
-                    part.sheet.name.clone(),
-                    (part.clean_shell.take(), part.sst_arcs.take()),
-                );
-            }
+            clean_fast_meta_outer.insert(
+                part.sheet.name.clone(),
+                (
+                    part.clean_shell.take(),
+                    part.sst_arcs.take(),
+                    Some(std::sync::Arc::new(std::mem::take(
+                        &mut part.non_canonical_xfs,
+                    ))),
+                ),
+            );
             if let Some(layout) = part.layout {
                 layouts.insert(part.sheet.name.clone(), layout);
             }
@@ -1610,7 +1617,10 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
             }
         }
         // 工作表可见性（workbook.xml 的 state="hidden"）
-        let delta_styles = delta::StyleMap::new(&style_ids, &wb.styles);
+        let delta_styles = match canonical_style_xfs {
+            Some(canon) => delta::StyleMap::with_canonical(&style_ids, canon, &wb.styles),
+            None => delta::StyleMap::new(&style_ids, &wb.styles),
+        };
         for sheet in wb.sheets.iter_mut() {
             if let Some(&vis) = states.get(&sheet.name) {
                 sheet.hidden = vis != crate::model::SheetVisibility::Visible;
@@ -1621,8 +1631,8 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
                 sheet.source_cells = SourceCells::capture(zip, part, sheet);
                 if let Some(source) = &mut sheet.source_cells {
                     source.set_style_map(delta_styles.clone());
-                    if let Some((cs, sa)) = clean_fast_meta_outer.remove(&sheet.name) {
-                        source.set_clean_fast_meta(cs, sa);
+                    if let Some((cs, sa, ncx)) = clean_fast_meta_outer.remove(&sheet.name) {
+                        source.set_clean_fast_meta(cs, sa, ncx);
                     }
                 }
             }
@@ -4092,7 +4102,7 @@ fn try_load_ooxml_from_memory(
         false,
         ctrl,
     );
-    let (styles_back, mut style_ids) = style_lookup.into_inner();
+    let (styles_back, mut style_ids, canonical_style_xfs) = style_lookup.into_inner();
     wb.styles = styles_back;
     let loaded = match loaded_res {
         Ok(v) => v,
@@ -4103,18 +4113,23 @@ fn try_load_ooxml_from_memory(
         (
             Option<std::sync::Arc<str>>,
             Option<std::sync::Arc<[std::sync::Arc<str>]>>,
+            Option<std::sync::Arc<crate::store::CellStyles>>,
         ),
     > = std::collections::HashMap::new();
     let mut layouts = std::collections::HashMap::new();
     for mut part in loaded {
         recalc_on_load |= part.full_calc_on_load;
         diag.take_sheet_diagnostics(wb.sheets.len(), &mut part);
-        if part.clean_shell.is_some() || part.sst_arcs.is_some() {
-            clean_fast_meta_outer.insert(
-                part.sheet.name.clone(),
-                (part.clean_shell.take(), part.sst_arcs.take()),
-            );
-        }
+        clean_fast_meta_outer.insert(
+            part.sheet.name.clone(),
+            (
+                part.clean_shell.take(),
+                part.sst_arcs.take(),
+                Some(std::sync::Arc::new(std::mem::take(
+                    &mut part.non_canonical_xfs,
+                ))),
+            ),
+        );
         if let Some(layout) = part.layout {
             layouts.insert(part.sheet.name.clone(), layout);
         }
@@ -4279,7 +4294,7 @@ fn try_load_ooxml_from_memory(
         }
     }
 
-    let delta_styles = delta::StyleMap::new(&style_ids, &wb.styles);
+    let delta_styles = delta::StyleMap::with_canonical(&style_ids, canonical_style_xfs, &wb.styles);
     for sheet in wb.sheets.iter_mut() {
         if let Some(&vis) = states.get(&sheet.name) {
             sheet.hidden = vis != crate::model::SheetVisibility::Visible;
@@ -4290,8 +4305,8 @@ fn try_load_ooxml_from_memory(
             sheet.source_cells = SourceCells::capture(&mut shared_zip, part, sheet);
             if let Some(source) = &mut sheet.source_cells {
                 source.set_style_map(delta_styles.clone());
-                if let Some((cs, sa)) = clean_fast_meta_outer.remove(&sheet.name) {
-                    source.set_clean_fast_meta(cs, sa);
+                if let Some((cs, sa, ncx)) = clean_fast_meta_outer.remove(&sheet.name) {
+                    source.set_clean_fast_meta(cs, sa, ncx);
                 }
             }
         }
@@ -4949,6 +4964,9 @@ fn save_plain_at(
         std::collections::HashMap::new()
     };
 
+    let mut handled_layout_sheets: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut handled_filter_sheets: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut handled_freeze_sheets: std::collections::HashSet<u64> = std::collections::HashSet::new();
     if can_bypass {
         if !patched && base != path {
             std::fs::copy(&base, path).with_context(|| format!("写入失败 {}", path.display()))?;
@@ -4972,6 +4990,9 @@ fn save_plain_at(
     } else {
         let rebuild_res = fresh::rebuild_from_base(&restore_base, path, wb)?;
         trusted_parts.extend(rebuild_res.trusted_parts);
+        handled_layout_sheets = rebuild_res.handled_layout_sheets;
+        handled_filter_sheets = rebuild_res.handled_filter_sheets;
+        handled_freeze_sheets = rebuild_res.handled_freeze_sheets;
         if prof {
             eprintln!(
                 "  [save] 原生流式重打包 {:.3}s rss {:.0}MB",
@@ -5129,14 +5150,19 @@ fn save_plain_at(
         s.dv_dirty
             || ((fresh_base || s.source_part.is_none() || fail_step_active) && !s.dv.is_empty())
     });
-    let any_freeze = !delta_summary.handled_freeze && wb.sheets.iter().any(|s| s.freeze_dirty);
+    let any_freeze = !delta_summary.handled_freeze
+        && wb
+            .sheets
+            .iter()
+            .any(|s| s.freeze_dirty && !handled_freeze_sheets.contains(&s.identity));
     let any_filter = !delta_summary.handled_filter
         && wb.sheets.iter().any(|s| {
-            s.filter_dirty
-                || ((fresh_base || s.source_part.is_none())
-                    && s.filter
-                        .as_ref()
-                        .is_some_and(|f| !f.color_filters.is_empty()))
+            !handled_filter_sheets.contains(&s.identity)
+                && (s.filter_dirty
+                    || ((fresh_base || s.source_part.is_none())
+                        && s.filter
+                            .as_ref()
+                            .is_some_and(|f| !f.color_filters.is_empty())))
         });
     let any_page = !delta_summary.handled_page && wb.sheets.iter().any(|s| s.page_dirty);
     let any_arr = fail_step_active && !can_bypass && wb.sheets.iter().any(|s| !s.arrays.is_empty());
@@ -5152,6 +5178,8 @@ fn save_plain_at(
                 any_filter,
                 any_page,
                 fresh_base || fail_step_active,
+                &handled_filter_sheets,
+                &handled_freeze_sheets,
             )
         );
     }
@@ -5251,11 +5279,14 @@ fn save_plain_at(
     // 第三批内存暂存合并：布局、隐藏行、分级、标签色、保护、迷你图、页面设置与收尾校验
     crate::patch::begin_stage_for(path);
 
-    // 列宽/行高/手动隐藏的行列：流式 delta 已顺手改写时直接跳过整包重扫
+    // 列宽/行高/手动隐藏的行列：流式 delta 或流式重建已顺手改写时直接跳过整包重扫
     if !delta_summary.handled_layout
         && !(delta_summary.handled_filter && !wb.sheets.iter().any(|s| s.layout_dirty))
     {
-        must_save!("layout", crate::patch::apply_layout(path, wb));
+        must_save!(
+            "layout",
+            crate::patch::apply_layout_except(path, wb, &handled_layout_sheets)
+        );
     }
     // 手动隐藏行来源写成隐藏 definedName（直接存闭区间 SCMH2，避免百万行展开 HashSet）
     let manual_hidden: std::collections::BTreeMap<String, Vec<(u32, u32)>> = wb
@@ -5399,7 +5430,10 @@ fn save_plain_at(
     // 表格对象：删除/转换/新建后同步 table 部件
     for sheet in &wb.sheets {
         if sheet.tables_dirty {
-            must_save!("table-sync", crate::table::sync(path, &sheet.name, &sheet.tables));
+            must_save!(
+                "table-sync",
+                crate::table::sync_with_tables(path, &sheet.name, &sheet.tables, &formula_names)
+            );
         }
     }
     crate::patch::begin_stage_for(path);
@@ -5500,6 +5534,8 @@ fn apply_cf_patch(
     do_filter: bool,
     do_page: bool,
     force_all_sheets: bool,
+    handled_filter_sheets: &std::collections::HashSet<u64>,
+    handled_freeze_sheets: &std::collections::HashSet<u64>,
 ) -> Result<()> {
     let targets = crate::patch::sheet_targets(path)?;
     // 数组公式：给锚点补 t="array" ref
@@ -5590,7 +5626,9 @@ fn apply_cf_patch(
                 .filter
                 .as_ref()
                 .is_some_and(|f| !f.color_filters.is_empty());
-            let af = if do_filter {
+            let filter_needed = !handled_filter_sheets.contains(&sheet.identity)
+                && (sheet.filter_dirty || (do_filter && has_color_filter));
+            let af = if do_filter && filter_needed {
                 // 表格对象的 autoFilter 写在 tableN.xml 里；工作表上再写一份会重复，
                 // 打开时 Excel 会看到两个筛选源。
                 match sheet.filter.as_ref() {
@@ -5613,11 +5651,13 @@ fn apply_cf_patch(
             } else {
                 String::new()
             };
+            let freeze_needed = do_freeze
+                && sheet.freeze_dirty
+                && !handled_freeze_sheets.contains(&sheet.identity);
             if cf.is_some()
                 || dv.is_some()
-                || sheet.freeze_dirty
-                || sheet.filter_dirty
-                || (do_filter && has_color_filter)
+                || freeze_needed
+                || filter_needed
                 || sheet.page_dirty
                 || arrays_by_sheet.contains_key(&sheet.name)
             {
@@ -5627,7 +5667,7 @@ fn apply_cf_patch(
                         cf,
                         dv,
                         sheet.freeze,
-                        sheet.freeze_dirty,
+                        freeze_needed,
                         af,
                         {
                             // 屏蔽行两种来源必须合并：筛选条件命中的 hidden_rows
@@ -5637,7 +5677,7 @@ fn apply_cf_patch(
                             hidden.extend(sheet.hidden_rows_user.iter().copied());
                             hidden
                         },
-                        sheet.filter_dirty || (do_filter && has_color_filter),
+                        filter_needed,
                         sheet.page.clone(),
                         sheet.page_dirty,
                         arrays_by_sheet.get(&sheet.name).cloned().unwrap_or_default(),

@@ -473,27 +473,46 @@ fn attach_with_tables_inner(
     }
     crate::patch::append_entries(path, &new_entries)?;
 
-    // 工作表：<tableParts>
+    // 工作表：<tableParts>（支持带命名空间前缀的 <x:worksheet>）
     let count = tables.len();
-    let mut parts_xml = String::new();
-    for (i, _) in tables.iter().enumerate() {
-        parts_xml.push_str(&format!("<tablePart r:id=\"rIdTable{}\"/>", next_id + i as u32));
-    }
-    let table_parts = format!("<tableParts count=\"{count}\">{parts_xml}</tableParts>");
     let rels_add = refs;
     let part_c = part.clone();
     crate::patch::rewrite_zip_where(path, |n| n == part || (rels_exists && n == rels_path) || n == "[Content_Types].xml", |name, buf| {
         if name == part_c {
             if let Ok(mut xml) = String::from_utf8(buf.clone()) {
+                let pfx = sheet_root_prefix(&xml);
+                let sd_close = format!("</{pfx}sheetData>");
+                let sd_empty = format!("<{pfx}sheetData/>");
                 let tail_off = xml
-                    .rfind("</sheetData>")
-                    .map_or(0, |p| p + "</sheetData>".len());
-                if !xml[tail_off..].contains("<tableParts") {
+                    .rfind(&sd_close)
+                    .map(|p| p + sd_close.len())
+                    .or_else(|| xml.rfind(&sd_empty).map(|p| p + sd_empty.len()))
+                    .unwrap_or(0);
+                let tp_open = format!("<{pfx}tableParts");
+                if !xml[tail_off..].contains(&tp_open) && !xml[tail_off..].contains("<tableParts") {
+                    let has_r_ns = xml[..xml.len().min(2048)].contains("xmlns:r=");
+                    let r_ns_attr = if has_r_ns {
+                        ""
+                    } else {
+                        " xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
+                    };
+                    let mut parts_xml = String::new();
+                    for (i, _) in tables.iter().enumerate() {
+                        parts_xml.push_str(&format!(
+                            "<{pfx}tablePart{r_ns_attr} r:id=\"rIdTable{}\"/>",
+                            next_id + i as u32
+                        ));
+                    }
+                    let table_parts = format!(
+                        "<{pfx}tableParts count=\"{count}\">{parts_xml}</{pfx}tableParts>"
+                    );
+                    let ext_open = format!("<{pfx}extLst");
+                    let ws_close = format!("</{pfx}worksheet>");
                     // schema 顺序：tableParts 在 extLst 之前、pageSetup 之后
-                    if let Some(rel) = xml[tail_off..].find("<extLst") {
+                    if let Some(rel) = xml[tail_off..].find(&ext_open) {
                         xml.insert_str(tail_off + rel, &table_parts);
                         return xml.into_bytes();
-                    } else if let Some(rel) = xml[tail_off..].rfind("</worksheet>") {
+                    } else if let Some(rel) = xml[tail_off..].rfind(&ws_close) {
                         xml.insert_str(tail_off + rel, &table_parts);
                         return xml.into_bytes();
                     }
@@ -2035,14 +2054,72 @@ fn attr_of(tag: &str, key: &str) -> Option<String> {
     Some(rest[..j].to_string())
 }
 
+fn sheet_root_prefix(xml: &str) -> &str {
+    let trimmed = xml.trim_start_matches('\u{feff}').trim_start();
+    let after_decl = if let Some(rest) = trimmed.strip_prefix("<?xml") {
+        rest.find("?>").map_or(trimmed, |i| rest[i + 2..].trim_start())
+    } else {
+        trimmed
+    };
+    let Some(rest) = after_decl.strip_prefix('<') else {
+        return "";
+    };
+    let name_end = rest
+        .bytes()
+        .position(|b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
+        .unwrap_or(rest.len());
+    let qname = &rest[..name_end];
+    match qname.split_once(':') {
+        Some((p, "worksheet")) if !p.is_empty() => &qname[..p.len() + 1],
+        _ => "",
+    }
+}
+
+fn extract_table_id(part_path: &str, xml: &str) -> Option<u32> {
+    if let Some(pos) = xml.find("<table ").or_else(|| xml.find(":table ")) {
+        let tail = &xml[pos..];
+        let end = tail.find('>').unwrap_or(tail.len());
+        if let Some(id) = attr_of(&tail[..end], "id").and_then(|v| v.parse::<u32>().ok())
+            && id > 0
+        {
+            return Some(id);
+        }
+    }
+    part_path
+        .rsplit('/')
+        .next()
+        .and_then(|f| f.strip_prefix("table"))
+        .and_then(|s| s.strip_suffix(".xml"))
+        .and_then(|n| n.parse::<u32>().ok())
+        .filter(|&id| id > 0)
+}
+
 /// 把 sheet 的表格部件同步成 `tables`：删除旧的 tableN.xml / rels / tableParts，
 /// 再按当前模型重新生成（`tables` 为空就是“转换为区域”）。
 pub fn sync(path: &Path, sheet_name: &str, tables: &[Table]) -> anyhow::Result<()> {
+    let names = tables.iter().map(|t| t.name.clone()).collect();
+    sync_with_tables(
+        path,
+        sheet_name,
+        tables,
+        &crate::FormulaNames {
+            tables: names,
+            ..Default::default()
+        },
+    )
+}
+
+pub(crate) fn sync_with_tables(
+    path: &Path,
+    sheet_name: &str,
+    tables: &[Table],
+    formula_names: &crate::FormulaNames,
+) -> anyhow::Result<()> {
     let owns_stage = !crate::patch::stage_active_for(path);
     if owns_stage {
         crate::patch::begin_stage_for(path);
     }
-    let res = sync_inner(path, sheet_name, tables);
+    let res = sync_inner(path, sheet_name, tables, formula_names);
     if owns_stage {
         match res {
             Ok(()) => {
@@ -2058,7 +2135,12 @@ pub fn sync(path: &Path, sheet_name: &str, tables: &[Table]) -> anyhow::Result<(
     res
 }
 
-fn sync_inner(path: &Path, sheet_name: &str, tables: &[Table]) -> anyhow::Result<()> {
+fn sync_inner(
+    path: &Path,
+    sheet_name: &str,
+    tables: &[Table],
+    formula_names: &crate::FormulaNames,
+) -> anyhow::Result<()> {
     let targets = crate::patch::sheet_targets(path)?;
     let Some(part) = targets.get(sheet_name).cloned() else {
         return Ok(());
@@ -2090,6 +2172,40 @@ fn sync_inner(path: &Path, sheet_name: &str, tables: &[Table]) -> anyhow::Result
     }
     if old_parts.is_empty() && tables.is_empty() {
         return Ok(());
+    }
+    // Fast in-place table update when the sheet already has the exact same number of table
+    // parts: rewrite only the small `xl/tables/tableN.xml` entries without decompressing or
+    // recompressing the (potentially 100MB+) worksheet XML or invalidating `trusted_parts`!
+    if old_parts.len() == tables.len() && !tables.is_empty() {
+        let mut in_place: Vec<(String, Vec<u8>)> = Vec::with_capacity(tables.len());
+        let mut seen_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut all_valid = true;
+        for (old_part, t) in old_parts.iter().zip(tables.iter()) {
+            let Some(bytes) = crate::fixups::read_part(path, old_part) else {
+                all_valid = false;
+                break;
+            };
+            let Ok(old_xml) = std::str::from_utf8(&bytes) else {
+                all_valid = false;
+                break;
+            };
+            let Some(id) = extract_table_id(old_part, old_xml) else {
+                all_valid = false;
+                break;
+            };
+            if !seen_ids.insert(id) {
+                all_valid = false;
+                break;
+            }
+            in_place.push((
+                old_part.clone(),
+                table_xml_with_tables(t, id, formula_names).into_bytes(),
+            ));
+        }
+        if all_valid {
+            crate::patch::append_entries(path, &in_place)?;
+            return Ok(());
+        }
     }
     let skip: std::collections::HashSet<String> = old_parts.iter().cloned().collect();
     let originals = old_parts;
@@ -2135,10 +2251,29 @@ fn sync_inner(path: &Path, sheet_name: &str, tables: &[Table]) -> anyhow::Result
         }
         if name == part {
             if let Ok(xml) = String::from_utf8(buf.clone()) {
+                let pfx = sheet_root_prefix(&xml);
+                let sd_close = format!("</{pfx}sheetData>");
+                let sd_empty = format!("<{pfx}sheetData/>");
                 let tail_off = xml
-                    .rfind("</sheetData>")
-                    .map_or(0, |p| p + "</sheetData>".len());
-                if let Some(rel) = xml[tail_off..].find("<tableParts") {
+                    .rfind(&sd_close)
+                    .map(|p| p + sd_close.len())
+                    .or_else(|| xml.rfind(&sd_empty).map(|p| p + sd_empty.len()))
+                    .unwrap_or(0);
+                let tp_open = format!("<{pfx}tableParts");
+                let tp_close = format!("</{pfx}tableParts>");
+                let found = xml[tail_off..]
+                    .find(&tp_open)
+                    .map(|rel| (rel, tp_close.as_str()))
+                    .or_else(|| {
+                        if !pfx.is_empty() {
+                            xml[tail_off..]
+                                .find("<tableParts")
+                                .map(|rel| (rel, "</tableParts>"))
+                        } else {
+                            None
+                        }
+                    });
+                if let Some((rel, close_tag)) = found {
                     let i = tail_off + rel;
                     let tail = &xml[i..];
                     let first_gt = tail.find('>').unwrap_or(tail.len() - 1);
@@ -2146,8 +2281,8 @@ fn sync_inner(path: &Path, sheet_name: &str, tables: &[Table]) -> anyhow::Result
                     let end = if self_closing {
                         first_gt + 1
                     } else {
-                        tail.find("</tableParts>")
-                            .map(|c| c + "</tableParts>".len())
+                        tail.find(close_tag)
+                            .map(|c| c + close_tag.len())
                             .unwrap_or(first_gt + 1)
                     };
                     let mut out = String::with_capacity(xml.len());
@@ -2160,7 +2295,7 @@ fn sync_inner(path: &Path, sheet_name: &str, tables: &[Table]) -> anyhow::Result
         buf
     })?;
     if !tables.is_empty() {
-        attach(path, sheet_name, tables)?;
+        attach_with_tables(path, sheet_name, tables, formula_names)?;
     }
     Ok(())
 }
