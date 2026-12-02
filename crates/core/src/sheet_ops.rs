@@ -347,16 +347,12 @@ impl RenameReferences {
 
     pub(crate) fn restore(&self, wb: &mut Workbook, idx: usize, name: &str, redo: bool) -> bool {
         if !valid_name(wb, Some(idx), name) { return false; }
-        let mut matched = 0;
-        visit_references(wb, |field, text| {
-            if let Some((before, after)) = self.0.get(&field) {
-                if text == if redo { before } else { after } {
-                    matched += 1;
-                }
+        for (field, (before, after)) in &self.0 {
+            let expected = if redo { before } else { after };
+            if read_reference_field(wb, field) != Some(expected.as_str()) {
+                return false;
             }
-            None
-        });
-        if matched != self.0.len() { return false; }
+        }
         let old = wb.sheets[idx].name.clone();
         let sid = wb.sheets[idx].identity;
         wb.sheets[idx].name = name.to_owned();
@@ -369,13 +365,199 @@ impl RenameReferences {
                 }
             }
         }
-        visit_references(wb, |field, _| {
-            let (before, after) = self.0.get(&field)?;
-            Some(if redo { after } else { before }.clone())
-        });
+        for (field, (before, after)) in &self.0 {
+            let next = if redo { after } else { before };
+            write_reference_field(wb, field, next);
+        }
         wb.bump_coord_epoch();
         wb.dirty = true;
         true
+    }
+}
+
+fn read_reference_field<'a>(wb: &'a Workbook, field: &ReferenceField) -> Option<&'a str> {
+    match *field {
+        ReferenceField::Formula(si, key) => wb.sheets.get(si)?.formula_of(key.row, key.col),
+        ReferenceField::Conditional(si, bi, ri, num) => {
+            let rule = wb.sheets.get(si)?.cf.blocks.get(bi)?.rules.get(ri)?;
+            match &rule.kind {
+                crate::cf::CfKind::Expr { formula, .. } if num == 0 => Some(formula.as_str()),
+                crate::cf::CfKind::CellIs { a, .. } if num == 0 => Some(a.as_str()),
+                crate::cf::CfKind::CellIs { b, .. } if num == 1 => Some(b.as_str()),
+                crate::cf::CfKind::Scale { points } => points
+                    .get(num)
+                    .filter(|(v, _)| v.kind == crate::cf::CfvoKind::Formula)
+                    .map(|(v, _)| v.formula.as_str()),
+                crate::cf::CfKind::Bar { min, .. }
+                    if num == 0 && min.kind == crate::cf::CfvoKind::Formula =>
+                {
+                    Some(min.formula.as_str())
+                }
+                crate::cf::CfKind::Bar { max, .. }
+                    if num == 1 && max.kind == crate::cf::CfvoKind::Formula =>
+                {
+                    Some(max.formula.as_str())
+                }
+                crate::cf::CfKind::IconSet { thresholds, .. } => thresholds
+                    .get(num)
+                    .filter(|v| v.kind == crate::cf::CfvoKind::Formula)
+                    .map(|v| v.formula.as_str()),
+                _ => None,
+            }
+        }
+        ReferenceField::Validation(si, vi, fi) => {
+            let dv = wb.sheets.get(si)?.dv.get(vi)?;
+            match fi {
+                0 => Some(dv.f1.as_str()),
+                1 => Some(dv.f2.as_str()),
+                _ => None,
+            }
+        }
+        ReferenceField::SparkSource(si, i) => {
+            wb.sheets.get(si)?.sparklines.get(i)?.source_sheet.as_deref()
+        }
+        ReferenceField::Chart(si, ci, series_idx, fi) => {
+            let chart = wb.sheets.get(si)?.charts.get(ci)?;
+            if series_idx == usize::MAX && fi == 0 {
+                return (!chart.source_range.is_empty()).then_some(chart.source_range.as_str());
+            }
+            let series = chart.series.get(series_idx)?;
+            match fi {
+                0 => Some(series.name_ref.as_str()),
+                1 => Some(series.cat_ref.as_str()),
+                2 => Some(series.val_ref.as_str()),
+                3 => Some(series.size_ref.as_str()),
+                _ => None,
+            }
+        }
+        ReferenceField::Name(i) => wb.names.get(i).map(|(_, _, t)| t.as_str()),
+        ReferenceField::SourceInput(i) => match &wb.sources.get(i)?.kind {
+            crate::external::Kind::Internal { sheet, .. } => Some(sheet.as_str()),
+            _ => None,
+        },
+        ReferenceField::SourceTarget(i) => wb.sources.get(i)?.target_sheet.as_deref(),
+        ReferenceField::Pivot(i) => wb.pivot_shifts.get(i).map(|(s, ..)| s.as_str()),
+    }
+}
+
+fn write_reference_field(wb: &mut Workbook, field: &ReferenceField, next: &str) {
+    match *field {
+        ReferenceField::Formula(si, key) => {
+            if let Some(sheet) = wb.sheets.get_mut(si) {
+                if sheet.cells_mut().set_formula_in_place(key.row, key.col, next.into()) {
+                    sheet.edited = true;
+                }
+            }
+        }
+        ReferenceField::Conditional(si, bi, ri, num) => {
+            if let Some(sheet) = wb.sheets.get_mut(si)
+                && let Some(block) = sheet.cf.blocks.get_mut(bi)
+                && let Some(rule) = block.rules.get_mut(ri)
+            {
+                let slot = match &mut rule.kind {
+                    crate::cf::CfKind::Expr { formula, .. } if num == 0 => Some(formula),
+                    crate::cf::CfKind::CellIs { a, .. } if num == 0 => Some(a),
+                    crate::cf::CfKind::CellIs { b, .. } if num == 1 => Some(b),
+                    crate::cf::CfKind::Scale { points } => points
+                        .get_mut(num)
+                        .filter(|(v, _)| v.kind == crate::cf::CfvoKind::Formula)
+                        .map(|(v, _)| &mut v.formula),
+                    crate::cf::CfKind::Bar { min, .. }
+                        if num == 0 && min.kind == crate::cf::CfvoKind::Formula =>
+                    {
+                        Some(&mut min.formula)
+                    }
+                    crate::cf::CfKind::Bar { max, .. }
+                        if num == 1 && max.kind == crate::cf::CfvoKind::Formula =>
+                    {
+                        Some(&mut max.formula)
+                    }
+                    crate::cf::CfKind::IconSet { thresholds, .. } => thresholds
+                        .get_mut(num)
+                        .filter(|v| v.kind == crate::cf::CfvoKind::Formula)
+                        .map(|v| &mut v.formula),
+                    _ => None,
+                };
+                if let Some(s) = slot {
+                    *s = next.to_owned();
+                    sheet.cf_dirty = true;
+                }
+            }
+        }
+        ReferenceField::Validation(si, vi, fi) => {
+            if let Some(sheet) = wb.sheets.get_mut(si)
+                && let Some(dv) = sheet.dv.get_mut(vi)
+            {
+                match fi {
+                    0 => {
+                        dv.f1 = next.to_owned();
+                        sheet.dv_dirty = true;
+                    }
+                    1 => {
+                        dv.f2 = next.to_owned();
+                        sheet.dv_dirty = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ReferenceField::SparkSource(si, i) => {
+            if let Some(sheet) = wb.sheets.get_mut(si)
+                && let Some(spark) = sheet.sparklines.get_mut(i)
+                && let Some(source) = spark.source_sheet.as_mut()
+            {
+                *source = next.to_owned();
+                sheet.sparklines_dirty = true;
+            }
+        }
+        ReferenceField::Chart(si, ci, series_idx, fi) => {
+            if let Some(sheet) = wb.sheets.get_mut(si)
+                && let Some(chart) = sheet.charts.get_mut(ci)
+            {
+                if series_idx == usize::MAX && fi == 0 {
+                    chart.source_range = next.to_owned();
+                    sheet.charts_dirty = true;
+                } else if let Some(series) = chart.series.get_mut(series_idx) {
+                    let slot = match fi {
+                        0 => Some(&mut series.name_ref),
+                        1 => Some(&mut series.cat_ref),
+                        2 => Some(&mut series.val_ref),
+                        3 => Some(&mut series.size_ref),
+                        _ => None,
+                    };
+                    if let Some(text) = slot {
+                        let old = std::mem::replace(text, next.to_owned());
+                        chart.ref_fixes.push((old, next.to_owned()));
+                        sheet.charts_dirty = true;
+                    }
+                }
+            }
+        }
+        ReferenceField::Name(i) => {
+            if let Some((_, _, text)) = wb.names.get_mut(i) {
+                *text = next.to_owned();
+                wb.names_dirty = true;
+            }
+        }
+        ReferenceField::SourceInput(i) => {
+            if let Some(src) = wb.sources.get_mut(i)
+                && let crate::external::Kind::Internal { sheet, .. } = &mut src.kind
+            {
+                *sheet = next.to_owned();
+            }
+        }
+        ReferenceField::SourceTarget(i) => {
+            if let Some(src) = wb.sources.get_mut(i)
+                && let Some(target) = src.target_sheet.as_mut()
+            {
+                *target = next.to_owned();
+            }
+        }
+        ReferenceField::Pivot(i) => {
+            if let Some((sheet, ..)) = wb.pivot_shifts.get_mut(i) {
+                *sheet = next.to_owned();
+            }
+        }
     }
 }
 
@@ -393,9 +575,14 @@ fn rewrite_qualifiers(
             ReferenceField::SourceInput(_) | ReferenceField::SourceTarget(_) | ReferenceField::Pivot(_) if text.eq_ignore_ascii_case(old) =>
                 new.unwrap_or("#REF!").to_owned(),
             ReferenceField::SourceInput(_) | ReferenceField::SourceTarget(_) | ReferenceField::SparkSource(..) | ReferenceField::Pivot(_) => return None,
-            _ => match three_d_order {
-                Some(order) => rewrite_sheet(&crate::refs::retarget_3d_endpoint(text, old, order), old, new),
-                None => rewrite_sheet(text, old, new),
+            _ => {
+                if !text.contains('!') {
+                    return None;
+                }
+                match three_d_order {
+                    Some(order) => rewrite_sheet(&crate::refs::retarget_3d_endpoint(text, old, order), old, new),
+                    None => rewrite_sheet(text, old, new),
+                }
             }
         };
         if text == rewritten { return None; }
@@ -410,11 +597,15 @@ fn rewrite_qualifiers(
 // An inverse rename must leave pre-existing unresolved references to the new name alone.
 fn visit_references(wb: &mut Workbook, mut update: impl FnMut(ReferenceField, &str) -> Option<String>) {
     for (si, sheet) in wb.sheets.iter_mut().enumerate() {
-        let changes: Vec<_> = sheet.iter().filter_map(|(key, cell)| {
-            update(ReferenceField::Formula(si, key), cell.formula.as_deref()?).map(|text| (key, text))
-        }).collect();
+        let changes: Vec<_> = sheet
+            .formula_cells()
+            .filter_map(|(key, cell)| {
+                update(ReferenceField::Formula(si, key), cell.formula.as_deref()?)
+                    .map(|text| (key, text))
+            })
+            .collect();
         for (key, text) in changes {
-            sheet.get_mut(key.row, key.col).unwrap().formula = Some(text.into());
+            sheet.cells_mut().set_formula_in_place(key.row, key.col, text.into());
             sheet.edited = true;
         }
         for (bi, block) in sheet.cf.blocks.iter_mut().enumerate() {

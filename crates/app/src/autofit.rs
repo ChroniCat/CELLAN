@@ -11,15 +11,16 @@ impl SheetApp {
         let sh = self.wb.sheet(self.sheet_idx);
         let cur_h = sh.rows.size(r);
         let mut needed = cur_h;
-        for (cr, cell) in sh.iter_rect((r, 0, r, 16_383)) {
+        for (cr, cell) in sh.iter_rect_views((r, 0, r, 16_383)) {
             let sid = sh.style_of(cr.row, cr.col);
             let st = self.wb.styles.get(sid);
             if !st.wrap {
                 continue;
             }
+            let val = cell.value();
             let txt = sheetcore::style::format_value_in(
                 self.wb.date_system,
-                &cell.value,
+                val.as_ref(),
                 &st.format,
             );
             if txt.is_empty() {
@@ -169,13 +170,14 @@ impl SheetApp {
             return (c1..=c2).map(|col| (col, 72.0)).collect();
         };
         let sc_log = std::env::var_os("SC_AUTOFIT").is_some();
-        let style_bounds = build_autofit_style_bounds(styles);
 
-        let scan_band = |band_c1: u32, band_c2: u32| -> Vec<(u32, f32)> {
+        let scan_band = |band_r1: u32, band_r2: u32, band_c1: u32, band_c2: u32| -> (Vec<f32>, Vec<bool>) {
             let n_cols = (band_c2 - band_c1 + 1) as usize;
             let mut widths = vec![17.0f32; n_cols];
             let mut saw_text = vec![false; n_cols];
-            for (key, cell) in sh.iter_rect((0, band_c1, r2, band_c2)) {
+            let mut style_bounds: HashMap<u16, AutofitStyleBound> = HashMap::new();
+            let mut text_px_cache: HashMap<(usize, u16), f32> = HashMap::new();
+            for (key, cell) in sh.iter_rect_views((band_r1, band_c1, band_r2, band_c2)) {
                 if cell.is_blank() {
                     continue;
                 }
@@ -193,8 +195,12 @@ impl SheetApp {
                 } else {
                     st.font.as_str()
                 };
+                let val = cell.value();
                 if !sc_log {
-                    match &cell.value {
+                    let meta = style_bounds
+                        .entry(sid)
+                        .or_insert_with(|| build_one_autofit_style_bound(st));
+                    match val.as_ref() {
                         Value::Text(s) if st.format.is_empty() || st.format == "@" => {
                             if s.is_empty() {
                                 continue;
@@ -203,10 +209,14 @@ impl SheetApp {
                             if !st.wrap
                                 && s.is_ascii()
                                 && s.len() < AUTOFIT_ASCII_LEN_CAP
-                                && let Some(meta) = style_bounds.get(sid as usize)
                             {
                                 let exact_px = meta.ascii_px[s.len()];
                                 widths[idx] = widths[idx].max(exact_px);
+                                continue;
+                            }
+                            let ptr_key = (std::sync::Arc::as_ptr(s) as *const () as usize, sid);
+                            if let Some(&cached_px) = text_px_cache.get(&ptr_key) {
+                                widths[idx] = widths[idx].max(cached_px);
                                 continue;
                             }
                             let ub = sheetcore::display::autofit_chars_upper_bound(
@@ -223,12 +233,15 @@ impl SheetApp {
                                 sheetcore::display::excel_autofit_chars_wrapped_at_size_font(
                                     s, st.bold, st.indent, st.wrap, font_size, font,
                                 );
-                            widths[idx] = widths[idx].max(chars * 8.0 + 5.0);
+                            let px = chars * 8.0 + 5.0;
+                            if text_px_cache.len() < 4096 {
+                                text_px_cache.insert(ptr_key, px);
+                            }
+                            widths[idx] = widths[idx].max(px);
                             continue;
                         }
                         Value::Number(n) if n.is_finite() => {
-                            if let Some(meta) = style_bounds.get(sid as usize)
-                                && let Some(max_chars) = meta.fmt.max_ascii_chars(*n)
+                            if let Some(max_chars) = meta.fmt.max_ascii_chars(*n)
                                 && max_chars < AUTOFIT_ASCII_LEN_CAP
                             {
                                 saw_text[idx] = true;
@@ -241,15 +254,13 @@ impl SheetApp {
                         Value::Bool(b) if st.format.is_empty() => {
                             saw_text[idx] = true;
                             let len = if *b { 4 } else { 5 };
-                            if let Some(meta) = style_bounds.get(sid as usize) {
-                                widths[idx] = widths[idx].max(meta.ascii_px[len]);
-                                continue;
-                            }
+                            widths[idx] = widths[idx].max(meta.ascii_px[len]);
+                            continue;
                         }
                         _ => {}
                     }
                 }
-                let txt = sheetcore::style::format_value_in(date_system, &cell.value, &st.format);
+                let txt = sheetcore::style::format_value_in(date_system, val.as_ref(), &st.format);
                 if txt.is_empty() {
                     continue;
                 }
@@ -272,6 +283,10 @@ impl SheetApp {
                 }
                 widths[idx] = widths[idx].max(w);
             }
+            (widths, saw_text)
+        };
+
+        let finish = |band_c1: u32, band_c2: u32, widths: Vec<f32>, saw_text: Vec<bool>| -> Vec<(u32, f32)> {
             (band_c1..=band_c2)
                 .enumerate()
                 .map(|(i, col)| {
@@ -285,11 +300,11 @@ impl SheetApp {
                 .collect()
         };
 
-        if !sc_log && count >= 2 && sh.len() >= 32_768 {
-            let workers = std::thread::available_parallelism()
-                .map(|n| n.get().clamp(2, 8))
-                .unwrap_or(4)
-                .min(count);
+        let max_workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4);
+        if !sc_log && sh.len() >= 32_768 && count >= max_workers {
+            let workers = max_workers.min(count);
             let chunk = count.div_ceil(workers) as u32;
             let mut results: Vec<Vec<(u32, f32)>> = Vec::with_capacity(workers);
             std::thread::scope(|s| {
@@ -297,7 +312,10 @@ impl SheetApp {
                 let mut cur = c1;
                 while cur <= c2 {
                     let end = (cur + chunk - 1).min(c2);
-                    handles.push(s.spawn(move || scan_band(cur, end)));
+                    handles.push(s.spawn(move || {
+                        let (w, saw) = scan_band(0, r2, cur, end);
+                        finish(cur, end, w, saw)
+                    }));
                     cur = end + 1;
                 }
                 for h in handles {
@@ -307,8 +325,41 @@ impl SheetApp {
                 }
             });
             results.into_iter().flatten().collect()
+        } else if !sc_log && sh.len() >= 32_768 && r2 >= 16_384 {
+            // 单列/少列大表自适应：按 PAGE_ROWS 对齐切分行带多核并行扫描再归约最大值。
+            let page_rows = sheetcore::store::PAGE_ROWS;
+            let total_pages = (r2 / page_rows) + 1;
+            let workers = max_workers.min(total_pages as usize);
+            if workers >= 2 {
+                let pages_per = (total_pages as usize).div_ceil(workers) as u32;
+                let mut widths = vec![17.0f32; count];
+                let mut saw_text = vec![false; count];
+                std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(workers);
+                    let mut p = 0u32;
+                    while p < total_pages {
+                        let lo = p * page_rows;
+                        let hi = ((p + pages_per) * page_rows).saturating_sub(1).min(r2);
+                        handles.push(s.spawn(move || scan_band(lo, hi, c1, c2)));
+                        p += pages_per;
+                    }
+                    for h in handles {
+                        if let Ok((pw, psaw)) = h.join() {
+                            for i in 0..count {
+                                widths[i] = widths[i].max(pw[i]);
+                                saw_text[i] |= psaw[i];
+                            }
+                        }
+                    }
+                });
+                finish(c1, c2, widths, saw_text)
+            } else {
+                let (w, saw) = scan_band(0, r2, c1, c2);
+                finish(c1, c2, w, saw)
+            }
         } else {
-            scan_band(c1, c2)
+            let (w, saw) = scan_band(0, r2, c1, c2);
+            finish(c1, c2, w, saw)
         }
     }
 
@@ -346,7 +397,8 @@ impl SheetApp {
             if scan_r1 <= scan_r2 {
                 let sc_log = std::env::var_os("SC_AUTOFIT").is_some();
                 let mut single_line_h: HashMap<(u16, bool), f32> = HashMap::new();
-                for (key, cell) in sh.iter_rect((scan_r1, uc1, scan_r2, uc2)) {
+                let mut wrap_cache: HashMap<(u16, u32, usize), (f32, usize)> = HashMap::new();
+                for (key, cell) in sh.iter_rect_views((scan_r1, uc1, scan_r2, uc2)) {
                     if cell.is_blank() {
                         continue;
                     }
@@ -354,57 +406,92 @@ impl SheetApp {
                     let idx = (row - r1) as usize;
                     let sid = sh.style_of(row, c);
                     let st = self.wb.styles.get(sid);
-                    if !st.wrap
-                        && st.rotation == 0
+                    let val = cell.value();
+                    let col_w = sh.cols.size(c);
+                    let font_size = if st.size > 0.0 { st.size } else { 11.0 };
+                    let single_line_candidate = if st.rotation == 0
                         && !st.vertical_text
                         && !st.format.as_bytes().contains(&b'\n')
                         && !sc_log
                     {
-                        let single_line_non_ascii = match &cell.value {
-                            Value::Number(n) => n.is_finite().then_some(!st.format.is_ascii()),
-                            Value::Bool(_) | Value::Error(_) => Some(!st.format.is_ascii()),
-                            Value::Text(s) => (!s.is_empty() && !s.as_bytes().contains(&b'\n'))
-                                .then_some(!s.is_ascii() || !st.format.is_ascii()),
-                            _ => None,
-                        };
-                        if let Some(has_non_ascii) = single_line_non_ascii {
-                            let line_h = *single_line_h
-                                .entry((sid, has_non_ascii))
-                                .or_insert_with(|| {
-                                    let size =
-                                        (if st.size > 0.0 { st.size } else { 11.0 }) * 4.0 / 3.0;
-                                    let fname = if st.font.is_empty() { "默认" } else { &st.font };
-                                    let font = if st.bold {
-                                        let (fam, sz, _) = bold_font(fname, size);
-                                        egui::FontId::new(sz, fam)
+                        if !st.wrap {
+                            match val.as_ref() {
+                                Value::Number(n) => n.is_finite().then_some(!st.format.is_ascii()),
+                                Value::Bool(_) | Value::Error(_) => Some(!st.format.is_ascii()),
+                                Value::Text(s) => (!s.is_empty() && !s.as_bytes().contains(&b'\n'))
+                                    .then_some(!s.is_ascii() || !st.format.is_ascii()),
+                                _ => None,
+                            }
+                        } else if st.format.is_empty() || st.format == "@" {
+                            // 自动换行但肯定单行放得下的短文本，直接复用单行字形高度免 galley 排版。
+                            match val.as_ref() {
+                                Value::Text(s) if !s.is_empty() && !s.as_bytes().contains(&b'\n') => {
+                                    let max_w = (col_w - 8.0).max(0.0);
+                                    let font_px = font_size * 4.0 / 3.0;
+                                    let est_ub = if s.is_ascii() {
+                                        s.len() as f32 * font_px * 0.72
                                     } else {
-                                        egui::FontId::new(size, cell_family(fname))
+                                        s.chars().count() as f32 * font_px * 1.15
                                     };
-                                    let sample = if has_non_ascii { "国0g" } else { "0g" };
-                                    ctx.fonts(|f| {
-                                        f.layout_no_wrap(
-                                            sample.into(),
-                                            font,
-                                            egui::Color32::BLACK,
-                                        )
-                                        .size()
-                                        .y
-                                            + 1.0
-                                    })
-                                });
-                            best[idx] = best[idx].max(line_h);
-                            continue;
+                                    (est_ub < max_w).then_some(!s.is_ascii())
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
                         }
+                    } else {
+                        None
+                    };
+                    if let Some(has_non_ascii) = single_line_candidate {
+                        let line_h = *single_line_h
+                            .entry((sid, has_non_ascii))
+                            .or_insert_with(|| {
+                                let size = font_size * 4.0 / 3.0;
+                                let fname = if st.font.is_empty() { "默认" } else { &st.font };
+                                let font = if st.bold {
+                                    let (fam, sz, _) = bold_font(fname, size);
+                                    egui::FontId::new(sz, fam)
+                                } else {
+                                    egui::FontId::new(size, cell_family(fname))
+                                };
+                                let sample = if has_non_ascii { "国0g" } else { "0g" };
+                                ctx.fonts(|f| {
+                                    f.layout_no_wrap(
+                                        sample.into(),
+                                        font,
+                                        egui::Color32::BLACK,
+                                    )
+                                    .size()
+                                    .y
+                                        + 1.0
+                                })
+                            });
+                        best[idx] = best[idx].max(line_h);
+                        continue;
+                    }
+                    if st.wrap
+                        && !sc_log
+                        && (st.format.is_empty() || st.format == "@")
+                        && let Value::Text(s) = val.as_ref()
+                        && let Some(&(h, lines)) = wrap_cache.get(&(
+                            sid,
+                            col_w.to_bits(),
+                            std::sync::Arc::as_ptr(s) as *const () as usize,
+                        ))
+                    {
+                        best[idx] = best[idx].max(h + lines as f32);
+                        continue;
                     }
                     let txt = sheetcore::style::format_value_in(
                         self.wb.date_system,
-                        &cell.value,
+                        val.as_ref(),
                         &st.format,
                     );
                     if txt.is_empty() {
                         continue;
                     }
-                    let size = (if st.size > 0.0 { st.size } else { 11.0 }) * 4.0 / 3.0;
+                    let size = font_size * 4.0 / 3.0;
                     let fname = if st.font.is_empty() { "默认" } else { &st.font };
                     let font = if st.bold {
                         let (fam, sz, _) = bold_font(fname, size);
@@ -412,7 +499,6 @@ impl SheetApp {
                     } else {
                         egui::FontId::new(size, cell_family(fname))
                     };
-                    let col_w = sh.cols.size(c);
                     let (h, lines) = if st.wrap {
                         ctx.fonts(|f| {
                             let g = f.layout(
@@ -431,6 +517,21 @@ impl SheetApp {
                             1,
                         )
                     };
+                    if st.wrap
+                        && !sc_log
+                        && (st.format.is_empty() || st.format == "@")
+                        && wrap_cache.len() < 4096
+                        && let Value::Text(s) = val.as_ref()
+                    {
+                        wrap_cache.insert(
+                            (
+                                sid,
+                                col_w.to_bits(),
+                                std::sync::Arc::as_ptr(s) as *const () as usize,
+                            ),
+                            (h, lines),
+                        );
+                    }
                     if sc_log {
                         eprintln!(
                             "[autofit] 行{row} c{c} galley={h:.1} lines={lines} wrap={}",
@@ -550,42 +651,122 @@ fn classify_autofit_numeric_fmt(fmt: &str) -> AutofitNumericFmt {
     if fmt.is_empty() || fmt.eq_ignore_ascii_case("General") {
         return AutofitNumericFmt::General;
     }
-    if fmt.chars().any(|c| (c as u32) >= 0x2e80 || c == '\n') {
-        return AutofitNumericFmt::None;
-    }
-    if fmt
-        .bytes()
-        .any(|b| matches!(b, b'[' | b'*' | b'?' | b'e' | b'E' | b'@'))
+    if fmt.contains('\n')
+        || fmt
+            .bytes()
+            .any(|b| matches!(b, b'*' | b'?' | b'e' | b'E' | b'@'))
     {
         return AutofitNumericFmt::None;
     }
+    // Strip harmless color/locale/currency brackets (`[Red]`, `[$-804]`, `[$¥-804]`) into a normalized string,
+    // while bailing out on conditional or elapsed-time brackets (`[>100]`, `[h]`, `[m]`, `[s]`).
+    let mut cleaned = String::with_capacity(fmt.len());
+    let mut bracket_literal_w = 0usize;
+    let fchars: Vec<char> = fmt.chars().collect();
+    let mut ci = 0usize;
+    let mut in_quote = false;
+    while ci < fchars.len() {
+        let ch = fchars[ci];
+        if ch == '"' {
+            in_quote = !in_quote;
+            cleaned.push(ch);
+            ci += 1;
+            continue;
+        }
+        if !in_quote && ch == '[' {
+            let start = ci + 1;
+            let mut end = start;
+            while end < fchars.len() && fchars[end] != ']' {
+                end += 1;
+            }
+            if end >= fchars.len() {
+                return AutofitNumericFmt::None;
+            }
+            let inner: String = fchars[start..end].iter().collect();
+            if let Some(rest) = inner.strip_prefix('$') {
+                let sym = rest.split('-').next().unwrap_or("");
+                for sc in sym.chars() {
+                    bracket_literal_w += if (sc as u32) >= 0x2e80 || !sc.is_ascii() {
+                        2
+                    } else {
+                        1
+                    };
+                }
+            } else if inner.eq_ignore_ascii_case("Red")
+                || inner.eq_ignore_ascii_case("Black")
+                || inner.eq_ignore_ascii_case("Blue")
+                || inner.eq_ignore_ascii_case("Green")
+                || inner.eq_ignore_ascii_case("Yellow")
+                || inner.eq_ignore_ascii_case("Magenta")
+                || inner.eq_ignore_ascii_case("Cyan")
+                || inner.eq_ignore_ascii_case("White")
+                || inner
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("Color"))
+            {
+                // Color tag renders 0 characters.
+            } else {
+                return AutofitNumericFmt::None;
+            }
+            ci = end + 1;
+            continue;
+        }
+        cleaned.push(ch);
+        ci += 1;
+    }
+    let fmt = cleaned.as_str();
     let has_date_tok = fmt
         .bytes()
         .any(|b| matches!(b, b'y' | b'Y' | b'm' | b'M' | b'd' | b'D' | b'h' | b'H' | b's' | b'S'));
     let has_num_tok = fmt.bytes().any(|b| matches!(b, b'0' | b'#'));
     if has_date_tok && !has_num_tok && !fmt.contains(';') {
-        let bytes = fmt.as_bytes();
+        let chars: Vec<char> = fmt.chars().collect();
         let mut i = 0usize;
-        let mut total = 0usize;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if matches!(b, b'y' | b'Y') {
+        let mut total = bracket_literal_w;
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '"' {
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    total += if (chars[i] as u32) >= 0x2e80 || !chars[i].is_ascii() {
+                        2
+                    } else {
+                        1
+                    };
+                    i += 1;
+                }
+                i += 1;
+            } else if c == '\\' {
+                i += 1;
+                if i < chars.len() {
+                    total += if (chars[i] as u32) >= 0x2e80 || !chars[i].is_ascii() {
+                        2
+                    } else {
+                        1
+                    };
+                    i += 1;
+                }
+            } else if matches!(c, 'y' | 'Y') {
                 let start = i;
-                while i < bytes.len() && bytes[i].eq_ignore_ascii_case(&b'y') {
+                while i < chars.len() && matches!(chars[i], 'y' | 'Y') {
                     i += 1;
                 }
                 total += if i - start <= 2 { 2 } else { 4 };
-            } else if matches!(b, b'm' | b'M' | b'd' | b'D' | b'h' | b'H' | b's' | b'S') {
+            } else if matches!(c, 'm' | 'M' | 'd' | 'D' | 'h' | 'H' | 's' | 'S') {
                 let start = i;
-                while i < bytes.len() && bytes[i].eq_ignore_ascii_case(&b) {
+                let low = c.to_ascii_lowercase();
+                while i < chars.len() && chars[i].to_ascii_lowercase() == low {
                     i += 1;
                 }
                 if i - start >= 3 {
                     return AutofitNumericFmt::None;
                 }
                 total += 2;
-            } else if matches!(b, b'-' | b'/' | b':' | b'.' | b',' | b' ') {
+            } else if matches!(c, '-' | '/' | ':' | '.' | ',' | ' ') {
                 total += 1;
+                i += 1;
+            } else if matches!(c, '年' | '月' | '日' | '时' | '分' | '秒') {
+                total += 2;
                 i += 1;
             } else {
                 return AutofitNumericFmt::None;
@@ -602,21 +783,22 @@ fn classify_autofit_numeric_fmt(fmt: &str) -> AutofitNumericFmt {
         return AutofitNumericFmt::None;
     }
     let sections: Vec<&str> = fmt.split(';').collect();
-    if sections.is_empty() || sections.len() > 3 {
+    if sections.is_empty() || sections.len() > 4 {
         return AutofitNumericFmt::None;
     }
+    let num_sections = &sections[..sections.len().min(3)];
     let mut max_decimals = 0u8;
     let mut max_min_zeros = 0u8;
     let mut any_comma = false;
     let mut any_percent = false;
     let mut max_literals = 0u8;
-    for &sec in &sections {
+    for &sec in num_sections {
         let chars: Vec<char> = sec.chars().collect();
         let mut i = 0usize;
         let mut in_dec = false;
         let mut dec = 0u8;
         let mut min_zeros = 0u8;
-        let mut literals = 0u8;
+        let mut literals = bracket_literal_w.min(255) as u8;
         let mut saw_digit = false;
         let mut trailing_comma = false;
         while i < chars.len() {
@@ -625,12 +807,17 @@ fn classify_autofit_numeric_fmt(fmt: &str) -> AutofitNumericFmt {
                 '"' => {
                     i += 1;
                     while i < chars.len() && chars[i] != '"' {
-                        literals = literals.saturating_add(1);
+                        let w = if (chars[i] as u32) >= 0x2e80 || !chars[i].is_ascii() {
+                            2u8
+                        } else {
+                            1u8
+                        };
+                        literals = literals.saturating_add(w);
                         i += 1;
                     }
                 }
                 '\\' | '_' => {
-                    literals = literals.saturating_add(1);
+                    literals = literals.saturating_add(2);
                     i += 1;
                 }
                 '0' => {
@@ -669,7 +856,12 @@ fn classify_autofit_numeric_fmt(fmt: &str) -> AutofitNumericFmt {
                     literals = literals.saturating_add(1);
                 }
                 _ => {
-                    literals = literals.saturating_add(1);
+                    let w = if (c as u32) >= 0x2e80 || !c.is_ascii() {
+                        2u8
+                    } else {
+                        1u8
+                    };
+                    literals = literals.saturating_add(w);
                 }
             }
             i += 1;
@@ -687,42 +879,36 @@ fn classify_autofit_numeric_fmt(fmt: &str) -> AutofitNumericFmt {
         comma: any_comma,
         percent: any_percent,
         max_literals,
-        has_neg_section: sections.len() >= 2,
+        has_neg_section: num_sections.len() >= 2,
     }
 }
 
-fn build_autofit_style_bounds(styles: &sheetcore::style::StyleTable) -> Vec<AutofitStyleBound> {
+fn build_one_autofit_style_bound(st: &sheetcore::style::CellStyle) -> AutofitStyleBound {
     const ZEROS: &str = "0000000000000000000000000000000000000000";
-    let n = styles.len();
-    let mut out = Vec::with_capacity(n);
-    for sid in 0..n {
-        let st = styles.get(sid as u16);
-        let font_size = if st.size > 0.0 { st.size } else { 11.0 };
-        let font = if st.font.trim().is_empty() {
-            "等线"
-        } else {
-            st.font.as_str()
-        };
-        let fmt = if st.wrap {
-            AutofitNumericFmt::None
-        } else {
-            classify_autofit_numeric_fmt(&st.format)
-        };
-        let mut ascii_px = [17.0f32; AUTOFIT_ASCII_LEN_CAP];
-        for len in 1..AUTOFIT_ASCII_LEN_CAP {
-            let chars = sheetcore::display::excel_autofit_chars_wrapped_at_size_font(
-                &ZEROS[..len],
-                st.bold,
-                st.indent,
-                false,
-                font_size,
-                font,
-            );
-            ascii_px[len] = chars * 8.0 + 5.0;
-        }
-        out.push(AutofitStyleBound { fmt, ascii_px });
+    let font_size = if st.size > 0.0 { st.size } else { 11.0 };
+    let font = if st.font.trim().is_empty() {
+        "等线"
+    } else {
+        st.font.as_str()
+    };
+    let fmt = if st.wrap {
+        AutofitNumericFmt::None
+    } else {
+        classify_autofit_numeric_fmt(&st.format)
+    };
+    let mut ascii_px = [17.0f32; AUTOFIT_ASCII_LEN_CAP];
+    for len in 1..AUTOFIT_ASCII_LEN_CAP {
+        let chars = sheetcore::display::excel_autofit_chars_wrapped_at_size_font(
+            &ZEROS[..len],
+            st.bold,
+            st.indent,
+            false,
+            font_size,
+            font,
+        );
+        ascii_px[len] = chars * 8.0 + 5.0;
     }
-    out
+    AutofitStyleBound { fmt, ascii_px }
 }
 
 #[cfg(test)]

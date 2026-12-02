@@ -692,6 +692,521 @@ pub struct FillFormulas {
     sources: std::collections::HashMap<Box<str>, Option<Vec<CopyReference>>>,
 }
 
+#[derive(Clone, Debug)]
+enum SharedSlotKind {
+    Cell {
+        row: u32,
+        col: u32,
+        row_abs: bool,
+        col_abs: bool,
+    },
+    Range {
+        r1: u32,
+        c1: u32,
+        r1_abs: bool,
+        c1_abs: bool,
+        r2: u32,
+        c2: u32,
+        r2_abs: bool,
+        c2_abs: bool,
+    },
+    ColRange {
+        c1: u32,
+        c1_abs: bool,
+        c2: u32,
+        c2_abs: bool,
+    },
+    RowRange {
+        r1: u32,
+        r1_abs: bool,
+        r2: u32,
+        r2_abs: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct SharedSlot {
+    lit_end: usize,
+    kind: SharedSlotKind,
+}
+
+/// Pre-tokenized shared-formula master compiled once and reused for every child cell.
+/// Normalizes OOXML prefixes once (`formula_from_ooxml`) and folds all fully-absolute
+/// references into static literal segments so child expansion allocates only one `Arc<str>`.
+#[derive(Clone, Debug)]
+pub(crate) struct SharedFormulaTemplate {
+    literals: String,
+    slots: Vec<SharedSlot>,
+    static_arc: Option<std::sync::Arc<str>>,
+}
+
+#[inline]
+fn push_u32_decimal(out: &mut String, mut v: u32) {
+    let mut tmp = [0u8; 10];
+    let mut idx = 10usize;
+    loop {
+        idx -= 1;
+        tmp[idx] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    // SAFETY: digits are valid ASCII UTF-8.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&tmp[idx..]) });
+}
+
+fn parse_row_ref_slot(b: &[u8], start: usize) -> Option<(usize, SharedSlotKind)> {
+    let mut i = start;
+    let abs1 = b.get(i) == Some(&b'$');
+    i += usize::from(abs1);
+    let first = i;
+    while b.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    let r1 = row_index(&b[first..i])?;
+    if b.get(i) != Some(&b':') {
+        return None;
+    }
+    i += 1;
+    let abs2 = b.get(i) == Some(&b'$');
+    i += usize::from(abs2);
+    let second = i;
+    while b.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    let r2 = row_index(&b[second..i])?;
+    if b.get(i).is_some_and(|c| is_ident_byte(*c) || *c == b'$' || *c == b'!') {
+        return None;
+    }
+    Some((
+        i,
+        SharedSlotKind::RowRange {
+            r1,
+            r1_abs: abs1,
+            r2,
+            r2_abs: abs2,
+        },
+    ))
+}
+
+fn parse_ref_slot(b: &[u8], start: usize) -> Option<(usize, SharedSlotKind)> {
+    let mut i = start;
+    let d1 = b.get(i) == Some(&b'$');
+    i += usize::from(d1);
+    let ls = i;
+    while i < b.len() && b[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    let letters = &b[ls..i];
+    if letters.is_empty() {
+        return parse_row_ref_slot(b, start);
+    }
+    if letters.len() > 3 {
+        return None;
+    }
+    let d2 = b.get(i) == Some(&b'$');
+    i += usize::from(d2);
+    let ds = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    let digits = &b[ds..i];
+
+    // Whole-column range A:C
+    if digits.is_empty() {
+        if b.get(i) == Some(&b':') {
+            let mut j = i + 1;
+            let d3 = b.get(j) == Some(&b'$');
+            j += usize::from(d3);
+            let ls2 = j;
+            while j < b.len() && b[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            if j > ls2 && j - ls2 <= 3 {
+                if b.get(j).is_some_and(|c| is_ident_byte(*c) || *c == b'$' || *c == b'!') {
+                    return None;
+                }
+                if let (Some(c1), Some(c2)) = (col_index(letters), col_index(&b[ls2..j])) {
+                    return Some((
+                        j,
+                        SharedSlotKind::ColRange {
+                            c1,
+                            c1_abs: d1,
+                            c2,
+                            c2_abs: d3,
+                        },
+                    ));
+                }
+            }
+        }
+        return None;
+    }
+
+    if b.get(i).is_some_and(|c| *c == b'(' || is_ident_byte(*c) || *c == b'$' || *c == b'!') {
+        return None;
+    }
+    if start > 0 && is_ident_byte(b[start - 1]) {
+        return None;
+    }
+    let c1 = col_index(letters)?;
+    let r1 = row_index(digits)?;
+    if b.get(i) == Some(&b':') {
+        let mut j = i + 1;
+        let d3 = b.get(j) == Some(&b'$');
+        j += usize::from(d3);
+        let ls2 = j;
+        while j < b.len() && b[j].is_ascii_alphabetic() {
+            j += 1;
+        }
+        let letters2 = &b[ls2..j];
+        let d4 = b.get(j) == Some(&b'$');
+        j += usize::from(d4);
+        let ds2 = j;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if !letters2.is_empty() && !b[ds2..j].is_empty() {
+            if let (Some(c2), Some(r2)) = (col_index(letters2), row_index(&b[ds2..j])) {
+                if b.get(j).is_some_and(|c| *c == b'(' || is_ident_byte(*c) || *c == b'$' || *c == b'!') {
+                    return None;
+                }
+                return Some((
+                    j,
+                    SharedSlotKind::Range {
+                        r1,
+                        c1,
+                        r1_abs: d2,
+                        c1_abs: d1,
+                        r2,
+                        c2,
+                        r2_abs: d4,
+                        c2_abs: d3,
+                    },
+                ));
+            }
+        }
+        return None;
+    }
+    Some((
+        i,
+        SharedSlotKind::Cell {
+            row: r1,
+            col: c1,
+            row_abs: d2,
+            col_abs: d1,
+        },
+    ))
+}
+
+fn consume_sheet_atom(b: &[u8], i: usize) -> Option<usize> {
+    if b.get(i) == Some(&b'\'') {
+        let end = quoted_end(b, i, b'\'');
+        if end > i + 1 && b.get(end - 1) == Some(&b'\'') {
+            return Some(end);
+        }
+        return None;
+    }
+    let mut end = i;
+    while b.get(end).is_some_and(|c| is_ident_byte(*c)) {
+        end += 1;
+    }
+    (end > i).then_some(end)
+}
+
+fn consume_3d_qualifier(b: &[u8], i: usize) -> Option<usize> {
+    if i > 0 && is_ident_byte(b[i - 1]) {
+        return None;
+    }
+    let ea = consume_sheet_atom(b, i)?;
+    if b.get(ea) != Some(&b':') {
+        return None;
+    }
+    let ez = consume_sheet_atom(b, ea + 1)?;
+    (b.get(ez) == Some(&b'!')).then_some(ez + 1)
+}
+
+impl SharedFormulaTemplate {
+    pub(crate) fn compile(master_ooxml: &str) -> Self {
+        let body = master_ooxml.trim_start_matches('=');
+        let mut with_eq = String::with_capacity(body.len() + 1);
+        with_eq.push('=');
+        with_eq.push_str(body);
+        let norm = crate::formula_from_ooxml(&with_eq);
+        let b = norm.as_bytes();
+        let mut literals = String::with_capacity(norm.len());
+        let mut slots = Vec::new();
+        let mut i = 0usize;
+        while i < b.len() {
+            let c = b[i];
+            if c == b'"' {
+                let start = i;
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'"' {
+                        if b.get(i + 1) == Some(&b'"') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                literals.push_str(&norm[start..i]);
+                continue;
+            }
+            if let Some(after_bang) = consume_quoted_ext_qualifier(b, &norm, i) {
+                literals.push_str(&norm[i..after_bang]);
+                i = after_bang;
+                continue;
+            }
+            if let Some(after_bang) = consume_3d_qualifier(b, i) {
+                literals.push_str(&norm[i..after_bang]);
+                i = after_bang;
+                continue;
+            }
+            if c == b'\'' {
+                let start = i;
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\'' {
+                        if b.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+                if i < b.len() {
+                    i += 1;
+                }
+                if b.get(i) == Some(&b'!') {
+                    i += 1;
+                }
+                literals.push_str(&norm[start..i]);
+                continue;
+            }
+            if let Some(after_bang) = consume_ext_qualifier(b, i) {
+                literals.push_str(&norm[i..after_bang]);
+                i = after_bang;
+                continue;
+            }
+            if c == b'[' {
+                let start = i;
+                let mut depth = 0usize;
+                while i < b.len() {
+                    if b[i] == b'\'' {
+                        i += 1;
+                        if i < b.len() {
+                            i += norm[i..].chars().next().map_or(1, char::len_utf8);
+                        }
+                        continue;
+                    }
+                    match b[i] {
+                        b'[' => depth += 1,
+                        b']' => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                literals.push_str(&norm[start..i]);
+                continue;
+            }
+            if c.is_ascii_alphabetic() || c >= 0x80 {
+                let start = i;
+                let mut j = i;
+                while j < b.len()
+                    && (b[j].is_ascii_alphanumeric()
+                        || b[j] == b'_'
+                        || b[j] == b'.'
+                        || b[j] >= 0x80)
+                {
+                    j += 1;
+                }
+                if b.get(j) == Some(&b'!') {
+                    literals.push_str(&norm[start..=j]);
+                    i = j + 1;
+                    continue;
+                }
+            }
+            if c == b'$' || c.is_ascii_alphabetic() || c.is_ascii_digit() {
+                let boundary = i == 0 || !is_ident_byte(b[i - 1]);
+                if boundary
+                    && let Some((end, kind)) = parse_ref_slot(b, i)
+                {
+                    let fully_abs = match &kind {
+                        SharedSlotKind::Cell { row_abs, col_abs, .. } => *row_abs && *col_abs,
+                        SharedSlotKind::Range {
+                            r1_abs,
+                            c1_abs,
+                            r2_abs,
+                            c2_abs,
+                            ..
+                        } => *r1_abs && *c1_abs && *r2_abs && *c2_abs,
+                        SharedSlotKind::ColRange { c1_abs, c2_abs, .. } => *c1_abs && *c2_abs,
+                        SharedSlotKind::RowRange { r1_abs, r2_abs, .. } => *r1_abs && *r2_abs,
+                    };
+                    if fully_abs {
+                        Self::emit_slot(&kind, 0, 0, &mut literals);
+                    } else {
+                        slots.push(SharedSlot {
+                            lit_end: literals.len(),
+                            kind,
+                        });
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+            let ch = norm[i..].chars().next().unwrap();
+            literals.push(ch);
+            i += ch.len_utf8();
+        }
+        let static_arc = slots.is_empty().then(|| std::sync::Arc::<str>::from(literals.as_str()));
+        Self {
+            literals,
+            slots,
+            static_arc,
+        }
+    }
+
+    #[inline]
+    fn emit_slot(kind: &SharedSlotKind, dr: i64, dc: i64, out: &mut String) {
+        match *kind {
+            SharedSlotKind::Cell {
+                row,
+                col,
+                row_abs,
+                col_abs,
+            } => {
+                if let (Some(nr), Some(nc)) = (
+                    translated_axis(row, dr, row_abs, 1_048_576),
+                    translated_axis(col, dc, col_abs, 16_384),
+                ) {
+                    if col_abs {
+                        out.push('$');
+                    }
+                    append_copy_column(out, nc);
+                    if row_abs {
+                        out.push('$');
+                    }
+                    push_u32_decimal(out, nr + 1);
+                } else {
+                    out.push_str("#REF!");
+                }
+            }
+            SharedSlotKind::Range {
+                r1,
+                c1,
+                r1_abs,
+                c1_abs,
+                r2,
+                c2,
+                r2_abs,
+                c2_abs,
+            } => {
+                if let (Some(nr1), Some(nc1), Some(nr2), Some(nc2)) = (
+                    translated_axis(r1, dr, r1_abs, 1_048_576),
+                    translated_axis(c1, dc, c1_abs, 16_384),
+                    translated_axis(r2, dr, r2_abs, 1_048_576),
+                    translated_axis(c2, dc, c2_abs, 16_384),
+                ) {
+                    if c1_abs {
+                        out.push('$');
+                    }
+                    append_copy_column(out, nc1);
+                    if r1_abs {
+                        out.push('$');
+                    }
+                    push_u32_decimal(out, nr1 + 1);
+                    out.push(':');
+                    if c2_abs {
+                        out.push('$');
+                    }
+                    append_copy_column(out, nc2);
+                    if r2_abs {
+                        out.push('$');
+                    }
+                    push_u32_decimal(out, nr2 + 1);
+                } else {
+                    out.push_str("#REF!");
+                }
+            }
+            SharedSlotKind::ColRange {
+                c1,
+                c1_abs,
+                c2,
+                c2_abs,
+            } => {
+                if let (Some(nc1), Some(nc2)) = (
+                    translated_axis(c1, dc, c1_abs, 16_384),
+                    translated_axis(c2, dc, c2_abs, 16_384),
+                ) {
+                    if c1_abs {
+                        out.push('$');
+                    }
+                    append_copy_column(out, nc1);
+                    out.push(':');
+                    if c2_abs {
+                        out.push('$');
+                    }
+                    append_copy_column(out, nc2);
+                } else {
+                    out.push_str("#REF!");
+                }
+            }
+            SharedSlotKind::RowRange {
+                r1,
+                r1_abs,
+                r2,
+                r2_abs,
+            } => {
+                if let (Some(nr1), Some(nr2)) = (
+                    translated_axis(r1, dr, r1_abs, 1_048_576),
+                    translated_axis(r2, dr, r2_abs, 1_048_576),
+                ) {
+                    if r1_abs {
+                        out.push('$');
+                    }
+                    push_u32_decimal(out, nr1 + 1);
+                    out.push(':');
+                    if r2_abs {
+                        out.push('$');
+                    }
+                    push_u32_decimal(out, nr2 + 1);
+                } else {
+                    out.push_str("#REF!");
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn render_arc(&self, dr: i64, dc: i64, buf: &mut String) -> std::sync::Arc<str> {
+        if let Some(arc) = &self.static_arc {
+            return std::sync::Arc::clone(arc);
+        }
+        buf.clear();
+        let cap = self.literals.len() + self.slots.len() * 12;
+        if buf.capacity() < cap {
+            buf.reserve(cap - buf.len());
+        }
+        let mut prev = 0usize;
+        for slot in &self.slots {
+            buf.push_str(&self.literals[prev..slot.lit_end]);
+            Self::emit_slot(&slot.kind, dr, dc, buf);
+            prev = slot.lit_end;
+        }
+        buf.push_str(&self.literals[prev..]);
+        std::sync::Arc::<str>::from(buf.as_str())
+    }
+}
+
 impl FillFormulas {
     pub fn translate(&mut self, src: &str, dr: i64, dc: i64) -> String {
         use std::fmt::Write;
@@ -1841,5 +2356,51 @@ mod cell_shift_tests {
             ..Default::default()
         };
         assert_eq!(rewrite("B1+C1+B2", &sh), "C1+D1+B2");
+    }
+
+    #[test]
+    fn shared_formula_template_matches_translate_and_normalize() {
+        let cases = [
+            ("B1+C$1+$D1+$E$1", 5, 2),
+            ("SUM(A1:B$5,$C1:$D$5)", 10, 3),
+            ("SUM(A:B)+SUM($C:D)+SUM(1:2)+SUM($3:4)", 4, 2),
+            ("'财务 2026'!A1+明细!B2+\"A1:B2\"&Table1[A1]", 7, 1),
+            ("_xlfn.XLOOKUP(A2,$B$2:$B$100,_xlfn.ANCHORARRAY(C$2))", 15, 0),
+            ("A2+B1", -1, 0),  // B1 shifted by dr=-1 -> #REF!
+            ("A1+B1", 0, -1),  // A1 shifted by dc=-1 -> #REF!
+            ("$A$1+$B$2*10", 50, 10),
+        ];
+        let mut buf = String::new();
+        for (raw, dr, dc) in cases {
+            let tpl = SharedFormulaTemplate::compile(raw);
+            let got = tpl.render_arc(dr, dc, &mut buf);
+            let norm = crate::formula_from_ooxml(&format!("={}", raw.trim_start_matches('=')));
+            let expected = translate(&norm, dr, dc, "Sheet1");
+            assert_eq!(got.as_ref(), expected, "mismatch for {raw} ({dr},{dc})");
+        }
+        // Fully-absolute template reuses one static Arc<str> across all children.
+        let static_tpl = SharedFormulaTemplate::compile("SUM($A$1:$B$10)+1");
+        let a = static_tpl.render_arc(1, 0, &mut buf);
+        let b = static_tpl.render_arc(999, 5, &mut buf);
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
+        assert_eq!(a.as_ref(), "=SUM($A$1:$B$10)+1");
+
+        // 3D sheet ranges (including cell-like names Q1:Q3 and numeric 2024:2025) and
+        // apostrophe-escaped brackets in structured references must not corrupt shifts.
+        let t_3d = SharedFormulaTemplate::compile("SUM(Q1:Q3!A1)+SUM(2024:2025!B2)+SUM('Start 1':'End 3'!C3)+'Start 1:End 3'!D4");
+        assert_eq!(
+            t_3d.render_arc(3, 2, &mut buf).as_ref(),
+            "=SUM(Q1:Q3!C4)+SUM(2024:2025!D5)+SUM('Start 1':'End 3'!E6)+'Start 1:End 3'!F7"
+        );
+        let t_struct = SharedFormulaTemplate::compile("Table1[Col '[1]+B1+Table1[A']B]+C2");
+        assert_eq!(
+            t_struct.render_arc(2, 1, &mut buf).as_ref(),
+            "=Table1[Col '[1]+C3+Table1[A']B]+D4"
+        );
+        let t_cell_sheet = SharedFormulaTemplate::compile("Q1!A1+A1:B2!C3+A:C!D4+一月:三月!E5");
+        assert_eq!(
+            t_cell_sheet.render_arc(1, 1, &mut buf).as_ref(),
+            "=Q1!B2+A1:B2!D4+A:C!E5+一月:三月!F6"
+        );
     }
 }

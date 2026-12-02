@@ -77,6 +77,8 @@ pub(crate) struct ChartStudioState {
     pub new_tl_backward: String,
     pub inline_title_modal: Option<(usize, String, String)>,
     pub last_refresh_sig: (u64, u64, usize),
+    pub last_refresh_data_fp: u64,
+    pub refresh_eval_count: u64,
     /// 连续输入/拖动控件修改前捕获的快照，松手/失焦时合并提交为单条 `ChartUndoEdit`
     pub pending_undo: Option<(usize, String, SharedList<Chart>, Vec<(String, String)>)>,
 }
@@ -103,6 +105,8 @@ impl Default for ChartStudioState {
             new_tl_backward: "0".into(),
             inline_title_modal: None,
             last_refresh_sig: (u64::MAX, u64::MAX, usize::MAX),
+            last_refresh_data_fp: 0,
+            refresh_eval_count: 0,
             pending_undo: None,
         }
     }
@@ -172,6 +176,70 @@ fn find_category_index(kind: ChartKind) -> usize {
         .unwrap_or(0)
 }
 
+fn collect_chart_ref_sheets(
+    reference: &str,
+    sheets: &[sheetcore::model::Sheet],
+    default_sheet_idx: usize,
+    out: &mut Vec<usize>,
+    fallback_all: &mut bool,
+) {
+    let text = reference.trim();
+    if text.is_empty() {
+        return;
+    }
+    let text = text
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(text);
+    let bytes = text.as_bytes();
+    let mut quoted = false;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i <= bytes.len() {
+        let at_end = i == bytes.len();
+        if !at_end && bytes[i] == b'\'' {
+            quoted = !quoted;
+            i += 1;
+            continue;
+        }
+        if at_end || (!quoted && bytes[i] == b',') {
+            let area = text[start..i].trim();
+            if !area.is_empty() {
+                // Find unquoted `!` separating sheet name and range.
+                let mut q2 = false;
+                let mut bang = None;
+                for (j, b) in area.bytes().enumerate() {
+                    if b == b'\'' {
+                        q2 = !q2;
+                    } else if b == b'!' && !q2 {
+                        bang = Some(j);
+                        break;
+                    }
+                }
+                if let Some(pos) = bang {
+                    let raw = area[..pos].trim();
+                    let unquoted = if raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2 {
+                        raw[1..raw.len() - 1].replace("''", "'")
+                    } else {
+                        raw.to_string()
+                    };
+                    if let Some(idx) = sheets.iter().position(|s| s.name.eq_ignore_ascii_case(&unquoted)) {
+                        if !out.contains(&idx) {
+                            out.push(idx);
+                        }
+                    } else {
+                        *fallback_all = true;
+                    }
+                } else if !out.contains(&default_sheet_idx) {
+                    out.push(default_sheet_idx);
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+}
+
 impl SheetApp {
     /// 单元格/公式/筛选变动时，实时刷新当前工作表全部图表的缓存数据（支持跨表与 `plot_vis_only` 筛选隐藏行）。
     pub(crate) fn sync_live_charts(&mut self) {
@@ -179,13 +247,80 @@ impl SheetApp {
         if self.chart_studio.last_refresh_sig == sig {
             return;
         }
+        let prev_sig = self.chart_studio.last_refresh_sig;
         self.chart_studio.last_refresh_sig = sig;
         if self.sheet_idx >= self.wb.sheets.len() {
+            self.chart_studio.last_refresh_data_fp = 0;
             return;
         }
         if self.wb.sheets[self.sheet_idx].charts.is_empty() {
+            self.chart_studio.last_refresh_data_fp = 0;
             return;
         }
+        // Only recompute chart caches when a referenced source sheet's cell/style/visibility
+        // revision or chart source references actually changed — edits to unrelated sheets
+        // skip cloning `wb.styles` and all `Chart`s entirely.
+        let mut ref_sheets: Vec<usize> = Vec::new();
+        let mut fallback_all = false;
+        let data_fp = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.wb_epoch.hash(&mut h);
+            self.sheet_idx.hash(&mut h);
+            let cur_sh = &self.wb.sheets[self.sheet_idx];
+            cur_sh.identity.hash(&mut h);
+            (self.wb.date_system as u8).hash(&mut h);
+            self.wb.styles.len().hash(&mut h);
+            cur_sh.charts.len().hash(&mut h);
+            for ch in cur_sh.charts.iter() {
+                ch.uid.raw().hash(&mut h);
+                std::mem::discriminant(&ch.kind).hash(&mut h);
+                ch.style.plot_vis_only.hash(&mut h);
+                ch.series.len().hash(&mut h);
+                for s in &ch.series {
+                    s.name_ref.hash(&mut h);
+                    s.cat_ref.hash(&mut h);
+                    s.val_ref.hash(&mut h);
+                    s.size_ref.hash(&mut h);
+                    s.kind.map(|k| std::mem::discriminant(&k)).hash(&mut h);
+                    collect_chart_ref_sheets(&s.name_ref, &self.wb.sheets, self.sheet_idx, &mut ref_sheets, &mut fallback_all);
+                    collect_chart_ref_sheets(&s.cat_ref, &self.wb.sheets, self.sheet_idx, &mut ref_sheets, &mut fallback_all);
+                    collect_chart_ref_sheets(&s.val_ref, &self.wb.sheets, self.sheet_idx, &mut ref_sheets, &mut fallback_all);
+                    collect_chart_ref_sheets(&s.size_ref, &self.wb.sheets, self.sheet_idx, &mut ref_sheets, &mut fallback_all);
+                }
+            }
+            if fallback_all {
+                for s in &self.wb.sheets {
+                    s.identity.hash(&mut h);
+                    s.cell_revision().hash(&mut h);
+                    s.display_style_revision().hash(&mut h);
+                    s.hidden_rows.revision().hash(&mut h);
+                    s.hidden_rows_user.revision().hash(&mut h);
+                    s.hidden_cols.revision().hash(&mut h);
+                }
+            } else {
+                ref_sheets.sort_unstable();
+                for &si in &ref_sheets {
+                    let s = &self.wb.sheets[si];
+                    s.identity.hash(&mut h);
+                    s.cell_revision().hash(&mut h);
+                    s.display_style_revision().hash(&mut h);
+                    s.hidden_rows.revision().hash(&mut h);
+                    s.hidden_rows_user.revision().hash(&mut h);
+                    s.hidden_cols.revision().hash(&mut h);
+                }
+            }
+            h.finish()
+        };
+        if prev_sig.0 == self.wb_epoch
+            && prev_sig.2 == self.sheet_idx
+            && self.chart_studio.last_refresh_data_fp == data_fp
+        {
+            return;
+        }
+        self.chart_studio.last_refresh_data_fp = data_fp;
+        self.chart_studio.refresh_eval_count = self.chart_studio.refresh_eval_count.wrapping_add(1);
+
         let sys = self.wb.date_system;
         let styles = self.wb.styles.clone();
         // 安全取回本表 charts 列表并基于全工作簿只读刷新（避免借用冲突）
@@ -3186,5 +3321,45 @@ mod tests {
             });
         }
         assert_eq!(app.wb.sheet(0).charts.len(), 1);
+    }
+
+    #[test]
+    fn sync_live_charts_skips_unrelated_sheet_edits_and_refreshes_referenced_sheet() {
+        let _env = TestEnv::new("chart-sync-unrelated-sheet-skip");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        seed_sales_sheet(&mut app);
+        app.wb.sheets.push(sheetcore::Sheet::new("Unrelated"));
+
+        app.sel = (0, 0);
+        app.sel_end = (4, 2);
+        app.open_chart_create_wizard(None);
+        let wiz = app.chart_studio.wizard.take().unwrap();
+        app.insert_chart_in_memory(wiz.preview_chart);
+
+        app.doc_gen += 1;
+        app.sync_live_charts();
+        let after_first = app.chart_studio.refresh_eval_count;
+        assert!(after_first >= 1);
+
+        // Edit an unrelated sheet ("Unrelated"): sync_live_charts must NOT recompute Sheet 0's chart.
+        app.wb.sheet_mut(1).set(0, 0, Cell { value: Value::Number(999.0), formula: None });
+        app.doc_gen += 1;
+        app.sync_live_charts();
+        assert_eq!(
+            app.chart_studio.refresh_eval_count, after_first,
+            "edits on unrelated sheets must skip chart refresh"
+        );
+
+        // Edit the referenced source sheet (Sheet 0, B2): sync_live_charts MUST recompute immediately.
+        app.wb.sheet_mut(0).set(1, 1, Cell { value: Value::Number(99999.0), formula: None });
+        app.doc_gen += 1;
+        app.sync_live_charts();
+        assert_eq!(
+            app.chart_studio.refresh_eval_count,
+            after_first + 1,
+            "edits on the referenced source sheet must refresh the chart"
+        );
+        assert_eq!(app.wb.sheet(0).charts[0].series[0].vals[0], 99999.0);
     }
 }

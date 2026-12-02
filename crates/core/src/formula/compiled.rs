@@ -10,12 +10,41 @@ type Parsed = Result<Arc<Node>, ErrKind>;
 const MAX_SOURCE: usize = 2048;
 const SHARDS: usize = 64;
 const PER_SHARD: usize = 2048;
-const TLS_TEMPLATES: usize = 8;
+/// 32 buckets × 2-way associative = 64 TLS relative template slots (O(1) lookup, zero Vec shifts,
+/// no thrashing on wide 15–40 formula-column sheets).
+const TLS_BUCKETS: usize = 32;
 const TLS_PTR_SLOTS: usize = 256;
+
+#[derive(Clone)]
+struct ExactEntry {
+    parsed: Parsed,
+    scalar: bool,
+    cross_scalar: bool,
+    ref_summary: TemplateRefSummary,
+}
+
+impl ExactEntry {
+    fn from_parsed(parsed: Parsed) -> Self {
+        match &parsed {
+            Ok(node) => Self {
+                scalar: projectable(node, false),
+                cross_scalar: projectable(node, true),
+                ref_summary: summarize_template_refs(node),
+                parsed,
+            },
+            Err(_) => Self {
+                parsed,
+                scalar: false,
+                cross_scalar: false,
+                ref_summary: TemplateRefSummary::Complex,
+            },
+        }
+    }
+}
 
 #[derive(Default)]
 struct Cache {
-    exact: FxHashMap<Arc<str>, Parsed>,
+    exact: FxHashMap<Arc<str>, ExactEntry>,
     relative: FxHashMap<Vec<u8>, Arc<Template>>,
 }
 
@@ -27,8 +56,9 @@ fn shard<T: std::hash::Hash + ?Sized>(key: &T) -> &'static RwLock<Cache> {
     &CACHE[(fx_hash_one(key) as usize) & (SHARDS - 1)]
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct InlineSameSheetSpan {
+#[derive(Clone, Debug)]
+pub(crate) struct TemplateSpan {
+    pub sheet: Option<Arc<str>>,
     pub r1: i64,
     pub c1: i64,
     pub r2: i64,
@@ -39,18 +69,7 @@ pub(crate) struct InlineSameSheetSpan {
     pub c2_abs: bool,
 }
 
-impl InlineSameSheetSpan {
-    const EMPTY: Self = Self {
-        r1: 0,
-        c1: 0,
-        r2: 0,
-        c2: 0,
-        r1_abs: true,
-        c1_abs: true,
-        r2_abs: true,
-        c2_abs: true,
-    };
-
+impl TemplateSpan {
     #[inline]
     pub fn resolve(&self, dr: i64, dc: i64) -> (i64, i64, i64, i64) {
         let ar = if self.r1_abs { self.r1 } else { self.r1 + dr };
@@ -66,25 +85,29 @@ impl InlineSameSheetSpan {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+pub(crate) const TEMPLATE_FLAG_VOLATILE: u8 = 1 << 0;
+pub(crate) const TEMPLATE_FLAG_NONDET_VOLATILE: u8 = 1 << 1;
+pub(crate) const TEMPLATE_FLAG_HAS_TODAY: u8 = 1 << 2;
+pub(crate) const TEMPLATE_FLAG_HAS_OTHER_VOLATILE: u8 = 1 << 3;
+pub(crate) const TEMPLATE_FLAG_VISIBILITY: u8 = 1 << 4;
+pub(crate) const TEMPLATE_FLAG_READS_ENV: u8 = 1 << 5;
+pub(crate) const TEMPLATE_FLAG_STRUCTURAL_SENSITIVE: u8 = 1 << 6;
+
+#[derive(Clone, Debug)]
 pub(crate) enum TemplateRefSummary {
-    PureNoRefs {
-        nondet_volatile: bool,
-    },
-    SameSheet {
-        count: u8,
-        nondet_volatile: bool,
-        spans: [InlineSameSheetSpan; 4],
+    Simple {
+        flags: u8,
+        spans: Arc<[TemplateSpan]>,
     },
     Complex,
 }
 
 pub(crate) fn summarize_template_refs(node: &Node) -> TemplateRefSummary {
+    const MAX_SPANS: usize = 12;
     struct Acc {
-        count: usize,
-        nondet_volatile: bool,
+        flags: u8,
         complex: bool,
-        spans: [InlineSameSheetSpan; 4],
+        spans: Vec<TemplateSpan>,
     }
     fn walk(node: &Node, acc: &mut Acc) {
         if acc.complex {
@@ -92,11 +115,12 @@ pub(crate) fn summarize_template_refs(node: &Node) -> TemplateRefSummary {
         }
         match node {
             Node::Ref(r) => {
-                if r.book.is_some() || r.sheet.is_some() || r.sheet2.is_some() || acc.count >= 4 {
+                if r.book.is_some() || r.sheet2.is_some() || acc.spans.len() >= MAX_SPANS {
                     acc.complex = true;
                     return;
                 }
-                acc.spans[acc.count] = InlineSameSheetSpan {
+                acc.spans.push(TemplateSpan {
+                    sheet: r.sheet.as_deref().map(Arc::from),
                     r1: r.row,
                     c1: r.col,
                     r2: r.row,
@@ -105,22 +129,26 @@ pub(crate) fn summarize_template_refs(node: &Node) -> TemplateRefSummary {
                     c1_abs: r.col_abs,
                     r2_abs: r.row_abs,
                     c2_abs: r.col_abs,
-                };
-                acc.count += 1;
+                });
             }
             Node::Range(a, b) => {
                 if a.book.is_some()
                     || b.book.is_some()
-                    || a.sheet.is_some()
-                    || b.sheet.is_some()
                     || a.sheet2.is_some()
                     || b.sheet2.is_some()
-                    || acc.count >= 4
+                    || acc.spans.len() >= MAX_SPANS
                 {
                     acc.complex = true;
                     return;
                 }
-                acc.spans[acc.count] = InlineSameSheetSpan {
+                if let (Some(sa), Some(sb)) = (a.sheet.as_deref(), b.sheet.as_deref())
+                    && !sa.eq_ignore_ascii_case(sb)
+                {
+                    acc.complex = true;
+                    return;
+                }
+                acc.spans.push(TemplateSpan {
+                    sheet: a.sheet.as_deref().or(b.sheet.as_deref()).map(Arc::from),
                     r1: a.row,
                     c1: a.col,
                     r2: b.row,
@@ -129,8 +157,7 @@ pub(crate) fn summarize_template_refs(node: &Node) -> TemplateRefSummary {
                     c1_abs: a.col_abs,
                     r2_abs: b.row_abs,
                     c2_abs: b.col_abs,
-                };
-                acc.count += 1;
+                });
             }
             Node::Spill(_)
             | Node::Name(_)
@@ -145,16 +172,54 @@ pub(crate) fn summarize_template_refs(node: &Node) -> TemplateRefSummary {
                 if !id.is_known_builtin()
                     || matches!(
                         id,
-                        super::FuncId::Let | super::FuncId::Lambda | super::FuncId::InternalCall
+                        super::FuncId::Let
+                            | super::FuncId::Lambda
+                            | super::FuncId::InternalCall
+                            | super::FuncId::ByRow
+                            | super::FuncId::ByCol
+                            | super::FuncId::Map
+                            | super::FuncId::Reduce
+                            | super::FuncId::Scan
+                            | super::FuncId::MakeArray
                     )
                     || id.is_volatile_ref()
+                    || matches!(name.as_str(), "GROUPBY" | "PIVOTBY")
                     || (matches!(id, super::FuncId::SumIf | super::FuncId::AverageIf)
                         && args.len() >= 3)
                 {
                     acc.complex = true;
                     return;
                 }
-                acc.nondet_volatile |= id.is_nondeterministic_volatile();
+                let reads_env = match (id, args.first(), args.get(1)) {
+                    (super::FuncId::Info, ..) => true,
+                    (super::FuncId::Cell, Some(Node::Text(kind)), Some(reference))
+                        if !matches!(reference, Node::Empty) =>
+                    {
+                        kind.eq_ignore_ascii_case("filename")
+                    }
+                    (super::FuncId::Cell, ..) => true,
+                    _ => false,
+                };
+                if reads_env {
+                    acc.flags |= TEMPLATE_FLAG_READS_ENV;
+                }
+                if id.is_position_or_layout() {
+                    acc.flags |= TEMPLATE_FLAG_STRUCTURAL_SENSITIVE;
+                }
+                if id.is_visibility() {
+                    acc.flags |= TEMPLATE_FLAG_VISIBILITY;
+                }
+                if id.is_volatile() {
+                    acc.flags |= TEMPLATE_FLAG_VOLATILE;
+                    if id.is_nondeterministic_volatile() {
+                        acc.flags |= TEMPLATE_FLAG_NONDET_VOLATILE;
+                    }
+                    if id == super::FuncId::Today {
+                        acc.flags |= TEMPLATE_FLAG_HAS_TODAY;
+                    } else {
+                        acc.flags |= TEMPLATE_FLAG_HAS_OTHER_VOLATILE;
+                    }
+                }
                 for a in args {
                     walk(a, acc);
                     if acc.complex {
@@ -162,7 +227,11 @@ pub(crate) fn summarize_template_refs(node: &Node) -> TemplateRefSummary {
                     }
                 }
             }
-            Node::Implicit(x) | Node::Unary(_, x) | Node::Percent(x) => walk(x, acc),
+            Node::Implicit(x) => {
+                acc.flags |= TEMPLATE_FLAG_STRUCTURAL_SENSITIVE;
+                walk(x, acc);
+            }
+            Node::Unary(_, x) | Node::Percent(x) => walk(x, acc),
             Node::Binary(_, l, r) => {
                 walk(l, acc);
                 if !acc.complex {
@@ -179,23 +248,17 @@ pub(crate) fn summarize_template_refs(node: &Node) -> TemplateRefSummary {
     }
 
     let mut acc = Acc {
-        count: 0,
-        nondet_volatile: false,
+        flags: 0,
         complex: false,
-        spans: [InlineSameSheetSpan::EMPTY; 4],
+        spans: Vec::new(),
     };
     walk(node, &mut acc);
     if acc.complex {
         TemplateRefSummary::Complex
-    } else if acc.count == 0 {
-        TemplateRefSummary::PureNoRefs {
-            nondet_volatile: acc.nondet_volatile,
-        }
     } else {
-        TemplateRefSummary::SameSheet {
-            count: acc.count as u8,
-            nondet_volatile: acc.nondet_volatile,
-            spans: acc.spans,
+        TemplateRefSummary::Simple {
+            flags: acc.flags,
+            spans: Arc::from(acc.spans),
         }
     }
 }
@@ -295,23 +358,64 @@ fn collect_rel_bounds(node: &Node, b: &mut RelBounds) {
     }
 }
 
+struct TlsBucket {
+    ways: [Option<(u64, Box<[u8]>, Arc<Template>)>; 2],
+}
+
+impl Default for TlsBucket {
+    fn default() -> Self {
+        Self { ways: [None, None] }
+    }
+}
+
 struct RecentTemplates {
-    entries: Vec<(Vec<u8>, Arc<Template>)>,
+    buckets: Box<[TlsBucket]>,
     scratch: Vec<u8>,
 }
 
 impl Default for RecentTemplates {
     fn default() -> Self {
         Self {
-            entries: Vec::with_capacity(TLS_TEMPLATES),
+            buckets: (0..TLS_BUCKETS).map(|_| TlsBucket::default()).collect(),
             scratch: Vec::with_capacity(128),
         }
     }
 }
 
+impl RecentTemplates {
+    #[inline]
+    fn lookup_scratch(&mut self, hash: u64) -> Option<Arc<Template>> {
+        let key = self.scratch.as_slice();
+        let b = &mut self.buckets[(hash as usize) & (TLS_BUCKETS - 1)];
+        if let Some((h0, k0, t0)) = &b.ways[0]
+            && *h0 == hash
+            && k0.as_ref() == key
+        {
+            return Some(t0.clone());
+        }
+        if let Some((h1, k1, t1)) = &b.ways[1]
+            && *h1 == hash
+            && k1.as_ref() == key
+        {
+            let tpl = t1.clone();
+            b.ways.swap(0, 1);
+            return Some(tpl);
+        }
+        None
+    }
+
+    #[inline]
+    fn insert(&mut self, hash: u64, key: &[u8], tpl: Arc<Template>) {
+        let b = &mut self.buckets[(hash as usize) & (TLS_BUCKETS - 1)];
+        let entry = Some((hash, Box::<[u8]>::from(key), tpl));
+        b.ways[1] = b.ways[0].take();
+        b.ways[0] = entry;
+    }
+}
+
 #[derive(Clone)]
 enum CachedCompiled {
-    Exact(Arc<Node>, bool, bool),
+    Exact(Arc<Node>, bool, bool, TemplateRefSummary),
     Shifted {
         template: Arc<Template>,
         dr: i64,
@@ -387,19 +491,11 @@ fn template(src: &str, row: u32, col: u32) -> Option<Arc<Template>> {
     }
     RECENT.with_borrow_mut(|recent| {
         relative_key_opts(src, row, col, true, &mut recent.scratch)?;
-        if let Some(pos) = recent
-            .entries
-            .iter()
-            .position(|(k, _)| k.as_slice() == recent.scratch.as_slice())
-        {
-            let tpl = recent.entries[pos].1.clone();
-            if pos != 0 {
-                let item = recent.entries.remove(pos);
-                recent.entries.insert(0, item);
-            }
+        let hash = fx_hash_one(recent.scratch.as_slice());
+        if let Some(tpl) = recent.lookup_scratch(hash) {
             return Some(tpl);
         }
-        let sh = shard(recent.scratch.as_slice());
+        let sh = &CACHE[(hash as usize) & (SHARDS - 1)];
         let cached = sh
             .read()
             .unwrap()
@@ -415,7 +511,7 @@ fn template(src: &str, row: u32, col: u32) -> Option<Arc<Template>> {
                     .unwrap()
                     .exact
                     .get(src)
-                    .and_then(|res| res.as_ref().ok().cloned());
+                    .and_then(|e| e.parsed.as_ref().ok().cloned());
                 let node = match exact_hit {
                     Some(n) => n,
                     None => parse_body(src).ok()?,
@@ -436,12 +532,11 @@ fn template(src: &str, row: u32, col: u32) -> Option<Arc<Template>> {
                 }
             }
         };
-        if recent.entries.len() >= TLS_TEMPLATES {
-            recent.entries.pop();
-        }
-        recent
-            .entries
-            .insert(0, (recent.scratch.clone(), tpl.clone()));
+        let key_ref = recent.scratch.as_slice();
+        let b = &mut recent.buckets[(hash as usize) & (TLS_BUCKETS - 1)];
+        let entry = Some((hash, Box::<[u8]>::from(key_ref), tpl.clone()));
+        b.ways[1] = b.ways[0].take();
+        b.ways[0] = entry;
         Some(tpl)
     })
 }
@@ -454,28 +549,20 @@ fn resolve_compiled(src: &str, row: u32, col: u32) -> CachedCompiled {
             Ok(node) => {
                 let s = projectable(&node, false);
                 let cs = projectable(&node, true);
-                CachedCompiled::Exact(node, s, cs)
+                let summary = summarize_template_refs(&node);
+                CachedCompiled::Exact(node, s, cs, summary)
             }
             Err(e) => CachedCompiled::Err(e),
         };
     }
 
-    // 1. Lock-free TLS recent relative templates check (hits ~100% for fill series and alternating patterns)
-    let rel_computed = RECENT.with_borrow_mut(|recent| {
-        let ok = relative_key_opts(src, row, col, true, &mut recent.scratch).is_some();
-        if !ok {
+    // 1. Lock-free 64-slot 2-way TLS relative cache -> global `rel_sh` BEFORE `exact_sh` (zero `Vec<u8>` clone on hit!)
+    let rel_probe = RECENT.with_borrow_mut(|recent| {
+        if relative_key_opts(src, row, col, true, &mut recent.scratch).is_none() {
             return None;
         }
-        if let Some(pos) = recent
-            .entries
-            .iter()
-            .position(|(k, _)| k.as_slice() == recent.scratch.as_slice())
-        {
-            let tpl = recent.entries[pos].1.clone();
-            if pos != 0 {
-                let item = recent.entries.remove(pos);
-                recent.entries.insert(0, item);
-            }
+        let hash = fx_hash_one(recent.scratch.as_slice());
+        if let Some(tpl) = recent.lookup_scratch(hash) {
             let dr = i64::from(row) - i64::from(tpl.row);
             let dc = i64::from(col) - i64::from(tpl.col);
             if tpl.offset_valid(dr, dc) {
@@ -485,108 +572,118 @@ fn resolve_compiled(src: &str, row: u32, col: u32) -> CachedCompiled {
                     dc,
                 }));
             }
+            return None;
         }
-        Some(Err(recent.scratch.clone()))
+        let rel_sh = &CACHE[(hash as usize) & (SHARDS - 1)];
+        if let Some(tpl) = rel_sh
+            .read()
+            .unwrap()
+            .relative
+            .get(recent.scratch.as_slice())
+            .cloned()
+        {
+            let dr = i64::from(row) - i64::from(tpl.row);
+            let dc = i64::from(col) - i64::from(tpl.col);
+            if tpl.offset_valid(dr, dc) {
+                let key_ref = recent.scratch.as_slice();
+                let b = &mut recent.buckets[(hash as usize) & (TLS_BUCKETS - 1)];
+                let entry = Some((hash, Box::<[u8]>::from(key_ref), tpl.clone()));
+                b.ways[1] = b.ways[0].take();
+                b.ways[0] = entry;
+                return Some(Ok(CachedCompiled::Shifted {
+                    template: tpl,
+                    dr,
+                    dc,
+                }));
+            }
+            return None;
+        }
+        Some(Err((hash, recent.scratch.clone())))
     });
 
-    if let Some(Ok(hit)) = rel_computed {
+    if let Some(Ok(hit)) = rel_probe {
         return hit;
     }
 
-    // 2. Check global exact shard (fast FxHash lookup — catches repeated strings with different row offsets!)
+    // 2. Check global exact shard (precomputed scalar/cross_scalar/ref_summary — zero AST re-walk!)
     let exact_sh = shard(src);
-    if let Some(res) = exact_sh.read().unwrap().exact.get(src) {
-        return match res {
-            Ok(node) => {
-                let s = projectable(node, false);
-                let cs = projectable(node, true);
-                CachedCompiled::Exact(node.clone(), s, cs)
-            }
+    if let Some(entry) = exact_sh.read().unwrap().exact.get(src) {
+        return match &entry.parsed {
+            Ok(node) => CachedCompiled::Exact(
+                node.clone(),
+                entry.scalar,
+                entry.cross_scalar,
+                entry.ref_summary.clone(),
+            ),
             Err(e) => CachedCompiled::Err(*e),
         };
     }
 
-    // 3. Check global relative shard if relative_key succeeded
-    if let Some(Err(rel_key)) = rel_computed {
-        let rel_sh = shard(rel_key.as_slice());
-        if let Some(tpl) = rel_sh.read().unwrap().relative.get(rel_key.as_slice()).cloned() {
-            let dr = i64::from(row) - i64::from(tpl.row);
-            let dc = i64::from(col) - i64::from(tpl.col);
-            if tpl.offset_valid(dr, dc) {
-                RECENT.with_borrow_mut(|recent| {
-                    if recent.entries.len() >= TLS_TEMPLATES {
-                        recent.entries.pop();
+    // 3. Cold parse with valid relative key: populate BOTH relative template AND exact cache
+    if let Some(Err((hash, rel_key))) = rel_probe {
+        let rel_sh = &CACHE[(hash as usize) & (SHARDS - 1)];
+        match parse_body(src) {
+            Ok(node) => {
+                let tpl = Arc::new(Template::from_node(node.clone(), row, col));
+                {
+                    let mut cache = rel_sh.write().unwrap();
+                    if cache.relative.len() >= PER_SHARD {
+                        cache.relative.clear();
                     }
-                    recent.entries.insert(0, (rel_key, tpl.clone()));
-                });
-                return CachedCompiled::Shifted {
-                    template: tpl,
-                    dr,
-                    dc,
-                };
-            }
-        } else {
-            // Cold parse: populate BOTH relative template (for fill series) AND exact cache (for repeated strings)
-            match parse_body(src) {
-                Ok(node) => {
-                    let tpl = Arc::new(Template::from_node(node.clone(), row, col));
-                    {
-                        let mut cache = rel_sh.write().unwrap();
-                        if cache.relative.len() >= PER_SHARD {
-                            cache.relative.clear();
-                        }
-                        cache
-                            .relative
-                            .entry(rel_key.clone())
-                            .or_insert_with(|| tpl.clone());
-                    }
-                    {
-                        let mut cache = exact_sh.write().unwrap();
-                        if cache.exact.len() >= PER_SHARD {
-                            cache.exact.clear();
-                        }
-                        cache
-                            .exact
-                            .entry(Arc::from(src))
-                            .or_insert_with(|| Ok(node));
-                    }
-                    RECENT.with_borrow_mut(|recent| {
-                        if recent.entries.len() >= TLS_TEMPLATES {
-                            recent.entries.pop();
-                        }
-                        recent.entries.insert(0, (rel_key, tpl.clone()));
-                    });
-                    return CachedCompiled::Shifted {
-                        template: tpl,
-                        dr: 0,
-                        dc: 0,
-                    };
+                    cache
+                        .relative
+                        .entry(rel_key.clone())
+                        .or_insert_with(|| tpl.clone());
                 }
-                Err(e) => {
+                {
+                    let exact_entry = ExactEntry {
+                        parsed: Ok(node),
+                        scalar: tpl.scalar,
+                        cross_scalar: tpl.cross_sheet_scalar,
+                        ref_summary: tpl.ref_summary.clone(),
+                    };
                     let mut cache = exact_sh.write().unwrap();
                     if cache.exact.len() >= PER_SHARD {
                         cache.exact.clear();
                     }
-                    cache.exact.entry(Arc::from(src)).or_insert(Err(e));
-                    return CachedCompiled::Err(e);
+                    cache
+                        .exact
+                        .entry(Arc::from(src))
+                        .or_insert(exact_entry);
                 }
+                RECENT.with_borrow_mut(|recent| {
+                    recent.insert(hash, rel_key.as_slice(), tpl.clone());
+                });
+                return CachedCompiled::Shifted {
+                    template: tpl,
+                    dr: 0,
+                    dc: 0,
+                };
+            }
+            Err(e) => {
+                let mut cache = exact_sh.write().unwrap();
+                if cache.exact.len() >= PER_SHARD {
+                    cache.exact.clear();
+                }
+                cache
+                    .exact
+                    .entry(Arc::from(src))
+                    .or_insert_with(|| ExactEntry::from_parsed(Err(e)));
+                return CachedCompiled::Err(e);
             }
         }
     }
 
-    // 4. Non-relative formula: parse and cache in exact shard
+    // 4. Non-relative formula: parse and cache in exact shard with precomputed metadata
     let parsed = parse_body(src);
+    let entry = ExactEntry::from_parsed(parsed);
     let mut cache = exact_sh.write().unwrap();
     if cache.exact.len() >= PER_SHARD {
         cache.exact.clear();
     }
-    let stored = cache.exact.entry(Arc::from(src)).or_insert(parsed).clone();
-    match stored {
-        Ok(node) => {
-            let s = projectable(&node, false);
-            let cs = projectable(&node, true);
-            CachedCompiled::Exact(node, s, cs)
-        }
+    let stored = cache.exact.entry(Arc::from(src)).or_insert(entry).clone();
+    match stored.parsed {
+        Ok(node) => CachedCompiled::Exact(node, stored.scalar, stored.cross_scalar, stored.ref_summary),
         Err(e) => CachedCompiled::Err(e),
     }
 }
@@ -617,7 +714,7 @@ pub(crate) fn with_shifted<T>(
     visit: impl FnOnce(&Node, i64, i64) -> T,
 ) -> Result<T, ErrKind> {
     match resolve_compiled(src, row, col) {
-        CachedCompiled::Exact(node, _, _) => Ok(visit(&node, 0, 0)),
+        CachedCompiled::Exact(node, _, _, _) => Ok(visit(&node, 0, 0)),
         CachedCompiled::Shifted { template, dr, dc } => Ok(visit(&template.node, dr, dc)),
         CachedCompiled::Err(e) => Err(e),
     }
@@ -632,27 +729,24 @@ pub(crate) fn with_shifted_arc<T>(
     visit: impl FnOnce(&Node, i64, i64) -> T,
 ) -> Result<T, ErrKind> {
     match resolve_compiled_arc(formula, row, col) {
-        CachedCompiled::Exact(node, _, _) => Ok(visit(&node, 0, 0)),
+        CachedCompiled::Exact(node, _, _, _) => Ok(visit(&node, 0, 0)),
         CachedCompiled::Shifted { template, dr, dc } => Ok(visit(&template.node, dr, dc)),
         CachedCompiled::Err(e) => Err(e),
     }
 }
 
-/// Fast dependency inspection using cached `TemplateRefSummary` when available.
+/// Fast dependency inspection using cached `&TemplateRefSummary` when available.
 #[inline]
 pub(crate) fn with_ref_summary_arc<T>(
     formula: &Arc<str>,
     row: u32,
     col: u32,
-    visit: impl FnOnce(TemplateRefSummary, &Node, i64, i64) -> T,
+    visit: impl FnOnce(&TemplateRefSummary, &Node, i64, i64) -> T,
 ) -> Result<T, ErrKind> {
     match resolve_compiled_arc(formula, row, col) {
-        CachedCompiled::Exact(node, _, _) => {
-            let summary = summarize_template_refs(&node);
-            Ok(visit(summary, &node, 0, 0))
-        }
+        CachedCompiled::Exact(node, _, _, summary) => Ok(visit(&summary, &node, 0, 0)),
         CachedCompiled::Shifted { template, dr, dc } => {
-            Ok(visit(template.ref_summary, &template.node, dr, dc))
+            Ok(visit(&template.ref_summary, &template.node, dr, dc))
         }
         CachedCompiled::Err(e) => Err(e),
     }
@@ -675,7 +769,7 @@ pub(super) fn with_eval_arc<T>(
     visit: impl FnOnce(&Node, i64, i64, ScalarKind) -> T,
 ) -> Result<T, ErrKind> {
     match resolve_compiled_arc(formula, row, col) {
-        CachedCompiled::Exact(node, scalar, cross_scalar) => {
+        CachedCompiled::Exact(node, scalar, cross_scalar, _) => {
             let kind = if scalar {
                 ScalarKind::SameSheet
             } else if cross_scalar {
@@ -708,7 +802,7 @@ pub(super) fn with_eval_str<T>(
     visit: impl FnOnce(&Node, i64, i64, ScalarKind) -> T,
 ) -> Result<T, ErrKind> {
     match resolve_compiled(src, row, col) {
-        CachedCompiled::Exact(node, scalar, cross_scalar) => {
+        CachedCompiled::Exact(node, scalar, cross_scalar, _) => {
             let kind = if scalar {
                 ScalarKind::SameSheet
             } else if cross_scalar {
@@ -858,7 +952,7 @@ pub(crate) fn compile_at(src: &str, row: u32, col: u32) -> Parsed {
     }
     let sh = shard(src);
     if let Some(value) = sh.read().unwrap().exact.get(src) {
-        return value.clone();
+        return value.parsed.clone();
     }
     let value = match template(src, row, col) {
         Some(base) if (row, col) == (base.row, base.col) => Ok(base.node.clone()),
@@ -876,9 +970,10 @@ pub(crate) fn compile_at(src: &str, row: u32, col: u32) -> Parsed {
         }
         None => parse_body(src),
     };
+    let entry = ExactEntry::from_parsed(value);
     let mut cache = sh.write().unwrap();
     if let Some(existing) = cache.exact.get(src) {
-        return existing.clone();
+        return existing.parsed.clone();
     }
     if cache.exact.len() >= PER_SHARD {
         cache.exact.clear();
@@ -886,7 +981,8 @@ pub(crate) fn compile_at(src: &str, row: u32, col: u32) -> Parsed {
     cache
         .exact
         .entry(Arc::from(src))
-        .or_insert(value)
+        .or_insert(entry)
+        .parsed
         .clone()
 }
 
@@ -1443,6 +1539,31 @@ fn relative_key_opts(
             i += 1;
             was_ref = false;
             continue;
+        }
+
+        // 8b. Error literal (`#N/A`, `#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#NUM!`, `#NULL!`, `#SPILL!`, `#CALC!`)
+        if extended && byte == b'#' && !need_ref && !after_bang && !was_ref {
+            let rest = &src[i..];
+            let err_len = [
+                "#N/A", "#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#NUM!", "#NULL!", "#SPILL!",
+                "#CALC!",
+            ]
+            .iter()
+            .find_map(|&lit| {
+                (rest.len() >= lit.len() && rest.as_bytes()[..lit.len()].eq_ignore_ascii_case(lit.as_bytes()))
+                    .then_some(lit.len())
+            });
+            if let Some(len) = err_len {
+                out.push(9);
+                out.push(len as u8);
+                for &b in &bytes[i..i + len] {
+                    out.push(b.to_ascii_uppercase());
+                }
+                i += len;
+                was_ref = false;
+                continue;
+            }
+            return None;
         }
 
         // 9. Operators and punctuation

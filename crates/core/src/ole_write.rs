@@ -2,10 +2,12 @@
 //!
 //! 为什么不直接用 `cfb` crate：它写出来的文件 Excel 能开，但 calamine 的 CFB
 //! 解析器会报 "Empty Root directory"，导致我们自己写出的 .xls 我们自己也读不了。
-//! 这里按规范手写：512 字节扇区、一条 FAT、一个目录扇区，流一律放常规扇区
+//! 这里按规范手写：512 字节扇区、支持超出 109 个 FAT 扇区时自动写 DIFAT 扩展链（支持 >6.8MB 大文件），
+//! 使用流式 `BufWriter` 写出避免整份文件在内存中双倍拷贝，流一律放常规扇区
 //! （调用方负责把流补到 ≥4096 字节，避开 mini-stream）。
 
 use anyhow::{bail, Result};
+use std::io::{BufWriter, Write};
 use std::path::Path;
 
 const SIGNATURE: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
@@ -13,12 +15,16 @@ const SECTOR: usize = 512;
 const ENDOFCHAIN: u32 = 0xFFFF_FFFE;
 const FREESECT: u32 = 0xFFFF_FFFF;
 const FATSECT: u32 = 0xFFFF_FFFD;
+const DIFSECT: u32 = 0xFFFF_FFFC;
 const PER_FAT: usize = SECTOR / 4; // 一个 FAT 扇区 128 项
-const MAX_DIFAT: usize = 109;
+const MAX_HEADER_DIFAT: usize = 109;
+const PER_DIFAT: usize = PER_FAT - 1; // 每个扩展 DIFAT 扇区存 127 个 FAT 扇区号 + 1 个 next 指针
 
+#[inline]
 fn put_u16(b: &mut [u8], at: usize, v: u16) {
     b[at..at + 2].copy_from_slice(&v.to_le_bytes());
 }
+#[inline]
 fn put_u32(b: &mut [u8], at: usize, v: u32) {
     b[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
@@ -26,10 +32,10 @@ fn put_u32(b: &mut [u8], at: usize, v: u32) {
 /// 目录项（128 字节）
 fn dir_entry(name: &str, kind: u8, start: u32, size: u64, child: u32) -> [u8; 128] {
     let mut e = [0u8; 128];
-    let units: Vec<u16> = name.encode_utf16().collect();
-    let n = units.len().min(31);
-    for (i, u) in units.iter().take(n).enumerate() {
-        put_u16(&mut e, i * 2, *u);
+    let mut n = 0usize;
+    for u in name.encode_utf16().take(31) {
+        put_u16(&mut e, n * 2, u);
+        n += 1;
     }
     put_u16(&mut e, 64, ((n + 1) * 2) as u16); // 名字字节数（含结尾 0）
     e[66] = kind; // 1=storage 2=stream 5=root
@@ -48,80 +54,129 @@ pub fn write(path: &Path, stream: &[u8]) -> Result<()> {
     if stream.len() < 4096 {
         bail!("Workbook 流太小（{} 字节），会落进 mini-stream", stream.len());
     }
+    if stream.len() > u32::MAX as usize {
+        bail!("Workbook 流超过 CFB v3 4GB 上限");
+    }
     let n_stream = stream.len().div_ceil(SECTOR);
-    // FAT 扇区自己也占条目，迭代到稳定
+
+    // FAT 扇区与 DIFAT 扇区自己也占 FAT 条目，迭代到不动点
     let mut n_fat = 1usize;
+    let mut n_difat = 0usize;
     loop {
-        let total = n_fat + 1 + n_stream;
-        let need = total.div_ceil(PER_FAT);
-        if need <= n_fat {
+        let need_difat = if n_fat > MAX_HEADER_DIFAT {
+            (n_fat - MAX_HEADER_DIFAT).div_ceil(PER_DIFAT)
+        } else {
+            0
+        };
+        let total = n_fat + need_difat + 1 + n_stream;
+        let need_fat = total.div_ceil(PER_FAT);
+        if need_fat <= n_fat && need_difat <= n_difat {
             break;
         }
-        n_fat = need;
-    }
-    if n_fat > MAX_DIFAT {
-        bail!("工作簿太大，FAT 扇区 {} 个，超过 DIFAT 上限", n_fat);
-    }
-    let dir_sector = n_fat as u32;
-    let stream_start = n_fat as u32 + 1;
-    let total_sectors = n_fat + 1 + n_stream;
-
-    let mut out = vec![0u8; SECTOR]; // 头部
-    out[0..8].copy_from_slice(&SIGNATURE);
-    put_u16(&mut out, 24, 0x003E); // minor
-    put_u16(&mut out, 26, 0x0003); // major：512 字节扇区
-    put_u16(&mut out, 28, 0xFFFE); // 小端
-    put_u16(&mut out, 30, 9); // sector shift
-    put_u16(&mut out, 32, 6); // mini sector shift
-    put_u32(&mut out, 40, 0); // 目录扇区数（v3 必须 0）
-    put_u32(&mut out, 44, n_fat as u32);
-    put_u32(&mut out, 48, dir_sector);
-    put_u32(&mut out, 56, 4096); // mini stream 截断
-    put_u32(&mut out, 60, ENDOFCHAIN); // mini FAT 起始
-    put_u32(&mut out, 64, 0); // mini FAT 数
-    put_u32(&mut out, 68, ENDOFCHAIN); // DIFAT 起始
-    put_u32(&mut out, 72, 0); // DIFAT 数
-    for i in 0..MAX_DIFAT {
-        put_u32(&mut out, 76 + i * 4, if i < n_fat { i as u32 } else { FREESECT });
+        n_fat = need_fat;
+        n_difat = need_difat;
     }
 
-    // FAT
-    let mut fat = vec![FREESECT; total_sectors.max(PER_FAT)];
-    for i in 0..n_fat {
-        fat[i] = FATSECT; // FAT 扇区自己
+    let difat_start = if n_difat > 0 { n_fat as u32 } else { ENDOFCHAIN };
+    let dir_sector = (n_fat + n_difat) as u32;
+    let stream_start = dir_sector + 1;
+    let total_sectors = n_fat + n_difat + 1 + n_stream;
+
+    let mut header = [0u8; SECTOR];
+    header[0..8].copy_from_slice(&SIGNATURE);
+    put_u16(&mut header, 24, 0x003E); // minor
+    put_u16(&mut header, 26, 0x0003); // major：512 字节扇区
+    put_u16(&mut header, 28, 0xFFFE); // 小端
+    put_u16(&mut header, 30, 9); // sector shift
+    put_u16(&mut header, 32, 6); // mini sector shift
+    put_u32(&mut header, 40, 0); // 目录扇区数（v3 必须 0）
+    put_u32(&mut header, 44, n_fat as u32);
+    put_u32(&mut header, 48, dir_sector);
+    put_u32(&mut header, 56, 4096); // mini stream 截断
+    put_u32(&mut header, 60, ENDOFCHAIN); // mini FAT 起始
+    put_u32(&mut header, 64, 0); // mini FAT 数
+    put_u32(&mut header, 68, difat_start);
+    put_u32(&mut header, 72, n_difat as u32);
+    for i in 0..MAX_HEADER_DIFAT {
+        put_u32(
+            &mut header,
+            76 + i * 4,
+            if i < n_fat { i as u32 } else { FREESECT },
+        );
     }
-    fat[n_fat] = ENDOFCHAIN; // 目录
-    for k in 0..n_stream {
-        let id = n_fat + 1 + k;
-        fat[id] = if k + 1 == n_stream { ENDOFCHAIN } else { (id + 1) as u32 };
-    }
-    for chunk in fat.chunks(PER_FAT) {
-        let mut buf = vec![0u8; SECTOR];
-        for (i, v) in chunk.iter().enumerate() {
-            put_u32(&mut buf, i * 4, *v);
+
+    let file = std::fs::File::create(path)?;
+    let mut w = BufWriter::with_capacity(256 * 1024, file);
+    w.write_all(&header)?;
+
+    // 按扇区顺序流式写出 FAT（无需把整个 FAT Vec<u32> 再拷贝一次）
+    let mut sec_buf = [0u8; SECTOR];
+    for fat_idx in 0..n_fat {
+        let base_sid = fat_idx * PER_FAT;
+        for slot in 0..PER_FAT {
+            let sid = base_sid + slot;
+            let val = if sid >= total_sectors {
+                FREESECT
+            } else if sid < n_fat {
+                FATSECT
+            } else if sid < n_fat + n_difat {
+                DIFSECT
+            } else if sid == dir_sector as usize {
+                ENDOFCHAIN
+            } else {
+                let k = sid - stream_start as usize;
+                if k + 1 == n_stream {
+                    ENDOFCHAIN
+                } else {
+                    (sid + 1) as u32
+                }
+            };
+            put_u32(&mut sec_buf, slot * 4, val);
         }
-        out.extend_from_slice(&buf);
-    }
-    while out.len() < SECTOR * (1 + n_fat) {
-        out.extend_from_slice(&[0xFFu8; SECTOR]);
+        w.write_all(&sec_buf)?;
     }
 
-    // 目录：根 + Workbook
-    let mut dir = Vec::with_capacity(SECTOR);
-    dir.extend_from_slice(&dir_entry("Root Entry", 5, ENDOFCHAIN, 0, 1));
-    dir.extend_from_slice(&dir_entry(
+    // 若 n_fat > 109，写出 DIFAT 扩展链扇区
+    for d in 0..n_difat {
+        let first_fat = MAX_HEADER_DIFAT + d * PER_DIFAT;
+        for slot in 0..PER_DIFAT {
+            let fat_id = first_fat + slot;
+            let val = if fat_id < n_fat {
+                fat_id as u32
+            } else {
+                FREESECT
+            };
+            put_u32(&mut sec_buf, slot * 4, val);
+        }
+        let next = if d + 1 < n_difat {
+            (n_fat + d + 1) as u32
+        } else {
+            ENDOFCHAIN
+        };
+        put_u32(&mut sec_buf, PER_DIFAT * 4, next);
+        w.write_all(&sec_buf)?;
+    }
+
+    // 目录扇区：根 + Workbook
+    sec_buf.fill(0);
+    sec_buf[0..128].copy_from_slice(&dir_entry("Root Entry", 5, ENDOFCHAIN, 0, 1));
+    sec_buf[128..256].copy_from_slice(&dir_entry(
         "Workbook",
         2,
         stream_start,
         stream.len() as u64,
         FREESECT,
     ));
-    dir.resize(SECTOR, 0);
-    out.extend_from_slice(&dir);
+    w.write_all(&sec_buf)?;
 
-    out.extend_from_slice(stream);
-    out.resize(SECTOR * (1 + n_fat + 1 + n_stream), 0);
-
-    std::fs::write(path, &out)?;
+    // 直接写出 Workbook 流及尾扇区补零（零整包拷贝）
+    w.write_all(stream)?;
+    let rem = stream.len() % SECTOR;
+    if rem != 0 {
+        let pad = SECTOR - rem;
+        sec_buf[..pad].fill(0);
+        w.write_all(&sec_buf[..pad])?;
+    }
+    w.flush()?;
     Ok(())
 }

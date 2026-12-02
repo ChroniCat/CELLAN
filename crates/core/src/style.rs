@@ -251,6 +251,8 @@ impl CellStyle {
 struct StyleTableInner {
     styles: Vec<CellStyle>,
     index: HashMap<u64, u16>,
+    /// Full `(CellStyle, XfTheme, FillPattern, quotePrefix)` lookup index for O(1) `intern_with_ext` / `intern_with_quote`.
+    ext_index: HashMap<u64, u16>,
     /// 与 styles 同长：每个样式号对应的主题色引用（读盘时记，保存时按它写回）
     themes: Vec<crate::style_theme::XfTheme>,
     /// 与 styles 同长：图案填充（未进 CellStyle，保存时按原 patternType 写回）
@@ -309,6 +311,33 @@ fn hash_of(s: &CellStyle) -> u64 {
     h.finish()
 }
 
+fn ext_hash_of(
+    s: &CellStyle,
+    theme: crate::style_theme::XfTheme,
+    pattern: Option<&crate::style_ext::FillPattern>,
+    quote: bool,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    hash_of(s).hash(&mut h);
+    theme.font.map(|r| (r.idx, r.tint.to_bits())).hash(&mut h);
+    theme.fill.map(|r| (r.idx, r.tint.to_bits())).hash(&mut h);
+    if let Some(p) = pattern {
+        true.hash(&mut h);
+        p.kind.hash(&mut h);
+        p.fg.hash(&mut h);
+        p.bg.hash(&mut h);
+        p.fg_theme.map(|(i, t)| (i, t.to_bits())).hash(&mut h);
+        p.bg_theme.map(|(i, t)| (i, t.to_bits())).hash(&mut h);
+        p.fg_indexed.hash(&mut h);
+        p.bg_indexed.hash(&mut h);
+    } else {
+        false.hash(&mut h);
+    }
+    quote.hash(&mut h);
+    h.finish()
+}
+
 impl StyleTable {
     pub fn new() -> Self {
         let mut t = Self::default();
@@ -316,8 +345,31 @@ impl StyleTable {
         t
     }
 
-    pub(crate) fn find_style(&self, style: &CellStyle) -> Option<u16> {
-        self.0.index.get(&hash_of(style)).copied().filter(|&id| self.get(id) == style)
+    pub(crate) fn find_style_with_ext(
+        &self,
+        style: &CellStyle,
+        theme: crate::style_theme::XfTheme,
+        pattern: Option<&crate::style_ext::FillPattern>,
+        quote: bool,
+    ) -> Option<u16> {
+        let ek = ext_hash_of(style, theme, pattern, quote);
+        if let Some(&id) = self.0.ext_index.get(&ek) {
+            let i = id as usize;
+            if self.0.styles.get(i) == Some(style)
+                && self.0.themes.get(i).copied().unwrap_or_default() == theme
+                && self.0.patterns.get(i).and_then(|p| p.as_ref()) == pattern
+                && self.0.quotes.get(i).copied().unwrap_or(false) == quote
+            {
+                return Some(id);
+            }
+        }
+        self.0.styles.iter().enumerate().find_map(|(i, st)| {
+            (*st == *style
+                && self.0.themes.get(i).copied().unwrap_or_default() == theme
+                && self.0.patterns.get(i).and_then(|p| p.as_ref()) == pattern
+                && self.0.quotes.get(i).copied().unwrap_or(false) == quote)
+                .then_some(i as u16)
+        })
     }
 
     pub fn intern(&mut self, s: CellStyle) -> u16 {
@@ -332,6 +384,31 @@ impl StyleTable {
                 return id;
             }
         }
+        let ek = ext_hash_of(&s, crate::style_theme::XfTheme::default(), None, false);
+        if let Some(&id) = self.0.ext_index.get(&ek) {
+            if self.0.styles[id as usize] == s
+                && self.0.themes.get(id as usize).copied().unwrap_or_default()
+                    == crate::style_theme::XfTheme::default()
+                && self.0.patterns.get(id as usize).and_then(|p| p.as_ref()).is_none()
+                && !self.0.quotes.get(id as usize).copied().unwrap_or(false)
+            {
+                return id;
+            }
+        }
+        for (i, st) in self.0.styles.iter().enumerate() {
+            if *st == s
+                && self.0.themes.get(i).copied().unwrap_or_default()
+                    == crate::style_theme::XfTheme::default()
+                && self.0.patterns.get(i).and_then(|p| p.as_ref()).is_none()
+                && !self.0.quotes.get(i).copied().unwrap_or(false)
+            {
+                let id = i as u16;
+                let inner = std::sync::Arc::make_mut(&mut self.0);
+                inner.index.insert(k, id);
+                inner.ext_index.insert(ek, id);
+                return id;
+            }
+        }
         let inner = std::sync::Arc::make_mut(&mut self.0);
         // 保留 u16::MAX (65535) 作为流式加载器 AtomicU16 未初始化哨兵，避免 id 回绕污染索引
         if inner.styles.len() >= u16::MAX as usize {
@@ -342,7 +419,8 @@ impl StyleTable {
         inner.themes.push(crate::style_theme::XfTheme::default());
         inner.patterns.push(None);
         inner.quotes.push(false);
-        inner.index.entry(k).or_insert(id);
+        inner.index.insert(k, id);
+        inner.ext_index.insert(ek, id);
         id
     }
 
@@ -360,13 +438,26 @@ impl StyleTable {
         if is_plain {
             return self.intern(s);
         }
+        let ek = ext_hash_of(&s, theme, pattern.as_ref(), quote);
+        if let Some(&id) = self.0.ext_index.get(&ek) {
+            let i = id as usize;
+            if self.0.styles.get(i) == Some(&s)
+                && self.0.themes.get(i).copied().unwrap_or_default() == theme
+                && self.0.patterns.get(i).and_then(|p| p.as_ref()) == pattern.as_ref()
+                && self.0.quotes.get(i).copied().unwrap_or(false) == quote
+            {
+                return id;
+            }
+        }
         for (i, st) in self.0.styles.iter().enumerate() {
             if *st == s
                 && self.0.themes.get(i).copied().unwrap_or_default() == theme
                 && self.0.patterns.get(i).and_then(|p| p.as_ref()) == pattern.as_ref()
                 && self.0.quotes.get(i).copied().unwrap_or(false) == quote
             {
-                return i as u16;
+                let id = i as u16;
+                std::sync::Arc::make_mut(&mut self.0).ext_index.insert(ek, id);
+                return id;
             }
         }
         let inner = std::sync::Arc::make_mut(&mut self.0);
@@ -378,6 +469,7 @@ impl StyleTable {
         inner.themes.push(theme);
         inner.patterns.push(pattern);
         inner.quotes.push(quote);
+        inner.ext_index.insert(ek, id);
         id
     }
 
@@ -420,8 +512,33 @@ impl StyleTable {
         if self.0.themes.get(id as usize).copied() == Some(t) {
             return;
         }
-        if let Some(slot) = std::sync::Arc::make_mut(&mut self.0).themes.get_mut(id as usize) {
-            *slot = t;
+        let inner = std::sync::Arc::make_mut(&mut self.0);
+        let i = id as usize;
+        if i < inner.themes.len() && i < inner.styles.len() {
+            let old_t = inner.themes[i];
+            let pat = inner.patterns.get(i).and_then(|p| p.as_ref());
+            let q = inner.quotes.get(i).copied().unwrap_or(false);
+            let k = hash_of(&inner.styles[i]);
+            let old_ek = ext_hash_of(&inner.styles[i], old_t, pat, q);
+            let was_plain = old_t == crate::style_theme::XfTheme::default() && pat.is_none() && !q;
+            let is_plain = t == crate::style_theme::XfTheme::default() && pat.is_none() && !q;
+            if inner.ext_index.get(&old_ek) == Some(&id) {
+                inner.ext_index.remove(&old_ek);
+            }
+            if was_plain && !is_plain && inner.index.get(&k) == Some(&id) {
+                inner.index.remove(&k);
+            }
+            inner.themes[i] = t;
+            if is_plain {
+                inner.index.insert(k, id);
+            }
+            let new_ek = ext_hash_of(
+                &inner.styles[i],
+                t,
+                inner.patterns.get(i).and_then(|p| p.as_ref()),
+                q,
+            );
+            inner.ext_index.insert(new_ek, id);
         }
     }
 
@@ -430,8 +547,24 @@ impl StyleTable {
     }
 
     pub fn set_pattern(&mut self, id: u16, p: crate::style_ext::FillPattern) {
-        if let Some(slot) = std::sync::Arc::make_mut(&mut self.0).patterns.get_mut(id as usize) {
-            *slot = Some(p);
+        let inner = std::sync::Arc::make_mut(&mut self.0);
+        let i = id as usize;
+        if i < inner.patterns.len() && i < inner.styles.len() {
+            let t = inner.themes.get(i).copied().unwrap_or_default();
+            let q = inner.quotes.get(i).copied().unwrap_or(false);
+            let old_pat = inner.patterns[i].as_ref();
+            let k = hash_of(&inner.styles[i]);
+            let old_ek = ext_hash_of(&inner.styles[i], t, old_pat, q);
+            let was_plain = t == crate::style_theme::XfTheme::default() && old_pat.is_none() && !q;
+            if inner.ext_index.get(&old_ek) == Some(&id) {
+                inner.ext_index.remove(&old_ek);
+            }
+            if was_plain && inner.index.get(&k) == Some(&id) {
+                inner.index.remove(&k);
+            }
+            inner.patterns[i] = Some(p);
+            let new_ek = ext_hash_of(&inner.styles[i], t, inner.patterns[i].as_ref(), q);
+            inner.ext_index.insert(new_ek, id);
         }
     }
 
@@ -441,44 +574,48 @@ impl StyleTable {
 
     pub fn set_diag(&mut self, id: u16, d: crate::style_ext::DiagBorder) {
         let inner = std::sync::Arc::make_mut(&mut self.0);
-        if let Some(style) = inner.styles.get_mut(id as usize) {
-            let old = hash_of(style);
-            if inner.index.get(&old) == Some(&id) { inner.index.remove(&old); }
-            style.diagonal = Some(d);
-            inner.index.insert(hash_of(style), id);
+        let i = id as usize;
+        if i < inner.styles.len() {
+            let t = inner.themes.get(i).copied().unwrap_or_default();
+            let pat = inner.patterns.get(i).and_then(|p| p.as_ref());
+            let q = inner.quotes.get(i).copied().unwrap_or(false);
+            let is_plain = t == crate::style_theme::XfTheme::default() && pat.is_none() && !q;
+            let old = hash_of(&inner.styles[i]);
+            let old_ek = ext_hash_of(&inner.styles[i], t, pat, q);
+            if inner.index.get(&old) == Some(&id) {
+                inner.index.remove(&old);
+            }
+            if inner.ext_index.get(&old_ek) == Some(&id) {
+                inner.ext_index.remove(&old_ek);
+            }
+            inner.styles[i].diagonal = Some(d);
+            if is_plain {
+                inner.index.insert(hash_of(&inner.styles[i]), id);
+            }
+            let new_ek = ext_hash_of(
+                &inner.styles[i],
+                t,
+                inner.patterns.get(i).and_then(|p| p.as_ref()),
+                q,
+            );
+            inner.ext_index.insert(new_ek, id);
         }
     }
 
     /// Intern a style with explicit `quotePrefix` flag without mutating shared unquoted styles.
     pub fn intern_with_quote(&mut self, s: CellStyle, quote: bool) -> u16 {
         if !quote {
-            let k = hash_of(&s);
-            if let Some(&id) = self.0.index.get(&k) {
-                if self.0.styles[id as usize] == s && !self.quote_of(id) {
-                    return id;
-                }
+            return self.intern(s);
+        }
+        let ek = ext_hash_of(&s, crate::style_theme::XfTheme::default(), None, true);
+        if let Some(&id) = self.0.ext_index.get(&ek) {
+            if self.0.styles.get(id as usize) == Some(&s)
+                && self.quote_of(id)
+                && self.theme_of(id) == crate::style_theme::XfTheme::default()
+                && self.pattern_of(id).is_none()
+            {
+                return id;
             }
-            for (idx, existing) in self.0.styles.iter().enumerate() {
-                let id = idx as u16;
-                if *existing == s
-                    && !self.quote_of(id)
-                    && self.theme_of(id) == crate::style_theme::XfTheme::default()
-                    && self.pattern_of(id).is_none()
-                {
-                    return id;
-                }
-            }
-            let inner = std::sync::Arc::make_mut(&mut self.0);
-            if inner.styles.len() >= u16::MAX as usize {
-                return inner.styles.len().saturating_sub(1).min((u16::MAX - 1) as usize) as u16;
-            }
-            let id = inner.styles.len() as u16;
-            inner.styles.push(s);
-            inner.themes.push(crate::style_theme::XfTheme::default());
-            inner.patterns.push(None);
-            inner.quotes.push(false);
-            inner.index.insert(k, id);
-            return id;
         }
         for (idx, existing) in self.0.styles.iter().enumerate() {
             let id = idx as u16;
@@ -487,6 +624,7 @@ impl StyleTable {
                 && self.theme_of(id) == crate::style_theme::XfTheme::default()
                 && self.pattern_of(id).is_none()
             {
+                std::sync::Arc::make_mut(&mut self.0).ext_index.insert(ek, id);
                 return id;
             }
         }
@@ -499,6 +637,7 @@ impl StyleTable {
         inner.themes.push(crate::style_theme::XfTheme::default());
         inner.patterns.push(None);
         inner.quotes.push(true);
+        inner.ext_index.insert(ek, id);
         id
     }
 
@@ -506,8 +645,33 @@ impl StyleTable {
         if self.0.quotes.get(id as usize).copied() == Some(q) {
             return;
         }
-        if let Some(slot) = std::sync::Arc::make_mut(&mut self.0).quotes.get_mut(id as usize) {
-            *slot = q;
+        let inner = std::sync::Arc::make_mut(&mut self.0);
+        let i = id as usize;
+        if i < inner.quotes.len() && i < inner.styles.len() {
+            let t = inner.themes.get(i).copied().unwrap_or_default();
+            let pat = inner.patterns.get(i).and_then(|p| p.as_ref());
+            let old_q = inner.quotes[i];
+            let k = hash_of(&inner.styles[i]);
+            let old_ek = ext_hash_of(&inner.styles[i], t, pat, old_q);
+            let was_plain = t == crate::style_theme::XfTheme::default() && pat.is_none() && !old_q;
+            let is_plain = t == crate::style_theme::XfTheme::default() && pat.is_none() && !q;
+            if inner.ext_index.get(&old_ek) == Some(&id) {
+                inner.ext_index.remove(&old_ek);
+            }
+            if was_plain && !is_plain && inner.index.get(&k) == Some(&id) {
+                inner.index.remove(&k);
+            }
+            inner.quotes[i] = q;
+            if is_plain {
+                inner.index.insert(k, id);
+            }
+            let new_ek = ext_hash_of(
+                &inner.styles[i],
+                t,
+                inner.patterns.get(i).and_then(|p| p.as_ref()),
+                q,
+            );
+            inner.ext_index.insert(new_ek, id);
         }
     }
 
@@ -816,6 +980,41 @@ impl SectionCond {
     }
 }
 
+const ACCOUNTING_SENTINEL: char = '\u{E000}';
+
+fn find_accounting_star(raw: &str) -> Option<(usize, char, usize)> {
+    let mut it = raw.char_indices().peekable();
+    while let Some((idx, c)) = it.next() {
+        match c {
+            '"' => {
+                for (_, c2) in it.by_ref() {
+                    if c2 == '"' {
+                        break;
+                    }
+                }
+            }
+            '\\' | '_' => {
+                let _ = it.next();
+            }
+            '[' => {
+                for (_, c2) in it.by_ref() {
+                    if c2 == ']' {
+                        break;
+                    }
+                }
+            }
+            '*' => {
+                if let Some((_, rep)) = it.next() {
+                    let after = idx + 1 + rep.len_utf8();
+                    return Some((idx, rep, after));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 struct FormatSection {
     raw: String,
     color: Option<[u8; 3]>,
@@ -823,6 +1022,9 @@ struct FormatSection {
     has_neg_marker: bool,
     dbnum: Option<crate::dbnum::DbNumKind>,
     kind: SectionKind,
+    /// Pre-compiled accounting-split section (replaces `*<rep>` with `"\u{E000}"`) so
+    /// `format_accounting_split` never recompiles per cell per frame.
+    accounting_split: Option<(char, Box<FormatSection>)>,
 }
 
 enum SectionKind {
@@ -866,6 +1068,23 @@ impl FormatSection {
     }
 
     fn compile(raw: String) -> Self {
+        Self::compile_inner(raw, true)
+    }
+
+    fn compile_inner(raw: String, allow_accounting_split: bool) -> Self {
+        let accounting_split = if allow_accounting_split && raw.contains('*') {
+            find_accounting_star(&raw).map(|(spos, rep, after)| {
+                let mut marked = String::with_capacity(raw.len() + 4);
+                marked.push_str(&raw[..spos]);
+                marked.push('"');
+                marked.push(ACCOUNTING_SENTINEL);
+                marked.push('"');
+                marked.push_str(&raw[after..]);
+                (rep, Box::new(Self::compile_inner(marked, false)))
+            })
+        } else {
+            None
+        };
         let color = section_color(&raw);
         let cond = section_cond(&raw);
         let trimmed = raw.trim();
@@ -976,6 +1195,7 @@ impl FormatSection {
             has_neg_marker,
             dbnum,
             kind,
+            accounting_split,
         }
     }
 }
@@ -1783,6 +2003,15 @@ fn format_value_core(
     };
     let fmt: &str = localized.as_deref().unwrap_or(fmt);
     let sections = format_sections(fmt);
+    format_value_sections(v, &sections, text_fn_mode)
+}
+
+fn format_value_sections(
+    v: &crate::model::Value,
+    sections: &[FormatSection],
+    text_fn_mode: bool,
+) -> Result<String, ()> {
+    use crate::model::Value;
     let coerced: Option<Value> = if text_fn_mode {
         match v {
             Value::Empty => Some(Value::Number(0.0)),
@@ -1795,7 +2024,7 @@ fn format_value_core(
     let eff_v = coerced.as_ref().unwrap_or(v);
     match eff_v {
         Value::Number(n) => {
-            let Some((sec, val, need_minus)) = select_numeric_section(&sections, *n) else {
+            let Some((sec, val, need_minus)) = select_numeric_section(sections, *n) else {
                 return Ok(general_number(*n));
             };
             if matches!(sec.kind, SectionKind::Fallback)
@@ -1941,16 +2170,19 @@ fn localize_builtin_date(fmt: &str) -> Option<std::rc::Rc<str>> {
         return None;
     }
     thread_local! {
-        static SHORT_DATE: std::cell::RefCell<Option<(std::time::Instant, std::rc::Rc<str>)>> =
+        static SHORT_DATE: std::cell::RefCell<Option<(std::time::Instant, u32, std::rc::Rc<str>)>> =
             const { std::cell::RefCell::new(None) };
     }
     SHORT_DATE.with(|slot| {
         let mut cache = slot.borrow_mut();
-        if let Some((checked, pattern)) = &*cache {
-            if checked.elapsed() < std::time::Duration::from_secs(1) { return Some(pattern.clone()); }
+        if let Some((checked, calls, pattern)) = &mut *cache {
+            *calls = calls.wrapping_add(1);
+            if (*calls & 4095) != 0 || checked.elapsed() < std::time::Duration::from_secs(1) {
+                return Some(pattern.clone());
+            }
         }
         let pattern: std::rc::Rc<str> = system_short_date().into();
-        *cache = Some((std::time::Instant::now(), pattern.clone()));
+        *cache = Some((std::time::Instant::now(), 1, pattern.clone()));
         Some(pattern)
     })
 }
@@ -1988,63 +2220,16 @@ fn system_short_date() -> String {
     "yyyy-mm-dd".into()
 }
 
-/// 会计/重复字符格式（含未加引号的 `*<ch>`）拆分：
-/// 返回 `(左段文本, 填充字符, 右段文本)`，供 GPU 网格与打印导出做左右贴边与中间平铺填充。
-pub fn format_accounting_split(
+fn format_accounting_split_sections(
     sys: crate::model::DateSystem,
     v: &crate::model::Value,
-    fmt: &str,
+    sections: &[FormatSection],
 ) -> Option<(String, char, String)> {
     use crate::model::Value;
-    if !fmt.contains('*') {
-        return None;
-    }
-    let sections = format_sections(fmt);
-    const SENTINEL: char = '\u{E000}';
-    let find_star = |raw: &str| -> Option<(usize, char, usize)> {
-        let mut it = raw.char_indices().peekable();
-        while let Some((idx, c)) = it.next() {
-            match c {
-                '"' => {
-                    for (_, c2) in it.by_ref() {
-                        if c2 == '"' {
-                            break;
-                        }
-                    }
-                }
-                '\\' | '_' => {
-                    let _ = it.next();
-                }
-                '[' => {
-                    for (_, c2) in it.by_ref() {
-                        if c2 == ']' {
-                            break;
-                        }
-                    }
-                }
-                '*' => {
-                    if let Some((_, rep)) = it.next() {
-                        let after = idx + 1 + rep.len_utf8();
-                        return Some((idx, rep, after));
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
-    };
-
     match v {
         Value::Number(n) => {
-            let (sec, val, need_minus) = select_numeric_section(&sections, *n)?;
-            let (spos, rep, after) = find_star(&sec.raw)?;
-            let mut marked = String::with_capacity(sec.raw.len() + 4);
-            marked.push_str(&sec.raw[..spos]);
-            marked.push('"');
-            marked.push(SENTINEL);
-            marked.push('"');
-            marked.push_str(&sec.raw[after..]);
-            let compiled = FormatSection::compile(marked);
+            let (sec, val, need_minus) = select_numeric_section(sections, *n)?;
+            let (rep, compiled) = sec.accounting_split.as_ref()?;
             let mut rendered = match &compiled.kind {
                 SectionKind::Hidden => String::new(),
                 SectionKind::General => general_number(val),
@@ -2126,30 +2311,86 @@ pub fn format_accounting_split(
                     rendered.insert(0, '-');
                 }
             }
-            let (left, right) = rendered.split_once(SENTINEL)?;
-            Some((left.to_owned(), rep, right.to_owned()))
+            let (left, right) = rendered.split_once(ACCOUNTING_SENTINEL)?;
+            Some((left.to_owned(), *rep, right.to_owned()))
         }
         Value::Text(t) => {
-            let raw = if sections.len() >= 4 {
-                &sections[3].raw
+            let sec = if sections.len() >= 4 {
+                &sections[3]
             } else if sections[0].raw.contains('@') {
-                &sections[0].raw
+                &sections[0]
             } else {
                 return None;
             };
-            let (spos, rep, after) = find_star(raw)?;
-            let mut marked = String::with_capacity(raw.len() + 4);
-            marked.push_str(&raw[..spos]);
-            marked.push('"');
-            marked.push(SENTINEL);
-            marked.push('"');
-            marked.push_str(&raw[after..]);
-            let rendered = render_text_section(t, &marked);
-            let (left, right) = rendered.split_once(SENTINEL)?;
-            Some((left.to_owned(), rep, right.to_owned()))
+            let (rep, compiled) = sec.accounting_split.as_ref()?;
+            let rendered = render_text_section(t, &compiled.raw);
+            let (left, right) = rendered.split_once(ACCOUNTING_SENTINEL)?;
+            Some((left.to_owned(), *rep, right.to_owned()))
         }
         _ => None,
     }
+}
+
+/// 会计/重复字符格式（含未加引号的 `*<ch>`）拆分：
+/// 返回 `(左段文本, 填充字符, 右段文本)`，供 GPU 网格与打印导出做左右贴边与中间平铺填充。
+pub fn format_accounting_split(
+    sys: crate::model::DateSystem,
+    v: &crate::model::Value,
+    fmt: &str,
+) -> Option<(String, char, String)> {
+    if !fmt.contains('*') {
+        return None;
+    }
+    let sections = format_sections(fmt);
+    format_accounting_split_sections(sys, v, &sections)
+}
+
+/// Combined single-cache-lookup display formatter for `display::view_with_merge`:
+/// computes `(display_text, section_color, accounting_split)` using at most ONE
+/// `format_sections(fmt)` lookup per cell instead of three.
+pub(crate) fn format_display_parts(
+    sys: crate::model::DateSystem,
+    v: &crate::model::Value,
+    fmt: &str,
+    cap: Option<usize>,
+    need_accounting: bool,
+) -> (String, Option<[u8; 3]>, Option<(String, char, String)>) {
+    use crate::model::Value;
+    if matches!(v, Value::Empty) {
+        return (String::new(), None, None);
+    }
+    if fmt.is_empty() || fmt.eq_ignore_ascii_case("general") || fmt.trim().is_empty() {
+        let text = match (v, cap) {
+            (Value::Number(n), Some(c)) => general_display(*n, c),
+            (other, _) => other.display(),
+        };
+        return (text, None, None);
+    }
+    let localized = localize_builtin_date(fmt);
+    let eff_fmt = localized.as_deref().unwrap_or(fmt);
+    let sections = format_sections(eff_fmt);
+    let color = if fmt.contains('[') {
+        match v {
+            Value::Number(n) => select_numeric_section(&sections, *n).and_then(|(s, _, _)| s.color),
+            Value::Text(_) if sections.len() >= 4 => sections[3].color,
+            _ => sections.first().and_then(|s| s.color),
+        }
+    } else {
+        None
+    };
+    let text = if let Some(c) = cap {
+        format_value_in_fit(sys, v, fmt, c)
+    } else {
+        crate::formula::with_date_system(sys, || {
+            format_value_sections(v, &sections, false).unwrap_or_else(|()| "###".to_string())
+        })
+    };
+    let accounting = if need_accounting && !text.is_empty() && fmt.contains('*') {
+        format_accounting_split_sections(sys, v, &sections)
+    } else {
+        None
+    };
+    (text, color, accounting)
 }
 
 /// 格式代码里指定的文字颜色（[Red] / [Color3] 这类）；没有就返回 None
@@ -3650,5 +3891,102 @@ mod tests {
         // 1904 日期体系下同一序列号多 1462 天（2025-08-02）
         wb.date_system = crate::model::DateSystem::D1904;
         assert_eq!(wb.display_cell(0, 0, 1), "2025-08-02");
+    }
+
+    #[test]
+    fn accounting_split_precompiled_and_ext_intern_o1() {
+        use crate::model::DateSystem;
+        let acc = "_ ¥* #,##0.00_ ;_ ¥* -#,##0.00_ ;_ ¥* \"-\"??_ ;_ @_ ";
+        let pos = Value::Number(1234.5);
+        let neg = Value::Number(-98.0);
+        let zero = Value::Number(0.0);
+        let split_pos = format_accounting_split(DateSystem::D1900, &pos, acc).unwrap();
+        assert_eq!(split_pos.0, " ¥");
+        assert_eq!(split_pos.1, ' ');
+        assert_eq!(split_pos.2, "1,234.50 ");
+        let split_neg = format_accounting_split(DateSystem::D1900, &neg, acc).unwrap();
+        assert_eq!(split_neg.0, " ¥");
+        assert_eq!(split_neg.2, "-98.00 ");
+        let split_zero = format_accounting_split(DateSystem::D1900, &zero, acc).unwrap();
+        assert_eq!(split_zero.0, " ¥");
+        assert_eq!(split_zero.2.trim(), "-");
+
+        // format_display_parts single lookup matches separate calls.
+        let red_fmt = "#,##0.00;[Red](#,##0.00);\"-\"";
+        let (txt, col, split) = format_display_parts(DateSystem::D1900, &neg, red_fmt, Some(11), true);
+        assert_eq!(txt, format_value_in(DateSystem::D1900, &neg, red_fmt));
+        assert_eq!(col, format_color(&neg, red_fmt));
+        assert_eq!(split, format_accounting_split(DateSystem::D1900, &neg, red_fmt));
+        // General with cap == None matches Value::display() verbatim.
+        let (gen_txt, gen_col, gen_split) =
+            format_display_parts(DateSystem::D1900, &Value::Number(123456789012.0), "General", None, false);
+        assert_eq!(gen_txt, Value::Number(123456789012.0).display());
+        assert_eq!(gen_col, None);
+        assert_eq!(gen_split, None);
+
+        // StyleTable ext_index O(1) deduplication across themes, patterns, and quotePrefix.
+        let mut table = StyleTable::new();
+        let base = CellStyle { bold: true, ..Default::default() };
+        let t1 = crate::style_theme::XfTheme {
+            font: Some(crate::style_theme::ThemeRef { idx: 4, tint: 0.25 }),
+            ..Default::default()
+        };
+        let p1 = crate::style_ext::FillPattern {
+            kind: "gray125".into(),
+            fg: Some([10, 20, 30]),
+            bg: None,
+            fg_theme: None,
+            bg_theme: None,
+            fg_indexed: None,
+            bg_indexed: None,
+        };
+        let id_plain = table.intern_with_quote(base.clone(), false);
+        let id_quoted = table.intern_with_quote(base.clone(), true);
+        assert_ne!(id_plain, id_quoted);
+        assert_eq!(table.intern_with_quote(base.clone(), false), id_plain);
+        assert_eq!(table.intern_with_quote(base.clone(), true), id_quoted);
+        let id_ext = table.intern_with_ext(base.clone(), t1, Some(p1.clone()), false);
+        assert_ne!(id_ext, id_plain);
+        assert_eq!(table.intern_with_ext(base.clone(), t1, Some(p1.clone()), false), id_ext);
+        let id_ext_q = table.intern_with_ext(base.clone(), t1, Some(p1.clone()), true);
+        assert_ne!(id_ext_q, id_ext);
+        assert_eq!(table.intern_with_ext(base.clone(), t1, table.pattern_of(id_ext_q).cloned(), true), id_ext_q);
+
+        // Mutating an existing style's theme/quote/pattern/diag must keep `index` & `ext_index`
+        // consistent so subsequent `intern(s)` calls never leak duplicate IDs.
+        let plain_s = CellStyle { italic: true, ..Default::default() };
+        let id1 = table.intern(plain_s.clone());
+        table.set_theme(id1, t1);
+        let id2 = table.intern(plain_s.clone());
+        assert_ne!(id2, id1);
+        assert_eq!(table.intern(plain_s.clone()), id2);
+        let count_after_theme = table.len();
+        assert_eq!(table.intern(plain_s.clone()), id2);
+        assert_eq!(table.len(), count_after_theme);
+
+        table.set_quote(id2, true);
+        let id3 = table.intern(plain_s.clone());
+        assert_ne!(id3, id2);
+        assert_eq!(table.intern(plain_s.clone()), id3);
+
+        table.set_pattern(id3, p1);
+        let id4 = table.intern(plain_s.clone());
+        assert_ne!(id4, id3);
+        assert_eq!(table.intern(plain_s.clone()), id4);
+
+        let diag = crate::style_ext::DiagBorder {
+            style: "thin".into(),
+            color: [1, 2, 3],
+            color_theme: None,
+            down: true,
+            up: false,
+        };
+        table.set_diag(id4, diag.clone());
+        let id5 = table.intern(plain_s.clone());
+        assert_ne!(id5, id4);
+        assert_eq!(table.intern(plain_s), id5);
+        let mut diag_s = CellStyle { italic: true, ..Default::default() };
+        diag_s.diagonal = Some(diag);
+        assert_eq!(table.intern(diag_s), id4);
     }
 }

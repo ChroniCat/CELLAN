@@ -40,9 +40,50 @@ fn ordered_key(h: &Hit, order: SearchOrder) -> (usize, u32, u32) {
 
 struct PreparedSearch<'a> {
     needle: &'a str,
+    needle_lower: String,
     opts: &'a SearchOpts,
     ascii_ci: bool,
     uncased_utf8_needle: bool,
+}
+
+#[inline]
+fn style_text_is_verbatim(fmt: &str) -> bool {
+    if is_general_format(fmt) {
+        return true;
+    }
+    // Text values render verbatim unless the format has a 4th section (`a;b;c;text`)
+    // or a `@` placeholder in the first section.
+    !fmt.contains('@') && fmt.bytes().filter(|&b| b == b';').count() < 3
+}
+
+struct StyleSearchCache {
+    text_verbatim: Vec<bool>,
+    all_text_verbatim: bool,
+}
+
+impl StyleSearchCache {
+    fn build(styles: &crate::style::StyleTable) -> Self {
+        let len = styles.len().max(1);
+        let mut text_verbatim = Vec::with_capacity(len);
+        let mut all_text_verbatim = true;
+        for id in 0..len {
+            let v = style_text_is_verbatim(&styles.get(id as u16).format);
+            all_text_verbatim &= v;
+            text_verbatim.push(v);
+        }
+        Self {
+            text_verbatim,
+            all_text_verbatim,
+        }
+    }
+
+    #[inline]
+    fn is_text_verbatim(&self, id: u16) -> bool {
+        self.text_verbatim
+            .get(usize::from(id))
+            .copied()
+            .unwrap_or(true)
+    }
 }
 
 #[inline]
@@ -156,8 +197,16 @@ impl<'a> PreparedSearch<'a> {
                 ('\u{4E00}'..='\u{9FFF}').contains(&ch)
                     || (ch.is_ascii() && !ch.is_ascii_alphabetic())
             });
+        let needle_lower = if opts.match_case || uncased_utf8_needle {
+            String::new()
+        } else if ascii_ci {
+            needle.to_ascii_lowercase()
+        } else {
+            needle.to_lowercase()
+        };
         Self {
             needle,
+            needle_lower,
             opts,
             ascii_ci,
             uncased_utf8_needle,
@@ -214,23 +263,24 @@ impl<'a> PreparedSearch<'a> {
             return if self.opts.whole_cell {
                 text.eq_ignore_ascii_case(self.needle)
             } else {
-                ascii_contains_ci(text.as_bytes(), self.needle.as_bytes())
+                ascii_contains_ci(text.as_bytes(), self.needle_lower.as_bytes())
             };
         }
         let hay = text.to_lowercase();
-        let needle_low = self.needle.to_lowercase();
         if self.opts.whole_cell {
-            hay == needle_low
+            hay == self.needle_lower
         } else {
-            hay.contains(&needle_low)
+            hay.contains(&self.needle_lower)
         }
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn matches_cell_on_sheet(
         &self,
         wb: &Workbook,
         sh: &crate::model::Sheet,
+        style_cache: &StyleSearchCache,
         has_any_styles: bool,
         style0_general: bool,
         row: u32,
@@ -249,6 +299,18 @@ impl<'a> PreparedSearch<'a> {
         let val_cow = cell.value();
         match val_cow.as_ref() {
             crate::model::Value::Empty => false,
+            crate::model::Value::Text(s) => {
+                if style_cache.all_text_verbatim {
+                    return self.matches_str(s);
+                }
+                let id = if has_any_styles { sh.style_of(row, col) } else { 0 };
+                if style_cache.is_text_verbatim(id) {
+                    return self.matches_str(s);
+                }
+                let fmt = &wb.styles.get(id).format;
+                let formatted = crate::style::format_value_in(wb.date_system, val_cow.as_ref(), fmt);
+                self.matches_str(&formatted)
+            }
             v => {
                 let id = if has_any_styles { sh.style_of(row, col) } else { 0 };
                 let general = if id == 0 {
@@ -359,6 +421,7 @@ fn scan_slab_in_range(
     si: usize,
     sh: &crate::model::Sheet,
     prep: &PreparedSearch<'_>,
+    style_cache: &StyleSearchCache,
     has_any_styles: bool,
     style0_general: bool,
     base: u32,
@@ -383,12 +446,11 @@ fn scan_slab_in_range(
         return true;
     }
 
-    // Fast path for unstyled DictText columns: evaluate `matches_str` at most once per unique
-    // dictionary entry (<= 128) instead of 256 per-row lookups!
+    // Fast path for DictText columns (even on styled workbooks when no format changes text):
+    // evaluate `matches_str` at most once per unique dictionary entry (<= 128) instead of 256 per-row lookups!
     if !prep.opts.in_formula
         && !prep.has_format_filter()
-        && !has_any_styles
-        && style0_general
+        && style_cache.all_text_verbatim
         && let crate::store::ColSlab::Values(vs) = slab
         && let Some((codes, dict)) = vs.dict_text()
     {
@@ -457,6 +519,7 @@ fn scan_slab_in_range(
                 if prep.matches_cell_on_sheet(
                     wb,
                     sh,
+                    style_cache,
                     has_any_styles,
                     style0_general,
                     row,
@@ -478,6 +541,8 @@ fn search_sheet_pages_parallel(
     prep: &PreparedSearch<'_>,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
 ) -> Option<Vec<Hit>> {
+    let style_cache = StyleSearchCache::build(&wb.styles);
+    let style_cache_ref = &style_cache;
     let has_any_styles =
         !sh.styles.is_empty() || !sh.row_styles.is_empty() || !sh.col_styles.is_empty();
     let style0_general = is_general_format(&wb.styles.get(0).format);
@@ -506,6 +571,7 @@ fn search_sheet_pages_parallel(
                     si,
                     sh,
                     prep,
+                    style_cache_ref,
                     has_any_styles,
                     style0_general,
                     base,
@@ -553,6 +619,7 @@ fn search_sheet_pages_parallel(
                                 si,
                                 sh,
                                 prep,
+                                style_cache_ref,
                                 has_any_styles,
                                 style0_general,
                                 base,
@@ -609,6 +676,8 @@ fn search_rects_pages_parallel(
     if pages.is_empty() {
         return Some(Vec::new());
     }
+    let style_cache = StyleSearchCache::build(&wb.styles);
+    let style_cache_ref = &style_cache;
     let has_any_styles =
         !sh.styles.is_empty() || !sh.row_styles.is_empty() || !sh.col_styles.is_empty();
     let style0_general = is_general_format(&wb.styles.get(0).format);
@@ -640,6 +709,7 @@ fn search_rects_pages_parallel(
                     si,
                     sh,
                     prep,
+                    style_cache_ref,
                     has_any_styles,
                     style0_general,
                     base,
@@ -826,9 +896,11 @@ fn matches_at(wb: &Workbook, sheet: usize, row: u32, col: u32, cell: &Cell,
         let has_any_styles =
             !sh.styles.is_empty() || !sh.row_styles.is_empty() || !sh.col_styles.is_empty();
         let style0_general = is_general_format(&wb.styles.get(0).format);
+        let style_cache = StyleSearchCache::build(&wb.styles);
         return prep.matches_cell_on_sheet(
             wb,
             sh,
+            &style_cache,
             has_any_styles,
             style0_general,
             row,
@@ -1099,5 +1171,53 @@ mod wave5_search_tests {
             replace_in_text("华东A区-华东a区", "华东a", "华南B", false),
             "华南B区-华南B区"
         );
+    }
+
+    #[test]
+    fn uppercase_ascii_ci_and_styled_dict_text_search() {
+        let mut wb = Workbook::new_blank();
+        let num_fmt_sid = wb.styles.intern(crate::style::CellStyle {
+            format: "#,##0.00".into(),
+            ..Default::default()
+        });
+        let custom_text_sid = wb.styles.intern(crate::style::CellStyle {
+            format: "0.00;-0.00;0;\"PRE-\"@".into(),
+            ..Default::default()
+        });
+        let cats: [Arc<str>; 4] = ["xyzabc".into(), "fooBAR".into(), "hello".into(), "world".into()];
+        for r in 0..400u32 {
+            wb.sheets[0].set(
+                r,
+                0,
+                Cell {
+                    value: Value::text(cats[(r as usize) % 4].clone()),
+                    formula: None,
+                },
+            );
+            wb.sheets[0].set_style(r, 0, num_fmt_sid);
+        }
+        // Cell with custom 4th text section must still format its text for search.
+        wb.sheets[0].set(
+            0,
+            1,
+            Cell {
+                value: Value::Text("TAG".into()),
+                formula: None,
+            },
+        );
+        wb.sheets[0].set_style(0, 1, custom_text_sid);
+
+        let opts = SearchOpts::default(); // case-insensitive
+        // Uppercase ASCII needle must match lowercase haystack (regression for ascii_contains_ci).
+        let hits = hits_in_sheet(&wb, 0, "ABC", &opts, SearchOrder::RowMajor);
+        assert_eq!(hits.len(), 100);
+        assert_eq!(hits[0], Hit { sheet: 0, row: 0, col: 0 });
+        assert!(cell_matches(&wb, 0, 0, 0, "ABC", &opts));
+        assert!(cell_matches(&wb, 0, 1, 0, "BAR", &opts));
+
+        // Custom 4th text section ("PRE-TAG") must still match "pre-tag".
+        let fmt_hits = hits_in_sheet(&wb, 0, "PRE-TAG", &opts, SearchOrder::RowMajor);
+        assert_eq!(fmt_hits, vec![Hit { sheet: 0, row: 0, col: 1 }]);
+        assert!(cell_matches(&wb, 0, 0, 1, "PRE-TAG", &opts));
     }
 }

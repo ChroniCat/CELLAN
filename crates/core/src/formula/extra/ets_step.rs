@@ -39,19 +39,30 @@ fn interval(gaps: &[f64], times: &[f64]) -> Result<f64, ErrKind> {
     let mut bins: Vec<Bin> = Vec::new();
     for (i, gap) in gaps.iter().enumerate() {
         let index = ((gap - min) / width).floor();
-        if let Some(bin) = bins.last_mut() && bin.index == index {
+        if let Some(bin) = bins.last_mut()
+            && bin.index == index
+        {
             bin.end = i + 1;
         } else {
-            bins.push(Bin { index, start: i, end: i + 1 });
+            bins.push(Bin {
+                index,
+                start: i,
+                end: i + 1,
+            });
         }
     }
     let value = |index: f64, bin: Option<Bin>| {
-        if let Some(b) = bin && gaps[b.start] == gaps[b.end - 1] {
+        if let Some(b) = bin
+            && gaps[b.start] == gaps[b.end - 1]
+        {
             return gaps[b.start];
         }
         min + index * width
     };
-    let mode = *bins.iter().reduce(|a, b| if b.count() > a.count() { b } else { a }).unwrap();
+    let mode = *bins
+        .iter()
+        .reduce(|a, b| if b.count() > a.count() { b } else { a })
+        .unwrap();
     if dominant(mode.count()) || divisions <= 3.0 {
         return Ok(value(mode.index, Some(mode)));
     }
@@ -72,24 +83,34 @@ fn interval(gaps: &[f64], times: &[f64]) -> Result<f64, ErrKind> {
     centers.sort_unstable_by(f64::total_cmp);
     centers.dedup();
     let mut best = (0, 0);
-    let mut candidates = Vec::new();
+    let mut selected = None;
     let mut occupied_support = 0;
     for k in centers {
-        if k > divisions { break; }
+        if k > divisions {
+            break;
+        }
         let radius = 0.1 * (offset + k);
         let lo = bins.partition_point(|b| k - b.index > radius);
         let hi = bins.partition_point(|b| b.index - k <= radius);
-        if lo >= hi { continue; }
+        if lo >= hi {
+            continue;
+        }
         let count = bins[hi - 1].end - bins[lo].start;
-        if count <= n / 2 { continue; }
+        if count <= n / 2 {
+            continue;
+        }
         let position = bins.partition_point(|b| b.index < k);
         let bin = bins.get(position).copied().filter(|b| b.index == k);
-        if bin.is_some() { occupied_support = occupied_support.max(count); }
+        if bin.is_some() {
+            occupied_support = occupied_support.max(count);
+        }
         if n == 3 && count < n {
             // With four observations a pair can establish the interval only
             // from its lower end. Retain the chronological first gap for the
             // case where binning puts a second interval just outside 10%.
-            let Some(b) = bin else { continue; };
+            let Some(b) = bin else {
+                continue;
+            };
             if bins[hi - 1].end - b.start <= n / 2
                 || (k == 0.0 && first_gap != min && gaps[1] > 1.1 * min)
             {
@@ -99,26 +120,29 @@ fn interval(gaps: &[f64], times: &[f64]) -> Result<f64, ErrKind> {
         let rank = (count, bin.map_or(0, Bin::count));
         if rank > best {
             best = rank;
-            candidates.clear();
+            selected = Some((k, value(k, bin)));
         }
-        if rank == best { candidates.push(value(k, bin)); }
     }
-    let &step = candidates.first().ok_or(ErrKind::Num)?;
+    let (center, step) = selected.ok_or(ErrKind::Num)?;
     if best.0 < n {
-        // A split between two equally plausible intervals cannot be resolved
-        // by an empty center that wins just one extra observation.
-        if mode.count() * 2 == n && occupied_support <= n / 2 && best.0 == n / 2 + 1 {
+        // An empty bin cannot resolve an even split with just one extra vote.
+        // On an odd history the same ambiguity arises when the winning
+        // window picks up a lower modal cluster containing half the intervals.
+        let lower_cluster = mode.count() >= 2
+            && mode.index < center
+            && center - mode.index <= 0.1 * (offset + center);
+        let split = mode.count() == n / 2 && (n % 2 == 0 || lower_cluster);
+        if split && occupied_support <= n / 2 && best.0 == n / 2 + 1 {
             return Err(ErrKind::Num);
         }
-        // A partial cluster must be observable on the timeline, either at its
-        // first interval or in two consecutive gaps. An equally supported
-        // center can establish that evidence even when the first center cannot.
-        let supports = |a: f64, b: f64| {
-            let k = candidates.partition_point(|&s| 1.1 * s < a.max(b));
-            candidates.get(k).is_some_and(|&s| 0.9 * s <= a.min(b))
-        };
-        if !supports(first_gap, first_gap)
-            && !times.windows(3).any(|t| supports(t[1] - t[0], t[2] - t[1]))
+        // When only part of the histogram supports the selected interval,
+        // the original chronology must witness it at the start or across two
+        // successive gaps. The bounds are inclusive for both observations.
+        let in_window = |gap| 0.9 * step <= gap && gap <= 1.1 * step;
+        if !in_window(first_gap)
+            && !times
+                .windows(3)
+                .any(|t| in_window(t[1] - t[0]) && in_window(t[2] - t[1]))
         {
             return Err(ErrKind::Num);
         }

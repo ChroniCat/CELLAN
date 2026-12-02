@@ -197,20 +197,42 @@ fn invert_structural_coord(
     }
 }
 
-/// 独立初始化已加载工作簿的防篡改审计运行态与告警横幅（同时用于前台标签与后台停放标签 `ParkedDoc`）
-pub(crate) fn init_audit_state_for_loaded(
-    wb: &mut Workbook,
-    path: Option<&Path>,
-    my_pk: Option<&str>,
-    doc_uid: u64,
-) -> (DocAuditState, Option<NoticeBanner>) {
+/// Drop an old audit baseline workbook off the UI thread when it is large.
+pub(crate) fn replace_audit_baseline(
+    slot: &mut Option<Box<Workbook>>,
+    next: Option<Box<Workbook>>,
+) {
+    if let Some(old) = std::mem::replace(slot, next) {
+        crate::drop_large_workbook_and_collect(*old);
+    }
+}
+
+/// Fast UI-thread initialization for a freshly loaded workbook (O(sheets), zero hashing / disk I/O).
+/// Full verification arrives asynchronously via `OpenMsg::AuxLoaded` and is applied with
+/// `apply_loaded_audit_verification`.
+pub(crate) fn init_audit_state_fast(wb: &mut Workbook, path: Option<&Path>) -> DocAuditState {
     if let Some(log) = wb.audit.log.as_ref().cloned() {
         log.bind_workbook_sheets(wb);
     }
-    let mut state = DocAuditState::default();
-    state.baseline = Some(Box::new(wb.clone()));
+    let is_xls = path.is_some_and(|p| {
+        p.extension()
+            .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("xls"))
+    });
+    DocAuditState {
+        baseline: Some(Box::new(wb.clone())),
+        auto_enable_disabled: is_xls || wb.audit.has_anomaly(),
+        ..DocAuditState::default()
+    }
+}
 
-    let ver = audit_store::verify_workbook_full(path, wb, my_pk);
+/// Apply precomputed full audit verification to an already-initialized `DocAuditState`.
+pub(crate) fn apply_loaded_audit_verification(
+    state: &mut DocAuditState,
+    wb: &Workbook,
+    path: Option<&Path>,
+    ver: Option<AuditVerification>,
+    doc_uid: u64,
+) -> Option<NoticeBanner> {
     let mut banner = None;
     if let Some(ref v) = ver {
         if v.has_external_gap() {
@@ -260,6 +282,19 @@ pub(crate) fn init_audit_state_for_loaded(
             .as_ref()
             .is_some_and(|v| v.severity == AuditSeverity::Tampered);
     state.verification = ver;
+    banner
+}
+
+/// 独立初始化已加载工作簿的防篡改审计运行态与告警横幅（同时用于前台标签与后台停放标签 `ParkedDoc`）
+pub(crate) fn init_audit_state_for_loaded(
+    wb: &mut Workbook,
+    path: Option<&Path>,
+    my_pk: Option<&str>,
+    doc_uid: u64,
+) -> (DocAuditState, Option<NoticeBanner>) {
+    let mut state = init_audit_state_fast(wb, path);
+    let ver = audit_store::verify_workbook_full(path, wb, my_pk);
+    let banner = apply_loaded_audit_verification(&mut state, wb, path, ver, doc_uid);
     (state, banner)
 }
 
@@ -421,7 +456,7 @@ impl SheetApp {
         self.refresh_audit_verification_now();
     }
 
-    /// 重新核算当前审计状态（不含未保存改动时做完整比对）
+    /// 重新核算当前审计状态（不含未保存改动时做完整比对；大工作簿走后台线程防止卡顿主线程）
     pub(crate) fn refresh_audit_verification_now(&mut self) {
         if self.wb.audit.log.is_none() && !self.wb.audit.has_anomaly() && self.audit_state.verification.is_none() {
             return;
@@ -430,6 +465,24 @@ impl SheetApp {
         if !self.wb.dirty {
             let my_pk = self.ensure_audit_keypair().ok().map(|k| k.pubkey_hex);
             let path = self.wb.path.clone();
+            let total_cells: usize = self.wb.sheets.iter().map(|s| s.len()).sum();
+            if total_cells > 4_096 {
+                let wb_snap = self.wb.clone();
+                let doc_uid = self.doc_uid;
+                let doc_gen = self.doc_gen;
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.tasks.audit_verify_rx = Some(rx);
+                std::thread::spawn(move || {
+                    let ver = audit_store::verify_workbook_full(
+                        path.as_deref(),
+                        &wb_snap,
+                        my_pk.as_deref(),
+                    );
+                    let _ = tx.send((doc_uid, doc_gen, ver));
+                    drop(wb_snap);
+                });
+                return;
+            }
             self.audit_state.verification =
                 audit_store::verify_workbook_full(path.as_deref(), &self.wb, my_pk.as_deref());
             sync_audit_notice_for(
@@ -437,6 +490,179 @@ impl SheetApp {
                 self.audit_state.verification.as_ref(),
                 self.doc_uid,
             );
+        }
+    }
+
+    /// 轮询活动标签页与所有后台停放标签页的异步审计核验与远端 `AuditSync` 验签结果
+    pub(crate) fn poll_audit_async(&mut self) {
+        if let Some(rx) = &self.tasks.audit_verify_rx {
+            match rx.try_recv() {
+                Ok((uid, doc_gen, ver)) => {
+                    self.tasks.audit_verify_rx = None;
+                    if uid == self.doc_uid && doc_gen == self.doc_gen && !self.wb.dirty {
+                        self.audit_state.verification = ver;
+                        sync_audit_notice_for(
+                            &mut self.notice,
+                            self.audit_state.verification.as_ref(),
+                            self.doc_uid,
+                        );
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.tasks.audit_verify_rx = None;
+                }
+            }
+        }
+        if let Some(rx) = &self.tasks.audit_sync_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.tasks.audit_sync_rx = None;
+                    if res.doc_uid == self.doc_uid {
+                        match res.verified {
+                            Some((arc, ver, verified_base)) => {
+                                let had_concurrent = res.doc_gen != self.doc_gen || self.wb.dirty;
+                                Self::apply_verified_audit_sync_for(
+                                    &mut self.wb,
+                                    &mut self.audit_state,
+                                    &mut self.notice,
+                                    self.doc_uid,
+                                    self.rev.len(),
+                                    arc,
+                                    ver,
+                                    verified_base,
+                                    res.event_seq,
+                                    had_concurrent,
+                                );
+                            }
+                            None => {
+                                self.status = "收到异常审计同步包（哈希链或签名校验失败），已拒绝".into();
+                            }
+                        }
+                    } else if let Some((_, _, base)) = res.verified {
+                        crate::drop_large_workbook_and_collect(*base);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.tasks.audit_sync_rx = None;
+                }
+            }
+        }
+        // Poll parked tabs too so switching away during an async audit verification or AuditSync
+        // never drops or stalls completion for the parked document.
+        for tab in &mut self.tabs {
+            let crate::TabSlot::Parked(doc) = tab else { continue };
+            if let Some(rx) = &doc.tasks.audit_verify_rx {
+                match rx.try_recv() {
+                    Ok((uid, doc_gen, ver)) => {
+                        doc.tasks.audit_verify_rx = None;
+                        if uid == doc.doc_uid && doc_gen == doc.doc_gen && !doc.wb.dirty {
+                            doc.audit_state.verification = ver;
+                            sync_audit_notice_for(
+                                &mut doc.notice,
+                                doc.audit_state.verification.as_ref(),
+                                doc.doc_uid,
+                            );
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        doc.tasks.audit_verify_rx = None;
+                    }
+                }
+            }
+            if let Some(rx) = &doc.tasks.audit_sync_rx {
+                match rx.try_recv() {
+                    Ok(res) => {
+                        doc.tasks.audit_sync_rx = None;
+                        if res.doc_uid == doc.doc_uid {
+                            if let Some((arc, ver, verified_base)) = res.verified {
+                                let had_concurrent = res.doc_gen != doc.doc_gen || doc.wb.dirty;
+                                Self::apply_verified_audit_sync_for(
+                                    &mut doc.wb,
+                                    &mut doc.audit_state,
+                                    &mut doc.notice,
+                                    doc.doc_uid,
+                                    doc.revisions.len(),
+                                    arc,
+                                    ver,
+                                    verified_base,
+                                    res.event_seq,
+                                    had_concurrent,
+                                );
+                            }
+                        } else if let Some((_, _, base)) = res.verified {
+                            crate::drop_large_workbook_and_collect(*base);
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        doc.tasks.audit_sync_rx = None;
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_verified_audit_sync_for(
+        wb: &mut Workbook,
+        audit_state: &mut DocAuditState,
+        notice: &mut Option<NoticeBanner>,
+        doc_uid: u64,
+        rev_len: usize,
+        arc: Arc<AuditLog>,
+        ver: Option<AuditVerification>,
+        verified_baseline: Box<Workbook>,
+        synced_event_seq: u64,
+        had_concurrent_edits: bool,
+    ) {
+        arc.bind_workbook_sheets(wb);
+        wb.audit.log = Some(arc);
+        wb.audit.stripped_marker = None;
+        wb.audit.parse_error = None;
+        replace_audit_baseline(&mut audit_state.baseline, Some(verified_baseline));
+        if !had_concurrent_edits {
+            audit_state.dirty_cell_authors.clear();
+            audit_state.dirty_merge_authors.clear();
+            audit_state.dirty_bulk_ops.clear();
+            audit_state.redo_bulk_ops.clear();
+            audit_state.pending_structural_ops.clear();
+            audit_state.redo_structural_ops.clear();
+            audit_state.verification = ver;
+            sync_audit_notice_for(notice, audit_state.verification.as_ref(), doc_uid);
+            audit_state.rev_count_at_last_save = rev_len;
+        } else {
+            // Retain all local/remote edits made while async verification was in flight so they
+            // are NEVER silently absorbed into the verified baseline.
+            if let Some(base) = audit_state.baseline.as_deref() {
+                audit_state.dirty_cell_authors.retain(|&(sid, r, c), _| {
+                    let Some(csh) = wb.sheets.iter().find(|s| s.identity == sid) else {
+                        return false;
+                    };
+                    let bsh = base.sheets.iter().find(|s| s.identity == sid);
+                    let before = bsh
+                        .and_then(|s| s.get_view(r, c))
+                        .map(|v| AuditSnap::from_cell_view(Some(v)))
+                        .unwrap_or(AuditSnap::Empty);
+                    let after = AuditSnap::from_cell_view(csh.get_view(r, c));
+                    before != after
+                });
+            }
+            audit_state
+                .dirty_merge_authors
+                .retain(|_, (seq, _)| *seq > synced_event_seq);
+            audit_state
+                .dirty_bulk_ops
+                .retain(|e| e.seq > synced_event_seq);
+            audit_state
+                .pending_structural_ops
+                .retain(|e| e.seq > synced_event_seq);
+            if !wb.dirty {
+                audit_state.verification = ver;
+                sync_audit_notice_for(notice, audit_state.verification.as_ref(), doc_uid);
+            }
         }
     }
 
@@ -997,7 +1223,7 @@ impl SheetApp {
         my_pubkey: Option<&str>,
     ) -> (Option<String>, bool) {
         let mut extra_note = None;
-        let audit_rcpt = tasks.last_audit_saved_receipt.take();
+        let mut audit_rcpt = tasks.last_audit_saved_receipt.take();
         let is_xls = saved_path
             .extension()
             .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("xls"));
@@ -1005,6 +1231,12 @@ impl SheetApp {
         if is_xls || audit_rcpt.as_ref().is_some_and(|r| r.cleared_for_xls) || wb.audit.log.is_none() {
             let had_audit = audit_rcpt.as_ref().is_some_and(|r| r.cleared_for_xls)
                 || audit_state.verification.is_some();
+            if let Some(old_base) = audit_state.baseline.take() {
+                crate::drop_large_workbook_and_collect(*old_base);
+            }
+            if let Some(rcpt) = audit_rcpt {
+                crate::drop_large_workbook_and_collect(*rcpt.baseline);
+            }
             *audit_state = DocAuditState::default();
             if is_xls {
                 audit_state.auto_enable_disabled = true;
@@ -1018,8 +1250,12 @@ impl SheetApp {
             return (None, false);
         }
 
+        let precomputed_ver = audit_rcpt
+            .as_mut()
+            .and_then(|r| r.precomputed_verification.take());
+
         if let Some(rcpt) = audit_rcpt {
-            audit_state.baseline = Some(rcpt.baseline);
+            replace_audit_baseline(&mut audit_state.baseline, Some(rcpt.baseline));
             // 仅消费本次保存快照覆盖到的事件，严禁误删保存飞行期间并发产生的样式/结构/合并/联署事件！
             audit_state
                 .dirty_bulk_ops
@@ -1046,7 +1282,7 @@ impl SheetApp {
                 audit_state.rev_count_at_last_save.max(rcpt.committed_rev_len);
         } else {
             if !wb.dirty {
-                audit_state.baseline = Some(Box::new(wb.clone()));
+                replace_audit_baseline(&mut audit_state.baseline, Some(Box::new(wb.clone())));
             }
             audit_state.dirty_bulk_ops.clear();
             audit_state.pending_structural_ops.clear();
@@ -1074,10 +1310,17 @@ impl SheetApp {
         }
 
         if let Some(log) = wb.audit.log.as_ref() {
-            audit_store::record_verified_watermark(Some(saved_path), log);
-            if !wb.dirty {
-                audit_state.verification =
-                    audit_store::verify_workbook_full(Some(saved_path), wb, my_pubkey);
+            if let Some(ver) = precomputed_ver {
+                // Watermark + trust store + full verification already ran on the background save worker.
+                if !wb.dirty {
+                    audit_state.verification = ver;
+                }
+            } else {
+                audit_store::record_verified_watermark(Some(saved_path), log);
+                if !wb.dirty {
+                    audit_state.verification =
+                        audit_store::verify_workbook_full(Some(saved_path), wb, my_pubkey);
+                }
             }
             if let Some(n) = net.filter(|n| n.hosting) {
                 n.broadcast_audit_sync(log);
@@ -1099,6 +1342,54 @@ impl SheetApp {
         };
         let arc = Arc::new(log);
         let my_pk = self.ensure_audit_keypair().ok().map(|k| k.pubkey_hex);
+        let total_cells: usize = self.wb.sheets.iter().map(|s| s.len()).sum();
+        if total_cells > 4_096 {
+            let mut wb_snap = self.wb.clone();
+            let path = self.wb.path.clone();
+            let doc_uid = self.doc_uid;
+            let doc_gen = self.doc_gen;
+            let event_seq = self.audit_state.next_event_seq;
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.tasks.audit_sync_rx = Some(rx);
+            std::thread::spawn(move || {
+                let core_check = arc.verify_against_workbook(&wb_snap);
+                let chain_ok = !core_check.issues.iter().any(|i| {
+                    matches!(
+                        i.kind,
+                        sheetcore::audit::AuditIssueKind::BrokenHashChain
+                            | sheetcore::audit::AuditIssueKind::InvalidCommitSignature
+                            | sheetcore::audit::AuditIssueKind::InvalidRollupSignature
+                    )
+                });
+                if !chain_ok {
+                    let _ = tx.send(crate::document_tasks::AuditSyncAsyncResult {
+                        doc_uid,
+                        doc_gen,
+                        event_seq,
+                        verified: None,
+                    });
+                    drop(wb_snap);
+                    return;
+                }
+                arc.bind_workbook_sheets(&mut wb_snap);
+                wb_snap.audit.log = Some(arc.clone());
+                wb_snap.audit.stripped_marker = None;
+                wb_snap.audit.parse_error = None;
+                audit_store::record_verified_watermark(path.as_deref(), &arc);
+                let ver = audit_store::verify_workbook_full(
+                    path.as_deref(),
+                    &wb_snap,
+                    my_pk.as_deref(),
+                );
+                let _ = tx.send(crate::document_tasks::AuditSyncAsyncResult {
+                    doc_uid,
+                    doc_gen,
+                    event_seq,
+                    verified: Some((arc, ver, Box::new(wb_snap))),
+                });
+            });
+            return;
+        }
         let core_check = arc.verify_against_workbook(&self.wb);
         // 只要密码学哈希链与签名本身有效（即使访客本地公式重算略滞后），即同步展示并推进水印
         let chain_ok = !core_check.issues.iter().any(|i| {
@@ -1117,24 +1408,22 @@ impl SheetApp {
         self.wb.audit.log = Some(arc.clone());
         self.wb.audit.stripped_marker = None;
         self.wb.audit.parse_error = None;
-        self.audit_state.baseline = Some(Box::new(self.wb.clone()));
-        self.audit_state.dirty_cell_authors.clear();
-        self.audit_state.dirty_merge_authors.clear();
-        self.audit_state.dirty_bulk_ops.clear();
-        self.audit_state.redo_bulk_ops.clear();
-        self.audit_state.pending_structural_ops.clear();
-        self.audit_state.redo_structural_ops.clear();
         audit_store::record_verified_watermark(self.wb.path.as_deref(), &arc);
-        self.audit_state.verification =
-            audit_store::verify_workbook_full(self.wb.path.as_deref(), &self.wb, my_pk.as_deref());
-        sync_audit_notice_for(
+        let ver = audit_store::verify_workbook_full(self.wb.path.as_deref(), &self.wb, my_pk.as_deref());
+        let verified_base = Box::new(self.wb.clone());
+        let seq = self.audit_state.next_event_seq;
+        Self::apply_verified_audit_sync_for(
+            &mut self.wb,
+            &mut self.audit_state,
             &mut self.notice,
-            self.audit_state.verification.as_ref(),
             self.doc_uid,
+            self.rev.len(),
+            arc,
+            ver,
+            verified_base,
+            seq,
+            false,
         );
-        if !self.wb.dirty {
-            self.audit_state.rev_count_at_last_save = self.rev.len();
-        }
     }
 
     /// 导出不含任何审计日志与标记的「干净副本」`.xlsx`（用于安全发给外部客户/甲方/供应商）

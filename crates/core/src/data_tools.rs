@@ -1007,7 +1007,15 @@ impl CompactSort {
                                         || (has_row_styles && sheet.row_styles.contains_key(&dst_r)))
                                     .then_some(after_st);
                                     dense[r_off] = explicit;
-                                    if source.get(dst_r, col) == sheet.get(dst_r, col) {
+                                    let same_cell = match (source.get_view(dst_r, col), sheet.get_view(dst_r, col)) {
+                                        (Some(a), Some(b)) => {
+                                            a.formula() == b.formula()
+                                                && a.value().as_ref() == b.value().as_ref()
+                                        }
+                                        (None, None) => true,
+                                        _ => false,
+                                    };
+                                    if same_cell {
                                         extra_changed += 1;
                                     }
                                 } else {
@@ -1472,7 +1480,7 @@ fn reorder_delta_cached(
     src: Option<u32>,
     offset: u32,
     horizontal: bool,
-    dedup: bool,
+    _dedup: bool,
     fill_cache: &mut crate::refs::FillFormulas,
 ) -> Option<CellDelta> {
     if src == Some(dst) {
@@ -1716,7 +1724,38 @@ pub fn plan_sort_multi_with_context(
             calc:crate::formula::Calc::new(workbook.or(local_book.as_ref()).unwrap()),
             sheet_index:if workbook.is_some(){index}else{0}}
     });
-    let (mut r1, mut c1, r2, c2) = region;
+    let (mut r1, mut c1, mut r2, mut c2) = region;
+    if (r2.saturating_sub(r1) as u64 + 1) * (c2.saturating_sub(c1) as u64 + 1) > 200_000 {
+        let mut bound = record_move_bounds(sheet, (r1, c1, r2, c2));
+        if uses_cf {
+            let mut max_r = bound.map_or(r1, |b| b.2);
+            let mut max_c = bound.map_or(c1, |b| b.3);
+            let mut any_cf = bound.is_some();
+            for blk in &sheet.cf.blocks {
+                for &(br1, bc1, br2, bc2) in &blk.ranges {
+                    if br1 <= r2 && br2 >= r1 && bc1 <= c2 && bc2 >= c1 {
+                        // Do not expand a whole-column CF rule to 1M rows beyond used extent if it covers the entire sheet.
+                        if !(br1 == 0 && br2 >= 1_048_575) {
+                            max_r = max_r.max(br2.min(r2));
+                            any_cf = true;
+                        }
+                        if !(bc1 == 0 && bc2 >= 16_383) {
+                            max_c = max_c.max(bc2.min(c2));
+                            any_cf = true;
+                        }
+                    }
+                }
+            }
+            if any_cf {
+                bound = Some((r1, c1, max_r, max_c));
+            }
+        }
+        let Some((_, _, tr2, tc2)) = bound else {
+            return Ok(RowChanges::default());
+        };
+        r2 = r2.min(tr2);
+        c2 = c2.min(tc2);
+    }
     if horizontal {
         if header {
             c1 = c1.saturating_add(1);
@@ -1857,10 +1896,11 @@ fn eval_cell_sort_tuple(
             let s = match &spec.mode {
                 SortMode::Default => norm,
                 SortMode::Stroke => {
-                    let mut out = String::new();
+                    use std::fmt::Write;
+                    let mut out = String::with_capacity(norm.len() * 5);
                     for ch in norm.chars() {
                         if let Some(rk) = crate::collate::stroke_rank(ch) {
-                            out.push_str(&format!("{rk:05x}"));
+                            let _ = write!(out, "{rk:05x}");
                         } else {
                             out.push_str("fffff");
                         }
@@ -1868,8 +1908,14 @@ fn eval_cell_sort_tuple(
                     out
                 }
                 _ => {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
                     let bytes = key_cache.get_or_compute(&norm);
-                    bytes.iter().map(|b| format!("{b:02x}")).collect()
+                    let mut out = String::with_capacity(bytes.len() * 2);
+                    for &b in bytes {
+                        out.push(HEX[(b >> 4) as usize] as char);
+                        out.push(HEX[(b & 0x0f) as usize] as char);
+                    }
+                    out
                 }
             };
             (2, custom, 0, s)
@@ -2060,6 +2106,28 @@ fn rows_match_on_cols(sheet: &Sheet, r_a: u32, r_b: u32, cols: &[u32]) -> bool {
         .all(|&c| values_same_display(sheet.value_ref(r_a, c).as_ref(), sheet.value_ref(r_b, c).as_ref()))
 }
 
+fn rows_match_on_slabs(
+    col_slabs: &[(u32, Vec<Option<&ColSlab>>)],
+    p_lo: u32,
+    r_a: u32,
+    r_b: u32,
+) -> bool {
+    let pa = ((r_a / PAGE_ROWS) - p_lo) as usize;
+    let oa = r_a % PAGE_ROWS;
+    let pb = ((r_b / PAGE_ROWS) - p_lo) as usize;
+    let ob = r_b % PAGE_ROWS;
+    for (_, slabs) in col_slabs {
+        let va = slabs[pa].and_then(|s| s.value_ref(oa));
+        let vb = slabs[pb].and_then(|s| s.value_ref(ob));
+        let a_ref = va.as_deref().unwrap_or(&Value::Empty);
+        let b_ref = vb.as_deref().unwrap_or(&Value::Empty);
+        if !values_same_display(a_ref, b_ref) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Trim large record selections without discarding fields that only carry metadata.
 pub fn record_move_bounds(
     sheet: &Sheet,
@@ -2072,24 +2140,33 @@ pub fn record_move_bounds(
         // Trim the genuinely empty tail. Notes, links, and explicit formats can
         // belong to a record even when its last field contains no cell value.
         let mut extent = sheet.used_bounds().map(|(_, _, r, c)| (r.min(r2), c.min(c2)));
-        let mut include = |r, c| {
+        let include = |extent: &mut Option<(u32, u32)>, r: u32, c: u32| {
             if (r1..=r2).contains(&r) && (c1..=c2).contains(&c) {
-                extent = Some(extent.map_or((r,c), |(er,ec)| (er.max(r), ec.max(c))));
+                *extent = Some(extent.map_or((r, c), |(er, ec)| (er.max(r), ec.max(c))));
             }
         };
         for k in sheet.notes.keys().chain(sheet.threads.keys()) {
-            include(k.row, k.col);
+            include(&mut extent, k.row, k.col);
         }
-        for &(r,c) in sheet.rich.keys() {
-            include(r,c);
+        for &(r, c) in sheet.rich.keys() {
+            include(&mut extent, r, c);
         }
-        for (k, _) in sheet.styles.iter_rect((r1,c1,r2,c2)) {
-            include(k.row, k.col);
+        if let Some((sr, sc)) = sheet.styles.max_coords()
+            && sr >= r1
+            && sc >= c1
+        {
+            let already_covered =
+                extent.is_some_and(|(er, ec)| er >= sr.min(r2) && ec >= sc.min(c2));
+            if !already_covered {
+                for (k, _) in sheet.styles.iter_rect((r1, c1, sr.min(r2), sc.min(c2))) {
+                    include(&mut extent, k.row, k.col);
+                }
+            }
         }
         for (&pos, link) in &sheet.hyperlinks {
-            let (r,c,er,ec) = link.rect(pos);
+            let (r, c, er, ec) = link.rect(pos);
             if r <= r2 && c <= c2 && er >= r1 && ec >= c1 {
-                include(er.min(r2),ec.min(c2));
+                include(&mut extent, er.min(r2), ec.min(c2));
             }
         }
         (r2,c2) = extent?;
@@ -2137,20 +2214,47 @@ fn distinct_rows(
                 *entry = hash_display_field(*entry, k.col, cell.value().as_ref());
             }
         }
-        let mut seen_blank_row = false;
-        for row in r1..=r2 {
-            let h = row_hashes.get(&row).copied().unwrap_or(FNV_OFFSET);
-            if h == FNV_OFFSET && !row_hashes.contains_key(&row) {
-                if !seen_blank_row {
-                    seen_blank_row = true;
-                    keep.push(row);
+        let mut occupied_rows: Vec<(u32, u64)> = row_hashes.into_iter().collect();
+        occupied_rows.sort_unstable_by_key(|&(r, _)| r);
+        // Find the first completely blank row (not in `occupied_rows`), if any, in O(occupied_rows).
+        let mut first_blank: Option<u32> = None;
+        let mut expected_r = r1;
+        for &(r, _) in &occupied_rows {
+            if r > expected_r {
+                first_blank = Some(expected_r);
+                break;
+            }
+            expected_r = r.saturating_add(1);
+        }
+        if first_blank.is_none() && expected_r <= r2 {
+            first_blank = Some(expected_r);
+        }
+        let mut blank_emitted = false;
+        for (row, h) in occupied_rows {
+            if let Some(br) = first_blank
+                && !blank_emitted
+                && br < row
+            {
+                blank_emitted = true;
+                let bucket = buckets.entry(FNV_OFFSET).or_default();
+                if !bucket.iter().any(|&prev| rows_match_on_cols(sheet, prev, br, &sorted_cols)) {
+                    bucket.push(br);
+                    keep.push(br);
                 }
-                continue;
             }
             let bucket = buckets.entry(h).or_default();
             if !bucket.iter().any(|&prev| rows_match_on_cols(sheet, prev, row, &sorted_cols)) {
                 bucket.push(row);
                 keep.push(row);
+            }
+        }
+        if let Some(br) = first_blank
+            && !blank_emitted
+        {
+            let bucket = buckets.entry(FNV_OFFSET).or_default();
+            if !bucket.iter().any(|&prev| rows_match_on_cols(sheet, prev, br, &sorted_cols)) {
+                bucket.push(br);
+                keep.push(br);
             }
         }
     } else {
@@ -2172,7 +2276,7 @@ fn distinct_rows(
                 }
             }
             let bucket = buckets.entry(h).or_default();
-            if !bucket.iter().any(|&prev| rows_match_on_cols(sheet, prev, row, &use_cols)) {
+            if !bucket.iter().any(|&prev| rows_match_on_slabs(&col_slabs, p_lo, prev, row)) {
                 bucket.push(row);
                 keep.push(row);
             }
@@ -2211,11 +2315,8 @@ pub fn remove_duplicates(sheet: &mut Sheet, region: (u32, u32, u32, u32), cols: 
     }
     let p_lo = r1 / PAGE_ROWS;
     let p_hi = r2 / PAGE_ROWS;
-    let rect_has_formulas = sheet
-        .cells()
-        .iter_pages_in(p_lo, p_hi)
-        .any(|(_, p)| p.may_have_formula);
-    if !rect_has_formulas {
+    // `cells.gather_rows` translates relative formulas in parallel and builds typed slabs directly!
+    {
         let metadata = plan_reorder_notes(sheet, 0, rect, &keep, false);
         metadata.apply_on_sheet(sheet, true);
         let source = sheet.search_snapshot();
@@ -2292,9 +2393,6 @@ pub fn remove_duplicates(sheet: &mut Sheet, region: (u32, u32, u32, u32), cols: 
         }
         return removed;
     }
-    let changes = reorder_lines(sheet, 0, rect, keep, false, true);
-    changes.apply(sheet);
-    changes.count
 }
 
 /// 分列：按分隔符把每格拆到右边相邻列（右侧内容整体右移腾位置）

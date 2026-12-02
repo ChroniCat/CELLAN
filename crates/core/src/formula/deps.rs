@@ -408,72 +408,198 @@ impl<K: Eq + Hash + Clone> CowSet<K> {
     }
 }
 
-/// Public CoW wrapper for `Deps::refs` preserving `.get()`, `.len()`, `.is_empty()`,
-/// `.contains_key()`, `.keys()`, and `.iter()` compatibility.
-#[derive(Clone, Default)]
-pub struct RefMap {
-    inner: CowMap<CellKey, FormulaRefs>,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct CompactCellKey {
+    sheet: u32,
+    row: u32,
+    col: u32,
 }
 
-impl RefMap {
-    fn with_capacity(cap: usize) -> Self {
+impl CompactCellKey {
+    #[inline]
+    fn from_key(k: CellKey) -> Self {
         Self {
-            inner: CowMap::with_capacity(cap),
+            sheet: k.0 as u32,
+            row: k.1,
+            col: k.2,
         }
     }
 
     #[inline]
-    pub fn get(&self, key: &CellKey) -> Option<&FormulaRefs> {
-        self.inner.get(key)
+    fn to_key(self) -> CellKey {
+        (self.sheet as usize, self.row, self.col)
     }
+}
 
+/// Zero-copy borrowed slice view of a formula cell's dependency rectangles.
+#[derive(Clone, Copy, Debug)]
+pub struct FormulaRefsView<'a>(&'a [CompactRect]);
+
+impl<'a> FormulaRefsView<'a> {
     #[inline]
-    pub fn contains_key(&self, key: &CellKey) -> bool {
-        self.inner.contains_key(key)
+    pub fn as_slice(&self) -> &'a [CompactRect] {
+        self.0
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.inner.len()
+        self.0.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+        self.0.is_empty()
     }
 
     #[inline]
-    pub fn keys(&self) -> impl Iterator<Item = &CellKey> + '_ {
-        self.inner.keys()
+    pub fn iter(&self) -> impl Iterator<Item = Rect> + 'a {
+        self.0.iter().copied().map(CompactRect::to_rect)
+    }
+}
+
+/// Public CoW wrapper for `Deps::refs` backed by a flat CSR base (sharing `base_keys`
+/// with `SlotTable::base` for zero HashMap overhead) plus a small CoW overlay for edits.
+#[derive(Clone, Default)]
+pub struct RefMap {
+    base_keys: Arc<Vec<CompactCellKey>>,
+    base_len: usize,
+    base_offsets: Arc<Vec<u32>>,
+    base_rects: Arc<Vec<CompactRect>>,
+    overlay: Arc<FxHashMap<CellKey, Option<FormulaRefs>>>,
+    len: usize,
+}
+
+impl RefMap {
+    fn from_csr(
+        base_keys: Arc<Vec<CompactCellKey>>,
+        base_len: usize,
+        base_offsets: Vec<u32>,
+        base_rects: Vec<CompactRect>,
+    ) -> Self {
+        Self {
+            base_keys,
+            base_len,
+            base_offsets: Arc::new(base_offsets),
+            base_rects: Arc::new(base_rects),
+            overlay: Arc::new(FxHashMap::default()),
+            len: base_len,
+        }
     }
 
     #[inline]
-    pub fn iter(&self) -> impl Iterator<Item = (&CellKey, &FormulaRefs)> + '_ {
-        self.inner.iter()
+    fn find_base_idx(&self, key: CellKey) -> Option<usize> {
+        if self.base_len == 0 {
+            return None;
+        }
+        let ck = CompactCellKey::from_key(key);
+        self.base_keys[..self.base_len].binary_search(&ck).ok()
     }
 
     #[inline]
-    fn insert(&mut self, key: CellKey, val: FormulaRefs) -> Option<FormulaRefs> {
-        self.inner.insert(key, val)
+    pub fn get(&self, key: &CellKey) -> Option<FormulaRefsView<'_>> {
+        if !self.overlay.is_empty()
+            && let Some(entry) = self.overlay.get(key)
+        {
+            return entry.as_ref().map(|r| FormulaRefsView(r.as_slice()));
+        }
+        let idx = self.find_base_idx(*key)?;
+        let s = self.base_offsets[idx] as usize;
+        let e = self.base_offsets[idx + 1] as usize;
+        Some(FormulaRefsView(&self.base_rects[s..e]))
     }
 
     #[inline]
-    fn remove(&mut self, key: &CellKey) -> Option<FormulaRefs> {
-        self.inner.remove(key)
+    pub fn contains_key(&self, key: &CellKey) -> bool {
+        self.get(key).is_some()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn keys(&self) -> impl Iterator<Item = CellKey> + '_ {
+        let base_keys = (0..self.base_len)
+            .map(|i| self.base_keys[i].to_key())
+            .filter(|k| self.overlay.is_empty() || !self.overlay.contains_key(k));
+        let ov_keys = self
+            .overlay
+            .iter()
+            .filter_map(|(&k, v)| v.is_some().then_some(k));
+        base_keys.chain(ov_keys)
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = (CellKey, FormulaRefsView<'_>)> + '_ {
+        let base_it = (0..self.base_len).filter_map(|i| {
+            let k = self.base_keys[i].to_key();
+            if !self.overlay.is_empty() && self.overlay.contains_key(&k) {
+                return None;
+            }
+            let s = self.base_offsets[i] as usize;
+            let e = self.base_offsets[i + 1] as usize;
+            Some((k, FormulaRefsView(&self.base_rects[s..e])))
+        });
+        let ov_it = self
+            .overlay
+            .iter()
+            .filter_map(|(&k, v)| v.as_ref().map(|r| (k, FormulaRefsView(r.as_slice()))));
+        base_it.chain(ov_it)
+    }
+
+    fn insert(&mut self, key: CellKey, val: FormulaRefs) {
+        let existed = self.contains_key(&key);
+        if !existed {
+            self.len += 1;
+        }
+        Arc::make_mut(&mut self.overlay).insert(key, Some(val));
+    }
+
+    fn remove_len(&mut self, key: &CellKey) -> Option<usize> {
+        if !self.overlay.is_empty()
+            && let Some(entry) = self.overlay.get(key)
+        {
+            let old_len = entry.as_ref().map(FormulaRefs::len)?;
+            let in_base = self.find_base_idx(*key).is_some();
+            let ov = Arc::make_mut(&mut self.overlay);
+            if in_base {
+                ov.insert(*key, None);
+            } else {
+                ov.remove(key);
+            }
+            self.len -= 1;
+            return Some(old_len);
+        }
+        let idx = self.find_base_idx(*key)?;
+        let old_len = (self.base_offsets[idx + 1] - self.base_offsets[idx]) as usize;
+        Arc::make_mut(&mut self.overlay).insert(*key, None);
+        self.len -= 1;
+        Some(old_len)
     }
 }
 
 #[derive(Clone, Default)]
 struct SlotTable {
-    base: Arc<Vec<CellKey>>,
+    base: Arc<Vec<CompactCellKey>>,
+    /// Prefix `base[..base_formula_len]` is strictly sorted by `CompactCellKey` (formula slots from `build_index`),
+    /// enabling O(log N) base `formula_id` lookup with 0 extra HashMap memory.
+    base_formula_len: usize,
     dead_base: Arc<FxHashSet<u32>>,
-    extra: Arc<Vec<Option<CellKey>>>,
+    extra: Arc<Vec<Option<CompactCellKey>>>,
 }
 
 impl SlotTable {
-    fn with_capacity(cap: usize) -> Self {
+    fn from_sorted_base(base: Arc<Vec<CompactCellKey>>) -> Self {
+        let base_formula_len = base.len();
         Self {
-            base: Arc::new(Vec::with_capacity(cap)),
+            base,
+            base_formula_len,
             dead_base: Arc::new(FxHashSet::default()),
             extra: Arc::new(Vec::new()),
         }
@@ -491,10 +617,29 @@ impl SlotTable {
             if !self.dead_base.is_empty() && self.dead_base.contains(&id) {
                 None
             } else {
-                Some(self.base[idx])
+                Some(self.base[idx].to_key())
             }
         } else {
-            self.extra.get(idx - self.base.len()).copied().flatten()
+            self.extra
+                .get(idx - self.base.len())
+                .copied()
+                .flatten()
+                .map(CompactCellKey::to_key)
+        }
+    }
+
+    #[inline]
+    fn find_base_formula_id(&self, key: CellKey) -> Option<u32> {
+        if self.base_formula_len == 0 {
+            return None;
+        }
+        let ck = CompactCellKey::from_key(key);
+        let idx = self.base[..self.base_formula_len].binary_search(&ck).ok()?;
+        let id = idx as u32;
+        if !self.dead_base.is_empty() && self.dead_base.contains(&id) {
+            None
+        } else {
+            Some(id)
         }
     }
 
@@ -504,16 +649,17 @@ impl SlotTable {
     }
 
     fn alloc(&mut self, key: CellKey) -> u32 {
+        let ck = CompactCellKey::from_key(key);
         if self.extra.is_empty() && Arc::strong_count(&self.base) == 1 {
             let base = Arc::get_mut(&mut self.base).unwrap();
             let id = u32::try_from(base.len()).expect("more than 2^32 indexed formulas");
-            base.push(key);
+            base.push(ck);
             return id;
         }
         let extra = Arc::make_mut(&mut self.extra);
         let id =
             u32::try_from(self.base.len() + extra.len()).expect("more than 2^32 indexed formulas");
-        extra.push(Some(key));
+        extra.push(Some(ck));
         id
     }
 
@@ -739,11 +885,13 @@ impl PointColumn {
                 unsorted.sort_unstable_by_key(|&(row, id)| (row, id));
             }
             unsorted.dedup();
+            unsorted.shrink_to_fit();
             *sorted = unsorted;
         } else {
             sorted.append(&mut unsorted);
             sorted.sort_unstable_by_key(|&(row, id)| (row, id));
             sorted.dedup();
+            sorted.shrink_to_fit();
         }
     }
 
@@ -883,9 +1031,10 @@ impl DynamicWatchIndex {
 
 #[derive(Default, Clone)]
 pub struct Deps {
-    /// 公式单元格 → 引用区域。内联 0~2 个紧凑矩形以避免每条公式一次堆分配。
+    /// 公式单元格 → 引用区域。CSR 扁平基线（共享 `slots.base` 键表）+ 增量 Overlay。
     pub refs: RefMap,
-    formula_ids: CowMap<CellKey, u32>,
+    /// Post-build formula_id overrides/tombstones (empty after `build_index`; base IDs resolve in O(log N) via `slots.base`).
+    formula_ids: CowMap<CellKey, Option<u32>>,
     slots: SlotTable,
     tombstones: usize,
     /// 单格引用列索引：(sheet, col) → 按行有序的 (row, formula_id)
@@ -916,10 +1065,21 @@ pub struct Deps {
     /// prune unrelated dynamic formulas in O(unique rects) instead of re-evaluating all dynamic cells.
     dynamic_watches: Arc<std::sync::RwLock<DynamicWatchIndex>>,
     computed_baseline: bool,
+    any_empty_cached_formula: bool,
     pub rect_count: usize,
 }
 
 impl Deps {
+    #[inline]
+    fn get_formula_id(&self, key: CellKey) -> Option<u32> {
+        if !self.formula_ids.is_empty()
+            && let Some(&ov) = self.formula_ids.get(&key)
+        {
+            return ov;
+        }
+        self.slots.find_base_formula_id(key)
+    }
+
     pub fn empty() -> Self {
         Deps::default()
     }
@@ -1181,15 +1341,30 @@ impl Deps {
     }
 }
 
-fn sheet_index(wb: &crate::Workbook, name: Option<&str>, cur: usize) -> usize {
+#[inline]
+fn sheet_index_with(
+    wb: &crate::Workbook,
+    sheet_ix: Option<&super::SheetNameIndex>,
+    name: Option<&str>,
+    cur: usize,
+) -> usize {
     match name {
-        Some(n) => wb
-            .sheets
-            .iter()
-            .position(|s| s.name.eq_ignore_ascii_case(n))
-            .unwrap_or(cur),
+        Some(n) => {
+            if let Some(ix) = sheet_ix {
+                ix.find(n).unwrap_or(cur)
+            } else {
+                wb.sheets
+                    .iter()
+                    .position(|s| s.name.eq_ignore_ascii_case(n))
+                    .unwrap_or(cur)
+            }
+        }
         None => cur,
     }
+}
+
+fn sheet_index(wb: &crate::Workbook, name: Option<&str>, cur: usize) -> usize {
+    sheet_index_with(wb, None, name, cur)
 }
 
 /// 三维引用 `Sheet1:Sheet3` 的 sheet 下标；端点缺失时返回空，让依赖图
@@ -1364,6 +1539,7 @@ struct Dependencies {
 
 struct Walker<'a> {
     wb: &'a crate::Workbook,
+    sheet_index: Option<&'a super::SheetNameIndex>,
     name_index: Option<&'a super::NameIndex>,
     has_tables: bool,
     row: u32,
@@ -1526,7 +1702,7 @@ impl Walker<'_> {
                 let c = resolve_col(re, dc).max(0);
                 if matches!(node, Node::Spill(_)) {
                     self.result.spill_op = true;
-                    let idx = sheet_index(wb, re.sheet.as_deref(), si);
+                    let idx = sheet_index_with(wb, self.sheet_index, re.sheet.as_deref(), si);
                     let anchor = crate::CellRef::new(r as u32, c as u32);
                     if re.book.is_some() || re.sheet2.is_some() {
                         // External / 3D spill ref always evaluates to #REF!
@@ -1578,7 +1754,7 @@ impl Walker<'_> {
                         });
                     }
                 } else {
-                    let sheet = sheet_index(wb, re.sheet.as_deref(), si);
+                    let sheet = sheet_index_with(wb, self.sheet_index, re.sheet.as_deref(), si);
                     self.result.rects.push(Rect {
                         sheet,
                         r1: r,
@@ -1621,7 +1797,7 @@ impl Walker<'_> {
                         });
                     }
                 } else {
-                    let sheet = sheet_index(wb, a.sheet.as_deref().or(b.sheet.as_deref()), si);
+                    let sheet = sheet_index_with(wb, self.sheet_index, a.sheet.as_deref().or(b.sheet.as_deref()), si);
                     self.result.rects.push(Rect {
                         sheet,
                         r1,
@@ -1642,7 +1818,7 @@ impl Walker<'_> {
                         Node::Ref(re) if re.book.is_none() && re.sheet2.is_none() => {
                             let r = resolve_row(re, dr).max(0);
                             let c = resolve_col(re, dc).max(0);
-                            let sheet = sheet_index(wb, re.sheet.as_deref(), si);
+                            let sheet = sheet_index_with(wb, self.sheet_index, re.sheet.as_deref(), si);
                             Some(Rect { sheet, r1: r, c1: c, r2: r, c2: c })
                         }
                         Node::Range(ra, rb)
@@ -1655,8 +1831,12 @@ impl Walker<'_> {
                             let br = resolve_row(rb, dr);
                             let ac = resolve_col(ra, dc);
                             let bc = resolve_col(rb, dc);
-                            let sheet =
-                                sheet_index(wb, ra.sheet.as_deref().or(rb.sheet.as_deref()), si);
+                            let sheet = sheet_index_with(
+                                wb,
+                                self.sheet_index,
+                                ra.sheet.as_deref().or(rb.sheet.as_deref()),
+                                si,
+                            );
                             Some(Rect {
                                 sheet,
                                 r1: ar.min(br).max(0),
@@ -1856,6 +2036,7 @@ pub(super) fn parallel_inputs_arc(
 
 pub(super) fn visit_parallel_inputs_arc(
     wb: &crate::Workbook,
+    sheet_ix: Option<&super::SheetNameIndex>,
     name_index: Option<&super::NameIndex>,
     has_tables: bool,
     key: CellKey,
@@ -1868,21 +2049,15 @@ pub(super) fn visit_parallel_inputs_arc(
             key.1,
             key.2,
             |summary, _node, dr, dc| match summary {
-                super::compiled::TemplateRefSummary::PureNoRefs { nondet_volatile } => {
-                    Some(!nondet_volatile)
-                }
-                super::compiled::TemplateRefSummary::SameSheet {
-                    count,
-                    nondet_volatile,
-                    spans,
-                } => {
-                    if nondet_volatile {
+                super::compiled::TemplateRefSummary::Simple { flags, spans } => {
+                    if (flags & super::compiled::TEMPLATE_FLAG_NONDET_VOLATILE) != 0 {
                         return Some(false);
                     }
-                    for span in &spans[..count as usize] {
+                    for span in spans.iter() {
                         let (r1, c1, r2, c2) = span.resolve(dr, dc);
+                        let sheet = sheet_index_with(wb, sheet_ix, span.sheet.as_deref(), key.0);
                         visit(Rect {
-                            sheet: key.0,
+                            sheet,
                             r1,
                             c1,
                             r2,
@@ -1900,7 +2075,7 @@ pub(super) fn visit_parallel_inputs_arc(
             Ok(None) => {}
         }
     }
-    let info = dependencies_arc(wb, name_index, has_tables, key, formula);
+    let info = dependencies_arc_with(wb, sheet_ix, name_index, has_tables, key, formula);
     if info.runtime || info.nondet_volatile || info.volatile_ref {
         return false;
     }
@@ -1974,6 +2149,8 @@ pub(super) fn any_formula_depends_on_sorted(
         }
     }
     let has_tables = wb.sheets.iter().any(|s| !s.tables.is_empty());
+    let sheet_ix = super::SheetNameIndex::build_if_needed(wb);
+    let sheet_ix_ref = sheet_ix.as_ref();
     let name_index = super::NameIndex::build_if_needed(wb);
     let check_one = |&(si, row, col): &CellKey| -> bool {
         let Some(f_arc) = wb
@@ -1989,15 +2166,23 @@ pub(super) fn any_formula_depends_on_sorted(
                 row,
                 col,
                 |summary, _node, dr, dc| match summary {
-                    super::compiled::TemplateRefSummary::PureNoRefs { .. } => Some(false),
-                    super::compiled::TemplateRefSummary::SameSheet { count, spans, .. } => {
-                        if bboxes.get(si).is_none_or(Option::is_none) {
-                            return Some(false);
-                        }
-                        for span in &spans[..count as usize] {
+                    super::compiled::TemplateRefSummary::Simple { spans, .. } => {
+                        for span in spans.iter() {
+                            let target_si =
+                                sheet_index_with(wb, sheet_ix_ref, span.sheet.as_deref(), si);
+                            if bboxes.get(target_si).is_none_or(Option::is_none) {
+                                continue;
+                            }
                             let (r1, c1, r2, c2) = span.resolve(dr, dc);
-                            if rect_hits_sorted_targets(si, r1, c1, r2, c2, &bboxes, sorted_targets)
-                            {
+                            if rect_hits_sorted_targets(
+                                target_si,
+                                r1,
+                                c1,
+                                r2,
+                                c2,
+                                &bboxes,
+                                sorted_targets,
+                            ) {
                                 return Some(true);
                             }
                         }
@@ -2012,7 +2197,7 @@ pub(super) fn any_formula_depends_on_sorted(
                 Ok(None) => {}
             }
         }
-        let info = dependencies_arc(wb, name_index.as_ref(), has_tables, (si, row, col), f_arc);
+        let info = dependencies_arc_with(wb, sheet_ix_ref, name_index.as_ref(), has_tables, (si, row, col), f_arc);
         info.runtime
             || info.volatile_ref
             || info.rects.iter().any(|r| {
@@ -2055,6 +2240,7 @@ fn dependencies(wb: &crate::Workbook, key: CellKey, formula: &str) -> Dependenci
     let has_tables = wb.sheets.iter().any(|s| !s.tables.is_empty());
     let mut walker = Walker {
         wb,
+        sheet_index: None,
         name_index: None,
         has_tables,
         row: key.1,
@@ -2075,8 +2261,20 @@ fn dependencies_arc(
     key: CellKey,
     formula: &Arc<str>,
 ) -> Dependencies {
+    dependencies_arc_with(wb, None, name_index, has_tables, key, formula)
+}
+
+fn dependencies_arc_with(
+    wb: &crate::Workbook,
+    sheet_index: Option<&super::SheetNameIndex>,
+    name_index: Option<&super::NameIndex>,
+    has_tables: bool,
+    key: CellKey,
+    formula: &Arc<str>,
+) -> Dependencies {
     let mut walker = Walker {
         wb,
+        sheet_index,
         name_index,
         has_tables,
         row: key.1,
@@ -2090,42 +2288,252 @@ fn dependencies_arc(
     walker.result
 }
 
+const DEP_FLAG_UNPARSED: u16 = 1 << 0;
+const DEP_FLAG_READS_ENV: u16 = 1 << 1;
+const DEP_FLAG_VOLATILE: u16 = 1 << 2;
+const DEP_FLAG_HAS_TODAY: u16 = 1 << 3;
+const DEP_FLAG_HAS_OTHER_VOLATILE: u16 = 1 << 4;
+const DEP_FLAG_VOLATILE_REF: u16 = 1 << 5;
+const DEP_FLAG_VISIBILITY: u16 = 1 << 6;
+const DEP_FLAG_RUNTIME: u16 = 1 << 7;
+const DEP_FLAG_SPILL_OP: u16 = 1 << 8;
+const DEP_FLAG_CACHED_SPILL_ERR: u16 = 1 << 9;
+const DEP_FLAG_STRUCTURAL_SENSITIVE: u16 = 1 << 10;
+const DEP_FLAG_INDIRECT_DEF: u16 = 1 << 11;
+
+struct BuiltEntry {
+    key: CompactCellKey,
+    rect_start: u32,
+    rect_len: u32,
+    flags: u16,
+}
+
+fn extract_flat_deps(
+    wb: &crate::Workbook,
+    sheet_ix: Option<&super::SheetNameIndex>,
+    name_ix: Option<&super::NameIndex>,
+    has_tables: bool,
+    key: CellKey,
+    formula: &Arc<str>,
+    is_spill_err: bool,
+    rects_out: &mut Vec<CompactRect>,
+) -> BuiltEntry {
+    let rect_start = rects_out.len() as u32;
+    let mut flags = if is_spill_err {
+        DEP_FLAG_CACHED_SPILL_ERR
+    } else {
+        0
+    };
+    let fast_done = if !has_tables || !formula.as_bytes().contains(&b'[') {
+        let fast = super::compiled::with_ref_summary_arc(
+            formula,
+            key.1,
+            key.2,
+            |summary, _node, dr, dc| match summary {
+                super::compiled::TemplateRefSummary::Simple {
+                    flags: tf,
+                    spans,
+                } => {
+                    if (tf & super::compiled::TEMPLATE_FLAG_VOLATILE) != 0 {
+                        flags |= DEP_FLAG_VOLATILE;
+                    }
+                    if (tf & super::compiled::TEMPLATE_FLAG_HAS_TODAY) != 0 {
+                        flags |= DEP_FLAG_HAS_TODAY;
+                    }
+                    if (tf & super::compiled::TEMPLATE_FLAG_HAS_OTHER_VOLATILE) != 0 {
+                        flags |= DEP_FLAG_HAS_OTHER_VOLATILE;
+                    }
+                    if (tf & super::compiled::TEMPLATE_FLAG_VISIBILITY) != 0 {
+                        flags |= DEP_FLAG_VISIBILITY;
+                    }
+                    if (tf & super::compiled::TEMPLATE_FLAG_READS_ENV) != 0 {
+                        flags |= DEP_FLAG_READS_ENV;
+                    }
+                    if (tf & super::compiled::TEMPLATE_FLAG_STRUCTURAL_SENSITIVE) != 0 {
+                        flags |= DEP_FLAG_STRUCTURAL_SENSITIVE;
+                    }
+                    for span in spans.iter() {
+                        let (r1, c1, r2, c2) = span.resolve(dr, dc);
+                        let sheet = sheet_index_with(wb, sheet_ix, span.sheet.as_deref(), key.0);
+                        if let Some(cr) = CompactRect::from_rect(Rect {
+                            sheet,
+                            r1,
+                            c1,
+                            r2,
+                            c2,
+                        }) {
+                            rects_out.push(cr);
+                        }
+                    }
+                    true
+                }
+                super::compiled::TemplateRefSummary::Complex => false,
+            },
+        );
+        match fast {
+            Ok(true) => true,
+            Err(_) => {
+                flags |= DEP_FLAG_UNPARSED;
+                true
+            }
+            Ok(false) => false,
+        }
+    } else {
+        false
+    };
+    if !fast_done {
+        let info = dependencies_arc_with(wb, sheet_ix, name_ix, has_tables, key, formula);
+        if info.unparsed {
+            flags |= DEP_FLAG_UNPARSED;
+        }
+        if info.reads_environment {
+            flags |= DEP_FLAG_READS_ENV;
+        }
+        if info.volatile {
+            flags |= DEP_FLAG_VOLATILE;
+        }
+        if info.has_today {
+            flags |= DEP_FLAG_HAS_TODAY;
+        }
+        if info.has_other_volatile {
+            flags |= DEP_FLAG_HAS_OTHER_VOLATILE;
+        }
+        if info.volatile_ref {
+            flags |= DEP_FLAG_VOLATILE_REF;
+        }
+        if info.visibility {
+            flags |= DEP_FLAG_VISIBILITY;
+        }
+        if info.runtime {
+            flags |= DEP_FLAG_RUNTIME;
+        }
+        if info.spill_op {
+            flags |= DEP_FLAG_SPILL_OP;
+        }
+        if info.structural_sensitive {
+            flags |= DEP_FLAG_STRUCTURAL_SENSITIVE;
+        }
+        if info.indirect_definition {
+            flags |= DEP_FLAG_INDIRECT_DEF;
+        }
+        for r in info.rects {
+            if let Some(cr) = CompactRect::from_rect(r) {
+                rects_out.push(cr);
+            }
+        }
+    }
+    let rect_len = (rects_out.len() as u32) - rect_start;
+    BuiltEntry {
+        key: CompactCellKey::from_key(key),
+        rect_start,
+        rect_len,
+        flags,
+    }
+}
+
 impl Deps {
     pub fn build(wb: &crate::Workbook) -> Deps {
         Self::build_filtered(wb, None)
     }
 
     pub(crate) fn build_filtered(wb: &crate::Workbook, selected: Option<&[bool]>) -> Deps {
-        Self::build_index(wb, selected, |_, _| {})
+        Self::build_index(wb, selected, |_, _, _| {})
     }
 
     fn build_index(
         wb: &crate::Workbook,
         selected: Option<&[bool]>,
-        mut inspect: impl FnMut(CellKey, &Dependencies),
+        mut inspect: impl FnMut(CellKey, bool, bool),
     ) -> Deps {
         let mut jobs: Vec<(CellKey, &Arc<str>, bool)> = Vec::new();
+        let mut any_empty_cached = false;
         for (si, sheet) in wb.sheets.iter().enumerate() {
             if selected.is_some_and(|mask| !mask.get(si).copied().unwrap_or(false)) {
                 continue;
             }
             for (cell_ref, cell) in sheet.formula_cells() {
                 if let Some(f) = cell.formula.as_ref() {
+                    any_empty_cached |= cell.value.is_empty();
                     let is_spill_err = super::is_cached_spill_error(&cell.value);
                     jobs.push(((si, cell_ref.row, cell_ref.col), f, is_spill_err));
                 }
             }
         }
+        if !jobs.is_sorted_by_key(|j| j.0) {
+            jobs.sort_unstable_by_key(|j| j.0);
+        }
         let mut deps = Deps {
-            refs: RefMap::with_capacity(jobs.len()),
-            formula_ids: CowMap::with_capacity(jobs.len()),
-            slots: SlotTable::with_capacity(jobs.len()),
+            any_empty_cached_formula: any_empty_cached,
             ..Default::default()
         };
         let has_tables = wb.sheets.iter().any(|s| !s.tables.is_empty());
+        let sheet_index = super::SheetNameIndex::build_if_needed(wb);
+        let sheet_ix_ref = sheet_index.as_ref();
         let name_index = super::NameIndex::build_if_needed(wb);
         let name_ix_ref = name_index.as_ref();
         let mut blocked_spills: Vec<CellKey> = Vec::new();
+        let mut base_keys: Vec<CompactCellKey> = Vec::with_capacity(jobs.len());
+        let mut base_offsets: Vec<u32> = Vec::with_capacity(jobs.len() + 1);
+        let mut base_rects: Vec<CompactRect> = Vec::with_capacity(jobs.len().saturating_mul(2));
+
+        let mut merge_entry = |deps: &mut Deps,
+                               entry: BuiltEntry,
+                               chunk_rects: &[CompactRect]| {
+            let key = entry.key.to_key();
+            let f = entry.flags;
+            inspect(key, (f & DEP_FLAG_UNPARSED) != 0, (f & DEP_FLAG_READS_ENV) != 0);
+            if (f & DEP_FLAG_CACHED_SPILL_ERR) != 0 {
+                blocked_spills.push(key);
+            }
+            if (f & DEP_FLAG_INDIRECT_DEF) != 0 {
+                deps.indirect_definitions.insert(key);
+            }
+            if (f & DEP_FLAG_STRUCTURAL_SENSITIVE) != 0 {
+                deps.structural_sensitive.insert(key);
+            }
+            if (f & DEP_FLAG_VISIBILITY) != 0 {
+                deps.visibility.insert(key);
+            }
+            if (f & DEP_FLAG_SPILL_OP) != 0 {
+                deps.has_spill_op_refs = true;
+            }
+            if (f & DEP_FLAG_RUNTIME) != 0 {
+                deps.runtime_refs.insert(key);
+            }
+            if (f & DEP_FLAG_VOLATILE_REF) != 0 {
+                deps.volatile_refs.insert(key);
+            }
+            if (f & DEP_FLAG_VOLATILE) != 0 {
+                deps.volatile.insert(key);
+                if (f & DEP_FLAG_HAS_TODAY) != 0
+                    && (f & DEP_FLAG_HAS_OTHER_VOLATILE) == 0
+                    && (f & DEP_FLAG_VOLATILE_REF) == 0
+                {
+                    deps.today_only_cells.insert(key);
+                }
+            }
+            if entry.rect_len == 0 {
+                return;
+            }
+            let id = u32::try_from(base_keys.len()).expect("more than 2^32 indexed formulas");
+            base_keys.push(entry.key);
+            base_offsets.push(u32::try_from(base_rects.len()).expect("more than 2^32 dep rects"));
+            let rs = entry.rect_start as usize;
+            let re = rs + entry.rect_len as usize;
+            let slice = &chunk_rects[rs..re];
+            base_rects.extend_from_slice(slice);
+            for &r in slice {
+                if r.is_point() {
+                    deps.points_by_col
+                        .get_or_default_mut((r.sheet, r.c1))
+                        .push_bulk(r.r1, id);
+                } else {
+                    deps.register_area(r, id);
+                }
+            }
+            deps.rect_count += slice.len();
+        };
+
         let workers = if jobs.len() >= 2_048 {
             super::pool::max_workers()
                 .min(jobs.len().div_ceil(512))
@@ -2134,49 +2542,82 @@ impl Deps {
             1
         };
         if workers <= 1 {
+            let mut rects_scratch = Vec::with_capacity(16);
             for &(key, f, is_spill_err) in &jobs {
-                let mut info = dependencies_arc(wb, name_ix_ref, has_tables, key, f);
-                inspect(key, &info);
-                info.cached_spill_error = is_spill_err;
-                if is_spill_err {
-                    blocked_spills.push(key);
-                }
-                deps.insert_building(key, info);
+                rects_scratch.clear();
+                let entry = extract_flat_deps(
+                    wb,
+                    sheet_ix_ref,
+                    name_ix_ref,
+                    has_tables,
+                    key,
+                    f,
+                    is_spill_err,
+                    &mut rects_scratch,
+                );
+                merge_entry(&mut deps, entry, &rects_scratch);
             }
         } else {
             use std::sync::atomic::{AtomicUsize, Ordering};
             const CHUNK: usize = 512;
-            let num_chunks = jobs.len().div_ceil(CHUNK);
-            let next_chunk = AtomicUsize::new(0);
-            let outputs: Vec<Mutex<Vec<(CellKey, Dependencies)>>> =
-                (0..num_chunks).map(|_| Mutex::new(Vec::new())).collect();
+            const WAVE_CHUNKS: usize = 64; // 32k formulas/wave -> <3 MB temp RAM instead of 270 MB!
+            let total_chunks = jobs.len().div_ceil(CHUNK);
             let jobs_slice = jobs.as_slice();
-            super::pool::run_parallel(workers, |_| {
-                loop {
-                    let ci = next_chunk.fetch_add(1, Ordering::Relaxed);
-                    if ci >= num_chunks {
-                        break;
+            let mut wave_start = 0usize;
+            while wave_start < total_chunks {
+                let wave_end = (wave_start + WAVE_CHUNKS).min(total_chunks);
+                let wave_len = wave_end - wave_start;
+                let next_local = AtomicUsize::new(0);
+                let outputs: Vec<Mutex<(Vec<BuiltEntry>, Vec<CompactRect>)>> = (0..wave_len)
+                    .map(|_| Mutex::new((Vec::new(), Vec::new())))
+                    .collect();
+                super::pool::run_parallel(workers.min(wave_len), |_| {
+                    loop {
+                        let li = next_local.fetch_add(1, Ordering::Relaxed);
+                        if li >= wave_len {
+                            break;
+                        }
+                        let ci = wave_start + li;
+                        let start = ci * CHUNK;
+                        let end = (start + CHUNK).min(jobs_slice.len());
+                        let mut entries = Vec::with_capacity(end - start);
+                        let mut rects = Vec::with_capacity((end - start).saturating_mul(2));
+                        for &(key, f, is_spill_err) in &jobs_slice[start..end] {
+                            entries.push(extract_flat_deps(
+                                wb,
+                                sheet_ix_ref,
+                                name_ix_ref,
+                                has_tables,
+                                key,
+                                f,
+                                is_spill_err,
+                                &mut rects,
+                            ));
+                        }
+                        *outputs[li].lock().unwrap() = (entries, rects);
                     }
-                    let start = ci * CHUNK;
-                    let end = (start + CHUNK).min(jobs_slice.len());
-                    let mut batch = Vec::with_capacity(end - start);
-                    for &(key, f, is_spill_err) in &jobs_slice[start..end] {
-                        let mut info = dependencies_arc(wb, name_ix_ref, has_tables, key, f);
-                        info.cached_spill_error = is_spill_err;
-                        batch.push((key, info));
+                });
+                for chunk_mutex in outputs {
+                    let (entries, rects) = chunk_mutex.into_inner().unwrap();
+                    for entry in entries {
+                        merge_entry(&mut deps, entry, &rects);
                     }
-                    *outputs[ci].lock().unwrap() = batch;
                 }
-            });
-            for chunk_mutex in outputs {
-                for (key, info) in chunk_mutex.into_inner().unwrap() {
-                    inspect(key, &info);
-                    if info.cached_spill_error {
-                        blocked_spills.push(key);
-                    }
-                    deps.insert_building(key, info);
-                }
+                wave_start = wave_end;
             }
+        }
+        if !base_keys.is_empty() {
+            base_offsets.push(u32::try_from(base_rects.len()).expect("more than 2^32 dep rects"));
+        }
+        base_keys.shrink_to_fit();
+        base_offsets.shrink_to_fit();
+        base_rects.shrink_to_fit();
+        let base_len = base_keys.len();
+        let base_keys_arc = Arc::new(base_keys);
+        deps.slots = SlotTable::from_sorted_base(base_keys_arc.clone());
+        deps.refs = RefMap::from_csr(base_keys_arc, base_len, base_offsets, base_rects);
+        for area in deps.areas.as_mut_slice_flushed() {
+            Arc::make_mut(&mut area.subscribers).shrink_to_fit();
         }
         deps.index_workbook_spills(wb, selected, &blocked_spills);
         deps.seal_points();
@@ -2221,9 +2662,9 @@ impl Deps {
     /// A parse failure can hide a volatile input or a reader of a changed cell.
     pub fn build_for_cached_open(wb: &crate::Workbook, mut dirty: Vec<CellKey>) -> (Self, OpenRecalc) {
         let mut all_parsed = true;
-        let mut graph = Self::build_index(wb, None, |key, info| {
-            all_parsed &= !info.unparsed;
-            if info.reads_environment {
+        let mut graph = Self::build_index(wb, None, |key, unparsed, reads_environment| {
+            all_parsed &= !unparsed;
+            if reads_environment {
                 dirty.push(key);
             }
         });
@@ -2241,7 +2682,7 @@ impl Deps {
     ) -> OpenRecalc {
         if wb.calc_pending || wb.calc_manual || wb.load_incomplete
             || self.has_uncertain_anchors() || !self.volatile_refs.is_empty()
-            || wb.sheets.iter().any(|sh| sh.formula_cells().any(|(_, cell)| cell.value.is_empty()))
+            || self.any_empty_cached_formula
         {
             return OpenRecalc::Full;
         }
@@ -2283,8 +2724,48 @@ impl Deps {
     }
 
     fn seal_points(&mut self) {
-        for col in self.points_by_col.base_mut_flushed().values_mut() {
-            col.seal();
+        let base = self.points_by_col.base_mut_flushed();
+        let total_unsorted: usize = base.values().map(|c| c.unsorted.len()).sum();
+        if total_unsorted < 4_096 || base.len() < 2 {
+            for col in base.values_mut() {
+                col.seal();
+            }
+            return;
+        }
+        let mut to_seal: Vec<((u32, u32), PointColumn)> = Vec::new();
+        for (&k, col) in base.iter_mut() {
+            if !col.unsorted.is_empty() {
+                to_seal.push((k, std::mem::take(col)));
+            }
+        }
+        let workers = super::pool::max_workers().min(to_seal.len()).min(16);
+        if workers <= 1 {
+            for (_, col) in &mut to_seal {
+                col.seal();
+            }
+        } else {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let boxed: Vec<Mutex<Option<PointColumn>>> = to_seal
+                .iter_mut()
+                .map(|(_, c)| Mutex::new(Some(std::mem::take(c))))
+                .collect();
+            super::pool::run_parallel(workers, |_| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= boxed.len() {
+                        break;
+                    }
+                    let mut col = boxed[i].lock().unwrap().take().unwrap();
+                    col.seal();
+                    *boxed[i].lock().unwrap() = Some(col);
+                }
+            });
+            for ((_, dst), m) in to_seal.iter_mut().zip(boxed) {
+                *dst = m.into_inner().unwrap().unwrap();
+            }
+        }
+        for (k, col) in to_seal {
+            base.insert(k, col);
         }
     }
 
@@ -2455,7 +2936,7 @@ impl Deps {
             return;
         }
         let id = self.alloc_slot(key);
-        self.formula_ids.insert(key, id);
+        self.formula_ids.insert(key, Some(id));
         for &r in &compact {
             if r.is_point() {
                 let col_entry = self.points_by_col.get_or_default_mut((r.sheet, r.c1));
@@ -2491,13 +2972,18 @@ impl Deps {
     }
 
     pub fn update_cell(&mut self, wb: &crate::Workbook, key: CellKey) {
-        if let Some(old_refs) = self.refs.remove(&key) {
-            self.rect_count -= old_refs.len();
+        if let Some(old_len) = self.refs.remove_len(&key) {
+            self.rect_count -= old_len;
         }
-        if let Some(old_id) = self.formula_ids.remove(&key)
-            && self.slots.tombstone(old_id)
-        {
-            self.tombstones += 1;
+        if let Some(old_id) = self.get_formula_id(key) {
+            if self.slots.tombstone(old_id) {
+                self.tombstones += 1;
+            }
+            if self.slots.find_base_formula_id(key).is_some() {
+                self.formula_ids.insert(key, None);
+            } else {
+                self.formula_ids.remove(&key);
+            }
         }
         self.indirect_definitions.remove(&key);
         self.structural_sensitive.remove(&key);
@@ -2613,7 +3099,7 @@ impl Deps {
             };
             next.insert_building(key, info);
         };
-        for &key in self.refs.keys() {
+        for key in self.refs.keys() {
             keep(key);
         }
         for &key in self.structural_sensitive.iter() {
@@ -2682,22 +3168,22 @@ impl Deps {
         let all_old = self
             .refs
             .keys()
-            .chain(self.structural_sensitive.iter())
-            .chain(self.volatile.iter())
-            .chain(self.volatile_refs.iter());
+            .chain(self.structural_sensitive.iter().copied())
+            .chain(self.volatile.iter().copied())
+            .chain(self.volatile_refs.iter().copied());
         for old in all_old {
-            if !visited_old.insert(*old) {
+            if !visited_old.insert(old) {
                 continue;
             }
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 return None;
             }
-            let Some(key) = relocate(*old) else { continue };
+            let Some(key) = relocate(old) else { continue };
             visited_new.insert(key);
-            let old_compact = self.refs.get(old).map(FormulaRefs::as_slice).unwrap_or(&[]);
-            if !self.structural_sensitive.contains(old)
-                && !self.volatile_refs.contains(old)
-                && key == *old
+            let old_compact = self.refs.get(&old).map(|r| r.as_slice()).unwrap_or(&[]);
+            if !self.structural_sensitive.contains(&old)
+                && !self.volatile_refs.contains(&old)
+                && key == old
                 && !old_compact.iter().any(|r| {
                     r.sheet as usize == sheet
                         && (match shift.axis {
@@ -2710,10 +3196,10 @@ impl Deps {
                     key,
                     Dependencies {
                         rects: old_compact.iter().copied().map(CompactRect::to_rect).collect(),
-                        volatile: self.volatile.contains(old),
-                        volatile_ref: self.volatile_refs.contains(old),
-                        visibility: self.visibility.contains(old),
-                        indirect_definition: self.indirect_definitions.contains(old),
+                        volatile: self.volatile.contains(&old),
+                        volatile_ref: self.volatile_refs.contains(&old),
+                        visibility: self.visibility.contains(&old),
+                        indirect_definition: self.indirect_definitions.contains(&old),
                         ..Default::default()
                     },
                 );
@@ -2724,7 +3210,7 @@ impl Deps {
             let mut info = dependencies_arc(wb, name_index.as_ref(), has_tables, key, formula);
             info.cached_spill_error = super::is_cached_spill_error(&cell.value);
             let stable = cell.value != crate::Value::Empty
-                && !self.structural_sensitive.contains(old)
+                && !self.structural_sensitive.contains(&old)
                 && !info.structural_sensitive
                 && !info.runtime
                 && !info.volatile_ref
@@ -2852,20 +3338,20 @@ impl Deps {
         for key in self
             .refs
             .keys()
-            .chain(self.structural_sensitive.iter())
-            .chain(self.volatile.iter())
-            .chain(self.volatile_refs.iter())
+            .chain(self.structural_sensitive.iter().copied())
+            .chain(self.volatile.iter().copied())
+            .chain(self.volatile_refs.iter().copied())
         {
-            let &(si, row, col) = key;
+            let (si, row, col) = key;
             let moved = if si == sheet {
                 crate::sync::shift_structural_coord(row, col, op).map(|(r, c)| (si, r, c))
             } else {
-                Some(*key)
+                Some(key)
             };
-            if moved == Some(*key)
-                && !self.structural_sensitive.contains(key)
-                && !self.volatile_refs.contains(key)
-                && !self.refs.get(key).is_some_and(|refs| {
+            if moved == Some(key)
+                && !self.structural_sensitive.contains(&key)
+                && !self.volatile_refs.contains(&key)
+                && !self.refs.get(&key).is_some_and(|refs| {
                     refs.as_slice().iter().any(|r| {
                         r.sheet as usize == sheet
                             && (match shift.axis {
@@ -2877,7 +3363,7 @@ impl Deps {
             {
                 continue;
             }
-            slots.insert(*key);
+            slots.insert(key);
             slots.extend(moved);
             if slots.len() > limit {
                 return None;
@@ -3009,7 +3495,24 @@ impl Deps {
         seeds: &[CellKey],
         limit: usize,
     ) -> Option<HashSet<CellKey>> {
-        self.collect(seeds, true, limit, None, None, true)
+        self.collect_with_today(seeds, true, limit, None, None, true, None)
+    }
+
+    pub(crate) fn edit_closure_limited_for_wb(
+        &self,
+        wb: &crate::Workbook,
+        seeds: &[CellKey],
+        limit: usize,
+    ) -> Option<HashSet<CellKey>> {
+        let today = if !self.today_only_cells.is_empty() {
+            Some((
+                wb,
+                super::functions::now_serial_uncached_in(wb.date_system).floor(),
+            ))
+        } else {
+            None
+        };
+        self.collect_with_today(seeds, true, limit, None, None, true, today)
     }
 
     #[allow(dead_code)]
@@ -3103,7 +3606,7 @@ impl Deps {
                 if self.is_unchanged_today(skip_today, vkey) {
                     continue;
                 }
-                if let Some(&vid) = self.formula_ids.get(&vkey) {
+                if let Some(vid) = self.get_formula_id(vkey) {
                     let idx = vid as usize;
                     if idx < self.slots.len() {
                         seen_bits[idx >> 6] |= 1u64 << (idx & 63);
@@ -3137,7 +3640,7 @@ impl Deps {
                 let mut sorted_rc = frontier.clone();
                 sorted_rc.sort_unstable();
                 for dkey in self.dynamic_cells_touching(&sorted_rc) {
-                    if let Some(&id) = self.formula_ids.get(&dkey) {
+                    if let Some(id) = self.get_formula_id(dkey) {
                         let idx = id as usize;
                         let word = idx >> 6;
                         let bit = 1u64 << (idx & 63);
@@ -3248,15 +3751,51 @@ impl Deps {
         skip_first_wave_ids: Option<&FxHashSet<u32>>,
         propagate_dynamic: bool,
     ) -> Option<HashSet<CellKey>> {
+        self.collect_with_today(
+            seeds,
+            edit,
+            limit,
+            cancel,
+            skip_first_wave_ids,
+            propagate_dynamic,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_with_today(
+        &self,
+        seeds: &[CellKey],
+        edit: bool,
+        limit: usize,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        skip_first_wave_ids: Option<&FxHashSet<u32>>,
+        propagate_dynamic: bool,
+        skip_today: Option<(&crate::Workbook, f64)>,
+    ) -> Option<HashSet<CellKey>> {
         let mut dirty = HashSet::new();
         let mut frontier: Vec<CellKey> = seeds.to_vec();
         if edit && !seeds.is_empty() {
-            if self.volatile.len() > limit {
+            if skip_today.is_none() {
+                if self.volatile.len() > limit {
+                    return None;
+                }
+                dirty.extend(self.volatile.iter().copied());
+            } else {
+                for vkey in self.volatile.iter().copied() {
+                    if self.is_unchanged_today(skip_today, vkey) {
+                        continue;
+                    }
+                    dirty.insert(vkey);
+                    if dirty.len() > limit {
+                        return None;
+                    }
+                }
+            }
+            dirty.extend(self.possible_obstructions(seeds));
+            if dirty.len() > limit {
                 return None;
             }
-            dirty.extend(self.volatile.iter().copied());
-            dirty.extend(self.possible_obstructions(seeds));
-            if dirty.len() > limit { return None }
             frontier.extend(dirty.iter().copied());
         }
         let mut triggered_areas: FxHashSet<u32> = FxHashSet::default();

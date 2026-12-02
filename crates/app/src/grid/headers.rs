@@ -714,7 +714,6 @@ impl SheetApp {
         let head_font = FontId::new(12.0, family_named("latin"));
         // 列标题
         // Excel：选区覆盖到的列在列头上整块加深（不是只有活动格那一列）。
-        let col_groups = &outline.cols;
         let mut pending_col_toggle: Vec<(u32, u32)> = Vec::new();
         let (mut sr1, mut sc1, mut sr2, mut sc2) = self.sel_rect();
         // 单格活动格落在合并区里时，Excel 会把整块合并区覆盖的行/列都高亮；多格/多行/多列选区不能被缩回单块合并区
@@ -826,7 +825,7 @@ impl SheetApp {
                 col_outline_button(
                     ui,
                     &frozen_colhead,
-                    col_groups.as_slice(),
+                    outline,
                     c,
                     x,
                     w,
@@ -912,7 +911,7 @@ impl SheetApp {
                     col_outline_button(
                         ui,
                         &colhead,
-                        col_groups.as_slice(),
+                        outline,
                         c,
                         x,
                         w,
@@ -1063,7 +1062,11 @@ impl SheetApp {
                 Stroke::NONE,
             ));
         }
-        let groups = &outline.rows;
+        let (sum_below, symbols_on) = {
+            let sh = self.wb.sheet(self.sheet_idx);
+            (sh.outline_summary_below, sh.outline_symbols)
+        };
+        let has_row_outline = symbols_on && !outline.rows.is_empty();
         let mut pending_toggle: Vec<(u32, u32)> = Vec::new();
         // 行号栏的裁剪：冻结带以下的才画（不然半个滚出去的行号会压在冻结行上）
         let gutter_clip = Rect::from_min_max(
@@ -1122,64 +1125,53 @@ impl SheetApp {
                             row_num_fg(r, is_row_sel),
                         );
                     }
-                    // 分级显示：明细在下方时按钮画在组最后一行下面那行，在上方时画在上面那行
-                    let (sum_below, symbols_on) = {
-                        let sh = self.wb.sheet(self.sheet_idx);
-                        (sh.outline_summary_below, sh.outline_symbols)
-                    };
-                    for (gs, ge, glv) in groups.iter() {
-                        if !symbols_on {
-                            break;
-                        }
-                        let target_row = if sum_below {
-                            *ge + 1
-                        } else {
-                            gs.saturating_sub(1)
-                        };
-                        if target_row != r {
-                            continue;
-                        }
-                        let hidden = (*gs..=*ge)
-                            .all(|x| self.wb.sheet(self.sheet_idx).hidden_rows_user.contains(&x));
-                        let bw = 9.0;
-                        let bx = origin.x + head_w - bw - 2.0 - (*glv as f32 - 1.0) * 11.0;
-                        let brect = egui::Rect::from_min_size(
-                            egui::pos2(bx, y + h / 2.0 - bw / 2.0),
-                            Vec2::new(bw, bw),
-                        );
-                        let br = ui.interact(
-                            brect,
-                            ui.make_persistent_id(("outline_btn", *gs, *ge)),
-                            Sense::click(),
-                        );
-                        gutter.rect_filled(
-                            brect,
-                            1.0,
-                            if br.hovered() {
-                                grid_pal.hover
-                            } else {
-                                head_bg
-                            },
-                        );
-                        gutter.rect_stroke(
-                            brect,
-                            1.0,
-                            Stroke::new(lines.pixel, header_line),
-                            egui::StrokeKind::Inside,
-                        );
-                        let c = brect.center();
-                        gutter.line_segment(
-                            [egui::pos2(c.x - 2.5, c.y), egui::pos2(c.x + 2.5, c.y)],
-                            Stroke::new(1.2, head_fg),
-                        );
-                        if hidden {
+                    // 分级显示：明细在下方时按钮画在组最后一行下面那行，在上方时画在上面那行（O(1) 哈希索引查询）
+                    if has_row_outline
+                        && let Some(row_btns) = outline.row_buttons_for(r, sum_below)
+                    {
+                        for &(gs, ge, glv) in row_btns {
+                            let hidden = (gs..=ge)
+                                .all(|x| self.wb.sheet(self.sheet_idx).hidden_rows_user.contains(&x));
+                            let bw = 9.0;
+                            let bx = origin.x + head_w - bw - 2.0 - (glv as f32 - 1.0) * 11.0;
+                            let brect = egui::Rect::from_min_size(
+                                egui::pos2(bx, y + h / 2.0 - bw / 2.0),
+                                Vec2::new(bw, bw),
+                            );
+                            let br = ui.interact(
+                                brect,
+                                ui.make_persistent_id(("outline_btn", gs, ge)),
+                                Sense::click(),
+                            );
+                            gutter.rect_filled(
+                                brect,
+                                1.0,
+                                if br.hovered() {
+                                    grid_pal.hover
+                                } else {
+                                    head_bg
+                                },
+                            );
+                            gutter.rect_stroke(
+                                brect,
+                                1.0,
+                                Stroke::new(lines.pixel, header_line),
+                                egui::StrokeKind::Inside,
+                            );
+                            let c = brect.center();
                             gutter.line_segment(
-                                [egui::pos2(c.x, c.y - 2.5), egui::pos2(c.x, c.y + 2.5)],
+                                [egui::pos2(c.x - 2.5, c.y), egui::pos2(c.x + 2.5, c.y)],
                                 Stroke::new(1.2, head_fg),
                             );
-                        }
-                        if br.clicked() {
-                            pending_toggle.push((*gs, *ge));
+                            if hidden {
+                                gutter.line_segment(
+                                    [egui::pos2(c.x, c.y - 2.5), egui::pos2(c.x, c.y + 2.5)],
+                                    Stroke::new(1.2, head_fg),
+                                );
+                            }
+                            if br.clicked() {
+                                pending_toggle.push((gs, ge));
+                            }
                         }
                     }
                 }

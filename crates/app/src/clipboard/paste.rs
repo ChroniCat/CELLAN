@@ -36,8 +36,10 @@ impl SheetApp {
             && std::env::var_os("SC_CLIP_LOG").is_none()
             && office_clipboard::has_rich_table_format()
         {
+            let mut xmlss_already_checked = false;
             if !cfg!(test) && office_clipboard::has_xml_spreadsheet() {
                 if let Some(raw) = office_clipboard::read_raw_xmlss() {
+                    xmlss_already_checked = true;
                     if raw.len() > 1_000_000 {
                         let mb = raw.len() as f64 / (1024.0 * 1024.0);
                         let tx = self.begin_background_paste(values_only);
@@ -57,24 +59,39 @@ impl SheetApp {
                         });
                         return;
                     }
+                    let text = match std::str::from_utf8(&raw) {
+                        Ok(s) => std::borrow::Cow::Borrowed(s),
+                        Err(_) => String::from_utf8_lossy(&raw),
+                    };
+                    let xml = text.trim_end_matches('\0');
+                    if let Some(sparse) =
+                        sheetcore::clipboard_xmlss::parse_sparse_ext(xml, values_only)
+                            .filter(|s| s.rows > 0 && s.cols > 0)
+                    {
+                        if self.paste_sparse_xmlss_ext(&sparse, values_only) {
+                            return;
+                        }
+                    }
                 }
             }
-            match office_clipboard::read_rich_table_ext(values_only) {
-                Some(office_clipboard::RichClipboard::Sparse(sparse)) => {
-                    if self.paste_sparse_xmlss_ext(&sparse, values_only) {
+            if !xmlss_already_checked || !values_only {
+                match office_clipboard::read_rich_table_ext(values_only) {
+                    Some(office_clipboard::RichClipboard::Sparse(sparse)) => {
+                        if self.paste_sparse_xmlss_ext(&sparse, values_only) {
+                            return;
+                        }
+                    }
+                    Some(office_clipboard::RichClipboard::Block(block)) if !values_only => {
+                        if self.paste_office_block(&block) {
+                            return;
+                        }
+                    }
+                    Some(office_clipboard::RichClipboard::HtmlTruncated(limit)) if !values_only => {
+                        self.report_html_clipboard_limit(limit);
                         return;
                     }
+                    _ => {}
                 }
-                Some(office_clipboard::RichClipboard::Block(block)) if !values_only => {
-                    if self.paste_office_block(&block) {
-                        return;
-                    }
-                }
-                Some(office_clipboard::RichClipboard::HtmlTruncated(limit)) if !values_only => {
-                    self.report_html_clipboard_limit(limit);
-                    return;
-                }
-                _ => {}
             }
         }
         // 所有入口共用同一份“最新系统剪贴板”：Ribbon/右键没传文本时主动读（若 Win32 序列号未变则直接走内部块，免锁免拷贝）。

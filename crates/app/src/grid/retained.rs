@@ -850,6 +850,8 @@ impl SheetApp {
             width_bits: w_rect.to_bits(),
             height_bits: h_rect.to_bits(),
             verified_rev: caches.grid.content_rev,
+            style_id: sid,
+            cf_overlay: ov.cloned(),
             cell_snap: cell_opt.map(|c| c.into_owned()),
             has_link,
             has_rich,
@@ -889,12 +891,17 @@ impl SheetApp {
             if (entry.width_bits, entry.height_bits) == wh {
                 let valid = if entry.verified_rev == cur_rev {
                     true
-                } else if entry.spark_idx == spark_idx
+                } else if entry.style_id == sh.style_of(r, c)
+                    && entry.spark_idx == spark_idx
                     && !entry.depends_on_row_neighbors
                     && !entry.has_rich
                     && (sh.rich.is_empty() || !sh.rich.contains_key(&(r, c)))
                     && entry.has_link
                         == (!sh.hyperlinks.is_empty() && sh.hyperlinks.contains_key(&(r, c)))
+                    && grid_render_cache::cf_overlay_opt_eq(
+                        entry.cf_overlay.as_ref(),
+                        rc.cf_map.get(&(r, c)),
+                    )
                     && grid_render_cache::cell_eq_fast(
                         entry.cell_snap.as_ref(),
                         sh.get(r, c).as_deref(),

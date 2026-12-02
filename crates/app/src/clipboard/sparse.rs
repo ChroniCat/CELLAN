@@ -244,6 +244,185 @@ impl SheetApp {
         if carry_cf && !self.can_cut_rules(clip_cut.then_some(clip_sheet)) { return; }
         if !self.can_paste_rules(carry_cf) { return; }
         let uncapped_cow = self.net.is_none() && !self.room_lost && !clip_cut;
+        // Fast streaming CoW batch path for non-collab huge deferred pastes:
+        // stream directly from `range.book().sheet(0)` without building a multi-million-entry
+        // `BTreeSet` + intermediate `Vec` in `sparse_entries_with_limit(None)`.
+        if uncapped_cow
+            && u64::from(h) * u64::from(w) > sheetcore::undo::COW_BATCH_THRESHOLD as u64
+        {
+            if !dest_rows.preflight(self, si, c, target_rect.3, &[], "粘贴") {
+                return;
+            }
+            let (sr1, sc1, sr2, sc2) = clip_rect;
+            let dr = r as i64 - sr1 as i64;
+            let dc = c as i64 - sc1 as i64;
+            let pasted_merges: Vec<(u32, u32, u32, u32)> = if values_only || clip_merges.is_empty() {
+                Vec::new()
+            } else {
+                clip_merges
+                    .iter()
+                    .map(|&(a, b, c2, d)| {
+                        (
+                            (a as i64 + dr).max(0) as u32,
+                            (b as i64 + dc).max(0) as u32,
+                            (c2 as i64 + dr).max(0) as u32,
+                            (d as i64 + dc).max(0) as u32,
+                        )
+                    })
+                    .collect()
+            };
+            let merge_edit = if values_only {
+                None
+            } else {
+                match self.paste_merge_edit(target_rect, &pasted_merges, None, Some(&dest_rows)) {
+                    Ok(edit) => edit,
+                    Err(message) => {
+                        self.status = message.into();
+                        return;
+                    }
+                }
+            };
+            let before_sheet = self.wb.sheet(si).clone();
+            if let Some(edit) = &merge_edit {
+                if edit.apply(&mut self.wb.sheets, true).is_none() {
+                    self.status = "粘贴区域中的合并单元格相互冲突".into();
+                    return;
+                }
+            }
+            dest_rows.clear(self.wb.sheet_mut(si), c, target_rect.3, values_only);
+            let target_sheet_name = self.wb.sheet(si).name.clone();
+            let src_sh = range.book().sheet(0);
+            let vis_map: Option<HashMap<u32, u32>> = range.visible_rows().map(|rows| {
+                rows.iter()
+                    .enumerate()
+                    .map(|(idx, &row)| (row, idx as u32))
+                    .collect()
+            });
+            let map_row = |src_r: u32| -> Option<u32> {
+                if src_r < sr1 || src_r > sr2 {
+                    return None;
+                }
+                match &vis_map {
+                    Some(m) => m.get(&src_r).copied(),
+                    None => Some(src_r - sr1),
+                }
+            };
+            let mut fill_cache = sheetcore::refs::FillFormulas::default();
+            for (k, view) in src_sh.iter_rect_views(clip_rect) {
+                let Some(rel_r) = map_row(k.row) else {
+                    continue;
+                };
+                if view.is_blank() {
+                    continue;
+                }
+                let rr = dest_rows.at(rel_r);
+                let cc = c + (k.col - sc1);
+                let mut cell = view.to_cell();
+                if !values_only {
+                    let row_shift = rr as i64 - k.row as i64;
+                    if let Some(f) = cell.formula.as_deref() {
+                        let nf: std::sync::Arc<str> = if !f.contains('!') {
+                            fill_cache.translate(f, row_shift, dc).into()
+                        } else {
+                            sheetcore::refs::translate(f, row_shift, dc, &target_sheet_name).into()
+                        };
+                        cell.formula = Some(nf);
+                    }
+                } else {
+                    cell.formula = None;
+                }
+                if !cell.is_blank() {
+                    let declared = !values_only && src_sh.is_declared_dynamic_formula(k.row, k.col);
+                    self.wb
+                        .sheet_mut(si)
+                        .set_with_dynamic_declaration(rr, cc, cell, declared);
+                }
+            }
+            if !values_only {
+                let mut style_map: HashMap<u16, u16> = HashMap::new();
+                let mut map_sid = |wb_styles: &mut sheetcore::style::StyleTable, src_sid: u16| -> u16 {
+                    *style_map.entry(src_sid).or_insert_with(|| {
+                        wb_styles.intern(range.book().styles.get(src_sid).clone())
+                    })
+                };
+                // Apply styles in precedence order: col_styles -> row_styles -> explicit cell styles.
+                for src_c in sc1..=sc2 {
+                    let csid = src_sh.col_styles.get(&src_c).copied().unwrap_or(0);
+                    if csid == 0 {
+                        continue;
+                    }
+                    let mapped = map_sid(&mut self.wb.styles, csid);
+                    let cc = c + (src_c - sc1);
+                    let dst_sh = self.wb.sheet_mut(si);
+                    if !dest_rows.filtered && r == 0 && h == sheetcore::sync::MAX_ROWS {
+                        dst_sh.col_styles.insert(cc, mapped);
+                    } else {
+                        for rel_r in 0..h {
+                            dst_sh.set_style(dest_rows.at(rel_r), cc, mapped);
+                        }
+                    }
+                }
+                for (&src_r, &rsid) in &src_sh.row_styles {
+                    if rsid == 0 {
+                        continue;
+                    }
+                    let Some(rel_r) = map_row(src_r) else {
+                        continue;
+                    };
+                    let mapped = map_sid(&mut self.wb.styles, rsid);
+                    let rr = dest_rows.at(rel_r);
+                    let dst_sh = self.wb.sheet_mut(si);
+                    if c == 0 && w == sheetcore::sync::MAX_COLS {
+                        dst_sh.row_styles.insert(rr, mapped);
+                    } else {
+                        for rel_c in 0..w {
+                            dst_sh.set_style(rr, c + rel_c, mapped);
+                        }
+                    }
+                }
+                for (k, csid) in src_sh.styles.iter_rect(clip_rect) {
+                    if csid == 0 {
+                        continue;
+                    }
+                    let Some(rel_r) = map_row(k.row) else {
+                        continue;
+                    };
+                    let mapped = map_sid(&mut self.wb.styles, csid);
+                    self.wb
+                        .sheet_mut(si)
+                        .set_style(dest_rows.at(rel_r), c + (k.col - sc1), mapped);
+                }
+                let (notes, threads) = self.resolve_clip_notes_for_paste(self.clip.as_ref().unwrap());
+                self.apply_pasted_notes(
+                    si,
+                    (r, c),
+                    Some(super::notes::NoteRows::Sparse(&dest_rows)),
+                    h,
+                    w,
+                    h,
+                    w,
+                    &notes,
+                    &threads,
+                    None,
+                );
+            }
+            if carry_cf {
+                self.clip_cf
+                    .paste(self.wb.sheet_mut(si), c, (h, w), (h, w), |i| dest_rows.at(i), false, None);
+            }
+            let label = if values_only { "粘贴数值" } else { "粘贴" };
+            self.undo
+                .push_cow_batch(label, si, &before_sheet, self.wb.sheet(si), (si, r, c));
+            self.last_paste = None;
+            self.wb.dirty = true;
+            self.doc_gen = self.doc_gen.wrapping_add(1);
+            self.tasks.last_edit = Some(std::time::Instant::now());
+            self.wb.calc_manual |= self.manual_calc;
+            self.recalc_all_and_deps_adaptive();
+            self.status = format!("已粘贴 {h} 行 × {w} 列");
+            std::thread::spawn(move || drop(before_sheet));
+            return;
+        }
         let sparse_entries = match range.sparse_entries_with_limit(
             (!uncapped_cow).then_some(sheetcore::undo::MAX_DENSE_RECT_KEYS),
         ) {

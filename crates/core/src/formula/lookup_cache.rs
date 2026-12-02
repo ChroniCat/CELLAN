@@ -333,8 +333,21 @@ pub(crate) struct LookupEvalScope<'a> {
     pub scope: Option<&'a HashSet<CellKey>>,
     pub fast_scope: Option<&'a super::FastScope>,
     pub overlay: Option<&'a dyn Fn(u32) -> Option<Value>>,
+    /// When true (e.g. full parallel DAG recalculation with `parallel_values`), any formula cell
+    /// encountered in a `ColSlab::Mixed` page reads its finalized value from `overlay` instead of
+    /// the pre-recalc sheet cache, producing a pass-local transient overlay column/lookup index.
+    pub overlay_all_formulas: bool,
     pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
     pub deadline: Option<std::time::Instant>,
+}
+
+pub(crate) enum CondBuildResult {
+    Ready(Arc<SharedCondColumn>, usize),
+    /// Cancelled or an overlay formula cell is not yet evaluated; do not negative-cache.
+    Unready,
+    /// Structurally ineligible for this pass (e.g. `<256` rows, invalid coords, or formula column
+    /// with no scope/overlay); safe to negative-cache for the current pass.
+    Ineligible,
 }
 
 impl<'a> LookupEvalScope<'a> {
@@ -342,6 +355,7 @@ impl<'a> LookupEvalScope<'a> {
         scope: None,
         fast_scope: None,
         overlay: None,
+        overlay_all_formulas: false,
         cancel: None,
         deadline: None,
     };
@@ -601,6 +615,13 @@ fn build_page_key_record_overlay(
                 }
                 if cell.formula.is_some() {
                     has_formula = true;
+                    if eval_scope.overlay_all_formulas {
+                        let val = overlay_fn(abs_row)?;
+                        if !val.is_empty() {
+                            out.push((LookupKey::from_value(&val), abs_row - r1));
+                        }
+                        continue;
+                    }
                     if invalid_formula_cache(cell) {
                         return None;
                     }
@@ -1378,11 +1399,17 @@ fn build_cond_page_overlay(
                     Some(cell) => {
                         if cell.formula.is_some() {
                             has_formula = true;
-                            if invalid_formula_cache(cell) {
-                                return None;
+                            if eval_scope.overlay_all_formulas {
+                                overlay_fn(abs_row)?
+                            } else {
+                                if invalid_formula_cache(cell) {
+                                    return None;
+                                }
+                                cell.value.clone()
                             }
+                        } else {
+                            cell.value.clone()
                         }
-                        cell.value.clone()
                     }
                 },
             }
@@ -1495,6 +1522,7 @@ pub(crate) struct SharedCondColumn {
     pub has_error: bool,
     pub has_empty: bool,
     pub has_coerced_non_strict: bool,
+    pub has_non_coerced_text: bool,
     pub pages: Vec<Arc<CondPage>>,
     /// Starting row offset in `[0..len)` of each page
     pub page_offsets: Vec<u32>,
@@ -2154,7 +2182,7 @@ impl SharedLookup {
         cond_sc: &Arc<SharedCondColumn>,
         val_sc: Option<&Arc<SharedCondColumn>>,
     ) -> Option<Arc<super::conditional_index::BuiltOrdered>> {
-        const MAX_ORDERED: usize = 16;
+        const MAX_ORDERED: usize = 48;
         let can_persist = !cond_sc.is_transient_overlay
             && val_sc.is_none_or(|v| !v.is_transient_overlay);
 
@@ -2274,7 +2302,7 @@ impl SharedLookup {
         val_col: Option<Arc<SharedCondColumn>>,
         built: Arc<super::functions::BuiltGroups>,
     ) {
-        const MAX_GROUPED: usize = 8;
+        const MAX_GROUPED: usize = 32;
         if cond_cols.iter().any(|c| c.is_transient_overlay)
             || val_col.as_ref().is_some_and(|v| v.is_transient_overlay)
         {
@@ -2290,7 +2318,7 @@ impl SharedLookup {
         });
         while guard.grouped.len() >= MAX_GROUPED
             || guard.grouped.iter().map(|e| e.built.map.len()).sum::<usize>() + built.map.len()
-                > 65_536
+                > 262_144
         {
             if guard.grouped.pop_front().is_none() {
                 break;
@@ -2316,7 +2344,7 @@ impl SharedLookup {
         eval_scope: &LookupEvalScope<'_>,
     ) -> Option<(Index, usize)> {
         const BYTES: usize = 128 * 1024 * 1024;
-        const MAX_ENTRIES: usize = 32;
+        const MAX_ENTRIES: usize = 64;
 
         let (si, r1_i, c1_i, r2_i, c2_i) = range;
         if c1_i != c2_i || r1_i < 0 || c1_i < 0 || r2_i < r1_i {
@@ -2328,7 +2356,7 @@ impl SharedLookup {
         let (r1, r2, col) = (r1_i as u32, r2_i as u32, c1_i as u32);
         let is_scoped = eval_scope.is_scoped();
         let has_dirty_in_range = is_scoped && eval_scope.col_range_has_dirty(si, r1, r2, col);
-        let allow_formulas = is_scoped && !has_dirty_in_range;
+        let allow_formulas = is_scoped && !has_dirty_in_range && !eval_scope.overlay_all_formulas;
         let full_key: Key = (range, true);
 
         // 1. Fast lock check for exact CellVersion hit or zero-change slab hit (when no dirty overlay needed)
@@ -2394,6 +2422,18 @@ impl SharedLookup {
         let slabs = column_slabs(sheet, r1, r2, col);
         let first_page = r1 / PAGE_ROWS;
         let total_pages = slabs.len();
+        let any_formula_slab = slabs
+            .iter()
+            .enumerate()
+            .any(|(idx, s)| slab_has_formula(s.as_ref(), first_page + idx as u32, r1, r2));
+        if any_formula_slab && !is_scoped && !eval_scope.overlay_all_formulas {
+            return None;
+        }
+        let is_transient =
+            has_dirty_in_range || (eval_scope.overlay_all_formulas && any_formula_slab);
+        if is_transient && eval_scope.overlay.is_none() {
+            return None;
+        }
 
         // 2. Incremental page-delta patch (supports in-place edits, tail row growth/shrink, AND dirty overlays!)
         if let Some((old_pages, old_index)) = base_candidate {
@@ -2404,8 +2444,10 @@ impl SharedLookup {
                 let page_idx = first_page + idx as u32;
                 let exp_rows = expected_page_rows(page_idx, r1, r2);
                 let old = &old_pages[idx];
-                let dirty_page =
-                    has_dirty_in_range && eval_scope.page_has_dirty(si, page_idx, r1, r2, col);
+                let dirty_page = (has_dirty_in_range
+                    && eval_scope.page_has_dirty(si, page_idx, r1, r2, col))
+                    || (eval_scope.overlay_all_formulas
+                        && slab_has_formula(slabs[idx].as_ref(), page_idx, r1, r2));
                 let same_ptr = !dirty_page
                     && old.rows_in_page == exp_rows
                     && match (&old.slab, &slabs[idx]) {
@@ -2421,7 +2463,7 @@ impl SharedLookup {
             let tail_removed = old_len.saturating_sub(total_pages);
             let delta_pages = changed_common.len() + tail_added + tail_removed;
             let max_span = total_pages.max(old_len).max(4);
-            if (total_pages >= 8 || is_scoped)
+            if (total_pages >= 8 || is_scoped || eval_scope.overlay_all_formulas)
                 && delta_pages > 0
                 && delta_pages * 4 <= max_span
             {
@@ -2483,8 +2525,10 @@ impl SharedLookup {
                             return None;
                         }
                         let page_idx = first_page + idx as u32;
-                        let dirty_page = has_dirty_in_range
-                            && eval_scope.page_has_dirty(si, page_idx, r1, r2, col);
+                        let dirty_page = (has_dirty_in_range
+                            && eval_scope.page_has_dirty(si, page_idx, r1, r2, col))
+                            || (eval_scope.overlay_all_formulas
+                                && slab_has_formula(slabs[idx].as_ref(), page_idx, r1, r2));
                         let rebuilt = if dirty_page {
                             let Some(r) = build_page_key_record_overlay(
                                 si,
@@ -2517,7 +2561,7 @@ impl SharedLookup {
 
                 if valid {
                     let has_formula = new_pages.iter().any(|p| p.has_formula);
-                    if !has_formula || is_scoped {
+                    if !has_formula || is_scoped || eval_scope.overlay_all_formulas {
                         let empty_pos = first_blank_offset(&new_pages, r2 - r1 + 1);
                         patched_map.positions.remove(&LookupKey::Empty);
                         if let Some((first_b, last_b)) = empty_pos {
@@ -2527,7 +2571,7 @@ impl SharedLookup {
                             }
                         }
                         let index = Arc::new(patched_map);
-                        if !has_dirty_in_range {
+                        if !is_transient {
                             let inputs = Keys::Column {
                                 r1,
                                 r2,
@@ -2569,8 +2613,10 @@ impl SharedLookup {
                 return None;
             }
             let page_idx = first_page + idx as u32;
-            let dirty_page =
-                has_dirty_in_range && eval_scope.page_has_dirty(si, page_idx, r1, r2, col);
+            let dirty_page = (has_dirty_in_range
+                && eval_scope.page_has_dirty(si, page_idx, r1, r2, col))
+                || (eval_scope.overlay_all_formulas
+                    && slab_has_formula(slab.as_ref(), page_idx, r1, r2));
             let rec = if dirty_page {
                 build_page_key_record_overlay(
                     si,
@@ -2606,7 +2652,7 @@ impl SharedLookup {
             }
         }
         let index = Arc::new(map);
-        if !has_dirty_in_range {
+        if !is_transient {
             let inputs = Keys::Column {
                 r1,
                 r2,
@@ -2644,24 +2690,36 @@ impl SharedLookup {
         range: RangeKey,
         eval_scope: &LookupEvalScope<'_>,
     ) -> Option<(Arc<SharedCondColumn>, usize)> {
-        const MAX_COND_BYTES: usize = 192 * 1024 * 1024;
-        const MAX_COND_COLS: usize = 24;
+        match self.get_or_build_cond_column_status(sheet, range, eval_scope) {
+            CondBuildResult::Ready(col, reads) => Some((col, reads)),
+            CondBuildResult::Unready | CondBuildResult::Ineligible => None,
+        }
+    }
+
+    pub(crate) fn get_or_build_cond_column_status(
+        &self,
+        sheet: &crate::Sheet,
+        range: RangeKey,
+        eval_scope: &LookupEvalScope<'_>,
+    ) -> CondBuildResult {
+        const MAX_COND_BYTES: usize = 256 * 1024 * 1024;
+        const MAX_COND_COLS: usize = 64;
 
         let (si, r1_i, c1_i, r2_i, c2_i) = range;
         if c1_i != c2_i || r1_i < 0 || c1_i < 0 || r2_i < r1_i {
-            return None;
+            return CondBuildResult::Ineligible;
         }
         if eval_scope.is_cancelled() {
-            return None;
+            return CondBuildResult::Unready;
         }
         let (r1, r2, col) = (r1_i as u32, r2_i as u32, c1_i as u32);
         let len = (r2 - r1 + 1) as usize;
         if !(256..=1_048_576).contains(&len) {
-            return None;
+            return CondBuildResult::Ineligible;
         }
         let is_scoped = eval_scope.is_scoped();
         let has_dirty_in_range = is_scoped && eval_scope.col_range_has_dirty(si, r1, r2, col);
-        let allow_formulas = is_scoped && !has_dirty_in_range;
+        let allow_formulas = is_scoped && !has_dirty_in_range && !eval_scope.overlay_all_formulas;
 
         // Fast exact CellVersion check without taking build_mu
         if !has_dirty_in_range && let Ok(guard) = self.0.caches.lock() {
@@ -2669,17 +2727,19 @@ impl SharedLookup {
                 if (!entry.col.has_formula || allow_formulas)
                     && entry.version == *sheet.cell_version()
                 {
-                    return Some((entry.col.clone(), 0));
+                    return CondBuildResult::Ready(entry.col.clone(), 0);
                 }
             }
         }
 
         if has_dirty_in_range && eval_scope.overlay.is_none() {
-            return None;
+            return CondBuildResult::Ineligible;
         }
 
         // Single-flight serialize incremental merge / cold build across worker threads
-        let _build_guard = self.0.build_mu.lock().ok()?;
+        let Ok(_build_guard) = self.0.build_mu.lock() else {
+            return CondBuildResult::Unready;
+        };
 
         let mut base: Option<Arc<SharedCondColumn>> = None;
         let mut same_col_base: Option<Arc<SharedCondColumn>> = None;
@@ -2690,7 +2750,7 @@ impl SharedLookup {
                         && (!entry.col.has_formula || allow_formulas)
                         && entry.version == *sheet.cell_version()
                     {
-                        return Some((entry.col.clone(), 0));
+                        return CondBuildResult::Ready(entry.col.clone(), 0);
                     }
                     if base.is_none() {
                         base = Some(entry.col.clone());
@@ -2711,7 +2771,21 @@ impl SharedLookup {
 
         let slabs = column_slabs(sheet, r1, r2, col);
         let first_page = r1 / PAGE_ROWS;
-        if !has_dirty_in_range
+        let any_formula_slab = slabs
+            .iter()
+            .enumerate()
+            .any(|(idx, s)| slab_has_formula(s.as_ref(), first_page + idx as u32, r1, r2));
+        // O(pages) pre-check: avoid allocating & sorting CondPages only to discard on a formula page.
+        if any_formula_slab && !is_scoped && !eval_scope.overlay_all_formulas {
+            return CondBuildResult::Ineligible;
+        }
+        let is_transient_overlay =
+            has_dirty_in_range || (eval_scope.overlay_all_formulas && any_formula_slab);
+        if is_transient_overlay && eval_scope.overlay.is_none() {
+            return CondBuildResult::Ineligible;
+        }
+
+        if !is_transient_overlay
             && let Some(prev) = &base
             && prev.len == len
             && prev.pages.len() == slabs.len()
@@ -2735,7 +2809,7 @@ impl SharedLookup {
             {
                 entry.version = sheet.cell_version().clone();
             }
-            return Some((prev.clone(), 0));
+            return CondBuildResult::Ready(prev.clone(), 0);
         }
 
         let mut pages = Vec::with_capacity(slabs.len());
@@ -2748,18 +2822,21 @@ impl SharedLookup {
         let mut has_error = false;
         let mut has_empty = false;
         let mut has_coerced_non_strict = false;
+        let mut has_non_coerced_text = false;
         let mut reads = 0usize;
         let mut row_cursor = 0u32;
 
         for (idx, slab) in slabs.iter().enumerate() {
             if (idx & 31) == 31 && eval_scope.is_cancelled() {
-                return None;
+                return CondBuildResult::Unready;
             }
             page_offsets.push(row_cursor);
             let page_idx = first_page + idx as u32;
             let exp_rows = expected_page_rows(page_idx, r1, r2);
-            let dirty_page =
-                has_dirty_in_range && eval_scope.page_has_dirty(si, page_idx, r1, r2, col);
+            let dirty_page = (has_dirty_in_range
+                && eval_scope.page_has_dirty(si, page_idx, r1, r2, col))
+                || (eval_scope.overlay_all_formulas
+                    && slab_has_formula(slab.as_ref(), page_idx, r1, r2));
             let reused = if !dirty_page {
                 base.as_ref().and_then(|prev| {
                     let old_p = prev.pages.get(idx)?;
@@ -2779,7 +2856,7 @@ impl SharedLookup {
                 None => {
                     changed_indices.push(idx);
                     let built = if dirty_page {
-                        build_cond_page_overlay(
+                        let Some(b) = build_cond_page_overlay(
                             si,
                             page_idx,
                             r1,
@@ -2787,7 +2864,10 @@ impl SharedLookup {
                             col,
                             slab.as_ref(),
                             eval_scope,
-                        )?
+                        ) else {
+                            return CondBuildResult::Unready;
+                        };
+                        b
                     } else {
                         build_cond_page(page_idx, r1, r2, slab.as_ref())
                     };
@@ -2796,7 +2876,7 @@ impl SharedLookup {
                 }
             };
             if !dirty_page && ((page.has_formula && !is_scoped) || page.has_invalid_formula_cache) {
-                return None;
+                return CondBuildResult::Ineligible;
             }
             has_formula |= page.has_formula;
             has_non_finite |= page.has_non_finite;
@@ -2805,6 +2885,7 @@ impl SharedLookup {
             has_error |= page.has_error;
             has_empty |= page.has_empty;
             has_coerced_non_strict |= page.has_coerced_non_strict;
+            has_non_coerced_text |= page.nonempty_mask != page.coerced_ok;
             row_cursor += page.rows_in_page as u32;
             pages.push(page);
         }
@@ -2863,7 +2944,7 @@ impl SharedLookup {
             r2,
             col,
             len,
-            is_transient_overlay: has_dirty_in_range,
+            is_transient_overlay,
             has_formula,
             has_non_finite,
             has_non_num,
@@ -2871,6 +2952,7 @@ impl SharedLookup {
             has_error,
             has_empty,
             has_coerced_non_strict,
+            has_non_coerced_text,
             pages,
             page_offsets,
             sorted_nums: sorted_nums_cell,
@@ -2878,7 +2960,7 @@ impl SharedLookup {
             typed_dict: typed_dict_cell,
             collated_text: OnceLock::new(),
         });
-        if !has_dirty_in_range {
+        if !is_transient_overlay {
             let bytes = built.approx_bytes();
             if bytes <= MAX_COND_BYTES
                 && let Ok(mut guard) = self.0.caches.lock()
@@ -2897,7 +2979,21 @@ impl SharedLookup {
                 });
             }
         }
-        Some((built, reads))
+        CondBuildResult::Ready(built, reads)
+    }
+}
+
+#[inline]
+fn slab_has_formula(slab: Option<&Arc<ColSlab>>, page_idx: u32, r1: u32, r2: u32) -> bool {
+    if let Some(arc) = slab
+        && let ColSlab::Mixed(cs) = arc.as_ref()
+    {
+        let base = page_idx * PAGE_ROWS;
+        let lo = r1.saturating_sub(base) as usize;
+        let hi = ((r2 - base) as usize + 1).min(cs.len());
+        lo < hi && cs[lo..hi].iter().any(|c| c.formula.is_some())
+    } else {
+        false
     }
 }
 

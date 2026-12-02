@@ -288,39 +288,91 @@ impl Axis {
             v.splice(insert_pos..insert_pos, value_sorts);
             v
         };
-        leaves.sort_by(|a, b| {
-            if !table && self.levels > 1 && let [order] = sort
-                && let Some(index) = (order.unsigned_abs() as usize).checked_sub(self.levels + 1)
-                && let Some(level) = a.iter().zip(b).position(|(a, b)| a != b)
-            {
-                let left = &metric[&(a[..=level].to_vec(), index)];
-                let right = &metric[&(b[..=level].to_vec(), index)];
-                return sort_cmp_fvalue_dir(left, right, *order < 0)
-                    .then_with(|| cmp(a, b, level));
-            }
-            for &field in &fields {
-                let desc = field < 0;
-                let idx = field.unsigned_abs() as usize - 1;
-                let order = if idx < self.levels {
-                    sort_cmp_fvalue_dir(&self.labels[a][idx], &self.labels[b][idx], desc)
-                } else {
-                    let idx = idx - self.levels;
-                    match (metric.get(&(a.clone(), idx)), metric.get(&(b.clone(), idx))) {
-                        (Some(va), Some(vb)) => sort_cmp_fvalue_dir(va, vb, desc),
-                        (Some(_), None) => std::cmp::Ordering::Less,
-                        (None, Some(_)) => std::cmp::Ordering::Greater,
-                        (None, None) => std::cmp::Ordering::Equal,
-                    }
+        // P2-3: pre-extract sort metric references once per leaf so the O(G log G) comparator
+        // never clones `Key` or probes `metric` HashMap on every comparison.
+        let value_field_slots: Vec<usize> = fields
+            .iter()
+            .filter_map(|&f| {
+                let abs = f.unsigned_abs() as usize;
+                let idx = abs.checked_sub(1)?;
+                idx.checked_sub(self.levels)
+            })
+            .collect();
+        if !table && self.levels > 1 && sort.len() == 1 && let [metric_index] = value_field_slots.as_slice() {
+            // Compare at the first different group on the path. The aggregate
+            // for each parent is already available, including hidden subtotals.
+            let mut indexed: Vec<_> = leaves.into_iter().map(|key| {
+                let path: Vec<_> = (1..=self.levels)
+                    .map(|len| &metric[&(key[..len].to_vec(), *metric_index)])
+                    .collect();
+                (key, path)
+            }).collect();
+            indexed.sort_by(|(a, av), (b, bv)| {
+                let Some(level) = a.iter().zip(b).position(|(a, b)| a != b) else {
+                    return std::cmp::Ordering::Equal;
                 };
-                if !order.is_eq() {
-                    return order;
+                sort_cmp_fvalue_dir(av[level], bv[level], sort[0] < 0)
+                    .then_with(|| cmp(a, b, level))
+            });
+            leaves = indexed.into_iter().map(|(key, _)| key).collect();
+        } else if value_field_slots.is_empty() {
+            leaves.sort_by(|a, b| {
+                for &field in &fields {
+                    let Some(idx) = (field.unsigned_abs() as usize).checked_sub(1) else {
+                        continue;
+                    };
+                    let desc = field < 0;
+                    let order = sort_cmp_fvalue_dir(&self.labels[a][idx], &self.labels[b][idx], desc);
+                    if !order.is_eq() {
+                        return order;
+                    }
                 }
-            }
-            (0..self.levels)
-                .map(|i| cmp(a, b, i))
-                .find(|o| !o.is_eq())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+                (0..self.levels)
+                    .map(|i| cmp(a, b, i))
+                    .find(|o| !o.is_eq())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        } else {
+            let mut indexed: Vec<(Key, Vec<Option<&FValue>>)> = leaves
+                .into_iter()
+                .map(|k| {
+                    let vals = value_field_slots
+                        .iter()
+                        .map(|&m_idx| metric.get(&(k.clone(), m_idx)))
+                        .collect();
+                    (k, vals)
+                })
+                .collect();
+            indexed.sort_by(|(a, va_list), (b, vb_list)| {
+                let mut vpos = 0usize;
+                for &field in &fields {
+                    let Some(idx) = (field.unsigned_abs() as usize).checked_sub(1) else {
+                        continue;
+                    };
+                    let desc = field < 0;
+                    let order = if idx < self.levels {
+                        sort_cmp_fvalue_dir(&self.labels[a][idx], &self.labels[b][idx], desc)
+                    } else {
+                        let p = vpos;
+                        vpos += 1;
+                        match (va_list[p], vb_list[p]) {
+                            (Some(va), Some(vb)) => sort_cmp_fvalue_dir(va, vb, desc),
+                            (Some(_), None) => std::cmp::Ordering::Less,
+                            (None, Some(_)) => std::cmp::Ordering::Greater,
+                            (None, None) => std::cmp::Ordering::Equal,
+                        }
+                    };
+                    if !order.is_eq() {
+                        return order;
+                    }
+                }
+                (0..self.levels)
+                    .map(|i| cmp(a, b, i))
+                    .find(|o| !o.is_eq())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            leaves = indexed.into_iter().map(|(k, _)| k).collect();
+        }
         if depth == 0 || self.levels == 0 {
             return leaves;
         }

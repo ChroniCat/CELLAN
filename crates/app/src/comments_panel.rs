@@ -38,6 +38,22 @@ impl CommentStatusFilter {
     }
 }
 
+#[derive(Default)]
+struct CommentsPanelCache {
+    valid: bool,
+    data_sig: (u64, u64, usize, bool, usize, u64),
+    all_items: Vec<CommentListItem>,
+    haystacks: Vec<String>,
+    authors: Vec<String>,
+    open_threads: usize,
+    resolved_threads: usize,
+    filter_valid: bool,
+    filter_sig: (CommentStatusFilter, String, String),
+    filtered_indices: Vec<usize>,
+    has_unresolved: bool,
+    card_heights: Vec<f32>,
+}
+
 /// 批注侧边栏与常用语模板状态
 pub(crate) struct CommentsPanelState {
     pub(crate) open: bool,
@@ -52,6 +68,7 @@ pub(crate) struct CommentsPanelState {
     pub(crate) phrases_loaded: bool,
     pub(crate) phrases_manage_open: bool,
     pub(crate) new_phrase_buf: String,
+    cache: CommentsPanelCache,
 }
 
 impl Default for CommentsPanelState {
@@ -69,6 +86,7 @@ impl Default for CommentsPanelState {
             phrases_loaded: false,
             phrases_manage_open: false,
             new_phrase_buf: String::new(),
+            cache: CommentsPanelCache::default(),
         }
     }
 }
@@ -1517,72 +1535,161 @@ impl SheetApp {
             return;
         }
         self.comments_panel.ensure_phrases_loaded();
-        let all_items = self.collect_comment_items(self.comments_panel.scope_all_sheets);
-        let total_count = all_items.len();
-        let open_threads = all_items.iter().filter(|i| i.is_thread && !i.resolved).count();
-        let resolved_threads = all_items.iter().filter(|i| i.is_thread && i.resolved).count();
-
-        let mut authors: Vec<String> = all_items
-            .iter()
-            .map(|i| i.author.trim().to_string())
-            .filter(|a| !a.is_empty())
-            .collect();
-        authors.sort();
-        authors.dedup();
+        let scope_all = self.comments_panel.scope_all_sheets;
+        let notes_sig: u64 = {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            let mix = |h: &mut u64, v: u64| {
+                *h ^= v;
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            };
+            let range = if scope_all {
+                0..self.wb.sheets.len()
+            } else {
+                self.sheet_idx..(self.sheet_idx + 1).min(self.wb.sheets.len())
+            };
+            for si in range {
+                let sh = &self.wb.sheets[si];
+                mix(&mut h, sh.identity);
+                mix(&mut h, sh.notes.len() as u64);
+                mix(&mut h, sh.threads.len() as u64);
+                mix(&mut h, sh.cell_revision());
+                mix(&mut h, sh.display_style_revision());
+            }
+            h
+        };
+        let data_sig = (
+            self.wb_epoch,
+            self.doc_gen,
+            self.sheet_idx,
+            scope_all,
+            self.wb.sheets.len(),
+            notes_sig,
+        );
+        let mut cache = std::mem::take(&mut self.comments_panel.cache);
+        if !cache.valid || cache.data_sig != data_sig {
+            let all_items = self.collect_comment_items(scope_all);
+            let open_threads = all_items.iter().filter(|i| i.is_thread && !i.resolved).count();
+            let resolved_threads = all_items.iter().filter(|i| i.is_thread && i.resolved).count();
+            let mut authors: Vec<String> = all_items
+                .iter()
+                .map(|i| i.author.trim().to_string())
+                .filter(|a| !a.is_empty())
+                .collect();
+            authors.sort();
+            authors.dedup();
+            let haystacks: Vec<String> = all_items
+                .iter()
+                .map(|item| {
+                    let mut s = String::with_capacity(
+                        item.cell_addr.len()
+                            + item.sheet_name.len()
+                            + item.author.len()
+                            + item.text.len()
+                            + 8,
+                    );
+                    s.push_str(&item.cell_addr);
+                    s.push('\x1f');
+                    s.push_str(&item.sheet_name);
+                    s.push('\x1f');
+                    s.push_str(&item.author);
+                    s.push('\x1f');
+                    s.push_str(&item.text);
+                    for e in &item.entries {
+                        s.push('\x1f');
+                        s.push_str(&e.author);
+                        s.push('\x1f');
+                        s.push_str(&e.text);
+                    }
+                    s.to_lowercase()
+                })
+                .collect();
+            cache.valid = true;
+            cache.data_sig = data_sig;
+            cache.all_items = all_items;
+            cache.haystacks = haystacks;
+            cache.authors = authors;
+            cache.open_threads = open_threads;
+            cache.resolved_threads = resolved_threads;
+            cache.filter_valid = false;
+        }
         if !self.comments_panel.author_filter.is_empty()
-            && !authors.iter().any(|a| a == &self.comments_panel.author_filter)
+            && !cache
+                .authors
+                .iter()
+                .any(|a| a == &self.comments_panel.author_filter)
         {
             self.comments_panel.author_filter.clear();
+            cache.filter_valid = false;
         }
-
-        let q_low = self.comments_panel.query.trim().to_lowercase();
-        let filtered: Vec<CommentListItem> = all_items
-            .into_iter()
-            .filter(|item| {
-                match self.comments_panel.status_filter {
+        let q_trim = self.comments_panel.query.trim().to_string();
+        let filter_sig = (
+            self.comments_panel.status_filter,
+            self.comments_panel.author_filter.clone(),
+            q_trim,
+        );
+        if !cache.filter_valid || cache.filter_sig != filter_sig {
+            let q_low = filter_sig.2.to_lowercase();
+            let mut filtered_indices = Vec::new();
+            let mut has_unresolved = false;
+            for (idx, item) in cache.all_items.iter().enumerate() {
+                match filter_sig.0 {
                     CommentStatusFilter::All => {}
                     CommentStatusFilter::Open => {
                         if item.is_thread && item.resolved {
-                            return false;
+                            continue;
                         }
                     }
                     CommentStatusFilter::Resolved => {
                         if !item.is_thread || !item.resolved {
-                            return false;
+                            continue;
                         }
                     }
                     CommentStatusFilter::Threaded => {
                         if !item.is_thread {
-                            return false;
+                            continue;
                         }
                     }
                     CommentStatusFilter::Legacy => {
                         if item.is_thread {
-                            return false;
+                            continue;
                         }
                     }
                 }
-                if !self.comments_panel.author_filter.is_empty()
-                    && item.author.trim() != self.comments_panel.author_filter
-                {
-                    return false;
+                if !filter_sig.1.is_empty() && item.author.trim() != filter_sig.1 {
+                    continue;
                 }
-                if !q_low.is_empty() {
-                    let hit = item.cell_addr.to_lowercase().contains(&q_low)
-                        || item.sheet_name.to_lowercase().contains(&q_low)
-                        || item.author.to_lowercase().contains(&q_low)
-                        || item.text.to_lowercase().contains(&q_low)
-                        || item.entries.iter().any(|e| {
-                            e.text.to_lowercase().contains(&q_low)
-                                || e.author.to_lowercase().contains(&q_low)
-                        });
-                    if !hit {
-                        return false;
-                    }
+                if !q_low.is_empty() && !cache.haystacks[idx].contains(&q_low) {
+                    continue;
                 }
-                true
-            })
-            .collect();
+                if !item.is_thread || !item.resolved {
+                    has_unresolved = true;
+                }
+                filtered_indices.push(idx);
+            }
+            cache.card_heights = filtered_indices
+                .iter()
+                .map(|&idx| {
+                    let it = &cache.all_items[idx];
+                    let est_lines = it
+                        .text
+                        .lines()
+                        .map(|l| (l.chars().count() as f32 / 24.0).ceil().max(1.0))
+                        .sum::<f32>()
+                        .clamp(1.0, 10.0);
+                    let extra_val = if it.cell_value.is_empty() { 0.0 } else { 18.0 };
+                    66.0 + extra_val + est_lines * 16.5
+                })
+                .collect();
+            cache.filtered_indices = filtered_indices;
+            cache.has_unresolved = has_unresolved;
+            cache.filter_sig = filter_sig;
+            cache.filter_valid = true;
+        }
+        let total_count = cache.all_items.len();
+        let open_threads = cache.open_threads;
+        let resolved_threads = cache.resolved_threads;
+        let filtered_len = cache.filtered_indices.len();
+        let has_unresolved = cache.has_unresolved;
 
         enum PanelAction {
             Close,
@@ -1690,7 +1797,7 @@ impl SheetApp {
                                                         String::new(),
                                                         "全部作者",
                                                     );
-                                                    for a in &authors {
+                                                    for a in &cache.authors {
                                                         ui.selectable_value(
                                                             &mut self.comments_panel.author_filter,
                                                             a.clone(),
@@ -1749,7 +1856,7 @@ impl SheetApp {
                                     ui.label(
                                         egui::RichText::new(format!(
                                             "显示 {}/{} · 未解决 {} · 已解决 {}",
-                                            filtered.len(),
+                                            filtered_len,
                                             total_count,
                                             open_threads,
                                             resolved_threads
@@ -1759,23 +1866,25 @@ impl SheetApp {
                                     );
                                 });
 
-                                if !edit_blocked && !filtered.is_empty() {
+                                if !edit_blocked && filtered_len > 0 {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
-                                        let all_coords: Vec<(usize, u32, u32)> = filtered
-                                            .iter()
-                                            .map(|i| (i.sheet_idx, i.row, i.col))
-                                            .collect();
-                                        let has_unresolved =
-                                            filtered.iter().any(|i| !i.is_thread || !i.resolved);
                                         if has_unresolved
                                             && ui
                                                 .small_button("批量标已解决")
                                                 .on_hover_text("将当前筛选结果全部标记为已解决（可撤销）")
                                                 .clicked()
                                         {
+                                            let all_coords: Vec<(usize, u32, u32)> = cache
+                                                .filtered_indices
+                                                .iter()
+                                                .map(|&idx| {
+                                                    let i = &cache.all_items[idx];
+                                                    (i.sheet_idx, i.row, i.col)
+                                                })
+                                                .collect();
                                             actions.push(PanelAction::BatchResolve(
-                                                all_coords.clone(),
+                                                all_coords,
                                                 true,
                                             ));
                                         }
@@ -1784,7 +1893,7 @@ impl SheetApp {
                                                 .add(egui::Button::new(
                                                     egui::RichText::new(format!(
                                                         "确认删除 {} 条",
-                                                        filtered.len()
+                                                        filtered_len
                                                     ))
                                                     .size(11.0)
                                                     .color(pal.on_err()),
@@ -1793,6 +1902,14 @@ impl SheetApp {
                                                 .clicked()
                                             {
                                                 self.comments_panel.confirm_batch_delete = false;
+                                                let all_coords: Vec<(usize, u32, u32)> = cache
+                                                    .filtered_indices
+                                                    .iter()
+                                                    .map(|&idx| {
+                                                        let i = &cache.all_items[idx];
+                                                        (i.sheet_idx, i.row, i.col)
+                                                    })
+                                                    .collect();
                                                 actions.push(PanelAction::BatchDelete(all_coords));
                                             }
                                             if ui.small_button("取消").clicked() {
@@ -1814,314 +1931,358 @@ impl SheetApp {
 
                         ui.separator();
 
-                        // 批注卡片滚动列表
-                        egui::ScrollArea::vertical()
-                            .id_salt("comments_sidebar_scroll")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                egui::Frame::NONE
-                                    .inner_margin(egui::Margin::symmetric(10, 8))
-                                    .show(ui, |ui| {
-                                        ui.spacing_mut().item_spacing.y = 8.0;
-                                        if filtered.is_empty() {
-                                            ui_kit::state_view(
-                                                ui,
-                                                ui_kit::StateKind::Empty,
-                                                Icon::Comment,
-                                                if total_count == 0 {
-                                                    "暂无批注"
-                                                } else {
-                                                    "没有匹配的批注"
-                                                },
-                                                if total_count == 0 {
-                                                    "按 Shift+F2 或点击上方「+ 新建」为当前单元格添加批注"
-                                                } else {
-                                                    "尝试清空搜索关键字或切换状态/作者筛选"
-                                                },
-                                            );
-                                            return;
-                                        }
+                        // 批注卡片滚动列表（超过 60 条自动启用按视口裁剪的虚拟滚动）
+                        let mut draw_card = |ui: &mut egui::Ui, item: &CommentListItem| -> f32 {
+                            let is_selected = item.sheet_idx == cur_sheet
+                                && (item.row, item.col) == cur_sel;
+                            let sheet_id = self
+                                .wb
+                                .sheets
+                                .get(item.sheet_idx)
+                                .map(|s| s.identity)
+                                .unwrap_or(0);
+                            let pinned = self.pinned_comments.contains(&(
+                                sheet_id,
+                                CellRef::new(item.row, item.col),
+                            ));
+                            let (card_bg, card_border) = if item.is_thread && item.resolved {
+                                (
+                                    pal.accent_tint,
+                                    if is_selected {
+                                        pal.accent
+                                    } else {
+                                        pal.accent_border()
+                                    },
+                                )
+                            } else {
+                                let note_bg = if is_selected {
+                                    pal.warn_bg
+                                } else if pal.theme == crate::theme::AppTheme::HighContrast {
+                                    pal.card_bg
+                                } else {
+                                    pal.surface_subtle().lerp_to_gamma(pal.warn_bg, 0.55)
+                                };
+                                (
+                                    note_bg,
+                                    if is_selected {
+                                        pal.info_fg
+                                    } else {
+                                        pal.warn_border()
+                                    },
+                                )
+                            };
 
-                                        for item in &filtered {
-                                            let is_selected = item.sheet_idx == cur_sheet
-                                                && (item.row, item.col) == cur_sel;
-                                            let sheet_id = self
-                                                .wb
-                                                .sheets
-                                                .get(item.sheet_idx)
-                                                .map(|s| s.identity)
-                                                .unwrap_or(0);
-                                            let pinned = self.pinned_comments.contains(&(
-                                                sheet_id,
-                                                CellRef::new(item.row, item.col),
+                            let card_resp = egui::Frame::NONE
+                                .fill(card_bg)
+                                .stroke(Stroke::new(
+                                    if is_selected { 1.4 } else { 1.0 },
+                                    card_border,
+                                ))
+                                .corner_radius(6.0)
+                                .inner_margin(egui::Margin::symmetric(9, 7))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    // 卡片头：坐标跳转 + 状态徽标 + 快捷操作
+                                    ui.horizontal(|ui| {
+                                        let loc_lbl = if self.comments_panel.scope_all_sheets {
+                                            format!("{}!{}", item.sheet_name, item.cell_addr)
+                                        } else {
+                                            item.cell_addr.clone()
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new(&loc_lbl)
+                                                        .strong()
+                                                        .size(12.0)
+                                                        .color(pal.info_fg),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .on_hover_text("定位到该单元格")
+                                            .clicked()
+                                        {
+                                            actions.push(PanelAction::Jump(
+                                                item.sheet_idx,
+                                                item.row,
+                                                item.col,
                                             ));
-                                            let (card_bg, card_border) = if item.is_thread && item.resolved {
-                                                (
-                                                    pal.accent_tint,
-                                                    if is_selected {
-                                                        pal.accent
-                                                    } else {
-                                                        pal.accent_border()
-                                                    },
-                                                )
+                                        }
+                                        if !item.author.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(&item.author)
+                                                    .size(11.0)
+                                                    .color(pal.warn_fg),
+                                            );
+                                        }
+                                        if item.is_thread {
+                                            let (badge, bcol) = if item.resolved {
+                                                ("已解决", pal.accent)
                                             } else {
-                                                let note_bg = if is_selected {
-                                                    pal.warn_bg
-                                                } else if pal.theme == crate::theme::AppTheme::HighContrast {
-                                                    pal.card_bg
-                                                } else {
-                                                    pal.surface_subtle().lerp_to_gamma(pal.warn_bg, 0.55)
-                                                };
-                                                (
-                                                    note_bg,
-                                                    if is_selected {
-                                                        pal.info_fg
-                                                    } else {
-                                                        pal.warn_border()
-                                                    },
-                                                )
+                                                ("未解决", pal.warn_fg)
                                             };
-
-                                            egui::Frame::NONE
-                                                .fill(card_bg)
-                                                .stroke(Stroke::new(
-                                                    if is_selected { 1.4 } else { 1.0 },
-                                                    card_border,
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "[{badge}·{}]",
+                                                    item.reply_count
                                                 ))
-                                                .corner_radius(6.0)
-                                                .inner_margin(egui::Margin::symmetric(9, 7))
-                                                .show(ui, |ui| {
-                                                    ui.set_width(ui.available_width());
-                                                    // 卡片头：坐标跳转 + 状态徽标 + 快捷操作
-                                                    ui.horizontal(|ui| {
-                                                        let loc_lbl = if self.comments_panel.scope_all_sheets {
-                                                            format!("{}!{}", item.sheet_name, item.cell_addr)
-                                                        } else {
-                                                            item.cell_addr.clone()
-                                                        };
-                                                        if ui
-                                                            .add(
-                                                                egui::Button::new(
-                                                                    egui::RichText::new(&loc_lbl)
-                                                                        .strong()
-                                                                        .size(12.0)
-                                                                        .color(pal.info_fg),
-                                                                )
-                                                                .frame(false),
-                                                            )
-                                                            .on_hover_text("定位到该单元格")
-                                                            .clicked()
-                                                        {
-                                                            actions.push(PanelAction::Jump(
-                                                                item.sheet_idx,
-                                                                item.row,
-                                                                item.col,
-                                                            ));
-                                                        }
-                                                        if !item.author.is_empty() {
-                                                            ui.label(
-                                                                egui::RichText::new(&item.author)
-                                                                    .size(11.0)
-                                                                    .color(pal.warn_fg),
-                                                            );
-                                                        }
-                                                        if item.is_thread {
-                                                            let (badge, bcol) = if item.resolved {
-                                                                ("已解决", pal.accent)
-                                                            } else {
-                                                                ("未解决", pal.warn_fg)
-                                                            };
-                                                            ui.label(
-                                                                egui::RichText::new(format!(
-                                                                    "[{badge}·{}]",
-                                                                    item.reply_count
-                                                                ))
-                                                                .size(11.0)
-                                                                .color(bcol),
-                                                            );
-                                                        }
-                                                    });
+                                                .size(11.0)
+                                                .color(bcol),
+                                            );
+                                        }
+                                    });
 
-                                                    if !item.cell_value.is_empty() {
-                                                        let val_snip: String =
-                                                            item.cell_value.chars().take(36).collect();
-                                                        ui.label(
-                                                            egui::RichText::new(format!("格值: {val_snip}"))
-                                                                .size(11.0)
-                                                                .color(pal.text_weak),
-                                                        );
-                                                    }
+                                    if !item.cell_value.is_empty() {
+                                        let val_snip: String =
+                                            item.cell_value.chars().take(36).collect();
+                                        ui.label(
+                                            egui::RichText::new(format!("格值: {val_snip}"))
+                                                .size(11.0)
+                                                .color(pal.text_weak),
+                                        );
+                                    }
 
-                                                    // 正文（支持选中复制，双击跳转定位）
-                                                    let body_resp = ui.add(
-                                                        egui::Label::new(
-                                                            egui::RichText::new(&item.text)
-                                                                .size(12.0)
-                                                                .color(pal.text),
+                                    // 正文（支持选中复制，双击跳转定位）
+                                    let body_resp = ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&item.text)
+                                                .size(12.0)
+                                                .color(pal.text),
+                                        )
+                                        .selectable(true)
+                                        .wrap(),
+                                    );
+                                    if body_resp.double_clicked() {
+                                        actions.push(PanelAction::Jump(
+                                            item.sheet_idx,
+                                            item.row,
+                                            item.col,
+                                        ));
+                                    }
+
+                                    // 底部快捷动作条
+                                    ui.add_space(3.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let mini = |ui: &mut egui::Ui, lbl: &str, col: Color32| {
+                                            ui.add(
+                                                egui::Button::new(
+                                                    egui::RichText::new(lbl)
+                                                        .size(11.0)
+                                                        .color(col),
+                                                )
+                                                .frame(false),
+                                            )
+                                        };
+                                        if mini(ui, "复制", pal.text_weak).clicked() {
+                                            actions.push(PanelAction::CopyText(
+                                                item.cell_addr.clone(),
+                                                item.text.clone(),
+                                            ));
+                                        }
+                                        if mini(
+                                            ui,
+                                            if pinned { "取消固定" } else { "固定" },
+                                            if pinned {
+                                                pal.info_fg
+                                            } else {
+                                                pal.text_weak
+                                            },
+                                        )
+                                        .clicked()
+                                        {
+                                            actions.push(PanelAction::TogglePin(
+                                                item.sheet_idx,
+                                                item.row,
+                                                item.col,
+                                            ));
+                                        }
+                                        if !edit_blocked {
+                                            if mini(ui, "编辑", pal.text).clicked() {
+                                                actions.push(PanelAction::Edit(
+                                                    item.sheet_idx,
+                                                    item.row,
+                                                    item.col,
+                                                ));
+                                            }
+                                            let is_replying = self.comments_panel.reply_target
+                                                == Some((item.sheet_idx, item.row, item.col));
+                                            if mini(
+                                                ui,
+                                                if is_replying { "收起回复" } else { "回复" },
+                                                pal.info_fg,
+                                            )
+                                            .clicked()
+                                            {
+                                                if is_replying {
+                                                    self.comments_panel.reply_target = None;
+                                                    self.comments_panel.reply_draft.clear();
+                                                } else {
+                                                    self.comments_panel.reply_target = Some((
+                                                        item.sheet_idx,
+                                                        item.row,
+                                                        item.col,
+                                                    ));
+                                                    self.comments_panel.reply_draft.clear();
+                                                }
+                                            }
+                                            let next_res = !(item.is_thread && item.resolved);
+                                            if mini(
+                                                ui,
+                                                if next_res { "标记解决" } else { "重开" },
+                                                pal.accent,
+                                            )
+                                            .clicked()
+                                            {
+                                                actions.push(PanelAction::SetResolved(
+                                                    item.sheet_idx,
+                                                    item.row,
+                                                    item.col,
+                                                    next_res,
+                                                ));
+                                            }
+                                            if mini(ui, "删", pal.err_fg).clicked() {
+                                                actions.push(PanelAction::DeleteOne(
+                                                    item.sheet_idx,
+                                                    item.row,
+                                                    item.col,
+                                                ));
+                                            }
+                                        }
+                                    });
+
+                                    // 行内快速回复框
+                                    if !edit_blocked
+                                        && self.comments_panel.reply_target
+                                            == Some((item.sheet_idx, item.row, item.col))
+                                    {
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(
+                                                    egui::Align::Center,
+                                                ),
+                                                |ui| {
+                                                    let send_clicked =
+                                                        ui.small_button("发送").clicked();
+                                                    let r_resp = ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.comments_panel.reply_draft,
                                                         )
-                                                        .selectable(true)
-                                                        .wrap(),
+                                                        .desired_width(f32::INFINITY)
+                                                        .hint_text("输入回复，Enter 发送…"),
                                                     );
-                                                    if body_resp.double_clicked() {
-                                                        actions.push(PanelAction::Jump(
+                                                    let enter_send = r_resp.lost_focus()
+                                                        && ui.input(|i| {
+                                                            i.key_pressed(egui::Key::Enter)
+                                                        });
+                                                    if (send_clicked || enter_send)
+                                                        && !self
+                                                            .comments_panel
+                                                            .reply_draft
+                                                            .trim()
+                                                            .is_empty()
+                                                    {
+                                                        let draft = std::mem::take(
+                                                            &mut self.comments_panel.reply_draft,
+                                                        );
+                                                        self.comments_panel.reply_target = None;
+                                                        actions.push(PanelAction::SendReply(
                                                             item.sheet_idx,
                                                             item.row,
                                                             item.col,
+                                                            draft,
                                                         ));
                                                     }
+                                                },
+                                            );
+                                        });
+                                    }
+                                });
+                            card_resp.response.rect.height().max(48.0)
+                        };
 
-                                                    // 底部快捷动作条
-                                                    ui.add_space(3.0);
-                                                    ui.horizontal_wrapped(|ui| {
-                                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                                        let mini = |ui: &mut egui::Ui, lbl: &str, col: Color32| {
-                                                            ui.add(
-                                                                egui::Button::new(
-                                                                    egui::RichText::new(lbl)
-                                                                        .size(11.0)
-                                                                        .color(col),
-                                                                )
-                                                                .frame(false),
-                                                            )
-                                                        };
-                                                        if mini(ui, "复制", pal.text_weak).clicked() {
-                                                            actions.push(PanelAction::CopyText(
-                                                                item.cell_addr.clone(),
-                                                                item.text.clone(),
-                                                            ));
-                                                        }
-                                                        if mini(
-                                                            ui,
-                                                            if pinned { "取消固定" } else { "固定" },
-                                                            if pinned {
-                                                                pal.info_fg
-                                                            } else {
-                                                                pal.text_weak
-                                                            },
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            actions.push(PanelAction::TogglePin(
-                                                                item.sheet_idx,
-                                                                item.row,
-                                                                item.col,
-                                                            ));
-                                                        }
-                                                        if !edit_blocked {
-                                                            if mini(ui, "编辑", pal.text).clicked() {
-                                                                actions.push(PanelAction::Edit(
-                                                                    item.sheet_idx,
-                                                                    item.row,
-                                                                    item.col,
-                                                                ));
-                                                            }
-                                                            let is_replying = self.comments_panel.reply_target
-                                                                == Some((item.sheet_idx, item.row, item.col));
-                                                            if mini(
-                                                                ui,
-                                                                if is_replying { "收起回复" } else { "回复" },
-                                                                pal.info_fg,
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                if is_replying {
-                                                                    self.comments_panel.reply_target = None;
-                                                                    self.comments_panel.reply_draft.clear();
-                                                                } else {
-                                                                    self.comments_panel.reply_target = Some((
-                                                                        item.sheet_idx,
-                                                                        item.row,
-                                                                        item.col,
-                                                                    ));
-                                                                    self.comments_panel.reply_draft.clear();
-                                                                }
-                                                            }
-                                                            let next_res = !(item.is_thread && item.resolved);
-                                                            if mini(
-                                                                ui,
-                                                                if next_res { "标记解决" } else { "重开" },
-                                                                pal.accent,
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                actions.push(PanelAction::SetResolved(
-                                                                    item.sheet_idx,
-                                                                    item.row,
-                                                                    item.col,
-                                                                    next_res,
-                                                                ));
-                                                            }
-                                                            if mini(ui, "删", pal.err_fg)
-                                                                .clicked()
-                                                            {
-                                                                actions.push(PanelAction::DeleteOne(
-                                                                    item.sheet_idx,
-                                                                    item.row,
-                                                                    item.col,
-                                                                ));
-                                                            }
-                                                        }
-                                                    });
-
-                                                    // 行内快速回复框
-                                                    if !edit_blocked
-                                                        && self.comments_panel.reply_target
-                                                            == Some((item.sheet_idx, item.row, item.col))
-                                                    {
-                                                        ui.add_space(4.0);
-                                                        ui.horizontal(|ui| {
-                                                            ui.with_layout(
-                                                                egui::Layout::right_to_left(
-                                                                    egui::Align::Center,
-                                                                ),
-                                                                |ui| {
-                                                                    let send_clicked =
-                                                                        ui.small_button("发送").clicked();
-                                                                    let r_resp = ui.add(
-                                                                        egui::TextEdit::singleline(
-                                                                            &mut self.comments_panel.reply_draft,
-                                                                        )
-                                                                        .desired_width(f32::INFINITY)
-                                                                        .hint_text("输入回复，Enter 发送…"),
-                                                                    );
-                                                                    let enter_send = r_resp.lost_focus()
-                                                                        && ui.input(|i| {
-                                                                            i.key_pressed(
-                                                                                egui::Key::Enter,
-                                                                            )
-                                                                        });
-                                                                    if (send_clicked || enter_send)
-                                                                        && !self
-                                                                            .comments_panel
-                                                                            .reply_draft
-                                                                            .trim()
-                                                                            .is_empty()
-                                                                    {
-                                                                        let draft = std::mem::take(
-                                                                            &mut self
-                                                                                .comments_panel
-                                                                                .reply_draft,
-                                                                        );
-                                                                        self.comments_panel
-                                                                            .reply_target = None;
-                                                                        actions.push(
-                                                                            PanelAction::SendReply(
-                                                                                item.sheet_idx,
-                                                                                item.row,
-                                                                                item.col,
-                                                                                draft,
-                                                                            ),
-                                                                        );
-                                                                    }
-                                                                },
-                                                            );
-                                                        });
-                                                    }
-                                                });
-                                        }
-                                    });
-                            });
+                        if filtered_len <= 60 {
+                            egui::ScrollArea::vertical()
+                                .id_salt("comments_sidebar_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    egui::Frame::NONE
+                                        .inner_margin(egui::Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            ui.spacing_mut().item_spacing.y = 8.0;
+                                            if filtered_len == 0 {
+                                                ui_kit::state_view(
+                                                    ui,
+                                                    ui_kit::StateKind::Empty,
+                                                    Icon::Comment,
+                                                    if total_count == 0 {
+                                                        "暂无批注"
+                                                    } else {
+                                                        "没有匹配的批注"
+                                                    },
+                                                    if total_count == 0 {
+                                                        "按 Shift+F2 或点击上方「+ 新建」为当前单元格添加批注"
+                                                    } else {
+                                                        "尝试清空搜索关键字或切换状态/作者筛选"
+                                                    },
+                                                );
+                                                return;
+                                            }
+                                            for &idx in &cache.filtered_indices {
+                                                draw_card(ui, &cache.all_items[idx]);
+                                            }
+                                        });
+                                });
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("comments_sidebar_scroll")
+                                .auto_shrink([false, false])
+                                .show_viewport(ui, |ui, viewport| {
+                                    egui::Frame::NONE
+                                        .inner_margin(egui::Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            let gap = 8.0f32;
+                                            ui.spacing_mut().item_spacing.y = gap;
+                                            let vis_lo = (viewport.min.y - 260.0).max(0.0);
+                                            let vis_hi = viewport.max.y + 260.0;
+                                            let mut y = 8.0f32;
+                                            let mut first = filtered_len;
+                                            for pos in 0..filtered_len {
+                                                let h = cache.card_heights[pos];
+                                                if y + h >= vis_lo {
+                                                    first = pos;
+                                                    break;
+                                                }
+                                                y += h + gap;
+                                            }
+                                            let top_space = (y - 8.0).max(0.0);
+                                            if top_space > 0.0 {
+                                                ui.add_space(top_space);
+                                            }
+                                            let mut pos = first;
+                                            while pos < filtered_len && y <= vis_hi {
+                                                let idx = cache.filtered_indices[pos];
+                                                let actual_h =
+                                                    draw_card(ui, &cache.all_items[idx]);
+                                                cache.card_heights[pos] = actual_h;
+                                                y += actual_h + gap;
+                                                pos += 1;
+                                            }
+                                            if pos < filtered_len {
+                                                let rem_h: f32 = cache.card_heights[pos..]
+                                                    .iter()
+                                                    .map(|&h| h + gap)
+                                                    .sum();
+                                                if rem_h > 0.0 {
+                                                    ui.add_space(rem_h);
+                                                }
+                                            }
+                                        });
+                                });
+                        }
             });
+        self.comments_panel.cache = cache;
 
         for act in actions {
             match act {

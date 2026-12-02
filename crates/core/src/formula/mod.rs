@@ -1309,11 +1309,45 @@ impl FastScope {
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
+enum CritCacheKey {
+    None,
+    Empty,
+    BlankStr,
+    Num(u64),
+    Bool(bool),
+    Err(ErrKind),
+    Text(crate::CellText),
+    Other,
+}
+
+impl CritCacheKey {
+    #[inline]
+    fn from_fvalue(v: &FValue) -> Self {
+        match v {
+            FValue::Empty => Self::Empty,
+            FValue::Number(n) => Self::Num((if *n == 0.0 { 0.0 } else { *n }).to_bits()),
+            FValue::Bool(b) => Self::Bool(*b),
+            FValue::Error(e) => Self::Err(*e),
+            FValue::Text(s) => Self::Text(s.clone()),
+            FValue::Array(_) => match v.scalar() {
+                FValue::Empty => Self::Empty,
+                FValue::Number(n) => Self::Num((if n == 0.0 { 0.0 } else { n }).to_bits()),
+                FValue::Bool(b) => Self::Bool(b),
+                FValue::Error(e) => Self::Err(e),
+                FValue::Text(s) => Self::Text(s),
+                FValue::Array(_) | FValue::Lambda(_) => Self::Other,
+            },
+            FValue::Lambda(_) => Self::Other,
+        }
+    }
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
 struct AggCacheKey {
     range: RangeKey,
     sum_range: Option<RangeKey>,
     func: u8,
-    crit: String,
+    crit: CritCacheKey,
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -1374,8 +1408,31 @@ impl Iterator for RangeRemainder {
         Some((si, r1 as u32 + (i / width) as u32, c1 as u32 + (i % width) as u32))
     }
 }
+#[derive(Clone, Copy)]
+struct PrefixStats {
+    sum: ExcelSum,
+    num_count: u32,
+    non_empty: u32,
+    min: f64,
+    max: f64,
+    first_err: Option<ErrKind>,
+}
+
+impl Default for PrefixStats {
+    fn default() -> Self {
+        Self {
+            sum: ExcelSum::default(),
+            num_count: 0,
+            non_empty: 0,
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+            first_err: None,
+        }
+    }
+}
+
 type PrefixKey = (usize, i64, i64, bool);
-type SumPrefixes = Vec<Result<ExcelSum, ErrKind>>;
+type SumPrefixes = Vec<PrefixStats>;
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub(crate) struct CriteriaKey {
@@ -1404,6 +1461,45 @@ impl CriteriaKey {
 
 const SHARED_SHARDS: usize = 16;
 
+/// O(1) ASCII-case-insensitive sheet name lookup for multi-sheet workbooks (> 4 sheets).
+/// Avoids linear `wb.sheets.iter().position(...)` scans across 20-100+ sheets on every cross-sheet ref.
+#[derive(Clone, Debug)]
+pub(crate) struct SheetNameIndex {
+    by_lower: FxHashMap<String, usize>,
+}
+
+impl SheetNameIndex {
+    pub(crate) fn build_if_needed(wb: &Workbook) -> Option<Self> {
+        if wb.sheets.len() <= 4 {
+            return None;
+        }
+        let mut by_lower =
+            FxHashMap::with_capacity_and_hasher(wb.sheets.len(), fxhash::FxBuildHasher);
+        for (idx, sh) in wb.sheets.iter().enumerate() {
+            by_lower.entry(sh.name.to_ascii_lowercase()).or_insert(idx);
+        }
+        Some(Self { by_lower })
+    }
+
+    #[inline]
+    pub(crate) fn find(&self, name: &str) -> Option<usize> {
+        if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+            return self.by_lower.get(name).copied();
+        }
+        if name.len() <= 64 {
+            let mut buf = [0u8; 64];
+            for (dst, &src) in buf.iter_mut().zip(name.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            // Safety: ASCII case folding preserves UTF-8 validity identically.
+            let lower = unsafe { std::str::from_utf8_unchecked(&buf[..name.len()]) };
+            self.by_lower.get(lower).copied()
+        } else {
+            self.by_lower.get(&name.to_ascii_lowercase()).copied()
+        }
+    }
+}
+
 #[derive(Default)]
 struct SharedCacheShard {
     ranges: FxHashMap<RangeKey, std::sync::Arc<Vec<FValue>>>,
@@ -1413,6 +1509,11 @@ struct SharedCacheShard {
     grouped: FxHashMap<(Option<RangeKey>, Vec<RangeKey>, Vec<bool>), std::sync::Arc<functions::BuiltGroups>>,
     ordered: FxHashMap<(Option<RangeKey>, RangeKey, bool), std::sync::Arc<conditional_index::BuiltOrdered>>,
     cond_cols: FxHashMap<RangeKey, conditional_index::ColumnIndex>,
+    /// Pass-local cache of resolved `SharedCondColumn`s (including transient dirty/full-recalc overlays
+    /// AND negative `None` for structurally ineligible columns) so concurrent workers build each column ONCE.
+    shared_cond_cols: FxHashMap<RangeKey, Option<std::sync::Arc<lookup_cache::SharedCondColumn>>>,
+    /// Pass-local cache of sorted finite numbers per `RangeKey` for `RANK`/`LARGE`/`SMALL`/`PERCENTILE`/`QUARTILE`.
+    sorted_nums: FxHashMap<RangeKey, std::sync::Arc<Vec<f64>>>,
     criteria: FxHashMap<CriteriaKey, FValue>,
     ext_lookups: FxHashMap<(usize, usize, i64, i64, i64, i64, bool), lookup_cache::Index>,
     ext_ranges: FxHashMap<(usize, usize, u32, u32, u32, u32), std::sync::Arc<Vec<FValue>>>,
@@ -1422,9 +1523,16 @@ struct SharedCacheShard {
 pub(crate) struct SharedCalcCaches {
     shards: [std::sync::RwLock<SharedCacheShard>; SHARED_SHARDS],
     ext_bounds: std::sync::RwLock<FxHashMap<(usize, usize), (u32, u32)>>,
-    /// Single-flight mutex guarding pure `SharedCondColumn`-based `BuiltOrdered` builds
-    /// (zero recursion, zero formula evaluation inside lock -> deadlock-free).
-    ordered_cond_mu: std::sync::Mutex<()>,
+    /// Sharded single-flight locks so different columns/groups build in parallel while workers
+    /// requesting the same key never duplicate O(N) overlay/group/ordered builds.
+    cond_build_mu: [std::sync::Mutex<()>; SHARED_SHARDS],
+    grouped_build_mu: [std::sync::Mutex<()>; SHARED_SHARDS],
+    ordered_cond_mu: [std::sync::Mutex<()>; SHARED_SHARDS],
+    lookup_build_mu: [std::sync::Mutex<()>; SHARED_SHARDS],
+    range_build_mu: [std::sync::Mutex<()>; SHARED_SHARDS],
+    /// Lazily built once per recalculation pass and shared across all worker threads.
+    sheet_index: std::sync::OnceLock<Option<std::sync::Arc<SheetNameIndex>>>,
+    name_index: std::sync::OnceLock<Option<std::sync::Arc<NameIndex>>>,
 }
 
 impl Default for SharedCalcCaches {
@@ -1432,15 +1540,73 @@ impl Default for SharedCalcCaches {
         Self {
             shards: std::array::from_fn(|_| std::sync::RwLock::new(SharedCacheShard::default())),
             ext_bounds: std::sync::RwLock::new(FxHashMap::default()),
-            ordered_cond_mu: std::sync::Mutex::new(()),
+            cond_build_mu: std::array::from_fn(|_| std::sync::Mutex::new(())),
+            grouped_build_mu: std::array::from_fn(|_| std::sync::Mutex::new(())),
+            ordered_cond_mu: std::array::from_fn(|_| std::sync::Mutex::new(())),
+            lookup_build_mu: std::array::from_fn(|_| std::sync::Mutex::new(())),
+            range_build_mu: std::array::from_fn(|_| std::sync::Mutex::new(())),
+            sheet_index: std::sync::OnceLock::new(),
+            name_index: std::sync::OnceLock::new(),
         }
     }
 }
 
 impl SharedCalcCaches {
     #[inline]
+    fn shard_idx<T: std::hash::Hash>(key: &T) -> usize {
+        (fxhash::fx_hash_one(key) as usize) & (SHARED_SHARDS - 1)
+    }
+
+    #[inline]
     fn shard_of<T: std::hash::Hash>(&self, key: &T) -> &std::sync::RwLock<SharedCacheShard> {
-        &self.shards[(fxhash::fx_hash_one(key) as usize) & (SHARED_SHARDS - 1)]
+        &self.shards[Self::shard_idx(key)]
+    }
+
+    #[inline]
+    fn sheet_index_for(&self, wb: &Workbook) -> Option<std::sync::Arc<SheetNameIndex>> {
+        self.sheet_index
+            .get_or_init(|| SheetNameIndex::build_if_needed(wb).map(std::sync::Arc::new))
+            .clone()
+    }
+
+    #[inline]
+    fn name_index_for(&self, wb: &Workbook) -> Option<std::sync::Arc<NameIndex>> {
+        self.name_index
+            .get_or_init(|| NameIndex::build_if_needed(wb).map(std::sync::Arc::new))
+            .clone()
+    }
+
+    fn get_shared_cond_col(
+        &self,
+        rk: RangeKey,
+    ) -> Option<Option<std::sync::Arc<lookup_cache::SharedCondColumn>>> {
+        self.shard_of(&rk).read().ok()?.shared_cond_cols.get(&rk).cloned()
+    }
+
+    fn put_shared_cond_col(
+        &self,
+        rk: RangeKey,
+        col: Option<std::sync::Arc<lookup_cache::SharedCondColumn>>,
+    ) {
+        if let Ok(mut g) = self.shard_of(&rk).write() {
+            if g.shared_cond_cols.len() >= 128 && !g.shared_cond_cols.contains_key(&rk) {
+                g.shared_cond_cols.clear();
+            }
+            g.shared_cond_cols.insert(rk, col);
+        }
+    }
+
+    fn get_sorted_nums(&self, rk: RangeKey) -> Option<std::sync::Arc<Vec<f64>>> {
+        self.shard_of(&rk).read().ok()?.sorted_nums.get(&rk).cloned()
+    }
+
+    fn put_sorted_nums(&self, rk: RangeKey, nums: std::sync::Arc<Vec<f64>>) {
+        if let Ok(mut g) = self.shard_of(&rk).write() {
+            if g.sorted_nums.len() >= 64 && !g.sorted_nums.contains_key(&rk) {
+                g.sorted_nums.clear();
+            }
+            g.sorted_nums.entry(rk).or_insert(nums);
+        }
     }
 
     fn get_range(&self, key: RangeKey) -> Option<std::sync::Arc<Vec<FValue>>> {
@@ -1471,7 +1637,7 @@ impl SharedCalcCaches {
 
     fn put_lookup(&self, key: (RangeKey, bool), ix: &lookup_cache::Index) {
         if let Ok(mut g) = self.shard_of(&key).write() {
-            if g.lookups.len() >= 128 {
+            if g.lookups.len() >= 256 {
                 g.lookups.clear();
             }
             g.lookups.entry(key).or_insert_with(|| ix.clone());
@@ -1520,7 +1686,7 @@ impl SharedCalcCaches {
     ) {
         let shard = self.shard_of(&(val_range, cond_ranges.as_slice()));
         if let Ok(mut g) = shard.write() {
-            if g.grouped.len() >= 16 {
+            if g.grouped.len() >= 64 {
                 g.grouped.clear();
             }
             g.grouped.entry((val_range, cond_ranges, numeric)).or_insert(built);
@@ -1546,7 +1712,7 @@ impl SharedCalcCaches {
     ) {
         let k = (val_range, cond_range, need_minmax);
         if let Ok(mut g) = self.shard_of(&k).write() {
-            if g.ordered.len() >= 16 {
+            if g.ordered.len() >= 64 {
                 g.ordered.clear();
             }
             g.ordered.entry(k).or_insert(built);
@@ -1574,7 +1740,7 @@ impl SharedCalcCaches {
                 }
                 return;
             }
-            if g.cond_cols.len() >= 16 {
+            if g.cond_cols.len() >= 64 {
                 g.cond_cols.clear();
             }
             g.cond_cols.insert(rk, col.clone());
@@ -1885,7 +2051,8 @@ pub struct Calc<'a> {
     /// 当前模板 AST 的相对坐标偏移 `(dr, dc)`（避免每次求值克隆并 `relocate` AST）
     ref_offset: (i64, i64),
     has_tables: bool,
-    name_index: Option<NameIndex>,
+    sheet_index_map: Option<std::sync::Arc<SheetNameIndex>>,
+    name_index: Option<std::sync::Arc<NameIndex>>,
     array_index: Option<Vec<FxHashMap<CellRef, (u32, u32, u32, u32)>>>,
     /// 同一次重算的溢出稳定化阶段重放随机/时间采样，不反复生成新值。
     volatile_values: FxHashMap<VolatileKey, FValue>,
@@ -1927,6 +2094,8 @@ pub struct Calc<'a> {
     grouped_criteria: [functions::GroupedCriteria; 2],
     ordered_criteria: conditional_index::OrderedCriteria,
     match_indexes: conditional_index::MatchIndexes,
+    cond_col_cache: FxHashMap<RangeKey, Option<std::sync::Arc<lookup_cache::SharedCondColumn>>>,
+    sorted_nums_cache: FxHashMap<RangeKey, std::sync::Arc<Vec<f64>>>,
     sum_prefixes: FxHashMap<PrefixKey, SumPrefixes>,
     sum_ends: FxHashMap<PrefixKey, i64>,
     prefix_values: usize,
@@ -2085,7 +2254,14 @@ impl<'a> Calc<'a> {
         shared: Option<&'a SharedCalcCaches>,
     ) -> Self {
         let has_tables = wb.sheets.iter().any(|s| !s.tables.is_empty());
-        let name_index = NameIndex::build_if_needed(wb);
+        let sheet_index_map = match shared {
+            Some(s) => s.sheet_index_for(wb),
+            None => SheetNameIndex::build_if_needed(wb).map(std::sync::Arc::new),
+        };
+        let name_index = match shared {
+            Some(s) => s.name_index_for(wb),
+            None => NameIndex::build_if_needed(wb).map(std::sync::Arc::new),
+        };
         Self {
             wb,
             ctx,
@@ -2106,6 +2282,7 @@ impl<'a> Calc<'a> {
             cur: (0, 0),
             ref_offset: (0, 0),
             has_tables,
+            sheet_index_map,
             name_index,
             array_index: None,
             range_cache: FxHashMap::default(),
@@ -2139,6 +2316,8 @@ impl<'a> Calc<'a> {
             grouped_criteria: Default::default(),
             ordered_criteria: Default::default(),
             match_indexes: Default::default(),
+            cond_col_cache: FxHashMap::default(),
+            sorted_nums_cache: FxHashMap::default(),
             sum_prefixes: FxHashMap::default(),
             sum_ends: FxHashMap::default(),
             prefix_values: 0,
@@ -2322,12 +2501,17 @@ impl<'a> Calc<'a> {
     fn sheet_index(&self, name: Option<&str>, cur: usize) -> Result<usize, ErrKind> {
         match name {
             None => Ok(cur),
-            Some(n) => self
-                .wb
-                .sheets
-                .iter()
-                .position(|s| s.name.eq_ignore_ascii_case(n))
-                .ok_or(ErrKind::Ref),
+            Some(n) => {
+                if let Some(ref idx) = self.sheet_index_map {
+                    idx.find(n).ok_or(ErrKind::Ref)
+                } else {
+                    self.wb
+                        .sheets
+                        .iter()
+                        .position(|s| s.name.eq_ignore_ascii_case(n))
+                        .ok_or(ErrKind::Ref)
+                }
+            }
         }
     }
 
@@ -2335,8 +2519,8 @@ impl<'a> Calc<'a> {
     fn three_d_indices(&self, r: &RefExpr) -> Result<Vec<usize>, ErrKind> {
         let start = r.sheet.as_deref().ok_or(ErrKind::Ref)?;
         let end = r.sheet2.as_deref().ok_or(ErrKind::Ref)?;
-        let a = self.wb.sheets.iter().position(|s| s.name.eq_ignore_ascii_case(start)).ok_or(ErrKind::Ref)?;
-        let b = self.wb.sheets.iter().position(|s| s.name.eq_ignore_ascii_case(end)).ok_or(ErrKind::Ref)?;
+        let a = self.sheet_index(Some(start), 0)?;
+        let b = self.sheet_index(Some(end), 0)?;
         let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
         Ok((lo..=hi).collect())
     }
@@ -3181,6 +3365,7 @@ impl<'a> Calc<'a> {
         let sheet = self.wb.sheets.get(si)?;
         let (r1, r2, col) = (r1_i as u32, r2_i as u32, c1_i as u32);
         let pages = sheet.cf_pages((r1, col, r2, col));
+        let mut check_cursor = self.parallel_values.map(|pv| pv.col_cursor(si, col, r1));
         for p in &pages {
             let crate::store::ColSlab::Mixed(cs) = p.cells.as_ref() else {
                 continue; // O(1) skip: Numbers and Values slabs never contain formulas!
@@ -3193,7 +3378,7 @@ impl<'a> Calc<'a> {
                     if self.has_memo(k) {
                         continue;
                     }
-                    if self.parallel_values.is_some_and(|pv| pv.is_ready(k)) {
+                    if check_cursor.as_mut().is_some_and(|cur| cur.get(abs_row).is_some()) {
                         continue;
                     }
                     let out_of_scope_valid = self.outside_scope(k)
@@ -3205,6 +3390,7 @@ impl<'a> Calc<'a> {
             }
         }
         let mut values = vec![FValue::Empty; length];
+        let mut fill_cursor = self.parallel_values.map(|pv| pv.col_cursor(si, col, r1));
         for (pi, p) in pages.iter().enumerate() {
             if (pi & 31) == 31 && self.check_abort() {
                 return None;
@@ -3248,8 +3434,8 @@ impl<'a> Calc<'a> {
                             let k = (si, abs_row, col);
                             if let Some(m) = self.get_memo(k) {
                                 m.scalar()
-                            } else if let Some(pv) = self.parallel_values
-                                && let Some(val) = pv.get(k)
+                            } else if let Some(val) =
+                                fill_cursor.as_mut().and_then(|cur| cur.get(abs_row))
                             {
                                 val.scalar()
                             } else {
@@ -3276,14 +3462,35 @@ impl<'a> Calc<'a> {
         {
             return Ok(self.cache_put(key, values));
         }
-        if length >= 64
-            && let Some(values) = self.materialize_single_col_pages(key, length)
-        {
-            let arc = std::sync::Arc::new(values);
-            if let Some(shared) = self.shared {
-                shared.put_range(key, &arc);
+        if length >= 64 && key.2 == key.4 {
+            // Leaf-only single-flight lock for large single-column materializations (`>= 256` rows)
+            // prevents 24 workers evaluating `SUMPRODUCT` / array formulas over the same column
+            // from simultaneously allocating and populating duplicate `Vec<FValue>` buffers.
+            // `materialize_single_col_pages` never calls `cell_value` or other `*_build_mu` locks.
+            let _sf = if length >= 256 {
+                self.shared.map(|s| {
+                    s.range_build_mu[SharedCalcCaches::shard_idx(&key)]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                })
+            } else {
+                None
+            };
+            if _sf.is_some()
+                && let Some(shared) = self.shared
+                && let Some(values) = shared.get_range(key)
+            {
+                drop(_sf);
+                return Ok(self.cache_put(key, values));
             }
-            return Ok(self.cache_put(key, arc));
+            if let Some(values) = self.materialize_single_col_pages(key, length) {
+                let arc = std::sync::Arc::new(values);
+                if let Some(shared) = self.shared {
+                    shared.put_range(key, &arc);
+                }
+                drop(_sf);
+                return Ok(self.cache_put(key, arc));
+            }
         }
         if self.aborted {
             return Err(ErrKind::Value);
@@ -6082,13 +6289,13 @@ impl<'a> Calc<'a> {
                             Ok(i) => i,
                             Err(e) => return FValue::Error(e),
                         };
-                        if id == FuncId::Sum
+                        if simple
                             && matches!(nodes[0], Node::Range(..))
                             && let Some((key, end)) = self.prefix_range_resolved(si2, &rr)
                         {
                             let start = profile_enabled().then(std::time::Instant::now);
-                            let result = self.prefix_sum(key, end);
-                            if let Some(t) = start { prof_record("SUM#prefix", t.elapsed().as_secs_f64()); }
+                            let result = self.prefix_agg(id, key, end);
+                            if let Some(t) = start { prof_record("AGG#prefix", t.elapsed().as_secs_f64()); }
                             return result;
                         }
                         let sum_spec = if id == FuncId::SumIf && nodes.len() >= 3 {
@@ -6201,7 +6408,7 @@ impl<'a> Calc<'a> {
                                 FuncId::Min => 7,
                                 _ => 8,
                             },
-                            crit: String::new(),
+                            crit: CritCacheKey::None,
                         };
                         if let Some(v) = self.agg_cache.get(&key) {
                             self.agg_hits += 1;
@@ -6260,9 +6467,9 @@ impl<'a> Calc<'a> {
         let range_tuple = (si2, rr.r1(), rr.c1(), rr.r2(), rr.c2());
         if let Err(e) = functions::check_legacy_key(crit_val) { return FValue::Error(e); }
         let crit_key = if id == FuncId::CountBlank {
-            "\x00T:".to_string()
+            CritCacheKey::BlankStr
         } else {
-            crit_cache_key(crit_val)
+            CritCacheKey::from_fvalue(crit_val)
         };
         let key = AggCacheKey {
             range: range_tuple,
@@ -6305,7 +6512,15 @@ impl<'a> Calc<'a> {
                     }
                     g
                 });
-                if self.requested.is_none()
+                // P1-1: route single-column COUNTIF/COUNTBLANK (>= 256 rows) through persistent/pass-cached
+                // `SharedCondColumn` (O(log N) sorted_nums / O(1) collated_text_rows & typed_dict) BEFORE
+                // falling back to scanning or `Vec<FValue>` materialization!
+                if let Some(gk_val) = gk
+                    && let Some(fast_count) =
+                        self.try_eval_countif_cond_col(gk_val, &cond_crit, id == FuncId::CountBlank)
+                {
+                    fast_count
+                } else if self.requested.is_none()
                     && let Some(ix) = gk
                         .and_then(|g| self.count_indexes.lookup_ready(g, &c))
                         .or_else(|| {
@@ -6451,6 +6666,24 @@ impl<'a> Calc<'a> {
             }
             if id != FuncId::AverageIf {
                 return self.call_generic_id(id, name.as_str(), nodes, si);
+            }
+        }
+        if bound.is_none()
+            && matches!(
+                id,
+                FuncId::Rank
+                    | FuncId::RankEq
+                    | FuncId::Large
+                    | FuncId::Small
+                    | FuncId::Percentile
+                    | FuncId::PercentileInc
+                    | FuncId::Quartile
+                    | FuncId::QuartileInc
+            )
+            || (bound.is_none() && name.as_str() == "RANK.AVG")
+        {
+            if let Some(fast) = self.try_eval_sorted_stat(id, name.as_str(), nodes, si) {
+                return fast;
             }
         }
         if bound.is_none()
@@ -8242,6 +8475,7 @@ impl<'a> Calc<'a> {
         let rows_per_col = (r2 - r1 + 1) as usize;
         for col in c1..=c2 {
             let pages = sheet.cf_pages((r1, col, r2, col));
+            let mut check_cursor = self.parallel_values.map(|pv| pv.col_cursor(si, col, r1));
             for p in &pages {
                 let crate::store::ColSlab::Mixed(cs) = p.cells.as_ref() else {
                     continue;
@@ -8254,7 +8488,7 @@ impl<'a> Calc<'a> {
                         if self.has_memo(k) {
                             continue;
                         }
-                        if self.parallel_values.is_some_and(|pv| pv.is_ready(k)) {
+                        if check_cursor.as_mut().is_some_and(|cur| cur.get(abs_row).is_some()) {
                             continue;
                         }
                         let out_of_scope_valid =
@@ -8265,6 +8499,7 @@ impl<'a> Calc<'a> {
                     }
                 }
             }
+            let mut agg_cursor = self.parallel_values.map(|pv| pv.col_cursor(si, col, r1));
             for (pi, p) in pages.iter().enumerate() {
                 if (pi & 31) == 31 && self.check_abort() {
                     return false;
@@ -8370,8 +8605,8 @@ impl<'a> Calc<'a> {
                                 let k = (si, abs_row, col);
                                 let fv = if let Some(m) = self.get_memo(k) {
                                     m.scalar()
-                                } else if let Some(pv) = self.parallel_values
-                                    && let Some(val) = pv.get(k)
+                                } else if let Some(val) =
+                                    agg_cursor.as_mut().and_then(|cur| cur.get(abs_row))
                                 {
                                     val.scalar()
                                 } else {
@@ -8914,6 +9149,16 @@ impl<'a> Calc<'a> {
                     if cr != cond_gk || vr != Some(val_gk) {
                         return None;
                     }
+                    let _sf = shared_ref.map(|s| {
+                        s.ordered_cond_mu[SharedCalcCaches::shard_idx(&(vr, cr, mm))]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                    });
+                    if let Some(s) = shared_ref
+                        && let Some(hit) = s.get_ordered(vr, cr, mm)
+                    {
+                        return Some(hit);
+                    }
                     self.wb
                         .sheets
                         .get(cond_gk.0)
@@ -8949,11 +9194,7 @@ impl<'a> Calc<'a> {
         if let conditional_index::CondCritKind::Number { op: "=", val: target } = crit.kind
             && target.is_finite()
             && !cond_sc.has_coerced_non_strict
-            && (!cond_sc.has_non_num
-                || !cond_sc
-                    .pages
-                    .iter()
-                    .any(|p| p.nonempty_mask != p.coerced_ok))
+            && (!cond_sc.has_non_num || !cond_sc.has_non_coerced_text)
             && let Some(sorted) = cond_sc.sorted_nums()
         {
             let target = if target == 0.0 { 0.0 } else { target };
@@ -9007,6 +9248,357 @@ impl<'a> Calc<'a> {
         }
 
         None
+    }
+
+    /// P1-1: O(log N) / O(1) `COUNTIF` & `COUNTBLANK` on single-column ranges (>= 256 rows)
+    /// reusing the persistent/pass-cached `SharedCondColumn` (including dirty & full-recalc overlays).
+    fn try_eval_countif_cond_col(
+        &mut self,
+        gk: RangeKey,
+        crit: &conditional_index::CondCrit,
+        is_countblank: bool,
+    ) -> Option<FValue> {
+        use conditional_index::CondCritKind;
+        let (_, r1, c1, r2, c2) = gk;
+        if c1 != c2 || (r2 - r1 + 1) < 256 {
+            return None;
+        }
+        let cond_sc = self.shared_cond_col_internal(gk)?;
+
+        if is_countblank || matches!(crit.kind, CondCritKind::BlankOrEmptyStr) {
+            if !cond_sc.has_empty && !cond_sc.has_non_num {
+                return Some(FValue::number(0.0));
+            }
+            let dict = cond_sc.typed_dict()?;
+            let empty_cells = dict.get(&lookup_cache::CondKey::Empty).map_or(0, |v| v.len());
+            let empty_str_key = lookup_cache::CondKey::Text("".into());
+            let empty_strs = dict.get(&empty_str_key).map_or(0, |v| v.len());
+            return Some(FValue::number((empty_cells + empty_strs) as f64));
+        }
+
+        match &crit.kind {
+            CondCritKind::EmptyOnly => {
+                if !cond_sc.has_empty {
+                    return Some(FValue::number(0.0));
+                }
+                let dict = cond_sc.typed_dict()?;
+                let n = dict.get(&lookup_cache::CondKey::Empty).map_or(0, |v| v.len());
+                Some(FValue::number(n as f64))
+            }
+            CondCritKind::NonEmpty => {
+                if !cond_sc.has_empty {
+                    return Some(FValue::number(cond_sc.len as f64));
+                }
+                let dict = cond_sc.typed_dict()?;
+                let empty_cells = dict.get(&lookup_cache::CondKey::Empty).map_or(0, |v| v.len());
+                Some(FValue::number(cond_sc.len.saturating_sub(empty_cells) as f64))
+            }
+            CondCritKind::Never => Some(FValue::number(0.0)),
+            CondCritKind::Number { op, val } => {
+                if !val.is_finite() || cond_sc.has_coerced_non_strict {
+                    return None;
+                }
+                if matches!(*op, "=" | "<>") && cond_sc.has_non_num && cond_sc.has_non_coerced_text {
+                    return None;
+                }
+                let sorted = cond_sc.sorted_nums()?;
+                let target = if *val == 0.0 { 0.0 } else { *val };
+                let lo = sorted.partition_point(|&(v, _)| v < target);
+                let hi = sorted.partition_point(|&(v, _)| v <= target);
+                let count = match *op {
+                    "=" => hi - lo,
+                    "<" => lo,
+                    "<=" => hi,
+                    ">" => sorted.len() - hi,
+                    ">=" => sorted.len() - lo,
+                    "<>" => cond_sc.len.saturating_sub(hi - lo),
+                    _ => return None,
+                };
+                Some(FValue::number(count as f64))
+            }
+            CondCritKind::Text {
+                op: "=",
+                lower,
+                wild: false,
+            } if !lower.is_empty() => {
+                if !cond_sc.has_non_num && !cond_sc.has_coerced_non_strict {
+                    return Some(FValue::number(0.0));
+                }
+                let collated = cond_sc.collated_text_rows()?;
+                let n = collated.get(lower).map_or(0, |rows| rows.len());
+                Some(FValue::number(n as f64))
+            }
+            CondCritKind::Text {
+                op: "=",
+                lower,
+                wild: true,
+            } => {
+                if !cond_sc.has_non_num && !cond_sc.has_coerced_non_strict {
+                    return Some(FValue::number(0.0));
+                }
+                let dict = cond_sc.typed_dict()?;
+                let mut total = 0usize;
+                for (k, rows) in dict.iter() {
+                    if let lookup_cache::CondKey::Text(s) = k
+                        && functions::wildcard_match_ci(lower, s)
+                    {
+                        total += rows.len();
+                    }
+                }
+                Some(FValue::number(total as f64))
+            }
+            CondCritKind::ExactBool { op: "=", val } => {
+                if !cond_sc.has_bool {
+                    return Some(FValue::number(0.0));
+                }
+                let dict = cond_sc.typed_dict()?;
+                let n = dict.get(&lookup_cache::CondKey::Bool(*val)).map_or(0, |v| v.len());
+                Some(FValue::number(n as f64))
+            }
+            CondCritKind::ExactError { op: "=", err } => {
+                if !cond_sc.has_error {
+                    return Some(FValue::number(0.0));
+                }
+                let dict = cond_sc.typed_dict()?;
+                let n = dict.get(&lookup_cache::CondKey::Error(*err)).map_or(0, |v| v.len());
+                Some(FValue::number(n as f64))
+            }
+            _ => None,
+        }
+    }
+
+    /// P1-6: Cached sorted strict-finite numbers vector per `RangeKey` (shared across workers)
+    /// turning 50k `RANK`/`LARGE`/`SMALL`/`PERCENTILE`/`QUARTILE` calls from O(F*N log N) into O(N log N + F log N).
+    fn get_or_build_sorted_nums(&mut self, rk: RangeKey) -> Option<std::sync::Arc<Vec<f64>>> {
+        if let Some(v) = self.sorted_nums_cache.get(&rk) {
+            return Some(v.clone());
+        }
+        if let Some(s) = self.shared
+            && let Some(v) = s.get_sorted_nums(rk)
+        {
+            if self.sorted_nums_cache.len() < 64 {
+                self.sorted_nums_cache.insert(rk, v.clone());
+            }
+            return Some(v);
+        }
+        let (_, r1, c1, r2, c2) = rk;
+        let area = ((r2 - r1 + 1) as usize).saturating_mul((c2 - c1 + 1) as usize);
+        if area < 64 || area > MAX_ARRAY_CELLS {
+            return None;
+        }
+        let mut nums = if c1 == c2
+            && area >= 256
+            && let Some(sc) = self.shared_cond_col_internal(rk)
+        {
+            if sc.has_error || sc.has_non_finite {
+                return None;
+            }
+            let mut v = Vec::with_capacity(sc.len);
+            if !sc.has_coerced_non_strict
+                && let Some(sorted) = sc.sorted_nums()
+            {
+                for &(_, row_off) in sorted.iter() {
+                    if let Some(n) = sc.strict_number_opt_at(row_off as usize) {
+                        v.push(n);
+                    }
+                }
+            } else {
+                for ro in 0..sc.len {
+                    if let Some(n) = sc.strict_number_opt_at(ro) {
+                        v.push(n);
+                    }
+                }
+            }
+            v.sort_unstable_by(f64::total_cmp);
+            v
+        } else {
+            let data = self.materialize_range(rk, area).ok()?;
+            if self.requested.is_some() || self.aborted {
+                return None;
+            }
+            let mut v = Vec::with_capacity(data.len().min(65_536));
+            for cell in data.iter() {
+                match cell {
+                    FValue::Number(n) => {
+                        if !n.is_finite() {
+                            return None;
+                        }
+                        v.push(*n);
+                    }
+                    FValue::Error(_) => return None,
+                    _ => {}
+                }
+            }
+            v.sort_unstable_by(f64::total_cmp);
+            v
+        };
+        nums.shrink_to_fit();
+        let arc = std::sync::Arc::new(nums);
+        if self.requested.is_none() && !self.aborted {
+            if let Some(s) = self.shared {
+                s.put_sorted_nums(rk, arc.clone());
+            }
+            if self.sorted_nums_cache.len() < 64 {
+                self.sorted_nums_cache.insert(rk, arc.clone());
+            }
+        }
+        Some(arc)
+    }
+
+    fn try_eval_sorted_stat(
+        &mut self,
+        id: FuncId,
+        name: &str,
+        nodes: &[Node],
+        si: usize,
+    ) -> Option<FValue> {
+        let is_rank_avg = name == "RANK.AVG";
+        let is_rank = matches!(id, FuncId::Rank | FuncId::RankEq) || is_rank_avg;
+        let range_arg_idx = if is_rank { 1 } else { 0 };
+        if nodes.len() < 2 || (is_rank && nodes.len() > 3) || (!is_rank && nodes.len() != 2) {
+            return None;
+        }
+        let rr = self.resolve_range_node(nodes.get(range_arg_idx)?, si)?;
+        if rr.is_3d() || rr.is_ext() {
+            return None;
+        }
+        let target_si = self.sheet_index(rr.sheet.as_deref(), si).ok()?;
+        let gk = self.grid_key_coords(target_si, rr.r1(), rr.c1(), rr.r2(), rr.c2())?;
+        let area = ((gk.3 - gk.1 + 1) as usize).saturating_mul((gk.4 - gk.2 + 1) as usize);
+        if area < 64 {
+            return None;
+        }
+        if is_rank {
+            let x_val = self.eval_node(&nodes[0], si);
+            if self.requested.is_some() {
+                return Some(FValue::Error(ErrKind::Ref));
+            }
+            if matches!(x_val, FValue::Array(_)) {
+                return None;
+            }
+            let ord_val = if let Some(ord_node) = nodes.get(2) {
+                let ov = self.eval_node(ord_node, si);
+                if self.requested.is_some() {
+                    return Some(FValue::Error(ErrKind::Ref));
+                }
+                if matches!(ov, FValue::Array(_)) {
+                    return None;
+                }
+                Some(ov)
+            } else {
+                None
+            };
+            // Match `functions::rank` / `extra::rank_avg` error priority strictly:
+            // (1) ref range errors, (2) x error/coercion, (3) order error/coercion.
+            let Some(sorted) = self.get_or_build_sorted_nums(gk) else {
+                return if self.requested.is_some() {
+                    Some(FValue::Error(ErrKind::Ref))
+                } else {
+                    None
+                };
+            };
+            let x = match x_val.to_number() {
+                Ok(n) => n,
+                Err(e) => return Some(FValue::Error(e)),
+            };
+            let asc = match ord_val {
+                None | Some(FValue::Empty) => false,
+                Some(other) => match other.to_number() {
+                    Ok(n) => n != 0.0,
+                    Err(e) => return Some(FValue::Error(e)),
+                },
+            };
+            let n = sorted.len();
+            if is_rank_avg {
+                let lo = sorted.partition_point(|&y| y < x);
+                let hi = sorted.partition_point(|&y| y <= x);
+                if lo == hi {
+                    return Some(FValue::Error(ErrKind::Na));
+                }
+                let avg = if asc {
+                    (lo + 1 + hi) as f64 / 2.0
+                } else {
+                    (2 * n - hi - lo + 1) as f64 / 2.0
+                };
+                return Some(FValue::number(avg));
+            }
+            if asc {
+                let lo = sorted.partition_point(|&y| y < x);
+                if sorted.get(lo).is_some_and(|&y| y == x) {
+                    return Some(FValue::number((lo + 1) as f64));
+                }
+                return Some(FValue::Error(ErrKind::Na));
+            }
+            let hi = sorted.partition_point(|&y| y <= x);
+            if hi > 0 && sorted[hi - 1] == x {
+                return Some(FValue::number((n - hi + 1) as f64));
+            }
+            return Some(FValue::Error(ErrKind::Na));
+        }
+
+        // LARGE / SMALL / PERCENTILE(.INC) / QUARTILE(.INC)
+        let k_val = self.eval_node(&nodes[1], si);
+        if self.requested.is_some() {
+            return Some(FValue::Error(ErrKind::Ref));
+        }
+        if matches!(k_val, FValue::Array(_)) {
+            return None;
+        }
+        let Some(sorted) = self.get_or_build_sorted_nums(gk) else {
+            return if self.requested.is_some() {
+                Some(FValue::Error(ErrKind::Ref))
+            } else {
+                None
+            };
+        };
+        let n = sorted.len();
+        let k_f = match k_val.to_number() {
+            Ok(v) => v,
+            Err(e) => return Some(FValue::Error(e)),
+        };
+        match id {
+            FuncId::Large | FuncId::Small => {
+                if !k_f.is_finite() {
+                    return Some(FValue::Error(ErrKind::Num));
+                }
+                let k = k_f.trunc() as i64;
+                if k < 1 || k as usize > n {
+                    return Some(FValue::Error(ErrKind::Num));
+                }
+                let idx = if id == FuncId::Large {
+                    n - k as usize
+                } else {
+                    k as usize - 1
+                };
+                Some(FValue::number(sorted[idx]))
+            }
+            FuncId::Percentile | FuncId::PercentileInc => {
+                if n == 0 || !(0.0..=1.0).contains(&k_f) {
+                    return Some(FValue::Error(ErrKind::Num));
+                }
+                let pos = k_f * (n - 1) as f64;
+                let lo = pos.floor() as usize;
+                let hi = pos.ceil() as usize;
+                let val = sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo as f64);
+                Some(FValue::number(val))
+            }
+            FuncId::Quartile | FuncId::QuartileInc => {
+                if !k_f.is_finite() {
+                    return Some(FValue::Error(ErrKind::Num));
+                }
+                let q = k_f.trunc() as i64;
+                if !(0..=4).contains(&q) || n == 0 {
+                    return Some(FValue::Error(ErrKind::Num));
+                }
+                let p = q as f64 / 4.0;
+                let pos = p * (n - 1) as f64;
+                let lo = pos.floor() as usize;
+                let hi = pos.ceil() as usize;
+                let val = sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo as f64);
+                Some(FValue::number(val))
+            }
+            _ => None,
+        }
     }
 
     /// Zero-materialization single-column page streaming for `COUNTIF` (and `SUMIF` text pre-index).
@@ -9312,6 +9904,7 @@ impl<'a> Calc<'a> {
         let mut text_entries = 0usize;
         let mut text_overflow = false;
 
+        let mut pv_cursor = self.parallel_values.map(|pv| pv.col_cursor(si, col, r1));
         for (pi, p) in pages.iter().enumerate() {
             if (pi & 31) == 31 && self.check_abort() {
                 return None;
@@ -9424,8 +10017,8 @@ impl<'a> Calc<'a> {
                             let k = (si, abs_row, col);
                             let fv = if let Some(m) = self.get_memo(k) {
                                 m.scalar()
-                            } else if let Some(pv) = self.parallel_values
-                                && let Some(val) = pv.get(k)
+                            } else if let Some(val) =
+                                pv_cursor.as_mut().and_then(|cur| cur.get(abs_row))
                             {
                                 val.scalar()
                             } else if self.outside_scope(k) && !callable_cache_candidate(&cell.value) {
@@ -9486,25 +10079,96 @@ impl<'a> Calc<'a> {
         if c1_c != c2_c || (r2_c - r1_c + 1) < 256 || self.check_abort() {
             return None;
         }
+        // 1. O(1) zero-lock per-Calc cache (both positive hits and structurally ineligible `None`).
+        if let Some(hit) = self.cond_col_cache.get(&rk) {
+            return hit.clone();
+        }
+        // 2. O(1) pass-local shared cache across concurrent workers (critical for dirty/formula overlays!).
+        if let Some(s) = self.shared
+            && let Some(hit) = s.get_shared_cond_col(rk)
+        {
+            if self.cond_col_cache.len() < 128 {
+                self.cond_col_cache.insert(rk, hit.clone());
+            }
+            return hit;
+        }
+        // 3. Sharded single-flight lock so concurrent workers never build the same column twice.
+        let _sf = self.shared.map(|s| {
+            s.cond_build_mu[SharedCalcCaches::shard_idx(&rk)]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        });
+        if let Some(s) = self.shared
+            && let Some(hit) = s.get_shared_cond_col(rk)
+        {
+            if self.cond_col_cache.len() < 128 {
+                self.cond_col_cache.insert(rk, hit.clone());
+            }
+            return hit;
+        }
+
         let sheet = self.wb.sheets.get(si_c)?;
         let col_u32 = c1_c as u32;
         let has_scope = self.scope.is_some() || self.fast_scope.is_some();
-        let overlay_cb = |abs_row: u32| self.ready_dirty_value_at(si_c, abs_row, col_u32);
+        let has_stable_overlay_src =
+            has_scope || self.parallel_values.is_some() || self.batch_results.is_some();
+        let has_overlay_src =
+            has_stable_overlay_src || !self.memo.is_empty() || !self.memo_overflow.is_empty();
+        let overlay_all_formulas = !has_scope && has_overlay_src;
+        let cursor = std::cell::RefCell::new(
+            self.parallel_values
+                .map(|pv| pv.col_cursor(si_c, col_u32, r1_c as u32)),
+        );
+        let overlay_cb = |abs_row: u32| -> Option<crate::Value> {
+            let k = (si_c, abs_row, col_u32);
+            if let Some(m) = self.get_memo(k) {
+                return Some(from_fvalue(&m.scalar()));
+            }
+            if let Some(cur) = cursor.borrow_mut().as_mut()
+                && let Some(v) = cur.get(abs_row)
+            {
+                return Some(from_fvalue(&v.scalar()));
+            }
+            None
+        };
         let eval_scope = lookup_cache::LookupEvalScope {
             scope: self.scope,
             fast_scope: self.fast_scope,
-            overlay: has_scope.then_some(&overlay_cb as &dyn Fn(u32) -> Option<crate::Value>),
+            overlay: has_overlay_src.then_some(&overlay_cb as &dyn Fn(u32) -> Option<crate::Value>),
+            overlay_all_formulas,
             cancel: self.cancel,
             deadline: self.deadline,
         };
-        let (sc, reads) = sheet
+        match sheet
             .shared_lookup
-            .get_or_build_cond_column(sheet, rk, &eval_scope)?;
-        self.range_reads += reads;
-        if self.check_abort() {
-            return None;
+            .get_or_build_cond_column_status(sheet, rk, &eval_scope)
+        {
+            lookup_cache::CondBuildResult::Ready(sc, reads) => {
+                self.range_reads += reads;
+                if self.check_abort() {
+                    return None;
+                }
+                if let Some(s) = self.shared {
+                    s.put_shared_cond_col(rk, Some(sc.clone()));
+                }
+                if self.cond_col_cache.len() < 128 {
+                    self.cond_col_cache.insert(rk, Some(sc.clone()));
+                }
+                Some(sc)
+            }
+            lookup_cache::CondBuildResult::Ineligible => {
+                if has_stable_overlay_src && !self.check_abort() {
+                    if let Some(s) = self.shared {
+                        s.put_shared_cond_col(rk, None);
+                    }
+                    if self.cond_col_cache.len() < 128 {
+                        self.cond_col_cache.insert(rk, None);
+                    }
+                }
+                None
+            }
+            lookup_cache::CondBuildResult::Unready => None,
         }
-        Some(sc)
     }
 
     fn try_eval_criteria_lazy(&mut self, id: FuncId, name: &str, nodes: &[Node], si: usize) -> Option<FValue> {
@@ -9833,14 +10497,92 @@ impl<'a> Calc<'a> {
             None
         };
 
-        // Pre-resolve single-column `SharedCondColumn`s once (supports O(1) FastScope + dirty overlay!)
+        let (amounts, conditions) = split_ranges(function, &key.ranges)?;
+        let &(_, r1, c1, r2, c2) = key.ranges.first()?;
+        let area = ((r2 - r1 + 1) * (c2 - c1 + 1)) as usize;
+
+        // Fast zero-alloc check for exact-equality `GroupedCriteria` BEFORE touching `SharedCondColumn`!
+        let mut grouped_numeric_buf = [false; 8];
+        let mut grouped_numeric_vec: Vec<bool> = Vec::new();
+        let grouped_eligible = sparse_average.is_none()
+            && !(c2 > c1 && area > 200_000)
+            && !(conditions.len() == 1 && crits[0].numeric_bounds().is_some())
+            && key.ranges.iter().all(|r| functions::range_cell_len(*r) >= 256)
+            && crits.len() == conditions.len()
+            && {
+                let mut ok = true;
+                for (i, cc) in crits.iter().enumerate() {
+                    let is_num = match &cc.kind {
+                        conditional_index::CondCritKind::Number { op: "=", val }
+                            if val.is_finite() =>
+                        {
+                            true
+                        }
+                        conditional_index::CondCritKind::Text {
+                            op: "=",
+                            lower,
+                            wild: false,
+                        } if !lower.is_empty() => false,
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    };
+                    if crits.len() <= 8 {
+                        grouped_numeric_buf[i] = is_num;
+                    } else {
+                        grouped_numeric_vec.push(is_num);
+                    }
+                }
+                ok
+            };
+        let grouped_numeric: &[bool] = if crits.len() <= 8 {
+            &grouped_numeric_buf[..crits.len()]
+        } else {
+            &grouped_numeric_vec
+        };
+
+        let mut ans: Option<FValue> = None;
+        let mut grouped_already_attempted = false;
+        if grouped_eligible {
+            let group_slot = usize::from(key.function == 1);
+            if let Some(local_res) = self.grouped_criteria[group_slot].try_answer_cached_typed(
+                function,
+                amounts,
+                conditions,
+                grouped_numeric,
+                &crits,
+            ) {
+                ans = local_res;
+                grouped_already_attempted = true;
+            } else if let Some(s) = self.shared
+                && let Some(hit) = s.get_grouped(amounts, conditions, grouped_numeric)
+            {
+                ans = hit.answer_typed(function, &crits);
+                self.grouped_criteria[group_slot].cache_shared_entry(
+                    amounts,
+                    conditions,
+                    grouped_numeric,
+                    hit,
+                );
+                grouped_already_attempted = true;
+            }
+        }
+
+        // Lazily resolve single-column `SharedCondColumn`s ONLY on fast-path miss!
+        // `shared_cond_col_internal` hits per-Calc `cond_col_cache` -> `SharedCalcCaches::shared_cond_cols`
+        // -> sharded single-flight `cond_build_mu`, so each dirty/formula column builds at most ONCE!
         let all_single_cols_256 = key
             .ranges
             .iter()
             .all(|r| r.2 == r.4 && (r.3 - r.1 + 1) >= 256);
         let mut resolved_cond_cols: Vec<(RangeKey, std::sync::Arc<lookup_cache::SharedCondColumn>)> =
             Vec::new();
-        if all_single_cols_256 && sparse_average.is_none() {
+        if ans.is_none()
+            && all_single_cols_256
+            && sparse_average.is_none()
+            && !(c2 > c1 && area > 200_000)
+        {
             let mut ok = true;
             for &rk in &key.ranges {
                 if let Some((_, sc)) = resolved_cond_cols.iter().find(|(k, _)| *k == rk) {
@@ -9866,85 +10608,85 @@ impl<'a> Calc<'a> {
             return Some(FValue::Error(ErrKind::Value));
         }
 
-        let (amounts, conditions) = split_ranges(function, &key.ranges)?;
-        let &(_, r1, c1, r2, c2) = key.ranges.first()?;
-        let area = ((r2 - r1 + 1) * (c2 - c1 + 1)) as usize;
-
         // 1. OrderedCriteria (<, <=, >, >=, <>) via typed `query_typed_lazy`
-        let mut ans = if sparse_average.is_some() {
-            sparse_average
-        } else if c2 > c1 && area > 200_000 {
-            self.scan_sparse_ifs_typed(function, amounts, conditions, &crits, area)
-        } else if conditions.len() == 1 && crits[0].numeric_bounds().is_some() {
-            let mut ordered = std::mem::take(&mut self.ordered_criteria);
-            let shared_ref = self.shared;
-            let wb_ref = self.wb;
-            let need_mm = matches!(key.function, 4 | 5);
-            let pre_cols = &resolved_cond_cols;
-            let res = ordered.query_typed_lazy(
-                function,
-                amounts,
-                conditions[0],
-                &crits[0],
-                false,
-                &mut |vr, cr| shared_ref.and_then(|s| s.get_ordered(vr, cr, need_mm)),
-                &mut |vr, cr, built| {
-                    if let Some(s) = shared_ref {
-                        s.put_ordered(vr, cr, need_mm, built);
-                    }
-                },
-                &mut |rk| {
-                    rk.2 == rk.4
-                        && wb_ref
+        if ans.is_none() {
+            ans = if sparse_average.is_some() {
+                sparse_average
+            } else if c2 > c1 && area > 200_000 {
+                self.scan_sparse_ifs_typed(function, amounts, conditions, &crits, area)
+            } else if conditions.len() == 1 && crits[0].numeric_bounds().is_some() {
+                let mut ordered = std::mem::take(&mut self.ordered_criteria);
+                let shared_ref = self.shared;
+                let wb_ref = self.wb;
+                let need_mm = matches!(key.function, 4 | 5);
+                let pre_cols = &resolved_cond_cols;
+                let res = ordered.query_typed_lazy(
+                    function,
+                    amounts,
+                    conditions[0],
+                    &crits[0],
+                    false,
+                    &mut |vr, cr| shared_ref.and_then(|s| s.get_ordered(vr, cr, need_mm)),
+                    &mut |vr, cr, built| {
+                        if let Some(s) = shared_ref {
+                            s.put_ordered(vr, cr, need_mm, built);
+                        }
+                    },
+                    &mut |rk| {
+                        rk.2 == rk.4
+                            && wb_ref
+                                .sheets
+                                .get(rk.0)
+                                .is_some_and(|sh| sh.shared_lookup.has_cond_column(rk))
+                    },
+                    &mut |vr, cr, mm| {
+                        let _sf = shared_ref.map(|s| {
+                            s.ordered_cond_mu[SharedCalcCaches::shard_idx(&(vr, cr, mm))]
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                        });
+                        if let Some(s) = shared_ref
+                            && let Some(hit) = s.get_ordered(vr, cr, mm)
+                        {
+                            return Some(hit);
+                        }
+                        let cond_sc = pre_cols.iter().find(|(k, _)| *k == cr).map(|(_, c)| c)?;
+                        let val_sc = match vr {
+                            Some(v) => Some(pre_cols.iter().find(|(k, _)| *k == v).map(|(_, c)| c)?),
+                            None => None,
+                        };
+                        wb_ref
                             .sheets
-                            .get(rk.0)
-                            .is_some_and(|sh| sh.shared_lookup.has_cond_column(rk))
-                },
-                &mut |vr, cr, mm| {
-                    let _sf = shared_ref.map(|s| {
-                        s.ordered_cond_mu.lock().unwrap_or_else(|e| e.into_inner())
-                    });
-                    if let Some(s) = shared_ref
-                        && let Some(hit) = s.get_ordered(vr, cr, mm)
-                    {
-                        return Some(hit);
-                    }
-                    let cond_sc = pre_cols.iter().find(|(k, _)| *k == cr).map(|(_, c)| c)?;
-                    let val_sc = match vr {
-                        Some(v) => Some(pre_cols.iter().find(|(k, _)| *k == v).map(|(_, c)| c)?),
-                        None => None,
-                    };
-                    wb_ref
-                        .sheets
-                        .get(cr.0)
-                        .and_then(|sh| {
-                            sh.shared_lookup.get_or_build_ordered_persistent(
-                                vr,
-                                cr,
-                                mm,
-                                cond_sc,
-                                val_sc,
-                            )
-                        })
-                        .or_else(|| {
-                            conditional_index::BuiltOrdered::build_from_cond(
-                                cond_sc,
-                                val_sc.map(std::sync::Arc::as_ref),
-                                mm,
-                            )
-                            .map(std::sync::Arc::new)
-                        })
-                },
-                &mut |rk| {
-                    let len = ((rk.3 - rk.1 + 1) as usize).saturating_mul((rk.4 - rk.2 + 1) as usize);
-                    self.materialize_range(rk, len).ok()
-                },
-            );
-            self.ordered_criteria = ordered;
-            res
-        } else {
-            None
-        };
+                            .get(cr.0)
+                            .and_then(|sh| {
+                                sh.shared_lookup.get_or_build_ordered_persistent(
+                                    vr,
+                                    cr,
+                                    mm,
+                                    cond_sc,
+                                    val_sc,
+                                )
+                            })
+                            .or_else(|| {
+                                conditional_index::BuiltOrdered::build_from_cond(
+                                    cond_sc,
+                                    val_sc.map(std::sync::Arc::as_ref),
+                                    mm,
+                                )
+                                .map(std::sync::Arc::new)
+                            })
+                    },
+                    &mut |rk| {
+                        let len = ((rk.3 - rk.1 + 1) as usize).saturating_mul((rk.4 - rk.2 + 1) as usize);
+                        self.materialize_range(rk, len).ok()
+                    },
+                );
+                self.ordered_criteria = ordered;
+                res
+            } else {
+                None
+            };
+        }
         if self.requested.is_some() {
             return Some(FValue::Error(ErrKind::Ref));
         }
@@ -9952,63 +10694,23 @@ impl<'a> Calc<'a> {
             return Some(FValue::Error(ErrKind::Value));
         }
 
-        // 2. GroupedCriteria (multi-column exact equality group-by hash table, only for plain exact standard criteria!)
-        // P1-4 & P1-5b: format numeric criteria via exact IEEE-754 round-trip (`to_string`, not 15-digit
-        // `format_number`), guard text criteria against re-parsing as numbers/ops/bools/errors, and bail
-        // on numeric criteria whose condition column contains non-coerced text (formatted numbers/dates, #99).
+        // 2. GroupedCriteria (multi-column exact equality group-by hash table, direct typed zero-roundtrip!)
+        // Cross-bucket #99: bail on numeric criteria whose condition column contains non-coerced text
+        // (formatted numbers/dates) checked in O(1) via `SharedCondColumn::has_non_coerced_text`.
         let grouped_safe_for_formatted_text = !crits.iter().enumerate().any(|(ci, cc)| {
             matches!(cc.kind, conditional_index::CondCritKind::Number { op: "=", .. })
                 && conditions.get(ci).is_some_and(|rk| {
                     resolved_cond_cols
                         .iter()
                         .find(|(k, _)| *k == *rk)
-                        .is_some_and(|(_, sc)| {
-                            sc.has_non_num
-                                && sc.pages.iter().any(|p| p.nonempty_mask != p.coerced_ok)
-                        })
+                        .is_some_and(|(_, sc)| sc.has_non_num && sc.has_non_coerced_text)
                 })
         });
         if ans.is_none()
+            && grouped_eligible
+            && !grouped_already_attempted
             && grouped_safe_for_formatted_text
-            && let Some(grouped_criteria) = scalar_criteria
-                .iter()
-                .zip(crits.iter())
-                .map(|(rv, cc)| match (rv, &cc.kind) {
-                    (
-                        FValue::Number(_) | FValue::Text(_),
-                        conditional_index::CondCritKind::Number { op: "=", val },
-                    ) if val.is_finite() => {
-                        let v = if *val == 0.0 { 0.0 } else { *val };
-                        Some(v.to_string())
-                    }
-                    (
-                        FValue::Text(s),
-                        conditional_index::CondCritKind::Text {
-                            op: "=",
-                            wild: false,
-                            ..
-                        },
-                    ) if !s.is_empty() && !matches!(s.as_bytes()[0], b'=' | b'<' | b'>') => {
-                        let trimmed = s.trim();
-                        if trimmed.parse::<f64>().is_err()
-                            && !trimmed.eq_ignore_ascii_case("TRUE")
-                            && !trimmed.eq_ignore_ascii_case("FALSE")
-                            && !trimmed.starts_with('#')
-                        {
-                            Some(s.to_string())
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                })
-                .collect::<Option<Vec<String>>>()
         {
-            let grouped_key = CriteriaKey {
-                function: key.function,
-                ranges: key.ranges.clone(),
-                criteria: grouped_criteria,
-            };
             let group_slot = usize::from(key.function == 1);
             let mut grouped = std::mem::take(&mut self.grouped_criteria[group_slot]);
             let shared_ref = self.shared;
@@ -10016,8 +10718,11 @@ impl<'a> Calc<'a> {
             let cancel_ref = self.cancel;
             let deadline_ref = self.deadline;
             let pre_cols = &resolved_cond_cols;
-            let res = grouped.lookup_lazy(
-                &grouped_key,
+            let res = grouped.lookup_typed_lazy(
+                function,
+                amounts,
+                conditions,
+                &crits,
                 &mut |vr, cr, nm| {
                     if let Some(hit) = shared_ref.and_then(|s| s.get_grouped(vr, cr, nm)) {
                         return Some(hit);
@@ -10053,6 +10758,16 @@ impl<'a> Calc<'a> {
                     if pre_cols.is_empty() {
                         return None;
                     }
+                    let _sf = shared_ref.map(|s| {
+                        s.grouped_build_mu[SharedCalcCaches::shard_idx(&(vr, cr))]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                    });
+                    if let Some(s) = shared_ref
+                        && let Some(hit) = s.get_grouped(vr, cr, nm)
+                    {
+                        return Some(hit);
+                    }
                     let mut c_scs = Vec::with_capacity(cr.len());
                     for &rk in cr {
                         c_scs.push(pre_cols.iter().find(|(k, _)| *k == rk)?.1.clone());
@@ -10061,6 +10776,17 @@ impl<'a> Calc<'a> {
                         Some(v) => Some(pre_cols.iter().find(|(k, _)| *k == v)?.1.clone()),
                         None => None,
                     };
+                    if let Some(&first_cr) = cr.first()
+                        && let Some(hit) = wb_ref.sheets.get(first_cr.0).and_then(|sh| {
+                            sh.shared_lookup
+                                .get_grouped_persistent(vr, cr, nm, &c_scs, v_sc.as_ref())
+                        })
+                    {
+                        if let Some(s) = shared_ref {
+                            s.put_grouped(vr, cr.to_vec(), nm.to_vec(), hit.clone());
+                        }
+                        return Some(hit);
+                    }
                     let built = std::sync::Arc::new(functions::BuiltGroups::build_from_cond_cols(
                         &c_scs,
                         v_sc.as_deref(),
@@ -10230,31 +10956,52 @@ impl<'a> Calc<'a> {
         Some((key, end))
     }
 
-    fn prefix_sum(&mut self, key: PrefixKey, end: i64) -> FValue {
+    fn prefix_agg(&mut self, id: FuncId, key: PrefixKey, end: i64) -> FValue {
         let (si, row, col, vertical) = key;
         let start = if vertical { row } else { col };
-        if end < start { return FValue::number(0.0); }
+        if end < start {
+            return match id {
+                FuncId::Average => FValue::Error(ErrKind::Div0),
+                _ => FValue::number(0.0),
+            };
+        }
         let range = if vertical { (si, row, col, end, col) } else { (si, row, col, row, end) };
         let length = (end - start + 1) as usize;
         let mut prefix = self.sum_prefixes.remove(&key).unwrap_or_default();
         self.prefix_values -= prefix.len();
-        let mut sum = prefix.last().copied().unwrap_or(Ok(ExcelSum::default()));
+        let mut stats = prefix.last().copied().unwrap_or_default();
         let mut cells = RangeRemainder { range, offsets: prefix.len()..length };
-        while let Some((si,r,c)) = cells.next() {
+        while let Some((si, r, c)) = cells.next() {
             self.range_reads += 1;
             let value = self.cell_value(si, r, c).scalar();
             if self.requested.is_some() {
                 self.range_remainder = Some(cells);
                 return FValue::Error(ErrKind::Ref);
             }
-            if let Ok(ref mut total) = sum {
-                match value {
-                    FValue::Number(v) => total.push(v),
-                    FValue::Error(e) => sum = Err(e),
-                    _ => {}
+            match value {
+                FValue::Empty => {}
+                FValue::Number(v) => {
+                    stats.non_empty += 1;
+                    stats.num_count += 1;
+                    stats.sum.push(v);
+                    if v < stats.min {
+                        stats.min = v;
+                    }
+                    if v > stats.max {
+                        stats.max = v;
+                    }
+                }
+                FValue::Error(e) => {
+                    stats.non_empty += 1;
+                    if stats.first_err.is_none() {
+                        stats.first_err = Some(e);
+                    }
+                }
+                _ => {
+                    stats.non_empty += 1;
                 }
             }
-            prefix.push(sum);
+            prefix.push(stats);
         }
         let result = prefix[length - 1];
         if self.prefix_values + prefix.len() > 1_048_576 {
@@ -10265,7 +11012,30 @@ impl<'a> Calc<'a> {
             self.prefix_values -= nested.len();
         }
         self.prefix_values += self.sum_prefixes[&key].len();
-        result.map(|s| FValue::number(s.finish())).unwrap_or_else(FValue::Error)
+        match id {
+            FuncId::Count => FValue::number(result.num_count as f64),
+            FuncId::CountA => FValue::number(result.non_empty as f64),
+            FuncId::Sum => match result.first_err {
+                Some(e) => FValue::Error(e),
+                None => FValue::number(result.sum.finish()),
+            },
+            FuncId::Average => match result.first_err {
+                Some(e) => FValue::Error(e),
+                None if result.num_count == 0 => FValue::Error(ErrKind::Div0),
+                None => FValue::number(result.sum.finish() / result.num_count as f64),
+            },
+            FuncId::Max => match result.first_err {
+                Some(e) => FValue::Error(e),
+                None if result.num_count == 0 => FValue::number(0.0),
+                None => FValue::number(result.max),
+            },
+            FuncId::Min => match result.first_err {
+                Some(e) => FValue::Error(e),
+                None if result.num_count == 0 => FValue::number(0.0),
+                None => FValue::number(result.min),
+            },
+            _ => FValue::Error(ErrKind::Value),
+        }
     }
 
     /// 表的实际使用范围（通过 Store 页索引 O(pages) 获取，避免全表逐格遍历或 A:A 展开 104 万格）
@@ -10380,14 +11150,50 @@ impl<'a> Calc<'a> {
         let sheet = &self.wb.sheets[si];
         let span = if vertical { key.3 - key.1 } else { key.4 - key.2 };
         if vertical && key.2 == key.4 && span >= 255 {
+            // Pass-local sharded single-flight lock: prevents all N worker threads from
+            // serially rebuilding the same transient formula-column vertical lookup overlay.
+            // Released BEFORE any `cached_grid_coords` fallback to keep the lock DAG strictly acyclic.
+            let _sf = self.shared.map(|s| {
+                s.lookup_build_mu[SharedCalcCaches::shard_idx(&local)]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+            });
+            if let Some(shared) = self.shared
+                && let Some(ix) = shared.get_lookup(local)
+            {
+                self.lookup_index.insert(local, ix.clone());
+                return ix;
+            }
             let col_u32 = key.2 as u32;
             let has_scope = self.scope.is_some() || self.fast_scope.is_some();
-            let overlay_cb = |abs_row: u32| self.ready_dirty_value_at(si, abs_row, col_u32);
+            let has_overlay_src = has_scope
+                || self.parallel_values.is_some()
+                || self.batch_results.is_some()
+                || !self.memo.is_empty()
+                || !self.memo_overflow.is_empty();
+            let overlay_all_formulas = !has_scope && has_overlay_src;
+            let cursor = std::cell::RefCell::new(
+                self.parallel_values
+                    .map(|pv| pv.col_cursor(si, col_u32, key.1 as u32)),
+            );
+            let overlay_cb = |abs_row: u32| -> Option<crate::Value> {
+                let k = (si, abs_row, col_u32);
+                if let Some(m) = self.get_memo(k) {
+                    return Some(from_fvalue(&m.scalar()));
+                }
+                if let Some(cur) = cursor.borrow_mut().as_mut()
+                    && let Some(v) = cur.get(abs_row)
+                {
+                    return Some(from_fvalue(&v.scalar()));
+                }
+                None
+            };
             let eval_scope = lookup_cache::LookupEvalScope {
                 scope: self.scope,
                 fast_scope: self.fast_scope,
-                overlay: has_scope
+                overlay: has_overlay_src
                     .then_some(&overlay_cb as &dyn Fn(u32) -> Option<crate::Value>),
+                overlay_all_formulas,
                 cancel: self.cancel,
                 deadline: self.deadline,
             };
@@ -12769,14 +13575,23 @@ pub(crate) enum SpillProbe {
 /// localized `spill_watch` rectangle instead of forcing `requires_full_recalc()`.
 pub(crate) fn probe_blocked_spill_shape(wb: &Workbook, key: deps::CellKey) -> SpillProbe {
     let (si, r, c) = key;
-    let Some(f) = wb
+    let Some(f_arc) = wb
         .sheets
         .get(si)
-        .and_then(|s| s.formula_of(r, c))
+        .and_then(|s| s.formula_arc_of(r, c))
     else {
         return SpillProbe::NotSpillAnchor;
     };
-    let raw = f.strip_prefix('=').unwrap_or(f);
+    let raw = f_arc.strip_prefix('=').unwrap_or(f_arc);
+    // O(1) fast-reject: pure scalar formulas (`=A1+B1`, `=IF(A1>0,B1,C1)`, etc.) can never
+    // produce a multi-cell spill array — skip `deps::parallel_inputs` and `Calc` allocation!
+    let has_tables = wb.sheets.iter().any(|s| !s.tables.is_empty());
+    if (!has_tables || !raw.contains('['))
+        && compiled::with_eval_arc(f_arc, r, c, |_, _, _, kind| kind != compiled::ScalarKind::None)
+            .unwrap_or(false)
+    {
+        return SpillProbe::NotSpillAnchor;
+    }
     let Some(rects) = deps::parallel_inputs(wb, key, raw) else {
         return SpillProbe::Unresolved;
     };
@@ -12798,7 +13613,6 @@ pub(crate) fn probe_blocked_spill_shape(wb: &Workbook, key: deps::CellKey) -> Sp
             return SpillProbe::Unresolved;
         }
     }
-    let has_tables = wb.sheets.iter().any(|s| !s.tables.is_empty());
     let expanded = if has_tables && raw.contains('[') {
         crate::table::expand_structured_at(wb, si, Some(r), Some(c), raw)
     } else {
@@ -12874,6 +13688,22 @@ fn array_blocked(wb: &Workbook, si: usize, r: u32, c: u32, a: &value::Array, ign
 /// 把求值结果写回工作表（处理旧式 CSE 固定数组区域、动态数组溢出、`Empty -> 0` 落盘与 `#SPILL!`）
 /// 调用方在写入数组前清空旧溢出区域，已被本批次写入的格子也属于冲突。
 pub fn write_back(wb: &mut Workbook, results: Vec<(usize, u32, u32, FValue)>) {
+    // P2-1: build O(1) CSE lookup map per sheet when `arrays.len() > 8` to prevent O(F*A) scan.
+    let cse_maps: Vec<Option<FxHashMap<CellRef, (u32, u32, u32, u32)>>> = wb
+        .sheets
+        .iter()
+        .map(|sh| {
+            (sh.arrays.len() > 8).then(|| {
+                let mut m = FxHashMap::with_capacity_and_hasher(sh.arrays.len(), fxhash::FxBuildHasher);
+                for &(a, rect) in &sh.arrays {
+                    if rect.0 == a.row && rect.1 == a.col && rect.2 >= rect.0 && rect.3 >= rect.1 {
+                        m.entry(a).or_insert(rect);
+                    }
+                }
+                m
+            })
+        })
+        .collect();
     for (si, r, c, v) in results {
         let anchor = CellRef::new(r, c);
         // 旧式 CSE 数组公式（`sheet.arrays`，非 `=TABLE(...)`）：严格裁剪/按 Excel 规则重复或 `#N/A` 填充到固定矩形（`DA-26`）
@@ -12882,11 +13712,14 @@ pub fn write_back(wb: &mut Workbook, results: Vec<(usize, u32, u32, FValue)>) {
                 .formula_of(r, c)
                 .is_some_and(is_table_formula)
         {
-            wb.sheets[si]
-                .arrays
-                .iter()
-                .find(|&&(a, rect)| a == anchor && rect.0 == r && rect.1 == c && rect.2 >= rect.0 && rect.3 >= rect.1)
-                .map(|&(_, rect)| rect)
+            match &cse_maps[si] {
+                Some(map) => map.get(&anchor).copied(),
+                None => wb.sheets[si]
+                    .arrays
+                    .iter()
+                    .find(|&&(a, rect)| a == anchor && rect.0 == r && rect.1 == c && rect.2 >= rect.0 && rect.3 >= rect.1)
+                    .map(|&(_, rect)| rect),
+            }
         } else {
             None
         };
@@ -13254,7 +14087,9 @@ fn recalc_dirty_impl(
         return Some(0);
     }
     for &(si, r, c) in seeds {
-        if let Some(sheet) = wb.sheets.get_mut(si) {
+        if let Some(sheet) = wb.sheets.get_mut(si)
+            && !sheet.spilled.is_empty()
+        {
             sheet.spilled.remove(&CellRef::new(r, c));
         }
     }
@@ -13629,7 +14464,9 @@ pub fn recalc_interactive_plan(
     let deadline = std::time::Instant::now() + INTERACTIVE_FRAME_BUDGET;
     let spill_seeds = spill_edit_seeds(wb, deps, seeds, deps_ready);
     for &(si, r, c) in seeds {
-        if let Some(sheet) = wb.sheets.get_mut(si) {
+        if let Some(sheet) = wb.sheets.get_mut(si)
+            && !sheet.spilled.is_empty()
+        {
             sheet.spilled.remove(&CellRef::new(r, c));
         }
     }
@@ -13643,13 +14480,26 @@ pub fn recalc_interactive_plan(
         deps_ready.then_some(deps),
     ) {
         Ok(true) => {}
-        Ok(false) => return BackgroundFull,
+        Ok(false) => {
+            let any_cse_or_large_spill = seeds.iter().any(|&(si, r, c)| {
+                let anchor = CellRef::new(r, c);
+                wb.sheets.get(si).is_some_and(|sh| {
+                    sh.arrays.iter().any(|&(a, _)| a == anchor)
+                        || sh.spill_shapes.get(&anchor).is_some_and(large_spill)
+                })
+            });
+            return if can_bg_dirty && !any_cse_or_large_spill {
+                BackgroundDirty
+            } else {
+                BackgroundFull
+            };
+        }
         Err(()) => return if can_bg_dirty { BackgroundDirty } else { BackgroundFull },
     }
     if !can_bg_dirty {
         return BackgroundFull;
     }
-    let Some(dirty) = deps.edit_closure_limited(seeds, 96) else {
+    let Some(dirty) = deps.edit_closure_limited_for_wb(wb, seeds, 96) else {
         return BackgroundDirty;
     };
     // Large materialized arrays can take longer than a frame to compare.
@@ -13736,7 +14586,7 @@ pub fn recalc_interactive_plan(
             }
         }
     }
-    if deps.edit_closure_limited(&prospective, 96).is_none()
+    if deps.edit_closure_limited_for_wb(wb, &prospective, 96).is_none()
         || std::time::Instant::now() >= deadline
     {
         return BackgroundDirty;
@@ -13921,8 +14771,21 @@ fn recalc_selected(
     mark!("清溢出");
     // Recalculation changes values and spill tails, not formula text. Preserve row-major
     // order for intersecting spills while skipping pages that cannot contain formulas.
-    let mut formulas: Vec<_> = wb.sheets.iter().enumerate().filter(|(i,_)| selected.is_none_or(|s| s[*i])).flat_map(|(si, sh)|
-        sh.formula_cells().map(move |(k, _)| (si, k.row, k.col))).collect();
+    let mut has_table_formulas = false;
+    let mut formulas: Vec<_> = Vec::new();
+    for (si, sh) in wb
+        .sheets
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| selected.is_none_or(|s| s[*i]))
+    {
+        for (k, cell) in sh.formula_cells() {
+            if !has_table_formulas && cell.formula.as_deref().is_some_and(is_table_formula) {
+                has_table_formulas = true;
+            }
+            formulas.push((si, k.row, k.col));
+        }
+    }
     formulas.sort_unstable();
     let scope: Option<HashSet<_>> = selected.map(|_| formulas.iter().copied().collect());
     let formula_count = formulas.len();
@@ -14278,7 +15141,8 @@ fn recalc_selected(
         }
     }
     // 动态模拟运算表 `{=TABLE(row_in, col_in)}` 原生实时求值：修改输入或源公式后自动重算结果表！
-    if eval_data_tables_cancellable(wb, selected, cancel).is_none() {
+    // P2-1: skip unconditional 1.46M-cell post-recalc scan when no `=TABLE(...)` formula exists!
+    if has_table_formulas && eval_data_tables_cancellable(wb, selected, cancel).is_none() {
         return mark_cancelled(wb);
     }
     mark!("结束");

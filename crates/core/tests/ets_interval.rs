@@ -28,3 +28,16 @@ fn fractional_historical_forecasts_follow_the_forward_seasonal_segment() {
         assert!((x - expected).abs() < 1e-10, "{target}: {x}");
     }
 }
+
+#[test]
+fn distinguish_accumulated_jitter_from_an_empty_sampling_position() {
+    let wb = Workbook::new_blank();
+    let f = "FORECAST.ETS(187.4,{3,5,7,9,11,13},{0,22,50,72,100,122},0)";
+    let forecast = eval_formula(&wb, 0, f).to_number().unwrap();
+    assert!((forecast - 17.74601927457315).abs() < 1e-10);
+    let t = "{0,24,50,74,100,124,150,174,200,224,250,274,300,324,350}";
+    let y = "{3,5,7,9,11,13,15,17,19,21,23,25,27,29,31}";
+    let f = format!("FORECAST.ETS(415.4,{y},{t},0)");
+    let forecast = eval_formula(&wb, 0, &f).to_number().unwrap();
+    assert!((forecast - 36.45).abs() < 1e-10);
+}

@@ -15,7 +15,7 @@ use std::{
 pub(crate) fn digest(path: &Path) -> Result<[u8; 32]> {
     let mut file = File::open(path)?;
     let mut h = Sha256::new();
-    let mut buf = [0; 65536];
+    let mut buf = vec![0u8; 256 * 1024];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {

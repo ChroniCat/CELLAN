@@ -65,3 +65,12 @@ fn calendar_forecasts_advance_whole_months_and_use_the_numeric_step_for_other_ax
     close(value("=FORECAST.ETS(43922,{3,5,7},{43831,43862,43891},0)"), 9.0);
     close(value("=FORECAST.ETS(46021,{3,5,7,9,11},{46000,46004,46008,46012,46017},0)"), 13.0);
 }
+
+#[test]
+fn automatic_seasonality_requires_two_and_a_half_observed_cycles() {
+    let values = "{1,7,7,13,9,13,3,16,21,19,25,25,31,27,31,21,34,39,37,43}";
+    let times = "{100,110,120,130,140,150,160,170,180,190,200,210,220,230,240,250,260,270,280,290}";
+    close(value(&format!("=FORECAST.ETS.SEASONALITY({values},{times})")), 0.0);
+    close(value(&format!("=FORECAST.ETS(100,{values},{times},1)")), 2.141118212589546);
+    close(value(&format!("=FORECAST.ETS.CONFINT(300,{values},{times},0.95,1)")), 8.661717125400553);
+}

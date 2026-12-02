@@ -1586,14 +1586,60 @@ impl OrderedCriteria {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CondCritCacheKey {
+    EmptyOnly,
+    NonEmpty,
+    BlankOrEmptyStr,
+    Number { op: &'static str, bits: u64 },
+    ExactBool { op: &'static str, val: bool },
+    ExactError { op: &'static str, err: ErrKind },
+    Text { op: &'static str, lower: Arc<str>, wild: bool },
+    Never,
+    TooLong,
+}
+
+impl CondCritCacheKey {
+    #[inline]
+    fn from_crit(c: &CondCrit) -> Self {
+        match &c.kind {
+            CondCritKind::EmptyOnly => Self::EmptyOnly,
+            CondCritKind::NonEmpty => Self::NonEmpty,
+            CondCritKind::BlankOrEmptyStr => Self::BlankOrEmptyStr,
+            CondCritKind::Number { op, val } => {
+                let norm = if *val == 0.0 { 0.0 } else { *val };
+                Self::Number {
+                    op,
+                    bits: norm.to_bits(),
+                }
+            }
+            CondCritKind::ExactBool { op, val } => Self::ExactBool { op, val: *val },
+            CondCritKind::ExactError { op, err } => Self::ExactError { op, err: *err },
+            CondCritKind::Text { op, lower, wild } => Self::Text {
+                op,
+                lower: lower.clone(),
+                wild: *wild,
+            },
+            CondCritKind::Never => Self::Never,
+            CondCritKind::TooLong => Self::TooLong,
+        }
+    }
+}
+
+const MAX_MASK_CACHE_ENTRIES: usize = 512;
+const MAX_MASK_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
 /// Predicates on the same input column share row positions across aggregates.
 /// Intersections preserve source order, including for non-associative floating sums.
 #[derive(Default)]
 pub(super) struct MatchIndexes {
     columns: VecDeque<ColumnIndex>,
-    masks: VecDeque<(RangeKey, String, Arc<[u64]>)>,
+    masks: FxHashMap<(RangeKey, String), (u64, Arc<[u64]>)>,
+    masks_bytes: usize,
     #[allow(dead_code)]
-    typed_masks: VecDeque<(RangeKey, CondCrit, Arc<[u64]>)>,
+    typed_masks: FxHashMap<(RangeKey, CondCritCacheKey), (u64, Arc<[u64]>)>,
+    typed_masks_bytes: usize,
+    mask_clock: u64,
 }
 
 #[derive(Clone)]
@@ -2233,6 +2279,27 @@ impl ColumnIndex {
                 }
                 true
             }
+            CondCritKind::ExactBool { op, val } if matches!(*op, ">" | "<" | ">=" | "<=") => {
+                self.ensure_typed_text_from_shared();
+                let Some(dict) = &self.typed_text else {
+                    return false;
+                };
+                for cand in [false, true] {
+                    let ok = match *op {
+                        ">" => cand > *val,
+                        "<" => cand < *val,
+                        ">=" => cand >= *val,
+                        "<=" => cand <= *val,
+                        _ => false,
+                    };
+                    if ok && let Some(rows) = dict.get(&CondKey::Bool(cand)) {
+                        for &row in rows.iter() {
+                            set(row);
+                        }
+                    }
+                }
+                true
+            }
             CondCritKind::ExactError { op, err } if matches!(*op, "=" | "<>") => {
                 self.ensure_typed_text_from_shared();
                 let Some(dict) = &self.typed_text else {
@@ -2269,8 +2336,79 @@ impl ColumnIndex {
                 }
                 true
             }
+            CondCritKind::Text {
+                op,
+                lower,
+                wild: true,
+            } if matches!(*op, "=" | "<>") => {
+                self.ensure_typed_text_from_shared();
+                if let Some(dict) = &self.typed_text
+                    && dict.len() <= 16_384
+                {
+                    for (key, rows) in dict.iter() {
+                        if let CondKey::Text(s) = key
+                            && cond_wildcard_match_ci(lower, s)
+                        {
+                            for &row in rows.iter() {
+                                set(row);
+                            }
+                        }
+                    }
+                    if *op == "<>" {
+                        for word in bits {
+                            *word = !*word;
+                        }
+                    }
+                    return true;
+                }
+                if let Some(sc) = &self.shared_col {
+                    for row in 0..sc.len {
+                        let fv = sc.cond_fvalue_at(row);
+                        if crit.matches(&fv) {
+                            set(row as u32);
+                        }
+                    }
+                    return true;
+                }
+                false
+            }
+            CondCritKind::Text { op, lower, .. } if matches!(*op, ">" | "<" | ">=" | "<=") => {
+                self.ensure_typed_text_from_shared();
+                if let Some(dict) = &self.typed_text
+                    && dict.len() <= 16_384
+                {
+                    for (key, rows) in dict.iter() {
+                        if let CondKey::Text(s) = key {
+                            let ord = super::value::compare_text(s, lower);
+                            let matched = match *op {
+                                ">" => ord.is_gt(),
+                                "<" => ord.is_lt(),
+                                ">=" => !ord.is_lt(),
+                                "<=" => !ord.is_gt(),
+                                _ => false,
+                            };
+                            if matched {
+                                for &row in rows.iter() {
+                                    set(row);
+                                }
+                            }
+                        }
+                    }
+                    return true;
+                }
+                if let Some(sc) = &self.shared_col {
+                    for row in 0..sc.len {
+                        let fv = sc.cond_fvalue_at(row);
+                        if crit.matches(&fv) {
+                            set(row as u32);
+                        }
+                    }
+                    return true;
+                }
+                false
+            }
             _ => {
-                // Non-indexed predicate (wildcards / relational text / relational bool):
+                // Non-indexed predicate:
                 // if backed by `SharedCondColumn`, scan typed cells in-place without materializing `Vec<FValue>`.
                 if let Some(sc) = &self.shared_col {
                     for row in 0..sc.len {
@@ -2363,25 +2501,111 @@ impl MatchIndexes {
         self.columns.push_back(column);
     }
 
+    #[inline]
+    fn next_clock(&mut self) -> u64 {
+        self.mask_clock = self.mask_clock.wrapping_add(1);
+        self.mask_clock
+    }
+
+    fn get_mask(&mut self, range: RangeKey, pattern: &str) -> Option<Arc<[u64]>> {
+        let key = (range, pattern.to_owned());
+        if let Some(entry) = self.masks.get_mut(&key) {
+            self.mask_clock = self.mask_clock.wrapping_add(1);
+            entry.0 = self.mask_clock;
+            return Some(entry.1.clone());
+        }
+        None
+    }
+
+    fn put_mask(&mut self, range: RangeKey, pattern: String, bits: Arc<[u64]>) {
+        let entry_bytes = bits.len() * std::mem::size_of::<u64>();
+        let key = (range, pattern);
+        if let Some(old) = self.masks.remove(&key) {
+            self.masks_bytes = self
+                .masks_bytes
+                .saturating_sub(old.1.len() * std::mem::size_of::<u64>());
+        }
+        while !self.masks.is_empty()
+            && (self.masks.len() >= MAX_MASK_CACHE_ENTRIES
+                || self.masks_bytes + entry_bytes > MAX_MASK_CACHE_BYTES)
+        {
+            if let Some(evict_key) = self
+                .masks
+                .iter()
+                .min_by_key(|(_, (tick, _))| *tick)
+                .map(|(k, _)| k.clone())
+                && let Some(evicted) = self.masks.remove(&evict_key)
+            {
+                self.masks_bytes = self
+                    .masks_bytes
+                    .saturating_sub(evicted.1.len() * std::mem::size_of::<u64>());
+            } else {
+                break;
+            }
+        }
+        let tick = self.next_clock();
+        self.masks_bytes += entry_bytes;
+        self.masks.insert(key, (tick, bits));
+    }
+
+    #[allow(dead_code)]
+    fn get_typed_mask(&mut self, range: RangeKey, crit: &CondCrit) -> Option<Arc<[u64]>> {
+        let key = (range, CondCritCacheKey::from_crit(crit));
+        if let Some(entry) = self.typed_masks.get_mut(&key) {
+            self.mask_clock = self.mask_clock.wrapping_add(1);
+            entry.0 = self.mask_clock;
+            return Some(entry.1.clone());
+        }
+        None
+    }
+
+    #[allow(dead_code)]
+    fn put_typed_mask(&mut self, range: RangeKey, crit: &CondCrit, bits: Arc<[u64]>) {
+        let entry_bytes = bits.len() * std::mem::size_of::<u64>();
+        let key = (range, CondCritCacheKey::from_crit(crit));
+        if let Some(old) = self.typed_masks.remove(&key) {
+            self.typed_masks_bytes = self
+                .typed_masks_bytes
+                .saturating_sub(old.1.len() * std::mem::size_of::<u64>());
+        }
+        while !self.typed_masks.is_empty()
+            && (self.typed_masks.len() >= MAX_MASK_CACHE_ENTRIES
+                || self.typed_masks_bytes + entry_bytes > MAX_MASK_CACHE_BYTES)
+        {
+            if let Some(evict_key) = self
+                .typed_masks
+                .iter()
+                .min_by_key(|(_, (tick, _))| *tick)
+                .map(|(k, _)| k.clone())
+                && let Some(evicted) = self.typed_masks.remove(&evict_key)
+            {
+                self.typed_masks_bytes = self
+                    .typed_masks_bytes
+                    .saturating_sub(evicted.1.len() * std::mem::size_of::<u64>());
+            } else {
+                break;
+            }
+        }
+        let tick = self.next_clock();
+        self.typed_masks_bytes += entry_bytes;
+        self.typed_masks.insert(key, (tick, bits));
+    }
+
     #[cfg(test)]
     fn mask(&mut self, range: RangeKey, pattern: &str, input: &[FValue]) -> Arc<[u64]> {
-        if let Some((_, _, bits)) = self.masks.iter().find(|(r, p, _)| *r == range && p == pattern) {
-            return bits.clone();
+        if let Some(bits) = self.get_mask(range, pattern) {
+            return bits;
         }
-        let mut column = self
-            .columns
-            .iter()
-            .position(|c| c.range == range)
-            .map(|i| self.columns.remove(i).unwrap())
-            .unwrap_or_else(|| ColumnIndex::new_empty(range, input.len()));
         let mut bits = vec![0; input.len().div_ceil(64)];
-        column.mark(input, &Crit::parse(pattern), &mut bits);
-        self.put_column(column);
-        let bits: Arc<[u64]> = bits.into();
-        if self.masks.len() >= 64 {
-            self.masks.pop_front();
+        if let Some(pos) = self.columns.iter().position(|c| c.range == range) {
+            self.columns[pos].mark(input, &Crit::parse(pattern), &mut bits);
+        } else {
+            let mut column = ColumnIndex::new_empty(range, input.len());
+            column.mark(input, &Crit::parse(pattern), &mut bits);
+            self.put_column(column);
         }
-        self.masks.push_back((range, pattern.to_owned(), bits.clone()));
+        let bits: Arc<[u64]> = bits.into();
+        self.put_mask(range, pattern.to_owned(), bits.clone());
         bits
     }
 
@@ -2391,34 +2615,55 @@ impl MatchIndexes {
         pattern: &str,
         expected_len: usize,
         data_src: &mut dyn CriteriaDataSource,
-    ) -> Option<Arc<[u64]>> {
-        if let Some((_, _, bits)) = self.masks.iter().find(|(r, p, _)| *r == range && p == pattern) {
-            return Some(bits.clone());
+    ) -> Option<(Arc<[u64]>, bool)> {
+        if let Some(bits) = self.get_mask(range, pattern) {
+            return Some((bits, false));
         }
         let crit = Crit::parse(pattern);
-        let mut column = self
-            .columns
-            .iter()
-            .position(|c| c.range == range)
-            .map(|i| self.columns.remove(i).unwrap())
-            .unwrap_or_else(|| ColumnIndex::new_empty(range, expected_len));
-        let mut bits = vec![0u64; column.len.div_ceil(64)];
-        if !column.try_mark_indexed(&crit, &mut bits) {
-            let col_data = data_src.load_col(range)?;
-            if bits.len() != col_data.len().div_ceil(64) {
-                bits.resize(col_data.len().div_ceil(64), 0);
+        let existing_pos = self.columns.iter().position(|c| c.range == range);
+        let col_len = existing_pos
+            .map(|p| self.columns[p].len)
+            .unwrap_or(expected_len);
+        let mut bits = vec![0u64; col_len.div_ceil(64)];
+        let col_changed = if let Some(pos) = existing_pos {
+            let col = &mut self.columns[pos];
+            let state_before = (
+                col.numbers.is_some(),
+                col.text.is_some(),
+                col.tried_numbers,
+                col.tried_text,
+            );
+            if !col.try_mark_indexed(&crit, &mut bits) {
+                let col_data = data_src.load_col(range)?;
+                if bits.len() != col_data.len().div_ceil(64) {
+                    bits.resize(col_data.len().div_ceil(64), 0);
+                }
+                col.len = col_data.len();
+                col.mark(&col_data, &crit, &mut bits);
             }
-            column.len = col_data.len();
-            column.mark(&col_data, &crit, &mut bits);
-        }
-        self.put_column(column);
+            let state_after = (
+                col.numbers.is_some(),
+                col.text.is_some(),
+                col.tried_numbers,
+                col.tried_text,
+            );
+            state_after != state_before
+        } else {
+            let mut column = ColumnIndex::new_empty(range, expected_len);
+            if !column.try_mark_indexed(&crit, &mut bits) {
+                let col_data = data_src.load_col(range)?;
+                if bits.len() != col_data.len().div_ceil(64) {
+                    bits.resize(col_data.len().div_ceil(64), 0);
+                }
+                column.len = col_data.len();
+                column.mark(&col_data, &crit, &mut bits);
+            }
+            self.put_column(column);
+            true
+        };
         let bits: Arc<[u64]> = bits.into();
-        if self.masks.len() >= 64 {
-            self.masks.pop_front();
-        }
-        self.masks
-            .push_back((range, pattern.to_owned(), bits.clone()));
-        Some(bits)
+        self.put_mask(range, pattern.to_owned(), bits.clone());
+        Some((bits, col_changed))
     }
 
     #[cfg(test)]
@@ -2576,25 +2821,39 @@ impl MatchIndexes {
                 self.put_column(shared);
             }
             if let Some(pos) = self.columns.iter().position(|c| c.range == rk) {
-                let mut col_ix = self.columns.remove(pos).unwrap();
-                let ready = if crit.num.is_some() {
-                    col_ix.ensure_numbers_from_shared() || col_ix.tried_numbers
-                } else {
-                    col_ix.ensure_text_from_shared() || col_ix.tried_text
+                let mut changed = false;
+                let ready = {
+                    let col_ix = &mut self.columns[pos];
+                    if crit.num.is_some() {
+                        let had = (col_ix.numbers.is_some(), col_ix.tried_numbers);
+                        let ok = col_ix.ensure_numbers_from_shared() || col_ix.tried_numbers;
+                        if (col_ix.numbers.is_some(), col_ix.tried_numbers) != had {
+                            changed = true;
+                        }
+                        ok
+                    } else {
+                        let had = (col_ix.text.is_some(), col_ix.tried_text);
+                        let ok = col_ix.ensure_text_from_shared() || col_ix.tried_text;
+                        if (col_ix.text.is_some(), col_ix.tried_text) != had {
+                            changed = true;
+                        }
+                        ok
+                    }
                 };
                 if !ready && cond_ranges.len() > 1 {
                     if let Some(col_data) = data_src.load_col(rk) {
+                        let col_ix = &mut self.columns[pos];
                         if crit.num.is_some() {
                             col_ix.ensure_numbers(&col_data);
                         } else {
                             col_ix.ensure_text(&col_data);
                         }
-                        shared_col_put(&col_ix);
+                        changed = true;
                     }
-                } else {
-                    shared_col_put(&col_ix);
                 }
-                self.put_column(col_ix);
+                if changed {
+                    shared_col_put(&self.columns[pos]);
+                }
             } else if cond_ranges.len() > 1 {
                 if let Some(col_data) = data_src.load_col(rk) {
                     let mut col_ix = ColumnIndex::new_empty(rk, col_data.len());
@@ -2671,8 +2930,8 @@ impl MatchIndexes {
 
         let mut masks = Vec::with_capacity(cond_ranges.len());
         for (&rk, pat) in cond_ranges.iter().zip(&key.criteria) {
-            if let Some((_, _, bits)) = self.masks.iter().find(|(r, p, _)| *r == rk && p == pat) {
-                masks.push(bits.clone());
+            if let Some(bits) = self.get_mask(rk, pat) {
+                masks.push(bits);
                 continue;
             }
             if !self.columns.iter().any(|c| c.range == rk)
@@ -2680,8 +2939,10 @@ impl MatchIndexes {
             {
                 self.put_column(shared);
             }
-            let mask = self.mask_lazy(rk, pat, range_cell_len(rk), data_src)?;
-            if let Some(col_ix) = self.columns.back() {
+            let (mask, col_changed) = self.mask_lazy(rk, pat, range_cell_len(rk), data_src)?;
+            if col_changed
+                && let Some(col_ix) = self.columns.iter().find(|c| c.range == rk)
+            {
                 shared_col_put(col_ix);
             }
             masks.push(mask);
@@ -2707,36 +2968,54 @@ impl MatchIndexes {
         crit: &CondCrit,
         expected_len: usize,
         data_src: &mut dyn CriteriaDataSource,
-    ) -> Option<Arc<[u64]>> {
-        if let Some((_, _, bits)) = self
-            .typed_masks
-            .iter()
-            .find(|(r, c, _)| *r == range && c == crit)
-        {
-            return Some(bits.clone());
+    ) -> Option<(Arc<[u64]>, bool)> {
+        if let Some(bits) = self.get_typed_mask(range, crit) {
+            return Some((bits, false));
         }
-        let mut column = self
-            .columns
-            .iter()
-            .position(|c| c.range == range)
-            .map(|i| self.columns.remove(i).unwrap())
-            .unwrap_or_else(|| ColumnIndex::new_empty(range, expected_len));
-        let mut bits = vec![0u64; column.len.div_ceil(64)];
-        if !column.try_mark_typed(crit, &mut bits) {
-            let col_data = data_src.load_col(range)?;
-            if bits.len() != col_data.len().div_ceil(64) {
-                bits.resize(col_data.len().div_ceil(64), 0);
+        let existing_pos = self.columns.iter().position(|c| c.range == range);
+        let col_len = existing_pos
+            .map(|p| self.columns[p].len)
+            .unwrap_or(expected_len);
+        let mut bits = vec![0u64; col_len.div_ceil(64)];
+        let col_changed = if let Some(pos) = existing_pos {
+            let col = &mut self.columns[pos];
+            let state_before = (
+                col.numbers.is_some(),
+                col.typed_text.is_some(),
+                col.tried_numbers,
+                col.tried_typed_text,
+            );
+            if !col.try_mark_typed(crit, &mut bits) {
+                let col_data = data_src.load_col(range)?;
+                if bits.len() != col_data.len().div_ceil(64) {
+                    bits.resize(col_data.len().div_ceil(64), 0);
+                }
+                col.len = col_data.len();
+                col.mark_typed(&col_data, crit, &mut bits);
             }
-            column.len = col_data.len();
-            column.mark_typed(&col_data, crit, &mut bits);
-        }
-        self.put_column(column);
+            let state_after = (
+                col.numbers.is_some(),
+                col.typed_text.is_some(),
+                col.tried_numbers,
+                col.tried_typed_text,
+            );
+            state_after != state_before
+        } else {
+            let mut column = ColumnIndex::new_empty(range, expected_len);
+            if !column.try_mark_typed(crit, &mut bits) {
+                let col_data = data_src.load_col(range)?;
+                if bits.len() != col_data.len().div_ceil(64) {
+                    bits.resize(col_data.len().div_ceil(64), 0);
+                }
+                column.len = col_data.len();
+                column.mark_typed(&col_data, crit, &mut bits);
+            }
+            self.put_column(column);
+            true
+        };
         let bits: Arc<[u64]> = bits.into();
-        if self.typed_masks.len() >= 64 {
-            self.typed_masks.pop_front();
-        }
-        self.typed_masks.push_back((range, crit.clone(), bits.clone()));
-        Some(bits)
+        self.put_typed_mask(range, crit, bits.clone());
+        Some((bits, col_changed))
     }
 
     /// Typed multi-criteria lookup (`CA-2`, `CA-10`, `CA-25`) using `CondCrit` + `TypedTextDict`
@@ -2807,25 +3086,39 @@ impl MatchIndexes {
                 self.put_column(shared);
             }
             if let Some(pos) = self.columns.iter().position(|c| c.range == rk) {
-                let mut col_ix = self.columns.remove(pos).unwrap();
-                let ready = if crit.needs_number_index() {
-                    col_ix.ensure_numbers_from_shared() || col_ix.tried_numbers
-                } else {
-                    col_ix.ensure_typed_text_from_shared() || col_ix.tried_typed_text
+                let mut changed = false;
+                let ready = {
+                    let col_ix = &mut self.columns[pos];
+                    if crit.needs_number_index() {
+                        let had = (col_ix.numbers.is_some(), col_ix.tried_numbers);
+                        let ok = col_ix.ensure_numbers_from_shared() || col_ix.tried_numbers;
+                        if (col_ix.numbers.is_some(), col_ix.tried_numbers) != had {
+                            changed = true;
+                        }
+                        ok
+                    } else {
+                        let had = (col_ix.typed_text.is_some(), col_ix.tried_typed_text);
+                        let ok = col_ix.ensure_typed_text_from_shared() || col_ix.tried_typed_text;
+                        if (col_ix.typed_text.is_some(), col_ix.tried_typed_text) != had {
+                            changed = true;
+                        }
+                        ok
+                    }
                 };
                 if !ready && cond_ranges.len() > 1 {
                     if let Some(col_data) = data_src.load_col(rk) {
+                        let col_ix = &mut self.columns[pos];
                         if crit.needs_number_index() {
                             col_ix.ensure_numbers(&col_data);
                         } else {
                             col_ix.ensure_typed_text(&col_data);
                         }
-                        shared_col_put(&col_ix);
+                        changed = true;
                     }
-                } else {
-                    shared_col_put(&col_ix);
                 }
-                self.put_column(col_ix);
+                if changed {
+                    shared_col_put(&self.columns[pos]);
+                }
             } else if cond_ranges.len() > 1 {
                 if let Some(col_data) = data_src.load_col(rk) {
                     let mut col_ix = ColumnIndex::new_empty(rk, col_data.len());
@@ -2902,12 +3195,8 @@ impl MatchIndexes {
 
         let mut masks = Vec::with_capacity(cond_ranges.len());
         for (&rk, crit) in cond_ranges.iter().zip(crits) {
-            if let Some((_, _, bits)) = self
-                .typed_masks
-                .iter()
-                .find(|(r, c, _)| *r == rk && c == crit)
-            {
-                masks.push(bits.clone());
+            if let Some(bits) = self.get_typed_mask(rk, crit) {
+                masks.push(bits);
                 continue;
             }
             if !self.columns.iter().any(|c| c.range == rk)
@@ -2915,8 +3204,11 @@ impl MatchIndexes {
             {
                 self.put_column(shared);
             }
-            let mask = self.mask_typed_lazy(rk, crit, range_cell_len(rk), data_src)?;
-            if let Some(col_ix) = self.columns.back() {
+            let (mask, col_changed) =
+                self.mask_typed_lazy(rk, crit, range_cell_len(rk), data_src)?;
+            if col_changed
+                && let Some(col_ix) = self.columns.iter().find(|c| c.range == rk)
+            {
                 shared_col_put(col_ix);
             }
             masks.push(mask);
@@ -3413,5 +3705,109 @@ mod tests {
         assert!(btuples[0].is_some());
         assert!(btuples[1].is_some());
         assert!(btuples[2].is_none());
+    }
+
+    #[test]
+    fn typed_text_wildcard_relational_and_no_redundant_shared_put() {
+        let len = 300usize;
+        let mut cond_vals = Vec::with_capacity(len);
+        let mut val_vals = Vec::with_capacity(len);
+        for i in 0..len {
+            let v = match i % 6 {
+                0 => FValue::Text("6602-管理费用".into()),
+                1 => FValue::Text("6601-销售费用".into()),
+                2 => FValue::Text("αβΟΣ".into()), // Greek final sigma match against "*ς"
+                3 => FValue::Bool(true),
+                4 => FValue::Bool(false),
+                _ => FValue::Text("其他科目".into()),
+            };
+            cond_vals.push(v);
+            val_vals.push(FValue::Number(1.0));
+        }
+
+        let cond_rk: RangeKey = (0, 0, 0, (len - 1) as i64, 0);
+        let val_rk: RangeKey = (0, 0, 1, (len - 1) as i64, 1);
+
+        struct MapSrc {
+            cond: Arc<Vec<FValue>>,
+            val: Arc<Vec<FValue>>,
+            cond_rk: RangeKey,
+            val_rk: RangeKey,
+        }
+        impl CriteriaDataSource for MapSrc {
+            fn load_col(&mut self, rk: RangeKey) -> Option<Arc<Vec<FValue>>> {
+                if rk == self.cond_rk {
+                    Some(Arc::clone(&self.cond))
+                } else if rk == self.val_rk {
+                    Some(Arc::clone(&self.val))
+                } else {
+                    None
+                }
+            }
+            fn probe_cell(&mut self, rk: RangeKey, row_offset: usize) -> Option<FValue> {
+                if rk == self.cond_rk {
+                    self.cond.get(row_offset).cloned()
+                } else if rk == self.val_rk {
+                    self.val.get(row_offset).cloned()
+                } else {
+                    None
+                }
+            }
+            fn shared_cond_col(&mut self, _rk: RangeKey) -> Option<Arc<SharedCondColumn>> {
+                None
+            }
+        }
+
+        let mut src = MapSrc {
+            cond: Arc::new(cond_vals),
+            val: Arc::new(val_vals),
+            cond_rk,
+            val_rk,
+        };
+        let mut ix = MatchIndexes::default();
+        let mut put_calls = 0usize;
+
+        let cases = [
+            (CondCrit::from_fvalue(&FValue::Text("6602*".into())), 50.0),
+            (CondCrit::from_fvalue(&FValue::Text("<>*费用*".into())), 200.0),
+            (CondCrit::from_fvalue(&FValue::Text("*ς".into())), 50.0),
+            (CondCrit::from_fvalue(&FValue::Text(">6602-".into())), 150.0),
+            (CondCrit::from_fvalue(&FValue::Text(">FALSE".into())), 50.0),
+            (CondCrit::from_fvalue(&FValue::Text("<>TRUE".into())), 250.0),
+        ];
+
+        // First pass warms typed_text; repeated warm hits must NOT call shared_col_put again.
+        for (crit, expected) in &cases {
+            let got = ix
+                .lookup_typed_lazy(
+                    0,
+                    Some(val_rk),
+                    &[cond_rk],
+                    std::slice::from_ref(crit),
+                    &mut |_| None,
+                    &mut |_| put_calls += 1,
+                    &mut src,
+                )
+                .unwrap();
+            assert_eq!(got, FValue::number(*expected), "crit={crit:?}");
+        }
+        let puts_after_warm = put_calls;
+        assert!(puts_after_warm <= 2, "expected <= 2 initial puts, got {puts_after_warm}");
+
+        for (crit, expected) in &cases {
+            let got = ix
+                .lookup_typed_lazy(
+                    0,
+                    Some(val_rk),
+                    &[cond_rk],
+                    std::slice::from_ref(crit),
+                    &mut |_| None,
+                    &mut |_| put_calls += 1,
+                    &mut src,
+                )
+                .unwrap();
+            assert_eq!(got, FValue::number(*expected));
+        }
+        assert_eq!(put_calls, puts_after_warm, "warm cache hits must not re-publish to shared store");
     }
 }

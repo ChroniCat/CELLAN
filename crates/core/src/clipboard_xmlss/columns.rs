@@ -224,13 +224,11 @@ pub fn sparse_column_xmlss(wb: &Workbook, si: usize, rect: (u32, u32, u32, u32))
     }
     let sh = wb.sheets.get(si)?;
     let mut rows: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    for (key, _) in sh.iter_rect(rect) {
+    for (key, _) in sh.iter_rect_views(rect) {
         rows.entry(key.row).or_default().push(key.col);
     }
-    for (key, _) in sh.styles.iter_from(false, c1) {
-        if key.col <= c2 {
-            rows.entry(key.row).or_default().push(key.col);
-        }
+    for (key, _) in sh.styles.iter_rect(rect) {
+        rows.entry(key.row).or_default().push(key.col);
     }
     let mut merges = Vec::new();
     for &(a, b, z, d) in &sh.merges {
@@ -243,15 +241,70 @@ pub fn sparse_column_xmlss(wb: &Workbook, si: usize, rect: (u32, u32, u32, u32))
         rows.entry(a).or_default().push(b);
         merges.push((a, b, z, d));
     }
-    for r in sh
-        .row_styles
-        .keys()
-        .chain(sh.rows.entries().map(|(r, _)| r))
-        .chain(sh.hidden_rows.iter())
-        .chain(sh.hidden_rows_user.iter())
-    {
-        rows.entry(*r).or_default();
+    for &r in sh.row_styles.keys() {
+        if r <= LAST_ROW {
+            rows.entry(r).or_default();
+        }
     }
+
+    // Collect closed row intervals that carry custom row height or hidden state without expanding
+    // million-row hidden/height spans into per-row `BTreeMap` entries.
+    let mut row_bounds: Vec<u32> = Vec::new();
+    let push_interval_bounds = |bounds: &mut Vec<u32>, lo: u32, hi: u32| {
+        if lo > LAST_ROW {
+            return;
+        }
+        let hi = hi.min(LAST_ROW);
+        if lo <= hi {
+            bounds.push(lo);
+            if hi < LAST_ROW {
+                bounds.push(hi + 1);
+            } else {
+                bounds.push(LAST_ROW + 1);
+            }
+        }
+    };
+    for sp in sh.rows.spans() {
+        push_interval_bounds(&mut row_bounds, sp.start, sp.end);
+    }
+    for &(lo, hi) in sh.hidden_rows.intervals() {
+        push_interval_bounds(&mut row_bounds, lo, hi);
+    }
+    for &(lo, hi) in sh.hidden_rows_user.intervals() {
+        push_interval_bounds(&mut row_bounds, lo, hi);
+    }
+    row_bounds.sort_unstable();
+    row_bounds.dedup();
+    let mut styled_empty_runs: Vec<(u32, u32, f32, bool)> = Vec::new();
+    let def_row_h = sh.rows.default_size();
+    for win in row_bounds.windows(2) {
+        let lo = win[0];
+        let hi = win[1] - 1;
+        if lo > hi || lo > LAST_ROW {
+            continue;
+        }
+        let height = sh.rows.size(lo);
+        let hidden = height == 0.0 || sh.hidden_rows.contains(&lo) || sh.hidden_rows_user.contains(&lo);
+        let custom_h = height != def_row_h && height > 0.0;
+        if !hidden && !custom_h {
+            continue;
+        }
+        // Split around any occupied rows inside `[lo, hi]` so output `<Row>` elements stay strictly ordered.
+        let mut cur = lo;
+        for (&occ_r, _) in rows.range(lo..=hi) {
+            if cur < occ_r {
+                styled_empty_runs.push((cur, occ_r - 1, height, hidden));
+            }
+            cur = occ_r.saturating_add(1);
+            if cur > hi {
+                break;
+            }
+        }
+        if cur <= hi {
+            styled_empty_runs.push((cur, hi, height, hidden));
+        }
+    }
+
     let mut index = crate::merges::MergeIndex::default();
     index.refresh(&merges);
     let mut ids = BTreeSet::from([0]);
@@ -274,13 +327,39 @@ pub fn sparse_column_xmlss(wb: &Workbook, si: usize, rect: (u32, u32, u32, u32))
         }
         body.push_str("/>");
     }
+
+    let emit_empty_run = |body: &mut String, lo: u32, hi: u32, height: f32, hidden: bool| {
+        write!(body, "<Row ss:Index=\"{}\"", lo + 1).unwrap();
+        if hi > lo {
+            write!(body, " ss:Span=\"{}\"", hi - lo).unwrap();
+        }
+        if height != def_row_h && height > 0.0 {
+            write!(
+                body,
+                " ss:AutoFitHeight=\"0\" ss:Height=\"{}\"",
+                height * 0.75
+            )
+            .unwrap();
+        }
+        if hidden {
+            body.push_str(" ss:Hidden=\"1\"");
+        }
+        body.push_str("/>");
+    };
+
+    let mut run_idx = 0usize;
     for (r, mut cols) in rows {
         if r > LAST_ROW {
             continue;
         }
+        while run_idx < styled_empty_runs.len() && styled_empty_runs[run_idx].0 < r {
+            let (lo, hi, height, hidden) = styled_empty_runs[run_idx];
+            emit_empty_run(&mut body, lo, hi, height, hidden);
+            run_idx += 1;
+        }
         write!(body, "<Row ss:Index=\"{}\"", r + 1).unwrap();
         let height = sh.rows.size(r);
-        if height != sh.rows.default_size() && height > 0.0 {
+        if height != def_row_h && height > 0.0 {
             write!(
                 body,
                 " ss:AutoFitHeight=\"0\" ss:Height=\"{}\"",
@@ -317,6 +396,11 @@ pub fn sparse_column_xmlss(wb: &Workbook, si: usize, rect: (u32, u32, u32, u32))
             write_cell(&mut body, cell.as_deref(), r, c, wb.styles.quote_of(id));
         }
         body.push_str("</Row>");
+    }
+    while run_idx < styled_empty_runs.len() {
+        let (lo, hi, height, hidden) = styled_empty_runs[run_idx];
+        emit_empty_run(&mut body, lo, hi, height, hidden);
+        run_idx += 1;
     }
     let mut xml = String::from(
         "<?xml version=\"1.0\"?><?mso-application progid=\"Excel.Sheet\"?><Workbook xmlns=\"urn:schemas-microsoft-com:office:spreadsheet\" xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\" xmlns:x=\"urn:schemas-microsoft-com:office:excel\">",

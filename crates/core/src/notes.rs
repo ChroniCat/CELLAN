@@ -208,19 +208,25 @@ pub fn load_threaded_comments(path: &Path) -> Result<HashMap<String, Vec<Threade
     let targets = crate::patch::sheet_targets(path)?;
     let file = std::fs::File::open(path)?;
     let mut zip = zip::ZipArchive::new(file)?;
+    load_threaded_comments_from_zip(&mut zip, &targets)
+}
+
+pub(crate) fn load_threaded_comments_from_zip<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    targets: &HashMap<String, String>,
+) -> Result<HashMap<String, Vec<ThreadedComment>>> {
+    let person_names: Vec<String> = (0..zip.len())
+        .filter_map(|i| zip.name_for_index(i))
+        .filter(|pname| pname.starts_with("xl/persons/") && pname.ends_with(".xml"))
+        .map(str::to_owned)
+        .collect();
     let mut persons: HashMap<String, String> = HashMap::new();
-    for i in 0..zip.len() {
-        let pname = match zip.by_index(i) {
-            Ok(zf) => zf.name().to_string(),
-            Err(_) => continue,
-        };
-        if pname.starts_with("xl/persons/") && pname.ends_with(".xml") {
-            if let Ok(mut f) = zip.by_name(&pname) {
-                let mut px = String::new();
-                if f.read_to_string(&mut px).is_ok() {
-                    for (id, disp) in parse_persons(&px) {
-                        persons.insert(id, disp);
-                    }
+    for pname in person_names {
+        if let Ok(mut f) = zip.by_name(&pname) {
+            let mut px = String::new();
+            if f.read_to_string(&mut px).is_ok() {
+                for (id, disp) in parse_persons(&px) {
+                    persons.insert(id, disp);
                 }
             }
         }
@@ -232,12 +238,18 @@ pub fn load_threaded_comments(path: &Path) -> Result<HashMap<String, Vec<Threade
             None => ("xl/worksheets", sheet_path.as_str()),
         };
         let rels = format!("{dir}/_rels/{base}.rels");
+        let Some(rels_idx) = zip.index_for_name(&rels) else {
+            continue;
+        };
         let mut xml = String::new();
         {
-            let Ok(mut f) = zip.by_name(&rels) else { continue };
+            let Ok(mut f) = zip.by_index(rels_idx) else { continue };
             let _ = f.read_to_string(&mut xml);
         }
         let (_, threaded_targets) = find_comment_targets(&xml);
+        if threaded_targets.is_empty() {
+            continue;
+        }
         let mut list = Vec::new();
         for target in threaded_targets {
             let entry = resolve_comment_part(dir, &target);
@@ -1096,22 +1108,164 @@ fn read_biff_unicode(b: &[u8], at: usize) -> Option<String> {
     Some(s.trim_matches('\0').trim().to_string())
 }
 
+/// 单表 BIFF8 批注（OBJ + TXO + CONTINUE + NOTE）状态机，供 `parse_xls_notes_stream` 与
+/// 单遍 BIFF8 加载器共享，避免为批注二次扫描整条 Workbook 流。
+#[derive(Default)]
+pub(crate) struct XlsSheetNoteState {
+    obj_texts: HashMap<u16, String>,
+    raw_notes: Vec<(u32, u32, u16, String, String)>,
+    last_comment_obj: Option<u16>,
+    pending_txo: Option<(u16, usize, String)>,
+}
+
+impl XlsSheetNoteState {
+    pub(crate) fn reset(&mut self) {
+        self.obj_texts.clear();
+        self.raw_notes.clear();
+        self.last_comment_obj = None;
+        self.pending_txo = None;
+    }
+
+    pub(crate) fn feed(&mut self, typ: u16, body: &[u8]) {
+        const OBJ: u16 = 0x005D;
+        const TXO: u16 = 0x01B6;
+        const CONTINUE_REC: u16 = 0x003C;
+        const NOTE_REC: u16 = 0x001C;
+
+        if typ != CONTINUE_REC {
+            if let Some((oid, _, acc)) = self.pending_txo.take() {
+                self.obj_texts.insert(oid, acc);
+            }
+        }
+        match typ {
+            OBJ if body.len() >= 8 => {
+                let ft = u16le(body, 0).unwrap_or(0);
+                let ot = u16le(body, 4).unwrap_or(0);
+                let id = u16le(body, 6).unwrap_or(0);
+                if ft == 0x0015 && ot == 0x0019 {
+                    self.last_comment_obj = Some(id);
+                } else {
+                    self.last_comment_obj = None;
+                }
+            }
+            TXO if body.len() >= 14 => {
+                if let Some(oid) = self.last_comment_obj.take() {
+                    let cch = u16le(body, 10).unwrap_or(0) as usize;
+                    if cch > 0 {
+                        self.pending_txo = Some((oid, cch, String::new()));
+                    } else {
+                        self.obj_texts.insert(oid, String::new());
+                    }
+                }
+            }
+            CONTINUE_REC => {
+                if let Some((oid, rem, mut acc)) = self.pending_txo.take() {
+                    if !body.is_empty() && rem > 0 {
+                        let wide = body[0] & 1 != 0;
+                        if wide {
+                            let take_chars = ((body.len() - 1) / 2).min(rem);
+                            let raw = &body[1..1 + take_chars * 2];
+                            let units: Vec<u16> = raw
+                                .chunks(2)
+                                .map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)]))
+                                .collect();
+                            acc.push_str(&String::from_utf16_lossy(&units));
+                            if take_chars < rem {
+                                self.pending_txo = Some((oid, rem - take_chars, acc));
+                            } else {
+                                self.obj_texts.insert(oid, acc);
+                            }
+                        } else {
+                            let take_chars = (body.len() - 1).min(rem);
+                            for &ch in &body[1..1 + take_chars] {
+                                acc.push(ch as char);
+                            }
+                            if take_chars < rem {
+                                self.pending_txo = Some((oid, rem - take_chars, acc));
+                            } else {
+                                self.obj_texts.insert(oid, acc);
+                            }
+                        }
+                    } else {
+                        self.obj_texts.insert(oid, acc);
+                    }
+                }
+            }
+            NOTE_REC if body.len() >= 8 => {
+                let rw = u16le(body, 0).unwrap_or(0) as u32;
+                let col = u16le(body, 2).unwrap_or(0) as u32;
+                let id_obj = u16le(body, 6).unwrap_or(0);
+                let author = read_biff_unicode(body, 8).unwrap_or_default();
+                let inline = if id_obj == 0 {
+                    let cch = u16le(body, 4).unwrap_or(0) as usize;
+                    if cch > 0 && 6 + cch <= body.len() {
+                        body[6..6 + cch].iter().map(|&b| char::from(b)).collect()
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
+                self.raw_notes.push((rw, col, id_obj, author, inline));
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn flush(&mut self) -> Vec<Note> {
+        if let Some((oid, _, acc)) = self.pending_txo.take() {
+            self.obj_texts.insert(oid, acc);
+        }
+        self.last_comment_obj = None;
+        if self.raw_notes.is_empty() {
+            self.obj_texts.clear();
+            return Vec::new();
+        }
+        let mut sheet_notes = Vec::with_capacity(self.raw_notes.len());
+        for (r, c, id_obj, author, inline_txt) in self.raw_notes.drain(..) {
+            let txt = self
+                .obj_texts
+                .get(&id_obj)
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(inline_txt);
+            let txt = normalize_note_text(&txt);
+            if !txt.is_empty() {
+                sheet_notes.push(Note {
+                    r,
+                    c,
+                    text: txt,
+                    author,
+                });
+            }
+        }
+        self.obj_texts.clear();
+        sheet_notes
+    }
+}
+
 pub fn parse_xls_notes_stream(stream: &[u8]) -> HashMap<String, Vec<Note>> {
     const BOUNDSHEET: u16 = 0x0085;
-    const OBJ: u16 = 0x005D;
-    const TXO: u16 = 0x01B6;
-    const CONTINUE_REC: u16 = 0x003C;
-    const NOTE_REC: u16 = 0x001C;
     const EOF_REC: u16 = 0x000A;
 
     let mut bounds: Vec<(u32, String)> = Vec::new();
+    let mut min_bound = usize::MAX;
     let mut i = 0usize;
     while i + 4 <= stream.len() {
+        if i >= min_bound {
+            break;
+        }
         let typ = u16le(stream, i).unwrap_or(0);
         let len = u16le(stream, i + 2).unwrap_or(0) as usize;
+        if typ == EOF_REC {
+            break;
+        }
         let body = &stream[(i + 4).min(stream.len())..(i + 4 + len).min(stream.len())];
         if typ == BOUNDSHEET && body.len() >= 8 {
             let off = u32le(body, 0).unwrap_or(0);
+            if (off as usize) > i {
+                min_bound = min_bound.min(off as usize);
+            }
             let cch = body[6] as usize;
             let flags = body[7];
             let wide = flags & 1 != 0;
@@ -1123,7 +1277,7 @@ pub fn parse_xls_notes_stream(stream: &[u8]) -> HashMap<String, Vec<Note>> {
                     .collect();
                 String::from_utf16_lossy(&u)
             } else {
-                String::from_utf8_lossy(raw).to_string()
+                raw.iter().map(|&ch| char::from(ch)).collect()
             };
             bounds.push((off, name));
         }
@@ -1141,59 +1295,24 @@ pub fn parse_xls_notes_stream(stream: &[u8]) -> HashMap<String, Vec<Note>> {
     }
 
     let mut cur_sheet: Option<usize> = None;
-    let mut stream_depth=0u32;
+    let mut stream_depth = 0u32;
     let mut next_bound = 0usize;
-    let mut obj_texts: HashMap<u16, String> = HashMap::new();
-    let mut raw_notes: Vec<(u32, u32, u16, String, String)> = Vec::new(); // (r, c, id_obj, author, inline_text)
-    let mut last_comment_obj: Option<u16> = None;
-    let mut pending_txo: Option<(u16, usize, String)> = None;
+    let mut state = XlsSheetNoteState::default();
 
-    let flush_sheet = |si: usize,
-                       bounds: &[(u32, String)],
-                       obj_texts: &mut HashMap<u16, String>,
-                       raw_notes: &mut Vec<(u32, u32, u16, String, String)>,
-                       out: &mut HashMap<String, Vec<Note>>| {
-        if raw_notes.is_empty() {
-            obj_texts.clear();
-            return;
-        }
-        let mut sheet_notes = Vec::new();
-        for (r, c, id_obj, author, inline_txt) in raw_notes.drain(..) {
-            let txt = obj_texts
-                .get(&id_obj)
-                .cloned()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(inline_txt);
-            let txt = normalize_note_text(&txt);
-            if !txt.is_empty() {
-                sheet_notes.push(Note {
-                    r,
-                    c,
-                    text: txt,
-                    author,
-                });
-            }
-        }
-        obj_texts.clear();
-        if !sheet_notes.is_empty() {
-            if let Some((_, name)) = bounds.get(si) {
-                out.insert(name.clone(), sheet_notes);
-            }
-        }
-    };
-
-    let mut i = 0usize;
+    let mut i = (bounds[0].0 as usize).min(stream.len());
     while i + 4 <= stream.len() {
         while next_bound < bounds.len() && (i as u32) >= bounds[next_bound].0 {
-            if let Some((oid, _, acc)) = pending_txo.take() {
-                obj_texts.insert(oid, acc);
-            }
             if let Some(prev_si) = cur_sheet.take() {
-                flush_sheet(prev_si, &bounds, &mut obj_texts, &mut raw_notes, &mut out);
+                let list = state.flush();
+                if !list.is_empty()
+                    && let Some((_, name)) = bounds.get(prev_si)
+                {
+                    out.insert(name.clone(), list);
+                }
             }
             cur_sheet = Some(next_bound);
-            stream_depth=0;
-            last_comment_obj = None;
+            stream_depth = 0;
+            state.reset();
             next_bound += 1;
         }
         let typ = u16le(stream, i).unwrap_or(0);
@@ -1201,95 +1320,21 @@ pub fn parse_xls_notes_stream(stream: &[u8]) -> HashMap<String, Vec<Note>> {
         let body = &stream[(i + 4).min(stream.len())..(i + 4 + len).min(stream.len())];
 
         if cur_sheet.is_some() {
-            if typ != CONTINUE_REC {
-                if let Some((oid, _, acc)) = pending_txo.take() {
-                    obj_texts.insert(oid, acc);
-                }
-            }
             match typ {
-                0x0809 => stream_depth+=1,
-                EOF_REC if stream_depth>1 => stream_depth-=1,
-                _ if stream_depth>1 => {}
-                OBJ if body.len() >= 8 => {
-                    let ft = u16le(body, 0).unwrap_or(0);
-                    let ot = u16le(body, 4).unwrap_or(0);
-                    let id = u16le(body, 6).unwrap_or(0);
-                    // ftCmo(0x0015) 且 ot == 0x0019 (Comment)
-                    if ft == 0x0015 && ot == 0x0019 {
-                        last_comment_obj = Some(id);
-                    } else {
-                        last_comment_obj = None;
-                    }
-                }
-                TXO if body.len() >= 14 => {
-                    if let Some(oid) = last_comment_obj.take() {
-                        let cch = u16le(body, 10).unwrap_or(0) as usize;
-                        if cch > 0 {
-                            pending_txo = Some((oid, cch, String::new()));
-                        } else {
-                            obj_texts.insert(oid, String::new());
-                        }
-                    }
-                }
-                CONTINUE_REC => {
-                    if let Some((oid, rem, mut acc)) = pending_txo.take() {
-                        if !body.is_empty() && rem > 0 {
-                            let wide = body[0] & 1 != 0;
-                            if wide {
-                                let take_chars = ((body.len() - 1) / 2).min(rem);
-                                let raw = &body[1..1 + take_chars * 2];
-                                let units: Vec<u16> = raw
-                                    .chunks(2)
-                                    .map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)]))
-                                    .collect();
-                                acc.push_str(&String::from_utf16_lossy(&units));
-                                if take_chars < rem {
-                                    pending_txo = Some((oid, rem - take_chars, acc));
-                                } else {
-                                    obj_texts.insert(oid, acc);
-                                }
-                            } else {
-                                let take_chars = (body.len() - 1).min(rem);
-                                for &ch in &body[1..1 + take_chars] {
-                                    acc.push(ch as char);
-                                }
-                                if take_chars < rem {
-                                    pending_txo = Some((oid, rem - take_chars, acc));
-                                } else {
-                                    obj_texts.insert(oid, acc);
-                                }
-                            }
-                        } else {
-                            obj_texts.insert(oid, acc);
-                        }
-                    }
-                }
-                NOTE_REC if body.len() >= 6 => {
-                    let rw = u16le(body, 0).unwrap_or(0) as u32;
-                    let col = u16le(body, 2).unwrap_or(0) as u32;
-                    if body.len() >= 8 {
-                        let id_obj = u16le(body, 6).unwrap_or(0);
-                        let author = read_biff_unicode(body, 8).unwrap_or_default();
-                        // 兼容早期 BIFF5 内联 NOTE：rw(2)+col(2)+cch(2)+text
-                        let inline = if id_obj == 0 {
-                            let cch = u16le(body, 4).unwrap_or(0) as usize;
-                            if cch > 0 && 6 + cch <= body.len() {
-                                String::from_utf8_lossy(&body[6..6 + cch]).to_string()
-                            } else {
-                                String::new()
-                            }
-                        } else {
-                            String::new()
-                        };
-                        raw_notes.push((rw, col, id_obj, author, inline));
-                    }
-                }
+                0x0809 => stream_depth += 1,
+                EOF_REC if stream_depth > 1 => stream_depth -= 1,
+                _ if stream_depth > 1 => {}
                 EOF_REC => {
                     if let Some(si) = cur_sheet.take() {
-                        flush_sheet(si, &bounds, &mut obj_texts, &mut raw_notes, &mut out);
+                        let list = state.flush();
+                        if !list.is_empty()
+                            && let Some((_, name)) = bounds.get(si)
+                        {
+                            out.insert(name.clone(), list);
+                        }
                     }
                 }
-                _ => {}
+                _ => state.feed(typ, body),
             }
         }
 
@@ -1300,22 +1345,19 @@ pub fn parse_xls_notes_stream(stream: &[u8]) -> HashMap<String, Vec<Note>> {
         i = next;
     }
 
-    if let Some((oid, _, acc)) = pending_txo.take() {
-        obj_texts.insert(oid, acc);
-    }
     if let Some(si) = cur_sheet.take() {
-        flush_sheet(si, &bounds, &mut obj_texts, &mut raw_notes, &mut out);
+        let list = state.flush();
+        if !list.is_empty()
+            && let Some((_, name)) = bounds.get(si)
+        {
+            out.insert(name.clone(), list);
+        }
     }
     out
 }
 
 fn load_xls_notes(path: &Path) -> HashMap<String, Vec<Note>> {
-    let Ok(bytes) = std::fs::read(path) else { return HashMap::new() };
-    let Ok(cf) = crate::cfb::Compound::open(bytes) else { return HashMap::new() };
-    let Some(stream) = cf
-        .stream_by_path("Workbook")
-        .or_else(|| cf.stream_by_path("Book"))
-    else {
+    let Some(stream) = crate::cfb::read_workbook_stream_file(path) else {
         return HashMap::new();
     };
     parse_xls_notes_stream(&stream)
@@ -1972,14 +2014,34 @@ fn resolve(base: &str, target: &str) -> String {
 
 pub fn capture_external_rels(path: &std::path::Path) -> Vec<(String, Vec<String>)> {
     let mut out = Vec::new();
-    for name in crate::fixups::entries_of(path) {
-        if !name.ends_with(".rels") {
-            continue;
-        }
-        let Some(raw) = crate::fixups::read_part_file(path, &name).and_then(|b| String::from_utf8(b).ok())
-        else {
+    let Ok(file) = std::fs::File::open(path) else {
+        return out;
+    };
+    let Ok(mut zip) = zip::ZipArchive::new(file) else {
+        return out;
+    };
+    let rels_indices: Vec<(usize, String)> = (0..zip.len())
+        .filter_map(|i| {
+            let name = zip.name_for_index(i)?;
+            name.ends_with(".rels").then(|| (i, name.to_owned()))
+        })
+        .collect();
+    for (idx, name) in rels_indices {
+        let Ok(mut entry) = zip.by_index(idx) else {
             continue;
         };
+        let Ok(bytes) = crate::fixups::read_zip_entry_limited(
+            &mut entry,
+            crate::fixups::MAX_META_PART_BYTES,
+        ) else {
+            continue;
+        };
+        let Ok(raw) = String::from_utf8(bytes) else {
+            continue;
+        };
+        if !raw.contains("External") {
+            continue;
+        }
         let mut kept = Vec::new();
         let mut rest = raw.as_str();
         while let Some(i) = rest.find("<Relationship ") {
@@ -2001,6 +2063,7 @@ pub fn restore_external_rels(path: &std::path::Path, captured: &[(String, Vec<St
     if captured.is_empty() {
         return Ok(());
     }
+    let mut updates: Vec<(String, Vec<u8>)> = Vec::new();
     for (rels_part, tags) in captured {
         let Some(raw) = crate::fixups::read_part(path, rels_part).and_then(|b| String::from_utf8(b).ok())
         else {
@@ -2010,6 +2073,7 @@ pub fn restore_external_rels(path: &std::path::Path, captured: &[(String, Vec<St
             Ok(d) => d,
             Err(_) => continue,
         };
+        let mut changed = false;
         let root = doc.root_element();
         let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
         out.push_str("<Relationships");
@@ -2034,7 +2098,10 @@ pub fn restore_external_rels(path: &std::path::Path, captured: &[(String, Vec<St
                 id_of(tag) == id && attr_of(tag, "Type").as_deref() == Some(kind)
             });
             let rebuilt = match cap {
-                Some(tag) if !cur_external && cur_target.is_empty() => Some(tag.to_string()),
+                Some(tag) if !cur_external && cur_target.is_empty() => {
+                    changed = true;
+                    Some(tag.to_string())
+                }
                 Some(tag) => {
                     let cap_target = attr_of(tag, "Target").unwrap_or_default();
                     let cap_mode = attr_of(tag, "TargetMode");
@@ -2045,12 +2112,14 @@ pub fn restore_external_rels(path: &std::path::Path, captured: &[(String, Vec<St
                         }
                         if cap_mode.is_some() && !cur_external {
                             s.push_str(" TargetMode=\"External\"");
+                            changed = true;
                         }
                         s.push_str("/>");
                         Some(s)
                     } else if engine_mangled(&cap_target).trim_end_matches('/')
                         == cur_target.trim_end_matches('/')
                     {
+                        changed = true;
                         Some(tag.clone())
                     } else {
                         let mut s = String::from("<Relationship");
@@ -2059,6 +2128,7 @@ pub fn restore_external_rels(path: &std::path::Path, captured: &[(String, Vec<St
                         }
                         if cap_mode.is_some() && !cur_external {
                             s.push_str(" TargetMode=\"External\"");
+                            changed = true;
                         }
                         s.push_str("/>");
                         Some(s)
@@ -2078,9 +2148,12 @@ pub fn restore_external_rels(path: &std::path::Path, captured: &[(String, Vec<St
             }
         }
         out.push_str("</Relationships>");
-        if roxmltree::Document::parse(&out).is_ok() {
-            crate::fixups::write_parts(path, &[(rels_part.clone(), out.into_bytes())])?;
+        if changed && out != raw && roxmltree::Document::parse(&out).is_ok() {
+            updates.push((rels_part.clone(), out.into_bytes()));
         }
+    }
+    if !updates.is_empty() {
+        crate::fixups::write_parts(path, &updates)?;
     }
     Ok(())
 }

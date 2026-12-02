@@ -684,26 +684,6 @@ pub(crate) struct Crit {
     pub(super) kind: CritKind,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub(crate) enum GroupValue {
-    Number(u64),
-    Text(std::sync::Arc<[u8]>),
-}
-
-fn cached_group_text(
-    cache: &mut FxHashMap<std::sync::Arc<str>, std::sync::Arc<[u8]>>,
-    s: std::sync::Arc<str>,
-) -> std::sync::Arc<[u8]> {
-    cache.entry(s).or_insert_with_key(|s| crate::collate::formula_text_key(s, false).into()).clone()
-}
-
-impl GroupValue {
-    #[inline]
-    fn canonical_bits(n: f64) -> u64 {
-        criteria_number(n).to_bits()
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GroupStats {
     pub sum: f64,
@@ -712,10 +692,66 @@ pub(crate) struct GroupStats {
     pub count_num: u32,
 }
 
+thread_local! {
+    static GROUP_TEXT_KEY_CACHE: std::cell::RefCell<FxHashMap<String, Box<[u8]>>> =
+        std::cell::RefCell::new(FxHashMap::default());
+    static GROUP_QUERY_BUF: std::cell::RefCell<Vec<u8>> =
+        std::cell::RefCell::new(Vec::with_capacity(128));
+}
+
+#[inline]
+fn canonical_group_bits(n: f64) -> u64 {
+    criteria_number(n).to_bits()
+}
+
+#[inline]
+fn push_group_num(buf: &mut Vec<u8>, n: f64) {
+    buf.push(0u8);
+    buf.extend_from_slice(&canonical_group_bits(n).to_le_bytes());
+}
+
+#[inline]
+fn push_group_text_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.push(1u8);
+    buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+#[inline]
+fn push_group_text_cached_tls(buf: &mut Vec<u8>, text: &str) {
+    GROUP_TEXT_KEY_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(bytes) = cache.get(text) {
+            push_group_text_bytes(buf, bytes);
+            return;
+        }
+        let key: Box<[u8]> = crate::collate::formula_text_key(text, false).into_boxed_slice();
+        push_group_text_bytes(buf, &key);
+        if cache.len() >= 2048 {
+            cache.clear();
+        }
+        cache.insert(text.to_owned(), key);
+    });
+}
+
+#[inline]
+fn push_group_text_build(
+    buf: &mut Vec<u8>,
+    cache: &mut FxHashMap<std::sync::Arc<str>, Box<[u8]>>,
+    s: std::sync::Arc<str>,
+) {
+    if let Some(bytes) = cache.get(&s) {
+        push_group_text_bytes(buf, bytes);
+        return;
+    }
+    let bytes: Box<[u8]> = crate::collate::formula_text_key(&s, false).into_boxed_slice();
+    push_group_text_bytes(buf, &bytes);
+    cache.insert(s, bytes);
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct BuiltGroups {
-    pub distinct_nums: Vec<Option<Vec<f64>>>,
-    pub map: FxHashMap<Vec<GroupValue>, GroupStats>,
+    pub map: FxHashMap<Box<[u8]>, GroupStats>,
 }
 
 impl BuiltGroups {
@@ -746,12 +782,11 @@ impl BuiltGroups {
                 return None;
             }
         }
-        let distinct_nums: Vec<Option<Vec<f64>>> = vec![None; cond_cols.len()];
 
         let empty_arc: std::sync::Arc<str> = "".into();
-        let mut map: FxHashMap<Vec<GroupValue>, GroupStats> = FxHashMap::default();
-        let mut text_keys = FxHashMap::default();
-        let mut key = Vec::with_capacity(cond_cols.len());
+        let mut map: FxHashMap<Box<[u8]>, GroupStats> = FxHashMap::default();
+        let mut text_keys: FxHashMap<std::sync::Arc<str>, Box<[u8]>> = FxHashMap::default();
+        let mut key_buf = Vec::with_capacity(cond_cols.len() * 16);
         'row: for row in 0..rows {
             if (row & 8191) == 0
                 && (cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
@@ -759,9 +794,9 @@ impl BuiltGroups {
             {
                 return None;
             }
-            key.clear();
+            key_buf.clear();
             for (col, &is_num) in cond_cols.iter().zip(numeric) {
-                key.push(if is_num {
+                if is_num {
                     let Some(n) = col.coerced_number_at(row).or_else(|| {
                         if col.has_non_num && col.is_non_empty_at(row) {
                             if let FValue::Text(s) = col.cond_fvalue_at(row) {
@@ -778,13 +813,13 @@ impl BuiltGroups {
                     if !n.is_finite() {
                         continue 'row;
                     }
-                    GroupValue::Number(GroupValue::canonical_bits(n))
+                    push_group_num(&mut key_buf, n);
                 } else {
                     let Some(t) = col.lower_text_opt_at(row, &empty_arc) else {
                         continue 'row;
                     };
-                    GroupValue::Text(cached_group_text(&mut text_keys, t))
-                });
+                    push_group_text_build(&mut key_buf, &mut text_keys, t);
+                }
             }
             let (add_sum, add_min, add_max, add_cnt) = match val_col {
                 None => (1.0, 1.0, 1.0, 1u32),
@@ -793,7 +828,7 @@ impl BuiltGroups {
                     None => (0.0, f64::INFINITY, f64::NEG_INFINITY, 0u32),
                 },
             };
-            if let Some(stats) = map.get_mut(&key) {
+            if let Some(stats) = map.get_mut(key_buf.as_slice()) {
                 stats.sum += add_sum;
                 if add_cnt > 0 {
                     if stats.count_num == 0 {
@@ -810,7 +845,7 @@ impl BuiltGroups {
                     return None;
                 }
                 map.insert(
-                    std::mem::take(&mut key),
+                    key_buf.as_slice().into(),
                     GroupStats {
                         sum: add_sum,
                         min: if add_cnt > 0 { add_min } else { f64::INFINITY },
@@ -820,28 +855,12 @@ impl BuiltGroups {
                 );
             }
         }
-        Some(BuiltGroups { distinct_nums, map })
+        Some(BuiltGroups { map })
     }
 
-    pub(crate) fn answer(&self, function: u8, raw_criteria: &[Crit]) -> Option<FValue> {
-        let mut query = Vec::with_capacity(raw_criteria.len());
-        for crit in raw_criteria {
-            if !crit.indexable() {
-                return None;
-            }
-            if let Some(n) = crit.num {
-                if !n.is_finite() {
-                    return Some(Self::empty_answer(function));
-                }
-                query.push(GroupValue::Number(GroupValue::canonical_bits(n)));
-            } else {
-                query.push(GroupValue::Text(crate::collate::formula_text_key(&crit.text, false).into()));
-            }
-        }
-        let Some(stats) = self.map.get(&query) else {
-            return Some(Self::empty_answer(function));
-        };
-        Some(match function {
+    #[inline]
+    fn format_stats(function: u8, stats: &GroupStats) -> FValue {
+        match function {
             1 => FValue::number(stats.count_num as f64),
             2 | 3 => {
                 if stats.count_num == 0 {
@@ -853,6 +872,68 @@ impl BuiltGroups {
             4 => FValue::number(if stats.count_num == 0 { 0.0 } else { stats.min }),
             5 => FValue::number(if stats.count_num == 0 { 0.0 } else { stats.max }),
             _ => FValue::number(stats.sum),
+        }
+    }
+
+    pub(crate) fn answer(&self, function: u8, raw_criteria: &[Crit]) -> Option<FValue> {
+        GROUP_QUERY_BUF.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            buf.clear();
+            for crit in raw_criteria {
+                if !crit.indexable() {
+                    return None;
+                }
+                if let Some(n) = crit.num {
+                    if !n.is_finite() {
+                        return Some(Self::empty_answer(function));
+                    }
+                    push_group_num(&mut buf, n);
+                } else {
+                    push_group_text_cached_tls(&mut buf, &crit.text);
+                }
+            }
+            let Some(stats) = self.map.get(buf.as_slice()) else {
+                return Some(Self::empty_answer(function));
+            };
+            Some(Self::format_stats(function, stats))
+        })
+    }
+
+    /// Zero-allocation typed lookup directly from pre-parsed `CondCrit`s.
+    pub(super) fn answer_typed(
+        &self,
+        function: u8,
+        crits: &[super::conditional_index::CondCrit],
+    ) -> Option<FValue> {
+        use super::conditional_index::CondCritKind;
+        GROUP_QUERY_BUF.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            buf.clear();
+            for crit in crits {
+                match &crit.kind {
+                    CondCritKind::Number { op: "=", val } => {
+                        if !val.is_finite() {
+                            return Some(Self::empty_answer(function));
+                        }
+                        push_group_num(&mut buf, *val);
+                    }
+                    CondCritKind::Text {
+                        op: "=",
+                        lower,
+                        wild: false,
+                    } => {
+                        push_group_text_cached_tls(&mut buf, lower);
+                    }
+                    CondCritKind::BlankOrEmptyStr => {
+                        push_group_text_cached_tls(&mut buf, "");
+                    }
+                    _ => return None,
+                }
+            }
+            let Some(stats) = self.map.get(buf.as_slice()) else {
+                return Some(Self::empty_answer(function));
+            };
+            Some(Self::format_stats(function, stats))
         })
     }
 
@@ -865,19 +946,25 @@ impl BuiltGroups {
     }
 }
 
+type GroupedKey = (Option<super::RangeKey>, Vec<super::RangeKey>, Vec<bool>);
+
 /// Group a repeated set of literal SUMIFS/COUNTIFS/AVERAGEIFS/MINIFS/MAXIFS ranges by equality criteria.
-/// Each function slot shares its group budget across recently used range sets.
+/// Uses a zero-allocation LRU table (up to 32 entries) plus a separate warmup set so wide multi-column
+/// financial reports (5..32+ SUMIFS columns per row) never thrash out before warming up!
 #[derive(Default)]
 pub(super) struct GroupedCriteria {
-    entries: std::collections::VecDeque<GroupedRange>,
+    entries: Vec<GroupedEntry>,
+    seen: super::fxhash::FxHashSet<GroupedKey>,
+    clock: u64,
 }
 
-struct GroupedRange {
+struct GroupedEntry {
     val_range: Option<super::RangeKey>,
     cond_ranges: Vec<super::RangeKey>,
     numeric: Vec<bool>,
     attempted: bool,
     groups: Option<std::sync::Arc<BuiltGroups>>,
+    last_used: u64,
 }
 
 #[inline]
@@ -889,13 +976,284 @@ pub(crate) fn range_cell_len(r: super::RangeKey) -> usize {
 }
 
 impl GroupedCriteria {
+    const MAX_ENTRIES: usize = 32;
+    const MAX_SEEN: usize = 256;
+    const TOTAL_GROUP_BUDGET: usize = 262_144;
+
     #[cfg(test)]
     pub(super) fn built_ranges(&self) -> usize {
         self.entries.iter().filter(|e| e.groups.is_some()).count()
     }
     #[cfg(test)]
-    pub(super) fn entries_len(&self) -> usize { self.entries.len() }
+    pub(super) fn entries_len(&self) -> usize {
+        self.entries.len()
+    }
 
+    #[inline]
+    fn find_entry_idx(
+        &self,
+        val_range: Option<super::RangeKey>,
+        cond_ranges: &[super::RangeKey],
+        numeric: &[bool],
+    ) -> Option<usize> {
+        self.entries.iter().position(|e| {
+            e.val_range == val_range
+                && e.cond_ranges.as_slice() == cond_ranges
+                && e.numeric.as_slice() == numeric
+        })
+    }
+
+    /// Zero-allocation fast-path lookup in this Calc's local LRU cache (returns `Some(Some(val))` on hit,
+    /// `Some(None)` if this key was already attempted and deemed ineligible, `None` on cache miss).
+    pub(super) fn try_answer_cached_typed(
+        &mut self,
+        function: u8,
+        val_range: Option<super::RangeKey>,
+        cond_ranges: &[super::RangeKey],
+        numeric: &[bool],
+        crits: &[super::conditional_index::CondCrit],
+    ) -> Option<Option<FValue>> {
+        let idx = self.find_entry_idx(val_range, cond_ranges, numeric)?;
+        self.clock += 1;
+        let entry = &mut self.entries[idx];
+        entry.last_used = self.clock;
+        if !entry.attempted {
+            return None;
+        }
+        Some(entry.groups.as_ref().and_then(|g| g.answer_typed(function, crits)))
+    }
+
+    pub(super) fn cache_shared_entry(
+        &mut self,
+        val_range: Option<super::RangeKey>,
+        cond_ranges: &[super::RangeKey],
+        numeric: &[bool],
+        groups: std::sync::Arc<BuiltGroups>,
+    ) {
+        self.insert_entry(
+            (val_range, cond_ranges.to_vec(), numeric.to_vec()),
+            true,
+            Some(groups),
+        );
+    }
+
+    fn insert_entry(&mut self, gk: GroupedKey, attempted: bool, groups: Option<std::sync::Arc<BuiltGroups>>) {
+        self.clock += 1;
+        let tick = self.clock;
+        if let Some(idx) = self.find_entry_idx(gk.0, &gk.1, &gk.2) {
+            let entry = &mut self.entries[idx];
+            entry.attempted = attempted;
+            entry.groups = groups;
+            entry.last_used = tick;
+            return;
+        }
+        if self.entries.len() >= Self::MAX_ENTRIES {
+            if let Some((oldest_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+            {
+                self.entries.swap_remove(oldest_idx);
+            }
+        }
+        self.entries.push(GroupedEntry {
+            val_range: gk.0,
+            cond_ranges: gk.1,
+            numeric: gk.2,
+            attempted,
+            groups,
+            last_used: tick,
+        });
+    }
+
+    fn build_groups_from_slices(
+        columns: &[&[FValue]],
+        amounts: Option<&[FValue]>,
+        numeric: &[bool],
+        limit: usize,
+    ) -> Option<BuiltGroups> {
+        let rows = columns
+            .iter()
+            .map(|col| col.len())
+            .min()?
+            .min(amounts.map_or(usize::MAX, |v| v.len()));
+        let eq_num = |v: &FValue| -> Option<f64> {
+            match v {
+                FValue::Number(n) if n.is_finite() => Some(*n),
+                FValue::Text(s) => super::value::parse_excel_criteria_number(s),
+                _ => None,
+            }
+        };
+        if let Some(vals) = amounts
+            && vals[..rows].iter().any(FValue::is_error)
+        {
+            return None;
+        }
+
+        let mut map: FxHashMap<Box<[u8]>, GroupStats> = FxHashMap::default();
+        let mut text_keys: FxHashMap<std::sync::Arc<str>, Box<[u8]>> = FxHashMap::default();
+        let empty_arc: std::sync::Arc<str> = "".into();
+        let mut key_buf = Vec::with_capacity(columns.len() * 16);
+        'row: for row in 0..rows {
+            key_buf.clear();
+            for (col, &is_num) in columns.iter().zip(numeric) {
+                let value = &col[row];
+                if is_num {
+                    let Some(n) = eq_num(value) else { continue 'row };
+                    push_group_num(&mut key_buf, n);
+                } else {
+                    let text: std::sync::Arc<str> = match value {
+                        FValue::Text(s) => super::lookup_cache::lowercase_arc(s),
+                        FValue::Empty => empty_arc.clone(),
+                        FValue::Number(_) | FValue::Bool(_) | FValue::Error(_) => continue 'row,
+                        other => other.display().to_lowercase().into(),
+                    };
+                    push_group_text_build(&mut key_buf, &mut text_keys, text);
+                }
+            }
+            let (add_sum, add_min, add_max, add_cnt) = match amounts {
+                None => (1.0, 1.0, 1.0, 1u32),
+                Some(values) => match values[row] {
+                    FValue::Number(n) => (n, n, n, 1u32),
+                    _ => (0.0, f64::INFINITY, f64::NEG_INFINITY, 0u32),
+                },
+            };
+            if let Some(stats) = map.get_mut(key_buf.as_slice()) {
+                stats.sum += add_sum;
+                if add_cnt > 0 {
+                    if stats.count_num == 0 {
+                        stats.min = add_min;
+                        stats.max = add_max;
+                    } else {
+                        stats.min = stats.min.min(add_min);
+                        stats.max = stats.max.max(add_max);
+                    }
+                    stats.count_num += add_cnt;
+                }
+            } else {
+                if map.len() >= limit {
+                    return None;
+                }
+                map.insert(
+                    key_buf.as_slice().into(),
+                    GroupStats {
+                        sum: add_sum,
+                        min: if add_cnt > 0 { add_min } else { f64::INFINITY },
+                        max: if add_cnt > 0 { add_max } else { f64::NEG_INFINITY },
+                        count_num: add_cnt,
+                    },
+                );
+            }
+        }
+        Some(BuiltGroups { map })
+    }
+
+    pub(super) fn lookup_typed_lazy(
+        &mut self,
+        function: u8,
+        val_range: Option<super::RangeKey>,
+        cond_ranges: &[super::RangeKey],
+        crits: &[super::conditional_index::CondCrit],
+        shared_get: &mut dyn FnMut(Option<super::RangeKey>, &[super::RangeKey], &[bool]) -> Option<std::sync::Arc<BuiltGroups>>,
+        shared_put: &mut dyn FnMut(Option<super::RangeKey>, Vec<super::RangeKey>, Vec<bool>, std::sync::Arc<BuiltGroups>),
+        shared_build_from_cond: &mut dyn FnMut(
+            Option<super::RangeKey>,
+            &[super::RangeKey],
+            &[bool],
+            usize,
+        ) -> Option<std::sync::Arc<BuiltGroups>>,
+        load_col: &mut dyn FnMut(super::RangeKey) -> Option<std::sync::Arc<Vec<FValue>>>,
+    ) -> Option<FValue> {
+        use super::conditional_index::CondCritKind;
+        if cond_ranges.len() != crits.len() {
+            return None;
+        }
+        let min_len = cond_ranges
+            .iter()
+            .copied()
+            .chain(val_range)
+            .map(range_cell_len)
+            .min()?;
+        if min_len < 256 {
+            return None;
+        }
+        let mut numeric = Vec::with_capacity(crits.len());
+        for c in crits {
+            match &c.kind {
+                CondCritKind::Number { op: "=", val } if val.is_finite() => numeric.push(true),
+                CondCritKind::Text {
+                    op: "=",
+                    wild: false,
+                    ..
+                }
+                | CondCritKind::BlankOrEmptyStr => numeric.push(false),
+                _ => return None,
+            }
+        }
+        // 1. O(1) per-Calc local hit (zero locks, zero heap allocs!)
+        if let Some(idx) = self.find_entry_idx(val_range, cond_ranges, &numeric) {
+            self.clock += 1;
+            let entry = &mut self.entries[idx];
+            entry.last_used = self.clock;
+            if entry.attempted {
+                return entry.groups.as_ref().and_then(|g| g.answer_typed(function, crits));
+            }
+        }
+        // 2. Shared pass/persistent hit
+        if let Some(shared) = shared_get(val_range, cond_ranges, &numeric) {
+            let ans = shared.answer_typed(function, crits);
+            let gk: GroupedKey = (val_range, cond_ranges.to_vec(), numeric);
+            self.insert_entry(gk, true, Some(shared));
+            return ans;
+        }
+        let gk: GroupedKey = (val_range, cond_ranges.to_vec(), numeric);
+        // 3. 2-visit warmup via separate `seen` set (never evicts active built entries!)
+        if self.find_entry_idx(val_range, cond_ranges, &gk.2).is_none() && !self.seen.contains(&gk) {
+            if self.seen.len() >= Self::MAX_SEEN {
+                self.seen.clear();
+            }
+            self.seen.insert(gk);
+            return None;
+        }
+        self.seen.remove(&gk);
+        let used: usize = self
+            .entries
+            .iter()
+            .filter_map(|e| e.groups.as_ref())
+            .map(|g| g.map.len())
+            .sum();
+        let limit = Self::TOTAL_GROUP_BUDGET.saturating_sub(used).max(65_536);
+        let built = if let Some(b) = shared_build_from_cond(val_range, cond_ranges, &gk.2, limit) {
+            Some(b)
+        } else {
+            let mut cols_owned = Vec::with_capacity(cond_ranges.len());
+            for &rk in cond_ranges {
+                let col = load_col(rk)?;
+                cols_owned.push(col);
+            }
+            let amounts_owned = match val_range {
+                Some(vr) => Some(load_col(vr)?),
+                None => None,
+            };
+            let col_slices: Vec<&[FValue]> = cols_owned.iter().map(|c| c.as_slice()).collect();
+            Self::build_groups_from_slices(
+                &col_slices,
+                amounts_owned.as_deref().map(Vec::as_slice),
+                &gk.2,
+                limit,
+            )
+            .map(std::sync::Arc::new)
+        };
+        if let Some(ref g) = built {
+            shared_put(val_range, cond_ranges.to_vec(), gk.2.clone(), g.clone());
+        }
+        let ans = built.as_ref().and_then(|g| g.answer_typed(function, crits));
+        self.insert_entry(gk, true, built);
+        ans
+    }
+
+    #[allow(dead_code)]
     pub(super) fn lookup_lazy(
         &mut self,
         key: &super::CriteriaKey,
@@ -929,175 +1287,71 @@ impl GroupedCriteria {
             if !crit.indexable() {
                 return None;
             }
-            if let Some(n) = crit.num && !n.is_finite() {
+            if let Some(n) = crit.num
+                && !n.is_finite()
+            {
                 return None;
             }
             numeric.push(crit.num.is_some());
             parsed.push(crit);
         }
+        if let Some(idx) = self.find_entry_idx(val_range, cond_ranges, &numeric) {
+            self.clock += 1;
+            let entry = &mut self.entries[idx];
+            entry.last_used = self.clock;
+            if entry.attempted {
+                return entry.groups.as_ref().and_then(|g| g.answer(key.function, &parsed));
+            }
+        }
         if let Some(shared) = shared_get(val_range, cond_ranges, &numeric) {
-            if !self.entries.iter().any(|e| e.val_range == val_range && e.cond_ranges == cond_ranges && e.numeric == numeric) {
-                if self.entries.len() == 4 {
-                    self.entries.pop_front();
-                }
-                self.entries.push_back(GroupedRange {
-                    val_range,
-                    cond_ranges: cond_ranges.to_vec(),
-                    numeric,
-                    attempted: true,
-                    groups: Some(shared.clone()),
-                });
-            }
-            return shared.answer(key.function, &parsed);
+            let ans = shared.answer(key.function, &parsed);
+            let gk: GroupedKey = (val_range, cond_ranges.to_vec(), numeric);
+            self.insert_entry(gk, true, Some(shared));
+            return ans;
         }
-        let Some(slot) = self.entries.iter().position(|e| {
-            e.val_range == val_range && e.cond_ranges == cond_ranges && e.numeric == numeric
-        }) else {
-            if self.entries.len() == 4 {
-                self.entries.pop_front();
+        let gk: GroupedKey = (val_range, cond_ranges.to_vec(), numeric);
+        if self.find_entry_idx(val_range, cond_ranges, &gk.2).is_none() && !self.seen.contains(&gk) {
+            if self.seen.len() >= Self::MAX_SEEN {
+                self.seen.clear();
             }
-            self.entries.push_back(GroupedRange {
-                val_range,
-                cond_ranges: cond_ranges.to_vec(),
-                numeric,
-                groups: None,
-                attempted: false,
-            });
+            self.seen.insert(gk);
             return None;
-        };
-        let mut entry = self.entries.remove(slot)?;
-        if !entry.attempted {
-            let used: usize = self
-                .entries
-                .iter()
-                .filter_map(|e| e.groups.as_ref())
-                .map(|g| g.map.len())
-                .sum();
-            let limit = 65_536usize.saturating_sub(used);
-            let built = if let Some(b) =
-                shared_build_from_cond(val_range, cond_ranges, &entry.numeric, limit)
-            {
-                entry.attempted = true;
-                Some(b)
-            } else {
-                let mut cols_owned = Vec::with_capacity(cond_ranges.len());
-                for &rk in cond_ranges {
-                    let Some(col) = load_col(rk) else {
-                        self.entries.push_back(entry);
-                        return None;
-                    };
-                    cols_owned.push(col);
-                }
-                let amounts_owned = match val_range {
-                    Some(vr) => {
-                        let Some(col) = load_col(vr) else {
-                            self.entries.push_back(entry);
-                            return None;
-                        };
-                        Some(col)
-                    }
-                    None => None,
-                };
-                entry.attempted = true;
-                let col_slices: Vec<&[FValue]> = cols_owned.iter().map(|c| c.as_slice()).collect();
-                entry
-                    .build_groups(&col_slices, amounts_owned.as_deref().map(Vec::as_slice), limit)
-                    .map(std::sync::Arc::new)
-            };
-            if let Some(ref g) = built {
-                shared_put(entry.val_range, entry.cond_ranges.clone(), entry.numeric.clone(), g.clone());
-            }
-            entry.groups = built;
         }
-        let result = entry.groups.as_ref().and_then(|g| g.answer(key.function, &parsed));
-        self.entries.push_back(entry);
-        result
-    }
-}
-
-impl GroupedRange {
-    fn build_groups(
-        &self,
-        columns: &[&[FValue]],
-        amounts: Option<&[FValue]>,
-        limit: usize,
-    ) -> Option<BuiltGroups> {
-        let rows = columns
+        self.seen.remove(&gk);
+        let used: usize = self
+            .entries
             .iter()
-            .map(|col| col.len())
-            .min()?
-            .min(amounts.map_or(usize::MAX, |v| v.len()));
-        let eq_num = |v: &FValue| -> Option<f64> {
-            match v {
-                FValue::Number(n) if n.is_finite() => Some(*n),
-                FValue::Text(s) => super::value::parse_excel_criteria_number(s),
-                _ => None,
+            .filter_map(|e| e.groups.as_ref())
+            .map(|g| g.map.len())
+            .sum();
+        let limit = Self::TOTAL_GROUP_BUDGET.saturating_sub(used).max(65_536);
+        let built = if let Some(b) = shared_build_from_cond(val_range, cond_ranges, &gk.2, limit) {
+            Some(b)
+        } else {
+            let mut cols_owned = Vec::with_capacity(cond_ranges.len());
+            for &rk in cond_ranges {
+                let col = load_col(rk)?;
+                cols_owned.push(col);
             }
-        };
-        if let Some(vals) = amounts
-            && vals[..rows].iter().any(FValue::is_error)
-        {
-            return None;
-        }
-        let distinct_nums: Vec<Option<Vec<f64>>> = vec![None; columns.len()];
-
-        let mut map: FxHashMap<Vec<GroupValue>, GroupStats> = FxHashMap::default();
-        let mut text_keys = FxHashMap::default();
-        let mut key = Vec::with_capacity(columns.len());
-        'row: for row in 0..rows {
-            key.clear();
-            for (col, &numeric) in columns.iter().zip(&self.numeric) {
-                let value = &col[row];
-                key.push(if numeric {
-                    let Some(n) = eq_num(value) else { continue 'row };
-                    GroupValue::Number(GroupValue::canonical_bits(n))
-                } else {
-                    let text: std::sync::Arc<str> = match value {
-                        FValue::Text(s) => super::lookup_cache::lowercase_arc(s),
-                        FValue::Empty => "".into(),
-                        // Bool/Error criteria are non-indexable (ExactBool/ExactError),
-                        // so do not conflate them with text strings "true"/"#n/a".
-                        FValue::Number(_) | FValue::Bool(_) | FValue::Error(_) => continue 'row,
-                        other => other.display().to_lowercase().into(),
-                    };
-                    GroupValue::Text(cached_group_text(&mut text_keys, text))
-                });
-            }
-            let (add_sum, add_min, add_max, add_cnt) = match amounts {
-                None => (1.0, 1.0, 1.0, 1u32),
-                Some(values) => match values[row] {
-                    FValue::Number(n) => (n, n, n, 1u32),
-                    _ => (0.0, f64::INFINITY, f64::NEG_INFINITY, 0u32),
-                },
+            let amounts_owned = match val_range {
+                Some(vr) => Some(load_col(vr)?),
+                None => None,
             };
-            if let Some(stats) = map.get_mut(&key) {
-                stats.sum += add_sum;
-                if add_cnt > 0 {
-                    if stats.count_num == 0 {
-                        stats.min = add_min;
-                        stats.max = add_max;
-                    } else {
-                        stats.min = stats.min.min(add_min);
-                        stats.max = stats.max.max(add_max);
-                    }
-                    stats.count_num += add_cnt;
-                }
-            } else {
-                if map.len() >= limit {
-                    return None;
-                }
-                map.insert(
-                    std::mem::take(&mut key),
-                    GroupStats {
-                        sum: add_sum,
-                        min: if add_cnt > 0 { add_min } else { f64::INFINITY },
-                        max: if add_cnt > 0 { add_max } else { f64::NEG_INFINITY },
-                        count_num: add_cnt,
-                    },
-                );
-            }
+            let col_slices: Vec<&[FValue]> = cols_owned.iter().map(|c| c.as_slice()).collect();
+            Self::build_groups_from_slices(
+                &col_slices,
+                amounts_owned.as_deref().map(Vec::as_slice),
+                &gk.2,
+                limit,
+            )
+            .map(std::sync::Arc::new)
+        };
+        if let Some(ref g) = built {
+            shared_put(val_range, cond_ranges.to_vec(), gk.2.clone(), g.clone());
         }
-        Some(BuiltGroups { distinct_nums, map })
+        let ans = built.as_ref().and_then(|g| g.answer(key.function, &parsed));
+        self.insert_entry(gk, true, built);
+        ans
     }
 }
 
@@ -3067,37 +3321,71 @@ pub(super) fn call_by_id_in(
         }),
         FuncId::Median => r(|| {
             let mut v = numbers(args, 0)?;
-            if v.is_empty() {
+            let n = v.len();
+            if n == 0 {
                 return Err(ErrKind::Num);
             }
-            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let n = v.len();
-            Ok(FValue::number(if n % 2 == 1 {
-                v[n / 2]
+            let mid = n / 2;
+            let (_, &mut hi, _) = v.select_nth_unstable_by(mid, f64::total_cmp);
+            if n % 2 == 1 {
+                Ok(FValue::number(hi))
             } else {
-                (v[n / 2 - 1] + v[n / 2]) / 2.0
-            }))
+                let lo = v[..mid].iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                Ok(FValue::number((lo + hi) / 2.0))
+            }
         }),
         FuncId::Mode => r(|| {
             let v = numbers(args, 0)?;
-            let mut best = (f64::NAN, 0usize);
-            for &x in &v {
-                let c = v.iter().filter(|y| **y == x).count();
-                if c > best.1 {
-                    best = (x, c);
+            // O(N) frequency table preserving Excel's first-occurrence tie-break.
+            let mut counts: FxHashMap<u64, (f64, usize, usize)> = FxHashMap::default();
+            for (idx, &x) in v.iter().enumerate() {
+                if x.is_nan() {
+                    continue;
+                }
+                let k = if x == 0.0 { 0.0f64.to_bits() } else { x.to_bits() };
+                counts
+                    .entry(k)
+                    .and_modify(|e| e.1 += 1)
+                    .or_insert((x, 1, idx));
+            }
+            let mut best: Option<(f64, usize, usize)> = None;
+            for (_, (val, cnt, first_idx)) in counts {
+                if cnt < 2 {
+                    continue;
+                }
+                let better = match best {
+                    None => true,
+                    Some((_, b_cnt, b_idx)) => cnt > b_cnt || (cnt == b_cnt && first_idx < b_idx),
+                };
+                if better {
+                    best = Some((val, cnt, first_idx));
                 }
             }
-            if best.1 < 2 {
-                return Err(ErrKind::Na);
+            match best {
+                Some((val, _, _)) => Ok(FValue::number(val)),
+                None => Err(ErrKind::Na),
             }
-            Ok(FValue::number(best.0))
         }),
         FuncId::Large | FuncId::Small => r(|| {
             let mut v = first_numbers(args)?;
             let k_arg = args.get(1).ok_or(ErrKind::Value)?;
-            v.sort_by(|a, b| a.total_cmp(b));
             let n = v.len();
             let is_large = id == FuncId::Large;
+            let (kr, kc) = range_dims(k_arg);
+            if kr == 1 && kc == 1 {
+                let k_f = k_arg.first().to_number()?;
+                if !k_f.is_finite() {
+                    return Err(ErrKind::Num);
+                }
+                let k = k_f.trunc() as i64;
+                if k < 1 || k as usize > n {
+                    return Err(ErrKind::Num);
+                }
+                let idx = if is_large { n - k as usize } else { k as usize - 1 };
+                let (_, &mut val, _) = v.select_nth_unstable_by(idx, f64::total_cmp);
+                return Ok(FValue::number(val));
+            }
+            v.sort_unstable_by(f64::total_cmp);
             lift_broadcast(&[k_arg], |vals| {
                 let k_f = vals[0].to_number()?;
                 if !k_f.is_finite() {

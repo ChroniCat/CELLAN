@@ -324,12 +324,45 @@ fn read_default_pivot_style_from_zip<R: Read + Seek>(
     }
 }
 
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .any(|w| w.iter().zip(needle_lower).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+}
+
+fn zip_may_have_pivots_or_controls<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> bool {
+    if zip.file_names().any(|name| {
+        let b = name.as_bytes();
+        contains_ascii_ci(b, b"pivot")
+            || contains_ascii_ci(b, b"slicer")
+            || contains_ascii_ci(b, b"timeline")
+    }) {
+        return true;
+    }
+    // Fallback for non-standard part paths: check tiny [Content_Types].xml before bailing.
+    if let Some(ct) = read_zip_part(zip, "[Content_Types].xml") {
+        if contains_ascii_ci(&ct, b"pivottable")
+            || contains_ascii_ci(&ct, b"slicer")
+            || contains_ascii_ci(&ct, b"timeline")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn load_all_from_zip<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     wb: &Workbook,
 ) -> (Vec<PivotTableModel>, Vec<external::ExternalPivot>) {
     let mut out = Vec::new();
     let mut external_pivots = Vec::new();
+    if !zip_may_have_pivots_or_controls(zip) {
+        return (out, external_pivots);
+    }
     let Some(wb_xml) = read_zip_part(zip, "xl/workbook.xml") else {
         return (out, external_pivots);
     };
@@ -337,11 +370,9 @@ pub(crate) fn load_all_from_zip<R: Read + Seek>(
         return (out, external_pivots);
     };
     let wb_rels = parse_rels(&wb_rels_xml, "xl/workbook.xml");
-    let theme_palette = read_theme_palette_from_zip(zip, &wb_rels);
-    let default_pivot_style = read_default_pivot_style_from_zip(zip, &wb_rels);
-    let connections = wb_rels.iter().find(|(_, kind, _)| kind.ends_with("/connections"))
-        .and_then(|(_, _, part)| read_zip_part(zip, part))
-        .map(|bytes| external::connections(&bytes)).unwrap_or_default();
+    let mut theme_palette: Option<[[u8; 3]; 12]> = None;
+    let mut default_pivot_style: Option<Option<String>> = None;
+    let mut connections = None;
     let mut external_caches = HashMap::new();
     let rid_to_target: HashMap<String, String> = wb_rels
         .iter()
@@ -382,7 +413,7 @@ pub(crate) fn load_all_from_zip<R: Read + Seek>(
     }
 
     // 2. 遍历每个工作表的 rels，找出挂载的 pivotTable 部件
-    let mut parsed_caches: HashMap<String, Option<ParsedCache>> = HashMap::new();
+    let mut parsed_caches: HashMap<String, Option<std::sync::Arc<ParsedCache>>> = HashMap::new();
     for (sheet_name, sheet_part) in &sheet_parts {
         let Some(target_sheet_idx) = wb.sheets.iter().position(|s| s.name == *sheet_name) else {
             continue;
@@ -398,6 +429,10 @@ pub(crate) fn load_all_from_zip<R: Read + Seek>(
             let Some(pt_xml) = read_zip_part(zip, &pt_part) else {
                 continue;
             };
+            let tp = *theme_palette.get_or_insert_with(|| read_theme_palette_from_zip(zip, &wb_rels));
+            let dps = default_pivot_style
+                .get_or_insert_with(|| read_default_pivot_style_from_zip(zip, &wb_rels))
+                .as_deref();
             let mut cache_part_opt: Option<String> = None;
             if let Some(pt_rels_xml) = read_zip_part(zip, &rels_path(&pt_part)) {
                 for (_, rk, rt) in parse_rels(&pt_rels_xml, &pt_part) {
@@ -412,14 +447,16 @@ pub(crate) fn load_all_from_zip<R: Read + Seek>(
                 &pt_part,
                 target_sheet_idx,
                 wb,
-                theme_palette,
-                default_pivot_style.as_deref(),
+                tp,
+                dps,
                 |cid| {
                     let cp = cache_part_opt
                         .clone()
                         .or_else(|| cache_parts.get(&cid).cloned())?;
                     if !parsed_caches.contains_key(&cp) {
-                        let parsed = read_zip_part(zip, &cp).and_then(|b| parse_cache_def(&b, wb));
+                        let parsed = read_zip_part(zip, &cp)
+                            .and_then(|b| parse_cache_def(&b, wb))
+                            .map(std::sync::Arc::new);
                         parsed_caches.insert(cp.clone(), parsed);
                     }
                     parsed_caches.get(&cp).and_then(|o| o.as_ref()).cloned()
@@ -430,8 +467,16 @@ pub(crate) fn load_all_from_zip<R: Read + Seek>(
             } else if let Some((name, rect, cache_id)) = external::location(&pt_xml)
                 && let Some(part) = cache_part_opt.as_ref().or_else(|| cache_parts.get(&cache_id))
             {
+                let conns = connections.get_or_insert_with(|| {
+                    wb_rels
+                        .iter()
+                        .find(|(_, kind, _)| kind.ends_with("/connections"))
+                        .and_then(|(_, _, part)| read_zip_part(zip, part))
+                        .map(|bytes| external::connections(&bytes))
+                        .unwrap_or_default()
+                });
                 let cache = external_caches.entry(part.clone()).or_insert_with(||
-                    read_zip_part(zip, part).and_then(|bytes| external::cache(&bytes, &connections))
+                    read_zip_part(zip, part).and_then(|bytes| external::cache(&bytes, conns))
                         .map(std::sync::Arc::new));
                 if let Some(cache) = cache {
                     external_pivots.push(external::ExternalPivot {
@@ -465,7 +510,7 @@ fn parse_pivot_table_xml(
     wb: &Workbook,
     theme_palette: [[u8; 3]; 12],
     default_pivot_style: Option<&str>,
-    mut load_cache: impl FnMut(u32) -> Option<ParsedCache>,
+    mut load_cache: impl FnMut(u32) -> Option<std::sync::Arc<ParsedCache>>,
 ) -> Option<PivotTableModel> {
     let mut reader = Reader::from_reader(xml);
     let mut name = "数据透视表".to_string();
@@ -1017,7 +1062,7 @@ fn parse_pivot_table_xml(
         .map(|s| s.identity);
     let mut model = PivotTableModel::new(
         name,
-        cache.source_sheet,
+        cache.source_sheet.clone(),
         source_sheet_id,
         target_sheet,
         (full_rect.0, full_rect.1),

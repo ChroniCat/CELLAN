@@ -403,6 +403,34 @@ pub(crate) fn attach_with_tables(
     if tables.is_empty() {
         return Ok(());
     }
+    // Wrap standalone calls in a local patch stage so all XML additions + rewrites
+    // flush in ONE single ZIP pass instead of 3-4 full 30MB archive copies.
+    let owns_stage = !crate::patch::stage_active_for(path);
+    if owns_stage {
+        crate::patch::begin_stage_for(path);
+    }
+    let res = attach_with_tables_inner(path, sheet_name, tables, formula_names);
+    if owns_stage {
+        match res {
+            Ok(()) => {
+                crate::patch::commit_stage(path)?;
+                return Ok(());
+            }
+            Err(e) => {
+                crate::patch::clear_stage();
+                return Err(e);
+            }
+        }
+    }
+    res
+}
+
+fn attach_with_tables_inner(
+    path: &Path,
+    sheet_name: &str,
+    tables: &[Table],
+    formula_names: &crate::FormulaNames,
+) -> anyhow::Result<()> {
     let targets = crate::patch::sheet_targets(path)?;
     let Some(part) = targets.get(sheet_name) else {
         return Ok(());
@@ -410,50 +438,40 @@ pub(crate) fn attach_with_tables(
     let part = part.clone();
     let rels_path = part.replace("worksheets/", "worksheets/_rels/") + ".rels";
 
-    // 找一个没被占用的编号
+    // Single pass over existing entry names (also sees staged additions/deletions).
     let mut next_id = 1u32;
-    if let Ok(file) = std::fs::File::open(path) {
-        if let Ok(mut zip) = zip::ZipArchive::new(file) {
-            for i in 0..zip.len() {
-                if let Ok(e) = zip.by_index(i) {
-                    if let Some(n) = e.name().strip_prefix("xl/tables/table") {
-                        if let Some(num) = n.strip_suffix(".xml").and_then(|v| v.parse::<u32>().ok()) {
-                            next_id = next_id.max(num + 1);
-                        }
-                    }
-                }
-            }
+    let mut rels_exists = false;
+    for entry_name in crate::fixups::entries_of(path) {
+        if entry_name == rels_path {
+            rels_exists = true;
+        } else if let Some(n) = entry_name.strip_prefix("xl/tables/table")
+            && let Some(num) = n.strip_suffix(".xml").and_then(|v| v.parse::<u32>().ok())
+        {
+            next_id = next_id.max(num + 1);
         }
     }
 
-    let mut parts: Vec<(String, String)> = Vec::new();
+    let mut new_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(tables.len() + 1);
     let mut refs = String::new();
     for (i, t) in tables.iter().enumerate() {
         let id = next_id + i as u32;
         let rid = format!("rIdTable{id}");
-        parts.push((format!("xl/tables/table{id}.xml"), table_xml_with_tables(t, id, formula_names)));
+        new_entries.push((
+            format!("xl/tables/table{id}.xml"),
+            table_xml_with_tables(t, id, formula_names).into_bytes(),
+        ));
         refs.push_str(&format!(
             "<Relationship Id=\"{rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table\" Target=\"../tables/table{id}.xml\"/>"
         ));
     }
-    crate::patch::append_entries(path, &parts.iter().map(|(name, xml)| (name.clone(), xml.as_bytes().to_vec())).collect::<Vec<_>>())?;
-    // 工作表原本没有 rels 的话要新建，否则 Excel 找不到表格部件
-    let rels_exists = {
-        let mut has = false;
-        if let Ok(file) = std::fs::File::open(path) {
-            if let Ok(mut zip) = zip::ZipArchive::new(file) {
-                has = zip.by_name(&rels_path).is_ok();
-            }
-        }
-        has
-    };
     if !rels_exists {
         let body = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>
 <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{refs}</Relationships>"
         );
-        crate::patch::append_entry(path, &rels_path, body.as_bytes())?;
+        new_entries.push((rels_path.clone(), body.into_bytes()));
     }
+    crate::patch::append_entries(path, &new_entries)?;
 
     // 工作表：<tableParts>
     let count = tables.len();
@@ -462,25 +480,23 @@ pub(crate) fn attach_with_tables(
         parts_xml.push_str(&format!("<tablePart r:id=\"rIdTable{}\"/>", next_id + i as u32));
     }
     let table_parts = format!("<tableParts count=\"{count}\">{parts_xml}</tableParts>");
-    let rels_add = refs.clone();
+    let rels_add = refs;
     let part_c = part.clone();
-    crate::patch::rewrite_zip_where(path, |n| n == part || n == rels_path || n == "[Content_Types].xml", |name, buf| {
+    crate::patch::rewrite_zip_where(path, |n| n == part || (rels_exists && n == rels_path) || n == "[Content_Types].xml", |name, buf| {
         if name == part_c {
-            if let Ok(xml) = String::from_utf8(buf.clone()) {
-                if !xml.contains("<tableParts") {
+            if let Ok(mut xml) = String::from_utf8(buf.clone()) {
+                let tail_off = xml
+                    .rfind("</sheetData>")
+                    .map_or(0, |p| p + "</sheetData>".len());
+                if !xml[tail_off..].contains("<tableParts") {
                     // schema 顺序：tableParts 在 extLst 之前、pageSetup 之后
-                    let x = if let Some(pos) = xml.find("<extLst") {
-                        let mut s = xml.clone();
-                        s.insert_str(pos, &table_parts);
-                        s
-                    } else if let Some(pos) = xml.rfind("</worksheet>") {
-                        let mut s = xml.clone();
-                        s.insert_str(pos, &table_parts);
-                        s
-                    } else {
-                        xml.clone()
-                    };
-                    return x.into_bytes();
+                    if let Some(rel) = xml[tail_off..].find("<extLst") {
+                        xml.insert_str(tail_off + rel, &table_parts);
+                        return xml.into_bytes();
+                    } else if let Some(rel) = xml[tail_off..].rfind("</worksheet>") {
+                        xml.insert_str(tail_off + rel, &table_parts);
+                        return xml.into_bytes();
+                    }
                 }
             }
         }
@@ -601,9 +617,9 @@ fn same_col_name(a: &str, b: &str) -> bool {
 }
 
 /// 结构化引用列名的转义：`[ ] # ' @` 在公式里用单引号转义。
-fn unescape_ident(s: &str) -> String {
-    if !s.contains('\'') {
-        return s.to_string();
+fn unescape_ident<'a>(s: &'a str) -> std::borrow::Cow<'a, str> {
+    if !s.as_bytes().contains(&b'\'') {
+        return std::borrow::Cow::Borrowed(s);
     }
     let mut out = String::with_capacity(s.len());
     let mut it = s.chars();
@@ -616,7 +632,7 @@ fn unescape_ident(s: &str) -> String {
         }
         out.push(ch);
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 fn escape_ident(s: &str) -> String {
@@ -858,34 +874,105 @@ pub fn rename_table_column(
             .filter(|t| t.name.eq_ignore_ascii_case(&actual_name))
             .map(|t| t.range)
             .collect();
-        if table_ranges.is_empty() {
+        let sheet_changed = if table_ranges.is_empty() {
             sh.cells_mut().rewrite_formulas_parallel(None, |f: &str| {
                 if !f.contains('[') {
                     return None;
                 }
                 let nf = rewrite_table_column_refs(f, &actual_name, old, new, false);
                 (nf != f).then(|| nf.into())
-            });
+            })
         } else {
-            let edits: Vec<(u32, u32, std::sync::Arc<str>)> = sh
-                .formula_cells()
-                .filter_map(|(cref, cell)| {
-                    let f = cell.formula.as_deref()?;
-                    if !f.contains('[') {
-                        return None;
-                    }
-                    let inside = table_ranges.iter().any(|&(r1, c1, r2, c2)| {
-                        cref.row >= r1 && cref.row <= r2 && cref.col >= c1 && cref.col <= c2
-                    });
-                    let nf = rewrite_table_column_refs(f, &actual_name, old, new, inside);
-                    (nf != f).then(|| (cref.row, cref.col, nf.into()))
-                })
+            let cand_pages: Vec<(u32, &std::sync::Arc<crate::store::Page>)> = sh
+                .cells()
+                .iter_pages()
+                .filter(|(_, p)| p.may_have_formula)
                 .collect();
+            let scan_page = |pi: u32, page: &crate::store::Page, out: &mut Vec<(u32, u32, std::sync::Arc<str>)>| {
+                let base = pi * crate::store::PAGE_ROWS;
+                for (col, slab) in page.cols.iter_entries() {
+                    let crate::store::ColSlab::Mixed(cs) = slab.as_ref() else {
+                        continue;
+                    };
+                    if cs.formula_mask == [0; 4] {
+                        continue;
+                    }
+                    let mut check = |ro: u32, cell: &crate::model::Cell| {
+                        let Some(f) = cell.formula.as_deref() else {
+                            return;
+                        };
+                        if !f.contains('[') {
+                            return;
+                        }
+                        let row = base + ro;
+                        let inside = table_ranges.iter().any(|&(r1, c1, r2, c2)| {
+                            row >= r1 && row <= r2 && col >= c1 && col <= c2
+                        });
+                        let nf = rewrite_table_column_refs(f, &actual_name, old, new, inside);
+                        if nf != f {
+                            out.push((row, col, nf.into()));
+                        }
+                    };
+                    match &cs.repr {
+                        crate::store::MixedSlabRepr::Sparse(items) => {
+                            let mut idx = 0usize;
+                            for w in 0..4 {
+                                let mut bits = cs.present[w];
+                                while bits != 0 {
+                                    let tz = bits.trailing_zeros();
+                                    bits &= bits - 1;
+                                    check((w as u32) * 64 + tz, &items[idx]);
+                                    idx += 1;
+                                }
+                            }
+                        }
+                        crate::store::MixedSlabRepr::Dense(cells) => {
+                            for w in 0..4 {
+                                let mut bits = cs.present[w];
+                                while bits != 0 {
+                                    let tz = bits.trailing_zeros();
+                                    bits &= bits - 1;
+                                    let ro = (w as u32) * 64 + tz;
+                                    check(ro, &cells[ro as usize]);
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            let edits: Vec<(u32, u32, std::sync::Arc<str>)> = if cand_pages.len() >= 16 {
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .min(8)
+                    .min(cand_pages.len() / 4);
+                let chunk_size = cand_pages.len().div_ceil(workers);
+                let mut parts = vec![Vec::new(); workers];
+                std::thread::scope(|s| {
+                    for (chunk, dst) in cand_pages.chunks(chunk_size).zip(parts.iter_mut()) {
+                        let scan_ref = &scan_page;
+                        s.spawn(move || {
+                            for &(pi, page) in chunk {
+                                scan_ref(pi, page, dst);
+                            }
+                        });
+                    }
+                });
+                parts.into_iter().flatten().collect()
+            } else {
+                let mut out = Vec::new();
+                for &(pi, page) in &cand_pages {
+                    scan_page(pi, page, &mut out);
+                }
+                out
+            };
+            let changed = !edits.is_empty();
             for (r, c, f) in edits {
                 sh.set_formula_in_place(r, c, f);
             }
-        }
-        sh.edited = true;
+            changed
+        };
+        sh.edited |= sheet_changed;
     }
     let (header_row, header_col) = {
         let t = &wb.sheets[si].tables[ti];
@@ -1043,20 +1130,95 @@ pub fn convert_table_to_range(wb: &mut crate::model::Workbook, table_name: &str)
         } else {
             Vec::new()
         };
-        for (cref, cell) in sh.formula_cells() {
-            let Some(f) = cell.formula.as_deref() else { continue; };
-            if !f.contains('[') { continue; }
-            let body = f.strip_prefix('=').unwrap_or(f);
-            let inside = table_ranges.iter().any(|&(r1, c1, r2, c2)| {
-                cref.row >= r1 && cref.row <= r2 && cref.col >= c1 && cref.col <= c2
-            });
-            if let Some(e) =
-                convert_target_table_refs(wb, sidx, cref.row, cref.col, body, &table_name, inside)
-            {
-                let nf = format!("={}", e);
-                if nf != f {
-                    edits.push((sidx, cref.row, cref.col, nf.into()));
+        let cand_pages: Vec<(u32, &std::sync::Arc<crate::store::Page>)> = sh
+            .cells()
+            .iter_pages()
+            .filter(|(_, p)| p.may_have_formula)
+            .collect();
+        if cand_pages.is_empty() {
+            continue;
+        }
+        let scan_page = |pi: u32, page: &crate::store::Page, out: &mut Vec<(usize, u32, u32, std::sync::Arc<str>)>| {
+            let base = pi * crate::store::PAGE_ROWS;
+            for (col, slab) in page.cols.iter_entries() {
+                let crate::store::ColSlab::Mixed(cs) = slab.as_ref() else {
+                    continue;
+                };
+                if cs.formula_mask == [0; 4] {
+                    continue;
                 }
+                let mut check = |ro: u32, cell: &crate::model::Cell| {
+                    let Some(f) = cell.formula.as_deref() else {
+                        return;
+                    };
+                    if !f.contains('[') {
+                        return;
+                    }
+                    let row = base + ro;
+                    let body = f.strip_prefix('=').unwrap_or(f);
+                    let inside = table_ranges.iter().any(|&(r1, c1, r2, c2)| {
+                        row >= r1 && row <= r2 && col >= c1 && col <= c2
+                    });
+                    if let Some(e) =
+                        convert_target_table_refs(wb, sidx, row, col, body, &table_name, inside)
+                    {
+                        let nf = format!("={}", e);
+                        if nf != f {
+                            out.push((sidx, row, col, nf.into()));
+                        }
+                    }
+                };
+                match &cs.repr {
+                    crate::store::MixedSlabRepr::Sparse(items) => {
+                        let mut idx = 0usize;
+                        for w in 0..4 {
+                            let mut bits = cs.present[w];
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros();
+                                bits &= bits - 1;
+                                check((w as u32) * 64 + tz, &items[idx]);
+                                idx += 1;
+                            }
+                        }
+                    }
+                    crate::store::MixedSlabRepr::Dense(cells) => {
+                        for w in 0..4 {
+                            let mut bits = cs.present[w];
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros();
+                                bits &= bits - 1;
+                                let ro = (w as u32) * 64 + tz;
+                                check(ro, &cells[ro as usize]);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        if cand_pages.len() >= 16 {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(8)
+                .min(cand_pages.len() / 4);
+            let chunk_size = cand_pages.len().div_ceil(workers);
+            let mut parts = vec![Vec::new(); workers];
+            std::thread::scope(|s| {
+                for (chunk, dst) in cand_pages.chunks(chunk_size).zip(parts.iter_mut()) {
+                    let scan_ref = &scan_page;
+                    s.spawn(move || {
+                        for &(pi, page) in chunk {
+                            scan_ref(pi, page, dst);
+                        }
+                    });
+                }
+            });
+            for p in parts {
+                edits.extend(p);
+            }
+        } else {
+            for &(pi, page) in &cand_pages {
+                scan_page(pi, page, &mut edits);
             }
         }
     }
@@ -1146,7 +1308,7 @@ pub fn fill_calculated_column(
     let row_invariant = crate::refs::rewrite(&src_formula, &shift) == src_formula;
     let mut filled = 0;
     for r in data_start..=data_end {
-        if r == src_row || sheet.get(r, col).is_some_and(|cell| !cell.is_blank()) {
+        if r == src_row || sheet.get_view(r, col).is_some_and(|v| !v.is_blank()) {
             continue;
         }
         let formula_arc = if row_invariant {
@@ -1172,6 +1334,142 @@ pub fn fill_calculated_column(
 }
 
 
+#[derive(Clone)]
+enum StructuredPiece {
+    Literal(usize, usize),
+    BareThisRow { inner: (usize, usize) },
+    BareOther { raw: (usize, usize), inner: (usize, usize) },
+    Named { raw: (usize, usize), name: (usize, usize), inner: (usize, usize) },
+}
+
+#[derive(Clone)]
+struct ParsedStructuredTemplate {
+    has_candidates: bool,
+    pieces: Vec<StructuredPiece>,
+}
+
+fn parse_structured_template(body: &str) -> ParsedStructuredTemplate {
+    let mut pieces = Vec::new();
+    let mut has_candidates = false;
+    let push_lit = |pieces: &mut Vec<StructuredPiece>, a: usize, b: usize| {
+        if a >= b {
+            return;
+        }
+        if let Some(StructuredPiece::Literal(_, prev_b)) = pieces.last_mut()
+            && *prev_b == a
+        {
+            *prev_b = b;
+        } else {
+            pieces.push(StructuredPiece::Literal(a, b));
+        }
+    };
+    let mut start = 0usize;
+    let optional = crate::lambda_optional::bracket_ranges(body);
+    for decl in optional.into_iter().chain(std::iter::once(body.len()..body.len())) {
+        let mut seg_off = start;
+        for (in_quote, seg) in split_quoted_structured(&body[start..decl.start]) {
+            let seg_len = seg.len();
+            if in_quote || !seg.as_bytes().contains(&b'[') {
+                push_lit(&mut pieces, seg_off, seg_off + seg_len);
+                seg_off += seg_len;
+                continue;
+            }
+            let bytes = seg.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'['
+                    && let Some((inner, end_len)) = bracket_group(&seg[i..])
+                {
+                    let inner_start = seg_off + i + 1;
+                    let inner_end = inner_start + inner.len();
+                    let is_this_row = inner.trim_start().starts_with('@')
+                        || inner
+                            .as_bytes()
+                            .windows(9)
+                            .any(|w| w.eq_ignore_ascii_case(b"#THIS ROW"));
+                    if is_this_row {
+                        has_candidates = true;
+                        pieces.push(StructuredPiece::BareThisRow {
+                            inner: (inner_start, inner_end),
+                        });
+                        i += end_len;
+                        continue;
+                    }
+                    let after = seg[i + end_len..].trim_start();
+                    let looks_like_ext_book = after.starts_with('!')
+                        || after.starts_with('\'')
+                        || after
+                            .chars()
+                            .next()
+                            .is_some_and(|ch| ch.is_alphabetic() || ch == '_');
+                    if !looks_like_ext_book {
+                        has_candidates = true;
+                        pieces.push(StructuredPiece::BareOther {
+                            raw: (seg_off + i, seg_off + i + end_len),
+                            inner: (inner_start, inner_end),
+                        });
+                        i += end_len;
+                        continue;
+                    }
+                }
+                let ch0 = if b < 0x80 {
+                    b as char
+                } else {
+                    seg[i..].chars().next().unwrap()
+                };
+                if ch0.is_alphanumeric() || matches!(ch0, '_' | '.' | '\\') {
+                    let ident_start = i;
+                    i += ch0.len_utf8();
+                    while i < bytes.len() {
+                        let nb = bytes[i];
+                        if nb < 0x80 {
+                            if nb.is_ascii_alphanumeric() || matches!(nb, b'_' | b'.' | b'\\') {
+                                i += 1;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            let ch = seg[i..].chars().next().unwrap();
+                            if ch.is_alphanumeric() || matches!(ch, '_' | '.' | '\\') {
+                                i += ch.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if i < bytes.len()
+                        && bytes[i] == b'['
+                        && let Some((inner, end_len)) = bracket_group(&seg[i..])
+                    {
+                        has_candidates = true;
+                        let inner_start = seg_off + i + 1;
+                        pieces.push(StructuredPiece::Named {
+                            raw: (seg_off + ident_start, seg_off + i + end_len),
+                            name: (seg_off + ident_start, seg_off + i),
+                            inner: (inner_start, inner_start + inner.len()),
+                        });
+                        i += end_len;
+                        continue;
+                    }
+                    push_lit(&mut pieces, seg_off + ident_start, seg_off + i);
+                    continue;
+                }
+                let clen = ch0.len_utf8();
+                push_lit(&mut pieces, seg_off + i, seg_off + i + clen);
+                i += clen;
+            }
+            seg_off += seg_len;
+        }
+        push_lit(&mut pieces, decl.start, decl.end);
+        start = decl.end;
+    }
+    ParsedStructuredTemplate {
+        has_candidates,
+        pieces,
+    }
+}
+
 /// 带当前公式位置的结构化引用展开。`cur_row`/`cur_col` 决定 `@` / `#This Row`
 /// 的归属表；同一行有多张表时必须用公式列定位，不能取第一张。
 pub fn expand_structured_at(
@@ -1181,157 +1479,172 @@ pub fn expand_structured_at(
     cur_col: Option<u32>,
     body: &str,
 ) -> Option<String> {
-    if !body.contains('[') {
+    if !body.as_bytes().contains(&b'[') {
         return None;
     }
-    // 引号里是数据：`="Sales[Amount]"` 不能变成 `="A2:A4"`；
-    // `'Sales'!A1` 里的 `Sales` 是工作表名，也不能当表格展开。
-    let mut out = String::with_capacity(body.len() + 16);
-    let mut changed = false;
-    let mut start = 0;
-    let optional = crate::lambda_optional::bracket_ranges(body);
-    for decl in optional.into_iter().chain(std::iter::once(body.len()..body.len())) {
-        for (in_quote, seg) in split_quoted_structured(&body[start..decl.start]) {
-            if !in_quote && let Some(expanded) = expand_segment_at(wb, si, cur_row, cur_col, seg) {
-                out.push_str(&expanded);
-                changed = true;
-            } else {
-                out.push_str(seg);
+    // Pure syntax-only 64-slot thread-local template cache: reuses bracket/quote lexing
+    // across 100k calculated-column rows sharing the same formula without depending on workbook state.
+    thread_local! {
+        static TEMPLATE_CACHE: std::cell::RefCell<Vec<(String, std::sync::Arc<ParsedStructuredTemplate>)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let tmpl = TEMPLATE_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(pos) = cache.iter().position(|(k, _)| k == body) {
+            let arc = cache[pos].1.clone();
+            if pos != 0 {
+                cache.swap(0, pos);
             }
+            return arc;
         }
-        out.push_str(&body[decl.clone()]);
-        start = decl.end;
-    }
-    if changed { Some(out) } else { None }
-}
-
-/// 只展开一段**引号外**文本里的结构化引用。
-fn expand_segment_at(
-    wb: &crate::model::Workbook,
-    si: usize,
-    cur_row: Option<u32>,
-    cur_col: Option<u32>,
-    body: &str,
-) -> Option<String> {
-    if !body.contains('[') {
+        let parsed = std::sync::Arc::new(parse_structured_template(body));
+        if body.len() <= 2048 {
+            if cache.len() >= 64 {
+                cache.pop();
+            }
+            cache.insert(0, (body.to_string(), parsed.clone()));
+        }
+        parsed
+    });
+    if !tmpl.has_candidates {
         return None;
     }
-    let bytes = body.as_bytes();
-    let mut out = String::with_capacity(body.len() + 16);
-    let mut changed = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        // 表内裸引用：`[@金额]` / `[[#This Row],[金额]]` 以及表内 `[金额]` / `[#Headers]` / `[#Totals]` / `[#Data]` / `[#All]`。
-        // 必须先按公式单元格定位所属表，并避开外部工作簿 `[Book1]Sheet1!A1` 语法。
-        if b == b'[' {
-            if let Some((inner, end_len)) = bracket_group(&body[i..]) {
-                let is_this_row = inner.trim_start().starts_with('@')
-                    || inner
-                        .as_bytes()
-                        .windows(9)
-                        .any(|w| w.eq_ignore_ascii_case(b"#THIS ROW"));
-                if is_this_row {
-                    let (Some(row), Some(col)) = (cur_row, cur_col) else {
-                        out.push_str("#VALUE!");
-                        changed = true;
-                        i += end_len;
-                        continue;
-                    };
-                    if let Some((tbl, on_si)) = find_table_at(wb, si, row, col) {
-                        out.push_str(&expand_table_spec(wb, si, on_si, cur_row, tbl, inner, false));
-                    } else {
-                        out.push_str("#VALUE!");
-                    }
-                    changed = true;
-                    i += end_len;
-                    continue;
+
+    // Lazy output allocation: external refs like `[1]Sheet1!A1` or unknown identifiers do 0 String allocs.
+    fn ensure_out<'a>(out: &'a mut Option<String>, body: &str, prefix_end: usize) -> &'a mut String {
+        out.get_or_insert_with(|| {
+            let mut s = String::with_capacity(body.len() + 16);
+            s.push_str(&body[..prefix_end]);
+            s
+        })
+    }
+    let mut out: Option<String> = None;
+    let mut written_prefix = 0usize;
+    let mut scratch = String::new();
+
+    for piece in &tmpl.pieces {
+        match *piece {
+            StructuredPiece::Literal(a, b) => {
+                if let Some(s) = out.as_mut() {
+                    s.push_str(&body[a..b]);
+                } else {
+                    written_prefix = b;
                 }
-                // 表内裸列 / 特殊段引用（如 `[金额]`、`[#Headers]`、`[[#Data],[单价]]`），排除外部工作簿 `[1]Sheet!A1`
-                let after = body[i + end_len..].trim_start();
-                let looks_like_ext_book = after.starts_with('!')
-                    || after.starts_with('\'')
-                    || after.chars().next().is_some_and(|ch| ch.is_alphabetic() || ch == '_');
-                if !looks_like_ext_book
-                    && let (Some(row), Some(col)) = (cur_row, cur_col)
+            }
+            StructuredPiece::BareThisRow { inner: (ia, ib) } => {
+                let s = ensure_out(&mut out, body, written_prefix);
+                let (Some(row), Some(col)) = (cur_row, cur_col) else {
+                    s.push_str("#VALUE!");
+                    continue;
+                };
+                if let Some((tbl, on_si)) = find_table_at(wb, si, row, col) {
+                    push_table_spec(wb, si, on_si, cur_row, tbl, &body[ia..ib], false, s);
+                } else {
+                    s.push_str("#VALUE!");
+                }
+            }
+            StructuredPiece::BareOther {
+                raw: (ra, rb),
+                inner: (ia, ib),
+            } => {
+                if let (Some(row), Some(col)) = (cur_row, cur_col)
                     && let Some((tbl, on_si)) = find_table_at(wb, si, row, col)
                 {
-                    let expanded = expand_table_spec(wb, si, on_si, cur_row, tbl, inner, false);
-                    if expanded != "#REF!" {
-                        out.push_str(&expanded);
-                        changed = true;
-                        i += end_len;
+                    scratch.clear();
+                    push_table_spec(wb, si, on_si, cur_row, tbl, &body[ia..ib], false, &mut scratch);
+                    if scratch != "#REF!" {
+                        let s = ensure_out(&mut out, body, written_prefix);
+                        s.push_str(&scratch);
                         continue;
                     }
                 }
-            }
-        }
-        // 表名支持 ASCII 与 Unicode（如中文表名 `销售表[金额]`、`表1[单价]`）
-        let ch0 = if b < 0x80 {
-            b as char
-        } else {
-            body[i..].chars().next().unwrap()
-        };
-        if ch0.is_alphanumeric() || matches!(ch0, '_' | '.' | '\\') {
-            let start = i;
-            i += ch0.len_utf8();
-            while i < bytes.len() {
-                let nb = bytes[i];
-                if nb < 0x80 {
-                    if nb.is_ascii_alphanumeric() || matches!(nb, b'_' | b'.' | b'\\') {
-                        i += 1;
-                    } else {
-                        break;
-                    }
+                if let Some(s) = out.as_mut() {
+                    s.push_str(&body[ra..rb]);
                 } else {
-                    let ch = body[i..].chars().next().unwrap();
-                    if ch.is_alphanumeric() || matches!(ch, '_' | '.' | '\\') {
-                        i += ch.len_utf8();
-                    } else {
-                        break;
-                    }
+                    written_prefix = rb;
                 }
             }
-            let name = &body[start..i];
-            // 表名可以出现在公式体开头（`Sales[Amount]` / `销售表[金额]`），不能要求 start > 0。
-            if i < bytes.len()
-                && bytes[i] == b'['
-                && let Some((inner, end_len)) = bracket_group(&body[i..])
-                && let Some((tbl, on_si)) = find_table(wb, si, name)
-            {
-                out.push_str(&expand_table_spec(wb, si, on_si, cur_row, tbl, inner, true));
-                changed = true;
-                i += end_len;
-                continue;
+            StructuredPiece::Named {
+                raw: (ra, rb),
+                name: (na, nb),
+                inner: (ia, ib),
+            } => {
+                if let Some((tbl, on_si)) = find_table(wb, si, &body[na..nb]) {
+                    let s = ensure_out(&mut out, body, written_prefix);
+                    push_table_spec(wb, si, on_si, cur_row, tbl, &body[ia..ib], true, s);
+                } else if let Some(s) = out.as_mut() {
+                    s.push_str(&body[ra..rb]);
+                } else {
+                    written_prefix = rb;
+                }
             }
-            out.push_str(name);
-            continue;
         }
-        out.push(ch0);
-        i += ch0.len_utf8();
     }
-    if changed { Some(out) } else { None }
+    out
 }
 
-fn sheet_prefix(wb: &crate::model::Workbook, on_si: usize, si: usize) -> String {
+#[inline]
+fn push_col_label(mut col: u32, out: &mut String) {
+    let mut buf = [0u8; 4];
+    let mut n = 0usize;
+    loop {
+        buf[n] = b'A' + (col % 26) as u8;
+        n += 1;
+        if col < 26 {
+            break;
+        }
+        col = col / 26 - 1;
+    }
+    for i in (0..n).rev() {
+        out.push(buf[i] as char);
+    }
+}
+
+#[inline]
+fn push_u32_decimal(mut v: u32, out: &mut String) {
+    let mut buf = [0u8; 10];
+    let mut n = 0usize;
+    loop {
+        buf[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    for i in (0..n).rev() {
+        out.push(buf[i] as char);
+    }
+}
+
+#[inline]
+fn push_sheet_prefix(wb: &crate::model::Workbook, on_si: usize, si: usize, out: &mut String) {
     if on_si == si {
-        String::new()
-    } else {
-        format!("'{}'!", wb.sheets[on_si].name.replace('\'', "''"))
+        return;
     }
+    out.push('\'');
+    let name = &wb.sheets[on_si].name;
+    if name.as_bytes().contains(&b'\'') {
+        for ch in name.chars() {
+            if ch == '\'' {
+                out.push('\'');
+            }
+            out.push(ch);
+        }
+    } else {
+        out.push_str(name);
+    }
+    out.push_str("'!");
 }
 
-fn ref_text(r1: u32, c1: u32, r2: u32, c2: u32) -> String {
-    if r1 == r2 && c1 == c2 {
-        format!("{}{}", col_label(c1), r1 + 1)
-    } else {
-        format!(
-            "{}{}:{}{}",
-            col_label(c1),
-            r1 + 1,
-            col_label(c2),
-            r2 + 1
-        )
+#[inline]
+fn push_ref_text(r1: u32, c1: u32, r2: u32, c2: u32, out: &mut String) {
+    push_col_label(c1, out);
+    push_u32_decimal(r1 + 1, out);
+    if r1 != r2 || c1 != c2 {
+        out.push(':');
+        push_col_label(c2, out);
+        push_u32_decimal(r2 + 1, out);
     }
 }
 
@@ -1408,7 +1721,7 @@ fn split_colon(s: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn expand_table_spec(
+fn push_table_spec(
     wb: &crate::model::Workbook,
     si: usize,
     on_si: usize,
@@ -1416,7 +1729,8 @@ fn expand_table_spec(
     tbl: &Table,
     inner: &str,
     allow_empty: bool,
-) -> String {
+    out: &mut String,
+) {
     let (r1, c1, r2, c2) = tbl.range;
     let data_start = if tbl.header_row { r1 + 1 } else { r1 };
     let data_end = if tbl.totals_row {
@@ -1425,7 +1739,8 @@ fn expand_table_spec(
         r2
     };
     let col_count = (c2.saturating_sub(c1) + 1) as usize;
-    let mut areas = Vec::new();
+    let mut areas = [0u8; 4]; // bitset/list: 1=data, 2=headers, 3=totals, 4=all
+    let mut area_len = 0usize;
     let mut this_row = false;
     let mut col_start: Option<usize> = None;
     let mut col_end: Option<usize> = None;
@@ -1433,75 +1748,84 @@ fn expand_table_spec(
 
     let specs = split_specs(inner);
     if specs.is_empty() && !allow_empty {
-        return "#REF!".to_string();
+        out.push_str("#REF!");
+        return;
     }
     for raw in specs {
         let outer = raw.trim();
         let mut escaped = outer.starts_with('\'');
         let mut tok = unescape_ident(outer);
-        if !escaped {
-            if let Some(rest) = tok.strip_prefix('@') {
-                this_row = true;
-                tok = rest.trim().to_string();
-                escaped = tok.starts_with('\'');
-            }
-        }
-        // 列区间 [Col1]:[Col2] 的冒号在方括号外，必须先切冒号，
-        // 否则整串会被误当成一个 `[... ]` 说明符。
-        // 若整段直接命中含冒号的列名（如 `Table1[Ratio 1:2]` 或 `Table1[@Ratio 1:2]`），
-        // 则按单列直接匹配，不拆分。
-        let direct_col_match = tbl.columns.iter().any(|c| c.eq_ignore_ascii_case(&tok));
-        if !direct_col_match && let Some((a, b)) = split_colon(&tok) {
-            let ca = unescape_ident(strip_outer_brackets(a).trim());
-            let cb = unescape_ident(strip_outer_brackets(b).trim());
-            if ca.is_empty() || cb.is_empty() {
-                bad = true;
-                continue;
-            }
-            let ia = tbl
-                .columns
-                .iter()
-                .position(|c| c.eq_ignore_ascii_case(&ca));
-            let ib = tbl
-                .columns
-                .iter()
-                .position(|c| c.eq_ignore_ascii_case(&cb));
-            match (ia, ib) {
-                (Some(x), Some(y)) => {
-                    col_start = Some(x.min(y));
-                    col_end = Some(x.max(y));
-                }
-                _ => bad = true,
-            }
-            continue;
-        }
-        // 普通说明符去掉一层方括号：[#Data] / [Amount] / [@[Amount]]
-        if tok.starts_with('[') && tok.ends_with(']') {
-            tok = strip_outer_brackets(&tok).to_string();
-            escaped = tok.starts_with('\'');
-            tok = unescape_ident(&tok);
-        }
-        let up = tok.to_ascii_uppercase();
-        if !escaped && up == "#THIS ROW" {
+        if !escaped && tok.starts_with('@') {
             this_row = true;
-            continue;
+            let trimmed = match tok {
+                std::borrow::Cow::Borrowed(s) => {
+                    std::borrow::Cow::Borrowed(s[1..].trim())
+                }
+                std::borrow::Cow::Owned(s) => {
+                    std::borrow::Cow::Owned(s[1..].trim().to_string())
+                }
+            };
+            escaped = trimmed.starts_with('\'');
+            tok = trimmed;
         }
-        if !escaped && up.starts_with('#') {
-            let a = match up.as_str() {
-                "#DATA" => "data",
-                "#HEADERS" => "headers",
-                "#TOTALS" => "totals",
-                "#ALL" => "all",
-                _ => {
+        // Only check `direct_col_match` + `split_colon` when `:` actually appears!
+        if tok.as_bytes().contains(&b':') {
+            let direct_col_match = tbl.columns.iter().any(|c| c.eq_ignore_ascii_case(&tok));
+            if !direct_col_match && let Some((a, b)) = split_colon(&tok) {
+                let ca = unescape_ident(strip_outer_brackets(a).trim());
+                let cb = unescape_ident(strip_outer_brackets(b).trim());
+                if ca.is_empty() || cb.is_empty() {
                     bad = true;
                     continue;
                 }
+                let ia = tbl
+                    .columns
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(&ca));
+                let ib = tbl
+                    .columns
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(&cb));
+                match (ia, ib) {
+                    (Some(x), Some(y)) => {
+                        col_start = Some(x.min(y));
+                        col_end = Some(x.max(y));
+                    }
+                    _ => bad = true,
+                }
+                continue;
+            }
+        }
+        // 普通说明符去掉一层方括号：[#Data] / [Amount] / [@[Amount]]
+        if tok.starts_with('[') && tok.ends_with(']') {
+            let inner_t = strip_outer_brackets(&tok);
+            escaped = inner_t.starts_with('\'');
+            tok = std::borrow::Cow::Owned(unescape_ident(inner_t).into_owned());
+        }
+        if !escaped && tok.eq_ignore_ascii_case("#THIS ROW") {
+            this_row = true;
+            continue;
+        }
+        if !escaped && tok.starts_with('#') {
+            let a = if tok.eq_ignore_ascii_case("#DATA") {
+                1u8
+            } else if tok.eq_ignore_ascii_case("#HEADERS") {
+                2u8
+            } else if tok.eq_ignore_ascii_case("#TOTALS") {
+                3u8
+            } else if tok.eq_ignore_ascii_case("#ALL") {
+                4u8
+            } else {
+                bad = true;
+                continue;
             };
-            if !areas.contains(&a) { areas.push(a); }
+            if !areas[..area_len].contains(&a) {
+                areas[area_len] = a;
+                area_len += 1;
+            }
             continue;
         }
         if tok.is_empty() {
-            // `Table[@]` / `Table[[#This Row]]`：当前行所有列，允许没有列名。
             if this_row {
                 continue;
             }
@@ -1522,53 +1846,78 @@ fn expand_table_spec(
         }
     }
 
-    if bad {
-        return "#REF!".to_string();
-    }
-    if this_row && !areas.is_empty() {
-        return "#REF!".to_string();
+    if bad || (this_row && area_len > 0) {
+        out.push_str("#REF!");
+        return;
     }
 
     let (cs, ce) = match (col_start, col_end) {
         (Some(a), Some(b)) => (a, b),
-        _ => (0, col_count.saturating_sub(1) as usize),
+        _ => (0, col_count.saturating_sub(1)),
     };
     if col_count == 0 || cs >= col_count || ce >= col_count {
-        return "#REF!".to_string();
+        out.push_str("#REF!");
+        return;
     }
     let abs_c1 = c1 + cs as u32;
     let abs_c2 = c1 + ce as u32;
-    let prefix = sheet_prefix(wb, on_si, si);
 
     if this_row {
-        return match cur_row {
-            Some(row) if row >= data_start && row <= data_end => format!("{prefix}{}", ref_text(row, abs_c1, row, abs_c2)),
-            _ => "#VALUE!".into(),
+        match cur_row {
+            Some(row) if row >= data_start && row <= data_end => {
+                push_sheet_prefix(wb, on_si, si, out);
+                push_ref_text(row, abs_c1, row, abs_c2, out);
+            }
+            _ => out.push_str("#VALUE!"),
+        }
+        return;
+    }
+    if area_len == 0 {
+        areas[0] = 1;
+        area_len = 1;
+    }
+    let mut spans = [(0u32, 0u32); 4];
+    let mut span_len = 0usize;
+    for &area in &areas[..area_len] {
+        let sp = match area {
+            2 if tbl.header_row => (r1, r1),
+            1 if data_start <= data_end => (data_start, data_end),
+            3 if tbl.totals_row && r2 > r1 => (r2, r2),
+            4 => (r1, r2),
+            _ => {
+                out.push_str("#REF!");
+                return;
+            }
         };
+        spans[span_len] = sp;
+        span_len += 1;
     }
-    if areas.is_empty() { areas.push("data"); }
-    let mut spans = Vec::new();
-    for area in areas {
-        spans.push(match area {
-            "headers" if tbl.header_row => (r1, r1),
-            "data" if data_start <= data_end => (data_start, data_end),
-            "totals" if tbl.totals_row && r2 > r1 => (r2, r2),
-            "all" => (r1, r2),
-            _ => return "#REF!".into(),
-        });
-    }
-    spans.sort_unstable();
-    let mut joined: Vec<(u32,u32)> = Vec::new();
-    for (lo, hi) in spans {
-        if let Some(last) = joined.last_mut() && lo <= last.1.saturating_add(1) {
-            last.1 = last.1.max(hi);
+    spans[..span_len].sort_unstable();
+    let mut joined = [(0u32, 0u32); 4];
+    let mut joined_len = 0usize;
+    for &(lo, hi) in &spans[..span_len] {
+        if joined_len > 0 && lo <= joined[joined_len - 1].1.saturating_add(1) {
+            joined[joined_len - 1].1 = joined[joined_len - 1].1.max(hi);
         } else {
-            joined.push((lo, hi));
+            joined[joined_len] = (lo, hi);
+            joined_len += 1;
         }
     }
-    let mut refs = joined.into_iter().map(|(lo,hi)| format!("{prefix}{}", ref_text(lo, abs_c1, hi, abs_c2)));
-    let first = refs.next().unwrap();
-    if refs.len() == 0 { first } else { format!("({first},{})", refs.collect::<Vec<_>>().join(",")) }
+    if joined_len == 1 {
+        let (lo, hi) = joined[0];
+        push_sheet_prefix(wb, on_si, si, out);
+        push_ref_text(lo, abs_c1, hi, abs_c2, out);
+    } else {
+        out.push('(');
+        for (idx, &(lo, hi)) in joined[..joined_len].iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            push_sheet_prefix(wb, on_si, si, out);
+            push_ref_text(lo, abs_c1, hi, abs_c2, out);
+        }
+        out.push(')');
+    }
 }
 
 fn find_table_at(
@@ -1689,20 +2038,36 @@ fn attr_of(tag: &str, key: &str) -> Option<String> {
 /// 把 sheet 的表格部件同步成 `tables`：删除旧的 tableN.xml / rels / tableParts，
 /// 再按当前模型重新生成（`tables` 为空就是“转换为区域”）。
 pub fn sync(path: &Path, sheet_name: &str, tables: &[Table]) -> anyhow::Result<()> {
+    let owns_stage = !crate::patch::stage_active_for(path);
+    if owns_stage {
+        crate::patch::begin_stage_for(path);
+    }
+    let res = sync_inner(path, sheet_name, tables);
+    if owns_stage {
+        match res {
+            Ok(()) => {
+                crate::patch::commit_stage(path)?;
+                return Ok(());
+            }
+            Err(e) => {
+                crate::patch::clear_stage();
+                return Err(e);
+            }
+        }
+    }
+    res
+}
+
+fn sync_inner(path: &Path, sheet_name: &str, tables: &[Table]) -> anyhow::Result<()> {
     let targets = crate::patch::sheet_targets(path)?;
     let Some(part) = targets.get(sheet_name).cloned() else {
         return Ok(());
     };
     let rels_path = part.replace("worksheets/", "worksheets/_rels/") + ".rels";
 
-    let mut rels_xml = String::new();
-    if let Ok(file) = std::fs::File::open(path) {
-        if let Ok(mut zip) = zip::ZipArchive::new(file) {
-            if let Ok(mut f) = zip.by_name(&rels_path) {
-                let _ = f.read_to_string(&mut rels_xml);
-            }
-        }
-    }
+    let rels_xml = crate::fixups::read_part(path, &rels_path)
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_default();
     let mut old_parts: Vec<String> = Vec::new();
     for chunk in rels_xml.split("<Relationship").skip(1) {
         let end = chunk.find("/>").map(|i| i + 2).unwrap_or(chunk.len());
@@ -1727,7 +2092,7 @@ pub fn sync(path: &Path, sheet_name: &str, tables: &[Table]) -> anyhow::Result<(
         return Ok(());
     }
     let skip: std::collections::HashSet<String> = old_parts.iter().cloned().collect();
-    let originals = old_parts.clone();
+    let originals = old_parts;
     crate::patch::rewrite_zip_skip_where(path, &skip, |n| n == part || n == rels_path || n == "[Content_Types].xml", |name, buf| {
         if name == rels_path {
             if let Ok(xml) = String::from_utf8(buf.clone()) {
@@ -1770,7 +2135,11 @@ pub fn sync(path: &Path, sheet_name: &str, tables: &[Table]) -> anyhow::Result<(
         }
         if name == part {
             if let Ok(xml) = String::from_utf8(buf.clone()) {
-                if let Some(i) = xml.find("<tableParts") {
+                let tail_off = xml
+                    .rfind("</sheetData>")
+                    .map_or(0, |p| p + "</sheetData>".len());
+                if let Some(rel) = xml[tail_off..].find("<tableParts") {
+                    let i = tail_off + rel;
                     let tail = &xml[i..];
                     let first_gt = tail.find('>').unwrap_or(tail.len() - 1);
                     let self_closing = tail[..first_gt].trim_end().ends_with('/');

@@ -827,13 +827,13 @@ struct ResolvedPivotVisual {
 }
 
 fn parse_builtin_pivot_style(name: &str) -> Option<(u8, u8)> {
-    let lower = name.to_ascii_lowercase();
-    let (tier, rest) = if let Some(r) = lower.strip_prefix("pivotstylelight") {
-        (0u8, r)
-    } else if let Some(r) = lower.strip_prefix("pivotstylemedium") {
-        (1u8, r)
-    } else if let Some(r) = lower.strip_prefix("pivotstyledark") {
-        (2u8, r)
+    let bytes = name.as_bytes();
+    let (tier, rest) = if bytes.len() > 15 && bytes[..15].eq_ignore_ascii_case(b"pivotstylelight") {
+        (0u8, &name[15..])
+    } else if bytes.len() > 16 && bytes[..16].eq_ignore_ascii_case(b"pivotstylemedium") {
+        (1u8, &name[16..])
+    } else if bytes.len() > 14 && bytes[..14].eq_ignore_ascii_case(b"pivotstyledark") {
+        (2u8, &name[14..])
     } else {
         return None;
     };
@@ -849,6 +849,36 @@ fn resolve_pivot_style_visual(
     if name.is_empty() || name.eq_ignore_ascii_case("none") {
         return None;
     }
+    thread_local! {
+        static CACHE: std::cell::RefCell<
+            Vec<(String, PivotStyleTheme, [[u8; 3]; 12], Option<ResolvedPivotVisual>)>,
+        > = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if let Some(hit) = CACHE.with(|cell| {
+        let cache = cell.borrow();
+        cache
+            .iter()
+            .find(|(k, ft, pal, _)| k == name && *ft == fallback_theme && pal == theme_palette)
+            .map(|(_, _, _, vis)| *vis)
+    }) {
+        return hit;
+    }
+    let computed = resolve_pivot_style_visual_uncached(name, fallback_theme, theme_palette);
+    CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.len() >= 32 {
+            cache.remove(0);
+        }
+        cache.push((name.to_owned(), fallback_theme, *theme_palette, computed));
+    });
+    computed
+}
+
+fn resolve_pivot_style_visual_uncached(
+    name: &str,
+    fallback_theme: PivotStyleTheme,
+    theme_palette: &[[u8; 3]; 12],
+) -> Option<ResolvedPivotVisual> {
     let Some((tier, num)) = parse_builtin_pivot_style(name) else {
         let pal = fallback_theme.palette();
         return Some(ResolvedPivotVisual {
@@ -2560,6 +2590,28 @@ fn compute_table_inner(
                 }
             }
         }
+        // Precompute Pinyin sort keys once per unique label at levels using Pinyin sort,
+        // and look up prefix maps by slice (`&[String]`) to avoid O(N log N) `to_vec()` + sort_key allocs.
+        let needs_pinyin = (0..depth).any(|d| {
+            matches!(
+                exts.get(d).map(|e| e.sort).unwrap_or_default(),
+                FieldSortMode::PinyinAsc | FieldSortMode::PinyinDesc
+            )
+        });
+        let mut pinyin_keys: HashMap<String, Vec<u8>> = HashMap::new();
+        if needs_pinyin {
+            for p in &paths {
+                for d in 0..depth {
+                    if matches!(
+                        exts.get(d).map(|e| e.sort).unwrap_or_default(),
+                        FieldSortMode::PinyinAsc | FieldSortMode::PinyinDesc
+                    ) && !pinyin_keys.contains_key(&p[d])
+                    {
+                        pinyin_keys.insert(p[d].clone(), crate::collate::sort_key(&p[d]));
+                    }
+                }
+            }
+        }
         let mut out = paths;
         out.sort_by(|a, b| {
             for d in 0..depth {
@@ -2567,40 +2619,44 @@ fn compute_table_inner(
                     continue;
                 }
                 let mode = exts.get(d).map(|e| e.sort).unwrap_or_default();
-                let pa = a[..=d].to_vec();
-                let pb = b[..=d].to_vec();
+                let pa: &[String] = &a[..=d];
+                let pb: &[String] = &b[..=d];
                 let ord = match mode {
                     FieldSortMode::PinyinAsc => {
-                        crate::collate::sort_key(&a[d]).cmp(&crate::collate::sort_key(&b[d]))
+                        let ka = pinyin_keys.get(&a[d]).map(Vec::as_slice).unwrap_or(&[]);
+                        let kb = pinyin_keys.get(&b[d]).map(Vec::as_slice).unwrap_or(&[]);
+                        ka.cmp(kb)
                     }
                     FieldSortMode::PinyinDesc => {
-                        crate::collate::sort_key(&b[d]).cmp(&crate::collate::sort_key(&a[d]))
+                        let ka = pinyin_keys.get(&a[d]).map(Vec::as_slice).unwrap_or(&[]);
+                        let kb = pinyin_keys.get(&b[d]).map(Vec::as_slice).unwrap_or(&[]);
+                        kb.cmp(ka)
                     }
                     FieldSortMode::ValueDesc(vi) => {
                         let va = prefix_bucket
-                            .get(&pa)
+                            .get(pa)
                             .map(|bk| metric_of_bucket(bk, vi))
                             .unwrap_or(f64::NEG_INFINITY);
                         let vb = prefix_bucket
-                            .get(&pb)
+                            .get(pb)
                             .map(|bk| metric_of_bucket(bk, vi))
                             .unwrap_or(f64::NEG_INFINITY);
                         vb.total_cmp(&va)
                     }
                     FieldSortMode::ValueAsc(vi) => {
                         let va = prefix_bucket
-                            .get(&pa)
+                            .get(pa)
                             .map(|bk| metric_of_bucket(bk, vi))
                             .unwrap_or(f64::INFINITY);
                         let vb = prefix_bucket
-                            .get(&pb)
+                            .get(pb)
                             .map(|bk| metric_of_bucket(bk, vi))
                             .unwrap_or(f64::INFINITY);
                         va.total_cmp(&vb)
                     }
                     FieldSortMode::Source => {
-                        let oa = prefix_ord.get(&pa).copied().unwrap_or(usize::MAX);
-                        let ob = prefix_ord.get(&pb).copied().unwrap_or(usize::MAX);
+                        let oa = prefix_ord.get(pa).copied().unwrap_or(usize::MAX);
+                        let ob = prefix_ord.get(pb).copied().unwrap_or(usize::MAX);
                         oa.cmp(&ob)
                     }
                 };

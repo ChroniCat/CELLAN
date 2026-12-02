@@ -605,10 +605,13 @@ pub fn compute_trendline(raw_pts: &[(f64, f64)], tl: &Trendline) -> Option<Compu
     match tl.kind {
         TrendlineKind::MovingAverage(period) => {
             let p = (period as usize).clamp(2, pts.len());
-            let mut out = Vec::new();
-            for i in (p - 1)..pts.len() {
-                let sum: f64 = pts[(i + 1 - p)..=i].iter().map(|q| q.1).sum();
-                out.push((pts[i].0, sum / p as f64));
+            let mut out = Vec::with_capacity(pts.len() + 1 - p);
+            let mut sum: f64 = pts[..p].iter().map(|q| q.1).sum();
+            let inv_p = 1.0 / p as f64;
+            out.push((pts[p - 1].0, sum * inv_p));
+            for i in p..pts.len() {
+                sum += pts[i].1 - pts[i - p].1;
+                out.push((pts[i].0, sum * inv_p));
             }
             Some(ComputedTrendline {
                 points: out,
@@ -1208,46 +1211,46 @@ pub fn compute_treemap(series: &Series, x0: f32, y0: f32, w0: f32, h0: f32) -> V
     while i < items.len() && rw > 0.5 && rh > 0.5 && rem_total > 0.0 {
         let short_side = rw.min(rh);
         let area_scale = (rw * rh) / rem_total;
-        let mut row: Vec<usize> = vec![i];
-        let mut row_area = items[i].2 * area_scale;
-        let worst = |row: &[usize], row_a: f64, side: f64| -> f64 {
+        // Because `items` is sorted in descending order of value, for any contiguous
+        // strip `items[i..end]`, `items[i]` has the maximum scaled area and
+        // `items[end - 1]` has the minimum scaled area. Therefore the worst aspect
+        // ratio over the entire strip is computable in O(1) instead of O(row_len).
+        let worst_minmax = |max_a: f64, min_a: f64, row_a: f64, side: f64| -> f64 {
             if side <= 1e-9 || row_a <= 1e-9 {
                 return f64::INFINITY;
             }
             let s2 = side * side;
             let a2 = row_a * row_a;
-            row.iter()
-                .map(|&idx| {
-                    let a = (items[idx].2 * area_scale).max(1e-9);
-                    (s2 * a / a2).max(a2 / (s2 * a))
-                })
-                .fold(0.0f64, f64::max)
+            let hi = max_a.max(1e-9);
+            let lo = min_a.max(1e-9);
+            (s2 * hi / a2).max(a2 / (s2 * lo))
         };
-        let mut cur_worst = worst(&row, row_area, short_side);
+        let first_a = items[i].2 * area_scale;
+        let mut row_area = first_a;
+        let mut cur_worst = worst_minmax(first_a, first_a, row_area, short_side);
         let mut j = i + 1;
         while j < items.len() {
-            let next_area = row_area + items[j].2 * area_scale;
-            row.push(j);
-            let next_worst = worst(&row, next_area, short_side);
+            let next_a = items[j].2 * area_scale;
+            let next_area = row_area + next_a;
+            let next_worst = worst_minmax(first_a, next_a, next_area, short_side);
             if next_worst <= cur_worst {
                 row_area = next_area;
                 cur_worst = next_worst;
                 j += 1;
             } else {
-                row.pop();
                 break;
             }
         }
         let horizontal_strip = rw >= rh;
         let thickness = (row_area / short_side).min(if horizontal_strip { rw } else { rh });
         let mut offset = 0.0f64;
-        let row_val_sum: f64 = row.iter().map(|&idx| items[idx].2).sum();
-        for &idx in &row {
-            let (orig_i, ref lbl, val) = items[idx];
+        let row_len = j - i;
+        let row_val_sum: f64 = items[i..j].iter().map(|it| it.2).sum();
+        for &(orig_i, ref lbl, val) in &items[i..j] {
             let frac = if row_val_sum > 0.0 {
                 val / row_val_sum
             } else {
-                1.0 / row.len() as f64
+                1.0 / row_len as f64
             };
             let len = short_side * frac;
             let (tx, ty, tw, th) = if horizontal_strip {
@@ -2388,5 +2391,32 @@ mod tests {
         let bs = compute_box_whisker(&ch);
         assert_eq!(bs.len(), 1);
         assert_eq!(bs[0].outliers, vec![100.0]);
+    }
+
+    #[test]
+    fn treemap_o1_worst_and_moving_average_sliding_window_match_exact() {
+        let s = Series {
+            cats: (0..2000).map(|i| format!("C{i}")).collect(),
+            vals: (0..2000).map(|i| 10_000.0 / (i as f64 + 1.0)).collect(),
+            ..Default::default()
+        };
+        let tiles = compute_treemap(&s, 0.0, 0.0, 400.0, 300.0);
+        assert!(!tiles.is_empty());
+        let total_area: f32 = tiles.iter().map(|t| t.w * t.h).sum();
+        assert!((total_area - 120_000.0).abs() < 20.0, "total_area={total_area}");
+
+        let pts: Vec<(f64, f64)> = (0..100).map(|i| (i as f64, (i * i) as f64)).collect();
+        let tl = Trendline {
+            kind: TrendlineKind::MovingAverage(7),
+            ..Default::default()
+        };
+        let comp = compute_trendline(&pts, &tl).unwrap();
+        assert_eq!(comp.points.len(), 94);
+        for (k, &(x, y)) in comp.points.iter().enumerate() {
+            let i = k + 6;
+            let expected: f64 = pts[i - 6..=i].iter().map(|p| p.1).sum::<f64>() / 7.0;
+            assert!((x - i as f64).abs() < 1e-9);
+            assert!((y - expected).abs() < 1e-6);
+        }
     }
 }

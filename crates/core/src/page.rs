@@ -259,24 +259,183 @@ impl PageSetup {
     }
 }
 
-fn rows_height(sheet: &Sheet, r1: u32, r2: u32) -> f32 {
-    let mut h = 0.0;
-    for r in r1..=r2.min(r1 + 20000) {
-        if !sheet.hidden_rows.contains(&r) && !sheet.hidden_rows_user.contains(&r) {
-            h += sheet.rows.size(r);
+#[inline]
+pub(crate) fn axis_segment_at(
+    axis: &crate::layout::Axis,
+    h1: &[(u32, u32)],
+    h2: &[(u32, u32)],
+    pos: u32,
+    max_end: u32,
+) -> (u32, f32) {
+    let k1 = h1.partition_point(|&(lo, _)| lo <= pos);
+    if k1 > 0 && pos <= h1[k1 - 1].1 {
+        return (h1[k1 - 1].1.min(max_end), 0.0);
+    }
+    let next_h1 = h1.get(k1).map_or(u32::MAX, |&(lo, _)| lo);
+
+    let k2 = h2.partition_point(|&(lo, _)| lo <= pos);
+    if k2 > 0 && pos <= h2[k2 - 1].1 {
+        return (h2[k2 - 1].1.min(max_end), 0.0);
+    }
+    let next_h2 = h2.get(k2).map_or(u32::MAX, |&(lo, _)| lo);
+
+    let spans = axis.spans();
+    let ks = spans.partition_point(|s| s.start <= pos);
+    let (span_end, sz) = if ks > 0 && pos <= spans[ks - 1].end {
+        (spans[ks - 1].end, spans[ks - 1].size)
+    } else {
+        let next_s = spans.get(ks).map_or(u32::MAX, |s| s.start);
+        (next_s - 1, axis.size(pos))
+    };
+    let seg_end = max_end
+        .min(span_end)
+        .min(next_h1 - 1)
+        .min(next_h2 - 1);
+    (seg_end, sz)
+}
+
+pub(crate) fn sum_axis_px(
+    axis: &crate::layout::Axis,
+    h1: &[(u32, u32)],
+    h2: &[(u32, u32)],
+    lo: u32,
+    hi: u32,
+) -> f32 {
+    if lo > hi {
+        return 0.0;
+    }
+    let mut total = 0.0f64;
+    let mut pos = lo;
+    while pos <= hi {
+        let (seg_end, sz) = axis_segment_at(axis, h1, h2, pos, hi);
+        total += (seg_end - pos + 1) as f64 * f64::from(sz);
+        match seg_end.checked_add(1) {
+            Some(next) => pos = next,
+            None => break,
         }
     }
-    h
+    total as f32
+}
+
+fn rows_height(sheet: &Sheet, r1: u32, r2: u32) -> f32 {
+    sum_axis_px(
+        &sheet.rows,
+        sheet.hidden_rows.intervals(),
+        sheet.hidden_rows_user.intervals(),
+        r1,
+        r2,
+    )
 }
 
 fn cols_width(sheet: &Sheet, c1: u32, c2: u32) -> f32 {
-    let mut w = 0.0;
-    for c in c1..=c2.min(c1 + 2000) {
-        if !sheet.hidden_cols.contains(&c) {
-            w += sheet.cols.size(c);
+    sum_axis_px(&sheet.cols, sheet.hidden_cols.intervals(), &[], c1, c2)
+}
+
+fn compute_axis_breaks(
+    axis: &crate::layout::Axis,
+    h1: &[(u32, u32)],
+    h2: &[(u32, u32)],
+    raw_breaks: &[u32],
+    lo: u32,
+    hi: u32,
+    usable: f32,
+) -> Vec<f32> {
+    if lo > hi {
+        return Vec::new();
+    }
+    let owned_breaks: Vec<u32>;
+    let sorted_breaks: &[u32] = if raw_breaks.windows(2).all(|w| w[0] < w[1]) {
+        raw_breaks
+    } else {
+        let mut v = raw_breaks.to_vec();
+        v.sort_unstable();
+        v.dedup();
+        owned_breaks = v;
+        &owned_breaks
+    };
+
+    let mut out = Vec::new();
+    let mut acc = 0.0f32;
+    let mut cum = 0.0f32;
+    let mut pos = lo;
+    let mut brk_i = sorted_breaks.partition_point(|&b| b <= lo);
+
+    while pos <= hi {
+        while brk_i < sorted_breaks.len() && sorted_breaks[brk_i] < pos {
+            brk_i += 1;
+        }
+        if pos > lo && sorted_breaks.get(brk_i) == Some(&pos) {
+            let (_, sz) = axis_segment_at(axis, h1, h2, pos, pos);
+            out.push(cum);
+            acc = sz;
+            cum += sz;
+            brk_i += 1;
+            match pos.checked_add(1) {
+                Some(next) => pos = next,
+                None => break,
+            }
+            continue;
+        }
+        let next_brk_limit = sorted_breaks
+            .get(brk_i)
+            .map_or(hi, |&b| b.saturating_sub(1).min(hi));
+        let (seg_end, sz) = axis_segment_at(axis, h1, h2, pos, next_brk_limit);
+        if sz <= 0.0 {
+            match seg_end.checked_add(1) {
+                Some(next) => pos = next,
+                None => break,
+            }
+            continue;
+        }
+
+        // Uniform visible segment [pos..=seg_end] with item size `sz > 0` and no manual breaks.
+        while pos <= seg_end {
+            if acc > 0.0 && acc + sz > usable {
+                out.push(cum);
+                acc = sz;
+                cum += sz;
+                match pos.checked_add(1) {
+                    Some(next) => pos = next,
+                    None => return out,
+                }
+                continue;
+            }
+            let rem = seg_end - pos + 1;
+            if rem >= 4 && sz <= usable {
+                let avail = (usable - acc).max(0.0);
+                let jump = ((avail / sz).floor() as u32)
+                    .min(rem)
+                    .saturating_sub(1);
+                if jump > 0 {
+                    let delta = jump as f32 * sz;
+                    acc += delta;
+                    cum += delta;
+                    pos += jump;
+                }
+            }
+            while pos <= seg_end {
+                if acc + sz > usable && acc > 0.0 {
+                    out.push(cum);
+                    acc = sz;
+                    cum += sz;
+                    match pos.checked_add(1) {
+                        Some(next) => pos = next,
+                        None => return out,
+                    }
+                    break;
+                }
+                acc += sz;
+                cum += sz;
+                match pos.checked_add(1) {
+                    Some(next) => pos = next,
+                    None => return out,
+                }
+            }
         }
     }
-    w
+    out.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    out.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+    out
 }
 
 /// 分页线位置（内容坐标，未缩放）：返回竖线 x 列表与横线 y 列表
@@ -302,52 +461,24 @@ pub fn page_breaks(sheet: &Sheet) -> (Vec<f32>, Vec<f32>) {
         None => return (Vec::new(), Vec::new()),
     };
 
-    let mut xs = Vec::new();
-    let mut acc = 0.0;
-    let mut cum_x = 0.0;
-    for c in c1..=c2 {
-        let w = if sheet.hidden_cols.contains(&c) {
-            0.0
-        } else {
-            sheet.cols.size(c)
-        };
-        if c > c1 && ps.col_breaks.contains(&c) {
-            xs.push(cum_x);
-            acc = w;
-        } else if acc + w > usable_w && acc > 0.0 {
-            xs.push(cum_x);
-            acc = w;
-        } else {
-            acc += w;
-        }
-        cum_x += w;
-    }
-
-    let mut ys = Vec::new();
-    let mut ay = 0.0;
-    let mut cum_y = 0.0;
-    for r in r1..=r2 {
-        let h = if sheet.hidden_rows.contains(&r) || sheet.hidden_rows_user.contains(&r) {
-            0.0
-        } else {
-            sheet.rows.size(r)
-        };
-        if r > r1 && ps.row_breaks.contains(&r) {
-            ys.push(cum_y);
-            ay = h;
-        } else if ay + h > usable_h && ay > 0.0 {
-            ys.push(cum_y);
-            ay = h;
-        } else {
-            ay += h;
-        }
-        cum_y += h;
-    }
-
-    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    xs.dedup_by(|a, b| (*a - *b).abs() < 0.5);
-    ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    ys.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+    let xs = compute_axis_breaks(
+        &sheet.cols,
+        sheet.hidden_cols.intervals(),
+        &[],
+        &ps.col_breaks,
+        c1,
+        c2,
+        usable_w,
+    );
+    let ys = compute_axis_breaks(
+        &sheet.rows,
+        sheet.hidden_rows.intervals(),
+        sheet.hidden_rows_user.intervals(),
+        &ps.row_breaks,
+        r1,
+        r2,
+        usable_h,
+    );
     (xs, ys)
 }
 
@@ -605,43 +736,100 @@ pub fn parse_page_setup(xml: &str) -> PageSetup {
 
 type Rect = (u32, u32, u32, u32);
 
-/// 从文件里读每张表的打印区域/标题（key = 工作表序号）
+/// 从文件里读每张表的打印区域/标题（key = 工作表序号），单遍解析 workbook.xml。
 pub fn load_defined_names(
     path: &std::path::Path,
 ) -> std::collections::HashMap<u32, (Option<Rect>, Option<(u32, u32)>, Option<(u32, u32)>)> {
-    let mut out = std::collections::HashMap::new();
     let Ok(file) = std::fs::File::open(path) else {
-        return out;
+        return std::collections::HashMap::new();
     };
     let Ok(mut zip) = zip::ZipArchive::new(file) else {
-        return out;
+        return std::collections::HashMap::new();
     };
     let mut xml = String::new();
     {
         use std::io::Read;
         let Ok(mut f) = zip.by_name("xl/workbook.xml") else {
-            return out;
+            return std::collections::HashMap::new();
         };
         let _ = f.read_to_string(&mut xml);
     }
-    let mut n = 0u32;
-    let mut r = Reader::from_str(&xml);
+    parse_all_defined_names(&xml)
+}
+
+/// 单遍解析 `workbook.xml` 里所有工作表的打印区域与打印标题行/列。
+pub fn parse_all_defined_names(
+    xml: &str,
+) -> std::collections::HashMap<u32, (Option<Rect>, Option<(u32, u32)>, Option<(u32, u32)>)> {
+    let mut out: std::collections::HashMap<
+        u32,
+        (Option<Rect>, Option<(u32, u32)>, Option<(u32, u32)>),
+    > = std::collections::HashMap::new();
+    if !xml.contains("Print_Area") && !xml.contains("Print_Titles") {
+        return out;
+    }
+    let mut sheet_count = 0u32;
+    let mut r = Reader::from_str(xml);
+    let mut cur: Option<(u8, u32)> = None; // (1=Print_Area, 2=Print_Titles, localSheetId)
+    let mut text = String::new();
     loop {
         match r.read_event() {
             Ok(Event::Empty(e)) | Ok(Event::Start(e)) if e.name().as_ref().ends_with("sheet") => {
-                n += 1
+                sheet_count += 1;
             }
-            Ok(Event::Eof) => break,
-            Err(_) => break,
+            Ok(Event::Start(e)) if e.name().as_ref().ends_with("definedName") => {
+                let mut kind = 0u8;
+                let mut local = 0u32;
+                for a in e.attributes().flatten() {
+                    let k = a.key.as_ref();
+                    if k == "name" {
+                        let v = crate::model::xml_unescape(&a.value.to_string());
+                        if v.ends_with("Print_Area") {
+                            kind = 1;
+                        } else if v.ends_with("Print_Titles") {
+                            kind = 2;
+                        }
+                    } else if k == "localSheetId" {
+                        local = a.value.to_string().parse().unwrap_or(0);
+                    }
+                }
+                cur = (kind != 0).then_some((kind, local));
+                text.clear();
+            }
+            Ok(Event::Text(t)) => {
+                if cur.is_some() {
+                    text.push_str(&crate::model::xml_unescape(&t));
+                }
+            }
+            Ok(Event::End(e)) if e.name().as_ref().ends_with("definedName") => {
+                if let Some((kind, local)) = cur.take() {
+                    let v = text.trim();
+                    let entry = out.entry(local).or_insert((None, None, None));
+                    if kind == 1 {
+                        if let Some(rect) = parse_ref_rect(v) {
+                            entry.0 = Some(rect);
+                        }
+                    } else if kind == 2 {
+                        for part in v.split(',') {
+                            if let Some(rect) = parse_ref_rect(part.trim()) {
+                                if rect.3 == 16_383 {
+                                    entry.1 = Some((rect.0, rect.2));
+                                } else if rect.2 == 1_048_575 {
+                                    entry.2 = Some((rect.1, rect.3));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
     }
-    for i in 0..n {
-        let (a, rows, cols) = parse_defined_names(&xml, i);
-        if a.is_some() || rows.is_some() || cols.is_some() {
-            out.insert(i, (a, rows, cols));
-        }
-    }
+    out.retain(|&idx, (a, rows, cols)| {
+        (sheet_count == 0 || idx < sheet_count)
+            && (a.is_some() || rows.is_some() || cols.is_some())
+    });
     out
 }
 
@@ -653,6 +841,9 @@ pub fn parse_defined_names(
     let mut area = None;
     let mut rows = None;
     let mut cols = None;
+    if !xml.contains("Print_Area") && !xml.contains("Print_Titles") {
+        return (area, rows, cols);
+    }
     let mut r = Reader::from_str(xml);
     let mut cur: Option<(String, u32)> = None;
     let mut text = String::new();
@@ -913,6 +1104,28 @@ mod tests {
         ps.fit_height = 1;
         let by_h = ps.scale_factor(&s);
         assert!(by_h < 1.0, "100 行必须缩到一页: {by_h}");
+    }
+
+    #[test]
+    fn page_breaks_and_parse_all_defined_names_handle_large_filtered_sheets() {
+        let mut s = Sheet::new("Big");
+        s.set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        s.set(999_999, 3, Cell { value: Value::Number(2.0), formula: None });
+        s.hidden_rows = vec![(20, 999_989)].into();
+        let t0 = std::time::Instant::now();
+        let (xs, ys) = page_breaks(&s);
+        assert!(t0.elapsed().as_secs_f64() * 1000.0 < 20.0);
+        assert!(xs.is_empty());
+        assert!(ys.is_empty(), "30 visible rows fit on 1 page: {ys:?}");
+
+        let xml = r#"<workbook><sheets><sheet name="A"/><sheet name="B"/></sheets>
+            <definedNames>
+              <definedName name="_xlnm.Print_Area" localSheetId="0">'A'!$A$1:$D$10</definedName>
+              <definedName name="_xlnm.Print_Titles" localSheetId="1">'B'!$1:$2,'B'!$A:$B</definedName>
+            </definedNames></workbook>"#;
+        let map = parse_all_defined_names(xml);
+        assert_eq!(map.get(&0), Some(&(Some((0, 0, 9, 3)), None, None)));
+        assert_eq!(map.get(&1), Some(&(None, Some((0, 1)), Some((0, 1)))));
     }
 }
 

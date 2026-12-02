@@ -2651,33 +2651,54 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "MODE.SNGL" => r(|| {
             let v = numbers(args, 0)?;
-            let mut best: Option<(f64, usize)> = None;
-            for x in &v {
-                let c = v.iter().filter(|y| **y == *x).count();
-                if c > 1 && best.map(|(_, bc)| c > bc).unwrap_or(true) {
-                    best = Some((*x, c));
+            let mut counts: super::fxhash::FxHashMap<u64, (f64, usize, usize)> =
+                super::fxhash::FxHashMap::default();
+            for (idx, &x) in v.iter().enumerate() {
+                if x.is_nan() {
+                    continue;
+                }
+                let k = if x == 0.0 { 0.0f64.to_bits() } else { x.to_bits() };
+                counts
+                    .entry(k)
+                    .and_modify(|e| e.1 += 1)
+                    .or_insert((x, 1, idx));
+            }
+            let mut best: Option<(f64, usize, usize)> = None;
+            for (_, (val, cnt, first_idx)) in counts {
+                if cnt < 2 {
+                    continue;
+                }
+                if best.is_none_or(|(_, bc, bi)| cnt > bc || (cnt == bc && first_idx < bi)) {
+                    best = Some((val, cnt, first_idx));
                 }
             }
-            best.map(|(x, _)| FValue::number(x)).ok_or(ErrKind::Na)
+            best.map(|(x, _, _)| FValue::number(x)).ok_or(ErrKind::Na)
         }),
         "MODE.MULT" => r(|| {
             let v = numbers(args, 0)?;
-            let mut out: Vec<(f64, usize)> = Vec::new();
-            for x in &v {
-                let c = v.iter().filter(|y| **y == *x).count();
-                if c > 1 && !out.iter().any(|(y, _)| *y == *x) {
-                    out.push((*x, c));
+            let mut counts: super::fxhash::FxHashMap<u64, (f64, usize, usize)> =
+                super::fxhash::FxHashMap::default();
+            for (idx, &x) in v.iter().enumerate() {
+                if x.is_nan() {
+                    continue;
                 }
+                let k = if x == 0.0 { 0.0f64.to_bits() } else { x.to_bits() };
+                counts
+                    .entry(k)
+                    .and_modify(|e| e.1 += 1)
+                    .or_insert((x, 1, idx));
             }
+            let mut out: Vec<(f64, usize, usize)> = counts
+                .into_values()
+                .filter(|&(_, cnt, _)| cnt > 1)
+                .collect();
             if out.is_empty() {
                 return Err(ErrKind::Na);
             }
-            let top = out.iter().map(|(_, c)| *c).max().unwrap();
-            let vals: Vec<FValue> = out
-                .into_iter()
-                .filter(|(_, c)| *c == top)
-                .map(|(x, _)| FValue::number(x))
-                .collect();
+            let top = out.iter().map(|&(_, c, _)| c).max().unwrap();
+            out.retain(|&(_, c, _)| c == top);
+            out.sort_unstable_by_key(|&(_, _, first_idx)| first_idx);
+            let vals: Vec<FValue> = out.into_iter().map(|(x, _, _)| FValue::number(x)).collect();
             Ok(FValue::Array(Arc::new(super::value::Array::new(vals.len(), 1, vals))))
         }),
         "AGGREGATE" => r(|| {
@@ -3943,7 +3964,10 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             }
             let calendar = ets_calendar_months(&times, &gaps);
             let span = times[times.len() - 1] - times[0];
-            let vals = if calendar.is_none() && (span / step).round() > (times.len() - 1) as f64 {
+            // Gaps in the same narrow interval band describe consecutive
+            // samples. Accumulated jitter alone does not create a missing value.
+            let varied = gaps[gaps.len() - 1] - gaps[0] >= 0.12 * gaps[0];
+            let vals = if calendar.is_none() && varied && (span / step).round() > (times.len() - 1) as f64 {
                 ets_complete_grid(&times, &vals, step, completion == 1.0)
             } else {
                 vals
@@ -5044,8 +5068,8 @@ fn detect_seasonality(vals: &[f64]) -> usize {
         let p = (2 * n + frequency - 1) / (2 * frequency);
         return if 5 * p <= 2 * n && peak > runner_up * (2.0 - 3.0 / n as f64) { p } else { 1 };
     }
-    // Choose the first significant local peak, with observations beyond two
-    // full cycles. Check both neighboring lags even at the search bounds.
+    // A period needs at least two and a half observed cycles. Check both
+    // neighbors of the last admissible lag to distinguish a peak from a slope.
     let acf = |lag: usize| {
         let mut acc = 0.0;
         for i in 0..(n - lag) {
@@ -5054,7 +5078,7 @@ fn detect_seasonality(vals: &[f64]) -> usize {
         acc / total
     };
     let (mut left, mut peak) = (acf(1), acf(2));
-    for lag in 2..=((n - 1) / 2).min(8784) {
+    for lag in 2..=(n * 2 / 5).min(8784) {
         let right = acf(lag + 1);
         if peak > 0.3 && peak >= left && peak > right {
             return lag;

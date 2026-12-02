@@ -58,15 +58,25 @@ fn u32le(b: &[u8], at: usize) -> Option<u32> {
 
 /// 解析 `Workbook` 流。公开出来是为了能用内存里的字节做测试。
 pub fn parse(stream: &[u8]) -> XlsSizes {
-    // 第一遍：BOUNDSHEET 给出每张表的 BOF 偏移（也就是表顺序）
+    // 第一遍：只在 Globals 区段读 BOUNDSHEET 给出每张表的 BOF 偏移（也就是表顺序）
     let mut bounds = Vec::new();
+    let mut min_bound = usize::MAX;
     let mut i = 0usize;
     while i + 4 <= stream.len() {
+        if i >= min_bound {
+            break;
+        }
         let (typ, len) = (u16le(stream, i).unwrap(), u16le(stream, i + 2).unwrap() as usize);
+        if typ == 0x000A {
+            break;
+        }
         let body_end = (i + 4 + len).min(stream.len());
         let body = &stream[i + 4..body_end];
         if typ == BOUNDSHEET && body.len() >= 8 {
             let pos = u32le(body, 0).unwrap_or(0);
+            if (pos as usize) > i {
+                min_bound = min_bound.min(pos as usize);
+            }
             let cch = body[6] as usize;
             let flags = body[7];
             let raw = &body[8..(8 + if flags & 1 == 0 { cch } else { cch * 2 }).min(body.len())];
@@ -101,16 +111,21 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
             ..Default::default()
         }).collect(),
     };
+    if bounds.is_empty() {
+        return out;
+    }
 
-    // 第二遍：按当前所在表分配 COLINFO / ROW
+    // 第二遍：按当前所在表分配 COLINFO / ROW（直接从首个工作表偏移开始，忽略嵌套图表子流）
     let mut cur: Option<usize> = None;
-    let mut frozen=false;
+    let mut frozen = false;
+    let mut stream_depth = 0u32;
     let mut next_bound = 0usize;
-    let mut i = 0usize;
+    let mut i = (bounds[0].0 as usize).min(stream.len());
     while i + 4 <= stream.len() {
         while next_bound < bounds.len() && (i as u32) >= bounds[next_bound].0 {
             cur = Some(next_bound);
-            frozen=false;
+            frozen = false;
+            stream_depth = 0;
             next_bound += 1;
         }
         let (typ, len) = (u16le(stream, i).unwrap(), u16le(stream, i + 2).unwrap() as usize);
@@ -118,6 +133,9 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
         let body = &stream[i + 4..body_end];
         if let Some(si) = cur {
             match typ {
+                BOF => stream_depth += 1,
+                0x000A if stream_depth > 1 => stream_depth -= 1,
+                _ if stream_depth > 1 => {}
                 0x0012 | 0x0013 | 0x0063 | 0x00dd if body.len()>=2 => {
                     let n = u16le(body,0).unwrap();
                     let p=out.sheets[si].protection.get_or_insert_with(||crate::protection::SheetProtection {
