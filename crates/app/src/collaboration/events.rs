@@ -1075,6 +1075,9 @@ impl SheetApp {
                     if let Some(net) = &self.net {
                         if net.hosting {
                             net.announce_local_signed_update_to(site);
+                            if let Some(hb) = self.host_heartbeat.as_ref() {
+                                hb.trigger_now();
+                            }
                         }
                     }
                 }
@@ -1115,6 +1118,11 @@ impl SheetApp {
                     // 避免访客提交有效独立联署后正常离线导致宿主把有效联署删掉。
                     self.audit_state.peer_identities.remove(&site);
                     self.status = format!("成员离开，当前在线 {} 人", self.peers_list.len());
+                    if self.net.as_ref().is_some_and(|n| n.hosting) {
+                        if let Some(hb) = self.host_heartbeat.as_ref() {
+                            hb.trigger_now();
+                        }
+                    }
                 }
                 net::NetEvent::Ops(ops) => {
                     let shared_cells_only = self.only_shared_cell_edits();
@@ -1277,12 +1285,19 @@ impl SheetApp {
                         }
                     }
                     if !self.joined_doc {
-                        // 首次握手即未连通（例如对端防火墙尚未放行）：立即恢复单机无感可编辑态，并向宿主投递防火墙提示
-                        if let Some(p) = self.wb.path.clone() {
-                            let me_hint = self.my_name.clone();
-                            std::thread::spawn(move || {
-                                session_lock::write_join_blocked_hint(&p, &me_hint);
-                            });
+                        // 首次握手即未连通（例如对端防火墙尚未放行）：立即恢复单机无感可编辑态；
+                        // 若明确是端口拒绝（ConnectionRefused / 10061，代表旧宿主已退出），不误写防火墙受阻提示。
+                        let is_refused = msg.contains("10061")
+                            || msg.to_ascii_lowercase().contains("refused")
+                            || msg.contains("积极拒绝")
+                            || msg.contains("拒绝连接");
+                        if !is_refused {
+                            if let Some(p) = self.wb.path.clone() {
+                                let me_hint = self.my_name.clone();
+                                std::thread::spawn(move || {
+                                    session_lock::write_join_blocked_hint(&p, &me_hint);
+                                });
+                            }
                         }
                         self.net = None;
                         self.discard_room_peer();
@@ -1302,6 +1317,11 @@ impl SheetApp {
                             let err_msg = format!("连接失败：{msg}");
                             self.status = err_msg.clone();
                             self.revert_pending_home_join(Some(err_msg));
+                        } else if is_refused {
+                            self.status = format!("{msg}（原宿主可能已退出，正在重新发现会话）");
+                            if self.members_open {
+                                self.members_join_error = Some(format!("连接失败：{msg}"));
+                            }
                         } else {
                             self.status = format!(
                                 "{msg}（对端防火墙可能拦截了连接；已通知对方一键放行，后台将自动重连）"

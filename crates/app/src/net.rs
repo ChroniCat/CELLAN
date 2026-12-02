@@ -3929,6 +3929,41 @@ impl Net {
         self.hosting || self.connected.load(Ordering::SeqCst)
     }
 
+    /// 供宿主后台心跳线程监听 `Net::shutdown()`，确保即便测试或异常路径直接关闭 `Net`，心跳线程也会立即停写退出。
+    pub fn alive_flag(&self) -> Arc<AtomicBool> {
+        self.alive.clone()
+    }
+
+    /// 宿主当前在线人数（含宿主自身及已准入/正在同步的访客），供后台心跳写入占用卡与脑裂人数裁决。
+    pub fn host_peer_count(&self) -> Option<u32> {
+        if !self.hosting {
+            return None;
+        }
+        let n = self
+            .host_roster
+            .as_ref()
+            .map(|r| r.lock().unwrap_or_else(|e| e.into_inner()).names.len().max(1))
+            .unwrap_or(1);
+        Some(n.min(u32::MAX as usize) as u32)
+    }
+
+    /// 可跨线程共享的实时房间人数读取器（即使宿主标签页处于后台挂起状态，心跳线程也能拿到真实人数）。
+    pub fn host_peer_counter(&self) -> Option<Arc<dyn Fn() -> u32 + Send + Sync>> {
+        if !self.hosting {
+            return None;
+        }
+        let roster = self.host_roster.clone()?;
+        Some(Arc::new(move || {
+            roster
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .names
+                .len()
+                .max(1)
+                .min(u32::MAX as usize) as u32
+        }))
+    }
+
     pub fn set_wake_ctx(&self, ctx: &eframe::egui::Context) {
         if let Ok(mut guard) = self.wake_ctx.lock() {
             if guard.is_none() {
@@ -9200,7 +9235,18 @@ fn join_session(
                                 denied = true;
                                 break;
                             }
-                            if require_same_document && remote_doc != doc {
+                            let same_document_title = {
+                                #[cfg(windows)]
+                                {
+                                    remote_doc == doc
+                                        || remote_doc.to_lowercase() == doc.to_lowercase()
+                                }
+                                #[cfg(not(windows))]
+                                {
+                                    remote_doc == doc
+                                }
+                            };
+                            if require_same_document && !same_document_title {
                                 let _ = evt_tx.send(NetEvent::Denied("共享地址已属于另一工作簿，请刷新协作会话".into()));
                                 denied = true;
                                 break;
@@ -9228,15 +9274,14 @@ fn join_session(
                                 break;
                             }
                             // 断线自动重连时同样核实会话身份：
-                            // 同会话直接放行；若会话号已变，仅当共享原文件旁的新鲜占用卡确认了新宿主（合法房主接任）时才允许覆盖。
+                            // 同会话直接放行；若会话号已变，仅当共享原文件旁占用卡确认了新宿主（合法房主接任）时才允许覆盖。
+                            // 注意：此处已完成加密握手拿到已认证 Welcome，不再受跨机本地时钟偏差的 `is_fresh` 限制。
                             if (synced_once || !prev_room_id.is_empty())
                                 && room_id != prev_room_id
                             {
                                 let verified_failover = lock_path.as_deref().is_some_and(|p| {
                                     crate::session_lock::read(p).is_some_and(|info| {
-                                        crate::session_lock::is_fresh(&info)
-                                            && !info.session.is_empty()
-                                            && info.session == room_id
+                                        !info.session.is_empty() && info.session == room_id
                                     })
                                 });
                                 if !verified_failover {

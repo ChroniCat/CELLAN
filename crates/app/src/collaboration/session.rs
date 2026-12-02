@@ -48,11 +48,104 @@ impl SheetApp {
         String::new()
     }
 
+    pub(crate) fn stop_host_heartbeat(&mut self) {
+        if let Some(mut hb) = self.host_heartbeat.take() {
+            hb.stop();
+        }
+    }
+
+    pub(crate) fn stop_parked_doc_session(doc: &mut ParkedDoc) {
+        let source = doc.wb.path.clone();
+        Self::stop_parked_doc_session_at(doc, source.as_deref());
+    }
+
+    pub(crate) fn stop_parked_doc_session_at(
+        doc: &mut ParkedDoc,
+        source: Option<&std::path::Path>,
+    ) {
+        if let Some(mut hb) = doc.host_heartbeat.take() {
+            hb.stop();
+        }
+        let host_session = doc
+            .net
+            .as_ref()
+            .filter(|n| n.hosting)
+            .map(|n| n.session_id.clone());
+        if let Some(n) = doc.net.take() {
+            n.shutdown();
+        }
+        if let (Some(sess), Some(p)) = (host_session, source) {
+            session_lock::remove_for_session(p, &sess);
+            session_lock::release_election_for(p, &sess);
+        }
+        doc.peer = None;
+        doc.remote.clear();
+        doc.peers_list.clear();
+        doc.locks = sheetcore::sync::LockTable::default();
+        doc.room_lost = false;
+        doc.joined_doc = false;
+        doc.in_snapshot = false;
+        doc.snapshot_is_delta = false;
+        doc.auto_share = false;
+    }
+
+    pub(crate) fn demote_parked_conflicting_host(
+        doc: &mut ParkedDoc,
+        winner: &session_lock::LockInfo,
+    ) {
+        if let Some(mut hb) = doc.host_heartbeat.take() {
+            hb.stop();
+        }
+        let my_session = doc
+            .net
+            .as_ref()
+            .filter(|n| n.hosting)
+            .map(|n| n.session_id.clone())
+            .unwrap_or_default();
+        if let Some(n) = doc.net.take() {
+            n.shutdown();
+        }
+        if let Some(p) = doc.wb.path.as_deref() {
+            if !my_session.is_empty() {
+                session_lock::release_election_for(p, &my_session);
+            }
+        }
+        doc.peer = None;
+        doc.remote.clear();
+        doc.peers_list.clear();
+        doc.locks = sheetcore::sync::LockTable::default();
+        doc.room_lost = false;
+        doc.joined_doc = false;
+        doc.in_snapshot = false;
+        doc.snapshot_is_delta = false;
+        if doc.wb.dirty {
+            doc.auto_share = false;
+            let who = if winner.user.is_empty() {
+                winner.machine.as_str()
+            } else {
+                winner.user.as_str()
+            };
+            doc.notice = Some(NoticeBanner {
+                level: NoticeLevel::Warn,
+                title: "后台标签页检测到双宿主冲突".into(),
+                detail: format!(
+                    "{who}（{}）已在主持此工作簿，已自动停止该标签页的重复共享以保护未保存改动。",
+                    winner.host
+                ),
+                actions: Vec::new(),
+                tag: Some("collab_conflict"),
+                target_doc_uid: Some(doc.doc_uid),
+            });
+        }
+    }
+
     /// 切换标签、关闭标签或打开新工作簿时静默释放当前活动会话，但不关闭后续自动协作开关
     pub(crate) fn detach_session_for_navigation(&mut self) {
-        if self.net.is_none() && self.auto_probe.is_none() {
+        if self.net.is_none() && self.host_heartbeat.is_none() {
             return;
         }
+        // 先停并回收后台宿主心跳线程，杜绝 remove_for_session 后心跳线程“复活”旧 `.lock`/`.elect`
+        self.stop_host_heartbeat();
         if let Some(net) = &self.net {
             self.tasks.autosave_after_detach = if net.hosting {
                 (self.peers_list.len() > 1 && self.wb.dirty && self.tasks.shared_autosave.unwrap_or(self.autosave)).then_some(true)
@@ -63,7 +156,6 @@ impl SheetApp {
             };
         }
         self.tasks.shared_autosave = None;
-        self.auto_probe = None;
         self.collab_ui_cache = None;
         self.release_lock();
         let host_session = self
@@ -94,7 +186,7 @@ impl SheetApp {
         self.reset_room_tracking();
         self.snapshot_is_delta = false;
         self.fw_blocked_peer = None;
-        self.bg_beat_rx = None;
+        self.lock_beat = None;
         self.bg_editor_rx = None;
         self.deps_pending = false;
         self.auto_join_tried = None;
@@ -102,8 +194,8 @@ impl SheetApp {
 
     pub(crate) fn demote_conflicting_host(&mut self, winner: &session_lock::LockInfo) {
         let can_auto_rejoin = self.auto_share && !self.wb.dirty;
+        self.stop_host_heartbeat();
         self.tasks.shared_autosave = None;
-        self.auto_probe = None;
         self.collab_ui_cache = None;
         self.release_lock();
         let my_session = self
@@ -132,19 +224,29 @@ impl SheetApp {
         self.reset_room_tracking();
         self.snapshot_is_delta = false;
         self.fw_blocked_peer = None;
-        self.bg_beat_rx = None;
+        self.lock_beat = None;
         self.join_addr = winner.host.clone();
-        if can_auto_rejoin {
-            self.join_lock(winner);
-            return;
-        }
-        self.auto_share = false;
-        self.members_open = true;
         let who = if winner.user.is_empty() {
             winner.machine.as_str()
         } else {
             winner.user.as_str()
         };
+        if can_auto_rejoin {
+            self.join_lock(winner);
+            if self.net.is_some() {
+                return;
+            }
+            if self.editing.is_some() || self.pending_edit.is_some() || self.dv_alert.is_some() {
+                self.status = format!(
+                    "检测到 {who}（{}）正在主持此工作簿，已停止本机重复共享；完成当前输入后将自动加入",
+                    winner.host
+                );
+                eprintln!("[net] {}", self.status);
+                return;
+            }
+        }
+        self.auto_share = false;
+        self.members_open = true;
         self.status = format!(
             "检测到双宿主冲突：{who}（{}）已在主持此工作簿，已自动停止本机重复共享以保护数据完整性",
             winner.host
@@ -158,10 +260,10 @@ impl SheetApp {
     }
 
     pub(crate) fn leave_session_at(&mut self, source: Option<&std::path::Path>) {
+        self.stop_host_heartbeat();
         self.tasks.shared_autosave = None;
         self.auto_share = false;
         self.collab_ui_cache = None;
-        self.auto_probe = None;
         // 主动离开就不会再重连补发；本地表格里的修改仍在，按普通未保存修改处理
         self.clear_doc_rejoin_outboxes();
         self.reset_room_tracking();
@@ -192,7 +294,7 @@ impl SheetApp {
         self.in_snapshot = false;
         self.snapshot_is_delta = false;
         self.fw_blocked_peer = None;
-        self.bg_beat_rx = None;
+        self.lock_beat = None;
         self.deps_pending = false;
         self.status = "已退出局域网协作会话".into();
     }
@@ -239,6 +341,7 @@ impl SheetApp {
     }
 
     pub(crate) fn finish_guest_promotion(&mut self) {
+        self.stop_host_heartbeat();
         self.clear_doc_rejoin_outboxes();
         self.reset_room_tracking();
         self.reset_struct_history();
@@ -257,7 +360,7 @@ impl SheetApp {
         self.in_snapshot = false;
         self.snapshot_is_delta = false;
         self.fw_blocked_peer = None;
-        self.bg_beat_rx = None;
+        self.lock_beat = None;
         self.deps_pending = false;
     }
 
@@ -324,56 +427,42 @@ impl SheetApp {
         if self.net.as_ref().is_some_and(|n| n.hosting) {
             return;
         }
-        let is_loopback_spec = |spec: &str| {
-            spec.split(',').all(|part| {
-                let p = part.trim();
-                p.starts_with("127.") || p.starts_with("localhost:") || p.starts_with("[::1]:")
-            })
-        };
         let session_id = session_lock::new_session_id();
         let started_ms = session_lock::now_ms();
         if let Some(path) = self.wb.path.clone() {
+            let mut known_dead_session: Option<(String, String)> = None;
             if let Some(info) = session_lock::read(&path) {
                 if self.is_foreign_lock(&info) {
                     let expected_dead = takeover_from
                         .filter(|s| !s.is_empty())
                         .is_some_and(|prev| info.session == prev);
-                    let fresh = session_lock::is_fresh(&info);
-                    // 已过期的死会话（expected_dead && !fresh）在非回环地址上不再同步等待 450ms TCP 超时阻塞 UI
-                    if !(expected_dead && !fresh && !is_loopback_spec(&info.join_spec())) {
-                        if allow_auto_join && fresh && !is_loopback_spec(&info.join_spec()) {
-                            let spec = info.join_spec();
-                            let (tx, rx) = std::sync::mpsc::channel();
-                            let probe = spec.clone();
-                            std::thread::spawn(move || {
-                                let _ = tx.send(session_lock::probe_addr(&probe));
-                            });
-                            self.auto_probe = Some((spec, rx));
+                    // 任何异主占用卡（即便因跨机时钟偏差 `!is_fresh` 或携带 `expected_dead`）都必须先做并行 TCP + 文件时钟探活，
+                    // 只要对方 TCP 可达或防火墙受阻且文件时钟仍新鲜，一律让位/提示，绝不开出第二个宿主房间。
+                    match session_lock::probe_host_for_file(&path, &info) {
+                        session_lock::HostLiveness::Reachable => {
+                            self.defer_to_existing_host(&info, allow_auto_join);
                             return;
                         }
-                        match session_lock::probe_host(&info) {
-                            session_lock::HostLiveness::Reachable => {
-                                self.defer_to_existing_host(&info, allow_auto_join);
-                                return;
+                        session_lock::HostLiveness::UnreachableButFresh if !expected_dead => {
+                            let who = if info.user.is_empty() {
+                                info.machine.as_str()
+                            } else {
+                                info.user.as_str()
+                            };
+                            self.join_addr = info.host.clone();
+                            if !allow_auto_join {
+                                self.members_open = true;
                             }
-                            session_lock::HostLiveness::UnreachableButFresh if !expected_dead => {
-                                let who = if info.user.is_empty() {
-                                    info.machine.as_str()
-                                } else {
-                                    info.user.as_str()
-                                };
-                                self.join_addr = info.host.clone();
-                                if !allow_auto_join {
-                                    self.members_open = true;
-                                }
-                                self.status = format!(
-                                    "检测到 {who}（{}）正在打开此文件（对方防火墙可能未放行协作端口）",
-                                    info.host
-                                );
-                                return;
-                            }
-                            _ => {}
+                            self.status = format!(
+                                "检测到 {who}（{}）正在打开此文件（对方防火墙可能未放行协作端口）",
+                                info.host
+                            );
+                            return;
                         }
+                        session_lock::HostLiveness::Dead => {
+                            known_dead_session = Some((info.session.clone(), info.join_spec()));
+                        }
+                        session_lock::HostLiveness::UnreachableButFresh => {}
                     }
                 }
             }
@@ -382,12 +471,21 @@ impl SheetApp {
                     let superseded = takeover_from
                         .filter(|s| !s.is_empty())
                         .map_or(true, |prev| info.session != prev);
-                    if self.is_foreign_lock(&info)
-                        && superseded
-                        && session_lock::is_fresh(&info)
-                    {
-                        self.defer_to_existing_host(&info, allow_auto_join);
-                        return;
+                    let unchanged_dead = known_dead_session
+                        .as_ref()
+                        .is_some_and(|(s, spec)| *s == info.session && *spec == info.join_spec());
+                    if self.is_foreign_lock(&info) && !unchanged_dead {
+                        match session_lock::probe_host_for_file(&path, &info) {
+                            session_lock::HostLiveness::Reachable => {
+                                self.defer_to_existing_host(&info, allow_auto_join);
+                                return;
+                            }
+                            session_lock::HostLiveness::UnreachableButFresh if superseded => {
+                                self.defer_to_existing_host(&info, allow_auto_join);
+                                return;
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 if !allow_auto_join {
@@ -399,15 +497,23 @@ impl SheetApp {
                 let superseded = takeover_from
                     .filter(|s| !s.is_empty())
                     .map_or(true, |prev| info.session != prev);
-                if self.is_foreign_lock(&info)
-                    && superseded
-                    && session_lock::is_fresh(&info)
-                    && (!is_loopback_spec(&info.join_spec())
-                        || session_lock::probe_host(&info) != session_lock::HostLiveness::Dead)
-                {
-                    session_lock::release_election_for(&path, &session_id);
-                    self.defer_to_existing_host(&info, allow_auto_join);
-                    return;
+                let unchanged_dead = known_dead_session
+                    .as_ref()
+                    .is_some_and(|(s, spec)| *s == info.session && *spec == info.join_spec());
+                if self.is_foreign_lock(&info) && !unchanged_dead {
+                    match session_lock::probe_host_for_file(&path, &info) {
+                        session_lock::HostLiveness::Reachable => {
+                            session_lock::release_election_for(&path, &session_id);
+                            self.defer_to_existing_host(&info, allow_auto_join);
+                            return;
+                        }
+                        session_lock::HostLiveness::UnreachableButFresh if superseded => {
+                            session_lock::release_election_for(&path, &session_id);
+                            self.defer_to_existing_host(&info, allow_auto_join);
+                            return;
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -524,24 +630,24 @@ impl SheetApp {
                 self.undo.begin_host_history(site);
                 let ips = session_lock::local_lan_ips();
                 let primary_addr = format!("{}:{port}", ips[0]);
-                // 在文件旁边放占用卡：UNC 网络共享路径走后台线程避免 SMB 元数据 I/O 阻塞主线程
+                // 在文件旁边放占用卡并拉起独立后台宿主心跳线程：
+                // - 非 UNC 路径同步落盘首卡后由后台心跳线程每 5 秒续期；
+                // - UNC 路径由可取消的后台心跳线程立即执行首轮落盘（避免阻塞 UI，且退出时同步回收绝不复活死卡）。
                 if let Some(p) = self.wb.path.clone() {
-                    let hosts: Vec<String> = ips.iter().map(|ip| format!("{ip}:{port}")).collect();
-                    let raw_p = p.to_string_lossy();
-                    let is_unc = raw_p.starts_with(r"\\") || raw_p.starts_with("//");
-                    if is_unc {
-                        let my_name = self.my_name.clone();
-                        let primary = primary_addr.clone();
-                        let sid = session_id.clone();
-                        let lsec = lock_secret.clone();
-                        std::thread::spawn(move || {
-                            let _ = session_lock::write_session_with_hosts(
-                                &p, &primary, &hosts, &my_name, &sid, started_ms, &lsec,
-                            );
-                            session_lock::refresh_election(&p, &sid);
-                        });
-                    } else {
-                        let _ = session_lock::write_session_with_hosts(
+                    let peer_count = self
+                        .net
+                        .as_ref()
+                        .and_then(|net| net.host_peer_count())
+                        .unwrap_or(1);
+                    let peer_counter = self
+                        .net
+                        .as_ref()
+                        .and_then(|net| net.host_peer_counter());
+                    let net_alive = self.net.as_ref().map(|net| net.alive_flag());
+                    let is_unc = session_lock::is_unc_path(&p);
+                    if !is_unc {
+                        let hosts: Vec<String> = ips.iter().map(|ip| format!("{ip}:{port}")).collect();
+                        let _ = session_lock::write_session_full(
                             &p,
                             &primary_addr,
                             &hosts,
@@ -549,9 +655,23 @@ impl SheetApp {
                             &session_id,
                             started_ms,
                             &lock_secret,
+                            Some(peer_count),
                         );
                         session_lock::refresh_election(&p, &session_id);
                     }
+                    self.stop_host_heartbeat();
+                    self.host_heartbeat = Some(HostHeartbeat::start(
+                        p,
+                        port,
+                        self.my_name.clone(),
+                        session_id.clone(),
+                        started_ms,
+                        lock_secret.clone(),
+                        peer_counter,
+                        net_alive,
+                        None,
+                        is_unc,
+                    ));
                     self.lock_beat = Some(std::time::Instant::now());
                 }
                 if !allow_auto_join {
@@ -601,7 +721,7 @@ impl SheetApp {
         }
         self.auto_tick = Some(std::time::Instant::now());
 
-        // 若此前连接的宿主已退出（room_lost），检查占用卡是已消失/过期还是已有新同事接任
+        // 若此前连接的宿主已退出（room_lost），检查占用卡是已消失/死亡还是已有新同事接任
         if self.room_lost && self.net.is_some() {
             match session_lock::read(&path) {
                 None => {
@@ -610,16 +730,27 @@ impl SheetApp {
                     }
                     return;
                 }
-                Some(info) if !session_lock::is_fresh(&info) => {
-                    if self.can_auto_share(&path) {
-                        self.promote_to_host();
-                    }
-                    return;
-                }
                 Some(info) if self.is_foreign_lock(&info) => {
-                    let cur_addr = self.net.as_ref().map(|n| n.addr.clone()).unwrap_or_default();
-                    if !info.matches_addr(&cur_addr) {
-                        self.join_lock(&info);
+                    match session_lock::probe_host_for_file(&path, &info) {
+                        session_lock::HostLiveness::Reachable => {
+                            let cur_addr = self.net.as_ref().map(|n| n.addr.clone()).unwrap_or_default();
+                            let cur_room = self
+                                .net
+                                .as_ref()
+                                .map(|n| n.connected_room_id())
+                                .unwrap_or_default();
+                            let different_room = (!info.session.is_empty() && info.session != cur_room)
+                                || !info.matches_addr(&cur_addr);
+                            if different_room {
+                                self.join_lock(&info);
+                            }
+                        }
+                        session_lock::HostLiveness::Dead => {
+                            if self.can_auto_share(&path) {
+                                self.promote_to_host();
+                            }
+                        }
+                        session_lock::HostLiveness::UnreachableButFresh => {}
                     }
                     return;
                 }
@@ -627,58 +758,39 @@ impl SheetApp {
             }
         }
 
-        // 上一次后台探测的结果先处理（connect 绝不放 UI 线程）
-        if let Some((spec, rx)) = self.auto_probe.take() {
-            match rx.try_recv() {
-                Ok(true) => {
-                    if let Some(info) = session_lock::read(&path) {
-                        let fresh = session_lock::is_fresh(&info) && self.is_foreign_lock(&info);
-                        if fresh && info.join_spec() == spec {
-                            eprintln!("[net] 探测通过，加入 {}", info.host);
-                            self.join_lock(&info);
-                            return;
-                        }
-                    }
-                }
-                Ok(false) => {
-                    let disp = spec.split(',').next().unwrap_or(&spec);
-                    let p_hint = path.clone();
-                    let me_hint = self.my_name.clone();
-                    std::thread::spawn(move || {
-                        session_lock::write_join_blocked_hint(&p_hint, &me_hint);
-                    });
-                    self.status = format!(
-                        "检测到其他用户正在打开此文件，但无法连接 {disp}（已在对方顶部提示一键放行防火墙）"
-                    );
-                    eprintln!("[net] 探测失败 {spec}");
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    self.auto_probe = Some((spec, rx));
-                    return;
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
-            }
-        }
-        // 同目录下只要发现同事的新鲜占用卡（含本机被共享出去的本地目录），立即后台试连并加入
+        // 同目录下只要发现同事的可达占用卡（含跨机时钟偏差 `!is_fresh`），立即加入；
+        // 若对方心跳/文件时钟新鲜但端口超时则写防火墙提示，仅在无卡或确认 Dead 时才自动选主开房。
         if let Some(info) = session_lock::read(&path) {
-            if session_lock::is_fresh(&info) && self.is_foreign_lock(&info) {
-                let spec = info.join_spec();
-                let (tx, rx) = std::sync::mpsc::channel();
-                let probe = spec.clone();
-                std::thread::spawn(move || {
-                    let ok = session_lock::probe_addr(&probe);
-                    let _ = tx.send(ok);
-                });
-                self.auto_probe = Some((spec, rx));
-                return;
+            if self.is_foreign_lock(&info) {
+                match session_lock::probe_host_for_file(&path, &info) {
+                    session_lock::HostLiveness::Reachable => {
+                        eprintln!("[net] 探测通过，加入 {}", info.host);
+                        self.join_lock(&info);
+                        return;
+                    }
+                    session_lock::HostLiveness::UnreachableButFresh => {
+                        let spec = info.join_spec();
+                        let disp = spec.split(',').next().unwrap_or(&spec);
+                        let p_hint = path.clone();
+                        let me_hint = self.my_name.clone();
+                        std::thread::spawn(move || {
+                            session_lock::write_join_blocked_hint(&p_hint, &me_hint);
+                        });
+                        self.status = format!(
+                            "检测到其他用户正在打开此文件，但无法连接 {disp}（已在对方顶部提示一键放行防火墙）"
+                        );
+                        eprintln!("[net] 探测失败 {spec}");
+                        return;
+                    }
+                    session_lock::HostLiveness::Dead => {}
+                }
             }
         }
-        // 没有卡（或卡已过期）时，仅对共享盘/共享文件夹/同步盘自动选主开房
+        // 没有卡（或卡确认已死亡）时，仅对共享盘/共享文件夹/同步盘自动选主开房
         if !self.can_auto_share(&path) {
             return;
         }
-        let prev_expired = session_lock::read(&path).map(|i| i.session);
-        self.start_host_with_options(prev_expired.as_deref(), true);
+        self.start_host_with_options(None, true);
     }
 
     /// 打开文件后自动发现同编人：读文件旁边的占用卡，新鲜就在后台异步连入（0ms 阻塞）
@@ -742,11 +854,10 @@ impl SheetApp {
     }
 
     /// 自动当选宿主：先抢选主文件，避免两人同时打开时开出两个房间
-    pub(crate) fn start_host_auto(&mut self, path: &std::path::Path) {
-        let prev_expired = session_lock::read(path)
-            .filter(|info| !session_lock::is_fresh(info))
-            .map(|info| info.session);
-        self.start_host_with_options(prev_expired.as_deref(), true);
+    pub(crate) fn start_host_auto(&mut self, _path: &std::path::Path) {
+        // 绝不按本地墙钟 `!is_fresh` 透传 `takeover_from` 绕过 `UnreachableButFresh` 保护；
+        // 真正 Dead 的旧宿主会在 `claim_election_takeover(..., None)` 内按 `liveness == Dead` 原子回收。
+        self.start_host_with_options(None, true);
     }
 
     pub(crate) fn try_auto_join(&mut self) {
@@ -758,12 +869,43 @@ impl SheetApp {
         {
             return;
         }
-        // 即使当前路径是本地盘符，只要目录里已有其他用户的新鲜占用卡，也直接自动加入
+        // 即使当前路径是本地盘符，只要目录里已有其他用户的在线占用卡（含跨机时钟偏差导致心跳看似过期但 TCP 可达或文件时钟仍新鲜的情况），
+        // 优先加入或提示防火墙受阻，绝不误开第二个宿主。
         if let Some(info) = session_lock::read(&path) {
-            if self.is_foreign_lock(&info) && session_lock::is_fresh(&info) {
-                self.auto_join_tried = Some(path.clone());
-                self.join_lock(&info);
-                return;
+            if self.is_foreign_lock(&info) {
+                if session_lock::is_fresh(&info) {
+                    self.auto_join_tried = Some(path.clone());
+                    self.join_lock(&info);
+                    return;
+                }
+                match session_lock::probe_host_for_file(&path, &info) {
+                    session_lock::HostLiveness::Reachable => {
+                        self.auto_join_tried = Some(path.clone());
+                        self.join_lock(&info);
+                        return;
+                    }
+                    session_lock::HostLiveness::UnreachableButFresh => {
+                        let who = if info.user.is_empty() {
+                            info.machine.as_str()
+                        } else {
+                            info.user.as_str()
+                        };
+                        let spec = info.join_spec();
+                        let disp = spec.split(',').next().unwrap_or(&spec).to_string();
+                        let p_hint = path.clone();
+                        let me_hint = self.my_name.clone();
+                        std::thread::spawn(move || {
+                            session_lock::write_join_blocked_hint(&p_hint, &me_hint);
+                        });
+                        self.join_addr = info.host.clone();
+                        self.status = format!(
+                            "检测到 {who}（{disp}）正在打开此文件，但无法连接（已在对方顶部提示一键放行防火墙）"
+                        );
+                        self.auto_join_tried = Some(path.clone());
+                        return;
+                    }
+                    session_lock::HostLiveness::Dead => {}
+                }
             }
         }
         if !self.can_auto_share(&path) {
@@ -773,13 +915,25 @@ impl SheetApp {
         self.start_host_auto(&path);
     }
 
-    /// 宿主心跳：每 5 秒刷新占用卡与选主文件，并执行无阻塞双宿主脑裂检测与主从裁决
+    /// 宿主同步心跳（供单测与同步路径调用）：每 5 秒刷新占用卡与选主文件，
+    /// 并基于 TCP 探活 + 房间人数优先 + 确定性时间/会话号执行双宿主脑裂裁决。
     pub(crate) fn beat_lock(&mut self) {
-        let Some((my_session, my_started_ms, port, lock_secret)) = self
+        let Some((my_session, my_started_ms, port, lock_secret, my_peers)) = self
             .net
             .as_ref()
             .filter(|n| n.hosting)
-            .map(|n| (n.session_id.clone(), n.started_ms, n.port, n.lock_secret.clone()))
+            .map(|n| {
+                let peers = n
+                    .host_peer_count()
+                    .unwrap_or_else(|| self.peers_list.len().max(1) as u32);
+                (
+                    n.session_id.clone(),
+                    n.started_ms,
+                    n.port,
+                    n.lock_secret.clone(),
+                    peers,
+                )
+            })
         else {
             return;
         };
@@ -790,9 +944,15 @@ impl SheetApp {
         }
         if let Some(existing) = session_lock::read(&path) {
             if !session_lock::is_owned_by_session(&existing, Some(&my_session))
-                && session_lock::is_fresh(&existing)
+                && session_lock::probe_host_for_file(&path, &existing)
+                    == session_lock::HostLiveness::Reachable
             {
-                if !session_lock::wins_tiebreak(my_started_ms, &my_session, &existing) {
+                if !session_lock::wins_tiebreak_with_peers(
+                    my_started_ms,
+                    &my_session,
+                    Some(my_peers),
+                    &existing,
+                ) {
                     self.demote_conflicting_host(&existing);
                     return;
                 }
@@ -801,7 +961,7 @@ impl SheetApp {
         let ips = session_lock::local_lan_ips();
         let addr = format!("{}:{port}", ips[0]);
         let hosts: Vec<String> = ips.iter().map(|ip| format!("{ip}:{port}")).collect();
-        let _ = session_lock::write_session_with_hosts(
+        let _ = session_lock::write_session_full(
             &path,
             &addr,
             &hosts,
@@ -809,84 +969,134 @@ impl SheetApp {
             &my_session,
             my_started_ms,
             &lock_secret,
+            Some(my_peers),
         );
         session_lock::refresh_election(&path, &my_session);
         self.lock_beat = Some(std::time::Instant::now());
     }
 
-    /// 宿主异步心跳：将 SMB 网络共享盘上的 `.lock` / `.elect` / `.fw` 读写完全剥离出 UI 线程，
-    /// 彻底杜绝每 5 秒刷新心跳时因远程磁盘抖动卡顿当前正在连续输入的单元格！
-    pub(crate) fn beat_lock_bg(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.bg_beat_rx {
-            match rx.try_recv() {
-                Ok((winner, blocked_peer)) => {
-                    self.bg_beat_rx = None;
-                    self.fw_blocked_peer = blocked_peer;
-                    if let Some(existing) = winner {
-                        self.demote_conflicting_host(&existing);
-                        return;
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => return,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.bg_beat_rx = None;
-                }
-            }
-        }
-        let Some((my_session, my_started_ms, port, lock_secret)) = self
+    /// 轮询当前活动标签页及所有后台挂起标签页的独立宿主心跳线程状态：
+    /// 及时更新防火墙受阻提示，并在脑裂裁决落败时立即安全降级（不丢失未保存改动）。
+    pub(crate) fn poll_host_heartbeats(&mut self, ctx: &egui::Context) {
+        // 1) 活动标签页宿主心跳
+        let active_host_info = self
             .net
             .as_ref()
             .filter(|n| n.hosting)
-            .map(|n| (n.session_id.clone(), n.started_ms, n.port, n.lock_secret.clone()))
-        else {
-            return;
-        };
-        let Some(path) = self.wb.path.clone() else { return };
-        let due = self.lock_beat.map(|t| t.elapsed().as_secs() >= 5).unwrap_or(true);
-        if !due {
-            return;
-        }
-        self.lock_beat = Some(std::time::Instant::now());
-        let my_name = self.my_name.clone();
-        let wake = ctx.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.bg_beat_rx = Some(rx);
-        std::thread::spawn(move || {
-            if let Some(existing) = session_lock::read(&path) {
-                if !session_lock::is_owned_by_session(&existing, Some(&my_session))
-                    && session_lock::is_fresh(&existing)
-                    && !session_lock::wins_tiebreak(my_started_ms, &my_session, &existing)
-                {
-                    let _ = tx.send((Some(existing), None));
-                    wake.request_repaint();
-                    return;
+            .and_then(|n| {
+                self.wb.path.clone().map(|path| {
+                    (
+                        path,
+                        n.port,
+                        n.session_id.clone(),
+                        n.started_ms,
+                        n.lock_secret.clone(),
+                        n.host_peer_counter(),
+                        Some(n.alive_flag()),
+                    )
+                })
+            });
+        if let Some((path, port, session_id, started_ms, lock_secret, peer_counter, net_alive)) =
+            active_host_info
+        {
+            let matches_existing = self
+                .host_heartbeat
+                .as_ref()
+                .is_some_and(|hb| hb.path == path && hb.session_id == session_id);
+            if !matches_existing {
+                self.stop_host_heartbeat();
+                self.host_heartbeat = Some(HostHeartbeat::start(
+                    path,
+                    port,
+                    self.my_name.clone(),
+                    session_id,
+                    started_ms,
+                    lock_secret,
+                    peer_counter,
+                    net_alive,
+                    Some(ctx.clone()),
+                    false,
+                ));
+            }
+            if let Some(hb) = self.host_heartbeat.as_ref() {
+                hb.set_wake_ctx(ctx);
+                let status = hb.take_status();
+                if let Some(fw) = status.fw_blocked_update {
+                    self.fw_blocked_peer = fw;
+                }
+                if let Some(winner) = status.conflict_winner {
+                    self.demote_conflicting_host(&winner);
                 }
             }
-            let ips = session_lock::local_lan_ips();
-            let addr = format!("{}:{port}", ips[0]);
-            let hosts: Vec<String> = ips.iter().map(|ip| format!("{ip}:{port}")).collect();
-            let _ = session_lock::write_session_with_hosts(
-                &path,
-                &addr,
-                &hosts,
-                &my_name,
-                &my_session,
-                my_started_ms,
-                &lock_secret,
-            );
-            session_lock::refresh_election(&path, &my_session);
-            let blocked = session_lock::read_join_blocked_hint(&path);
-            let _ = tx.send((None, blocked));
-            wake.request_repaint();
-        });
+        } else if self.host_heartbeat.is_some() {
+            self.stop_host_heartbeat();
+        }
+
+        // 2) 后台挂起标签页（TabSlot::Parked）宿主心跳：确保切标签后仍能及时响应脑裂降级
+        for tab in &mut self.tabs {
+            let TabSlot::Parked(doc) = tab else { continue };
+            let parked_host_info = doc
+                .net
+                .as_ref()
+                .filter(|n| n.hosting)
+                .and_then(|n| {
+                    doc.wb.path.clone().map(|path| {
+                        (
+                            path,
+                            n.port,
+                            n.session_id.clone(),
+                            n.started_ms,
+                            n.lock_secret.clone(),
+                            n.host_peer_counter(),
+                            Some(n.alive_flag()),
+                        )
+                    })
+                });
+            if let Some((path, port, session_id, started_ms, lock_secret, peer_counter, net_alive)) =
+                parked_host_info
+            {
+                let matches_existing = doc
+                    .host_heartbeat
+                    .as_ref()
+                    .is_some_and(|hb| hb.path == path && hb.session_id == session_id);
+                if !matches_existing {
+                    if let Some(mut old) = doc.host_heartbeat.take() {
+                        old.stop();
+                    }
+                    doc.host_heartbeat = Some(HostHeartbeat::start(
+                        path,
+                        port,
+                        self.my_name.clone(),
+                        session_id,
+                        started_ms,
+                        lock_secret,
+                        peer_counter,
+                        net_alive,
+                        Some(ctx.clone()),
+                        false,
+                    ));
+                }
+                let winner = if let Some(hb) = doc.host_heartbeat.as_ref() {
+                    hb.set_wake_ctx(ctx);
+                    hb.take_status().conflict_winner
+                } else {
+                    None
+                };
+                if let Some(winner) = winner {
+                    Self::demote_parked_conflicting_host(doc, &winner);
+                }
+            } else if let Some(mut old) = doc.host_heartbeat.take() {
+                old.stop();
+            }
+        }
     }
 
-    /// 每 2 秒做的事：宿主在后台线程刷心跳；未连网实例在后台线程低频检查"谁在编辑"（UI 线程零网盘 I/O）
+    /// 每 2 秒做的事：宿主由独立后台心跳线程保活；未连网实例在后台线程低频检查"谁在编辑"（UI 线程零网盘 I/O）
     #[allow(dead_code)]
     pub(crate) fn tick_session(&mut self, ctx: &egui::Context) {
+        self.poll_host_heartbeats(ctx);
         let hosting = self.net.as_ref().map(|n| n.hosting).unwrap_or(false);
         if hosting {
-            self.beat_lock_bg(ctx);
             self.remote_editor = None;
             return;
         }
@@ -923,9 +1133,13 @@ impl SheetApp {
         self.bg_editor_rx = Some(rx);
         std::thread::spawn(move || {
             let ed = session_lock::read(&path).and_then(|info| {
-                if session_lock::is_owned_by_session(&info, my_sess.as_deref())
-                    || !session_lock::is_fresh(&info)
-                {
+                if session_lock::is_owned_by_session(&info, my_sess.as_deref()) {
+                    return None;
+                }
+                let live = session_lock::is_fresh(&info)
+                    || session_lock::probe_host_for_file(&path, &info)
+                        != session_lock::HostLiveness::Dead;
+                if !live {
                     None
                 } else if info.user.is_empty() {
                     Some(info.machine)
@@ -937,19 +1151,21 @@ impl SheetApp {
         });
     }
 
-    /// 常驻后台会话监控：将 `tick_session`（谁在编辑）与 `auto_discovery_tick`（3 秒发现/故障转移）
-    /// 收拢为单个轻量后台线程，仅在打开本地/网络文件且未稳定连接时活跃，仅在状态变化时唤醒 UI。
+    /// 常驻后台会话监控：轮询活动与后台挂起宿主的独立心跳结果，并将发现/故障转移收拢为单个轻量后台线程。
     pub(crate) fn tick_session_monitor(&mut self, ctx: &egui::Context) {
+        self.poll_host_heartbeats(ctx);
         let hosting = self.net.as_ref().map(|n| n.hosting).unwrap_or(false);
         let connected = self.net.is_some();
-        if hosting {
-            self.beat_lock_bg(ctx);
-            self.remote_editor = None;
-        } else if connected || self.wb.path.is_none() {
+        if hosting || connected || self.wb.path.is_none() {
             self.remote_editor = None;
         }
 
         let needs_monitor = self.wb.path.is_some() && (!connected || self.room_lost);
+        let cur_room_id = self
+            .net
+            .as_ref()
+            .map(|n| n.connected_room_id())
+            .unwrap_or_default();
         if self.session_monitor.is_none() {
             if !needs_monitor {
                 return;
@@ -964,6 +1180,7 @@ impl SheetApp {
                 room_lost: self.room_lost,
                 my_session: self.my_host_session().map(|s| s.to_string()),
                 cur_addr: self.net.as_ref().map(|n| n.addr.clone()).unwrap_or_default(),
+                cur_room_id,
                 my_name: self.my_name.clone(),
             };
             self.session_monitor = Some(SessionMonitor::start(cfg, ctx.clone()));
@@ -988,6 +1205,7 @@ impl SheetApp {
                 && mon.last_cfg.room_lost == self.room_lost
                 && mon.last_cfg.my_session.as_deref() == my_session
                 && mon.last_cfg.cur_addr.as_str() == cur_addr
+                && mon.last_cfg.cur_room_id.as_str() == cur_room_id.as_str()
                 && mon.last_cfg.my_name.as_str() == self.my_name.as_str();
             if !same_cfg {
                 let cfg = SessionMonitorConfig {
@@ -1000,13 +1218,14 @@ impl SheetApp {
                     room_lost: self.room_lost,
                     my_session: my_session.map(|s| s.to_string()),
                     cur_addr: cur_addr.to_string(),
+                    cur_room_id: cur_room_id.clone(),
                     my_name: self.my_name.clone(),
                 };
                 let _ = mon.cmd_tx.send(SessionMonitorCmd::Update(cfg.clone()));
                 mon.last_cfg = cfg;
             }
             while let Ok((source, ev)) = mon.evt_rx.try_recv() {
-                if source == mon.last_cfg {
+                if source.matches_session_context(&mon.last_cfg) {
                     events.push(ev);
                 }
             }
@@ -1025,8 +1244,15 @@ impl SheetApp {
                 }
                 SessionMonitorEvent::FailoverJoin(info) => {
                     if self.room_lost && self.net.is_some() && self.auto_share {
-                        let cur = self.net.as_ref().map(|n| n.addr.clone()).unwrap_or_default();
-                        if !info.matches_addr(&cur) {
+                        let cur_addr = self.net.as_ref().map(|n| n.addr.clone()).unwrap_or_default();
+                        let cur_room = self
+                            .net
+                            .as_ref()
+                            .map(|n| n.connected_room_id())
+                            .unwrap_or_default();
+                        let different_room = (!info.session.is_empty() && info.session != cur_room)
+                            || !info.matches_addr(&cur_addr);
+                        if different_room {
                             self.join_lock(&info);
                         }
                     }
@@ -1049,6 +1275,10 @@ impl SheetApp {
                     }
                 }
             }
+        }
+        // 若本轮事件刚刚通过 AutoHost / FailoverPromote 新建了 HostHeartbeat，立即绑定 wake_ctx 以便空闲窗口被及时唤醒
+        if let Some(hb) = self.host_heartbeat.as_ref() {
+            hb.set_wake_ctx(ctx);
         }
     }
 
@@ -1096,8 +1326,14 @@ impl SheetApp {
             invite_secret.is_some() || raw_input.to_ascii_lowercase().contains("cellan://");
         let matching_lock = self.wb.path.as_ref()
             .filter(|_| !is_invite_link)
-            .and_then(|p| session_lock::read(p))
-            .filter(|info| session_lock::is_fresh(info) && info.matches_addr(&addr));
+            .and_then(|p| session_lock::read(p).map(|info| (p, info)))
+            .filter(|(p, info)| {
+                info.matches_addr(&addr)
+                    && (session_lock::is_fresh(info)
+                        || session_lock::probe_host_for_file(p, info)
+                            == session_lock::HostLiveness::Reachable)
+            })
+            .map(|(_, info)| info);
         // 切换到新的访客标签之前记录原文件对应的身份和凭据；其他邀请只能使用显式传入的房间口令。
         let source = matching_lock.as_ref().map(|info| {
             (self.wb.title(), self.wb.path.clone(), info.session.clone(), self.join_secret_for(info))

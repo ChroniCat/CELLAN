@@ -1182,7 +1182,6 @@ impl SheetApp {
         self.clear_cancelled_offline_drafts();
         self.pivot_ui.clear_transient_on_doc_switch();
         self.reset_struct_history();
-        self.auto_probe = None;
         self.drop_merge_confirmation();
         self.selected_sheets.clear();
         if self
