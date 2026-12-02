@@ -422,7 +422,7 @@ impl SheetApp {
         source_field_names(sheet, src).get(idx).cloned().unwrap_or_else(|| sheetcore::model::col_label(col))
     }
 
-    /// 插入空白报表时默认使用新工作表，同时为「现有工作表」预选一个空闲位置。
+    /// 在当前工作表预选一个空闲位置，也可以手动切换到新工作表。
     pub(crate) fn open_pivot_create_wizard(&mut self, explicit_rect: Option<(u32, u32, u32, u32)>) {
         self.open_pivot_wizard(explicit_rect, None);
     }
@@ -493,7 +493,7 @@ impl SheetApp {
             source_rect,
             source_text,
             has_source,
-            dest_new_sheet: moving.is_none() && self.sheet_structure_unavailable_reason().is_none(),
+            dest_new_sheet: false,
             dest_sheet_idx: cur_sheet_idx,
             dest_cell_text,
             dest_cell_manual: false,
@@ -7180,13 +7180,12 @@ mod tests {
 
         // 通过功能区 InsertPivot 打开智能向导
         app.ribbon_action("InsertPivot", &ctx);
-        let mut wiz = app
+        let wiz = app
             .pivot_ui
             .create_wizard
             .take()
             .expect("InsertPivot 应打开创建数据透视表向导");
-        assert!(wiz.dest_new_sheet);
-        wiz.dest_new_sheet = false;
+        assert!(!wiz.dest_new_sheet);
         assert_eq!(wiz.dest_sheet_idx, 0);
         assert_eq!(wiz.dest_cell_text, "J1");
         assert_eq!(wiz.source_rect, (0, 0, 18, 7));
@@ -7195,9 +7194,9 @@ mod tests {
         assert_eq!(wiz.profiles[3].kind, FieldKind::Date);
         assert_eq!(wiz.profiles[5].kind, FieldKind::Numeric);
 
-        // 确认创建（显式放在当前工作表，不新建工作表）
+        // 直接确认，在当前工作表创建报表。
         app.create_pivot_from_wizard(wiz);
-        assert_eq!(app.wb.sheets.len(), 1, "选择现有工作表不应新建工作表");
+        assert_eq!(app.wb.sheets.len(), 1);
         assert_eq!(app.wb.pivots.len(), 1);
         assert_eq!(app.wb.pivots[0].target_sheet, 0);
         assert_eq!(app.wb.pivots[0].anchor, (0, 9));
@@ -7933,13 +7932,12 @@ mod tests {
         let mut app = new_test_app(&ctx);
         app.seed_pivot_demo_data();
 
-        // 1) 光标在源表内，直接创建第 1 个透视表 -> 选择现有工作表 J1
+        // 光标在源数据内，直接确认后报表位于同一张工作表的 J1。
         app.sel = (2, 1);
         app.sel_end = (2, 1);
         app.ribbon_action("InsertPivot", &ctx);
-        let mut wiz1 = app.pivot_ui.create_wizard.take().expect("应打开向导");
-        assert!(wiz1.dest_new_sheet);
-        wiz1.dest_new_sheet = false;
+        let wiz1 = app.pivot_ui.create_wizard.take().expect("应打开向导");
+        assert!(!wiz1.dest_new_sheet);
         assert_eq!(wiz1.dest_sheet_idx, 0);
         assert_eq!(wiz1.dest_cell_text, "J1");
         app.create_pivot_from_wizard(wiz1);
@@ -7949,8 +7947,7 @@ mod tests {
 
         // 2) 光标留在第 1 个透视表内部，未框选数据再次点击 InsertPivot -> 自动跳过透视表找到原数据表，并避开既有透视表放置第 2 个
         app.ribbon_action("InsertPivot", &ctx);
-        let mut wiz2 = app.pivot_ui.create_wizard.take().expect("应再次打开向导");
-        wiz2.dest_new_sheet = false;
+        let wiz2 = app.pivot_ui.create_wizard.take().expect("应再次打开向导");
         assert_eq!(wiz2.source_rect, (0, 0, 18, 7));
         let (_, anc2) = parse_pivot_dest_cell(&app.wb, 0, &wiz2.dest_cell_text).unwrap();
         assert!(
@@ -7962,13 +7959,15 @@ mod tests {
         assert_eq!(app.wb.pivots.len(), 2);
         assert!(!rect_overlaps(app.wb.pivots[0].rect, app.wb.pivots[1].rect));
 
-        // 3) 默认「新工作表」新建独立报表
+        // 手动选择「新工作表」时，在新页 A3 创建报表。
         app.open_pivot_create_wizard(None);
-        let wiz3 = app.pivot_ui.create_wizard.take().unwrap();
-        assert!(wiz3.dest_new_sheet);
+        let mut wiz3 = app.pivot_ui.create_wizard.take().unwrap();
+        wiz3.dest_new_sheet = true;
         app.create_pivot_from_wizard(wiz3);
         assert_eq!(app.wb.sheets.len(), 2);
         assert_eq!(app.wb.pivots.len(), 3);
+        assert_eq!(app.wb.pivots[2].target_sheet, 1);
+        assert_eq!(app.wb.pivots[2].anchor, (2, 0));
     }
 
     #[test]
@@ -7976,17 +7975,16 @@ mod tests {
         let env = TestEnv::new("pivot-no-selection-ux");
         let ctx = egui::Context::default();
 
-        // 场景 A：光标停在源表外的空白单元格 K5（未框选数据）-> 自动识别数据表，选择现有工作表时使用光标 K5
+        // 场景 A：光标停在源表外的空白单元格 K5，直接确认后报表位于 K5。
         {
             let mut app = new_test_app(&ctx);
             app.seed_pivot_demo_data();
             app.sel = (4, 10); // K5
             app.sel_end = (4, 10);
             app.ribbon_action("InsertPivot", &ctx);
-            let mut wiz = app.pivot_ui.create_wizard.take().expect("空单元格也应能打开向导");
+            let wiz = app.pivot_ui.create_wizard.take().expect("空单元格也应能打开向导");
             assert!(wiz.has_source);
             assert_eq!(wiz.source_rect, (0, 0, 18, 7));
-            wiz.dest_new_sheet = false;
             assert_eq!(wiz.dest_cell_text, "K5");
             app.create_pivot_from_wizard(wiz);
             assert_eq!(app.wb.sheets.len(), 1);
@@ -8008,10 +8006,9 @@ mod tests {
             app.sel = (0, 0);
             app.sel_end = (0, 0);
             app.ribbon_action("InsertPivot", &ctx);
-            let mut wiz = app.pivot_ui.create_wizard.take().expect("标题行光标也应打开向导");
+            let wiz = app.pivot_ui.create_wizard.take().expect("标题行光标也应打开向导");
             assert!(wiz.has_source);
             assert_eq!(wiz.source_rect, (2, 0, 4, 1));
-            wiz.dest_new_sheet = false;
             assert_eq!(wiz.dest_cell_text, "D3");
             app.create_pivot_from_wizard(wiz);
             assert_eq!(app.wb.sheets.len(), 1);
@@ -8028,11 +8025,10 @@ mod tests {
             app.sel = (1, 1); // B2
             app.sel_end = (1, 1);
             app.ribbon_action("InsertPivot", &ctx);
-            let mut wiz = app.pivot_ui.create_wizard.take().expect("空白页应自动探测其他表数据源");
+            let wiz = app.pivot_ui.create_wizard.take().expect("空白页应自动探测其他表数据源");
             assert!(wiz.has_source);
             assert_eq!(wiz.source_sheet_idx, 0);
             assert_eq!(wiz.source_rect, (0, 0, 18, 7));
-            wiz.dest_new_sheet = false;
             assert_eq!(wiz.dest_sheet_idx, 1);
             assert_eq!(wiz.dest_cell_text, "B2");
             app.create_pivot_from_wizard(wiz);
@@ -8059,11 +8055,10 @@ mod tests {
             app.sel = (0, 0);
             app.sel_end = (0, 0);
             app.ribbon_action("InsertPivot", &ctx);
-            let mut wiz = app.pivot_ui.create_wizard.take().expect("仅表头行也应打开向导");
+            let wiz = app.pivot_ui.create_wizard.take().expect("仅表头行也应打开向导");
             assert!(wiz.has_source);
             assert_eq!(wiz.source_rect, (0, 0, 1, 2));
             assert!(!wiz.auto_expand);
-            wiz.dest_new_sheet = false;
             assert!(wiz.selected_preset.is_none());
             assert_eq!(wiz.dest_cell_text, "E1");
             app.create_pivot_from_wizard(wiz);
@@ -8081,7 +8076,6 @@ mod tests {
             let mut wiz = app.pivot_ui.create_wizard.take().expect("完全空白表也应打开向导");
             assert!(!wiz.has_source);
             assert!(wiz.source_text.is_empty());
-            wiz.dest_new_sheet = false;
             assert_eq!(wiz.dest_cell_text, "A1");
             assert!(
                 app.try_create_pivot_from_plan(&wiz, None).is_err(),
@@ -8784,7 +8778,8 @@ mod tests {
 
         app.ribbon_action("InsertPivot", &ctx);
         {
-            let wiz = app.pivot_ui.create_wizard.as_ref().expect("应打开向导");
+            let mut wiz = app.pivot_ui.create_wizard.take().expect("应打开向导");
+            assert!(!wiz.dest_new_sheet);
             assert!(
                 wiz.selected_preset.is_none(),
                 "插入数据透视表默认应选中空白透视表，而非推荐预设"
@@ -8797,15 +8792,20 @@ mod tests {
                 !wiz.auto_refresh,
                 "普通区域默认手动刷新"
             );
+            wiz.source_text = "A1:H15".into();
+            app.sync_pivot_wizard_source(&mut wiz, true);
+            assert!(wiz.selected_preset.is_none(), "修改数据源后应保留空白布局");
+            app.pivot_ui.create_wizard = Some(wiz);
         }
 
         // 小窗口也能直接确认空白报表。
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 480.0));
-        let mut run_wizard = |time: f64| {
+        let mut run_wizard = |time: f64, events: Vec<egui::Event>| {
             ctx.run(
                 egui::RawInput {
                     screen_rect: Some(screen),
                     time: Some(time),
+                    events,
                     ..Default::default()
                 },
                 |ctx| {
@@ -8813,11 +8813,11 @@ mod tests {
                 },
             )
         };
-        let _ = run_wizard(1.0);
-        let out = run_wizard(1.05);
-        fn collect_texts(shape: &egui::Shape, acc: &mut Vec<(f32, String)>) {
+        let _ = run_wizard(1.0, vec![]);
+        let out = run_wizard(1.05, vec![]);
+        fn collect_texts(shape: &egui::Shape, acc: &mut Vec<(Pos2, String)>) {
             match shape {
-                egui::Shape::Text(ts) => acc.push((ts.pos.y, ts.galley.text().to_string())),
+                egui::Shape::Text(ts) => acc.push((ts.pos + ts.galley.size() * 0.5, ts.galley.text().to_string())),
                 egui::Shape::Vec(v) => {
                     for s in v {
                         collect_texts(s, acc);
@@ -8831,27 +8831,23 @@ mod tests {
             collect_texts(&cs.shape, &mut texts);
         }
         assert!(texts.iter().any(|(_, text)| text == "空白数据透视表"));
-        assert!(texts.iter().any(|(y, text)| text == "确定" && (0.0..480.0).contains(y)));
-
-        // 重新同步数据源区域后仍应保持默认空白，不被强行跳回推荐预设
-        {
-            let mut wiz = app.pivot_ui.create_wizard.take().unwrap();
-            wiz.source_text = "A1:H15".into();
-            app.sync_pivot_wizard_source(&mut wiz, true);
-            assert!(
-                wiz.selected_preset.is_none(),
-                "修改数据源区域后默认空白选择不应被推荐预设覆盖"
-            );
-            app.create_pivot_from_wizard(wiz);
-        }
+        let &(ok, _) = texts.iter().find(|(_, text)| text == "确定").expect("应显示确定按钮");
+        assert!(screen.contains(ok));
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: ok, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let _ = run_wizard(1.1, vec![egui::Event::PointerMoved(ok), pointer(true)]);
+        let _ = run_wizard(1.15, vec![pointer(false)]);
+        assert!(app.pivot_ui.create_wizard.is_none());
         assert_eq!(app.wb.pivots.len(), 1);
         assert!(app.wb.pivots[0].spec.rows.is_empty());
         assert!(app.wb.pivots[0].spec.cols.is_empty());
         assert!(app.wb.pivots[0].spec.values.is_empty());
         assert!(!app.wb.pivots[0].options.auto_refresh);
         assert_eq!(app.wb.pivots[0].options.report_layout, ReportLayout::Compact);
-        assert_eq!(app.wb.pivots[0].anchor, (2, 0));
-        assert_eq!(app.wb.pivots[0].target_sheet, 1);
+        assert_eq!(app.wb.sheets.len(), 1);
+        assert_eq!(app.wb.pivots[0].anchor, (0, 9));
+        assert_eq!(app.wb.pivots[0].target_sheet, 0);
     }
 
     #[test]
