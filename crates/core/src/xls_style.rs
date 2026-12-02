@@ -54,7 +54,7 @@ pub fn builtin_format(id: u16) -> Option<&'static str> {
         11 => "0.00E+00",
         12 => "# ?/?",
         13 => "# ??/??",
-        14 => "yyyy-mm-dd",
+        14 => "mm-dd-yy",
         15 => "d-mmm-yy",
         16 => "d-mmm",
         17 => "mmm-yy",

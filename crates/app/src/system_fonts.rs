@@ -243,6 +243,7 @@ fn load_ttf_face(file: &'static str, idx: u32) -> Option<std::sync::Arc<FontData
     let index = if idx < n { idx } else { 0 };
     ttf_parser::Face::parse(bytes, index).ok()?;
     Some(std::sync::Arc::new(FontData {
+        synthetic_bold: false,
         font: std::borrow::Cow::Borrowed(bytes),
         index,
         tweak: Default::default(),
@@ -314,13 +315,17 @@ struct Loaded {
     index: u32,
 }
 
-static LOADED: OnceLock<Mutex<HashMap<String, Loaded>>> = OnceLock::new();
-static BOLD_LOADED: OnceLock<Mutex<HashMap<String, Loaded>>> = OnceLock::new();
+struct WorkbookFaces {
+    regular: Loaded,
+    bold: Option<Loaded>,
+}
+
+static LOADED: OnceLock<Mutex<HashMap<String, WorkbookFaces>>> = OnceLock::new();
 static READY_TO_INSTALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static TRIED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static ASYNC_LOADER: OnceLock<std::sync::mpsc::Sender<(Vec<String>, egui::Context)>> = OnceLock::new();
 
-fn loaded() -> &'static Mutex<HashMap<String, Loaded>> {
+fn loaded() -> &'static Mutex<HashMap<String, WorkbookFaces>> {
     LOADED.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -541,7 +546,7 @@ pub fn ensure(names: &[String]) -> bool {
         eprintln!("[fonts] ensure enter {} names", names.len());
     }
     // 先在锁外完成磁盘读取与 TTC face 解析，缩短全局字体表持锁时间
-    let mut newly_loaded: Vec<(String, Loaded, Option<Loaded>)> = Vec::new();
+    let mut newly_loaded = Vec::new();
     for n in names {
         let key = norm(n);
         if key.is_empty() {
@@ -565,7 +570,7 @@ pub fn ensure(names: &[String]) -> bool {
                 eprintln!("[fonts] insert {} face {}", n, index);
             }
             let bold = load_bold(n).map(|(bd, bi)| Loaded { data: bd, index: bi });
-            newly_loaded.push((key, Loaded { data, index }, bold));
+            newly_loaded.push((key, WorkbookFaces { regular: Loaded { data, index }, bold }));
         }
     }
     if newly_loaded.is_empty() {
@@ -576,18 +581,10 @@ pub fn ensure(names: &[String]) -> bool {
         Err(_) => return false,
     };
     let mut changed = false;
-    for (key, reg, bold) in newly_loaded {
-        if !map.contains_key(&key) {
-            map.insert(key.clone(), reg);
+    for (key, faces) in newly_loaded {
+        if let std::collections::hash_map::Entry::Vacant(entry) = map.entry(key) {
+            entry.insert(faces);
             changed = true;
-        }
-        if let Some(bold_face) = bold {
-            if let Ok(mut b) = BOLD_LOADED.get_or_init(|| Mutex::new(HashMap::new())).lock() {
-                if !b.contains_key(&key) {
-                    b.insert(key.clone(), bold_face);
-                    changed = true;
-                }
-            }
         }
     }
     if log {
@@ -607,41 +604,34 @@ pub fn apply(fonts: &mut egui::FontDefinitions) {
             return;
         }
     };
-    for (name, f) in map.iter() {
-        let key = format!("sys:{name}");
-        fonts.font_data.insert(
-            key.clone(),
-            FontData { font: std::borrow::Cow::Borrowed(f.data), index: f.index, tweak: Default::default() }.into(),
-        );
-        if log {
-            eprintln!("[fonts] apply {:?} index={}", key, f.index);
-        }
-        let mut chain = vec![key.clone()];
-        for fb in ["sys-ui-msyh", "noto-sans"] {
-            if fonts.font_data.contains_key(fb) && !chain.iter().any(|x| x == fb) {
-                chain.push(fb.to_owned());
+    for (name, faces) in map.iter() {
+        let bold_face = faces.bold.as_ref().unwrap_or(&faces.regular);
+        for (key, face, synthetic_bold, fallbacks) in [
+            (
+                family_key(name), &faces.regular, false,
+                &["sys-ui-msyh", "noto-sans"][..],
+            ),
+            (
+                bold_family_key(name), bold_face, faces.bold.is_none(),
+                &["sys-ui-msyh-b", "noto-sans-bold", "sys-ui-msyh", "noto-sans"][..],
+            ),
+        ] {
+            let mut data = FontData::from_static(face.data);
+            data.index = face.index;
+            data.synthetic_bold = synthetic_bold;
+            fonts.font_data.insert(key.clone(), data.into());
+            if log {
+                eprintln!("[fonts] apply {:?} index={} synthetic_bold={synthetic_bold}", key, face.index);
             }
-        }
-        fonts
-            .families
-            .insert(egui::FontFamily::Name(key.clone().into()), chain);
-    }
-    if let Ok(bold) = BOLD_LOADED.get_or_init(|| Mutex::new(HashMap::new())).lock() {
-        for (name, f) in bold.iter() {
-            let key = format!("sysbold:{name}");
-            fonts.font_data.insert(
-                key.clone(),
-                FontData { font: std::borrow::Cow::Borrowed(f.data), index: f.index, tweak: Default::default() }.into(),
-            );
             let mut chain = vec![key.clone()];
-            for fb in ["sys-ui-msyh-b", "noto-sans-bold", "sys-ui-msyh", "noto-sans"] {
-                if fonts.font_data.contains_key(fb) && !chain.iter().any(|x| x == fb) {
+            for &fb in fallbacks {
+                if fonts.font_data.contains_key(fb) {
                     chain.push(fb.to_owned());
                 }
             }
             fonts
                 .families
-                .insert(egui::FontFamily::Name(key.clone().into()), chain);
+                .insert(egui::FontFamily::Name(key.into()), chain);
         }
     }
 }
@@ -666,6 +656,58 @@ mod tests {
         let (data, idx) = load_bold("微软雅黑").expect("本机应有 msyhbd.ttc");
         assert_eq!(face_index(&data, "微软雅黑"), Some(idx));
         assert!(load_bold("宋体").is_none(), "宋体没有粗体字面");
+    }
+
+    #[test]
+    fn workbook_simsun_bold_preserves_metrics_and_adds_ink() {
+        let _env = crate::test_env::TestEnv::new("simsun-bold");
+        ensure(&["宋体".into(), "Arial".into()]);
+        let mut defs = egui::FontDefinitions::default();
+        apply(&mut defs);
+        let regular = &defs.font_data["sys:宋体"];
+        let bold = &defs.font_data["sysbold:宋体"];
+        assert!(std::ptr::eq(regular.font.as_ref(), bold.font.as_ref()));
+        assert_eq!(regular.index, bold.index);
+        assert!(!regular.synthetic_bold && bold.synthetic_bold);
+        assert!(!defs.font_data["sysbold:arial"].synthetic_bold);
+
+        let ctx = egui::Context::default();
+        install(&ctx, defs);
+        let _ = ctx.run(Default::default(), |ctx| {
+            begin_frame(ctx);
+            let (bold_family, _, _) = super::super::bold_font("宋体", 18.0);
+            assert_eq!(bold_family, egui::FontFamily::Name("sysbold:宋体".into()));
+            ctx.fonts(|fonts| {
+                let layout = |family| {
+                    fonts.layout_no_wrap(
+                        "K1234 #CONTAINER 提单号".into(),
+                        egui::FontId::new(18.0, family),
+                        egui::Color32::BLACK,
+                    )
+                };
+                let regular = layout(super::super::cell_family("宋体"));
+                let bold = layout(bold_family);
+                assert_eq!(regular.size(), bold.size());
+                let atlas = fonts.texture_atlas();
+                let atlas = atlas.lock();
+                let ink = |glyph: &egui::epaint::text::Glyph| -> f32 {
+                    let uv = glyph.uv_rect;
+                    let mut sum = 0.0;
+                    for y in uv.min[1]..uv.max[1] {
+                        for x in uv.min[0]..uv.max[0] {
+                            sum += atlas.image()[(usize::from(x), usize::from(y))];
+                        }
+                    }
+                    sum
+                };
+                for (a, b) in regular.rows[0].glyphs.iter().zip(&bold.rows[0].glyphs) {
+                    assert_eq!((a.pos, a.advance_width), (b.pos, b.advance_width));
+                    if !a.chr.is_whitespace() {
+                        assert!(ink(b) > ink(a), "{}", a.chr);
+                    }
+                }
+            });
+        });
     }
 
     #[test]

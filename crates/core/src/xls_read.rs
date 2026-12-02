@@ -13,6 +13,7 @@ use crate::xls_formula::{
     DecodeContext, DecodeScratch, DecodedSupBook, parse_externname, parse_externsheet,
     parse_name_record, parse_supbook,
 };
+use crate::xls_layout::{SCL, WINDOW2};
 use crate::xls_style::{BiffStyleBuilder, ResolvedFont};
 use anyhow::{Result, bail};
 use std::borrow::Cow;
@@ -52,7 +53,6 @@ const NAME_REC: u16 = 0x0018;
 const COLINFO: u16 = 0x007D;
 const ROW_REC: u16 = 0x0208;
 const MERGEDCELLS: u16 = 0x00E5;
-const WINDOW2: u16 = 0x023E;
 const PANE: u16 = 0x0041;
 const HLINK: u16 = 0x01B8;
 /// 工作表/工作簿保护：PROTECT(0x0012) + PASSWORD(0x0013) + WINDOWPROTECT(0x0019) + OBJPROTECT(0x0063) + SCENPROTECT(0x00DD)
@@ -1086,6 +1086,7 @@ pub fn load_biff_fast_stream(
         let sh = &mut wb.sheets[ws_idx];
         note_state.reset();
         let mut frozen = false;
+        let mut windows_seen = 0;
         let mut stream_depth = 0u32;
         let mut col_widths: Vec<(u32, f32)> = Vec::new();
         let mut row_heights: Vec<(u32, f32)> = Vec::new();
@@ -1533,7 +1534,13 @@ pub fn load_biff_fast_stream(
                     }
                 }
                 WINDOW2 if body.len() >= 2 => {
+                    windows_seen += 1;
                     frozen = u16le(body, 0).unwrap() & 8 != 0;
+                }
+                SCL if windows_seen == 1 => {
+                    if let Some(percent) = crate::xls_layout::scl_percent(body) {
+                        sh.zoom_scale = percent;
+                    }
                 }
                 PANE if frozen && body.len() >= 10 => {
                     let pos = (

@@ -18,6 +18,7 @@ pub struct SheetSizes {
     pub hidden_cols: Vec<(u32, u32)>,
     pub hidden_rows: Vec<u32>,
     pub freeze: Option<(u32,u32)>,
+    pub zoom_scale: Option<u16>,
     pub links:Vec<((u32,u32),crate::hyperlinks::Hyperlink)>,
     /// (起列, 止列, 像素宽) —— 起止都含，0-based
     pub cols: Vec<(u32, u32, f32)>,
@@ -35,9 +36,21 @@ const BOF: u16 = 0x0809;
 const BOUNDSHEET: u16 = 0x0085;
 const COLINFO: u16 = 0x007D;
 const ROW: u16 = 0x0208;
+pub(crate) const WINDOW2: u16 = 0x023E;
+pub(crate) const SCL: u16 = 0x00A0;
 
 fn u16le(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes([*b.get(at)?, *b.get(at + 1)?]))
+}
+
+/// MS-XLS Scl stores a ratio of positive signed integers, from 1/10 to 4.
+pub(crate) fn scl_percent(body: &[u8]) -> Option<u16> {
+    let numerator = i32::from(u16le(body, 0)? as i16);
+    let denominator = i32::from(u16le(body, 2)? as i16);
+    if denominator <= 0 || numerator * 10 < denominator || numerator > 4 * denominator {
+        return None;
+    }
+    Some(((numerator * 100 + denominator / 2) / denominator) as u16)
 }
 
 /// COLINFO uses 0x0100 for the default formatting of future columns.
@@ -118,6 +131,7 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
     // 第二遍：按当前所在表分配 COLINFO / ROW（直接从首个工作表偏移开始，忽略嵌套图表子流）
     let mut cur: Option<usize> = None;
     let mut frozen = false;
+    let mut windows_seen = 0;
     let mut stream_depth = 0u32;
     let mut next_bound = 0usize;
     let mut i = (bounds[0].0 as usize).min(stream.len());
@@ -125,6 +139,7 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
         while next_bound < bounds.len() && (i as u32) >= bounds[next_bound].0 {
             cur = Some(next_bound);
             frozen = false;
+            windows_seen = 0;
             stream_depth = 0;
             next_bound += 1;
         }
@@ -148,7 +163,11 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
                         _ => { p.scenarios=n!=0; p.perms.edit_scenarios=n==0; }
                     }
                 }
-                0x023e if body.len()>=2 => frozen=u16le(body,0).unwrap()&8!=0,
+                WINDOW2 if body.len() >= 2 => {
+                    windows_seen += 1;
+                    frozen = u16le(body, 0).unwrap() & 8 != 0;
+                }
+                SCL if windows_seen == 1 => out.sheets[si].zoom_scale = scl_percent(body),
                 0x0041 if frozen && body.len()>=10 => {
                     let pos=(u32::from(u16le(body,2).unwrap()),u32::from(u16le(body,0).unwrap()));
                     if pos!=(0,0){out.sheets[si].freeze=Some(pos);}
@@ -223,6 +242,38 @@ mod tests {
         b.push(0); // 8-bit 名字
         b.extend_from_slice(name.as_bytes());
         rec(BOUNDSHEET, &b)
+    }
+
+    #[test]
+    fn xls_zoom_uses_primary_sheet_view_and_valid_ratios() {
+        assert_eq!(scl_percent(&[2, 0, 3, 0]), Some(67));
+        assert_eq!(scl_percent(&[1, 0, 10, 0]), Some(10));
+        assert_eq!(scl_percent(&[4, 0, 1, 0]), Some(400));
+        for invalid in [
+            &[1, 0][..],
+            &[1, 0, 0, 0],
+            &[1, 0, 11, 0],
+            &[5, 0, 1, 0],
+            &[255, 255, 100, 0],
+            &[255, 255, 255, 255],
+        ] {
+            assert_eq!(scl_percent(invalid), None);
+        }
+
+        let mut stream = boundsheet(40, "Sheet");
+        stream.extend(rec(0x000A, &[]));
+        stream.resize(40, 0);
+        stream.extend(rec(BOF, &[0; 4]));
+        stream.extend(rec(WINDOW2, &[0; 18]));
+        stream.extend(rec(SCL, &[2, 0, 3, 0]));
+        // An embedded chart and a second workbook window each have a separate zoom.
+        stream.extend(rec(BOF, &[0; 4]));
+        stream.extend(rec(SCL, &[2, 0, 1, 0]));
+        stream.extend(rec(0x000A, &[]));
+        stream.extend(rec(WINDOW2, &[0; 18]));
+        stream.extend(rec(SCL, &[3, 0, 1, 0]));
+        stream.extend(rec(0x000A, &[]));
+        assert_eq!(parse(&stream).sheets[0].zoom_scale, Some(67));
     }
 
     #[test]

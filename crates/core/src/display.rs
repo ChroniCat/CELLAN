@@ -7,6 +7,15 @@ use crate::cf::Overlay;
 use crate::model::{Sheet, Value, Workbook};
 use crate::style::{CellStyle, StyleTable};
 
+/// Excel displays a carriage return as a space. A line feed starts a new
+/// line only when Wrap Text is enabled. Call this on display strings only.
+pub fn normalize_cell_line_breaks(text: &mut String, wrap: bool) {
+    let flatten = |ch| ch == '\r' || (!wrap && ch == '\n');
+    if text.contains(flatten) {
+        *text = text.replace(flatten, " ");
+    }
+}
+
 /// 一格的最终显示属性（合并区只用左上角锚点格的视图）
 #[derive(Clone, Debug, PartialEq)]
 pub struct CellView {
@@ -169,7 +178,7 @@ pub(crate) fn view_with_merge(
     };
     let value: &Value = val_cow.as_ref();
     let is_error = matches!(value, Value::Error(_));
-    let rich_runs = if sheet.rich.is_empty() {
+    let mut rich_runs = if sheet.rich.is_empty() {
         None
     } else {
         sheet
@@ -182,7 +191,10 @@ pub(crate) fn view_with_merge(
         ov.icon.as_ref().is_some_and(|m| !m.show_value)
             || ov.bar_ext.is_some_and(|b| !b.show_value)
     });
-    let (mut text, fmt_color, accounting) = if let Some(runs) = &rich_runs {
+    let (mut text, fmt_color, accounting) = if let Some(runs) = &mut rich_runs {
+        for run in runs.iter_mut() {
+            normalize_cell_line_breaks(&mut run.text, st.wrap);
+        }
         let t = if hide_val {
             String::new()
         } else {
@@ -201,6 +213,7 @@ pub(crate) fn view_with_merge(
             cap,
             !hide_val,
         );
+        normalize_cell_line_breaks(&mut t, st.wrap);
         if hide_val {
             t.clear();
         }

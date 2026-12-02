@@ -2167,6 +2167,13 @@ struct SheetViewState {
     split_scroll: Vec2,
 }
 
+fn opening_zoom(sheet_percent: u16) -> f32 {
+    debug_flags::var("SC_ZOOM")
+        .and_then(|v| v.parse::<f32>().ok())
+        .map(|z| z.clamp(0.5, 2.5))
+        .unwrap_or_else(|| f32::from(sheet_percent.clamp(10, 400)) / 100.0)
+}
+
 impl Default for SheetViewState {
     fn default() -> Self {
         Self {
@@ -2948,10 +2955,7 @@ impl SheetApp {
             dialog_modal: false,
             dv_alert: None,
             dv_force_once: false,
-            zoom: debug_flags::var("SC_ZOOM")
-                .and_then(|v| v.parse::<f32>().ok())
-                .map(|z| z.clamp(0.5, 2.5))
-                .unwrap_or(1.0),
+            zoom: opening_zoom(100),
             ribbon_tab: debug_flags::var("SC_TAB").and_then(|v| v.parse().ok()).unwrap_or(1),
             ribbon: ribbon::load(),
             ribbon_popup: None,
@@ -4320,6 +4324,7 @@ impl SheetApp {
                     self.open_edited_keys.clear();
                     self.open_edited_keys_overflow = false;
                     self.sheet_idx = self.wb.sheets.iter().position(|s|!s.hidden).unwrap_or(0);
+                    self.zoom = opening_zoom(self.wb.sheet(self.sheet_idx).zoom_scale);
                     // 调试：SC_SEL=r,c 时保留启动时的选区，便于无界面验证
                     if std::env::var("SC_SEL").is_err() && std::env::var("SC_SEL_STEP").is_err() {
                         self.sel = (0, 0);
@@ -5793,6 +5798,7 @@ impl SheetApp {
                         let old_wb = std::mem::replace(&mut doc.wb, *wb);
                         drop_large_workbook_and_collect(old_wb);
                         doc.sheet_idx = doc.wb.sheets.iter().position(|s|!s.hidden).unwrap_or(0);
+                        doc.zoom = opening_zoom(doc.wb.sheet(doc.sheet_idx).zoom_scale);
                         doc.deps_built = false;
                         doc.tasks.checking_open_formulas = checking_formulas;
                         doc.tasks.open_recalc_revs =
@@ -38022,10 +38028,8 @@ fn regular_family(name: &str) -> egui::FontFamily {
     family_named(sheetcore::style::font_class(name).key())
 }
 
-/// 真实粗体族；字体没有粗体字面时仍用常规族（调用方保留尺寸补偿）。
-/// 粗体三元组：字族 / 实际字号 / 是否需要合成加粗（再画一遍）。
-/// 优先级与用户口径一致：系统有真 bold → 用它；系统根本没这个字体 → 内嵌 700 字面；
-/// 系统只有常规字面 → 同族 + 合成加粗（Excel 对宋体/黑体也是这么干的）。
+/// 已安装的工作簿字体优先用真实粗体，只有常规字面时在字形缓存中加粗。
+/// 缺失的字体沿用分类粗体回退。字号保持不变，调用方只需绘制一次。
 fn bold_font(name: &str, size: f32) -> (egui::FontFamily, f32, bool) {
     (resolved_family(name, true), size, false)
 }
@@ -38074,6 +38078,7 @@ fn install_ui_system_fonts(fonts: &mut egui::FontDefinitions, ctx: &egui::Contex
             let index = if idx < n { idx } else { 0 };
             ttf_parser::Face::parse(bytes, index).ok()?;
             Some(Arc::new(egui::FontData {
+                synthetic_bold: false,
                 font: std::borrow::Cow::Borrowed(bytes),
                 index,
                 tweak: Default::default(),

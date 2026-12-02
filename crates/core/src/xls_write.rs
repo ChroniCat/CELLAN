@@ -566,7 +566,7 @@ fn builtin_id(code: &str) -> Option<u16> {
         "0%" => 9,
         "0.00%" => 10,
         "0.00E+00" => 11,
-        "yyyy-mm-dd" => 14,
+        "mm-dd-yy" => 14,
         "d-mmm-yy" => 15,
         "h:mm" => 20,
         "h:mm:ss" => 21,
@@ -1077,12 +1077,29 @@ fn sheet_stream(
         end_rec(&mut out, s);
     }
 
-    if let Some((r,c))=sheet.freeze.filter(|&(r,c)|r!=0 || c!=0) {
+    let freeze = sheet.freeze.filter(|&(r, c)| r != 0 || c != 0);
+    let zoom = sheet.zoom_scale.clamp(10, 400);
+    if freeze.is_some() || zoom != 100 {
+        let mut flags = 0x00B6u16;
+        if freeze.is_some() {
+            flags |= 0x0108;
+        }
+        if sheet_index == 0 {
+            flags |= 0x0600;
+        }
+        let mut window = [0u8; 18];
+        window[..2].copy_from_slice(&flags.to_le_bytes());
+        window[6] = 0x40;
+        rec(&mut out, crate::xls_layout::WINDOW2, &window);
+        if zoom != 100 {
+            let record = begin_rec(&mut out, crate::xls_layout::SCL);
+            push_u16(&mut out, zoom);
+            push_u16(&mut out, 100);
+            end_rec(&mut out, record);
+        }
+    }
+    if let Some((r, c)) = freeze {
         anyhow::ensure!(r<=65535 && c<=255,"冻结窗格超出 XLS 范围");
-        let mut window=[0u8;18];
-        window[..2].copy_from_slice(&(0x01beu16 | if sheet_index==0 {0x600}else{0}).to_le_bytes());
-        window[6]=0x40;
-        rec(&mut out,0x023e,&window);
         let pane=if r==0 {1} else if c==0 {2}else{0};
         let mut data=Vec::new();
         for v in [c as u16,r as u16,r as u16,c as u16,pane]{push_u16(&mut data,v);}
@@ -1575,6 +1592,28 @@ mod tests {
     }
 
     #[test]
+    fn xls_zoom_round_trips_per_sheet_with_and_without_frozen_panes() {
+        let mut wb = sample();
+        wb.sheets[0].zoom_scale = 65;
+        let mut details = Sheet::new("Details");
+        details.zoom_scale = 125;
+        details.freeze = Some((3, 1));
+        wb.sheets.push(details);
+        wb.sheets.push(Sheet::new("Default"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zoom.xls");
+        write(&path, &wb).unwrap();
+        let back = crate::xlsx::load(&path).unwrap();
+        let views: Vec<_> = back.sheets.iter().map(|s| (s.zoom_scale, s.freeze)).collect();
+        assert_eq!(views, [(65, None), (125, Some((3, 1))), (100, None)]);
+
+        let meta = crate::xls_layout::read(&path).unwrap();
+        let fallback: Vec<_> = meta.sheets.iter().map(|s| s.zoom_scale).collect();
+        assert_eq!(fallback, [Some(65), Some(125), None]);
+    }
+
+    #[test]
     fn preserves_asymmetric_colored_borders_and_both_diagonals_in_xls() {
         use crate::style::Border;
         use crate::style_ext::DiagBorder;
@@ -1619,6 +1658,32 @@ mod tests {
         let style = back.styles.get(back.sheets[0].style_of(0, 0));
         assert_eq!(style.border, edges);
         assert_eq!(style.diagonal.as_ref(), Some(&diagonal));
+    }
+
+    #[test]
+    fn xls_distinguishes_builtin_short_dates_from_explicit_date_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dates.xls");
+        let mut wb = Workbook::new_blank();
+        let formats = ["mm-dd-yy", "yyyy-mm-dd", "yyyy/m/d"];
+        let serial = Value::Number(46342.0);
+        for (col, format) in formats.iter().enumerate() {
+            let id = wb.styles.intern(CellStyle { format: (*format).into(), ..Default::default() });
+            wb.sheets[0].set(0, col as u32, crate::model::Cell { value: serial.clone(), formula: None });
+            wb.sheets[0].set_style(0, col as u32, id);
+        }
+        assert_eq!(builtin_id(formats[0]), Some(14));
+        assert_eq!(builtin_id(formats[1]), None);
+        write(&path, &wb).unwrap();
+        let back = crate::xlsx::load(&path).unwrap();
+        for (col, format) in formats.iter().enumerate() {
+            let col = col as u32;
+            assert_eq!(back.styles.get(back.sheets[0].style_of(0, col)).format, *format);
+            assert_eq!(back.sheets[0].value(0, col), serial);
+        }
+        assert_eq!(back.display_cell(0, 0, 0), crate::style::format_value(&serial, "mm-dd-yy"));
+        assert_eq!(back.display_cell(0, 0, 1), "2026-11-16");
+        assert_eq!(back.display_cell(0, 0, 2), "2026/11/16");
     }
 
     #[test]

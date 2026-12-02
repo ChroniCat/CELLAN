@@ -73,6 +73,7 @@ pub struct FontImpl {
     dwrite_face: Option<Arc<DWriteFace>>,
     em_size_dips: f32,
     backend_mode: TextBackendMode,
+    synthetic_bold: bool,
 
     /// Maximum character height
     scale_in_pixels: u32,
@@ -111,6 +112,7 @@ impl FontImpl {
             scale_in_pixels,
             em_size_dips,
             tweak,
+            false,
             None,
             TextBackendMode::AbGlyph,
         )
@@ -125,6 +127,7 @@ impl FontImpl {
         scale_in_pixels: f32,
         em_size_dips: f32,
         tweak: FontTweak,
+        synthetic_bold: bool,
         dwrite_face: Option<Arc<DWriteFace>>,
         backend_mode: TextBackendMode,
     ) -> Self {
@@ -163,6 +166,7 @@ impl FontImpl {
             dwrite_face,
             em_size_dips: em_size_dips.max(0.5),
             backend_mode,
+            synthetic_bold,
             scale_in_pixels,
             height_in_points: ascent - descent + line_gap,
             y_offset_in_points,
@@ -303,6 +307,37 @@ impl FontImpl {
         self.ascent
     }
 
+    fn cache_glyph_mask(
+        &self,
+        width: usize,
+        height: usize,
+        offset_px: Vec2,
+        write: impl FnOnce(&mut crate::FontImage, (usize, usize)),
+    ) -> UvRect {
+        if width == 0 || height == 0 {
+            return UvRect::default();
+        }
+        let mut atlas = self.atlas.lock();
+        let spread = if self.synthetic_bold {
+            (self.em_size_dips * self.pixels_per_point / 24.0)
+                .min(atlas.image().width().saturating_sub(width) as f32)
+        } else {
+            0.0
+        };
+        let pad = spread.ceil() as usize;
+        let (pos, image) = atlas.allocate((width + pad, height));
+        write(image, pos);
+        if pad > 0 {
+            image.embolden_glyph(pos, width, height, spread);
+        }
+        UvRect {
+            offset: offset_px / self.pixels_per_point + self.y_offset_in_points * Vec2::Y,
+            size: vec2((width + pad) as f32, height as f32) / self.pixels_per_point,
+            min: [pos.0 as u16, pos.1 as u16],
+            max: [(pos.0 + width + pad) as u16, (pos.1 + height) as u16],
+        }
+    }
+
     fn allocate_glyph(&self, glyph_id: ab_glyph::GlyphId) -> GlyphInfo {
         assert!(glyph_id.0 != 0);
 
@@ -316,12 +351,9 @@ impl FontImpl {
                     self.pixels_per_point,
                     want_subpixel,
                 ) {
-                    let uv_rect = if rast.width == 0 || rast.height == 0 {
-                        UvRect::default()
-                    } else if let Some(pixels) = rast.pixels {
-                        let glyph_pos = {
-                            let atlas = &mut self.atlas.lock();
-                            let (glyph_pos, image) = atlas.allocate((rast.width, rast.height));
+                    let uv_rect = rast.pixels.map(|pixels| self.cache_glyph_mask(
+                        rast.width, rast.height, vec2(rast.left as f32, rast.top as f32),
+                        |image, glyph_pos| {
                             match pixels {
                                 GlyphPixels::SubpixelRgb(rgb) => {
                                     for y in 0..rast.height {
@@ -347,25 +379,8 @@ impl FontImpl {
                                     }
                                 }
                             }
-                            glyph_pos
-                        };
-
-                        let offset_in_pixels = vec2(rast.left as f32, rast.top as f32);
-                        let offset = offset_in_pixels / self.pixels_per_point
-                            + self.y_offset_in_points * Vec2::Y;
-                        UvRect {
-                            offset,
-                            size: vec2(rast.width as f32, rast.height as f32)
-                                / self.pixels_per_point,
-                            min: [glyph_pos.0 as u16, glyph_pos.1 as u16],
-                            max: [
-                                (glyph_pos.0 + rast.width) as u16,
-                                (glyph_pos.1 + rast.height) as u16,
-                            ],
-                        }
-                    } else {
-                        UvRect::default()
-                    };
+                        },
+                    )).unwrap_or_default();
 
                     return GlyphInfo {
                         id: glyph_id,
@@ -387,12 +402,9 @@ impl FontImpl {
             let bb = glyph.px_bounds();
             let glyph_width = bb.width() as usize;
             let glyph_height = bb.height() as usize;
-            if glyph_width == 0 || glyph_height == 0 {
-                UvRect::default()
-            } else {
-                let glyph_pos = {
-                    let atlas = &mut self.atlas.lock();
-                    let (glyph_pos, image) = atlas.allocate((glyph_width, glyph_height));
+            self.cache_glyph_mask(
+                glyph_width, glyph_height, vec2(bb.min.x, bb.min.y),
+                |image, glyph_pos| {
                     glyph.draw(|x, y, v| {
                         if 0.0 < v {
                             let px = glyph_pos.0 + x as usize;
@@ -400,22 +412,8 @@ impl FontImpl {
                             image.set_coverage_linear((px, py), v);
                         }
                     });
-                    glyph_pos
-                };
-
-                let offset_in_pixels = vec2(bb.min.x, bb.min.y);
-                let offset =
-                    offset_in_pixels / self.pixels_per_point + self.y_offset_in_points * Vec2::Y;
-                UvRect {
-                    offset,
-                    size: vec2(glyph_width as f32, glyph_height as f32) / self.pixels_per_point,
-                    min: [glyph_pos.0 as u16, glyph_pos.1 as u16],
-                    max: [
-                        (glyph_pos.0 + glyph_width) as u16,
-                        (glyph_pos.1 + glyph_height) as u16,
-                    ],
-                }
-            }
+                },
+            )
         });
         let uv_rect = uv_rect.unwrap_or_default();
 
