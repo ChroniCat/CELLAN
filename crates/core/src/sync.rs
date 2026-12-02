@@ -2308,7 +2308,7 @@ pub fn install_guest_snapshot_into_workbook(
         let mut remap = Vec::with_capacity(src_styles.len());
         remap.push(0u16);
         for idx in 1..src_styles.len() {
-            remap.push(wb.styles.intern(src_styles.get(idx as u16).clone()));
+            remap.push(wb.styles.copy_from(&src_styles, idx as u16));
         }
         let map_id = |id: u16| -> u16 {
             if id == 0 {
