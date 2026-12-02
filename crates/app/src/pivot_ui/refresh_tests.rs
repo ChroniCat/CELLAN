@@ -603,3 +603,76 @@ fn pivot_batch_refresh_all_large_reports_save_and_history() {
         }
     }
 }
+
+#[test]
+fn pivot_custom_sort_preserves_report_amounts_and_drilldown_when_selection_overlaps() {
+    let _env = TestEnv::new("pivot-custom-sort-overlap");
+    let ctx = egui::Context::default();
+    let mut app = report_app(false);
+    app.wb.sheet_mut(0).set(2, 0, text("South"));
+    app.wb.sheet_mut(0).set(2, 1, number(240.));
+    let pivot = &mut app.wb.pivots[0];
+    pivot.spec.source.2 = 2;
+    let id = pivot.id;
+    app.recompute_pivot_by_id(id, "refresh", false);
+    let report = app.wb.sheet_mut(1);
+    assert!(report.merges.is_empty());
+    report.set(0, 2, text("Priority"));
+    report.set(1, 2, number(1.));
+    report.set(2, 2, number(9.));
+
+    let members = |app: &SheetApp| {
+        let report = app.wb.sheet(1);
+        [1, 2].map(|row| (report.value(row, 0), report.value(row, 1)))
+    };
+    let expected = [
+        (Value::text("North"), Value::Number(100.)),
+        (Value::text("South"), Value::Number(240.)),
+    ];
+    assert_eq!(members(&app), expected);
+    let depth = app.undo.depth();
+
+    // Keep B2:B3, expand C2:C3 into the report, then keep C2:C3 on its own.
+    for (col, expand) in [(1, false), (2, true), (2, false)] {
+        app.sel = (1, col);
+        app.sel_end = (2, col);
+        app.status.clear();
+        app.ribbon_action("MultiSort", &ctx);
+        if let Some(mut warn) = app.sort_warn_dlg.take() {
+            assert_eq!(warn.current_rect, (1, col, 2, col));
+            assert!(app.rect_overlaps_any_pivot(1, warn.expanded_rect));
+            warn.expand = expand;
+            app.apply_sort_warn(warn);
+        } else {
+            assert_eq!(col, 1, "the adjacent ordinary column must offer the range choice");
+        }
+        if let Some(mut dlg) = app.data_dlg.take() {
+            assert_eq!(dlg.keys[0].0, col);
+            dlg.keys[0].1 = false;
+            dlg.header = expand;
+            app.run_sort(&dlg);
+        }
+
+        assert_eq!(members(&app), expected, "column {col}, expand {expand}");
+        assert_eq!(app.wb.sheet(1).value(3, 1), Value::Number(340.));
+        let priority = [1, 2].map(|row| app.wb.sheet(1).value(row, 2));
+        if col == 1 || expand {
+            assert_eq!(priority, [Value::Number(1.), Value::Number(9.)]);
+            assert_eq!(app.undo.depth(), depth);
+            assert!(app.status.contains("透视"), "{}", app.status);
+        } else {
+            assert_eq!(priority, [Value::Number(9.), Value::Number(1.)]);
+            assert_eq!(app.undo.depth(), (depth.0 + 1, 0));
+        }
+    }
+
+    for (row, (region, amount)) in [1, 2].into_iter().zip(expected) {
+        app.sheet_idx = 1;
+        let sheets = app.wb.sheets.len();
+        assert!(app.try_drill_down_pivot_at(row, 1));
+        assert_eq!(app.wb.sheets.len(), sheets + 1);
+        let details = app.wb.sheet(app.sheet_idx);
+        assert_eq!((details.value(1, 0), details.value(1, 1)), (region, amount));
+        assert_eq!(details.value(2, 0), Value::Empty);
+    }
+}

@@ -28686,11 +28686,18 @@ impl SheetApp {
         }
     }
 
+    fn check_sort_outside_pivots(&mut self, sheet: usize, rect: (u32, u32, u32, u32)) -> bool {
+        if self.rect_overlaps_any_pivot(sheet, rect) {
+            self.status = "数据透视表请使用表内 ▾ 筛选箭头或右键「透视排序」进行排序".into();
+            return false;
+        }
+        true
+    }
+
     /// UI 入口（功能区/右键菜单）：局部列周围有相邻数据时按 WPS 弹出「排序提醒」，否则直接排序。
     pub(crate) fn request_sort(&mut self, col: u32, asc: bool) {
         if let Some((current_rect, expanded_rect)) = self.sort_warn_candidates() {
-            if self.rect_overlaps_any_pivot(self.sheet_idx, current_rect) {
-                self.status = "数据透视表请使用表内 ▾ 筛选箭头或右键「透视排序」进行排序".into();
+            if !self.check_sort_outside_pivots(self.sheet_idx, current_rect) {
                 return;
             }
             self.sort_warn_dlg = Some(SortWarnDlg {
@@ -28709,6 +28716,9 @@ impl SheetApp {
     pub(crate) fn request_multi_sort(&mut self) {
         let orig_col = self.sel.1;
         if let Some((current_rect, expanded_rect)) = self.sort_warn_candidates() {
+            if !self.check_sort_outside_pivots(self.sheet_idx, current_rect) {
+                return;
+            }
             self.sort_warn_dlg = Some(SortWarnDlg {
                 owner: (self.doc_uid, self.wb.sheet(self.sheet_idx).identity),
                 current_rect,
@@ -28751,18 +28761,10 @@ impl SheetApp {
     }
 
     fn sort_region(&mut self, region: (u32, u32, u32, u32), col: u32, asc: bool) {
-        if self.rect_overlaps_any_pivot(self.sheet_idx, region) {
-            self.status = "数据透视表请使用表内 ▾ 筛选箭头或右键「透视排序」进行排序".into();
-            return;
-        }
         self.run_reorder(region, data_reorder::Operation::Rows { col, asc, detect_header: true });
     }
 
     pub(crate) fn sort_region_data_only(&mut self, data_region: (u32, u32, u32, u32), col: u32, asc: bool) {
-        if self.rect_overlaps_any_pivot(self.sheet_idx, data_region) {
-            self.status = "数据透视表请使用表内 ▾ 筛选箭头或右键「透视排序」进行排序".into();
-            return;
-        }
         self.run_reorder(data_region, data_reorder::Operation::Rows { col, asc, detect_header: false });
     }
 
