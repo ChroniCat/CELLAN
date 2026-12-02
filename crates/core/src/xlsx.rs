@@ -36,6 +36,9 @@ fn apply_xls_meta_stream(stream: &[u8], wb: &mut Workbook) {
         sheet.hidden_cols = crate::layout::HiddenIndices::from_intervals(sz.hidden_cols.iter().copied());
         sheet.hidden_rows_user = crate::layout::HiddenIndices::from_intervals(sz.hidden_rows.iter().map(|&r| (r, r)));
         sheet.freeze=sz.freeze;
+        if let Some(percent) = sz.zoom_scale {
+            sheet.zoom_scale = percent;
+        }
         for (address,link) in &sz.links {sheet.hyperlinks.insert(*address, link.clone());}
         sheet.protection = sz.protection.clone().filter(|p|p.sheet || p.objects || p.scenarios);
         sheet.hidden = sz.visibility != crate::model::SheetVisibility::Visible;

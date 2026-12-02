@@ -418,7 +418,7 @@ impl SheetApp {
                             match val.as_ref() {
                                 Value::Number(n) => n.is_finite().then_some(!st.format.is_ascii()),
                                 Value::Bool(_) | Value::Error(_) => Some(!st.format.is_ascii()),
-                                Value::Text(s) => (!s.is_empty() && !s.as_bytes().contains(&b'\n'))
+                                Value::Text(s) => (!s.is_empty())
                                     .then_some(!s.is_ascii() || !st.format.is_ascii()),
                                 _ => None,
                             }
@@ -483,11 +483,12 @@ impl SheetApp {
                         best[idx] = best[idx].max(h + lines as f32);
                         continue;
                     }
-                    let txt = sheetcore::style::format_value_in(
+                    let mut txt = sheetcore::style::format_value_in(
                         self.wb.date_system,
                         val.as_ref(),
                         &st.format,
                     );
+                    sheetcore::display::normalize_cell_line_breaks(&mut txt, st.wrap);
                     if txt.is_empty() {
                         continue;
                     }

@@ -1652,6 +1652,7 @@ mod win_impl {
         fn load_font_file(path: &str, index: u32) -> Option<FontData> {
             let bytes = std::fs::read(path).ok()?;
             Some(FontData {
+                synthetic_bold: false,
                 font: Cow::Owned(bytes),
                 index,
                 tweak: Default::default(),

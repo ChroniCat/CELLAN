@@ -12393,10 +12393,10 @@ fn bold_routing_prefers_real_faces_and_falls_back_to_same_family() {
         assert_eq!(size, 14.0);
         assert!(!synth);
     }
-    // 本机装了常规宋体但没有粗体：改用内嵌 700 宋体族，不把字号放大冒充粗体
-    if system_fonts::is_loaded("宋体") && !system_fonts::is_bold_loaded("宋体") {
+    // 只有常规字面的宋体使用同一字体缓存的加粗字形。
+    if system_fonts::is_loaded("宋体") {
         let (fam, size, synth) = bold_font("宋体", 14.0);
-        assert_eq!(fam, family_named("cjk-serif-bold"));
+        assert_eq!(fam, family_named(&system_fonts::bold_family_key("宋体")));
         assert_eq!(size, 14.0);
         assert!(!synth);
     }

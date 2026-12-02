@@ -112,6 +112,10 @@ impl std::fmt::Display for FontFamily {
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct FontData {
+    /// Thicken the rasterized glyphs while preserving this face's advances and kerning.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub synthetic_bold: bool,
+
     /// The content of a `.ttf` or `.otf` file.
     pub font: std::borrow::Cow<'static, [u8]>,
 
@@ -126,6 +130,7 @@ pub struct FontData {
 impl FontData {
     pub fn from_static(font: &'static [u8]) -> Self {
         Self {
+            synthetic_bold: false,
             font: std::borrow::Cow::Borrowed(font),
             index: 0,
             tweak: Default::default(),
@@ -134,6 +139,7 @@ impl FontData {
 
     pub fn from_owned(font: Vec<u8>) -> Self {
         Self {
+            synthetic_bold: false,
             font: std::borrow::Cow::Owned(font),
             index: 0,
             tweak: Default::default(),
@@ -816,7 +822,7 @@ struct FontImplCache {
     atlas: Arc<Mutex<TextureAtlas>>,
     pixels_per_point: f32,
     backend_mode: TextBackendMode,
-    ab_glyph_fonts: BTreeMap<String, (FontTweak, ab_glyph::FontArc, Option<Arc<DWriteFace>>)>,
+    ab_glyph_fonts: BTreeMap<String, (FontTweak, bool, ab_glyph::FontArc, Option<Arc<DWriteFace>>)>,
 
     /// Map font pixel sizes and names to the cached [`FontImpl`].
     cache: ahash::HashMap<(u32, String), Arc<FontImpl>>,
@@ -839,7 +845,7 @@ impl FontImplCache {
                 } else {
                     None
                 };
-                (name.clone(), (tweak, ab_glyph, dwrite_face))
+                (name.clone(), (tweak, font_data.synthetic_bold, ab_glyph, dwrite_face))
             })
             .collect();
 
@@ -855,7 +861,7 @@ impl FontImplCache {
     pub fn font_impl(&mut self, scale_in_points: f32, font_name: &str) -> Arc<FontImpl> {
         use ab_glyph::Font as _;
 
-        let (tweak, ab_glyph_font, dwrite_face) = self
+        let (tweak, synthetic_bold, ab_glyph_font, dwrite_face) = self
             .ab_glyph_fonts
             .get(font_name)
             .unwrap_or_else(|| panic!("No font data found for {font_name:?}"))
@@ -885,6 +891,7 @@ impl FontImplCache {
                     scale_in_pixels,
                     em_size_dips,
                     tweak,
+                    synthetic_bold,
                     dwrite_face,
                     self.backend_mode,
                 ))

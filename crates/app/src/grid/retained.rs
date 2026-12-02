@@ -352,7 +352,7 @@ impl SheetApp {
                     .is_some_and(|b| !b.show_value);
             let formula_hidden = sh.protection.is_some() && st.hidden;
             let showing_formula = rc.show_formulas && !formula_hidden && cell.formula.is_some();
-            let txt = if hide_for_icon {
+            let mut txt = if hide_for_icon {
                 String::new()
             } else if showing_formula {
                 match &cell.formula {
@@ -373,6 +373,7 @@ impl SheetApp {
                     cap,
                 )
             };
+            sheetcore::display::normalize_cell_line_breaks(&mut txt, st.wrap);
             if txt.is_empty() {
                 grid_render_cache::PreparedText::Empty
             } else {
@@ -433,7 +434,7 @@ impl SheetApp {
                     _ => 6.0 + icon_shift + indent_px,
                 };
                 let is_num_display = matches!(cell.value, Value::Number(_)) && !showing_formula;
-                let multiline = (st.wrap && !is_num_display) || txt.contains('\n');
+                let multiline = st.wrap && (!is_num_display || txt.contains('\n'));
                 let rich_runs = (has_rich && !st.vertical_text && st.rotation == 0)
                     .then(|| sh.rich.get(&(r, c)))
                     .flatten();
@@ -496,6 +497,8 @@ impl SheetApp {
                             },
                         );
                     }
+                    // CR, LF, and space are one byte, so run ranges stay valid.
+                    sheetcore::display::normalize_cell_line_breaks(&mut job.text, st.wrap);
                     let galley = rc.painter.layout_job(job);
                     let gh = galley.size().y;
                     let grect = galley.rect;

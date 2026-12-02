@@ -167,7 +167,7 @@ impl SheetApp {
                     .is_some_and(|b| !b.show_value);
             let formula_hidden = self.wb.sheet(self.sheet_idx).protection.is_some() && st.hidden;
             let showing_formula = self.show_formulas && !formula_hidden && cell.formula.is_some();
-            let txt = if hide_for_icon {
+            let mut txt = if hide_for_icon {
                 String::new()
             } else if showing_formula {
                 match &cell.formula {
@@ -193,6 +193,7 @@ impl SheetApp {
                     cap,
                 )
             };
+            sheetcore::display::normalize_cell_line_breaks(&mut txt, st.wrap);
             if !txt.is_empty() {
                 let cf_bold = ov.map(|o| o.bold).unwrap_or(false);
                 let fmt_color = sheetcore::style::format_color(&cell.value, &st.format);
@@ -294,7 +295,7 @@ impl SheetApp {
                 // 多行/自动换行要按单元格宽度排版并裁到格子里，
                 // 否则长地址会溢出到右边的发票号上（Excel 会裁掉）。
                 let is_num_display = matches!(cell.value, Value::Number(_)) && !showing_formula;
-                let multiline = (st.wrap && !is_num_display) || txt.contains('\n');
+                let multiline = st.wrap && (!is_num_display || txt.contains('\n'));
                 if dumping {
                     dump.push(format!("branch ({},{}) ml={} wrap={}", r, c, multiline, st.wrap));
                 }
@@ -334,10 +335,14 @@ impl SheetApp {
                     let galleys: Vec<_> = runs
                         .iter()
                         .zip(fonts.iter())
-                        .map(|(run, (f, c))| Self::layout_cell_galley(
-                            painter, run.text.clone(), f.clone(), *c, run.italic || italic,
-                            run.vert_align, None, egui::Align::Min,
-                        ))
+                        .map(|(run, (f, c))| {
+                            let mut text = run.text.clone();
+                            sheetcore::display::normalize_cell_line_breaks(&mut text, st.wrap);
+                            Self::layout_cell_galley(
+                                painter, text, f.clone(), *c, run.italic || italic,
+                                run.vert_align, None, egui::Align::Min,
+                            )
+                        })
                         .collect();
                     let total: f32 = galleys.iter().map(|g| g.size().x).sum();
                     let mut x = match align {

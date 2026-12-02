@@ -333,10 +333,42 @@ impl FontImage {
         let [w, h] = self.size;
         assert!(x < w && y < h);
         let idx = y * w + x;
-        let luma = (0.299 * rgb[0] as f32 + 0.587 * rgb[1] as f32 + 0.114 * rgb[2] as f32) / 255.0;
-        self.pixels[idx] = luma.clamp(0.0, 1.0);
+        self.pixels[idx] = subpixel_luma(rgb);
         if let Some(buf) = self.subpixel_rgb.as_mut() {
             buf[idx] = rgb;
+        }
+    }
+
+    /// Horizontal dilation of the original stroke mask inside its reserved atlas rectangle.
+    /// The fractional last pixel smooths the change in weight at different zoom levels.
+    pub(crate) fn embolden_glyph(
+        &mut self,
+        (x, y): (usize, usize),
+        width: usize,
+        height: usize,
+        spread: f32,
+    ) {
+        let stride = self.width();
+        let pad = spread.ceil() as usize;
+        let mut maxima = std::collections::VecDeque::new();
+        for row in y..y + height {
+            let start = row * stride + x;
+            let end = start + width + pad;
+            let gray = &mut self.pixels[start..end];
+            if let Some(rgb) = &mut self.subpixel_rgb {
+                let rgb = &mut rgb[start..end];
+                for channel in 0..3 {
+                    expand_coverage(
+                        rgb.iter_mut().map(|pixel| &mut pixel[channel]),
+                        width, spread, &mut maxima, fast_round,
+                    );
+                }
+                for (dst, &src) in gray.iter_mut().zip(rgb.iter()) {
+                    *dst = subpixel_luma(src);
+                }
+            } else {
+                expand_coverage(gray.iter_mut(), width, spread, &mut maxima, |v| v);
+            }
         }
     }
 
@@ -442,6 +474,82 @@ impl From<FontImage> for ImageData {
 #[inline]
 fn fast_round(r: f32) -> u8 {
     (r + 0.5) as _ // rust does a saturating cast since 1.45
+}
+
+fn subpixel_luma([r, g, b]: [u8; 3]) -> f32 {
+    ((0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32) / 255.0).clamp(0.0, 1.0)
+}
+
+/// The queue holds candidate maxima for the preceding whole pixels, largest first.
+/// Each sample enters and leaves once, even when zoom and DPI produce a large spread.
+fn expand_coverage<'a, T: Copy + Into<f32> + 'a>(
+    samples: impl Iterator<Item = &'a mut T>,
+    width: usize,
+    spread: f32,
+    maxima: &mut std::collections::VecDeque<(usize, f32)>,
+    encode: impl Fn(f32) -> T,
+) {
+    let whole = spread as usize;
+    let fraction = spread.fract();
+    if whole == 0 {
+        let mut previous = 0.0;
+        for (i, sample) in samples.enumerate() {
+            let value: f32 = if i < width { (*sample).into() } else { 0.0 };
+            *sample = encode(value.max(previous * fraction));
+            previous = value;
+        }
+        return;
+    }
+    maxima.clear();
+    for (i, sample) in samples.enumerate() {
+        let value = if i < width { (*sample).into() } else { 0.0 };
+        let mut edge = 0.0;
+        if maxima.front().is_some_and(|&(j, _)| i - j > whole) {
+            edge = maxima.pop_front().unwrap().1 * fraction;
+        }
+        while maxima.back().is_some_and(|&(_, v)| v <= value) {
+            maxima.pop_back();
+        }
+        maxima.push_back((i, value));
+        *sample = encode(edge.max(maxima[0].1));
+    }
+}
+
+#[cfg(test)]
+mod synthetic_bold_tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_bold_expands_gray_and_rgb_coverage_at_large_and_fractional_sizes() {
+        let width = 160;
+        for spread in [0.375_f32, 1.0, 2.5, 96.75] {
+            let row_len = width + spread.ceil() as usize + 2;
+            let mut gray = FontImage::new([row_len, 1]);
+            let mut rgb = FontImage::new_subpixel([row_len, 1]);
+            let source: Vec<_> = (0..width).map(|i| ((i * 73 % 157) as f32) / 156.0).collect();
+            let red: Vec<_> = source.iter().map(|&v| f32::from(fast_round(v * 255.0))).collect();
+            for (x, &v) in source.iter().enumerate() {
+                gray.set_coverage_linear((x + 1, 0), v);
+                rgb.set_subpixel_rgb((x + 1, 0), [fast_round(v * 255.0), 0, 0]);
+            }
+            gray.embolden_glyph((1, 0), width, 1, spread);
+            rgb.embolden_glyph((1, 0), width, 1, spread);
+            for x in 0..row_len - 2 {
+                let expected = |samples: &[f32]| {
+                    samples.iter().enumerate().take(x + 1).map(|(i, &v)| {
+                        let weight = (spread + 1.0 - (x - i) as f32).clamp(0.0, 1.0);
+                        v * weight
+                    }).fold(0.0_f32, f32::max)
+                };
+                assert!((gray[(x + 1, 0)] - expected(&source)).abs() < 0.0001);
+                assert_eq!(rgb.subpixel_rgb.as_ref().unwrap()[x + 1], [fast_round(expected(&red)), 0, 0]);
+            }
+            for x in [0, row_len - 1] {
+                assert_eq!(gray[(x, 0)], 0.0);
+                assert_eq!(rgb[(x, 0)], 0.0);
+            }
+        }
+    }
 }
 
 // ----------------------------------------------------------------------------

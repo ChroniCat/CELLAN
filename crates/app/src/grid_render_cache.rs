@@ -2405,6 +2405,59 @@ mod tests {
     }
 
     #[test]
+    fn merged_title_line_breaks_follow_wrap_in_grid_and_print_view() {
+        use sheetcore::richtext::RichRun;
+
+        let _env = crate::test_env::TestEnv::new("merged-title-line-breaks");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let source = "Sample Textiles\r\nSales";
+        for row in 0..4 {
+            let mut style = app.wb.styles.get(0).clone();
+            style.wrap = row % 2 == 1;
+            style.halign = 2;
+            let sid = app.wb.styles.intern(style);
+            let sheet = &mut app.wb.sheets[0];
+            sheet.merges.push((row, 0, row, 3));
+            sheet.rows.set(row, 52.0);
+            sheet.set(row, 0, Cell { value: Value::Text(source.into()), formula: None });
+            sheet.set_style(row, 0, sid);
+            if row >= 2 {
+                let mut last = RichRun::plain("\nSales");
+                last.italic = true;
+                sheet.rich.insert((row, 0), vec![RichRun::plain("Sample Textiles\r"), last]);
+            }
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 420.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+        });
+
+        let sheet = &app.wb.sheets[0];
+        for row in 0..4 {
+            let expected = if row % 2 == 1 { "Sample Textiles \nSales" } else { "Sample Textiles  Sales" };
+            let galley = match &app.cf_inputs.grid.cells[&(row, 0)].text {
+                PreparedText::Single { galley, .. } | PreparedText::Multiline { galley, .. }
+                | PreparedText::Rich { galley, .. } => galley,
+                _ => panic!("missing title at row {row}"),
+            };
+            assert_eq!(galley.text(), expected);
+            assert_eq!(galley.rows.len(), 1 + (row % 2) as usize);
+            let view = sheetcore::display::view_at(&app.wb, sheet, row, 0, None).unwrap();
+            assert_eq!(view.text, expected);
+            if row >= 2 {
+                assert!(galley.job.sections.last().unwrap().format.italics);
+                assert_eq!(view.rich_runs.unwrap()[1].text, &expected["Sample Textiles ".len()..]);
+                assert_eq!(sheet.rich[&(row, 0)][1].text, "\nSales");
+            }
+            assert_eq!(sheet.value(row, 0), Value::Text(source.into()));
+        }
+    }
+
+    #[test]
     fn narrow_financial_cells_hide_the_entire_amount_and_transformed_text_keeps_italics() {
         let _env = crate::test_env::TestEnv::new("grid-financial-overflow");
         let ctx = egui::Context::default();

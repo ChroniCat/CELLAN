@@ -528,6 +528,39 @@ fn loading_and_recalculation_follow_the_tab_that_started_them() {
 }
 
 #[test]
+fn loaded_workbooks_restore_sheet_zoom_in_foreground_and_background_tabs() {
+    let _env = crate::test_env::TestEnv::new("open-sheet-zoom");
+    for background in [false, true] {
+        let mut app = app();
+        app.zoom = 1.5;
+        let (tx, rx) = mpsc::channel();
+        app.tasks.open_rx = Some(rx);
+        if background {
+            app.open_in_new_tab(PathBuf::new());
+        }
+        let mut wb = book(10.0);
+        wb.sheets[0].hidden = true;
+        wb.sheets.push(sheetcore::model::Sheet::new("Packing"));
+        wb.sheets[1].zoom_scale = 65;
+        wb.sheets.push(sheetcore::model::Sheet::new("Details"));
+        wb.sheets[2].zoom_scale = 125;
+        tx.send(OpenMsg::Loaded(Box::new(wb), false, Box::default(), String::new())).unwrap();
+        let foreground_zoom = app.zoom;
+        app.poll_open();
+        if background {
+            assert_eq!(app.zoom, foreground_zoom);
+            app.switch_tab(0);
+        }
+        assert_eq!(app.sheet_idx, 1);
+        assert_eq!(app.zoom, 0.65);
+        assert!(app.switch_sheet_view(2));
+        assert_eq!(app.zoom, 1.25);
+        assert!(app.switch_sheet_view(1));
+        assert_eq!(app.zoom, 0.65);
+    }
+}
+
+#[test]
 fn stale_recalculation_still_respects_edits_after_switching_tabs() {
     let mut app = app();
     let (tx, rx) = mpsc::channel();
