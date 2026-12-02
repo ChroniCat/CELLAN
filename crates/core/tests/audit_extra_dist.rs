@@ -719,3 +719,20 @@ fn binomial_inverse_resolves_adjacent_representable_quantiles() {
         }
     }
 }
+
+#[test]
+fn normal_quantiles_preserve_tail_and_center_precision() {
+    let wb = Workbook::new_blank();
+    assert_num_near(&wb, "=NORM.S.INV(0.975)", 1.959963984540054, 2e-14);
+    for (p, expected) in [
+        (1e-300, -37.0470962993612),
+        (f64::from_bits(1), -38.46740561714434),
+        (f64::from_bits(1.0f64.to_bits() - 1), 8.209536151601387),
+    ] {
+        assert!((sheetcore::formula::dist::norm_inv(p) - expected).abs() < 2e-14);
+    }
+    for k in [2, 15, 50] {
+        let p = 2.0f64.powi(-k);
+        assert_eq!(sheetcore::formula::dist::norm_inv(p), -sheetcore::formula::dist::norm_inv(1.0 - p));
+    }
+}

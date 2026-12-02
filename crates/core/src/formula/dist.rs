@@ -37,7 +37,7 @@ pub fn norm_cdf(x: f64) -> f64 {
     0.5 * erfc(-x / std::f64::consts::SQRT_2)
 }
 
-/// 标准正态分位数（Acklam 算法，精度 1.15e-9）
+/// 标准正态分位数，使用 Acklam 初值并以实际尾部概率修正。
 pub fn norm_inv(p: f64) -> f64 {
     if p <= 0.0 {
         return f64::NEG_INFINITY;
@@ -75,7 +75,7 @@ pub fn norm_inv(p: f64) -> f64 {
         3.754408661907416e+00,
     ];
     let plow = 0.02425;
-    if p < plow {
+    let estimate = if p < plow {
         let q = (-2.0 * p.ln()).sqrt();
         (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
             / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
@@ -88,7 +88,22 @@ pub fn norm_inv(p: f64) -> f64 {
         let q = (-2.0 * (1.0 - p).ln()).sqrt();
         -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
             / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    }
+    };
+    let z = estimate.abs();
+    let correction = if z < 2.0 {
+        // Center both probabilities at one half to keep small quantiles
+        // accurate even at the adjacent representable probabilities.
+        ((p - 0.5).abs() - 0.5 * erf(z / std::f64::consts::SQRT_2)) / norm_pdf(z)
+    } else {
+        // Q(z)/density(z) = z/2 times the scaled incomplete-gamma fraction.
+        // A Newton update in log Q stays finite even for subnormal inputs,
+        // and never subtracts an upper-tail probability from a rounded CDF.
+        let a = 0.5 * z * z;
+        let mills = 0.5 * z * gamma_q_fraction(0.5, a);
+        let log_q = -a - 0.5 * std::f64::consts::TAU.ln() + mills.ln();
+        (log_q - p.min(1.0 - p).ln()) * mills
+    };
+    (z + correction).copysign(estimate)
 }
 
 /// ln Γ(x)（Lanczos）
@@ -130,6 +145,10 @@ fn gamma_p_series(a: f64, x: f64) -> f64 {
 
 /// 不完全伽马 Q(a,x)（连分式）
 fn gamma_q_cf(a: f64, x: f64) -> f64 {
+    (-x + a * x.ln() - gamma_ln(a)).exp() * gamma_q_fraction(a, x)
+}
+
+fn gamma_q_fraction(a: f64, x: f64) -> f64 {
     const TINY: f64 = 1e-300;
     let mut b = x + 1.0 - a;
     let mut c = 1.0 / TINY;
@@ -153,7 +172,7 @@ fn gamma_q_cf(a: f64, x: f64) -> f64 {
             break;
         }
     }
-    (-x + a * x.ln() - gamma_ln(a)).exp() * h
+    h
 }
 
 pub fn gamma_p(a: f64, x: f64) -> f64 {
