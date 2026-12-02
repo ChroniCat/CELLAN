@@ -321,8 +321,7 @@ impl DocumentTasks {
 }
 
 fn is_office_backed_save(wb: &Workbook) -> bool {
-    // WIRE(@office-pipe): wb.office_source.as_ref().is_some_and(|s| !s.is_fast_native())
-    wb.office_source.is_some()
+    wb.office_source.as_ref().is_some_and(|s| !s.is_fast_native())
 }
 
 fn is_legacy_binary_path(path: &Path) -> bool {

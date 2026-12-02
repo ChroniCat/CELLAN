@@ -2317,9 +2317,8 @@ enum OpenMsg {
     Failed(String),
 }
 
-fn open_load_stage_label(_ctrl: &sheetcore::xlsx::LoadControl) -> Option<&'static str> {
-    // WIRE(@office-pipe): _ctrl.stage_label()
-    None
+fn open_load_stage_label(ctrl: &sheetcore::xlsx::LoadControl) -> Option<&'static str> {
+    ctrl.stage_label()
 }
 
 fn open_display_name(label: &str) -> String {

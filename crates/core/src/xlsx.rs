@@ -484,12 +484,9 @@ pub fn load_diag_with_control(
 }
 
 /// Native BIFF8 loader driven by the already-read `BiffPreflight::wb_stream`
-/// (zero redundant CFB opens).
-///
-/// INTEGRATION HOOK(@biff-core): When merging `codex/perf-xls-biff`, replace
-/// the calamine/fallback body below with `crate::xls_read::load_biff_fast_stream(path, &pf.wb_stream, pf.has_vba, ...)`
-/// (falling back to calamine only if `load_biff_fast_stream` returns `Err`, e.g. BIFF5),
-/// and wire `BiffLoadResult::{cache_declared_current, dirty_formulas}` into `diag.open_formula_cache`.
+/// (zero redundant CFB opens). Uses the sparse single-pass `xls_read::load_biff_fast_stream`
+/// (decoding `SHRFMLA`, `ARRAY`, 3D refs, styles, layout, notes, and `RECALCID` in one pass),
+/// falling back to `calamine` / legacy builtin only if the stream is non-BIFF8 (e.g. BIFF5).
 fn load_biff_native_stream(
     path: &Path,
     pf: &crate::office_compat::BiffPreflight,
@@ -504,10 +501,48 @@ fn load_biff_native_stream(
     if let Some(c) = ctrl.as_deref() {
         c.set_stage(LOAD_STAGE_PARSING);
     }
+    let stream = &pf.wb_stream;
+    if pf.is_biff8 {
+        let cancel_fn = || ctrl.as_deref().is_some_and(LoadControl::is_cancelled);
+        match crate::xls_read::load_biff_fast_stream(path, stream, pf.has_vba, Some(&cancel_fn)) {
+            Ok(res) => {
+                set_load_kind(LOAD_KIND_BIFF_CALAMINE);
+                let mut wb = res.workbook;
+                let mut diag = LoadDiag::default();
+                binary::apply_biff_missing_features(&res.missing_features, &mut diag);
+                if !res.formulas_complete {
+                    let detail = res
+                        .formula_issues
+                        .first()
+                        .map(|(sh, r, c, msg)| {
+                            format!(
+                                "{}!{}：{}（共 {} 处公式未完整解码）",
+                                sh,
+                                crate::model::cell_name(*r, *c),
+                                msg,
+                                res.formula_issues.len()
+                            )
+                        })
+                        .unwrap_or_else(|| "工作簿包含无法完整解码的 BIFF8 公式".into());
+                    diag.push(None, "Workbook", "全部公式", detail, true);
+                }
+                diag.open_formula_cache.declared_current = res.cache_declared_current;
+                diag.open_formula_cache.dirty_formulas = res.dirty_formulas;
+                wb.load_incomplete = diag.has_fatal();
+                mark_uncalculated_import(&mut wb, pf.has_uncalced);
+                return Ok((wb, diag));
+            }
+            Err(_) if ctrl.as_deref().is_some_and(LoadControl::is_cancelled) => {
+                anyhow::bail!(LOAD_CANCELLED_ERR);
+            }
+            Err(_) => {
+                // Fall through to calamine / legacy fallback for non-BIFF8 or malformed streams.
+            }
+        }
+    }
     if pf.uses_default_password {
         return load_rust(path, ctrl);
     }
-    let stream = &pf.wb_stream;
     let mut diag = LoadDiag::default();
     let mut reader = match open_workbook_auto(path) {
         Ok(r) => r,

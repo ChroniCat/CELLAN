@@ -529,8 +529,7 @@ pub(crate) struct BiffPreflight {
     pub(crate) biff_cache_current: bool,
     pub(crate) has_uncalced: bool,
     /// True if the workbook contains BIFF8 `SHRFMLA` (`0x04BC`) shared-formula records.
-    /// `calamine` 0.38 silently drops shared formulas; keep this guard until `@biff-core`'s
-    /// single-pass `xls_read::load_biff_fast_stream` (which decodes `SHRFMLA`) is wired.
+    #[allow(dead_code)]
     pub(crate) has_shared_formulas: bool,
     /// True if the workbook stream contains features (CF/DV/charts/drawings/notes/
     /// pivots/filters/arrays/rich text/user-defined names/complex links/tab colors/outlines)
@@ -561,12 +560,8 @@ impl BiffPreflight {
 
     /// True when this `.xls` is a clean plain BIFF8 workbook that should take
     /// the Fast Native Path and skip Office COM completely on open.
-    ///
-    /// INTEGRATION HOOK(@biff-core): Once `load_biff_native_stream` calls
-    /// `xls_read::load_biff_fast_stream` (which decodes `SHRFMLA` completely and
-    /// reports `formulas_complete`), remove `!self.has_shared_formulas` here so
-    /// clean `.xls` files with shared formulas (`simple_medium.xls`, `sparse_outlier.xls`,
-    /// `large_data.xls`) also take the Fast Native Path with 100% formula fidelity.
+    /// `load_biff_fast_stream` decodes `SHRFMLA` (`0x04BC`) completely and reports
+    /// `formulas_complete`, so clean `.xls` files with shared formulas take the Fast Native Path.
     pub(crate) fn is_clean_native_xls(&self) -> bool {
         self.format == 56
             && self.is_biff8
@@ -574,7 +569,6 @@ impl BiffPreflight {
             && !self.has_vba
             && !self.has_extra_streams
             && !self.has_wps_ext
-            && !self.has_shared_formulas
             && !self.needs_office
             && self.inspect_raw.is_ok()
     }
