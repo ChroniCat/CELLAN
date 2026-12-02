@@ -17,16 +17,19 @@ impl Calc<'_> {
             return FValue::Error(ErrKind::Ref);
         };
         let mut fields = Vec::with_capacity((nodes.len() - 2) / 2);
+        let mut typed_items = Vec::with_capacity(fields.capacity());
         for p in nodes[2..].chunks_exact(2) {
             let k = match self.eval_node(&p[0], si).to_text() {
                 Ok(s) => s,
                 Err(e) => return FValue::Error(e),
             };
-            let v = match self.eval_node(&p[1], si).to_text() {
+            let item = self.eval_node(&p[1], si);
+            let v = match item.to_text() {
                 Ok(s) => s,
                 Err(e) => return FValue::Error(e),
             };
             fields.push((k, v));
+            typed_items.push(from_fvalue(&item));
         }
         // Refresh can relocate a result or make a formerly hidden item visible.
         // Watch the report footprint even when this particular field/item is absent.
@@ -93,14 +96,57 @@ impl Calc<'_> {
         };
         let mut row_keys = vec![None; p.spec.rows.len()];
         let mut col_keys = vec![None; p.spec.cols.len()];
-        for (name, item) in &fields {
+        for ((name, caption), item) in fields.iter().zip(&typed_items) {
+            let key = |group: &crate::pivot::GroupBy, col: u32| {
+                if *group != crate::pivot::GroupBy::None {
+                    return caption.clone();
+                }
+                let original = crate::pivot::member_key(item, group);
+                let serial = match item {
+                    crate::Value::Number(n) => Some(*n),
+                    crate::Value::Text(text) => {
+                        text.parse().ok().or_else(|| {
+                            let parts: Vec<_> = text.split('/').collect();
+                            let iso = match parts.as_slice() {
+                                [month, day, year] if year.len() == 4 => format!("{year}-{month}-{day}"),
+                                _ => text.to_string(),
+                            };
+                            crate::pivot_field_filter::date::parse_input(self.wb.date_system, &iso)
+                        })
+                    }
+                    _ => None,
+                };
+                let Some(n) = serial else { return original };
+                let numeric = crate::Value::Number(n);
+                let general = crate::pivot::member_key(&numeric, group);
+                let date = crate::pivot::typed_member_key(&numeric, group, true);
+                let numeric_query = matches!(item, crate::Value::Number(_));
+                let serial_text = !numeric_query && caption.parse::<f64>().is_ok();
+                let mut has_general = false;
+                let mut has_date = false;
+                for (pos, cell) in src.iter_rect_views((r1.saturating_add(1), col, p.spec.source.2, col)) {
+                    let raw = cell.value();
+                    if !numeric_query && raw.as_ref() == item { return original; }
+                    if raw.as_ref() == &numeric {
+                        if crate::style::is_calendar_format(&self.wb.styles.get(src.style_of(pos.row, col)).format) {
+                            has_date = true;
+                        } else {
+                            has_general = true;
+                            if numeric_query { return general; }
+                        }
+                    }
+                }
+                if has_general && serial_text { general }
+                else if has_date && !serial_text { date }
+                else { original }
+            };
             if let Some(i) = p
                 .spec
                 .rows
                 .iter()
                 .position(|f| header(f.col).eq_ignore_ascii_case(name))
             {
-                if row_keys[i].replace(item.as_str()).is_some() {
+                if row_keys[i].replace(key(&p.spec.rows[i].group, p.spec.rows[i].col)).is_some() {
                     return FValue::Error(ErrKind::Ref);
                 }
             } else if let Some(i) = p
@@ -109,24 +155,27 @@ impl Calc<'_> {
                 .iter()
                 .position(|f| header(f.col).eq_ignore_ascii_case(name))
             {
-                if col_keys[i].replace(item.as_str()).is_some() {
+                if col_keys[i].replace(key(&p.spec.cols[i].group, p.spec.cols[i].col)).is_some() {
                     return FValue::Error(ErrKind::Ref);
                 }
             } else if !p.spec.filters.iter().any(|f| {
                 header(f.col).eq_ignore_ascii_case(name)
                     && f.keep.len() == 1
-                    && f.keep[0].eq_ignore_ascii_case(item)
+                    && {
+                        let wanted = key(&crate::pivot::GroupBy::None, f.col);
+                        crate::pivot::member_matches(&wanted, &f.keep[0]) || f.keep[0].eq_ignore_ascii_case(&wanted)
+                    }
             }) {
                 return FValue::Error(ErrKind::Ref);
             }
         }
-        let matches = |keys: &[Option<&str>], path: Option<&Vec<String>>| {
+        let matches = |keys: &[Option<String>], path: Option<&Vec<String>>| {
             let path = path.map_or(&[][..], |p| p.as_slice());
             keys.iter().filter(|k| k.is_some()).count() == path.len()
                 && path
                     .iter()
                     .zip(keys)
-                    .all(|(x, y)| y.is_some_and(|y| x.eq_ignore_ascii_case(y)))
+                    .all(|(x, y)| y.as_ref().is_some_and(|y| x.eq_ignore_ascii_case(y)))
         };
         let m = &p.last_meta;
         let row = m.row_kinds.iter().enumerate().find_map(|(i, k)| {

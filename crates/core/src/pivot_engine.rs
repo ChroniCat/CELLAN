@@ -2,7 +2,8 @@
 //! 13 种值显示方式、专业样式渲染、双击下钻明细、字段画像、智能推荐与源区自动扩展）。
 
 use crate::model::{col_label, Cell, Sheet, Value};
-use crate::pivot::{group_key, parse_date_ymd, Agg, GroupBy};
+use crate::pivot::{group_key, member_caption, member_class, member_is_selected, member_key,
+    member_matches, member_number, parse_date_ymd, typed_member_value, Agg, GroupBy};
 use crate::pivot_multi::{
     append_calc_item_expr, AxisField, AxisSort, ItemOp, PivotGrid, PivotLayout,
     PivotSpec2, ShowAs, ValueField,
@@ -16,6 +17,16 @@ static NEXT_PIVOT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub fn next_pivot_id() -> u64 {
     NEXT_PIVOT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn available_value_caption(base: &str, used: &HashSet<String>) -> String {
+    let mut caption = base.to_owned();
+    let mut suffix = 2;
+    while used.contains(&caption.to_lowercase()) {
+        caption = format!("{base}{suffix}");
+        suffix += 1;
+    }
+    caption
 }
 
 /// 报表布局（对齐 Excel：压缩 / 大纲 / 表格）
@@ -248,10 +259,75 @@ pub enum TopNKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopNMode {
+    Items,
+    Percent,
+    Sum,
+}
+
+impl TopNMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Items => "项数",
+            Self::Percent => "百分比",
+            Self::Sum => "求和",
+        }
+    }
+
+    pub fn valid_threshold(self, value: f64) -> bool {
+        value.is_finite() && value >= 0.0 && (self != Self::Percent || value <= 100.0)
+    }
+
+    pub fn parse_threshold(self, text: &str) -> Option<f64> {
+        text.trim().parse().ok().filter(|&n| self.valid_threshold(n))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TopNFilter {
     pub kind: TopNKind,
-    pub count: usize,
+    pub mode: TopNMode,
+    pub threshold: f64,
     pub value_idx: usize,
+}
+
+impl TopNFilter {
+    pub fn items(kind: TopNKind, count: usize, value_idx: usize) -> Self {
+        Self { kind, mode: TopNMode::Items, threshold: count as f64, value_idx }
+    }
+
+    /// WPS includes ties at the boundary. Blank measures follow all numeric
+    /// measures in either direction and can be included if the target is unreachable.
+    fn retain(&self, group: &mut Vec<(Vec<String>, Option<f64>)>) {
+        group.sort_unstable_by(|(_, a), (_, b)| match (a, b) {
+            (Some(a), Some(b)) => match self.kind {
+                TopNKind::Top => b.total_cmp(a),
+                TopNKind::Bottom => a.total_cmp(b),
+            },
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        });
+        let mut end = match self.mode {
+            TopNMode::Items => (self.threshold as usize).max(1).min(group.len()),
+            TopNMode::Percent | TopNMode::Sum => {
+                let target = if self.mode == TopNMode::Percent {
+                    group.iter().filter_map(|(_, v)| *v).sum::<f64>() * (self.threshold / 100.0)
+                } else {
+                    self.threshold
+                };
+                let mut cumulative = 0.0;
+                group.iter().position(|(_, v)| v.is_some_and(|v| {
+                    cumulative += v;
+                    cumulative >= target
+                })).map_or(group.len(), |i| i + 1)
+            }
+        };
+        while end < group.len() && group[end].1 == group[end - 1].1 {
+            end += 1;
+        }
+        group.truncate(end);
+    }
 }
 
 /// 行/列轴字段扩展配置（独立于 AxisField，保证既有 137 处 struct 字面量零破坏）
@@ -260,7 +336,21 @@ pub struct AxisFieldExt {
     pub hidden_items: Vec<String>,
     pub sort: FieldSortMode,
     pub top_n: Option<TopNFilter>,
+    pub label_filter: Option<crate::pivot_field_filter::PivotPredicate>,
+    pub date_filter: Option<crate::pivot_field_filter::date::DateFilter>,
+    pub value_filter: Option<(usize, crate::pivot_field_filter::PivotPredicate)>,
     pub show_subtotal: bool,
+    pub repeat_labels: bool,
+    pub blank_line: bool,
+    /// Native PivotItem.ShowDetail applies to the field member across its parents.
+    pub collapsed_items: Vec<String>,
+}
+
+impl AxisFieldExt {
+    pub fn is_filtered(&self) -> bool {
+        !self.hidden_items.is_empty() || self.top_n.is_some()
+            || self.label_filter.is_some() || self.date_filter.is_some() || self.value_filter.is_some()
+    }
 }
 
 impl Default for AxisFieldExt {
@@ -269,7 +359,13 @@ impl Default for AxisFieldExt {
             hidden_items: Vec::new(),
             sort: FieldSortMode::PinyinAsc,
             top_n: None,
+            label_filter: None,
+            date_filter: None,
+            value_filter: None,
             show_subtotal: true,
+            repeat_labels: false,
+            blank_line: false,
+            collapsed_items: Vec::new(),
         }
     }
 }
@@ -304,6 +400,9 @@ pub struct PivotSlicerSpec {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PivotTableOptions {
     pub report_layout: ReportLayout,
+    pub data_caption: String,
+    pub hide_values_row: bool,
+    pub merge_labels: bool,
     pub repeat_labels: bool,
     pub row_grand_totals: bool,
     pub col_grand_totals: bool,
@@ -321,9 +420,13 @@ pub struct PivotTableOptions {
     pub autofit_cols: bool,
     pub show_data_bars: bool,
     pub highlight_outliers: bool,
+    /// The native cache option to refresh when an Office application opens the file.
+    pub refresh_on_load: bool,
     pub auto_expand_source: bool,
     pub auto_refresh: bool,
     pub defer_layout_update: bool,
+    /// Page fields with WPS “选择多项” enabled, including a single remaining checked item.
+    pub page_multiple: HashSet<u32>,
     pub row_ext: Vec<AxisFieldExt>,
     pub col_ext: Vec<AxisFieldExt>,
     pub val_ext: Vec<ValueFieldExt>,
@@ -338,6 +441,9 @@ impl Default for PivotTableOptions {
     fn default() -> Self {
         Self {
             report_layout: ReportLayout::Tabular,
+            data_caption: "值".into(),
+            hide_values_row: true,
+            merge_labels: false,
             repeat_labels: false,
             row_grand_totals: true,
             col_grand_totals: true,
@@ -354,9 +460,11 @@ impl Default for PivotTableOptions {
             autofit_cols: true,
             show_data_bars: false,
             highlight_outliers: false,
+            refresh_on_load: false,
             auto_expand_source: true,
             auto_refresh: true,
             defer_layout_update: false,
+            page_multiple: HashSet::new(),
             row_ext: Vec::new(),
             col_ext: Vec::new(),
             val_ext: Vec::new(),
@@ -452,6 +560,8 @@ pub struct PivotGridMeta {
     pub page_filter_offsets: Vec<(u32, u32, u32)>,
     pub header_rows: u32,
     pub row_label_cols: u32,
+    /// Only worksheet merges owned by the report, relative to its anchor.
+    pub label_merges: Vec<crate::merges::MergeRect>,
     pub row_kinds: Vec<PivotRowKind>,
     pub row_indents: Vec<u8>,
     pub row_paths_by_grid_row: Vec<Option<Vec<String>>>,
@@ -466,9 +576,30 @@ pub struct PivotGridMeta {
     pub theme_accent_palette: Option<[[u8; 3]; 12]>,
     pub source_row_count: usize,
     pub matched_row_count: usize,
+    /// Full leaf paths retained by a value filter, including children of collapsed groups.
+    ranked_rows: Option<HashSet<Vec<String>>>,
+    ranked_cols: Option<HashSet<Vec<String>>>,
+    /// Frozen relative-date bounds used by this displayed report, also used when opening details.
+    date_predicates: Vec<(u32, crate::pivot_field_filter::date::PreparedDate)>,
+    date_styles: Option<crate::pivot_field_filter::date::DateStyles>,
+    pub(crate) date_reference_day: Option<f64>,
 }
 
 impl PivotGridMeta {
+    pub fn label_merge_ranges(&self) -> impl Iterator<Item = crate::merges::MergeRect> + '_ {
+        let (row, col) = self.anchor;
+        self.label_merges.iter().map(move |&(a,b,c,d)| (row+a, col+b, row+c, col+d))
+    }
+
+    pub fn remove_label_merges(&self, sheet: &mut Sheet) {
+        if self.label_merges.is_empty() || sheet.merges.is_empty() { return }
+        let owned: HashSet<_> = self.label_merge_ranges().collect();
+        if sheet.merges.iter().any(|r| owned.contains(r)) {
+            sheet.merges.retain(|r| !owned.contains(r));
+            sheet.merges_dirty = true;
+        }
+    }
+
     pub fn contains(&self, r: u32, c: u32) -> bool {
         r >= self.rect.0 && r <= self.rect.2 && c >= self.rect.1 && c <= self.rect.3
     }
@@ -493,7 +624,7 @@ impl PivotGridMeta {
             return None;
         }
         // 只对值列生效（行标签列不触发下钻）
-        if rel_c < self.row_label_cols as usize {
+        if rel_c < self.row_label_cols as usize || self.col_value_idx.get(rel_c)?.is_none() {
             return None;
         }
         let is_grand_row = matches!(rk, PivotRowKind::GrandTotal);
@@ -510,12 +641,12 @@ impl PivotGridMeta {
             .unwrap_or_default();
         let mut parts: Vec<String> = Vec::new();
         if !row_path.is_empty() {
-            parts.push(row_path.join("-"));
+            parts.push(row_path.iter().map(|k| member_caption(k)).collect::<Vec<_>>().join("-"));
         } else if is_grand_row {
             parts.push("总计".into());
         }
         if !col_path.is_empty() {
-            parts.push(col_path.join("-"));
+            parts.push(col_path.iter().map(|k| member_caption(k)).collect::<Vec<_>>().join("-"));
         }
         let label = if parts.is_empty() {
             "明细".into()
@@ -602,6 +733,7 @@ impl PivotTableModel {
     }
 
     pub fn ensure_ext_synced(&mut self) {
+        self.options.page_multiple.retain(|col| self.spec.filters.iter().any(|field| field.col == *col));
         self.options
             .row_ext
             .resize_with(self.spec.rows.len(), AxisFieldExt::default);
@@ -620,6 +752,25 @@ impl PivotTableModel {
             Some(FieldSortMode::Source) => AxisSort::Source,
             _ => AxisSort::Pinyin,
         };
+    }
+
+    /// Data fields share a caption namespace, including repeated uses of the same source column.
+    pub fn value_captions(&self, source: &Sheet) -> Vec<String> {
+        let names = source_field_names(source, self.spec.source);
+        let mut used: HashSet<String> = self.options.calc_fields.iter()
+            .map(|(name, _)| name.to_lowercase()).collect();
+        self.spec.values.iter().map(|field| {
+            let base = field.label.as_deref().filter(|s| !s.is_empty()).map(str::to_owned)
+                .unwrap_or_else(|| {
+                    let name = field.col.checked_sub(self.spec.source.1)
+                        .and_then(|offset| names.get(offset as usize)).cloned()
+                        .unwrap_or_else(|| col_label(field.col));
+                    format!("{}:{name}", crate::pivot::agg_prefix(field.agg))
+                });
+            let caption = available_value_caption(&base, &used);
+            used.insert(caption.to_lowercase());
+            caption
+        }).collect()
     }
 
     pub fn contains_cell(&self, sheet_idx: usize, r: u32, c: u32) -> bool {
@@ -1057,6 +1208,8 @@ pub struct ComputedPivot {
     pub row_kinds_data: Vec<PivotRowKind>,
     pub row_indents_data: Vec<u8>,
     pub value_formats: Vec<Option<String>>,
+    // Column headers have a text view for layout and a typed worksheet cell for formulas and XLSX.
+    header_values: HashMap<(usize, usize), Value>,
 }
 
 // =========================================================================
@@ -1065,6 +1218,7 @@ pub struct ComputedPivot {
 
 #[derive(Clone, Debug)]
 struct RichAcc {
+    error: Option<crate::formula::ErrKind>,
     count_nonempty: u64,
     numeric: u64,
     sum: f64,
@@ -1081,6 +1235,7 @@ struct RichAcc {
 impl RichAcc {
     fn new(need_distinct: bool, need_median: bool) -> Self {
         Self {
+            error: None,
             count_nonempty: 0,
             numeric: 0,
             sum: 0.0,
@@ -1096,7 +1251,7 @@ impl RichAcc {
     }
 
     #[inline]
-    fn push_num_with_key(&mut self, n: f64, exact_distinct_key: Option<&str>) {
+    fn push_number(&mut self, n: f64) {
         if !n.is_finite() {
             return;
         }
@@ -1116,11 +1271,7 @@ impl RichAcc {
             self.has_product = true;
         }
         if let Some(d) = self.distinct.as_mut() {
-            if let Some(key) = exact_distinct_key {
-                d.insert(key.to_string());
-            } else {
-                d.insert(crate::model::format_number(n));
-            }
+            d.insert(crate::model::format_number(n));
         }
         if let Some(s) = self.samples.as_mut() {
             s.push(n);
@@ -1131,23 +1282,16 @@ impl RichAcc {
         let Some(v) = v else { return };
         match v {
             Value::Empty => {}
-            Value::Number(n) => self.push_num_with_key(*n, None),
+            Value::Number(n) => self.push_number(*n),
             other => {
+                if let Value::Error(kind) = other { self.error.get_or_insert(*kind); }
                 other.with_display_str(|t| {
                     if t.is_empty() {
                         return;
                     }
-                    if let Ok(n) = t.trim().parse::<f64>()
-                        && n.is_finite()
-                    {
-                        // 文本型数字（如前导零编码 "001"、18 位身份证/银行卡/订单号）保留原始精确文本键用于非重复计数，
-                        // 避免经 f64 转换丢失精度或发生碰撞
-                        self.push_num_with_key(n, Some(t));
-                    } else {
-                        self.count_nonempty += 1;
-                        if let Some(d) = self.distinct.as_mut() {
-                            d.insert(t.to_string());
-                        }
+                    self.count_nonempty += 1;
+                    if let Some(d) = self.distinct.as_mut() {
+                        d.insert(t.to_string());
                     }
                 });
             }
@@ -1159,6 +1303,7 @@ impl RichAcc {
             return;
         }
         self.count_nonempty += o.count_nonempty;
+        self.error = self.error.or(o.error);
         if o.numeric > 0 {
             let n_a = self.numeric as f64;
             let n_b = o.numeric as f64;
@@ -1196,21 +1341,13 @@ impl RichAcc {
     }
 
     fn finish(&self, agg: Agg) -> Value {
+        if self.count_nonempty == 0 { return Value::Empty; }
+        if !matches!(agg, Agg::Count | Agg::DistinctCount) && let Some(err) = self.error {
+            return Value::Error(err);
+        }
         match agg {
-            Agg::Count => {
-                if self.count_nonempty == 0 {
-                    Value::Empty
-                } else {
-                    Value::Number(self.count_nonempty as f64)
-                }
-            }
-            Agg::CountNums => {
-                if self.numeric == 0 {
-                    Value::Empty
-                } else {
-                    Value::Number(self.numeric as f64)
-                }
-            }
+            Agg::Count => Value::Number(self.count_nonempty as f64),
+            Agg::CountNums => Value::Number(self.numeric as f64),
             Agg::DistinctCount => {
                 let n = self.distinct.as_ref().map(|s| s.len()).unwrap_or(0);
                 if n == 0 {
@@ -1219,53 +1356,41 @@ impl RichAcc {
                     Value::Number(n as f64)
                 }
             }
-            Agg::Sum => {
-                if self.numeric == 0 {
-                    Value::Empty
-                } else {
-                    Value::Number(self.sum)
-                }
-            }
+            Agg::Sum => Value::Number(self.sum),
             Agg::Avg => {
                 if self.numeric == 0 {
-                    Value::Text("#DIV/0!".into())
+                    Value::Error(crate::formula::ErrKind::Div0)
                 } else {
                     Value::Number(self.sum / self.numeric as f64)
                 }
             }
-            Agg::Max => self.max.map(Value::Number).unwrap_or(Value::Empty),
-            Agg::Min => self.min.map(Value::Number).unwrap_or(Value::Empty),
-            Agg::Product => {
-                if self.has_product {
-                    Value::Number(self.product)
-                } else {
-                    Value::Empty
-                }
-            }
+            Agg::Max => Value::Number(self.max.unwrap_or(0.0)),
+            Agg::Min => Value::Number(self.min.unwrap_or(0.0)),
+            Agg::Product => Value::Number(if self.has_product { self.product } else { 0.0 }),
             Agg::Var => {
                 if self.numeric < 2 {
-                    Value::Text("#DIV/0!".into())
+                    Value::Error(crate::formula::ErrKind::Div0)
                 } else {
                     Value::Number((self.m2 / (self.numeric - 1) as f64).max(0.0))
                 }
             }
             Agg::VarP => {
                 if self.numeric == 0 {
-                    Value::Text("#DIV/0!".into())
+                    Value::Error(crate::formula::ErrKind::Div0)
                 } else {
                     Value::Number((self.m2 / self.numeric as f64).max(0.0))
                 }
             }
             Agg::StdDev => {
                 if self.numeric < 2 {
-                    Value::Text("#DIV/0!".into())
+                    Value::Error(crate::formula::ErrKind::Div0)
                 } else {
                     Value::Number((self.m2 / (self.numeric - 1) as f64).max(0.0).sqrt())
                 }
             }
             Agg::StdDevP => {
                 if self.numeric == 0 {
-                    Value::Text("#DIV/0!".into())
+                    Value::Error(crate::formula::ErrKind::Div0)
                 } else {
                     Value::Number((self.m2 / self.numeric as f64).max(0.0).sqrt())
                 }
@@ -1554,12 +1679,45 @@ pub struct FieldProfile {
     pub samples: Vec<String>,
 }
 
-fn header_name(sheet: &Sheet, r: u32, c: u32) -> String {
-    sheet
-        .get(r, c)
-        .map(|x| x.value.display())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| col_label(c))
+/// WPS defaults mixed or date fields to Count. Missing cells in an otherwise
+/// numeric field do not change Sum. Inspect the selected column, including
+/// records beyond the field-list preview sample.
+pub fn default_value_aggregation(
+    sheet: &Sheet,
+    styles: &StyleTable,
+    source: (u32, u32, u32, u32),
+    col: u32,
+) -> Agg {
+    let mut has_number = false;
+    if source.0 < source.2 && (source.1..=source.3).contains(&col) {
+        for (pos, cell) in sheet.iter_rect_views((source.0 + 1, col, source.2, col)) {
+            match cell.value().as_ref() {
+                Value::Empty => continue,
+                Value::Number(_) if !crate::style::is_date_format(&styles.get(sheet.style_of(pos.row, col)).format) => {
+                    has_number = true;
+                }
+                _ => return Agg::Count,
+            }
+        }
+    }
+    if has_number { Agg::Sum } else { Agg::Count }
+}
+
+/// Cache field names are unique without changing the source worksheet's headers.
+pub fn source_field_names(sheet: &Sheet, source: (u32, u32, u32, u32)) -> Vec<String> {
+    let mut occurrences = HashMap::<String, usize>::new();
+    (source.1..=source.3).map(|col| {
+        let mut name = sheet.value_ref(source.0, col).as_ref().display();
+        if name.is_empty() {
+            name = col_label(col);
+        }
+        loop {
+            let count = occurrences.entry(name.to_lowercase()).or_default();
+            *count += 1;
+            if *count == 1 { return name; }
+            name.push_str(&count.to_string());
+        }
+    }).collect()
 }
 
 /// 扫描源表表头与数据列（大表采前 4000 行即可获得精准画像），供侧栏悬停提示与智能推荐使用。
@@ -1577,8 +1735,7 @@ pub fn profile_source_fields(
     };
     let sample_end = r2.min(first.saturating_add(3999));
     let mut out = Vec::with_capacity((c2.saturating_sub(c1) + 1) as usize);
-    for c in c1..=c2 {
-        let name = header_name(sheet, r1, c);
+    for (c, name) in (c1..=c2).zip(source_field_names(sheet, source)) {
         let mut non_empty = 0usize;
         let mut num_cnt = 0usize;
         let mut date_cnt = 0usize;
@@ -1961,6 +2118,24 @@ pub struct DistinctFieldItem {
     pub label: String,
 }
 
+/// Typed identity for a worksheet member; the cell's number format distinguishes dates.
+pub fn source_member_key(sheet: &Sheet, styles: &StyleTable, row: u32, col: u32, group: &GroupBy) -> String {
+    let raw = sheet.value_ref(row, col);
+    let date = matches!(raw.as_ref(), Value::Number(n) if
+        crate::style::is_calendar_format(&styles.get(sheet.style_of(row, col)).format)
+        && crate::formula::serial_to_date_pub(*n).is_some());
+    crate::pivot::typed_member_key(raw.as_ref(), group, date)
+}
+
+fn cached_source_key(sheet: &Sheet, styles: Option<&crate::pivot_field_filter::date::DateStyles>,
+    row: u32, col: u32, group: &GroupBy) -> String {
+    let raw = sheet.value_ref(row, col);
+    let date = matches!(raw.as_ref(), Value::Number(n) if
+        styles.is_some_and(|s| s.contains(sheet.style_of(row, col)))
+        && crate::formula::serial_to_date_pub(*n).is_some());
+    crate::pivot::typed_member_key(raw.as_ref(), group, date)
+}
+
 /// 将有效 Excel 日期序列号格式化为清晰、无损日的展示标签（与 Excel 透视筛选器一致，如 `2021/8/1`）。
 /// 若包含非零时间分量则附加 `H:MM:SS`，确保不同日期/时刻不会发生标签折叠。
 pub fn format_date_serial_label(serial: f64) -> Option<String> {
@@ -2042,7 +2217,7 @@ pub fn pivot_item_matches_query(item: &DistinctFieldItem, query: &str) -> bool {
         return true;
     }
     let lbl = item.label.to_lowercase();
-    if lbl.contains(&q) || item.key.to_lowercase().contains(&q) {
+    if lbl.contains(&q) || member_caption(&item.key).to_lowercase().contains(&q) {
         return true;
     }
     if lbl.contains('/') {
@@ -2082,8 +2257,7 @@ pub fn distinct_field_items_with_styles(
     if first > r2 {
         return Vec::new();
     }
-    let col_is_date = *group == GroupBy::None
-        && styles.is_some_and(|st| is_date_formatted_col(sheet, st, source, col));
+    let date_styles = styles.map(crate::pivot_field_filter::date::DateStyles::new);
     let total_rows = (r2 - first + 1) as usize;
     // key -> (formatted_label, optional_date_serial_for_chronological_sort)
     let mut map: HashMap<String, (String, Option<f64>)> = HashMap::new();
@@ -2096,24 +2270,9 @@ pub fn distinct_field_items_with_styles(
             return;
         }
         non_empty_rows += 1;
-        let k = group_key(v, group);
-        if k.is_empty() {
-            has_blank = true;
-            return;
-        }
-        let mut date_info: Option<(String, f64)> = None;
-        if *group == GroupBy::None
-            && let Value::Number(n) = v
-        {
-            let cell_is_date = col_is_date
-                || styles.is_some_and(|st| {
-                    let fmt = &st.get(sheet.style_of(r, col)).format;
-                    !fmt.is_empty() && crate::style::is_calendar_format(fmt)
-                });
-            if cell_is_date && let Some(formatted) = format_date_serial_label(*n) {
-                date_info = Some((formatted, *n));
-            }
-        }
+        let k = cached_source_key(sheet, date_styles.as_ref(), r, col, group);
+        let date_info = crate::pivot::member_date(&k)
+            .and_then(|n| Some((format_date_serial_label(n)?, n)));
         match map.get_mut(&k) {
             Some(entry) => {
                 if entry.1.is_none()
@@ -2126,7 +2285,7 @@ pub fn distinct_field_items_with_styles(
             None => {
                 let (label, serial) = match date_info {
                     Some((formatted, s)) => (formatted, Some(s)),
-                    None => (k.clone(), None),
+                    None => (member_caption(&k).into_owned(), None),
                 };
                 map.insert(k, (label, serial));
             }
@@ -2159,14 +2318,12 @@ pub fn distinct_field_items_with_styles(
         (Some(sa), Some(sb)) => sa
             .total_cmp(&sb)
             .then_with(|| a.2.key.cmp(&b.2.key)),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => a.1.cmp(&b.1).then_with(|| a.2.label.cmp(&b.2.label)),
+        _ => compare_members(&a.2.key, &b.2.key, &a.1, &b.1),
     });
     let mut out: Vec<DistinctFieldItem> = items.into_iter().map(|(_, _, it)| it).collect();
-    if has_blank {
+    if has_blank && (*group == GroupBy::None || !out.iter().any(|it| it.key == "(空白)")) {
         out.push(DistinctFieldItem {
-            key: "(空白)".into(),
+            key: member_key(&Value::Empty, group),
             label: "(空白)".into(),
         });
     }
@@ -2186,13 +2343,13 @@ pub fn distinct_field_values(
         .collect()
 }
 
-#[inline]
-fn normalize_blank(s: String) -> String {
-    if s.is_empty() {
-        "(空白)".into()
-    } else {
-        s
-    }
+fn compare_members(a: &str, b: &str, sort_a: &[u8], sort_b: &[u8]) -> std::cmp::Ordering {
+    member_class(a).cmp(&member_class(b)).then_with(|| {
+        match (member_number(a), member_number(b)) {
+            (Some(x), Some(y)) => x.total_cmp(&y),
+            _ => sort_a.cmp(sort_b).then_with(|| a.cmp(b)),
+        }
+    })
 }
 
 // =========================================================================
@@ -2200,7 +2357,7 @@ fn normalize_blank(s: String) -> String {
 // =========================================================================
 
 pub fn compute_table(source_sheet: &Sheet, model: &PivotTableModel) -> ComputedPivot {
-    compute_table_inner(source_sheet, None, model)
+    compute_table_inner(source_sheet, None, model, None)
 }
 
 /// 带工作簿样式表的透视表计算：可将带日期格式的序列号在页筛选单项、行/列标签及小计中渲染为易读日期（如 `2021/8/1`），
@@ -2210,20 +2367,22 @@ pub fn compute_table_with_styles(
     styles: &StyleTable,
     model: &PivotTableModel,
 ) -> ComputedPivot {
-    compute_table_inner(source_sheet, Some(styles), model)
+    compute_table_inner(source_sheet, Some(styles), model, None)
 }
 
-fn compute_table_inner(
+pub(crate) fn compute_table_inner(
     source_sheet: &Sheet,
     styles: Option<&StyleTable>,
     model: &PivotTableModel,
+    cached_date: Option<f64>,
 ) -> ComputedPivot {
     let spec = &model.spec;
     let opts = &model.options;
     let (r1, c1, r2, c2) = spec.source;
     let n_src_cols = (c2.saturating_sub(c1) + 1) as usize;
-    let src_headers: Vec<String> = (c1..=c2).map(|c| header_name(source_sheet, r1, c)).collect();
-    let hdr = |col: u32| header_name(source_sheet, r1, col);
+    let src_headers = source_field_names(source_sheet, spec.source);
+    let hdr = |col: u32| col.checked_sub(c1)
+        .and_then(|i| src_headers.get(i as usize)).cloned().unwrap_or_else(|| col_label(col));
 
     // 预检引用到的筛选/行/列字段哪些列为日期格式列，避免把序列号原样展示给用户
     let mut date_cols: FxHashSet<u32> = FxHashSet::default();
@@ -2249,13 +2408,15 @@ fn compute_table_inner(
     }
     let fmt_key = |col: u32, group: &GroupBy, raw: &str| -> String {
         if *group == GroupBy::None
-            && date_cols.contains(&col)
-            && let Ok(serial) = raw.parse::<f64>()
+            && let Some(serial) = crate::pivot::member_date(raw).or_else(|| {
+                (date_cols.contains(&col) && crate::pivot::legacy_ambiguous(raw))
+                    .then(|| member_number(raw).or_else(|| raw.parse().ok())).flatten()
+            })
             && let Some(date_str) = format_date_serial_label(serial)
         {
             return date_str;
         }
-        raw.to_string()
+        member_caption(raw).into_owned()
     };
     let fmt_row_key = |depth: usize, raw: &str| -> String {
         spec.rows
@@ -2266,6 +2427,19 @@ fn compute_table_inner(
         spec.cols
             .get(depth)
             .map_or_else(|| raw.to_string(), |cf| fmt_key(cf.col, &cf.group, raw))
+    };
+    let cell_label = |col: u32, group: &GroupBy, raw: &str| -> Value {
+        if *group == GroupBy::None
+            && crate::pivot::member_date(raw).is_none()
+            && let Some(value) = typed_member_value(raw)
+        {
+            return value;
+        }
+        Value::text(fmt_key(col, group, raw))
+    };
+    let row_label = |depth: usize, raw: &str| {
+        let field = &spec.rows[depth];
+        cell_label(field.col, &field.group, raw)
     };
 
     // 解析计算字段
@@ -2298,12 +2472,19 @@ fn compute_table_inner(
         .filters
         .iter()
         .map(|f| {
+            let selected_count = if f.keep.iter().any(|key| crate::pivot::legacy_ambiguous(key)) {
+                let selected = f.keep.iter().map(String::as_str).collect::<HashSet<_>>();
+                distinct_field_items_with_styles(source_sheet, styles, spec.source, f.col, &GroupBy::None)
+                    .iter().filter(|item| member_is_selected(&item.key, &selected)).count()
+            } else {
+                f.keep.len()
+            };
             let label = if f.keep.is_empty() {
                 "(全部)".to_string()
-            } else if f.keep.len() == 1 {
+            } else if f.keep.len() == 1 && selected_count <= 1 {
                 fmt_key(f.col, &GroupBy::None, &f.keep[0])
             } else {
-                format!("(多项：{} 项)", f.keep.len())
+                format!("(多项：{} 项)", selected_count)
             };
             (hdr(f.col), label)
         })
@@ -2318,6 +2499,19 @@ fn compute_table_inner(
         .collect();
 
     // 预编译行/列各层隐藏项
+    let date_system = crate::formula::current_date_system();
+    let date_reference_day = opts.row_ext.iter().chain(&opts.col_ext)
+        .any(|f| f.date_filter.is_some())
+        .then(|| cached_date.unwrap_or_else(|| crate::pivot_field_filter::date::today(date_system)));
+    let date_predicates: Vec<_> = spec.rows.iter().zip(&opts.row_ext)
+        .chain(spec.cols.iter().zip(&opts.col_ext))
+        .filter_map(|(axis, ext)| {
+            let predicate = ext.date_filter?.prepare(date_system, date_reference_day?)?;
+            Some((axis.col, predicate))
+        })
+        .collect();
+    let date_styles = styles.map(crate::pivot_field_filter::date::DateStyles::new)
+        .or_else(|| model.last_meta.date_styles.clone());
     let row_hidden: Vec<FxHashSet<&str>> = spec
         .rows
         .iter()
@@ -2342,7 +2536,7 @@ fn compute_table_inner(
         .collect();
 
     // 聚合容器：row_path -> col_path -> (Vec<RichAcc>, Option<Vec<f64>> source-col sums)
-    type CellBucket = (Vec<RichAcc>, Vec<f64>);
+    type CellBucket = (Vec<RichAcc>, Vec<f64>, usize);
     let make_bucket = || -> CellBucket {
         let accs = (0..base_val_count)
             .map(|vi| RichAcc::new(need_distinct[vi], need_median[vi]))
@@ -2352,7 +2546,7 @@ fn compute_table_inner(
         } else {
             Vec::new()
         };
-        (accs, sums)
+        (accs, sums, 0)
     };
 
     let mut data: BTreeMap<Vec<String>, BTreeMap<Vec<String>, CellBucket>> = BTreeMap::new();
@@ -2391,9 +2585,7 @@ fn compute_table_inner(
             // 2. 页筛选
             let mut pass = true;
             for (fc, allowed) in &compiled_page_filters {
-                let raw = source_sheet.value_ref(r, *fc);
-                let disp = normalize_blank(raw.display());
-                if !allowed.contains(disp.as_str()) {
+                if !member_is_selected(&cached_source_key(source_sheet, date_styles.as_ref(), r, *fc, &GroupBy::None), allowed) {
                     pass = false;
                     break;
                 }
@@ -2401,12 +2593,19 @@ fn compute_table_inner(
             if !pass {
                 continue;
             }
+            if date_predicates.iter().any(|(col, filter)| {
+                date_styles.as_ref().is_some_and(|s| !s.contains(source_sheet.style_of(r, *col)))
+                    || !filter.matches(source_sheet.value_ref(r, *col).as_ref(), date_system)
+            }) {
+                continue;
+            }
             // 3. 计算行/列路径并检查轴隐藏项
             let mut rpath = Vec::with_capacity(spec.rows.len());
             for (i, rf) in spec.rows.iter().enumerate() {
-                let raw = source_sheet.value_ref(r, rf.col);
-                let k = normalize_blank(group_key(raw.as_ref(), &rf.group));
-                if !row_hidden[i].is_empty() && row_hidden[i].contains(k.as_str()) {
+                let k = cached_source_key(source_sheet, date_styles.as_ref(), r, rf.col, &rf.group);
+                if member_is_selected(&k, &row_hidden[i])
+                    || opts.row_ext.get(i).and_then(|e| e.label_filter.as_ref())
+                        .is_some_and(|f| !f.matches_caption(&fmt_row_key(i, &k))) {
                     pass = false;
                     break;
                 }
@@ -2417,9 +2616,10 @@ fn compute_table_inner(
             }
             let mut cpath = Vec::with_capacity(spec.cols.len());
             for (i, cf) in spec.cols.iter().enumerate() {
-                let raw = source_sheet.value_ref(r, cf.col);
-                let k = normalize_blank(group_key(raw.as_ref(), &cf.group));
-                if !col_hidden[i].is_empty() && col_hidden[i].contains(k.as_str()) {
+                let k = cached_source_key(source_sheet, date_styles.as_ref(), r, cf.col, &cf.group);
+                if member_is_selected(&k, &col_hidden[i])
+                    || opts.col_ext.get(i).and_then(|e| e.label_filter.as_ref())
+                        .is_some_and(|f| !f.matches_caption(&fmt_col_key(i, &k))) {
                     pass = false;
                     break;
                 }
@@ -2438,6 +2638,7 @@ fn compute_table_inner(
                 .or_default()
                 .entry(cpath)
                 .or_insert_with(make_bucket);
+            bucket.2 += 1;
             for (vi, vf) in spec.values.iter().enumerate() {
                 let v = source_sheet.value_ref(r, vf.col);
                 bucket.0[vi].push(Some(v.as_ref()));
@@ -2445,16 +2646,8 @@ fn compute_table_inner(
             if has_calc_fields {
                 for ci in 0..n_src_cols {
                     let v = source_sheet.value_ref(r, c1 + ci as u32);
-                    match v.as_ref() {
-                        Value::Number(n) if n.is_finite() => bucket.1[ci] += *n,
-                        Value::Text(t) => {
-                            if let Ok(n) = t.trim().parse::<f64>()
-                                && n.is_finite()
-                            {
-                                bucket.1[ci] += n;
-                            }
-                        }
-                        _ => {}
+                    if let Value::Number(n) = v.as_ref() && n.is_finite() {
+                        bucket.1[ci] += *n;
                     }
                 }
             }
@@ -2462,6 +2655,7 @@ fn compute_table_inner(
     }
 
     let merge_bucket = |dst: &mut CellBucket, src: &CellBucket| {
+        dst.2 += src.2;
         for (d, s) in dst.0.iter_mut().zip(src.0.iter()) {
             d.merge(s);
         }
@@ -2477,7 +2671,7 @@ fn compute_table_inner(
             let (_, expr) = &parsed_calc_fields[vi - base_val_count];
             match eval_calc_expr(expr, &bucket.1) {
                 Some(n) if n.is_finite() => Value::Number(n),
-                _ => Value::Text("#DIV/0!".into()),
+                _ => Value::Error(crate::formula::ErrKind::Div0),
             }
         }
     };
@@ -2511,52 +2705,63 @@ fn compute_table_inner(
         }
     }
 
-    // 顶层行 TopN 过滤
-    let mut allowed_top_rows: Option<HashSet<String>> = None;
-    if let Some(topn) = opts.row_ext.first().and_then(|e| e.top_n)
-        && topn.count > 0
-        && !spec.rows.is_empty()
-    {
-        let mut by_top: HashMap<String, CellBucket> = HashMap::new();
-        for (rp, b) in &row_totals_map {
-            let top = rp.first().cloned().unwrap_or_default();
-            let entry = by_top.entry(top).or_insert_with(make_bucket);
-            merge_bucket(entry, b);
+    // WPS ranks the children of each parent separately. Work from inner fields
+    // outward so an outer field's subtotal aggregates its remaining members.
+    let ranked_paths = |totals: &HashMap<Vec<String>, CellBucket>, fields: &[AxisFieldExt]| {
+        // Keep full accepted paths for drill-through, including formatted date captions.
+        let mut allowed: Option<HashSet<Vec<String>>> = fields.iter().any(|f| f.label_filter.is_some())
+            .then(|| totals.keys().cloned().collect());
+        for (depth, field) in fields.iter().enumerate().rev() {
+            let top = field.top_n.filter(|t| t.mode.valid_threshold(t.threshold) && t.value_idx < total_val_count);
+            let value_filter = field.value_filter.as_ref().filter(|(vi, _)| *vi < total_val_count);
+            if top.is_none() && value_filter.is_none() { continue; }
+            let leaves = allowed.get_or_insert_with(|| totals.keys().cloned().collect());
+            let mut prefixes = HashMap::new();
+            for path in leaves.iter().filter(|p| p.len() > depth) {
+                merge_bucket(prefixes.entry(path[..=depth].to_vec()).or_insert_with(make_bucket), &totals[path]);
+            }
+            if let Some((vi, condition)) = value_filter {
+                prefixes.retain(|_, bucket| matches!(finish_slot(bucket, *vi), Value::Number(n) if condition.matches_number(n)));
+            }
+            let Some(top) = top else {
+                leaves.retain(|p| p.len() > depth && prefixes.contains_key(&p[..=depth]));
+                continue;
+            };
+            let mut siblings = HashMap::<Vec<String>, Vec<_>>::new();
+            for (prefix, bucket) in prefixes {
+                let value = match finish_slot(&bucket, top.value_idx) {
+                    Value::Number(n) if n.is_finite() => Some(n),
+                    _ => None,
+                };
+                siblings.entry(prefix[..depth].to_vec()).or_default()
+                    .push((prefix, value));
+            }
+            let mut winners = HashSet::new();
+            for mut group in siblings.into_values() {
+                top.retain(&mut group);
+                winners.extend(group.into_iter().map(|(path, _)| path));
+            }
+            leaves.retain(|p| p.len() > depth && winners.contains(&p[..=depth]));
         }
-        let mut ranked: Vec<(String, f64)> = by_top
-            .into_iter()
-            .map(|(k, b)| (k, metric_of_bucket(&b, topn.value_idx)))
-            .collect();
-        match topn.kind {
-            TopNKind::Top => ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))),
-            TopNKind::Bottom => ranked.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0))),
+        allowed
+    };
+    let ranked_rows = ranked_paths(&row_totals_map, &opts.row_ext);
+    let ranked_cols = ranked_paths(&col_totals_map, &opts.col_ext);
+    if ranked_rows.is_some() || ranked_cols.is_some() {
+        data.retain(|row, columns| {
+            columns.retain(|col, _| ranked_cols.as_ref().is_none_or(|set| set.contains(col)));
+            !columns.is_empty() && ranked_rows.as_ref().is_none_or(|set| set.contains(row))
+        });
+        matched_row_count = data.values().flat_map(|cols| cols.values()).map(|bucket| bucket.2).sum();
+        row_totals_map.clear();
+        col_totals_map.clear();
+        for (row, cols) in &data {
+            let total = row_totals_map.entry(row.clone()).or_insert_with(make_bucket);
+            for (col, bucket) in cols {
+                merge_bucket(total, bucket);
+                merge_bucket(col_totals_map.entry(col.clone()).or_insert_with(make_bucket), bucket);
+            }
         }
-        ranked.truncate(topn.count);
-        allowed_top_rows = Some(ranked.into_iter().map(|(k, _)| k).collect());
-    }
-
-    // 顶层列 TopN 过滤
-    let mut allowed_top_cols: Option<HashSet<String>> = None;
-    if let Some(topn) = opts.col_ext.first().and_then(|e| e.top_n)
-        && topn.count > 0
-        && !spec.cols.is_empty()
-    {
-        let mut by_top: HashMap<String, CellBucket> = HashMap::new();
-        for (cp, b) in &col_totals_map {
-            let top = cp.first().cloned().unwrap_or_default();
-            let entry = by_top.entry(top).or_insert_with(make_bucket);
-            merge_bucket(entry, b);
-        }
-        let mut ranked: Vec<(String, f64)> = by_top
-            .into_iter()
-            .map(|(k, b)| (k, metric_of_bucket(&b, topn.value_idx)))
-            .collect();
-        match topn.kind {
-            TopNKind::Top => ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))),
-            TopNKind::Bottom => ranked.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0))),
-        }
-        ranked.truncate(topn.count);
-        allowed_top_cols = Some(ranked.into_iter().map(|(k, _)| k).collect());
     }
 
     // 递归按层级排序路径（每层遵守各自 FieldSortMode！）
@@ -2607,7 +2812,7 @@ fn compute_table_inner(
                         FieldSortMode::PinyinAsc | FieldSortMode::PinyinDesc
                     ) && !pinyin_keys.contains_key(&p[d])
                     {
-                        pinyin_keys.insert(p[d].clone(), crate::collate::sort_key(&p[d]));
+                        pinyin_keys.insert(p[d].clone(), crate::collate::sort_key(&member_caption(&p[d])));
                     }
                 }
             }
@@ -2625,12 +2830,12 @@ fn compute_table_inner(
                     FieldSortMode::PinyinAsc => {
                         let ka = pinyin_keys.get(&a[d]).map(Vec::as_slice).unwrap_or(&[]);
                         let kb = pinyin_keys.get(&b[d]).map(Vec::as_slice).unwrap_or(&[]);
-                        ka.cmp(kb)
+                        compare_members(&a[d], &b[d], ka, kb)
                     }
                     FieldSortMode::PinyinDesc => {
                         let ka = pinyin_keys.get(&a[d]).map(Vec::as_slice).unwrap_or(&[]);
                         let kb = pinyin_keys.get(&b[d]).map(Vec::as_slice).unwrap_or(&[]);
-                        kb.cmp(ka)
+                        compare_members(&b[d], &a[d], kb, ka)
                     }
                     FieldSortMode::ValueDesc(vi) => {
                         let va = prefix_bucket
@@ -2670,96 +2875,79 @@ fn compute_table_inner(
         out
     };
 
-    let raw_col_paths: Vec<Vec<String>> = col_first
-        .keys()
-        .filter(|cp| {
-            allowed_top_cols
-                .as_ref()
-                .is_none_or(|set| cp.first().is_some_and(|t| set.contains(t)))
-        })
-        .cloned()
-        .collect();
+    let raw_col_paths = col_totals_map.keys().cloned().collect();
     let mut col_paths = sort_paths(raw_col_paths, &opts.col_ext, &col_first, &col_totals_map);
     if col_paths.is_empty() && spec.cols.is_empty() {
         col_paths.push(Vec::new());
     }
 
-    let raw_row_paths: Vec<Vec<String>> = data
-        .keys()
-        .filter(|rp| {
-            allowed_top_rows
-                .as_ref()
-                .is_none_or(|set| rp.first().is_some_and(|t| set.contains(t)))
-        })
-        .cloned()
-        .collect();
+    let raw_row_paths = row_totals_map.keys().cloned().collect();
     let row_paths = sort_paths(raw_row_paths, &opts.row_ext, &row_first, &row_totals_map);
 
     // 5. 构建列槽位（支持列字段多级小计 + 折叠）
     #[derive(Clone, Debug)]
     enum ActiveColSlot {
         Leaf(Vec<String>),
-        Collapsed { prefix: Vec<String>, label: String },
-        Subtotal { prefix: Vec<String>, label: String },
+        Collapsed { prefix: Vec<String> },
+        Subtotal { prefix: Vec<String> },
     }
-    let collapsed_col_set: HashSet<Vec<String>> = opts.collapsed_cols.iter().cloned().collect();
-    let mut col_slots: Vec<ActiveColSlot> = Vec::new();
+    impl ActiveColSlot {
+        fn path(&self) -> &[String] {
+            match self {
+                Self::Leaf(path) => path,
+                Self::Collapsed { prefix } | Self::Subtotal { prefix } => prefix,
+            }
+        }
+
+        fn header_prefix(&self, depth: usize) -> Option<&[String]> {
+            let path = self.path();
+            if matches!(self, Self::Subtotal { .. }) && depth + 1 == path.len() {
+                return None;
+            }
+            path.get(..=depth)
+        }
+    }
+    let mut col_slots = Vec::new();
     if spec.cols.len() >= 2 {
-        let mut ci = 0;
-        while ci < col_paths.len() {
-            let top = col_paths[ci][0].clone();
-            let start = ci;
-            while ci < col_paths.len() && col_paths[ci][0] == top {
-                ci += 1;
-            }
-            let pref = vec![top.clone()];
-            let top_disp = fmt_col_key(0, &top);
-            if collapsed_col_set.contains(&pref) {
-                col_slots.push(ActiveColSlot::Collapsed {
-                    prefix: pref,
-                    label: top_disp,
-                });
+        let (columns, _) = crate::pivot_row_layout::axis_layout(
+            &col_paths, &opts.col_ext, &opts.collapsed_cols, ReportLayout::Tabular, opts.subtotal_pos, false,
+        );
+        for col in columns {
+            let path = &col_paths[col.leaves.start];
+            col_slots.push(if col.kind == PivotRowKind::Detail {
+                ActiveColSlot::Leaf(path.clone())
             } else {
-                for p in &col_paths[start..ci] {
-                    col_slots.push(ActiveColSlot::Leaf(p.clone()));
+                let prefix = path[..=col.depth].to_vec();
+                if col.trailing_total {
+                    ActiveColSlot::Subtotal { prefix }
+                } else {
+                    ActiveColSlot::Collapsed { prefix }
                 }
-                let show_col_sub = opts.subtotal_pos != SubtotalPos::Off
-                    && opts.col_ext.first().map(|e| e.show_subtotal).unwrap_or(true);
-                if show_col_sub {
-                    col_slots.push(ActiveColSlot::Subtotal {
-                        prefix: pref,
-                        label: format!("{top_disp} 汇总"),
-                    });
-                }
-            }
+            });
         }
     } else {
-        for p in &col_paths {
-            col_slots.push(ActiveColSlot::Leaf(p.clone()));
-        }
+        col_slots.extend(col_paths.iter().cloned().map(ActiveColSlot::Leaf));
     }
 
     // 6. 计算表头维度与列布局
     let row_label_cols = if spec.rows.is_empty() {
-        1
+        usize::from(!spec.cols.is_empty() && total_val_count == 1)
     } else if opts.report_layout == ReportLayout::Compact {
         1
     } else {
         spec.rows.len()
     };
-    let show_col_grand = !spec.cols.is_empty() && opts.col_grand_totals && total_val_count > 0;
-    let grand_block = if show_col_grand { total_val_count } else { 0 };
-    let data_col_count = col_slots.len() * total_val_count.max(1);
+    let show_col_grand = !spec.cols.is_empty() && opts.row_grand_totals;
+    let slot_width = if spec.cols.is_empty() { total_val_count } else { total_val_count.max(1) };
+    let grand_block = if show_col_grand { slot_width } else { 0 };
+    let data_col_count = col_slots.len() * slot_width;
     let grand_base = row_label_cols + data_col_count;
-    let total_cols = (grand_base + grand_block).max(row_label_cols);
+    let total_cols = (grand_base + grand_block).max(1);
 
+    let value_captions = model.value_captions(source_sheet);
     let val_caption = |vi: usize| -> String {
         if vi < base_val_count {
-            let v = &spec.values[vi];
-            v.label
-                .clone()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("{}:{}", crate::pivot::agg_prefix(v.agg), hdr(v.col)))
+            value_captions[vi].clone()
         } else {
             parsed_calc_fields[vi - base_val_count].0.clone()
         }
@@ -2767,6 +2955,8 @@ fn compute_table_inner(
 
     // 表头构建
     let mut headers: Vec<Vec<String>> = Vec::new();
+    let mut header_values = HashMap::new();
+    let mut column_merges = Vec::new();
     let mut meta = PivotGridMeta {
         anchor: model.anchor,
         body_cols: total_cols.max(1) as u32,
@@ -2779,6 +2969,11 @@ fn compute_table_inner(
         theme_accent_palette: model.last_meta.theme_accent_palette,
         source_row_count,
         matched_row_count,
+        ranked_rows,
+        ranked_cols,
+        date_predicates,
+        date_styles,
+        date_reference_day,
         ..Default::default()
     };
 
@@ -2833,20 +3028,24 @@ fn compute_table_inner(
         let gc = grand_base + vi;
         if gc < total_cols {
             col_is_grand_total[gc] = true;
-            col_value_idx[gc] = Some(vi);
+            col_value_idx[gc] = (vi < total_val_count).then_some(vi);
         }
     }
 
     // 生成表头行（0 列字段 = 1 行；1 列字段 = 2 行或 3 行；多列字段 = depth + 1 行）
     if spec.cols.is_empty() {
+        if total_val_count > 1 && !opts.hide_values_row {
+            let mut title = vec![String::new(); total_cols];
+            title[row_label_cols] = opts.data_caption.clone();
+            headers.push(title);
+        }
+        let field_header_row = head_start_row + headers.len() as u32;
         let mut h = vec![String::new(); total_cols];
-        if spec.rows.is_empty() {
-            h[0] = "汇总".into();
-        } else if opts.report_layout == ReportLayout::Compact {
+        if !spec.rows.is_empty() && opts.report_layout == ReportLayout::Compact {
             h[0] = "行标签".into();
-            let active = opts.row_ext.iter().any(|e| !e.hidden_items.is_empty() || e.top_n.is_some());
+            let active = opts.row_ext.iter().any(AxisFieldExt::is_filtered);
             meta.filter_buttons.push(PivotFilterButton {
-                row: head_start_row,
+                row: field_header_row,
                 col: c0,
                 target: PivotFilterTarget::RowField(0),
                 active,
@@ -2858,9 +3057,9 @@ fn compute_table_inner(
                 let active = opts
                     .row_ext
                     .get(i)
-                    .is_some_and(|e| !e.hidden_items.is_empty() || e.top_n.is_some());
+                    .is_some_and(AxisFieldExt::is_filtered);
                 meta.filter_buttons.push(PivotFilterButton {
-                    row: head_start_row,
+                    row: field_header_row,
                     col: c0 + i as u32,
                     target: PivotFilterTarget::RowField(i),
                     active,
@@ -2882,11 +3081,9 @@ fn compute_table_inner(
         // - 多值字段（>= 2 个）：`col_depth + 2` 行表头；追加底行放行字段名与各列值字段名。
         let has_multi_vals = total_val_count > 1;
         let fill_row_headers = |row_vec: &mut [String], target_row: u32, buttons: &mut Vec<PivotFilterButton>| {
-            if spec.rows.is_empty() {
-                row_vec[0] = "汇总".into();
-            } else if opts.report_layout == ReportLayout::Compact {
+            if !spec.rows.is_empty() && opts.report_layout == ReportLayout::Compact {
                 row_vec[0] = "行标签".into();
-                let active = opts.row_ext.iter().any(|e| !e.hidden_items.is_empty() || e.top_n.is_some());
+                let active = opts.row_ext.iter().any(AxisFieldExt::is_filtered);
                 buttons.push(PivotFilterButton {
                     row: target_row,
                     col: c0,
@@ -2900,7 +3097,7 @@ fn compute_table_inner(
                     let active = opts
                         .row_ext
                         .get(i)
-                        .is_some_and(|e| !e.hidden_items.is_empty() || e.top_n.is_some());
+                        .is_some_and(AxisFieldExt::is_filtered);
                     buttons.push(PivotFilterButton {
                         row: target_row,
                         col: c0 + i as u32,
@@ -2914,84 +3111,87 @@ fn compute_table_inner(
 
         // 第 0 行：列字段标签行（单值字段时左上角放值字段标题，右侧放列字段名与列筛选下拉按钮）
         let mut top_h = vec![String::new(); total_cols];
-        if !has_multi_vals && total_val_count == 1 {
+        if !spec.rows.is_empty() && total_val_count == 1 {
             top_h[0] = val_caption(0);
         }
-        for (di, cf) in spec.cols.iter().enumerate() {
+        let compact = opts.report_layout == ReportLayout::Compact;
+        let visible_fields = if compact { 1 } else { spec.cols.len() };
+        for (di, cf) in spec.cols.iter().take(visible_fields).enumerate() {
             let gc = (row_label_cols + di).min(total_cols - 1);
-            top_h[gc] = hdr(cf.col);
-            let active = opts
-                .col_ext
-                .get(di)
-                .is_some_and(|e| !e.hidden_items.is_empty() || e.top_n.is_some());
+            top_h[gc] = if compact { "列标签".into() } else { hdr(cf.col) };
+            let active = if compact {
+                opts.col_ext.iter().any(AxisFieldExt::is_filtered)
+            } else {
+                opts.col_ext.get(di).is_some_and(AxisFieldExt::is_filtered)
+            };
             meta.filter_buttons.push(PivotFilterButton {
-                row: head_start_row,
-                col: c0 + gc as u32,
-                target: PivotFilterTarget::ColField(di),
-                active,
-                label: top_h[gc].clone(),
+                row: head_start_row, col: c0 + gc as u32,
+                target: PivotFilterTarget::ColField(di), active, label: hdr(cf.col),
             });
+        }
+        if has_multi_vals && !compact && let Some(cell) = top_h.get_mut(row_label_cols + spec.cols.len()) {
+            *cell = opts.data_caption.clone();
         }
         headers.push(top_h);
 
-        // 中间层级：每层列标签
         let col_depth = spec.cols.len();
-        for lvl in 0..col_depth {
+        let first_label_row = meta.page_filter_rows + 1;
+        let last_label_row = first_label_row + col_depth as u32 - 1 + u32::from(has_multi_vals);
+        for (lvl, field) in spec.cols.iter().enumerate() {
             let mut h = vec![String::new(); total_cols];
-            let hr = head_start_row + 1 + lvl as u32;
-            let mut prev_top = String::new();
-            for (si, slot) in col_slots.iter().enumerate() {
-                let gc = row_label_cols + si * total_val_count.max(1);
-                if gc >= total_cols {
-                    continue;
-                }
-                match slot {
-                    ActiveColSlot::Leaf(p) => {
-                        if let Some(lbl) = p.get(lvl) {
-                            let disp = fmt_col_key(lvl, lbl);
-                            if lvl == 0 && col_depth >= 2 {
-                                if *lbl != prev_top {
-                                    h[gc] = disp;
-                                    prev_top = lbl.clone();
-                                    meta.collapse_buttons.push(PivotCollapseButton {
-                                        row: hr,
-                                        col: c0 + gc as u32,
-                                        is_row: false,
-                                        path: vec![lbl.clone()],
-                                        collapsed: false,
-                                    });
-                                }
-                            } else {
-                                h[gc] = disp;
+            let label_row = first_label_row + lvl as u32;
+            let hr = r0 + label_row;
+            let repeat = !opts.merge_labels && (opts.repeat_labels || opts.col_ext.get(lvl).is_some_and(|f| f.repeat_labels));
+            let mut i = 0;
+            while i < col_slots.len() {
+                let slot = &col_slots[i];
+                let gc = row_label_cols + i * slot_width;
+                let Some(prefix) = slot.header_prefix(lvl) else {
+                    if matches!(slot, ActiveColSlot::Subtotal { .. }) && slot.path().len() == lvl + 1 {
+                        let label = fmt_col_key(lvl, &slot.path()[lvl]);
+                        for vi in 0..slot_width {
+                            let col = (gc + vi) as u32;
+                            h[gc + vi] = if has_multi_vals { format!("{label} {}", val_caption(vi)) } else { format!("{label} 汇总") };
+                            if opts.merge_labels && label_row < last_label_row {
+                                column_merges.push((label_row, col, last_label_row, col));
                             }
                         }
+                    } else if opts.merge_labels && slot_width > 1 && matches!(slot, ActiveColSlot::Collapsed { .. }) {
+                        column_merges.push((label_row, gc as u32, label_row, (gc + slot_width - 1) as u32));
                     }
-                    ActiveColSlot::Collapsed { prefix, label } => {
-                        if lvl == 0 {
-                            h[gc] = label.clone();
-                            prev_top = label.clone();
-                            meta.collapse_buttons.push(PivotCollapseButton {
-                                row: hr,
-                                col: c0 + gc as u32,
-                                is_row: false,
-                                path: prefix.clone(),
-                                collapsed: true,
-                            });
-                        }
-                    }
-                    ActiveColSlot::Subtotal { label, .. } => {
-                        if lvl == 0 {
-                            h[gc] = label.clone();
-                        }
-                    }
+                    i += 1;
+                    continue;
+                };
+                // A group spans its descendants and their subtotals, up to its own subtotal.
+                let mut end = i + 1;
+                while end < col_slots.len() && col_slots[end].header_prefix(lvl) == Some(prefix) {
+                    end += 1;
                 }
+                let next_col = row_label_cols + end * slot_width;
+                let label_end = if repeat { next_col } else { gc + 1 };
+                let value = cell_label(field.col, &field.group, &prefix[lvl]);
+                let label = value.display();
+                for (c, cell) in h.iter_mut().enumerate().take(label_end).skip(gc) {
+                    cell.clone_from(&label);
+                    if !matches!(value, Value::Text(_)) { header_values.insert((headers.len(), c), value.clone()); }
+                }
+                if opts.merge_labels && next_col > gc + 1 {
+                    column_merges.push((label_row, gc as u32, label_row, (next_col - 1) as u32));
+                }
+                if lvl + 1 < col_depth {
+                    meta.collapse_buttons.push(PivotCollapseButton {
+                        row: hr, col: c0 + gc as u32, is_row: false, path: prefix.to_vec(),
+                        collapsed: matches!(slot, ActiveColSlot::Collapsed { .. }) && slot.path().len() == lvl + 1,
+                    });
+                }
+                i = end;
             }
             if lvl == 0 && show_col_grand {
-                if total_val_count == 1 {
-                    h[grand_base] = "总计".into();
-                } else {
-                    for vi in 0..total_val_count {
-                        h[grand_base + vi] = format!("{} 汇总", val_caption(vi));
+                for vi in 0..slot_width {
+                    h[grand_base + vi] = if has_multi_vals { format!("{}汇总", val_caption(vi)) } else { "总计".into() };
+                    if opts.merge_labels && label_row < last_label_row {
+                        let c = (grand_base + vi) as u32;
+                        column_merges.push((label_row, c, last_label_row, c));
                     }
                 }
             }
@@ -3006,18 +3206,12 @@ fn compute_table_inner(
             let last_head_row = head_start_row + headers.len() as u32;
             let mut bottom_h = vec![String::new(); total_cols];
             fill_row_headers(&mut bottom_h, last_head_row, &mut meta.filter_buttons);
-            for (si, _) in col_slots.iter().enumerate() {
+            for (si, slot) in col_slots.iter().enumerate() {
+                if matches!(slot, ActiveColSlot::Subtotal { .. }) { continue; }
                 let base_c = row_label_cols + si * total_val_count;
                 for vi in 0..total_val_count {
                     if base_c + vi < total_cols {
                         bottom_h[base_c + vi] = val_caption(vi);
-                    }
-                }
-            }
-            if show_col_grand {
-                for vi in 0..total_val_count {
-                    if grand_base + vi < total_cols {
-                        bottom_h[grand_base + vi] = val_caption(vi);
                     }
                 }
             }
@@ -3065,12 +3259,6 @@ fn compute_table_inner(
         Vec::new()
     };
 
-    let col_allowed = |cp: &Vec<String>| -> bool {
-        allowed_top_cols
-            .as_ref()
-            .is_none_or(|set| cp.first().is_some_and(|t| set.contains(t)))
-    };
-
     let eval_parent_col_totals_for_cm =
         |cols_map: &BTreeMap<Vec<String>, CellBucket>| -> HashMap<(Vec<String>, usize), f64> {
             let mut out = HashMap::new();
@@ -3081,7 +3269,7 @@ fn compute_table_inner(
                 let mut merged = make_bucket();
                 let mut matched = false;
                 for (cp, b) in cols_map {
-                    if cp.starts_with(pref) && col_allowed(cp) {
+                    if cp.starts_with(pref) {
                         merge_bucket(&mut merged, b);
                         matched = true;
                     }
@@ -3103,11 +3291,9 @@ fn compute_table_inner(
     let eval_row_totals_for_cm = |cols_map: &BTreeMap<Vec<String>, CellBucket>| -> Vec<Option<f64>> {
         let mut row_all = make_bucket();
         let mut matched = false;
-        for (cp, b) in cols_map {
-            if col_allowed(cp) {
-                merge_bucket(&mut row_all, b);
-                matched = true;
-            }
+        for b in cols_map.values() {
+            merge_bucket(&mut row_all, b);
+            matched = true;
         }
         if !matched {
             return vec![None; total_val_count];
@@ -3136,7 +3322,7 @@ fn compute_table_inner(
                 ActiveColSlot::Collapsed { prefix, .. }
                 | ActiveColSlot::Subtotal { prefix, .. } => {
                     for (cp, b) in cols_map {
-                        if cp.starts_with(prefix) && col_allowed(cp) {
+                        if cp.starts_with(prefix) {
                             merge_bucket(&mut merged, b);
                             matched = true;
                         }
@@ -3154,11 +3340,9 @@ fn compute_table_inner(
         if show_col_grand {
             let mut row_all = make_bucket();
             let mut matched = false;
-            for (cp, b) in cols_map {
-                if col_allowed(cp) {
-                    merge_bucket(&mut row_all, b);
-                    matched = true;
-                }
+            for b in cols_map.values() {
+                merge_bucket(&mut row_all, b);
+                matched = true;
             }
             if matched {
                 let base = grand_base - row_label_cols;
@@ -3185,16 +3369,16 @@ fn compute_table_inner(
         out
     };
 
-    let collapsed_row_set: HashSet<Vec<String>> = opts.collapsed_rows.iter().cloned().collect();
     let data_start_row = head_start_row + meta.header_rows;
-    let mut prev_labels = vec![String::new(); spec.rows.len()];
 
     if spec.rows.is_empty() {
         // 无行字段：输出单行汇总
-        if !data.is_empty() {
+        if total_val_count > 0 {
             let all_cm = merge_cols_maps(&row_paths);
             let mut line = vec![Value::Empty; total_cols];
-            line[0] = Value::Text("汇总".into());
+            if row_label_cols > 0 {
+                line[0] = Value::Text(val_caption(0).into());
+            }
             let vals = eval_row_values(&all_cm);
             for (i, v) in vals.into_iter().enumerate() {
                 line[row_label_cols + i] = v;
@@ -3209,7 +3393,7 @@ fn compute_table_inner(
     } else if spec.rows.len() == 1 {
         for rp in &row_paths {
             let mut line = vec![Value::Empty; total_cols];
-            line[0] = Value::Text(fmt_row_key(0, &rp[0]).into());
+            line[0] = row_label(0, &rp[0]);
             let vals = eval_row_values(&data[rp]);
             for (i, v) in vals.into_iter().enumerate() {
                 line[row_label_cols + i] = v;
@@ -3248,197 +3432,62 @@ fn compute_table_inner(
                 }
             }
         }
-        // 多级行字段：按顶层分组，支持折叠/展开与 Top/Bottom/Off 小计 + Compact/Outline/Tabular 布局
-        let show_top_sub = opts.subtotal_pos != SubtotalPos::Off
-            && opts.row_ext.first().map(|e| e.show_subtotal).unwrap_or(true);
-        let mut i = 0;
-        while i < row_paths.len() {
-            let top = row_paths[i][0].clone();
-            let start = i;
-            while i < row_paths.len() && row_paths[i][0] == top {
-                i += 1;
-            }
-            let group_paths = &row_paths[start..i];
-            let top_pref = vec![top.clone()];
-            let top_disp = fmt_row_key(0, &top);
-            let is_collapsed = collapsed_row_set.contains(&top_pref);
-            let group_cm = merge_cols_maps(group_paths);
-            let group_vals = eval_row_values(&group_cm);
-            for (vi, v) in group_vals.iter().enumerate() {
-                if let Value::Number(n) = v
-                    && n.is_finite()
-                {
-                    true_parent_row_totals.insert((top_pref.clone(), row_label_cols + vi), *n);
-                }
-            }
-            let group_row_tot = eval_row_totals_for_cm(&group_cm);
-            let group_parent_col = eval_parent_col_totals_for_cm(&group_cm);
-
-            if is_collapsed {
-                // 折叠态：一行展示父组 + [+] 按钮 + 汇总数值
-                let grid_r = data_start_row + rows.len() as u32;
-                meta.collapse_buttons.push(PivotCollapseButton {
-                    row: grid_r,
-                    col: c0,
-                    is_row: true,
-                    path: top_pref.clone(),
-                    collapsed: true,
-                });
-                let mut line = vec![Value::Empty; total_cols];
-                line[0] = Value::Text(top_disp.clone().into());
-                for (vi, v) in group_vals.into_iter().enumerate() {
-                    line[row_label_cols + vi] = v;
-                }
-                rows.push(line);
-                row_kinds_data.push(PivotRowKind::Subtotal(0));
-                row_indents_data.push(0);
-                row_paths_data.push(Some(top_pref));
-                true_row_totals.push(group_row_tot);
-                true_parent_col_totals.push(group_parent_col);
-                prev_labels.fill(String::new());
-                continue;
-            }
-
-            // 展开态：Compact / Outline 布局或 Top 小计时先输出父组头行
-            let emit_header_group_row = opts.report_layout != ReportLayout::Tabular
-                || (show_top_sub && opts.subtotal_pos == SubtotalPos::Top);
-            if emit_header_group_row {
-                let grid_r = data_start_row + rows.len() as u32;
-                meta.collapse_buttons.push(PivotCollapseButton {
-                    row: grid_r,
-                    col: c0,
-                    is_row: true,
-                    path: top_pref.clone(),
-                    collapsed: false,
-                });
-                let mut line = vec![Value::Empty; total_cols];
-                line[0] = Value::Text(top_disp.clone().into());
-                if show_top_sub && opts.subtotal_pos == SubtotalPos::Top {
-                    for (vi, v) in group_vals.iter().cloned().enumerate() {
-                        line[row_label_cols + vi] = v;
-                    }
-                }
-                rows.push(line);
-                row_kinds_data.push(if show_top_sub && opts.subtotal_pos == SubtotalPos::Top {
-                    PivotRowKind::Subtotal(0)
+        let (layout, buttons) = crate::pivot_row_layout::axis_layout(
+            &row_paths, &opts.row_ext, &opts.collapsed_rows, opts.report_layout, opts.subtotal_pos, true,
+        );
+        let compact = opts.report_layout == ReportLayout::Compact;
+        for button in buttons {
+            meta.collapse_buttons.push(PivotCollapseButton {
+                row: data_start_row + button.row as u32,
+                col: if compact { c0 } else { c0 + button.depth as u32 },
+                is_row: true,
+                path: row_paths[button.leaf][..=button.depth].to_vec(),
+                collapsed: button.collapsed,
+            });
+        }
+        let mut previous: &[String] = &[];
+        for row in layout {
+            let depth = row.depth;
+            let path = &row_paths[row.leaves.start][..=depth];
+            let mut line = vec![Value::Empty; total_cols];
+            if row.kind != PivotRowKind::Blank {
+                let col = if compact { 0 } else { depth };
+                line[col] = if row.trailing_total {
+                    Value::text(format!("{} 汇总", fmt_row_key(depth, &path[depth])))
                 } else {
-                    PivotRowKind::GroupHeader(0)
-                });
-                row_indents_data.push(0);
-                row_paths_data.push(Some(top_pref.clone()));
-                true_row_totals.push(group_row_tot.clone());
-                true_parent_col_totals.push(group_parent_col.clone());
-            }
-
-            for (gi, rp) in group_paths.iter().enumerate() {
-                if opts.report_layout == ReportLayout::Compact && rp.len() >= 3 {
-                    // 压缩形式 3 级及以上行字段：补齐所有中间层分组标题行，防止中间层标签丢失
-                    for d in 1..(rp.len() - 1) {
-                        if prev_labels[d] != rp[d] {
-                            prev_labels[d] = rp[d].clone();
-                            for deeper in &mut prev_labels[(d + 1)..] {
-                                deeper.clear();
-                            }
-                            let mut hline = vec![Value::Empty; total_cols];
-                            hline[0] = Value::Text(fmt_row_key(d, &rp[d]).into());
-                            rows.push(hline);
-                            row_kinds_data.push(PivotRowKind::GroupHeader(d));
-                            row_indents_data.push((d * 2).min(12) as u8);
-                            row_paths_data.push(Some(rp[..=d].to_vec()));
-                            true_row_totals.push(vec![None; total_val_count]);
-                            true_parent_col_totals.push(HashMap::new());
-                        }
-                    }
-                }
-                let grid_r = data_start_row + rows.len() as u32;
-                if gi == 0 && !emit_header_group_row {
-                    meta.collapse_buttons.push(PivotCollapseButton {
-                        row: grid_r,
-                        col: c0,
-                        is_row: true,
-                        path: top_pref.clone(),
-                        collapsed: false,
-                    });
-                }
-                let mut line = vec![Value::Empty; total_cols];
-                let indent: u8 = match opts.report_layout {
-                    ReportLayout::Compact => {
-                        let tail = rp
-                            .last()
-                            .map(|s| fmt_row_key(rp.len() - 1, s))
-                            .unwrap_or_default();
-                        line[0] = Value::Text(tail.into());
-                        if let Some(last) = rp.last() {
-                            prev_labels[rp.len() - 1] = last.clone();
-                        }
-                        ((rp.len().saturating_sub(1)) * 2).min(12) as u8
-                    }
-                    ReportLayout::Outline => {
-                        if opts.repeat_labels {
-                            line[0] = Value::Text(top_disp.clone().into());
-                        }
-                        let mut ancestor_changed = false;
-                        for d in 1..rp.len() {
-                            let changed = prev_labels[d] != rp[d];
-                            let show = opts.repeat_labels
-                                || ancestor_changed
-                                || d + 1 == rp.len()
-                                || changed;
-                            if show {
-                                line[d] = Value::Text(fmt_row_key(d, &rp[d]).into());
-                            }
-                            if changed {
-                                ancestor_changed = true;
-                                prev_labels[d] = rp[d].clone();
-                            }
-                        }
-                        0
-                    }
-                    ReportLayout::Tabular => {
-                        let mut ancestor_changed = false;
-                        for d in 0..rp.len() {
-                            let changed = prev_labels[d] != rp[d];
-                            let show = opts.repeat_labels
-                                || ancestor_changed
-                                || d + 1 == rp.len()
-                                || changed;
-                            if show {
-                                line[d] = Value::Text(fmt_row_key(d, &rp[d]).into());
-                            }
-                            if changed {
-                                ancestor_changed = true;
-                                prev_labels[d] = rp[d].clone();
-                            }
-                        }
-                        0
-                    }
+                    row_label(depth, &path[depth])
                 };
-                let vals = eval_row_values(&data[rp]);
-                for (vi, v) in vals.into_iter().enumerate() {
-                    line[row_label_cols + vi] = v;
+                if !compact {
+                    for d in 0..depth {
+                        let repeated = opts.repeat_labels || opts.row_ext.get(d).is_some_and(|e| e.repeat_labels);
+                        let new_tabular_group = opts.report_layout == ReportLayout::Tabular
+                            && !row.trailing_total && !previous.starts_with(&path[..=d]);
+                        if repeated || new_tabular_group { line[d] = row_label(d, &path[d]); }
+                    }
                 }
-                rows.push(line);
-                row_kinds_data.push(PivotRowKind::Detail);
-                row_indents_data.push(indent);
-                row_paths_data.push(Some(rp.clone()));
-                true_row_totals.push(eval_row_totals_for_cm(&data[rp]));
-                true_parent_col_totals.push(eval_parent_col_totals_for_cm(&data[rp]));
+                previous = path;
             }
-
-            if show_top_sub && opts.subtotal_pos == SubtotalPos::Bottom {
-                let mut sline = vec![Value::Empty; total_cols];
-                sline[0] = Value::Text(format!("{top_disp} 汇总").into());
-                for (vi, v) in group_vals.into_iter().enumerate() {
-                    sline[row_label_cols + vi] = v;
+            if matches!(row.kind, PivotRowKind::Detail | PivotRowKind::Subtotal(_)) {
+                let merged;
+                let cm = if row.leaves.len() == 1 {
+                    &data[&row_paths[row.leaves.start]]
+                } else {
+                    merged = merge_cols_maps(&row_paths[row.leaves]);
+                    &merged
+                };
+                for (cell, value) in line[row_label_cols..].iter_mut().zip(eval_row_values(cm)) {
+                    *cell = value;
                 }
-                rows.push(sline);
-                row_kinds_data.push(PivotRowKind::Subtotal(0));
-                row_indents_data.push(0);
-                row_paths_data.push(Some(top_pref));
-                true_row_totals.push(group_row_tot);
-                true_parent_col_totals.push(group_parent_col);
+                true_row_totals.push(eval_row_totals_for_cm(cm));
+                true_parent_col_totals.push(eval_parent_col_totals_for_cm(cm));
+            } else {
+                true_row_totals.push(Vec::new());
+                true_parent_col_totals.push(HashMap::new());
             }
-            prev_labels.fill(String::new());
+            rows.push(line);
+            row_kinds_data.push(row.kind);
+            row_indents_data.push(if compact { (depth * 2).min(12) as u8 } else { 0 });
+            row_paths_data.push(Some(path.to_vec()));
         }
     }
 
@@ -3454,7 +3503,7 @@ fn compute_table_inner(
             true_col_totals.insert(row_label_cols + vi, *n);
         }
     }
-    if opts.row_grand_totals && !spec.rows.is_empty() && !rows.is_empty() && total_val_count > 0 {
+    if opts.col_grand_totals && !spec.rows.is_empty() {
         let mut gline = vec![Value::Empty; total_cols];
         gline[0] = Value::Text("总计".into());
         for (vi, v) in all_col_vals.into_iter().enumerate() {
@@ -3472,7 +3521,7 @@ fn compute_table_inner(
     // 9. 构造 PivotGrid 并应用 13 种 ShowAs
     let col_labels: Vec<String> = col_paths
         .iter()
-        .map(|p| if p.is_empty() { String::new() } else { p.join(" / ") })
+        .map(|p| p.iter().enumerate().map(|(i, k)| fmt_col_key(i, k)).collect::<Vec<_>>().join(" / "))
         .collect();
     let mut grid = PivotGrid {
         headers,
@@ -3528,10 +3577,8 @@ fn compute_table_inner(
                                 line[c] = Value::Text(opts.empty_cell_text.clone().into());
                             }
                         }
-                        Value::Text(t) if t.starts_with('#') => {
-                            if let Some(rep) = &opts.error_cell_text {
-                                line[c] = Value::Text(rep.clone().into());
-                            }
+                        Value::Error(_) if opts.error_cell_text.is_some() => {
+                            line[c] = Value::text(opts.error_cell_text.as_deref().unwrap_or_default());
                         }
                         _ => {}
                     }
@@ -3604,6 +3651,11 @@ fn compute_table_inner(
         c0 + (total_cols.max(1) as u32).saturating_sub(1).max(max_page_rel_col),
     );
 
+    if opts.merge_labels {
+        meta.label_merges = crate::pivot_row_layout::label_merges(&meta, opts.report_layout);
+        meta.label_merges.extend(column_merges);
+    }
+
     // 确定每个值槽的默认数字格式
     let value_formats: Vec<Option<String>> = (0..total_val_count)
         .map(|vi| {
@@ -3629,12 +3681,13 @@ fn compute_table_inner(
                     return Some("0.00".into());
                 }
             }
-            Some("#,##0.##".into())
+            None
         })
         .collect();
 
     ComputedPivot {
         grid,
+        header_values,
         meta,
         row_kinds_data,
         row_indents_data,
@@ -3737,7 +3790,7 @@ pub(crate) fn apply_base_field(
     for members in groups.values() {
         let explicit = members
             .iter()
-            .position(|(_, v)| v.eq_ignore_ascii_case(target));
+            .position(|(_, v)| member_matches(v, target) || v.eq_ignore_ascii_case(target));
         for &fixed in &cross {
             let coord = |i: usize| {
                 if across {
@@ -3942,7 +3995,7 @@ fn apply_rich_show_as(
                     && row_paths
                         .get(r)
                         .and_then(|o| o.as_ref())
-                        .is_some_and(|p| p.iter().any(|s| s == target))
+                        .is_some_and(|p| p.iter().any(|s| member_matches(s, target)))
             })
         });
         let mut prev_row_val: HashMap<usize, f64> = HashMap::new();
@@ -4077,6 +4130,7 @@ pub fn write_table_styled(
 ) -> (u32, u32, u32, u32) {
     let (r0, c0) = anchor;
     let opts = &model.options;
+    model.last_meta.remove_label_merges(sheet);
     let pal = opts.style_theme.palette();
     let total_cols = computed
         .grid
@@ -4195,7 +4249,7 @@ pub fn write_table_styled(
     }
 
     // 2. 表头行
-    for h in &computed.grid.headers {
+    for (hi, h) in computed.grid.headers.iter().enumerate() {
         for ci in 0..total_cols {
             let text = h.get(ci).map(String::as_str).unwrap_or("");
             let has_flt = filter_cells.contains(&(r, c0 + ci as u32));
@@ -4204,7 +4258,7 @@ pub fn write_table_styled(
                     r,
                     c0 + ci as u32,
                     Cell {
-                        value: Value::Text(text.into()),
+                        value: computed.header_values.get(&(hi, ci)).cloned().unwrap_or_else(|| Value::text(text)),
                         formula: None,
                     },
                 );
@@ -4373,6 +4427,15 @@ pub fn write_table_styled(
         r += 1;
     }
 
+    if !computed.meta.label_merges.is_empty() {
+        sheet.merge_ranges(computed.meta.label_merge_ranges());
+        for (row, col, _, _) in computed.meta.label_merge_ranges() {
+            let mut style = styles.get(sheet.style_of(row, col)).clone();
+            style.halign = 2;
+            style.valign = 2;
+            sheet.set_style(row, col, styles.intern(style));
+        }
+    }
     if opts.autofit_cols {
         for (ci, &px) in col_max_px.iter().enumerate() {
             let cur = sheet.cols.size(c0 + ci as u32);
@@ -4422,6 +4485,16 @@ pub fn drill_down_row_indices(
     if first_row > eff_r2 {
         return Vec::new();
     }
+    let computed_meta;
+    let meta = if model.last_meta.row_kinds.is_empty()
+        && opts.row_ext.iter().chain(&opts.col_ext).any(|f|
+            f.top_n.is_some() || f.value_filter.is_some() || f.label_filter.is_some() || f.date_filter.is_some())
+    {
+        computed_meta = compute_table(source_sheet, model).meta;
+        &computed_meta
+    } else {
+        &model.last_meta
+    };
 
     let compiled_page_filters: Vec<(u32, FxHashSet<&str>)> = spec
         .filters
@@ -4453,7 +4526,14 @@ pub fn drill_down_row_indices(
         .collect();
 
     let mut matched = Vec::new();
+    let date_system = crate::formula::current_date_system();
     for r in first_row..=eff_r2 {
+        if meta.date_predicates.iter().any(|(col, filter)| {
+            meta.date_styles.as_ref().is_some_and(|s| !s.contains(source_sheet.style_of(r, *col)))
+                || !filter.matches(source_sheet.value_ref(r, *col).as_ref(), date_system)
+        }) {
+            continue;
+        }
         let mut any = false;
         for c in c1..=c2 {
             if !matches!(source_sheet.value_ref(r, c).as_ref(), Value::Empty) {
@@ -4466,8 +4546,8 @@ pub fn drill_down_row_indices(
         }
         let mut ok = true;
         for (fc, allowed) in &compiled_page_filters {
-            let disp = normalize_blank(source_sheet.value_ref(r, *fc).display());
-            if !allowed.contains(disp.as_str()) {
+            let key = cached_source_key(source_sheet, meta.date_styles.as_ref(), r, *fc, &GroupBy::None);
+            if !member_is_selected(&key, allowed) {
                 ok = false;
                 break;
             }
@@ -4475,38 +4555,23 @@ pub fn drill_down_row_indices(
         if !ok {
             continue;
         }
-        for (i, rf) in spec.rows.iter().enumerate() {
-            let k = normalize_blank(group_key(source_sheet.value_ref(r, rf.col).as_ref(), &rf.group));
-            if !row_hidden[i].is_empty() && row_hidden[i].contains(k.as_str()) {
-                ok = false;
-                break;
+        let matches_axis = |fields: &[AxisField], hidden: &[FxHashSet<&str>], target: &[String],
+                            grand: bool, ranked: &Option<HashSet<Vec<String>>>| {
+            let mut path = Vec::new();
+            for (i, field) in fields.iter().enumerate() {
+                let key = cached_source_key(source_sheet, meta.date_styles.as_ref(), r, field.col, &field.group);
+                if member_is_selected(&key, &hidden[i]) || (!grand && target.get(i).is_some_and(|t| !member_matches(&key, t))) {
+                    return false;
+                }
+                if ranked.is_some() {
+                    path.push(key);
+                }
             }
-            if !drill.is_grand_row
-                && let Some(target) = drill.row_path.get(i)
-                && &k != target
-            {
-                ok = false;
-                break;
-            }
-        }
-        if !ok {
-            continue;
-        }
-        for (i, cf) in spec.cols.iter().enumerate() {
-            let k = normalize_blank(group_key(source_sheet.value_ref(r, cf.col).as_ref(), &cf.group));
-            if !col_hidden[i].is_empty() && col_hidden[i].contains(k.as_str()) {
-                ok = false;
-                break;
-            }
-            if !drill.is_grand_col
-                && let Some(target) = drill.col_path.get(i)
-                && &k != target
-            {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
+            ranked.as_ref().is_none_or(|members| members.contains(&path))
+        };
+        if matches_axis(&spec.rows, &row_hidden, &drill.row_path, drill.is_grand_row, &meta.ranked_rows)
+            && matches_axis(&spec.cols, &col_hidden, &drill.col_path, drill.is_grand_col, &meta.ranked_cols)
+        {
             matched.push(r);
         }
     }
@@ -4518,14 +4583,11 @@ pub fn drill_down_rows(
     model: &PivotTableModel,
     drill: &DrillFilter,
 ) -> Vec<Vec<Value>> {
-    let (r1, c1, _, c2) = model.spec.source;
+    let (_, c1, _, c2) = model.spec.source;
     let width = (c2.saturating_sub(c1) + 1) as usize;
     let mut out = Vec::new();
-    let mut header_row = Vec::with_capacity(width);
-    for c in c1..=c2 {
-        header_row.push(Value::Text(header_name(source_sheet, r1, c).into()));
-    }
-    out.push(header_row);
+    out.push(source_field_names(source_sheet, model.spec.source).into_iter()
+        .map(|name| Value::Text(name.into())).collect());
     for r in drill_down_row_indices(source_sheet, model, drill) {
         let mut row_vals = Vec::with_capacity(width);
         for c in c1..=c2 {
@@ -4605,7 +4667,7 @@ mod tests {
         };
         let mut model = PivotTableModel::new("透视1".into(), "销售明细".into(), Some(sh.identity), 1, (0, 0), spec);
         model.options.row_ext[0].sort = FieldSortMode::ValueDesc(0);
-        model.options.row_ext[0].top_n = Some(TopNFilter { kind: TopNKind::Top, count: 2, value_idx: 0 });
+        model.options.row_ext[0].top_n = Some(TopNFilter::items(TopNKind::Top, 2, 0));
         model.options.calc_fields.push(("单价".into(), "金额/数量".into()));
 
         let res = compute_table(&sh, &model);
@@ -4712,7 +4774,7 @@ mod tests {
         let src = (0, 0, 1_048_575, 2);
         let date_items = distinct_field_items_with_styles(&sh, Some(&styles), src, 2, &GroupBy::None);
         let labels: Vec<&str> = date_items.iter().map(|i| i.label.as_str()).collect();
-        let keys: Vec<&str> = date_items.iter().map(|i| i.key.as_str()).collect();
+        let keys: Vec<_> = date_items.iter().map(|i| member_caption(&i.key)).collect();
         assert_eq!(
             labels,
             vec!["2021/8/1", "2021/9/1", "2021/12/1", "2022/1/1", "2023/6/1", "2023/6/2", "(空白)"],
@@ -4721,7 +4783,7 @@ mod tests {
         assert_eq!(
             keys,
             vec!["44409", "44440", "44531", "44562", "45078", "45079", "(空白)"],
-            "内部匹配键必须保持原序列号字符串以兼容筛选与 OOXML"
+            "原序列号可继续用于历史筛选，日期的显示标签单独格式化"
         );
 
         // 非日期格式的普通数值列必须保留数字，不得误转成日期
@@ -4828,7 +4890,9 @@ mod tests {
                 let r = i as u32 + 1;
                 sh.set(r, 0, Cell { value: Value::Text(g.into()), formula: None });
                 sh.set(r, 1, Cell { value: Value::Text(id.into()), formula: None });
-                sh.set(r, 2, Cell { value: Value::Text(val.into()), formula: None });
+                let value = val.parse::<f64>().ok().filter(|n| n.is_finite())
+                    .map(Value::Number).unwrap_or_else(|| Value::text(val));
+                sh.set(r, 2, Cell { value, formula: None });
             }
             let spec = PivotSpec2 {
                 source: (0, 0, 6, 2),
@@ -4861,10 +4925,10 @@ mod tests {
             let mut model = PivotTableModel::new("无行".into(), "销售明细".into(), None, 0, (10, 0), spec);
             model.options.row_grand_totals = true;
             model.options.col_grand_totals = true;
-            model.options.col_ext[0].top_n = Some(TopNFilter { kind: TopNKind::Top, count: 2, value_idx: 0 });
+            model.options.col_ext[0].top_n = Some(TopNFilter::items(TopNKind::Top, 2, 0));
             let res = compute_table(&sh, &model);
-            assert_eq!(res.grid.rows.len(), 1, "无行字段时只应有单行「汇总」，不得再重复输出「总计」");
-            assert_eq!(res.grid.rows[0][0], Value::Text("汇总".into()));
+            assert_eq!(res.grid.rows.len(), 1, "无行字段时只应有一行值，不再输出额外的总计行");
+            assert_eq!(res.grid.rows[0][0], Value::Text("求和项:金额".into()));
             // 华北 900 + 华东 600 = 1500（华南 50 已被列 Top 2 过滤）
             assert_eq!(res.grid.rows[0].last(), Some(&Value::Number(1500.0)), "总计列应仅汇总列 Top-N 保留项");
         }

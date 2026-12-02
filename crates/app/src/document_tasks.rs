@@ -258,6 +258,7 @@ pub(crate) struct DocumentTasks {
     pub open_tracked_revs: Vec<u64>,
     /// The first visible caches are still being checked by this document's open worker.
     pub checking_open_formulas: bool,
+    pub refresh_pivots_on_open: Vec<u64>,
     pub reorder: Option<super::data_reorder::Pending>,
     pub busy: bool,
     pub needs_full: bool,

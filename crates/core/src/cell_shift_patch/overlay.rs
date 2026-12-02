@@ -907,12 +907,15 @@ impl PivotGeometry {
             }
         }
         if p.spec.filters.len() == self.filter_cols.len() {
+            let multiple = p.spec.filters.iter().zip(&self.filter_cols)
+                .filter_map(|(f, &next)| p.options.page_multiple.contains(&f.col).then_some(next)).collect();
             for (f, &nc) in p.spec.filters.iter_mut().zip(&self.filter_cols) {
                 if f.col != nc {
                     f.col = nc;
                     changed = true;
                 }
             }
+            p.options.page_multiple = multiple;
         }
         if p.options.slicers.len() == self.slicer_cols.len() {
             for (s, &nc) in p.options.slicers.iter_mut().zip(&self.slicer_cols) {

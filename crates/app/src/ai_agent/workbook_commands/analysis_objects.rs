@@ -31,7 +31,7 @@ pub(super) fn definitions() -> Vec<JsonValue> {
                 "operation":{"type":"string","enum":["create","refresh","delete"]},
                 "group_column":{"type":"integer","minimum":1},
                 "value_column":{"type":"integer","minimum":1},
-                "aggregation":{"type":"string","enum":["sum","count","average","min","max","distinct_count"]},
+                "aggregation":{"type":"string","enum":["sum","count","average","min","max","product","count_numbers","stddev","stddevp","var","varp"]},
                 "destination":{"type":"string"}
             }),
             &["operation"],
@@ -446,7 +446,15 @@ fn pivot_plan(
             "average" => Agg::Avg,
             "min" => Agg::Min,
             "max" => Agg::Max,
-            "distinct_count" => Agg::DistinctCount,
+            "product" => Agg::Product,
+            "count_numbers" => Agg::CountNums,
+            "stddev" => Agg::StdDev,
+            "stddevp" => Agg::StdDevP,
+            "var" => Agg::Var,
+            "varp" => Agg::VarP,
+            "distinct_count" | "median" => {
+                return Err("普通工作表透视表支持求和、计数等标准汇总方式，请重新选择".into());
+            }
             _ => return Err("不支持的汇总方式".into()),
         };
         let dest = super::checked_ai_range(text(args, "destination")?)
@@ -481,6 +489,7 @@ fn pivot_plan(
         let area = computed.meta.rect;
         validate_output(wb, si, area, Some(rect), None)?;
         let wizard = PivotCreateWizard {
+            moving: None,
             source_sheet_idx: si,
             source_sheet_name: sh.name.clone(),
             source_rect: rect,
@@ -747,6 +756,12 @@ mod tests {
         let rect = (0, 1, 3, 3);
         let args =
             json!({"operation":"create","group_column":2,"value_column":3,"destination":"F1"});
+        for unsupported in ["median", "distinct_count"] {
+            let mut request = args.clone();
+            request["aggregation"] = json!(unsupported);
+            assert!(matches!(plan(&app, "manage_pivot", 0, rect, &request),
+                Err(message) if message.contains("标准汇总")));
+        }
         let p = plan(&app, "manage_pivot", 0, rect, &args).unwrap();
         let area = p.area;
         p.apply(&mut app).unwrap();

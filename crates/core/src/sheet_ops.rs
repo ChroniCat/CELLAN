@@ -4,10 +4,14 @@
 
 use crate::{model::{Sheet, Workbook}, refs::rewrite_sheet};
 
-pub(crate) fn valid_name(wb: &Workbook, except: Option<usize>, name: &str) -> bool {
+fn valid_sheet_label(name: &str) -> bool {
     !name.is_empty() && name.chars().count() <= 31
         && !name.chars().any(|c| c.is_control() || "[]:*?/\\".contains(c))
         && !name.starts_with('\'') && !name.ends_with('\'')
+}
+
+pub(crate) fn valid_name(wb: &Workbook, except: Option<usize>, name: &str) -> bool {
+    valid_sheet_label(name)
         && !wb.sheets.iter().enumerate().any(|(i, s)| Some(i) != except && s.name.eq_ignore_ascii_case(name))
 }
 
@@ -18,23 +22,42 @@ pub fn insert_sheet(wb: &mut Workbook, idx: usize, mut sheet: Sheet) -> bool {
     if wb.sheets.iter().any(|existing| existing.identity == sheet.identity) {
         sheet.renew_identity();
     }
-    for (_, local, _) in &mut wb.names {
-        if let Some(i) = local.as_mut() {
-            if *i >= idx { *i += 1; wb.names_dirty = true; }
-        }
-    }
-    for (i, ..) in &mut wb.pivot_calc_fields {
-        if *i >= idx { *i += 1; }
-    }
-    for p in &mut wb.pivots {
-        if p.target_sheet >= idx {
-            p.target_sheet += 1;
-        }
-    }
+    shift_inserted_sheet_indices(wb, idx, 1);
     wb.sheets.insert(idx, sheet);
     wb.bump_coord_epoch();
     wb.dirty = true;
     true
+}
+
+/// Insert a contiguous set of prepared worksheets or leave the workbook untouched.
+pub fn insert_sheets(wb: &mut Workbook, idx: usize, sheets: Vec<Sheet>) -> bool {
+    if idx > wb.sheets.len() || sheets.is_empty() { return false; }
+    let mut names: std::collections::HashSet<_> = wb.sheets.iter().map(|s| s.name.to_ascii_lowercase()).collect();
+    let mut identities: std::collections::HashSet<_> = wb.sheets.iter().map(|s| s.identity).collect();
+    if sheets.iter().any(|sh| !valid_sheet_label(&sh.name)
+        || !names.insert(sh.name.to_ascii_lowercase()) || !identities.insert(sh.identity)) {
+        return false;
+    }
+    shift_inserted_sheet_indices(wb, idx, sheets.len());
+    wb.sheets.splice(idx..idx, sheets);
+    wb.bump_coord_epoch();
+    wb.dirty = true;
+    true
+}
+
+fn shift_inserted_sheet_indices(wb: &mut Workbook, idx: usize, count: usize) {
+    for (_, local, _) in &mut wb.names {
+        if let Some(i) = local.as_mut() && *i >= idx {
+            *i += count;
+            wb.names_dirty = true;
+        }
+    }
+    for (i, ..) in &mut wb.pivot_calc_fields {
+        if *i >= idx { *i += count; }
+    }
+    for p in &mut wb.pivots {
+        if p.target_sheet >= idx { p.target_sheet += count; }
+    }
 }
 
 /// Rename an existing sheet. Invalid/duplicate names and unchanged names return

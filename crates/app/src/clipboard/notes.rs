@@ -25,6 +25,21 @@ impl NoteRows<'_> {
 }
 
 impl SheetApp {
+    pub(crate) fn move_range_comments(
+        &mut self, source: usize, rect: (u32, u32, u32, u32), destination: usize, anchor: (u32, u32),
+    ) -> sheetcore::undo::NoteUndoEdit {
+        let sheet = self.wb.sheet(source);
+        let offset = |p: sheetcore::CellRef| {
+            ((rect.0..=rect.2).contains(&p.row) && (rect.1..=rect.3).contains(&p.col))
+                .then(|| (p.row - rect.0, p.col - rect.1))
+        };
+        let notes: Vec<_> = sheet.notes.iter().filter_map(|(&p, n)| offset(p).map(|(r,c)| (r,c,n.clone()))).collect();
+        let threads: Vec<_> = sheet.threads.iter().filter_map(|(&p, t)| offset(p).map(|(r,c)| (r,c,t.clone()))).collect();
+        let (height, width) = (rect.2 - rect.0 + 1, rect.3 - rect.1 + 1);
+        self.apply_pasted_notes(destination, anchor, None, height, width, height, width, &notes, &threads,
+            Some((source, rect, None)))
+    }
+
     pub(super) fn capture_clip_metadata(
         &mut self,
         si: usize,

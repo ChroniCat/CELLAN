@@ -66,12 +66,12 @@ fn two_row_fields_two_values_and_a_filter() {
     assert_eq!(g.headers.len(), 3, "一列字段 + 多值：字段名行/列标签行/值名行");
     assert_eq!(
         g.headers[2],
-        vec!["地区", "城市", "销售额 求和", "数量 计数", "销售额 求和", "数量 计数", "销售额 求和", "数量 计数"],
+        vec!["地区", "城市", "销售额 求和", "数量 计数", "销售额 求和", "数量 计数", "", ""],
         "最下一行表头是行字段名 + 各列叶子的值名"
     );
     assert_eq!(
-        g.headers[1][..6],
-        vec!["", "", "甲", "", "乙", ""]
+        g.headers[1],
+        vec!["", "", "甲", "甲", "乙", "乙", "销售额 求和汇总", "数量 计数汇总"]
     );
     assert_eq!(
         g.rows[0][..2].iter().map(|v| v.display()).collect::<Vec<_>>(),
@@ -128,11 +128,11 @@ fn no_row_field_degrades_to_grand_total_only() {
     sp.rows.clear();
     let (_, c) = run(&s, sp);
     let g = &c.grid;
-    assert_eq!(g.headers[0].len(), 7, "没有行字段：1 个标签列 + 两个产品 × 两个值 + 两个总计列");
+    assert_eq!(g.headers[0].len(), 6, "两个产品各占两列，右侧两列为各值总计");
     assert_eq!(g.rows.len(), 1, "无行字段时只输出一次汇总");
     let last = &g.rows[0];
-    assert_eq!(last[0], Value::Text("汇总".into()));
-    assert_eq!(last[1], Value::Number(150.0), "最后一行的甲销售额是全部合计");
+    assert_eq!(last, &[Value::Number(150.), Value::Number(3.), Value::Number(50.),
+        Value::Number(2.), Value::Number(200.), Value::Number(5.)]);
 }
 
 #[test]

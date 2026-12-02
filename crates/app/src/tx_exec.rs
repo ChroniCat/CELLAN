@@ -225,7 +225,7 @@ impl SheetApp {
 
     /// Commit a pre-applied `PivotUndoEdit` as a unified `Entry::Tx(TxDelta::Pivot)`
     /// and run unified post-commit side effects (including coordinate-epoch &
-    /// transient pivot popup cleanup when `edit.inserted_sheet.is_some()`).
+    /// transient pivot popup cleanup when `!edit.inserted_sheets.is_empty()`).
     pub(crate) fn commit_pivot_tx(
         &mut self,
         label: impl Into<String>,

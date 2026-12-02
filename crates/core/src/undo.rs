@@ -1173,16 +1173,23 @@ impl ArrayEdit {
 pub struct PivotChartData {
     pub sheet_id: u64,
     pub chart_id: u64,
-    pub before: (String, Vec<crate::charts::Series>),
-    pub after: (String, Vec<crate::charts::Series>),
+    pub before: (String, Vec<crate::charts::Series>, String),
+    pub after: (String, Vec<crate::charts::Series>, String),
+}
+
+#[derive(Clone, Debug)]
+pub struct PivotMoveEdit {
+    pub references: MoveReferences,
+    pub annotations: NoteUndoEdit,
 }
 
 /// 一等公民数据透视表撤销/重做记录（支持新建表、改字段、刷新、样式切换、删除，不清空历史撤销栈）
 #[derive(Clone, Debug)]
 pub struct PivotUndoEdit {
+    pub relocation: Option<Box<PivotMoveEdit>>,
     pub target_sheet: usize,
-    /// 若本次新建透视表顺带创建了新工作表，记录插入序号与新表克隆
-    pub inserted_sheet: Option<(usize, Sheet)>,
+    /// 新建透视报表工作表的最终位置与内容；按工作表顺序记录以支持批量筛选页。
+    pub inserted_sheets: Vec<(usize, Sheet)>,
     /// 目标表受影响单元格（含样式）的精确前后差异
     pub deltas: Vec<CellDelta>,
     /// 自动列宽变更
@@ -1196,7 +1203,7 @@ pub struct PivotUndoEdit {
 
 impl PivotUndoEdit {
     pub(crate) fn apply(
-        &self,
+        &mut self,
         wb: &mut Workbook,
         label: &str,
         focus: (usize, u32, u32),
@@ -1204,54 +1211,51 @@ impl PivotUndoEdit {
     ) -> Applied {
         let mut touched = Vec::new();
         let mut style_changes = Vec::new();
-        if let Some((ins_idx, ref new_sh)) = self.inserted_sheet {
-            if redo {
-                if ins_idx <= wb.sheets.len() {
-                    wb.sheets.insert(ins_idx, new_sh.clone());
-                    for (_, local, _) in &mut wb.names {
-                        if let Some(i) = local.as_mut()
-                            && *i >= ins_idx
-                        {
-                            *i += 1;
-                            wb.names_dirty = true;
-                        }
-                    }
-                    for entry in &mut wb.pivot_calc_fields {
-                        if entry.0 >= ins_idx {
-                            entry.0 += 1;
-                        }
-                    }
-                    wb.bump_coord_epoch();
-                }
-            } else if ins_idx < wb.sheets.len() && wb.sheets.len() > 1 {
-                wb.sheets.remove(ins_idx);
+        let (old_reports, new_reports) = if redo { (&self.pivots_before,&self.pivots_after) } else { (&self.pivots_after,&self.pivots_before) };
+        let differs = |p: &crate::pivot_engine::PivotTableModel, others: &[crate::pivot_engine::PivotTableModel]| {
+            !p.last_meta.label_merges.is_empty() && !others.iter().any(|q| p.id == q.id && p.target_sheet == q.target_sheet
+                && p.anchor == q.anchor && p.last_meta.label_merges == q.last_meta.label_merges)
+        };
+        for p in old_reports.iter().filter(|p| differs(p,new_reports)) {
+            if let Some(sheet) = wb.sheets.get_mut(p.target_sheet) { p.last_meta.remove_label_merges(sheet); }
+        }
+        if redo {
+            for (index, sheet) in &self.inserted_sheets {
+                crate::sheet_ops::insert_sheet(wb, *index, sheet.clone());
+            }
+        } else {
+            for (index, inserted) in self.inserted_sheets.iter().rev() {
+                if !wb.sheets.get(*index).is_some_and(|s| s.identity == inserted.identity) { continue; }
+                wb.sheets.remove(*index);
                 for (_, local, _) in &mut wb.names {
-                    if let Some(i) = local.as_mut()
-                        && *i > ins_idx
-                    {
+                    if let Some(i) = local.as_mut() && *i > *index {
                         *i -= 1;
                         wb.names_dirty = true;
                     }
                 }
                 for entry in &mut wb.pivot_calc_fields {
-                    if entry.0 > ins_idx {
-                        entry.0 -= 1;
-                    }
+                    if entry.0 > *index { entry.0 -= 1; }
                 }
                 wb.bump_coord_epoch();
             }
-        } else if let Some(sh) = wb.sheets.get_mut(self.target_sheet) {
-            if redo {
-                for d in &self.deltas {
-                    d.replay(sh, true, &mut style_changes);
-                    touched.push((d.sheet, d.row, d.col));
-                }
-            } else {
-                for d in self.deltas.iter().rev() {
-                    d.replay(sh, false, &mut style_changes);
-                    touched.push((d.sheet, d.row, d.col));
-                }
+        }
+        for p in new_reports.iter().filter(|p| differs(p,old_reports)) {
+            if let Some(sheet) = wb.sheets.get_mut(p.target_sheet) { sheet.merge_ranges(p.last_meta.label_merge_ranges()); }
+        }
+        // A move can clear one sheet, populate another and redirect formulas on other sheets.
+        // When a new sheet is inserted it already contains the destination cells.
+        let mut replay = |d: &CellDelta| {
+            if let Some(sh) = wb.sheets.get_mut(d.sheet) {
+                d.replay(sh, redo, &mut style_changes);
+                touched.push((d.sheet, d.row, d.col));
             }
+        };
+        if redo {
+            self.deltas.iter().for_each(&mut replay);
+        } else {
+            self.deltas.iter().rev().for_each(&mut replay);
+        }
+        if self.inserted_sheets.is_empty() && let Some(sh) = wb.sheets.get_mut(self.target_sheet) {
             if !self.col_widths.is_empty() {
                 let def = sh.cols.default_size();
                 for &(c, before, after) in &self.col_widths {
@@ -1267,11 +1271,21 @@ impl PivotUndoEdit {
             if let Some(sheet) = wb.sheets.iter_mut().find(|s| s.identity == change.sheet_id)
                 && let Some(chart) = sheet.charts.iter_mut().find(|c| c.uid.raw() == change.chart_id)
             {
-                let (range, series) = if redo { &change.after } else { &change.before };
+                let (range, series, link) = if redo { &change.after } else { &change.before };
+                chart.pivot_source.clone_from(link);
                 chart.source_range.clone_from(range);
                 chart.series.clone_from(series);
                 chart.content_dirty = true;
                 sheet.charts_dirty = true;
+            }
+        }
+        if let Some(moved) = &mut self.relocation {
+            moved.references.replay(wb, redo);
+            moved.annotations.apply(&mut wb.sheets, redo);
+            for (si, pos, before, after) in &moved.annotations.links {
+                if let Some(sheet) = wb.sheets.get_mut(*si) {
+                    NoteUndoEdit::set_link(sheet, *pos, if redo { after } else { before });
+                }
             }
         }
         wb.pivots = if redo {
@@ -1287,7 +1301,7 @@ impl PivotUndoEdit {
         wb.dirty = true;
         let total_touched = touched.len();
         let focus = if redo {
-            if let Some((ins_idx, _)) = self.inserted_sheet {
+            if let Some(&(ins_idx, _)) = self.inserted_sheets.first() {
                 let anchor = wb
                     .pivots
                     .iter()
@@ -1304,7 +1318,9 @@ impl PivotUndoEdit {
                     .map(|p| (p.target_sheet, p.anchor.0, p.anchor.1))
                     .unwrap_or(focus)
             } else {
-                focus
+                self.pivots_after.iter().find(|p| self.pivots_before.iter().any(|before|
+                    before.id == p.id && (p.target_sheet, p.anchor) != (before.target_sheet, before.anchor)))
+                    .map(|p| (p.target_sheet, p.anchor.0, p.anchor.1)).unwrap_or(focus)
             }
         } else {
             focus
@@ -1315,8 +1331,8 @@ impl PivotUndoEdit {
             label: label.to_owned(),
             focus,
             skipped: 0,
-            structural: self.inserted_sheet.is_some(),
-            coord_changed: self.inserted_sheet.is_some(),
+            structural: !self.inserted_sheets.is_empty(),
+            coord_changed: !self.inserted_sheets.is_empty(),
             refresh_sizes: None,
             merge_changes: Vec::new(),
             merge_conflict: false,
@@ -1918,7 +1934,10 @@ impl TxAction {
                 ))
             }
             TxDelta::Chart(edit) => Some((edit.apply(wb, &self.label, self.focus, redo), false)),
-            TxDelta::Pivot(edit) => Some((edit.apply(wb, &self.label, self.focus, redo), false)),
+            TxDelta::Pivot(edit) => {
+                let changed_names = edit.relocation.as_ref().is_some_and(|m| m.references.names_changed());
+                Some((edit.apply(wb, &self.label, self.focus, redo), changed_names))
+            }
             TxDelta::DefinedNames { before, after } => {
                 let (expected, target) = if redo { (before, after) } else { (after, before) };
                 if wb.names != *expected {
@@ -3613,6 +3632,7 @@ impl UndoStack {
             TxDelta::Chart(edit) => 512 + edit.charts_after.len() * 256,
             TxDelta::Pivot(edit) => {
                 512 + edit.deltas.len() * std::mem::size_of::<CellDelta>()
+                    + edit.relocation.as_ref().map_or(0, |m| m.references.bytes() + m.annotations.payload_bytes())
                     + edit.col_widths.len() * 16
                     + edit.linked_charts.iter().flat_map(|c| c.before.1.iter().chain(&c.after.1))
                         .map(|s| 256 + 8*(s.vals.len()+s.xv.len()+s.sizes.len())

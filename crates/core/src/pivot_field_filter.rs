@@ -1,0 +1,213 @@
+//! Standard caption and aggregate predicates for worksheet PivotTable fields.
+
+use crate::sort_filter::{CmpOp, Criterion, wildcard_match_ci};
+
+#[path = "pivot_date_filter.rs"]
+pub mod date;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PivotPredicate {
+    pub rule: Criterion,
+    /// OOXML also has negative forms of Between, BeginsWith and EndsWith.
+    pub inverted: bool,
+}
+
+pub const OPERATORS: &[(CmpOp, bool, &str, &str)] = &[
+    (CmpOp::Eq, false, "等于", "Equal"),
+    (CmpOp::Ne, false, "不等于", "NotEqual"),
+    (CmpOp::Contains, false, "包含", "Contains"),
+    (CmpOp::NotContains, false, "不包含", "NotContains"),
+    (CmpOp::Begins, false, "开头是", "BeginsWith"),
+    (CmpOp::Begins, true, "开头不是", "NotBeginsWith"),
+    (CmpOp::Ends, false, "结尾是", "EndsWith"),
+    (CmpOp::Ends, true, "结尾不是", "NotEndsWith"),
+    (CmpOp::Gt, false, "大于", "GreaterThan"),
+    (CmpOp::Ge, false, "大于或等于", "GreaterThanOrEqual"),
+    (CmpOp::Lt, false, "小于", "LessThan"),
+    (CmpOp::Le, false, "小于或等于", "LessThanOrEqual"),
+    (CmpOp::Between, false, "介于", "Between"),
+    (CmpOp::Between, true, "不介于", "NotBetween"),
+];
+
+impl PivotPredicate {
+    pub fn new(op: CmpOp, value: impl Into<String>) -> Self {
+        Self {
+            rule: Criterion::new(op, value),
+            inverted: false,
+        }
+    }
+
+    pub fn valid(&self, value_filter: bool) -> bool {
+        let valid_operand = |s: &str| {
+            if value_filter {
+                s.trim().parse::<f64>().is_ok_and(f64::is_finite)
+            } else {
+                !s.is_empty()
+            }
+        };
+        if (value_filter && self.rule.op.is_text())
+            || !valid_operand(&self.rule.val)
+            || self.rule.second.is_some()
+        {
+            return false;
+        }
+        if self.rule.op != CmpOp::Between {
+            return true;
+        }
+        let Some(end) = self.rule.val2.as_deref().filter(|v| valid_operand(v)) else {
+            return false;
+        };
+        match (
+            self.rule.val.trim().parse::<f64>(),
+            end.trim().parse::<f64>(),
+        ) {
+            (Ok(lo), Ok(hi)) => lo <= hi,
+            _ => self.rule.val.to_lowercase() <= end.to_lowercase(),
+        }
+    }
+
+    pub fn matches_caption(&self, text: &str) -> bool {
+        // Caption equality preserves identifiers such as "001" versus "1".
+        let matched = match self.rule.op {
+            CmpOp::Eq => wildcard_match_ci(text, &self.rule.val),
+            CmpOp::Ne => !wildcard_match_ci(text, &self.rule.val),
+            _ => self.rule.matches(text),
+        };
+        matched != self.inverted
+    }
+
+    pub fn matches_number(&self, value: f64) -> bool {
+        value.is_finite() && (self.rule.matches(&value.to_string()) != self.inverted)
+    }
+}
+
+pub(crate) fn read_filter(
+    node: roxmltree::Node<'_, '_>,
+) -> Option<(Option<usize>, PivotPredicate)> {
+    let name = node.attribute("type")?;
+    let (value_filter, suffix) = if let Some(s) = name.strip_prefix("caption") {
+        (false, s)
+    } else {
+        (true, name.strip_prefix("value")?)
+    };
+    let &(op, inverted, _, _) = OPERATORS.iter().find(|entry| entry.3 == suffix)?;
+    let mut operands = node
+        .descendants()
+        .filter(|n| n.has_tag_name("customFilter") || n.has_tag_name("filter"))
+        .filter_map(|n| n.attribute("val"));
+    let first = if value_filter {
+        operands.next()?
+    } else {
+        node.attribute("stringValue1")?
+    };
+    let mut rule = Criterion::new(op, first);
+    if op == CmpOp::Between {
+        rule.val2 = Some(
+            if value_filter {
+                operands.next()?
+            } else {
+                node.attribute("stringValue2")?
+            }
+            .to_owned(),
+        );
+    }
+    let measure = if value_filter {
+        Some(node.attribute("iMeasureFld")?.parse().ok()?)
+    } else {
+        None
+    };
+    let pred = PivotPredicate { rule, inverted };
+    pred.valid(value_filter).then_some((measure, pred))
+}
+
+pub(crate) fn write_filter(
+    fld: usize,
+    id: usize,
+    measure: Option<usize>,
+    pred: &PivotPredicate,
+) -> Option<String> {
+    if !pred.valid(measure.is_some()) {
+        return None;
+    }
+    let rule = &pred.rule;
+    let (_, _, _, suffix) = OPERATORS
+        .iter()
+        .find(|entry| entry.0 == rule.op && entry.1 == pred.inverted)?;
+    let escape = |s: &str| quick_xml::escape::escape(s).into_owned();
+    let a = escape(&rule.val);
+    let b = escape(rule.val2.as_deref().unwrap_or(""));
+    let (kind, attrs) = if let Some(vi) = measure {
+        ("value", format!(r#" iMeasureFld="{vi}""#))
+    } else {
+        let mut attrs = format!(r#" stringValue1="{a}""#);
+        if rule.op == CmpOp::Between {
+            attrs.push_str(&format!(r#" stringValue2="{b}""#));
+        }
+        ("caption", attrs)
+    };
+    let child = match rule.op {
+        CmpOp::Eq => format!(r#"<filters><filter val="{a}"/></filters>"#),
+        CmpOp::Between => {
+            let (and, lo, hi) = if pred.inverted {
+                ("", "lessThan", "greaterThan")
+            } else {
+                (r#" and="1""#, "greaterThanOrEqual", "lessThanOrEqual")
+            };
+            format!(
+                r#"<customFilters{and}><customFilter operator="{lo}" val="{a}"/><customFilter operator="{hi}" val="{b}"/></customFilters>"#
+            )
+        }
+        op => {
+            let (cmp, val) = match op {
+                CmpOp::Begins => (
+                    if pred.inverted { CmpOp::Ne } else { CmpOp::Eq },
+                    format!("{a}*"),
+                ),
+                CmpOp::Ends => (
+                    if pred.inverted { CmpOp::Ne } else { CmpOp::Eq },
+                    format!("*{a}"),
+                ),
+                CmpOp::Contains => (CmpOp::Eq, format!("*{a}*")),
+                CmpOp::NotContains => (CmpOp::Ne, format!("*{a}*")),
+                _ => (op, a),
+            };
+            format!(
+                r#"<customFilters><customFilter operator="{}" val="{val}"/></customFilters>"#,
+                cmp.xml_operator()
+            )
+        }
+    };
+    Some(format!(
+        r#"<filter evalOrder="-1" fld="{fld}" id="{id}" type="{kind}{suffix}"{attrs}><autoFilter ref="A1"><filterColumn colId="0">{child}</filterColumn></autoFilter></filter>"#
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_operator_pairs_and_escaped_operands_roundtrip() {
+        for &(op, inverse, _, _) in OPERATORS {
+            for measure in [None, Some(2)] {
+                if measure.is_some() && op.is_text() {
+                    continue;
+                }
+                let first = if measure.is_some() { "2" } else { "A&B<\"" };
+                let mut predicate = PivotPredicate::new(op, first);
+                predicate.inverted = inverse;
+                if op == CmpOp::Between {
+                    predicate.rule.val2 =
+                        Some(if measure.is_some() { "4" } else { "Z > 'M'" }.into());
+                }
+                let xml = write_filter(3, 1, measure, &predicate).unwrap();
+                let root = roxmltree::Document::parse(&xml).unwrap();
+                assert_eq!(read_filter(root.root_element()), Some((measure, predicate)));
+            }
+        }
+        let eq = PivotPredicate::new(CmpOp::Eq, "001");
+        assert!(eq.matches_caption("001"));
+        assert!(!eq.matches_caption("1"));
+        assert!(PivotPredicate::new(CmpOp::Contains, "a?b").matches_caption("X A1b Y"));
+    }
+}

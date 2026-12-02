@@ -1,6 +1,7 @@
 use super::{parse_rels, read_zip_part, rels_path};
 use crate::{
     model::Workbook,
+    pivot::{GroupBy, member_is_selected},
     pivot_engine::{PivotSlicerSpec, PivotTableModel, next_pivot_id},
 };
 use anyhow::{Context, Result};
@@ -26,6 +27,10 @@ fn esc(v: &str) -> String {
 }
 fn attr<'a>(n: roxmltree::Node<'a, '_>, k: &str) -> &'a str {
     n.attribute(k).unwrap_or("")
+}
+
+fn cache_member(n: roxmltree::Node, system: crate::model::DateSystem) -> Option<String> {
+    crate::pivot_parts2::cache_items::parse_member(n.tag_name().name(), attr(n, "v"), system)
 }
 fn xml<R: Read + Seek>(z: &mut zip::ZipArchive<R>, part: &str) -> Option<String> {
     String::from_utf8(read_zip_part(z, part)?).ok()
@@ -74,7 +79,7 @@ pub(super) fn load<R: Read + Seek>(
             let labels = values
                 .children()
                 .filter(|v| v.is_element())
-                .map(|v| attr(v, "v").to_owned())
+                .filter_map(|v| cache_member(v, wb.date_system))
                 .collect::<Vec<_>>();
             shared_by_cache.insert((id.to_owned(), attr(field, "name").to_owned()), labels);
         }
@@ -204,12 +209,18 @@ pub(super) fn load<R: Read + Seek>(
                     let keep = if timeline {
                         range.as_ref().map(|(lo, hi)| {
                             let mut items = std::collections::BTreeSet::new();
+                            let has_dates = src.iter_rect_views((model.spec.source.0 + 1, col, model.spec.source.2, col))
+                                .any(|(p, cell)| matches!(cell.value().as_ref(), crate::Value::Number(_))
+                                    && crate::style::is_calendar_format(&wb.styles.get(src.style_of(p.row, col)).format));
                             for r in model.spec.source.0 + 1..=model.spec.source.2 {
-                                let label = src.value(r, col).display();
-                                if date(&label, wb.date_system)
+                                let value = src.value(r, col);
+                                let label = value.display();
+                                let key = crate::pivot_engine::source_member_key(src, &wb.styles, r, col, &GroupBy::None);
+                                if (!has_dates || crate::pivot::member_date(&key).is_some())
+                                    && date(&label, wb.date_system)
                                     .is_some_and(|d| &d >= lo && &d <= hi)
                                 {
-                                    items.insert(label);
+                                    items.insert(key);
                                 }
                             }
                             items.into_iter().collect()
@@ -422,9 +433,7 @@ fn drawing_frame(s: &PivotSlicerSpec, name: &str, id: u32) -> String {
     )
 }
 fn date(s: &str, ds: crate::model::DateSystem) -> Option<String> {
-    let v = s
-        .parse::<f64>()
-        .ok()
+    let v = crate::pivot::member_date(s).or_else(|| s.parse::<f64>().ok())
         .map(crate::model::Value::Number)
         .unwrap_or_else(|| crate::model::Value::Text(s.into()));
     let (y, m, d) = crate::formula::with_date_system(ds, || crate::pivot::parse_date_ymd(&v))?;
@@ -591,6 +600,8 @@ pub(crate) fn save(
             .filter(|n| n.is_element())
             .map(|n| attr(n, "v").to_owned())
             .collect();
+        let member_keys: Vec<_> = items.children().filter(|n| n.is_element())
+            .filter_map(|n| cache_member(n, wb.date_system)).collect();
         let keep = model
             .spec
             .filters
@@ -598,10 +609,11 @@ pub(crate) fn save(
             .find(|f| f.col == s.col)
             .map(|f| f.keep.as_slice())
             .unwrap_or(&[]);
+        let selected = keep.iter().map(String::as_str).collect::<std::collections::HashSet<_>>();
         let (data, attrs) = if s.timeline {
-            let parsed: Vec<(&String, Option<String>)> = labels
-                .iter()
-                .map(|v| (v, date(v, wb.date_system)))
+            let has_dates = member_keys.iter().any(|k| crate::pivot::member_date(k).is_some());
+            let parsed: Vec<(&String, Option<String>)> = labels.iter().zip(&member_keys)
+                .map(|(v, key)| (v, if has_dates { date(key, wb.date_system) } else { date(v, wb.date_system) }))
                 .collect();
             let valid_dates: Vec<&String> = parsed
                 .iter()
@@ -611,8 +623,9 @@ pub(crate) fn save(
             let max = valid_dates.iter().copied().max().unwrap();
             let selection: Vec<&String> = parsed
                 .iter()
-                .filter(|(label, _)| keep.contains(*label))
-                .filter_map(|(_, d)| d.as_ref())
+                .zip(&member_keys)
+                .filter(|(_, key)| member_is_selected(key, &selected))
+                .filter_map(|((_, d), _)| d.as_ref())
                 .collect();
             let filt =
                 if let (Some(lo), Some(hi)) = (selection.iter().min(), selection.iter().max()) {
@@ -654,20 +667,20 @@ pub(crate) fn save(
                 format!(r#"level="2" selectionLevel="2" scrollPosition="{min}""#),
             )
         } else {
-            let items = labels
+            let items = member_keys
                 .iter()
                 .enumerate()
                 .map(|(i, v)| {
                     format!(
                         r#"<i x="{i}" s="{}"/>"#,
-                        u8::from(keep.is_empty() || keep.contains(v))
+                        u8::from(keep.is_empty() || member_is_selected(v, &selected))
                     )
                 })
                 .collect::<String>();
             (
                 format!(
                     r#"<data><tabular pivotCacheId="{extended_id}"><items count="{}">{items}</items></tabular></data>"#,
-                    labels.len()
+                    member_keys.len()
                 ),
                 format!(r#"rowHeight="209550" columnCount="{}""#, s.columns.max(1)),
             )

@@ -7,6 +7,8 @@
 //! 行、列的 `$` 锁定。引用落进被删掉的区域或复制后越界时变成 `#REF!`。
 
 use crate::model::col_label;
+mod pivot_move;
+pub use pivot_move::relocate_pivot_report;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Axis {
@@ -1335,6 +1337,15 @@ pub fn relocate_mapped_rows(
     formula: &str, own_sheet: &str, src_sheet: &str, src_rect: (u32,u32,u32,u32),
     dst_sheet: &str, dr: i64, dc: i64, rows: Option<&[u32]>, dest_rows: Option<&[u32]>, formula_moves: bool, qualify: bool,
 ) -> String {
+    relocate_cut_references(formula, own_sheet, src_sheet, src_rect, dst_sheet, dr, dc,
+        rows, dest_rows, formula_moves, qualify, None)
+}
+
+fn relocate_cut_references(
+    formula: &str, own_sheet: &str, src_sheet: &str, src_rect: (u32,u32,u32,u32),
+    dst_sheet: &str, dr: i64, dc: i64, rows: Option<&[u32]>, dest_rows: Option<&[u32]>,
+    formula_moves: bool, qualify: bool, report: Option<&pivot_move::Geometry>,
+) -> String {
     let same_sheet = src_sheet.eq_ignore_ascii_case(dst_sheet);
     if rows.is_none() && dest_rows.is_none() && same_sheet && dr == 0 && dc == 0 {
         return formula.to_string();
@@ -1404,7 +1415,9 @@ pub fn relocate_mapped_rows(
             qual = None;
             continue;
         }
-        if let Some(after_bang) = consume_quoted_ext_qualifier(b, formula, i) {
+        if let Some(after_bang) = consume_quoted_ext_qualifier(b, formula, i)
+            .or_else(|| report.and_then(|_| consume_3d_qualifier(b, i)))
+        {
             out.extend_from_slice(&b[i..after_bang]);
             qual = Some(("\0EXT".into(), out.len()));
             i = after_bang;
@@ -1494,10 +1507,8 @@ pub fn relocate_mapped_rows(
                     && !b.get(p).is_some_and(|x| *x == b'(' || is_ident_byte(*x) || *x == b'$')
                     && let (Some(c1), Some(r1)) = (col_index(letters), row_index(digits))
                 {
-                    let targets_src = match &qual {
-                        Some((q, _)) => q.eq_ignore_ascii_case(src_sheet),
-                        None => own_sheet.eq_ignore_ascii_case(src_sheet),
-                    };
+                    let ref_sheet = qual.as_ref().map_or(own_sheet, |(s, _)| s.as_str());
+                    let targets_src = ref_sheet.eq_ignore_ascii_case(src_sheet);
                     // Check range A1:B2
                     if b.get(p) == Some(&b':') {
                         let mut q = p + 1;
@@ -1588,7 +1599,11 @@ pub fn relocate_mapped_rows(
                                 if formula_moves && !same_sheet && qual.is_none() {
                                     out.extend_from_slice(fmt_qual(src_sheet).as_bytes());
                                 }
-                                out.extend_from_slice(&b[i..q]);
+                                let adjusted = report.and_then(|movement| movement.remaining_range(
+                                    targets_src, ref_sheet.eq_ignore_ascii_case(dst_sheet),
+                                    (r1, c1, r2, c2), (d1, d2, d3, d4),
+                                ));
+                                out.extend_from_slice(adjusted.as_deref().map_or(&b[i..q], str::as_bytes));
                             }
                             i = q;
                             qual = None;
@@ -1617,7 +1632,11 @@ pub fn relocate_mapped_rows(
                         if formula_moves && !same_sheet && qual.is_none() {
                             out.extend_from_slice(fmt_qual(src_sheet).as_bytes());
                         }
-                        out.extend_from_slice(&b[i..p]);
+                        if report.is_some_and(|m| ref_sheet.eq_ignore_ascii_case(dst_sheet) && m.overwrites(r1, c1)) {
+                            out.extend_from_slice(b"#REF!");
+                        } else {
+                            out.extend_from_slice(&b[i..p]);
+                        }
                     }
                     i = p;
                     qual = None;

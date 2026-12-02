@@ -5233,49 +5233,6 @@ fn save_plain_at(
     if prof {
         eprintln!("  [save] 收尾修补 {:.2}s", t_fix.elapsed().as_secs_f64());
     }
-    // 一等公民数据透视表对象：仅对新建或已修改的透视表写出真 pivotTable 部件（未改动的导入透视表原样保留）
-    for model in &wb.pivots {
-        if !model.needs_rebuild(wb) {
-            continue;
-        }
-        // 源工作表已被删除时，保留目标表静态数值而不阻断整个工作簿保存
-        let source_exists = wb.sheets.iter().any(|s| {
-            model.source_sheet_id == Some(s.identity)
-                || s.name.eq_ignore_ascii_case(&model.source_sheet)
-        });
-        if !source_exists {
-            continue;
-        }
-        crate::pivot_xml::attach_model_for_session_wb(
-            path,
-            wb,
-            model,
-            wb.pivot_session.token(),
-        )
-        .context("数据透视表部件写入失败")?;
-    }
-    crate::pivot_parse::controls::share(path,wb).context("共享透视缓存更新失败")?;
-    crate::pivot_parse::controls::prune(path,wb).context("透视表控件关系更新失败")?;
-    // C12.4 计算字段：紧跟在透视表部件之后写缓存定义
-    if !wb.pivot_calc_fields.is_empty() {
-        let mut by_sheet: std::collections::BTreeMap<&str, Vec<(&str, &str)>> =
-            std::collections::BTreeMap::new();
-        for (si, n, f) in &wb.pivot_calc_fields {
-            let name = wb
-                .sheets
-                .get(*si)
-                .map(|s| s.name.as_str())
-                .unwrap_or_default();
-            by_sheet
-                .entry(name)
-                .or_default()
-                .push((n.as_str(), f.as_str()));
-        }
-        for (sheet, refs) in by_sheet {
-            crate::pivot_xml::add_calculated_fields_on(path, sheet, &refs)
-                .context("计算字段写入失败")?;
-        }
-    }
     // 第三批内存暂存合并：布局、隐藏行、分级、标签色、保护、迷你图、页面设置与收尾校验
     crate::patch::begin_stage_for(path);
 
@@ -5459,6 +5416,50 @@ fn save_plain_at(
             saved_styles = Some(st);
         }
         trusted_parts.extend(fresh_res.trusted_parts);
+    }
+    // 透视表的 numFmtId 引用最终写入的样式表，须在流式工作表落盘后注册。
+    // 一等公民数据透视表对象：仅对新建或已修改的透视表写出真 pivotTable 部件（未改动的导入透视表原样保留）
+    for model in &wb.pivots {
+        if !model.needs_rebuild(wb) {
+            continue;
+        }
+        // 源工作表已被删除时，保留目标表静态数值而不阻断整个工作簿保存
+        let source_exists = wb.sheets.iter().any(|s| {
+            model.source_sheet_id == Some(s.identity)
+                || s.name.eq_ignore_ascii_case(&model.source_sheet)
+        });
+        if !source_exists {
+            continue;
+        }
+        crate::pivot_xml::attach_model_for_session_wb(
+            path,
+            wb,
+            model,
+            wb.pivot_session.token(),
+        )
+        .context("数据透视表部件写入失败")?;
+    }
+    crate::pivot_parse::controls::share(path,wb).context("共享透视缓存更新失败")?;
+    crate::pivot_parse::controls::prune(path,wb).context("透视表控件关系更新失败")?;
+    // C12.4 计算字段：紧跟在透视表部件之后写缓存定义
+    if !wb.pivot_calc_fields.is_empty() {
+        let mut by_sheet: std::collections::BTreeMap<&str, Vec<(&str, &str)>> =
+            std::collections::BTreeMap::new();
+        for (si, n, f) in &wb.pivot_calc_fields {
+            let name = wb
+                .sheets
+                .get(*si)
+                .map(|s| s.name.as_str())
+                .unwrap_or_default();
+            by_sheet
+                .entry(name)
+                .or_default()
+                .push((n.as_str(), f.as_str()));
+        }
+        for (sheet, refs) in by_sheet {
+            crate::pivot_xml::add_calculated_fields_on(path, sheet, &refs)
+                .context("计算字段写入失败")?;
+        }
     }
     let mut created_charts = std::collections::HashMap::new();
     for sheet in wb.sheets.iter() {
