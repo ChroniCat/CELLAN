@@ -5352,6 +5352,15 @@ pub(crate) struct Page {
 }
 
 impl Page {
+    /// Formula masks are exact on tracked slabs. The iterator scans actual
+    /// cells for slabs exposed through a mutable cell reference.
+    pub(crate) fn formula_cells(&self, page_index: u32) -> impl Iterator<Item = (CellRef, &Cell)> {
+        let base = page_index * PAGE_ROWS;
+        self.cols.iter_entries().flat_map(move |(col, slab)| {
+            MixedFormulaIter::new(base, col, slab.as_ref())
+        })
+    }
+
     #[inline]
     pub(crate) fn has_col(&self, c: u32) -> bool {
         self.cols.has_col(c)
@@ -6149,23 +6158,14 @@ impl Store {
     pub(crate) fn foreign_formula_cells(&self) -> impl Iterator<Item = (CellRef, &Cell)> {
         self.iter_pages()
             .filter(|(_, page)| page.may_have_qualified_formula)
-            .flat_map(|(pi, page)| {
-                page.cols.iter_entries().flat_map(move |(col, slab)| {
-                    MixedFormulaIter::new(pi * PAGE_ROWS, col, slab.as_ref()).filter(|(_, cell)| {
-                        cell.formula.as_deref().is_some_and(|f| f.contains('!'))
-                    })
-                })
-            })
+            .flat_map(|(pi, page)| page.formula_cells(pi))
+            .filter(|(_, cell)| cell.formula.as_deref().is_some_and(|f| f.contains('!')))
     }
 
     pub(crate) fn formula_cells(&self) -> impl Iterator<Item = (CellRef, &Cell)> {
         self.iter_pages()
-            .filter(|(_, p)| p.may_have_formula)
-            .flat_map(|(pi, p)| {
-                p.cols
-                    .iter_entries()
-                    .flat_map(move |(c, slab)| MixedFormulaIter::new(pi * PAGE_ROWS, c, slab.as_ref()))
-            })
+            .filter(|(_, page)| page.may_have_formula)
+            .flat_map(|(pi, page)| page.formula_cells(pi))
     }
 
     pub fn formula_count(&self) -> usize {

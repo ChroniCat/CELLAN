@@ -2436,7 +2436,6 @@ impl CellShift {
     /// Positions whose formula text this edit rewrites, including references outside the moved band.
     pub fn affected_formula_positions(&self, sheet: &Sheet, target_name: &str) -> Vec<(u32, u32)> {
         let transform = crate::transform::CoordTransform::from_cell_shift(0, self);
-        let _own_name = sheet.name.as_str();
         let same_sheet = sheet.name.eq_ignore_ascii_case(target_name);
         let mut hoisted_shift = self.reference_shift();
         hoisted_shift.target_sheet = target_name.to_string();
@@ -2456,61 +2455,18 @@ impl CellShift {
             return Vec::new();
         }
         let scan_page = |pi: u32, page: &crate::store::Page, out: &mut Vec<(u32, u32)>| {
-            let base = pi * crate::store::PAGE_ROWS;
-            for (col, slab) in page.cols.iter_entries() {
-                let crate::store::ColSlab::Mixed(cs) = slab.as_ref() else {
-                    continue;
-                };
-                if cs.formula_mask == [0; 4] {
+            for (key, cell) in page.formula_cells(pi) {
+                let Some(formula) = cell.formula.as_deref() else { continue; };
+                if !same_sheet && (!formula.contains('!')
+                    || fast_foreign_ok && !formula.as_bytes().windows(target_name.len())
+                        .any(|w| w.eq_ignore_ascii_case(target_name.as_bytes())))
+                {
                     continue;
                 }
-                let mut check = |ro: u32, cell: &Cell| {
-                    let Some(formula) = cell.formula.as_deref() else {
-                        return;
-                    };
-                    if !same_sheet {
-                        if !formula.contains('!') {
-                            return;
-                        }
-                        if fast_foreign_ok
-                            && !formula
-                                .as_bytes()
-                                .windows(target_name.len())
-                                .any(|w| w.eq_ignore_ascii_case(target_name.as_bytes()))
-                        {
-                            return;
-                        }
-                    }
-                    if transform.formula_may_be_affected(formula)
-                        && crate::refs::rewrite(formula, &hoisted_shift) != formula
-                    {
-                        out.push((base + ro, col));
-                    }
-                };
-                match &cs.repr {
-                    crate::store::MixedSlabRepr::Sparse(items) => {
-                        let mut idx = 0usize;
-                        for w in 0..4 {
-                            let mut bits = cs.present[w];
-                            while bits != 0 {
-                                let tz = bits.trailing_zeros();
-                                bits &= bits - 1;
-                                check((w as u32) * 64 + tz, &items[idx]);
-                                idx += 1;
-                            }
-                        }
-                    }
-                    crate::store::MixedSlabRepr::Dense(cells) => {
-                        for w in 0..4 {
-                            let mut bits = cs.present[w];
-                            while bits != 0 {
-                                let tz = bits.trailing_zeros();
-                                bits &= bits - 1;
-                                let ro = (w as u32) * 64 + tz;
-                                check(ro, &cells[ro as usize]);
-                            }
-                        }
-                    }
+                if transform.formula_may_be_affected(formula)
+                    && crate::refs::rewrite(formula, &hoisted_shift) != formula
+                {
+                    out.push((key.row, key.col));
                 }
             }
         };

@@ -166,56 +166,13 @@ fn scan_foreign_page_cells(
     capture_foreign: bool,
     out: &mut Vec<(CellRef, Arc<str>, Option<crate::Cell>)>,
 ) {
-    let base = pi * crate::store::PAGE_ROWS;
-    for (col, slab) in page.cols.iter_entries() {
-        let crate::store::ColSlab::Mixed(cs) = slab.as_ref() else {
-            continue;
-        };
-        if cs.formula_mask == [0; 4] {
-            continue;
-        }
-        match &cs.repr {
-            crate::store::MixedSlabRepr::Sparse(items) => {
-                let mut idx = 0usize;
-                for w in 0..4 {
-                    let mut bits = cs.present[w];
-                    while bits != 0 {
-                        let tz = bits.trailing_zeros();
-                        bits &= bits - 1;
-                        let cell = &items[idx];
-                        idx += 1;
-                        if let Some(text) = cell.formula.as_ref()
-                            && may_mention_foreign_sheet(text, target_name, fast_filter_ok)
-                            && tx.formula_may_be_affected(text)
-                            && rewrite_with_hoisted(tx, hoisted_shift, text, target_name, own_name)
-                                != text.as_ref()
-                        {
-                            let key = CellRef::new(base + (w as u32) * 64 + tz, col);
-                            out.push((key, text.clone(), capture_foreign.then(|| cell.clone())));
-                        }
-                    }
-                }
-            }
-            crate::store::MixedSlabRepr::Dense(cells) => {
-                for w in 0..4 {
-                    let mut bits = cs.present[w];
-                    while bits != 0 {
-                        let tz = bits.trailing_zeros();
-                        bits &= bits - 1;
-                        let ro = (w as usize) * 64 + tz as usize;
-                        let cell = &cells[ro];
-                        if let Some(text) = cell.formula.as_ref()
-                            && may_mention_foreign_sheet(text, target_name, fast_filter_ok)
-                            && tx.formula_may_be_affected(text)
-                            && rewrite_with_hoisted(tx, hoisted_shift, text, target_name, own_name)
-                                != text.as_ref()
-                        {
-                            let key = CellRef::new(base + ro as u32, col);
-                            out.push((key, text.clone(), capture_foreign.then(|| cell.clone())));
-                        }
-                    }
-                }
-            }
+    for (key, cell) in page.formula_cells(pi) {
+        if let Some(text) = cell.formula.as_ref()
+            && may_mention_foreign_sheet(text, target_name, fast_filter_ok)
+            && tx.formula_may_be_affected(text)
+            && rewrite_with_hoisted(tx, hoisted_shift, text, target_name, own_name) != text.as_ref()
+        {
+            out.push((key, text.clone(), capture_foreign.then(|| cell.clone())));
         }
     }
 }
