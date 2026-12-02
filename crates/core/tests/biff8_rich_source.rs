@@ -594,6 +594,154 @@ fn explicit_weight_edits_and_undo_preserve_adjacent_nonstandard_fonts() {
 }
 
 #[test]
+fn cow_paste_undo_preserves_authored_source_runs_and_rejects_same_cell_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("donor.xls");
+    for kind in [Source::DoubleUnderline, Source::Phonetic] {
+        fixture(&path, kind);
+        let donor = xlsx::load(&path).unwrap();
+        let source = donor.sheet(0).get(0, 0).unwrap().into_owned();
+        let plain = cell(source.value.without_character_formatting());
+        let mut book = Workbook::new_blank();
+        let sh = book.sheet_mut(0);
+        let pos = (1, 1);
+        sh.set(1, 1, source.clone());
+        if let Some(runs) = sh.rich.get_mut(&pos) {
+            runs.last_mut().unwrap().italic = true;
+        }
+        let authored = sh.rich.get(&pos).cloned();
+        let before = sh.clone();
+        sh.set(1, 1, plain.clone());
+        sh.dv.push(sheetcore::dv::DataValidation {
+            ranges: vec![(1, 1, 1, 1)], ..Default::default()
+        });
+        let after_validations = sh.dv.clone();
+        let mut undo = undo::UndoStack::new();
+        undo.push_cow_batch("paste", 0, &before, sh, (0, 1, 1));
+
+        let foreign = vec![RichRun { bold: true, ..RichRun::plain("日本") }];
+        sh.rich.insert(pos, foreign.clone());
+        assert!(undo.undo_workbook(&mut book, |_, _, _, _| true).is_none());
+        assert_eq!(book.sheet(0).rich.get(&pos), Some(&foreign));
+        assert!(book.sheet(0).get(1, 1).unwrap().same_input(&plain));
+        assert_eq!(book.sheet(0).dv, after_validations);
+        book.sheet_mut(0).rich.remove(&pos);
+
+        // Changing a different cell forces the per-cell setter path.
+        book.sheet_mut(0).set(200, 5, cell(Value::Number(14.)));
+        assert_eq!(undo.undo_workbook(&mut book, |_, _, _, _| true).unwrap().skipped, 0);
+        assert!(book.sheet(0).get(1, 1).unwrap().same_input(&source));
+        assert_eq!(book.sheet(0).rich.get(&pos), authored.as_ref());
+        assert!(book.sheet(0).dv.is_empty());
+
+        book.sheet_mut(0).rich.insert(pos, foreign.clone());
+        assert!(undo.redo_workbook(&mut book, |_, _, _, _| true).is_none());
+        assert_eq!(book.sheet(0).rich.get(&pos), Some(&foreign));
+        assert!(book.sheet(0).get(1, 1).unwrap().same_input(&source));
+        assert!(book.sheet(0).dv.is_empty());
+        let sh = book.sheet_mut(0);
+        if let Some(runs) = authored { sh.rich.insert(pos, runs); } else { sh.rich.remove(&pos); }
+        assert_eq!(undo.redo_workbook(&mut book, |_, _, _, _| true).unwrap().skipped, 0);
+        assert_eq!(book.sheet(0).value(200, 5), Value::Number(14.));
+        assert!(book.sheet(0).get(1, 1).unwrap().same_input(&plain));
+        assert!(book.sheet(0).rich.get(&pos).is_none());
+        assert_eq!(book.sheet(0).dv, after_validations);
+
+        // Without the validation dependency, an independent numeric cell can
+        // still replay; a conflict excludes both input and runs on the first.
+        let sh = book.sheet_mut(0);
+        *sh = before;
+        let undo_before = sh.clone();
+        sh.set(1, 1, plain.clone());
+        sh.set(2, 1, cell(Value::Number(7.)));
+        let mut undo = undo::UndoStack::new();
+        undo.push_cow_batch("paste cells", 0, &undo_before, sh, (0, 1, 1));
+        sh.rich.insert(pos, foreign.clone());
+        assert_eq!(undo.undo_workbook(&mut book, |_, _, _, _| true).unwrap().skipped, 1);
+        assert_eq!(book.sheet(0).value(2, 1), Value::Empty);
+        assert!(book.sheet(0).get(1, 1).unwrap().same_input(&plain));
+        assert_eq!(book.sheet(0).rich.get(&pos), Some(&foreign));
+        undo.redo_workbook(&mut book, |_, _, _, _| true).unwrap();
+        assert_eq!(book.sheet(0).value(2, 1), Value::Number(7.));
+        assert!(book.sheet(0).get(1, 1).unwrap().same_input(&plain));
+        assert_eq!(book.sheet(0).rich.get(&pos), Some(&foreign));
+
+        let sh = book.sheet_mut(0);
+        *sh = undo_before.clone();
+        sh.set(1, 1, plain.clone());
+        let mut undo = undo::UndoStack::new();
+        undo.push_cow_batch("one cell", 0, &undo_before, sh, (0, 1, 1));
+        sh.rich.insert(pos, foreign.clone());
+        assert_eq!(undo.undo_workbook(&mut book, |_, _, _, _| true).unwrap().skipped, 1);
+        assert!(!undo.can_redo());
+        assert!(book.sheet(0).get(1, 1).unwrap().same_input(&plain));
+        assert_eq!(book.sheet(0).rich.get(&pos), Some(&foreign));
+    }
+}
+
+#[test]
+fn cow_format_only_history_guards_source_identity_when_projected_runs_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fonts.xls");
+    fixture(&path, Source::DoubleUnderline);
+    let original = xlsx::load(&path).unwrap();
+    let mut stream = workbook_stream(&path);
+    let (_, sst) = first(&stream, SST);
+    let id = usize::from(word(sst, sst.len() - 2));
+    let (at, _, _) = records(&stream).filter(|r| r.1 == FONT).nth(id - usize::from(id > 4)).unwrap();
+    stream[at + 4 + 12] = if stream[at + 4 + 12] == 0x80 { 0x86 } else { 0x80 };
+    store_stream(&path, &stream);
+    let other = xlsx::load(&path).unwrap();
+    let foreign = other.sheet(0).get(0, 0).unwrap().into_owned();
+    let source = original.sheet(0).get(0, 0).unwrap().into_owned();
+    assert!(!source.same_input(&foreign));
+    assert_eq!(original.sheet(0).rich.get(&(0, 0)), other.sheet(0).rich.get(&(0, 0)));
+    for (mixed, redo, replace_source, overwrite_number) in [
+        (false, false, true, false), (true, false, true, false),
+        (false, true, true, false), (true, true, true, false),
+        (true, false, true, true), (true, true, true, true),
+        (true, false, false, true), (true, true, false, true),
+    ] {
+        let mut book = original.clone();
+        let sh = book.sheet_mut(0);
+        let pos = (0, 0);
+        sh.rich.get_mut(&pos).unwrap().last_mut().unwrap().bold = true;
+        let before = sh.clone();
+        sh.rich.get_mut(&pos).unwrap().last_mut().unwrap().bold = false;
+        if mixed { sh.set(1, 1, cell(Value::Number(3.))); }
+        let mut undo = undo::UndoStack::new();
+        undo.push_cow_batch("font", 0, &before, sh, (0, 0, 0));
+        if redo { undo.undo_workbook(&mut book, |_, _, _, _| true).unwrap(); }
+        let sh = book.sheet_mut(0);
+        let expected = sh.rich[&pos].clone();
+        if replace_source {
+            sh.set(0, 0, foreign.clone());
+            sh.rich.insert(pos, expected.clone());
+        }
+        if overwrite_number { sh.set(1, 1, cell(Value::Number(8.))); }
+        let result = if redo { undo.redo_workbook(&mut book, |_, _, _, _| true) }
+                     else { undo.undo_workbook(&mut book, |_, _, _, _| true) };
+        assert_eq!(result.unwrap().skipped, usize::from(replace_source) + usize::from(overwrite_number));
+        if replace_source {
+            assert!(book.sheet(0).get(0, 0).unwrap().same_input(&foreign));
+            assert_eq!(book.sheet(0).rich.get(&pos), Some(&expected));
+        } else {
+            assert!(book.sheet(0).get(0, 0).unwrap().same_input(&source));
+            let mut restored = expected;
+            restored.last_mut().unwrap().bold = !redo;
+            assert_eq!(book.sheet(0).rich.get(&pos), Some(&restored));
+        }
+        if mixed {
+            let number = if overwrite_number { Value::Number(8.) } else if redo { Value::Number(3.) } else { Value::Empty };
+            assert_eq!(book.sheet(0).value(1, 1), number);
+        }
+        if replace_source && (!mixed || overwrite_number) && !redo {
+            assert!(!undo.can_redo());
+        }
+    }
+}
+
+#[test]
 fn clearing_the_only_special_underline_can_reopen_as_an_ordinary_run() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("removed-double.xls");

@@ -502,7 +502,7 @@ impl NoteUndoEdit {
             b.iter().chain(a).flatten().map(|run| std::mem::size_of_val(run) + run.text.len()
                 + run.font.as_ref().map_or(0,String::len)).sum::<usize>()
         }).sum::<usize>();
-        note_b + thread_b + links_b + rich_b
+        note_b + thread_b + links_b + std::mem::size_of_val(self.rich.as_slice()) + rich_b
     }
 
     pub fn extend(&mut self, other: NoteUndoEdit) {
@@ -717,25 +717,42 @@ impl NoteUndoEdit {
     }
 
     fn apply_history(&mut self, sheets: &mut [Sheet], redo: bool, skipped: &mut usize) -> Vec<(usize, crate::sync::SheetMetaKind)> {
-        use crate::sync::SheetMetaKind;
-        // Room reorders with links use a single conditional workbook transaction.
-        // Local history retains the complete OOXML link, including its rectangular span.
+        self.apply_rich_history(sheets, redo, skipped, None);
+        self.apply_other_history(sheets, redo, skipped)
+    }
+
+    fn apply_rich_history(
+        &mut self, sheets: &mut [Sheet], redo: bool, skipped: &mut usize,
+        checked: Option<&HashSet<(usize, (u32, u32))>>,
+    ) {
         self.rich.retain(|(si,pos,before,after)| {
             let Some(sheet) = sheets.get_mut(*si) else { *skipped += 1; return false };
             let (expected, target) = if redo { (before,after) } else { (after,before) };
             let current = sheet.rich.get(pos);
             // Writing the restored cell removes its former text runs when the text changes.
-            if current.is_some() && current != expected.as_ref() && current != target.as_ref() {
+            let conflict = match checked {
+                Some(conflicts) => conflicts.contains(&(*si, *pos)),
+                None => current.is_some() && current != expected.as_ref() && current != target.as_ref(),
+            };
+            if conflict {
                 *skipped += 1; return false;
             }
             if let Some(runs) = target && !sheet.value_ref(pos.0,pos.1).as_str()
                 .is_some_and(|s| runs.iter().flat_map(|run| run.text.bytes()).eq(s.bytes())) {
                 *skipped += 1; return false;
             }
-            Self::set_reordered_runs(sheet,*pos,target);
-            sheet.bump_display_style_revision();
+            if current != target.as_ref() {
+                Self::set_reordered_runs(sheet,*pos,target);
+                sheet.bump_display_style_revision();
+            }
             true
         });
+    }
+
+    fn apply_other_history(&mut self, sheets: &mut [Sheet], redo: bool, skipped: &mut usize) -> Vec<(usize, crate::sync::SheetMetaKind)> {
+        use crate::sync::SheetMetaKind;
+        // Room reorders with links use a single conditional workbook transaction.
+        // Local history retains the complete OOXML link, including its rectangular span.
         self.links.retain(|(si, pos, before, after)| {
             let Some(sheet) = sheets.get_mut(*si) else { *skipped += 1; return false };
             let (expected, target) = if redo { (before, after) } else { (after, before) };
@@ -2068,6 +2085,9 @@ struct CowBatchAction {
     after_dynamic: crate::model::CellSet<CellRef>,
     sheet: usize,
     from_snapshots: bool,
+    /// For formatting-only snapshots we keep inputs at the affected rich cells
+    /// instead of pinning the sheet's whole value store.
+    rich_only_cells: std::collections::HashMap<CellRef, Cell>,
     before_cells: crate::store::Store,
     after_cells: crate::store::Store,
     before_styles: crate::store::CellStyles,
@@ -2183,6 +2203,7 @@ impl CowBatchAction {
             Self {
                 sheet,
                 from_snapshots: false,
+                rich_only_cells: Default::default(),
                 before_dynamic,
                 after_dynamic,
                 before_cells,
@@ -2276,7 +2297,30 @@ impl CowBatchAction {
         let cf = (before.cf != after.cf).then(|| (before.cf.clone(), after.cf.clone()));
         let dv = (before.dv != after.dv)
             .then(|| move_refs::PastedValidation::new(after, before.dv.clone()));
-        let notes = NoteUndoEdit::between_sheet(sheet_idx, before, after);
+        let mut notes = NoteUndoEdit::between_sheet(sheet_idx, before, after);
+        // The visible runs may be equal or absent on both sides (e.g. two
+        // different pronunciations). A later edit to them must still prevent
+        // replay of the associated BIFF literal. Numeric columns need no scan.
+        for (&(page, col), mask) in cell_mask.page_masks() {
+            let slabs = [before, after].map(|sh| sh.cells().page(page).and_then(|p| p.cols.get(col)));
+            if slabs.iter().flatten().all(|slab| slab.is_numbers()) { continue; }
+            for (word, &bits) in mask.iter().enumerate() {
+                let mut bits = bits;
+                while bits != 0 {
+                    let offset = word as u32 * 64 + bits.trailing_zeros();
+                    bits &= bits - 1;
+                    if slabs.iter().flatten().any(|s| s.get_view(offset).and_then(|v| v.literal_text())
+                        .is_some_and(|t| t.biff_text().is_some())) {
+                        let pos = (page * crate::store::PAGE_ROWS + offset, col);
+                        let (b, a) = (before.rich.get(&pos), after.rich.get(&pos));
+                        if b == a {
+                            notes.get_or_insert_with(NoteUndoEdit::default).rich
+                                .push((sheet_idx, pos, b.cloned(), a.cloned()));
+                        }
+                    }
+                }
+            }
+        }
         let mut all_mask = cell_mask.clone();
         all_mask.union_from(&style_mask);
         if all_mask.is_empty()
@@ -2295,6 +2339,17 @@ impl CowBatchAction {
         } else {
             (before.cells().clone(), after.cells().clone())
         };
+        let mut rich_only_cells = std::collections::HashMap::new();
+        let mut rich_cell_bytes = 0;
+        if cell_mask.is_empty() {
+            for (_, (r, c), ..) in notes.iter().flat_map(|n| &n.rich) {
+                if let Some(cell) = before.get(*r, *c) {
+                    rich_cell_bytes += cell_heap_bytes(&cell);
+                    rich_only_cells.insert(CellRef::new(*r, *c), cell.into_owned());
+                }
+            }
+            rich_cell_bytes += rich_only_cells.capacity() * std::mem::size_of::<(CellRef, Cell)>();
+        }
         let (
             before_styles,
             after_styles,
@@ -2357,11 +2412,13 @@ impl CowBatchAction {
             + merges_bytes
             + dv.as_ref().map_or(0, move_refs::PastedValidation::bytes)
             + notes_bytes
+            + rich_cell_bytes
             + refresh_bytes;
         Some((
             Self {
                 sheet: sheet_idx,
                 from_snapshots: true,
+                rich_only_cells,
                 before_dynamic: before.declared_dynamic_formulas.clone(),
                 after_dynamic: after.declared_dynamic_formulas.clone(),
                 before_cells,
@@ -2469,9 +2526,36 @@ impl CowBatchAction {
         let tracks_declaration = |k: &CellRef| {
             self.from_snapshots || expected_dynamic.contains(k) || target_dynamic.contains(k)
         };
+        // Sheet::set can install the source FONT projection while replaying a
+        // literal. Guard the actual authored runs before any cell is changed.
+        let blank = Cell::default();
+        let rich_conflicts: HashSet<_> = self.notes.iter().flat_map(|n| &n.rich)
+            .filter_map(|(si, pos, before, after)| {
+                let expected = if redo { before } else { after };
+                let matches = sheets.get(*si).is_some_and(|sh| {
+                    if sh.rich.get(pos) != expected.as_ref() { return false; }
+                    if !self.from_snapshots { return true; }
+                    let input = if self.cell_mask.is_empty() {
+                        self.rich_only_cells.get(&CellRef::new(pos.0, pos.1)).map(std::borrow::Cow::Borrowed)
+                    } else {
+                        exp_cells.get(pos.0, pos.1)
+                    };
+                    sh.get(pos.0, pos.1).as_deref().unwrap_or(&blank)
+                        .same_input(input.as_deref().unwrap_or(&blank))
+                });
+                (!matches).then_some((*si, *pos))
+            }).collect();
+        if !rich_conflicts.is_empty() {
+            if self.dv.is_some() { return None; }
+            if self.merges.is_some() {
+                applied.merge_conflict = true;
+                return Some((applied, true, Vec::new()));
+            }
+        }
         let offline_untouched = site == 0
             && self.by_site == 0
             && self.from_snapshots
+            && rich_conflicts.is_empty()
             && sheet.dynamic_formula_declarations() == expected_dynamic
             && self.excluded.is_empty()
             && self.row_style_deltas.is_empty()
@@ -2568,7 +2652,6 @@ impl CowBatchAction {
             return Some((applied, true, meta_sync));
         }
 
-        let blank = Cell::default();
         // An offline snapshot that also changes row/column defaults must preserve
         // the difference between inheriting a format and explicitly pinning its ID.
         let restore_explicit = site == 0 && self.from_snapshots
@@ -2598,7 +2681,8 @@ impl CowBatchAction {
                 sheet.style_of(k.row, k.col) == expected_st
                     && (!restore_explicit || sheet.explicit_style_of(k.row, k.col) == exp_styles.get(&k).copied())
             };
-            if !ok_cell || !ok_style || !guard(self.sheet, k.row, k.col, current) {
+            if !ok_cell || !ok_style || (!rich_conflicts.is_empty() && rich_conflicts.contains(&(self.sheet, (k.row, k.col))))
+                || !guard(self.sheet, k.row, k.col, current) {
                 if self.dv.is_some() { return None; }
                 if self.merges.is_some() {
                     applied.merge_conflict = true;
@@ -2817,8 +2901,14 @@ impl CowBatchAction {
             dv.apply(sheet, redo);
         }
         let meta_sync = if let Some(ref mut note_edit) = self.notes {
-            if applied.skipped == 0 || !applied.touched.is_empty() || self.all_mask.is_empty() {
-                note_edit.apply_history(sheets, redo, &mut applied.skipped)
+            // Coordinates already rejected by the cell/style CAS cannot have
+            // their text runs reapplied independently or again on redo.
+            note_edit.rich.retain(|(si, pos, ..)| *si != self.sheet
+                || !self.excluded.contains(&CellRef::new(pos.0, pos.1)));
+            let replay_other = applied.skipped == 0 || !applied.touched.is_empty() || self.all_mask.is_empty();
+            note_edit.apply_rich_history(sheets, redo, &mut applied.skipped, Some(&rich_conflicts));
+            if replay_other {
+                note_edit.apply_other_history(sheets, redo, &mut applied.skipped)
             } else {
                 Vec::new()
             }
@@ -2838,7 +2928,7 @@ impl CowBatchAction {
             || self.merges.is_some()
             || self.cf.is_some()
             || self.dv.is_some()
-            || self.notes.is_some()
+            || self.notes.as_ref().is_some_and(|notes| !notes.is_empty())
             || self.refresh_sizes.is_some();
         Some((applied, keep, meta_sync))
     }
