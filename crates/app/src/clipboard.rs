@@ -4,6 +4,8 @@ mod copy;
 mod room_paste;
 pub(crate) use room_paste::QueuedPaste;
 mod rules;
+mod run_history;
+pub(crate) use run_history::PasteRunHistory;
 pub(crate) use rules::{CopiedRules, LastPasteRules};
 pub(crate) mod cut;
 mod notes;
@@ -154,6 +156,7 @@ impl PasteDeclarations {
 
 #[derive(Clone)]
 pub(crate) struct LastPasteState {
+    pub(crate) before_runs: PasteRunHistory,
     pub(crate) declarations: PasteDeclarations,
     pub(crate) before_declarations: sheetcore::model::CellSet<sheetcore::model::CellRef>,
     pub(crate) original_rows: PasteRows,

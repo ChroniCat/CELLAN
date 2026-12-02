@@ -192,6 +192,7 @@ impl SheetApp {
                             }
                         }
                     } else {
+                        cell.value = cell.value.without_character_formatting();
                         cell.formula = None;
                     }
                     out.push((cell, if values_only { 0 } else { *st }));
@@ -492,7 +493,8 @@ impl SheetApp {
                         } else {
                             (Cell::default(), 0)
                         };
-                        let cell_changed = sh.get(rr, cc).as_deref().map_or(!cell.is_blank(), |old| old != cell);
+                        let cell_changed = sh.get(rr, cc).as_deref()
+                            .map_or(!cell.is_blank(), |old| old != cell || !old.same_input(cell));
                         sh.set_with_dynamic_declaration(rr, cc, cell.clone(), !values_only && declarations.at(i, j));
                         let new_st = if !values_only && !tsv_paste {
                             sh.set_style(rr, cc, *st);
@@ -629,6 +631,7 @@ impl SheetApp {
         let before: Vec<_> = transactions.into_iter().map(|(sheet, keys)| {
             (sheet, sheetcore::undo::capture(self.wb.sheet(sheet), sheet, &keys))
         }).collect();
+        let mut before_runs = super::PasteRunHistory::capture(&self.wb, before.iter().flat_map(|(_, cells)| cells));
         let before_declarations = self.wb.sheet(si).dynamic_formula_declarations().clone();
         let paste_before = if cut_src.is_some() {
             Vec::new()
@@ -664,7 +667,8 @@ impl SheetApp {
             }
         }
         let names_changed = move_refs.replay(&mut self.wb, true);
-        move_refs.install_cut_rich(&mut self.wb,cut_rich);
+        before_runs.complete_deltas(&self.wb,before.iter().flat_map(|(_,cells)|cells));
+        before_runs.attach(&mut self.wb,&mut move_refs,cut_rich);
         if carry_cf {
             self.paste_rules_with_history(c,(clip_base_h,clip_base_w),(h,w),|i| dst_rows.as_ref().map_or(r+i,|v| v[i as usize]), &mut move_refs);
         }
@@ -699,6 +703,7 @@ impl SheetApp {
                         let source_j = j % clip_base_w as usize;
                         if let Some((src,style)) = clip.cells()[source_i].get(source_j) {
                             *sid = *style;
+                            cell.value = src.value.clone();
                             cell.formula = src.formula.as_ref().map(|f| sheetcore::refs::translate(f,
                                 i64::from(rr)-i64::from(clip.source_row(source_i)),
                                 i64::from(c+j as u32)-i64::from(clip.source_col(source_j)), &self.wb.sheet(si).name).into());
@@ -709,7 +714,7 @@ impl SheetApp {
             let original_rows = dst_rows.as_deref().map(super::PasteRows::from_visible)
                 .unwrap_or_else(|| super::PasteRows::from_runs(&[(r, target_last_row)]));
             Some(LastPasteState {
-                declarations,
+                before_runs, declarations,
                 before_declarations,
                 original_rows,
                 cf: last_rules,

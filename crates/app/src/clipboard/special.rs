@@ -499,6 +499,7 @@ impl SheetApp {
         let mut note_undo: Vec<((u32, u32), Option<sheetcore::notes::Note>, Option<sheetcore::notes::Note>)> = Vec::new();
         let mut thread_undo: Vec<((u32, u32), Option<sheetcore::notes::ThreadedComment>, Option<sheetcore::notes::ThreadedComment>)> = Vec::new();
         let txn = if matches!(self.ps_kind, 8 | 9) { Vec::new() } else { self.txn_begin(&keys) };
+        let before_runs = super::PasteRunHistory::capture(&self.wb,txn.iter());
         let mut wire_styles = Vec::new();
         let mut touched = Vec::new();
         let mut dv_cells_by_rule: Vec<Vec<(u32, u32)>> = vec![Vec::new(); src_dv_rules.len()];
@@ -597,7 +598,7 @@ impl SheetApp {
                 };
                 match self.ps_kind {
                     1 => {
-                        cell.value = src.value.clone();
+                        cell.value = src.value.without_character_formatting();
                         cell.formula = None;
                     }
                     2 => {
@@ -605,7 +606,7 @@ impl SheetApp {
                             cell.formula = Some(shifted_formula(f).into());
                         } else {
                             cell.formula = None;
-                            cell.value = src.value.clone();
+                            cell.value = src.value.without_character_formatting();
                         }
                     }
                     3 => {
@@ -625,7 +626,7 @@ impl SheetApp {
                         });
                     }
                     6 => {
-                        cell.value = src.value.clone();
+                        cell.value = src.value.without_character_formatting();
                         cell.formula = None;
                         style = *fmt_merge_cache.entry((dst_sid, *sid)).or_insert_with(|| {
                             let src_fmt = self.wb.styles.get(*sid).format.clone();
@@ -639,7 +640,7 @@ impl SheetApp {
                             cell.formula = Some(shifted_formula(f).into());
                         } else {
                             cell.formula = None;
-                            cell.value = src.value.clone();
+                            cell.value = src.value.without_character_formatting();
                         }
                         style = *fmt_merge_cache.entry((dst_sid, *sid)).or_insert_with(|| {
                             let src_fmt = self.wb.styles.get(*sid).format.clone();
@@ -840,7 +841,10 @@ impl SheetApp {
                     return;
                 }
                 self.commit_cow_batch_tx("选择性粘贴",si_cur,&before,(si_cur,r0,c0),sheetcore::tx::RecalcScope::None,true);
-            } else { self.txn_end("选择性粘贴", txn); }
+            } else {
+                let changes=sheetcore::undo::finish(txn,self.wb.sheet(si_cur));
+                before_runs.record(self,"选择性粘贴",changes);
+            }
         }
         if self.ps_kind == 3 && !wire_styles.is_empty() {
             // Per-cell undo ownership follows the cell operation, including format-only edits.

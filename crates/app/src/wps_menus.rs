@@ -1152,6 +1152,7 @@ impl SheetApp {
         let room_original = self.room_paste_original(carry_cf);
         let cf_before = carry_cf.then(|| self.wb.sheet(self.sheet_idx).clone());
         let txn = self.txn_begin(&keys);
+        let mut before_runs = crate::clipboard::PasteRunHistory::capture(&self.wb,txn.iter());
         let mut wire_styles = Vec::new();
         let mut touched_cells = Vec::new();
         for (i, row) in matrix.iter_mut().enumerate() {
@@ -1175,12 +1176,12 @@ impl SheetApp {
 
                 match mode {
                     PasteMode::Values => {
-                        cell.value = src.value.clone();
+                        cell.value = src.value.without_character_formatting();
                         cell.formula = None;
                         write_cell = true;
                     }
                     PasteMode::ValuesNumFmt => {
-                        cell.value = src.value.clone();
+                        cell.value = src.value.without_character_formatting();
                         cell.formula = None;
                         write_cell = true;
                         let mut st = dst_style;
@@ -1195,6 +1196,7 @@ impl SheetApp {
                     }
                     PasteMode::Formulas | PasteMode::FormulasNumFmt => {
                         cell = src.clone();
+                        cell.value = src.value.without_character_formatting();
                         write_cell = true;
                         if matches!(mode, PasteMode::FormulasNumFmt) {
                             let mut st = dst_style;
@@ -1267,8 +1269,9 @@ impl SheetApp {
         if carry_cf && let Some(rules) = &mut last_rules {
             rules.expected = std::sync::Arc::new(self.wb.sheet(si).cf.clone());
         }
+        before_runs.complete_deltas(&self.wb,txn.iter());
         let badge = Some(LastPasteState {
-            declarations,
+            before_runs: before_runs.clone(), declarations,
             before_declarations,
             cf: last_rules,
             target: crate::sheet_edit_target::SheetEditTarget::current(self, (r0,c0)),
@@ -1285,7 +1288,10 @@ impl SheetApp {
         }
         if let Some(before) = cf_before {
             self.commit_cow_batch_tx(label,si,&before,(si,r0,c0),sheetcore::tx::RecalcScope::None,true);
-        } else { self.txn_end(label, txn); }
+        } else {
+            let changes = sheetcore::undo::finish(txn,self.wb.sheet(si));
+            before_runs.record(self,label,changes);
+        }
         if !wire_styles.is_empty() {
             self.queue_or_broadcast_style(si, wire_styles);
         }

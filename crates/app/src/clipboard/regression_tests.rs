@@ -867,3 +867,166 @@ fn conditional_rule_paste_respects_room_reconnect_and_cut_source_permissions() {
     paste(&mut app,(0,1,0,1),1,(1,1),false);
     assert_eq!(app.wb.sheet(1).value(1,1),Value::Number(7.));
 }
+
+#[test]
+fn clipboard_value_modes_strip_source_characters_and_full_paste_restores_them() {
+    use crate::wps_menus::PasteMode;
+    use sheetcore::richtext::RichRun;
+
+    let env = TestEnv::new("clipboard-biff-source-characters");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let path = env.path("source.xls");
+    let plain = Cell { value: Value::text("日本"), formula: None };
+    app.wb.sheet_mut(0).set(0, 0, plain.clone());
+    app.wb.sheet_mut(0).rich.insert((0, 0), vec![
+        RichRun::plain("日"),
+        RichRun { underline: true, ..RichRun::plain("本") },
+    ]);
+    sheetcore::xls_write::write(&path, &app.wb).unwrap();
+
+    // Give the second character a genuine BIFF double underline. The rich
+    // projection can express only a single underline, so equality of the
+    // resulting cell inputs also checks its retained source FONT.
+    let mut stream = sheetcore::cfb::read_workbook_stream_file(&path).unwrap();
+    let mut fonts = Vec::new();
+    let mut at = 0;
+    let font_at = loop {
+        let tag = u16::from_le_bytes(stream[at..at + 2].try_into().unwrap());
+        let n = usize::from(u16::from_le_bytes(stream[at + 2..at + 4].try_into().unwrap()));
+        let start = at + 4;
+        if tag == 0x31 {
+            fonts.push(start);
+        }
+        if tag == 0xfc {
+            let index = usize::from(u16::from_le_bytes(stream[start + n - 2..start + n].try_into().unwrap()));
+            break fonts[index - usize::from(index > 4)];
+        }
+        assert_ne!(tag, 0x0a, "source string table");
+        at = start + n;
+    };
+    assert_eq!(stream[font_at + 10], 1);
+    stream[font_at + 10] = 2;
+    sheetcore::ole_write::write(&path, &stream).unwrap();
+    app.wb = sheetcore::xls_read::load(&path).unwrap();
+    let source = app.wb.sheet(0).get(0, 0).unwrap().into_owned();
+    assert!(!plain.same_input(&source));
+
+    let check = |app: &SheetApp, row: u32, expected: &Cell| {
+        let sheet = app.wb.sheet(0);
+        let got = sheet.get(row, 1).unwrap();
+        assert!(got.same_input(expected), "unexpected character resources at row {row}");
+        assert_eq!(sheet.rich.contains_key(&(row, 1)), expected.same_input(&source));
+    };
+    crate::clear_test_clipboard();
+    app.sel = (0, 0);
+    app.sel_end = app.sel;
+    app.clip_copy(false, &ctx);
+    app.sel = (1, 1);
+    app.sel_end = app.sel;
+    app.clip_paste(true, app.clip_stamp.clone());
+    check(&app, 1, &plain);
+    for (mode, expected) in [(6, &source), (1, &plain), (2, &plain), (0, &source), (5, &plain)] {
+        app.reapply_last_paste(mode);
+        check(&app, 1, expected);
+    }
+    for (i, (mode, expected)) in [
+        (PasteMode::Values, &plain), (PasteMode::ValuesNumFmt, &plain),
+        (PasteMode::Formulas, &plain), (PasteMode::FormulasNumFmt, &plain),
+        (PasteMode::ValuesSourceFmt, &source),
+    ].into_iter().enumerate() {
+        let row = 2 + i as u32;
+        app.sel = (row, 1);
+        app.sel_end = app.sel;
+        app.apply_wps_paste_variant_rich(mode, app.clip_stamp.clone(), None);
+        check(&app, row, expected);
+    }
+    for (i, kind) in [1, 2, 6, 7].into_iter().enumerate() {
+        let row = 10 + i as u32;
+        app.sel = (row, 1);
+        app.sel_end = app.sel;
+        app.ps_kind = kind;
+        app.paste_special_apply_text(&ctx, app.clip_stamp.clone());
+        check(&app, row, &plain);
+    }
+
+    // A values-only paste over identical displayed text still changes the
+    // saved character data. The transaction must retain it for undo and redo.
+    app.wb.sheet_mut(0).set(20, 1, source.clone());
+    let edited_runs = {
+        let runs = app.wb.sheet_mut(0).rich.get_mut(&(20, 1)).unwrap();
+        runs.last_mut().unwrap().bold = true;
+        runs.clone()
+    };
+    app.sel = (20, 1);
+    app.sel_end = app.sel;
+    app.clip_paste(true, app.clip_stamp.clone());
+    check(&app, 20, &plain);
+    app.do_undo(false);
+    check(&app, 20, &source);
+    assert_eq!(app.wb.sheet(0).rich.get(&(20, 1)), Some(&edited_runs));
+    app.do_undo(true);
+    check(&app, 20, &plain);
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).rich.get(&(20, 1)), Some(&edited_runs));
+    app.do_undo(true);
+    // A later formatting edit at the destination conflicts with the first
+    // paste. Undo must preserve both that edit and the current literal.
+    app.wb.sheet_mut(0).rich.insert((20, 1), vec![RichRun { italic: true, ..RichRun::plain("日本") }]);
+    app.do_undo(false);
+    assert!(app.wb.sheet(0).get(20, 1).unwrap().same_input(&plain));
+    assert!(app.wb.sheet(0).rich.get(&(20, 1)).unwrap()[0].italic);
+
+    // Formatting-only reapplication restores the target's former source
+    // value. Its undo transaction therefore has a plain *before* endpoint.
+    app.wb.sheet_mut(0).set(21, 1, source.clone());
+    app.wb.sheet_mut(0).rich.insert((21, 1), edited_runs.clone());
+    app.sel = (21, 1);
+    app.sel_end = app.sel;
+    app.clip_paste(true, app.clip_stamp.clone());
+    app.reapply_last_paste(3);
+    assert_eq!(app.wb.sheet(0).rich.get(&(21, 1)), Some(&edited_runs));
+    app.do_undo(false);
+    check(&app, 21, &plain);
+    app.do_undo(true);
+    assert_eq!(app.wb.sheet(0).rich.get(&(21, 1)), Some(&edited_runs));
+
+    // The same conflict guard applies to an unmodified imported projection.
+    app.wb.sheet_mut(0).set(22, 1, source.clone());
+    app.sel = (22, 1);
+    app.sel_end = app.sel;
+    app.clip_paste(true, app.clip_stamp.clone());
+    let newer = vec![RichRun { italic: true, ..RichRun::plain("日本") }];
+    app.wb.sheet_mut(0).rich.insert((22, 1), newer.clone());
+    app.do_undo(false);
+    assert!(app.wb.sheet(0).get(22, 1).unwrap().same_input(&plain));
+    assert_eq!(app.wb.sheet(0).rich.get(&(22, 1)), Some(&newer));
+
+    // Ordinary authored runs also survive undo when the replacement acquires
+    // BIFF formatting for the first time.
+    app.wb.sheet_mut(0).set(23, 1, plain.clone());
+    app.wb.sheet_mut(0).rich.insert((23, 1), newer.clone());
+    app.sel = (23, 1);
+    app.sel_end = app.sel;
+    app.clip_paste(false, app.clip_stamp.clone());
+    check(&app, 23, &source);
+    app.do_undo(false);
+    assert!(app.wb.sheet(0).get(23, 1).unwrap().same_input(&plain));
+    assert_eq!(app.wb.sheet(0).rich.get(&(23, 1)), Some(&newer));
+
+    // Whole columns have a separate sparse planner and write only changed
+    // cells. Even a source and destination with identical text need a write.
+    app.wb.sheet_mut(0).set(0, 1, source.clone());
+    app.wb.sheet_mut(0).rich.insert((0, 1), edited_runs.clone());
+    let copied = app.wb.clone();
+    app.sel = (0, 1);
+    app.sel_end = app.sel;
+    app.paste_full_columns(&copied, 0, 0, true);
+    check(&app, 0, &plain);
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).rich.get(&(0, 1)), Some(&edited_runs));
+
+    let unpaired = Value::Text(sheetcore::model::CellText::from_utf16(vec![0xd800]));
+    let Value::Text(copied) = unpaired.without_character_formatting() else { panic!("text value") };
+    assert_eq!(copied.unpaired_units(), Some(&[0xd800][..]));
+}

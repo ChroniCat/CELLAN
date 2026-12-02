@@ -4963,6 +4963,39 @@ mod tests {
     use super::*;
     use crate::model::{Value, Workbook};
 
+    #[test]
+    fn matching_text_with_different_readings_is_an_undoable_edit() {
+        use crate::biff_text::{BiffPhonetics, BiffText, TextFonts};
+        use crate::model::CellText;
+        let body = [220, 0, 0, 0, 0xff, 0x7f, 0x90, 1, 0, 0, 0, 2, 0x86, 0, 1, 0, b'A'];
+        let mut fonts = TextFonts::default();
+        fonts.observe(0x31, &body);
+        let mut reading = |unit: u16| {
+            let bytes = [1u16, 12, 0, 0, 0, 1, 1, unit]
+                .into_iter().flat_map(u16::to_le_bytes).collect();
+            let source = BiffText {
+                runs: Vec::new(),
+                projection: Vec::new(),
+                phonetics: Some(BiffPhonetics::read(bytes, &[0x65e5], &mut fonts).unwrap()),
+            };
+            Cell { value: Value::Text(CellText::with_biff_text("日".into(), source.into())), formula: None }
+        };
+        let first = reading('ひ' as u16);
+        let second = reading('に' as u16);
+        let plain = Cell { value: second.value.without_character_formatting(), formula: None };
+        let mut sheet = Sheet::new("Readings");
+        sheet.set(0, 0, first.clone());
+        for (old, new) in [(&first, &second), (&second, &plain)] {
+            let before = capture(&sheet, 0, &[(0, 0)]);
+            sheet.set(0, 0, new.clone());
+            let edits = finish(before, &sheet);
+            assert_eq!(edits.len(), 1);
+            assert!(edits[0].before.same_input(old));
+            assert!(edits[0].after.same_input(new));
+            assert!(!edits[0].before.same_input(&edits[0].after));
+        }
+    }
+
     fn wb() -> Workbook {
         let mut wb = Workbook::new_blank();
         wb.sheets[0].set(0, 0, Cell { value: Value::Number(1.0), formula: None });
@@ -5278,7 +5311,7 @@ pub(crate) fn undo_values_eq(a: &crate::model::Value, b: &crate::model::Value) -
     match (a, b) {
         (Value::Empty, Value::Empty) => true,
         (Value::Number(x), Value::Number(y)) => x == y || (x.is_nan() && y.is_nan()),
-        (Value::Text(x), Value::Text(y)) => x == y,
+        (Value::Text(x), Value::Text(y)) => x.same_stored_value(y),
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Error(x), Value::Error(y)) => x == y,
         _ => false,

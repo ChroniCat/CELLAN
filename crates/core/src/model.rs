@@ -202,6 +202,17 @@ pub fn intern_short_str(s: &str) -> std::sync::Arc<str> {
 }
 
 impl Value {
+    /// Copy cell contents without carrying character-level source formatting
+    /// or pronunciation. Other text keeps its original UTF-16 representation.
+    pub fn without_character_formatting(&self) -> Self {
+        match self {
+            Self::Text(text) if text.biff_text().is_some() => {
+                Self::Text(std::sync::Arc::clone(text).into())
+            }
+            value => value.clone(),
+        }
+    }
+
     pub(crate) fn same_stored_value(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Number(a), Self::Number(b)) => a.to_bits() == b.to_bits(),
@@ -1483,6 +1494,15 @@ impl Sheet {
 
     pub fn contains(&self, r: u32, c: u32) -> bool {
         self.cells.contains(r, c)
+    }
+
+    /// Clipboard history must guard these source-bound fonts and pronunciations
+    /// along with any subsequent edits to the cell's rich-text runs.
+    pub fn has_source_character_data(&self, row: u32, col: u32) -> bool {
+        self.get_view(row, col)
+            .and_then(|cell| cell.literal_text())
+            .and_then(CellText::biff_text)
+            .is_some()
     }
 
     fn set_biff_projection(&mut self, pos: (u32, u32), runs: Vec<crate::richtext::RichRun>) {
