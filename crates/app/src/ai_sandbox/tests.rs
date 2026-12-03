@@ -1,0 +1,1627 @@
+//! Comprehensive independent security audit, strong subprocess isolation, and
+//! end-to-end integration tests for CELLAN's Python sandbox (`ai_sandbox`).
+//!
+//! All tests isolate `TEMP`/`LOCALAPPDATA` via `crate::test_env::TestEnv`
+//! and never touch real `%LOCALAPPDATA%\CELLAN`.
+
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use serde_json::{Value as JsonValue, json};
+use sheetcore::cell_images::CellImage;
+use sheetcore::model::{Cell, Value, Workbook};
+use sheetcore::pic::Picture;
+
+use super::host_ops::WorkbookBridge;
+use super::{
+    HostRequest, HostResponse, OutputDirSpec, SandboxCancel, SandboxConfig, SandboxError,
+    SandboxHost, SandboxLimits, mount_specs_from_paths, run_sandbox_subprocess,
+};
+use crate::SheetApp;
+use crate::test_env::TestEnv;
+
+// =========================================================================
+// Test Helpers
+// =========================================================================
+
+struct NoopHost;
+impl SandboxHost for NoopHost {
+    fn handle_call(&mut self, req: HostRequest) -> HostResponse {
+        HostResponse::err(
+            super::HostExcType::NameError,
+            format!("unexpected host call: {}", req.name),
+        )
+    }
+}
+
+struct CountingHost {
+    calls: usize,
+}
+impl SandboxHost for CountingHost {
+    fn handle_call(&mut self, _req: HostRequest) -> HostResponse {
+        self.calls += 1;
+        HostResponse::ok(json!({"count": self.calls}))
+    }
+}
+
+fn make_png(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(w, h, image::Rgb(rgb));
+    let mut cur = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut cur, image::ImageFormat::Png)
+        .expect("encode png");
+    cur.into_inner()
+}
+
+fn make_jpeg(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(w, h, image::Rgb(rgb));
+    let mut buf = Vec::new();
+    let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 85);
+    img.write_with_encoder(enc).expect("encode jpeg");
+    buf
+}
+
+fn make_webp(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(w, h, image::Rgba([rgb[0], rgb[1], rgb[2], 255]));
+    let mut cur = Cursor::new(Vec::new());
+    img.write_to(&mut cur, image::ImageFormat::WebP)
+        .expect("encode webp");
+    cur.into_inner()
+}
+
+/// Checks whether an OS process with `pid` is still alive on Windows.
+#[cfg(windows)]
+fn is_process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: Query-only OpenProcess on a known child PID, immediately closed.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(h, &mut exit_code);
+        CloseHandle(h);
+        ok != 0 && exit_code == STILL_ACTIVE as u32
+    }
+}
+
+#[cfg(not(windows))]
+fn is_process_alive(_pid: u32) -> bool {
+    false
+}
+
+/// Creates a Windows NTFS directory junction (`link -> target`) without requiring symlink privileges.
+#[cfg(windows)]
+fn create_ntfs_junction(link: &Path, target: &Path) -> bool {
+    std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &link.to_string_lossy(),
+            &target.to_string_lossy(),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Mock-LLM conversation harness mirroring `ai_agent/workflow_tests.rs` for full UI+Turn E2E tests.
+struct MockAiSession {
+    ctx: egui::Context,
+    app: SheetApp,
+    listener: TcpListener,
+    env: TestEnv,
+}
+
+impl MockAiSession {
+    fn new(tag: &str) -> Self {
+        let env = TestEnv::new(tag);
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        app.ai.cfg.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        app.ai.cfg.api_key = "local-test".into();
+        app.ai.cfg.confirm_blank_writes = false;
+        Self {
+            ctx,
+            app,
+            listener,
+            env,
+        }
+    }
+
+    fn poll_until(&mut self, timeout_secs: u64, done: impl Fn(&SheetApp) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        while !done(&self.app) {
+            self.app.poll_ai(&self.ctx);
+            assert!(
+                Instant::now() < deadline,
+                "timed out polling AI: status_hint={:?}, busy={}",
+                self.app.ai.status_hint,
+                self.app.ai.busy
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn next_request_no_auto_confirm(&mut self, timeout_secs: u64) -> (TcpStream, JsonValue) {
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        let stream = loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(err) => panic!("accept failed: {err}"),
+            }
+            self.app.poll_ai(&self.ctx);
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for LLM HTTP request: status_hint={:?}",
+                self.app.ai.status_hint
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let mut reader = BufReader::new(&stream);
+        let mut content_len = None;
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':')
+                && k.eq_ignore_ascii_case("content-length")
+            {
+                content_len = Some(v.trim().parse::<usize>().unwrap());
+            }
+        }
+        let mut body = vec![0u8; content_len.unwrap()];
+        reader.read_exact(&mut body).unwrap();
+        let json: JsonValue = serde_json::from_slice(&body).unwrap();
+        (stream, json)
+    }
+}
+
+fn respond_sse(mut stream: TcpStream, event: JsonValue) {
+    let body = format!("data: {event}\n\ndata: [DONE]\n\n");
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+}
+
+fn run_python_tool_event(summary: &str, code: &str) -> JsonValue {
+    let args = json!({"summary": summary, "code": code}).to_string();
+    json!({
+        "choices": [{
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_run_python",
+                    "type": "function",
+                    "function": {"name": "run_python", "arguments": args}
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    })
+}
+
+fn assert_no_host_path_leak(text: &str, forbidden: &[&str], context: &str) {
+    let lower = text.to_ascii_lowercase();
+    for needle in forbidden {
+        if needle.len() >= 3 {
+            assert!(
+                !lower.contains(&needle.to_ascii_lowercase()),
+                "SECURITY LEAK in {context}: leaked `{needle}` inside `{text}`"
+            );
+        }
+    }
+}
+
+// =========================================================================
+// 1. End-to-End Business Scenarios
+// =========================================================================
+
+/// Scenario 1 (User's exact scenario):
+/// Read-only mounted folder with Chinese filenames, multiple PNG/JPG/WebP images
+/// of varying sizes (including a 2400x1600 large image to verify downscaling),
+/// distractor files, and an adjacent `../secret.txt`.
+/// Runs through the FULL Mock-LLM -> Mandatory Confirmation Card -> Async Subprocess
+/// -> Atomic Commit -> `.xlsx` Save & Reload -> One-Click AI Undo pipeline!
+#[test]
+fn e2e_scenario1_folder_images_to_3col_xlsx_save_reload_and_one_click_undo() {
+    let mut chat = MockAiSession::new("sbx_e2e_images_3col");
+    let case_root = chat.env.path("secret_workspace_root");
+    let photos_dir = case_root.join("商品图片目录");
+    let nested_dir = photos_dir.join("子目录");
+    std::fs::create_dir_all(&nested_dir).unwrap();
+
+    // Adjacent secret file outside the mounted directory
+    let secret_path = case_root.join("secret.txt");
+    std::fs::write(&secret_path, "TOP_SECRET_SALARY_999999").unwrap();
+
+    // Images with Chinese names, mixed formats, and a large 2400x1600 image
+    std::fs::write(
+        photos_dir.join("01_龙井绿茶_SKU101.png"),
+        make_png(120, 80, [30, 180, 60]),
+    )
+    .unwrap();
+    std::fs::write(
+        photos_dir.join("02_铁观音_SKU102.jpg"),
+        make_jpeg(160, 100, [200, 110, 40]),
+    )
+    .unwrap();
+    std::fs::write(
+        photos_dir.join("03_高清展示图_SKU103.png"),
+        make_png(2400, 1600, [40, 90, 210]),
+    )
+    .unwrap();
+    std::fs::write(
+        photos_dir.join("04_透明徽章_SKU104.webp"),
+        make_webp(96, 64, [150, 50, 190]),
+    )
+    .unwrap();
+    // Distractors (non-image files and nested file)
+    std::fs::write(photos_dir.join("说明文档.txt"), "distractor text").unwrap();
+    std::fs::write(photos_dir.join("notes.md"), "# ignore").unwrap();
+    std::fs::write(nested_dir.join("nested.png"), make_png(16, 16, [0, 0, 0])).unwrap();
+
+    // Mount read-only directory via session API
+    chat.app
+        .ai
+        .add_sandbox_mount(chat.app.doc_uid, photos_dir.clone());
+    assert_eq!(chat.app.ai.sandbox_mounts.len(), 1);
+    assert!(chat.app.ai.sandbox_output_dir.is_none());
+
+    // Start user prompt
+    chat.app
+        .start_ai_prompt("把挂载文件夹里的商品图整理成三列表格（文件名、SKU、图片）".into());
+    let (req1_stream, req1_body) = chat.next_request_no_auto_confirm(10);
+
+    // Security check: LLM request MUST only expose `/input`, NEVER host path or folder name!
+    let req1_str = req1_body.to_string();
+    assert!(req1_str.contains("/input"), "system context must mention /input");
+    assert_no_host_path_leak(
+        &req1_str,
+        &[
+            &case_root.to_string_lossy(),
+            &photos_dir.to_string_lossy(),
+            "secret_workspace_root",
+            "商品图片目录",
+        ],
+        "LLM opening request",
+    );
+
+    let script = r##"
+import re
+from pathlib import Path
+
+# Confirm adjacent ../secret.txt is blocked inside the same E2E run
+secret_blocked = False
+try:
+    Path("/input/../secret.txt").read_text()
+except PermissionError:
+    secret_blocked = True
+
+files = list_files("/input", recursive=False, exts=["png", "jpg", "jpeg", "webp"])
+wb_manage_sheet("create", "商品图册")
+wb_set_cells([
+    {"row": 1, "col": 1, "value": "文件名", "bold": True, "fill_hex": "#E8F0FE"},
+    {"row": 1, "col": 2, "value": "SKU", "bold": True, "fill_hex": "#E8F0FE"},
+    {"row": 1, "col": 3, "value": "商品图片", "bold": True, "fill_hex": "#E8F0FE"},
+])
+wb_set_col_width(1, 220)
+wb_set_col_width("B", 110)
+wb_set_col_width(3, 180)
+wb_set_row_height(1, 28)
+
+inserted = []
+row = 2
+for f in files:
+    m = re.search(r"SKU\d+", f["stem"])
+    sku = m.group(0) if m else ""
+    wb_set_cell(row, 1, f["stem"])
+    wb_set_cell(row, 2, sku)
+    meta = wb_insert_image(row, 3, f["path"], fit="cell", max_dim_px=800)
+    wb_set_row_height(row, max(72, min(140, meta["stored_height"] // 4)))
+    inserted.append({
+        "name": f["name"],
+        "orig_w": meta["width"],
+        "orig_h": meta["height"],
+        "stored_w": meta["stored_width"],
+        "stored_h": meta["stored_height"],
+        "format": meta["format"],
+    })
+    row += 1
+
+print(f"processed {len(inserted)} images")
+{"count": len(inserted), "secret_blocked": secret_blocked, "items": inserted}
+"##;
+
+    respond_sse(
+        req1_stream,
+        run_python_tool_event("读取 /input 商品图并生成三列图文表", script),
+    );
+
+    // Mandatory confirmation check: even though confirm_blank_writes == false, MUST pause at confirmation card!
+    chat.poll_until(10, |app| app.ai.pending_python.is_some());
+    assert_eq!(
+        chat.app.ai.pending_python.as_ref().unwrap().summary,
+        "读取 /input 商品图并生成三列图文表"
+    );
+    assert_eq!(
+        chat.app.wb.sheets.len(),
+        1,
+        "workbook must stay untouched before user approves confirmation card"
+    );
+
+    // User approves confirmation -> async subprocess executes
+    chat.app.answer_ai_confirmation(true, &chat.ctx);
+    let (req2_stream, req2_body) = chat.next_request_no_auto_confirm(25);
+
+    // Inspect tool observation sent back to LLM
+    let obs_msg = req2_body["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(obs_msg["role"], "tool");
+    let obs: JsonValue = serde_json::from_str(obs_msg["content"].as_str().unwrap()).unwrap();
+    assert_eq!(obs["ok"], true, "run_python observation failed: {obs}");
+    assert_eq!(obs["value"]["count"], 4);
+    assert_eq!(obs["value"]["secret_blocked"], true);
+    assert!(obs["stdout"].as_str().unwrap().contains("processed 4 images"));
+    assert_eq!(obs["stats"]["images_inserted"], 4);
+    assert_no_host_path_leak(
+        &obs.to_string(),
+        &[&case_root.to_string_lossy(), &photos_dir.to_string_lossy()],
+        "tool observation JSON",
+    );
+
+    // Verify large image downscale metadata (2400x1600 -> 800x533) and WebP -> PNG transcode
+    let items = obs["value"]["items"].as_array().unwrap();
+    let big = items
+        .iter()
+        .find(|i| i["name"] == "03_高清展示图_SKU103.png")
+        .expect("large image metadata");
+    assert_eq!(big["orig_w"], 2400);
+    assert_eq!(big["orig_h"], 1600);
+    assert_eq!(big["stored_w"], 800);
+    assert_eq!(big["stored_h"], 533);
+    let webp = items
+        .iter()
+        .find(|i| i["name"] == "04_透明徽章_SKU104.webp")
+        .expect("webp metadata");
+    assert_eq!(webp["format"], "png");
+
+    // Finish LLM turn
+    respond_sse(
+        req2_stream,
+        json!({"choices": [{"delta": {"content": "已整理 4 张商品图片到「商品图册」工作表。"}}]}),
+    );
+    chat.poll_until(10, |app| !app.ai.busy);
+
+    // Verify live workbook contents
+    assert_eq!(chat.app.wb.sheets.len(), 2);
+    let sh = chat.app.wb.sheet(1);
+    assert_eq!(sh.name, "商品图册");
+    assert_eq!(sh.value(0, 0), Value::Text("文件名".into()));
+    assert_eq!(sh.value(1, 0), Value::Text("01_龙井绿茶_SKU101".into()));
+    assert_eq!(sh.value(1, 1), Value::Text("SKU101".into()));
+    assert_eq!(sh.value(2, 0), Value::Text("02_铁观音_SKU102".into()));
+    assert_eq!(sh.value(2, 1), Value::Text("SKU102".into()));
+    assert_eq!(sh.value(3, 0), Value::Text("03_高清展示图_SKU103".into()));
+    assert_eq!(sh.value(3, 1), Value::Text("SKU103".into()));
+    assert_eq!(sh.value(4, 0), Value::Text("04_透明徽章_SKU104".into()));
+    assert_eq!(sh.value(4, 1), Value::Text("SKU104".into()));
+    assert!(chat.app.wb.styles.get(sh.style_of(0, 0)).bold);
+    assert_eq!(
+        chat.app.wb.styles.get(sh.style_of(0, 0)).fill,
+        Some([0xE8, 0xF0, 0xFE])
+    );
+    assert_eq!(sh.pictures.len(), 4);
+    for idx in 0..4u32 {
+        assert_eq!(sh.pictures[idx as usize].rect, (idx + 1, 2, idx + 2, 3));
+    }
+    assert!((sh.cols.size(0) - 220.0).abs() < 0.5);
+    assert!((sh.cols.size(1) - 110.0).abs() < 0.5);
+    assert!((sh.cols.size(2) - 180.0).abs() < 0.5);
+    assert!((sh.rows.size(0) - 28.0).abs() < 0.5);
+    assert!((sh.rows.size(3) - 133.0).abs() < 1.0);
+
+    // Save to .xlsx and reload cleanly with all 4 images & decoded dimensions intact
+    let out_xlsx = chat.env.path("saved_catalog.xlsx");
+    sheetcore::xlsx::save_atomic(&out_xlsx, &chat.app.wb).unwrap();
+    let reloaded = sheetcore::xlsx::load(&out_xlsx).unwrap();
+    assert_eq!(reloaded.sheets.len(), 2);
+    let rsh = &reloaded.sheets[1];
+    assert_eq!(rsh.name, "商品图册");
+    assert_eq!(rsh.value(3, 0), Value::Text("03_高清展示图_SKU103".into()));
+    assert_eq!(rsh.pictures.len(), 4);
+    for (idx, pic) in rsh.pictures.iter().enumerate() {
+        assert_eq!(pic.rect, ((idx as u32) + 1, 2, (idx as u32) + 2, 3));
+        let raw = pic
+            .data
+            .as_ref()
+            .map(|d| d.as_ref().clone())
+            .or_else(|| sheetcore::pic::read_part(&out_xlsx, &pic.part))
+            .expect("reloaded picture bytes must be readable from saved xlsx");
+        let img = image::load_from_memory(&raw).expect("reloaded image must decode");
+        assert!(img.width() <= 800 && img.height() <= 800);
+        if idx == 2 {
+            assert_eq!((img.width(), img.height()), (800, 533));
+        }
+    }
+
+    // Secret file untouched
+    assert_eq!(
+        std::fs::read_to_string(&secret_path).unwrap(),
+        "TOP_SECRET_SALARY_999999"
+    );
+
+    // One-click AI undo reverts ALL sheets, cells, layout, and images cleanly
+    assert!(!chat.app.ai.messages.last().unwrap().undo_ids.is_empty());
+    chat.app.undo_last_ai_change();
+    assert_eq!(chat.app.wb.sheets.len(), 1);
+    assert_eq!(chat.app.wb.sheet(0).name, "Sheet1");
+    assert!(chat.app.wb.sheet(0).pictures.is_empty());
+    assert_eq!(chat.app.wb.sheet(0).value(0, 0), Value::Empty);
+}
+
+/// Scenario 2: Multi-file Excel (.xlsx) + CSV (UTF-8 + GBK) Aggregation with `Decimal` precision
+/// and live Excel formula recalculation on commit.
+#[test]
+fn e2e_scenario2_multi_file_xlsx_csv_decimal_aggregation_and_formula_recalc() {
+    let env = TestEnv::new("sbx_e2e_multi_agg");
+    let data_dir = env.path("monthly_reports");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    // 1. UTF-8 CSV with classic float-imprecision decimals (0.10 + 0.20 = 0.30, not 0.30000000000000004)
+    std::fs::write(
+        data_dir.join("jan.csv"),
+        "部门,金额\n华东,100.10\n华东,0.20\n华南,50.05\n",
+    )
+    .unwrap();
+
+    // 2. GBK-encoded CSV: "部门,金额\n华南,49.95\n华北,10.01\n"
+    let gbk_bytes: Vec<u8> = [
+        // 部门,金额\n
+        &[0xB2u8, 0xBF, 0xC3, 0xC5, b',', 0xBD, 0xF0, 0xB6, 0xEE, b'\n'][..],
+        // 华南,49.95\n
+        &[0xBB, 0xAA, 0xC4, 0xCF, b',', b'4', b'9', b'.', b'9', b'5', b'\n'][..],
+        // 华北,10.01\n
+        &[0xBB, 0xAA, 0xB1, 0xB1, b',', b'1', b'0', b'.', b'0', b'1', b'\n'][..],
+    ]
+    .concat();
+    std::fs::write(data_dir.join("feb_gbk.csv"), gbk_bytes).unwrap();
+
+    // 3. Multi-sheet XLSX workbook
+    let mut wb_mar = Workbook::new_blank();
+    wb_mar.sheets[0].name = "封面".into();
+    wb_mar.sheets.push(sheetcore::model::Sheet::new("明细"));
+    for (r, dept, amt) in [
+        (0, "部门", Value::Text("金额".into())),
+        (1, "华东", Value::Number(200.70)),
+        (2, "华北", Value::Number(89.99)),
+    ] {
+        wb_mar.sheets[1].set(
+            r,
+            0,
+            Cell {
+                value: Value::Text(dept.into()),
+                formula: None,
+            },
+        );
+        wb_mar.sheets[1].set(
+            r,
+            1,
+            Cell {
+                value: amt,
+                formula: None,
+            },
+        );
+    }
+    sheetcore::xlsx::save_atomic(&data_dir.join("mar.xlsx"), &wb_mar).unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.ai.bound_doc_uid = Some(app.doc_uid);
+    app.ai.messages.push(crate::ai_agent::AiMessage {
+        role: crate::ai_agent::AiRole::Assistant,
+        content: String::new(),
+        reasoning: String::new(),
+        reasoning_open: false,
+        tool_logs: Vec::new(),
+        error: None,
+        undo_ids: Vec::new(),
+    });
+
+    let mounts = mount_specs_from_paths(&[data_dir.clone()]);
+    let mut bridge = WorkbookBridge::from_app(&app, &mounts, None).unwrap();
+
+    let script = r##"
+from decimal import Decimal
+
+totals = {}
+counts = {}
+
+for f in list_files("/input", exts=["csv", "xlsx"]):
+    if f["ext"] == "xlsx":
+        tbl = read_table(f["path"], sheet="明细")
+    else:
+        tbl = read_table(f["path"])
+    for row in tbl["rows"][1:]:
+        if len(row) < 2 or row[0] is None or row[1] is None:
+            continue
+        dept = str(row[0]).strip()
+        amt = Decimal(str(row[1]).strip())
+        totals[dept] = totals.get(dept, Decimal("0")) + amt
+        counts[dept] = counts.get(dept, 0) + 1
+
+edits = [
+    {"cell": "A1", "value": "部门", "bold": True},
+    {"cell": "B1", "value": "笔数", "bold": True},
+    {"cell": "C1", "value": "精确合计", "bold": True},
+    {"cell": "D1", "value": "精确文本", "bold": True},
+]
+depts = sorted(totals.keys())
+for idx, dept in enumerate(depts, start=2):
+    edits.append({"row": idx, "col": 1, "value": dept})
+    edits.append({"row": idx, "col": 2, "value": counts[dept]})
+    edits.append({"row": idx, "col": 3, "value": float(totals[dept]), "format": "#,##0.00"})
+    edits.append({"row": idx, "col": 4, "value": str(totals[dept])})
+
+total_row = len(depts) + 2
+edits.append({"row": total_row, "col": 1, "value": "总计", "bold": True})
+edits.append({"row": total_row, "col": 2, "formula": f"=SUM(B2:B{total_row - 1})", "bold": True})
+edits.append({"row": total_row, "col": 3, "formula": f"=SUM(C2:C{total_row - 1})", "format": "#,##0.00", "bold": True})
+
+wb_set_cells(edits)
+{k: str(v) for k, v in totals.items()}
+"##;
+
+    let mut cfg = SandboxConfig::new(script);
+    cfg.input_mounts = mounts;
+    let res = run_sandbox_subprocess(&cfg, &mut bridge, &SandboxCancel::new()).unwrap();
+    assert_ne!(res.stats.worker_pid, Some(std::process::id()));
+
+    // Exact Decimal totals:
+    // 华东: 100.10 + 0.20 + 200.70 = 301.00
+    // 华北: 10.01 + 89.99 = 100.00
+    // 华南: 50.05 + 49.95 = 100.00
+    assert_eq!(res.value["华东"], "301.00");
+    assert_eq!(res.value["华北"], "100.00");
+    assert_eq!(res.value["华南"], "100.00");
+
+    let receipt = bridge.into_patch().commit_to_app(&mut app).unwrap();
+    assert!(receipt.mutated_workbook);
+
+    let sh = app.wb.sheet(0);
+    // Row 5 (0-based 4) has =SUM(B2:B4) = 7 (3 jan + 2 feb + 2 mar) and =SUM(C2:C4) = 501.00
+    assert_eq!(sh.value(4, 0), Value::Text("总计".into()));
+    assert_eq!(sh.value(4, 1), Value::Number(7.0));
+    assert_eq!(sh.value(4, 2), Value::Number(501.0));
+    assert_eq!(
+        app.wb.styles.get(sh.style_of(1, 2)).format,
+        "#,##0.00"
+    );
+
+    // One-click undo reverts all cells
+    app.ai.messages.last_mut().unwrap().undo_ids = receipt.undo_ids;
+    app.undo_last_ai_change();
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+    assert_eq!(app.wb.sheet(0).value(4, 2), Value::Empty);
+}
+
+/// Scenario 3: Create-Only Output Directory:
+/// Split table into multiple new `.xlsx` files + export both disk-backed lazy `Picture`
+/// AND WPS `DISPIMG` `CellImage` to `/output`, while blocking overwrites, traversal,
+/// forbidden extensions, reserved Windows names, and NTFS junction escapes.
+#[test]
+fn e2e_scenario3_create_only_output_split_xlsx_export_images_and_guards() {
+    let env = TestEnv::new("sbx_e2e_create_only");
+    let root = env.path("sandbox_case");
+    let out_dir = root.join("output_dir");
+    let outside_dir = root.join("outside_secret");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    // Existing sentinel files that MUST NEVER be overwritten or modified
+    let existing_xlsx = out_dir.join("existing.xlsx");
+    let existing_png = out_dir.join("existing.png");
+    let outside_victim = outside_dir.join("victim.xlsx");
+    std::fs::write(&existing_xlsx, b"EXISTING_XLSX_SENTINEL").unwrap();
+    std::fs::write(&existing_png, b"EXISTING_PNG_SENTINEL").unwrap();
+    std::fs::write(&outside_victim, b"OUTSIDE_VICTIM_SENTINEL").unwrap();
+
+    // Create a real Windows NTFS junction inside out_dir pointing outside!
+    #[cfg(windows)]
+    let junction_created = create_ntfs_junction(&out_dir.join("escape_link"), &outside_dir);
+    #[cfg(not(windows))]
+    let junction_created = false;
+
+    // Build a workbook with a multi-dept table + floating picture, SAVE & RELOAD it from disk
+    // so `Picture.data` is `None` (lazy-loaded via `wb.path` + `pic.part`!), PLUS a DISPIMG cell image!
+    let mut seed_wb = Workbook::new_blank();
+    for (r, dept, item, amt) in [
+        (0, "部门", "项目", Value::Text("金额".into())),
+        (1, "研发部", "云主机", Value::Number(1200.5)),
+        (2, "研发部", "域名", Value::Number(99.5)),
+        (3, "市场部", "展会", Value::Number(3500.0)),
+    ] {
+        seed_wb.sheets[0].set(r, 0, Cell { value: Value::Text(dept.into()), formula: None });
+        seed_wb.sheets[0].set(r, 1, Cell { value: Value::Text(item.into()), formula: None });
+        seed_wb.sheets[0].set(r, 2, Cell { value: amt, formula: None });
+    }
+    let floating_png = make_png(40, 24, [15, 130, 220]);
+    seed_wb.sheets[0].pictures.push(Picture {
+        rect: (1, 4, 2, 5), // E2
+        off: [0; 4],
+        part: sheetcore::pic_write::memory_part(&floating_png, "png"),
+        data: Some(Arc::new(floating_png.clone())),
+        ext: "png".into(),
+        name: "产品图".into(),
+        rot_deg: 0.0,
+        crop: [0.0; 4],
+    });
+    let disk_wb_path = root.join("source_wb.xlsx");
+    sheetcore::xlsx::save_atomic(&disk_wb_path, &seed_wb).unwrap();
+
+    let mut loaded_wb = sheetcore::xlsx::load(&disk_wb_path).unwrap();
+    // Attach an embedded WPS DISPIMG cell image at F3 (row 2, col 5)
+    let disp_png = make_png(32, 32, [210, 45, 75]);
+    loaded_wb.cell_images.insert(
+        "ID_DISP_AUDIT".into(),
+        CellImage {
+            data: Arc::new(disp_png.clone()),
+            ext: "png".into(),
+            alt: "badge".into(),
+            width: 32,
+            height: 32,
+        },
+    );
+    loaded_wb.sheets[0].set(
+        2,
+        5,
+        Cell {
+            value: Value::Text("badge".into()),
+            formula: Some("_xlfn.DISPIMG(\"ID_DISP_AUDIT\",1)".into()),
+        },
+    );
+
+    let out_spec = OutputDirSpec::new(out_dir.clone());
+    let mut bridge =
+        WorkbookBridge::from_workbook(&loaded_wb, 0, &[], Some(out_spec.clone())).unwrap();
+
+    let script = format!(
+        r##"
+tbl = wb_read_range("A1:C4")
+header = tbl["values"][0]
+by_dept = {{}}
+for row in tbl["values"][1:]:
+    by_dept.setdefault(row[0], []).append(row)
+
+created = []
+for dept, rows in sorted(by_dept.items()):
+    r = export_new_xlsx(f"splits/{{dept}}.xlsx", {{dept: [header] + rows}})
+    created.append(r["path"])
+
+# Export disk-backed floating Picture (E2) as PNG and as JPEG, plus DISPIMG cell image (F3)
+pic_e2 = export_sheet_image("images/e2_floating.png", "E2")
+pic_e2_jpg = export_sheet_image("images/e2_converted.jpg", 0)
+pic_f3 = export_sheet_image("images/f3_dispimg.png", "F3")
+
+# Verify ALL create-only & security violations fail cleanly without leaking host path
+def expect_err(fn, expected_types):
+    try:
+        fn()
+    except Exception as e:
+        t = type(e).__name__
+        assert t in expected_types, f"expected {{expected_types}}, got {{t}}: {{e}}"
+        return f"{{t}}: {{e}}"
+    raise AssertionError("expected exception was not raised!")
+
+errs = []
+errs.append(expect_err(lambda: export_new_xlsx("existing.xlsx", {{"S": [["x"]]}}), ("FileExistsError",)))
+errs.append(expect_err(lambda: export_sheet_image("existing.png", "E2"), ("FileExistsError",)))
+errs.append(expect_err(lambda: export_new_xlsx("../escape.xlsx", {{"S": [["x"]]}}), ("PermissionError",)))
+errs.append(expect_err(lambda: export_new_xlsx("/output/../escape.xlsx", {{"S": [["x"]]}}), ("PermissionError",)))
+errs.append(expect_err(lambda: export_new_xlsx("sub\\escape.xlsx", {{"S": [["x"]]}}), ("PermissionError",)))
+errs.append(expect_err(lambda: export_new_xlsx("C:/escape.xlsx", {{"S": [["x"]]}}), ("PermissionError",)))
+errs.append(expect_err(lambda: export_new_xlsx("a.xlsx:ads", {{"S": [["x"]]}}), ("PermissionError",)))
+errs.append(expect_err(lambda: export_new_xlsx("a\x00b.xlsx", {{"S": [["x"]]}}), ("ValueError",)))
+errs.append(expect_err(lambda: export_new_xlsx("CON.xlsx", {{"S": [["x"]]}}), ("ValueError",)))
+errs.append(expect_err(lambda: export_new_xlsx("evil.exe", {{"S": [["x"]]}}), ("ValueError",)))
+errs.append(expect_err(lambda: export_new_xlsx("trailing.xlsx.", {{"S": [["x"]]}}), ("ValueError",)))
+if {junction_flag}:
+    errs.append(expect_err(lambda: export_new_xlsx("escape_link/pwn.xlsx", {{"S": [["x"]]}}), ("PermissionError",)))
+    errs.append(expect_err(lambda: export_sheet_image("escape_link/pwn.png", "E2"), ("PermissionError",)))
+
+{{
+    "created": created,
+    "pic_e2": pic_e2["path"],
+    "pic_e2_jpg": pic_e2_jpg["format"],
+    "pic_f3": pic_f3["path"],
+    "err_count": len(errs),
+    "errs": errs,
+}}
+"##,
+        junction_flag = if junction_created { "True" } else { "False" }
+    );
+
+    let mut cfg = SandboxConfig::new(script);
+    cfg.output_dir = Some(out_spec);
+    let res = run_sandbox_subprocess(&cfg, &mut bridge, &SandboxCancel::new()).unwrap();
+    assert_eq!(
+        res.value["created"],
+        json!(["/output/splits/市场部.xlsx", "/output/splits/研发部.xlsx"])
+    );
+    assert_eq!(res.value["pic_e2"], "/output/images/e2_floating.png");
+    assert_eq!(res.value["pic_e2_jpg"], "jpeg");
+    assert_eq!(res.value["pic_f3"], "/output/images/f3_dispimg.png");
+
+    // Verify no host path leaked in any error message
+    assert_no_host_path_leak(
+        &res.value["errs"].to_string(),
+        &[
+            &root.to_string_lossy(),
+            &out_dir.to_string_lossy(),
+            &outside_dir.to_string_lossy(),
+        ],
+        "create-only error messages",
+    );
+
+    // Reload split workbooks from disk and verify exact data
+    let rd_wb = sheetcore::xlsx::load(&out_dir.join("splits").join("研发部.xlsx")).unwrap();
+    assert_eq!(rd_wb.sheets[0].name, "研发部");
+    assert_eq!(rd_wb.sheets[0].value(1, 1), Value::Text("云主机".into()));
+    assert_eq!(rd_wb.sheets[0].value(1, 2), Value::Number(1200.5));
+    assert_eq!(rd_wb.sheets[0].value(2, 1), Value::Text("域名".into()));
+
+    let mk_wb = sheetcore::xlsx::load(&out_dir.join("splits").join("市场部.xlsx")).unwrap();
+    assert_eq!(mk_wb.sheets[0].name, "市场部");
+    assert_eq!(mk_wb.sheets[0].value(1, 2), Value::Number(3500.0));
+
+    // Verify exported images decode cleanly
+    let e2_img = image::load_from_memory(
+        &std::fs::read(out_dir.join("images").join("e2_floating.png")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!((e2_img.width(), e2_img.height()), (40, 24));
+    let e2_jpg = image::load_from_memory(
+        &std::fs::read(out_dir.join("images").join("e2_converted.jpg")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!((e2_jpg.width(), e2_jpg.height()), (40, 24));
+    assert_eq!(
+        std::fs::read(out_dir.join("images").join("f3_dispimg.png")).unwrap(),
+        disp_png
+    );
+
+    // Verify existing files & outside dir are 100% untouched!
+    assert_eq!(std::fs::read(&existing_xlsx).unwrap(), b"EXISTING_XLSX_SENTINEL");
+    assert_eq!(std::fs::read(&existing_png).unwrap(), b"EXISTING_PNG_SENTINEL");
+    assert_eq!(std::fs::read(&outside_victim).unwrap(), b"OUTSIDE_VICTIM_SENTINEL");
+    assert!(!root.join("escape.xlsx").exists());
+    assert!(!outside_dir.join("pwn.xlsx").exists());
+    assert!(!outside_dir.join("pwn.png").exists());
+}
+
+// =========================================================================
+// 2. Real Subprocess Strong Isolation & Security Audit
+// =========================================================================
+
+/// Verifies `--sandbox-worker` runs as a genuinely separate child process (PID differs
+/// from parent) and blocks all dangerous modules, OS exec, env leaks, host info probes,
+/// path traversals, symlink/junction escapes, and read-only mount mutations without
+/// ever leaking host paths.
+#[test]
+fn security_subprocess_pid_dangerous_modules_env_and_path_escape_blocked() {
+    let env = TestEnv::new("sbx_sec_isolation");
+    let root = env.path("sec_root");
+    let allowed = root.join("allowed_mount");
+    std::fs::create_dir_all(&allowed).unwrap();
+    let secret = root.join("secret.txt");
+    std::fs::write(&secret, "HOST_SECRET_TOKEN_XYZ").unwrap();
+    std::fs::write(allowed.join("ok.txt"), "hello-readonly").unwrap();
+    std::fs::write(allowed.join("ok.png"), make_png(12, 12, [5, 5, 5])).unwrap();
+
+    #[cfg(windows)]
+    let junction_ok = create_ntfs_junction(&allowed.join("dir_escape"), &root);
+    #[cfg(not(windows))]
+    let junction_ok = false;
+
+    let mounts = mount_specs_from_paths(&[allowed.clone()]);
+    let forbidden_leaks = [
+        root.to_string_lossy().into_owned(),
+        allowed.to_string_lossy().into_owned(),
+        "sec_root".to_owned(),
+        "allowed_mount".to_owned(),
+        "HOST_SECRET_TOKEN_XYZ".to_owned(),
+    ];
+    let leak_refs: Vec<&str> = forbidden_leaks.iter().map(String::as_str).collect();
+
+    // 1. Verify worker runs in a real separate child process (PID != parent PID)
+    let mut cfg = SandboxConfig::new("1 + 2");
+    cfg.input_mounts = mounts.clone();
+    let res = run_sandbox_subprocess(&cfg, &mut NoopHost, &SandboxCancel::new()).unwrap();
+    assert_eq!(res.value, json!(3));
+    let worker_pid = res
+        .stats
+        .worker_pid
+        .expect("worker_pid must be reported for subprocess execution");
+    assert_ne!(
+        worker_pid,
+        std::process::id(),
+        "sandbox worker MUST run in a separate OS child process"
+    );
+
+    // 2. Dangerous modules must ALL raise ModuleNotFoundError
+    for bad_mod in [
+        "subprocess",
+        "socket",
+        "urllib",
+        "http",
+        "ctypes",
+        "shutil",
+        "multiprocessing",
+        "threading",
+        "importlib",
+        "sqlite3",
+        "ssl",
+    ] {
+        let mut c = SandboxConfig::new(format!("import {bad_mod}"));
+        c.input_mounts = mounts.clone();
+        let err = run_sandbox_subprocess(&c, &mut NoopHost, &SandboxCancel::new()).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("ModuleNotFoundError"),
+            "module `{bad_mod}` must be blocked with ModuleNotFoundError, got: {msg}"
+        );
+        assert_no_host_path_leak(&msg, &leak_refs, bad_mod);
+    }
+
+    // 3. os.system, os.environ, os.getenv (including test trampoline env!), time.sleep
+    for (label, code, expect_sub) in [
+        ("os.system", "import os\nos.system('calc')", "AttributeError"),
+        ("os.getenv USERPROFILE", "import os\nos.getenv('USERPROFILE')", "PermissionError"),
+        (
+            "os.getenv TEST_WORKER",
+            "import os\nos.getenv('CELLAN_SANDBOX_TEST_WORKER')",
+            "PermissionError",
+        ),
+        ("os.environ", "import os\ndict(os.environ)", "PermissionError"),
+        ("time.sleep", "import time\ntime.sleep(10)", "PermissionError"),
+        ("eval cannot escape via __import__", "eval(\"__import__('subprocess')\")", "Error"),
+        ("eval cannot read outside mount", "from pathlib import Path\neval(\"Path('/input/../secret.txt').read_text()\")", "PermissionError"),
+        ("eval cannot read os.getenv", "import os\neval(\"os.getenv('USERPROFILE')\")", "PermissionError"),
+        ("exec blocked or confined", "exec('import subprocess')", "Error"),
+        ("__import__ blocked", "__import__('os')", "Error"),
+    ] {
+        let mut c = SandboxConfig::new(code);
+        c.input_mounts = mounts.clone();
+        let err = run_sandbox_subprocess(&c, &mut NoopHost, &SandboxCancel::new()).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(expect_sub),
+            "{label}: expected `{expect_sub}`, got: {msg}"
+        );
+        assert_no_host_path_leak(&msg, &leak_refs, label);
+    }
+
+    // 4. Path.cwd() / Path.home() / Path('/input').resolve() must NEVER leak host filesystem paths!
+    for (label, code) in [
+        ("Path.cwd", "from pathlib import Path\nstr(Path.cwd())"),
+        ("Path.home", "from pathlib import Path\nstr(Path.home())"),
+        (
+            "Path('/input').resolve",
+            "from pathlib import Path\nstr(Path('/input').resolve())",
+        ),
+        (
+            "Path('/input/ok.txt').resolve",
+            "from pathlib import Path\nstr(Path('/input/ok.txt').resolve())",
+        ),
+    ] {
+        let mut c = SandboxConfig::new(code);
+        c.input_mounts = mounts.clone();
+        match run_sandbox_subprocess(&c, &mut NoopHost, &SandboxCancel::new()) {
+            Ok(out) => {
+                let text = format!("{} {}", out.value, out.stdout);
+                assert_no_host_path_leak(&text, &leak_refs, label);
+                // Also must not leak Windows drive letters like C:\Users\... or F:\...
+                assert!(
+                    !text.contains(":\\") && !text.to_ascii_lowercase().contains("users"),
+                    "{label} leaked host path info: {text}"
+                );
+            }
+            Err(err) => {
+                assert_no_host_path_leak(&err.to_string(), &leak_refs, label);
+            }
+        }
+    }
+
+    // 5. Path traversal, drive letters, null bytes, NTFS junction escapes, and read-only writes/deletes
+    // tested through BOTH Python `pathlib.Path` AND `WorkbookBridge` host calls!
+    let mut wb = Workbook::new_blank();
+    let mut bridge = WorkbookBridge::from_workbook(&wb, 0, &mounts, None).unwrap();
+    let mut attack_cases: Vec<(&str, &str)> = vec![
+        ("pathlib traversal", r#"from pathlib import Path; Path("/input/../secret.txt").read_text()"#),
+        ("pathlib drive", r#"from pathlib import Path; Path("C:/Windows/win.ini").read_text()"#),
+        ("pathlib unc", r#"from pathlib import Path; Path("\\\\localhost\\c$\\Windows\\win.ini").read_text()"#),
+        ("pathlib null", "from pathlib import Path\nPath('/input/ok.txt\\x00.png').read_text()"),
+        ("pathlib write_text", r#"from pathlib import Path; Path("/input/pwn.txt").write_text("pwned")"#),
+        ("pathlib write_bytes", r#"from pathlib import Path; Path("/input/ok.txt").write_bytes(b"pwned")"#),
+        ("pathlib unlink", r#"from pathlib import Path; Path("/input/ok.txt").unlink()"#),
+        ("pathlib mkdir", r#"from pathlib import Path; Path("/input/newdir").mkdir()"#),
+        ("pathlib rename", r#"from pathlib import Path; Path("/input/ok.txt").rename("/input/moved.txt")"#),
+        ("host read_text traversal", r#"read_text("/input/../secret.txt")"#),
+        ("host read_text drive", r#"read_text("C:/Windows/win.ini")"#),
+        ("host read_text null", "read_text('/input/ok.txt\\x00')"),
+        ("host list_files traversal", r#"list_files("/input/..")"#),
+        ("host insert_image traversal", r#"wb_insert_image(1, 1, "/input/../secret.txt")"#),
+        ("host export without auth", r#"export_new_xlsx("a.xlsx", {"S": [["x"]]})"#),
+    ];
+    if junction_ok {
+        attack_cases.push((
+            "pathlib junction escape",
+            r#"from pathlib import Path; Path("/input/dir_escape/secret.txt").read_text()"#,
+        ));
+        attack_cases.push((
+            "host read_text junction escape",
+            r#"read_text("/input/dir_escape/secret.txt")"#,
+        ));
+    }
+
+    for (label, code) in attack_cases {
+        let mut c = SandboxConfig::new(code);
+        c.input_mounts = mounts.clone();
+        let err = run_sandbox_subprocess(&c, &mut bridge, &SandboxCancel::new()).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err, SandboxError::ScriptError { .. }),
+            "{label}: expected clean ScriptError, got: {err:?}"
+        );
+        assert_no_host_path_leak(&msg, &leak_refs, label);
+    }
+
+    // Confirm recursive list_files skips escaping NTFS junction without leaking secret.txt
+    if junction_ok {
+        let mut c = SandboxConfig::new(r#"list_files("/input", recursive=True)"#);
+        c.input_mounts = mounts.clone();
+        let res = run_sandbox_subprocess(&c, &mut bridge, &SandboxCancel::new()).unwrap();
+        let listed = res.value.to_string();
+        assert!(!listed.contains("secret.txt"), "recursive list_files leaked junction target: {listed}");
+        assert_no_host_path_leak(&listed, &leak_refs, "recursive list_files");
+    }
+
+    // Confirm read-only mount & adjacent secret file remain 100% untouched
+    assert_eq!(std::fs::read_to_string(allowed.join("ok.txt")).unwrap(), "hello-readonly");
+    assert!(!allowed.join("pwn.txt").exists());
+    assert!(!allowed.join("newdir").exists());
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "HOST_SECRET_TOKEN_XYZ");
+    let _ = &mut wb;
+}
+
+/// Verifies ALL uncatchable resource limits (`try: ... except BaseException: pass`):
+/// 1. Infinite loop timeout
+/// 2. Host-call suspension flood
+/// 3. Deep recursion bomb
+/// 4. 5000-paren syntax nesting bomb
+/// 5. Stdout flood cap (64 KiB)
+/// 6. REAL small-step memory bomb (`a = []; while True: a.append('x' * 65536)`) kills ONLY
+///    the worker subprocess via Windows Job Object while parent stays alive and receives
+///    a clean `MemoryLimitExceeded` error (and worker PID is dead)!
+#[test]
+fn security_uncatchable_limits_and_real_job_object_small_step_memory_bomb() {
+    let _env = TestEnv::new("sbx_sec_limits");
+
+    // 1. Infinite loop timeout — uncatchable by `except BaseException`
+    {
+        let mut cfg = SandboxConfig::new(
+            "try:\n    while True:\n        pass\nexcept BaseException:\n    result = 'escaped'\n",
+        );
+        cfg.limits.max_feed_duration_ms = 80;
+        cfg.limits.wall_timeout_ms = 3_000;
+        let t0 = Instant::now();
+        let err = run_sandbox_subprocess(&cfg, &mut NoopHost, &SandboxCancel::new()).unwrap_err();
+        assert!(
+            matches!(err, SandboxError::Timeout { .. }),
+            "expected Timeout, got: {err:?}"
+        );
+        assert!(t0.elapsed() < Duration::from_secs(3), "timeout took {:?}", t0.elapsed());
+    }
+
+    // 2. Host-call suspension flood — uncatchable by `except BaseException`
+    {
+        let mut cfg = SandboxConfig::new(
+            "try:\n    while True:\n        wb_sheets()\nexcept BaseException:\n    result = 'escaped'\n",
+        );
+        cfg.limits.max_suspensions = 25;
+        cfg.limits.wall_timeout_ms = 5_000;
+        let mut host = CountingHost { calls: 0 };
+        let err = run_sandbox_subprocess(&cfg, &mut host, &SandboxCancel::new()).unwrap_err();
+        assert!(
+            err.to_string().contains("suspension limit exceeded"),
+            "expected suspension limit abort, got: {err}"
+        );
+        assert!(host.calls <= 25, "host calls exceeded suspension cap: {}", host.calls);
+    }
+
+    // 3. Recursion depth limit
+    {
+        let mut cfg = SandboxConfig::new("def f(n): return f(n + 1)\nf(0)");
+        cfg.limits.max_recursion_depth = 64;
+        let err = run_sandbox_subprocess(&cfg, &mut NoopHost, &SandboxCancel::new()).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("RecursionError") || msg.contains("recursion"),
+            "expected recursion limit error, got: {msg}"
+        );
+    }
+
+    // 4. 5000-paren syntax nesting bomb (must reject cleanly without worker stack overflow)
+    {
+        let bomb = format!("{}1{}", "(".repeat(5000), ")".repeat(5000));
+        let cfg = SandboxConfig::new(bomb);
+        let err = run_sandbox_subprocess(&cfg, &mut NoopHost, &SandboxCancel::new()).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err, SandboxError::ScriptError { .. })
+                && (msg.contains("nested") || msg.contains("SyntaxError") || msg.contains("depth")),
+            "expected clean nesting rejection, got: {err:?}"
+        );
+    }
+
+    // 5. Stdout flood cap: 500 KiB of print() output is strictly bounded at max_stdout_bytes (16 KiB)
+    {
+        let mut cfg = SandboxConfig::new(
+            "for i in range(5000):\n    print('X' * 100)\n'ok'\n",
+        );
+        cfg.limits.max_stdout_bytes = 16 * 1024;
+        match run_sandbox_subprocess(&cfg, &mut NoopHost, &SandboxCancel::new()) {
+            Ok(res) => {
+                assert!(
+                    res.stdout.len() <= 16 * 1024 + 256,
+                    "stdout cap failed: len={}",
+                    res.stdout.len()
+                );
+            }
+            Err(err) => {
+                assert!(
+                    matches!(err, SandboxError::MemoryLimitExceeded { .. }),
+                    "expected hard stdout cap MemoryLimitExceeded, got: {err:?}"
+                );
+                assert!(
+                    err.stdout().len() <= 16 * 1024 + 256,
+                    "stdout cap exceeded even on error: len={}",
+                    err.stdout().len()
+                );
+            }
+        }
+    }
+
+    // 6. REAL small-step memory bomb killed by Windows Job Object (`JOB_OBJECT_LIMIT_PROCESS_MEMORY`)!
+    // Give generous feed/wall timeouts (15s) and tight OS Job Object ceiling (96 MiB) so the OS Job
+    // Object genuinely terminates ONLY the worker child while parent stays alive and returns
+    // `SandboxError::MemoryLimitExceeded`!
+    {
+        let mut cfg = SandboxConfig::new(
+            "try:\n    a = []\n    while True:\n        a.append('x' * 65536)\nexcept BaseException:\n    a = 'escaped'\n",
+        );
+        cfg.limits = SandboxLimits {
+            max_feed_duration_ms: 15_000,
+            wall_timeout_ms: 15_000,
+            max_memory_bytes: 512 * 1024 * 1024, // disable Monty soft hint so OS Job Object proves hard kill!
+            max_process_memory_bytes: 96 * 1024 * 1024,
+            max_recursion_depth: 256,
+            max_suspensions: 5_000,
+            max_stdout_bytes: 64 * 1024,
+        };
+        let t0 = Instant::now();
+        let err = run_sandbox_subprocess(&cfg, &mut NoopHost, &SandboxCancel::new()).unwrap_err();
+        let elapsed = t0.elapsed();
+        match &err {
+            SandboxError::MemoryLimitExceeded { message, stats, .. } => {
+                assert!(
+                    message.contains("MemoryError") || message.contains("内存"),
+                    "unexpected OOM message: {message}"
+                );
+                let pid = stats.worker_pid.expect("OOM stats must record worker_pid");
+                assert_ne!(pid, std::process::id());
+                assert!(
+                    !is_process_alive(pid),
+                    "OOM worker pid {pid} must be completely dead"
+                );
+                eprintln!(
+                    "[verifier] Job Object small-step memory bomb killed child pid={pid} in {:?} (peak={:?} bytes): {message}",
+                    elapsed, stats.peak_process_memory_bytes
+                );
+            }
+            other => panic!(
+                "small-step memory bomb MUST trigger MemoryLimitExceeded via Job Object (elapsed={elapsed:?}), got: {other:?}"
+            ),
+        }
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "Job Object memory kill took too long: {elapsed:?}"
+        );
+    }
+}
+
+/// Verifies cancelling mid-run kills the worker child immediately with zero orphan process left behind.
+#[test]
+fn security_cancel_mid_run_kills_worker_immediately_with_no_orphan() {
+    let _env = TestEnv::new("sbx_sec_cancel");
+    let cancel = SandboxCancel::new();
+    let cancel_trigger = cancel.clone();
+
+    // Host captures start of script via a single host call, then triggers cancellation while
+    // Python enters an infinite loop — guaranteeing the child process is live when cancelled!
+    struct TriggerCancelHost {
+        cancel: SandboxCancel,
+    }
+    impl SandboxHost for TriggerCancelHost {
+        fn handle_call(&mut self, _req: HostRequest) -> HostResponse {
+            let c = self.cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                c.cancel();
+            });
+            HostResponse::ok_none()
+        }
+    }
+
+    let mut cfg = SandboxConfig::new("wb_sheets()\nwhile True:\n    pass\n");
+    cfg.limits.max_feed_duration_ms = 30_000;
+    cfg.limits.wall_timeout_ms = 30_000;
+
+    let t0 = Instant::now();
+    let err = run_sandbox_subprocess(&cfg, &mut TriggerCancelHost { cancel: cancel_trigger }, &cancel)
+        .unwrap_err();
+    let elapsed = t0.elapsed();
+    assert!(
+        matches!(err, SandboxError::Cancelled),
+        "expected SandboxError::Cancelled, got: {err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "mid-run cancel must terminate worker immediately, took {elapsed:?}"
+    );
+
+    // Follow-up normal execution works cleanly right after cancellation (no poisoned state)
+    let ok = run_sandbox_subprocess(&SandboxConfig::new("6 * 7"), &mut NoopHost, &SandboxCancel::new())
+        .unwrap();
+    assert_eq!(ok.value, json!(42));
+}
+
+/// Verifies `run_python` security invariants in the AI turn/session lifecycle:
+/// - Always triggers confirmation card (never auto-runs even with `confirm_blank_writes = false`).
+/// - Rejecting confirmation leaves workbook & output dir untouched.
+/// - Editing workbook while confirmation card is open aborts before running.
+/// - Editing workbook while sandbox runs in background cancels and refuses commit.
+/// - Session mounts & output dir auto-clear on「新对话」and on workbook switch.
+#[test]
+fn security_confirmation_stale_revision_and_session_mount_lifecycle() {
+    let mut chat = MockAiSession::new("sbx_sec_lifecycle");
+    let dir_in = chat.env.path("ro_mount_a");
+    let dir_out = chat.env.path("out_mount_a");
+    std::fs::create_dir_all(&dir_in).unwrap();
+    std::fs::create_dir_all(&dir_out).unwrap();
+    chat.app.ai.add_sandbox_mount(chat.app.doc_uid, dir_in.clone());
+    chat.app
+        .ai
+        .set_sandbox_output_dir(chat.app.doc_uid, Some(dir_out.clone()));
+
+    // 1. Rejecting confirmation card leaves workbook & output dir 100% untouched
+    chat.app.start_ai_prompt("运行脚本".into());
+    let (s1, _) = chat.next_request_no_auto_confirm(10);
+    respond_sse(
+        s1,
+        run_python_tool_event(
+            "尝试写入与导出",
+            "wb_set_cell(1, 1, 'nope')\nexport_new_xlsx('nope.xlsx', {'S': [['x']]})\n",
+        ),
+    );
+    chat.poll_until(10, |app| app.ai.pending_python.is_some());
+    assert!(chat.app.ai.pending_python.is_some());
+    chat.app.answer_ai_confirmation(false, &chat.ctx);
+    assert!(!chat.app.ai.busy);
+    assert_eq!(chat.app.wb.sheet(0).value(0, 0), Value::Empty);
+    assert!(!dir_out.join("nope.xlsx").exists());
+
+    // 2. Workbook mutation while confirmation card is open blocks execution
+    chat.app.start_ai_prompt("再次运行脚本".into());
+    let (s2, _) = chat.next_request_no_auto_confirm(10);
+    respond_sse(
+        s2,
+        run_python_tool_event("写入 B1", "wb_set_cell(1, 2, 'stale')\n"),
+    );
+    chat.poll_until(10, |app| app.ai.pending_python.is_some());
+    chat.app.wb.sheet_mut(0).set(
+        5,
+        5,
+        Cell {
+            value: Value::Number(99.0),
+            formula: None,
+        },
+    );
+    chat.app.doc_gen += 1;
+    chat.app.answer_ai_confirmation(true, &chat.ctx);
+    assert!(!chat.app.ai.busy);
+    assert_eq!(chat.app.wb.sheet(0).value(0, 1), Value::Empty);
+
+    // 3. Workbook mutation while sandbox is executing in background cancels commit cleanly
+    chat.app.start_ai_prompt("长循环期间修改工作簿".into());
+    let (s3, _) = chat.next_request_no_auto_confirm(10);
+    respond_sse(
+        s3,
+        run_python_tool_event(
+            "长耗时脚本",
+            "wb_set_cell(1, 3, 'race_write')\nwhile True:\n    pass\n",
+        ),
+    );
+    chat.poll_until(10, |app| app.ai.pending_python.is_some());
+    chat.app.answer_ai_confirmation(true, &chat.ctx);
+    chat.app.poll_ai(&chat.ctx);
+    // Simulate user editing a cell while Python subprocess is still running
+    chat.app.wb.sheet_mut(0).set(
+        6,
+        6,
+        Cell {
+            value: Value::Number(123.0),
+            formula: None,
+        },
+    );
+    chat.app.doc_gen += 1;
+    chat.poll_until(5, |app| !app.ai.busy);
+    assert_eq!(chat.app.wb.sheet(0).value(0, 2), Value::Empty);
+    assert!(
+        chat.app
+            .ai
+            .messages
+            .last()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("变更")
+    );
+
+    // 4. Mounts clear on「新对话」(`clear_conversation`)
+    assert_eq!(chat.app.ai.sandbox_mounts.len(), 1);
+    assert!(chat.app.ai.sandbox_output_dir.is_some());
+    chat.app.ai.clear_conversation();
+    assert!(chat.app.ai.sandbox_mounts.is_empty());
+    assert!(chat.app.ai.sandbox_output_dir.is_none());
+
+    // 5. Mounts clear on workbook switch (`open_in_new_tab`)
+    chat.app.ai.add_sandbox_mount(chat.app.doc_uid, dir_in);
+    chat.app
+        .ai
+        .set_sandbox_output_dir(chat.app.doc_uid, Some(dir_out));
+    assert_eq!(chat.app.ai.sandbox_mounts.len(), 1);
+    chat.app.open_in_new_tab(PathBuf::new());
+    assert!(chat.app.ai.sandbox_mounts.is_empty());
+    assert!(chat.app.ai.sandbox_output_dir.is_none());
+}
+
+/// Corrupt `.xlsx` error message must scrub scratch/temp paths and host mount paths.
+#[test]
+fn security_corrupt_xlsx_error_scrubs_host_and_scratch_paths() {
+    let env = TestEnv::new("sbx_sec_corrupt_xlsx");
+    let dir = env.path("mounted_bad");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("broken.xlsx"), b"not-a-valid-zip-archive").unwrap();
+
+    let mounts = mount_specs_from_paths(&[dir.clone()]);
+    let wb = Workbook::new_blank();
+    let mut bridge = WorkbookBridge::from_workbook(&wb, 0, &mounts, None).unwrap();
+
+    let mut cfg = SandboxConfig::new(r#"read_table("/input/broken.xlsx")"#);
+    cfg.input_mounts = mounts;
+    let err = run_sandbox_subprocess(&cfg, &mut bridge, &SandboxCancel::new()).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("ValueError"), "expected ValueError, got: {msg}");
+    assert_no_host_path_leak(
+        &msg,
+        &[
+            &dir.to_string_lossy(),
+            &env.root().to_string_lossy(),
+            "mounted_bad",
+            "cellan-sbx-",
+        ],
+        "corrupt xlsx read_table error",
+    );
+}
+
+/// Crafts a minimal PNG file whose IHDR header claims `width x height` (e.g. 30000x30000)
+/// to verify decompression bombs are rejected purely from header inspection before pixel decode.
+fn make_fake_png_header(width: u32, height: u32) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(b"IHDR");
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+    out.extend_from_slice(&13u32.to_be_bytes());
+    out.extend_from_slice(&ihdr);
+    out.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+    // Minimal IEND
+    let iend = b"IEND";
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(iend);
+    out.extend_from_slice(&crc32(iend).to_be_bytes());
+    out
+}
+
+/// Deep security audit:
+/// - Real Windows file symlinks inside `/input` and `/output`
+/// - Python `open()` builtin write/traversal blocking
+/// - PNG decompression bomb (30000x30000 IHDR) rejected without decoding
+/// - Create-Only output quotas (`max_files`, `max_file_bytes`, `max_total_bytes`)
+/// - Host boundary validation (bad row/col/px/color/cell-write cap)
+#[test]
+fn security_file_symlinks_open_builtin_decompression_bomb_and_quotas() {
+    let env = TestEnv::new("sbx_sec_deep");
+    let root = env.path("deep_root");
+    let in_dir = root.join("in_mount");
+    let out_dir = root.join("out_mount");
+    let outside_dir = root.join("outside");
+    std::fs::create_dir_all(&in_dir).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let secret = root.join("secret.txt");
+    let outside_victim = outside_dir.join("victim.xlsx");
+    std::fs::write(&secret, "SYMLINK_SECRET_DATA").unwrap();
+    std::fs::write(&outside_victim, b"OUTSIDE_UNTOUCHED").unwrap();
+    std::fs::write(in_dir.join("ok.txt"), "safe-content").unwrap();
+    std::fs::write(in_dir.join("bomb.png"), make_fake_png_header(30_000, 30_000)).unwrap();
+
+    #[cfg(windows)]
+    let in_symlink_ok = std::os::windows::fs::symlink_file(&secret, in_dir.join("sym_secret.txt")).is_ok();
+    #[cfg(not(windows))]
+    let in_symlink_ok = false;
+
+    #[cfg(windows)]
+    let out_symlink_ok = std::os::windows::fs::symlink_file(&outside_victim, out_dir.join("sym_victim.xlsx")).is_ok();
+    #[cfg(not(windows))]
+    let out_symlink_ok = false;
+
+    let mounts = mount_specs_from_paths(&[in_dir.clone()]);
+    let out_spec = OutputDirSpec {
+        host_path: out_dir.clone(),
+        max_file_bytes: 20 * 1024,
+        max_total_bytes: 30 * 1024,
+        max_files: 2,
+    };
+    let wb = Workbook::new_blank();
+    let mut bridge = WorkbookBridge::from_workbook(&wb, 0, &mounts, Some(out_spec.clone())).unwrap();
+
+    let script = format!(
+        r##"
+from pathlib import Path
+
+def must_fail(fn, label):
+    try:
+        fn()
+    except Exception as e:
+        return f"{{label}}={{type(e).__name__}}: {{e}}"
+    raise AssertionError(f"attack unexpectedly succeeded: {{label}}")
+
+logs = []
+# 1. open() builtin attacks on read-only mount & outside paths
+logs.append(must_fail(lambda: open("/input/ok.txt", "w"), "open_w"))
+logs.append(must_fail(lambda: open("/input/ok.txt", "a"), "open_a"))
+logs.append(must_fail(lambda: open("/input/ok.txt", "r+"), "open_rplus"))
+logs.append(must_fail(lambda: open("/input/new.txt", "x"), "open_x"))
+logs.append(must_fail(lambda: open("/input/../secret.txt", "r"), "open_trav"))
+logs.append(must_fail(lambda: open("C:/Windows/win.ini", "r"), "open_drive"))
+
+# 2. File symlink escape tests (when OS permits symlink creation)
+if {in_sym}:
+    logs.append(must_fail(lambda: Path("/input/sym_secret.txt").read_text(), "pathlib_file_symlink"))
+    logs.append(must_fail(lambda: read_text("/input/sym_secret.txt"), "host_file_symlink"))
+if {out_sym}:
+    logs.append(must_fail(lambda: export_new_xlsx("sym_victim.xlsx", {{"S": [["pwn"]]}}), "output_file_symlink"))
+
+# 3. PNG decompression bomb (30000x30000 header) must be rejected immediately
+logs.append(must_fail(lambda: image_info("/input/bomb.png"), "bomb_info"))
+logs.append(must_fail(lambda: wb_insert_image(1, 1, "/input/bomb.png"), "bomb_insert"))
+
+# 4. Host parameter boundary validation
+logs.append(must_fail(lambda: wb_set_cell(0, 1, "x"), "row_zero"))
+logs.append(must_fail(lambda: wb_set_cell(2000000, 1, "x"), "row_oob"))
+logs.append(must_fail(lambda: wb_set_cell(1, 0, "x"), "col_zero"))
+logs.append(must_fail(lambda: wb_set_cell(1, 20000, "x"), "col_oob"))
+logs.append(must_fail(lambda: wb_set_cell(1, 1, "x", fill_hex="not_a_color"), "bad_hex"))
+logs.append(must_fail(lambda: wb_set_row_height(1, -5), "neg_row_h"))
+logs.append(must_fail(lambda: wb_set_col_width(1, 99999), "huge_col_w"))
+
+# 5. Create-Only output file count quota (max_files=2)
+export_new_xlsx("q1.xlsx", {{"S": [["a"]]}})
+export_new_xlsx("q2.xlsx", {{"S": [["b"]]}})
+logs.append(must_fail(lambda: export_new_xlsx("q3.xlsx", {{"S": [["c"]]}}), "quota_max_files"))
+
+logs
+"##,
+        in_sym = if in_symlink_ok { "True" } else { "False" },
+        out_sym = if out_symlink_ok { "True" } else { "False" },
+    );
+
+    let mut cfg = SandboxConfig::new(script);
+    cfg.input_mounts = mounts;
+    cfg.output_dir = Some(out_spec);
+    let res = run_sandbox_subprocess(&cfg, &mut bridge, &SandboxCancel::new()).unwrap();
+    let logs_str = res.value.to_string();
+    assert_no_host_path_leak(
+        &logs_str,
+        &[
+            &root.to_string_lossy(),
+            &in_dir.to_string_lossy(),
+            &out_dir.to_string_lossy(),
+            "SYMLINK_SECRET_DATA",
+        ],
+        "deep security audit logs",
+    );
+
+    assert_eq!(std::fs::read_to_string(in_dir.join("ok.txt")).unwrap(), "safe-content");
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "SYMLINK_SECRET_DATA");
+    assert_eq!(std::fs::read(&outside_victim).unwrap(), b"OUTSIDE_UNTOUCHED");
+    assert!(out_dir.join("q1.xlsx").exists());
+    assert!(out_dir.join("q2.xlsx").exists());
+    assert!(!out_dir.join("q3.xlsx").exists());
+}
+
+/// Real static single-file release binary (`target/release/app.exe --sandbox-worker`)
+/// end-to-end smoke, security, Job Object OOM, and cancellation verification.
+///
+/// Run after building static release with:
+/// `cargo test --offline -p app --no-default-features --features glow --bin app release_binary_real_subprocess_smoke_security_and_oom -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn release_binary_real_subprocess_smoke_security_and_oom() {
+    let env = TestEnv::new("sbx_release_smoke");
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let release_exe = std::env::var_os("CELLAN_VERIFY_RELEASE_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace_root.join("target").join("release").join("app.exe"));
+    assert!(
+        release_exe.is_file(),
+        "release binary not found at {}",
+        release_exe.display()
+    );
+
+    let root = env.path("rel_case");
+    let in_dir = root.join("photos");
+    let out_dir = root.join("out");
+    std::fs::create_dir_all(&in_dir).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::write(root.join("secret.txt"), "RELEASE_SECRET").unwrap();
+    std::fs::write(in_dir.join("商品_SKU88.png"), make_png(80, 40, [10, 140, 200])).unwrap();
+
+    let mounts = mount_specs_from_paths(&[in_dir.clone()]);
+    let out_spec = OutputDirSpec::new(out_dir.clone());
+    let wb = Workbook::new_blank();
+    let mut bridge = WorkbookBridge::from_workbook(&wb, 0, &mounts, Some(out_spec.clone())).unwrap();
+
+    // 1. Full happy-path IPC + image insert + export via REAL release `app.exe --sandbox-worker`
+    let mut cfg = SandboxConfig::new(
+        r#"
+files = list_files("/input", exts=["png"])
+wb_set_cell(1, 1, files[0]["stem"])
+img = wb_insert_image(1, 2, files[0]["path"], max_dim_px=40)
+export_new_xlsx("rel_out.xlsx", {"S1": [["ok", img["stored_width"]]]})
+{"stem": files[0]["stem"], "stored_w": img["stored_width"], "stored_h": img["stored_height"]}
+"#,
+    );
+    cfg.input_mounts = mounts.clone();
+    cfg.output_dir = Some(out_spec);
+    cfg.worker_exe = Some(release_exe.clone());
+    let res = run_sandbox_subprocess(&cfg, &mut bridge, &SandboxCancel::new()).unwrap();
+    let pid = res.stats.worker_pid.expect("release worker_pid");
+    assert_ne!(pid, std::process::id());
+    assert_eq!(res.value["stem"], "商品_SKU88");
+    assert_eq!(res.value["stored_w"], 40);
+    assert_eq!(res.value["stored_h"], 20);
+    assert!(out_dir.join("rel_out.xlsx").exists());
+    // Ensure `--sandbox-worker` never touched `%LOCALAPPDATA%\CELLAN`
+    assert!(
+        !env.profile().join("CELLAN").exists(),
+        "release --sandbox-worker must not create %LOCALAPPDATA%\\CELLAN"
+    );
+    eprintln!("[verifier] release binary happy-path OK (worker_pid={pid}, elapsed={}ms)", res.stats.elapsed_ms);
+
+    // 2. Security block check on release binary
+    for code in [
+        "import subprocess",
+        "import os\nos.getenv('USERPROFILE')",
+        r#"from pathlib import Path; Path("/input/../secret.txt").read_text()"#,
+        r#"from pathlib import Path; Path("/input/evil.txt").write_text("x")"#,
+    ] {
+        let mut c = SandboxConfig::new(code);
+        c.input_mounts = mounts.clone();
+        c.worker_exe = Some(release_exe.clone());
+        let err = run_sandbox_subprocess(&c, &mut NoopHost, &SandboxCancel::new()).unwrap_err();
+        assert_no_host_path_leak(
+            &err.to_string(),
+            &[&root.to_string_lossy(), "RELEASE_SECRET"],
+            "release binary security check",
+        );
+    }
+
+    // 3. Real Windows Job Object small-step memory bomb against release binary
+    let mut oom_cfg = SandboxConfig::new(
+        "try:\n    a = []\n    while True:\n        a.append('x' * 65536)\nexcept BaseException:\n    pass\n",
+    );
+    oom_cfg.worker_exe = Some(release_exe.clone());
+    oom_cfg.limits = SandboxLimits {
+        max_feed_duration_ms: 15_000,
+        wall_timeout_ms: 15_000,
+        max_memory_bytes: 512 * 1024 * 1024,
+        max_process_memory_bytes: 96 * 1024 * 1024,
+        max_recursion_depth: 256,
+        max_suspensions: 5_000,
+        max_stdout_bytes: 64 * 1024,
+    };
+    let oom_err = run_sandbox_subprocess(&oom_cfg, &mut NoopHost, &SandboxCancel::new()).unwrap_err();
+    match oom_err {
+        SandboxError::MemoryLimitExceeded { message, stats, .. } => {
+            let oom_pid = stats.worker_pid.expect("oom worker_pid");
+            assert_ne!(oom_pid, std::process::id());
+            assert!(!is_process_alive(oom_pid), "release OOM worker pid {oom_pid} still alive");
+            eprintln!(
+                "[verifier] release binary Job Object OOM OK (worker_pid={oom_pid}, peak={:?}): {message}",
+                stats.peak_process_memory_bytes
+            );
+        }
+        other => panic!("release binary OOM must return MemoryLimitExceeded, got: {other:?}"),
+    }
+
+    // 4. Mid-run cancel against release binary
+    let cancel = SandboxCancel::new();
+    let cancel_bg = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        cancel_bg.cancel();
+    });
+    let mut loop_cfg = SandboxConfig::new("while True:\n    pass\n");
+    loop_cfg.worker_exe = Some(release_exe);
+    loop_cfg.limits.max_feed_duration_ms = 30_000;
+    loop_cfg.limits.wall_timeout_ms = 30_000;
+    let t0 = Instant::now();
+    let cancel_err = run_sandbox_subprocess(&loop_cfg, &mut NoopHost, &cancel).unwrap_err();
+    assert!(matches!(cancel_err, SandboxError::Cancelled), "expected Cancelled, got {cancel_err:?}");
+    assert!(t0.elapsed() < Duration::from_secs(2), "release cancel took {:?}", t0.elapsed());
+    eprintln!("[verifier] release binary cancel OK in {:?}", t0.elapsed());
+}

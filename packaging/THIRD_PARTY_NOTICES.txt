@@ -123,7 +123,7 @@ OpenCC 以 Apache License 2.0 发布，许可证全文见本文件末尾「Apach
 
 三、Rust / 系统依赖
 ------------------
-共 386 个（含仅在其他平台使用的条件依赖）。逐项许可证如下：
+共 389 个（含仅在其他平台使用的条件依赖）。逐项许可证如下：
 
 ab_glyph 0.2.32 — Apache-2.0
 ab_glyph_rasterizer 0.1.10 — Apache-2.0
@@ -298,6 +298,9 @@ mimalloc 0.1.52 — MIT (Rust binding copyright 2019 Octavian Oncescu;
     native mimalloc copyright (c) 2018-2025 Microsoft Corporation, Daan Leijen)
 miniz_oxide 0.8.9 — MIT OR Zlib OR Apache-2.0
 miniz_oxide 0.9.1 — MIT OR Zlib OR Apache-2.0
+monty 1.7.0 — MIT AND Python-2.0.1 (includes selected CPython stdlib modules under Python-2.0.1)
+monty-fs 1.7.0 — MIT (backed by cap-std 4.0.3: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT)
+monty-types 1.7.0 — MIT
 moxcms 0.8.1 — BSD-3-Clause OR Apache-2.0
 multiversion_no_op 1.0.0 — Apache-2.0 OR MIT
 naga 24.0.0 — MIT OR Apache-2.0

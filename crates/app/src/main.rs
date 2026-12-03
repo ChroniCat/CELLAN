@@ -67,6 +67,7 @@ use selection_stats::{StatsJob, StatsKey, StatsWorker, stats_hidden_rows, stats_
 use selection_stats::{StatsAcc, collect_stats_values, status_stats_rects, status_stats_text};
 mod fill_seq;
 mod ai_agent;
+mod ai_sandbox;
 mod comments_panel;
 mod context_menu;
 mod wps_chrome;
@@ -3771,6 +3772,7 @@ impl SheetApp {
             self.audit_state = audit_ui::DocAuditState::new_for_blank(&self.wb);
             self.wb_epoch = self.wb_epoch.wrapping_add(1);
             self.doc_uid = next_doc_uid();
+            self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
         } else {
             self.show_start = false;
             self.open_in_new_tab(PathBuf::new());
@@ -4012,6 +4014,7 @@ impl SheetApp {
             self.manual_calc = false;
             self.wb_epoch = self.wb_epoch.wrapping_add(1);
             self.doc_uid = next_doc_uid();
+            self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
             recent::touch(&path);
             self.recent_cache = None;
             self.open_csv_dialog(&path);
@@ -4707,6 +4710,7 @@ impl SheetApp {
                         .filter(|p| p.options.refresh_on_load).map(|p| p.id).collect();
                     self.wb_epoch += 1;
                     self.doc_uid = next_doc_uid();
+                    self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
                     replace_deps(&mut self.deps, sheetcore::formula::deps::Deps::empty().into());
                     self.pending_dep_updates.clear();
                     self.open_edited_keys.clear();
@@ -25434,6 +25438,7 @@ fn clear_selection(&mut self) {
             self.reset_editor_state();
             self.wb = new_wb;
             self.doc_uid = next_doc_uid();
+            self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
             self.wb_epoch = self.wb_epoch.wrapping_add(1);
             self.load_sheet_view(0);
             self.recalc_all_and_deps_adaptive();
@@ -32543,6 +32548,7 @@ fn elide(s: &str, max_chars: usize) -> String {
         self.set_deps(sheetcore::formula::deps::Deps::build(&self.wb).into());
         self.wb_epoch = self.wb_epoch.wrapping_add(1);
         self.doc_uid = next_doc_uid();
+        self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
         self.has_open_workbook = true;
         self.show_start = false;
         self.status = if k == 0 {
@@ -34324,6 +34330,7 @@ fn elide(s: &str, max_chars: usize) -> String {
         self.sheet_views = doc.sheet_views;
         self.doc_gen = doc.doc_gen;
         self.doc_uid = doc.doc_uid;
+        self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
         self.tasks = doc.tasks;
         self.rev = doc.revisions;
         self.audit_state = doc.audit_state;
@@ -34511,6 +34518,7 @@ fn elide(s: &str, max_chars: usize) -> String {
             self.manual_calc = false;
             self.wb_epoch = self.wb_epoch.wrapping_add(1);
             self.doc_uid = next_doc_uid();
+            self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
             self.status = "已新建标签".into();
         } else {
             self.open_path(path);
@@ -34648,6 +34656,7 @@ fn elide(s: &str, max_chars: usize) -> String {
             self.audit_state = audit_ui::DocAuditState::new_for_blank(&self.wb);
             self.wb_epoch = self.wb_epoch.wrapping_add(1);
             self.doc_uid = next_doc_uid();
+            self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
             self.has_open_workbook = false;
             self.show_start = true;
             self.confirm_close_target = None;
@@ -39989,6 +39998,10 @@ fn install_crash_hook() {
 }
 
 fn main() -> eframe::Result<()> {
+    // 独立 Python 沙箱子进程入口：在任何 GUI / 单实例锁 / %LOCALAPPDATA% / 崩溃弹窗初始化前直接运行并退出
+    if std::env::args_os().any(|a| a == ai_sandbox::SANDBOX_WORKER_FLAG) {
+        std::process::exit(ai_sandbox::run_worker_stdio());
+    }
     sheetcore::office_compat::enable();
     // QA-07：进程起点，用于量「冷启动 → 首帧」「打开 → 可编辑」
     let _ = START.set(std::time::Instant::now());
