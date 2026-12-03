@@ -85,6 +85,7 @@
 | `crates/app` (`app`) | Windows 原生桌面客户端：GPU 界面与主题系统、功能区、图表/透视表/打印视图、局域网协作、签名自更新与内置 AI 助手 |
 | `vendor/` | 自托管的 `epaint` / `egui-wgpu` / `egui_glow` 补丁（DirectWrite ClearType 3×1 亚像素与硬件双源混合管线） |
 | `assets/` | 矢量品牌标志（`logo.svg`）、多尺寸图标（`app.ico`）、实机截图与 SIL OFL 内嵌字体子集 |
+| [`benchmarks/`](benchmarks/README.md) | 性能基准、财务样本、历史比较与离线报告 |
 | `scripts/` | 一键签名发版脚本（`publish.ps1`）、PGO 采集与回归验收脚本 |
 | `packaging/` | 发行版构建指南、用户使用说明与第三方开源组件许可声明 |
 
@@ -103,6 +104,9 @@ cargo test -p sheetcore
 
 # 桌面端单元测试与回归套件（TestEnv 隔离 TEMP / LOCALAPPDATA，不污染本机配置）
 cargo test -p app --no-default-features --features glow --bin app
+
+# 性能基准（Python 3.11+，需要 Cargo 离线依赖缓存）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\benchmark.ps1 -Mode Quick
 
 # 生成公开发布单文件静态签名包（不嵌入本机内网 IP，不启动后台服务）
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 1.93 "版本更新说明" -NoServe

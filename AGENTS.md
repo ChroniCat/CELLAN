@@ -44,6 +44,12 @@
   ```
 - **测试隔离约束**：客户端测试必须使用 `crates/app/src/test_env.rs` 中的 `TestEnv` / `scratch` 隔离 `TEMP` 与 `LOCALAPPDATA`，严禁污染本机真实的 `%LOCALAPPDATA%\CELLAN`。
 
+### 性能验证
+
+- 优化公式、存储或文件读写时，用 `scripts/benchmark.ps1 -Mode Quick` 或对应的 `-Mode Standard -Filter <场景名>` 复测。涉及界面、协作与 AI 工具执行时，可用 `-Mode Standard -Filter app_` 验证应用层探针。
+- 性能结论附上同机、同场景、同采样配置的前后数据及正确性检查结果。当前性能报告仅供复核，发版脚本沿用现有流程。不要用日常结果自动覆盖基线，也不要提交生成的工作簿、日志或整套运行历史。
+- 场景清单、测量边界与基线更新步骤见 [Benchmark 使用说明](benchmarks/README.md)。
+
 ### 防返潮架构护栏（必守）
 
 以下约束由 `crates/app/src/arch_guard_tests.rs` 自动门禁并已接入 `scripts/test-data-integrity.ps1`（每次发版自动强制执行）：

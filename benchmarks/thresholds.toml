@@ -1,0 +1,6 @@
+# Lower is better. Both the absolute noise floor and relative threshold must be exceeded.
+notice_pct = 5
+warning_pct = 10
+severe_pct = 20
+floor_ms = 1.0
+floor_mib = 2.0

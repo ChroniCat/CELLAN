@@ -12,6 +12,12 @@ fn ms(d: std::time::Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
+// Nearest-rank P95 of CPU frame construction, excluding any GPU presentation.
+fn p95_ms(samples: &mut [f64]) -> f64 {
+    samples.sort_unstable_by(f64::total_cmp);
+    samples[(samples.len() * 95).div_ceil(100) - 1]
+}
+
 fn emit(name: &str, value: serde_json::Value) {
     println!(
         "PERF_WAVE_APP_JSON: {}",
@@ -70,10 +76,13 @@ fn perf_wave_app_suite() {
         .unwrap_or(f64::INFINITY);
 
     let frames = 100usize;
+    let mut frame_times = Vec::with_capacity(frames);
     let t_ui = Instant::now();
     for _ in 0..frames {
+        let start = Instant::now();
         let out = run_frame_1440(&mut app, &ctx);
         black_box(out.shapes.len());
+        frame_times.push(ms(start.elapsed()));
     }
     let ui_100frames_ms = ms(t_ui.elapsed());
 
@@ -82,6 +91,7 @@ fn perf_wave_app_suite() {
         serde_json::json!({
             "cold_init_ms": (cold_init_ms * 100.0).round() / 100.0,
             "idle_repaint_delay_ms": if idle_repaint_ms.is_finite() { (idle_repaint_ms * 10.0).round() / 10.0 } else { -1.0 },
+            "p95_frame_ms": p95_ms(&mut frame_times),
             "frames_100_ms": (ui_100frames_ms * 100.0).round() / 100.0,
             "avg_frame_ms": ((ui_100frames_ms / frames as f64) * 1000.0).round() / 1000.0,
         }),
@@ -89,18 +99,22 @@ fn perf_wave_app_suite() {
 
     // 3) Single-cell edit invalidation cost across 30 consecutive single-cell edits
     let edits = 30u32;
+    let mut edit_times = Vec::with_capacity(edits as usize);
     let t_edit = Instant::now();
     for i in 0..edits {
+        let start = Instant::now();
         app.wb.sheet_mut(0).set(2, 2, Cell { value: Value::Number(9000.0 + i as f64), formula: None });
         app.doc_gen = app.doc_gen.wrapping_add(1);
         let out = run_frame_1440(&mut app, &ctx);
         black_box(out.shapes.len());
+        edit_times.push(ms(start.elapsed()));
     }
     let edit_30frames_ms = ms(t_edit.elapsed());
     emit(
         "app_grid_single_edit_30frames",
         serde_json::json!({
             "edits": edits,
+            "p95_frame_ms": p95_ms(&mut edit_times),
             "total_ms": (edit_30frames_ms * 100.0).round() / 100.0,
             "avg_frame_ms": ((edit_30frames_ms / edits as f64) * 1000.0).round() / 1000.0,
         }),
