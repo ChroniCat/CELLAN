@@ -41,3 +41,5 @@ default = ["wgpu"]
 wgpu = ["eframe/wgpu"]
 glow = ["eframe/glow"]
 legacy_png_icons = []
+# Opt-in instrumentation for the native GUI benchmark executable only.
+desktop-bench = ["glow"]

@@ -4,6 +4,8 @@
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+#[cfg(feature = "desktop-bench")]
+mod desktop_bench;
 mod files;
 mod csv_import;
 mod bg_gate;
@@ -35305,6 +35307,11 @@ impl SheetApp {
 }
 
 impl eframe::App for SheetApp {
+    #[cfg(feature = "desktop-bench")]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        desktop_bench::on_frame(self, ctx, input);
+    }
+
     /// 背景清屏色：默认 eframe 用透明，任何没被面板覆盖的缝都会变成黑块。
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         let c = visuals.panel_fill;
@@ -39834,7 +39841,15 @@ fn main() -> eframe::Result<()> {
     } else {
         Vec::new()
     };
-    let role = single_instance::claim_paths(forward_paths, instance_state.clone());
+    #[cfg(feature = "desktop-bench")]
+    let benchmark = desktop_bench::initialize(&initial_paths);
+    #[cfg(not(feature = "desktop-bench"))]
+    let benchmark = false;
+    let role = if benchmark {
+        single_instance::Role::Standalone
+    } else {
+        single_instance::claim_paths(forward_paths, instance_state.clone())
+    };
     let open_requests = match role {
         single_instance::Role::FocusedExisting => {
             println!("已在此窗口中打开");
@@ -39881,6 +39896,9 @@ fn main() -> eframe::Result<()> {
                 .unwrap_or_default(),
         ))
         .with_title("CELLAN");
+    if benchmark {
+        vp = vp.with_position([0.0, 0.0]).with_active(false);
+    }
     if !is_headless_probe_env() {
         if let (Some(x), Some(y)) = (boot_prefs.win_x, boot_prefs.win_y) {
             if let Some((vx, vy)) = win_chrome::validate_window_position(x, y, win_w, win_h) {

@@ -12,6 +12,7 @@ import sys
 import tempfile
 import tomllib
 
+import desktop
 from compare import SCHEMA, LIMITS, baseline, compact, summarize
 from report import render
 from scenarios import jobs, parse
@@ -32,7 +33,10 @@ def build(selected):
     """Use Cargo's artifact paths, including with custom target directories."""
     names = {job.binary for job in selected}
     commands = []
-    if examples := sorted(names - {"app"}):
+    if "desktop" in names:
+        commands.append(["build", "-p", "app", "--no-default-features", "--features", "desktop-bench",
+                         "--bin", "app"])
+    if examples := sorted(names - {"app", "desktop"}):
         commands.append(["build", "-p", "sheetcore"] + [x for name in examples for x in ("--example", name)])
     if "app" in names:
         commands.append(["test", "-p", "app", "--no-default-features", "--features", "glow",
@@ -46,6 +50,8 @@ def build(selected):
             artifact = json.loads(line)
             if artifact["reason"] == "compiler-artifact" and artifact.get("executable"):
                 name = artifact["target"]["name"]
+                if name == "app" and "desktop" in names:
+                    name = "desktop"
                 if name in names:
                     binaries[name] = artifact["executable"]
     if names != binaries.keys():
@@ -75,6 +81,8 @@ def measure(job, exe, directory):
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("SC_")}
         env.update(TEMP=scratch, TMP=scratch, LOCALAPPDATA=scratch, SC_PERF_DIR=scratch,
                    SC_PERF_SOURCE_ROWS="256")
+        if job.binary == "desktop":
+            return {next(iter(job.cases)): desktop.run_window(execute, exe, scratch, env, int(job.args[0]))}
         output = execute([exe, *job.args], env=env, timeout=600)
         return parse(job, output)
 
@@ -98,7 +106,12 @@ def run(args):
                   version=version, commit=commit, dirty=bool(execute(["git", "status", "--porcelain"])),
                   cases=cases, warmups=args.warmups, repeats=args.repeats, environment=environment(),
                   baseline=None, thresholds=LIMITS, warnings=[], rounds=[], metrics=[])
-    ref = baseline(args.compare, HISTORY, result)
+    native = args.mode == "Desktop"
+    if native:
+        result["environment"].update(backend="Glow · Windows", display=desktop.display_environment())
+    # Actual window size and scale are only known once the native process has rendered.
+    defer_history = native and args.compare.lower() in ("previous", "previousrelease")
+    ref = None if defer_history else baseline(args.compare, HISTORY, result)
     directory = HISTORY / f"{now:%Y%m%dT%H%M%S%fZ}-{commit[:8]}-{args.mode}"
     directory.mkdir(parents=True, exist_ok=False)
     print(f"CELLAN {version} / {args.mode} / {len(cases)} scenarios\n{directory}", flush=True)
@@ -111,7 +124,13 @@ def run(args):
             for job in selected:
                 stage = f"{title} / {next(iter(job.cases))}"
                 print(stage, flush=True)
-                measured.update(measure(job, binaries[job.binary], directory))
+                records = measure(job, binaries[job.binary], directory)
+                if native:
+                    desktop.check_window(result, records)
+                    if defer_history:
+                        ref = baseline(args.compare, HISTORY, result)
+                        defer_history = False
+                measured.update(records)
             if i >= 0:
                 result["rounds"].append(measured)
         stage = "report"
@@ -133,7 +152,7 @@ def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", type=str.capitalize, choices=["Quick", "Standard", "Full"], default="Quick")
+    parser.add_argument("--mode", type=str.capitalize, choices=["Quick", "Standard", "Full", "Desktop"], default="Quick")
     parser.add_argument("--filter", default="")
     parser.add_argument("--compare", default="Reference")
     parser.add_argument("--repeats", type=int, choices=range(1, 51), default=3)

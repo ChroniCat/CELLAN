@@ -52,6 +52,23 @@ class Job:
 
 
 def jobs(mode, pattern=""):
+    if mode == "Desktop":
+        fields = "first_swap_ms grid_ready_ms editable_ms " + " ".join(
+            f"{action}_{stat}_ms" for action in ("text", "commit", "wheel")
+            for stat in ("p50", "p95", "p99", "max"))
+        selected = [Job("desktop", [str(rows)], {name: (f"桌面窗口 · {rows // 500} 万格", fields)})
+                    for name, rows in (("desktop_100k", 5000), ("desktop_1m", 50000))]
+    else:
+        selected = headless_jobs(mode)
+    if pattern:
+        # The app suite shares a single test fixture. Always validate all five results.
+        selected = [job for job in selected if any(pattern.lower() in k for k in job.cases)]
+    if not selected:
+        raise ValueError(f"No scenarios matched {pattern!r} in {mode}")
+    return selected
+
+
+def headless_jobs(mode):
     selected = [Job("finance_bench", ["--rows", "10000"], {
         "finance_expenses": ("报销汇总 · 12 部门 / 1 万行", "full_recalc_ms edit_recalc_ms save_ms open_ms")
     })]
@@ -73,11 +90,6 @@ def jobs(mode, pattern=""):
         }))
         selected.append(Job("app", ["--exact", "perf_wave_bench::perf_wave_app_suite", "--ignored",
                                     "--nocapture", "--test-threads=1"], APP))
-    if pattern:
-        # The app suite shares a single test fixture. Always validate all five results.
-        selected = [job for job in selected if any(pattern.lower() in k for k in job.cases)]
-    if not selected:
-        raise ValueError(f"No scenarios matched {pattern!r} in {mode}")
     return selected
 
 

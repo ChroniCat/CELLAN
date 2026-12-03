@@ -76,7 +76,8 @@ def baseline(choice, history, current):
     if key == "none":
         return None
     if key == "reference":
-        return load_reference(HERE / "baselines" / "reference.json")
+        name = "desktop.json" if current and current["mode"] == "Desktop" else "reference.json"
+        return load_reference(HERE / "baselines" / name)
     if key not in ("previous", "previousrelease"):
         return load_reference(Path(choice))
     # Only completed runs with exactly the same case selection qualify.

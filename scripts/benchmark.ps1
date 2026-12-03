@@ -1,7 +1,7 @@
-# CELLAN Benchmark v1.0. Compatible with Windows PowerShell 5.1 and PowerShell 7.
+# CELLAN Benchmark v1.1. Compatible with Windows PowerShell 5.1 and PowerShell 7.
 [CmdletBinding()]
 param(
-    [ValidateSet('Quick', 'Standard', 'Full')] [string]$Mode = 'Quick',
+    [ValidateSet('Quick', 'Standard', 'Full', 'Desktop')] [string]$Mode = 'Quick',
     [string]$Compare = 'Reference',
     [ValidateRange(1, 50)] [int]$Repeats = 3,
     [ValidateRange(0, 10)] [int]$Warmups = 1,
