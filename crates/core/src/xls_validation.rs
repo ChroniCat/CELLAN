@@ -28,10 +28,19 @@ const OPS: [DvOp; 8] = [
 ];
 const STYLES: [DvStyle; 3] = [DvStyle::Stop, DvStyle::Warning, DvStyle::Information];
 const MAX_RECORD: usize = 8224;
+/// MS-XLS §2.4.95 DVal `fWNSCached` / `fCached` flag: transient cache state
+/// emitted by Excel/WPS with no sheet-wide prompt UI state or pinned position.
+const DVAL_FLAG_CACHED: u16 = 0x0004;
 
 pub(crate) fn count(body: &[u8]) -> Option<u32> {
-    // No sheet-wide prompt state, custom prompt position, or associated OBJ.
-    if body.len() != 18 || body[..10] != [0; 10] || body[10..14] != [255; 4] {
+    // No sheet-wide prompt state (fWnClosed, fWnPinned, or reserved bits),
+    // custom prompt position (xLeft, yTop), or associated dropdown OBJ.
+    // Tolerate only the benign fWNSCached (0x0004) cache-state bit.
+    if body.len() != 18 {
+        return None;
+    }
+    let flags = u16::from_le_bytes([body[0], body[1]]);
+    if flags & !DVAL_FLAG_CACHED != 0 || body[2..10] != [0; 8] || body[10..14] != [255; 4] {
         return None;
     }
     let n = u32::from_le_bytes(body[14..18].try_into().ok()?);
@@ -51,9 +60,9 @@ impl Collection {
             DVAL => {
                 let valid = !self.seen;
                 self.seen = true;
-                let n = count(body);
+                let n = valid.then(|| count(body)).flatten();
                 self.remaining = n.unwrap_or(0);
-                valid && n.is_some()
+                n.is_some()
             }
             DV if self.remaining != 0 => {
                 self.remaining -= 1;
@@ -541,4 +550,91 @@ pub(crate) fn can_write(book: &crate::model::Workbook) -> bool {
         };
         write(&sheet.dv, &mut compiler, |_, _| {}).is_ok()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dval_body(flags: u16, x_left: u32, y_top: u32, id_obj: u32, cdv: u32) -> [u8; 18] {
+        let mut body = [0u8; 18];
+        body[0..2].copy_from_slice(&flags.to_le_bytes());
+        body[2..6].copy_from_slice(&x_left.to_le_bytes());
+        body[6..10].copy_from_slice(&y_top.to_le_bytes());
+        body[10..14].copy_from_slice(&id_obj.to_le_bytes());
+        body[14..18].copy_from_slice(&cdv.to_le_bytes());
+        body
+    }
+
+    #[test]
+    fn dval_count_accepts_zero_and_cached_flag_only() {
+        for flags in [0x0000, DVAL_FLAG_CACHED] {
+            for cdv in [0, 1, 2, 65534] {
+                let body = dval_body(flags, 0, 0, u32::MAX, cdv);
+                assert_eq!(count(&body), Some(cdv), "flags=0x{flags:04x}, cdv={cdv}");
+                assert!(modeled_record(DVAL, &body));
+            }
+            let overflow = dval_body(flags, 0, 0, u32::MAX, 65535);
+            assert_eq!(count(&overflow), None);
+            assert!(!modeled_record(DVAL, &overflow));
+        }
+    }
+
+    #[test]
+    fn dval_count_rejects_ui_flags_reserved_bits_position_obj_and_bad_len() {
+        for bad_flags in [
+            0x0001, // fWnClosed
+            0x0002, // fWnPinned
+            0x0003, // fWnClosed | fWnPinned
+            0x0005, // fWnClosed | fWNSCached
+            0x0006, // fWnPinned | fWNSCached
+            0x0007, // all three
+            0x0008, // reserved bit 3
+            0x0010, // reserved bit 4
+            0x0100, // high-byte reserved bit
+            0x0400, // wrong byte order for 0x0004
+            0x8000, // high-byte reserved bit
+        ] {
+            let body = dval_body(bad_flags, 0, 0, u32::MAX, 1);
+            assert_eq!(count(&body), None, "flags=0x{bad_flags:04x} must be rejected");
+            assert!(!modeled_record(DVAL, &body));
+        }
+
+        for flags in [0x0000, DVAL_FLAG_CACHED] {
+            for (x_left, y_top, id_obj) in [
+                (1, 0, u32::MAX),
+                (0, 1, u32::MAX),
+                (100, 200, u32::MAX),
+                (0, 0, 0),
+                (0, 0, 1),
+                (0, 0, u32::MAX - 1),
+            ] {
+                let body = dval_body(flags, x_left, y_top, id_obj, 1);
+                assert_eq!(
+                    count(&body),
+                    None,
+                    "flags=0x{flags:04x} x={x_left} y={y_top} id_obj=0x{id_obj:08x} must be rejected"
+                );
+                assert!(!modeled_record(DVAL, &body));
+            }
+        }
+
+        assert_eq!(count(&[]), None);
+        assert_eq!(count(&[0; 17]), None);
+        assert_eq!(count(&[0; 19]), None);
+    }
+
+    #[test]
+    fn dval_collection_tracks_cached_flag_header_and_rules() {
+        let header = dval_body(DVAL_FLAG_CACHED, 0, 0, u32::MAX, 2);
+        let mut col = Collection::default();
+        assert!(col.observe(DVAL, &header));
+        assert!(col.observe(DV, &[]));
+        assert!(col.observe(DV, &[]));
+        // Trailing EOF closes the collection cleanly.
+        assert!(col.observe(0x000a, &[]));
+        // A second DVAL or stray DV in the same worksheet is rejected.
+        assert!(!col.observe(DVAL, &header));
+        assert!(!col.observe(DV, &[]));
+    }
 }
